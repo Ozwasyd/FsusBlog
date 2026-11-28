@@ -1,0 +1,48 @@
+# FsusBlogV3 Production Deployment Guide
+
+FsusBlogV3 ships as three zero-dependency native C++23 binaries:
+
+- `fsusblog-server`: Online HTTP/1.1 + WebSocket + AEDS v2 + V1/V2 fused server (DML-only PostgreSQL 18 role).
+- `fsusblog-cli`: Offline DDL schema bootstrap (`plan`/`apply`/`verify`), secret generation, break-glass `admin-identity`, publication transparency checkpoints, deterministic backup measurement, and legacy SQLite3/MySQL/PG migration (`migrate-legacy`).
+- `fsusblog-plugin-worker`: Sandboxed pure-JS deterministic plugin runner invoked inside OS-level isolation (`sandbox-exec` on macOS, `rlimit` + `PR_SET_NO_NEW_PRIVS` on Linux).
+
+## Files in `deploy/`
+
+| File | Purpose |
+| --- | --- |
+| `Caddyfile` | Unified single-origin HTTPS reverse proxy with strict security headers and WebSocket streaming |
+| `Caddyfile.admin` | Optional split-origin dedicated admin proxy (`FSUSBLOG_ADMIN_ORIGIN`) |
+| `nginx.conf.example` | Production Nginx reverse proxy template with `/api/v2/inbox/stream` WebSocket upgrade |
+| `fsusblog-daily-checkpoint.service` / `.timer` | Hardened systemd unit + daily UTC timer for transparency log checkpoints |
+| `docker-compose.zero-downtime.yml` | Blue/Green dual-slot deployment stack with PostgreSQL 18 and optional Redis L2 |
+
+## Quick Bootstrap
+
+```bash
+# 1. Generate runtime secrets
+./build/bin/fsusblog-cli init-secrets
+
+# 2. Plan & apply 187-table PostgreSQL 18 schema (01..05)
+export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
+./build/bin/fsusblog-cli plan plan.json
+./build/bin/fsusblog-cli apply plan.json
+./build/bin/fsusblog-cli verify
+
+# 3. Bootstrap first admin principal (offline break-glass)
+./build/bin/fsusblog-cli admin-identity bootstrap lyuao
+
+# 4. Optional: Migrate legacy V1 SQLite3 / MySQL / PostgreSQL data
+./build/bin/fsusblog-cli migrate-legacy sqlite /path/to/legacy-v1.db --dry-run
+./build/bin/fsusblog-cli migrate-legacy sqlite /path/to/legacy-v1.db
+
+# 5. Start online server (DML-only role)
+export FSUSBLOG_DB="postgres://fsus_app:PASSWORD@127.0.0.1:5432/fsusblog_v3"
+export FSUSBLOG_PUBLIC_ORIGIN="https://blog.example.com"
+./build/bin/fsusblog-server --host 127.0.0.1 --port 5080
+```
+
+## Operations Scripts (`tools/`)
+
+- `tools/ops-backup.sh <OUT_DIR>`: Takes a deterministic `fsusblog-cli backup measure` manifest alongside a `pg_dump` custom-format archive and SHA-256 checksums.
+- `tools/ops-zero-downtime-switch.sh <TARGET_PORT> <RELEASE_ID>`: Verifies `/ready` on the candidate slot, activates the release via the deployment fence API, and drains the previous slot.
+- `tools/ops-verify-release.sh`: Runs clean ThinLTO build, C++23 module self-tests, and isolated PostgreSQL 18 E2E verification.

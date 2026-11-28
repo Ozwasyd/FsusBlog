@@ -1,0 +1,75 @@
+# FsusBlogV3 Blue/Green Zero-Downtime Stack (PostgreSQL 18 + Optional Redis L2 + Blue/Green Slots + Caddy)
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: fsusblog_v3
+      POSTGRES_USER: fsus_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - pg18_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fsus_app -d fsusblog_v3"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  fsusblog-blue:
+    image: ${FSUSBLOG_BLUE_IMAGE:-fsusblog-v3:latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      FSUSBLOG_BIND_HOST: 0.0.0.0
+      FSUSBLOG_PORT: 5080
+      FSUSBLOG_NODE_ID: slot-blue
+      FSUSBLOG_RELEASE_ID: ${FSUSBLOG_BLUE_RELEASE:-v3-blue}
+      FSUSBLOG_DB: postgres://fsus_app:${POSTGRES_PASSWORD}@postgres:5432/fsusblog_v3
+      FSUSBLOG_REDIS_URL: redis://redis:6379/0
+      FSUSBLOG_PUBLIC_ORIGIN: ${FSUSBLOG_PUBLIC_ORIGIN:-https://blog.example.com}
+      FSUSBLOG_TRUST_LOOPBACK_PROXY: "1"
+    volumes:
+      - fsus_data:/var/lib/fsusblog
+    ports:
+      - "127.0.0.1:5081:5080"
+
+  fsusblog-green:
+    image: ${FSUSBLOG_GREEN_IMAGE:-fsusblog-v3:latest}
+    restart: unless-stopped
+    profiles: ["green"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      FSUSBLOG_BIND_HOST: 0.0.0.0
+      FSUSBLOG_PORT: 5080
+      FSUSBLOG_NODE_ID: slot-green
+      FSUSBLOG_RELEASE_ID: ${FSUSBLOG_GREEN_RELEASE:-v3-green}
+      FSUSBLOG_DB: postgres://fsus_app:${POSTGRES_PASSWORD}@postgres:5432/fsusblog_v3
+      FSUSBLOG_REDIS_URL: redis://redis:6379/0
+      FSUSBLOG_PUBLIC_ORIGIN: ${FSUSBLOG_PUBLIC_ORIGIN:-https://blog.example.com}
+      FSUSBLOG_TRUST_LOOPBACK_PROXY: "1"
+    volumes:
+      - fsus_data:/var/lib/fsusblog
+    ports:
+      - "127.0.0.1:5082:5080"
+
+volumes:
+  pg18_data:
+  fsus_data:

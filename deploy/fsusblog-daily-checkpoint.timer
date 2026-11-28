@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily timer for FsusBlogV3 Publication Transparency Checkpoint
+
+[Timer]
+OnCalendar=*-*-* 00:15:00 UTC
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,54 @@
+# FsusBlogV3 Production Nginx Reverse Proxy Example
+# Enable FSUSBLOG_TRUST_LOOPBACK_PROXY=1 when proxying from 127.0.0.1.
+
+upstream fsusblog_v3_backend {
+    server 127.0.0.1:5080 max_fails=3 fail_timeout=10s;
+    keepalive 64;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name blog.example.com;
+
+    ssl_certificate     /etc/ssl/certs/blog.example.com.pem;
+    ssl_certificate_key /etc/ssl/private/blog.example.com.key;
+    ssl_protocols       TLSv1.3 TLSv1.2;
+    ssl_prefer_server_ciphers off;
+
+    client_max_body_size 64m;
+
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    location /api/v2/inbox/stream {
+        proxy_pass http://fsusblog_v3_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_read_timeout 3600s;
+    }
+
+    location /public-media/ {
+        proxy_pass http://fsusblog_v3_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    location / {
+        proxy_pass http://fsusblog_v3_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_buffering off;
+    }
+}

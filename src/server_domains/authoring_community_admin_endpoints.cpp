@@ -2513,6 +2513,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     map_v1_moderation_filter_endpoints(router, runtime);
     map_v1_zk_comments_endpoints(router, runtime);
     map_v1_waf_challenge_audit_endpoints(router, runtime);
+    map_v1_cluster_ops_telemetry_endpoints(router, runtime);
+    map_v1_plugins_themes_vault_ssr_endpoints(router, runtime);
 }
 
 // =============================================================================
@@ -2641,15 +2643,18 @@ struct BackgroundWorkers::Impl {
                 run_author_text_rebuild_tick(runtime);
             }
 
-            // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator via single unnest() upsert
-            if ((tick % 5) == 0 && runtime.traffic_agg &&
-                (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic)) {
-                try {
-                    auto conn = runtime.pool.acquire(pg::DbClass::Background);
-                    runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                        (void)runtime.traffic_agg->flush_to_db(db);
-                    });
-                } catch (...) {}
+            // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator, Cluster Heartbeat/Fence/OTLP & Vault Sync
+            if ((tick % 5) == 0) {
+                if (runtime.traffic_agg && (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic)) {
+                    try {
+                        auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                            (void)runtime.traffic_agg->flush_to_db(db);
+                        });
+                    } catch (...) {}
+                }
+                run_v1_cluster_and_telemetry_tick(runtime);
+                run_v1_vault_sync_tick(runtime);
             }
 
             // 3. Every 30s (15 ticks): Refresh HotArticlesProjection, Media Orphan GC & 29-day Traffic Prune

@@ -18,6 +18,8 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
 void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_identity_authoring_community_admin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 
 // Pre-route WAF shield evaluation (O(log N) IpCidrTable + UA bot spoof check + custom rules + read-only circuit breaker)
@@ -60,6 +62,8 @@ struct ContentScreeningDecision {
 void run_author_text_rebuild_tick(ServerRuntimeContext& runtime);
 void run_document_export_worker_tick(ServerRuntimeContext& runtime);
 void run_media_orphan_gc_tick(ServerRuntimeContext& runtime);
+void run_v1_cluster_and_telemetry_tick(ServerRuntimeContext& runtime);
+void run_v1_vault_sync_tick(ServerRuntimeContext& runtime);
 void materialize_publication_media(
     ServerRuntimeContext& runtime,
     pg::PgConnection& db,

@@ -1,0 +1,20 @@
+[Unit]
+Description=FsusBlogV3 Daily Publication Transparency Checkpoint
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=fsusblog
+Group=fsusblog
+EnvironmentFile=/etc/fsusblog/cli.env
+ExecStart=/usr/local/bin/fsusblog-cli publication-transparency checkpoint-daily-auto
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/fsusblog/integrity
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=256M
+TimeoutStartSec=120

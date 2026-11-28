@@ -90,7 +90,8 @@ void print_usage() {
         "  site-subscription issue-cancel ...  Issue one-time cancel proof token for active subscription\n"
         "  notify <USER> <SUBJECT> <BODY>      Deliver offline system notice to reader inbox\n"
         "  backup measure [--hold-snapshot]    Measure PostgreSQL database, deterministic table manifest & media footprint\n"
-        "  platform-plugin [render <ID>] ...   Run sandboxed deterministic ES module plugin\n";
+        "  platform-plugin [render <ID>] ...   Run sandboxed deterministic ES module plugin\n"
+        "  migrate-legacy <sqlite|mysql|pg> <SRC> [--dry-run] Import legacy V1 SQLite3/MySQL/PG into PG 18\n";
 }
 
 int cmd_init_secrets() {
@@ -523,6 +524,9 @@ int run_cli(std::span<const std::string_view> args) {
         }
         if (cmd == "platform-plugin") {
             return cmd_platform_plugin_render_ext(rest);
+        }
+        if (cmd == "migrate-legacy") {
+            return cmd_migrate_legacy_ext(rest);
         }
 
         std::cerr << "Unknown command: " << cmd << "\n";

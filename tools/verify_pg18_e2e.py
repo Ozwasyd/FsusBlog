@@ -7,18 +7,21 @@ import concurrent.futures
 import gzip
 import hashlib
 import http.client
+import io
 import json
 import os
 import pathlib
 import secrets
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
 import urllib.parse
 import uuid
+import zipfile
 import zlib
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -1175,6 +1178,178 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/audit/checkpoint", encode_aeds(240, b"{}"), auth_hdrs)
         assert st == 200 and json.loads(decode_aeds(raw)[1])["checkpointId"] >= 1
 
+        # 16. Phase 7 E2E: Cluster/Fence/Read-Only Circuit Breaker, RUM/Stats/Analytics, JS+Lua 5.4 Plugins,
+        #     Themes/Fonts/Customization, Bulk ZIP Export/Import, Templates/Pins/Prepublish/Preview/Locale,
+        #     Vault Sync, Navigation Snapshot/AOT & Pure-Std SQLite3 Legacy Migration CLI
+        # 16a) Cluster, Deployment Activation & Live Read-Only Circuit Breaker Fence
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/ops/cluster/nodes", headers=auth_hdrs)
+        assert st == 200 and len(json.loads(decode_aeds(raw)[1])["nodes"]) >= 1
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/ops/cluster/status", headers=auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["leaseCurrent"] is True
+        st, _, _, raw = http_req(http_port, "POST", "/api/ops/deployment/activate", encode_aeds(240, json.dumps({"releaseId": "v3-rel-2", "version": "3.0.0"}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["activated"] is True
+
+        # Toggle Read-Only Circuit Breaker ON -> public write blocked 503 -> toggle OFF -> restored 200!
+        st, _, _, raw = http_req(http_port, "POST", "/api/ops/deployment/fence/toggle-readonly", encode_aeds(240, json.dumps({"readOnly": True}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["circuitBreakerActive"] is True
+        rum_payload = json.dumps({"route": f"/article/{art_id}", "lcpMs": 420.5, "inpMs": 18.0, "cls": 0.012, "ttfbMs": 32.0, "region": "CN"}).encode()
+        st, _, _, _ = http_req(http_port, "POST", "/api/binary/telemetry/rum", rum_payload, {**base_mut, "Content-Type": "application/json"})
+        assert st == 503, f"Read-only circuit breaker must block public POST with 503, got {st}"
+        st, _, _, raw = http_req(http_port, "POST", "/api/ops/deployment/fence/toggle-readonly", encode_aeds(240, json.dumps({"readOnly": False}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["circuitBreakerActive"] is False
+
+        # 16b) RUM Telemetry, Public Stats, Regions, Recent Comments, Author Analytics, Cache/Health/Integrity
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/telemetry/rum", rum_payload, {**base_mut, "Content-Type": "application/json"})
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["accepted"] is True
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/stats")
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["publishedArticles"] >= 1
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/stats/recent-comments")
+        assert st == 200
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/stats/regions")
+        assert st == 200
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/analytics", headers=auth_hdrs)
+        assert st == 200
+        an = json.loads(decode_aeds(raw)[1])
+        assert an["rum"]["beacons"] >= 1 and an["rum"]["avgLcpMs"] > 100.0
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/cache/diagnostics", headers=auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["publishedArticles"] >= 1
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/cache/actions", encode_aeds(240, json.dumps({"action": "warm"}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["ok"] is True
+        st, _, _, raw = http_req(http_port, "GET", "/api/ops/health/ready-detail", headers=auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["ok"] is True
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/ops/backup", headers=auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["tableCount"] == 187
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/ops/dangerous-operations/policy", headers=auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["requirePasskeyStepUp"] is True
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/integrity/fix", encode_aeds(240, b"{}"), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["healthy"] is True
+
+        # 16c) JS + Lua 5.4 Plugin Platform + Verify V1 AI Assist is Excluded (404)
+        st, _, _, _ = http_req(http_port, "POST", "/api/binary/author/ai-assist", encode_aeds(240, b"{}"), auth_hdrs)
+        assert st == 404, f"V1 AI assist MUST remain excluded (404), got {st}"
+
+        bad_hook = encode_aeds(240, json.dumps({"id": "bad", "runtime": "lua", "sourceCode": "return {}", "hooks": ["not.a.hook"]}).encode())
+        st, _, _, _ = http_req(http_port, "POST", "/api/binary/author/plugins/install", bad_hook, auth_hdrs)
+        assert st == 400
+
+        js_src = 'export default { hooks: { "markdown.render.before": function(ctx) { return { transformed: (ctx.payload.text || "") + " [JS-OK]" }; } } };'
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/plugins/install", encode_aeds(240, json.dumps({
+            "id": "demo-js", "runtime": "js", "name": "Demo JS", "sourceCode": js_src,
+            "hooks": ["markdown.render.before"], "capabilities": ["markdown.transform"],
+        }).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["installed"] is True
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/plugins/demo-js/actions", encode_aeds(240, json.dumps({
+            "action": "test-hook", "hook": "markdown.render.before", "payload": {"text": "Hello"},
+        }).encode()), auth_hdrs)
+        assert st == 200
+        js_res = json.loads(decode_aeds(raw)[1])
+        assert js_res["ok"] is True and "[JS-OK]" in js_res["resultJson"], f"JS plugin failed: {js_res}"
+
+        lua_src = 'function on_hook(ctx) return { verdict = "ok", len = string.len(ctx.payload.body or "") } end'
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/plugins/install", encode_aeds(240, json.dumps({
+            "id": "demo-lua", "runtime": "lua", "name": "Demo Lua 5.4", "sourceCode": lua_src,
+            "hooks": ["comment.submit.before"], "capabilities": ["comment.read"],
+        }).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["installed"] is True
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/plugins/demo-lua/actions", encode_aeds(240, json.dumps({
+            "action": "test-hook", "hook": "comment.submit.before", "payload": {"body": "Lua54Works"},
+        }).encode()), auth_hdrs)
+        assert st == 200
+        lua_res = json.loads(decode_aeds(raw)[1])
+        assert lua_res["ok"] is True and lua_res["instructionsUsed"] > 0 and "10" in lua_res["resultJson"], f"Lua plugin failed: {lua_res}"
+
+        # 16d) Theme Registry (XSS CSS scan) + Font Registry + Versioned Customization Profiles
+        st, _, _, _ = http_req(http_port, "POST", "/api/binary/author/ops/themes/registry", encode_aeds(240, json.dumps({
+            "id": "evil-theme", "css": "body { background: url(javascript:alert(1)); }",
+        }).encode()), auth_hdrs)
+        assert st == 400, f"Unsafe theme CSS must fail 400, got {st}"
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/ops/themes/registry", encode_aeds(240, json.dumps({
+            "id": "scholar-dark", "version": "1.0.0", "css": ":root { --fsus-accent: #1d4ed8; }",
+        }).encode()), auth_hdrs)
+        assert st == 200 and len(json.loads(decode_aeds(raw)[1])["sha256"]) == 64
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/ops/themes/activations", encode_aeds(240, json.dumps({"themeId": "scholar-dark"}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["activatedThemeId"] == "scholar-dark"
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/ops/fonts/registry", encode_aeds(240, json.dumps({"id": "inter-v4", "family": "Inter"}).encode()), auth_hdrs)
+        assert st == 200
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/ops/customization/profiles", encode_aeds(240, json.dumps({"id": "main-site", "name": "Main", "draft": {"density": "compact"}}).encode()), auth_hdrs)
+        assert st == 200
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/ops/customization/profiles/main-site/publish", encode_aeds(240, json.dumps({"changeset": {"density": "compact"}}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["version"] == 1
+
+        # 16e) Bulk Content ZIP Export/Import, Templates, Pins, Prepublish Check, Preview, Locale, Vault Sync & AOT
+        st, _, _, zraw = http_req(http_port, "GET", "/api/binary/author/content/export", headers=auth_hdrs)
+        assert st == 200 and zraw[:4] == b"PK\x03\x04"
+        with zipfile.ZipFile(io.BytesIO(zraw)) as zf:
+            names = zf.namelist()
+            assert "manifest.json" in names and any(n.startswith("articles/") and n.endswith(".md") for n in names)
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/articles/import", encode_aeds(240, json.dumps({
+            "markdown": "---\ntitle: \"Imported Frontmatter\"\nsummary: \"From E2E\"\npublished: true\n---\n\n# Heading 1\nBody text here.",
+        }).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["importedCount"] == 1
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/templates", encode_aeds(240, json.dumps({
+            "id": "tpl-tech", "name": "Tech Note", "titleTemplate": "[Note] ", "bodyTemplate": "# Overview\n", "tags": ["cpp23"],
+        }).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["saved"] is True
+        st, _, _, raw = http_req(http_port, "POST", f"/api/binary/author/articles/{art_id}/pin", encode_aeds(240, json.dumps({"pinOrder": 1}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["pinned"] is True
+        st, _, _, raw = http_req(http_port, "GET", "/api/public/navigation-snapshot.aeds")
+        assert st == 200 and art_id in json.loads(decode_aeds(raw)[1])["pinnedArticleIds"]
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/prepublish-check", encode_aeds(240, json.dumps({
+            "title": "Clean Post", "body": "# Intro\nThis is a clean well-structured technical article body.",
+        }).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["passed"] is True
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/prepublish-check", encode_aeds(240, json.dumps({
+            "title": "Bad Post", "body": "# Intro\n這裡有違禁詞必須被攔截。",
+        }).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["passed"] is False and json.loads(decode_aeds(raw)[1])["sensitiveMatches"] >= 1
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/preview", encode_aeds(240, json.dumps({"markdown": "# Title\nHello **V3**!"}).encode()), auth_hdrs)
+        assert st == 200 and "<strong>V3</strong>" in json.loads(decode_aeds(raw)[1])["html"]
+        st, _, sc_loc, raw = http_req(http_port, "PUT", "/api/binary/locale-preference", encode_aeds(240, json.dumps({"locale": "en-US"}).encode()), base_mut)
+        assert st == 200 and any("fsus-locale=en-US" in c for c in sc_loc)
+
+        vault_dir = tmpdir / "vault"
+        vault_dir.mkdir(exist_ok=True)
+        (vault_dir / "vault-note.md").write_text("---\ntitle: \"Vault Synced Note\"\npublished: true\n---\n\n# Vault\nSynced from disk!", encoding="utf-8")
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/ops/vault/sync", encode_aeds(240, json.dumps({"vaultDir": str(vault_dir)}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["syncedNow"] == 1
+        st, _, _, raw = http_req(http_port, "GET", "/internal/public-aot/manifest")
+        assert st == 200 and len(json.loads(raw)["routes"]) >= 2
+        st, _, _, raw = http_req(http_port, "GET", "/internal/public-aot/health")
+        assert st == 200 and json.loads(raw)["ok"] is True
+
+        # 16f) Pure-Std SQLite3 Binary B-Tree Legacy Migrator CLI (including >5KB overflow page payload!)
+        legacy_db = tmpdir / "legacy_v1.sqlite3"
+        long_overflow_body = "# Overflow Test\n" + ("Pure-std SQLite3 B-tree overflow page reconstruction! " * 140)
+        sq = sqlite3.connect(str(legacy_db))
+        sq.executescript("""
+            CREATE TABLE Categories (Id INTEGER PRIMARY KEY, Name TEXT NOT NULL, Description TEXT);
+            CREATE TABLE Tags (Id INTEGER PRIMARY KEY, Name TEXT NOT NULL, Description TEXT);
+            CREATE TABLE Articles (Id INTEGER PRIMARY KEY, Title TEXT NOT NULL, Content TEXT NOT NULL, Summary TEXT, CategoryId INTEGER, IsPublished INTEGER);
+            CREATE TABLE Comments (Id INTEGER PRIMARY KEY, ArticleId INTEGER NOT NULL, AuthorName TEXT, Content TEXT NOT NULL, IsApproved INTEGER);
+        """)
+        sq.execute("INSERT INTO Categories VALUES (1, 'Systems', 'Low-level systems'), (2, 'Crypto', 'ZK and pairings')")
+        sq.execute("INSERT INTO Tags VALUES (1, 'pure-std', 'Zero deps'), (2, 'sqlite-btree', 'B-tree parser')")
+        sq.execute("INSERT INTO Articles VALUES (10, 'Legacy V1 Short', 'Hello from V1 SQLite!', 'Short summary', 1, 1)")
+        sq.execute("INSERT INTO Articles VALUES (11, 'Legacy V1 Overflow', ?, 'Long overflow summary', 2, 1)", (long_overflow_body,))
+        sq.execute("INSERT INTO Comments VALUES (1, 10, 'AliceV1', 'Great V1 post!', 1), (2, 11, 'BobV1', 'Overflow works!', 1)")
+        sq.commit()
+        sq.close()
+
+        mig_dry = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "migrate-legacy", "sqlite", str(legacy_db), "--dry-run"], env=env, check=True, capture_output=True, text=True).stdout)
+        assert mig_dry["discoveredCategories"] == 2 and mig_dry["discoveredTags"] == 2 and mig_dry["discoveredArticles"] == 2 and mig_dry["discoveredComments"] == 2 and mig_dry["importedArticles"] == 0
+
+        mig_run = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "migrate-legacy", "sqlite", str(legacy_db)], env=env, check=True, capture_output=True, text=True).stdout)
+        assert mig_run["importedCategories"] == 2 and mig_run["importedTags"] == 2 and mig_run["importedArticles"] == 2 and mig_run["importedComments"] == 2
+        got_ovf = subprocess.run(
+            [str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "fsus_app", "-d", "fsusblog_v3", "-tAc",
+             "SELECT length(body) FROM public.article WHERE title = 'Legacy V1 Overflow'"],
+            env={**pg_env, "PGPASSWORD": "Scram#V3!Secret99"}, check=True, capture_output=True, text=True).stdout.strip()
+        assert int(got_ovf) == len(long_overflow_body), f"SQLite overflow payload mismatch: expected {len(long_overflow_body)}, got {got_ovf}"
+
         def burst_worker(i: int) -> None:
             p = f"/api/binary/article/{art_id}.aeds" if (i % 3 == 0) else (
                 "/api/binary/article/hot/10.aeds" if (i % 3 == 1) else f"/api/v2/public/search.aeds?q={q_enc}"
@@ -1194,7 +1369,7 @@ def main() -> int:
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 401, f"Revoked session must fail immediately, got {st}"
 
-        print("PostgreSQL 18 + HTTP/1.1 + AEDS v2 + WebAuthn P-256 + Phase 1 Security/Identity Full E2E PASSED!")
+        print("PostgreSQL 18 + HTTP/1.1 + AEDS v2 + WebAuthn P-256 + Full V1/V2/V3 Fusion (Phases 1-7) E2E PASSED!")
         return 0
     finally:
         if srv_proc is not None and srv_proc.poll() is None:
