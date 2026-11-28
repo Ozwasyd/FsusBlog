@@ -755,7 +755,10 @@ std::size_t BlockingSocket::read_some(std::span<std::uint8_t> dst) {
         ssize_t n = ::recv(fd_, dst.data(), dst.size(), 0);
         if (n < 0) {
             if (errno == EINTR) continue;
-            throw std::runtime_error("Socket recv failed or timed out");
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
+                throw std::runtime_error("Socket recv timed out");
+            }
+            throw std::runtime_error("Socket recv failed");
         }
         return static_cast<std::size_t>(n);
     }
@@ -801,6 +804,7 @@ EventPoller::EventPoller() {
 }
 
 EventPoller::~EventPoller() {
+    pending_changes_.clear();
     if (poll_fd_ >= 0) ::close(poll_fd_);
     if (wake_read_fd_ >= 0) ::close(wake_read_fd_);
     if (wake_write_fd_ >= 0) ::close(wake_write_fd_);
@@ -1245,6 +1249,7 @@ SubprocessResult run_subprocess(
 
 namespace {
 
+#if defined(__APPLE__)
 [[nodiscard]] std::string escape_seatbelt_string(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 4);
@@ -1281,6 +1286,7 @@ namespace {
     (void)executable;
     return p;
 }
+#endif
 
 void apply_child_rlimits(const SandboxPolicy& policy) noexcept {
     auto set_lim = [](int resource, std::uint64_t limit) noexcept {

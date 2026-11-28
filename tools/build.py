@@ -14,21 +14,23 @@ import sys
 
 
 def find_clang_and_std():
-    candidates = [
-        ('/opt/homebrew/opt/llvm/bin/clang++', '/opt/homebrew/opt/llvm/share/libc++/v1/std.cppm', '/opt/homebrew/opt/llvm/lib/c++'),
-        ('/usr/local/opt/llvm/bin/clang++', '/usr/local/opt/llvm/share/libc++/v1/std.cppm', '/usr/local/opt/llvm/lib/c++'),
-    ]
     env_clang = os.environ.get('CLANGXX')
     env_std = os.environ.get('STD_CPPM')
     if env_clang and env_std:
         return env_clang, env_std, os.environ.get('LIBCXX_DIR', '')
+    candidates = [
+        ('/opt/homebrew/opt/llvm/bin/clang++', '/opt/homebrew/opt/llvm/share/libc++/v1/std.cppm', '/opt/homebrew/opt/llvm/lib/c++'),
+        ('/usr/local/opt/llvm/bin/clang++', '/usr/local/opt/llvm/share/libc++/v1/std.cppm', '/usr/local/opt/llvm/lib/c++'),
+        ('/usr/bin/clang++-20', '/usr/lib/llvm-20/share/libc++/v1/std.cppm', '/usr/lib/llvm-20/lib'),
+        ('/usr/bin/clang++-19', '/usr/lib/llvm-19/share/libc++/v1/std.cppm', '/usr/lib/llvm-19/lib'),
+    ]
     for c, s, l in candidates:
         if os.path.exists(c) and os.path.exists(s):
-            return c, s, l
-    clang = shutil.which('clang++')
+            return c, s, l if os.path.isdir(l) else ''
+    clang = shutil.which('clang++-20') or shutil.which('clang++-19') or shutil.which('clang++')
     if not clang:
         raise RuntimeError('clang++ not found')
-    for std_p in ['/usr/share/libc++/v1/std.cppm', '/usr/lib/llvm-19/share/libc++/v1/std.cppm', '/usr/lib/llvm-20/share/libc++/v1/std.cppm']:
+    for std_p in ['/usr/lib/llvm-20/share/libc++/v1/std.cppm', '/usr/lib/llvm-19/share/libc++/v1/std.cppm', '/usr/share/libc++/v1/std.cppm']:
         if os.path.exists(std_p):
             return clang, std_p, ''
     raise RuntimeError('Could not locate libc++ std.cppm; set CLANGXX and STD_CPPM')
@@ -79,6 +81,10 @@ def main() -> int:
 
     clang, std_cppm, libcxx_dir = find_clang_and_std()
     cxxflags = ['-std=c++23', '-O3', '-fomit-frame-pointer']
+    link_opt_flags = []
+    if sys.platform.startswith('linux'):
+        cxxflags.extend(['-stdlib=libc++', '-pthread'])
+        link_opt_flags.extend(['-stdlib=libc++', '-pthread'])
     mach = platform.machine().lower()
     if args.native:
         if mach in ('arm64', 'aarch64'):
@@ -91,10 +97,15 @@ def main() -> int:
         cxxflags.extend(['-msse4.2', '-maes', '-mpclmul'])
 
     # ThinLTO + optional PGO for cross-module inlining across C++23 named modules
-    link_opt_flags = []
     if not args.no_lto and not args.pcm_only:
         cxxflags.append('-flto=thin')
         link_opt_flags.append('-flto=thin')
+        if sys.platform.startswith('linux'):
+            lld_bin = shutil.which('ld.lld-20') or shutil.which('ld.lld-19') or shutil.which('ld.lld')
+            if lld_bin:
+                link_opt_flags.append(f'-fuse-ld={lld_bin}')
+            else:
+                link_opt_flags.append('-fuse-ld=lld')
     if args.pgo_gen:
         cxxflags.append('-fprofile-instr-generate')
         link_opt_flags.append('-fprofile-instr-generate')

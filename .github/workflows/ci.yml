@@ -1,0 +1,76 @@
+name: FsusBlogV3 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (Clang + libc++ C++23 Modules + PG18 E2E)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
+            postgresql-18
+          sudo systemctl stop postgresql || true
+          clang++-19 --version
+          ls -la /usr/lib/llvm-19/share/libc++/v1/std.cppm
+          /usr/lib/postgresql/18/bin/postgres --version
+
+      - name: Build (-O3 ThinLTO) and Run Self-Test + Adversarial Tail-Latency Suite
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+        run: |
+          python3 tools/build.py --clean --run-selftest
+
+      - name: Run Isolated PostgreSQL 18 Full E2E Suite
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/verify_pg18_e2e.py
+
+  macos-arm64:
+    name: macOS ARM64 (Apple Silicon LLVM + libc++ C++23 Modules + PG18 E2E)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Homebrew LLVM and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          brew update
+          brew install llvm postgresql@18
+          "$(brew --prefix llvm)/bin/clang++" --version
+          ls -la "$(brew --prefix llvm)/share/libc++/v1/std.cppm"
+          "$(brew --prefix postgresql@18)/bin/postgres" --version
+
+      - name: Build (-O3 ThinLTO) and Run Self-Test + Adversarial Tail-Latency Suite
+        run: |
+          python3 tools/build.py --clean --run-selftest
+
+      - name: Run Isolated PostgreSQL 18 Full E2E Suite
+        run: |
+          PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/verify_pg18_e2e.py

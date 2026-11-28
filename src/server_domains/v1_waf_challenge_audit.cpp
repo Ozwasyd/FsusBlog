@@ -90,16 +90,9 @@ struct WafCompiledSnapshot {
 };
 
 struct WafEngineState {
-    static constexpr std::size_t NumReaderSlots = 64;
-
-    struct alignas(64) ReaderSlot {
-        mutable std::atomic_flag lock{};
-        std::shared_ptr<const WafCompiledSnapshot> snap;
-    };
-
     std::mutex writer_mu; // ONLY acquired by rare admin WAF rule/option writes, NEVER on HTTP hot path!
     std::shared_ptr<const WafCompiledSnapshot> canonical_snap = std::make_shared<WafCompiledSnapshot>();
-    mutable std::array<ReaderSlot, NumReaderSlots> reader_slots_{};
+    WaitFreeStripedRcu<WafCompiledSnapshot> rcu_;
     std::atomic<bool> has_ip_or_rule_filters{false};
     std::atomic<bool> read_only_breaker{false};
     StripedCounter requests_inspected;
@@ -113,18 +106,13 @@ struct WafEngineState {
         publish_locked(canonical_snap);
     }
 
-    static std::size_t thread_slot() noexcept {
-        static std::atomic<std::size_t> next_slot{0};
-        thread_local const std::size_t slot = next_slot.fetch_add(1, std::memory_order_relaxed) & (NumReaderSlots - 1);
-        return slot;
+    // Strictly wait-free O(1) zero-refcount borrow guard (zero loops, zero spinlocks, zero CAS!)
+    [[nodiscard]] WaitFreeStripedRcu<WafCompiledSnapshot>::ReadGuard read_guard() const noexcept {
+        return rcu_.read_guard();
     }
 
-    std::shared_ptr<const WafCompiledSnapshot> current() const noexcept {
-        auto& slot = reader_slots_[thread_slot()];
-        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
-        auto s = slot.snap;
-        slot.lock.clear(std::memory_order_release);
-        return s;
+    [[nodiscard]] std::shared_ptr<const WafCompiledSnapshot> current() const noexcept {
+        return rcu_.load();
     }
 
     void publish_locked(std::shared_ptr<const WafCompiledSnapshot> next) noexcept {
@@ -133,16 +121,12 @@ struct WafEngineState {
             (next->block_cidrs.interval_count() > 0 || next->challenge_cidrs.interval_count() > 0 ||
              !next->rules.empty() || next->block_spoofed_crawlers);
         has_ip_or_rule_filters.store(active_filters, std::memory_order_release);
-        for (std::size_t i = 0; i < NumReaderSlots; ++i) {
-            auto& slot = reader_slots_[i];
-            while (slot.lock.test_and_set(std::memory_order_acquire)) {}
-            slot.snap = next;
-            slot.lock.clear(std::memory_order_release);
-        }
+        rcu_.store(std::move(next));
     }
 
     int adaptive_pow_difficulty() {
-        auto s = current();
+        auto s = read_guard();
+        if (!s) return 16;
         std::int64_t now = unix_ms_now();
         std::int64_t ws = window_start_ms.load(std::memory_order_relaxed);
         if (now - ws > 60000) {
@@ -300,7 +284,7 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
     }
 
     if (!eng.has_ip_or_rule_filters.load(std::memory_order_acquire)) return std::nullopt;
-    auto s = eng.current();
+    auto s = eng.read_guard();
     if (!s || !s->enabled) return std::nullopt;
 
     const bool has_ip_lists = (s->allow_cidrs.interval_count() > 0 || s->block_cidrs.interval_count() > 0 ||

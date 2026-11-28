@@ -551,6 +551,14 @@ Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& leas
     reaper_thread_ = std::jthread([this]() {
         sys::set_thread_worker_priority();
         while (true) {
+            // Reclaim any quiescent retired WaitFreeStripedRcu slots and route displaced owners to retired_objects_
+            snap_rcu_.try_reclaim_retired([this](std::shared_ptr<const PublicSnapshot> old) noexcept {
+                retire_off_reactor(std::move(old));
+            });
+            hot_rcu_.try_reclaim_retired([this](std::shared_ptr<const HotArticlesProjection> old) noexcept {
+                retire_off_reactor(std::move(old));
+            });
+
             std::vector<std::shared_ptr<const void>> to_destroy;
             {
                 std::unique_lock lk(retired_mu_);
@@ -580,17 +588,13 @@ Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& leas
 }
 
 Publications::~Publications() {
-    // Release reader slot references first so reaper can reclaim remaining retired snapshots cleanly
-    for (auto& slot : reader_slots_) {
-        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
-        slot.snap.reset();
-        slot.lock.clear(std::memory_order_release);
-    }
-    for (auto& slot : hot_slots_) {
-        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
-        slot.hot.reset();
-        slot.lock.clear(std::memory_order_release);
-    }
+    // Release RCU slot references first so reaper can reclaim remaining retired snapshots cleanly
+    snap_rcu_.reset_all([this](std::shared_ptr<const PublicSnapshot> old) noexcept {
+        retire_off_reactor(std::move(old));
+    });
+    hot_rcu_.reset_all([this](std::shared_ptr<const HotArticlesProjection> old) noexcept {
+        retire_off_reactor(std::move(old));
+    });
     reaper_stop_.store(true, std::memory_order_release);
     retired_cv_.notify_all();
     if (reaper_thread_.joinable()) reaper_thread_.join();
@@ -688,7 +692,7 @@ void Publications::refresh_hot_articles_from_db(pg::PgConnection& db) {
                 }
             }
             for (const auto& rec : overlay) ranked.push_back(&rec);
-            if (raw_ptr_.load(std::memory_order_acquire) == snap.get()) {
+            if (is_current_raw(snap.get())) {
                 store_hot_projection(build_hot_projection_from_ptrs(snap, ranked));
             }
             return;

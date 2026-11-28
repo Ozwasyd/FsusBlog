@@ -301,36 +301,28 @@ struct PublicSnapshot {
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> resolve_article_artifact(std::int32_t article_id) const;
 };
 
-// 64-Slot Replicated Cache-Line-Aligned Snapshot Store + Off-Reactor Async Reaper + Coalesced Coordinator
+// Strictly Wait-Free Striped RCU Snapshot Store + Off-Reactor Async Reaper + Coalesced Coordinator
 class Publications {
 public:
-    static constexpr std::size_t NumReaderSlots = 64;
-
     Publications(const SiteCapabilities& caps, pg::InstanceLease& lease);
     ~Publications();
 
+    // Strictly wait-free O(1) read (zero loops, zero spinlocks, zero CAS retries)
     [[nodiscard]] std::shared_ptr<const PublicSnapshot> current() const noexcept {
-        auto& slot = reader_slots_[thread_slot()];
-        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
-        auto snap = slot.snap;
-        slot.lock.clear(std::memory_order_release);
-        return snap;
+        return snap_rcu_.load();
     }
 
+    // Strictly wait-free O(1) read (zero loops, zero spinlocks, zero CAS retries)
     [[nodiscard]] std::shared_ptr<const HotArticlesProjection> current_hot() const noexcept {
-        auto& slot = hot_slots_[thread_slot()];
-        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
-        auto h = slot.hot;
-        slot.lock.clear(std::memory_order_release);
-        return h;
+        return hot_rcu_.load();
     }
 
     [[nodiscard]] bool is_current_raw(const PublicSnapshot* expected) const noexcept {
-        return raw_ptr_.load(std::memory_order_acquire) == expected;
+        return snap_rcu_.raw_current() == expected;
     }
 
     void require_same(const std::shared_ptr<const PublicSnapshot>& snap) const {
-        if (raw_ptr_.load(std::memory_order_acquire) != snap.get()) {
+        if (snap_rcu_.raw_current() != snap.get()) {
             throw PublicUnavailableError();
         }
     }
@@ -347,66 +339,25 @@ public:
     void retire_off_reactor(std::shared_ptr<const void> obj) noexcept;
 
     void store_snapshot(std::shared_ptr<const PublicSnapshot> next) noexcept {
-        std::shared_ptr<const PublicSnapshot> displaced;
-        const PublicSnapshot* raw = next.get();
-        raw_ptr_.store(raw, std::memory_order_release);
-        for (std::size_t i = 0; i < NumReaderSlots; ++i) {
-            auto& slot = reader_slots_[i];
-            while (slot.lock.test_and_set(std::memory_order_acquire)) {}
-            std::shared_ptr<const PublicSnapshot> old = std::move(slot.snap);
-            slot.snap = next;
-            slot.lock.clear(std::memory_order_release);
-            if (old && old.get() != raw && !displaced) {
-                displaced = std::move(old);
-            }
-        }
-        if (displaced) {
-            retire_off_reactor(std::move(displaced));
-        }
+        snap_rcu_.store(std::move(next), [this](std::shared_ptr<const PublicSnapshot> old) noexcept {
+            retire_off_reactor(std::move(old));
+        });
     }
 
     void store_hot_projection(std::shared_ptr<const HotArticlesProjection> next) noexcept {
-        std::shared_ptr<const HotArticlesProjection> displaced;
-        const HotArticlesProjection* raw = next.get();
-        for (std::size_t i = 0; i < NumReaderSlots; ++i) {
-            auto& slot = hot_slots_[i];
-            while (slot.lock.test_and_set(std::memory_order_acquire)) {}
-            std::shared_ptr<const HotArticlesProjection> old = std::move(slot.hot);
-            slot.hot = next;
-            slot.lock.clear(std::memory_order_release);
-            if (old && old.get() != raw && !displaced) {
-                displaced = std::move(old);
-            }
-        }
-        if (displaced) {
-            retire_off_reactor(std::move(displaced));
-        }
+        hot_rcu_.store(std::move(next), [this](std::shared_ptr<const HotArticlesProjection> old) noexcept {
+            retire_off_reactor(std::move(old));
+        });
     }
 
     void set_cursor_key(const std::array<std::uint8_t, 32>& key) noexcept { cursor_key_ = key; }
 
 private:
-    static std::size_t thread_slot() noexcept {
-        static std::atomic<std::size_t> next_slot{0};
-        thread_local const std::size_t slot = next_slot.fetch_add(1, std::memory_order_relaxed) & (NumReaderSlots - 1);
-        return slot;
-    }
-
-    struct alignas(64) ReaderSlot {
-        mutable std::atomic_flag lock{};
-        std::shared_ptr<const PublicSnapshot> snap;
-    };
-    struct alignas(64) HotSlot {
-        mutable std::atomic_flag lock{};
-        std::shared_ptr<const HotArticlesProjection> hot;
-    };
-
     const SiteCapabilities& caps_;
     pg::InstanceLease& lease_;
     std::array<std::uint8_t, 32> cursor_key_{};
-    mutable std::array<ReaderSlot, NumReaderSlots> reader_slots_{};
-    mutable std::array<HotSlot, NumReaderSlots> hot_slots_{};
-    alignas(64) std::atomic<const PublicSnapshot*> raw_ptr_{nullptr};
+    WaitFreeStripedRcu<PublicSnapshot> snap_rcu_;
+    WaitFreeStripedRcu<HotArticlesProjection> hot_rcu_;
 
     // Off-reactor asynchronous destructor queue (prevents ~PublicSnapshot() from ever stalling a reactor thread!)
     std::mutex retired_mu_;

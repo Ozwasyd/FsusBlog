@@ -523,6 +523,205 @@ private:
     std::array<CounterStripe, NumStripes> stripes_{};
 };
 
+// ============================================================================
+// Strictly Wait-Free Striped RCU Snapshot Cell (Herlihy O(1) bounded-step reads):
+// - Readers execute ZERO loops, ZERO spinlocks (no test_and_set), ZERO CAS retries, ZERO mutexes.
+// - Each reader touches ONLY its own 64-byte cache-line-aligned stripe (`head.fetch_add(1)` + `exits[idx].fetch_add(1)`).
+// - Reclaimed displaced snapshots can be routed to an off-reactor background reaper callback.
+// ============================================================================
+template <typename T>
+class WaitFreeStripedRcu {
+public:
+    static constexpr std::size_t NumStripes = 64;
+    static constexpr std::size_t NumSlots = 128; // top 8 bits of 64-bit head hold slot_idx (0..127); low 56 bits hold entries
+    static constexpr std::uint64_t EntryMask = (1ULL << 56) - 1ULL;
+
+    struct alignas(64) Stripe {
+        mutable std::atomic<std::uint64_t> head{0};
+        mutable std::array<std::atomic<std::uint64_t>, NumSlots> exits{};
+    };
+
+    struct Slot {
+        std::shared_ptr<const T> ptr;
+        std::array<std::uint64_t, NumStripes> expected_exits{};
+        bool in_use = false;
+        bool retired = false;
+    };
+
+    struct alignas(64) State {
+        std::array<Stripe, NumStripes> stripes{};
+        std::array<Slot, NumSlots> slots{};
+        alignas(64) std::atomic<const T*> raw_ptr{nullptr};
+        std::mutex writer_mu;
+        std::size_t active_slot = 0;
+
+        State() noexcept {
+            slots[0].in_use = true;
+            for (auto& st : stripes) {
+                st.head.store(0ULL, std::memory_order_relaxed);
+                for (auto& ex : st.exits) ex.store(0ULL, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    WaitFreeStripedRcu() : state_(std::make_unique<State>()) {}
+    ~WaitFreeStripedRcu() = default;
+    WaitFreeStripedRcu(const WaitFreeStripedRcu&) = delete;
+    WaitFreeStripedRcu& operator=(const WaitFreeStripedRcu&) = delete;
+
+    // Strictly wait-free O(1) RAII borrow guard (zero loops, zero spin, zero CAS, zero shared_ptr refcount touch!)
+    class ReadGuard {
+    public:
+        ReadGuard(const State* st_ptr, std::size_t stripe, std::size_t slot_idx, const T* ptr) noexcept
+            : state_(st_ptr), stripe_(stripe), slot_idx_(slot_idx), ptr_(ptr) {}
+        ~ReadGuard() noexcept {
+            if (state_) {
+                state_->stripes[stripe_].exits[slot_idx_].fetch_add(1ULL, std::memory_order_release);
+            }
+        }
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+        ReadGuard(ReadGuard&& o) noexcept
+            : state_(std::exchange(o.state_, nullptr)), stripe_(o.stripe_), slot_idx_(o.slot_idx_), ptr_(o.ptr_) {}
+
+        [[nodiscard]] const T* get() const noexcept { return ptr_; }
+        [[nodiscard]] const T* operator->() const noexcept { return ptr_; }
+        [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    private:
+        const State* state_ = nullptr;
+        std::size_t stripe_ = 0;
+        std::size_t slot_idx_ = 0;
+        const T* ptr_ = nullptr;
+    };
+
+    [[nodiscard]] ReadGuard read_guard() const noexcept {
+        const State* s = state_.get();
+        const std::size_t st = thread_stripe();
+        const std::uint64_t h = s->stripes[st].head.fetch_add(1ULL, std::memory_order_acquire);
+        const std::size_t idx = static_cast<std::size_t>(h >> 56);
+        const T* p = s->slots[idx].ptr.get();
+        return ReadGuard(s, st, idx, p);
+    }
+
+    // Strictly wait-free O(1) shared_ptr load (zero loops, zero spin, zero CAS!)
+    [[nodiscard]] std::shared_ptr<const T> load() const noexcept {
+        const State* s = state_.get();
+        const std::size_t st = thread_stripe();
+        const std::uint64_t h = s->stripes[st].head.fetch_add(1ULL, std::memory_order_acquire);
+        const std::size_t idx = static_cast<std::size_t>(h >> 56);
+        std::shared_ptr<const T> out = s->slots[idx].ptr;
+        s->stripes[st].exits[idx].fetch_add(1ULL, std::memory_order_release);
+        return out;
+    }
+
+    [[nodiscard]] const T* raw_current() const noexcept {
+        return state_->raw_ptr.load(std::memory_order_acquire);
+    }
+
+    template <typename ReclaimFn>
+    void store(std::shared_ptr<const T> next, ReclaimFn&& on_reclaim) noexcept {
+        State& s = *state_;
+        std::lock_guard lk(s.writer_mu);
+        reclaim_quiescent_locked(s, on_reclaim);
+
+        std::size_t next_idx = find_free_slot_locked(s);
+        while (next_idx == NumSlots) {
+            std::this_thread::yield();
+            reclaim_quiescent_locked(s, on_reclaim);
+            next_idx = find_free_slot_locked(s);
+        }
+
+        s.slots[next_idx].ptr = std::move(next);
+        s.slots[next_idx].in_use = true;
+        s.slots[next_idx].retired = false;
+        for (std::size_t st = 0; st < NumStripes; ++st) {
+            s.stripes[st].exits[next_idx].store(0ULL, std::memory_order_relaxed);
+        }
+
+        const std::size_t prev_idx = s.active_slot;
+        s.active_slot = next_idx;
+        s.raw_ptr.store(s.slots[next_idx].ptr.get(), std::memory_order_release);
+
+        const std::uint64_t new_head = static_cast<std::uint64_t>(next_idx) << 56;
+        for (std::size_t st = 0; st < NumStripes; ++st) {
+            const std::uint64_t old_h = s.stripes[st].head.exchange(new_head, std::memory_order_acq_rel);
+            s.slots[prev_idx].expected_exits[st] = old_h & EntryMask;
+        }
+        s.slots[prev_idx].retired = true;
+
+        reclaim_quiescent_locked(s, on_reclaim);
+    }
+
+    void store(std::shared_ptr<const T> next) noexcept {
+        store(std::move(next), [](std::shared_ptr<const T>) noexcept {});
+    }
+
+    template <typename ReclaimFn>
+    std::size_t try_reclaim_retired(ReclaimFn&& on_reclaim) noexcept {
+        State& s = *state_;
+        std::lock_guard lk(s.writer_mu);
+        return reclaim_quiescent_locked(s, on_reclaim);
+    }
+
+    template <typename ReclaimFn>
+    void reset_all(ReclaimFn&& on_reclaim) noexcept {
+        State& s = *state_;
+        std::lock_guard lk(s.writer_mu);
+        s.raw_ptr.store(nullptr, std::memory_order_release);
+        for (auto& sl : s.slots) {
+            if (sl.ptr) {
+                auto obj = std::move(sl.ptr);
+                on_reclaim(std::move(obj));
+            }
+            sl.in_use = false;
+            sl.retired = false;
+        }
+    }
+
+private:
+    static std::size_t thread_stripe() noexcept {
+        static std::atomic<std::size_t> next_id{0};
+        thread_local const std::size_t id = next_id.fetch_add(1, std::memory_order_relaxed) & (NumStripes - 1);
+        return id;
+    }
+
+    static std::size_t find_free_slot_locked(const State& s) noexcept {
+        for (std::size_t i = 0; i < NumSlots; ++i) {
+            if (!s.slots[i].in_use) return i;
+        }
+        return NumSlots;
+    }
+
+    template <typename ReclaimFn>
+    static std::size_t reclaim_quiescent_locked(State& s, ReclaimFn&& on_reclaim) noexcept {
+        std::size_t reclaimed = 0;
+        for (std::size_t i = 0; i < NumSlots; ++i) {
+            Slot& sl = s.slots[i];
+            if (!sl.in_use || !sl.retired) continue;
+            bool quiescent = true;
+            for (std::size_t st = 0; st < NumStripes; ++st) {
+                if (s.stripes[st].exits[i].load(std::memory_order_acquire) != sl.expected_exits[st]) {
+                    quiescent = false;
+                    break;
+                }
+            }
+            if (quiescent) {
+                std::shared_ptr<const T> displaced = std::move(sl.ptr);
+                sl.in_use = false;
+                sl.retired = false;
+                if (displaced) {
+                    on_reclaim(std::move(displaced));
+                    ++reclaimed;
+                }
+            }
+        }
+        return reclaimed;
+    }
+
+    std::unique_ptr<State> state_;
+};
+
 class IpCidrTable {
 public:
     struct RangeV4 {
