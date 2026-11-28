@@ -854,18 +854,18 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
 
-    // 1. Hardware SHA-256 throughput (1 MiB x 16 = 16 MiB)
+    // 1. SHA-256 throughput (1 MiB x 16 = 16 MiB)
     std::vector<std::uint8_t> buf(1024 * 1024, 0x5Au);
     auto t0 = monotonic_ns();
-    std::uint8_t sink = 0;
+    volatile std::uint8_t sink = 0;
     for (int i = 0; i < 16; ++i) {
         buf[0] = static_cast<std::uint8_t>(i);
-        sink ^= crypto::Sha256::hash(buf)[0];
+        sink = static_cast<std::uint8_t>(sink ^ crypto::Sha256::hash(buf)[0]);
     }
     double sha_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
-    std::cout << std::format("  SHA-256 (ARMv8 Crypto)      : {:8.1f} MB/s\n", 16.0 / sha_s);
+    std::cout << std::format("  SHA-256 (HW/SW)             : {:8.1f} MB/s\n", 16.0 / sha_s);
 
-    // 2. Hardware AES-256-GCM + PMULL throughput (1 MiB x 8 = 8 MiB)
+    // 2. AES-256-GCM throughput (1 MiB x 8 = 8 MiB)
     std::array<std::uint8_t, 32> key{};
     std::array<std::uint8_t, 12> nonce{};
     std::array<std::uint8_t, 16> tag{};
@@ -873,24 +873,28 @@ void run_microbenchmarks() {
     for (int i = 0; i < 8; ++i) {
         nonce[0] = static_cast<std::uint8_t>(i);
         auto ct = crypto::aes256_gcm_seal(key, nonce, buf, {}, tag);
-        sink ^= ct[0] ^ tag[0];
+        sink = static_cast<std::uint8_t>(sink ^ ct[0] ^ tag[0]);
     }
     double aes_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
-    std::cout << std::format("  AES-256-GCM + PMULL         : {:8.1f} MB/s\n", 8.0 / aes_s);
+    std::cout << std::format("  AES-256-GCM (HW/SW)         : {:8.1f} MB/s\n", 8.0 / aes_s);
 
-    // 3. Hardware CRC-32 throughput (1 MiB x 64 = 64 MiB)
+    // 3. CRC-32 throughput (1 MiB x 64 = 64 MiB; mutate input byte + volatile sink to prevent ThinLTO LICM/DCE!)
     t0 = monotonic_ns();
-    std::uint32_t crc_sink = 0;
-    for (int i = 0; i < 64; ++i) crc_sink ^= zip::crc32(buf);
+    volatile std::uint32_t crc_sink = 0;
+    for (int i = 0; i < 64; ++i) {
+        buf[0] = static_cast<std::uint8_t>(i);
+        crc_sink = crc_sink ^ zip::crc32(buf);
+    }
     double crc_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
-    std::cout << std::format("  CRC-32 (ARMv8 CRC)          : {:8.1f} MB/s\n", 64.0 / crc_s);
+    std::cout << std::format("  CRC-32 (HW/Slice-8)         : {:8.1f} MB/s\n", 64.0 / crc_s);
 
     // 4. In-place AEDS encode_record latency (100,000 ops)
     wire::Draft draft{42, 7, "FsusBlogV3 Benchmark", "Short payload body for AEDS v2 framing.", true};
     t0 = monotonic_ns();
     for (int i = 0; i < 100000; ++i) {
+        draft.id = 42 + i;
         auto f = wire::Aeds::encode_record(draft);
-        sink ^= f[15];
+        sink = static_cast<std::uint8_t>(sink ^ f[15]);
     }
     double aeds_ns = static_cast<double>(monotonic_ns() - t0) / 100000.0;
     std::cout << std::format("  AEDS v2 In-Place Encode     : {:8.1f} ns/op\n", aeds_ns);
@@ -906,7 +910,7 @@ void run_microbenchmarks() {
     t0 = monotonic_ns();
     for (int i = 0; i < 200000; ++i) {
         auto m = r.match(http::Method::Get, "/api/binary/article/12345.aeds", params);
-        sink ^= static_cast<std::uint8_t>(m.handler != nullptr);
+        sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(m.handler != nullptr));
     }
     double route_ns = static_cast<double>(monotonic_ns() - t0) / 200000.0;
     std::cout << std::format("  Radix Router Param Match    : {:8.1f} ns/op\n", route_ns);
