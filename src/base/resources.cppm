@@ -8,7 +8,9 @@ export namespace fsus::resources {
 [[nodiscard]] std::string_view sql_02_authoring() noexcept;
 [[nodiscard]] std::string_view sql_03_community() noexcept;
 [[nodiscard]] std::string_view sql_04_operations() noexcept;
+[[nodiscard]] std::string_view sql_05_v1_fusion() noexcept;
 [[nodiscard]] std::string_view sql_opt_private_media_import_origin() noexcept;
+[[nodiscard]] std::string_view zk_comment_v5_circuit_json() noexcept;
 [[nodiscard]] std::string_view site_locales_json() noexcept;
 [[nodiscard]] std::string_view public_navigation_json() noexcept;
 [[nodiscard]] std::string_view search_lexicon_json() noexcept;

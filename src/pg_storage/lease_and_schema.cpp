@@ -42,6 +42,7 @@ constexpr int kHeartbeatIntervalMs = 250;
     scan_sql(resources::sql_02_authoring());
     scan_sql(resources::sql_03_community());
     scan_sql(resources::sql_04_operations());
+    scan_sql(resources::sql_05_v1_fusion());
     return tables;
 }
 

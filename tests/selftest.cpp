@@ -7,6 +7,9 @@ import fsus.json;
 import fsus.zip;
 import fsus.image;
 import fsus.js;
+import fsus.lua;
+import fsus.v1_crypto;
+import fsus.redis;
 import fsus.markdown;
 import fsus.aeds;
 import fsus.contracts;
@@ -940,6 +943,164 @@ void run_microbenchmarks() {
     if (sink == 0xFF && crc_sink == 0xFFFFFFFFu) std::cout << "";
 }
 
+void test_v1_crypto_redis_js_lua() {
+    // 1. Official RFC 9106 Section 5.3 Argon2id Test Vector!
+    // p=4, T=32, m=32, t=3, v=19, pass=0x01*32, salt=0x02*16, secret=0x03*8, ad=0x04*12
+    std::vector<std::uint8_t> pass(32, 0x01), salt(16, 0x02), secret(8, 0x03), ad(12, 0x04);
+    v1_crypto::Argon2Params ap{.time_cost = 3, .memory_kib = 32, .parallelism = 4, .tag_len = 32};
+    auto tag = v1_crypto::argon2id_hash(pass, salt, ap, secret, ad);
+    check(to_lower_hex(tag) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+          "Argon2id matches official RFC 9106 Section 5.3 test vector byte-for-byte");
+
+    // 2. RFC 9474 Blind RSA-PSS Roundtrip & Tamper Rejection
+    auto rkp = v1_crypto::blind_rsa_generate_key(1024);
+    auto msg = as_bytes("fsus.anonymous.comment.v5:credential-leaf:v1:epoch=1");
+    auto bst = v1_crypto::blind_rsa_blind(rkp.pub, msg);
+    check(bst.has_value(), "Blind RSA-PSS blind succeeded");
+    auto bsig = v1_crypto::blind_rsa_sign(rkp, bst->blinded_msg);
+    check(bsig.has_value(), "Blind RSA-PSS sign succeeded");
+    auto sig = v1_crypto::blind_rsa_finalize(rkp.pub, *bst, *bsig);
+    check(sig.has_value() && v1_crypto::blind_rsa_verify(rkp.pub, msg, *sig),
+          "Blind RSA-PSS finalize & verify succeeded");
+    check(!v1_crypto::blind_rsa_verify(rkp.pub, as_bytes("tampered-message"), *sig),
+          "Blind RSA-PSS rejects tampered message");
+
+    // 3. BN254 Optimal Ate Pairing Bilinearity + Real Groth16 Verification + Tamper Rejection
+    auto g1 = v1_crypto::Bn254G1::generator();
+    auto g2 = v1_crypto::Bn254G2::generator();
+    check(g1.is_on_curve() && g2.is_on_curve(), "BN254 G1 & G2 generators on curve");
+
+    auto s_a = v1_crypto::Bn254Scalar::from_u64(0x123456789abcdefULL);
+    auto s_b = v1_crypto::Bn254Scalar::from_u64(0xfedcba987654321ULL);
+    auto s_ab = v1_crypto::Bn254Scalar::mul(s_a, s_b);
+    std::array<std::pair<v1_crypto::Bn254G1, v1_crypto::Bn254G2>, 2> bilin = {{
+        {v1_crypto::Bn254G1::mul(g1, s_a), v1_crypto::Bn254G2::mul(g2, s_b)},
+        {v1_crypto::Bn254G1::neg(v1_crypto::Bn254G1::mul(g1, s_ab)), g2},
+    }};
+    check(v1_crypto::bn254_pairing_check(bilin), "BN254 Optimal Ate pairing bilinearity e(aG1,bG2) == e(abG1,G2)");
+
+    // Construct genuine Groth16 VK & valid Proof for 2 public inputs (x1=7, x2=13)
+    auto alpha = v1_crypto::Bn254Scalar::from_u64(101);
+    auto beta  = v1_crypto::Bn254Scalar::from_u64(203);
+    auto delta = v1_crypto::Bn254Scalar::from_u64(307);
+    auto k_g   = v1_crypto::Bn254Scalar::from_u64(19);
+    auto gamma = v1_crypto::Bn254Scalar::mul(k_g, delta);
+    auto ic0 = v1_crypto::Bn254Scalar::from_u64(11);
+    auto ic1 = v1_crypto::Bn254Scalar::from_u64(23);
+    auto ic2 = v1_crypto::Bn254Scalar::from_u64(37);
+    auto x1  = v1_crypto::Bn254Scalar::from_u64(7);
+    auto x2  = v1_crypto::Bn254Scalar::from_u64(13);
+    auto r_p = v1_crypto::Bn254Scalar::from_u64(509);
+    auto s_p = v1_crypto::Bn254Scalar::from_u64(613);
+
+    auto vk_x_s = v1_crypto::Bn254Scalar::add(ic0, v1_crypto::Bn254Scalar::add(
+        v1_crypto::Bn254Scalar::mul(ic1, x1), v1_crypto::Bn254Scalar::mul(ic2, x2)));
+    // A = (alpha + r*delta)*G1, B = (beta + s*delta)*G2
+    auto a_s = v1_crypto::Bn254Scalar::add(alpha, v1_crypto::Bn254Scalar::mul(r_p, delta));
+    auto b_s = v1_crypto::Bn254Scalar::add(beta, v1_crypto::Bn254Scalar::mul(s_p, delta));
+    // C = (s*alpha + r*beta + r*s*delta - vk_x_s * k_g) * G1
+    auto pos_c = v1_crypto::Bn254Scalar::add(
+        v1_crypto::Bn254Scalar::mul(s_p, alpha),
+        v1_crypto::Bn254Scalar::add(
+            v1_crypto::Bn254Scalar::mul(r_p, beta),
+            v1_crypto::Bn254Scalar::mul(v1_crypto::Bn254Scalar::mul(r_p, s_p), delta)));
+    auto neg_vk = v1_crypto::Bn254G1::neg(v1_crypto::Bn254G1::mul(g1, v1_crypto::Bn254Scalar::mul(vk_x_s, k_g)));
+    auto c_pt = v1_crypto::Bn254G1::add(v1_crypto::Bn254G1::mul(g1, pos_c), neg_vk);
+
+    v1_crypto::Groth16VerifyingKey vk{
+        v1_crypto::Bn254G1::mul(g1, alpha),
+        v1_crypto::Bn254G2::mul(g2, beta),
+        v1_crypto::Bn254G2::mul(g2, gamma),
+        v1_crypto::Bn254G2::mul(g2, delta),
+        {v1_crypto::Bn254G1::mul(g1, ic0), v1_crypto::Bn254G1::mul(g1, ic1), v1_crypto::Bn254G1::mul(g1, ic2)},
+    };
+    v1_crypto::Groth16Proof proof{
+        v1_crypto::Bn254G1::mul(g1, a_s),
+        v1_crypto::Bn254G2::mul(g2, b_s),
+        c_pt,
+    };
+    std::array<v1_crypto::Bn254Scalar, 2> pub_in = {x1, x2};
+    check(v1_crypto::groth16_verify(vk, proof, pub_in), "BN254 Groth16 valid proof verifies");
+    std::array<v1_crypto::Bn254Scalar, 2> bad_in = {x1, v1_crypto::Bn254Scalar::from_u64(14)};
+    check(!v1_crypto::groth16_verify(vk, proof, bad_in), "BN254 Groth16 rejects tampered public input");
+
+    // 4. RESP3 Wire Framing & TieredL2Cache
+    std::array<std::string_view, 3> rcmd = {"SET", "k:1", "val"};
+    auto enc = redis::RedisClient::encode_resp_array(rcmd);
+    auto dec = redis::RedisClient::parse_resp_frame(enc);
+    check(dec.has_value() && dec->first.kind == redis::RedisValue::Kind::Array && dec->first.arr_val.size() == 3 &&
+          dec->first.arr_val[2].str_val == "val", "RESP3 array encode/decode roundtrip");
+    auto dec_null = redis::RedisClient::parse_resp_frame("_\r\n");
+    check(dec_null.has_value() && dec_null->first.is_null(), "RESP3 null parse");
+    redis::TieredL2Cache l2(128, nullptr);
+    l2.put("article:1", "cached-body", 60);
+    check(l2.get("article:1") == "cached-body", "TieredL2Cache L1 hit");
+    l2.invalidate("article:1", false);
+    check(!l2.get("article:1").has_value(), "TieredL2Cache invalidate");
+
+    // 5. Upgraded JS Engine (template literals, classic for, try/catch, ?., JSON, RegExp, Math)
+    js::JsHookRequest jhr{
+        .plugin_id = "v1-js-test",
+        .source = R"(export default {
+            id: "v1-js-test",
+            hooks: {
+                "comment.submit.before": (ctx) => {
+                    let sum = 0;
+                    for (let i = 1; i <= 5; i++) {
+                        if (i === 3) continue;
+                        sum += i;
+                    }
+                    let caught = "";
+                    try { throw new Error("boom"); } catch (e) { caught = e.message; }
+                    const rx = new RegExp("hello", "i");
+                    const ok = rx.test(ctx.payload?.text ?? "");
+                    return { msg: `sum=${Math.floor(sum)},ok=${ok},err=${caught}` };
+                }
+            }
+        };)",
+        .hook_name = "comment.submit.before",
+        .payload_json = R"({"text":"Hello V3"})",
+        .config_json = "{}",
+        .capabilities = {},
+        .timeout_ms = 100,
+    };
+    auto jr = js::run_v1_plugin_hook(jhr);
+    check(jr.ok && jr.result_json.find("sum=12,ok=true,err=boom") != std::string::npos,
+          "Upgraded JS template literals, classic for, try/catch, ?., RegExp & V1 hook");
+
+    // 6. Pure-Std Sandboxed Lua 5.4 Runtime (closures, tables, metatables, loops, json, sandbox & quota!)
+    check(lua::v1_plugin_hooks().size() == 29 && lua::v1_plugin_capabilities().size() == 17,
+          "V1 29 hooks & 17 capabilities catalog");
+    lua::LuaHookRequest lhr{
+        .plugin_id = "v1-lua-test",
+        .source = R"(
+            local M = { hooks = {} }
+            local base = { tag = "v3" }
+            local mt = { __index = base }
+            M.hooks["comment.submit.before"] = function(ctx)
+                local t = setmetatable({ n = 0 }, mt)
+                for i = 1, 4 do t.n = t.n + i end
+                local cleaned = string.gsub(ctx.payload.body, "bad", "***")
+                assert(os == nil and io == nil, "sandbox must hide os/io")
+                return { body = cleaned .. ":" .. t.tag .. ":" .. tostring(t.n) }
+            end
+            return M
+        )",
+        .hook_name = "comment.submit.before",
+        .payload_json = R"({"body":"no bad words"})",
+        .config_json = "{}",
+        .capabilities = {},
+        .timeout_ms = 100,
+    };
+    auto lr = lua::run_lua_plugin_hook(lhr);
+    check(lr.ok && lr.result_json.find("no *** words:v3:10") != std::string::npos,
+          "Sandboxed Lua 5.4 metatable, gsub, loops, sandbox check & V1 hook");
+    auto inf_res = lua::eval_sandboxed_lua("while true do end", 50);
+    check(!inf_res.ok, "Lua 5.4 instruction/timeout quota halts infinite loops");
+
+    std::cout << "  [PASS] RFC 9106 Argon2id, RFC 9474 Blind RSA-PSS, BN254 Pairing + Groth16, RESP3/L2, Upgraded JS & Sandboxed Lua 5.4\n";
+}
+
 } // namespace
 
 int main() {
@@ -947,6 +1108,7 @@ int main() {
     test_aeds_and_wire();
     test_low_level_primitives_and_crypto();
     test_zip_and_image_and_js();
+    test_v1_crypto_redis_js_lua();
     test_wand_lsm_fspt_and_disk_spooled_wide_search();
     test_tiered_caches_and_projections();
     test_http_pipeline_router_gzip_and_live_reactor();

@@ -22,4 +22,23 @@ struct PurePluginRequest {
 [[nodiscard]] std::optional<std::string> run_pure_plugin(const PurePluginRequest& req);
 [[nodiscard]] int execute_pure_plugin_stdio(std::span<const std::uint8_t> json_request_bytes, std::vector<std::uint8_t>& out_markdown);
 
+struct JsHookRequest {
+    std::string plugin_id;
+    std::string source;
+    std::string hook_name;
+    std::string payload_json;
+    std::string config_json = "{}";
+    std::vector<std::string> capabilities;
+    int timeout_ms = 100;
+};
+
+struct JsHookResult {
+    bool ok = false;
+    std::string result_json;
+    std::string error;
+};
+
+// Executes an ES module V1 plugin against any of the 29 V1 hooks in the deterministic sandbox
+[[nodiscard]] JsHookResult run_v1_plugin_hook(const JsHookRequest& req);
+
 } // namespace fsus::js

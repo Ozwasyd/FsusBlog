@@ -433,7 +433,7 @@ def main() -> int:
         plan_path = tmpdir / "plan.json"
         subprocess.run([str(BIN_DIR / "fsusblog-cli"), "plan", str(plan_path)], env=env, check=True, capture_output=True, text=True)
         apply_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "apply", str(plan_path)], env=env, check=True, capture_output=True, text=True).stdout)
-        assert apply_out["applied"] is True and apply_out["tableCount"] == 154
+        assert apply_out["applied"] is True and apply_out["tableCount"] == 187
 
         op_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "operator", "lyuao"], env=env, check=True, capture_output=True, text=True).stdout)
         boot_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "admin-identity", "bootstrap", "lyuao"], env=env, check=True, capture_output=True, text=True).stdout)
@@ -983,7 +983,7 @@ def main() -> int:
         assert st == 200 and json.loads(raw)["responsibleParty"] == "Editorial"
 
         bm_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "backup", "measure"], env=env, check=True, capture_output=True, text=True).stdout)
-        assert bm_out["tableCount"] == 154 and len(bm_out["manifestSha256"]) == 64
+        assert bm_out["tableCount"] == 187 and len(bm_out["manifestSha256"]) == 64
         pm_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "article-public-media", "verify"], env=env, check=True, capture_output=True, text=True).stdout)
         assert pm_out["ok"] is True
         ext_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "extension", "init"], env=env, check=True, capture_output=True, text=True).stdout)

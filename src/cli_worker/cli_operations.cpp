@@ -25,6 +25,8 @@ constexpr std::int64_t kBootstrapAdvisoryLock = 4815262471654073021LL;
     h.update(resources::sql_03_community());
     h.update("\n");
     h.update(resources::sql_04_operations());
+    h.update("\n");
+    h.update(resources::sql_05_v1_fusion());
     return to_lower_hex(h.finalize());
 }
 
@@ -189,6 +191,7 @@ int cmd_apply(std::span<const std::string_view> rest) {
     db.execute_batch_sql(resources::sql_02_authoring());
     db.execute_batch_sql(resources::sql_03_community());
     db.execute_batch_sql(resources::sql_04_operations());
+    db.execute_batch_sql(resources::sql_05_v1_fusion());
     db.execute("INSERT INTO public.v2_schema (singleton, version) VALUES (true, 1)");
     tx.commit();
 
