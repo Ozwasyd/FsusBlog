@@ -1646,6 +1646,12 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto next_dig_arr = crypto::Sha256::hash(cmd.markdown);
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            auto cmd_dig = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+            if (!runtime.consume_admin_step_up_proof(db, admin, AdminStepUpAction::PublishSitePage,
+                                                     req.header(wire::headers::MfaProof), cmd_dig)) {
+                throw BusinessError(428, "MFA_PROOF_REQUIRED", "admin_step_up_required");
+            }
+            verify_and_consume_pow(runtime, db, req, std::format("admin-site-page:{}", admin.uuid.to_string()));
             std::array<pg::PgParam, 1> sp = {pg::PgParam::text(cmd.slug)};
             auto rows = db.query(
                 "SELECT revision, COALESCE(markdown, '') FROM public.site_page_content WHERE slug = $1 FOR UPDATE", sp);

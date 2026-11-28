@@ -295,17 +295,18 @@ namespace {
     const std::size_t count = std::min<std::size_t>(50, rows.row_count());
 
     wire::Writer w;
+    w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion));
     w.boolean(has_more);
     w.i32(static_cast<std::int32_t>(count));
     for (std::size_t i = 0; i < count; ++i) {
         const auto& r = rows[i];
         w.uuid(r[0].as_uuid());
-        w.text(r[1].as_str(), 255);
-        w.i32(r[2].as_i32());
+        w.i32(r[2].as_i16());
         w.i32(r[3].as_i32());
         w.i32(r[4].as_i32());
         w.i32(r[5].as_i32());
-        w.i64(r[6].as_unix_ms());
+        w.i64(r[6].as_unix_ms() * 10000LL + 621355968000000000LL);
+        w.text(r[1].as_str(), 255);
     }
     return wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written());
 }
@@ -1391,16 +1392,27 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto actor = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*asset_uuid), pg::PgParam::uuid(actor.uuid)};
-            auto updated = db.execute(
-                "UPDATE public.private_media SET phase = 3 WHERE id = $1 AND owner_id = $2 AND phase = 1",
-                p);
-            if (updated == 0) {
+            auto cur = db.scalar(
+                "SELECT phase FROM public.private_media WHERE id = $1 AND owner_id = $2 FOR UPDATE", p);
+            if (!cur || cur->as_i16() != 1) {
                 throw BusinessError(Rejection::NotFound, "Private media not found.");
             }
+            // V2 EnsureUnreferenced invariant: cannot delete private media still referenced by any revision or publication
+            std::array<pg::PgParam, 1> ap = {pg::PgParam::uuid(*asset_uuid)};
+            auto in_use = db.scalar(
+                "SELECT EXISTS (SELECT 1 FROM public.article_revision_media WHERE asset_id = $1) "
+                "    OR EXISTS (SELECT 1 FROM public.article_publication_media WHERE asset_id = $1)", ap);
+            if (in_use && in_use->as_bool()) {
+                throw BusinessError(Rejection::Conflict, "Private media is still referenced by an article.");
+            }
+            // 2-phase safe deletion: phase=2 deleting -> unlink disk -> phase=3 deleted
+            db.execute("UPDATE public.private_media SET phase = 2 WHERE id = $1 AND owner_id = $2 AND phase = 1", p);
             try {
                 auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, false, false);
                 (void)root.unlink_file(asset_uuid->to_string());
+                (void)root.unlink_file(to_lower_hex(asset_uuid->bytes) + ".media");
             } catch (...) {}
+            db.execute("UPDATE public.private_media SET phase = 3 WHERE id = $1 AND owner_id = $2 AND phase = 2", p);
         });
         return http::Response::aeds_empty_success();
     }, {RatePolicy::Command});

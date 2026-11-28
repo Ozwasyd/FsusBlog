@@ -751,7 +751,7 @@ def main() -> int:
         ctype, cpay = decode_aeds(raw)
         assert ctype == 208 and b"Root comment 1" in cpay and b"Reply 1" in cpay and b"Reply 3" in cpay and b"Reply 4" not in cpay
 
-        # 12. Private Media Upload + 32-Request Burst + Instant Session Revocation
+        # 12. Private Media Upload + ArticleMedia Attach/Detach + EnsureUnreferenced 409 + Phase 2 E2E
         png_bytes = make_tiny_png()
         st, _, _, raw = http_req(
             http_port,
@@ -761,6 +761,64 @@ def main() -> int:
             {"Content-Type": "image/png", "Origin": origin, "Sec-Fetch-Site": "same-origin", "Cookie": cookie_header(admin_jar), "X-Fsus-Client-Mutation-Id": str(uuid.uuid4())},
         )
         assert st == 200 and decode_aeds(raw)[0] == 32795
+        m_pay = decode_aeds(raw)[1]
+        # PrivateMediaItems: i32 version, bool hasMore, i32 count, uuid id
+        media_uuid_bytes = m_pay[9:25]
+        media_uuid = uuid.UUID(bytes=media_uuid_bytes)
+
+        # Attach media to Article #1 -> EnsureUnreferenced blocks PrivateMediaRemove with 409!
+        att_pay = struct.pack("<iq", art_id, cur_rev + 1) + uuid.uuid4().bytes + media_uuid_bytes + b"\x01"
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/draft/media.aeds", encode_aeds(32871, att_pay), auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32870
+        st, _, _, _ = http_req(http_port, "POST", f"/api/v2/media/{media_uuid}/remove.aeds", b"", auth_hdrs)
+        assert st == 409, f"Referenced private media must return 409 on remove, got {st}"
+
+        # Canvas Create + List + Portable ZIP Bundle Export
+        canvas_uuid = uuid.uuid4()
+        edge_uuid = uuid.uuid4()
+        c_create = encode_aeds(32773, canvas_uuid.bytes + edge_uuid.bytes + struct.pack("<ii", art_id, art2_id))
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/canvas/create.aeds", c_create, auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32774
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/authoring/canvas/documents.aeds", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32812
+        st, _, _, zip_raw = http_req(http_port, "GET", f"/api/v2/authoring/canvas/documents/{canvas_uuid}/bundle", headers=auth_hdrs)
+        assert st == 200 and zip_raw[:2] == b"PK", f"Canvas bundle export must return ZIP, got {st}"
+
+        # Workspace Layout + Recent Opens + Author Full-Text Search
+        lay_pay = struct.pack("<iqii", 1, 0, art_id, 1) + struct.pack("<i", art_id) + b"\x01"
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/workspace/layout.aeds", encode_aeds(32914, lay_pay), auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32913
+        ro_pay = struct.pack("<iq", 1, 0) + uuid.uuid4().bytes + struct.pack("<iq", art_id, cur_rev + 2)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/recent-opens.aeds", encode_aeds(32959, ro_pay), auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32960
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/full-text/search.aeds", encode_aeds(33006, aeds_text("引擎")), auth_hdrs)
+        assert st == 200
+
+        # Async DocumentExportWorker (DOCX + PDF) -> poll until state=3 -> Download!
+        import time
+        exp_tid = uuid.uuid4()
+        exp_create = encode_aeds(33044, exp_tid.bytes + struct.pack("<iqqB", art_id, cur_rev + 2, 1, 2)) # fmt=2 DOCX
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/document-exports/create.aeds", exp_create, auth_hdrs)
+        assert st == 200
+        dl_bytes = b""
+        for _ in range(25):
+            st, _, _, dl_bytes = http_req(http_port, "POST", "/api/v2/authoring/document-exports/download.aeds", encode_aeds(33045, exp_tid.bytes), auth_hdrs)
+            if st == 200:
+                break
+            time.sleep(0.25)
+        assert st == 200 and dl_bytes[:2] == b"PK", f"Async DOCX export download failed: status={st}"
+
+        # Admin Governance: Inventory, Taxonomy List & Delete Dependency Guard (409), SiteTraffic, AdminInboxQueue
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/articles.aeds", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32840
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/taxonomy/categories.aeds", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32864
+        st, _, _, raw = http_req(http_port, "POST", f"/api/v2/admin/identity/taxonomy/categories/{cat_id}/delete.aeds", b"", auth_hdrs)
+        assert st == 409 and decode_aeds(raw)[0] == 33070, f"Deleting referenced category must return 409 dependencies, got {st}"
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/site-traffic.aeds", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 33071
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/inbox.aeds", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32896
 
         def burst_worker(i: int) -> None:
             p = f"/api/binary/article/{art_id}.aeds" if (i % 3 == 0) else (

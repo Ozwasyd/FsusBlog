@@ -12,6 +12,7 @@ module;
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -26,6 +27,7 @@ module;
 #include <sys/sysctl.h>
 #elif defined(__linux__)
 #include <sys/epoll.h>
+#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
 #include <sys/sysinfo.h>
@@ -1078,6 +1080,261 @@ SubprocessResult run_subprocess(
         ::close(out_pipe[0]); ::close(out_pipe[1]);
         ::close(err_pipe[0]); ::close(err_pipe[1]);
         ::execve(exe.c_str(), argv_ptrs.data(), env_ptrs.data());
+        _exit(127);
+    }
+
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
+    set_cloexec_nonblock(in_pipe[1], true);
+    set_cloexec_nonblock(out_pipe[0], true);
+    set_cloexec_nonblock(err_pipe[0], true);
+
+    SubprocessResult result{};
+    std::size_t in_off = 0;
+    if (stdin_bytes.empty()) {
+        ::close(in_pipe[1]);
+        in_pipe[1] = -1;
+    }
+
+    const std::int64_t deadline_ns = monotonic_ns() + static_cast<std::int64_t>(timeout_ms) * 1'000'000LL;
+    std::uint8_t buf[8192];
+
+    while (in_pipe[1] >= 0 || out_pipe[0] >= 0 || err_pipe[0] >= 0) {
+        std::int64_t rem_ns = deadline_ns - monotonic_ns();
+        if (rem_ns <= 0) {
+            result.timed_out = true;
+            ::kill(pid, SIGKILL);
+            break;
+        }
+        int wait_ms = static_cast<int>(std::min<std::int64_t>(50, (rem_ns + 999'999LL) / 1'000'000LL));
+        struct pollfd pfds[3]{};
+        int nfds = 0;
+        int in_idx = -1, out_idx = -1, err_idx = -1;
+        if (in_pipe[1] >= 0) { in_idx = nfds; pfds[nfds++] = {in_pipe[1], POLLOUT, 0}; }
+        if (out_pipe[0] >= 0) { out_idx = nfds; pfds[nfds++] = {out_pipe[0], POLLIN, 0}; }
+        if (err_pipe[0] >= 0) { err_idx = nfds; pfds[nfds++] = {err_pipe[0], POLLIN, 0}; }
+
+        int pr = ::poll(pfds, static_cast<nfds_t>(nfds), wait_ms);
+        if (pr <= 0) continue;
+
+        if (in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            ssize_t w = ::write(in_pipe[1], stdin_bytes.data() + in_off, stdin_bytes.size() - in_off);
+            if (w > 0) {
+                in_off += static_cast<std::size_t>(w);
+                if (in_off >= stdin_bytes.size()) {
+                    ::close(in_pipe[1]);
+                    in_pipe[1] = -1;
+                }
+            } else if (w < 0 && errno != EAGAIN && errno != EINTR) {
+                ::close(in_pipe[1]);
+                in_pipe[1] = -1;
+            }
+        }
+        if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = ::read(out_pipe[0], buf, sizeof(buf));
+            if (r > 0) {
+                if (result.stdout_bytes.size() + static_cast<std::size_t>(r) > max_output_bytes) {
+                    ::kill(pid, SIGKILL);
+                    result.exit_code = -2;
+                    break;
+                }
+                result.stdout_bytes.insert(result.stdout_bytes.end(), buf, buf + r);
+            } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+                ::close(out_pipe[0]);
+                out_pipe[0] = -1;
+            }
+        }
+        if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = ::read(err_pipe[0], buf, sizeof(buf));
+            if (r > 0) {
+                if (result.stderr_bytes.size() + static_cast<std::size_t>(r) <= max_output_bytes) {
+                    result.stderr_bytes.insert(result.stderr_bytes.end(), buf, buf + r);
+                }
+            } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+                ::close(err_pipe[0]);
+                err_pipe[0] = -1;
+            }
+        }
+    }
+
+    if (in_pipe[1] >= 0) ::close(in_pipe[1]);
+    if (out_pipe[0] >= 0) ::close(out_pipe[0]);
+    if (err_pipe[0] >= 0) ::close(err_pipe[0]);
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!result.timed_out && result.exit_code != -2) {
+        result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    return result;
+}
+
+namespace {
+
+[[nodiscard]] std::string escape_seatbelt_string(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        if (c == '\\' || c == '"') out.push_back('\\');
+        if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+    }
+    return out;
+}
+
+[[nodiscard]] std::string build_macos_seatbelt_profile(
+    std::string_view executable,
+    const SandboxPolicy& policy) {
+    std::string p;
+    p.reserve(1024);
+    p += "(version 1)\n";
+    p += "(allow default)\n";
+    if (policy.deny_network) {
+        p += "(deny network*)\n";
+    }
+    if (policy.deny_host_files) {
+        p += "(deny file-read* (literal \"/private/etc/hosts\") (literal \"/etc/hosts\") (literal \"/etc/shadow\") (literal \"/etc/master.passwd\"))\n";
+        p += "(deny file-write*)\n";
+        p += "(allow file-write* (literal \"/dev/null\"))\n";
+        for (const auto& w : policy.allow_write_paths) {
+            if (!w.empty()) {
+                p += std::format("(allow file-write* (subpath \"{}\"))\n", escape_seatbelt_string(w));
+            }
+        }
+        if (!policy.work_dir.empty()) {
+            p += std::format("(allow file-write* (subpath \"{}\"))\n", escape_seatbelt_string(policy.work_dir));
+        }
+    }
+    (void)executable;
+    return p;
+}
+
+void apply_child_rlimits(const SandboxPolicy& policy) noexcept {
+    auto set_lim = [](int resource, std::uint64_t limit) noexcept {
+        if (limit == 0) return;
+        struct rlimit rl{};
+        rl.rlim_cur = static_cast<rlim_t>(limit);
+        rl.rlim_max = static_cast<rlim_t>(limit);
+        (void)::setrlimit(resource, &rl);
+    };
+    set_lim(RLIMIT_CPU, policy.cpu_seconds);
+    set_lim(RLIMIT_FSIZE, policy.fsize_bytes);
+    set_lim(RLIMIT_NOFILE, policy.nofile_limit);
+#if defined(__linux__)
+    set_lim(RLIMIT_AS, policy.memory_bytes);
+    (void)::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+#endif
+}
+
+} // namespace
+
+SubprocessResult run_sandboxed_subprocess(
+    std::string_view executable,
+    std::span<const std::string> args,
+    std::span<const std::pair<std::string, std::string>> env,
+    std::span<const std::uint8_t> stdin_bytes,
+    int timeout_ms,
+    const SandboxPolicy& policy,
+    std::size_t max_output_bytes) {
+    std::string launch_exe(executable);
+    std::vector<std::string> launch_args;
+    launch_args.reserve(args.size() + 6);
+
+#if defined(__APPLE__)
+    if (::access("/usr/bin/sandbox-exec", X_OK) == 0) {
+        launch_exe = "/usr/bin/sandbox-exec";
+        launch_args.push_back("-p");
+        launch_args.push_back(build_macos_seatbelt_profile(executable, policy));
+        launch_args.push_back(std::string(executable));
+        for (const auto& a : args) launch_args.push_back(a);
+    } else {
+        for (const auto& a : args) launch_args.push_back(a);
+    }
+#elif defined(__linux__)
+    if (policy.deny_network && ::access("/usr/bin/bwrap", X_OK) == 0) {
+        launch_exe = "/usr/bin/bwrap";
+        launch_args.push_back("--unshare-net");
+        launch_args.push_back("--die-with-parent");
+        launch_args.push_back("--new-session");
+        launch_args.push_back("--ro-bind");
+        launch_args.push_back("/usr");
+        launch_args.push_back("/usr");
+        launch_args.push_back("--ro-bind");
+        launch_args.push_back("/lib");
+        launch_args.push_back("/lib");
+        if (::access("/lib64", F_OK) == 0) {
+            launch_args.push_back("--ro-bind");
+            launch_args.push_back("/lib64");
+            launch_args.push_back("/lib64");
+        }
+        launch_args.push_back("--dev");
+        launch_args.push_back("/dev");
+        launch_args.push_back("--proc");
+        launch_args.push_back("/proc");
+        for (const auto& r : policy.allow_read_paths) {
+            if (!r.empty()) {
+                launch_args.push_back("--ro-bind");
+                launch_args.push_back(r);
+                launch_args.push_back(r);
+            }
+        }
+        for (const auto& w : policy.allow_write_paths) {
+            if (!w.empty()) {
+                launch_args.push_back("--bind");
+                launch_args.push_back(w);
+                launch_args.push_back(w);
+            }
+        }
+        launch_args.push_back("--");
+        launch_args.push_back(std::string(executable));
+        for (const auto& a : args) launch_args.push_back(a);
+    } else {
+        for (const auto& a : args) launch_args.push_back(a);
+    }
+#else
+    for (const auto& a : args) launch_args.push_back(a);
+#endif
+
+    int in_pipe[2]{-1, -1};
+    int out_pipe[2]{-1, -1};
+    int err_pipe[2]{-1, -1};
+    if (::pipe(in_pipe) != 0 || ::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
+        if (in_pipe[0] >= 0) { ::close(in_pipe[0]); ::close(in_pipe[1]); }
+        if (out_pipe[0] >= 0) { ::close(out_pipe[0]); ::close(out_pipe[1]); }
+        if (err_pipe[0] >= 0) { ::close(err_pipe[0]); ::close(err_pipe[1]); }
+        throw std::runtime_error("pipe creation failed for sandboxed subprocess");
+    }
+
+    std::vector<std::string> argv_store;
+    argv_store.push_back(launch_exe);
+    for (const auto& a : launch_args) argv_store.push_back(a);
+    std::vector<char*> argv_ptrs;
+    for (auto& s : argv_store) argv_ptrs.push_back(s.data());
+    argv_ptrs.push_back(nullptr);
+
+    std::vector<std::string> env_store;
+    for (const auto& [k, v] : env) env_store.push_back(k + "=" + v);
+    std::vector<char*> env_ptrs;
+    for (auto& s : env_store) env_ptrs.push_back(s.data());
+    env_ptrs.push_back(nullptr);
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(in_pipe[0]); ::close(in_pipe[1]);
+        ::close(out_pipe[0]); ::close(out_pipe[1]);
+        ::close(err_pipe[0]); ::close(err_pipe[1]);
+        throw std::runtime_error("fork failed");
+    }
+    if (pid == 0) {
+        if (!policy.work_dir.empty()) (void)::chdir(policy.work_dir.c_str());
+        ::dup2(in_pipe[0], STDIN_FILENO);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::dup2(err_pipe[1], STDERR_FILENO);
+        ::close(in_pipe[0]); ::close(in_pipe[1]);
+        ::close(out_pipe[0]); ::close(out_pipe[1]);
+        ::close(err_pipe[0]); ::close(err_pipe[1]);
+        apply_child_rlimits(policy);
+        ::execve(launch_exe.c_str(), argv_ptrs.data(), env_ptrs.data());
         _exit(127);
     }
 

@@ -104,11 +104,48 @@ int main(int argc, char** argv) {
         pipe_cfg.admin_enabled = caps.admin_enabled;
         pipe_cfg.web_dist_dir = caps.web_dist_dir;
         if (caps.site_traffic_collect || caps.site_traffic) {
-            pipe_cfg.observe_traffic = [&runtime](const http::Request& req, int status) {
-                if (status == 200 && req.method == http::Method::Get && runtime.traffic_agg) {
-                    if (!req.path.starts_with("/api/v2/admin/") && !req.path.starts_with("/api/v2/authoring/")) {
-                        runtime.traffic_agg->record_hit("unknown");
+            struct RegionRule { IpCidrTable table; std::string code; };
+            auto region_rules = std::make_shared<std::vector<RegionRule>>();
+            if (!caps.traffic_regions_path.empty() && sys::stat_path(caps.traffic_regions_path).exists) {
+                std::ifstream rf(caps.traffic_regions_path);
+                std::unordered_map<std::string, std::vector<std::string>> by_code;
+                std::string line;
+                while (std::getline(rf, line)) {
+                    if (line.empty() || line[0] == '#') continue;
+                    auto comma = line.find(',');
+                    if (comma == std::string::npos) continue;
+                    std::string cidr = line.substr(0, comma);
+                    std::string code = line.substr(comma + 1);
+                    while (!code.empty() && (code.back() == '\r' || code.back() == ' ')) code.pop_back();
+                    if (!cidr.empty() && !code.empty()) by_code[code].push_back(std::move(cidr));
+                }
+                for (const auto& [code, cidrs] : by_code) {
+                    RegionRule rr;
+                    rr.code = code;
+                    for (const auto& c : cidrs) (void)rr.table.add_cidr_v4(c);
+                    rr.table.finalize();
+                    region_rules->push_back(std::move(rr));
+                }
+            }
+            pipe_cfg.observe_traffic = [&runtime, region_rules](const http::Request& req, int status) {
+                if (status == 200 && (req.method == http::Method::Get || req.method == http::Method::Head) && runtime.traffic_agg) {
+                    const std::string_view p = req.path;
+                    // Count public HTML document views only (V2 parity)
+                    if (p.starts_with("/api/") || p.starts_with("/admin") || p.starts_with("/feed/") ||
+                        p.starts_with("/public-media/") || p.starts_with("/health") || p.starts_with("/ready") ||
+                        p == "/robots.txt" || p.starts_with("/sitemap") || p == "/manifest.webmanifest") {
+                        return;
                     }
+                    std::string region = "unknown";
+                    if (auto ip4 = IpCidrTable::parse_ipv4(req.remote_ip)) {
+                        for (const auto& rr : *region_rules) {
+                            if (rr.table.contains_v4(*ip4)) {
+                                region = rr.code;
+                                break;
+                            }
+                        }
+                    }
+                    runtime.traffic_agg->record_hit(region);
                 }
             };
         }

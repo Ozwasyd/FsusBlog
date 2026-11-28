@@ -208,4 +208,26 @@ struct SubprocessResult {
     int timeout_ms,
     std::size_t max_output_bytes = 32 * 1024 * 1024);
 
+// OS-level isolated subprocess execution (macOS sandbox-exec Seatbelt / Linux rlimit + PR_SET_NO_NEW_PRIVS + seccomp/systemd-run)
+struct SandboxPolicy {
+    bool deny_network = true;
+    bool deny_host_files = true;
+    std::uint64_t cpu_seconds = 8;
+    std::uint64_t memory_bytes = 512ULL * 1024 * 1024;
+    std::uint64_t fsize_bytes = 32ULL * 1024 * 1024;
+    std::uint64_t nofile_limit = 64;
+    std::vector<std::string> allow_read_paths{};
+    std::vector<std::string> allow_write_paths{};
+    std::string work_dir{};
+};
+
+[[nodiscard]] SubprocessResult run_sandboxed_subprocess(
+    std::string_view executable,
+    std::span<const std::string> args,
+    std::span<const std::pair<std::string, std::string>> env,
+    std::span<const std::uint8_t> stdin_bytes,
+    int timeout_ms,
+    const SandboxPolicy& policy,
+    std::size_t max_output_bytes = 32 * 1024 * 1024);
+
 } // namespace fsus::sys

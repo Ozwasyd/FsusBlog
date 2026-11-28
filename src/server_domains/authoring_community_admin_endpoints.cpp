@@ -652,6 +652,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 "INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING",
                 prev_p);
 
+            // Materialize attached draft images & cover into content-addressed public media
+            materialize_publication_media(runtime, db, cmd.id, pub_id, next_rev);
+
             // Record processed outbox entry
             std::array<pg::PgParam, 2> ob_p = {pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev)};
             db.execute(
@@ -2100,6 +2103,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto resp = http::Response::aeds_owned(
             contracts::encode_inbox_replay_frame(next_seq, has_more, false, events));
         resp.set_no_store();
+        std::string cur_raw = std::format("{}:{}", actor.uuid.to_string(), next_seq);
+        auto cur_mac = to_lower_hex(crypto::hmac_sha256(runtime.cursor_key, as_bytes(cur_raw)));
+        resp.set_header(wire::headers::InboxReplayCursor, std::format("{}.{}", next_seq, cur_mac.substr(0, 32)));
         return resp;
     }, {RatePolicy::Query});
 
@@ -2126,7 +2132,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             }
         },
         .on_message = [](std::shared_ptr<http::WebSocketConnection>, std::span<const std::uint8_t>, bool) {},
-        .on_close = [](std::shared_ptr<http::WebSocketConnection>) {}
+        .on_close = [&runtime](std::shared_ptr<http::WebSocketConnection> ws) {
+            runtime.inbox_hub.unregister_admin_socket(ws);
+        }
     }, false);
 
     router.add_websocket(wire::routes::AdminInboxQueueWake, http::WebSocketHandler{
@@ -2414,11 +2422,16 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
+
+    map_authoring_extended_endpoints(router, runtime);
+    map_media_and_export_endpoints(router, runtime);
+    map_admin_governance_endpoints(router, runtime);
 }
 
 // =============================================================================
-// BackgroundWorkers: Scheduled Publishing, 10s SiteTraffic Flush, 30s HotArticles
-// Refresh & Dedicated PG LISTEN fsus_inbox_wake Dispatcher
+// BackgroundWorkers: Scheduled Publishing, Async Document Exports, Author Text
+// Rebuild, Media Orphan GC, 10s SiteTraffic Flush, 30s HotArticles Refresh,
+// 29-day Traffic Prune & Dedicated PG LISTEN fsus_v2_inbox Dispatcher
 // =============================================================================
 struct BackgroundWorkers::Impl {
     ServerRuntimeContext& runtime;
@@ -2453,7 +2466,12 @@ struct BackgroundWorkers::Impl {
                         for (const auto& r : due_rows.rows) {
                             std::int32_t aid = r[0].as_i32();
                             std::int64_t rev = r[1].as_i64();
+                            Uuid actor_id = r[2].as_uuid();
+                            Uuid cmd_id = r[3].as_uuid();
                             std::int32_t next_pub_no = r[4].as_i32() + 1;
+
+                            std::array<pg::PgParam, 1> dp = {pg::PgParam::i32(aid)};
+                            auto prev_pub = db.scalar("SELECT publication_id FROM public.article_publication WHERE article_id = $1", dp);
 
                             std::array<pg::PgParam, 3> up = {
                                 pg::PgParam::i64(rev), pg::PgParam::i32(next_pub_no), pg::PgParam::i32(aid),
@@ -2462,15 +2480,38 @@ struct BackgroundWorkers::Impl {
                                 "UPDATE public.article SET published_revision = $1, publication_count = $2, "
                                 "updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
                                 up);
-                            db.execute(
+                            auto pub_id_c = db.scalar(
                                 "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
                                 "VALUES ($3, $1, $2, pg_catalog.clock_timestamp()) "
                                 "ON CONFLICT (article_id) DO UPDATE SET "
                                 "publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
                                 "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, "
-                                "published_at = EXCLUDED.published_at",
+                                "published_at = EXCLUDED.published_at RETURNING publication_id",
                                 up);
-                            std::array<pg::PgParam, 1> dp = {pg::PgParam::i32(aid)};
+                            std::int64_t pub_id = pub_id_c ? pub_id_c->as_i64() : 1;
+
+                            auto ev_no = db.scalar("SELECT COALESCE(MAX(event_no), 0) + 1 FROM public.article_publication_history WHERE article_id = $1", dp)->as_i32(1);
+                            std::array<pg::PgParam, 9> hp = {
+                                pg::PgParam::i32(aid), pg::PgParam::i32(ev_no), pg::PgParam::i64(rev),
+                                pg::PgParam::i32(next_pub_no), pg::PgParam::i64(pub_id),
+                                prev_pub ? pg::PgParam::i64(prev_pub->as_i64()) : pg::PgParam::null(pg::oid::Int8),
+                                pg::PgParam::text(prev_pub ? "replace" : "publish"),
+                                pg::PgParam::uuid(actor_id), pg::PgParam::uuid(cmd_id),
+                            };
+                            db.execute(
+                                "INSERT INTO public.article_publication_history "
+                                "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
+                                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'scheduled-publish', pg_catalog.clock_timestamp(), $8, $9) ON CONFLICT DO NOTHING",
+                                hp);
+                            std::array<pg::PgParam, 3> rgt_p = {pg::PgParam::i32(aid), pg::PgParam::i64(pub_id), pg::PgParam::i64(rev)};
+                            db.execute(
+                                "INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
+                                "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 ON CONFLICT DO NOTHING",
+                                rgt_p);
+                            db.execute("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", dp);
+                            materialize_publication_media(runtime, db, aid, pub_id, rev);
+                            std::array<pg::PgParam, 2> obp = {pg::PgParam::i32(aid), pg::PgParam::i64(rev)};
+                            db.execute("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp())", obp);
                             db.execute("DELETE FROM public.article_schedule WHERE article_id = $1", dp);
                             published_any = true;
                         }
@@ -2481,6 +2522,16 @@ struct BackgroundWorkers::Impl {
                     (void)runtime.publications.refresh_coalesced(runtime.pool);
                 }
             } catch (...) {}
+
+            // 1b. Every 2s: Async DocumentExportWorker (HTML/DOCX/EPUB3/Sandboxed PDF)
+            if (runtime.capabilities.document_export_tasks) {
+                run_document_export_worker_tick(runtime);
+            }
+
+            // 1c. Every 4s (2 ticks): AuthorTextRebuildWorker (dirty drafts + property text jobs)
+            if ((tick % 2) == 0) {
+                run_author_text_rebuild_tick(runtime);
+            }
 
             // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator via single unnest() upsert
             if ((tick % 5) == 0 && runtime.traffic_agg &&
@@ -2493,12 +2544,23 @@ struct BackgroundWorkers::Impl {
                 } catch (...) {}
             }
 
-            // 3. Every 30s (15 ticks): Refresh HotArticlesProjection (all sizes 1..N) without full snapshot rebuild
-            if ((tick % 15) == 0 && runtime.capabilities.public_hot_articles) {
-                try {
-                    auto conn = runtime.pool.acquire(pg::DbClass::Background);
-                    runtime.publications.refresh_hot_articles_from_db(conn.get());
-                } catch (...) {}
+            // 3. Every 30s (15 ticks): Refresh HotArticlesProjection, Media Orphan GC & 29-day Traffic Prune
+            if ((tick % 15) == 0) {
+                if (runtime.capabilities.public_hot_articles) {
+                    try {
+                        auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                        runtime.publications.refresh_hot_articles_from_db(conn.get());
+                    } catch (...) {}
+                }
+                run_media_orphan_gc_tick(runtime);
+                if (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic) {
+                    try {
+                        auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                            db.execute("DELETE FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - INTERVAL '29 days')");
+                        });
+                    } catch (...) {}
+                }
             }
         }
     }
@@ -2507,6 +2569,7 @@ struct BackgroundWorkers::Impl {
         while (!stop_flag.load(std::memory_order_acquire)) {
             try {
                 auto conn = runtime.pool.open_dedicated();
+                conn->listen("fsus_v2_inbox");
                 conn->listen("fsus_inbox_wake");
                 while (!stop_flag.load(std::memory_order_acquire) && conn->is_healthy()) {
                     auto notif = conn->poll_notification(500);
