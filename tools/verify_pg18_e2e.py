@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Host-side PostgreSQL 18 + HTTP/1.1 + AEDS v2 end-to-end verification for FsusBlogV3."""
+"""Host-side PostgreSQL 18 + HTTP/1.1 + AEDS v2 + WebAuthn P-256 end-to-end verification for FsusBlogV3."""
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import gzip
+import hashlib
 import http.client
 import json
 import os
 import pathlib
+import secrets
 import shutil
 import socket
 import struct
@@ -22,7 +25,172 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 BIN_DIR = REPO / "build" / "bin"
 PG_BIN = pathlib.Path(os.environ.get("PG_BIN", "/opt/homebrew/opt/postgresql@18/bin"))
 
+# ---------------------------------------------------------------------------
+# Pure-Python NIST P-256 + DER + CBOR WebAuthn Software Authenticator
+# ---------------------------------------------------------------------------
+P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+P256_A = P256_P - 3
+P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+P256_GX = 0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296
+P256_GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
 
+
+def _p256_add(p1: tuple[int, int] | None, p2: tuple[int, int] | None) -> tuple[int, int] | None:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % P256_P == 0:
+            return None
+        lam = ((3 * x1 * x1 + P256_A) * pow(2 * y1, -1, P256_P)) % P256_P
+    else:
+        lam = ((y2 - y1) * pow(x2 - x1, -1, P256_P)) % P256_P
+    x3 = (lam * lam - x1 - x2) % P256_P
+    y3 = (lam * (x1 - x3) - y1) % P256_P
+    return (x3, y3)
+
+
+def _p256_mul(k: int, pt: tuple[int, int] = (P256_GX, P256_GY)) -> tuple[int, int]:
+    res = None
+    addend: tuple[int, int] | None = pt
+    while k > 0:
+        if k & 1:
+            res = _p256_add(res, addend)
+        addend = _p256_add(addend, addend)
+        k >>= 1
+    assert res is not None
+    return res
+
+
+def _der_int(v: int) -> bytes:
+    b = v.to_bytes((v.bit_length() + 7) // 8 or 1, "big")
+    if b[0] & 0x80:
+        b = b"\x00" + b
+    return bytes([0x02, len(b)]) + b
+
+
+def _p256_sign_der(priv: int, msg: bytes) -> bytes:
+    z = int.from_bytes(hashlib.sha256(msg).digest(), "big") % P256_N
+    while True:
+        k = secrets.randbelow(P256_N - 1) + 1
+        rx, _ = _p256_mul(k)
+        r = rx % P256_N
+        if r == 0:
+            continue
+        s = (pow(k, -1, P256_N) * (z + r * priv)) % P256_N
+        if s == 0:
+            continue
+        if s > P256_N // 2:
+            s = P256_N - s
+        body = _der_int(r) + _der_int(s)
+        return bytes([0x30, len(body)]) + body
+
+
+def _cbor_head(major: int, val: int) -> bytes:
+    if val < 24:
+        return bytes([(major << 5) | val])
+    if val < 256:
+        return bytes([(major << 5) | 24, val])
+    if val < 65536:
+        return bytes([(major << 5) | 25]) + struct.pack(">H", val)
+    return bytes([(major << 5) | 26]) + struct.pack(">I", val)
+
+
+def _cbor_int(v: int) -> bytes:
+    return _cbor_head(0, v) if v >= 0 else _cbor_head(1, -1 - v)
+
+
+def _cbor_bytes(b: bytes) -> bytes:
+    return _cbor_head(2, len(b)) + b
+
+
+def _cbor_text(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return _cbor_head(3, len(b)) + b
+
+
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+class SoftPasskey:
+    """Minimal FIDO2/WebAuthn ES256 software authenticator."""
+
+    def __init__(self, rp_id: str, origin: str) -> None:
+        self.rp_id = rp_id
+        self.origin = origin
+        self.priv = secrets.randbelow(P256_N - 1) + 1
+        self.pub_x, self.pub_y = _p256_mul(self.priv)
+        self.cred_id = secrets.token_bytes(32)
+        self.user_handle: bytes = b""
+        self.sign_count = 0
+
+    def cose_public_key(self) -> bytes:
+        # {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y}
+        return (
+            _cbor_head(5, 5)
+            + _cbor_int(1) + _cbor_int(2)
+            + _cbor_int(3) + _cbor_int(-7)
+            + _cbor_int(-1) + _cbor_int(1)
+            + _cbor_int(-2) + _cbor_bytes(self.pub_x.to_bytes(32, "big"))
+            + _cbor_int(-3) + _cbor_bytes(self.pub_y.to_bytes(32, "big"))
+        )
+
+    def make_registration(self, state_token: str, challenge: bytes, user_handle: bytes) -> bytes:
+        self.user_handle = user_handle
+        client_data = json.dumps(
+            {"type": "webauthn.create", "challenge": b64u(challenge), "origin": self.origin, "crossOrigin": False},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        rp_hash = hashlib.sha256(self.rp_id.encode("utf-8")).digest()
+        flags = 0x01 | 0x04 | 0x40  # UP | UV | AT
+        auth_data = (
+            rp_hash
+            + bytes([flags])
+            + struct.pack(">I", self.sign_count)
+            + (b"\x00" * 16)
+            + struct.pack(">H", len(self.cred_id))
+            + self.cred_id
+            + self.cose_public_key()
+        )
+        att_obj = (
+            _cbor_head(5, 3)
+            + _cbor_text("fmt") + _cbor_text("none")
+            + _cbor_text("attStmt") + _cbor_head(5, 0)
+            + _cbor_text("authData") + _cbor_bytes(auth_data)
+        )
+        return encode_passkey_register_complete(state_token, b64u(self.cred_id).encode("ascii"), self.cred_id, client_data, att_obj)
+
+    def make_assertion(
+        self, state_token: str, challenge: bytes, *, remember_me: bool = False, discoverable: bool = True
+    ) -> bytes:
+        self.sign_count += 1
+        client_data = json.dumps(
+            {"type": "webauthn.get", "challenge": b64u(challenge), "origin": self.origin, "crossOrigin": False},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        rp_hash = hashlib.sha256(self.rp_id.encode("utf-8")).digest()
+        flags = 0x01 | 0x04  # UP | UV
+        auth_data = rp_hash + bytes([flags]) + struct.pack(">I", self.sign_count)
+        sig = _p256_sign_der(self.priv, auth_data + hashlib.sha256(client_data).digest())
+        return encode_passkey_login_complete(
+            state_token,
+            b64u(self.cred_id).encode("ascii"),
+            self.cred_id,
+            client_data,
+            auth_data,
+            sig,
+            user_handle=self.user_handle if discoverable else None,
+            remember_me=remember_me,
+        )
+
+
+# ---------------------------------------------------------------------------
+# AEDS v2 Wire Codecs
+# ---------------------------------------------------------------------------
 def crc16_aeds(data: bytes) -> int:
     crc = 0xFFFF
     for b in data:
@@ -49,6 +217,106 @@ def decode_aeds(raw: bytes) -> tuple[int, bytes]:
 def aeds_text(s: str) -> bytes:
     b = s.encode("utf-8")
     return struct.pack("<i", len(b)) + b
+
+
+def decode_passkey_register_begin(raw: bytes) -> tuple[str, str, bytes, bytes]:
+    ftype, pay = decode_aeds(raw)
+    assert ftype == 63, f"Expected PasskeyRegisterBegin(63), got {ftype}"
+    cose_cnt, excl_cnt = struct.unpack_from("<ii", pay, 8)
+    state_tok = pay[36:79].decode("ascii")
+    blob_off = 148 + cose_cnt * 8 + excl_cnt * 20 + 4
+    blob = pay[blob_off:]
+
+    def rd(idx: int) -> bytes:
+        off, ln = struct.unpack_from("<ii", pay, 100 + idx * 8)
+        return blob[off : off + ln]
+
+    rp_id = rd(0).decode("utf-8")
+    user_handle = rd(4)
+    challenge = rd(5)
+    return state_tok, rp_id, user_handle, challenge
+
+
+def decode_passkey_login_begin(raw: bytes) -> tuple[str, str, bytes]:
+    ftype, pay = decode_aeds(raw)
+    assert ftype == 64, f"Expected PasskeyLoginBegin(64), got {ftype}"
+    allow_cnt = struct.unpack_from("<i", pay, 8)[0]
+    state_tok = pay[20:63].decode("ascii")
+    blob_off = 100 + allow_cnt * 20 + 4
+    blob = pay[blob_off:]
+    rp_off, rp_ln = struct.unpack_from("<ii", pay, 84)
+    ch_off, ch_ln = struct.unpack_from("<ii", pay, 92)
+    return state_tok, blob[rp_off : rp_off + rp_ln].decode("utf-8"), blob[ch_off : ch_off + ch_ln]
+
+
+def encode_passkey_register_complete(
+    state_tok: str, cred_id_txt: bytes, raw_id: bytes, client_data: bytes, att_obj: bytes
+) -> bytes:
+    fields = [cred_id_txt, raw_id, client_data, att_obj, b"", b""]
+    meta = bytearray(120)
+    meta[8 : 8 + 43] = state_tok.encode("ascii")
+    blob = bytearray()
+    for i, f in enumerate(fields):
+        struct.pack_into("<ii", meta, 72 + i * 8, len(blob), len(f))
+        blob.extend(f)
+    return encode_aeds(66, bytes(meta) + struct.pack("<i", len(blob)) + bytes(blob))
+
+
+def encode_passkey_login_complete(
+    state_tok: str,
+    cred_id_txt: bytes,
+    raw_id: bytes,
+    client_data: bytes,
+    auth_data: bytes,
+    sig: bytes,
+    *,
+    user_handle: bytes | None = None,
+    remember_me: bool = False,
+) -> bytes:
+    fields = [cred_id_txt, raw_id, client_data, auth_data, sig, user_handle or b""]
+    meta = bytearray(120)
+    meta[0] = 1 if remember_me else 0
+    meta[1] = 1 if user_handle else 0
+    meta[8 : 8 + 43] = state_tok.encode("ascii")
+    blob = bytearray()
+    for i, f in enumerate(fields):
+        struct.pack_into("<ii", meta, 72 + i * 8, len(blob), len(f))
+        blob.extend(f)
+    return encode_aeds(67, bytes(meta) + struct.pack("<i", len(blob)) + bytes(blob))
+
+
+def decode_mfa_challenge_result_proof(raw: bytes) -> str:
+    ftype, pay = decode_aeds(raw)
+    assert ftype == 51, f"Expected MfaChallengeResult(51), got {ftype}"
+    assert pay[4] == 1, "Expected verified=1 in MfaChallengeResult"
+    proof_raw = pay[168:296]
+    return proof_raw.split(b"\x00", 1)[0].decode("ascii")
+
+
+def solve_pow_challenge(raw: bytes) -> str:
+    ftype, pay = decode_aeds(raw)
+    assert ftype == 30, f"Expected PowChallenge(30), got {ftype}"
+    salt = pay[0:64].split(b"\x00", 1)[0].decode("ascii")
+    diff = struct.unpack_from("<i", pay, 64)[0]
+    ts_ms = struct.unpack_from("<q", pay, 68)[0]
+    sig = pay[76:204].split(b"\x00", 1)[0].decode("ascii")
+    client_nonce = "e2e-cnonce-1"
+    full_bytes, rem_bits = divmod(diff, 8)
+    mask = (0xFF << (8 - rem_bits)) & 0xFF
+    nonce_i = 0
+    while True:
+        nonce = str(nonce_i)
+        d = hashlib.sha256(f"{salt}:{nonce}:{client_nonce}".encode("utf-8")).digest()
+        if all(d[j] == 0 for j in range(full_bytes)) and (rem_bits == 0 or (d[full_bytes] & mask) == 0):
+            break
+        nonce_i += 1
+
+    def u16_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<H", len(b)) + b
+
+    proof_raw = b"FPOW\x01" + struct.pack("<iq", diff, ts_ms) + u16_str(salt) + u16_str(nonce) + u16_str(sig) + u16_str(client_nonce)
+    return base64.b64encode(proof_raw).decode("ascii")
 
 
 def free_tcp_port() -> int:
@@ -87,6 +355,22 @@ def http_req(
         out_headers[k.lower()] = v
     conn.close()
     return resp.status, out_headers, set_cookies, data
+
+
+def parse_cookie_jar(jar: dict[str, str], set_cookies: list[str]) -> None:
+    for sc in set_cookies:
+        pair = sc.split(";", 1)[0]
+        if "=" not in pair:
+            continue
+        k, v = pair.split("=", 1)
+        if "max-age=0" in sc.lower() or not v:
+            jar.pop(k, None)
+        else:
+            jar[k] = v
+
+
+def cookie_header(jar: dict[str, str]) -> str:
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
 
 
 def main() -> int:
@@ -152,14 +436,21 @@ def main() -> int:
         assert apply_out["applied"] is True and apply_out["tableCount"] == 154
 
         op_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "operator", "lyuao"], env=env, check=True, capture_output=True, text=True).stdout)
+        boot_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "admin-identity", "bootstrap", "lyuao"], env=env, check=True, capture_output=True, text=True).stdout)
+
         http_port = free_tcp_port()
-        origin = f"{'http'}://127.0.0.1:{http_port}"
+        origin = f"http://127.0.0.1:{http_port}"
         env["FSUSBLOG_PUBLIC_ORIGIN"] = origin
         env["FSUSBLOG_ADMIN_ORIGIN"] = origin
         env["FSUSBLOG_DATA_DIR"] = str(data_dir)
         env["FSUSBLOG_ARTICLE_READ_PROOF"] = "1"
         env["FSUSBLOG_SITE_TRAFFIC"] = "1"
         env["FSUSBLOG_SITE_TRAFFIC_COLLECT"] = "1"
+        env["FSUSBLOG_SITE_PERSISTENT_REFRESH"] = "1"
+        env["FSUSBLOG_READER_REGISTRATION"] = "1"
+        env["FSUSBLOG_PASSKEY_RP_ID"] = "127.0.0.1"
+        env["FSUSBLOG_ADMIN_RP_ID"] = "127.0.0.1"
+        env["FSUSBLOG_SITE_PAGES"] = "1"
 
         srv_proc = subprocess.Popen(
             [str(BIN_DIR / "fsusblog-server"), "--host", "127.0.0.1", "--port", str(http_port)],
@@ -170,19 +461,186 @@ def main() -> int:
         )
         assert "Listening on" in srv_proc.stdout.readline()
 
-        # 1. Operator Sign-In
-        st, _, cookies, raw = http_req(
+        base_mut = {"Content-Type": "application/octet-stream", "Origin": origin, "Sec-Fetch-Site": "same-origin"}
+
+        # 1. Fail-closed Security Gates:
+        # 1a) Missing Sec-Fetch-Site / cross-site POST rejected with 403
+        st, _, _, _ = http_req(
             http_port,
             "POST",
             "/api/v2/identity/sign-in.aeds",
             encode_aeds(32768, aeds_text(op_out["ticket"])),
-            {"Content-Type": "application/octet-stream", "Origin": origin},
+            {"Content-Type": "application/octet-stream", "Origin": origin, "Sec-Fetch-Site": "cross-site"},
         )
-        assert st == 200 and decode_aeds(raw)[0] == 32769
-        cookie_hdr = "; ".join(c.split(";", 1)[0] for c in cookies)
-        auth_hdrs = {"Content-Type": "application/octet-stream", "Origin": origin, "Cookie": cookie_hdr}
+        assert st == 403, f"Expected 403 on cross-site Sec-Fetch-Site, got {st}"
 
-        # 2. Create Category + 3 Tags (exercises coalesced snapshot rebuild + binary PG decode)
+        # 1b) SignIn NEVER mints admin_session (V2 fail-closed 401 passkey_required!)
+        st, _, _, _ = http_req(
+            http_port,
+            "POST",
+            "/api/v2/identity/sign-in.aeds",
+            encode_aeds(32768, aeds_text(op_out["ticket"])),
+            base_mut,
+        )
+        assert st == 401, f"SignIn must fail closed with 401 passkey_required, got {st}"
+
+        # 1c) Canonical Admin Origin Isolation (wrong Host -> 404 before auth)
+        st, _, _, _ = http_req(
+            http_port,
+            "GET",
+            "/api/v2/admin/identity/session.aeds",
+            headers={"Host": "evil.example:80"},
+        )
+        assert st == 404, f"Wrong host on admin surface must return 404, got {st}"
+
+        # 2. Real Administrator Passkey Bootstrap (ECDSA P-256 + CBOR + Ceremony Cookie)
+        admin_jar: dict[str, str] = {}
+        admin_key = SoftPasskey("127.0.0.1", origin)
+        st, _, sc, raw = http_req(
+            http_port,
+            "POST",
+            "/api/v2/admin/identity/bootstrap/begin.aeds",
+            b"",
+            {**base_mut, "X-Fsus-Admin-Bootstrap-Token": boot_out["bootstrapToken"]},
+        )
+        assert st == 200, f"AdminBootstrapBegin failed: {st}"
+        parse_cookie_jar(admin_jar, sc)
+        state_tok, rp_id, admin_uh, chall = decode_passkey_register_begin(raw)
+        assert rp_id == "127.0.0.1"
+
+        reg_frame = admin_key.make_registration(state_tok, chall, admin_uh)
+        st, _, sc, raw = http_req(
+            http_port,
+            "POST",
+            "/api/v2/admin/identity/bootstrap/complete.aeds",
+            reg_frame,
+            {**base_mut, "X-Fsus-Admin-Bootstrap-Token": boot_out["bootstrapToken"], "Cookie": cookie_header(admin_jar)},
+        )
+        assert st == 200 and decode_aeds(raw)[0] == 18, f"AdminBootstrapComplete failed: {st}"
+        parse_cookie_jar(admin_jar, sc)
+
+        # Verify AdminSession emits X-Fsus-Admin-Permission-Session & CSP includes wasm-unsafe-eval
+        st, hdrs, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
+        assert st == 200 and decode_aeds(raw)[0] == 32830
+        perm_sess = hdrs.get("x-fsus-admin-permission-session", "")
+        assert len(perm_sess) == 64, f"Missing/invalid X-Fsus-Admin-Permission-Session: {perm_sess!r}"
+        assert "'wasm-unsafe-eval'" in hdrs.get("content-security-policy", "")
+
+        # 3. Admin Sign-Out + Real Admin Passkey Login Assertion (with counter increment + ceremony cookie)
+        st, _, sc, _ = http_req(http_port, "POST", "/api/v2/admin/identity/sign-out.aeds", b"", {**base_mut, "Cookie": cookie_header(admin_jar)})
+        assert st == 200
+        parse_cookie_jar(admin_jar, sc)
+
+        st, _, sc, raw = http_req(http_port, "POST", "/api/v2/admin/identity/passkey/begin.aeds", b"", base_mut)
+        assert st == 200
+        parse_cookie_jar(admin_jar, sc)
+        l_state, l_rp, l_chall = decode_passkey_login_begin(raw)
+        assert l_rp == "127.0.0.1"
+        assert_frame = admin_key.make_assertion(l_state, l_chall, discoverable=True)
+        st, _, sc, raw = http_req(
+            http_port,
+            "POST",
+            "/api/v2/admin/identity/passkey/complete.aeds",
+            assert_frame,
+            {**base_mut, "Cookie": cookie_header(admin_jar)},
+        )
+        assert st == 200 and decode_aeds(raw)[0] == 18, f"AdminPasskeyComplete failed: {st}"
+        parse_cookie_jar(admin_jar, sc)
+        st, hdrs, _, _ = http_req(http_port, "GET", "/api/v2/admin/identity/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
+        assert st == 200
+        perm_sess = hdrs["x-fsus-admin-permission-session"]
+        auth_hdrs = {**base_mut, "Cookie": cookie_header(admin_jar), "X-Fsus-Admin-Permission-Session": perm_sess}
+
+        # 4. Admin Handle Rename with Real Passkey Step-Up Bound to Command Fingerprint
+        rename_cmd = encode_aeds(33079, aeds_text("lyuao") + aeds_text("lyuao_v3") + uuid.uuid4().bytes)
+        # Without step-up proof -> 428
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/admin/identity/handle/execute.aeds", rename_cmd, auth_hdrs)
+        assert st == 428, f"AdminHandleExecute without step-up proof must return 428, got {st}"
+        # Begin + Complete step-up
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/handle/step-up/begin.aeds", rename_cmd, auth_hdrs)
+        assert st == 200
+        su_state, _, su_chall = decode_passkey_login_begin(raw)
+        su_assert = admin_key.make_assertion(su_state, su_chall, discoverable=False)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/handle/step-up/complete.aeds", su_assert, auth_hdrs)
+        assert st == 200
+        su_proof = decode_mfa_challenge_result_proof(raw)
+        st, _, _, raw = http_req(
+            http_port, "POST", "/api/v2/admin/identity/handle/execute.aeds", rename_cmd, {**auth_hdrs, "X-Fsus-Mfa-Proof": su_proof}
+        )
+        assert st == 200 and decode_aeds(raw)[0] == 33080, f"AdminHandleExecute failed: {st}"
+
+        # 5. Reader Self-Registration (PoW + Real WebAuthn Passkey) + Persistent Refresh Rotation + Replay Detection
+        reader_jar: dict[str, str] = {}
+        reader_key = SoftPasskey("127.0.0.1", origin)
+        empty_ok = encode_aeds(240, struct.pack("<I", 1))
+        st, _, _, _ = http_req(http_port, "GET", "/api/v2/identity/reader-registration/status.aeds")
+        assert st == 200
+        st, _, sc, raw = http_req(http_port, "POST", "/api/v2/identity/reader-registration/pow.aeds", empty_ok, base_mut)
+        assert st == 200
+        parse_cookie_jar(reader_jar, sc)
+        pow_hdr = solve_pow_challenge(raw)
+        st, _, sc, raw = http_req(
+            http_port,
+            "POST",
+            "/api/v2/identity/reader-registration/begin.aeds",
+            empty_ok,
+            {**base_mut, "Cookie": cookie_header(reader_jar), "X-Fsus-Pow-Proof": pow_hdr},
+        )
+        assert st == 200, f"ReaderRegistrationBegin failed: {st}"
+        r_state, _, r_uh, r_chall = decode_passkey_register_begin(raw)
+        r_reg = reader_key.make_registration(r_state, r_chall, r_uh)
+        st, _, sc, raw = http_req(
+            http_port,
+            "POST",
+            "/api/v2/identity/reader-registration/complete.aeds",
+            r_reg,
+            {**base_mut, "Cookie": cookie_header(reader_jar)},
+        )
+        assert st == 200 and decode_aeds(raw)[0] == 240, f"ReaderRegistrationComplete failed: {st}"
+        parse_cookie_jar(reader_jar, sc)
+
+        # Reader Passkey Login with remember_me=True -> persistent refresh cookie + rotation!
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/auth/passkey/login/begin", b"", base_mut)
+        assert st == 200
+        rl_state, _, rl_chall = decode_passkey_login_begin(raw)
+        rl_assert = reader_key.make_assertion(rl_state, rl_chall, remember_me=True, discoverable=True)
+        st, rhdrs, sc, raw = http_req(http_port, "POST", "/api/binary/auth/passkey/login/complete", rl_assert, base_mut)
+        assert st == 200 and rhdrs.get("x-fsus-site-refresh") == "persistent"
+        reader_jar.clear()
+        parse_cookie_jar(reader_jar, sc)
+
+        st, _, _, _ = http_req(http_port, "GET", "/api/v2/identity/refresh/status.aeds", headers={"Cookie": cookie_header(reader_jar)})
+        assert st == 200
+        st, _, sc, _ = http_req(http_port, "POST", "/api/v2/identity/refresh/rotate.aeds", b"", {**base_mut, "Cookie": cookie_header(reader_jar)})
+        assert st == 200, f"SiteRefreshRotate failed: {st}"
+        parse_cookie_jar(reader_jar, sc)
+
+        # SitePasskeyManagement & AdminReaderAccounts
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/identity/passkeys/manage.aeds", headers={"Cookie": cookie_header(reader_jar)})
+        assert st == 200 and decode_aeds(raw)[0] == 33055
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/readers.aeds", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 33072
+
+        # 6. Subscription Enroll & Fail-Closed SubscriptionCancel (rejects missing/invalid proof)
+        sub_frame = encode_aeds(32890, aeds_text("reader@example.com") + struct.pack("<i", 2))
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/subscription/enroll.aeds", sub_frame, base_mut)
+        assert st == 200
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/subscription/cancel.aeds", sub_frame, base_mut)
+        assert st in (400, 401), f"SubscriptionCancel without proof must fail closed, got {st}"
+        st, _, _, _ = http_req(
+            http_port, "POST", "/api/v2/subscription/cancel.aeds", sub_frame, {**base_mut, "X-Fsus-Subscription-Proof": "0" * 64}
+        )
+        assert st == 200, f"SubscriptionCancel anti-enumeration response expected 200, got {st}"
+        still_en = subprocess.run(
+            [str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "fsus_app", "-d", "fsusblog_v3", "-tAc", "SELECT COUNT(*) FROM public.site_subscription WHERE enabled"],
+            env={**pg_env, "PGPASSWORD": "Scram#V3!Secret99"},
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert still_en == "1", f"Forged proof must NOT cancel active subscription (got enabled count={still_en})"
+
+        # 7. Create Category + 3 Tags (exercises coalesced snapshot rebuild + binary PG decode)
         cat_pay = uuid.uuid4().bytes + aeds_text("系统内核") + aeds_text("底层性能优化")
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/taxonomy/categories/create.aeds", encode_aeds(33058, cat_pay), auth_hdrs)
         assert st == 200 and decode_aeds(raw)[0] == 33059
@@ -195,7 +653,7 @@ def main() -> int:
             assert st == 200 and decode_aeds(raw)[0] == 32945
             tag_ids.append(struct.unpack_from("<i", decode_aeds(raw)[1], 0)[0])
 
-        # 3. Save Draft + Batch unnest() TaxonomyAssignment + Publish Article #1
+        # 8. Save Draft + Batch unnest() TaxonomyAssignment + Publish Article #1
         art_title = "FsusBlogV3 纯标准库 C++23 模块化特殊化引擎"
         art_body = (
             "## 架构下探\n\n"
@@ -215,14 +673,20 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, pub_pay), auth_hdrs)
         assert st == 200
 
-        # 4. ArticleDetail raw + Precompressed Gzip Negotiation bit-exact parity
-        st, hdrs, _, raw_det = http_req(http_port, "GET", f"/api/binary/article/{art_id}.aeds")
+        # 9. Feeds / Sitemap / Robots / V2 HTML routes + ArticleDetail Gzip
+        for p in ("/feed/rss.xml", "/feed/atom.xml", "/feed/feed.json", "/sitemap.xml", "/robots.txt", "/about", "/admin"):
+            st, _, _, body = http_req(http_port, "GET", p)
+            assert st == 200 and len(body) > 0, f"Public/Feed route {p} failed: {st}"
+            if p == "/feed/rss.xml":
+                assert f"/article/{art_id}".encode() in body
+
+        st, _, _, raw_det = http_req(http_port, "GET", f"/api/binary/article/{art_id}.aeds")
         assert st == 200 and decode_aeds(raw_det)[0] == 2
         st, gz_hdrs, _, gz_det = http_req(http_port, "GET", f"/api/binary/article/{art_id}.aeds", headers={"Accept-Encoding": "gzip"})
         assert st == 200 and gz_hdrs.get("content-encoding") == "gzip" and "accept-encoding" in gz_hdrs.get("vary", "").lower()
-        assert gzip.decompress(gz_det) == raw_det, "Precompressed Gzip ArticleDetail must decompress bit-exact!"
+        assert gzip.decompress(gz_det) == raw_det
 
-        # 5. Record FSPK v4 ETag #1, then publish Article #2 (triggers LSM incremental rebuild + FSPT v4 delta!)
+        # 10. Search Corpus LSM Incremental Rebuild + Pre-encoded Projections
         st, corp1_hdrs, _, corp1 = http_req(http_port, "GET", "/api/v2/public/search-corpus")
         assert st == 200 and "etag" in corp1_hdrs and len(corp1) > 64
         etag1 = corp1_hdrs["etag"]
@@ -241,13 +705,11 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, pub2), auth_hdrs)
         assert st == 200
 
-        # Verify updated search corpus + 304 Not Modified + FSPT v4 header support
-        st, corp2_hdrs, _, corp2 = http_req(http_port, "GET", "/api/v2/public/search-corpus")
+        st, corp2_hdrs, _, _ = http_req(http_port, "GET", "/api/v2/public/search-corpus")
         assert st == 200 and corp2_hdrs["etag"] != etag1
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/public/search-corpus", headers={"If-None-Match": corp2_hdrs["etag"]})
         assert st == 304
 
-        # 6. Pre-encoded Zero-Copy Projections: Home10, Archive10, Hot(5 & 10), RelatedReading, Categories, Tags, SearchV2
         for path, expected_ftype in [
             ("/api/binary/article/list/home/1/10.aeds", 1),
             ("/api/binary/article/list/archive/1/10.aeds", 1),
@@ -264,7 +726,7 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "GET", f"/api/v2/public/search.aeds?q={q_enc}")
         assert st == 200 and decode_aeds(raw)[0] == 33081
 
-        # 7. Anti-N+1 CommentRoots Batched Window-Function Query (3 roots + 4 replies on root #1 -> caps at 3 + has_more)
+        # 11. Anti-N+1 CommentRoots Batched Window-Function Query
         seed_sql = f"""
         INSERT INTO public.comment
           (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted,
@@ -287,21 +749,19 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art_id}")
         assert st == 200
         ctype, cpay = decode_aeds(raw)
-        assert ctype == 208 and b"Root comment 1" in cpay and b"Reply 1" in cpay and b"Reply 3" in cpay and b"Reply 4" not in cpay, \
-            f"Anti-N+1 batched CommentRoots must return top 3 replies and cap 4th with has_more_children (got ftype={ctype})"
+        assert ctype == 208 and b"Root comment 1" in cpay and b"Reply 1" in cpay and b"Reply 3" in cpay and b"Reply 4" not in cpay
 
-        # 8. Private Media Upload
+        # 12. Private Media Upload + 32-Request Burst + Instant Session Revocation
         png_bytes = make_tiny_png()
         st, _, _, raw = http_req(
             http_port,
             "POST",
             "/api/v2/media/upload.aeds?name=cover.png",
             png_bytes,
-            {"Content-Type": "image/png", "Origin": origin, "Cookie": cookie_hdr, "X-Fsus-Client-Mutation-Id": str(uuid.uuid4())},
+            {"Content-Type": "image/png", "Origin": origin, "Sec-Fetch-Site": "same-origin", "Cookie": cookie_header(admin_jar), "X-Fsus-Client-Mutation-Id": str(uuid.uuid4())},
         )
         assert st == 200 and decode_aeds(raw)[0] == 32795
 
-        # 9. Concurrent 32-Request Burst across Reactor Fast-Path & Search Cache
         def burst_worker(i: int) -> None:
             p = f"/api/binary/article/{art_id}.aeds" if (i % 3 == 0) else (
                 "/api/binary/article/hot/10.aeds" if (i % 3 == 1) else f"/api/v2/public/search.aeds?q={q_enc}"
@@ -314,17 +774,14 @@ def main() -> int:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(burst_worker, range(32)))
 
-        # 10. SessionProjection Cache Hit + Instantaneous Revocation on Sign-Out
-        st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_hdr})
+        st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 200
-        st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_hdr})
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/admin/identity/sign-out.aeds", b"", {**base_mut, "Cookie": cookie_header(admin_jar)})
         assert st == 200
-        st, _, _, _ = http_req(http_port, "POST", "/api/v2/admin/identity/sign-out.aeds", b"", {"Origin": origin, "Cookie": cookie_hdr})
-        assert st == 200
-        st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_hdr})
-        assert st == 401, f"Revoked session must fail immediately (no stale cache window), got {st}"
+        st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
+        assert st == 401, f"Revoked session must fail immediately, got {st}"
 
-        print("PostgreSQL 18 + HTTP/1.1 + AEDS v2 Full E2E (Gzip, unnest, LSM, CommentRoots Anti-N+1, 32x Burst, Session Eviction) PASSED!")
+        print("PostgreSQL 18 + HTTP/1.1 + AEDS v2 + WebAuthn P-256 + Phase 1 Security/Identity Full E2E PASSED!")
         return 0
     finally:
         if srv_proc is not None and srv_proc.poll() is None:

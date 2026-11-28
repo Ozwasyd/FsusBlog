@@ -272,26 +272,47 @@ SiteCapabilities SiteCapabilities::from_environment() {
     caps.data_dir = sys::getenv_opt("FSUSBLOG_DATA_DIR").value_or("data");
     caps.private_media_root = sys::getenv_opt("FSUSBLOG_PRIVATE_MEDIA_ROOT").value_or(caps.data_dir + "/private-media");
     caps.public_media_root = sys::getenv_opt("FSUSBLOG_PUBLIC_MEDIA_ROOT").value_or(caps.data_dir + "/public-media");
-    caps.site_pages_dir = sys::getenv_opt("FSUSBLOG_SITE_PAGES_DIR").value_or("");
+    caps.site_pages_dir = sys::getenv_opt("FSUSBLOG_SITE_PAGES")
+        .value_or(sys::getenv_opt("FSUSBLOG_SITE_PAGES_DIR").value_or(""));
     caps.appearance_root = sys::getenv_opt("FSUSBLOG_APPEARANCE_ROOT").value_or("");
+    caps.traffic_regions_path = sys::getenv_opt("FSUSBLOG_SITE_TRAFFIC_REGIONS").value_or("");
     caps.web_dist_dir = sys::getenv_opt("FSUSBLOG_WEB_DIST_DIR").value_or("");
     caps.node_id = sys::getenv_opt("FSUSBLOG_NODE_ID").value_or("primary-0");
 
     caps.trust_loopback_proxy = parse_env_bool("FSUSBLOG_TRUST_LOOPBACK_PROXY", false);
     caps.reader_registration = parse_env_bool("FSUSBLOG_READER_REGISTRATION", true);
-    caps.site_persistent_refresh = parse_env_bool("FSUSBLOG_SITE_REFRESH", true);
+    caps.site_persistent_refresh = sys::getenv_opt("FSUSBLOG_SITE_PERSISTENT_REFRESH").has_value()
+        ? parse_env_bool("FSUSBLOG_SITE_PERSISTENT_REFRESH", true)
+        : parse_env_bool("FSUSBLOG_SITE_REFRESH", true);
     caps.local_search_corpus = parse_env_bool("FSUSBLOG_LOCAL_SEARCH_CORPUS", true);
     caps.wide_search_corpus = parse_env_bool("FSUSBLOG_WIDE_SEARCH_CORPUS", true);
     caps.public_hot_articles = parse_env_bool("FSUSBLOG_PUBLIC_HOT_ARTICLES", true);
     caps.article_read_proof = parse_env_bool("FSUSBLOG_ARTICLE_READ_PROOF", true);
     caps.site_traffic = parse_env_bool("FSUSBLOG_SITE_TRAFFIC", true);
     caps.site_traffic_collect = parse_env_bool("FSUSBLOG_SITE_TRAFFIC_COLLECT", false);
-    caps.public_comment_submissions = parse_env_bool("FSUSBLOG_PUBLIC_COMMENTS", true);
-    caps.signed_in_comment_replies = parse_env_bool("FSUSBLOG_COMMENT_REPLIES", true);
+    caps.public_comment_submissions = sys::getenv_opt("FSUSBLOG_PUBLIC_COMMENT_SUBMISSIONS").has_value()
+        ? parse_env_bool("FSUSBLOG_PUBLIC_COMMENT_SUBMISSIONS", true)
+        : parse_env_bool("FSUSBLOG_PUBLIC_COMMENTS", true);
+    caps.signed_in_comment_replies = sys::getenv_opt("FSUSBLOG_SIGNED_IN_COMMENT_REPLIES").has_value()
+        ? parse_env_bool("FSUSBLOG_SIGNED_IN_COMMENT_REPLIES", true)
+        : parse_env_bool("FSUSBLOG_COMMENT_REPLIES", true);
     caps.private_inbox_writes = parse_env_bool("FSUSBLOG_PRIVATE_INBOX_WRITES", true);
     caps.document_export_tasks = parse_env_bool("FSUSBLOG_DOCUMENT_EXPORTS", true);
     caps.private_media_resumable = parse_env_bool("FSUSBLOG_PRIVATE_MEDIA_RESUMABLE", true);
     caps.appearance_activation = !caps.appearance_root.empty();
+
+    caps.pdf_tool_root = sys::getenv_opt("FSUSBLOG_PDF_TOOL_ROOT").value_or("");
+    caps.pdf_tool_sha256 = sys::getenv_opt("FSUSBLOG_PDF_TOOL_SHA256").value_or("");
+    caps.platform_plugin_root = sys::getenv_opt("FSUSBLOG_PLATFORM_PLUGIN_ROOT").value_or("");
+    caps.platform_plugin_linux = parse_env_bool("FSUSBLOG_PLATFORM_PLUGIN_LINUX", false);
+    caps.platform_plugin_linux_sha256 = sys::getenv_opt("FSUSBLOG_PLATFORM_PLUGIN_LINUX_SHA256").value_or("");
+    caps.author_plugin_preview_id = sys::getenv_opt("FSUSBLOG_AUTHOR_PLUGIN_PREVIEW_ID").value_or("");
+
+    caps.native_v2_public_head_anchor = sys::getenv_opt("FSUSBLOG_SIGNING_HEAD_ANCHOR").value_or("");
+    caps.checkpoint_archive_path = sys::getenv_opt("FSUSBLOG_CHECKPOINT_ARCHIVE_PATH").value_or("");
+    caps.checkpoint_archive_sha256 = sys::getenv_opt("FSUSBLOG_CHECKPOINT_ARCHIVE_SHA256").value_or("");
+    caps.checkpoint_current_anchor = sys::getenv_opt("FSUSBLOG_CHECKPOINT_CURRENT_ANCHOR").value_or("");
+    caps.checkpoint_archive_enabled = !caps.checkpoint_archive_path.empty();
 
     if (auto sm = sys::getenv_opt("FSUSBLOG_PUBLIC_SEARCH_MODE"); sm && !sm->empty()) {
         if (*sm == "server") caps.public_search_mode = PublicSearchMode::Server;
@@ -933,7 +954,7 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
         }
     }
 
-    static constexpr std::array<std::string_view, 5> kKnownSlugs = {"about", "friends", "links", "privacy", "terms"};
+    static constexpr std::array<std::string_view, 4> kKnownSlugs = {"about", "privacy", "guidelines", "copyright"};
     for (auto slug : kKnownSlugs) {
         std::string s_slug(slug);
         if (auto it = db_pages.find(s_slug); it != db_pages.end()) {
@@ -950,24 +971,24 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
         }
     }
 
-    const std::size_t feed_limit = std::min<std::size_t>(20, snap->articles.size());
+    const std::size_t feed_limit = std::min<std::size_t>(50, snap->articles.size());
     const std::int64_t latest_ms = snap->articles.empty() ? unix_ms_now() : snap->articles[0].published_at_ms;
 
     {
         std::string rss = std::format(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-            "<rss version=\"2.0\"><channel><title>{}</title><link>{}</link>"
-            "<description>{}</description><lastBuildDate>{}</lastBuildDate>",
+            "<rss version=\"2.0\"><channel><title>{}</title><link>{}/</link>"
+            "<description>{}</description><language>zh-CN</language><lastBuildDate>{}</lastBuildDate>",
             xml_escape(snap->seo.title), xml_escape(base),
             xml_escape(snap->seo.description), format_rfc2822(latest_ms));
         for (std::size_t i = 0; i < feed_limit; ++i) {
             const auto& a = snap->articles[i];
             rss += std::format(
-                "<item><title>{}</title><link>{}/articles/{}</link>"
-                "<guid isPermaLink=\"true\">{}/articles/{}</guid>"
+                "<item><title>{}</title><link>{}/article/{}</link>"
+                "<guid isPermaLink=\"true\">{}/article/{}</guid>"
                 "<pubDate>{}</pubDate><description>{}</description></item>",
                 xml_escape(a.title), xml_escape(base), a.id,
-                xml_escape(base), a.id, format_rfc2822(a.published_at_ms), xml_escape(a.summary));
+                xml_escape(base), a.id, format_rfc2822(a.published_at_ms), xml_escape(a.summary.empty() ? a.title : a.summary));
         }
         rss += "</channel></rss>\n";
         snap->preencoded_rss = make_precompressed(str_to_bytes(rss));
@@ -979,16 +1000,17 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
         std::string atom = std::format(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             "<feed xmlns=\"{}\"><title>{}</title>"
-            "<id>{}/</id><link href=\"{}/\"/><updated>{}</updated>",
-            atom_ns, xml_escape(snap->seo.title), xml_escape(base), xml_escape(base), format_rfc3339(latest_ms));
+            "<id>{}/</id><link href=\"{}/\" rel=\"alternate\"/><link href=\"{}/feed/atom.xml\" rel=\"self\"/><updated>{}</updated>",
+            atom_ns, xml_escape(snap->seo.title), xml_escape(base), xml_escape(base), xml_escape(base), format_rfc3339(latest_ms));
         for (std::size_t i = 0; i < feed_limit; ++i) {
             const auto& a = snap->articles[i];
             atom += std::format(
-                "<entry><title>{}</title><id>{}/articles/{}</id>"
-                "<link href=\"{}/articles/{}\"/><updated>{}</updated>"
-                "<summary>{}</summary></entry>",
+                "<entry><title>{}</title><id>{}/article/{}</id>"
+                "<link href=\"{}/article/{}\" rel=\"alternate\"/><published>{}</published><updated>{}</updated>"
+                "<summary type=\"text\">{}</summary></entry>",
                 xml_escape(a.title), xml_escape(base), a.id,
-                xml_escape(base), a.id, format_rfc3339(a.updated_at_ms), xml_escape(a.summary));
+                xml_escape(base), a.id, format_rfc3339(a.published_at_ms), format_rfc3339(a.updated_at_ms),
+                xml_escape(a.summary.empty() ? a.title : a.summary));
         }
         atom += "</feed>\n";
         snap->preencoded_atom = make_precompressed(str_to_bytes(atom));
@@ -1000,19 +1022,20 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
         for (std::size_t i = 0; i < feed_limit; ++i) {
             const auto& a = snap->articles[i];
             json::Object entry;
-            entry.emplace_back("id", std::format("{}/articles/{}", base, a.id));
-            entry.emplace_back("url", std::format("{}/articles/{}", base, a.id));
+            entry.emplace_back("id", std::to_string(a.id));
+            entry.emplace_back("url", std::format("{}/article/{}", base, a.id));
             entry.emplace_back("title", a.title);
-            entry.emplace_back("summary", a.summary);
-            entry.emplace_back("content_html", a.body_html);
+            entry.emplace_back("summary", a.summary.empty() ? a.title : a.summary);
+            entry.emplace_back("content_text", a.summary.empty() ? a.title : a.summary);
             entry.emplace_back("date_published", format_rfc3339(a.published_at_ms));
+            entry.emplace_back("date_modified", format_rfc3339(a.updated_at_ms));
             items.emplace_back(std::move(entry));
         }
         json::Object feed;
         feed.emplace_back("version", std::format("{}://{}", "https", "jsonfeed.org/version/1.1"));
         feed.emplace_back("title", snap->seo.title);
         feed.emplace_back("home_page_url", base + "/");
-        feed.emplace_back("feed_url", base + "/feed.json");
+        feed.emplace_back("feed_url", base + "/feed/feed.json");
         feed.emplace_back("description", snap->seo.description);
         feed.emplace_back("items", std::move(items));
         snap->preencoded_feed_json_blob = make_precompressed(str_to_bytes(json::stringify(json::Value(std::move(feed)))));
@@ -1021,23 +1044,61 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
 
     {
         const std::string sm_ns = std::format("{}://{}", "http", "www.sitemaps.org/schemas/sitemap/0.9");
-        std::string sm;
-        sm.reserve(256 + snap->articles.size() * 96);
-        sm += std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"{}\">", sm_ns);
         std::string esc_base = xml_escape(base);
-        sm += "<url><loc>"; sm += esc_base; sm += "/</loc></url>";
-        for (const auto& a : snap->articles) {
-            sm += "<url><loc>"; sm += esc_base; sm += "/articles/";
-            sm += std::to_string(a.id);
-            sm += "</loc><lastmod>"; sm += format_rfc3339(a.updated_at_ms); sm += "</lastmod></url>";
+        struct SmLoc { std::string path; std::int64_t mod_ms; };
+        std::vector<SmLoc> locs;
+        locs.reserve(snap->articles.size() + snap->categories.size() + snap->tags.size() + 8);
+        locs.push_back({"/", latest_ms});
+        locs.push_back({"/archive", latest_ms});
+        for (const auto& [slug, _] : snap->preencoded_site_pages_aeds) {
+            locs.push_back({"/" + slug, 0});
         }
-        sm += "</urlset>\n";
-        snap->preencoded_sitemap = make_precompressed(str_to_bytes(sm));
-        snap->preencoded_sitemap_xml = snap->preencoded_sitemap.raw;
+        for (const auto& a : snap->articles) {
+            locs.push_back({std::format("/article/{}", a.id), std::max(a.updated_at_ms, a.published_at_ms)});
+        }
+        for (const auto& c : snap->categories) {
+            locs.push_back({std::format("/category/{}", c.id), latest_ms});
+        }
+        for (const auto& t : snap->tags) {
+            locs.push_back({std::format("/tag/{}", t.id), latest_ms});
+        }
+
+        auto build_urlset = [&](std::span<const SmLoc> slice) {
+            std::string sm;
+            sm.reserve(128 + slice.size() * 96);
+            sm += std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"{}\">", sm_ns);
+            for (const auto& loc : slice) {
+                sm += "<url><loc>"; sm += esc_base; sm += loc.path; sm += "</loc>";
+                if (loc.mod_ms > 0) {
+                    sm += "<lastmod>"; sm += format_rfc3339(loc.mod_ms).substr(0, 10); sm += "</lastmod>";
+                }
+                sm += "</url>";
+            }
+            sm += "</urlset>\n";
+            return make_precompressed(str_to_bytes(sm));
+        };
+
+        constexpr std::size_t kSitemapPageSize = 45000;
+        if (locs.size() <= kSitemapPageSize) {
+            snap->preencoded_sitemap = build_urlset(locs);
+            snap->preencoded_sitemap_xml = snap->preencoded_sitemap.raw;
+        } else {
+            std::string idx_xml = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"{}\">", sm_ns);
+            for (std::size_t off = 0, pno = 1; off < locs.size(); off += kSitemapPageSize, ++pno) {
+                std::size_t cnt = std::min(kSitemapPageSize, locs.size() - off);
+                snap->preencoded_sitemap_pages.push_back(build_urlset(std::span<const SmLoc>(locs.data() + off, cnt)));
+                idx_xml += std::format("<sitemap><loc>{}/sitemap/{}.xml</loc></sitemap>", esc_base, pno);
+            }
+            idx_xml += "</sitemapindex>\n";
+            snap->preencoded_sitemap = make_precompressed(str_to_bytes(idx_xml));
+            snap->preencoded_sitemap_xml = snap->preencoded_sitemap.raw;
+        }
     }
 
     snap->preencoded_robots_txt = str_to_bytes(std::format(
-        "User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: {}/sitemap.xml\n", base));
+        "User-agent: *\nAllow: /\nAllow: /feed/\nAllow: /sitemap.xml\nAllow: /robots.txt\n"
+        "Disallow: /login\nDisallow: /register\nDisallow: /recover\nDisallow: /user\nDisallow: /admin\nDisallow: /api/\n"
+        "Disallow: /search/index.bin\nDisallow: /search/patches/\nSitemap: {}/sitemap.xml\n", base));
 
     {
         json::Object mf;
@@ -1344,18 +1405,204 @@ AuthenticatedActor ServerRuntimeContext::require_reader(
     throw BusinessError(Rejection::Unauthorized, "Authentication required.");
 }
 
+std::string ServerRuntimeContext::admin_permission_binding(std::span<const std::uint8_t, 32> session_digest) noexcept {
+    static constexpr std::string_view kDomain = "FsusBlog v2 administrator permission session";
+    crypto::Sha256 sha;
+    sha.update(kDomain);
+    sha.update(session_digest);
+    return to_lower_hex(sha.finalize());
+}
+
+std::string_view ServerRuntimeContext::admin_step_up_table(AdminStepUpAction action) {
+    switch (action) {
+        case AdminStepUpAction::ModerateComment: return "public.admin_step_up";
+        case AdminStepUpAction::PublishSitePage: return "public.admin_site_page_step_up";
+        case AdminStepUpAction::PublishArticleRollback:
+        case AdminStepUpAction::DraftArticleRollback:
+        case AdminStepUpAction::ArticleArchive:
+        case AdminStepUpAction::RestoreDeletedPublication:
+            return "public.admin_article_rollback_step_up";
+        case AdminStepUpAction::ActivateAppearance: return "public.admin_appearance_step_up";
+        case AdminStepUpAction::ReviewCommentAppeal: return "public.comment_appeal_admin_step_up";
+        case AdminStepUpAction::ModerateCommentBatch: return "public.admin_comment_batch_step_up";
+        case AdminStepUpAction::ActivateRootCommentPow: return "public.admin_root_comment_pow_step_up";
+        case AdminStepUpAction::RestoreArticleTrash: return "public.admin_article_trash_step_up";
+        case AdminStepUpAction::ChangeReaderStatus: return "public.admin_reader_governance_step_up";
+        case AdminStepUpAction::UpdateSiteConfig: return "public.admin_site_config_step_up";
+        case AdminStepUpAction::RenameAdminHandle: return "public.admin_handle_step_up";
+    }
+    throw BusinessError(Rejection::Invalid, "Unsupported administrator step-up action.");
+}
+
+std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
+    pg::PgConnection& db,
+    const AuthenticatedActor& admin,
+    AdminStepUpAction action,
+    std::span<const std::uint8_t, 32> body_digest) const {
+    if (!capabilities.admin_rp_id || !capabilities.admin_origin) {
+        throw BusinessError(Rejection::NotFound, "Administrator Passkey verification is not configured.");
+    }
+    std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
+    auto crow = db.scalar("SELECT credential_id FROM public.admin_passkey_credential WHERE principal_id = $1", p);
+    if (!crow || crow->is_null) {
+        throw BusinessError(Rejection::Unauthorized, "Administrator Passkey credential is required for step-up.");
+    }
+    auto cred_id = crow->as_bytes();
+    auto challenge = crypto::random_bytes(32);
+    auto tok_raw = crypto::random_bytes(32);
+    std::string state_tok = base64url_encode(tok_raw);
+    auto tok_dig = crypto::Sha256::hash(tok_raw);
+
+    json::Object opts;
+    opts.emplace_back("challenge", base64url_encode(challenge));
+    opts.emplace_back("rpId", *capabilities.admin_rp_id);
+    std::string opts_json = json::stringify(json::Value(std::move(opts)));
+
+    std::string sql = std::format(
+        "INSERT INTO {} (digest, principal_id, session_digest, generation, action, body_digest, options, expires_at, kind) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, pg_catalog.clock_timestamp() + interval '120 seconds', 1) "
+        "ON CONFLICT (session_digest, kind) DO UPDATE SET "
+        "digest = EXCLUDED.digest, action = EXCLUDED.action, body_digest = EXCLUDED.body_digest, "
+        "options = EXCLUDED.options, expires_at = EXCLUDED.expires_at",
+        admin_step_up_table(action));
+    std::array<pg::PgParam, 7> ins = {
+        pg::PgParam::bytea(tok_dig),
+        pg::PgParam::uuid(admin.uuid),
+        pg::PgParam::bytea(admin.token_sha256),
+        pg::PgParam::i64(admin.generation),
+        pg::PgParam::i32(static_cast<std::int32_t>(action)),
+        pg::PgParam::bytea(body_digest),
+        pg::PgParam::text(opts_json),
+    };
+    db.execute(sql, ins);
+
+    std::array<std::vector<std::uint8_t>, 1> allowed = {std::move(cred_id)};
+    return contracts::encode_passkey_login_begin_frame(state_tok, 60000, *capabilities.admin_rp_id, challenge, allowed);
+}
+
+std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
+    pg::PgConnection& db,
+    const AuthenticatedActor& admin,
+    AdminStepUpAction action,
+    const contracts::PasskeyLoginCompleteInput& assertion) const {
+    if (!capabilities.admin_rp_id || !capabilities.admin_origin) {
+        throw BusinessError(Rejection::NotFound, "Administrator Passkey verification is not configured.");
+    }
+    if (assertion.remember_me) {
+        throw BusinessError(Rejection::Unauthorized, "Administrator step-up does not allow persistent login.");
+    }
+    auto state_raw = base64url_decode(assertion.state_token);
+    if (!state_raw || state_raw->size() != 32) {
+        throw BusinessError(Rejection::Unauthorized, "Administrator step-up challenge is invalid.");
+    }
+    auto state_dig = crypto::Sha256::hash(*state_raw);
+
+    std::string del_sql = std::format(
+        "DELETE FROM {} WHERE digest = $1 AND principal_id = $2 AND session_digest = $3 "
+        "AND generation = $4 AND kind = 1 AND action = $5 AND expires_at > pg_catalog.clock_timestamp() "
+        "RETURNING options, body_digest",
+        admin_step_up_table(action));
+    std::array<pg::PgParam, 5> dp = {
+        pg::PgParam::bytea(state_dig),
+        pg::PgParam::uuid(admin.uuid),
+        pg::PgParam::bytea(admin.token_sha256),
+        pg::PgParam::i64(admin.generation),
+        pg::PgParam::i32(static_cast<std::int32_t>(action)),
+    };
+    auto ch_rows = db.query(del_sql, dp);
+    if (ch_rows.empty()) {
+        throw BusinessError(Rejection::Unauthorized, "Administrator step-up challenge expired or mismatched.");
+    }
+    auto opts_val = json::parse(ch_rows[0][0].as_str());
+    auto ch_b64 = opts_val ? opts_val->find("challenge") : nullptr;
+    auto expected_challenge = ch_b64 ? base64url_decode(ch_b64->as_str()) : std::nullopt;
+    auto body_digest = ch_rows[0][1].as_bytes();
+    if (!expected_challenge || body_digest.size() != 32) {
+        throw BusinessError(Rejection::Unauthorized, "Corrupt administrator step-up challenge.");
+    }
+
+    std::array<pg::PgParam, 2> cp = {pg::PgParam::bytea(assertion.raw_id), pg::PgParam::uuid(admin.uuid)};
+    auto cred_rows = db.query(
+        "SELECT public_key, sign_count FROM public.admin_passkey_credential "
+        "WHERE credential_id = $1 AND principal_id = $2 FOR UPDATE",
+        cp);
+    if (cred_rows.empty()) {
+        throw BusinessError(Rejection::Unauthorized, "Administrator Passkey credential mismatch.");
+    }
+    auto ver = crypto::verify_webauthn_assertion(
+        *capabilities.admin_rp_id,
+        *capabilities.admin_origin,
+        *expected_challenge,
+        cred_rows[0][0].as_bytes(),
+        static_cast<std::uint32_t>(cred_rows[0][1].as_i64()),
+        assertion.authenticator_data,
+        assertion.client_data_json,
+        assertion.signature,
+        true);
+    if (!ver) {
+        throw BusinessError(Rejection::Unauthorized, "Administrator Passkey step-up assertion failed.");
+    }
+    std::array<pg::PgParam, 3> up = {
+        pg::PgParam::i64(ver->sign_count),
+        pg::PgParam::boolean(ver->backup_state),
+        pg::PgParam::bytea(assertion.raw_id),
+    };
+    db.execute("UPDATE public.admin_passkey_credential SET sign_count = $1, backed_up = $2 WHERE credential_id = $3", up);
+
+    auto proof_raw = crypto::random_bytes(32);
+    std::string proof_tok = base64url_encode(proof_raw);
+    auto proof_dig = crypto::Sha256::hash(proof_raw);
+    std::string ins_sql = std::format(
+        "INSERT INTO {} (digest, principal_id, session_digest, generation, action, body_digest, options, expires_at, kind) "
+        "VALUES ($1, $2, $3, $4, $5, $6, NULL, pg_catalog.clock_timestamp() + interval '45 seconds', 2) "
+        "ON CONFLICT (session_digest, kind) DO UPDATE SET "
+        "digest = EXCLUDED.digest, action = EXCLUDED.action, body_digest = EXCLUDED.body_digest, "
+        "options = NULL, expires_at = EXCLUDED.expires_at",
+        admin_step_up_table(action));
+    std::array<pg::PgParam, 6> ip = {
+        pg::PgParam::bytea(proof_dig),
+        pg::PgParam::uuid(admin.uuid),
+        pg::PgParam::bytea(admin.token_sha256),
+        pg::PgParam::i64(admin.generation),
+        pg::PgParam::i32(static_cast<std::int32_t>(action)),
+        pg::PgParam::bytea(body_digest),
+    };
+    db.execute(ins_sql, ip);
+    return contracts::encode_mfa_challenge_result_frame(true, "admin-sensitive", proof_tok);
+}
+
+bool ServerRuntimeContext::consume_admin_step_up_proof(
+    pg::PgConnection& db,
+    const AuthenticatedActor& admin,
+    AdminStepUpAction action,
+    std::optional<std::string_view> proof_header,
+    std::span<const std::uint8_t, 32> body_digest) const {
+    if (!proof_header || proof_header->empty()) return false;
+    auto raw = base64url_decode(*proof_header);
+    if (!raw || raw->size() != 32) return false;
+    auto proof_dig = crypto::Sha256::hash(*raw);
+    std::string sql = std::format(
+        "DELETE FROM {} WHERE digest = $1 AND principal_id = $2 AND session_digest = $3 "
+        "AND generation = $4 AND kind = 2 AND action = $5 AND body_digest = $6 "
+        "AND expires_at > pg_catalog.clock_timestamp()",
+        admin_step_up_table(action));
+    std::array<pg::PgParam, 6> p = {
+        pg::PgParam::bytea(proof_dig),
+        pg::PgParam::uuid(admin.uuid),
+        pg::PgParam::bytea(admin.token_sha256),
+        pg::PgParam::i64(admin.generation),
+        pg::PgParam::i32(static_cast<std::int32_t>(action)),
+        pg::PgParam::bytea(body_digest),
+    };
+    return db.execute(sql, p) == 1;
+}
+
 AuthenticatedActor ServerRuntimeContext::require_admin(
     pg::PgConnection& db,
     const http::Request& req,
     bool require_permission_header) const {
     if (!capabilities.admin_enabled) {
         throw BusinessError(Rejection::NotFound, "Not found.");
-    }
-    if (require_permission_header) {
-        auto perm = req.header(wire::headers::AdminPermissionSession);
-        if (!perm || *perm != "1") {
-            throw BusinessError(Rejection::Forbidden, "Missing administrator permission session header.");
-        }
     }
 
     std::string cookie_name = capabilities.author_cookie_name();
@@ -1371,6 +1618,17 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
         digest = crypto::Sha256::hash(*b64_bytes);
     } else {
         digest = crypto::Sha256::hash(*tok);
+    }
+
+    const std::string expected_perm = admin_permission_binding(digest);
+    if (require_permission_header) {
+        auto perm = req.header(wire::headers::AdminPermissionSession);
+        if (!perm || perm->size() != expected_perm.size() ||
+            !crypto::fixed_time_equals(
+                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(perm->data()), perm->size()),
+                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(expected_perm.data()), expected_perm.size()))) {
+            throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
+        }
     }
 
     // High-privilege step-up/permission mutations always verify live against DB (fail-closed invariant);
@@ -1407,6 +1665,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     actor.is_admin = true;
     actor.token_sha256 = digest;
     actor.session_id_hex = to_lower_hex(digest);
+    actor.permission_session = expected_perm;
     if (session_cache) session_cache->store_positive(digest, actor, 5000);
     return actor;
 }

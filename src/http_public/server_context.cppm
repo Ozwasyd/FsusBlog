@@ -265,6 +265,7 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_atom_xml;
     std::vector<std::uint8_t> preencoded_feed_json;
     std::vector<std::uint8_t> preencoded_sitemap_xml;
+    std::vector<PrecompressedBlob> preencoded_sitemap_pages;
     std::vector<std::uint8_t> preencoded_robots_txt;
     std::vector<std::uint8_t> preencoded_manifest_json;
     std::vector<std::uint8_t> preencoded_index_shell_html;
@@ -403,6 +404,24 @@ struct AuthenticatedActor {
     bool is_admin = false;
     std::array<std::uint8_t, 32> token_sha256{};
     std::string session_id_hex;
+    std::string permission_session;
+};
+
+enum class AdminStepUpAction : std::int32_t {
+    ModerateComment = 1,
+    PublishSitePage = 2,
+    PublishArticleRollback = 3,
+    ActivateAppearance = 4,
+    ReviewCommentAppeal = 5,
+    ModerateCommentBatch = 6,
+    DraftArticleRollback = 7,
+    ArticleArchive = 8,
+    ActivateRootCommentPow = 9,
+    RestoreArticleTrash = 10,
+    RestoreDeletedPublication = 11,
+    ChangeReaderStatus = 12,
+    UpdateSiteConfig = 13,
+    RenameAdminHandle = 14,
 };
 
 // Sharded Bounded In-Process Auth/Session Projection with Negative Caching & Explicit Revocation
@@ -482,6 +501,24 @@ struct ServerRuntimeContext {
     [[nodiscard]] AuthenticatedActor require_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] AuthenticatedActor require_admin(pg::PgConnection& db, const http::Request& req, bool require_permission_header = false) const;
+    [[nodiscard]] static std::string admin_permission_binding(std::span<const std::uint8_t, 32> session_digest) noexcept;
+    [[nodiscard]] static std::string_view admin_step_up_table(AdminStepUpAction action);
+    [[nodiscard]] std::vector<std::uint8_t> begin_admin_step_up(
+        pg::PgConnection& db,
+        const AuthenticatedActor& admin,
+        AdminStepUpAction action,
+        std::span<const std::uint8_t, 32> body_digest) const;
+    [[nodiscard]] std::vector<std::uint8_t> complete_admin_step_up(
+        pg::PgConnection& db,
+        const AuthenticatedActor& admin,
+        AdminStepUpAction action,
+        const contracts::PasskeyLoginCompleteInput& assertion) const;
+    [[nodiscard]] bool consume_admin_step_up_proof(
+        pg::PgConnection& db,
+        const AuthenticatedActor& admin,
+        AdminStepUpAction action,
+        std::optional<std::string_view> proof_header,
+        std::span<const std::uint8_t, 32> body_digest) const;
 };
 
 void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& runtime);

@@ -988,61 +988,96 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }, {RatePolicy::Query});
     }
 
-    // 6. Feeds, Sitemap, Robots, Manifest, Integrity Keys & Shell Pages (Zero-Copy Precompressed Gzip!)
-    router.add(Method::Get, "/rss.xml", [&runtime](const http::Request&) {
+    // 6. Feeds, Sitemap, Robots, Manifest, Integrity Keys & Shell Pages (Zero-Copy Precompressed Gzip, V2 + V3 routes!)
+    auto serve_rss = [&runtime](const http::Request&) {
         auto snap = require_snapshot(runtime.publications);
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
         r.content_type = "application/rss+xml; charset=utf-8";
+        r.set_no_store();
+        r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
         r.shared_body = !snap->preencoded_rss.raw.empty() ? std::span<const std::uint8_t>(snap->preencoded_rss.raw) : std::span<const std::uint8_t>(snap->preencoded_rss_xml);
         r.precompressed_gzip_body = snap->preencoded_rss.gzip;
         return r;
-    }, kFastQuery);
+    };
+    router.add_methods(kReadMethods, "/feed/rss.xml", serve_rss, kFastQuery);
+    router.add_methods(kReadMethods, "/api/Article/rss", serve_rss, kFastQuery);
+    router.add_methods(kReadMethods, "/rss.xml", serve_rss, kFastQuery);
 
-    router.add(Method::Get, "/atom.xml", [&runtime](const http::Request&) {
+    auto serve_atom = [&runtime](const http::Request&) {
         auto snap = require_snapshot(runtime.publications);
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
         r.content_type = "application/atom+xml; charset=utf-8";
+        r.set_no_store();
+        r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
         r.shared_body = !snap->preencoded_atom.raw.empty() ? std::span<const std::uint8_t>(snap->preencoded_atom.raw) : std::span<const std::uint8_t>(snap->preencoded_atom_xml);
         r.precompressed_gzip_body = snap->preencoded_atom.gzip;
         return r;
-    }, kFastQuery);
+    };
+    router.add_methods(kReadMethods, "/feed/atom.xml", serve_atom, kFastQuery);
+    router.add_methods(kReadMethods, "/atom.xml", serve_atom, kFastQuery);
 
-    router.add(Method::Get, "/feed.json", [&runtime](const http::Request&) {
+    auto serve_json_feed = [&runtime](const http::Request&) {
         auto snap = require_snapshot(runtime.publications);
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
         r.content_type = "application/feed+json; charset=utf-8";
+        r.set_no_store();
+        r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
         r.shared_body = !snap->preencoded_feed_json_blob.raw.empty() ? std::span<const std::uint8_t>(snap->preencoded_feed_json_blob.raw) : std::span<const std::uint8_t>(snap->preencoded_feed_json);
         r.precompressed_gzip_body = snap->preencoded_feed_json_blob.gzip;
         return r;
-    }, kFastQuery);
+    };
+    router.add_methods(kReadMethods, "/feed/feed.json", serve_json_feed, kFastQuery);
+    router.add_methods(kReadMethods, "/feed.json", serve_json_feed, kFastQuery);
 
-    router.add(Method::Get, "/sitemap.xml", [&runtime](const http::Request&) {
+    router.add_methods(kReadMethods, "/sitemap.xml", [&runtime](const http::Request&) {
         auto snap = require_snapshot(runtime.publications);
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
         r.content_type = "application/xml; charset=utf-8";
+        r.set_no_store();
+        r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
         r.shared_body = !snap->preencoded_sitemap.raw.empty() ? std::span<const std::uint8_t>(snap->preencoded_sitemap.raw) : std::span<const std::uint8_t>(snap->preencoded_sitemap_xml);
         r.precompressed_gzip_body = snap->preencoded_sitemap.gzip;
         return r;
     }, kFastQuery);
 
-    router.add(Method::Get, "/robots.txt", [&runtime](const http::Request&) {
+    router.add_methods(kReadMethods, "/sitemap/{page:int}.xml", [&runtime](const http::Request& req) {
+        std::int32_t page = req.route_i32("page").value_or(0);
+        auto snap = require_snapshot(runtime.publications);
+        if (page <= 0 || static_cast<std::size_t>(page) > snap->preencoded_sitemap_pages.size()) {
+            return http::Response::text("Sitemap page not found.", 404);
+        }
+        const auto& blob = snap->preencoded_sitemap_pages[static_cast<std::size_t>(page - 1)];
+        runtime.publications.require_same(snap);
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/xml; charset=utf-8";
+        r.set_no_store();
+        r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+        r.lifetime_guard = snap;
+        r.shared_body = blob.raw;
+        r.precompressed_gzip_body = blob.gzip;
+        return r;
+    }, kFastQuery);
+
+    router.add_methods(kReadMethods, "/robots.txt", [&runtime](const http::Request&) {
         auto snap = require_snapshot(runtime.publications);
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
         r.content_type = "text/plain; charset=utf-8";
+        r.set_no_store();
         r.lifetime_guard = snap;
         r.shared_body = snap->preencoded_robots_txt;
         return r;
@@ -1124,8 +1159,43 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         return http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
     }, kFastOpen);
-    for (std::string_view p : {"/archive", "/search", "/login", "/register", "/user/identity/mfa", "/user/messagebox"}) {
+    for (std::string_view p : {
+             "/archive", "/search", "/login", "/register", "/recover",
+             "/user/identity/mfa", "/user/messagebox",
+             "/about", "/privacy", "/guidelines", "/copyright",
+             "/category/{id:int}", "/tag/{id:int}", "/tag/{name}"}) {
         router.add(Method::Get, p, serve_shell, kFastOpen);
+    }
+    if (runtime.capabilities.subscription_hmac_key.has_value()) {
+        router.add(Method::Get, "/subscribe", [&runtime](const http::Request& req) {
+            if (runtime.capabilities.public_scheme == "https" && !req.is_https) {
+                return http::Response::text("Not found.", 404);
+            }
+            auto snap = require_snapshot(runtime.publications);
+            runtime.publications.require_same(snap);
+            auto r = http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
+            r.set_no_store();
+            r.set_header("X-Robots-Tag", "noindex, nofollow");
+            r.set_header("Referrer-Policy", "no-referrer");
+            return r;
+        }, kFastOpen);
+    }
+    if (runtime.capabilities.admin_enabled) {
+        auto serve_admin_shell = [&runtime](const http::Request&) {
+            auto snap = require_snapshot(runtime.publications);
+            runtime.publications.require_same(snap);
+            auto r = http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
+            r.set_no_store();
+            r.set_header("X-Robots-Tag", "noindex");
+            return r;
+        };
+        const http::RouteMetadata kAdminHtml{RatePolicy::None, true, false, true};
+        for (std::string_view p : {
+                 "/admin", "/admin/articles", "/admin/articles/write", "/admin/articles/workspace",
+                 "/admin/canvas", "/admin/assets", "/admin/interaction", "/admin/site", "/admin/identity",
+                 "/admin/articles/edit/{id:int}", "/admin/canvas/{id:guid}"}) {
+            router.add(Method::Get, p, serve_admin_shell, kAdminHtml);
+        }
     }
     router.add(Method::Get, "/user/comments", [&runtime](const http::Request&) {
         auto snap = require_snapshot(runtime.publications);
@@ -1540,22 +1610,63 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
     if (runtime.capabilities.subscription_hmac_key.has_value()) {
         auto handle_sub = [&runtime](const http::Request& req, bool cancel) {
+            if (!req.raw_query.empty()) {
+                throw BusinessError(Rejection::Invalid, "Invalid subscription preference request.");
+            }
+            if (runtime.capabilities.public_scheme == "https" && !req.is_https) {
+                throw BusinessError(Rejection::NotFound, "This route is unavailable on the current origin.");
+            }
             auto pref = wire::Aeds::decode_record<wire::SubscriptionPreferenceRequest>(
                 req.require_aeds_body(wire::limits::MaxSubscriptionPreferenceFrameBytes),
                 wire::limits::MaxSubscriptionPreferenceFrameBytes);
+            if ((pref.channel != 1 && pref.channel != 2) || pref.email.empty() || pref.email.find('@') == std::string::npos) {
+                throw BusinessError(Rejection::Invalid, "Invalid subscription preference request.");
+            }
+            std::optional<std::array<std::uint8_t, 32>> proof_digest;
+            const std::size_t proof_hdr_count = req.header_count(wire::headers::SubscriptionProof);
+            if (cancel) {
+                if (proof_hdr_count != 1) {
+                    throw BusinessError(Rejection::Invalid, "Subscription cancel proof is required.");
+                }
+                auto raw_proof = req.header(wire::headers::SubscriptionProof);
+                if (!raw_proof || raw_proof->empty() || raw_proof->size() > 256) {
+                    throw BusinessError(Rejection::Invalid, "Invalid subscription cancel proof.");
+                }
+                if (auto hex_b = from_hex(*raw_proof, false); hex_b && hex_b->size() == 32) {
+                    proof_digest = crypto::Sha256::hash(*hex_b);
+                } else if (auto b64_b = base64url_decode(*raw_proof); b64_b && b64_b->size() == 32) {
+                    proof_digest = crypto::Sha256::hash(*b64_b);
+                } else {
+                    proof_digest = crypto::Sha256::hash(*raw_proof);
+                }
+            } else if (proof_hdr_count != 0) {
+                throw BusinessError(Rejection::Invalid, "Unexpected subscription proof header.");
+            }
+
             std::string norm_email = pref.email;
+            while (!norm_email.empty() && (norm_email.front() == ' ' || norm_email.front() == '\t')) norm_email.erase(norm_email.begin());
+            while (!norm_email.empty() && (norm_email.back() == ' ' || norm_email.back() == '\t')) norm_email.pop_back();
             for (char& c : norm_email) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
             auto email_key = crypto::hmac_sha256(*runtime.capabilities.subscription_hmac_key, as_bytes(norm_email));
 
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                if (cancel) {
-                    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(email_key)};
+                if (cancel && proof_digest.has_value()) {
+                    std::array<pg::PgParam, 3> p = {
+                        pg::PgParam::bytea(email_key),
+                        pg::PgParam::i16(static_cast<std::int16_t>(pref.channel)),
+                        pg::PgParam::bytea(*proof_digest),
+                    };
+                    (void)db.scalar(
+                        "SELECT 1 FROM public.site_subscription "
+                        "WHERE email_key = $1 AND channel = $2 AND enabled AND proof_digest = $3 FOR UPDATE",
+                        p);
                     db.execute(
                         "UPDATE public.site_subscription "
                         "SET enabled = false, unsubscribed_at = pg_catalog.clock_timestamp(), "
                         "    proof_digest = NULL, proof_expires_at = NULL "
-                        "WHERE email_key = $1",
+                        "WHERE email_key = $1 AND channel = $2 AND enabled AND proof_digest = $3 "
+                        "  AND proof_expires_at > pg_catalog.clock_timestamp()",
                         p);
                 } else {
                     std::array<pg::PgParam, 2> p = {
@@ -1565,12 +1676,13 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                     db.execute(
                         "INSERT INTO public.site_subscription (email_key, channel, enabled, created_at) "
                         "VALUES ($1, $2, true, pg_catalog.clock_timestamp()) "
-                        "ON CONFLICT (email_key) DO UPDATE SET "
-                        "channel = EXCLUDED.channel, enabled = true, unsubscribed_at = NULL",
+                        "ON CONFLICT (email_key) DO NOTHING",
                         p);
                 }
             });
-            return http::Response::aeds_empty_success();
+            auto resp = http::Response::aeds_empty_success();
+            resp.set_no_store();
+            return resp;
         };
 
         router.add(Method::Post, wire::routes::SubscriptionEnroll, [handle_sub](const http::Request& req) {

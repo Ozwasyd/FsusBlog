@@ -214,6 +214,37 @@ struct PasskeyLoginCompleteInput {
 };
 [[nodiscard]] PasskeyLoginCompleteInput decode_passkey_login_complete_frame(std::span<const std::uint8_t> frame, bool discoverable = true);
 
+struct SitePasskeyRow {
+    std::int64_t created_at_ms = 0;
+    std::optional<std::int64_t> last_used_at_ms;
+    bool backup_eligible = false;
+    bool backed_up = false;
+    bool current = false;
+};
+
+struct SitePasskeyManagedRow {
+    std::string reference_hex; // 64 lower hex chars (32 bytes)
+    std::int64_t revision = 0;
+    std::string name;
+    SitePasskeyRow metadata;
+};
+
+struct SitePasskeyRenameInput {
+    std::string reference_hex;
+    std::int64_t expected_revision = 0;
+    std::string name;
+};
+
+struct SitePasskeyRemoveInput {
+    std::string reference_hex;
+    std::int64_t expected_revision = 0;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> encode_site_passkeys_frame(std::span<const SitePasskeyRow> rows);
+[[nodiscard]] std::vector<std::uint8_t> encode_site_passkey_management_frame(std::span<const SitePasskeyManagedRow> rows);
+[[nodiscard]] SitePasskeyRenameInput decode_site_passkey_rename_frame(std::span<const std::uint8_t> frame);
+[[nodiscard]] SitePasskeyRemoveInput decode_site_passkey_remove_frame(std::span<const std::uint8_t> frame);
+
 // MfaWire encoders/decoders
 [[nodiscard]] std::vector<std::uint8_t> encode_mfa_setup_start_frame(
     std::string_view seed_base32,

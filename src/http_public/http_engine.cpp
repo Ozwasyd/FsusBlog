@@ -1047,14 +1047,12 @@ struct HttpServer::Impl {
         resp.set_header(wire::headers::TraceId, req.trace_id);
         resp.set_header("X-Content-Type-Options", "nosniff");
         resp.set_header("X-Frame-Options", "DENY");
-        resp.set_header("Referrer-Policy", "strict-origin-when-cross-origin");
+        resp.set_header("Referrer-Policy", "same-origin");
         resp.set_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-        if (resp.content_type.starts_with("text/html")) {
-            resp.set_header("Content-Security-Policy",
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; "
-                "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
-        }
+        resp.set_header("Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob: https:; worker-src 'self' blob:; connect-src 'self' ws: wss:; "
+            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
         if (req.is_https) {
             resp.set_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
         }
@@ -1070,22 +1068,48 @@ struct HttpServer::Impl {
         return resp;
     }
 
-    bool verify_same_origin_mutation(const Request& req, bool admin_only_route) const {
-        if (auto sfs = req.header("Sec-Fetch-Site")) {
-            if (ascii_iequals(*sfs, "cross-site")) return false;
+    static bool is_valid_forwarded_ip(std::string_view ip) noexcept {
+        if (ip.empty() || ip.size() > 45) return false;
+        if (ip.find('%') != std::string_view::npos || ip.find('[') != std::string_view::npos ||
+            ip.find(',') != std::string_view::npos || ip.find(' ') != std::string_view::npos) {
+            return false;
         }
-        if (auto origin = req.header("Origin")) {
-            if (*origin == "null") return false;
+        if (IpCidrTable::parse_ipv4(ip).has_value()) return true;
+        // Strict IPv6 hex/colon syntax validation (no zone IDs, no brackets)
+        bool has_colon = false;
+        for (char c : ip) {
+            if (c == ':') { has_colon = true; continue; }
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.') continue;
+            return false;
+        }
+        return has_colon;
+    }
+
+    static bool is_admin_surface_path(std::string_view path) noexcept {
+        auto seg = [&](std::string_view prefix) noexcept {
+            return path == prefix || (path.size() > prefix.size() && path.starts_with(prefix) && path[prefix.size()] == '/');
+        };
+        return seg("/admin") || seg("/api/v2/admin/identity") || seg("/api/v2/authoring") ||
+               seg("/api/v2/media") || path == "/api/binary/system/page" ||
+               seg("/api/binary/author/comments");
+    }
+
+    bool verify_same_origin_mutation(const Request& req, bool admin_only_route) const {
+        if (!req.is_https && !req.peer_is_loopback) return false;
+        if (auto sfs = req.header("Sec-Fetch-Site")) {
+            if (!ascii_iequals(*sfs, "same-origin")) return false;
+        }
+        const std::size_t orig_count = req.header_count("Origin");
+        if (orig_count > 1) return false;
+        if (orig_count == 1) {
+            auto origin = req.header("Origin");
+            if (!origin || *origin == "null") return false;
             std::string expected_cur = std::format("{}://{}", req.scheme, req.host);
-            bool matches_req = ascii_iequals(*origin, expected_cur);
-            bool matches_pub = cfg.public_origin_scheme && cfg.public_origin_authority &&
-                               ascii_iequals(*origin, std::format("{}://{}", *cfg.public_origin_scheme, *cfg.public_origin_authority));
-            bool matches_adm = cfg.admin_origin_scheme && cfg.admin_origin_authority &&
-                               ascii_iequals(*origin, std::format("{}://{}", *cfg.admin_origin_scheme, *cfg.admin_origin_authority));
-            if (admin_only_route && cfg.admin_origin_authority.has_value()) {
-                return matches_adm;
+            if (!ascii_iequals(*origin, expected_cur)) return false;
+            if (admin_only_route && cfg.admin_origin_authority.has_value() && cfg.admin_origin_scheme.has_value()) {
+                std::string expected_adm = std::format("{}://{}", *cfg.admin_origin_scheme, *cfg.admin_origin_authority);
+                if (!ascii_iequals(*origin, expected_adm)) return false;
             }
-            if (!matches_req && !matches_pub && !matches_adm) return false;
         }
         return true;
     }
@@ -1128,33 +1152,48 @@ struct HttpServer::Impl {
         stat_requests.add();
         if (req.trace_id.empty()) req.trace_id = make_trace_id();
 
-        if (cfg.trust_loopback_proxy && req.peer_is_loopback) {
-            if (auto xfp = req.header("X-Forwarded-Proto")) {
-                std::string_view proto = trim_ows(*xfp);
-                if (ascii_iequals(proto, "https")) {
-                    req.scheme = "https";
-                    req.is_https = true;
-                } else if (ascii_iequals(proto, "http")) {
-                    req.scheme = "http";
-                    req.is_https = false;
-                }
+        if (cfg.trust_loopback_proxy) {
+            if (!req.peer_is_loopback) {
+                return make_pipeline_error(req, 403, "A local reverse proxy is required.");
             }
-            if (auto xff = req.header("X-Forwarded-For")) {
-                auto comma = xff->find(',');
-                std::string_view first_ip = trim_ows(comma == std::string_view::npos ? *xff : xff->substr(0, comma));
-                if (!first_ip.empty()) req.remote_ip = std::string(first_ip);
+            if (req.header_count("X-Forwarded-For") != 1 || req.header_count("X-Forwarded-Proto") != 1) {
+                return make_pipeline_error(req, 400, "Invalid forwarding headers.");
+            }
+            auto xff = req.header("X-Forwarded-For");
+            auto xfp = req.header("X-Forwarded-Proto");
+            if (!xff || !xfp || !is_valid_forwarded_ip(*xff) || (*xfp != "https" && *xfp != "http")) {
+                return make_pipeline_error(req, 400, "Invalid forwarding headers.");
+            }
+            req.remote_ip = std::string(*xff);
+            req.scheme = std::string(*xfp);
+            req.is_https = (*xfp == "https");
+            if (!req.is_https) {
+                return make_pipeline_error(req, 403, "Secure transport is required.");
             }
         }
 
         // Reject retired V1 / legacy-media paths immediately
-        if (req.path == "/legacy-media" || req.path.starts_with("/legacy-media/") ||
-            req.path == "/api/v1" || req.path.starts_with("/api/v1/")) {
+        if (req.path == "/legacy-media" || req.path.starts_with("/legacy-media/")) {
             return make_pipeline_error(req, 404, "Not found.");
         }
 
         // Fail-closed InstanceLease check
         if (cfg.lease_is_current && !cfg.lease_is_current()) {
             return make_pipeline_error(req, 503, "This operation is temporarily unavailable.", "lease_unavailable");
+        }
+
+        // Canonical Admin Origin Gate (before routing & rate limiting so non-admin origins return 404 and never leak 429)
+        const bool path_is_admin = is_admin_surface_path(req.path);
+        if (path_is_admin) {
+            if (!cfg.admin_enabled) {
+                return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
+            }
+            if (cfg.admin_origin_authority.has_value() && !ascii_iequals(req.host, *cfg.admin_origin_authority)) {
+                return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
+            }
+            if (cfg.admin_origin_scheme.has_value() && !ascii_iequals(req.scheme, *cfg.admin_origin_scheme)) {
+                return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
+            }
         }
 
         auto matched = router.match(req.method, req.path, req.route_params);
@@ -1172,17 +1211,18 @@ struct HttpServer::Impl {
             return make_pipeline_error(req, 404, "Not found.");
         }
 
-        if (matched.meta.admin_only_origin) {
+        const bool admin_only_route = path_is_admin || matched.meta.admin_only_origin;
+        if (admin_only_route) {
             if (!cfg.admin_enabled) {
-                return make_pipeline_error(req, 404, "Not found.");
+                return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
             }
             if (cfg.admin_origin_authority.has_value() && !ascii_iequals(req.host, *cfg.admin_origin_authority)) {
-                return make_pipeline_error(req, 404, "Not found.");
+                return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
             }
         }
 
         const bool is_mutation = (req.method == Method::Post || req.method == Method::Put || req.method == Method::Delete);
-        if (is_mutation && !verify_same_origin_mutation(req, matched.meta.admin_only_origin)) {
+        if (is_mutation && !verify_same_origin_mutation(req, admin_only_route)) {
             return make_pipeline_error(req, 403, "Cross-site mutation rejected.", "csrf_origin_rejected");
         }
 

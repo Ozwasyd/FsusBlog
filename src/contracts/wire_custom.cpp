@@ -1348,4 +1348,80 @@ std::array<std::uint8_t, 32> compute_merkle_root(std::span<const std::array<std:
     return level[0];
 }
 
+namespace {
+void write_site_passkey_row(wire::Writer& w, const SitePasskeyRow& row, bool expect_current) {
+    if (row.created_at_ms <= 0 || !is_valid_unix_ms(row.created_at_ms) ||
+        (row.last_used_at_ms && (*row.last_used_at_ms <= 0 || !is_valid_unix_ms(*row.last_used_at_ms))) ||
+        (row.backed_up && !row.backup_eligible) || (row.current != expect_current)) {
+        throw ProtocolError("Invalid site Passkey row.");
+    }
+    w.i64(row.created_at_ms);
+    w.optional(row.last_used_at_ms, [](wire::Writer& iw, std::int64_t ts) { iw.i64(ts); });
+    w.boolean(row.backup_eligible).boolean(row.backed_up).boolean(row.current);
+}
+} // namespace
+
+std::vector<std::uint8_t> encode_site_passkeys_frame(std::span<const SitePasskeyRow> rows) {
+    if (rows.empty() || rows.size() > wire::limits::SitePasskeyListSize) {
+        throw ProtocolError("Invalid site Passkey list.");
+    }
+    wire::Writer w = wire::Writer::for_aeds_frame(4 + rows.size() * 24);
+    w.i32(static_cast<std::int32_t>(rows.size()));
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        write_site_passkey_row(w, rows[i], i == 0);
+    }
+    return wire::Aeds::seal_writer(std::move(w), wire::FrameType::SitePasskeys);
+}
+
+std::vector<std::uint8_t> encode_site_passkey_management_frame(std::span<const SitePasskeyManagedRow> rows) {
+    if (rows.empty() || rows.size() > wire::limits::SitePasskeyListSize) {
+        throw ProtocolError("Invalid site Passkey management list.");
+    }
+    wire::Writer w = wire::Writer::for_aeds_frame(4 + rows.size() * 80);
+    w.i32(static_cast<std::int32_t>(rows.size()));
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        auto ref_bytes = from_hex(row.reference_hex, true);
+        if (!ref_bytes || ref_bytes->size() != wire::limits::SitePasskeyReferenceBytes || row.revision < 0) {
+            throw ProtocolError("Invalid managed site Passkey row.");
+        }
+        w.fixed_bytes(*ref_bytes).i64(row.revision).text(row.name, wire::limits::SitePasskeyNameBytes);
+        write_site_passkey_row(w, row.metadata, i == 0);
+    }
+    return wire::Aeds::seal_writer(std::move(w), wire::FrameType::SitePasskeyManagement);
+}
+
+SitePasskeyRenameInput decode_site_passkey_rename_frame(std::span<const std::uint8_t> frame) {
+    if (frame.size() > wire::limits::MaxSitePasskeyRenameFrameBytes) {
+        throw ProtocolError("Site Passkey rename frame exceeds size limit.");
+    }
+    auto pay = wire::Aeds::decode(frame, wire::FrameType::SitePasskeyRename);
+    wire::Reader r(pay);
+    SitePasskeyRenameInput out;
+    out.reference_hex = to_lower_hex(r.fixed_bytes(wire::limits::SitePasskeyReferenceBytes));
+    out.expected_revision = r.i64();
+    out.name = r.text(wire::limits::SitePasskeyNameBytes);
+    r.finish();
+    if (out.expected_revision < 0 || out.name.empty() || utf8_codepoints(out.name) > wire::limits::SitePasskeyNameChars) {
+        throw ProtocolError("Invalid site Passkey rename payload.");
+    }
+    return out;
+}
+
+SitePasskeyRemoveInput decode_site_passkey_remove_frame(std::span<const std::uint8_t> frame) {
+    if (frame.size() > wire::limits::MaxSitePasskeyRemoveFrameBytes) {
+        throw ProtocolError("Site Passkey remove frame exceeds size limit.");
+    }
+    auto pay = wire::Aeds::decode(frame, wire::FrameType::SitePasskeyRemove);
+    wire::Reader r(pay);
+    SitePasskeyRemoveInput out;
+    out.reference_hex = to_lower_hex(r.fixed_bytes(wire::limits::SitePasskeyReferenceBytes));
+    out.expected_revision = r.i64();
+    r.finish();
+    if (out.expected_revision < 0) {
+        throw ProtocolError("Invalid site Passkey remove payload.");
+    }
+    return out;
+}
+
 } // namespace fsus::contracts
