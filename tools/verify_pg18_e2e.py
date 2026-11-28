@@ -1079,6 +1079,102 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "GET", f"/api/binary/anonymous-credential/revocation/1/{rev_res['revocationVersion']}/{rev_res['revocationRoot']}/full.aeds")
         assert st == 200
 
+        # 15. Phase 6 E2E: 8-Provider Security Challenge, WAF Pre-Route Shield, Anti-Spoof Crawler, CSP Report & Hash-Chained Audit Log
+        # 15a) pow_sha256 issue -> real SHA-256 solve -> verify -> replay rejected (409)
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge", encode_aeds(240, json.dumps({"provider": "pow_sha256", "scope": "e2e", "difficulty": 8}).encode()), base_mut)
+        assert st == 200
+        pow_c = json.loads(decode_aeds(raw)[1])
+        pow_nonce = 0
+        while True:
+            h = hashlib.sha256(f"{pow_c['salt']}:{pow_nonce}".encode()).digest()
+            if h[0] == 0:
+                break
+            pow_nonce += 1
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge/verify", encode_aeds(240, json.dumps({"challengeId": pow_c["challengeId"], "nonce": str(pow_nonce)}).encode()), base_mut)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["verified"] is True
+        st, _, _, _ = http_req(http_port, "POST", "/api/binary/security/challenge/verify", encode_aeds(240, json.dumps({"challengeId": pow_c["challengeId"], "nonce": str(pow_nonce)}).encode()), base_mut)
+        assert st == 409, f"Consumed challenge replay must fail 409, got {st}"
+
+        # 15b) pospace_argon2id_v1, human_read_proof_v1, perception_micro_interaction_v2, perception_localization_v2, perception_character_v3 (+ WAV & cancel), admin_passkey_step_up_v1
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge", encode_aeds(240, json.dumps({"provider": "pospace_argon2id_v1"}).encode()), base_mut)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["memoryKiB"] == 32
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge", encode_aeds(240, json.dumps({"provider": "human_read_proof_v1"}).encode()), base_mut)
+        assert st == 200
+        hr_id = json.loads(decode_aeds(raw)[1])["challengeId"]
+        st, _, _, _ = http_req(http_port, "POST", "/api/binary/security/challenge/verify", encode_aeds(240, json.dumps({"challengeId": hr_id, "dwellMs": 100, "scrollRatio": 0.05}).encode()), base_mut)
+        assert st == 401
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge/verify", encode_aeds(240, json.dumps({"challengeId": hr_id, "dwellMs": 1500, "scrollRatio": 0.6}).encode()), base_mut)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["verified"] is True
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge", encode_aeds(240, json.dumps({"provider": "perception_micro_interaction_v2"}).encode()), base_mut)
+        assert st == 200
+        mi = json.loads(decode_aeds(raw)[1])
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge/verify", encode_aeds(240, json.dumps({"challengeId": mi["challengeId"], "offsetPx": mi["targetOffsetPx"], "durationMs": 320}).encode()), base_mut)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["verified"] is True
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge", encode_aeds(240, json.dumps({"provider": "perception_localization_v2"}).encode()), base_mut)
+        assert st == 200
+        loc = json.loads(decode_aeds(raw)[1])
+        assert "<svg" in loc["svg"] and "_targetX" not in loc and "_targetY" not in loc
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge", encode_aeds(240, json.dumps({"provider": "perception_character_v3"}).encode()), base_mut)
+        assert st == 200
+        ch3 = json.loads(decode_aeds(raw)[1])
+        assert "<svg" in ch3["svg"] and ch3["audioWavBase64"].startswith("UklGR")
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge/cancel", encode_aeds(240, json.dumps({"challengeId": ch3["challengeId"]}).encode()), base_mut)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["cancelled"] is True
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge", encode_aeds(240, json.dumps({"provider": "admin_passkey_step_up_v1"}).encode()), auth_hdrs)
+        assert st == 200
+        su_cid = json.loads(decode_aeds(raw)[1])["challengeId"]
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/security/challenge/verify", encode_aeds(240, json.dumps({"challengeId": su_cid}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["verified"] is True
+
+        # 15c) CSP Report + Crawler Ranges Sync + Live Pre-Route WAF Rule Blocking + Anti-Spoof Simulation + Cleanup
+        st, _, _, _ = http_req(http_port, "POST", "/api/security/csp-report", b'{"csp-report":{"violated-directive":"script-src"}}', {**base_mut, "Content-Type": "application/csp-report"})
+        assert st == 204
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/admin/security/anti-crawler/crawler-ranges/sync", encode_aeds(240, b"{}"), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["count"] == 5
+
+        waf_rule_req = encode_aeds(240, json.dumps({
+            "id": "block-evil-ua", "name": "Block EvilScraper", "priority": 10, "action": "block", "enabled": True,
+            "match": {"pathPrefix": "/api/binary/article", "uaContains": "evilscraper"},
+        }).encode())
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/admin/security/anti-crawler/rules", waf_rule_req, auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["saved"] is True
+
+        st, hdrs_waf, _, _ = http_req(http_port, "GET", "/api/binary/article/hot/10.aeds", headers={"User-Agent": "EvilScraper/2.0"})
+        assert st == 403 and hdrs_waf.get("x-fsus-waf-rule") == "block-evil-ua", f"WAF must block EvilScraper, got {st} {hdrs_waf}"
+        st, _, _, _ = http_req(http_port, "GET", "/api/binary/article/hot/10.aeds", headers={"User-Agent": "Mozilla/5.0"})
+        assert st == 200
+
+        # Anti-spoof simulation: fake Googlebot blocked, real Googlebot 66.249.66.1 allowed
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/admin/security/anti-crawler/simulate", encode_aeds(240, json.dumps({"path": "/api/binary/article/hot/10.aeds", "ip": "203.0.113.5", "userAgent": "Googlebot/2.1"}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["blocked"] is True
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/admin/security/anti-crawler/simulate", encode_aeds(240, json.dumps({"path": "/api/binary/article/hot/10.aeds", "ip": "66.249.66.1", "userAgent": "Googlebot/2.1"}).encode()), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["blocked"] is False
+
+        st, _, _, raw = http_req(http_port, "DELETE", "/api/binary/admin/security/anti-crawler/rules/block-evil-ua", headers=auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["deleted"] is True
+        st, _, _, _ = http_req(http_port, "GET", "/api/binary/article/hot/10.aeds", headers={"User-Agent": "EvilScraper/2.0"})
+        assert st == 200
+
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/admin/security/overview", headers=auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["requestsBlocked"] >= 1
+
+        # 15d) Tamper-Evident Hash-Chained + HMAC Audit Log & Checkpoint
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/audit/summary", headers=auth_hdrs)
+        assert st == 200
+        aud_sum = json.loads(decode_aeds(raw)[1])
+        assert aud_sum["totalEntries"] >= 2 and aud_sum["latestSeq"] >= 2 and len(aud_sum["tipSha256"]) == 64
+        st, _, _, raw = http_req(http_port, "GET", f"/api/binary/author/audit/{aud_sum['latestSeq']}/verify", headers=auth_hdrs)
+        assert st == 200
+        aud_ver = json.loads(decode_aeds(raw)[1])
+        assert aud_ver["verified"] is True and aud_ver["chainValid"] is True and aud_ver["hmacValid"] is True and aud_ver["brokenAtSeq"] == 0
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/audit/checkpoint", encode_aeds(240, b"{}"), auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["checkpointId"] >= 1
+
         def burst_worker(i: int) -> None:
             p = f"/api/binary/article/{art_id}.aeds" if (i % 3 == 0) else (
                 "/api/binary/article/hot/10.aeds" if (i % 3 == 1) else f"/api/v2/public/search.aeds?q={q_enc}"

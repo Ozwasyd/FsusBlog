@@ -1196,6 +1196,14 @@ struct HttpServer::Impl {
             }
         }
 
+        // V1 WAF Shield & Read-Only Load Circuit-Breaker (O(log N) IpCidrTable + rules, zero DB hit on hot path)
+        if (cfg.pre_route_shield) {
+            if (auto blocked = cfg.pre_route_shield(req)) {
+                apply_security_headers(req, *blocked);
+                return *blocked;
+            }
+        }
+
         auto matched = router.match(req.method, req.path, req.route_params);
         if (!matched.handler) {
             if (matched.path_matched_other_method) {

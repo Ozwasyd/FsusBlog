@@ -223,6 +223,7 @@ struct RequestPipelineConfig {
     int pdf_permits = 2;
     std::size_t work_threads = 0;
     std::function<void(const Request&, int status)> observe_traffic;
+    std::function<std::optional<Response>(const Request&)> pre_route_shield;
 };
 
 class HttpServer {

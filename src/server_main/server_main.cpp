@@ -103,6 +103,9 @@ int main(int argc, char** argv) {
         pipe_cfg.admin_origin_authority = caps.admin_authority;
         pipe_cfg.admin_enabled = caps.admin_enabled;
         pipe_cfg.web_dist_dir = caps.web_dist_dir;
+        pipe_cfg.pre_route_shield = [](const http::Request& req) {
+            return server::evaluate_v1_waf_shield(req);
+        };
         if (caps.site_traffic_collect || caps.site_traffic) {
             struct RegionRule { IpCidrTable table; std::string code; };
             auto region_rules = std::make_shared<std::vector<RegionRule>>();

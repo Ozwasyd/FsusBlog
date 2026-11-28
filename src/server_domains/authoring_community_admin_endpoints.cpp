@@ -2512,6 +2512,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     map_proofs_appearance_plugin_endpoints(router, runtime);
     map_v1_moderation_filter_endpoints(router, runtime);
     map_v1_zk_comments_endpoints(router, runtime);
+    map_v1_waf_challenge_audit_endpoints(router, runtime);
 }
 
 // =============================================================================

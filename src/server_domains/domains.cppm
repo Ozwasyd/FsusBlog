@@ -17,7 +17,26 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
 void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_identity_authoring_community_admin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+
+// Pre-route WAF shield evaluation (O(log N) IpCidrTable + UA bot spoof check + custom rules + read-only circuit breaker)
+[[nodiscard]] std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req);
+void set_v1_read_only_circuit_breaker(bool enabled) noexcept;
+[[nodiscard]] bool is_v1_read_only_circuit_breaker() noexcept;
+
+// Tamper-evident hash-chained + HMAC audit log writer (with disk spill fallback)
+void record_v1_audit_event(
+    ServerRuntimeContext& runtime,
+    pg::PgConnection* db_opt,
+    std::string_view stream,
+    std::string_view actor_id,
+    std::string_view actor_role,
+    std::string_view action,
+    std::string_view target_type,
+    std::string_view target_id,
+    std::string_view outcome,
+    std::string_view detail_json = "{}");
 
 struct ContentScreeningDecision {
     bool blocked = false;
