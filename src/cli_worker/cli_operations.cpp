@@ -75,14 +75,20 @@ void print_usage() {
         "  admin-identity rotate-passkey <H>    bump generation and emit fresh passkey bootstrap token\n"
         "  admin-identity revoke-all <HANDLE>  Revoke active admin sessions and invitations\n"
         "  admin-identity disable <HANDLE>     Disable admin principal and revoke sessions\n"
-        "  operator <NAME>                     Ensure operator user + admin principal and issue sign-in ticket\n"
+        "  operator [--reader] <NAME>          Ensure user (+admin unless --reader) and issue sign-in ticket\n"
         "  ticket <NAME>                       Issue one-time login ticket for reader/operator account\n"
         "  revoke <NAME>                       Increment user generation and revoke all sessions\n"
         "  media-webp schema                   Upgrade media format CHECK constraints to allow WebP (format 3)\n"
-        "  publication-canonical verify        Verify canonical SHA-256 & Merkle root of active publications\n"
-        "  publication-transparency enable     Generate ECDSA P-256 signing keypair & integrity manifest\n"
-        "  backup measure                      Measure PostgreSQL database & media storage footprint\n"
-        "  platform-plugin <REQUEST.json>      Run deterministic pure ES module plugin against JSON request\n";
+        "  publication-canonical verify [ID]   Verify canonical SHA-256 & Merkle root of active publications\n"
+        "  publication-transparency <subcmd>   enable | checkpoint-release | checkpoint-daily | checkpoint-daily-auto | verify\n"
+        "  extension <subcmd>                  init | status | trust | activate | deactivate | quarantine | release | inspect-fstheme\n"
+        "  comment <subcmd>                    handle | policy | moderate\n"
+        "  article-public-media <verify|rebuild> Verify or rebuild content-addressed public article media\n"
+        "  article-responsibility record ...   Record revision responsibility snapshot\n"
+        "  site-subscription issue-cancel ...  Issue one-time cancel proof token for active subscription\n"
+        "  notify <USER> <SUBJECT> <BODY>      Deliver offline system notice to reader inbox\n"
+        "  backup measure [--hold-snapshot]    Measure PostgreSQL database, deterministic table manifest & media footprint\n"
+        "  platform-plugin [render <ID>] ...   Run sandboxed deterministic ES module plugin\n";
 }
 
 int cmd_init_secrets() {
@@ -283,6 +289,9 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
                 "generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $2",
                 up);
             std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
+            db.execute(
+                "UPDATE public.admin_sign_in SET ended_at = LEAST(pg_catalog.clock_timestamp(), expires_at) "
+                "WHERE principal_id = $1 AND ended_at IS NULL", dp);
             db.execute("DELETE FROM public.admin_session WHERE principal_id = $1", dp);
             db.execute("DELETE FROM public.admin_passkey_credential WHERE principal_id = $1", dp);
         }
@@ -336,6 +345,9 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
             "generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $3",
             up);
         std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
+        db.execute(
+            "UPDATE public.admin_sign_in SET ended_at = LEAST(pg_catalog.clock_timestamp(), expires_at) "
+            "WHERE principal_id = $1 AND ended_at IS NULL", dp);
         db.execute("DELETE FROM public.admin_session WHERE principal_id = $1", dp);
         db.execute("DELETE FROM public.admin_invitation WHERE principal_id = $1", dp);
         tx.commit();
@@ -442,99 +454,6 @@ int cmd_media_webp_schema() {
     return 0;
 }
 
-int cmd_publication_canonical_verify() {
-    auto db = connect_from_env();
-    auto rows = db.query(
-        "SELECT ap.article_id, ap.revision, ap.published_at, ar.title, COALESCE(ar.author_summary, ''), ar.body, "
-        "       COALESCE(arc.category_id, 0) "
-        "FROM public.article_publication ap "
-        "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
-        "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
-        "ORDER BY ap.publication_id ASC");
-    std::vector<std::array<std::uint8_t, 32>> leaves;
-    for (const auto& r : rows.rows) {
-        std::int32_t aid = r[0].as_i32();
-        std::int64_t rev = r[1].as_i64();
-        std::array<pg::PgParam, 2> tp = {pg::PgParam::i32(aid), pg::PgParam::i64(rev)};
-        auto trows = db.query(
-            "SELECT tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2 ORDER BY tag_id ASC", tp);
-        std::vector<std::int32_t> tids;
-        for (const auto& tr : trows.rows) tids.push_back(tr[0].as_i32());
-
-        leaves.push_back(contracts::compute_article_canonical_sha256(
-            aid, rev, r[2].as_unix_ms(), r[3].as_str(), r[4].as_str(), r[5].as_str(), r[6].as_i32(), tids));
-    }
-    auto root = contracts::compute_merkle_root(leaves);
-    json::Object out;
-    out.emplace_back("ok", true);
-    out.emplace_back("publicationCount", static_cast<std::int64_t>(leaves.size()));
-    out.emplace_back("merkleRootSha256", to_lower_hex(root));
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
-    return 0;
-}
-
-int cmd_publication_transparency_enable(std::span<const std::string_view> rest) {
-    std::string key_id = rest.empty() ? "key-v1" : std::string(rest[0]);
-    auto kp = crypto::p256_generate_keypair();
-    std::string spki_b64u = base64url_encode(kp.spki_der);
-    std::string pkcs8_b64 = base64_encode(kp.pkcs8_der);
-
-    json::Object key_entry;
-    key_entry.emplace_back("keyId", key_id);
-    key_entry.emplace_back("algorithm", "ECDSA_P256_SHA256");
-    key_entry.emplace_back("version", std::int64_t{1});
-    key_entry.emplace_back("publicKey", spki_b64u);
-
-    json::Array keys_arr;
-    keys_arr.emplace_back(std::move(key_entry));
-
-    json::Object out;
-    out.emplace_back("keyId", key_id);
-    out.emplace_back("publicKeySpkiBase64Url", spki_b64u);
-    out.emplace_back("privateKeyPkcs8Base64", pkcs8_b64);
-    out.emplace_back("integrityKeysJson", json::stringify(json::Value(std::move(keys_arr))));
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
-    return 0;
-}
-
-int cmd_backup_measure() {
-    auto db = connect_from_env();
-    auto sz_cell = db.scalar("SELECT pg_catalog.pg_database_size(current_database())");
-    auto art_cell = db.scalar("SELECT COUNT(*) FROM public.article WHERE NOT deleted");
-    auto pub_cell = db.scalar("SELECT COUNT(*) FROM public.article_publication");
-    auto med_cell = db.scalar("SELECT COALESCE(SUM(length), 0) FROM public.private_media WHERE phase = 1");
-
-    json::Object out;
-    out.emplace_back("databaseBytes", sz_cell ? sz_cell->as_i64() : 0);
-    out.emplace_back("liveArticles", art_cell ? art_cell->as_i64() : 0);
-    out.emplace_back("activePublications", pub_cell ? pub_cell->as_i64() : 0);
-    out.emplace_back("privateMediaBytes", med_cell ? med_cell->as_i64() : 0);
-    out.emplace_back("measuredAtUtc", format_iso8601_utc(unix_ms_now()));
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
-    return 0;
-}
-
-int cmd_platform_plugin(std::span<const std::string_view> rest) {
-    std::vector<std::uint8_t> req_bytes;
-    if (!rest.empty()) {
-        std::ifstream ifs(std::string(rest[0]), std::ios::binary);
-        if (!ifs) throw std::runtime_error("Cannot open plugin request JSON file.");
-        std::string s((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        req_bytes.assign(reinterpret_cast<const std::uint8_t*>(s.data()),
-                         reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
-    } else {
-        std::string s((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
-        req_bytes.assign(reinterpret_cast<const std::uint8_t*>(s.data()),
-                         reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
-    }
-    std::vector<std::uint8_t> out_md;
-    int rc = js::execute_pure_plugin_stdio(req_bytes, out_md);
-    if (rc == 0 && !out_md.empty()) {
-        std::cout.write(reinterpret_cast<const char*>(out_md.data()), static_cast<std::streamsize>(out_md.size()));
-    }
-    return rc;
-}
-
 } // namespace
 
 int run_cli(std::span<const std::string_view> args) {
@@ -554,7 +473,11 @@ int run_cli(std::span<const std::string_view> args) {
         if (cmd == "inventory") return cmd_inventory(rest);
         if (cmd == "admin-identity") return cmd_admin_identity(rest);
         if (cmd == "operator") {
-            if (rest.empty()) throw std::runtime_error("Usage: fsusblog-cli operator <NAME>");
+            if (rest.empty()) throw std::runtime_error("Usage: fsusblog-cli operator [--reader] <NAME>");
+            if (rest[0] == "--reader") {
+                if (rest.size() < 2) throw std::runtime_error("Usage: fsusblog-cli operator --reader <NAME>");
+                return cmd_operator_or_ticket(rest[1], false);
+            }
             return cmd_operator_or_ticket(rest[0], true);
         }
         if (cmd == "ticket") {
@@ -569,16 +492,34 @@ int run_cli(std::span<const std::string_view> args) {
             return cmd_media_webp_schema();
         }
         if (cmd == "publication-canonical" && !rest.empty() && rest[0] == "verify") {
-            return cmd_publication_canonical_verify();
+            return cmd_publication_canonical_verify_ext(rest.subspan(1));
         }
-        if (cmd == "publication-transparency" && !rest.empty() && rest[0] == "enable") {
-            return cmd_publication_transparency_enable(rest.subspan(1));
+        if (cmd == "publication-transparency") {
+            return cmd_publication_transparency_ext(rest);
+        }
+        if (cmd == "extension") {
+            return cmd_extension_ext(rest);
+        }
+        if (cmd == "comment") {
+            return cmd_comment_ext(rest);
+        }
+        if (cmd == "article-public-media") {
+            return cmd_article_public_media_ext(rest);
+        }
+        if (cmd == "article-responsibility") {
+            return cmd_article_responsibility_ext(rest);
+        }
+        if (cmd == "site-subscription") {
+            return cmd_site_subscription_ext(rest);
+        }
+        if (cmd == "notify") {
+            return cmd_notify_ext(rest);
         }
         if (cmd == "backup" && !rest.empty() && rest[0] == "measure") {
-            return cmd_backup_measure();
+            return cmd_backup_measure_ext(rest.subspan(1));
         }
         if (cmd == "platform-plugin") {
-            return cmd_platform_plugin(rest);
+            return cmd_platform_plugin_render_ext(rest);
         }
 
         std::cerr << "Unknown command: " << cmd << "\n";

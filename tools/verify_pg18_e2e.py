@@ -438,6 +438,22 @@ def main() -> int:
         op_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "operator", "lyuao"], env=env, check=True, capture_output=True, text=True).stdout)
         boot_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "admin-identity", "bootstrap", "lyuao"], env=env, check=True, capture_output=True, text=True).stdout)
 
+        # Phase 3 setup: ECDSA P-256 signing key + appearance theme + checkpoint archive dir
+        signing_key_path = tmpdir / "signing_key.pkcs8"
+        tr_en_out = json.loads(subprocess.run(
+            [str(BIN_DIR / "fsusblog-cli"), "publication-transparency", "enable", "key-v1", "--key-out", str(signing_key_path)],
+            env=env, check=True, capture_output=True, text=True).stdout)
+        assert tr_en_out["registeredInDb"] is True and signing_key_path.exists()
+
+        appearance_dir = tmpdir / "appearance"
+        appearance_dir.mkdir(parents=True, exist_ok=True)
+        theme_css = b":root { --fsus-accent: #1a56db; }\nbody { font-feature-settings: 'cv02'; }\n"
+        (appearance_dir / "minimal.css").write_bytes(theme_css)
+        theme_digest = hashlib.sha256(theme_css).hexdigest()
+
+        checkpoints_dir = tmpdir / "checkpoints"
+        checkpoints_dir.mkdir(parents=True, exist_ok=True)
+
         http_port = free_tcp_port()
         origin = f"http://127.0.0.1:{http_port}"
         env["FSUSBLOG_PUBLIC_ORIGIN"] = origin
@@ -451,6 +467,11 @@ def main() -> int:
         env["FSUSBLOG_PASSKEY_RP_ID"] = "127.0.0.1"
         env["FSUSBLOG_ADMIN_RP_ID"] = "127.0.0.1"
         env["FSUSBLOG_SITE_PAGES"] = "1"
+        env["FSUSBLOG_SIGNING_KEY_ID"] = "key-v1"
+        env["FSUSBLOG_SIGNING_KEY_PATH"] = str(signing_key_path)
+        env["FSUSBLOG_INTEGRITY_KEYS_JSON"] = tr_en_out["integrityKeysJson"]
+        env["FSUSBLOG_APPEARANCE_ROOT"] = str(appearance_dir)
+        env["FSUSBLOG_CHECKPOINT_ARCHIVE_PATH"] = str(checkpoints_dir)
 
         srv_proc = subprocess.Popen(
             [str(BIN_DIR / "fsusblog-server"), "--host", "127.0.0.1", "--port", str(http_port)],
@@ -819,6 +840,156 @@ def main() -> int:
         assert st == 200 and decode_aeds(raw)[0] == 33071
         st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/inbox.aeds", headers=auth_hdrs)
         assert st == 200 and decode_aeds(raw)[0] == 32896
+
+        # 13. Phase 3 E2E: Native Publication Proofs v2, Signed Appearance, Sandboxed Plugin Preview,
+        #     Full Comment Moderation + Step-Up + Author Self-Management + Root PoW Policy + All Offline CLI Commands
+        # 13a) Native Publication Proofs v2 endpoints + CLI checkpoint & transparency verify
+        st, _, _, raw = http_req(http_port, "GET", "/integrity/v2/keys.json")
+        assert st == 200 and json.loads(raw)["keys"][0]["keyId"] == "key-v1"
+        st, _, _, raw = http_req(http_port, "GET", "/integrity/v2/log/head.json")
+        assert st == 200
+        log_head = json.loads(raw)
+        assert log_head["seq"] >= 2 and len(log_head["signatureHex"]) == 128
+
+        # Look up publication_id for art_id
+        pub_id_str = subprocess.run(
+            [str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "fsus_app", "-d", "fsusblog_v3", "-tAc", f"SELECT publication_id FROM public.article_publication WHERE article_id = {art_id}"],
+            env={**pg_env, "PGPASSWORD": "Scram#V3!Secret99"}, check=True, capture_output=True, text=True).stdout.strip()
+        pub_id = int(pub_id_str)
+        st, _, _, raw = http_req(http_port, "GET", f"/integrity/v2/article/{art_id}/{pub_id}/daily-proof.json")
+        assert st == 200 and json.loads(raw)["keyId"] == "key-v1"
+        st, _, _, raw = http_req(http_port, "GET", f"/integrity/v2/article/{art_id}/{pub_id}/rights.json")
+        assert st == 200 and json.loads(raw)["articleId"] == art_id
+
+        can_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "publication-canonical", "verify"], env=env, check=True, capture_output=True, text=True).stdout)
+        assert can_out["ok"] is True and can_out["canonicalVerified"] >= 2 and can_out["canonicalMismatched"] == 0
+        cp_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "publication-transparency", "checkpoint-daily"], env=env, check=True, capture_output=True, text=True).stdout)
+        assert cp_out["ok"] is True and cp_out["seq"] >= 2
+        tr_ver = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "publication-transparency", "verify"], env=env, check=True, capture_output=True, text=True).stdout)
+        assert tr_ver["ok"] is True and tr_ver["entryCount"] >= 2
+        st, _, _, raw = http_req(http_port, "GET", "/integrity/v2/checkpoints/head.json")
+        assert st == 200 and json.loads(raw)["seq"] == cp_out["seq"]
+
+        # 13b) Signed Appearance System (State + Catalog + PoW + Step-Up + Apply + /site-appearance/current.css)
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/appearance.aeds", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32936
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/appearance/catalog.aeds", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32937 and theme_digest.encode() in raw
+        app_cmd = encode_aeds(32938, struct.pack("<q", 0) + aeds_text("") + aeds_text("") + aeds_text(theme_digest) + aeds_text("") + b"\x00")
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/appearance/pow.aeds", b"", auth_hdrs)
+        assert st == 200
+        app_pow = solve_pow_challenge(raw)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/appearance/step-up/begin.aeds", app_cmd, auth_hdrs)
+        assert st == 200
+        su_s, _, su_c = decode_passkey_login_begin(raw)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/appearance/step-up/complete.aeds", admin_key.make_assertion(su_s, su_c, discoverable=False), auth_hdrs)
+        assert st == 200
+        app_mfa = decode_mfa_challenge_result_proof(raw)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/appearance/apply.aeds", app_cmd, {**auth_hdrs, "X-Fsus-Pow-Proof": app_pow, "X-Fsus-Mfa-Proof": app_mfa})
+        assert st == 200 and decode_aeds(raw)[0] == 32936
+        st, _, _, css_body = http_req(http_port, "GET", "/site-appearance/current.css")
+        assert st == 200 and b"--fsus-accent: #1a56db" in css_body
+
+        # 13c) Sandboxed Plugin Preview Endpoint
+        plugin_src = b'export default { id: "preview", hooks: { "markdown.render.before": (ctx) => ctx.payload + "\\n\\n<!-- plugin-ok -->" } };'
+        st, _, _, preview_md = http_req(http_port, "POST", f"/api/v2/authoring/draft/{art_id}/plugin-preview.md?pluginId=preview", plugin_src, {**auth_hdrs, "Content-Type": "text/javascript"})
+        assert st == 200 and b"<!-- plugin-ok -->" in preview_md, f"Plugin preview failed: {st} {preview_md[:120]!r}"
+
+        # 13d) Full Reader Comment Submit (PoW) -> Admin Claim -> Admin Moderation Step-Up -> Decision -> Context/Thread/Report/AuthorEdit/Delete + Root PoW Policy
+        reader_mut = {**base_mut, "Cookie": cookie_header(reader_jar)}
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/comments/pow-challenge.aeds", b"", reader_mut)
+        assert st == 200
+        c_pow = solve_pow_challenge(raw)
+        c_sub = encode_aeds(32792, struct.pack("<iq", art_id, pub_id) + uuid.uuid4().bytes + b"\x01" + aeds_text("ReaderOne") + aeds_text("Phase 3 comment body!"))
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/comments/submit.aeds", c_sub, {**reader_mut, "X-Fsus-Pow-Proof": c_pow})
+        assert st == 200 and decode_aeds(raw)[0] == 32793
+        _, new_cid, _, _ = struct.unpack_from("<iqib", decode_aeds(raw)[1], 0)
+
+        # Claim -> StepUp Begin + Complete -> Decision (without step-up must 428!)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/comments/claim.aeds", encode_aeds(32867, struct.pack("<iq", art_id, new_cid)), auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32868
+        cl_pay = decode_aeds(raw)[1]
+        _, _, cver = struct.unpack_from("<iqq", cl_pay, 0)
+        tok_len = struct.unpack_from("<I", cl_pay, 20)[0]
+        claim_tok = cl_pay[24:24 + tok_len].decode("utf-8")
+        cl_gen, cl_ver = struct.unpack_from("<qq", cl_pay, 24 + tok_len)
+
+        mod_dec = encode_aeds(32869, struct.pack("<iqii", art_id, new_cid, 0, 1) + aeds_text("Looks clean") + struct.pack("<q", cver) + aeds_text(claim_tok) + struct.pack("<qq", cl_gen, cl_ver))
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/admin/identity/comments/decision.aeds", mod_dec, auth_hdrs)
+        assert st == 428, f"AdminModerationDecision without step-up proof must return 428, got {st}"
+
+        mod_intent = encode_aeds(32866, struct.pack("<iqii", art_id, new_cid, 0, 1) + aeds_text("Looks clean"))
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/comments/step-up/begin.aeds", mod_intent, auth_hdrs)
+        assert st == 200
+        su_s, _, su_c = decode_passkey_login_begin(raw)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/step-up/passkey/complete.aeds", admin_key.make_assertion(su_s, su_c, discoverable=False), auth_hdrs)
+        assert st == 200
+        mod_mfa = decode_mfa_challenge_result_proof(raw)
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/admin/identity/comments/decision.aeds", mod_dec, {**auth_hdrs, "X-Fsus-Mfa-Proof": mod_mfa})
+        assert st == 200, f"AdminModerationDecision with step-up failed: {st}"
+
+        # CommentContext, CommentThread, CommentReport, CommentAuthorEligibility/Challenge/Edit/Delete
+        st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art_id}/context/{new_cid}")
+        assert st == 200 and decode_aeds(raw)[0] == 210
+        st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art_id}/thread/{new_cid}")
+        assert st == 200 and decode_aeds(raw)[0] == 209
+        rep_req = encode_aeds(223, json.dumps({"reasonCode": "spam", "detail": "test report"}).encode())
+        st, _, _, raw = http_req(http_port, "POST", f"/api/v2/comments/{art_id}/{new_cid}/report.aeds", rep_req, reader_mut)
+        assert st == 200 and decode_aeds(raw)[0] == 224
+
+        elig_req = encode_aeds(32940, struct.pack("<iq", 1, new_cid))
+        st, _, _, raw = http_req(http_port, "POST", f"/api/v2/comments/{art_id}/author/eligibility.aeds", elig_req, reader_mut)
+        assert st == 200 and decode_aeds(raw)[0] == 32941
+        st, _, _, raw = http_req(http_port, "POST", f"/api/binary/comment/{new_cid}/author/challenge", encode_aeds(215, b'{"purpose":"edit"}'), reader_mut)
+        assert st == 200
+        edit_ch = json.loads(decode_aeds(raw)[1])["challenge"]
+        st, _, _, raw = http_req(http_port, "POST", f"/api/binary/comment/{new_cid}/author/edit", encode_aeds(217, json.dumps({"challenge": edit_ch, "content": "Edited Phase 3 comment!"}).encode()), reader_mut)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["code"] == "edited"
+        st, _, _, raw = http_req(http_port, "POST", f"/api/binary/comment/{new_cid}/author/challenge", encode_aeds(215, b'{"purpose":"delete"}'), reader_mut)
+        assert st == 200
+        del_ch = json.loads(decode_aeds(raw)[1])["challenge"]
+        st, _, _, raw = http_req(http_port, "POST", f"/api/binary/comment/{new_cid}/author/delete", encode_aeds(219, json.dumps({"challenge": del_ch}).encode()), reader_mut)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["code"] == "deleted"
+
+        # Root Comment PoW Policy (Get -> StepUp Begin/Complete -> Apply)
+        st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/operations/risk-readiness/root-comment-proof.aeds", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 33008
+        ppay = decode_aeds(raw)[1]
+        p_gen = struct.unpack_from("<q", ppay, 0)[0]
+        p_dlen = struct.unpack_from("<I", ppay, 8)[0]
+        p_dig = ppay[12:12 + p_dlen].decode("utf-8")
+        pow_cmd = encode_aeds(33009, struct.pack("<q", p_gen) + aeds_text(p_dig) + struct.pack("<ib", 90, 0))
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/operations/risk-readiness/root-comment-proof/step-up/begin.aeds", pow_cmd, auth_hdrs)
+        assert st == 200
+        su_s, _, su_c = decode_passkey_login_begin(raw)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/operations/risk-readiness/root-comment-proof/step-up/complete.aeds", admin_key.make_assertion(su_s, su_c, discoverable=False), auth_hdrs)
+        assert st == 200
+        pow_mfa = decode_mfa_challenge_result_proof(raw)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/operations/risk-readiness/root-comment-proof/apply.aeds", pow_cmd, {**auth_hdrs, "X-Fsus-Mfa-Proof": pow_mfa})
+        assert st == 200 and decode_aeds(raw)[0] == 33008
+
+        # 13e) Offline CLI Commands Verification (site-subscription issue-cancel -> real cancel!, responsibility, backup measure, extension, public-media, notify)
+        can_tok = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "site-subscription", "issue-cancel", "reader@example.com", "2"], env=env, check=True, capture_output=True, text=True).stdout)["cancelProof"]
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/subscription/cancel.aeds", sub_frame, {**base_mut, "X-Fsus-Subscription-Proof": can_tok})
+        assert st == 200
+        now_en = subprocess.run(
+            [str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "fsus_app", "-d", "fsusblog_v3", "-tAc", "SELECT COUNT(*) FROM public.site_subscription WHERE enabled"],
+            env={**pg_env, "PGPASSWORD": "Scram#V3!Secret99"}, check=True, capture_output=True, text=True).stdout.strip()
+        assert now_en == "0", f"Valid CLI cancelProof must cancel subscription (got enabled={now_en})"
+
+        resp_cli = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "article-responsibility", "record", str(art_id), str(cur_rev + 1), "Editorial", "Primary review", "REF-001"], env=env, check=True, capture_output=True, text=True).stdout)
+        assert resp_cli["snapshotId"] > 0
+        st, _, _, raw = http_req(http_port, "GET", f"/integrity/article/{art_id}/responsibility.json")
+        assert st == 200 and json.loads(raw)["responsibleParty"] == "Editorial"
+
+        bm_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "backup", "measure"], env=env, check=True, capture_output=True, text=True).stdout)
+        assert bm_out["tableCount"] == 154 and len(bm_out["manifestSha256"]) == 64
+        pm_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "article-public-media", "verify"], env=env, check=True, capture_output=True, text=True).stdout)
+        assert pm_out["ok"] is True
+        ext_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "extension", "init"], env=env, check=True, capture_output=True, text=True).stdout)
+        assert ext_out["initialized"] is True
+        ntf_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "notify", "lyuao", "System Check", "All systems nominal"], env=env, check=True, capture_output=True, text=True).stdout)
+        assert ntf_out["sequence"] >= 1
 
         def burst_worker(i: int) -> None:
             p = f"/api/binary/article/{art_id}.aeds" if (i % 3 == 0) else (

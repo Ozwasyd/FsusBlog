@@ -13,9 +13,11 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
 void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_identity_authoring_community_admin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 
-// Background worker ticks called by BackgroundWorkers
+// Background worker ticks & publication hooks
 void run_author_text_rebuild_tick(ServerRuntimeContext& runtime);
 void run_document_export_worker_tick(ServerRuntimeContext& runtime);
 void run_media_orphan_gc_tick(ServerRuntimeContext& runtime);
@@ -25,6 +27,23 @@ void materialize_publication_media(
     std::int32_t article_id,
     std::int64_t publication_id,
     std::int64_t revision);
+void record_publication_proof_v2(
+    ServerRuntimeContext& runtime,
+    pg::PgConnection& db,
+    std::int32_t article_id,
+    std::int64_t publication_id,
+    std::int64_t revision,
+    std::int32_t publication_no,
+    std::int64_t published_at_ms,
+    std::string_view transition,
+    std::int64_t rights_snapshot_id,
+    std::int64_t outbox_id);
+void deliver_approved_reply_notice(
+    ServerRuntimeContext& runtime,
+    pg::PgConnection& db,
+    std::int32_t article_id,
+    std::int64_t reply_id,
+    std::int64_t moderation_version);
 
 // Starts background workers (scheduled article publishing, async document export tasks, author text index rebuild)
 class BackgroundWorkers {

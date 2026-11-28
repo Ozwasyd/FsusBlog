@@ -595,15 +595,17 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
             std::array<pg::PgParam, 1> prev_p = {pg::PgParam::i32(cmd.id)};
             auto prev_pub = db.scalar("SELECT publication_id FROM public.article_publication WHERE article_id = $1", prev_p);
+            const std::int64_t pub_ts_ms = unix_ms_now();
 
-            std::array<pg::PgParam, 3> pub_p = {
+            std::array<pg::PgParam, 4> pub_p = {
                 pg::PgParam::i32(cmd.id),
                 pg::PgParam::i64(next_rev),
                 pg::PgParam::i32(next_pub_no),
+                pg::PgParam::timestamptz_ms(pub_ts_ms),
             };
             auto pub_id_cell = db.scalar(
                 "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-                "VALUES ($1, $2, $3, pg_catalog.clock_timestamp()) "
+                "VALUES ($1, $2, $3, $4) "
                 "ON CONFLICT (article_id) DO UPDATE SET "
                 "publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
                 "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, "
@@ -617,7 +619,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::int32_t ev_no = ev_no_cell ? ev_no_cell->as_i32(1) : 1;
             std::string hist_kind = prev_pub ? "replace" : "publish";
 
-            std::array<pg::PgParam, 8> hp = {
+            std::array<pg::PgParam, 10> hp_full = {
                 pg::PgParam::i32(cmd.id),
                 pg::PgParam::i32(ev_no),
                 pg::PgParam::i64(next_rev),
@@ -625,27 +627,37 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 pg::PgParam::i64(pub_id),
                 prev_pub ? pg::PgParam::i64(prev_pub->as_i64()) : pg::PgParam::null(pg::oid::Int8),
                 pg::PgParam::text(hist_kind),
+                pg::PgParam::timestamptz_ms(pub_ts_ms),
                 pg::PgParam::uuid(admin.uuid),
-            };
-            std::array<pg::PgParam, 9> hp_full = {
-                hp[0], hp[1], hp[2], hp[3], hp[4], hp[5], hp[6], hp[7], pg::PgParam::uuid(cmd.idempotency_key),
+                pg::PgParam::uuid(cmd.idempotency_key),
             };
             db.execute(
                 "INSERT INTO public.article_publication_history "
                 "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'author-publish', pg_catalog.clock_timestamp(), $8, $9)",
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'author-publish', $8, $9, $10)",
                 hp_full);
 
-            // Bind rights snapshot if revision has rights
+            // Ensure rights snapshot exists when native v2 signing is enabled, then bind publication rights
+            if (runtime.capabilities.native_v2_signing_enabled) {
+                std::array<pg::PgParam, 2> def_rgt = {pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev)};
+                db.execute(
+                    "INSERT INTO public.article_revision_rights "
+                    "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+                    " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
+                    "VALUES ($1, $2, true, 'AllRightsReserved', '', EXTRACT(YEAR FROM clock_timestamp())::int, '', '', 'excerpt', 300, true, true, true) "
+                    "ON CONFLICT (article_id, revision) DO NOTHING", def_rgt);
+            }
             std::array<pg::PgParam, 3> rgt_p = {
                 pg::PgParam::i32(cmd.id),
                 pg::PgParam::i64(pub_id),
                 pg::PgParam::i64(next_rev),
             };
-            db.execute(
+            auto rgt_id_c = db.scalar(
                 "INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
-                "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3",
+                "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
+                "RETURNING id",
                 rgt_p);
+            std::int64_t rights_snapshot_id = rgt_id_c ? rgt_id_c->as_i64() : 0;
 
             // Enable public comment writes for published article
             db.execute(
@@ -657,10 +669,16 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
             // Record processed outbox entry
             std::array<pg::PgParam, 2> ob_p = {pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev)};
-            db.execute(
+            auto ob_id_c = db.scalar(
                 "INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) "
-                "VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp())",
+                "VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp()) RETURNING id",
                 ob_p);
+            std::int64_t outbox_id = ob_id_c ? ob_id_c->as_i64() : 0;
+
+            // Emit Native Publication Proofs v2 (canonical hash + ECDSA P-256 signature + transparency log head)
+            record_publication_proof_v2(
+                runtime, db, cmd.id, pub_id, next_rev, next_pub_no, pub_ts_ms,
+                hist_kind, rights_snapshot_id, outbox_id);
 
             result = wire::Draft{cmd.id, next_rev, cmd.title, cmd.body, true};
             mutated = true;
@@ -1416,6 +1434,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     router.add(Method::Get, wire::routes::CommentRoots, [&runtime](const http::Request& req) {
         std::int32_t article_id = req.route_i32("articleId").value_or(0);
         if (article_id <= 0) throw BusinessError(Rejection::NotFound, "Article not found.");
+        auto snap = runtime.publications.current();
+        if (!snap || !snap->article_index_by_id.contains(article_id)) {
+            throw BusinessError(Rejection::NotFound, "Article not found.");
+        }
         auto cursor_q = req.query_bounded("cursor", 19);
         std::optional<std::int64_t> cursor_id = cursor_q ? parse_i64_strict(*cursor_q) : std::nullopt;
 
@@ -1427,18 +1449,20 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (cursor_id) {
             std::array<pg::PgParam, 2> p = {pg::PgParam::i32(article_id), pg::PgParam::i64(*cursor_id)};
             root_rows = conn.get().query(
-                "SELECT id, deleted, body, author_mode, display_name, display_language, COALESCE(scope_label, ''), "
-                "created_at, edited_at IS NOT NULL "
-                "FROM public.comment WHERE article_id = $1 AND parent_id IS NULL AND moderation_status = 1 AND id < $2 "
-                "ORDER BY id DESC LIMIT 21",
+                "SELECT c.id, c.deleted, c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''), "
+                "c.created_at, c.edited_at IS NOT NULL "
+                "FROM public.comment c WHERE c.article_id = $1 AND c.parent_id IS NULL AND c.moderation_status = 1 AND c.id < $2 "
+                "  AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
+                "ORDER BY c.id DESC LIMIT 21",
                 p);
         } else {
             std::array<pg::PgParam, 1> p = {pg::PgParam::i32(article_id)};
             root_rows = conn.get().query(
-                "SELECT id, deleted, body, author_mode, display_name, display_language, COALESCE(scope_label, ''), "
-                "created_at, edited_at IS NOT NULL "
-                "FROM public.comment WHERE article_id = $1 AND parent_id IS NULL AND moderation_status = 1 "
-                "ORDER BY id DESC LIMIT 21",
+                "SELECT c.id, c.deleted, c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''), "
+                "c.created_at, c.edited_at IS NOT NULL "
+                "FROM public.comment c WHERE c.article_id = $1 AND c.parent_id IS NULL AND c.moderation_status = 1 "
+                "  AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
+                "ORDER BY c.id DESC LIMIT 21",
                 p);
         }
 
@@ -1482,8 +1506,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 "  SELECT parent_id, id, reply_to_id, depth, deleted, body, author_mode, display_name, "
                 "         display_language, scope_label, created_at, edited_at, "
                 "         ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY id ASC) AS rn "
-                "  FROM public.comment "
-                "  WHERE article_id = $1 AND parent_id = ANY($2::bigint[]) AND moderation_status = 1"
+                "  FROM public.comment c "
+                "  WHERE c.article_id = $1 AND c.parent_id = ANY($2::bigint[]) AND c.moderation_status = 1 "
+                "    AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id)"
                 ") sub "
                 "WHERE rn <= 4 "
                 "ORDER BY parent_id ASC, id ASC",
@@ -1535,17 +1560,22 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (article_id <= 0 || !parent_id || *parent_id <= 0) {
             throw BusinessError(Rejection::NotFound, "Parent comment not found.");
         }
-        auto conn = runtime.pool.acquire();
+        auto snap = runtime.publications.current();
+        if (!snap || !snap->article_index_by_id.contains(article_id)) {
+            throw BusinessError(Rejection::NotFound, "Article not found.");
+        }
+        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         std::array<pg::PgParam, 2> p = {pg::PgParam::i32(article_id), pg::PgParam::i64(*parent_id)};
         auto prows = conn.get().query("SELECT root_id FROM public.comment WHERE article_id = $1 AND id = $2", p);
         if (prows.empty()) throw BusinessError(Rejection::NotFound, "Parent comment not found.");
         std::int64_t root_id = prows[0][0].as_i64();
 
         auto crows = conn.get().query(
-            "SELECT id, reply_to_id, depth, deleted, body, author_mode, display_name, "
-            "display_language, COALESCE(scope_label, ''), created_at, edited_at IS NOT NULL "
-            "FROM public.comment WHERE article_id = $1 AND parent_id = $2 AND moderation_status = 1 "
-            "ORDER BY id ASC LIMIT 50",
+            "SELECT c.id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode, c.display_name, "
+            "c.display_language, COALESCE(c.scope_label, ''), c.created_at, c.edited_at IS NOT NULL "
+            "FROM public.comment c WHERE c.article_id = $1 AND c.parent_id = $2 AND c.moderation_status = 1 "
+            "  AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
+            "ORDER BY c.id ASC LIMIT 50",
             p);
         std::vector<contracts::CommentNodeWireView> children;
         for (const auto& cr : crows.rows) {
@@ -1656,6 +1686,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::int32_t ttl = sec_cell ? sec_cell->as_i32(120) : 120;
             require_scoped_pow(runtime, db, req, std::format("root-comment:{}", actor.uuid.to_string()), ttl);
 
+            std::array<pg::PgParam, 1> wp = {pg::PgParam::i32(sub.article_id)};
+            auto open_w = db.scalar("SELECT 1 FROM public.comment_public_write WHERE article_id = $1", wp);
+            if (!open_w) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
+
             auto next_id_cell = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))");
             std::int64_t cid = next_id_cell ? next_id_cell->as_i64() : 1;
 
@@ -1742,6 +1776,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
             require_scoped_pow(runtime, db, req, std::format("reply-comment:{}", actor.uuid.to_string()));
 
+            std::array<pg::PgParam, 1> wp = {pg::PgParam::i32(sub.article_id)};
+            auto open_w = db.scalar("SELECT 1 FROM public.comment_public_write WHERE article_id = $1", wp);
+            if (!open_w) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
+
             std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(sub.article_id), pg::PgParam::i64(sub.parent_id)};
             auto prows = db.query(
                 "SELECT root_id, depth FROM public.comment "
@@ -1750,7 +1788,11 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             if (prows.empty()) throw BusinessError(Rejection::NotFound, "Parent comment is not available.");
             std::int64_t root_id = prows[0][0].as_i64();
             std::int32_t p_depth = prows[0][1].as_i32();
-            if (p_depth >= 256) throw BusinessError(Rejection::Invalid, "Maximum reply depth reached.");
+            if (p_depth >= 32) throw BusinessError(Rejection::Invalid, "Maximum reply depth (32) reached.");
+            auto child_cnt = db.scalar("SELECT COUNT(*) FROM public.comment WHERE article_id = $1 AND parent_id = $2", pp);
+            if (child_cnt && child_cnt->as_i64() >= 500) {
+                throw BusinessError(Rejection::Conflict, "Maximum direct replies (500) reached for this comment.");
+            }
 
             auto next_id_cell = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))");
             std::int64_t cid = next_id_cell ? next_id_cell->as_i64() : 1;
@@ -2203,7 +2245,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto raw_tok = crypto::random_bytes(32);
         std::string claim_tok = base64url_encode(raw_tok);
         auto claim_dig = crypto::Sha256::hash(raw_tok);
-        const std::int64_t exp_ms = unix_ms_now() + 5 * 60 * 1000LL;
+        const std::int64_t exp_ms = unix_ms_now() + 2 * 60 * 1000LL;
         wire::AdminModerationClaim claim{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -2215,6 +2257,14 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             if (crows.empty()) throw BusinessError(Rejection::NotFound, "Comment not found.");
             if (crows[0][0].as_i32() != 0) throw BusinessError(Rejection::Conflict, "Comment already moderated.");
             std::int64_t cver = crows[0][1].as_i64();
+
+            // V2 non-overwriting 2-minute claim lock: reject if actively held by another moderator
+            auto existing_claim = db.query(
+                "SELECT principal_id FROM public.admin_comment_claim "
+                "WHERE article_id = $1 AND comment_id = $2 AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE", cp);
+            if (!existing_claim.empty() && existing_claim[0][0].as_uuid() != admin.uuid) {
+                throw BusinessError(Rejection::Conflict, "Comment is currently claimed by another moderator.");
+            }
 
             std::array<pg::PgParam, 8> ip = {
                 pg::PgParam::i32(creq.article_id),
@@ -2256,16 +2306,30 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto dec = wire::Aeds::decode_record<wire::AdminModerationDecision>(
             req.require_aeds_body(wire::limits::AdminModerationDecisionFrameBytes),
             wire::limits::AdminModerationDecisionFrameBytes);
+        if (dec.expected_status != 0 || (dec.decision != 1 && dec.decision != 2) || dec.reason.empty()) {
+            throw BusinessError(Rejection::Invalid, "Invalid moderation decision parameters.");
+        }
         auto raw_claim = base64url_decode(dec.claim_token);
         if (!raw_claim || raw_claim->size() != 32) {
             throw BusinessError(Rejection::Invalid, "Invalid moderation claim token.");
         }
         auto claim_dig = crypto::Sha256::hash(*raw_claim);
+        wire::AdminModerationIntent intent{
+            dec.article_id, dec.comment_id, dec.expected_status, dec.decision, dec.reason
+        };
+        auto stepup_fp = crypto::Sha256::hash(wire::Aeds::encode_record(intent));
 
-        auto conn = runtime.pool.acquire();
-        auto admin = runtime.require_admin(conn.get(), req, false);
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+        auto admin = runtime.require_admin(conn.get(), req, true);
+        bool need_proof = false;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            if (!runtime.consume_admin_step_up_proof(db, admin, AdminStepUpAction::ModerateComment,
+                                                     req.header(wire::headers::MfaProof), stepup_fp)) {
+                need_proof = true;
+                return;
+            }
+
             std::array<pg::PgParam, 3> cp = {
                 pg::PgParam::i32(dec.article_id),
                 pg::PgParam::i64(dec.comment_id),
@@ -2312,9 +2376,19 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
             std::array<pg::PgParam, 2> dp = {pg::PgParam::i32(dec.article_id), pg::PgParam::i64(dec.comment_id)};
             db.execute("DELETE FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2", dp);
+
+            if (dec.decision == 1) {
+                deliver_approved_reply_notice(runtime, db, dec.article_id, dec.comment_id, dec.comment_version + 1);
+            }
         });
 
-        return http::Response::aeds_empty_success();
+        if (need_proof) {
+            return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+        }
+        auto resp = http::Response::aeds_empty_success();
+        resp.set_no_store();
+        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
+        return resp;
     }, {RatePolicy::Command, true});
 
     // Admin Inbox Reply & Status
@@ -2426,6 +2500,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     map_authoring_extended_endpoints(router, runtime);
     map_media_and_export_endpoints(router, runtime);
     map_admin_governance_endpoints(router, runtime);
+    map_comments_extended_endpoints(router, runtime);
+    map_proofs_appearance_plugin_endpoints(router, runtime);
 }
 
 // =============================================================================
@@ -2472,6 +2548,7 @@ struct BackgroundWorkers::Impl {
 
                             std::array<pg::PgParam, 1> dp = {pg::PgParam::i32(aid)};
                             auto prev_pub = db.scalar("SELECT publication_id FROM public.article_publication WHERE article_id = $1", dp);
+                            const std::int64_t pub_ts_ms = unix_ms_now();
 
                             std::array<pg::PgParam, 3> up = {
                                 pg::PgParam::i64(rev), pg::PgParam::i32(next_pub_no), pg::PgParam::i32(aid),
@@ -2480,38 +2557,58 @@ struct BackgroundWorkers::Impl {
                                 "UPDATE public.article SET published_revision = $1, publication_count = $2, "
                                 "updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
                                 up);
+                            std::array<pg::PgParam, 4> pp4 = {
+                                pg::PgParam::i64(rev), pg::PgParam::i32(next_pub_no), pg::PgParam::i32(aid),
+                                pg::PgParam::timestamptz_ms(pub_ts_ms),
+                            };
                             auto pub_id_c = db.scalar(
                                 "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-                                "VALUES ($3, $1, $2, pg_catalog.clock_timestamp()) "
+                                "VALUES ($3, $1, $2, $4) "
                                 "ON CONFLICT (article_id) DO UPDATE SET "
                                 "publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
                                 "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, "
                                 "published_at = EXCLUDED.published_at RETURNING publication_id",
-                                up);
+                                pp4);
                             std::int64_t pub_id = pub_id_c ? pub_id_c->as_i64() : 1;
 
                             auto ev_no = db.scalar("SELECT COALESCE(MAX(event_no), 0) + 1 FROM public.article_publication_history WHERE article_id = $1", dp)->as_i32(1);
-                            std::array<pg::PgParam, 9> hp = {
+                            std::string hist_kind = prev_pub ? "replace" : "publish";
+                            std::array<pg::PgParam, 10> hp = {
                                 pg::PgParam::i32(aid), pg::PgParam::i32(ev_no), pg::PgParam::i64(rev),
                                 pg::PgParam::i32(next_pub_no), pg::PgParam::i64(pub_id),
                                 prev_pub ? pg::PgParam::i64(prev_pub->as_i64()) : pg::PgParam::null(pg::oid::Int8),
-                                pg::PgParam::text(prev_pub ? "replace" : "publish"),
+                                pg::PgParam::text(hist_kind), pg::PgParam::timestamptz_ms(pub_ts_ms),
                                 pg::PgParam::uuid(actor_id), pg::PgParam::uuid(cmd_id),
                             };
                             db.execute(
                                 "INSERT INTO public.article_publication_history "
                                 "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
-                                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'scheduled-publish', pg_catalog.clock_timestamp(), $8, $9) ON CONFLICT DO NOTHING",
+                                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'scheduled-publish', $8, $9, $10) ON CONFLICT DO NOTHING",
                                 hp);
+                            if (runtime.capabilities.native_v2_signing_enabled) {
+                                std::array<pg::PgParam, 2> def_rgt = {pg::PgParam::i32(aid), pg::PgParam::i64(rev)};
+                                db.execute(
+                                    "INSERT INTO public.article_revision_rights "
+                                    "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+                                    " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
+                                    "VALUES ($1, $2, true, 'AllRightsReserved', '', EXTRACT(YEAR FROM clock_timestamp())::int, '', '', 'excerpt', 300, true, true, true) "
+                                    "ON CONFLICT (article_id, revision) DO NOTHING", def_rgt);
+                            }
                             std::array<pg::PgParam, 3> rgt_p = {pg::PgParam::i32(aid), pg::PgParam::i64(pub_id), pg::PgParam::i64(rev)};
-                            db.execute(
+                            auto rgt_id_c = db.scalar(
                                 "INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
-                                "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 ON CONFLICT DO NOTHING",
+                                "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
+                                "ON CONFLICT DO NOTHING RETURNING id",
                                 rgt_p);
+                            std::int64_t rights_snapshot_id = rgt_id_c ? rgt_id_c->as_i64() : 0;
                             db.execute("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", dp);
                             materialize_publication_media(runtime, db, aid, pub_id, rev);
                             std::array<pg::PgParam, 2> obp = {pg::PgParam::i32(aid), pg::PgParam::i64(rev)};
-                            db.execute("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp())", obp);
+                            auto ob_id_c = db.scalar("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp()) RETURNING id", obp);
+                            std::int64_t outbox_id = ob_id_c ? ob_id_c->as_i64() : 0;
+                            record_publication_proof_v2(
+                                runtime, db, aid, pub_id, rev, next_pub_no, pub_ts_ms,
+                                hist_kind, rights_snapshot_id, outbox_id);
                             db.execute("DELETE FROM public.article_schedule WHERE article_id = $1", dp);
                             published_any = true;
                         }
