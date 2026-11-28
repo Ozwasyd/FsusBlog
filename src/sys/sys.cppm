@@ -24,6 +24,8 @@ void fill_entropy(std::span<std::uint8_t> buf);
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> environ_list();
 [[nodiscard]] std::int32_t current_pid() noexcept;
 void install_termination_handlers(std::atomic<bool>* stop_flag) noexcept;
+void set_thread_io_priority() noexcept;
+void set_thread_worker_priority() noexcept;
 
 // Capability-safe POSIX File Descriptor & Directory Descriptor wrappers (openat / unlinkat / renameat / fsync)
 class FileFd {
@@ -137,6 +139,7 @@ public:
     void write_all(std::span<const std::uint8_t> data);
     void writev_all(std::span<const std::span<const std::uint8_t>> buffers);
     void read_exact(std::span<std::uint8_t> dst);
+    [[nodiscard]] std::size_t read_some(std::span<std::uint8_t> dst);
     [[nodiscard]] bool poll_readable(int timeout_ms) const;
 
 private:
@@ -173,6 +176,9 @@ public:
 
     void add_or_modify(int fd, std::uint64_t user_data, bool want_read, bool want_write);
     void remove(int fd) noexcept;
+    // Reactor-thread-only batched interest updates (submitted atomically inside wait() on kqueue!)
+    void queue_modify(int fd, std::uint64_t user_data, bool want_read, bool want_write);
+    void queue_remove(int fd) noexcept;
     void wake() noexcept;
     [[nodiscard]] std::size_t wait(std::span<Event> out_events, int timeout_ms);
 
@@ -182,6 +188,7 @@ private:
     int wake_write_fd_ = -1;
     std::atomic<bool> wake_signaled_{false};
     std::vector<std::uint8_t> scratch_events_;
+    std::vector<std::uint8_t> pending_changes_;
 };
 
 [[nodiscard]] int create_nonblocking_listener(std::string_view bind_host, std::uint16_t port, int backlog = 1024);

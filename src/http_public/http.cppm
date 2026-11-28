@@ -41,6 +41,7 @@ public:
     std::string remote_ip;
     bool peer_is_loopback = false;
     bool is_https = false;
+    bool on_reactor_thread = false;
     std::string trace_id;
 
     std::vector<HeaderPair> headers;
@@ -59,6 +60,25 @@ public:
     [[nodiscard]] std::optional<std::string_view> read_list_cursor() const;
     [[nodiscard]] std::optional<std::string_view> read_search_cursor() const;
     [[nodiscard]] std::span<const std::uint8_t> require_aeds_body(std::size_t max_bytes) const;
+
+    void reset_for_reuse() noexcept {
+        method = Method::Get;
+        raw_method.clear();
+        scheme.assign("http");
+        host.clear();
+        path.clear();
+        raw_query.clear();
+        remote_ip.clear();
+        peer_is_loopback = false;
+        is_https = false;
+        on_reactor_thread = false;
+        trace_id.clear();
+        headers.clear();
+        query_params.clear();
+        cookies.clear();
+        route_params.clear();
+        body.clear();
+    }
 };
 
 class Response {
@@ -72,6 +92,8 @@ public:
     std::span<const std::uint8_t> precompressed_gzip_body{};
     std::vector<std::uint8_t> owned_body;
     bool allow_dynamic_gzip = false;
+    bool deferred_to_work_pool = false;
+    bool use_static_security_headers = false;
 
     int sendfile_fd = -1;
     std::uint64_t sendfile_offset = 0;
@@ -85,6 +107,12 @@ public:
     void add_set_cookie(std::string_view name, std::string_view value, const CookieOptions& opts);
     void clear_cookie(std::string_view name, bool secure);
     void set_no_store();
+
+    static Response defer_to_work_pool() noexcept {
+        Response r;
+        r.deferred_to_work_pool = true;
+        return r;
+    }
 
     static Response aeds_owned(std::vector<std::uint8_t> frame, int status_code = 200);
     static Response aeds_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> frame, int status_code = 200);
@@ -146,9 +174,12 @@ public:
         return Permit{};
     }
 
+    [[nodiscard]] int limit() const noexcept { return limit_; }
+    [[nodiscard]] int active_approx() const noexcept { return active_.load(std::memory_order_relaxed); }
+
 private:
     int limit_;
-    std::atomic<int> active_{0};
+    alignas(64) std::atomic<int> active_{0};
 };
 
 enum class RatePolicy : std::uint8_t {
@@ -202,9 +233,11 @@ private:
 struct HttpServerStats {
     std::uint64_t requests_total = 0;
     std::uint64_t fast_path_inline_total = 0;
+    std::uint64_t fast_path_deferred_total = 0;
     std::uint64_t worker_pool_total = 0;
     std::uint64_t gzip_responses_total = 0;
     std::uint64_t rate_limited_total = 0;
+    std::uint64_t slow_clients_evicted_total = 0;
 };
 
 struct RequestPipelineConfig {
@@ -221,7 +254,11 @@ struct RequestPipelineConfig {
     int query_permits = 256;
     int command_permits = 64;
     int pdf_permits = 2;
+    int query_rate_per_sec = 400;
     std::size_t work_threads = 0;
+    int header_read_timeout_ms = 10'000;
+    int idle_keepalive_timeout_ms = 30'000;
+    int write_stall_timeout_ms = 30'000;
     std::function<void(const Request&, int status)> observe_traffic;
     std::function<std::optional<Response>(const Request&)> pre_route_shield;
 };

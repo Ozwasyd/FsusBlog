@@ -6,6 +6,7 @@ import fsus.resources;
 import fsus.sys;
 import fsus.json;
 import fsus.crypto;
+import fsus.zip;
 import fsus.markdown;
 import fsus.aeds;
 
@@ -981,6 +982,7 @@ struct PageCacheKey {
 struct SharedPageRecord {
     PageCacheKey key;
     std::shared_ptr<const std::vector<std::uint8_t>> ram_bytes; // empty when spooled to disk
+    std::shared_ptr<const std::vector<std::uint8_t>> gzip_bytes; // precompressed level-1 gzip for zero-CPU reactor send
     std::uint64_t spool_offset = 0;
     std::size_t byte_length = 0;
     std::array<std::uint8_t, 32> sha256{};
@@ -1080,6 +1082,7 @@ struct PublicSearchEngine::Impl {
     std::vector<SharedPageRecord> wide_pages;
     sys::FileFd wide_spool_fd;
     std::vector<std::uint8_t> wide_manifest_aeds;
+    std::vector<std::uint8_t> wide_manifest_gzip;
     std::string wide_manifest_digest_hex;
 
     // Bounded LRU + SingleFlight encoded search result cache
@@ -1289,6 +1292,7 @@ void PublicSearchEngine::build_incremental(
                 if (auto pit = prev_pages_by_first_id.find(rec.key.docs.front().first);
                     pit != prev_pages_by_first_id.end() && pit->second->key == rec.key) {
                     rec.ram_bytes = pit->second->ram_bytes;
+                    rec.gzip_bytes = pit->second->gzip_bytes;
                     rec.byte_length = pit->second->byte_length;
                     rec.sha256 = pit->second->sha256;
                     rec.sha256_hex = pit->second->sha256_hex;
@@ -1303,6 +1307,12 @@ void PublicSearchEngine::build_incremental(
                 rec.sha256 = crypto::Sha256::hash(*raw);
                 rec.sha256_hex = to_lower_hex(rec.sha256);
                 rec.quoted_etag = std::format("\"{}\"", rec.sha256_hex);
+                if (raw->size() >= 1024 && raw->size() <= 4 * 1024 * 1024) {
+                    auto gz = zip::gzip_compress(*raw, 1);
+                    if (gz.size() + 64 < raw->size()) {
+                        rec.gzip_bytes = std::make_shared<std::vector<std::uint8_t>>(std::move(gz));
+                    }
+                }
                 rec.ram_bytes = std::move(raw);
             }
 
@@ -1407,6 +1417,10 @@ void PublicSearchEngine::build_incremental(
             std::memcpy(payload + 28, mdigest.data(), 32);
 
             Aeds::seal_in_place(mframe, FrameType::PublicSearchWideManifest);
+            if (mframe.size() >= 1024 && mframe.size() <= 4 * 1024 * 1024) {
+                auto gz = zip::gzip_compress(mframe, 1);
+                if (gz.size() + 64 < mframe.size()) next->wide_manifest_gzip = std::move(gz);
+            }
             next->wide_manifest_aeds = std::move(mframe);
             next->wide_manifest_digest_hex = to_lower_hex(mdigest);
 
@@ -1967,6 +1981,11 @@ std::span<const std::uint8_t> PublicSearchEngine::local_fspk_page(std::size_t pa
     return *impl_->local_pages[page_index].ram_bytes;
 }
 
+std::span<const std::uint8_t> PublicSearchEngine::local_fspk_page_gzip(std::size_t page_index) const noexcept {
+    if (!impl_ || page_index >= impl_->local_pages.size() || !impl_->local_pages[page_index].gzip_bytes) return {};
+    return *impl_->local_pages[page_index].gzip_bytes;
+}
+
 std::string_view PublicSearchEngine::local_fspk_page_etag(std::size_t page_index) const noexcept {
     if (!impl_ || page_index >= impl_->local_pages.size()) return {};
     if (page_index == 0 && !impl_->local_etag.empty()) return impl_->local_etag;
@@ -1984,6 +2003,11 @@ std::optional<std::span<const std::uint8_t>> PublicSearchEngine::local_fspk_delt
 std::span<const std::uint8_t> PublicSearchEngine::wide_manifest_frame() const noexcept {
     if (!impl_) return {};
     return impl_->wide_manifest_aeds;
+}
+
+std::span<const std::uint8_t> PublicSearchEngine::wide_manifest_frame_gzip() const noexcept {
+    if (!impl_) return {};
+    return impl_->wide_manifest_gzip;
 }
 
 std::string_view PublicSearchEngine::wide_manifest_digest() const noexcept {

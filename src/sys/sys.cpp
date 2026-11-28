@@ -23,7 +23,9 @@ module;
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
+#include <pthread.h>
 #include <sys/event.h>
+#include <sys/qos.h>
 #include <sys/sysctl.h>
 #elif defined(__linux__)
 #include <sys/epoll.h>
@@ -155,6 +157,22 @@ void install_termination_handlers(std::atomic<bool>* stop_flag) noexcept {
     sa.sa_flags = 0;
     ::sigaction(SIGINT, &sa, nullptr);
     ::sigaction(SIGTERM, &sa, nullptr);
+}
+
+void set_thread_io_priority() noexcept {
+#if defined(__APPLE__)
+    (void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__)
+    (void)::setpriority(PRIO_PROCESS, 0, -2);
+#endif
+}
+
+void set_thread_worker_priority() noexcept {
+#if defined(__APPLE__)
+    (void)::pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#elif defined(__linux__)
+    (void)::setpriority(PRIO_PROCESS, 0, 5);
+#endif
 }
 
 FileFd::~FileFd() { close(); }
@@ -731,6 +749,18 @@ void BlockingSocket::read_exact(std::span<std::uint8_t> dst) {
     }
 }
 
+std::size_t BlockingSocket::read_some(std::span<std::uint8_t> dst) {
+    if (dst.empty()) return 0;
+    while (true) {
+        ssize_t n = ::recv(fd_, dst.data(), dst.size(), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("Socket recv failed or timed out");
+        }
+        return static_cast<std::size_t>(n);
+    }
+}
+
 bool BlockingSocket::poll_readable(int timeout_ms) const {
     struct pollfd pfd{fd_, POLLIN, 0};
     int r = ::poll(&pfd, 1, timeout_ms);
@@ -808,9 +838,40 @@ void EventPoller::remove(int fd) noexcept {
 #endif
 }
 
+void EventPoller::queue_modify(int fd, std::uint64_t user_data, bool want_read, bool want_write) {
+#if defined(__APPLE__)
+    const std::size_t off = pending_changes_.size();
+    pending_changes_.resize(off + 2 * sizeof(struct kevent));
+    auto* ch = reinterpret_cast<struct kevent*>(pending_changes_.data() + off);
+    EV_SET(&ch[0], fd, EVFILT_READ,
+           want_read ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
+           0, 0, reinterpret_cast<void*>(user_data));
+    EV_SET(&ch[1], fd, EVFILT_WRITE,
+           want_write ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
+           0, 0, reinterpret_cast<void*>(user_data));
+#else
+    add_or_modify(fd, user_data, want_read, want_write);
+#endif
+}
+
+void EventPoller::queue_remove(int fd) noexcept {
+#if defined(__APPLE__)
+    // Flush any queued changes for this fd or append EV_DELETE before close_fd()
+    if (!pending_changes_.empty()) {
+        int cnt = static_cast<int>(pending_changes_.size() / sizeof(struct kevent));
+        ::kevent(poll_fd_, reinterpret_cast<const struct kevent*>(pending_changes_.data()), cnt, nullptr, 0, nullptr);
+        pending_changes_.clear();
+    }
+    remove(fd);
+#else
+    remove(fd);
+#endif
+}
+
 void EventPoller::wake() noexcept {
-    // Coalesce concurrent wake() syscalls into a single pipe write
-    if (!wake_signaled_.exchange(true, std::memory_order_acq_rel)) {
+    // Full fence ensures producer's queued item is globally visible before wake_signaled_ test
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!wake_signaled_.exchange(true, std::memory_order_seq_cst)) {
         std::uint8_t byte = 1;
         (void)::write(wake_write_fd_, &byte, 1);
     }
@@ -829,15 +890,26 @@ std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
         ts.tv_nsec = (timeout_ms % 1000) * 1'000'000L;
         tsp = &ts;
     }
-    int n = ::kevent(poll_fd_, nullptr, 0, kevs, static_cast<int>(out_events.size()), tsp);
+    const struct kevent* ch_ptr = pending_changes_.empty()
+        ? nullptr
+        : reinterpret_cast<const struct kevent*>(pending_changes_.data());
+    const int ch_cnt = static_cast<int>(pending_changes_.size() / sizeof(struct kevent));
+    int n = ::kevent(poll_fd_, ch_ptr, ch_cnt, kevs, static_cast<int>(out_events.size()), tsp);
+    pending_changes_.clear();
     if (n <= 0) return 0;
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
+        if ((kevs[i].flags & EV_ERROR) != 0 && kevs[i].data != 0 &&
+            static_cast<int>(kevs[i].ident) != wake_read_fd_) {
+            // Changelist receipt error (e.g., EV_ADD on already-closing fd) — skip cleanly
+            continue;
+        }
         int fd = static_cast<int>(kevs[i].ident);
         if (fd == wake_read_fd_) {
-            wake_signaled_.store(false, std::memory_order_release);
+            // CRITICAL: Drain pipe FIRST, THEN clear wake_signaled_ (eliminates lost-wakeup race!)
             std::uint8_t drain[64];
             while (::read(wake_read_fd_, drain, sizeof(drain)) > 0) {}
+            wake_signaled_.store(false, std::memory_order_seq_cst);
             continue;
         }
         Event ev{};
@@ -858,9 +930,10 @@ std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
         if (evs[i].data.u64 == std::numeric_limits<std::uint64_t>::max()) {
-            wake_signaled_.store(false, std::memory_order_release);
+            // CRITICAL: Drain pipe FIRST, THEN clear wake_signaled_ (eliminates lost-wakeup race!)
             std::uint8_t drain[64];
             while (::read(wake_read_fd_, drain, sizeof(drain)) > 0) {}
+            wake_signaled_.store(false, std::memory_order_seq_cst);
             continue;
         }
         Event ev{};

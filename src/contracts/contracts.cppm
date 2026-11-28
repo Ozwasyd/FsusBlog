@@ -507,10 +507,12 @@ public:
     [[nodiscard]] std::string_view local_fspk_etag() const noexcept;
     [[nodiscard]] std::size_t local_fspk_page_count() const noexcept;
     [[nodiscard]] std::span<const std::uint8_t> local_fspk_page(std::size_t page_index) const noexcept;
+    [[nodiscard]] std::span<const std::uint8_t> local_fspk_page_gzip(std::size_t page_index) const noexcept;
     [[nodiscard]] std::string_view local_fspk_page_etag(std::size_t page_index) const noexcept;
     [[nodiscard]] std::optional<std::span<const std::uint8_t>> local_fspk_delta_for(std::string_view previous_etag) const noexcept;
 
     [[nodiscard]] std::span<const std::uint8_t> wide_manifest_frame() const noexcept;
+    [[nodiscard]] std::span<const std::uint8_t> wide_manifest_frame_gzip() const noexcept;
     [[nodiscard]] std::string_view wide_manifest_digest() const noexcept;
     [[nodiscard]] std::size_t wide_shard_page_count() const noexcept;
     [[nodiscard]] std::optional<std::span<const std::uint8_t>> wide_shard_page(std::size_t page_index) const noexcept;

@@ -119,6 +119,7 @@ struct PrecompressedBlob {
 
 struct PublishedArticleArtifact {
     std::array<std::uint8_t, 32> fingerprint{};
+    bool has_cover = false;
     std::vector<std::uint8_t> detail_aeds;
     std::vector<std::uint8_t> detail_aeds_gzip;
     std::vector<std::uint8_t> page_html;
@@ -156,11 +157,17 @@ struct HotArticlesProjection {
     std::vector<std::string> etags_by_size;
 };
 
-// Tiered Cold Article LRU + SingleFlight Cache (V2 PublicArticleCache + V1 cgroup budget parity)
+// Sharded Tiered Cold Article LRU + SingleFlight Cache (16-shard wait-free reactor probe + bounded work-pool build)
 class ColdArticleCache {
 public:
+    static constexpr std::size_t NumShards = 16;
+
     explicit ColdArticleCache(std::size_t max_bytes = 96 * 1024 * 1024);
 
+    // Strictly non-blocking O(1) probe for the network reactor thread (uses try_to_lock: NEVER waits or renders!)
+    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_get_nonblocking(std::int32_t article_id) noexcept;
+
+    // Blocking SingleFlight + max-4 semaphore render path (ONLY invoked on Work Thread Pool!)
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> get_or_render(
         std::int32_t article_id,
         const std::function<std::shared_ptr<const PublishedArticleArtifact>()>& render_fn);
@@ -178,27 +185,38 @@ private:
         std::shared_ptr<const PublishedArticleArtifact> art;
         std::exception_ptr err;
     };
-    std::size_t max_bytes_;
-    std::mutex mu_;
-    std::list<LruItem> lru_;
-    std::unordered_map<std::int32_t, std::list<LruItem>::iterator> index_;
-    std::unordered_map<std::int32_t, std::shared_ptr<InFlight>> pending_;
-    std::size_t current_bytes_ = 0;
+    struct alignas(64) Shard {
+        std::mutex mu;
+        std::list<LruItem> lru;
+        std::unordered_map<std::int32_t, std::list<LruItem>::iterator> index;
+        std::unordered_map<std::int32_t, std::shared_ptr<InFlight>> pending;
+        std::size_t current_bytes = 0;
+    };
+    std::size_t max_bytes_per_shard_;
+    std::array<Shard, NumShards> shards_;
     std::counting_semaphore<4> render_sem_{4};
 };
 
-// Bounded 256-entry LRU cache for related reading AEDS frames (eliminates unbounded map leak)
+// Bounded 256-entry LRU cache for related reading AEDS frames (with try_lock non-blocking reactor probe + precompressed gzip)
 class RelatedReadingLru {
 public:
     static constexpr std::size_t MaxEntries = 256;
 
     [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> get(std::int32_t article_id);
+    [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> try_get_nonblocking(
+        std::int32_t article_id,
+        std::shared_ptr<const std::vector<std::uint8_t>>* out_gzip = nullptr) noexcept;
     void put(std::int32_t article_id, std::shared_ptr<const std::vector<std::uint8_t>> frame);
+    void put_with_gzip(
+        std::int32_t article_id,
+        std::shared_ptr<const std::vector<std::uint8_t>> frame,
+        std::shared_ptr<const std::vector<std::uint8_t>> gzip_frame);
 
 private:
     struct Entry {
         std::int32_t id = 0;
         std::shared_ptr<const std::vector<std::uint8_t>> frame;
+        std::shared_ptr<const std::vector<std::uint8_t>> gzip;
     };
     std::mutex mu_;
     std::list<Entry> lru_;
@@ -271,20 +289,25 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_index_shell_html;
     std::vector<std::uint8_t> preencoded_index_shell_gzip;
     std::unordered_map<std::string, std::vector<std::uint8_t>> preencoded_site_pages_aeds;
+    std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_blobs;
 
     contracts::PublicSearchEngine search_engine;
 
     mutable RelatedReadingLru related_lru;
 
+    // Wait-free reactor lookup: returns prewarmed or already-cached cold artifact; NEVER renders or waits!
+    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_resolve_article_artifact_nonblocking(std::int32_t article_id) const noexcept;
+    // Full WorkPool lookup: SingleFlight + max-4 semaphore + on-demand Markdown/Gzip render for cold articles
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> resolve_article_artifact(std::int32_t article_id) const;
 };
 
-// 64-Slot Replicated Cache-Line-Aligned Snapshot Store + Coalesced Single-Candidate Coordinator
+// 64-Slot Replicated Cache-Line-Aligned Snapshot Store + Off-Reactor Async Reaper + Coalesced Coordinator
 class Publications {
 public:
     static constexpr std::size_t NumReaderSlots = 64;
 
     Publications(const SiteCapabilities& caps, pg::InstanceLease& lease);
+    ~Publications();
 
     [[nodiscard]] std::shared_ptr<const PublicSnapshot> current() const noexcept {
         auto& slot = reader_slots_[thread_slot()];
@@ -302,6 +325,10 @@ public:
         return h;
     }
 
+    [[nodiscard]] bool is_current_raw(const PublicSnapshot* expected) const noexcept {
+        return raw_ptr_.load(std::memory_order_acquire) == expected;
+    }
+
     void require_same(const std::shared_ptr<const PublicSnapshot>& snap) const {
         if (raw_ptr_.load(std::memory_order_acquire) != snap.get()) {
             throw PublicUnavailableError();
@@ -316,23 +343,43 @@ public:
     // 30s background hot-articles refresh without rebuilding the full PublicSnapshot (V2 PublicHotArticles)
     void refresh_hot_articles_from_db(pg::PgConnection& db);
 
+    // Keeps displaced snapshots alive until refcount == 1 and destroys them ONLY on the background reaper thread
+    void retire_off_reactor(std::shared_ptr<const void> obj) noexcept;
+
     void store_snapshot(std::shared_ptr<const PublicSnapshot> next) noexcept {
+        std::shared_ptr<const PublicSnapshot> displaced;
         const PublicSnapshot* raw = next.get();
         raw_ptr_.store(raw, std::memory_order_release);
         for (std::size_t i = 0; i < NumReaderSlots; ++i) {
             auto& slot = reader_slots_[i];
             while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+            std::shared_ptr<const PublicSnapshot> old = std::move(slot.snap);
             slot.snap = next;
             slot.lock.clear(std::memory_order_release);
+            if (old && old.get() != raw && !displaced) {
+                displaced = std::move(old);
+            }
+        }
+        if (displaced) {
+            retire_off_reactor(std::move(displaced));
         }
     }
 
     void store_hot_projection(std::shared_ptr<const HotArticlesProjection> next) noexcept {
+        std::shared_ptr<const HotArticlesProjection> displaced;
+        const HotArticlesProjection* raw = next.get();
         for (std::size_t i = 0; i < NumReaderSlots; ++i) {
             auto& slot = hot_slots_[i];
             while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+            std::shared_ptr<const HotArticlesProjection> old = std::move(slot.hot);
             slot.hot = next;
             slot.lock.clear(std::memory_order_release);
+            if (old && old.get() != raw && !displaced) {
+                displaced = std::move(old);
+            }
+        }
+        if (displaced) {
+            retire_off_reactor(std::move(displaced));
         }
     }
 
@@ -360,6 +407,13 @@ private:
     mutable std::array<ReaderSlot, NumReaderSlots> reader_slots_{};
     mutable std::array<HotSlot, NumReaderSlots> hot_slots_{};
     alignas(64) std::atomic<const PublicSnapshot*> raw_ptr_{nullptr};
+
+    // Off-reactor asynchronous destructor queue (prevents ~PublicSnapshot() from ever stalling a reactor thread!)
+    std::mutex retired_mu_;
+    std::condition_variable retired_cv_;
+    std::vector<std::shared_ptr<const void>> retired_objects_;
+    std::atomic<bool> reaper_stop_{false};
+    std::jthread reaper_thread_;
 
     // Single-candidate coordinator state
     std::atomic<std::uint64_t> requested_epoch_{0};

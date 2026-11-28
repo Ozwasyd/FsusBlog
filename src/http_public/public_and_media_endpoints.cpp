@@ -4,6 +4,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.zip;
 import fsus.json;
 import fsus.image;
 import fsus.aeds;
@@ -35,10 +36,12 @@ namespace {
 
 [[nodiscard]] std::optional<std::int64_t> parse_strict_i64(std::string_view sv) noexcept {
     if (sv.empty() || sv.size() > 19) return std::nullopt;
+    if (sv[0] == '+') return std::nullopt;
+    if (sv.size() > 1 && sv[0] == '0') return std::nullopt;
+    if (sv[0] == '-' && (sv.size() == 1 || sv[1] == '0')) return std::nullopt;
     std::int64_t val = 0;
     auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
     if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
-    if (std::to_string(val) != sv) return std::nullopt;
     return val;
 }
 
@@ -178,6 +181,11 @@ namespace {
             resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
             return resp;
         }
+    }
+
+    // Dynamic O(N) list scan/filter/sort/cursor must never stall the network reactor on large corpora!
+    if (req.on_reactor_thread && snap->articles.size() > 64) {
+        return http::Response::defer_to_work_pool();
     }
 
     // 2. Zero-copy Pointer Filtering using pre-built taxonomy & popularity indices (NO PublishedArticleRecord copies!)
@@ -360,21 +368,61 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
         auto snap = require_snapshot(runtime.publications);
         http::Response resp;
-        if (auto art = snap->resolve_article_artifact(*id_opt)) {
+        const std::string& gen_hdr = snap->generation_header;
+        bool has_cover = false;
+        if (auto pit = snap->prewarmed_articles.find(*id_opt);
+            pit != snap->prewarmed_articles.end() && pit->second) {
+            // Fast path: borrow raw artifact ptr owned by snap -> cuts shared_ptr refcount atomics & hash lookups in HALF!
             runtime.publications.require_same(snap);
-            resp = http::Response::aeds_shared_gz(art, art->detail_aeds, art->detail_aeds_gzip);
-        } else if (auto it = snap->preencoded_article_detail_aeds.find(*id_opt);
-                   it != snap->preencoded_article_detail_aeds.end()) {
-            runtime.publications.require_same(snap);
-            resp = http::Response::aeds_shared(snap, it->second);
-            resp.allow_dynamic_gzip = true;
+            const PublishedArticleArtifact* art = pit->second.get();
+            has_cover = art->has_cover;
+            resp = http::Response::aeds_shared_gz(std::move(snap), art->detail_aeds, art->detail_aeds_gzip);
+        } else if (req.on_reactor_thread) {
+            // Strictly wait-free reactor fast path: NEVER acquires render_sem_, NEVER waits on SingleFlight CV, NEVER renders!
+            if (auto art = snap->cold_article_cache ? snap->cold_article_cache->try_get_nonblocking(*id_opt) : nullptr) {
+                runtime.publications.require_same(snap);
+                const PublishedArticleArtifact* ap = art.get();
+                has_cover = ap->has_cover;
+                resp = http::Response::aeds_shared_gz(std::move(art), ap->detail_aeds, ap->detail_aeds_gzip);
+            } else if (auto it = snap->preencoded_article_detail_aeds.find(*id_opt);
+                       it != snap->preencoded_article_detail_aeds.end()) {
+                runtime.publications.require_same(snap);
+                if (auto idx_it = snap->article_index_by_id.find(*id_opt); idx_it != snap->article_index_by_id.end()) {
+                    has_cover = !snap->articles[idx_it->second].cover_url.empty();
+                }
+                std::span<const std::uint8_t> raw = it->second;
+                resp = http::Response::aeds_shared(std::move(snap), raw);
+                resp.allow_dynamic_gzip = true;
+            } else if (snap->article_index_by_id.contains(*id_opt)) {
+                // Cold article cache miss (or shard busy): cooperatively hand off to bounded Work Thread Pool!
+                return http::Response::defer_to_work_pool();
+            } else {
+                runtime.publications.require_same(snap);
+                return http::Response::aeds_error(404, "Article not found.", "article_not_found", req.trace_id);
+            }
         } else {
-            runtime.publications.require_same(snap);
-            return http::Response::aeds_error(404, "Article not found.", "article_not_found", req.trace_id);
+            // Work Thread Pool execution: SingleFlight + max-4 semaphore + on-demand Markdown/Gzip render
+            if (auto art = snap->resolve_article_artifact(*id_opt)) {
+                runtime.publications.require_same(snap);
+                const PublishedArticleArtifact* ap = art.get();
+                has_cover = ap->has_cover;
+                resp = http::Response::aeds_shared_gz(std::move(art), ap->detail_aeds, ap->detail_aeds_gzip);
+            } else if (auto it = snap->preencoded_article_detail_aeds.find(*id_opt);
+                       it != snap->preencoded_article_detail_aeds.end()) {
+                runtime.publications.require_same(snap);
+                if (auto idx_it = snap->article_index_by_id.find(*id_opt); idx_it != snap->article_index_by_id.end()) {
+                    has_cover = !snap->articles[idx_it->second].cover_url.empty();
+                }
+                std::span<const std::uint8_t> raw = it->second;
+                resp = http::Response::aeds_shared(std::move(snap), raw);
+                resp.allow_dynamic_gzip = true;
+            } else {
+                runtime.publications.require_same(snap);
+                return http::Response::aeds_error(404, "Article not found.", "article_not_found", req.trace_id);
+            }
         }
-        resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
-        if (auto idx_it = snap->article_index_by_id.find(*id_opt);
-            idx_it != snap->article_index_by_id.end() && !snap->articles[idx_it->second].cover_url.empty()) {
+        resp.set_header(wire::headers::SearchIndexGeneration, gen_hdr);
+        if (has_cover) {
             resp.set_header(wire::headers::PublicArticleMediaPresent, "1");
         }
         return resp;
@@ -422,6 +470,9 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             }
 
             // Fallback when unit test built PublicSnapshot manually without HotArticlesProjection
+            if (req.on_reactor_thread && snap->articles.size() > 64) {
+                return http::Response::defer_to_work_pool();
+            }
             std::vector<const contracts::PublishedArticleRecord*> ptrs;
             ptrs.reserve(snap->articles.size());
             for (const auto& a : snap->articles) ptrs.push_back(&a);
@@ -464,7 +515,17 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             }
         }
 
-        auto cached_frame = snap->related_lru.get(article_id);
+        std::shared_ptr<const std::vector<std::uint8_t>> cached_gz;
+        std::shared_ptr<const std::vector<std::uint8_t>> cached_frame;
+        if (req.on_reactor_thread) {
+            cached_frame = snap->related_lru.try_get_nonblocking(article_id, &cached_gz);
+            if (!cached_frame) {
+                return http::Response::defer_to_work_pool();
+            }
+        } else {
+            cached_frame = snap->related_lru.try_get_nonblocking(article_id, &cached_gz);
+            if (!cached_frame) cached_frame = snap->related_lru.get(article_id);
+        }
         if (!cached_frame) {
             std::optional<contracts::RelatedReadingEntry> prev_entry;
             std::optional<contracts::RelatedReadingEntry> next_entry;
@@ -522,12 +583,29 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             }
             cached_frame = std::make_shared<std::vector<std::uint8_t>>(
                 contracts::encode_related_reading_frame(snap->generation, prev_entry, next_entry, rel));
-            snap->related_lru.put(article_id, cached_frame);
+            if (cached_frame->size() >= 1024) {
+                auto gz = zip::gzip_compress(*cached_frame, 1);
+                if (gz.size() + 64 < cached_frame->size()) {
+                    cached_gz = std::make_shared<std::vector<std::uint8_t>>(std::move(gz));
+                }
+            }
+            snap->related_lru.put_with_gzip(article_id, cached_frame, cached_gz);
         }
 
         runtime.publications.require_same(snap);
-        auto resp = http::Response::aeds_shared(cached_frame, *cached_frame);
-        resp.allow_dynamic_gzip = true;
+        http::Response resp;
+        if (cached_gz && !cached_gz->empty()) {
+            // Keep both buffers alive if gzip chosen
+            struct DualGuard {
+                std::shared_ptr<const std::vector<std::uint8_t>> raw;
+                std::shared_ptr<const std::vector<std::uint8_t>> gz;
+            };
+            auto dg = std::make_shared<DualGuard>(DualGuard{cached_frame, cached_gz});
+            resp = http::Response::aeds_shared_gz(dg, *dg->raw, *dg->gz);
+        } else {
+            resp = http::Response::aeds_shared(cached_frame, *cached_frame);
+            resp.allow_dynamic_gzip = !req.on_reactor_thread;
+        }
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         return resp;
     }, kFastQuery);
@@ -648,13 +726,18 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             return http::Response::aeds_error(404, "Page not found.", {}, req.trace_id);
         }
         auto snap = require_snapshot(runtime.publications);
-        auto it = snap->preencoded_site_pages_aeds.find(std::string(*slug));
+        std::string key(*slug);
+        if (auto bit = snap->preencoded_site_pages_blobs.find(key); bit != snap->preencoded_site_pages_blobs.end()) {
+            runtime.publications.require_same(snap);
+            return http::Response::aeds_shared_gz(snap, bit->second.raw, bit->second.gzip);
+        }
+        auto it = snap->preencoded_site_pages_aeds.find(key);
         runtime.publications.require_same(snap);
         if (it == snap->preencoded_site_pages_aeds.end()) {
             return http::Response::aeds_error(404, "Page not found.", {}, req.trace_id);
         }
         auto r = http::Response::aeds_shared(snap, it->second);
-        r.allow_dynamic_gzip = true;
+        r.allow_dynamic_gzip = !req.on_reactor_thread;
         return r;
     }, kFastQuery);
 
@@ -787,10 +870,11 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (total_pages == 0 || static_cast<std::size_t>(page) > total_pages) {
             return http::Response::aeds_error(404, "Index page not found.", {}, req.trace_id);
         }
-        auto bytes = snap->search_engine.local_fspk_page(static_cast<std::size_t>(page - 1));
+        const std::size_t pidx = static_cast<std::size_t>(page - 1);
+        auto bytes = snap->search_engine.local_fspk_page(pidx);
+        auto gz_bytes = snap->search_engine.local_fspk_page_gzip(pidx);
         runtime.publications.require_same(snap);
-        auto resp = http::Response::aeds_shared(snap, bytes);
-        resp.allow_dynamic_gzip = true;
+        auto resp = http::Response::aeds_shared_gz(snap, bytes, gz_bytes);
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         resp.set_header(wire::headers::SearchIndexPages, std::to_string(total_pages));
         return resp;
@@ -864,8 +948,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 }
             }
 
-            auto resp = http::Response::aeds_shared(snap, page_bytes);
-            resp.allow_dynamic_gzip = true;
+            auto resp = http::Response::aeds_shared_gz(snap, page_bytes, snap->search_engine.local_fspk_page_gzip(pidx));
             resp.set_no_store();
             resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
             resp.set_header(wire::headers::SearchIndexPages, std::to_string(page_count));
@@ -906,9 +989,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
             http::Response resp = is_head
                 ? http::Response{}
-                : http::Response::aeds_shared(snap, manifest_bytes);
+                : http::Response::aeds_shared_gz(snap, manifest_bytes, snap->search_engine.wide_manifest_frame_gzip());
             if (is_head) resp.status = 204;
-            resp.allow_dynamic_gzip = !is_head;
             resp.set_no_store();
             resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
             resp.set_header(wire::headers::SearchCorpusDigest, snap->search_engine.wide_manifest_digest());
@@ -1128,16 +1210,31 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         std::int32_t id = req.route_i32("id").value_or(0);
         auto snap = require_snapshot(runtime.publications);
         http::Response resp;
-        if (auto art = snap->resolve_article_artifact(id)) {
-            runtime.publications.require_same(snap);
-            resp = http::Response::html_shared_gz(art, art->page_html, art->page_html_gzip);
-        } else if (auto it = snap->preencoded_article_html.find(id); it != snap->preencoded_article_html.end()) {
-            runtime.publications.require_same(snap);
-            resp = http::Response::html_shared(snap, it->second);
-            resp.allow_dynamic_gzip = true;
+        if (req.on_reactor_thread) {
+            if (auto art = snap->try_resolve_article_artifact_nonblocking(id)) {
+                runtime.publications.require_same(snap);
+                resp = http::Response::html_shared_gz(art, art->page_html, art->page_html_gzip);
+            } else if (auto it = snap->preencoded_article_html.find(id); it != snap->preencoded_article_html.end()) {
+                runtime.publications.require_same(snap);
+                resp = http::Response::html_shared(snap, it->second);
+            } else if (snap->article_index_by_id.contains(id)) {
+                return http::Response::defer_to_work_pool();
+            } else {
+                runtime.publications.require_same(snap);
+                return http::Response::text("Article not found.", 404, "text/plain; charset=utf-8");
+            }
         } else {
-            runtime.publications.require_same(snap);
-            return http::Response::text("Article not found.", 404, "text/plain; charset=utf-8");
+            if (auto art = snap->resolve_article_artifact(id)) {
+                runtime.publications.require_same(snap);
+                resp = http::Response::html_shared_gz(art, art->page_html, art->page_html_gzip);
+            } else if (auto it = snap->preencoded_article_html.find(id); it != snap->preencoded_article_html.end()) {
+                runtime.publications.require_same(snap);
+                resp = http::Response::html_shared(snap, it->second);
+                resp.allow_dynamic_gzip = true;
+            } else {
+                runtime.publications.require_same(snap);
+                return http::Response::text("Article not found.", 404, "text/plain; charset=utf-8");
+            }
         }
         if (auto idx_it = snap->article_index_by_id.find(id);
             idx_it != snap->article_index_by_id.end() && !snap->articles[idx_it->second].cover_url.empty()) {
@@ -1274,9 +1371,28 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             return not_mod;
         }
 
+        // Never execute blocking disk openat()/fstat() syscalls on the network reactor thread!
+        // 304/404 stay inline at ~150ns; 200 OK offloads disk open to WorkPool, which hands back sendfile_fd.
+        if (req.on_reactor_thread) {
+            return http::Response::defer_to_work_pool();
+        }
+
         try {
-            auto root = sys::DirFd::open_dir(runtime.capabilities.public_media_root, false, false);
-            auto f = root.open_readonly_no_follow(std::string(*dig_sv));
+            struct CachedPublicMediaDir {
+                std::mutex mu;
+                std::string path;
+                std::shared_ptr<sys::DirFd> dir;
+                std::shared_ptr<sys::DirFd> get(const std::string& p) {
+                    std::lock_guard lk(mu);
+                    if (dir && dir->valid() && path == p) return dir;
+                    dir = std::make_shared<sys::DirFd>(sys::DirFd::open_dir(p, false, false));
+                    path = p;
+                    return dir;
+                }
+            };
+            static CachedPublicMediaDir cached_root;
+            auto root = cached_root.get(runtime.capabilities.public_media_root);
+            auto f = root->open_readonly_no_follow(std::string(*dig_sv));
             if (f.fstat_info().size != expected_len) return http::Response::text("Not found.", 404);
             runtime.publications.require_same(snap);
             http::Response resp;
@@ -1289,14 +1405,14 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 resp.sendfile_fd = f.release();
                 resp.sendfile_offset = 0;
                 resp.sendfile_length = expected_len;
-                // Progressive burst (1 MiB) + paced 8 MiB/s streaming + inter-chunk revocation check (V2 parity)
+                // Progressive burst (1 MiB) + paced 8 MiB/s streaming + lock-free inter-chunk revocation check
                 resp.sendfile_burst_bytes = 1024 * 1024;
                 resp.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
                 const PublicSnapshot* expected_snap = snap.get();
                 auto* pubs_ptr = &runtime.publications;
                 auto* lease_ptr = &runtime.lease;
                 resp.sendfile_still_valid = [pubs_ptr, lease_ptr, expected_snap]() noexcept {
-                    return lease_ptr->is_current() && pubs_ptr->current().get() == expected_snap;
+                    return lease_ptr->is_current() && pubs_ptr->is_current_raw(expected_snap);
                 };
             }
             return resp;

@@ -153,6 +153,7 @@ struct ParsedOrigin {
     const std::array<std::uint8_t, 32>& fp) {
     auto art = std::make_shared<PublishedArticleArtifact>();
     art->fingerprint = fp;
+    art->has_cover = !a.cover_url.empty();
     art->detail_aeds = contracts::encode_article_detail_frame(generation, a);
     art->detail_aeds_gzip = maybe_precompress_gzip(art->detail_aeds);
 
@@ -378,28 +379,38 @@ SiteCapabilities SiteCapabilities::from_environment() {
 }
 
 // =============================================================================
-// ColdArticleCache (96 MiB Cgroup-Adaptive LRU + SingleFlight + Max-4 Concurrent Renders)
+// ColdArticleCache (16-Shard Wait-Free Reactor Probe + WorkPool SingleFlight)
 // =============================================================================
 ColdArticleCache::ColdArticleCache(std::size_t max_bytes)
-    : max_bytes_(std::max<std::size_t>(1024 * 1024, max_bytes)) {}
+    : max_bytes_per_shard_(std::max<std::size_t>(64 * 1024, max_bytes / NumShards)) {}
+
+std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::try_get_nonblocking(std::int32_t article_id) noexcept {
+    Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
+    std::unique_lock lk(sh.mu, std::try_to_lock);
+    if (!lk.owns_lock()) return nullptr; // Never wait on reactor thread!
+    auto it = sh.index.find(article_id);
+    if (it == sh.index.end()) return nullptr;
+    return it->second->art;
+}
 
 std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
     std::int32_t article_id,
     const std::function<std::shared_ptr<const PublishedArticleArtifact>()>& render_fn) {
+    Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
     std::shared_ptr<InFlight> flight;
     bool is_leader = false;
     {
-        std::lock_guard lk(mu_);
-        if (auto it = index_.find(article_id); it != index_.end()) {
-            lru_.splice(lru_.begin(), lru_, it->second);
+        std::lock_guard lk(sh.mu);
+        if (auto it = sh.index.find(article_id); it != sh.index.end()) {
+            sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
             return it->second->art;
         }
-        auto pit = pending_.find(article_id);
-        if (pit != pending_.end()) {
+        auto pit = sh.pending.find(article_id);
+        if (pit != sh.pending.end()) {
             flight = pit->second;
         } else {
             flight = std::make_shared<InFlight>();
-            pending_.emplace(article_id, flight);
+            sh.pending.emplace(article_id, flight);
             is_leader = true;
         }
     }
@@ -427,21 +438,21 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
     }
 
     {
-        std::lock_guard lk(mu_);
-        pending_.erase(article_id);
+        std::lock_guard lk(sh.mu);
+        sh.pending.erase(article_id);
         if (produced) {
             std::size_t item_bytes = produced->detail_aeds.size() + produced->detail_aeds_gzip.size() +
                                      produced->page_html.size() + produced->page_html_gzip.size() + 128;
-            if (item_bytes <= max_bytes_ / 2 && index_.find(article_id) == index_.end()) {
-                while (current_bytes_ + item_bytes > max_bytes_ && !lru_.empty()) {
-                    auto& victim = lru_.back();
-                    current_bytes_ = (victim.bytes <= current_bytes_) ? (current_bytes_ - victim.bytes) : 0;
-                    index_.erase(victim.id);
-                    lru_.pop_back();
+            if (item_bytes <= max_bytes_per_shard_ && sh.index.find(article_id) == sh.index.end()) {
+                while (sh.current_bytes + item_bytes > max_bytes_per_shard_ && !sh.lru.empty()) {
+                    auto& victim = sh.lru.back();
+                    sh.current_bytes = (victim.bytes <= sh.current_bytes) ? (sh.current_bytes - victim.bytes) : 0;
+                    sh.index.erase(victim.id);
+                    sh.lru.pop_back();
                 }
-                current_bytes_ += item_bytes;
-                lru_.push_front(LruItem{article_id, item_bytes, produced});
-                index_.emplace(article_id, lru_.begin());
+                sh.current_bytes += item_bytes;
+                sh.lru.push_front(LruItem{article_id, item_bytes, produced});
+                sh.index.emplace(article_id, sh.lru.begin());
             }
         }
     }
@@ -458,7 +469,7 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
 }
 
 // =============================================================================
-// RelatedReadingLru (Bounded 256-Entry LRU Cache)
+// RelatedReadingLru (Bounded 256-Entry LRU Cache with Wait-Free Reactor Probe)
 // =============================================================================
 std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int32_t article_id) {
     std::lock_guard lk(mu_);
@@ -468,11 +479,30 @@ std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int
     return it->second->frame;
 }
 
+std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::try_get_nonblocking(
+    std::int32_t article_id,
+    std::shared_ptr<const std::vector<std::uint8_t>>* out_gzip) noexcept {
+    std::unique_lock lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return nullptr;
+    auto it = index_.find(article_id);
+    if (it == index_.end()) return nullptr;
+    if (out_gzip) *out_gzip = it->second->gzip;
+    return it->second->frame;
+}
+
 void RelatedReadingLru::put(std::int32_t article_id, std::shared_ptr<const std::vector<std::uint8_t>> frame) {
+    put_with_gzip(article_id, std::move(frame), nullptr);
+}
+
+void RelatedReadingLru::put_with_gzip(
+    std::int32_t article_id,
+    std::shared_ptr<const std::vector<std::uint8_t>> frame,
+    std::shared_ptr<const std::vector<std::uint8_t>> gzip_frame) {
     if (!frame) return;
     std::lock_guard lk(mu_);
     if (auto it = index_.find(article_id); it != index_.end()) {
         it->second->frame = std::move(frame);
+        it->second->gzip = std::move(gzip_frame);
         lru_.splice(lru_.begin(), lru_, it->second);
         return;
     }
@@ -480,8 +510,19 @@ void RelatedReadingLru::put(std::int32_t article_id, std::shared_ptr<const std::
         index_.erase(lru_.back().id);
         lru_.pop_back();
     }
-    lru_.push_front(Entry{article_id, std::move(frame)});
+    lru_.push_front(Entry{article_id, std::move(frame), std::move(gzip_frame)});
     index_.emplace(article_id, lru_.begin());
+}
+
+std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::try_resolve_article_artifact_nonblocking(
+    std::int32_t article_id) const noexcept {
+    if (auto it = prewarmed_articles.find(article_id); it != prewarmed_articles.end()) {
+        return it->second;
+    }
+    if (cold_article_cache) {
+        return cold_article_cache->try_get_nonblocking(article_id);
+    }
+    return nullptr;
 }
 
 std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_artifact(std::int32_t article_id) const {
@@ -506,7 +547,62 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
 }
 
 Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& lease)
-    : caps_(caps), lease_(lease) {}
+    : caps_(caps), lease_(lease) {
+    reaper_thread_ = std::jthread([this]() {
+        sys::set_thread_worker_priority();
+        while (true) {
+            std::vector<std::shared_ptr<const void>> to_destroy;
+            {
+                std::unique_lock lk(retired_mu_);
+                retired_cv_.wait_for(lk, std::chrono::milliseconds(25), [this]() {
+                    return reaper_stop_.load(std::memory_order_acquire);
+                });
+                if (!retired_objects_.empty()) {
+                    std::vector<std::shared_ptr<const void>> still_busy;
+                    still_busy.reserve(retired_objects_.size());
+                    for (auto& obj : retired_objects_) {
+                        if (obj.use_count() <= 1) {
+                            to_destroy.push_back(std::move(obj));
+                        } else {
+                            still_busy.push_back(std::move(obj));
+                        }
+                    }
+                    retired_objects_.swap(still_busy);
+                }
+                if (reaper_stop_.load(std::memory_order_acquire) && retired_objects_.empty()) {
+                    break;
+                }
+            }
+            // Destroy displaced snapshots & projections strictly OFF the reactor threads!
+            to_destroy.clear();
+        }
+    });
+}
+
+Publications::~Publications() {
+    // Release reader slot references first so reaper can reclaim remaining retired snapshots cleanly
+    for (auto& slot : reader_slots_) {
+        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+        slot.snap.reset();
+        slot.lock.clear(std::memory_order_release);
+    }
+    for (auto& slot : hot_slots_) {
+        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+        slot.hot.reset();
+        slot.lock.clear(std::memory_order_release);
+    }
+    reaper_stop_.store(true, std::memory_order_release);
+    retired_cv_.notify_all();
+    if (reaper_thread_.joinable()) reaper_thread_.join();
+}
+
+void Publications::retire_off_reactor(std::shared_ptr<const void> obj) noexcept {
+    if (!obj) return;
+    try {
+        std::lock_guard lk(retired_mu_);
+        retired_objects_.push_back(std::move(obj));
+    } catch (...) {}
+}
 
 std::shared_ptr<const PublicSnapshot> Publications::refresh_coalesced(pg::PgPool& pool) {
     const std::uint64_t target = requested_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -958,15 +1054,18 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
     for (auto slug : kKnownSlugs) {
         std::string s_slug(slug);
         if (auto it = db_pages.find(s_slug); it != db_pages.end()) {
-            snap->preencoded_site_pages_aeds[s_slug] =
-                contracts::encode_page_content_frame(slug, it->second.first, 0, it->second.second);
+            auto raw = contracts::encode_page_content_frame(slug, it->second.first, 0, it->second.second);
+            snap->preencoded_site_pages_aeds[s_slug] = raw;
+            snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
         } else if (!caps_.site_pages_dir.empty()) {
             try {
                 auto dir = sys::DirFd::open_dir(caps_.site_pages_dir, false, false);
                 auto f = dir.open_readonly_no_follow(s_slug + ".md");
                 auto bytes = f.read_all(wire::limits::PageContentBytes);
                 std::string_view md(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                snap->preencoded_site_pages_aeds[s_slug] = contracts::encode_page_content_frame(slug, 1, 0, md);
+                auto raw = contracts::encode_page_content_frame(slug, 1, 0, md);
+                snap->preencoded_site_pages_aeds[s_slug] = raw;
+                snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
             } catch (...) {}
         }
     }

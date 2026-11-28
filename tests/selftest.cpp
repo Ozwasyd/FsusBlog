@@ -16,6 +16,7 @@ import fsus.contracts;
 import fsus.pg;
 import fsus.http;
 import fsus.server.context;
+import fsus.server.domains;
 
 using namespace fsus;
 
@@ -1101,6 +1102,387 @@ void test_v1_crypto_redis_js_lua() {
     std::cout << "  [PASS] RFC 9106 Argon2id, RFC 9474 Blind RSA-PSS, BN254 Pairing + Groth16, RESP3/L2, Upgraded JS & Sandboxed Lua 5.4\n";
 }
 
+// Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
+class KeepAliveBenchClient {
+public:
+    KeepAliveBenchClient(std::uint16_t port) : port_(port), sock_(sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000)) {
+        sock_.set_timeout_ms(5000);
+        rx_.reserve(32768);
+    }
+
+    struct RespInfo {
+        int status = 0;
+        std::size_t body_len = 0;
+        bool gzip = false;
+        double latency_us = 0.0;
+    };
+
+    RespInfo get(std::string_view path, bool accept_gzip = true) {
+        std::string req = std::format(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n{}\r\n",
+            path, port_, accept_gzip ? "Accept-Encoding: gzip\r\n" : "");
+        const std::int64_t t0 = monotonic_ns();
+        sock_.write_all(as_bytes(req));
+
+        std::size_t hdr_end = std::string::npos;
+        while (true) {
+            std::string_view cur(reinterpret_cast<const char*>(rx_.data() + rx_off_), rx_.size() - rx_off_);
+            hdr_end = cur.find("\r\n\r\n");
+            if (hdr_end != std::string_view::npos) break;
+            refill();
+        }
+
+        std::string_view hdrs(reinterpret_cast<const char*>(rx_.data() + rx_off_), hdr_end);
+        auto line_end = hdrs.find("\r\n");
+        std::string_view sl = hdrs.substr(0, line_end);
+        auto sp1 = sl.find(' ');
+        auto sp2 = sl.find(' ', sp1 + 1);
+        int status = 0;
+        std::string_view code_sv = (sp2 == std::string_view::npos) ? sl.substr(sp1 + 1) : sl.substr(sp1 + 1, sp2 - sp1 - 1);
+        (void)std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(), status);
+
+        std::size_t cl = 0;
+        bool is_gz = false;
+        std::size_t pos = line_end + 2;
+        while (pos < hdrs.size()) {
+            auto nl = hdrs.find("\r\n", pos);
+            std::string_view line = (nl == std::string_view::npos) ? hdrs.substr(pos) : hdrs.substr(pos, nl - pos);
+            if (auto col = line.find(':'); col != std::string_view::npos) {
+                std::string_view k = line.substr(0, col);
+                std::string_view v = line.substr(col + 1);
+                while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+                if (ascii_iequals(k, "Content-Length")) {
+                    (void)std::from_chars(v.data(), v.data() + v.size(), cl);
+                } else if (ascii_iequals(k, "Content-Encoding") && ascii_iequals(v, "gzip")) {
+                    is_gz = true;
+                }
+            }
+            if (nl == std::string_view::npos) break;
+            pos = nl + 2;
+        }
+
+        const std::size_t total_need = hdr_end + 4 + cl;
+        while (rx_.size() - rx_off_ < total_need) {
+            refill();
+        }
+        rx_off_ += total_need;
+        if (rx_off_ == rx_.size()) {
+            rx_.clear();
+            rx_off_ = 0;
+        }
+        const std::int64_t t1 = monotonic_ns();
+        return RespInfo{status, cl, is_gz, static_cast<double>(t1 - t0) / 1000.0};
+    }
+
+private:
+    void refill() {
+        if (rx_off_ > 0 && rx_off_ > rx_.size() / 2) {
+            rx_.erase(rx_.begin(), rx_.begin() + static_cast<std::ptrdiff_t>(rx_off_));
+            rx_off_ = 0;
+        }
+        std::array<std::uint8_t, 16384> tmp{};
+        std::size_t n = sock_.read_some(tmp);
+        if (n == 0) throw std::runtime_error("KeepAliveBenchClient EOF");
+        rx_.insert(rx_.end(), tmp.data(), tmp.data() + n);
+    }
+
+    std::uint16_t port_;
+    sys::BlockingSocket sock_;
+    std::vector<std::uint8_t> rx_;
+    std::size_t rx_off_ = 0;
+};
+
+struct LatencySummary {
+    double rps = 0.0;
+    double p50_us = 0.0;
+    double p95_us = 0.0;
+    double p99_us = 0.0;
+    double p999_us = 0.0;
+    double max_us = 0.0;
+    std::size_t ok_200 = 0;
+    std::size_t transient_503 = 0;
+};
+
+LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, int num_clients, int reqs_per_client) {
+    std::vector<std::vector<double>> per_client(static_cast<std::size_t>(num_clients));
+    std::atomic<std::size_t> ok200{0}, t503{0}, bad{0};
+    const std::int64_t t0 = monotonic_ns();
+    {
+        std::vector<std::jthread> threads;
+        threads.reserve(static_cast<std::size_t>(num_clients));
+        for (int c = 0; c < num_clients; ++c) {
+            threads.emplace_back([&, c]() {
+                auto& lats = per_client[static_cast<std::size_t>(c)];
+                lats.reserve(static_cast<std::size_t>(reqs_per_client));
+                std::unique_ptr<KeepAliveBenchClient> cli = std::make_unique<KeepAliveBenchClient>(port);
+                for (int i = 0; i < reqs_per_client; ++i) {
+                    try {
+                        auto r = cli->get(path, true);
+                        lats.push_back(r.latency_us);
+                        if (r.status == 200) ok200.fetch_add(1, std::memory_order_relaxed);
+                        else if (r.status == 503) {
+                            t503.fetch_add(1, std::memory_order_relaxed);
+                            cli = std::make_unique<KeepAliveBenchClient>(port);
+                        } else {
+                            bad.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } catch (...) {
+                        // Reconnect if server closed on transient 503
+                        cli = std::make_unique<KeepAliveBenchClient>(port);
+                    }
+                }
+            });
+        }
+    }
+    const double wall_s = std::max(1e-6, static_cast<double>(monotonic_ns() - t0) / 1e9);
+    check(bad.load() == 0, "Zero unexpected non-200/503 responses during adversarial tail-latency probes");
+    std::vector<double> all;
+    all.reserve(static_cast<std::size_t>(num_clients * reqs_per_client));
+    for (auto& v : per_client) all.insert(all.end(), v.begin(), v.end());
+    std::sort(all.begin(), all.end());
+    auto pct = [&](double p) -> double {
+        if (all.empty()) return 0.0;
+        std::size_t idx = std::min(all.size() - 1, static_cast<std::size_t>(p * static_cast<double>(all.size() - 1)));
+        return all[idx];
+    };
+    return LatencySummary{
+        .rps = static_cast<double>(all.size()) / wall_s,
+        .p50_us = pct(0.50),
+        .p95_us = pct(0.95),
+        .p99_us = pct(0.99),
+        .p999_us = pct(0.999),
+        .max_us = all.empty() ? 0.0 : all.back(),
+        .ok_200 = ok200.load(),
+        .transient_503 = t503.load(),
+    };
+}
+
+void test_adversarial_tail_latency_and_reactor_isolation() {
+    auto build_snapshot = [](std::int64_t gen, std::size_t prewarm_cnt, std::size_t total_cnt) {
+        auto snap = std::make_shared<server::PublicSnapshot>();
+        snap->generation = gen;
+        snap->generation_header = std::to_string(gen);
+        snap->seo.title = "FsusBlog V3 Limit Bench";
+        snap->base_url = "http://127.0.0.1:5080";
+        snap->cold_article_cache = std::make_unique<server::ColdArticleCache>(32 * 1024 * 1024);
+
+        // Heavy ~12 KiB Markdown body for cold articles so on-demand rendering + gzip genuinely costs CPU
+        std::string cold_md = "## Cold Article Stress Benchmark\n\n";
+        for (int p = 0; p < 48; ++p) {
+            cold_md += std::format(
+                "### Section {} — Reactor Isolation Proof\n"
+                "Paragraph {} verifying `ColdArticleCache` SingleFlight, Markdown HTML sanitization, "
+                "and level-1 DEFLATE compression execute strictly off the kqueue/epoll event thread.\n\n"
+                "```cpp\nint worker_step_{}(int x) {{ return x * 31 + {}; }}\n```\n\n", p, p, p, p);
+        }
+
+        snap->articles.resize(total_cnt);
+        for (std::size_t i = 0; i < total_cnt; ++i) {
+            auto& a = snap->articles[i];
+            a.id = static_cast<std::int32_t>(i + 1);
+            a.revision = gen;
+            a.revision_no = static_cast<std::int32_t>(gen);
+            a.published_generation = gen * 10000 + a.id;
+            a.publication_no = 1;
+            a.views = static_cast<std::int32_t>(total_cnt - i);
+            a.created_at_ms = 1730000000000LL - static_cast<std::int64_t>(i) * 1000LL;
+            a.published_at_ms = a.created_at_ms;
+            a.updated_at_ms = a.created_at_ms;
+            a.category_id = 1;
+            a.category_name = "Systems";
+            a.title = std::format("V3 Extreme Performance Article #{} (gen {})", a.id, gen);
+            a.summary = "Zero-wait reactor fast-path with cooperative WorkPool offload and off-reactor snapshot reaper.";
+            if (i < prewarm_cnt) {
+                a.body_markdown = "## Hot Prewarmed\nFast inline zero-copy ARD5 frame with precompressed gzip.\n"
+                                  "FsusBlogV3 specialized pure-std C++23 named-module reactor benchmark payload.\n";
+                a.body_html = markdown::render_safe_html(a.body_markdown);
+                auto art = std::make_shared<server::PublishedArticleArtifact>();
+                art->detail_aeds = contracts::encode_article_detail_frame(gen, a);
+                art->detail_aeds_gzip = zip::gzip_compress(art->detail_aeds, 1);
+                art->page_html = std::vector<std::uint8_t>(a.body_html.begin(), a.body_html.end());
+                art->page_html_gzip = zip::gzip_compress(art->page_html, 1);
+                snap->prewarmed_articles[a.id] = std::move(art);
+            } else {
+                // Intentionally NOT in prewarmed_articles -> genuine COLD miss!
+                a.body_markdown = cold_md;
+            }
+            snap->article_index_by_id[a.id] = i;
+        }
+        return snap;
+    };
+
+    server::SiteCapabilities caps{};
+    caps.public_origin = "http://127.0.0.1:5080";
+    caps.public_scheme = "http";
+    caps.public_authority = "127.0.0.1:5080";
+    caps.public_hot_articles = true;
+    pg::PgConnectionConfig dummy_pg;
+    pg::InstanceLease lease(dummy_pg);
+    pg::PgPool pool(dummy_pg, 2);
+    server::Publications pubs(caps, lease);
+    pubs.store_snapshot(build_snapshot(1, 100, 1300));
+
+    server::InboxStreamHub hub;
+    server::ServerRuntimeContext rt{
+        .capabilities = caps,
+        .lease = lease,
+        .pool = pool,
+        .publications = pubs,
+        .inbox_hub = hub,
+    };
+    crypto::fill_random(rt.cursor_key);
+    crypto::fill_random(rt.pow_hmac_key);
+
+    http::Router router;
+    server::map_public_and_media_endpoints(router, rt);
+
+    // Paced 128 KiB sendfile endpoint for slow-drain client testing
+    std::string paced_buf(128 * 1024, 'P');
+    router.add(http::Method::Get, "/paced-128k", [paced_buf](const http::Request&) {
+        auto f = sys::FileFd::create_unlinked_temp();
+        f.write_all(as_bytes(paced_buf));
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.sendfile_fd = f.release();
+        r.sendfile_offset = 0;
+        r.sendfile_length = paced_buf.size();
+        r.sendfile_burst_bytes = 16 * 1024;
+        r.sendfile_pace_bytes_per_sec = 512 * 1024;
+        return r;
+    }, {http::RatePolicy::None, false, false, false});
+
+    http::RequestPipelineConfig pcfg;
+    pcfg.lease_is_current = []() { return true; };
+    pcfg.query_rate_per_sec = 1'000'000;
+    pcfg.query_permits = 512;
+    pcfg.work_threads = 8;
+    pcfg.header_read_timeout_ms = 250;
+    pcfg.write_stall_timeout_ms = 500;
+    pcfg.idle_keepalive_timeout_ms = 1500;
+    pcfg.pre_route_shield = [](const http::Request& req) { return server::evaluate_v1_waf_shield(req); };
+
+    // Intentionally pin io_threads = 1 to mathematically PROVE zero reactor blocking!
+    http::HttpServer srv(router, pcfg);
+    srv.bind_and_start("127.0.0.1", 0, 1);
+    const std::uint16_t port = srv.bound_port();
+
+    std::cout << "\n--- Adversarial Single-Reactor (io_threads=1) Tail-Latency Verification ---\n";
+
+    // Scenario A: Pure Hot Fast-Path Baseline (4 clients x 1000 = 4000 keep-alive reqs)
+    auto s_base = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 1000);
+    auto st_a = srv.stats();
+    check(s_base.ok_200 == 4000 && st_a.fast_path_deferred_total == 0 && st_a.fast_path_inline_total >= 4000,
+          "Scenario A: 100% prewarmed articles served inline with zero WorkPool deferral");
+    std::cout << std::format(
+        "  [A] Hot Baseline (1 IO, 4K reqs)         : {:7.0f} req/s | P50={:5.1f}us  P95={:5.1f}us  P99={:6.1f}us  P99.9={:6.1f}us  Max={:6.1f}us\n",
+        s_base.rps, s_base.p50_us, s_base.p95_us, s_base.p99_us, s_base.p999_us, s_base.max_us);
+
+    // Scenario B: Adversarial 8-Thread Cold-Cache Render Stampede (600 distinct cold 12 KiB Markdown articles) on SAME 1 reactor!
+    std::atomic<bool> cold_stop{false};
+    std::atomic<int> cold_ok{0};
+    std::vector<std::jthread> cold_attackers;
+    for (int t = 0; t < 8; ++t) {
+        cold_attackers.emplace_back([&, t]() {
+            KeepAliveBenchClient cli(port);
+            int iter = 0;
+            while (!cold_stop.load(std::memory_order_acquire)) {
+                int cold_id = 101 + ((t * 75 + iter) % 600); // continuous fresh cold misses saturating WorkPool!
+                ++iter;
+                try {
+                    auto res = cli.get(std::format("/api/binary/article/{}.aeds", cold_id), true);
+                    if (res.status == 200) cold_ok.fetch_add(1, std::memory_order_relaxed);
+                } catch (...) { break; }
+            }
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    auto s_cold = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500);
+    cold_stop.store(true, std::memory_order_release);
+    cold_attackers.clear();
+    auto st_b = srv.stats();
+    std::cout << std::format(
+        "  [B] Under 8T Cold Stampede (1 IO, 2K)    : {:7.0f} req/s | P50={:5.1f}us  P95={:5.1f}us  P99={:6.1f}us  P99.9={:6.1f}us  Max={:6.1f}us (cold_ok={}, deferred={})\n",
+        s_cold.rps, s_cold.p50_us, s_cold.p95_us, s_cold.p99_us, s_cold.p999_us, s_cold.max_us, cold_ok.load(), st_b.fast_path_deferred_total);
+    check(cold_ok.load() > 0 && st_b.fast_path_deferred_total > 0,
+          "Scenario B: cold-cache misses cooperatively offloaded to WorkPool");
+    check(s_cold.p99_us < 2500.0,
+          "Scenario B: single-reactor hot P99 remained <2.5ms during 8-thread cold Markdown+Gzip stampede");
+
+    // Verify a now-warmed cold article (501) hits ColdArticleCache::try_get_nonblocking INLINE on reactor!
+    auto warm_chk_pre = http_loopback_request(port, "GET", "/api/binary/article/501.aeds", "Accept-Encoding: gzip\r\n");
+    check(warm_chk_pre.status == 200, "Warm cold article 501 returns 200");
+    auto st_before_warm = srv.stats();
+    auto warm_chk = http_loopback_request(port, "GET", "/api/binary/article/501.aeds", "Accept-Encoding: gzip\r\n");
+    auto st_after_warm = srv.stats();
+    check(warm_chk.status == 200 &&
+          st_after_warm.fast_path_inline_total > st_before_warm.fast_path_inline_total &&
+          st_after_warm.fast_path_deferred_total == st_before_warm.fast_path_deferred_total,
+          "Scenario B: warmed cold article 501 promoted to zero-wait inline reactor hit");
+
+    // Scenario C: Adversarial High-Frequency Live Snapshot Swaps (20 full swaps while probing 1 reactor!)
+    std::vector<std::shared_ptr<server::PublicSnapshot>> prebuilt_snaps;
+    for (std::int64_t g = 2; g <= 21; ++g) prebuilt_snaps.push_back(build_snapshot(g, 100, 1300));
+    std::atomic<bool> swap_done{false};
+    std::jthread swapper([&]() {
+        for (auto& ns : prebuilt_snaps) {
+            pubs.store_snapshot(std::move(ns));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        swap_done.store(true, std::memory_order_release);
+    });
+    auto s_swap = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500);
+    swapper.join();
+    std::cout << std::format(
+        "  [C] Under 20 Live Snapshot Swaps (1 IO)  : {:7.0f} req/s | P50={:5.1f}us  P95={:5.1f}us  P99={:6.1f}us  P99.9={:6.1f}us  Max={:6.1f}us (200={}, 503={})\n",
+        s_swap.rps, s_swap.p50_us, s_swap.p95_us, s_swap.p99_us, s_swap.p999_us, s_swap.max_us, s_swap.ok_200, s_swap.transient_503);
+    check(s_swap.ok_200 >= 1900 && s_swap.p99_us < 2500.0,
+          "Scenario C: live snapshot swaps caused zero reactor destructor stalls");
+
+    // Scenario D: Adversarial 32 Slowloris + 16 Slow-Drain Paced Clients on SAME 1 reactor!
+    std::vector<sys::BlockingSocket> slowloris_socks;
+    for (int i = 0; i < 32; ++i) {
+        auto s = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
+        std::string partial = "GET /api/binary/article/1.aeds HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: 1\r\n"; // missing final \r\n!
+        s.write_all(as_bytes(partial));
+        slowloris_socks.push_back(std::move(s));
+    }
+    std::vector<sys::BlockingSocket> slow_drain_socks;
+    for (int i = 0; i < 16; ++i) {
+        auto s = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
+        std::string req = std::format("GET /paced-128k HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", port);
+        s.write_all(as_bytes(req));
+        slow_drain_socks.push_back(std::move(s));
+    }
+    auto s_slow = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500);
+    // Wait past 250ms header_read_timeout_ms so Slowloris eviction sweep executes
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    auto st_d = srv.stats();
+    std::cout << std::format(
+        "  [D] Under 32 Slowloris + 16 SlowDrain    : {:7.0f} req/s | P50={:5.1f}us  P95={:5.1f}us  P99={:6.1f}us  P99.9={:6.1f}us  Max={:6.1f}us (evicted={})\n",
+        s_slow.rps, s_slow.p50_us, s_slow.p95_us, s_slow.p99_us, s_slow.p999_us, s_slow.max_us, st_d.slow_clients_evicted_total);
+    check(s_slow.ok_200 == 2000 && s_slow.p99_us < 2500.0,
+          "Scenario D: 32 Slowloris + 16 slow-drain clients did not perturb single-reactor hot P99");
+    check(st_d.slow_clients_evicted_total >= 32,
+          "Scenario D: Slowloris connections automatically evicted by reactor timer sweep");
+
+    slowloris_socks.clear();
+    slow_drain_socks.clear();
+    srv.stop();
+
+    // Scenario E: Multi-Core Keep-Alive Peak Throughput (4 IO threads, 16 clients x 1000 = 16,000 reqs)
+    http::HttpServer mc_srv(router, pcfg);
+    mc_srv.bind_and_start("127.0.0.1", 0, 4);
+    auto s_mc = run_keepalive_probes(mc_srv.bound_port(), "/api/binary/article/1.aeds", 16, 1000);
+    check(s_mc.ok_200 == 16000, "Scenario E: 16,000 multi-core keep-alive requests 100% 200 OK");
+    std::cout << std::format(
+        "  [E] Multi-Core Peak (4 IO, 16K reqs)     : {:7.0f} req/s | P50={:5.1f}us  P95={:5.1f}us  P99={:6.1f}us  P99.9={:6.1f}us  Max={:6.1f}us\n",
+        s_mc.rps, s_mc.p50_us, s_mc.p95_us, s_mc.p99_us, s_mc.p999_us, s_mc.max_us);
+    mc_srv.stop();
+
+    std::cout << "  [PASS] Adversarial Cold-Cache Stampede, Live Snapshot Swaps, Slowloris/SlowDrain Isolation & Peak Throughput\n";
+}
+
 } // namespace
 
 int main() {
@@ -1112,6 +1494,7 @@ int main() {
     test_wand_lsm_fspt_and_disk_spooled_wide_search();
     test_tiered_caches_and_projections();
     test_http_pipeline_router_gzip_and_live_reactor();
+    test_adversarial_tail_latency_and_reactor_isolation();
     run_microbenchmarks();
     std::cout << "\nALL C++23 MODULE SELF-TESTS PASSED!\n";
     return 0;

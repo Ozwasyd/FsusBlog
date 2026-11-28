@@ -43,8 +43,24 @@ namespace {
     return out;
 }
 
+[[nodiscard]] bool icase_contains(std::string_view haystack, std::string_view needle_lower) noexcept {
+    if (needle_lower.empty()) return true;
+    if (needle_lower.size() > haystack.size()) return false;
+    const std::size_t limit = haystack.size() - needle_lower.size();
+    for (std::size_t i = 0; i <= limit; ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < needle_lower.size(); ++j) {
+            char c = haystack[i + j];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != needle_lower[j]) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
 // =============================================================================
-// 1. Compiled Lock-Free WAF Shield Snapshot + Adaptive PoW Governor
+// 1. Compiled 64-Slot Replicated Lock-Free WAF Shield + Adaptive PoW Governor
 // =============================================================================
 struct WafRuleCompiled {
     std::string id;
@@ -74,8 +90,17 @@ struct WafCompiledSnapshot {
 };
 
 struct WafEngineState {
-    std::mutex mu;
-    std::shared_ptr<const WafCompiledSnapshot> snap = std::make_shared<WafCompiledSnapshot>();
+    static constexpr std::size_t NumReaderSlots = 64;
+
+    struct alignas(64) ReaderSlot {
+        mutable std::atomic_flag lock{};
+        std::shared_ptr<const WafCompiledSnapshot> snap;
+    };
+
+    std::mutex writer_mu; // ONLY acquired by rare admin WAF rule/option writes, NEVER on HTTP hot path!
+    std::shared_ptr<const WafCompiledSnapshot> canonical_snap = std::make_shared<WafCompiledSnapshot>();
+    mutable std::array<ReaderSlot, NumReaderSlots> reader_slots_{};
+    std::atomic<bool> has_ip_or_rule_filters{false};
     std::atomic<bool> read_only_breaker{false};
     StripedCounter requests_inspected;
     StripedCounter requests_blocked;
@@ -84,9 +109,36 @@ struct WafEngineState {
     std::atomic<std::int64_t> window_start_ms{0};
     std::atomic<std::uint64_t> window_requests{0};
 
-    std::shared_ptr<const WafCompiledSnapshot> current() {
-        std::lock_guard lk(mu);
-        return snap;
+    WafEngineState() {
+        publish_locked(canonical_snap);
+    }
+
+    static std::size_t thread_slot() noexcept {
+        static std::atomic<std::size_t> next_slot{0};
+        thread_local const std::size_t slot = next_slot.fetch_add(1, std::memory_order_relaxed) & (NumReaderSlots - 1);
+        return slot;
+    }
+
+    std::shared_ptr<const WafCompiledSnapshot> current() const noexcept {
+        auto& slot = reader_slots_[thread_slot()];
+        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+        auto s = slot.snap;
+        slot.lock.clear(std::memory_order_release);
+        return s;
+    }
+
+    void publish_locked(std::shared_ptr<const WafCompiledSnapshot> next) noexcept {
+        canonical_snap = next;
+        const bool active_filters = next->enabled &&
+            (next->block_cidrs.interval_count() > 0 || next->challenge_cidrs.interval_count() > 0 ||
+             !next->rules.empty() || next->block_spoofed_crawlers);
+        has_ip_or_rule_filters.store(active_filters, std::memory_order_release);
+        for (std::size_t i = 0; i < NumReaderSlots; ++i) {
+            auto& slot = reader_slots_[i];
+            while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+            slot.snap = next;
+            slot.lock.clear(std::memory_order_release);
+        }
     }
 
     int adaptive_pow_difficulty() {
@@ -108,7 +160,8 @@ struct WafEngineState {
     }
 
     std::shared_ptr<const WafCompiledSnapshot> reload_from_db(pg::PgConnection& db) {
-        auto prev = current();
+        std::lock_guard lk(writer_mu);
+        auto prev = canonical_snap;
         auto next = std::make_shared<WafCompiledSnapshot>();
         next->generation = prev->generation + 1;
         next->enabled = prev->enabled;
@@ -151,8 +204,7 @@ struct WafEngineState {
             next->rules.push_back(std::move(rc));
         }
 
-        std::lock_guard lk(mu);
-        snap = next;
+        publish_locked(next);
         return next;
     }
 };
@@ -247,10 +299,13 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
         return http::Response::text("Service temporarily in read-only protection mode.", 503);
     }
 
+    if (!eng.has_ip_or_rule_filters.load(std::memory_order_acquire)) return std::nullopt;
     auto s = eng.current();
-    if (!s->enabled) return std::nullopt;
+    if (!s || !s->enabled) return std::nullopt;
 
-    auto ip4 = IpCidrTable::parse_ipv4(req.remote_ip);
+    const bool has_ip_lists = (s->allow_cidrs.interval_count() > 0 || s->block_cidrs.interval_count() > 0 ||
+                               s->challenge_cidrs.interval_count() > 0 || s->verified_crawlers.interval_count() > 0);
+    std::optional<std::uint32_t> ip4 = has_ip_lists ? IpCidrTable::parse_ipv4(req.remote_ip) : std::nullopt;
     if (ip4 && s->allow_cidrs.contains_v4(*ip4)) return std::nullopt;
 
     auto make_action_resp = [&](std::string_view action, std::string_view rule_id) -> std::optional<http::Response> {
@@ -282,13 +337,14 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
     if (ip4 && s->block_cidrs.contains_v4(*ip4)) return make_action_resp("block", "ip_blocklist");
     if (ip4 && s->challenge_cidrs.contains_v4(*ip4)) return make_action_resp("challenge", "ip_challengelist");
 
-    // 2. Verified Search-Engine Crawler Anti-Spoofing Check
-    std::string ua_low = to_ascii_lower(req.header("User-Agent").value_or(""));
-    if (s->block_spoofed_crawlers && !ua_low.empty()) {
-        bool claims_crawler = (ua_low.find("googlebot") != std::string::npos ||
-                               ua_low.find("bingbot") != std::string::npos ||
-                               ua_low.find("baiduspider") != std::string::npos);
+    // 2. Zero-alloc Verified Search-Engine Crawler Anti-Spoofing Check
+    std::string_view ua = req.header("User-Agent").value_or("");
+    if (s->block_spoofed_crawlers && !ua.empty()) {
+        bool claims_crawler = icase_contains(ua, "googlebot") ||
+                              icase_contains(ua, "bingbot") ||
+                              icase_contains(ua, "baiduspider");
         if (claims_crawler) {
+            if (!ip4) ip4 = IpCidrTable::parse_ipv4(req.remote_ip);
             if (ip4 && s->verified_crawlers.contains_v4(*ip4)) return std::nullopt; // verified crawler
             if (!req.peer_is_loopback || s->verified_crawlers.interval_count() > 0) {
                 eng.crawler_spoofs_blocked.add();
@@ -297,14 +353,15 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
         }
     }
 
-    // 3. Priority-Ordered Custom WAF Rules
-    std::string meth_low = (req.method == http::Method::Get) ? "get"
+    // 3. Zero-alloc Priority-Ordered Custom WAF Rules
+    if (s->rules.empty()) return std::nullopt;
+    std::string_view meth_low = (req.method == http::Method::Get) ? "get"
         : (req.method == http::Method::Post) ? "post"
         : (req.method == http::Method::Put) ? "put"
         : (req.method == http::Method::Delete) ? "delete" : "other";
     for (const auto& rule : s->rules) {
         if (!rule.path_prefix.empty() && !req.path.starts_with(rule.path_prefix)) continue;
-        if (!rule.ua_contains.empty() && ua_low.find(rule.ua_contains) == std::string::npos) continue;
+        if (!rule.ua_contains.empty() && !icase_contains(ua, rule.ua_contains)) continue;
         if (!rule.method_filter.empty() && rule.method_filter != meth_low) continue;
         return make_action_resp(rule.action, rule.id);
     }
@@ -645,8 +702,8 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         auto& eng = waf_engine();
-        std::lock_guard lk(eng.mu);
-        auto next = std::make_shared<WafCompiledSnapshot>(*eng.snap);
+        std::lock_guard lk(eng.writer_mu);
+        auto next = std::make_shared<WafCompiledSnapshot>(*eng.canonical_snap);
         next->generation += 1;
         if (auto* v = doc.find("enabled")) next->enabled = v->as_bool(true);
         if (auto* v = doc.find("blockSpoofedCrawlers")) next->block_spoofed_crawlers = v->as_bool(true);
@@ -656,7 +713,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         if (auto* v = doc.find("riskChallengeThreshold")) next->risk_challenge_threshold = static_cast<int>(v->as_i64(60));
         if (auto* v = doc.find("perceptionV2Enabled")) next->perception_v2_enabled = v->as_bool(true);
         if (auto* v = doc.find("readOnlyCircuitBreaker")) set_v1_read_only_circuit_breaker(v->as_bool(false));
-        eng.snap = next;
+        eng.publish_locked(next);
         record_v1_audit_event(runtime, nullptr, "security", admin.handle_or_name, "admin", "waf.options.update", "waf", "global", "ok", json::stringify(doc));
         json::Object o;
         o.emplace_back("updated", true);
@@ -680,10 +737,10 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             (void)runtime.require_admin(conn.get(), req, false);
             auto& eng = waf_engine();
-            std::lock_guard lk(eng.mu);
-            auto next = std::make_shared<WafCompiledSnapshot>(*eng.snap);
+            std::lock_guard lk(eng.writer_mu);
+            auto next = std::make_shared<WafCompiledSnapshot>(*eng.canonical_snap);
             next->enabled = true; next->base_pow_difficulty = 16; next->max_pow_difficulty = 22; next->generation += 1;
-            eng.snap = next;
+            eng.publish_locked(next);
             set_v1_read_only_circuit_breaker(false);
             json::Object o; o.emplace_back("rolledBack", true); o.emplace_back("generation", next->generation);
             return aeds_json_resp(json::Value(std::move(o)));
