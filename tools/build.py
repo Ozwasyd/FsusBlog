@@ -101,6 +101,8 @@ def main() -> int:
         arch_flags = ['-march=armv8-a+crc+crypto']
     elif mach in ('x86_64', 'amd64'):
         arch_flags = ['-msse4.2', '-maes', '-mpclmul']
+        if sys.platform.startswith('linux'):
+            arch_flags.append('-fno-plt')
     else:
         arch_flags = []
     cxxflags.extend(arch_flags)

@@ -12,13 +12,37 @@ namespace fsus::http {
 
 namespace {
 
-[[nodiscard]] constexpr bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        char ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
-        if (ca != cb) return false;
+consteval std::array<std::uint8_t, 256> build_ascii_lower_lut() noexcept {
+    std::array<std::uint8_t, 256> t{};
+    for (std::size_t i = 0; i < 256; ++i) {
+        t[i] = static_cast<std::uint8_t>((i >= 'A' && i <= 'Z') ? (i - 'A' + 'a') : i);
+    }
+    return t;
+}
+
+alignas(64) constexpr auto AsciiLowerLut = build_ascii_lower_lut();
+
+[[nodiscard]] inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    const std::size_t n = a.size();
+    if (n != b.size()) return false;
+    const auto* pa = reinterpret_cast<const std::uint8_t*>(a.data());
+    const auto* pb = reinterpret_cast<const std::uint8_t*>(b.data());
+    std::size_t i = 0;
+    // 8-byte SWAR exact-equal fast skip (most header names have identical casing!)
+    while (i + 8 <= n) {
+        std::uint64_t wa, wb;
+        std::memcpy(&wa, pa + i, 8);
+        std::memcpy(&wb, pb + i, 8);
+        if (wa != wb) {
+            if (((wa ^ wb) & ~0x2020202020202020ULL) != 0) return false;
+            for (std::size_t k = 0; k < 8; ++k) {
+                if (AsciiLowerLut[pa[i + k]] != AsciiLowerLut[pb[i + k]]) return false;
+            }
+        }
+        i += 8;
+    }
+    for (; i < n; ++i) {
+        if (AsciiLowerLut[pa[i]] != AsciiLowerLut[pb[i]]) return false;
     }
     return true;
 }
@@ -451,13 +475,29 @@ namespace {
 
 struct TransparentStrHash {
     using is_transparent = void;
+    // Fast 64-bit word-at-a-time multiplicative hash (8x fewer iterations than byte FNV-1a)
     [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
-        // FNV-1a 64-bit
-        std::uint64_t h = 14695981039346656037ULL;
-        for (unsigned char c : sv) {
-            h ^= c;
-            h *= 1099511628211ULL;
+        constexpr std::uint64_t kMul = 0x9E3779B97F4A7C15ULL;
+        std::uint64_t h = 0x517CC1B727220A95ULL ^ (sv.size() * kMul);
+        const auto* p = reinterpret_cast<const std::uint8_t*>(sv.data());
+        std::size_t n = sv.size();
+        while (n >= 8) {
+            h = std::rotl(h ^ read_u64_le(p), 27) * kMul;
+            p += 8;
+            n -= 8;
         }
+        if (n >= 4) {
+            h = std::rotl(h ^ read_u32_le(p), 23) * kMul;
+            p += 4;
+            n -= 4;
+        }
+        while (n > 0) {
+            h = (h ^ static_cast<std::uint64_t>(*p++)) * kMul;
+            --n;
+        }
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDULL;
+        h ^= h >> 33;
         return static_cast<std::size_t>(h);
     }
     [[nodiscard]] std::size_t operator()(const std::string& s) const noexcept {
@@ -484,20 +524,17 @@ struct RouteSegSpec {
 
 constexpr std::size_t kMaxRouteSegments = 16;
 
-std::size_t split_path_segments_stack(std::string_view path, std::array<std::string_view, kMaxRouteSegments>& out) noexcept {
+inline std::size_t split_path_segments_stack(std::string_view path, std::array<std::string_view, kMaxRouteSegments>& out) noexcept {
+    const char* p = path.data();
+    const char* const end = p + path.size();
     std::size_t count = 0;
-    std::size_t i = 0;
-    while (i < path.size()) {
-        while (i < path.size() && path[i] == '/') ++i;
-        if (i >= path.size()) break;
-        if (count >= kMaxRouteSegments) return kMaxRouteSegments + 1;
-        std::size_t slash = path.find('/', i);
-        if (slash == std::string_view::npos) {
-            out[count++] = path.substr(i);
-            break;
-        }
-        out[count++] = path.substr(i, slash - i);
-        i = slash + 1;
+    while (p < end) {
+        while (p < end && *p == '/') ++p;
+        if (p >= end) break;
+        if (count >= kMaxRouteSegments) [[unlikely]] return kMaxRouteSegments + 1;
+        const char* start = p;
+        while (p < end && *p != '/') ++p;
+        out[count++] = std::string_view(start, static_cast<std::size_t>(p - start));
     }
     return count;
 }
@@ -529,40 +566,82 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     return spec;
 }
 
-bool match_segment(const RouteSegSpec& spec, std::string_view actual, std::string* out_val) {
+[[nodiscard]] inline bool validate_int32_sv(std::string_view sv) noexcept {
+    const std::size_t n = sv.size();
+    if (n == 0) return false;
+    if (n <= 9 && sv[0] != '-') [[likely]] {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (static_cast<unsigned char>(sv[i] - '0') > 9u) return false;
+        }
+        return true;
+    }
+    std::int32_t v = 0;
+    auto [p, ec] = std::from_chars(sv.data(), sv.data() + n, v);
+    return ec == std::errc{} && p == sv.data() + n;
+}
+
+[[nodiscard]] inline bool validate_int64_sv(std::string_view sv) noexcept {
+    const std::size_t n = sv.size();
+    if (n == 0) return false;
+    if (n <= 18 && sv[0] != '-') [[likely]] {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (static_cast<unsigned char>(sv[i] - '0') > 9u) return false;
+        }
+        return true;
+    }
+    std::int64_t v = 0;
+    auto [p, ec] = std::from_chars(sv.data(), sv.data() + n, v);
+    return ec == std::errc{} && p == sv.data() + n;
+}
+
+// Zero-allocation parametric segment matcher (only touches decoded_out if '%' is present)
+inline bool match_segment_view(
+    const RouteSegSpec& spec,
+    std::string_view actual,
+    std::string_view* out_view,
+    std::string* decoded_out) {
     if (!spec.is_param) {
         return actual == spec.literal;
     }
-    if (actual.size() <= spec.prefix.size() + spec.suffix.size()) return false;
-    if (!actual.starts_with(spec.prefix) || !actual.ends_with(spec.suffix)) return false;
-    std::string_view mid = actual.substr(spec.prefix.size(), actual.size() - spec.prefix.size() - spec.suffix.size());
+    const std::size_t pre_len = spec.prefix.size();
+    const std::size_t suf_len = spec.suffix.size();
+    if (actual.size() <= pre_len + suf_len) return false;
+    if (pre_len > 0 && std::memcmp(actual.data(), spec.prefix.data(), pre_len) != 0) return false;
+    if (suf_len > 0 && std::memcmp(actual.data() + actual.size() - suf_len, spec.suffix.data(), suf_len) != 0) return false;
 
-    // Fast path: if mid contains no '%', avoid url_decode allocation during constraint checks!
-    std::string decoded_storage;
+    std::string_view mid = actual.substr(pre_len, actual.size() - pre_len - suf_len);
     std::string_view val_sv = mid;
-    if (mid.contains('%')) {
+    std::string local_decoded;
+    if (std::memchr(mid.data(), '%', mid.size()) != nullptr) [[unlikely]] {
         auto decoded = url_decode(mid, false);
         if (!decoded || decoded->empty()) return false;
-        decoded_storage = std::move(*decoded);
-        val_sv = decoded_storage;
-    } else if (mid.empty()) {
-        return false;
+        if (decoded_out) {
+            *decoded_out = std::move(*decoded);
+            val_sv = *decoded_out;
+        } else {
+            local_decoded = std::move(*decoded);
+            val_sv = local_decoded;
+        }
     }
 
     if (spec.constraint == RouteParamConstraint::Int32) {
-        std::int32_t v = 0;
-        auto [p, ec] = std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), v);
-        if (ec != std::errc{} || p != val_sv.data() + val_sv.size()) return false;
+        if (!validate_int32_sv(val_sv)) return false;
     } else if (spec.constraint == RouteParamConstraint::Int64) {
-        std::int64_t v = 0;
-        auto [p, ec] = std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), v);
-        if (ec != std::errc{} || p != val_sv.data() + val_sv.size()) return false;
+        if (!validate_int64_sv(val_sv)) return false;
     } else if (spec.constraint == RouteParamConstraint::Guid) {
         if (!Uuid::parse(val_sv).has_value()) return false;
     }
+    if (out_view) *out_view = val_sv;
+    return true;
+}
+
+inline bool match_segment(const RouteSegSpec& spec, std::string_view actual, std::string* out_val) {
+    std::string_view sv;
+    std::string dec;
+    if (!match_segment_view(spec, actual, &sv, &dec)) return false;
     if (out_val) {
-        if (!decoded_storage.empty()) *out_val = std::move(decoded_storage);
-        else out_val->assign(val_sv.data(), val_sv.size());
+        if (!dec.empty()) *out_val = std::move(dec);
+        else out_val->assign(sv.data(), sv.size());
     }
     return true;
 }
@@ -613,16 +692,92 @@ struct Router::Node {
     };
     struct TrieNode {
         EndpointLeaf leaf;
-        std::unordered_map<std::string, std::unique_ptr<TrieNode>, TransparentStrHash, std::equal_to<>> literal_children;
+        struct LitChild {
+            std::string literal;
+            std::uint16_t len = 0;
+            char first_ch = 0;
+            std::unique_ptr<TrieNode> child;
+        };
         struct ParamChild {
             RouteSegSpec spec;
             std::unique_ptr<TrieNode> child;
         };
+        // Compact flat array of literal children (zero unordered_map udiv/node-chase per Trie depth!)
+        std::vector<LitChild> literal_children;
         std::vector<ParamChild> param_children;
+
+        [[nodiscard]] inline TrieNode* find_literal(std::string_view seg) const noexcept {
+            const std::size_t n = seg.size();
+            if (n == 0) return nullptr;
+            const char f = seg[0];
+            for (const auto& lc : literal_children) {
+                if (lc.len == n && lc.first_ch == f && std::memcmp(lc.literal.data(), seg.data(), n) == 0) {
+                    return lc.child.get();
+                }
+            }
+            return nullptr;
+        }
     };
 
-    // O(1) static exact route table (zero segment splitting, zero allocations!)
-    std::unordered_map<std::string, EndpointLeaf, TransparentStrHash, std::equal_to<>> exact_routes;
+    // Power-of-2 open-addressed flat hash table for O(1) exact static routes + 64-bit length bitmask pre-filter!
+    struct ExactSlot {
+        std::size_t hash = 0;
+        std::string path;
+        EndpointLeaf leaf;
+        bool occupied = false;
+    };
+    std::vector<ExactSlot> exact_slots;
+    std::size_t exact_mask = 0;
+    std::size_t exact_count = 0;
+    std::uint64_t exact_len_mask = 0;
+
+    [[nodiscard]] inline const EndpointLeaf* find_exact(std::string_view path) const noexcept {
+        const std::size_t bit = path.size() < 63 ? path.size() : 63;
+        if (((exact_len_mask >> bit) & 1ULL) == 0ULL) return nullptr;
+        const std::size_t h = TransparentStrHash{}(path);
+        std::size_t idx = h & exact_mask;
+        while (true) {
+            const auto& sl = exact_slots[idx];
+            if (!sl.occupied) return nullptr;
+            if (sl.hash == h && sl.path.size() == path.size() &&
+                std::memcmp(sl.path.data(), path.data(), path.size()) == 0) {
+                return &sl.leaf;
+            }
+            idx = (idx + 1) & exact_mask;
+        }
+    }
+
+    EndpointLeaf& emplace_exact(std::string_view path) {
+        if (exact_slots.empty() || (exact_count + 1) * 2 >= exact_slots.size()) {
+            const std::size_t new_cap = exact_slots.empty() ? 64 : (exact_slots.size() * 2);
+            std::vector<ExactSlot> next(new_cap);
+            const std::size_t nmask = new_cap - 1;
+            for (auto& sl : exact_slots) {
+                if (!sl.occupied) continue;
+                std::size_t ni = sl.hash & nmask;
+                while (next[ni].occupied) ni = (ni + 1) & nmask;
+                next[ni] = std::move(sl);
+            }
+            exact_slots = std::move(next);
+            exact_mask = nmask;
+        }
+        const std::size_t h = TransparentStrHash{}(path);
+        std::size_t idx = h & exact_mask;
+        while (exact_slots[idx].occupied) {
+            if (exact_slots[idx].hash == h && exact_slots[idx].path == path) {
+                return exact_slots[idx].leaf;
+            }
+            idx = (idx + 1) & exact_mask;
+        }
+        auto& dst = exact_slots[idx];
+        dst.hash = h;
+        dst.path.assign(path.data(), path.size());
+        dst.occupied = true;
+        ++exact_count;
+        exact_len_mask |= (1ULL << (path.size() < 63 ? path.size() : 63));
+        return dst.leaf;
+    }
+
     TrieNode trie_root;
 };
 
@@ -650,14 +805,18 @@ void Router::add(Method method, std::string_view pattern, RouteHandler handler, 
     Node::TrieNode* cur = &root_->trie_root;
     for (const auto& sp : specs) {
         if (!sp.is_param) {
-            auto it = cur->literal_children.find(sp.literal);
-            if (it == cur->literal_children.end()) {
+            if (Node::TrieNode* found = cur->find_literal(sp.literal)) {
+                cur = found;
+            } else {
                 auto nxt = std::make_unique<Node::TrieNode>();
                 auto* ptr = nxt.get();
-                cur->literal_children.emplace(sp.literal, std::move(nxt));
+                cur->literal_children.push_back(Node::TrieNode::LitChild{
+                    sp.literal,
+                    static_cast<std::uint16_t>(sp.literal.size()),
+                    sp.literal.empty() ? '\0' : sp.literal[0],
+                    std::move(nxt),
+                });
                 cur = ptr;
-            } else {
-                cur = it->second.get();
             }
         } else {
             Node::TrieNode* found = nullptr;
@@ -686,7 +845,7 @@ void Router::add(Method method, std::string_view pattern, RouteHandler handler, 
             if (i > 0) canonical.push_back('/');
             canonical.append(segs[i]);
         }
-        auto& exact_leaf = root_->exact_routes[canonical];
+        auto& exact_leaf = root_->emplace_exact(canonical);
         exact_leaf.any_method = true;
         exact_leaf.methods[m_idx] = Node::MethodEntry{true, handler, meta};
     }
@@ -742,94 +901,156 @@ Router::MatchResult Router::match(
     out_params.clear();
     const std::size_t m_idx = static_cast<std::size_t>(method);
 
-    // 1. O(1) exact static route fast-path (zero segment split, zero allocations)
-    if (auto it = root_->exact_routes.find(path); it != root_->exact_routes.end()) {
-        const auto& leaf = it->second;
-        if (m_idx < 7 && leaf.methods[m_idx].present) {
-            res.handler = &leaf.methods[m_idx].handler;
-            res.meta = leaf.methods[m_idx].meta;
+    // 1. O(1) flat open-addressed static route fast-path (zero udiv, zero segment split, zero allocations)
+    if (const auto* leaf = root_->find_exact(path)) {
+        if (m_idx < 7 && leaf->methods[m_idx].present) [[likely]] {
+            res.handler = &leaf->methods[m_idx].handler;
+            res.meta = leaf->methods[m_idx].meta;
             return res;
         }
-        if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
-            res.handler = &leaf.methods[static_cast<std::size_t>(Method::Get)].handler;
-            res.meta = leaf.methods[static_cast<std::size_t>(Method::Get)].meta;
+        if (method == Method::Head && leaf->methods[static_cast<std::size_t>(Method::Get)].present) {
+            res.handler = &leaf->methods[static_cast<std::size_t>(Method::Get)].handler;
+            res.meta = leaf->methods[static_cast<std::size_t>(Method::Get)].meta;
             return res;
         }
     }
 
-    // 2. Compiled Segment Radix Trie traversal (stack-only segment array)
-    std::array<std::string_view, kMaxRouteSegments> segs{};
+    // 2. Compiled Segment Radix Trie traversal with iterative literal prefix descent (ZERO recursion on prefix!)
+    std::array<std::string_view, kMaxRouteSegments> segs;
     const std::size_t nseg = split_path_segments_stack(path, segs);
-    if (nseg > kMaxRouteSegments) return res;
+    if (nseg > kMaxRouteSegments) [[unlikely]] return res;
 
-    struct BestMatch {
-        const Node::MethodEntry* entry = nullptr;
-        const Node::MethodEntry* head_get = nullptr;
-        std::vector<std::pair<std::string, std::string>> params;
-        std::vector<std::pair<std::string, std::string>> head_params;
-        std::array<bool, 7> other_methods{};
-        bool any_other = false;
-    } best;
+    // Fast iterative descent across unambiguous literal-only prefix nodes (e.g. /api/binary/article/...)
+    const Node::TrieNode* start_node = &root_->trie_root;
+    std::size_t start_depth = 0;
+    while (start_depth < nseg && start_node->param_children.empty()) {
+        const Node::TrieNode* lit = start_node->find_literal(segs[start_depth]);
+        if (!lit) {
+            if (fallback_ && (method == Method::Get || method == Method::Head)) res.handler = &fallback_;
+            return res;
+        }
+        start_node = lit;
+        ++start_depth;
+    }
 
-    std::vector<std::pair<std::string, std::string>> cur_params;
-    cur_params.reserve(4);
+    // Ultra-fast terminal single-param leaf shortcut (handles /api/binary/article/{id:int}.aeds with ZERO recursion!)
+    if (start_depth + 1 == nseg && start_node->literal_children.empty() && start_node->param_children.size() == 1) {
+        const auto& pc = start_node->param_children[0];
+        const Node::TrieNode& leaf_node = *pc.child;
+        if (leaf_node.leaf.any_method && m_idx < 7 && leaf_node.leaf.methods[m_idx].present) [[likely]] {
+            std::string_view val_sv;
+            std::string dec;
+            const std::string_view seg = segs[start_depth];
+            bool ok = (std::memchr(seg.data(), '%', seg.size()) == nullptr)
+                ? match_segment_view(pc.spec, seg, &val_sv, nullptr)
+                : match_segment_view(pc.spec, seg, &val_sv, &dec);
+            if (ok) [[likely]] {
+                if (!dec.empty()) [[unlikely]] {
+                    out_params.emplace_back(pc.spec.param_name, std::move(dec));
+                } else {
+                    out_params.emplace_back(pc.spec.param_name, std::string(val_sv));
+                }
+                res.handler = &leaf_node.leaf.methods[m_idx].handler;
+                res.meta = leaf_node.leaf.methods[m_idx].meta;
+                return res;
+            }
+        }
+    }
+
+    struct StackParam {
+        std::string_view name;
+        std::string_view val;
+        int dec_idx;
+    };
+
+    // Lazily allocated ONLY if a parametric segment actually contains '%' URL-encoding
+    std::vector<std::string> decoded_pool;
+    StackParam cur_params[kMaxRouteSegments];
+    std::size_t cur_n = 0;
+
+    const Node::MethodEntry* best_entry = nullptr;
+    const Node::MethodEntry* head_get = nullptr;
+    StackParam head_params[kMaxRouteSegments];
+    std::size_t head_n = 0;
+    std::array<bool, 7> other_methods{};
+    bool any_other = false;
 
     auto dfs = [&](auto&& self, const Node::TrieNode& node, std::size_t depth) -> bool {
         if (depth == nseg) {
             if (!node.leaf.any_method) return false;
-            if (m_idx < 7 && node.leaf.methods[m_idx].present) {
-                best.entry = &node.leaf.methods[m_idx];
-                best.params = cur_params;
+            if (m_idx < 7 && node.leaf.methods[m_idx].present) [[likely]] {
+                best_entry = &node.leaf.methods[m_idx];
                 return true;
             }
-            if (method == Method::Head && !best.head_get &&
+            if (method == Method::Head && !head_get &&
                 node.leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
-                best.head_get = &node.leaf.methods[static_cast<std::size_t>(Method::Get)];
-                best.head_params = cur_params;
+                head_get = &node.leaf.methods[static_cast<std::size_t>(Method::Get)];
+                head_n = cur_n;
+                for (std::size_t k = 0; k < cur_n; ++k) head_params[k] = cur_params[k];
             }
             for (std::size_t m = 0; m < 7; ++m) {
                 if (node.leaf.methods[m].present) {
-                    best.other_methods[m] = true;
-                    best.any_other = true;
+                    other_methods[m] = true;
+                    any_other = true;
                 }
             }
             return false;
         }
 
-        // Literal children have highest specificity — probe O(1) hash map first
-        if (auto lit = node.literal_children.find(segs[depth]); lit != node.literal_children.end()) {
-            if (self(self, *lit->second, depth + 1)) return true;
+        // Literal children have highest specificity — flat array scan (zero hash, zero udiv)
+        if (const Node::TrieNode* lit = node.find_literal(segs[depth])) {
+            if (self(self, *lit, depth + 1)) return true;
         }
 
         // Parametric children sorted by descending specificity
         for (const auto& pc : node.param_children) {
-            std::string val;
-            if (!match_segment(pc.spec, segs[depth], &val)) continue;
-            cur_params.emplace_back(pc.spec.param_name, std::move(val));
-            bool exact = self(self, *pc.child, depth + 1);
-            cur_params.pop_back();
-            if (exact) return true;
+            std::string_view val_sv;
+            int dec_idx = -1;
+            const std::string_view seg = segs[depth];
+            if (std::memchr(seg.data(), '%', seg.size()) == nullptr) [[likely]] {
+                if (!match_segment_view(pc.spec, seg, &val_sv, nullptr)) continue;
+            } else {
+                std::string dec;
+                if (!match_segment_view(pc.spec, seg, &val_sv, &dec)) continue;
+                if (!dec.empty()) {
+                    dec_idx = static_cast<int>(decoded_pool.size());
+                    decoded_pool.push_back(std::move(dec));
+                    val_sv = decoded_pool.back();
+                }
+            }
+            cur_params[cur_n++] = StackParam{pc.spec.param_name, val_sv, dec_idx};
+            if (self(self, *pc.child, depth + 1)) return true;
+            --cur_n;
         }
         return false;
     };
 
-    (void)dfs(dfs, root_->trie_root, 0);
-
-    if (best.entry) {
-        out_params = std::move(best.params);
-        res.handler = &best.entry->handler;
-        res.meta = best.entry->meta;
+    if (dfs(dfs, *start_node, start_depth) && best_entry) [[likely]] {
+        // Materialize params ONCE into caller's pre-reserved vector (short names/IDs fit SSO = 0 heap allocs!)
+        for (std::size_t k = 0; k < cur_n; ++k) {
+            const auto& sp = cur_params[k];
+            if (sp.dec_idx >= 0) [[unlikely]] {
+                out_params.emplace_back(std::string(sp.name), std::move(decoded_pool[static_cast<std::size_t>(sp.dec_idx)]));
+            } else {
+                out_params.emplace_back(std::string(sp.name), std::string(sp.val));
+            }
+        }
+        res.handler = &best_entry->handler;
+        res.meta = best_entry->meta;
         return res;
     }
-    if (best.head_get) {
-        out_params = std::move(best.head_params);
-        res.handler = &best.head_get->handler;
-        res.meta = best.head_get->meta;
+    if (head_get) {
+        for (std::size_t k = 0; k < head_n; ++k) {
+            const auto& sp = head_params[k];
+            out_params.emplace_back(std::string(sp.name), std::string(sp.val));
+        }
+        res.handler = &head_get->handler;
+        res.meta = head_get->meta;
         return res;
     }
-    if (best.any_other) {
+    if (any_other) {
         res.path_matched_other_method = true;
-        collect_allowed(best.other_methods, res.allowed_methods);
+        collect_allowed(other_methods, res.allowed_methods);
         return res;
     }
     if (fallback_ && (method == Method::Get || method == Method::Head)) {
@@ -842,11 +1063,10 @@ bool Router::is_nonblocking_fast_path(Method method, std::string_view path) cons
     if (method != Method::Get && method != Method::Head) return false;
     const std::size_t m_idx = static_cast<std::size_t>(method);
 
-    if (auto it = root_->exact_routes.find(path); it != root_->exact_routes.end()) {
-        const auto& leaf = it->second;
-        if (m_idx < 7 && leaf.methods[m_idx].present) return leaf.methods[m_idx].meta.nonblocking_fast_path;
-        if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
-            return leaf.methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path;
+    if (const auto* leaf = root_->find_exact(path)) {
+        if (m_idx < 7 && leaf->methods[m_idx].present) return leaf->methods[m_idx].meta.nonblocking_fast_path;
+        if (method == Method::Head && leaf->methods[static_cast<std::size_t>(Method::Get)].present) {
+            return leaf->methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path;
         }
         return false;
     }
@@ -866,13 +1086,13 @@ bool Router::is_nonblocking_fast_path(Method method, std::string_view path) cons
             }
             return 0;
         }
-        if (auto lit = node.literal_children.find(segs[depth]); lit != node.literal_children.end()) {
-            int r = self(self, *lit->second, depth + 1);
+        if (const Node::TrieNode* lit = node.find_literal(segs[depth])) {
+            int r = self(self, *lit, depth + 1);
             if (r >= 0) return r;
         }
         for (const auto& pc : node.param_children) {
             try {
-                if (!match_segment(pc.spec, segs[depth], nullptr)) continue;
+                if (!match_segment_view(pc.spec, segs[depth], nullptr, nullptr)) continue;
             } catch (...) {
                 return 0;
             }
@@ -958,15 +1178,20 @@ public:
         thread_local std::size_t tls_evict_idx = 0;
 
         LocalLease* matched_tls = nullptr;
+        bool hot_refill = false;
+        int expired_unused = 0;
         if (max_batch > 1) {
             for (auto& le : tls_cache) {
                 if (le.owner_id == instance_id_ && le.hash == hash && le.slot == slot &&
                     le.rate == rate_per_sec && le.ip_len == ip.size() &&
                     std::memcmp(le.ip_buf, ip.data(), ip.size()) == 0) {
-                    if (le.remaining > 0 && now_ns < le.expires_ns) {
+                    if (le.remaining > 0 && now_ns < le.expires_ns) [[likely]] {
                         --le.remaining;
                         return true;
                     }
+                    hot_refill = (le.remaining == 0 && now_ns < le.expires_ns);
+                    expired_unused = le.remaining;
+                    le.remaining = 0;
                     matched_tls = &le;
                     break;
                 }
@@ -984,11 +1209,15 @@ public:
             auto it = sh.index.find(ip);
             if (it != sh.index.end()) {
                 auto list_it = it->second;
+                if (expired_unused > 0) {
+                    // Refund unused tokens from expired TLS lease so low-rate clients never leak GCRA budget!
+                    list_it->tat_ns[slot] -= emission_ns * expired_unused;
+                }
                 std::int64_t tat = std::max(now_ns, list_it->tat_ns[slot]);
                 if (tat - now_ns > burst_ns) {
                     return false;
                 }
-                if (max_batch > 1) {
+                if (hot_refill && max_batch > 1) {
                     std::int64_t headroom = burst_ns - (tat - now_ns);
                     std::int64_t affordable = 1 + (headroom / emission_ns);
                     granted = static_cast<int>(std::min<std::int64_t>(max_batch, std::max<std::int64_t>(1, affordable / 4)));
@@ -1003,9 +1232,6 @@ public:
                     sh.index.erase(victim.ip);
                     sh.lru.pop_back();
                 }
-                if (max_batch > 1) {
-                    granted = static_cast<int>(std::min<std::int64_t>(max_batch, std::max<std::int64_t>(1, burst_tokens / 4)));
-                }
                 Entry e;
                 e.ip = std::string(ip);
                 e.tat_ns[slot] = now_ns + emission_ns * granted;
@@ -1014,14 +1240,14 @@ public:
             }
         }
 
-        if (granted > 1) {
+        if (max_batch > 1) {
             LocalLease& dst = matched_tls ? *matched_tls : tls_cache[(tls_evict_idx++) & 3];
             dst.owner_id = instance_id_;
             dst.hash = hash;
             dst.slot = slot;
             dst.rate = rate_per_sec;
             dst.remaining = granted - 1;
-            dst.expires_ns = now_ns + 10'000'000LL; // 10ms max lease window
+            dst.expires_ns = now_ns + 10'000'000LL; // 10ms adaptive lease window
             dst.ip_len = static_cast<std::uint8_t>(ip.size());
             std::memcpy(dst.ip_buf, ip.data(), ip.size());
         }
@@ -1654,18 +1880,32 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     out_req.remote_ip.assign(cs.remote_ip);
     out_req.peer_is_loopback = cs.is_loopback;
     out_req.raw_method.assign(m_str);
-    if (m_str == "GET") out_req.method = Method::Get;
-    else if (m_str == "HEAD") out_req.method = Method::Head;
-    else if (m_str == "POST") out_req.method = Method::Post;
-    else if (m_str == "PUT") out_req.method = Method::Put;
-    else if (m_str == "DELETE") out_req.method = Method::Delete;
-    else if (m_str == "OPTIONS") out_req.method = Method::Options;
-    else out_req.method = Method::Other;
+    switch (m_str.size()) {
+        case 3:
+            if (m_str == "GET") out_req.method = Method::Get;
+            else if (m_str == "PUT") out_req.method = Method::Put;
+            else out_req.method = Method::Other;
+            break;
+        case 4:
+            if (m_str == "POST") out_req.method = Method::Post;
+            else if (m_str == "HEAD") out_req.method = Method::Head;
+            else out_req.method = Method::Other;
+            break;
+        case 6:
+            out_req.method = (m_str == "DELETE") ? Method::Delete : Method::Other;
+            break;
+        case 7:
+            out_req.method = (m_str == "OPTIONS") ? Method::Options : Method::Other;
+            break;
+        default:
+            out_req.method = Method::Other;
+            break;
+    }
 
     if (auto qpos = target.find('?'); qpos != std::string_view::npos) {
         std::string_view raw_p = target.substr(0, qpos);
-        if (!raw_p.contains('%')) {
-            if (!is_valid_utf8(raw_p)) return ParseStep::BadRequest;
+        if (std::memchr(raw_p.data(), '%', raw_p.size()) == nullptr) [[likely]] {
+            if (!is_valid_utf8(raw_p)) [[unlikely]] return ParseStep::BadRequest;
             out_req.path.assign(raw_p.data(), raw_p.size());
         } else {
             auto dec_path = url_decode(raw_p, false);
@@ -1675,8 +1915,8 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
         out_req.raw_query.assign(target.substr(qpos + 1));
         parse_query_string(out_req.raw_query, out_req.query_params);
     } else {
-        if (!target.contains('%')) {
-            if (!is_valid_utf8(target)) return ParseStep::BadRequest;
+        if (std::memchr(target.data(), '%', target.size()) == nullptr) [[likely]] {
+            if (!is_valid_utf8(target)) [[unlikely]] return ParseStep::BadRequest;
             out_req.path.assign(target.data(), target.size());
         } else {
             auto dec_path = url_decode(target, false);
@@ -1685,7 +1925,7 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
         }
     }
 
-    if (out_req.path.contains("/../") || out_req.path.ends_with("/..")) return ParseStep::BadRequest;
+    if (out_req.path.contains("/../") || out_req.path.ends_with("/..")) [[unlikely]] return ParseStep::BadRequest;
 
     bool has_content_len = false;
     std::size_t content_len = 0;
@@ -1698,30 +1938,47 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
         pos = (nl == std::string_view::npos) ? hdr_block.size() : nl + 2;
         if (line.empty()) continue;
         auto col = line.find(':');
-        if (col == std::string_view::npos || col == 0) return ParseStep::BadRequest;
+        if (col == std::string_view::npos || col == 0) [[unlikely]] return ParseStep::BadRequest;
         std::string_view hname = line.substr(0, col);
         std::string_view hval = trim_ows(line.substr(col + 1));
 
-        if (ascii_iequals(hname, "Transfer-Encoding")) {
-            return ParseStep::BadRequest;
+        switch (hname.size()) {
+            case 4:
+                if (ascii_iequals(hname, "Host")) {
+                    if (!out_req.host.empty()) [[unlikely]] return ParseStep::BadRequest;
+                    out_req.host.assign(hval);
+                }
+                break;
+            case 6:
+                if (ascii_iequals(hname, "Cookie")) {
+                    parse_cookies(hval, out_req.cookies);
+                }
+                break;
+            case 10:
+                if (ascii_iequals(hname, "Connection")) {
+                    if (ascii_iequals(hval, "close")) cs.keep_alive = false;
+                    else if (ascii_iequals(hval, "keep-alive")) cs.keep_alive = true;
+                }
+                break;
+            case 14:
+                if (ascii_iequals(hname, "Content-Length")) {
+                    if (has_content_len) [[unlikely]] return ParseStep::BadRequest;
+                    has_content_len = true;
+                    auto [p, ec] = std::from_chars(hval.data(), hval.data() + hval.size(), content_len);
+                    if (ec != std::errc{} || p != hval.data() + hval.size()) [[unlikely]] return ParseStep::BadRequest;
+                    if (content_len > kMaxHttpBodyBytes) [[unlikely]] return ParseStep::PayloadTooLarge;
+                }
+                break;
+            case 17:
+                if (ascii_iequals(hname, "Transfer-Encoding")) [[unlikely]] {
+                    return ParseStep::BadRequest;
+                }
+                break;
+            default:
+                break;
         }
-        if (ascii_iequals(hname, "Content-Length")) {
-            if (has_content_len) return ParseStep::BadRequest;
-            has_content_len = true;
-            auto [p, ec] = std::from_chars(hval.data(), hval.data() + hval.size(), content_len);
-            if (ec != std::errc{} || p != hval.data() + hval.size()) return ParseStep::BadRequest;
-            if (content_len > kMaxHttpBodyBytes) return ParseStep::PayloadTooLarge;
-        } else if (ascii_iequals(hname, "Host")) {
-            if (!out_req.host.empty()) return ParseStep::BadRequest;
-            out_req.host.assign(hval);
-        } else if (ascii_iequals(hname, "Connection")) {
-            if (ascii_iequals(hval, "close")) cs.keep_alive = false;
-            else if (ascii_iequals(hval, "keep-alive")) cs.keep_alive = true;
-        } else if (ascii_iequals(hname, "Cookie")) {
-            parse_cookies(hval, out_req.cookies);
-        }
-        out_req.headers.push_back(HeaderPair{std::string(hname), std::string(hval)});
-        if (out_req.headers.size() > 96) return ParseStep::BadRequest;
+        out_req.headers.emplace_back(std::string(hname), std::string(hval));
+        if (out_req.headers.size() > 96) [[unlikely]] return ParseStep::BadRequest;
     }
 
     if (ver == "HTTP/1.1" && out_req.host.empty()) return ParseStep::BadRequest;
@@ -1757,50 +2014,73 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
     else content_len = resp.owned_body.size();
 
     out.clear();
-    if (out.capacity() < 640) out.reserve(640);
-    out += "HTTP/1.1 ";
+    if (out.capacity() < 640) [[unlikely]] out.reserve(640);
     char num_buf[32];
-    auto [ep1, ec1] = std::to_chars(num_buf, num_buf + sizeof(num_buf), resp.status);
-    out.append(num_buf, ep1);
-    out.push_back(' ');
-    out += status_reason(resp.status);
-    out += "\r\n";
+    if (resp.status == 200) [[likely]] {
+        out.append("HTTP/1.1 200 OK\r\n", 17);
+    } else {
+        out.append("HTTP/1.1 ", 9);
+        auto [ep1, ec1] = std::to_chars(num_buf, num_buf + sizeof(num_buf), resp.status);
+        out.append(num_buf, ep1);
+        out.push_back(' ');
+        out += status_reason(resp.status);
+        out.append("\r\n", 2);
+    }
 
-    if (resp.status != 204 && resp.status != 304) {
+    if (resp.status != 204 && resp.status != 304) [[likely]] {
         if (!resp.content_type.empty()) {
-            out += "Content-Type: ";
-            out += resp.content_type;
-            out += "\r\n";
+            out.append("Content-Type: ", 14);
+            out.append(resp.content_type.data(), resp.content_type.size());
+            out.append("\r\n", 2);
         }
-        out += "Content-Length: ";
+        out.append("Content-Length: ", 16);
         auto [ep2, ec2] = std::to_chars(num_buf, num_buf + sizeof(num_buf), content_len);
         out.append(num_buf, ep2);
-        out += "\r\n";
+        out.append("\r\n", 2);
     } else {
-        out += "Content-Length: 0\r\n";
+        out.append("Content-Length: 0\r\n", 19);
     }
-    out += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+    if (keep_alive) [[likely]] {
+        out.append("Connection: keep-alive\r\n", 24);
+    } else {
+        out.append("Connection: close\r\n", 19);
+    }
 
     bool has_trace = false;
     bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
     for (const auto& h : resp.headers) {
-        if (ascii_iequals(h.name, "Content-Length") || ascii_iequals(h.name, "Content-Type") ||
-            ascii_iequals(h.name, "Connection")) {
-            continue;
-        }
+        const std::size_t hlen = h.name.size();
+        if (hlen == 10 && ascii_iequals(h.name, "Connection")) continue;
+        if (hlen == 12 && ascii_iequals(h.name, "Content-Type")) continue;
+        if (hlen == 14 && ascii_iequals(h.name, "Content-Length")) continue;
         if (resp.use_static_security_headers) {
-            if (ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
-            else if (ascii_iequals(h.name, "X-Content-Type-Options")) ov_nosniff = true;
-            else if (ascii_iequals(h.name, "X-Frame-Options")) ov_xfo = true;
-            else if (ascii_iequals(h.name, "Referrer-Policy")) ov_ref = true;
-            else if (ascii_iequals(h.name, "Permissions-Policy")) ov_perm = true;
-            else if (ascii_iequals(h.name, "Content-Security-Policy")) ov_csp = true;
-            else if (ascii_iequals(h.name, "Strict-Transport-Security")) ov_hsts = true;
+            switch (hlen) {
+                case 15:
+                    if (ascii_iequals(h.name, "X-Frame-Options")) ov_xfo = true;
+                    else if (ascii_iequals(h.name, "Referrer-Policy")) ov_ref = true;
+                    else if (ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
+                    break;
+                case 18:
+                    if (ascii_iequals(h.name, "Permissions-Policy")) ov_perm = true;
+                    break;
+                case 22:
+                    if (ascii_iequals(h.name, "X-Content-Type-Options")) ov_nosniff = true;
+                    break;
+                case 23:
+                    if (ascii_iequals(h.name, "Content-Security-Policy")) ov_csp = true;
+                    break;
+                case 25:
+                    if (ascii_iequals(h.name, "Strict-Transport-Security")) ov_hsts = true;
+                    break;
+                default:
+                    if (hlen == wire::headers::TraceId.size() && ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
+                    break;
+            }
         }
-        out += h.name;
-        out += ": ";
-        out += h.value;
-        out += "\r\n";
+        out.append(h.name.data(), h.name.size());
+        out.append(": ", 2);
+        out.append(h.value.data(), h.value.size());
+        out.append("\r\n", 2);
     }
     if (resp.use_static_security_headers) {
         if (!has_trace && !req.trace_id.empty()) {

@@ -198,7 +198,53 @@ void test_low_level_primitives_and_crypto() {
     check(to_lower_hex(pbk) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
           "Zero-alloc PBKDF2-HMAC-SHA256 RFC 6070 vector");
 
-    // Hardware AES-256-GCM + PMULL GHASH (short + 4 KiB unaligned payload)
+    // Official NIST SP 800-38D AES-256-GCM Test Cases 13..16 + OpenSSL 3 cross-verified 137B/73B multi-block vector!
+    auto check_gcm_vec = [&](std::string_view k_hex, std::string_view iv_hex, std::string_view pt_hex,
+                             std::string_view aad_hex, std::string_view exp_ct_hex, std::string_view exp_tag_hex,
+                             std::string_view label) {
+        auto kv = from_hex(k_hex), ivv = from_hex(iv_hex), ptv = from_hex(pt_hex), aadv = from_hex(aad_hex);
+        check(kv && kv->size() == 32 && ivv && ivv->size() == 12 && ptv && aadv, label);
+        std::array<std::uint8_t, 32> k{};
+        std::array<std::uint8_t, 12> iv{};
+        std::memcpy(k.data(), kv->data(), 32);
+        std::memcpy(iv.data(), ivv->data(), 12);
+        std::array<std::uint8_t, 16> out_tag{};
+        auto ct = crypto::aes256_gcm_seal(k, iv, *ptv, *aadv, out_tag);
+        check(to_lower_hex(ct) == exp_ct_hex, label);
+        check(to_lower_hex(out_tag) == exp_tag_hex, label);
+        auto pt_dec = crypto::aes256_gcm_open(k, iv, ct, *aadv, out_tag);
+        check(pt_dec.has_value() && crypto::fixed_time_equals(*pt_dec, *ptv), label);
+    };
+    check_gcm_vec(
+        "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000", "", "",
+        "", "530f8afbc74536b9a963b4f1c4cb738b", "NIST SP 800-38D AES-256-GCM TC13 (empty)");
+    check_gcm_vec(
+        "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000",
+        "00000000000000000000000000000000", "",
+        "cea7403d4d606b6e074ec5d3baf39d18", "d0d1c8a799996bf0265b98b5d48ab919", "NIST SP 800-38D AES-256-GCM TC14 (16B)");
+    check_gcm_vec(
+        "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888",
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255", "",
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad",
+        "b094dac5d93471bdec1a502270e3cc6c", "NIST SP 800-38D AES-256-GCM TC15 (64B 4-way stitched)");
+    check_gcm_vec(
+        "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888",
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+        "76fc6ece0f4e1768cddf8853bb2d551b", "NIST SP 800-38D AES-256-GCM TC16 (60B PT + 20B AAD)");
+    {
+        std::vector<std::uint8_t> pt137(137), aad73(73);
+        for (std::size_t i = 0; i < pt137.size(); ++i) pt137[i] = static_cast<std::uint8_t>((i * 73 + 19) & 0xFFu);
+        for (std::size_t i = 0; i < aad73.size(); ++i) aad73[i] = static_cast<std::uint8_t>((i * 37 + 5) & 0xFFu);
+        check_gcm_vec(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "112233445566778899aabbcc",
+            to_lower_hex(pt137), to_lower_hex(aad73),
+            "ee1cf47637b97c8d57fcd60ef9de483558c30d0453b8fa53b2734e302f180798c1442ac26a4be522b97364330e215a0d89980fcb2350d06c57b93db9dacf1f31f08966295d983b2f9d33c9fecb7d20ce2127fd4bd219bbf743324da27ae4a3f1e1a89f8bc3ca0c72d74ecc63960f72cc9a9bde9eb05363aa083bd07379439431bc91d285ed06eaf996",
+            "cb6a3f7eb780cef082cad0d424b26cb7", "OpenSSL 3 AES-256-GCM 137B PT + 73B AAD (2x4-way + tail)");
+    }
+
+    // Hardware AES-256-GCM + 4-way stitched CTR/GHASH across all block/unaligned/AAD boundaries
     std::array<std::uint8_t, 32> key{};
     crypto::fill_random(key);
     std::array<std::uint8_t, 4> aad = {1, 2, 3, 4};
@@ -209,12 +255,70 @@ void test_low_level_primitives_and_crypto() {
     sealed[4000] ^= 0x80;
     check(!crypto::open_envelope(key, sealed, aad).has_value(), "AES-256-GCM tamper rejection");
 
-    // Hardware CRC-32 (RFC 1952 "123456789" -> 0xCBF43926 + unaligned tail slices)
+    // Exhaustive AES-256-GCM length & AAD boundary matrix (0..257 B, hitting 0, 16B, 64B, partial tails)
+    constexpr std::array<std::size_t, 12> kGcmLens = {0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 257};
+    constexpr std::array<std::size_t, 5> kAadLens = {0, 1, 16, 64, 65};
+    for (std::size_t plen : kGcmLens) {
+        for (std::size_t alen : kAadLens) {
+            auto pt_sub = std::span<const std::uint8_t>(big.data(), plen);
+            auto aad_sub = std::span<const std::uint8_t>(big.data() + 512, alen);
+            auto env = crypto::seal_envelope(key, pt_sub, aad_sub);
+            auto dec = crypto::open_envelope(key, env, aad_sub);
+            check(dec.has_value() && crypto::fixed_time_equals(*dec, pt_sub), "AES-256-GCM boundary roundtrip");
+            env.back() ^= 0x01; // flip 1 tag bit
+            check(!crypto::open_envelope(key, env, aad_sub).has_value(), "AES-256-GCM tag tamper rejection");
+        }
+    }
+
+    // Hardware CRC-32 (RFC 1952 "123456789" -> 0xCBF43926 + bitwise reference parity across 4-way stripe boundaries!)
     check(zip::crc32(as_bytes("123456789")) == 0xCBF43926u, "Hardware CRC-32 standard check value");
+    auto ref_crc32 = [](std::span<const std::uint8_t> d, std::uint32_t seed) noexcept -> std::uint32_t {
+        std::uint32_t c = ~seed;
+        for (std::uint8_t b : d) {
+            c ^= b;
+            for (int bit = 0; bit < 8; ++bit) c = (c >> 1) ^ ((c & 1u) ? 0xEDB88320u : 0u);
+        }
+        return ~c;
+    };
+    auto ref_adler32 = [](std::span<const std::uint8_t> d) noexcept -> std::uint32_t {
+        std::uint32_t s1 = 1, s2 = 0;
+        for (std::uint8_t b : d) {
+            s1 = (s1 + b) % 65521u;
+            s2 = (s2 + s1) % 65521u;
+        }
+        return (s2 << 16) | s1;
+    };
+    constexpr std::array<std::size_t, 16> kCrcLens = {
+        0, 1, 7, 8, 15, 16, 63, 64, 65, 511, 512, 513, 4095, 4096, 4097, 8197
+    };
+    for (std::size_t clen : kCrcLens) {
+        auto sub = std::span<const std::uint8_t>(big.data(), clen);
+        check(zip::crc32(sub, 0u) == ref_crc32(sub, 0u), "Parallel CRC-32 exact bitwise parity (seed=0)");
+        check(zip::crc32(sub, 0x13579BDFu) == ref_crc32(sub, 0x13579BDFu), "Parallel CRC-32 exact bitwise parity (seed!=0)");
+        check(zip::adler32(sub) == ref_adler32(sub), "SIMD Adler-32 exact scalar parity");
+    }
     std::uint32_t c_full = zip::crc32(big);
     std::uint32_t c_part = zip::crc32(std::span<const std::uint8_t>(big.data(), 1003));
     c_part = zip::crc32(std::span<const std::uint8_t>(big.data() + 1003, big.size() - 1003), c_part);
     check(c_full == c_part, "Hardware CRC-32 incremental seed parity");
+
+    // Branchless LUT Hex & Base64/Base64Url exhaustive edge lengths (0..67)
+    for (std::size_t blen = 0; blen <= 67; ++blen) {
+        auto sub = std::span<const std::uint8_t>(big.data() + 17, blen);
+        auto hx = to_lower_hex(sub);
+        check(is_lower_hex(hx, blen * 2), "LUT is_lower_hex valid");
+        auto hdec = from_hex(hx, true);
+        check(hdec.has_value() && crypto::fixed_time_equals(*hdec, sub), "LUT hex roundtrip");
+        auto b64 = base64_encode(sub, false, true);
+        auto b64d = base64_decode(b64, false, true);
+        check(b64d.has_value() && crypto::fixed_time_equals(*b64d, sub), "LUT base64 std roundtrip");
+        auto b64u = base64url_encode(sub);
+        check(is_base64url_chars(b64u), "LUT is_base64url_chars valid");
+        auto b64ud = base64url_decode(b64u);
+        check(b64ud.has_value() && crypto::fixed_time_equals(*b64ud, sub), "LUT base64url roundtrip");
+    }
+    check(!from_hex("zz", false).has_value() && !from_hex("AB", true).has_value(), "LUT from_hex rejects invalid");
+    check(!base64_decode("@@@@").has_value() && !base64url_decode("abc+").has_value(), "LUT base64_decode rejects invalid");
 
     // ECDSA P-256 + Ed25519 + TOTP
     auto kp = crypto::p256_generate_keypair();
@@ -887,6 +991,22 @@ void run_microbenchmarks() {
     }
     double crc_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
     std::cout << std::format("  CRC-32 (HW/Slice-8)         : {:8.1f} MB/s\n", 64.0 / crc_s);
+
+    // 3b. DEFLATE level-1 throughput (16 KiB text x 256 = 4 MiB)
+    std::string def_sample;
+    def_sample.reserve(16384);
+    while (def_sample.size() < 16384) {
+        def_sample += "<h2>FsusBlogV3 Machine-Code Performance</h2><p>Pure C++23 named module reactor with zero external dependencies.</p>\n";
+    }
+    def_sample.resize(16384);
+    t0 = monotonic_ns();
+    for (int i = 0; i < 256; ++i) {
+        def_sample[0] = static_cast<char>('A' + (i & 15));
+        auto gz = zip::gzip_compress(as_bytes(def_sample), 1);
+        sink = static_cast<std::uint8_t>(sink ^ gz.back());
+    }
+    double gz_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+    std::cout << std::format("  Gzip Level-1 (16 KiB)       : {:8.1f} MB/s\n", 4.0 / gz_s);
 
     // 4. In-place AEDS encode_record latency (100,000 ops)
     wire::Draft draft{42, 7, "FsusBlogV3 Benchmark", "Short payload body for AEDS v2 framing.", true};

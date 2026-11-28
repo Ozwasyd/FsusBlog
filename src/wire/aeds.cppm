@@ -67,33 +67,42 @@ public:
         return static_cast<std::uint16_t>(crc);
     }
 
+    // Packed constant prefix [Magic(4B) | Version(1B) | HeaderSize(1B) | Flags=0(2B)] for 1-instruction write & verify
+    static constexpr std::uint64_t FixedHeaderPrefixLe =
+        static_cast<std::uint64_t>(header::Magic) |
+        (static_cast<std::uint64_t>(header::Version) << (header::VersionOffset * 8)) |
+        (static_cast<std::uint64_t>(HeaderSize) << (header::LengthOffset * 8));
+
     static void write_header(std::uint8_t* dst, FrameType type, std::span<const std::uint8_t> payload) noexcept {
-        write_u32_le(dst, header::Magic);
-        dst[header::VersionOffset] = static_cast<std::uint8_t>(header::Version);
-        dst[header::LengthOffset] = static_cast<std::uint8_t>(HeaderSize);
-        write_u16_le(dst + header::FlagsOffset, 0);
-        write_u16_le(dst + header::TypeOffset, static_cast<std::uint16_t>(type));
-        write_u32_le(dst + header::PayloadLengthOffset, static_cast<std::uint32_t>(payload.size()));
-        write_u16_le(dst + header::CrcOffset, crc16(payload));
+        write_u64_le(dst, FixedHeaderPrefixLe);
+        const std::uint64_t suffix =
+            static_cast<std::uint64_t>(static_cast<std::uint16_t>(type)) |
+            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(payload.size())) << 16) |
+            (static_cast<std::uint64_t>(crc16(payload)) << 48);
+        write_u64_le(dst + 8, suffix);
     }
 
     // Zero-copy in-place sealing on a buffer whose first 16 bytes were pre-reserved for the AEDS header.
     static void seal_in_place(std::vector<std::uint8_t>& frame, FrameType type) {
-        if (frame.size() < HeaderSize) {
+        if (frame.size() < HeaderSize) [[unlikely]] {
             throw ProtocolError("Buffer too small for in-place AEDS seal");
         }
         const std::size_t payload_len = frame.size() - HeaderSize;
-        if (!known(type) || payload_len > limits::MaxPayloadBytes) {
+        if (!known(type) || payload_len > limits::MaxPayloadBytes) [[unlikely]] {
             throw ProtocolError("Unsupported AEDS type or payload size");
         }
         write_header(frame.data(), type, std::span<const std::uint8_t>(frame.data() + HeaderSize, payload_len));
     }
 
     [[nodiscard]] static std::vector<std::uint8_t> seal_writer(Writer&& w, FrameType type) {
-        if (w.reserved_header() == HeaderSize) {
-            auto frame = w.take_buffer();
-            seal_in_place(frame, type);
-            return frame;
+        if (w.reserved_header() == HeaderSize) [[likely]] {
+            auto span = w.full_frame_span();
+            const std::size_t payload_len = span.size() - HeaderSize;
+            if (!known(type) || payload_len > limits::MaxPayloadBytes) [[unlikely]] {
+                throw ProtocolError("Unsupported AEDS type or payload size");
+            }
+            write_header(span.data(), type, std::span<const std::uint8_t>(span.data() + HeaderSize, payload_len));
+            return w.take_buffer();
         }
         return encode(type, w.written());
     }
@@ -124,17 +133,15 @@ public:
     [[nodiscard]] static std::span<const std::uint8_t> decode_any(std::span<const std::uint8_t> frame, FrameType& out_type) {
         if (frame.size() < HeaderSize ||
             frame.size() - HeaderSize > limits::MaxPayloadBytes ||
-            read_u32_le(frame.data()) != header::Magic ||
-            frame[header::VersionOffset] != header::Version ||
-            frame[header::LengthOffset] != HeaderSize ||
-            read_u16_le(frame.data() + header::FlagsOffset) != 0) {
+            read_u64_le(frame.data()) != FixedHeaderPrefixLe) [[unlikely]] {
             throw ProtocolError("Invalid AEDS header");
         }
-        out_type = static_cast<FrameType>(read_u16_le(frame.data() + header::TypeOffset));
+        const std::uint64_t suffix = read_u64_le(frame.data() + 8);
+        out_type = static_cast<FrameType>(static_cast<std::uint16_t>(suffix & 0xFFFFu));
+        const std::uint32_t plen = static_cast<std::uint32_t>((suffix >> 16) & 0xFFFFFFFFu);
+        const std::uint16_t expected_crc = static_cast<std::uint16_t>(suffix >> 48);
         const auto payload = frame.subspan(HeaderSize);
-        if (!known(out_type) ||
-            read_u32_le(frame.data() + header::PayloadLengthOffset) != payload.size() ||
-            read_u16_le(frame.data() + header::CrcOffset) != crc16(payload)) {
+        if (!known(out_type) || plen != payload.size() || expected_crc != crc16(payload)) [[unlikely]] {
             throw ProtocolError("Invalid AEDS type, length, or checksum");
         }
         return payload;

@@ -269,8 +269,64 @@ struct TokenSpan {
     bool is_stopword = false;
 };
 
+[[nodiscard]] inline bool is_pure_ascii_swar(std::string_view sv) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(sv.data());
+    std::size_t i = 0;
+    const std::size_t n = sv.size();
+    while (i + 8 <= n) {
+        std::uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        if ((w & 0x8080808080808080ULL) != 0) return false;
+        i += 8;
+    }
+    for (; i < n; ++i) {
+        if ((p[i] & 0x80u) != 0) return false;
+    }
+    return true;
+}
+
+consteval std::array<std::uint8_t, 128> build_ascii_word_fold_lut() noexcept {
+    std::array<std::uint8_t, 128> t{};
+    for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c);
+    for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'A' + 'a');
+    for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c);
+    return t;
+}
+
+alignas(64) constexpr auto AsciiWordFoldLut = build_ascii_word_fold_lut();
+
 [[nodiscard]] std::vector<TokenSpan> tokenize_text(std::string_view text, bool is_query, int& io_pos) {
     const auto& tables = AnalyzerTables::instance();
+
+    // Pure-ASCII zero-MappedChar fast path (skips 256 KiB BMP table lookups & MappedChar vector alloc!)
+    if (is_pure_ascii_swar(text)) [[likely]] {
+        std::vector<TokenSpan> tokens;
+        tokens.reserve(text.size() / 5 + 8);
+        char word_buf[128];
+        const auto* p = reinterpret_cast<const std::uint8_t*>(text.data());
+        const std::size_t n = text.size();
+        std::size_t i = 0;
+        while (i < n && tokens.size() < 32768) {
+            std::uint8_t fc = AsciiWordFoldLut[p[i]];
+            if (fc == 0) { ++i; continue; }
+            std::size_t start = i;
+            std::size_t wlen = 0;
+            while (i < n && wlen < 128) {
+                std::uint8_t lc = AsciiWordFoldLut[p[i]];
+                if (lc == 0) break;
+                word_buf[wlen++] = static_cast<char>(lc);
+                ++i;
+            }
+            if (wlen > 0) {
+                std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
+                tokens.push_back(TokenSpan{
+                    h, io_pos++, static_cast<int>(wlen), start, i, tables.stopword_hashes.contains(h)
+                });
+            }
+        }
+        return tokens;
+    }
+
     struct MappedChar {
         char32_t cp;
         std::size_t byte_start;
@@ -805,27 +861,82 @@ struct SnippetResult {
     std::vector<wire::PublicSearchHighlight> highlights;
 };
 
+[[nodiscard]] inline bool query_hashes_contains(std::span<const std::uint32_t> qhashes, std::uint32_t h) noexcept {
+    for (std::uint32_t q : qhashes) {
+        if (q == h) return true;
+    }
+    return false;
+}
+
 [[nodiscard]] SnippetResult extract_snippet_and_highlights(
     const PublishedArticleRecord& a,
     std::string_view plain_body,
-    const std::unordered_set<std::uint32_t>& query_hashes) {
+    std::span<const std::uint32_t> query_hashes) {
     auto try_field = [&](std::string_view src, wire::PublicSearchSnippetField fkind) -> std::optional<SnippetResult> {
         if (src.empty()) return std::nullopt;
-        int dummy_pos = 0;
-        auto toks = tokenize_text(src, false, dummy_pos);
-        std::vector<std::pair<std::size_t, std::size_t>> matched_bytes;
-        for (const auto& tk : toks) {
-            if (query_hashes.contains(tk.hash32) && tk.byte_end > tk.byte_start) {
-                matched_bytes.emplace_back(tk.byte_start, tk.byte_end);
+
+        std::array<std::pair<std::size_t, std::size_t>, 64> stack_matched{};
+        std::size_t match_n = 0;
+        std::vector<std::pair<std::size_t, std::size_t>> overflow_matched;
+        const bool ascii_src = is_pure_ascii_swar(src);
+
+        auto record_match = [&](std::size_t bs, std::size_t be) {
+            if (match_n < stack_matched.size() && overflow_matched.empty()) [[likely]] {
+                stack_matched[match_n++] = {bs, be};
+            } else {
+                if (overflow_matched.empty()) {
+                    overflow_matched.assign(stack_matched.begin(), stack_matched.end());
+                }
+                overflow_matched.emplace_back(bs, be);
+            }
+        };
+
+        if (ascii_src) [[likely]] {
+            // Zero-allocation in-place ASCII word scan directly against query_hashes!
+            char word_buf[128];
+            const auto* p = reinterpret_cast<const std::uint8_t*>(src.data());
+            const std::size_t n = src.size();
+            std::size_t i = 0;
+            while (i < n) {
+                if (AsciiWordFoldLut[p[i]] == 0) { ++i; continue; }
+                std::size_t start = i;
+                std::size_t wlen = 0;
+                while (i < n && wlen < 128) {
+                    std::uint8_t lc = AsciiWordFoldLut[p[i]];
+                    if (lc == 0) break;
+                    word_buf[wlen++] = static_cast<char>(lc);
+                    ++i;
+                }
+                if (wlen > 0 && query_hashes_contains(query_hashes, hash_term(std::string_view(word_buf, wlen)))) {
+                    record_match(start, i);
+                }
+            }
+        } else {
+            int dummy_pos = 0;
+            auto toks = tokenize_text(src, false, dummy_pos);
+            for (const auto& tk : toks) {
+                if (query_hashes_contains(query_hashes, tk.hash32) && tk.byte_end > tk.byte_start) {
+                    record_match(tk.byte_start, tk.byte_end);
+                }
             }
         }
-        if (matched_bytes.empty()) return std::nullopt;
-        std::sort(matched_bytes.begin(), matched_bytes.end());
 
-        std::size_t win_start = matched_bytes[0].first > 80 ? matched_bytes[0].first - 80 : 0;
-        while (win_start > 0 && (static_cast<std::uint8_t>(src[win_start]) & 0xC0u) == 0x80u) --win_start;
+        std::span<std::pair<std::size_t, std::size_t>> matched = overflow_matched.empty()
+            ? std::span<std::pair<std::size_t, std::size_t>>(stack_matched.data(), match_n)
+            : std::span<std::pair<std::size_t, std::size_t>>(overflow_matched);
+        if (matched.empty()) return std::nullopt;
+        if (!ascii_src && matched.size() > 1) {
+            std::sort(matched.begin(), matched.end());
+        }
+
+        std::size_t win_start = matched[0].first > 80 ? matched[0].first - 80 : 0;
+        if (!ascii_src) {
+            while (win_start > 0 && (static_cast<std::uint8_t>(src[win_start]) & 0xC0u) == 0x80u) --win_start;
+        }
         std::size_t win_end = std::min(src.size(), win_start + 320);
-        while (win_end > win_start && win_end < src.size() && (static_cast<std::uint8_t>(src[win_end]) & 0xC0u) == 0x80u) --win_end;
+        if (!ascii_src) {
+            while (win_end > win_start && win_end < src.size() && (static_cast<std::uint8_t>(src[win_end]) & 0xC0u) == 0x80u) --win_end;
+        }
 
         std::string_view slice = src.substr(win_start, win_end - win_start);
         std::string clean(slice);
@@ -833,41 +944,58 @@ struct SnippetResult {
             if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\0') ch = ' ';
         }
 
-        std::vector<std::int32_t> byte_to_u16(clean.size() + 1, -1);
-        std::size_t bi = 0;
-        std::int32_t u16 = 0;
-        while (bi < clean.size()) {
-            byte_to_u16[bi] = u16;
-            auto b = static_cast<std::uint8_t>(clean[bi]);
-            if (b < 0x80) { bi += 1; u16 += 1; }
-            else if ((b & 0xE0) == 0xC0) { bi += 2; u16 += 1; }
-            else if ((b & 0xF0) == 0xE0) { bi += 3; u16 += 1; }
-            else { bi += 4; u16 += 2; }
-        }
-        byte_to_u16[clean.size()] = u16;
-
-        std::vector<std::pair<std::size_t, std::size_t>> merged;
-        for (auto [ms, me] : matched_bytes) {
+        std::array<std::pair<std::size_t, std::size_t>, 64> merged{};
+        std::size_t merged_n = 0;
+        for (auto [ms, me] : matched) {
             if (ms < win_start || me > win_end) continue;
             std::size_t rs = ms - win_start;
             std::size_t re = me - win_start;
-            if (merged.empty() || rs > merged.back().second) {
-                merged.emplace_back(rs, re);
+            if (merged_n == 0 || rs > merged[merged_n - 1].second) {
+                if (merged_n < merged.size()) merged[merged_n++] = {rs, re};
             } else {
-                merged.back().second = std::max(merged.back().second, re);
+                merged[merged_n - 1].second = std::max(merged[merged_n - 1].second, re);
             }
         }
+        if (merged_n == 0) return std::nullopt;
 
         SnippetResult res;
         res.field = fkind;
         res.snippet = std::move(clean);
-        for (auto [rs, re] : merged) {
-            if (res.highlights.size() >= wire::limits::PublicSearchMaxHighlights) break;
-            if (rs < byte_to_u16.size() && re < byte_to_u16.size()) {
-                std::int32_t us = byte_to_u16[rs];
-                std::int32_t ue = byte_to_u16[re];
-                if (us >= 0 && ue > us) {
-                    res.highlights.push_back(wire::PublicSearchHighlight{us, ue});
+        res.highlights.reserve(std::min<std::size_t>(merged_n, wire::limits::PublicSearchMaxHighlights));
+
+        if (ascii_src) [[likely]] {
+            // For pure ASCII, UTF-16 code-unit offset == byte offset! Zero mapping table needed!
+            for (std::size_t mi = 0; mi < merged_n && res.highlights.size() < wire::limits::PublicSearchMaxHighlights; ++mi) {
+                auto [rs, re] = merged[mi];
+                if (re > rs && re <= res.snippet.size()) {
+                    res.highlights.push_back(wire::PublicSearchHighlight{
+                        static_cast<std::int32_t>(rs), static_cast<std::int32_t>(re)
+                    });
+                }
+            }
+        } else {
+            // Stack-allocated byte -> UTF-16 table (win_end - win_start <= 320 always!)
+            std::array<std::int32_t, 336> byte_to_u16{};
+            byte_to_u16.fill(-1);
+            std::size_t bi = 0;
+            std::int32_t u16 = 0;
+            while (bi < res.snippet.size()) {
+                byte_to_u16[bi] = u16;
+                auto b = static_cast<std::uint8_t>(res.snippet[bi]);
+                if (b < 0x80) { bi += 1; u16 += 1; }
+                else if ((b & 0xE0) == 0xC0) { bi += 2; u16 += 1; }
+                else if ((b & 0xF0) == 0xE0) { bi += 3; u16 += 1; }
+                else { bi += 4; u16 += 2; }
+            }
+            byte_to_u16[res.snippet.size()] = u16;
+            for (std::size_t mi = 0; mi < merged_n && res.highlights.size() < wire::limits::PublicSearchMaxHighlights; ++mi) {
+                auto [rs, re] = merged[mi];
+                if (rs < byte_to_u16.size() && re < byte_to_u16.size()) {
+                    std::int32_t us = byte_to_u16[rs];
+                    std::int32_t ue = byte_to_u16[re];
+                    if (us >= 0 && ue > us) {
+                        res.highlights.push_back(wire::PublicSearchHighlight{us, ue});
+                    }
                 }
             }
         }
@@ -1464,21 +1592,66 @@ SearchPageResult PublicSearchEngine::search_page(
     SearchPageResult out{};
     if (!impl_ || impl_->live_doc_count == 0 || page_size == 0) return out;
 
-    int qpos = 0;
-    auto raw_qtokens = tokenize_text(query_text, true, qpos);
-    std::vector<std::uint32_t> unique_hashes;
-    std::unordered_set<std::uint32_t> qhash_set;
-    unique_hashes.reserve(raw_qtokens.size());
-    for (const auto& tk : raw_qtokens) {
-        if (!tk.is_stopword && qhash_set.insert(tk.hash32).second) {
-            unique_hashes.push_back(tk.hash32);
+    // Stack-only unique query hashes (ZERO heap allocs on pure-ASCII queries!)
+    std::array<std::uint32_t, 32> stack_qhashes{};
+    std::size_t qhash_n = 0;
+    std::vector<std::uint32_t> overflow_qhashes;
+
+    auto add_unique_hash = [&](std::uint32_t h) {
+        if (overflow_qhashes.empty()) {
+            for (std::size_t i = 0; i < qhash_n; ++i) {
+                if (stack_qhashes[i] == h) return;
+            }
+            if (qhash_n < stack_qhashes.size()) {
+                stack_qhashes[qhash_n++] = h;
+                return;
+            }
+            overflow_qhashes.assign(stack_qhashes.begin(), stack_qhashes.end());
+        } else {
+            if (std::find(overflow_qhashes.begin(), overflow_qhashes.end(), h) != overflow_qhashes.end()) return;
         }
-    }
-    if (unique_hashes.empty()) {
+        overflow_qhashes.push_back(h);
+    };
+
+    if (is_pure_ascii_swar(query_text)) [[likely]] {
+        const auto& tables = AnalyzerTables::instance();
+        std::array<std::uint32_t, 32> all_ascii_h{};
+        std::size_t all_ascii_n = 0;
+        char word_buf[128];
+        const auto* p = reinterpret_cast<const std::uint8_t*>(query_text.data());
+        const std::size_t n = query_text.size();
+        std::size_t i = 0;
+        while (i < n) {
+            if (AsciiWordFoldLut[p[i]] == 0) { ++i; continue; }
+            std::size_t wlen = 0;
+            while (i < n && wlen < 128) {
+                std::uint8_t lc = AsciiWordFoldLut[p[i]];
+                if (lc == 0) break;
+                word_buf[wlen++] = static_cast<char>(lc);
+                ++i;
+            }
+            if (wlen > 0) {
+                std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
+                if (all_ascii_n < all_ascii_h.size()) all_ascii_h[all_ascii_n++] = h;
+                if (!tables.stopword_hashes.contains(h)) add_unique_hash(h);
+            }
+        }
+        if (qhash_n == 0 && overflow_qhashes.empty()) {
+            for (std::size_t k = 0; k < all_ascii_n; ++k) add_unique_hash(all_ascii_h[k]);
+        }
+    } else {
+        int qpos = 0;
+        auto raw_qtokens = tokenize_text(query_text, true, qpos);
         for (const auto& tk : raw_qtokens) {
-            if (qhash_set.insert(tk.hash32).second) unique_hashes.push_back(tk.hash32);
+            if (!tk.is_stopword) add_unique_hash(tk.hash32);
+        }
+        if (qhash_n == 0 && overflow_qhashes.empty()) {
+            for (const auto& tk : raw_qtokens) add_unique_hash(tk.hash32);
         }
     }
+    std::span<const std::uint32_t> unique_hashes = overflow_qhashes.empty()
+        ? std::span<const std::uint32_t>(stack_qhashes.data(), qhash_n)
+        : std::span<const std::uint32_t>(overflow_qhashes);
     if (unique_hashes.empty()) return out;
 
     const double N = static_cast<double>(impl_->live_doc_count);
@@ -1490,22 +1663,35 @@ SearchPageResult PublicSearchEngine::search_page(
         double idf = 0.0;
         std::uint32_t global_df = 0;
     };
-    std::vector<QueryTerm> qterms;
-    qterms.reserve(unique_hashes.size());
+    std::array<QueryTerm, 32> stack_qterms{};
+    std::size_t qterm_n = 0;
+    std::vector<QueryTerm> overflow_qterms;
     for (std::uint32_t h : unique_hashes) {
         auto it = impl_->global_df.find(h);
         if (it == impl_->global_df.end() || it->second == 0) continue;
         double df = static_cast<double>(it->second);
         double idf = std::log(1.0 + (N - df + 0.5) / (df + 0.5));
-        qterms.push_back(QueryTerm{h, idf, it->second});
+        QueryTerm qt{h, idf, it->second};
+        if (qterm_n < stack_qterms.size() && overflow_qterms.empty()) {
+            stack_qterms[qterm_n++] = qt;
+        } else {
+            if (overflow_qterms.empty()) overflow_qterms.assign(stack_qterms.begin(), stack_qterms.end());
+            overflow_qterms.push_back(qt);
+        }
     }
+    std::span<QueryTerm> qterms = overflow_qterms.empty()
+        ? std::span<QueryTerm>(stack_qterms.data(), qterm_n)
+        : std::span<QueryTerm>(overflow_qterms);
     if (qterms.empty()) return out;
 
     // Sort query terms rarest first (optimal for WAND pivot jumps & skip-block pruning)
-    std::sort(qterms.begin(), qterms.end(), [](const QueryTerm& a, const QueryTerm& b) {
-        return a.global_df < b.global_df;
-    });
+    if (qterms.size() > 1) {
+        std::sort(qterms.begin(), qterms.end(), [](const QueryTerm& a, const QueryTerm& b) {
+            return a.global_df < b.global_df;
+        });
+    }
 
+    const bool has_filter = category_id.has_value() || tag_id.has_value();
     auto passes_filter = [&](const PublishedArticleRecord& a) noexcept -> bool {
         if (category_id.has_value() && a.category_id != *category_id) return false;
         if (tag_id.has_value()) {
@@ -1517,39 +1703,44 @@ SearchPageResult PublicSearchEngine::search_page(
         return true;
     };
 
+    // Inline tie-breaker fields (published_at_ms, article_id) right inside HeapItem -> ZERO pointer chases in heap ops!
     struct HeapItem {
         const AnalyzedDoc* doc = nullptr;
         double score = 0.0;
+        std::int64_t published_at_ms = 0;
+        std::int32_t article_id = 0;
         wire::PublicSearchMatchTier tier = wire::PublicSearchMatchTier::Primary;
     };
 
-    // Better-than comparator (returns true if `a` ranks ahead of `b`)
     auto ranks_ahead = [sort_latest](const HeapItem& a, const HeapItem& b) noexcept -> bool {
         if (sort_latest) {
-            if (a.doc->article.published_at_ms != b.doc->article.published_at_ms) {
-                return a.doc->article.published_at_ms > b.doc->article.published_at_ms;
-            }
-            return a.doc->article.id > b.doc->article.id;
+            if (a.published_at_ms != b.published_at_ms) return a.published_at_ms > b.published_at_ms;
+            return a.article_id > b.article_id;
         }
         if (a.tier != b.tier) return static_cast<int>(a.tier) < static_cast<int>(b.tier);
         if (std::abs(a.score - b.score) > 1e-9) return a.score > b.score;
-        if (a.doc->article.published_at_ms != b.doc->article.published_at_ms) {
-            return a.doc->article.published_at_ms > b.doc->article.published_at_ms;
-        }
-        return a.doc->article.id > b.doc->article.id;
+        if (a.published_at_ms != b.published_at_ms) return a.published_at_ms > b.published_at_ms;
+        return a.article_id > b.article_id;
     };
 
-    // Min-heap of size top_k (top() is the WORST item currently in Top-K so we can prune!)
-    std::vector<HeapItem> heap;
-    heap.reserve(top_k + 1);
-    auto push_top_k = [&](HeapItem item) {
-        if (heap.size() < top_k) {
-            heap.push_back(item);
-            std::push_heap(heap.begin(), heap.end(), ranks_ahead);
-        } else if (ranks_ahead(item, heap.front())) {
-            std::pop_heap(heap.begin(), heap.end(), ranks_ahead);
-            heap.back() = item;
-            std::push_heap(heap.begin(), heap.end(), ranks_ahead);
+    // Stack-backed Top-K min-heap for common page sizes (top_k <= 64 -> ZERO heap alloc!)
+    HeapItem stack_heap[64];
+    std::vector<HeapItem> overflow_heap;
+    HeapItem* heap_ptr = stack_heap;
+    std::size_t heap_sz = 0;
+    if (top_k > 64) [[unlikely]] {
+        overflow_heap.resize(top_k);
+        heap_ptr = overflow_heap.data();
+    }
+    auto push_top_k = [&](const AnalyzedDoc* d, double score, wire::PublicSearchMatchTier tier) noexcept {
+        HeapItem item{d, score, d->article.published_at_ms, d->article.id, tier};
+        if (heap_sz < top_k) {
+            heap_ptr[heap_sz++] = item;
+            std::push_heap(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
+        } else if (ranks_ahead(item, heap_ptr[0])) {
+            std::pop_heap(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
+            heap_ptr[heap_sz - 1] = item;
+            std::push_heap(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
         }
     };
 
@@ -1564,193 +1755,251 @@ SearchPageResult PublicSearchEngine::search_page(
     bool pruned_any_block = false;
 
     auto current_primary_threshold = [&]() noexcept -> double {
-        if (!allow_bmw_pruning || heap.size() < top_k) return -1.0;
-        if (heap.front().tier != wire::PublicSearchMatchTier::Primary) return -1.0;
-        return heap.front().score;
+        if (!allow_bmw_pruning || heap_sz < top_k) return -1.0;
+        if (heap_ptr[0].tier != wire::PublicSearchMatchTier::Primary) return -1.0;
+        return heap_ptr[0].score;
     };
 
-    // Posting cursor with 64-doc block skip jumps (Block-Max WAND primitive)
+    // Flat pointer-cached Block-Max WAND cursor (cached cur_doc + raw pointers -> zero double-indirection!)
+    static constexpr std::uint32_t kSentinelDoc = std::numeric_limits<std::uint32_t>::max();
     struct SegTermCursor {
-        const TermPostingsBlock* tpb = nullptr;
+        const SegmentPosting* ps = nullptr;
+        const BlockMeta* bs = nullptr;
+        std::size_t n_ps = 0;
+        std::size_t n_bs = 0;
         double idf = 0.0;
         double max_score = 0.0;
         std::size_t pos = 0;
         std::size_t blk = 0;
+        std::uint32_t cur_doc = kSentinelDoc;
 
-        [[nodiscard]] bool exhausted() const noexcept { return !tpb || pos >= tpb->postings.size(); }
-        [[nodiscard]] std::uint32_t doc() const noexcept { return tpb->postings[pos].local_doc; }
-        [[nodiscard]] float tf_norm() const noexcept { return tpb->postings[pos].tf_norm_factor; }
-        [[nodiscard]] double current_block_max() const noexcept { return tpb->blocks[blk].max_tf_norm * idf; }
-        [[nodiscard]] std::uint32_t current_block_end_doc() const noexcept { return tpb->blocks[blk].max_doc; }
+        [[nodiscard]] inline bool exhausted() const noexcept { return cur_doc == kSentinelDoc; }
+        [[nodiscard]] inline float tf_norm() const noexcept { return ps[pos].tf_norm_factor; }
+        [[nodiscard]] inline double current_block_max() const noexcept { return static_cast<double>(bs[blk].max_tf_norm) * idf; }
+        [[nodiscard]] inline std::uint32_t current_block_end_doc() const noexcept { return bs[blk].max_doc; }
 
-        void advance_to(std::uint32_t target) noexcept {
-            const auto& ps = tpb->postings;
-            const auto& bs = tpb->blocks;
-            const std::size_t n = ps.size();
-            if (pos >= n || ps[pos].local_doc >= target) return;
-            // Jump across 64-doc blocks using block max_doc!
-            while (blk < bs.size() && bs[blk].max_doc < target) {
+        inline void step_one() noexcept {
+            ++pos;
+            if (pos < n_ps) [[likely]] {
+                cur_doc = ps[pos].local_doc;
+                blk = pos >> 6; // kBlockDocs == 64
+            } else {
+                cur_doc = kSentinelDoc;
+            }
+        }
+
+        inline void advance_to(std::uint32_t target) noexcept {
+            if (cur_doc >= target) return;
+            while (blk < n_bs && bs[blk].max_doc < target) {
                 ++blk;
             }
-            if (blk >= bs.size()) {
-                pos = n;
+            if (blk >= n_bs) {
+                pos = n_ps;
+                cur_doc = kSentinelDoc;
                 return;
             }
-            std::size_t lo = std::max(pos, blk * kBlockDocs);
-            std::size_t hi = std::min(n, (blk + 1) * kBlockDocs);
+            std::size_t lo = std::max(pos + 1, blk << 6);
+            std::size_t hi = std::min(n_ps, (blk + 1) << 6);
             while (lo < hi) {
                 std::size_t mid = lo + ((hi - lo) >> 1);
                 if (ps[mid].local_doc < target) lo = mid + 1;
                 else hi = mid;
             }
             pos = lo;
-            if (pos < n) blk = pos / kBlockDocs;
+            if (pos < n_ps) {
+                cur_doc = ps[pos].local_doc;
+                blk = pos >> 6;
+            } else {
+                cur_doc = kSentinelDoc;
+            }
         }
     };
 
     for (const auto& sref : impl_->segments) {
         if (sref.live_count == 0) continue;
         const auto& seg = *sref.seg;
+        const auto* seg_docs = seg.docs.data();
 
-        std::vector<SegTermCursor> cursors;
-        cursors.reserve(qterms.size());
+        std::array<SegTermCursor, 32> stack_cursors{};
+        std::size_t active_n = 0;
+        std::vector<SegTermCursor> overflow_cursors;
         for (const auto& qt : qterms) {
             auto pit = seg.postings.find(qt.hash);
             if (pit == seg.postings.end() || pit->second.postings.empty()) continue;
-            cursors.push_back(SegTermCursor{
-                &pit->second, qt.idf, pit->second.max_tf_norm * qt.idf, 0, 0
-            });
+            const auto& tpb = pit->second;
+            SegTermCursor cur{
+                tpb.postings.data(),
+                tpb.blocks.data(),
+                tpb.postings.size(),
+                tpb.blocks.size(),
+                qt.idf,
+                static_cast<double>(tpb.max_tf_norm) * qt.idf,
+                0,
+                0,
+                tpb.postings[0].local_doc,
+            };
+            if (active_n < stack_cursors.size() && overflow_cursors.empty()) {
+                stack_cursors[active_n++] = cur;
+            } else {
+                if (overflow_cursors.empty()) overflow_cursors.assign(stack_cursors.begin(), stack_cursors.end());
+                overflow_cursors.push_back(cur);
+                active_n = overflow_cursors.size();
+            }
         }
-        if (cursors.empty()) continue;
+        if (active_n == 0) continue;
+        SegTermCursor* cursors = overflow_cursors.empty() ? stack_cursors.data() : overflow_cursors.data();
 
         // Adaptive Fast Path 1: Single-term Block-Max 64-doc block skipping
-        if (cursors.size() == 1) {
+        if (active_n == 1) {
             const auto& cur = cursors[0];
-            const auto& tpb = *cur.tpb;
             const double idf = cur.idf;
             const auto tier = (1 >= required_primary)
                                   ? wire::PublicSearchMatchTier::Primary
                                   : wire::PublicSearchMatchTier::Relaxed;
-            const std::size_t nblocks = tpb.blocks.size();
+            const std::size_t nblocks = cur.n_bs;
             for (std::size_t b = 0; b < nblocks; ++b) {
                 double thresh = current_primary_threshold();
                 if (thresh > 0.0 && tier == wire::PublicSearchMatchTier::Primary &&
-                    static_cast<double>(tpb.blocks[b].max_tf_norm) * idf < thresh - 1e-9) {
+                    static_cast<double>(cur.bs[b].max_tf_norm) * idf < thresh - 1e-9) {
                     pruned_any_block = true;
                     continue; // Skip entire 64-doc block in 1 check!
                 }
-                std::size_t s = b * kBlockDocs;
-                std::size_t e = std::min(tpb.postings.size(), s + kBlockDocs);
+                std::size_t s = b << 6;
+                std::size_t e = std::min(cur.n_ps, s + kBlockDocs);
                 for (std::size_t k = s; k < e; ++k) {
-                    const auto& sp = tpb.postings[k];
+                    const auto& sp = cur.ps[k];
                     if (!sref.is_alive(sp.local_doc)) continue;
-                    const AnalyzedDoc* d = seg.docs[sp.local_doc].get();
-                    if (!passes_filter(d->article)) continue;
+                    const AnalyzedDoc* d = seg_docs[sp.local_doc].get();
+                    if (has_filter && !passes_filter(d->article)) continue;
                     ++total_matched;
                     if (tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
                     else ++relaxed_matched;
-                    push_top_k(HeapItem{d, static_cast<double>(sp.tf_norm_factor) * idf, tier});
+                    push_top_k(d, static_cast<double>(sp.tf_norm_factor) * idf, tier);
                 }
             }
             continue;
         }
 
         // Adaptive Fast Path 2: Multi-term Document-at-a-Time (DAAT) Block-Max WAND
-        // Zero O(N) score arrays! Evaluates documents in ascending local_doc order with block-max skipping.
-        const bool can_match_primary = (cursors.size() >= required_primary);
-        while (true) {
-            // Compact exhausted cursors
-            std::erase_if(cursors, [](const SegTermCursor& c) { return c.exhausted(); });
-            if (cursors.empty()) break;
+        // Block-granularity UB caching (checks block_ub ONCE per 64-doc block boundary instead of every doc!)
+        const bool can_match_primary = (active_n >= required_primary);
+        std::uint32_t checked_blk_until = 0;
+        bool checked_blk_valid = false;
+        double checked_blk_ub = 0.0;
 
-            // Sort active cursors by current doc ID (tiny array, typically 2..8 terms)
-            std::sort(cursors.begin(), cursors.end(), [](const SegTermCursor& a, const SegTermCursor& b) {
-                return a.doc() < b.doc();
-            });
+        while (active_n > 0) {
+            // Compact any exhausted cursors in-place (zero std::erase_if!)
+            for (std::size_t ci = active_n; ci > 0; --ci) {
+                if (cursors[ci - 1].exhausted()) [[unlikely]] {
+                    if (ci - 1 != active_n - 1) cursors[ci - 1] = cursors[active_n - 1];
+                    --active_n;
+                    checked_blk_valid = false;
+                }
+            }
+            if (active_n == 0) break;
+
+            // Inline sort active cursors by cached cur_doc (1 compare for 2-term queries!)
+            if (active_n == 2) [[likely]] {
+                if (cursors[1].cur_doc < cursors[0].cur_doc) std::swap(cursors[0], cursors[1]);
+            } else {
+                for (std::size_t ci = 1; ci < active_n; ++ci) {
+                    SegTermCursor key = cursors[ci];
+                    std::size_t cj = ci;
+                    while (cj > 0 && cursors[cj - 1].cur_doc > key.cur_doc) {
+                        cursors[cj] = cursors[cj - 1];
+                        --cj;
+                    }
+                    cursors[cj] = key;
+                }
+            }
 
             const double thresh = current_primary_threshold();
             if (thresh > 0.0 && can_match_primary) {
                 // Once heap is full of Primary hits, Relaxed hits can never beat them — run strict Block-Max WAND!
-                if (cursors.size() < required_primary) {
+                if (active_n < required_primary) {
                     pruned_any_block = true;
                     break;
                 }
-                // Check term upper-bound sum for Primary (AND) pivot: align all terms to max(doc)
-                std::uint32_t max_doc = cursors.back().doc();
-                if (cursors.front().doc() < max_doc) {
-                    // Check block-max upper bound at max_doc before advancing
+                const std::uint32_t max_doc = cursors[active_n - 1].cur_doc;
+                if (cursors[0].cur_doc < max_doc) {
                     double ub = 0.0;
-                    for (const auto& c : cursors) ub += c.max_score;
+                    for (std::size_t ci = 0; ci < active_n; ++ci) ub += cursors[ci].max_score;
                     if (ub < thresh - 1e-9) {
                         pruned_any_block = true;
                         break;
                     }
-                    for (auto& c : cursors) c.advance_to(max_doc);
+                    for (std::size_t ci = 0; ci < active_n; ++ci) cursors[ci].advance_to(max_doc);
+                    checked_blk_valid = false;
                     continue;
                 }
-                // All cursors aligned at `cand_doc` — check exact 64-doc block-max upper bound first!
-                std::uint32_t cand_doc = cursors.front().doc();
-                double block_ub = 0.0;
-                std::uint32_t min_blk_end = std::numeric_limits<std::uint32_t>::max();
-                for (const auto& c : cursors) {
-                    block_ub += c.current_block_max();
-                    min_blk_end = std::min(min_blk_end, c.current_block_end_doc());
+                // All cursors aligned at `cand_doc` — recompute 64-doc block-max UB ONLY on block boundary transitions!
+                const std::uint32_t cand_doc = cursors[0].cur_doc;
+                if (!checked_blk_valid || cand_doc > checked_blk_until) [[unlikely]] {
+                    double block_ub = 0.0;
+                    std::uint32_t min_blk_end = kSentinelDoc;
+                    for (std::size_t ci = 0; ci < active_n; ++ci) {
+                        block_ub += cursors[ci].current_block_max();
+                        min_blk_end = std::min(min_blk_end, cursors[ci].current_block_end_doc());
+                    }
+                    checked_blk_ub = block_ub;
+                    checked_blk_until = min_blk_end;
+                    checked_blk_valid = true;
                 }
-                if (block_ub < thresh - 1e-9) {
+                if (checked_blk_ub < thresh - 1e-9) {
                     pruned_any_block = true;
-                    std::uint32_t skip_to = (min_blk_end < std::numeric_limits<std::uint32_t>::max())
-                                                ? (min_blk_end + 1)
-                                                : min_blk_end;
-                    for (auto& c : cursors) c.advance_to(std::max(cand_doc + 1, skip_to));
+                    std::uint32_t skip_to = (checked_blk_until < kSentinelDoc) ? (checked_blk_until + 1) : checked_blk_until;
+                    std::uint32_t target = std::max(cand_doc + 1, skip_to);
+                    for (std::size_t ci = 0; ci < active_n; ++ci) cursors[ci].advance_to(target);
+                    checked_blk_valid = false;
                     continue;
                 }
                 // Evaluate candidate doc
                 double score = 0.0;
-                for (auto& c : cursors) {
-                    score += static_cast<double>(c.tf_norm()) * c.idf;
-                    ++c.pos;
-                    if (!c.exhausted()) c.blk = c.pos / kBlockDocs;
+                for (std::size_t ci = 0; ci < active_n; ++ci) {
+                    score += static_cast<double>(cursors[ci].tf_norm()) * cursors[ci].idf;
+                    cursors[ci].step_one();
                 }
-                if (sref.is_alive(cand_doc)) {
-                    const AnalyzedDoc* d = seg.docs[cand_doc].get();
-                    if (passes_filter(d->article)) {
+                if (sref.is_alive(cand_doc)) [[likely]] {
+                    const AnalyzedDoc* d = seg_docs[cand_doc].get();
+                    if (!has_filter || passes_filter(d->article)) [[likely]] {
                         ++total_matched;
                         ++primary_matched;
-                        push_top_k(HeapItem{d, score, wire::PublicSearchMatchTier::Primary});
+                        if (score >= thresh - 1e-9) {
+                            push_top_k(d, score, wire::PublicSearchMatchTier::Primary);
+                        }
                     }
                 }
                 continue;
             }
 
             // Standard DAAT union pass (collects both Primary and Relaxed while heap has room or exact mode active)
-            std::uint32_t cand_doc = cursors.front().doc();
+            const std::uint32_t cand_doc = cursors[0].cur_doc;
             double score = 0.0;
             std::uint32_t matched_terms = 0;
-            for (auto& c : cursors) {
-                if (c.doc() == cand_doc) {
-                    score += static_cast<double>(c.tf_norm()) * c.idf;
+            for (std::size_t ci = 0; ci < active_n; ++ci) {
+                if (cursors[ci].cur_doc == cand_doc) {
+                    score += static_cast<double>(cursors[ci].tf_norm()) * cursors[ci].idf;
                     ++matched_terms;
-                    ++c.pos;
-                    if (!c.exhausted()) c.blk = c.pos / kBlockDocs;
+                    cursors[ci].step_one();
                 } else {
                     break;
                 }
             }
             if (!sref.is_alive(cand_doc)) continue;
-            const AnalyzedDoc* d = seg.docs[cand_doc].get();
-            if (!passes_filter(d->article)) continue;
+            const AnalyzedDoc* d = seg_docs[cand_doc].get();
+            if (has_filter && !passes_filter(d->article)) continue;
             auto tier = (matched_terms >= required_primary)
                             ? wire::PublicSearchMatchTier::Primary
                             : wire::PublicSearchMatchTier::Relaxed;
             ++total_matched;
             if (tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
             else ++relaxed_matched;
-            push_top_k(HeapItem{d, score, tier});
+            push_top_k(d, score, tier);
         }
     }
 
     // Sort only the tiny Top-K heap (<= offset + page_size + 1) — never the full corpus!
-    std::sort(heap.begin(), heap.end(), ranks_ahead);
+    std::sort(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
 
     out.total_matches = total_matched;
     out.primary_count = primary_matched;
@@ -1759,14 +2008,14 @@ SearchPageResult PublicSearchEngine::search_page(
                              ? wire::PublicSearchTotalRelation::LowerBound
                              : wire::PublicSearchTotalRelation::Exact;
 
-    if (offset < heap.size()) {
-        std::size_t take_n = std::min(page_size, heap.size() - offset);
-        out.has_more = (offset + take_n < heap.size()) || (static_cast<std::size_t>(total_matched) > offset + take_n);
+    if (offset < heap_sz) {
+        std::size_t take_n = std::min(page_size, heap_sz - offset);
+        out.has_more = (offset + take_n < heap_sz) || (static_cast<std::size_t>(total_matched) > offset + take_n);
         out.page_hits.reserve(take_n);
         // Lazy snippet & UTF-16 highlight extraction ONLY for the final visible page slice!
         for (std::size_t i = 0; i < take_n; ++i) {
-            const auto& hi = heap[offset + i];
-            auto snip = extract_snippet_and_highlights(hi.doc->article, hi.doc->plain_body, qhash_set);
+            const auto& hi = heap_ptr[offset + i];
+            auto snip = extract_snippet_and_highlights(hi.doc->article, hi.doc->plain_body, unique_hashes);
             out.page_hits.push_back(SearchHit{
                 hi.doc->article.id,
                 hi.score,

@@ -3,6 +3,12 @@ module;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #endif
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 module fsus.zip;
 
@@ -12,6 +18,29 @@ import fsus.types;
 namespace fsus::zip {
 
 namespace {
+
+// Exact compile-time GF(2) exponentiation mod IEEE 802.3 CRC-32 polynomial (0xEDB88320):
+// Returns reflected 32-bit polynomial (x^exp mod P(x)) where bit 31 = x^0, bit 0 = x^31.
+consteval std::uint32_t crc32_xpow_refl(std::size_t exp) noexcept {
+    // Fast O(log exp) GF(2) squaring via 32x32 bit-matrix multiplication
+    auto gf2_mul = [](std::uint32_t a, std::uint32_t b) consteval noexcept -> std::uint32_t {
+        std::uint32_t res = 0;
+        for (int i = 0; i < 32; ++i) {
+            if (a & 0x80000000u) res ^= b;
+            a <<= 1;
+            b = (b >> 1) ^ ((b & 1u) ? 0xEDB88320u : 0u);
+        }
+        return res;
+    };
+    std::uint32_t res = 0x80000000u; // x^0
+    std::uint32_t base = 0x40000000u; // x^1
+    while (exp > 0) {
+        if (exp & 1uz) res = gf2_mul(res, base);
+        base = gf2_mul(base, base);
+        exp >>= 1;
+    }
+    return res;
+}
 
 #if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRC32))
 consteval std::array<std::uint32_t, 8 * 256> build_crc32_slice8_table() noexcept {
@@ -31,29 +60,49 @@ consteval std::array<std::uint32_t, 8 * 256> build_crc32_slice8_table() noexcept
 }
 
 alignas(64) constexpr std::array<std::uint32_t, 8 * 256> Crc32Table = build_crc32_slice8_table();
+
+inline std::uint32_t crc32_slice8_raw(std::uint32_t c, const std::uint8_t* p, std::size_t len) noexcept {
+    while (len >= 8) {
+        std::uint64_t block = read_u64_le(p) ^ static_cast<std::uint64_t>(c);
+        c = Crc32Table[7 * 256 + (block & 0xFFu)]
+          ^ Crc32Table[6 * 256 + ((block >> 8) & 0xFFu)]
+          ^ Crc32Table[5 * 256 + ((block >> 16) & 0xFFu)]
+          ^ Crc32Table[4 * 256 + ((block >> 24) & 0xFFu)]
+          ^ Crc32Table[3 * 256 + ((block >> 32) & 0xFFu)]
+          ^ Crc32Table[2 * 256 + ((block >> 40) & 0xFFu)]
+          ^ Crc32Table[1 * 256 + ((block >> 48) & 0xFFu)]
+          ^ Crc32Table[0 * 256 + ((block >> 56) & 0xFFu)];
+        p += 8;
+        len -= 8;
+    }
+    for (std::size_t i = 0; i < len; ++i) {
+        c = (c >> 8) ^ Crc32Table[(c ^ p[i]) & 0xFFu];
+    }
+    return c;
+}
 #endif
 
+// Batched 32-bit-word BitWriter (4x fewer vector bounds checks & stores than byte-by-byte push_back)
 class BitWriter {
 public:
-    void write_bits(std::uint32_t bits, int count) {
-        bit_buf_ |= (static_cast<std::uint64_t>(bits) << bit_cnt_);
+    inline void write_bits(std::uint64_t bits, int count) {
+        bit_buf_ |= (bits << bit_cnt_);
         bit_cnt_ += count;
+        if (bit_cnt_ >= 32) {
+            std::uint8_t tmp[4];
+            write_u32_le(tmp, static_cast<std::uint32_t>(bit_buf_));
+            out_.insert(out_.end(), tmp, tmp + 4);
+            bit_buf_ >>= 32;
+            bit_cnt_ -= 32;
+        }
+    }
+
+    void flush_byte_align() {
         while (bit_cnt_ >= 8) {
             out_.push_back(static_cast<std::uint8_t>(bit_buf_ & 0xFFu));
             bit_buf_ >>= 8;
             bit_cnt_ -= 8;
         }
-    }
-
-    void write_huffman_rev(std::uint16_t code, int len) {
-        std::uint32_t rev = 0;
-        for (int i = 0; i < len; ++i) {
-            rev = (rev << 1) | ((code >> i) & 1u);
-        }
-        write_bits(rev, len);
-    }
-
-    void flush_byte_align() {
         if (bit_cnt_ > 0) {
             out_.push_back(static_cast<std::uint8_t>(bit_buf_ & 0xFFu));
             bit_buf_ = 0;
@@ -255,33 +304,68 @@ consteval std::array<std::uint8_t, 32> build_fixed_dist_rev5() noexcept {
     return t;
 }
 
+consteval std::array<std::uint8_t, 259> build_len_code_lut() noexcept {
+    std::array<std::uint8_t, 259> lut{};
+    for (int len = 3; len <= 258; ++len) {
+        for (int i = 28; i >= 0; --i) {
+            if (len >= LenBase[static_cast<std::size_t>(i)]) {
+                lut[static_cast<std::size_t>(len)] = static_cast<std::uint8_t>(i);
+                break;
+            }
+        }
+    }
+    return lut;
+}
+
+consteval std::array<std::uint8_t, 512> build_dist_code_lut() noexcept {
+    std::array<std::uint8_t, 512> lut{};
+    for (int d = 1; d <= 256; ++d) {
+        for (int i = 29; i >= 0; --i) {
+            if (d >= DistBase[static_cast<std::size_t>(i)]) {
+                lut[static_cast<std::size_t>(d - 1)] = static_cast<std::uint8_t>(i);
+                break;
+            }
+        }
+    }
+    for (int hi = 0; hi < 256; ++hi) {
+        int d = (hi << 7) + 1;
+        for (int i = 29; i >= 0; --i) {
+            if (d >= DistBase[static_cast<std::size_t>(i)]) {
+                lut[static_cast<std::size_t>(256 + hi)] = static_cast<std::uint8_t>(i);
+                break;
+            }
+        }
+    }
+    return lut;
+}
+
 inline constexpr auto FixedLitCodes = build_fixed_lit_rev_codes();
 inline constexpr auto FixedLitLens = build_fixed_lit_lens();
 inline constexpr auto FixedDistRev5 = build_fixed_dist_rev5();
+inline constexpr auto LenCodeLut = build_len_code_lut();
+inline constexpr auto DistCodeLut = build_dist_code_lut();
 
 inline void emit_fixed_lit(BitWriter& bw, std::uint16_t sym) {
     bw.write_bits(FixedLitCodes[sym], FixedLitLens[sym]);
 }
 
-void emit_fixed_match(BitWriter& bw, int length, int distance) {
-    int lcode = 0;
-    for (int i = 28; i >= 0; --i) {
-        if (length >= LenBase[static_cast<std::size_t>(i)]) { lcode = i; break; }
-    }
-    emit_fixed_lit(bw, static_cast<std::uint16_t>(257 + lcode));
-    if (LenExtra[static_cast<std::size_t>(lcode)] > 0) {
-        bw.write_bits(static_cast<std::uint32_t>(length - LenBase[static_cast<std::size_t>(lcode)]),
-                      LenExtra[static_cast<std::size_t>(lcode)]);
-    }
-    int dcode = 0;
-    for (int i = 29; i >= 0; --i) {
-        if (distance >= DistBase[static_cast<std::size_t>(i)]) { dcode = i; break; }
-    }
-    bw.write_bits(FixedDistRev5[static_cast<std::size_t>(dcode)], 5);
-    if (DistExtra[static_cast<std::size_t>(dcode)] > 0) {
-        bw.write_bits(static_cast<std::uint32_t>(distance - DistBase[static_cast<std::size_t>(dcode)]),
-                      DistExtra[static_cast<std::size_t>(dcode)]);
-    }
+// O(1) table-driven Fixed-Huffman LZ77 match emission (zero loops, 2 packed bit-writes)
+inline void emit_fixed_match(BitWriter& bw, int length, int distance) {
+    const std::size_t lcode = LenCodeLut[static_cast<std::size_t>(length)];
+    const std::size_t lsym = 257 + lcode;
+    const int lbits = FixedLitLens[lsym];
+    const int lex = LenExtra[lcode];
+    const std::uint64_t lword = static_cast<std::uint64_t>(FixedLitCodes[lsym]) |
+                                (static_cast<std::uint64_t>(length - LenBase[lcode]) << lbits);
+    bw.write_bits(lword, lbits + lex);
+
+    const std::size_t dcode = (distance <= 256)
+        ? DistCodeLut[static_cast<std::size_t>(distance - 1)]
+        : DistCodeLut[static_cast<std::size_t>(256 + ((distance - 1) >> 7))];
+    const int dex = DistExtra[dcode];
+    const std::uint64_t dword = static_cast<std::uint64_t>(FixedDistRev5[dcode]) |
+                                (static_cast<std::uint64_t>(distance - DistBase[dcode]) << 5);
+    bw.write_bits(dword, 5 + dex);
 }
 
 } // namespace
@@ -291,6 +375,67 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
     const std::uint8_t* p = data.data();
     std::size_t len = data.size();
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#if defined(__ARM_FEATURE_CRYPTO)
+    // 4-way 2x-unrolled parallel hardware __crc32d streams (64B/iter with ldp dual loads)
+    // + exact GF(2) PMULL recombination to saturate all ARM64 CRC & load pipelines!
+    constexpr std::size_t kBigStripe = 1024; // 4 x 1024 = 4096 B/chunk
+    constexpr poly64_t kBig3 = static_cast<poly64_t>(crc32_xpow_refl(8 * 3 * kBigStripe - 33));
+    constexpr poly64_t kBig2 = static_cast<poly64_t>(crc32_xpow_refl(8 * 2 * kBigStripe - 33));
+    constexpr poly64_t kBig1 = static_cast<poly64_t>(crc32_xpow_refl(8 * 1 * kBigStripe - 33));
+
+    while (len >= 4 * kBigStripe) {
+        std::uint32_t c0 = c, c1 = 0, c2 = 0, c3 = 0;
+        const std::uint8_t* p0 = p;
+        const std::uint8_t* p1 = p + kBigStripe;
+        const std::uint8_t* p2 = p + 2 * kBigStripe;
+        const std::uint8_t* p3 = p + 3 * kBigStripe;
+        for (std::size_t i = 0; i < kBigStripe; i += 16) {
+            const std::uint64_t a0 = read_u64_le(p0 + i), b0 = read_u64_le(p0 + i + 8);
+            const std::uint64_t a1 = read_u64_le(p1 + i), b1 = read_u64_le(p1 + i + 8);
+            const std::uint64_t a2 = read_u64_le(p2 + i), b2 = read_u64_le(p2 + i + 8);
+            const std::uint64_t a3 = read_u64_le(p3 + i), b3 = read_u64_le(p3 + i + 8);
+            c0 = __crc32d(c0, a0);
+            c1 = __crc32d(c1, a1);
+            c2 = __crc32d(c2, a2);
+            c3 = __crc32d(c3, a3);
+            c0 = __crc32d(c0, b0);
+            c1 = __crc32d(c1, b1);
+            c2 = __crc32d(c2, b2);
+            c3 = __crc32d(c3, b3);
+        }
+        c = __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c0), kBig3)))
+          ^ __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c1), kBig2)))
+          ^ __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c2), kBig1)))
+          ^ c3;
+        p += 4 * kBigStripe;
+        len -= 4 * kBigStripe;
+    }
+
+    constexpr std::size_t kMedStripe = 128; // 4 x 128 = 512 B/chunk
+    constexpr poly64_t kMed3 = static_cast<poly64_t>(crc32_xpow_refl(8 * 3 * kMedStripe - 33));
+    constexpr poly64_t kMed2 = static_cast<poly64_t>(crc32_xpow_refl(8 * 2 * kMedStripe - 33));
+    constexpr poly64_t kMed1 = static_cast<poly64_t>(crc32_xpow_refl(8 * 1 * kMedStripe - 33));
+
+    while (len >= 4 * kMedStripe) {
+        std::uint32_t c0 = c, c1 = 0, c2 = 0, c3 = 0;
+        const std::uint8_t* p0 = p;
+        const std::uint8_t* p1 = p + kMedStripe;
+        const std::uint8_t* p2 = p + 2 * kMedStripe;
+        const std::uint8_t* p3 = p + 3 * kMedStripe;
+        for (std::size_t i = 0; i < kMedStripe; i += 8) {
+            c0 = __crc32d(c0, read_u64_le(p0 + i));
+            c1 = __crc32d(c1, read_u64_le(p1 + i));
+            c2 = __crc32d(c2, read_u64_le(p2 + i));
+            c3 = __crc32d(c3, read_u64_le(p3 + i));
+        }
+        c = __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c0), kMed3)))
+          ^ __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c1), kMed2)))
+          ^ __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c2), kMed1)))
+          ^ c3;
+        p += 4 * kMedStripe;
+        len -= 4 * kMedStripe;
+    }
+#endif
     while (len >= 8) {
         c = __crc32d(c, read_u64_le(p));
         p += 8;
@@ -310,40 +455,132 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
         c = __crc32b(c, *p);
     }
     return ~c;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
+    if (len >= 64) {
+        constexpr std::uint64_t kFold512Lo = static_cast<std::uint64_t>(crc32_xpow_refl(512 + 32)) << 1;
+        constexpr std::uint64_t kFold512Hi = static_cast<std::uint64_t>(crc32_xpow_refl(448 + 32)) << 1;
+        constexpr std::uint64_t kFold128Lo = static_cast<std::uint64_t>(crc32_xpow_refl(128 + 32)) << 1;
+        constexpr std::uint64_t kFold128Hi = static_cast<std::uint64_t>(crc32_xpow_refl(64 + 32)) << 1;
+
+        const __m128i rk512 = _mm_set_epi64x(static_cast<long long>(kFold512Hi), static_cast<long long>(kFold512Lo));
+        const __m128i rk128 = _mm_set_epi64x(static_cast<long long>(kFold128Hi), static_cast<long long>(kFold128Lo));
+
+        __m128i x0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)), _mm_cvtsi32_si128(static_cast<int>(c)));
+        __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+        __m128i x2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32));
+        __m128i x3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48));
+        p += 64;
+        len -= 64;
+
+        auto fold = [](__m128i acc, __m128i next_blk, __m128i rk) noexcept -> __m128i {
+            __m128i lo = _mm_clmulepi64_si128(acc, rk, 0x00);
+            __m128i hi = _mm_clmulepi64_si128(acc, rk, 0x11);
+            return _mm_xor_si128(next_blk, _mm_xor_si128(lo, hi));
+        };
+
+        while (len >= 64) {
+            x0 = fold(x0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)),  rk512);
+            x1 = fold(x1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)), rk512);
+            x2 = fold(x2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)), rk512);
+            x3 = fold(x3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48)), rk512);
+            p += 64;
+            len -= 64;
+        }
+
+        x1 = fold(x0, x1, rk128);
+        x2 = fold(x1, x2, rk128);
+        __m128i x = fold(x2, x3, rk128);
+
+        while (len >= 16) {
+            x = fold(x, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), rk128);
+            p += 16;
+            len -= 16;
+        }
+
+        alignas(16) std::uint8_t rem16[16];
+        _mm_store_si128(reinterpret_cast<__m128i*>(rem16), x);
+        c = crc32_slice8_raw(0u, rem16, 16);
+        return ~crc32_slice8_raw(c, p, len);
+    }
+    return ~crc32_slice8_raw(c, p, len);
 #else
-    while (len >= 8) {
-        std::uint64_t block = read_u64_le(p) ^ static_cast<std::uint64_t>(c);
-        c = Crc32Table[7 * 256 + (block & 0xFFu)]
-          ^ Crc32Table[6 * 256 + ((block >> 8) & 0xFFu)]
-          ^ Crc32Table[5 * 256 + ((block >> 16) & 0xFFu)]
-          ^ Crc32Table[4 * 256 + ((block >> 24) & 0xFFu)]
-          ^ Crc32Table[3 * 256 + ((block >> 32) & 0xFFu)]
-          ^ Crc32Table[2 * 256 + ((block >> 40) & 0xFFu)]
-          ^ Crc32Table[1 * 256 + ((block >> 48) & 0xFFu)]
-          ^ Crc32Table[0 * 256 + ((block >> 56) & 0xFFu)];
-        p += 8;
-        len -= 8;
-    }
-    for (std::size_t i = 0; i < len; ++i) {
-        c = (c >> 8) ^ Crc32Table[(c ^ p[i]) & 0xFFu];
-    }
-    return ~c;
+    return ~crc32_slice8_raw(c, p, len);
 #endif
 }
 
 std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
     constexpr std::uint32_t Mod = 65521u;
     std::uint32_t s1 = 1, s2 = 0;
-    std::size_t i = 0;
-    while (i < data.size()) {
-        std::size_t chunk = std::min<std::size_t>(data.size() - i, 5552);
+    const std::uint8_t* p = data.data();
+    std::size_t rem = data.size();
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    static constexpr std::uint8_t kWeights[16] = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+    const uint8x16_t vw = vld1q_u8(kWeights);
+    const uint8x8_t vw_lo = vget_low_u8(vw);
+    const uint8x8_t vw_hi = vget_high_u8(vw);
+    while (rem >= 16) {
+        const std::size_t blocks = std::min<std::size_t>(rem >> 4, 173); // 173 * 16 = 2768 B (zero u32 overflow)
+        std::uint64_t sum_prev_s1 = 0;
+        uint32x4_t v_s1 = vdupq_n_u32(0);
+        uint32x4_t v_wsum = vdupq_n_u32(0);
+        for (std::size_t b = 0; b < blocks; ++b, p += 16) {
+            sum_prev_s1 += vaddvq_u32(v_s1);
+            uint8x16_t v = vld1q_u8(p);
+            uint16x8_t psum = vpaddlq_u8(v);
+            v_s1 = vpadalq_u16(v_s1, psum);
+            uint16x8_t wlo = vmull_u8(vget_low_u8(v), vw_lo);
+            uint16x8_t whi = vmull_u8(vget_high_u8(v), vw_hi);
+            v_wsum = vpadalq_u16(v_wsum, wlo);
+            v_wsum = vpadalq_u16(v_wsum, whi);
+        }
+        std::uint64_t s2_wide = static_cast<std::uint64_t>(s2)
+            + 16ULL * (static_cast<std::uint64_t>(blocks) * s1 + sum_prev_s1)
+            + vaddvq_u32(v_wsum);
+        s1 = static_cast<std::uint32_t>((static_cast<std::uint64_t>(s1) + vaddvq_u32(v_s1)) % Mod);
+        s2 = static_cast<std::uint32_t>(s2_wide % Mod);
+        rem -= blocks << 4;
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i w_lo = _mm_setr_epi16(16, 15, 14, 13, 12, 11, 10, 9);
+    const __m128i w_hi = _mm_setr_epi16(8, 7, 6, 5, 4, 3, 2, 1);
+    while (rem >= 16) {
+        const std::size_t blocks = std::min<std::size_t>(rem >> 4, 173);
+        std::uint64_t s1_run = 0;
+        std::uint64_t sum_prev_s1 = 0;
+        __m128i v_wsum = _mm_setzero_si128();
+        for (std::size_t b = 0; b < blocks; ++b, p += 16) {
+            sum_prev_s1 += s1_run;
+            __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+            __m128i sad = _mm_sad_epu8(v, zero);
+            s1_run += static_cast<std::uint64_t>(_mm_cvtsi128_si64(sad))
+                    + static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(sad, 8)));
+            __m128i vlo = _mm_unpacklo_epi8(v, zero);
+            __m128i vhi = _mm_unpackhi_epi8(v, zero);
+            v_wsum = _mm_add_epi32(v_wsum, _mm_madd_epi16(vlo, w_lo));
+            v_wsum = _mm_add_epi32(v_wsum, _mm_madd_epi16(vhi, w_hi));
+        }
+        __m128i h1 = _mm_add_epi32(v_wsum, _mm_srli_si128(v_wsum, 8));
+        __m128i h2 = _mm_add_epi32(h1, _mm_srli_si128(h1, 4));
+        std::uint32_t wsum = static_cast<std::uint32_t>(_mm_cvtsi128_si32(h2));
+        std::uint64_t s2_wide = static_cast<std::uint64_t>(s2)
+            + 16ULL * (static_cast<std::uint64_t>(blocks) * s1 + sum_prev_s1) + wsum;
+        s1 = static_cast<std::uint32_t>((static_cast<std::uint64_t>(s1) + s1_run) % Mod);
+        s2 = static_cast<std::uint32_t>(s2_wide % Mod);
+        rem -= blocks << 4;
+    }
+#endif
+    while (rem > 0) {
+        std::size_t chunk = std::min<std::size_t>(rem, 5552);
         for (std::size_t k = 0; k < chunk; ++k) {
-            s1 += data[i + k];
+            s1 += p[k];
             s2 += s1;
         }
         s1 %= Mod;
         s2 %= Mod;
-        i += chunk;
+        p += chunk;
+        rem -= chunk;
     }
     return (s2 << 16) | s1;
 }
@@ -373,43 +610,57 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
     }
 
     // Fast LZ77 32 KiB sliding-window hash-chain matcher + RFC 1951 Fixed Huffman block
+    // Zero-alloc generation-stamped thread-local hash/prev tables (eliminates 128 KiB alloc + memset per call!)
     bw.buffer().reserve(input.size() / 2 + 64);
     bw.write_bits(1u, 1); // BFINAL = 1
     bw.write_bits(1u, 2); // BTYPE = 01 (Fixed Huffman)
 
     constexpr std::size_t HashBits = 15;
     constexpr std::size_t HashSize = 1u << HashBits;
-    std::vector<std::int32_t> head(HashSize, -1);
-    std::vector<std::int32_t> prev(input.size(), -1);
+    constexpr std::size_t WinMask = 32767u;
+    struct DeflateTls {
+        std::array<std::int32_t, HashSize> head{};
+        std::array<std::uint32_t, HashSize> gen{};
+        std::array<std::int32_t, 32768> prev{};
+        std::uint32_t cur_gen = 0;
+    };
+    thread_local DeflateTls tls;
+    if (++tls.cur_gen == 0u) {
+        tls.gen.fill(0u);
+        tls.cur_gen = 1u;
+    }
+    const std::uint32_t g = tls.cur_gen;
     const int max_chain = (level <= 1) ? 4 : ((level >= 6) ? 64 : 16);
     const int lazy_skip_insert = (level <= 1) ? 16 : 258;
 
-    auto hash3 = [&](std::size_t p) noexcept -> std::size_t {
-        std::uint32_t v = (static_cast<std::uint32_t>(input[p]) << 16) |
-                          (static_cast<std::uint32_t>(input[p + 1]) << 8) |
-                          static_cast<std::uint32_t>(input[p + 2]);
+    const std::uint8_t* raw = input.data();
+    const std::size_t n = input.size();
+
+    auto hash3 = [raw](std::size_t p) noexcept -> std::size_t {
+        std::uint32_t v = (static_cast<std::uint32_t>(raw[p]) << 16) |
+                          (static_cast<std::uint32_t>(raw[p + 1]) << 8) |
+                          static_cast<std::uint32_t>(raw[p + 2]);
         return ((v * 2654435761u) >> (32 - HashBits)) & (HashSize - 1);
     };
 
-    const std::uint8_t* raw = input.data();
-    const std::size_t n = input.size();
     std::size_t pos = 0;
     while (pos < n) {
         int best_len = 0;
         int best_dist = 0;
-        if (pos + 3 <= n) {
-            std::size_t h = hash3(pos);
-            std::int32_t cur = head[h];
-            prev[pos] = cur;
-            head[h] = static_cast<std::int32_t>(pos);
+        if (pos + 3 <= n) [[likely]] {
+            const std::size_t h = hash3(pos);
+            std::int32_t cur = (tls.gen[h] == g) ? tls.head[h] : -1;
+            tls.prev[pos & WinMask] = cur;
+            tls.head[h] = static_cast<std::int32_t>(pos);
+            tls.gen[h] = g;
 
             int chain = 0;
             const int max_len = static_cast<int>(std::min<std::size_t>(258, n - pos));
+            const std::uint8_t* ppos = raw + pos;
             while (cur >= 0 && chain < max_chain) {
-                std::size_t dist = pos - static_cast<std::size_t>(cur);
-                if (dist > 32768) break;
+                const std::size_t dist = pos - static_cast<std::size_t>(cur);
+                if (dist >= 32768) break;
                 const std::uint8_t* pcur = raw + static_cast<std::size_t>(cur);
-                const std::uint8_t* ppos = raw + pos;
                 if (pcur[best_len] == ppos[best_len]) {
                     int l = 0;
                     while (l + 8 <= max_len) {
@@ -427,7 +678,9 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
                         if (l == max_len || (level <= 1 && l >= 32)) break;
                     }
                 }
-                cur = prev[static_cast<std::size_t>(cur)];
+                const std::int32_t next_cur = tls.prev[static_cast<std::size_t>(cur) & WinMask];
+                if (next_cur >= cur) break;
+                cur = next_cur;
                 ++chain;
             }
         }
@@ -435,10 +688,12 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
             emit_fixed_match(bw, best_len, best_dist);
             if (best_len <= lazy_skip_insert) {
                 for (int k = 1; k < best_len; ++k) {
-                    if (pos + static_cast<std::size_t>(k) + 3 <= n) {
-                        std::size_t hk = hash3(pos + static_cast<std::size_t>(k));
-                        prev[pos + static_cast<std::size_t>(k)] = head[hk];
-                        head[hk] = static_cast<std::int32_t>(pos + static_cast<std::size_t>(k));
+                    const std::size_t pk = pos + static_cast<std::size_t>(k);
+                    if (pk + 3 <= n) {
+                        const std::size_t hk = hash3(pk);
+                        tls.prev[pk & WinMask] = (tls.gen[hk] == g) ? tls.head[hk] : -1;
+                        tls.head[hk] = static_cast<std::int32_t>(pk);
+                        tls.gen[hk] = g;
                     }
                 }
             }

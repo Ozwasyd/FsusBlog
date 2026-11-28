@@ -113,11 +113,6 @@ inline void append_i32_be(std::vector<std::uint8_t>& b, std::int32_t v) {
     b.resize(off + 4);
     write_i32_be(b.data() + off, v);
 }
-inline void append_u32_be(std::vector<std::uint8_t>& b, std::uint32_t v) {
-    const std::size_t off = b.size();
-    b.resize(off + 4);
-    write_u32_be(b.data() + off, v);
-}
 inline void append_cstr(std::vector<std::uint8_t>& b, std::string_view s) {
     const std::size_t off = b.size();
     b.resize(off + s.size() + 1);
@@ -1445,31 +1440,38 @@ struct PgConnection::Impl {
         return cols;
     }
 
+    struct NoopRowFn {};
+
+    template <typename RowFn>
     static void dispatch_data_row_view(
         std::span<const std::uint8_t> body,
         std::span<const ColDesc> cols,
-        const std::function<void(const PgRowView&)>& on_row) {
-        if (body.size() < 2) return;
+        RowFn&& on_row) {
+        if (body.size() < 2) [[unlikely]] return;
         std::int16_t count = read_i16_be(body.data());
-        if (count < 0) return;
+        if (count < 0) [[unlikely]] return;
         const std::size_t ncols = static_cast<std::size_t>(count);
 
-        std::array<PgRowView::CellSlice, 32> stack_cells{};
+        std::array<PgRowView::CellSlice, 32> stack_cells;
         std::vector<PgRowView::CellSlice> heap_cells;
         PgRowView::CellSlice* cells_ptr = stack_cells.data();
-        if (ncols > stack_cells.size()) {
+        if (ncols > stack_cells.size()) [[unlikely]] {
             heap_cells.resize(ncols);
             cells_ptr = heap_cells.data();
         }
 
+        const std::uint8_t* raw = body.data();
+        const std::size_t body_sz = body.size();
+        const ColDesc* col_ptr = cols.data();
+        const std::size_t col_sz = cols.size();
         std::size_t off = 2;
-        for (std::size_t i = 0; i < ncols && off + 4 <= body.size(); ++i) {
-            std::int32_t len = read_i32_be(body.data() + off);
+        for (std::size_t i = 0; i < ncols && off + 4 <= body_sz; ++i) {
+            std::int32_t len = read_i32_be(raw + off);
             off += 4;
             auto& cs = cells_ptr[i];
-            if (i < cols.size()) {
-                cs.type_oid = cols[i].type_oid;
-                cs.is_binary = cols[i].is_binary;
+            if (i < col_sz) [[likely]] {
+                cs.type_oid = col_ptr[i].type_oid;
+                cs.is_binary = col_ptr[i].is_binary;
             } else {
                 cs.type_oid = 0;
                 cs.is_binary = false;
@@ -1480,9 +1482,9 @@ struct PgConnection::Impl {
                 cs.len = 0;
             } else {
                 const auto ulen = static_cast<std::size_t>(len);
-                if (off + ulen > body.size()) throw PgError("Truncated PostgreSQL DataRow cell.");
+                if (off + ulen > body_sz) [[unlikely]] throw PgError("Truncated PostgreSQL DataRow cell.");
                 cs.is_null = false;
-                cs.ptr = body.data() + off;
+                cs.ptr = raw + off;
                 cs.len = ulen;
                 off += ulen;
             }
@@ -1499,65 +1501,89 @@ struct PgConnection::Impl {
         bool need_describe,
         bool skip_describe,
         const CachedStmt* cached) {
-        if (need_parse) {
-            MsgBuilder mb('P', pkt);
-            append_cstr(pkt, stmt_name);
-            append_cstr(pkt, sql);
-            append_i16_be(pkt, static_cast<std::int16_t>(params.size()));
-            for (const auto& p : params) append_u32_be(pkt, p.type_oid);
-            mb.finish();
+        // Compute exact combined byte size upfront and write via single raw pointer (zero repeated capacity branches!)
+        const std::size_t parse_len = need_parse
+            ? (1 + 4 + (stmt_name.size() + 1) + (sql.size() + 1) + 2 + params.size() * 4)
+            : 0;
+        std::size_t bind_body_len = 1 + (stmt_name.size() + 1) + 2 + params.size() * 2 + 2;
+        for (const auto& p : params) {
+            bind_body_len += 4;
+            if (!p.is_null) bind_body_len += p.data_span().size();
+        }
+        const std::size_t fmt_suffix_len =
+            (cached != nullptr && cached->cols_known) ? cached->bind_result_fmt_suffix.size()
+                                                      : (skip_describe ? 2 : 4);
+        bind_body_len += fmt_suffix_len;
+        const std::size_t bind_len = 1 + 4 + bind_body_len;
+        const std::size_t desc_len = need_describe ? (1 + 4 + 1 + 1) : 0;
+        constexpr std::size_t exec_len = 1 + 4 + 1 + 4;
+
+        const std::size_t base_off = pkt.size();
+        pkt.resize(base_off + parse_len + bind_len + desc_len + exec_len);
+        std::uint8_t* w = pkt.data() + base_off;
+
+        if (need_parse) [[unlikely]] {
+            *w++ = static_cast<std::uint8_t>('P');
+            write_i32_be(w, static_cast<std::int32_t>(parse_len - 1)); w += 4;
+            if (!stmt_name.empty()) { std::memcpy(w, stmt_name.data(), stmt_name.size()); w += stmt_name.size(); }
+            *w++ = 0;
+            if (!sql.empty()) { std::memcpy(w, sql.data(), sql.size()); w += sql.size(); }
+            *w++ = 0;
+            write_i16_be(w, static_cast<std::int16_t>(params.size())); w += 2;
+            for (const auto& p : params) { write_u32_be(w, p.type_oid); w += 4; }
         }
 
-        {
-            MsgBuilder mb('B', pkt);
-            append_cstr(pkt, ""); // unnamed portal
-            append_cstr(pkt, stmt_name);
-            append_i16_be(pkt, static_cast<std::int16_t>(params.size()));
-            for (const auto& p : params) append_i16_be(pkt, p.is_binary ? 1 : 0);
-            append_i16_be(pkt, static_cast<std::int16_t>(params.size()));
-            for (const auto& p : params) {
-                if (p.is_null) {
-                    append_i32_be(pkt, -1);
-                } else {
-                    auto sp = p.data_span();
-                    append_i32_be(pkt, static_cast<std::int32_t>(sp.size()));
-                    if (!sp.empty()) pkt.insert(pkt.end(), sp.begin(), sp.end());
-                }
-            }
-            if (cached != nullptr && cached->cols_known) {
-                pkt.insert(pkt.end(), cached->bind_result_fmt_suffix.begin(), cached->bind_result_fmt_suffix.end());
-            } else if (skip_describe) {
-                append_i16_be(pkt, 0);
+        // Bind ('B')
+        *w++ = static_cast<std::uint8_t>('B');
+        write_i32_be(w, static_cast<std::int32_t>(4 + bind_body_len)); w += 4;
+        *w++ = 0; // unnamed portal
+        if (!stmt_name.empty()) { std::memcpy(w, stmt_name.data(), stmt_name.size()); w += stmt_name.size(); }
+        *w++ = 0;
+        write_i16_be(w, static_cast<std::int16_t>(params.size())); w += 2;
+        for (const auto& p : params) { write_i16_be(w, p.is_binary ? 1 : 0); w += 2; }
+        write_i16_be(w, static_cast<std::int16_t>(params.size())); w += 2;
+        for (const auto& p : params) {
+            if (p.is_null) {
+                write_i32_be(w, -1); w += 4;
             } else {
-                append_i16_be(pkt, 1);
-                append_i16_be(pkt, 0);
+                auto sp = p.data_span();
+                write_i32_be(w, static_cast<std::int32_t>(sp.size())); w += 4;
+                if (!sp.empty()) { std::memcpy(w, sp.data(), sp.size()); w += sp.size(); }
             }
-            mb.finish();
+        }
+        if (cached != nullptr && cached->cols_known) [[likely]] {
+            std::memcpy(w, cached->bind_result_fmt_suffix.data(), cached->bind_result_fmt_suffix.size());
+            w += cached->bind_result_fmt_suffix.size();
+        } else if (skip_describe) {
+            write_i16_be(w, 0); w += 2;
+        } else {
+            write_i16_be(w, 1); w += 2;
+            write_i16_be(w, 0); w += 2;
         }
 
-        if (need_describe) {
-            MsgBuilder mb('D', pkt);
-            append_u8(pkt, static_cast<std::uint8_t>('P'));
-            append_cstr(pkt, "");
-            mb.finish();
+        if (need_describe) [[unlikely]] {
+            *w++ = static_cast<std::uint8_t>('D');
+            write_i32_be(w, 6); w += 4;
+            *w++ = static_cast<std::uint8_t>('P');
+            *w++ = 0;
         }
 
-        {
-            MsgBuilder mb('E', pkt);
-            append_cstr(pkt, "");
-            append_i32_be(pkt, 0);
-            mb.finish();
-        }
+        // Execute ('E')
+        *w++ = static_cast<std::uint8_t>('E');
+        write_i32_be(w, 9); w += 4;
+        *w++ = 0;
+        write_i32_be(w, 0);
     }
 
-    // Fast zero-alloc single-command Extended Query executor (powers execute / query_each / scalar / query)
+    // Fast zero-alloc single-command Extended Query executor (inlines RowFn directly — zero std::function indirect calls!)
+    template <typename RowFn>
     std::int64_t exec_single(
         std::string_view sql,
         std::span<const PgParam> params,
         bool skip_describe,
-        const std::function<void(const PgRowView&)>& on_row,
+        RowFn&& on_row,
         std::string* out_command_tag = nullptr) {
-        if (!sock.valid()) throw PgError("PostgreSQL connection is closed.");
+        if (!sock.valid()) [[unlikely]] throw PgError("PostgreSQL connection is closed.");
 
         std::string_view key_sv = fill_cache_key(sql, params);
         CachedStmt* cached = nullptr;
@@ -1567,12 +1593,12 @@ struct PgConnection::Impl {
         bool need_describe = !skip_describe;
         bool need_update_cols = false;
 
-        if (auto it = prepared_cache.find(key_sv); it != prepared_cache.end()) {
+        if (auto it = prepared_cache.find(key_sv); it != prepared_cache.end()) [[likely]] {
             cached = &it->second;
             stmt_name_sv = cached->name;
             need_parse = false;
             ++cache_hits;
-            if (cached->cols_known) {
+            if (cached->cols_known) [[likely]] {
                 need_describe = false;
             } else if (!skip_describe) {
                 need_describe = true;
@@ -1589,15 +1615,13 @@ struct PgConnection::Impl {
         reusable_pkt.clear();
         reusable_pkt.reserve(sql.size() + 128 + params.size() * 16);
         append_parse_bind_desc_exec(reusable_pkt, stmt_name_sv, sql, params, need_parse, need_describe, skip_describe, cached);
-        {
-            MsgBuilder mb('S', reusable_pkt);
-            mb.finish();
-        }
+        static constexpr std::uint8_t kSyncMsg[5] = {'S', 0, 0, 0, 4};
+        reusable_pkt.insert(reusable_pkt.end(), kSyncMsg, kSyncMsg + 5);
         sock.write_all(reusable_pkt);
 
         std::vector<ColDesc> cols_owned;
         std::span<const ColDesc> active_cols;
-        if (cached != nullptr && cached->cols_known) {
+        if (cached != nullptr && cached->cols_known) [[likely]] {
             active_cols = cached->cols;
         }
 
@@ -1609,39 +1633,45 @@ struct PgConnection::Impl {
 
         while (true) {
             auto m = read_message_view();
-            if (m.type == '1') {
-                parse_succeeded = true;
-            } else if (m.type == '2' || m.type == 'N' || m.type == 'S') {
-                continue;
-            } else if (m.type == 'n') {
-                cols_owned.clear();
-                active_cols = {};
-                described_ok = true;
-            } else if (m.type == 'A') {
-                pending_notifications.push_back(parse_notification(m.body));
-            } else if (m.type == 'T') {
-                cols_owned = parse_row_description(m.body);
-                active_cols = cols_owned;
-                described_ok = true;
-            } else if (m.type == 'D') {
-                if (on_row && !callback_err) {
-                    try {
-                        dispatch_data_row_view(m.body, active_cols, on_row);
-                    } catch (...) {
-                        callback_err = std::current_exception();
+            if (m.type == 'D') {
+                if constexpr (!std::is_same_v<std::decay_t<RowFn>, NoopRowFn>) {
+                    bool callable = true;
+                    if constexpr (std::is_same_v<std::decay_t<RowFn>, std::function<void(const PgRowView&)>>) {
+                        callable = static_cast<bool>(on_row);
+                    }
+                    if (callable && !callback_err) [[likely]] {
+                        try {
+                            dispatch_data_row_view(m.body, active_cols, on_row);
+                        } catch (...) {
+                            callback_err = std::current_exception();
+                        }
                     }
                 }
+            } else if (m.type == '2' || m.type == 'N' || m.type == 'S') {
+                continue;
             } else if (m.type == 'C') {
                 std::size_t nul = 0;
                 while (nul < m.body.size() && m.body[nul] != 0) ++nul;
                 std::string_view tag_sv(reinterpret_cast<const char*>(m.body.data()), nul);
                 affected_rows = parse_command_affected_rows(tag_sv);
                 if (out_command_tag) out_command_tag->assign(tag_sv);
-            } else if (m.type == 'E' && !pending_err) {
-                pending_err.emplace(decode_error_response(m.body));
             } else if (m.type == 'Z') {
                 if (!m.body.empty()) tx_status = static_cast<char>(m.body[0]);
                 break;
+            } else if (m.type == '1') {
+                parse_succeeded = true;
+            } else if (m.type == 'T') {
+                cols_owned = parse_row_description(m.body);
+                active_cols = cols_owned;
+                described_ok = true;
+            } else if (m.type == 'n') {
+                cols_owned.clear();
+                active_cols = {};
+                described_ok = true;
+            } else if (m.type == 'A') {
+                pending_notifications.push_back(parse_notification(m.body));
+            } else if (m.type == 'E' && !pending_err) {
+                pending_err.emplace(decode_error_response(m.body));
             }
         }
 
@@ -1947,7 +1977,7 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
 
 std::int64_t PgConnection::execute(std::string_view sql, std::span<const PgParam> params) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
-    return impl_->exec_single(sql, params, /*skip_describe=*/true, {});
+    return impl_->exec_single(sql, params, /*skip_describe=*/true, Impl::NoopRowFn{});
 }
 
 std::optional<PgCell> PgConnection::scalar(std::string_view sql, std::span<const PgParam> params) {

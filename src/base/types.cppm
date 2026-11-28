@@ -351,32 +351,85 @@ inline void write_u64_be(std::uint8_t* p, std::uint64_t v) noexcept {
 }
 inline void write_i64_be(std::uint8_t* p, std::int64_t v) noexcept { write_u64_be(p, static_cast<std::uint64_t>(v)); }
 
+// Branchless 256-byte lookup tables for Hex & Base64 / Base64Url
+namespace detail {
+
+consteval std::array<std::uint16_t, 256> build_hex_pair_lut() noexcept {
+    constexpr char d[] = "0123456789abcdef";
+    std::array<std::uint16_t, 256> tbl{};
+    for (std::size_t b = 0; b < 256; ++b) {
+        auto c0 = static_cast<std::uint16_t>(static_cast<std::uint8_t>(d[b >> 4]));
+        auto c1 = static_cast<std::uint16_t>(static_cast<std::uint8_t>(d[b & 0x0Fu]));
+        if constexpr (std::endian::native == std::endian::little) {
+            tbl[b] = static_cast<std::uint16_t>(c0 | (c1 << 8));
+        } else {
+            tbl[b] = static_cast<std::uint16_t>((c0 << 8) | c1);
+        }
+    }
+    return tbl;
+}
+
+consteval std::array<std::uint8_t, 256> build_hex_decode_lut(bool lower_only) noexcept {
+    std::array<std::uint8_t, 256> tbl{};
+    tbl.fill(0xFFu);
+    for (int c = '0'; c <= '9'; ++c) tbl[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - '0');
+    for (int c = 'a'; c <= 'f'; ++c) tbl[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'a' + 10);
+    if (!lower_only) {
+        for (int c = 'A'; c <= 'F'; ++c) tbl[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'A' + 10);
+    }
+    return tbl;
+}
+
+consteval std::array<std::uint8_t, 256> build_b64_decode_lut(bool url_safe) noexcept {
+    std::array<std::uint8_t, 256> tbl{};
+    tbl.fill(0xFFu);
+    for (int c = 'A'; c <= 'Z'; ++c) tbl[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'A');
+    for (int c = 'a'; c <= 'z'; ++c) tbl[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'a' + 26);
+    for (int c = '0'; c <= '9'; ++c) tbl[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - '0' + 52);
+    if (url_safe) {
+        tbl[static_cast<std::size_t>('-')] = 62;
+        tbl[static_cast<std::size_t>('_')] = 63;
+    } else {
+        tbl[static_cast<std::size_t>('+')] = 62;
+        tbl[static_cast<std::size_t>('/')] = 63;
+    }
+    return tbl;
+}
+
+alignas(64) inline constexpr auto HexPairLut = build_hex_pair_lut();
+alignas(64) inline constexpr auto HexDecodeAny = build_hex_decode_lut(false);
+alignas(64) inline constexpr auto HexDecodeLower = build_hex_decode_lut(true);
+alignas(64) inline constexpr auto B64DecodeStd = build_b64_decode_lut(false);
+alignas(64) inline constexpr auto B64DecodeUrl = build_b64_decode_lut(true);
+
+} // namespace detail
+
 // Hex & Base64 / Base64Url
 [[nodiscard]] inline std::string to_lower_hex(std::span<const std::uint8_t> data) {
-    static constexpr char digits[] = "0123456789abcdef";
     std::string out;
     out.resize(data.size() * 2);
-    for (std::size_t i = 0; i < data.size(); ++i) {
-        out[i * 2] = digits[data[i] >> 4];
-        out[i * 2 + 1] = digits[data[i] & 0x0f];
+    char* dst = out.data();
+    const std::uint8_t* src = data.data();
+    const std::size_t n = data.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        std::uint16_t pair = detail::HexPairLut[src[i]];
+        std::memcpy(dst + i * 2, &pair, 2);
     }
     return out;
 }
 
 [[nodiscard]] inline std::optional<std::vector<std::uint8_t>> from_hex(std::string_view hex, bool lower_only = false) {
-    if ((hex.size() & 1) != 0) return std::nullopt;
-    auto nib = [lower_only](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (!lower_only && c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    std::vector<std::uint8_t> out(hex.size() / 2);
-    for (std::size_t i = 0; i < out.size(); ++i) {
-        int hi = nib(hex[i * 2]);
-        int lo = nib(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return std::nullopt;
-        out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    if ((hex.size() & 1uz) != 0) return std::nullopt;
+    const auto& tbl = lower_only ? detail::HexDecodeLower : detail::HexDecodeAny;
+    const std::size_t out_len = hex.size() >> 1;
+    std::vector<std::uint8_t> out(out_len);
+    const auto* src = reinterpret_cast<const std::uint8_t*>(hex.data());
+    std::uint8_t* dst = out.data();
+    for (std::size_t i = 0; i < out_len; ++i) {
+        std::uint8_t hi = tbl[src[i * 2]];
+        std::uint8_t lo = tbl[src[i * 2 + 1]];
+        if (((hi | lo) & 0xF0u) != 0) [[unlikely]] return std::nullopt;
+        dst[i] = static_cast<std::uint8_t>((hi << 4) | lo);
     }
     return out;
 }
@@ -384,16 +437,14 @@ inline void write_i64_be(std::uint8_t* p, std::int64_t v) noexcept { write_u64_b
 [[nodiscard]] inline constexpr bool is_lower_hex(std::string_view s, std::size_t expected_len) noexcept {
     if (s.size() != expected_len) return false;
     for (char c : s) {
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        if (detail::HexDecodeLower[static_cast<std::uint8_t>(c)] > 15u) return false;
     }
     return true;
 }
 
 [[nodiscard]] inline constexpr bool is_base64url_chars(std::string_view s) noexcept {
     for (char c : s) {
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) {
-            return false;
-        }
+        if ((detail::B64DecodeUrl[static_cast<std::uint8_t>(c)] & 0xC0u) != 0) return false;
     }
     return true;
 }
@@ -402,29 +453,35 @@ inline void write_i64_be(std::uint8_t* p, std::int64_t v) noexcept { write_u64_b
     static constexpr char std_tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     static constexpr char url_tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     const char* tbl = url_safe ? url_tbl : std_tbl;
+    const std::size_t n = data.size();
+    const std::size_t full = n / 3;
+    const std::size_t rem = n - full * 3;
+    const std::size_t out_len = full * 4 + (rem == 0 ? 0 : (pad ? 4 : (rem + 1)));
     std::string out;
-    out.reserve(((data.size() + 2) / 3) * 4);
-    std::size_t i = 0;
-    while (i + 3 <= data.size()) {
-        std::uint32_t v = (std::uint32_t{data[i]} << 16) | (std::uint32_t{data[i + 1]} << 8) | std::uint32_t{data[i + 2]};
-        out.push_back(tbl[(v >> 18) & 0x3F]);
-        out.push_back(tbl[(v >> 12) & 0x3F]);
-        out.push_back(tbl[(v >> 6) & 0x3F]);
-        out.push_back(tbl[v & 0x3F]);
-        i += 3;
+    out.resize(out_len);
+    char* dst = out.data();
+    const std::uint8_t* src = data.data();
+
+    for (std::size_t i = 0; i < full; ++i) {
+        std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8) | std::uint32_t{src[2]};
+        dst[0] = tbl[(v >> 18) & 0x3Fu];
+        dst[1] = tbl[(v >> 12) & 0x3Fu];
+        dst[2] = tbl[(v >> 6) & 0x3Fu];
+        dst[3] = tbl[v & 0x3Fu];
+        src += 3;
+        dst += 4;
     }
-    const std::size_t rem = data.size() - i;
     if (rem == 1) {
-        std::uint32_t v = std::uint32_t{data[i]} << 16;
-        out.push_back(tbl[(v >> 18) & 0x3F]);
-        out.push_back(tbl[(v >> 12) & 0x3F]);
-        if (pad) { out.push_back('='); out.push_back('='); }
+        std::uint32_t v = std::uint32_t{src[0]} << 16;
+        dst[0] = tbl[(v >> 18) & 0x3Fu];
+        dst[1] = tbl[(v >> 12) & 0x3Fu];
+        if (pad) { dst[2] = '='; dst[3] = '='; }
     } else if (rem == 2) {
-        std::uint32_t v = (std::uint32_t{data[i]} << 16) | (std::uint32_t{data[i + 1]} << 8);
-        out.push_back(tbl[(v >> 18) & 0x3F]);
-        out.push_back(tbl[(v >> 12) & 0x3F]);
-        out.push_back(tbl[(v >> 6) & 0x3F]);
-        if (pad) out.push_back('=');
+        std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8);
+        dst[0] = tbl[(v >> 18) & 0x3Fu];
+        dst[1] = tbl[(v >> 12) & 0x3Fu];
+        dst[2] = tbl[(v >> 6) & 0x3Fu];
+        if (pad) dst[3] = '=';
     }
     return out;
 }
@@ -434,48 +491,47 @@ inline void write_i64_be(std::uint8_t* p, std::int64_t v) noexcept { write_u64_b
 }
 
 [[nodiscard]] inline std::optional<std::vector<std::uint8_t>> base64_decode(std::string_view input, bool url_safe = false, bool allow_padding = true) {
-    auto val = [url_safe](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (!url_safe && c == '+') return 62;
-        if (!url_safe && c == '/') return 63;
-        if (url_safe && c == '-') return 62;
-        if (url_safe && c == '_') return 63;
-        return -1;
-    };
+    const auto& tbl = url_safe ? detail::B64DecodeUrl : detail::B64DecodeStd;
     std::size_t len = input.size();
     std::size_t pad = 0;
     if (allow_padding) {
         while (len > 0 && input[len - 1] == '=') { ++pad; --len; }
-        if (pad > 2 || (pad > 0 && ((len + pad) % 4 != 0))) return std::nullopt;
+        if (pad > 2 || (pad > 0 && ((len + pad) & 3uz) != 0)) return std::nullopt;
     }
-    if (len % 4 == 1) return std::nullopt;
-    std::vector<std::uint8_t> out;
-    out.reserve((len * 3) / 4);
-    std::size_t i = 0;
-    while (i + 4 <= len) {
-        int a = val(input[i]), b = val(input[i + 1]), c = val(input[i + 2]), d = val(input[i + 3]);
-        if ((a | b | c | d) < 0) return std::nullopt;
-        std::uint32_t v = (static_cast<std::uint32_t>(a) << 18) | (static_cast<std::uint32_t>(b) << 12) |
-                          (static_cast<std::uint32_t>(c) << 6) | static_cast<std::uint32_t>(d);
-        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
-        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
-        out.push_back(static_cast<std::uint8_t>(v & 0xFF));
-        i += 4;
+    if ((len & 3uz) == 1) return std::nullopt;
+
+    const std::size_t quads = len >> 2;
+    const std::size_t rem = len & 3uz;
+    const std::size_t out_len = quads * 3 + (rem == 2 ? 1 : (rem == 3 ? 2 : 0));
+    std::vector<std::uint8_t> out(out_len);
+    const auto* src = reinterpret_cast<const std::uint8_t*>(input.data());
+    std::uint8_t* dst = out.data();
+
+    for (std::size_t q = 0; q < quads; ++q) {
+        std::uint8_t a = tbl[src[0]];
+        std::uint8_t b = tbl[src[1]];
+        std::uint8_t c = tbl[src[2]];
+        std::uint8_t d = tbl[src[3]];
+        if (((a | b | c | d) & 0xC0u) != 0) [[unlikely]] return std::nullopt;
+        std::uint32_t v = (std::uint32_t{a} << 18) | (std::uint32_t{b} << 12) |
+                          (std::uint32_t{c} << 6) | std::uint32_t{d};
+        dst[0] = static_cast<std::uint8_t>(v >> 16);
+        dst[1] = static_cast<std::uint8_t>(v >> 8);
+        dst[2] = static_cast<std::uint8_t>(v);
+        src += 4;
+        dst += 3;
     }
-    const std::size_t rem = len - i;
     if (rem == 2) {
-        int a = val(input[i]), b = val(input[i + 1]);
-        if ((a | b) < 0 || (b & 0x0F) != 0) return std::nullopt;
-        std::uint32_t v = (static_cast<std::uint32_t>(a) << 18) | (static_cast<std::uint32_t>(b) << 12);
-        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+        std::uint8_t a = tbl[src[0]], b = tbl[src[1]];
+        if (((a | b) & 0xC0u) != 0 || (b & 0x0Fu) != 0) return std::nullopt;
+        std::uint32_t v = (std::uint32_t{a} << 18) | (std::uint32_t{b} << 12);
+        dst[0] = static_cast<std::uint8_t>(v >> 16);
     } else if (rem == 3) {
-        int a = val(input[i]), b = val(input[i + 1]), c = val(input[i + 2]);
-        if ((a | b | c) < 0 || (c & 0x03) != 0) return std::nullopt;
-        std::uint32_t v = (static_cast<std::uint32_t>(a) << 18) | (static_cast<std::uint32_t>(b) << 12) | (static_cast<std::uint32_t>(c) << 6);
-        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
-        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+        std::uint8_t a = tbl[src[0]], b = tbl[src[1]], c = tbl[src[2]];
+        if (((a | b | c) & 0xC0u) != 0 || (c & 0x03u) != 0) return std::nullopt;
+        std::uint32_t v = (std::uint32_t{a} << 18) | (std::uint32_t{b} << 12) | (std::uint32_t{c} << 6);
+        dst[0] = static_cast<std::uint8_t>(v >> 16);
+        dst[1] = static_cast<std::uint8_t>(v >> 8);
     }
     return out;
 }
@@ -921,76 +977,108 @@ namespace wire {
 
 class Writer {
 public:
-    Writer() { buf_.reserve(256); }
-    explicit Writer(std::size_t reserve_bytes) { buf_.reserve(reserve_bytes); }
+    static constexpr std::size_t InlineCap = 512;
 
-    // Single-buffer in-place AEDS framing (fuses V1 AedsFrameBufferWriter directly into wire::Writer):
-    // Reserves bytes [0..15] for the AEDS header so sealing requires zero extra allocation & zero memcpy.
+    Writer() noexcept = default;
+    explicit Writer(std::size_t reserve_bytes) {
+        if (reserve_bytes > InlineCap) {
+            heap_buf_.resize(reserve_bytes);
+            using_heap_ = true;
+        }
+    }
+
+    // Hybrid 512B L1-stack + heap AEDS framer:
+    // Small/medium AEDS frames (<=512B) write & seal completely in uninitialized L1 stack memory
+    // (zero 272B memset, zero intermediate heap alloc!), then allocate the exact final vector ONCE!
+    // Large frames (>512B) seamlessly spill to heap_buf_ and seal in-place with zero extra copy.
     [[nodiscard]] static Writer for_aeds_frame(std::size_t reserve_payload = 256) {
-        Writer w;
-        w.buf_.reserve(16 + reserve_payload);
-        w.buf_.resize(16, 0);
+        Writer w(16 + reserve_payload);
+        w.pos_ = 16;
         w.header_reserved_ = 16;
         return w;
     }
 
-    Writer& u8(std::uint8_t v) { buf_.push_back(v); return *this; }
+    inline std::uint8_t* raw_data() noexcept { return using_heap_ ? heap_buf_.data() : inline_buf_; }
+    inline const std::uint8_t* raw_data() const noexcept { return using_heap_ ? heap_buf_.data() : inline_buf_; }
+    inline std::size_t raw_cap() const noexcept { return using_heap_ ? heap_buf_.size() : InlineCap; }
+
+    inline void ensure(std::size_t extra) {
+        if (pos_ + extra > raw_cap()) [[unlikely]] {
+            grow(extra);
+        }
+    }
+
+    Writer& u8(std::uint8_t v) {
+        ensure(1);
+        raw_data()[pos_++] = v;
+        return *this;
+    }
     Writer& u16(std::uint16_t v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 2);
-        write_u16_le(buf_.data() + off, v);
+        ensure(2);
+        write_u16_le(raw_data() + pos_, v);
+        pos_ += 2;
         return *this;
     }
     Writer& i16(std::int16_t v) { return u16(static_cast<std::uint16_t>(v)); }
     Writer& u32(std::uint32_t v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 4);
-        write_u32_le(buf_.data() + off, v);
+        ensure(4);
+        write_u32_le(raw_data() + pos_, v);
+        pos_ += 4;
         return *this;
     }
     Writer& i32(std::int32_t v) { return u32(static_cast<std::uint32_t>(v)); }
     Writer& u64(std::uint64_t v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 8);
-        write_u64_le(buf_.data() + off, v);
+        ensure(8);
+        write_u64_le(raw_data() + pos_, v);
+        pos_ += 8;
         return *this;
     }
     Writer& i64(std::int64_t v) { return u64(static_cast<std::uint64_t>(v)); }
     Writer& boolean(bool v) { return u8(v ? 1 : 0); }
 
     Writer& uuid(const Uuid& v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 16);
-        std::memcpy(buf_.data() + off, v.bytes.data(), 16);
+        ensure(16);
+        std::memcpy(raw_data() + pos_, v.bytes.data(), 16);
+        pos_ += 16;
         return *this;
     }
 
-    Writer& text(std::string_view v, std::uint32_t limit) {
-        if (v.size() > limit) throw ProtocolError("AEDS text exceeds its byte limit");
-        if (!is_valid_utf8(v)) throw ProtocolError("Invalid AEDS UTF-8");
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 4 + v.size());
-        write_i32_le(buf_.data() + off, static_cast<std::int32_t>(v.size()));
-        if (!v.empty()) {
-            std::memcpy(buf_.data() + off + 4, v.data(), v.size());
+    inline Writer& text(std::string_view v, std::uint32_t limit) {
+        if (v.size() > limit) [[unlikely]] throw ProtocolError("AEDS text exceeds its byte limit");
+        if (!is_valid_utf8(v)) [[unlikely]] throw ProtocolError("Invalid AEDS UTF-8");
+        const std::size_t sz = v.size();
+        ensure(4 + sz);
+        std::uint8_t* dst = raw_data() + pos_;
+        write_i32_le(dst, static_cast<std::int32_t>(sz));
+        if (sz > 0) {
+            std::memcpy(dst + 4, v.data(), sz);
         }
+        pos_ += 4 + sz;
         return *this;
     }
 
     Writer& i32s(std::span<const std::int32_t> values, std::uint32_t limit) {
-        if (values.size() > limit) throw ProtocolError("AEDS collection exceeds its item limit");
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 4 + values.size() * 4);
-        write_i32_le(buf_.data() + off, static_cast<std::int32_t>(values.size()));
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            write_i32_le(buf_.data() + off + 4 + i * 4, values[i]);
+        if (values.size() > limit) [[unlikely]] throw ProtocolError("AEDS collection exceeds its item limit");
+        const std::size_t nbytes = values.size() * 4;
+        ensure(4 + nbytes);
+        std::uint8_t* dst = raw_data() + pos_;
+        write_i32_le(dst, static_cast<std::int32_t>(values.size()));
+        if (!values.empty()) {
+            if constexpr (std::endian::native == std::endian::little) {
+                std::memcpy(dst + 4, values.data(), nbytes);
+            } else {
+                for (std::size_t i = 0; i < values.size(); ++i) {
+                    write_i32_le(dst + 4 + i * 4, values[i]);
+                }
+            }
         }
+        pos_ += 4 + nbytes;
         return *this;
     }
 
     template <typename T, typename Fn>
     Writer& list(std::span<const T> values, std::uint32_t limit, Fn&& write_item) {
-        if (values.size() > limit) throw ProtocolError("AEDS collection exceeds its item limit");
+        if (values.size() > limit) [[unlikely]] throw ProtocolError("AEDS collection exceeds its item limit");
         i32(static_cast<std::int32_t>(values.size()));
         for (const auto& item : values) write_item(*this, item);
         return *this;
@@ -1005,32 +1093,61 @@ public:
 
     Writer& fixed_bytes(std::span<const std::uint8_t> data) {
         if (!data.empty()) {
-            const std::size_t off = buf_.size();
-            buf_.resize(off + data.size());
-            std::memcpy(buf_.data() + off, data.data(), data.size());
+            ensure(data.size());
+            std::memcpy(raw_data() + pos_, data.data(), data.size());
+            pos_ += data.size();
         }
         return *this;
     }
 
     Writer& bytes(std::span<const std::uint8_t> data) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 4 + data.size());
-        write_i32_le(buf_.data() + off, static_cast<std::int32_t>(data.size()));
+        ensure(4 + data.size());
+        std::uint8_t* dst = raw_data() + pos_;
+        write_i32_le(dst, static_cast<std::int32_t>(data.size()));
         if (!data.empty()) {
-            std::memcpy(buf_.data() + off + 4, data.data(), data.size());
+            std::memcpy(dst + 4, data.data(), data.size());
         }
+        pos_ += 4 + data.size();
         return *this;
     }
 
     [[nodiscard]] std::span<const std::uint8_t> written() const noexcept {
-        return std::span<const std::uint8_t>(buf_.data() + header_reserved_, buf_.size() - header_reserved_);
+        return std::span<const std::uint8_t>(raw_data() + header_reserved_, pos_ - header_reserved_);
+    }
+    [[nodiscard]] std::span<std::uint8_t> full_frame_span() noexcept {
+        return std::span<std::uint8_t>(raw_data(), pos_);
     }
     [[nodiscard]] std::size_t reserved_header() const noexcept { return header_reserved_; }
-    [[nodiscard]] std::vector<std::uint8_t> take_buffer() noexcept { return std::move(buf_); }
+    [[nodiscard]] std::vector<std::uint8_t> take_buffer() {
+        const std::size_t n = pos_;
+        pos_ = 0;
+        header_reserved_ = 0;
+        if (using_heap_) {
+            heap_buf_.resize(n);
+            using_heap_ = false;
+            return std::move(heap_buf_);
+        }
+        return std::vector<std::uint8_t>(inline_buf_, inline_buf_ + n);
+    }
 
 private:
-    std::vector<std::uint8_t> buf_;
+    [[gnu::noinline]] void grow(std::size_t extra) {
+        const std::size_t need = pos_ + extra;
+        if (!using_heap_) {
+            const std::size_t cap = std::max<std::size_t>(need, InlineCap * 2);
+            heap_buf_.resize(cap);
+            if (pos_ > 0) std::memcpy(heap_buf_.data(), inline_buf_, pos_);
+            using_heap_ = true;
+        } else {
+            heap_buf_.resize(std::max(need, heap_buf_.size() * 2));
+        }
+    }
+
+    std::vector<std::uint8_t> heap_buf_;
+    std::size_t pos_ = 0;
     std::size_t header_reserved_ = 0;
+    bool using_heap_ = false;
+    alignas(16) std::uint8_t inline_buf_[InlineCap];
 };
 
 class Reader {
