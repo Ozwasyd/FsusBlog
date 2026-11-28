@@ -1,3 +1,9 @@
+module;
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
 module fsus.zip;
 
 import std;
@@ -7,6 +13,7 @@ namespace fsus::zip {
 
 namespace {
 
+#if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRC32))
 consteval std::array<std::uint32_t, 8 * 256> build_crc32_slice8_table() noexcept {
     std::array<std::uint32_t, 8 * 256> tbl{};
     for (std::uint32_t i = 0; i < 256; ++i) {
@@ -24,6 +31,7 @@ consteval std::array<std::uint32_t, 8 * 256> build_crc32_slice8_table() noexcept
 }
 
 alignas(64) constexpr std::array<std::uint32_t, 8 * 256> Crc32Table = build_crc32_slice8_table();
+#endif
 
 class BitWriter {
 public:
@@ -214,11 +222,45 @@ constexpr std::array<std::uint8_t, 30> DistExtra = {
     7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 };
 
-void emit_fixed_lit(BitWriter& bw, std::uint16_t sym) {
-    if (sym <= 143) bw.write_huffman_rev(static_cast<std::uint16_t>(0x30 + sym), 8);
-    else if (sym <= 255) bw.write_huffman_rev(static_cast<std::uint16_t>(0x190 + (sym - 144)), 9);
-    else if (sym <= 279) bw.write_huffman_rev(static_cast<std::uint16_t>(sym - 256), 7);
-    else bw.write_huffman_rev(static_cast<std::uint16_t>(0xC0 + (sym - 280)), 8);
+consteval std::array<std::uint16_t, 288> build_fixed_lit_rev_codes() noexcept {
+    std::array<std::uint16_t, 288> t{};
+    auto rev_bits = [](std::uint16_t code, int len) consteval -> std::uint16_t {
+        std::uint16_t r = 0;
+        for (int i = 0; i < len; ++i) r = static_cast<std::uint16_t>((r << 1) | ((code >> i) & 1u));
+        return r;
+    };
+    for (int sym = 0; sym <= 143; ++sym) t[static_cast<std::size_t>(sym)] = rev_bits(static_cast<std::uint16_t>(0x30 + sym), 8);
+    for (int sym = 144; sym <= 255; ++sym) t[static_cast<std::size_t>(sym)] = rev_bits(static_cast<std::uint16_t>(0x190 + (sym - 144)), 9);
+    for (int sym = 256; sym <= 279; ++sym) t[static_cast<std::size_t>(sym)] = rev_bits(static_cast<std::uint16_t>(sym - 256), 7);
+    for (int sym = 280; sym <= 287; ++sym) t[static_cast<std::size_t>(sym)] = rev_bits(static_cast<std::uint16_t>(0xC0 + (sym - 280)), 8);
+    return t;
+}
+
+consteval std::array<std::uint8_t, 288> build_fixed_lit_lens() noexcept {
+    std::array<std::uint8_t, 288> t{};
+    for (int sym = 0; sym <= 143; ++sym) t[static_cast<std::size_t>(sym)] = 8;
+    for (int sym = 144; sym <= 255; ++sym) t[static_cast<std::size_t>(sym)] = 9;
+    for (int sym = 256; sym <= 279; ++sym) t[static_cast<std::size_t>(sym)] = 7;
+    for (int sym = 280; sym <= 287; ++sym) t[static_cast<std::size_t>(sym)] = 8;
+    return t;
+}
+
+consteval std::array<std::uint8_t, 32> build_fixed_dist_rev5() noexcept {
+    std::array<std::uint8_t, 32> t{};
+    for (int d = 0; d < 32; ++d) {
+        std::uint8_t r = 0;
+        for (int i = 0; i < 5; ++i) r = static_cast<std::uint8_t>((r << 1) | ((d >> i) & 1));
+        t[static_cast<std::size_t>(d)] = r;
+    }
+    return t;
+}
+
+inline constexpr auto FixedLitCodes = build_fixed_lit_rev_codes();
+inline constexpr auto FixedLitLens = build_fixed_lit_lens();
+inline constexpr auto FixedDistRev5 = build_fixed_dist_rev5();
+
+inline void emit_fixed_lit(BitWriter& bw, std::uint16_t sym) {
+    bw.write_bits(FixedLitCodes[sym], FixedLitLens[sym]);
 }
 
 void emit_fixed_match(BitWriter& bw, int length, int distance) {
@@ -235,7 +277,7 @@ void emit_fixed_match(BitWriter& bw, int length, int distance) {
     for (int i = 29; i >= 0; --i) {
         if (distance >= DistBase[static_cast<std::size_t>(i)]) { dcode = i; break; }
     }
-    bw.write_huffman_rev(static_cast<std::uint16_t>(dcode), 5);
+    bw.write_bits(FixedDistRev5[static_cast<std::size_t>(dcode)], 5);
     if (DistExtra[static_cast<std::size_t>(dcode)] > 0) {
         bw.write_bits(static_cast<std::uint32_t>(distance - DistBase[static_cast<std::size_t>(dcode)]),
                       DistExtra[static_cast<std::size_t>(dcode)]);
@@ -248,6 +290,27 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
     std::uint32_t c = ~seed;
     const std::uint8_t* p = data.data();
     std::size_t len = data.size();
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    while (len >= 8) {
+        c = __crc32d(c, read_u64_le(p));
+        p += 8;
+        len -= 8;
+    }
+    if (len >= 4) {
+        c = __crc32w(c, read_u32_le(p));
+        p += 4;
+        len -= 4;
+    }
+    if (len >= 2) {
+        c = __crc32h(c, read_u16_le(p));
+        p += 2;
+        len -= 2;
+    }
+    if (len >= 1) {
+        c = __crc32b(c, *p);
+    }
+    return ~c;
+#else
     while (len >= 8) {
         std::uint64_t block = read_u64_le(p) ^ static_cast<std::uint64_t>(c);
         c = Crc32Table[7 * 256 + (block & 0xFFu)]
@@ -265,6 +328,7 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
         c = (c >> 8) ^ Crc32Table[(c ^ p[i]) & 0xFFu];
     }
     return ~c;
+#endif
 }
 
 std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
@@ -309,6 +373,7 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
     }
 
     // Fast LZ77 32 KiB sliding-window hash-chain matcher + RFC 1951 Fixed Huffman block
+    bw.buffer().reserve(input.size() / 2 + 64);
     bw.write_bits(1u, 1); // BFINAL = 1
     bw.write_bits(1u, 2); // BTYPE = 01 (Fixed Huffman)
 
@@ -316,7 +381,8 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
     constexpr std::size_t HashSize = 1u << HashBits;
     std::vector<std::int32_t> head(HashSize, -1);
     std::vector<std::int32_t> prev(input.size(), -1);
-    const int max_chain = (level >= 6) ? 64 : 16;
+    const int max_chain = (level <= 1) ? 4 : ((level >= 6) ? 64 : 16);
+    const int lazy_skip_insert = (level <= 1) ? 16 : 258;
 
     auto hash3 = [&](std::size_t p) noexcept -> std::size_t {
         std::uint32_t v = (static_cast<std::uint32_t>(input[p]) << 16) |
@@ -325,33 +391,40 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
         return ((v * 2654435761u) >> (32 - HashBits)) & (HashSize - 1);
     };
 
+    const std::uint8_t* raw = input.data();
+    const std::size_t n = input.size();
     std::size_t pos = 0;
-    while (pos < input.size()) {
+    while (pos < n) {
         int best_len = 0;
         int best_dist = 0;
-        if (pos + 3 <= input.size()) {
+        if (pos + 3 <= n) {
             std::size_t h = hash3(pos);
             std::int32_t cur = head[h];
             prev[pos] = cur;
             head[h] = static_cast<std::int32_t>(pos);
 
             int chain = 0;
-            const int max_len = static_cast<int>(std::min<std::size_t>(258, input.size() - pos));
+            const int max_len = static_cast<int>(std::min<std::size_t>(258, n - pos));
             while (cur >= 0 && chain < max_chain) {
                 std::size_t dist = pos - static_cast<std::size_t>(cur);
                 if (dist > 32768) break;
-                if (input[static_cast<std::size_t>(cur) + static_cast<std::size_t>(best_len)] ==
-                    input[pos + static_cast<std::size_t>(best_len)]) {
+                const std::uint8_t* pcur = raw + static_cast<std::size_t>(cur);
+                const std::uint8_t* ppos = raw + pos;
+                if (pcur[best_len] == ppos[best_len]) {
                     int l = 0;
-                    while (l < max_len &&
-                           input[static_cast<std::size_t>(cur) + static_cast<std::size_t>(l)] ==
-                               input[pos + static_cast<std::size_t>(l)]) {
-                        ++l;
+                    while (l + 8 <= max_len) {
+                        std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+                        if (diff != 0) {
+                            l += std::countr_zero(diff) >> 3;
+                            break;
+                        }
+                        l += 8;
                     }
+                    while (l < max_len && pcur[l] == ppos[l]) ++l;
                     if (l >= 3 && l > best_len) {
                         best_len = l;
                         best_dist = static_cast<int>(dist);
-                        if (l == max_len) break;
+                        if (l == max_len || (level <= 1 && l >= 32)) break;
                     }
                 }
                 cur = prev[static_cast<std::size_t>(cur)];
@@ -360,16 +433,18 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
         }
         if (best_len >= 3) {
             emit_fixed_match(bw, best_len, best_dist);
-            for (int k = 1; k < best_len; ++k) {
-                if (pos + static_cast<std::size_t>(k) + 3 <= input.size()) {
-                    std::size_t hk = hash3(pos + static_cast<std::size_t>(k));
-                    prev[pos + static_cast<std::size_t>(k)] = head[hk];
-                    head[hk] = static_cast<std::int32_t>(pos + static_cast<std::size_t>(k));
+            if (best_len <= lazy_skip_insert) {
+                for (int k = 1; k < best_len; ++k) {
+                    if (pos + static_cast<std::size_t>(k) + 3 <= n) {
+                        std::size_t hk = hash3(pos + static_cast<std::size_t>(k));
+                        prev[pos + static_cast<std::size_t>(k)] = head[hk];
+                        head[hk] = static_cast<std::int32_t>(pos + static_cast<std::size_t>(k));
+                    }
                 }
             }
             pos += static_cast<std::size_t>(best_len);
         } else {
-            emit_fixed_lit(bw, input[pos]);
+            emit_fixed_lit(bw, raw[pos]);
             ++pos;
         }
     }
@@ -581,7 +656,7 @@ std::optional<std::vector<std::uint8_t>> gzip_decompress(
     return inflated;
 }
 
-std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries) {
+std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, int level) {
     struct CentralMeta {
         std::string path;
         std::uint16_t method = 0;
@@ -604,11 +679,11 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries) {
     for (const auto& e : entries) {
         std::vector<std::uint8_t> payload;
         std::uint16_t method = 0;
-        if (e.store_uncompressed || e.data.empty()) {
+        if (e.store_uncompressed || e.data.empty() || level <= 0) {
             payload = e.data;
             method = 0;
         } else {
-            payload = deflate_raw(e.data, 6);
+            payload = deflate_raw(e.data, level);
             if (payload.size() >= e.data.size()) {
                 payload = e.data;
                 method = 0;

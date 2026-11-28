@@ -29,7 +29,7 @@ struct ZipEntry {
     bool store_uncompressed = false;
 };
 
-[[nodiscard]] std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries);
+[[nodiscard]] std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, int level = 1);
 [[nodiscard]] std::optional<std::vector<ZipEntry>> read_zip_archive(
     std::span<const std::uint8_t> archive_bytes,
     std::size_t max_entries = 512,

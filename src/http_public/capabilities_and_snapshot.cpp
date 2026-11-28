@@ -4,6 +4,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.zip;
 import fsus.json;
 import fsus.markdown;
 import fsus.aeds;
@@ -91,6 +92,129 @@ struct ParsedOrigin {
 [[nodiscard]] std::vector<std::uint8_t> str_to_bytes(std::string_view s) {
     return std::vector<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()),
                                      reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
+}
+
+[[nodiscard]] std::vector<std::uint8_t> maybe_precompress_gzip(std::span<const std::uint8_t> raw) {
+    if (raw.size() < 1024 || raw.size() > 4 * 1024 * 1024) return {};
+    auto gz = zip::gzip_compress(raw, 1);
+    if (gz.size() + 64 < raw.size()) return gz;
+    return {};
+}
+
+[[nodiscard]] PrecompressedBlob make_precompressed(std::vector<std::uint8_t> raw) {
+    PrecompressedBlob b;
+    b.gzip = maybe_precompress_gzip(raw);
+    b.raw = std::move(raw);
+    return b;
+}
+
+[[nodiscard]] std::array<std::uint8_t, 32> compute_article_artifact_fingerprint(
+    const contracts::PublishedArticleRecord& a,
+    std::string_view site_title,
+    std::string_view base_url) noexcept {
+    crypto::Sha256 h;
+    auto feed_i32 = [&](std::int32_t v) { std::uint8_t b[4]; write_i32_le(b, v); h.update(b); };
+    auto feed_i64 = [&](std::int64_t v) { std::uint8_t b[8]; write_i64_le(b, v); h.update(b); };
+    auto feed_str = [&](std::string_view sv) { feed_i32(static_cast<std::int32_t>(sv.size())); if (!sv.empty()) h.update(sv); };
+    feed_i32(a.id);
+    feed_i64(a.revision);
+    feed_i32(a.revision_no);
+    feed_i64(a.published_generation);
+    feed_i32(a.publication_no);
+    feed_i32(a.views);
+    feed_i64(a.created_at_ms);
+    feed_i64(a.published_at_ms);
+    feed_i64(a.updated_at_ms);
+    feed_i32(a.category_id);
+    feed_str(a.category_name);
+    feed_str(a.title);
+    feed_str(a.summary);
+    feed_str(a.body_markdown);
+    feed_str(a.cover_url);
+    feed_str(site_title);
+    feed_str(base_url);
+    feed_i32(static_cast<std::int32_t>(a.tags.size()));
+    for (const auto& t : a.tags) { feed_i32(t.id); feed_str(t.name); }
+    feed_i32(a.rights.has_value() ? 1 : 0);
+    if (a.rights.has_value()) {
+        feed_i64(a.rights->snapshot_id);
+        feed_str(a.rights->license_type);
+        feed_str(a.rights->copyright_holder);
+        feed_str(a.rights->rights_statement);
+    }
+    return h.finalize();
+}
+
+[[nodiscard]] std::shared_ptr<PublishedArticleArtifact> render_article_artifact(
+    std::int64_t generation,
+    const contracts::PublishedArticleRecord& a,
+    const contracts::PublicSeoSettings& seo,
+    std::string_view base,
+    const std::array<std::uint8_t, 32>& fp) {
+    auto art = std::make_shared<PublishedArticleArtifact>();
+    art->fingerprint = fp;
+    art->detail_aeds = contracts::encode_article_detail_frame(generation, a);
+    art->detail_aeds_gzip = maybe_precompress_gzip(art->detail_aeds);
+
+    std::string body_html = a.body_html.empty() ? markdown::render_safe_html(a.body_markdown) : a.body_html;
+    std::string page_html = std::format(
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>{} - {}</title>"
+        "<meta name=\"description\" content=\"{}\">"
+        "<link rel=\"canonical\" href=\"{}/articles/{}\">"
+        "</head><body><main><article><h1>{}</h1><time datetime=\"{}\">{}</time>"
+        "<div class=\"article-body\">{}</div></article></main></body></html>",
+        xml_escape(a.title), xml_escape(seo.title),
+        xml_escape(a.summary), base, a.id,
+        xml_escape(a.title), format_rfc3339(a.published_at_ms), format_rfc3339(a.published_at_ms),
+        body_html);
+    art->page_html = str_to_bytes(page_html);
+    art->page_html_gzip = maybe_precompress_gzip(art->page_html);
+    return art;
+}
+
+[[nodiscard]] std::string make_preencoded_list_cursor(
+    const std::array<std::uint8_t, 32>& key,
+    std::int64_t generation,
+    std::string_view scope,
+    std::int32_t offset) {
+    std::vector<std::uint8_t> raw;
+    raw.resize(20 + scope.size());
+    write_u32_le(raw.data(), wire::layouts::ArticleListCursorMagic);
+    write_i32_le(raw.data() + 4, static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion));
+    write_i64_le(raw.data() + 8, generation);
+    write_i32_le(raw.data() + 16, offset);
+    if (!scope.empty()) std::memcpy(raw.data() + 20, scope.data(), scope.size());
+    auto mac = crypto::hmac_sha256(key, raw);
+    raw.insert(raw.end(), mac.begin(), mac.begin() + 16);
+    return base64url_encode(raw);
+}
+
+[[nodiscard]] std::shared_ptr<HotArticlesProjection> build_hot_projection_from_ptrs(
+    const std::shared_ptr<const PublicSnapshot>& snap,
+    std::span<const contracts::PublishedArticleRecord* const> ranked_ptrs) {
+    auto proj = std::make_shared<HotArticlesProjection>();
+    proj->generation = snap->generation;
+    proj->generation_header = snap->generation_header;
+    proj->bound_snapshot = snap;
+    const std::size_t max_sz = std::min<std::size_t>(wire::limits::PublicArticleHotMaxSize, ranked_ptrs.size());
+    proj->frames_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
+    proj->etags_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
+    for (std::size_t sz = 1; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
+        std::size_t take = std::min(sz, max_sz);
+        if (sz > max_sz && max_sz > 0) {
+            // Identical to max_sz slice — copy once
+            proj->frames_by_size[sz] = proj->frames_by_size[max_sz];
+            proj->etags_by_size[sz] = proj->etags_by_size[max_sz];
+            continue;
+        }
+        auto frame = contracts::encode_article_hot_frame_ptrs(snap->generation, ranked_ptrs.first(take));
+        auto dig = crypto::Sha256::hash(frame);
+        proj->etags_by_size[sz] = std::format("\"{}\"", to_lower_hex(dig));
+        proj->frames_by_size[sz] = make_precompressed(std::move(frame));
+    }
+    return proj;
 }
 
 [[nodiscard]] bool table_exists(pg::PgConnection& db, std::string_view relname) {
@@ -232,13 +356,234 @@ SiteCapabilities SiteCapabilities::from_environment() {
     return caps;
 }
 
+// =============================================================================
+// ColdArticleCache (96 MiB Cgroup-Adaptive LRU + SingleFlight + Max-4 Concurrent Renders)
+// =============================================================================
+ColdArticleCache::ColdArticleCache(std::size_t max_bytes)
+    : max_bytes_(std::max<std::size_t>(1024 * 1024, max_bytes)) {}
+
+std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
+    std::int32_t article_id,
+    const std::function<std::shared_ptr<const PublishedArticleArtifact>()>& render_fn) {
+    std::shared_ptr<InFlight> flight;
+    bool is_leader = false;
+    {
+        std::lock_guard lk(mu_);
+        if (auto it = index_.find(article_id); it != index_.end()) {
+            lru_.splice(lru_.begin(), lru_, it->second);
+            return it->second->art;
+        }
+        auto pit = pending_.find(article_id);
+        if (pit != pending_.end()) {
+            flight = pit->second;
+        } else {
+            flight = std::make_shared<InFlight>();
+            pending_.emplace(article_id, flight);
+            is_leader = true;
+        }
+    }
+
+    if (!is_leader) {
+        std::unique_lock flk(flight->mu);
+        flight->cv.wait(flk, [&]() { return flight->done; });
+        if (flight->err) std::rethrow_exception(flight->err);
+        return flight->art;
+    }
+
+    std::shared_ptr<const PublishedArticleArtifact> produced;
+    std::exception_ptr captured;
+    {
+        render_sem_.acquire();
+        struct SemGuard {
+            std::counting_semaphore<4>& s;
+            ~SemGuard() { s.release(); }
+        } guard{render_sem_};
+        try {
+            produced = render_fn();
+        } catch (...) {
+            captured = std::current_exception();
+        }
+    }
+
+    {
+        std::lock_guard lk(mu_);
+        pending_.erase(article_id);
+        if (produced) {
+            std::size_t item_bytes = produced->detail_aeds.size() + produced->detail_aeds_gzip.size() +
+                                     produced->page_html.size() + produced->page_html_gzip.size() + 128;
+            if (item_bytes <= max_bytes_ / 2 && index_.find(article_id) == index_.end()) {
+                while (current_bytes_ + item_bytes > max_bytes_ && !lru_.empty()) {
+                    auto& victim = lru_.back();
+                    current_bytes_ = (victim.bytes <= current_bytes_) ? (current_bytes_ - victim.bytes) : 0;
+                    index_.erase(victim.id);
+                    lru_.pop_back();
+                }
+                current_bytes_ += item_bytes;
+                lru_.push_front(LruItem{article_id, item_bytes, produced});
+                index_.emplace(article_id, lru_.begin());
+            }
+        }
+    }
+
+    {
+        std::lock_guard flk(flight->mu);
+        flight->art = produced;
+        flight->err = captured;
+        flight->done = true;
+    }
+    flight->cv.notify_all();
+    if (captured) std::rethrow_exception(captured);
+    return produced;
+}
+
+// =============================================================================
+// RelatedReadingLru (Bounded 256-Entry LRU Cache)
+// =============================================================================
+std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int32_t article_id) {
+    std::lock_guard lk(mu_);
+    auto it = index_.find(article_id);
+    if (it == index_.end()) return nullptr;
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return it->second->frame;
+}
+
+void RelatedReadingLru::put(std::int32_t article_id, std::shared_ptr<const std::vector<std::uint8_t>> frame) {
+    if (!frame) return;
+    std::lock_guard lk(mu_);
+    if (auto it = index_.find(article_id); it != index_.end()) {
+        it->second->frame = std::move(frame);
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return;
+    }
+    while (lru_.size() >= MaxEntries) {
+        index_.erase(lru_.back().id);
+        lru_.pop_back();
+    }
+    lru_.push_front(Entry{article_id, std::move(frame)});
+    index_.emplace(article_id, lru_.begin());
+}
+
+std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_artifact(std::int32_t article_id) const {
+    if (auto it = prewarmed_articles.find(article_id); it != prewarmed_articles.end()) {
+        return it->second;
+    }
+    auto idx_it = article_index_by_id.find(article_id);
+    if (idx_it == article_index_by_id.end()) return nullptr;
+    const auto& art_rec = articles[idx_it->second];
+
+    auto do_render = [&]() -> std::shared_ptr<const PublishedArticleArtifact> {
+        const std::string default_base = std::format("{}://{}", "http", "localhost");
+        std::string_view base = base_url.empty() ? std::string_view(default_base) : std::string_view(base_url);
+        auto fp = compute_article_artifact_fingerprint(art_rec, seo.title, base);
+        return render_article_artifact(generation, art_rec, seo, base, fp);
+    };
+
+    if (cold_article_cache) {
+        return cold_article_cache->get_or_render(article_id, do_render);
+    }
+    return do_render();
+}
+
 Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& lease)
     : caps_(caps), lease_(lease) {}
+
+std::shared_ptr<const PublicSnapshot> Publications::refresh_coalesced(pg::PgPool& pool) {
+    const std::uint64_t target = requested_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::unique_lock lk(coord_mu_);
+    while (built_epoch_.load(std::memory_order_acquire) < target) {
+        if (build_in_flight_) {
+            coord_cv_.wait(lk, [&]() {
+                return !build_in_flight_ || built_epoch_.load(std::memory_order_acquire) >= target;
+            });
+            continue;
+        }
+        build_in_flight_ = true;
+        std::uint64_t building_for = requested_epoch_.load(std::memory_order_acquire);
+        lk.unlock();
+
+        std::shared_ptr<const PublicSnapshot> result;
+        std::exception_ptr err;
+        try {
+            auto conn = pool.acquire(pg::DbClass::PublicRead);
+            result = rebuild_from_db(conn.get());
+        } catch (...) {
+            err = std::current_exception();
+        }
+
+        lk.lock();
+        build_in_flight_ = false;
+        if (!err) {
+            std::uint64_t cur = built_epoch_.load(std::memory_order_relaxed);
+            while (cur < building_for && !built_epoch_.compare_exchange_weak(cur, building_for, std::memory_order_release)) {}
+        }
+        coord_cv_.notify_all();
+        if (err) std::rethrow_exception(err);
+        if (built_epoch_.load(std::memory_order_acquire) >= target) {
+            return result;
+        }
+    }
+    return current();
+}
+
+void Publications::refresh_hot_articles_from_db(pg::PgConnection& db) {
+    auto snap = current();
+    if (!snap || !lease_.is_current()) return;
+
+    std::vector<const contracts::PublishedArticleRecord*> ranked;
+    ranked.reserve(wire::limits::PublicArticleHotMaxSize);
+
+    try {
+        if (table_exists(db, "article_read_total")) {
+            std::array<pg::PgParam, 1> p = {pg::PgParam::i32(static_cast<std::int32_t>(wire::limits::PublicArticleHotMaxSize))};
+            // Index-friendly CTE (V2 PublicHotArticles.ReadCurrent parity)
+            auto rows = db.query(
+                "WITH active AS NOT MATERIALIZED ("
+                "  SELECT a.id FROM public.article_publication ap JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted"
+                ") "
+                "SELECT art.article_id, art.views FROM public.article_read_total art "
+                "JOIN active act ON act.id = art.article_id "
+                "ORDER BY art.views DESC, art.article_id DESC LIMIT $1",
+                p);
+
+            std::vector<contracts::PublishedArticleRecord> overlay;
+            overlay.reserve(rows.row_count());
+            std::unordered_set<std::int32_t> seen;
+            for (const auto& r : rows.rows) {
+                std::int32_t aid = r[0].as_i32();
+                auto it = snap->article_index_by_id.find(aid);
+                if (it == snap->article_index_by_id.end()) continue;
+                seen.insert(aid);
+                contracts::PublishedArticleRecord copy;
+                copy.id = aid;
+                copy.views = r[1].as_i32();
+                copy.title = snap->articles[it->second].title;
+                overlay.push_back(std::move(copy));
+            }
+            for (std::uint32_t idx : snap->popular_article_order) {
+                if (overlay.size() >= wire::limits::PublicArticleHotMaxSize) break;
+                const auto& a = snap->articles[idx];
+                if (seen.insert(a.id).second) {
+                    contracts::PublishedArticleRecord copy;
+                    copy.id = a.id;
+                    copy.views = a.views;
+                    copy.title = a.title;
+                    overlay.push_back(std::move(copy));
+                }
+            }
+            for (const auto& rec : overlay) ranked.push_back(&rec);
+            if (raw_ptr_.load(std::memory_order_acquire) == snap.get()) {
+                store_hot_projection(build_hot_projection_from_ptrs(snap, ranked));
+            }
+            return;
+        }
+    } catch (...) {}
+}
 
 std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnection& db) {
     std::lock_guard rebuild_lk(rebuild_mu_);
     lease_.require_current();
 
+    auto prev_snap = current();
     auto snap = std::make_shared<PublicSnapshot>();
     snap->seo = caps_.baseline_seo;
     snap->compliance = caps_.baseline_compliance;
@@ -321,7 +666,8 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
         snap->generation_header = std::to_string(snap->generation);
 
         bool has_views_tbl = table_exists(db, "article_read_total");
-        bool has_pub_cover = table_exists(db, "article_publication_cover") && table_exists(db, "article_publication_media");
+        bool has_pub_media = table_exists(db, "article_publication_media");
+        bool has_pub_cover = table_exists(db, "article_publication_cover") && has_pub_media;
 
         std::string art_sql = std::format(
             "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
@@ -391,11 +737,33 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
             rights_by_article[rr[0].as_i32()] = std::move(rs);
         }
 
+        // Load Zero-DB PublishedMediaProjection (V2 parity) inside the same consistent RepeatableRead snapshot!
+        if (has_pub_media) {
+            auto mrows = db.query(
+                "SELECT apm.article_id, apm.publication_id, apm.content_hash, apm.format, apm.length "
+                "FROM public.article_publication_media apm "
+                "JOIN public.article_publication ap ON ap.article_id = apm.article_id AND ap.publication_id = apm.publication_id "
+                "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted");
+            snap->published_media.reserve(mrows.row_count());
+            for (const auto& mr : mrows.rows) {
+                auto dig = mr[2].as_bytes();
+                if (dig.size() != 32) continue;
+                PublishedMediaKey key{};
+                key.article_id = mr[0].as_i32();
+                key.publication_id = mr[1].as_i64();
+                std::memcpy(key.digest.data(), dig.data(), 32);
+                snap->published_media.emplace(key, PublishedMediaMeta{mr[3].as_i16(), static_cast<std::size_t>(mr[4].as_i32())});
+            }
+        }
+
         std::unordered_map<std::int32_t, std::int32_t> cat_counts;
         std::unordered_map<std::int32_t, std::int32_t> tag_counts_map;
 
         snap->articles.reserve(art_rows.row_count());
-        for (const auto& ar : art_rows.rows) {
+        snap->article_index_by_id.reserve(art_rows.row_count());
+
+        for (std::size_t row_i = 0; row_i < art_rows.row_count(); ++row_i) {
+            const auto& ar = art_rows[row_i];
             contracts::PublishedArticleRecord rec;
             rec.id = ar[0].as_i32();
             rec.revision = ar[1].as_i64();
@@ -426,32 +794,65 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
                     rec.summary = ext.body_text.substr(0, cut);
                 }
             }
-            rec.body_html = markdown::render_safe_html(rec.body_markdown);
             if (auto tit = tags_by_article.find(rec.id); tit != tags_by_article.end()) {
-                rec.tags = tit->second;
+                rec.tags = std::move(tit->second);
             }
             if (auto rit = rights_by_article.find(rec.id); rit != rights_by_article.end()) {
-                rec.rights = rit->second;
+                rec.rights = std::move(rit->second);
             }
-            if (rec.category_id > 0) ++cat_counts[rec.category_id];
-            for (const auto& tg : rec.tags) ++tag_counts_map[tg.id];
 
-            snap->article_index_by_id[rec.id] = snap->articles.size();
+            const auto pos_idx = static_cast<std::uint32_t>(snap->articles.size());
+            if (rec.category_id > 0) {
+                ++cat_counts[rec.category_id];
+                snap->articles_by_category[rec.category_id].push_back(pos_idx);
+                auto& rw = snap->related_cat_window[rec.category_id];
+                if (rw.size() < PublicSnapshot::kRelatedCandidateWindow) rw.push_back(pos_idx);
+            }
+            for (const auto& tg : rec.tags) {
+                ++tag_counts_map[tg.id];
+                snap->articles_by_tag[tg.id].push_back(pos_idx);
+                auto& rw = snap->related_tag_window[tg.id];
+                if (rw.size() < PublicSnapshot::kRelatedCandidateWindow) rw.push_back(pos_idx);
+            }
+
+            // Defer body_html rendering for cold articles (> 1200) and reuse from prev_snap when unchanged!
+            if (row_i < 20) {
+                // Top 20 needed for JSON feed content_html
+                if (prev_snap) {
+                    if (auto pit = prev_snap->article_index_by_id.find(rec.id);
+                        pit != prev_snap->article_index_by_id.end() &&
+                        prev_snap->articles[pit->second].revision == rec.revision &&
+                        !prev_snap->articles[pit->second].body_html.empty()) {
+                        rec.body_html = prev_snap->articles[pit->second].body_html;
+                    }
+                }
+                if (rec.body_html.empty()) rec.body_html = markdown::render_safe_html(rec.body_markdown);
+            }
+
+            snap->article_index_by_id[rec.id] = pos_idx;
             snap->articles.push_back(std::move(rec));
         }
 
         auto all_cats = db.query("SELECT id, name, COALESCE(description, '') FROM public.category ORDER BY id ASC");
+        snap->categories.reserve(all_cats.row_count());
         for (const auto& cr : all_cats.rows) {
             std::int32_t cid = cr[0].as_i32();
+            snap->category_index_by_id[cid] = snap->categories.size();
             snap->categories.push_back(contracts::CategoryItem{
                 cid, cr[1].as_str(), cr[2].as_str(), cat_counts[cid]
             });
         }
 
         auto all_tags = db.query("SELECT id, name, COALESCE(description, '') FROM public.tag ORDER BY id ASC");
+        snap->tags.reserve(all_tags.row_count());
+        snap->tag_counts.reserve(all_tags.row_count());
         for (const auto& tr : all_tags.rows) {
             std::int32_t tid = tr[0].as_i32();
-            snap->tags.push_back(contracts::TagItem{tid, tr[1].as_str(), tr[2].as_str()});
+            std::string tname = tr[1].as_str();
+            std::size_t idx = snap->tags.size();
+            snap->tag_index_by_id[tid] = idx;
+            snap->tag_index_by_name[tname] = idx;
+            snap->tags.push_back(contracts::TagItem{tid, std::move(tname), tr[2].as_str()});
             snap->tag_counts.push_back(tag_counts_map[tid]);
         }
 
@@ -460,37 +861,76 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
 
     const std::string default_base = std::format("{}://{}", "http", "localhost");
     const std::string base = snap->seo.base_url.empty() ? default_base : snap->seo.base_url;
+    snap->base_url = base;
 
-    for (const auto& a : snap->articles) {
-        snap->preencoded_article_detail_aeds[a.id] = contracts::encode_article_detail_frame(snap->generation, a);
-        std::string page_html = std::format(
-            "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>{} - {}</title>"
-            "<meta name=\"description\" content=\"{}\">"
-            "<link rel=\"canonical\" href=\"{}/articles/{}\">"
-            "</head><body><main><article><h1>{}</h1><time datetime=\"{}\">{}</time>"
-            "<div class=\"article-body\">{}</div></article></main></body></html>",
-            xml_escape(a.title), xml_escape(snap->seo.title),
-            xml_escape(a.summary), base, a.id,
-            xml_escape(a.title), format_rfc3339(a.published_at_ms), format_rfc3339(a.published_at_ms),
-            a.body_html);
-        snap->preencoded_article_html[a.id] = str_to_bytes(page_html);
+    // Cgroup-adaptive ColdArticleCache byte cap (min 8 MiB, max 96 MiB, <= 12.5% container RAM)
+    std::uint64_t avail_mem = sys::available_memory_bytes();
+    std::size_t cold_cap = static_cast<std::size_t>(
+        std::clamp<std::uint64_t>(avail_mem / 8ULL, 8ULL * 1024ULL * 1024ULL, 96ULL * 1024ULL * 1024ULL));
+    snap->cold_article_cache = std::make_unique<ColdArticleCache>(cold_cap);
+
+    // Tier-1 Prewarm: newest 1200 articles only, with O(1) cross-generation artifact reuse!
+    const std::size_t prewarm_n = std::min<std::size_t>(PublicSnapshot::kArticlePrewarmLimit, snap->articles.size());
+    snap->prewarmed_articles.reserve(prewarm_n);
+    for (std::size_t i = 0; i < prewarm_n; ++i) {
+        const auto& a = snap->articles[i];
+        auto fp = compute_article_artifact_fingerprint(a, snap->seo.title, base);
+        if (prev_snap) {
+            if (auto pit = prev_snap->prewarmed_articles.find(a.id);
+                pit != prev_snap->prewarmed_articles.end() && pit->second && pit->second->fingerprint == fp) {
+                snap->prewarmed_articles.emplace(a.id, pit->second);
+                continue;
+            }
+        }
+        snap->prewarmed_articles.emplace(a.id, render_article_artifact(snap->generation, a, snap->seo, base, fp));
     }
 
+    // Pre-sort popular article index order (zero PublishedArticleRecord copies!)
+    snap->popular_article_order.resize(snap->articles.size());
+    std::iota(snap->popular_article_order.begin(), snap->popular_article_order.end(), 0u);
+    std::sort(snap->popular_article_order.begin(), snap->popular_article_order.end(), [&](std::uint32_t ix, std::uint32_t iy) {
+        const auto& x = snap->articles[ix];
+        const auto& y = snap->articles[iy];
+        if (x.views != y.views) return x.views > y.views;
+        return x.id > y.id;
+    });
+
+    // Pre-encode hottest 3 listing pages (Home10, Home20, Archive10 — V2 PublicListProjection parity!)
+    auto preencode_list_page = [&](std::string_view scope_tag, std::size_t sz) -> PrecompressedBlob {
+        std::size_t take = std::min(sz, snap->articles.size());
+        std::vector<const contracts::PublishedArticleRecord*> ptrs;
+        ptrs.reserve(take);
+        for (std::size_t i = 0; i < take; ++i) ptrs.push_back(&snap->articles[i]);
+        std::string next_cur;
+        if (take < snap->articles.size()) {
+            std::string full_scope = std::format("{}|latest||0|0", scope_tag);
+            next_cur = make_preencoded_list_cursor(cursor_key_, snap->generation, full_scope, static_cast<std::int32_t>(take));
+        }
+        return make_precompressed(contracts::encode_article_list_frame_ptrs(
+            snap->generation, static_cast<std::int32_t>(snap->articles.size()), ptrs, next_cur));
+    };
+    snap->preencoded_home_10 = preencode_list_page("home", 10);
+    snap->preencoded_home_20 = preencode_list_page("home", 20);
+    snap->preencoded_archive_10 = preencode_list_page("archive", 10);
+
     snap->preencoded_categories_aeds = contracts::encode_category_list_frame(snap->generation, snap->categories);
+    snap->preencoded_categories_gzip = maybe_precompress_gzip(snap->preencoded_categories_aeds);
     snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
+    snap->preencoded_tags_gzip = maybe_precompress_gzip(snap->preencoded_tags_aeds);
     snap->preencoded_seo_aeds = contracts::encode_seo_config_frame(snap->seo);
     snap->preencoded_compliance_aeds = contracts::encode_compliance_config_frame(snap->compliance);
 
+    // Pre-encode ALL Hot Articles slices (1..PublicArticleHotMaxSize) + SHA-256 ETags + Gzip
+    std::shared_ptr<HotArticlesProjection> hot_proj;
     {
-        std::vector<contracts::PublishedArticleRecord> sorted_hot = snap->articles;
-        std::sort(sorted_hot.begin(), sorted_hot.end(), [](const auto& x, const auto& y) {
-            if (x.views != y.views) return x.views > y.views;
-            return x.id > y.id;
-        });
-        if (sorted_hot.size() > 10) sorted_hot.resize(10);
-        snap->preencoded_hot_top10_aeds = contracts::encode_article_hot_frame(snap->generation, sorted_hot);
+        const std::size_t hot_n = std::min<std::size_t>(wire::limits::PublicArticleHotMaxSize, snap->popular_article_order.size());
+        std::vector<const contracts::PublishedArticleRecord*> hot_ptrs;
+        hot_ptrs.reserve(hot_n);
+        for (std::size_t i = 0; i < hot_n; ++i) hot_ptrs.push_back(&snap->articles[snap->popular_article_order[i]]);
+        hot_proj = build_hot_projection_from_ptrs(snap, hot_ptrs);
+        if (wire::limits::PublicArticleHotMaxSize >= 10) {
+            snap->preencoded_hot_top10_aeds = hot_proj->frames_by_size[10].raw;
+        }
     }
 
     static constexpr std::array<std::string_view, 5> kKnownSlugs = {"about", "friends", "links", "privacy", "terms"};
@@ -530,7 +970,8 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
                 xml_escape(base), a.id, format_rfc2822(a.published_at_ms), xml_escape(a.summary));
         }
         rss += "</channel></rss>\n";
-        snap->preencoded_rss_xml = str_to_bytes(rss);
+        snap->preencoded_rss = make_precompressed(str_to_bytes(rss));
+        snap->preencoded_rss_xml = snap->preencoded_rss.raw;
     }
 
     {
@@ -550,7 +991,8 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
                 xml_escape(base), a.id, format_rfc3339(a.updated_at_ms), xml_escape(a.summary));
         }
         atom += "</feed>\n";
-        snap->preencoded_atom_xml = str_to_bytes(atom);
+        snap->preencoded_atom = make_precompressed(str_to_bytes(atom));
+        snap->preencoded_atom_xml = snap->preencoded_atom.raw;
     }
 
     {
@@ -573,21 +1015,25 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
         feed.emplace_back("feed_url", base + "/feed.json");
         feed.emplace_back("description", snap->seo.description);
         feed.emplace_back("items", std::move(items));
-        snap->preencoded_feed_json = str_to_bytes(json::stringify(json::Value(std::move(feed))));
+        snap->preencoded_feed_json_blob = make_precompressed(str_to_bytes(json::stringify(json::Value(std::move(feed)))));
+        snap->preencoded_feed_json = snap->preencoded_feed_json_blob.raw;
     }
 
     {
         const std::string sm_ns = std::format("{}://{}", "http", "www.sitemaps.org/schemas/sitemap/0.9");
-        std::string sm = std::format(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-            "<urlset xmlns=\"{}\">", sm_ns);
-        sm += std::format("<url><loc>{}/</loc></url>", xml_escape(base));
+        std::string sm;
+        sm.reserve(256 + snap->articles.size() * 96);
+        sm += std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"{}\">", sm_ns);
+        std::string esc_base = xml_escape(base);
+        sm += "<url><loc>"; sm += esc_base; sm += "/</loc></url>";
         for (const auto& a : snap->articles) {
-            sm += std::format("<url><loc>{}/articles/{}</loc><lastmod>{}</lastmod></url>",
-                              xml_escape(base), a.id, format_rfc3339(a.updated_at_ms));
+            sm += "<url><loc>"; sm += esc_base; sm += "/articles/";
+            sm += std::to_string(a.id);
+            sm += "</loc><lastmod>"; sm += format_rfc3339(a.updated_at_ms); sm += "</lastmod></url>";
         }
         sm += "</urlset>\n";
-        snap->preencoded_sitemap_xml = str_to_bytes(sm);
+        snap->preencoded_sitemap = make_precompressed(str_to_bytes(sm));
+        snap->preencoded_sitemap_xml = snap->preencoded_sitemap.raw;
     }
 
     snap->preencoded_robots_txt = str_to_bytes(std::format(
@@ -613,11 +1059,19 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
         "<link rel=\"alternate\" type=\"application/atom+xml\" href=\"/atom.xml\">"
         "</head><body><div id=\"app\"><h1>{}</h1></div></body></html>",
         xml_escape(snap->seo.title), xml_escape(snap->seo.description), xml_escape(snap->seo.title)));
+    snap->preencoded_index_shell_gzip = maybe_precompress_gzip(snap->preencoded_index_shell_html);
 
-    snap->search_engine.build(snap->generation, snap->articles, caps_.local_search_corpus, caps_.wide_search_corpus);
+    // LSM Incremental Search Build (reuses unchanged docs/segments/FSPK shards + generates FSPT delta + 32 MiB disk spool)
+    snap->search_engine.build_incremental(
+        snap->generation,
+        snap->articles,
+        prev_snap ? &prev_snap->search_engine : nullptr,
+        caps_.local_search_corpus,
+        caps_.wide_search_corpus);
 
     lease_.require_current();
     store_snapshot(snap);
+    store_hot_projection(std::move(hot_proj));
     return snap;
 }
 
@@ -634,15 +1088,23 @@ void InboxStreamHub::unregister_reader_socket(Uuid user_uuid, const std::shared_
         auto sp = w.lock();
         return !sp || sp == ws;
     });
-    if (it->second.empty()) reader_sockets_.erase(it);
+    if (it->second.empty()) {
+        reader_sockets_.erase(it);
+        reader_last_wake_ns_.erase(user_uuid);
+    }
 }
 
 void InboxStreamHub::notify_reader(Uuid user_uuid, std::span<const std::uint8_t> wake_frame) {
+    constexpr std::int64_t kCoalesceNs = 250'000'000LL; // V2 250ms burst coalescing
     std::vector<std::shared_ptr<http::WebSocketConnection>> targets;
     {
         std::lock_guard lk(mu_);
         auto it = reader_sockets_.find(user_uuid);
         if (it == reader_sockets_.end()) return;
+        std::int64_t now_ns = monotonic_ns();
+        auto& last_ns = reader_last_wake_ns_[user_uuid];
+        if (last_ns != 0 && (now_ns - last_ns) < kCoalesceNs) return;
+        last_ns = now_ns;
         for (auto wit = it->second.begin(); wit != it->second.end();) {
             if (auto sp = wit->lock(); sp && sp->is_open()) {
                 targets.push_back(std::move(sp));
@@ -652,7 +1114,10 @@ void InboxStreamHub::notify_reader(Uuid user_uuid, std::span<const std::uint8_t>
             }
         }
     }
-    for (const auto& t : targets) (void)t->send_binary(wake_frame);
+    if (targets.empty()) return;
+    // Zero-copy shared pre-framed RFC 6455 fanout (1 frame allocation across all subscribers!)
+    auto shared = http::WebSocketConnection::encode_binary_frame(wake_frame);
+    for (const auto& t : targets) (void)t->send_preframed(shared);
 }
 
 void InboxStreamHub::register_admin_socket(std::shared_ptr<http::WebSocketConnection> ws) {
@@ -669,9 +1134,13 @@ void InboxStreamHub::unregister_admin_socket(const std::shared_ptr<http::WebSock
 }
 
 void InboxStreamHub::notify_admins(std::span<const std::uint8_t> wake_frame) {
+    constexpr std::int64_t kCoalesceNs = 250'000'000LL;
     std::vector<std::shared_ptr<http::WebSocketConnection>> targets;
     {
         std::lock_guard lk(mu_);
+        std::int64_t now_ns = monotonic_ns();
+        if (admin_last_wake_ns_ != 0 && (now_ns - admin_last_wake_ns_) < kCoalesceNs) return;
+        admin_last_wake_ns_ = now_ns;
         for (auto wit = admin_sockets_.begin(); wit != admin_sockets_.end();) {
             if (auto sp = wit->lock(); sp && sp->is_open()) {
                 targets.push_back(std::move(sp));
@@ -681,7 +1150,143 @@ void InboxStreamHub::notify_admins(std::span<const std::uint8_t> wake_frame) {
             }
         }
     }
-    for (const auto& t : targets) (void)t->send_binary(wake_frame);
+    if (targets.empty()) return;
+    auto shared = http::WebSocketConnection::encode_binary_frame(wake_frame);
+    for (const auto& t : targets) (void)t->send_preframed(shared);
+}
+
+// =============================================================================
+// SessionProjection (16-Shard Bounded LRU + Negative Cache + Explicit Revocation)
+// =============================================================================
+SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::uint8_t, 32>& digest, bool is_admin) const {
+    Key k{digest, is_admin};
+    auto& sh = shards_[KeyHash{}(k) & (NumShards - 1)];
+    const std::int64_t now_ms = unix_ms_now();
+    std::lock_guard lk(sh.mu);
+    auto it = sh.index.find(k);
+    if (it == sh.index.end()) return LookupResult{false, std::nullopt};
+    if (now_ms >= it->second->cache_until_ms ||
+        (it->second->actor.has_value() && now_ms >= it->second->actor->expires_at_ms)) {
+        sh.lru.erase(it->second);
+        sh.index.erase(it);
+        return LookupResult{false, std::nullopt};
+    }
+    sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+    return LookupResult{true, it->second->actor};
+}
+
+void SessionProjection::store_positive(const std::array<std::uint8_t, 32>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms) {
+    Key k{digest, actor.is_admin};
+    auto& sh = shards_[KeyHash{}(k) & (NumShards - 1)];
+    const std::int64_t until = std::min(actor.expires_at_ms, unix_ms_now() + ttl_ms);
+    std::lock_guard lk(sh.mu);
+    if (auto it = sh.index.find(k); it != sh.index.end()) {
+        it->second->actor = actor;
+        it->second->cache_until_ms = until;
+        sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+        return;
+    }
+    while (sh.lru.size() >= MaxEntriesPerShard) {
+        sh.index.erase(sh.lru.back().key);
+        sh.lru.pop_back();
+    }
+    sh.lru.push_front(Entry{k, actor, until});
+    sh.index.emplace(k, sh.lru.begin());
+}
+
+void SessionProjection::store_negative(const std::array<std::uint8_t, 32>& digest, bool is_admin, std::int64_t ttl_ms) {
+    Key k{digest, is_admin};
+    auto& sh = shards_[KeyHash{}(k) & (NumShards - 1)];
+    const std::int64_t until = unix_ms_now() + ttl_ms;
+    std::lock_guard lk(sh.mu);
+    if (auto it = sh.index.find(k); it != sh.index.end()) {
+        it->second->actor.reset();
+        it->second->cache_until_ms = until;
+        sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+        return;
+    }
+    while (sh.lru.size() >= MaxEntriesPerShard) {
+        sh.index.erase(sh.lru.back().key);
+        sh.lru.pop_back();
+    }
+    sh.lru.push_front(Entry{k, std::nullopt, until});
+    sh.index.emplace(k, sh.lru.begin());
+}
+
+void SessionProjection::invalidate_digest(const std::array<std::uint8_t, 32>& digest) {
+    for (bool adm : {false, true}) {
+        Key k{digest, adm};
+        auto& sh = shards_[KeyHash{}(k) & (NumShards - 1)];
+        std::lock_guard lk(sh.mu);
+        if (auto it = sh.index.find(k); it != sh.index.end()) {
+            sh.lru.erase(it->second);
+            sh.index.erase(it);
+        }
+    }
+}
+
+void SessionProjection::invalidate_actor(const Uuid& actor_uuid, bool is_admin) {
+    for (auto& sh : shards_) {
+        std::lock_guard lk(sh.mu);
+        for (auto it = sh.lru.begin(); it != sh.lru.end();) {
+            if (it->key.is_admin == is_admin && it->actor.has_value() && it->actor->uuid == actor_uuid) {
+                sh.index.erase(it->key);
+                it = sh.lru.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
+// =============================================================================
+// SiteTrafficAggregator (10-Second In-Memory Aggregation + Single unnest Upsert)
+// =============================================================================
+void SiteTrafficAggregator::record_hit(std::string_view region) {
+    auto now = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
+    std::string day_str = std::format("{:%Y-%m-%d}", std::chrono::sys_days{now});
+    std::string reg = region.empty() ? "unknown" : std::string(region);
+    std::string key = day_str + "|" + reg;
+    std::lock_guard lk(mu_);
+    if (auto it = pending_.find(key); it != pending_.end()) {
+        ++it->second;
+    } else if (pending_.size() < PendingLimit) {
+        pending_.emplace(std::move(key), 1);
+    }
+}
+
+std::size_t SiteTrafficAggregator::flush_to_db(pg::PgConnection& db) {
+    std::unordered_map<std::string, std::int64_t> batch;
+    {
+        std::lock_guard lk(mu_);
+        if (pending_.empty()) return 0;
+        batch.swap(pending_);
+    }
+    std::vector<std::string> days;
+    std::vector<std::string> regions;
+    std::vector<std::int64_t> counts;
+    days.reserve(batch.size());
+    regions.reserve(batch.size());
+    counts.reserve(batch.size());
+    for (const auto& [k, v] : batch) {
+        auto sep = k.find('|');
+        if (sep == std::string::npos || v <= 0) continue;
+        days.push_back(k.substr(0, sep));
+        regions.push_back(k.substr(sep + 1));
+        counts.push_back(v);
+    }
+    if (days.empty()) return 0;
+    std::array<pg::PgParam, 3> p = {
+        pg::PgParam::date_array(days),
+        pg::PgParam::text_array(regions),
+        pg::PgParam::i64_array(counts),
+    };
+    db.execute(
+        "INSERT INTO public.site_traffic_daily (day, region, views) "
+        "SELECT d, r, v FROM unnest($1::date[], $2::text[], $3::bigint[]) AS t(d, r, v) "
+        "ON CONFLICT (day, region) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
+        p);
+    return days.size();
 }
 
 std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
@@ -699,6 +1304,11 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
         digest = crypto::Sha256::hash(*tok);
     }
 
+    if (session_cache) {
+        auto cached = session_cache->lookup(digest, false);
+        if (cached.hit) return cached.actor;
+    }
+
     std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(digest)};
     auto rows = db.query(
         "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at "
@@ -708,7 +1318,10 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
         "WHERE s.digest = $1 AND u.enabled AND s.generation = u.generation "
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
         p);
-    if (rows.empty()) return std::nullopt;
+    if (rows.empty()) {
+        if (session_cache) session_cache->store_negative(digest, false, 2000);
+        return std::nullopt;
+    }
 
     AuthenticatedActor actor;
     actor.uuid = rows[0][0].as_uuid();
@@ -720,6 +1333,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     actor.is_admin = false;
     actor.token_sha256 = digest;
     actor.session_id_hex = to_lower_hex(digest);
+    if (session_cache) session_cache->store_positive(digest, actor, 15000);
     return actor;
 }
 
@@ -759,6 +1373,18 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
         digest = crypto::Sha256::hash(*tok);
     }
 
+    // High-privilege step-up/permission mutations always verify live against DB (fail-closed invariant);
+    // standard admin reads hit bounded 5s projection with immediate explicit invalidation on sign-out/revoke.
+    if (!require_permission_header && session_cache) {
+        auto cached = session_cache->lookup(digest, true);
+        if (cached.hit) {
+            if (!cached.actor.has_value()) {
+                throw BusinessError(Rejection::Unauthorized, "Administrator session invalid or expired.");
+            }
+            return *cached.actor;
+        }
+    }
+
     std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(digest)};
     auto rows = db.query(
         "SELECT ap.id, ap.handle, ap.generation, s.expires_at "
@@ -768,6 +1394,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
         p);
     if (rows.empty()) {
+        if (session_cache) session_cache->store_negative(digest, true, 2000);
         throw BusinessError(Rejection::Unauthorized, "Administrator session invalid or expired.");
     }
 
@@ -780,6 +1407,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     actor.is_admin = true;
     actor.token_sha256 = digest;
     actor.session_id_hex = to_lower_hex(digest);
+    if (session_cache) session_cache->store_positive(digest, actor, 5000);
     return actor;
 }
 

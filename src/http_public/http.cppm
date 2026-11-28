@@ -69,11 +69,16 @@ public:
 
     std::shared_ptr<const void> lifetime_guard;
     std::span<const std::uint8_t> shared_body{};
+    std::span<const std::uint8_t> precompressed_gzip_body{};
     std::vector<std::uint8_t> owned_body;
+    bool allow_dynamic_gzip = false;
 
     int sendfile_fd = -1;
     std::uint64_t sendfile_offset = 0;
     std::size_t sendfile_length = 0;
+    std::size_t sendfile_burst_bytes = 0;
+    std::size_t sendfile_pace_bytes_per_sec = 0;
+    std::function<bool()> sendfile_still_valid;
 
     void set_header(std::string_view name, std::string_view value);
     void remove_header(std::string_view name);
@@ -83,10 +88,12 @@ public:
 
     static Response aeds_owned(std::vector<std::uint8_t> frame, int status_code = 200);
     static Response aeds_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> frame, int status_code = 200);
+    static Response aeds_shared_gz(std::shared_ptr<const void> guard, std::span<const std::uint8_t> frame, std::span<const std::uint8_t> gzip_frame, int status_code = 200);
     static Response aeds_empty_success();
     static Response aeds_error(int status_code, std::string_view message, std::string_view details, std::string_view trace_id);
     static Response text(std::string body_text, int status_code = 200, std::string_view media_type = "text/plain; charset=utf-8");
     static Response html_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, int status_code = 200);
+    static Response html_shared_gz(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, std::span<const std::uint8_t> gzip_html, int status_code = 200);
     static Response bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code = 200);
 };
 
@@ -95,8 +102,12 @@ public:
     virtual ~WebSocketConnection() = default;
     virtual bool send_binary(std::span<const std::uint8_t> payload) = 0;
     virtual bool send_text(std::string_view payload) = 0;
+    // Zero-copy shared pre-framed RFC 6455 fanout (fuses V1 SharedNotificationStreamFrame)
+    virtual bool send_preframed(std::shared_ptr<const std::vector<std::uint8_t>> shared_frame) = 0;
     virtual void close(std::uint16_t code = 1000, std::string_view reason = {}) = 0;
     [[nodiscard]] virtual bool is_open() const noexcept = 0;
+
+    [[nodiscard]] static std::shared_ptr<const std::vector<std::uint8_t>> encode_binary_frame(std::span<const std::uint8_t> payload);
 };
 
 struct WebSocketHandler {
@@ -152,6 +163,9 @@ struct RouteMetadata {
     RatePolicy rate_policy = RatePolicy::None;
     bool admin_only_origin = false;
     bool private_media_hide_errors = false;
+    // Pure in-memory zero-DB snapshot routes execute inline on the kqueue/epoll reactor (zero thread-hop);
+    // all DB/disk/mutation/export routes execute on the dedicated bounded Work Thread Pool.
+    bool nonblocking_fast_path = false;
 };
 
 using RouteHandler = std::function<Response(const Request&)>;
@@ -174,13 +188,23 @@ public:
     };
 
     [[nodiscard]] MatchResult match(Method method, std::string_view path, std::vector<std::pair<std::string, std::string>>& out_params) const;
+    [[nodiscard]] bool is_nonblocking_fast_path(Method method, std::string_view path) const noexcept;
     [[nodiscard]] const WebSocketHandler* match_websocket(std::string_view path, bool& out_admin_only) const noexcept;
 
 private:
     struct Node;
+    struct CompiledWsRoute;
     std::unique_ptr<Node> root_;
-    std::vector<std::tuple<std::string, WebSocketHandler, bool>> ws_routes_;
+    std::vector<CompiledWsRoute> ws_routes_;
     RouteHandler fallback_;
+};
+
+struct HttpServerStats {
+    std::uint64_t requests_total = 0;
+    std::uint64_t fast_path_inline_total = 0;
+    std::uint64_t worker_pool_total = 0;
+    std::uint64_t gzip_responses_total = 0;
+    std::uint64_t rate_limited_total = 0;
 };
 
 struct RequestPipelineConfig {
@@ -197,6 +221,7 @@ struct RequestPipelineConfig {
     int query_permits = 256;
     int command_permits = 64;
     int pdf_permits = 2;
+    std::size_t work_threads = 0;
     std::function<void(const Request&, int status)> observe_traffic;
 };
 
@@ -211,6 +236,7 @@ public:
     void stop() noexcept;
 
     [[nodiscard]] Response dispatch_through_pipeline(Request& req);
+    [[nodiscard]] HttpServerStats stats() const noexcept;
 
 private:
     struct Impl;

@@ -664,7 +664,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         });
 
         if (mutated) {
-            (void)runtime.publications.rebuild_from_db(conn.get());
+            {
+                auto release_conn = std::move(conn);
+            }
+            (void)runtime.publications.refresh_coalesced(runtime.pool);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(result));
         resp.set_no_store();
@@ -675,7 +678,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cmd = wire::Aeds::decode_record<wire::ArticleCommand>(
             req.require_aeds_body(wire::limits::MaxCommandFrameBytes),
             wire::limits::MaxCommandFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft result{};
 
@@ -731,7 +734,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             result = wire::Draft{cmd.id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), false};
         });
 
-        (void)runtime.publications.rebuild_from_db(conn.get());
+        {
+            auto release_conn = std::move(conn);
+        }
+        (void)runtime.publications.refresh_coalesced(runtime.pool);
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(result));
         resp.set_no_store();
         return resp;
@@ -741,7 +747,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cmd = wire::Aeds::decode_record<wire::ArticleCommand>(
             req.require_aeds_body(wire::limits::MaxCommandFrameBytes),
             wire::limits::MaxCommandFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -776,7 +782,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             db.execute("DELETE FROM public.article_publication WHERE article_id = $1", dp);
         });
 
-        (void)runtime.publications.rebuild_from_db(conn.get());
+        {
+            auto release_conn = std::move(conn);
+        }
+        (void)runtime.publications.refresh_coalesced(runtime.pool);
         return http::Response::aeds_empty_success();
     }, {RatePolicy::Command});
 
@@ -855,7 +864,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cmd = wire::Aeds::decode_record<wire::TaxonomyAssignment>(
             req.require_aeds_body(wire::limits::TaxonomyAssignmentFrameBytes),
             wire::limits::TaxonomyAssignmentFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::DraftTaxonomy out{};
 
@@ -892,12 +901,16 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 db.execute(
                     "INSERT INTO public.article_revision_category (article_id, revision, category_id) VALUES ($1, $2, $3)", cp);
             }
-            for (std::int32_t tid : cmd.tag_ids) {
+            if (!cmd.tag_ids.empty()) {
                 std::array<pg::PgParam, 3> tp = {
-                    pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev), pg::PgParam::i32(tid),
+                    pg::PgParam::i32(cmd.id),
+                    pg::PgParam::i64(next_rev),
+                    pg::PgParam::i32_array(cmd.tag_ids),
                 };
                 db.execute(
-                    "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) VALUES ($1, $2, $3)", tp);
+                    "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
+                    "SELECT $1, $2, tid FROM unnest($3::int4[]) AS tid ON CONFLICT DO NOTHING",
+                    tp);
             }
             db.execute(
                 "UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1", del_p);
@@ -1403,7 +1416,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cursor_q = req.query_bounded("cursor", 19);
         std::optional<std::int64_t> cursor_id = cursor_q ? parse_i64_strict(*cursor_q) : std::nullopt;
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+        pg::PgTransaction tx(conn.get(), pg::IsolationLevel::RepeatableRead, true);
+        conn.get().execute("SET LOCAL statement_timeout = '2s'");
+
         pg::PgResult root_rows;
         if (cursor_id) {
             std::array<pg::PgParam, 2> p = {pg::PgParam::i32(article_id), pg::PgParam::i64(*cursor_id)};
@@ -1428,6 +1444,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         std::optional<std::int64_t> next_cursor;
         std::vector<contracts::CommentRootWireView> roots;
         roots.reserve(cnt);
+        std::vector<std::int64_t> root_ids;
+        root_ids.reserve(cnt);
+        std::unordered_map<std::int64_t, std::size_t> root_pos;
+        root_pos.reserve(cnt * 2 + 1);
 
         for (std::size_t i = 0; i < cnt; ++i) {
             const auto& r = root_rows[i];
@@ -1443,22 +1463,41 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             rv.node.author.scope_label = r[6].as_str();
             rv.node.created_at_ms = r[7].as_unix_ms();
             rv.node.is_edited = r[8].as_bool();
+            if (has_more && i + 1 == cnt) next_cursor = rv.node.id;
+            root_pos.emplace(rv.node.id, i);
+            root_ids.push_back(rv.node.id);
+            roots.push_back(std::move(rv));
+        }
 
-            std::array<pg::PgParam, 2> cp = {pg::PgParam::i32(article_id), pg::PgParam::i64(rv.node.id)};
+        // Single batched window-function query for all up to 20 roots (eliminates N+1!)
+        if (!root_ids.empty()) {
+            std::array<pg::PgParam, 2> cp = {pg::PgParam::i32(article_id), pg::PgParam::i64_array(root_ids)};
             auto crows = conn.get().query(
-                "SELECT id, parent_id, reply_to_id, depth, deleted, body, author_mode, display_name, "
+                "SELECT parent_id, id, reply_to_id, depth, deleted, body, author_mode, display_name, "
                 "display_language, COALESCE(scope_label, ''), created_at, edited_at IS NOT NULL "
-                "FROM public.comment WHERE article_id = $1 AND parent_id = $2 AND moderation_status = 1 "
-                "ORDER BY id ASC LIMIT 4",
+                "FROM ("
+                "  SELECT parent_id, id, reply_to_id, depth, deleted, body, author_mode, display_name, "
+                "         display_language, scope_label, created_at, edited_at, "
+                "         ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY id ASC) AS rn "
+                "  FROM public.comment "
+                "  WHERE article_id = $1 AND parent_id = ANY($2::bigint[]) AND moderation_status = 1"
+                ") sub "
+                "WHERE rn <= 4 "
+                "ORDER BY parent_id ASC, id ASC",
                 cp);
-            rv.node.child_count = static_cast<std::int32_t>(std::min<std::size_t>(3, crows.row_count()));
-            rv.node.has_more_children = crows.row_count() > 3;
-            for (std::size_t j = 0; j < std::min<std::size_t>(3, crows.row_count()); ++j) {
-                const auto& cr = crows[j];
+            for (const auto& cr : crows.rows) {
+                std::int64_t pid = cr[0].as_i64();
+                auto pit = root_pos.find(pid);
+                if (pit == root_pos.end()) continue;
+                auto& rv = roots[pit->second];
+                if (rv.children.size() >= 3) {
+                    rv.node.has_more_children = true;
+                    continue;
+                }
                 contracts::CommentNodeWireView cn;
-                cn.id = cr[0].as_i64();
-                cn.parent_id = cr[1].as_i64();
-                cn.root_id = rv.node.id;
+                cn.id = cr[1].as_i64();
+                cn.parent_id = pid;
+                cn.root_id = pid;
                 if (!cr[2].is_null) cn.reply_to_id = cr[2].as_i64();
                 cn.depth = cr[3].as_i32();
                 cn.is_deleted = cr[4].as_bool();
@@ -1470,10 +1509,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 cn.created_at_ms = cr[10].as_unix_ms();
                 cn.is_edited = cr[11].as_bool();
                 rv.children.push_back(std::move(cn));
+                rv.node.child_count = static_cast<std::int32_t>(rv.children.size());
             }
-            if (has_more && i + 1 == cnt) next_cursor = rv.node.id;
-            roots.push_back(std::move(rv));
         }
+        tx.commit();
 
         auto resp = http::Response::aeds_owned(contracts::encode_comment_roots_frame(roots, next_cursor));
         resp.set_no_store();
@@ -1895,13 +1934,13 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 cmd_p);
 
             (void)append_inbox_event(db, actor.uuid, 12, conv_id, msg_id);
+            db.execute("SELECT pg_catalog.pg_notify('fsus_inbox_wake', 'admins')");
             detail = load_inbox_detail(db, conv_id, false);
             created_new = true;
         });
 
         if (created_new) {
-            auto wake = wire::Aeds::encode_empty_success();
-            runtime.inbox_hub.notify_admins(wake);
+            runtime.inbox_hub.notify_admins(wire::Aeds::empty_success_frame_view());
         }
         auto resp = http::Response::aeds_owned(contracts::encode_inbox_detail_frame(detail, true));
         resp.set_no_store();
@@ -1998,12 +2037,13 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 cmd_p);
 
             (void)append_inbox_event(db, actor.uuid, 13, *conv_id, msg_id);
+            db.execute("SELECT pg_catalog.pg_notify('fsus_inbox_wake', 'admins')");
             out_msg = contracts::InboxMessageWireItem{
                 msg_id, *conv_id, 0, mrows[0][1].as_unix_ms(), body, actor.handle_or_name, false
             };
         });
 
-        runtime.inbox_hub.notify_admins(wire::Aeds::encode_empty_success());
+        runtime.inbox_hub.notify_admins(wire::Aeds::empty_success_frame_view());
         auto resp = http::Response::aeds_owned(contracts::encode_inbox_message_frame(out_msg));
         resp.set_no_store();
         return resp;
@@ -2317,12 +2357,16 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 rp);
 
             (void)append_inbox_event(db, reader_uuid, 13, *conv_id, msg_id);
+            {
+                std::array<pg::PgParam, 1> np = {pg::PgParam::text(reader_uuid.to_string())};
+                db.execute("SELECT pg_catalog.pg_notify('fsus_inbox_wake', $1)", np);
+            }
             out_msg = contracts::InboxMessageWireItem{
                 msg_id, *conv_id, 1, mrows[0][1].as_unix_ms(), body, "FsusBlog", false
             };
         });
 
-        runtime.inbox_hub.notify_reader(reader_uuid, wire::Aeds::encode_empty_success());
+        runtime.inbox_hub.notify_reader(reader_uuid, wire::Aeds::empty_success_frame_view());
         auto resp = http::Response::aeds_owned(contracts::encode_inbox_message_frame(out_msg));
         resp.set_no_store();
         return resp;
@@ -2373,63 +2417,111 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 }
 
 // =============================================================================
-// BackgroundWorkers: Scheduled Publishing & Async Export Maintenance
+// BackgroundWorkers: Scheduled Publishing, 10s SiteTraffic Flush, 30s HotArticles
+// Refresh & Dedicated PG LISTEN fsus_inbox_wake Dispatcher
 // =============================================================================
 struct BackgroundWorkers::Impl {
     ServerRuntimeContext& runtime;
     std::atomic<bool> stop_flag{false};
     std::jthread worker;
+    std::jthread listen_worker;
 
     explicit Impl(ServerRuntimeContext& rt) : runtime(rt) {}
 
     void loop() {
+        std::uint64_t tick = 0;
         while (!stop_flag.load(std::memory_order_acquire)) {
             for (int i = 0; i < 20 && !stop_flag.load(std::memory_order_relaxed); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (stop_flag.load(std::memory_order_acquire)) break;
             if (!runtime.lease.is_current()) continue;
+            ++tick;
 
+            // 1. Every 2s: Scheduled publishing & stale PoW cleanup
             try {
-                auto conn = runtime.pool.acquire();
                 bool published_any = false;
-                runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                    auto due_rows = db.query(
-                        "SELECT s.article_id, s.revision, s.actor_id, s.command_id, a.publication_count "
-                        "FROM public.article_schedule s "
-                        "JOIN public.article a ON a.id = s.article_id "
-                        "WHERE s.due_at <= pg_catalog.clock_timestamp() AND NOT a.deleted AND a.revision = s.revision "
-                        "FOR UPDATE SKIP LOCKED LIMIT 5");
-                    for (const auto& r : due_rows.rows) {
-                        std::int32_t aid = r[0].as_i32();
-                        std::int64_t rev = r[1].as_i64();
-                        std::int32_t next_pub_no = r[4].as_i32() + 1;
+                {
+                    auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                    runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                        auto due_rows = db.query(
+                            "SELECT s.article_id, s.revision, s.actor_id, s.command_id, a.publication_count "
+                            "FROM public.article_schedule s "
+                            "JOIN public.article a ON a.id = s.article_id "
+                            "WHERE s.due_at <= pg_catalog.clock_timestamp() AND NOT a.deleted AND a.revision = s.revision "
+                            "FOR UPDATE SKIP LOCKED LIMIT 5");
+                        for (const auto& r : due_rows.rows) {
+                            std::int32_t aid = r[0].as_i32();
+                            std::int64_t rev = r[1].as_i64();
+                            std::int32_t next_pub_no = r[4].as_i32() + 1;
 
-                        std::array<pg::PgParam, 3> up = {
-                            pg::PgParam::i64(rev), pg::PgParam::i32(next_pub_no), pg::PgParam::i32(aid),
-                        };
-                        db.execute(
-                            "UPDATE public.article SET published_revision = $1, publication_count = $2, "
-                            "updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
-                            up);
-                        db.execute(
-                            "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-                            "VALUES ($3, $1, $2, pg_catalog.clock_timestamp()) "
-                            "ON CONFLICT (article_id) DO UPDATE SET "
-                            "publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
-                            "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, "
-                            "published_at = EXCLUDED.published_at",
-                            up);
-                        std::array<pg::PgParam, 1> dp = {pg::PgParam::i32(aid)};
-                        db.execute("DELETE FROM public.article_schedule WHERE article_id = $1", dp);
-                        published_any = true;
-                    }
-                    db.execute("DELETE FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp()");
-                });
+                            std::array<pg::PgParam, 3> up = {
+                                pg::PgParam::i64(rev), pg::PgParam::i32(next_pub_no), pg::PgParam::i32(aid),
+                            };
+                            db.execute(
+                                "UPDATE public.article SET published_revision = $1, publication_count = $2, "
+                                "updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
+                                up);
+                            db.execute(
+                                "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+                                "VALUES ($3, $1, $2, pg_catalog.clock_timestamp()) "
+                                "ON CONFLICT (article_id) DO UPDATE SET "
+                                "publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
+                                "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, "
+                                "published_at = EXCLUDED.published_at",
+                                up);
+                            std::array<pg::PgParam, 1> dp = {pg::PgParam::i32(aid)};
+                            db.execute("DELETE FROM public.article_schedule WHERE article_id = $1", dp);
+                            published_any = true;
+                        }
+                        db.execute("DELETE FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp()");
+                    });
+                }
                 if (published_any) {
-                    (void)runtime.publications.rebuild_from_db(conn.get());
+                    (void)runtime.publications.refresh_coalesced(runtime.pool);
                 }
             } catch (...) {}
+
+            // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator via single unnest() upsert
+            if ((tick % 5) == 0 && runtime.traffic_agg &&
+                (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic)) {
+                try {
+                    auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                    runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                        (void)runtime.traffic_agg->flush_to_db(db);
+                    });
+                } catch (...) {}
+            }
+
+            // 3. Every 30s (15 ticks): Refresh HotArticlesProjection (all sizes 1..N) without full snapshot rebuild
+            if ((tick % 15) == 0 && runtime.capabilities.public_hot_articles) {
+                try {
+                    auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                    runtime.publications.refresh_hot_articles_from_db(conn.get());
+                } catch (...) {}
+            }
+        }
+    }
+
+    void listen_loop() {
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            try {
+                auto conn = runtime.pool.open_dedicated();
+                conn->listen("fsus_inbox_wake");
+                while (!stop_flag.load(std::memory_order_acquire) && conn->is_healthy()) {
+                    auto notif = conn->poll_notification(500);
+                    if (!notif) continue;
+                    if (notif->payload == "admins") {
+                        runtime.inbox_hub.notify_admins(wire::Aeds::empty_success_frame_view());
+                    } else if (auto u = Uuid::parse(notif->payload); u && !u->is_empty()) {
+                        runtime.inbox_hub.notify_reader(*u, wire::Aeds::empty_success_frame_view());
+                    }
+                }
+            } catch (...) {
+                for (int i = 0; i < 20 && !stop_flag.load(std::memory_order_relaxed); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
         }
     }
 };
@@ -2444,6 +2536,7 @@ BackgroundWorkers::~BackgroundWorkers() {
 void BackgroundWorkers::start() {
     impl_->stop_flag.store(false, std::memory_order_release);
     impl_->worker = std::jthread([this]() { impl_->loop(); });
+    impl_->listen_worker = std::jthread([this]() { impl_->listen_loop(); });
 }
 
 void BackgroundWorkers::stop() noexcept {
@@ -2451,6 +2544,9 @@ void BackgroundWorkers::stop() noexcept {
     impl_->stop_flag.store(true, std::memory_order_release);
     if (impl_->worker.joinable()) {
         impl_->worker.join();
+    }
+    if (impl_->listen_worker.joinable()) {
+        impl_->listen_worker.join();
     }
 }
 

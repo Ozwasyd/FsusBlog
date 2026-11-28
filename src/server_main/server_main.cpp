@@ -54,11 +54,6 @@ int main(int argc, char** argv) {
 
         pg::PgPool pool(pg_cfg, 32);
         server::Publications publications(caps, lease);
-        {
-            auto init_conn = pool.acquire();
-            (void)publications.rebuild_from_db(init_conn.get());
-        }
-
         server::InboxStreamHub inbox_hub;
         Uuid inst_id{};
         crypto::fill_random(inst_id.bytes);
@@ -78,6 +73,13 @@ int main(int argc, char** argv) {
         crypto::fill_random(runtime.pow_hmac_key);
         crypto::fill_random(runtime.passkey_state_key);
         crypto::fill_random(runtime.read_ticket_key);
+
+        // Bind HMAC cursor key before initial snapshot build so pre-encoded Home10/20 & Archive10 cursors are signed
+        publications.set_cursor_key(runtime.cursor_key);
+        {
+            auto init_conn = pool.acquire(pg::DbClass::Background);
+            (void)publications.rebuild_from_db(init_conn.get());
+        }
 
         http::Router router;
         server::map_public_and_media_endpoints(router, runtime);
@@ -101,6 +103,15 @@ int main(int argc, char** argv) {
         pipe_cfg.admin_origin_authority = caps.admin_authority;
         pipe_cfg.admin_enabled = caps.admin_enabled;
         pipe_cfg.web_dist_dir = caps.web_dist_dir;
+        if (caps.site_traffic_collect || caps.site_traffic) {
+            pipe_cfg.observe_traffic = [&runtime](const http::Request& req, int status) {
+                if (status == 200 && req.method == http::Method::Get && runtime.traffic_agg) {
+                    if (!req.path.starts_with("/api/v2/admin/") && !req.path.starts_with("/api/v2/authoring/")) {
+                        runtime.traffic_agg->record_hit("unknown");
+                    }
+                }
+            };
+        }
 
         server::BackgroundWorkers workers(runtime);
         workers.start();

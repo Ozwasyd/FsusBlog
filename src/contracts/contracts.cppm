@@ -63,6 +63,12 @@ struct PublishedArticleRecord {
     std::span<const PublishedArticleRecord> items,
     std::string_view next_cursor = {});
 
+[[nodiscard]] std::vector<std::uint8_t> encode_article_list_frame_ptrs(
+    std::int64_t generation,
+    std::int32_t total_count,
+    std::span<const PublishedArticleRecord* const> items,
+    std::string_view next_cursor = {});
+
 [[nodiscard]] std::vector<std::uint8_t> encode_article_detail_frame(
     std::int64_t generation,
     const PublishedArticleRecord& article);
@@ -70,6 +76,10 @@ struct PublishedArticleRecord {
 [[nodiscard]] std::vector<std::uint8_t> encode_article_hot_frame(
     std::int64_t generation,
     std::span<const PublishedArticleRecord> hot_items);
+
+[[nodiscard]] std::vector<std::uint8_t> encode_article_hot_frame_ptrs(
+    std::int64_t generation,
+    std::span<const PublishedArticleRecord* const> hot_items);
 
 struct RelatedReadingEntry {
     std::int32_t id = 0;
@@ -373,6 +383,42 @@ struct SearchHit {
     std::vector<wire::PublicSearchHighlight> highlights; // UTF-16 code unit [start, end)
 };
 
+struct SearchPageResult {
+    std::vector<SearchHit> page_hits;
+    std::int32_t total_matches = 0;
+    std::int32_t primary_count = 0;
+    std::int32_t relaxed_count = 0;
+    wire::PublicSearchTotalRelation total_relation = wire::PublicSearchTotalRelation::Exact;
+    bool has_more = false;
+};
+
+struct WideSpoolSlice {
+    int fd = -1;
+    std::uint64_t offset = 0;
+    std::size_t length = 0;
+};
+
+struct SearchBuildStats {
+    std::size_t total_docs = 0;
+    std::size_t reused_docs = 0;
+    std::size_t analyzed_docs = 0;
+    std::size_t segment_count = 0;
+    std::size_t reused_fspk_pages = 0;
+    bool wide_spooled_to_disk = false;
+    bool has_local_delta_patch = false;
+};
+
+// FSPT v4 Binary Delta Patch helper (common prefix + common suffix compact patch, V2 parity)
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> create_fspk_delta_patch(
+    std::span<const std::uint8_t> previous_bytes,
+    std::span<const std::uint8_t> target_bytes,
+    std::size_t max_patch_bytes = 512 * 1024);
+
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> apply_fspk_delta_patch(
+    std::span<const std::uint8_t> previous_bytes,
+    std::span<const std::uint8_t> patch_bytes,
+    std::size_t max_output_bytes = 8 * 1024 * 1024);
+
 class PublicSearchEngine {
 public:
     PublicSearchEngine();
@@ -382,11 +428,34 @@ public:
 
     void build(std::int64_t generation, std::span<const PublishedArticleRecord> articles, bool build_local_corpus, bool build_wide_corpus);
 
+    // LSM incremental build reusing unchanged analyzed docs, segments, and FSPK shards from `previous`
+    void build_incremental(
+        std::int64_t generation,
+        std::span<const PublishedArticleRecord> articles,
+        const PublicSearchEngine* previous,
+        bool build_local_corpus,
+        bool build_wide_corpus,
+        std::size_t wide_ram_cap_bytes = 32 * 1024 * 1024);
+
     [[nodiscard]] std::vector<SearchHit> search(
         std::string_view query_text,
         std::optional<std::int32_t> category_id,
         std::optional<std::int32_t> tag_id,
         std::size_t limit = 100) const;
+
+    // Adaptive Block-Max WAND Top-K search with lazy snippet extraction ONLY for [offset, offset + page_size)
+    [[nodiscard]] SearchPageResult search_page(
+        std::string_view query_text,
+        std::optional<std::int32_t> category_id,
+        std::optional<std::int32_t> tag_id,
+        bool sort_latest,
+        std::size_t offset,
+        std::size_t page_size) const;
+
+    // Bounded 512-entry / 8 MiB LRU + SingleFlight encoded search frame cache
+    [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> get_or_compute_cached_frame(
+        std::string_view cache_key,
+        const std::function<std::vector<std::uint8_t>()>& compute_fn) const;
 
     [[nodiscard]] std::vector<std::uint8_t> encode_legacy_fas4_frame(
         std::int64_t generation,
@@ -398,16 +467,27 @@ public:
         std::int32_t total_matches,
         std::span<const SearchHit> page_hits,
         std::span<const PublishedArticleRecord> all_articles,
-        std::string_view next_cursor = {}) const;
+        std::string_view next_cursor = {},
+        wire::PublicSearchTotalRelation total_relation = wire::PublicSearchTotalRelation::Exact,
+        std::int32_t exact_primary_count = -1,
+        std::int32_t exact_relaxed_count = -1) const;
 
     [[nodiscard]] std::span<const std::uint8_t> local_fspk_package() const noexcept;
     [[nodiscard]] std::string_view local_fspk_etag() const noexcept;
     [[nodiscard]] std::size_t local_fspk_page_count() const noexcept;
     [[nodiscard]] std::span<const std::uint8_t> local_fspk_page(std::size_t page_index) const noexcept;
+    [[nodiscard]] std::string_view local_fspk_page_etag(std::size_t page_index) const noexcept;
+    [[nodiscard]] std::optional<std::span<const std::uint8_t>> local_fspk_delta_for(std::string_view previous_etag) const noexcept;
+
     [[nodiscard]] std::span<const std::uint8_t> wide_manifest_frame() const noexcept;
     [[nodiscard]] std::string_view wide_manifest_digest() const noexcept;
+    [[nodiscard]] std::size_t wide_shard_page_count() const noexcept;
     [[nodiscard]] std::optional<std::span<const std::uint8_t>> wide_shard_page(std::size_t page_index) const noexcept;
+    [[nodiscard]] std::optional<WideSpoolSlice> wide_shard_spool_slice(std::size_t page_index) const noexcept;
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>> read_wide_shard_page_bytes(std::size_t page_index) const;
     [[nodiscard]] std::string_view wide_shard_page_sha256(std::size_t page_index) const noexcept;
+
+    [[nodiscard]] SearchBuildStats build_stats() const noexcept;
 
 private:
     struct Impl;

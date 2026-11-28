@@ -112,27 +112,155 @@ struct SiteCapabilities {
     [[nodiscard]] static constexpr std::string_view reader_cookie_name() noexcept { return "fsus-v2-session"; }
 };
 
-struct PublicSnapshot {
+struct PrecompressedBlob {
+    std::vector<std::uint8_t> raw;
+    std::vector<std::uint8_t> gzip;
+};
+
+struct PublishedArticleArtifact {
+    std::array<std::uint8_t, 32> fingerprint{};
+    std::vector<std::uint8_t> detail_aeds;
+    std::vector<std::uint8_t> detail_aeds_gzip;
+    std::vector<std::uint8_t> page_html;
+    std::vector<std::uint8_t> page_html_gzip;
+};
+
+struct PublishedMediaMeta {
+    std::int16_t format = 0;
+    std::size_t length = 0;
+};
+
+struct PublishedMediaKey {
+    std::int32_t article_id = 0;
+    std::int64_t publication_id = 0;
+    std::array<std::uint8_t, 32> digest{};
+    bool operator==(const PublishedMediaKey&) const noexcept = default;
+};
+
+struct PublishedMediaKeyHash {
+    std::size_t operator()(const PublishedMediaKey& k) const noexcept {
+        std::uint64_t h = static_cast<std::uint64_t>(k.article_id) * 0x9E3779B97F4A7C15ULL;
+        h ^= static_cast<std::uint64_t>(k.publication_id) * 0xBF58476D1CE4E5B9ULL;
+        h ^= read_u64_le(k.digest.data()) ^ read_u64_le(k.digest.data() + 8);
+        return static_cast<std::size_t>(h);
+    }
+};
+
+// Pre-encoded Hot Articles Projection for all sizes 1..PublicArticleHotMaxSize (V2 PublicHotArticles parity)
+struct HotArticlesProjection {
     std::int64_t generation = 1;
     std::string generation_header = "1";
+    std::weak_ptr<const struct PublicSnapshot> bound_snapshot;
+    // Index [size] for size in 1..max_size (index 0 unused)
+    std::vector<PrecompressedBlob> frames_by_size;
+    std::vector<std::string> etags_by_size;
+};
+
+// Tiered Cold Article LRU + SingleFlight Cache (V2 PublicArticleCache + V1 cgroup budget parity)
+class ColdArticleCache {
+public:
+    explicit ColdArticleCache(std::size_t max_bytes = 96 * 1024 * 1024);
+
+    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> get_or_render(
+        std::int32_t article_id,
+        const std::function<std::shared_ptr<const PublishedArticleArtifact>()>& render_fn);
+
+private:
+    struct LruItem {
+        std::int32_t id = 0;
+        std::size_t bytes = 0;
+        std::shared_ptr<const PublishedArticleArtifact> art;
+    };
+    struct InFlight {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        std::shared_ptr<const PublishedArticleArtifact> art;
+        std::exception_ptr err;
+    };
+    std::size_t max_bytes_;
+    std::mutex mu_;
+    std::list<LruItem> lru_;
+    std::unordered_map<std::int32_t, std::list<LruItem>::iterator> index_;
+    std::unordered_map<std::int32_t, std::shared_ptr<InFlight>> pending_;
+    std::size_t current_bytes_ = 0;
+    std::counting_semaphore<4> render_sem_{4};
+};
+
+// Bounded 256-entry LRU cache for related reading AEDS frames (eliminates unbounded map leak)
+class RelatedReadingLru {
+public:
+    static constexpr std::size_t MaxEntries = 256;
+
+    [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> get(std::int32_t article_id);
+    void put(std::int32_t article_id, std::shared_ptr<const std::vector<std::uint8_t>> frame);
+
+private:
+    struct Entry {
+        std::int32_t id = 0;
+        std::shared_ptr<const std::vector<std::uint8_t>> frame;
+    };
+    std::mutex mu_;
+    std::list<Entry> lru_;
+    std::unordered_map<std::int32_t, std::list<Entry>::iterator> index_;
+};
+
+struct PublicSnapshot {
+    static constexpr std::size_t kArticlePrewarmLimit = 1200;
+    static constexpr std::size_t kRelatedCandidateWindow = 121;
+
+    std::int64_t generation = 1;
+    std::string generation_header = "1";
+    std::string base_url;
 
     std::vector<contracts::PublishedArticleRecord> articles;
     std::unordered_map<std::int32_t, std::size_t> article_index_by_id;
 
+    // Pre-indexed taxonomy & sort projections (zero full-corpus copy on list/filter requests!)
+    std::unordered_map<std::int32_t, std::vector<std::uint32_t>> articles_by_category;
+    std::unordered_map<std::int32_t, std::vector<std::uint32_t>> articles_by_tag;
+    std::vector<std::uint32_t> popular_article_order;
+
+    // Window-capped (121) newest-first related reading inverted indices (V2 RelatedReadingProjection parity)
+    std::unordered_map<std::int32_t, std::vector<std::uint32_t>> related_cat_window;
+    std::unordered_map<std::int32_t, std::vector<std::uint32_t>> related_tag_window;
+
     std::vector<contracts::CategoryItem> categories;
+    std::unordered_map<std::int32_t, std::size_t> category_index_by_id;
     std::vector<contracts::TagItem> tags;
     std::vector<std::int32_t> tag_counts;
+    std::unordered_map<std::int32_t, std::size_t> tag_index_by_id;
+    std::unordered_map<std::string, std::size_t> tag_index_by_name;
+
+    // Zero-DB Public Media Projection (V2 PublishedMediaProjection parity)
+    std::unordered_map<PublishedMediaKey, PublishedMediaMeta, PublishedMediaKeyHash> published_media;
 
     contracts::PublicSeoSettings seo;
     contracts::PublicComplianceSettings compliance;
 
+    // Tier-1 Prewarmed Article Artifacts (newest 1200 articles, cross-gen reused!) + Tier-2 Cold LRU
+    std::unordered_map<std::int32_t, std::shared_ptr<const PublishedArticleArtifact>> prewarmed_articles;
+    // Legacy direct maps kept empty/optional for external test construction compatibility (tests/selftest.cpp)
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_detail_aeds;
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_html;
+    mutable std::unique_ptr<ColdArticleCache> cold_article_cache;
+
+    // Pre-encoded hottest listing pages (V2 PublicListProjection parity: Home10, Home20, Archive10)
+    PrecompressedBlob preencoded_home_10;
+    PrecompressedBlob preencoded_home_20;
+    PrecompressedBlob preencoded_archive_10;
+
     std::vector<std::uint8_t> preencoded_categories_aeds;
+    std::vector<std::uint8_t> preencoded_categories_gzip;
     std::vector<std::uint8_t> preencoded_tags_aeds;
+    std::vector<std::uint8_t> preencoded_tags_gzip;
     std::vector<std::uint8_t> preencoded_seo_aeds;
     std::vector<std::uint8_t> preencoded_compliance_aeds;
     std::vector<std::uint8_t> preencoded_hot_top10_aeds;
+    PrecompressedBlob preencoded_rss;
+    PrecompressedBlob preencoded_atom;
+    PrecompressedBlob preencoded_feed_json_blob;
+    PrecompressedBlob preencoded_sitemap;
     std::vector<std::uint8_t> preencoded_rss_xml;
     std::vector<std::uint8_t> preencoded_atom_xml;
     std::vector<std::uint8_t> preencoded_feed_json;
@@ -140,23 +268,37 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_robots_txt;
     std::vector<std::uint8_t> preencoded_manifest_json;
     std::vector<std::uint8_t> preencoded_index_shell_html;
+    std::vector<std::uint8_t> preencoded_index_shell_gzip;
     std::unordered_map<std::string, std::vector<std::uint8_t>> preencoded_site_pages_aeds;
 
     contracts::PublicSearchEngine search_engine;
 
-    mutable std::mutex related_mu;
-    mutable std::unordered_map<std::int32_t, std::vector<std::uint8_t>> related_aeds_cache;
+    mutable RelatedReadingLru related_lru;
+
+    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> resolve_article_artifact(std::int32_t article_id) const;
 };
 
+// 64-Slot Replicated Cache-Line-Aligned Snapshot Store + Coalesced Single-Candidate Coordinator
 class Publications {
 public:
+    static constexpr std::size_t NumReaderSlots = 64;
+
     Publications(const SiteCapabilities& caps, pg::InstanceLease& lease);
 
     [[nodiscard]] std::shared_ptr<const PublicSnapshot> current() const noexcept {
-        while (ptr_lock_.test_and_set(std::memory_order_acquire)) {}
-        auto snap = snapshot_;
-        ptr_lock_.clear(std::memory_order_release);
+        auto& slot = reader_slots_[thread_slot()];
+        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+        auto snap = slot.snap;
+        slot.lock.clear(std::memory_order_release);
         return snap;
+    }
+
+    [[nodiscard]] std::shared_ptr<const HotArticlesProjection> current_hot() const noexcept {
+        auto& slot = hot_slots_[thread_slot()];
+        while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+        auto h = slot.hot;
+        slot.lock.clear(std::memory_order_release);
+        return h;
     }
 
     void require_same(const std::shared_ptr<const PublicSnapshot>& snap) const {
@@ -167,23 +309,67 @@ public:
 
     std::shared_ptr<const PublicSnapshot> rebuild_from_db(pg::PgConnection& db);
 
+    // Out-of-transaction coalesced single-candidate refresh (fuses V2 PublicSnapshotCoordinator)
+    std::shared_ptr<const PublicSnapshot> refresh_coalesced(pg::PgPool& pool);
+
+    // 30s background hot-articles refresh without rebuilding the full PublicSnapshot (V2 PublicHotArticles)
+    void refresh_hot_articles_from_db(pg::PgConnection& db);
+
     void store_snapshot(std::shared_ptr<const PublicSnapshot> next) noexcept {
         const PublicSnapshot* raw = next.get();
-        while (ptr_lock_.test_and_set(std::memory_order_acquire)) {}
-        snapshot_ = std::move(next);
         raw_ptr_.store(raw, std::memory_order_release);
-        ptr_lock_.clear(std::memory_order_release);
+        for (std::size_t i = 0; i < NumReaderSlots; ++i) {
+            auto& slot = reader_slots_[i];
+            while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+            slot.snap = next;
+            slot.lock.clear(std::memory_order_release);
+        }
     }
 
+    void store_hot_projection(std::shared_ptr<const HotArticlesProjection> next) noexcept {
+        for (std::size_t i = 0; i < NumReaderSlots; ++i) {
+            auto& slot = hot_slots_[i];
+            while (slot.lock.test_and_set(std::memory_order_acquire)) {}
+            slot.hot = next;
+            slot.lock.clear(std::memory_order_release);
+        }
+    }
+
+    void set_cursor_key(const std::array<std::uint8_t, 32>& key) noexcept { cursor_key_ = key; }
+
 private:
+    static std::size_t thread_slot() noexcept {
+        static std::atomic<std::size_t> next_slot{0};
+        thread_local const std::size_t slot = next_slot.fetch_add(1, std::memory_order_relaxed) & (NumReaderSlots - 1);
+        return slot;
+    }
+
+    struct alignas(64) ReaderSlot {
+        mutable std::atomic_flag lock{};
+        std::shared_ptr<const PublicSnapshot> snap;
+    };
+    struct alignas(64) HotSlot {
+        mutable std::atomic_flag lock{};
+        std::shared_ptr<const HotArticlesProjection> hot;
+    };
+
     const SiteCapabilities& caps_;
     pg::InstanceLease& lease_;
-    alignas(64) mutable std::atomic_flag ptr_lock_{};
-    std::shared_ptr<const PublicSnapshot> snapshot_;
+    std::array<std::uint8_t, 32> cursor_key_{};
+    mutable std::array<ReaderSlot, NumReaderSlots> reader_slots_{};
+    mutable std::array<HotSlot, NumReaderSlots> hot_slots_{};
     alignas(64) std::atomic<const PublicSnapshot*> raw_ptr_{nullptr};
+
+    // Single-candidate coordinator state
+    std::atomic<std::uint64_t> requested_epoch_{0};
+    std::atomic<std::uint64_t> built_epoch_{0};
+    std::mutex coord_mu_;
+    std::condition_variable coord_cv_;
+    bool build_in_flight_ = false;
     std::mutex rebuild_mu_;
 };
 
+// Zero-copy shared-frame WebSocket hub with 250ms wake burst coalescing (V1 + V2 fusion)
 class InboxStreamHub {
 public:
     void register_reader_socket(Uuid user_uuid, std::shared_ptr<http::WebSocketConnection> ws);
@@ -202,7 +388,9 @@ private:
     };
     std::mutex mu_;
     std::unordered_map<Uuid, std::vector<std::weak_ptr<http::WebSocketConnection>>, UuidHash> reader_sockets_;
+    std::unordered_map<Uuid, std::int64_t, UuidHash> reader_last_wake_ns_;
     std::vector<std::weak_ptr<http::WebSocketConnection>> admin_sockets_;
+    std::int64_t admin_last_wake_ns_ = 0;
 };
 
 struct AuthenticatedActor {
@@ -215,6 +403,62 @@ struct AuthenticatedActor {
     bool is_admin = false;
     std::array<std::uint8_t, 32> token_sha256{};
     std::string session_id_hex;
+};
+
+// Sharded Bounded In-Process Auth/Session Projection with Negative Caching & Explicit Revocation
+// (fuses V1 AccountStateProjection + AdminSessionProjection directly into ServerRuntimeContext)
+class SessionProjection {
+public:
+    static constexpr std::size_t NumShards = 16;
+    static constexpr std::size_t MaxEntriesPerShard = 4096; // 65,536 sessions
+
+    struct LookupResult {
+        bool hit = false;
+        std::optional<AuthenticatedActor> actor; // nullopt on negative cache hit
+    };
+
+    [[nodiscard]] LookupResult lookup(const std::array<std::uint8_t, 32>& digest, bool is_admin) const;
+    void store_positive(const std::array<std::uint8_t, 32>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms);
+    void store_negative(const std::array<std::uint8_t, 32>& digest, bool is_admin, std::int64_t ttl_ms = 2000);
+
+    void invalidate_digest(const std::array<std::uint8_t, 32>& digest);
+    void invalidate_actor(const Uuid& actor_uuid, bool is_admin);
+
+private:
+    struct Key {
+        std::array<std::uint8_t, 32> digest{};
+        bool is_admin = false;
+        bool operator==(const Key&) const noexcept = default;
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const noexcept {
+            return static_cast<std::size_t>(read_u64_le(k.digest.data()) ^ (k.is_admin ? 0x9E3779B97F4A7C15ULL : 0ULL));
+        }
+    };
+    struct Entry {
+        Key key;
+        std::optional<AuthenticatedActor> actor;
+        std::int64_t cache_until_ms = 0;
+    };
+    struct alignas(64) Shard {
+        mutable std::mutex mu;
+        std::list<Entry> lru;
+        std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> index;
+    };
+    mutable std::array<Shard, NumShards> shards_;
+};
+
+// 10-Second In-Memory Site Traffic Aggregator flushed via single unnest() upsert (V2 SiteTraffic parity)
+class SiteTrafficAggregator {
+public:
+    static constexpr std::size_t PendingLimit = 8192;
+
+    void record_hit(std::string_view region = "unknown");
+    std::size_t flush_to_db(pg::PgConnection& db);
+
+private:
+    std::mutex mu_;
+    std::unordered_map<std::string, std::int64_t> pending_; // "YYYY-MM-DD|region" -> count
 };
 
 struct ServerRuntimeContext {
@@ -231,6 +475,9 @@ struct ServerRuntimeContext {
     std::array<std::uint8_t, 32> pow_hmac_key{};
     std::array<std::uint8_t, 32> passkey_state_key{};
     std::array<std::uint8_t, 32> read_ticket_key{};
+
+    mutable std::shared_ptr<SessionProjection> session_cache = std::make_shared<SessionProjection>();
+    mutable std::shared_ptr<SiteTrafficAggregator> traffic_agg = std::make_shared<SiteTrafficAggregator>();
 
     [[nodiscard]] AuthenticatedActor require_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader(pg::PgConnection& db, const http::Request& req) const;

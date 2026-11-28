@@ -79,10 +79,10 @@ inline void validate_published_article(const PublishedArticleRecord& a) {
 
 } // namespace
 
-std::vector<std::uint8_t> encode_article_list_frame(
+std::vector<std::uint8_t> encode_article_list_frame_ptrs(
     std::int64_t /*generation*/,
     std::int32_t total_count,
-    std::span<const PublishedArticleRecord> items,
+    std::span<const PublishedArticleRecord* const> items,
     std::string_view next_cursor) {
     using namespace wire;
     check_proto(total_count >= static_cast<std::int32_t>(items.size()) &&
@@ -95,7 +95,8 @@ std::vector<std::uint8_t> encode_article_list_frame(
 
     std::size_t blob_len = 0;
     std::size_t tag_count = 0;
-    for (const auto& a : items) {
+    for (const auto* ap : items) {
+        const auto& a = *ap;
         validate_published_article(a);
         blob_len += a.title.size() + a.summary.size();
         if (a.category_id > 0) blob_len += a.category_name.size();
@@ -110,26 +111,28 @@ std::vector<std::uint8_t> encode_article_list_frame(
     const std::size_t total_payload = tags_off + tag_count * layouts::ArticleTagRecordSize;
     check_proto(total_payload <= limits::MaxPayloadBytes, "Public article list payload exceeds byte limit");
 
-    std::vector<std::uint8_t> payload(total_payload, 0);
-    write_u32_le(payload.data() + 0, layouts::ArticleListCursorMagic);
-    write_u32_le(payload.data() + 4, layouts::ArticleListCursorVersion);
-    payload[layouts::ArticleListCursorFlagOffset] = next_cursor.empty() ? 0 : 1;
-    write_i32_le(payload.data() + layouts::ArticleListTotalOffset, total_count);
-    write_i32_le(payload.data() + layouts::ArticleListCursorLengthOffset, static_cast<std::int32_t>(next_cursor.size()));
+    // Single-buffer in-place AEDS framing: allocate HeaderSize + payload once, zero second copy!
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + total_payload, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_u32_le(pay + 0, layouts::ArticleListCursorMagic);
+    write_u32_le(pay + 4, layouts::ArticleListCursorVersion);
+    pay[layouts::ArticleListCursorFlagOffset] = next_cursor.empty() ? 0 : 1;
+    write_i32_le(pay + layouts::ArticleListTotalOffset, total_count);
+    write_i32_le(pay + layouts::ArticleListCursorLengthOffset, static_cast<std::int32_t>(next_cursor.size()));
     if (!next_cursor.empty()) {
-        std::memcpy(payload.data() + layouts::ArticleListCursorOffset, next_cursor.data(), next_cursor.size());
+        std::memcpy(pay + layouts::ArticleListCursorOffset, next_cursor.data(), next_cursor.size());
     }
-    write_i32_le(payload.data() + blob_meta_off + 0, static_cast<std::int32_t>(items.size()));
-    write_i32_le(payload.data() + blob_meta_off + 4, static_cast<std::int32_t>(tag_count));
-    write_i32_le(payload.data() + blob_meta_off + 8, static_cast<std::int32_t>(blob_len));
+    write_i32_le(pay + blob_meta_off + 0, static_cast<std::int32_t>(items.size()));
+    write_i32_le(pay + blob_meta_off + 4, static_cast<std::int32_t>(tag_count));
+    write_i32_le(pay + blob_meta_off + 8, static_cast<std::int32_t>(blob_len));
 
-    std::uint8_t* blob_base = payload.data() + blob_off;
+    std::uint8_t* blob_base = pay + blob_off;
     std::int32_t text_offset = 0;
     std::int32_t next_tag = 0;
 
     for (std::size_t i = 0; i < items.size(); ++i) {
-        const auto& a = items[i];
-        std::uint8_t* rec = payload.data() + records_off + i * layouts::ArticleListRecordSizeCurrent;
+        const auto& a = *items[i];
+        std::uint8_t* rec = pay + records_off + i * layouts::ArticleListRecordSizeCurrent;
         write_i32_le(rec + layouts::ArticleIdOffset, a.id);
         write_i32_le(rec + layouts::ArticleViewsOffset, a.views);
         write_i64_le(rec + layouts::ArticleCreatedAtOffset, a.created_at_ms);
@@ -138,7 +141,7 @@ std::vector<std::uint8_t> encode_article_list_frame(
         write_i32_le(rec + layouts::ArticleListTagStartOffset, next_tag);
         write_i32_le(rec + layouts::ArticleListTagCountOffset, static_cast<std::int32_t>(a.tags.size()));
         for (const auto& t : a.tags) {
-            std::uint8_t* trec = payload.data() + tags_off + static_cast<std::size_t>(next_tag) * layouts::ArticleTagRecordSize;
+            std::uint8_t* trec = pay + tags_off + static_cast<std::size_t>(next_tag) * layouts::ArticleTagRecordSize;
             write_i32_le(trec + 0, t.id);
             write_slice(trec + 4, blob_base, t.name, text_offset);
             ++next_tag;
@@ -156,7 +159,19 @@ std::vector<std::uint8_t> encode_article_list_frame(
         write_coordinates(rec + layouts::ArticleListCoordinatesOffset, a);
     }
 
-    return Aeds::encode(FrameType::ArticleList, payload);
+    Aeds::seal_in_place(frame, FrameType::ArticleList);
+    return frame;
+}
+
+std::vector<std::uint8_t> encode_article_list_frame(
+    std::int64_t generation,
+    std::int32_t total_count,
+    std::span<const PublishedArticleRecord> items,
+    std::string_view next_cursor) {
+    std::vector<const PublishedArticleRecord*> ptrs;
+    ptrs.reserve(items.size());
+    for (const auto& a : items) ptrs.push_back(&a);
+    return encode_article_list_frame_ptrs(generation, total_count, ptrs, next_cursor);
 }
 
 std::vector<std::uint8_t> encode_article_detail_frame(
@@ -188,20 +203,22 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     const std::size_t total_payload = blob_off + blob_len;
     check_proto(total_payload <= limits::MaxPayloadBytes, "Public article detail payload exceeds byte limit");
 
-    std::vector<std::uint8_t> payload(total_payload, 0);
-    write_u32_le(payload.data() + 0, layouts::ArticleDetailV5Magic);
-    write_u32_le(payload.data() + 4, layouts::ArticleDetailV5Version);
-    write_i32_le(payload.data() + 12, static_cast<std::int32_t>(record_off));
-    write_i32_le(payload.data() + 16, static_cast<std::int32_t>(layouts::ArticleDetailV5RecordSize));
-    write_i32_le(payload.data() + 20, static_cast<std::int32_t>(tag_off));
-    write_i32_le(payload.data() + 24, static_cast<std::int32_t>(a.tags.size()));
-    write_i32_le(payload.data() + 28, static_cast<std::int32_t>(rights_off));
-    write_i32_le(payload.data() + 32, static_cast<std::int32_t>(layouts::ArticleRightsRecordSize));
-    write_i32_le(payload.data() + 36, static_cast<std::int32_t>(blob_off));
-    write_i32_le(payload.data() + 40, static_cast<std::int32_t>(blob_len));
+    // Single-buffer in-place AEDS framing
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + total_payload, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_u32_le(pay + 0, layouts::ArticleDetailV5Magic);
+    write_u32_le(pay + 4, layouts::ArticleDetailV5Version);
+    write_i32_le(pay + 12, static_cast<std::int32_t>(record_off));
+    write_i32_le(pay + 16, static_cast<std::int32_t>(layouts::ArticleDetailV5RecordSize));
+    write_i32_le(pay + 20, static_cast<std::int32_t>(tag_off));
+    write_i32_le(pay + 24, static_cast<std::int32_t>(a.tags.size()));
+    write_i32_le(pay + 28, static_cast<std::int32_t>(rights_off));
+    write_i32_le(pay + 32, static_cast<std::int32_t>(layouts::ArticleRightsRecordSize));
+    write_i32_le(pay + 36, static_cast<std::int32_t>(blob_off));
+    write_i32_le(pay + 40, static_cast<std::int32_t>(blob_len));
 
-    std::uint8_t* rec = payload.data() + record_off;
-    std::uint8_t* blob_base = payload.data() + blob_off;
+    std::uint8_t* rec = pay + record_off;
+    std::uint8_t* blob_base = pay + blob_off;
     std::int32_t offset = 0;
 
     write_i32_le(rec + layouts::ArticleIdOffset, a.id);
@@ -222,12 +239,12 @@ std::vector<std::uint8_t> encode_article_detail_frame(
                 a.category_id > 0 ? std::string_view(a.category_name) : std::string_view{}, offset);
 
     for (std::size_t i = 0; i < a.tags.size(); ++i) {
-        std::uint8_t* trec = payload.data() + tag_off + i * layouts::ArticleTagRecordSize;
+        std::uint8_t* trec = pay + tag_off + i * layouts::ArticleTagRecordSize;
         write_i32_le(trec + 0, a.tags[i].id);
         write_slice(trec + 4, blob_base, a.tags[i].name, offset);
     }
 
-    std::uint8_t* rights_rec = payload.data() + rights_off;
+    std::uint8_t* rights_rec = pay + rights_off;
     if (a.rights.has_value()) {
         const auto& r = *a.rights;
         std::int32_t flags = (r.enabled ? 1 : 0) |
@@ -262,36 +279,51 @@ std::vector<std::uint8_t> encode_article_detail_frame(
         }
     }
 
-    return Aeds::encode(FrameType::ArticleDetail, payload);
+    Aeds::seal_in_place(frame, FrameType::ArticleDetail);
+    return frame;
 }
 
-std::vector<std::uint8_t> encode_article_hot_frame(
+std::vector<std::uint8_t> encode_article_hot_frame_ptrs(
     std::int64_t /*generation*/,
-    std::span<const PublishedArticleRecord> hot_items) {
+    std::span<const PublishedArticleRecord* const> hot_items) {
     using namespace wire;
     check_proto(hot_items.size() <= limits::PublicArticleHotMaxSize, "Too many popular articles");
     std::size_t blob_size = 0;
     std::unordered_set<std::int32_t> ids;
-    for (const auto& item : hot_items) {
+    for (const auto* ip : hot_items) {
+        const auto& item = *ip;
         check_proto(item.id > 0 && item.views >= 0 && ids.insert(item.id).second, "Invalid popular article identity or views");
         check_utf8_no_nul(item.title, limits::TitleBytes, "Popular article title exceeds limit");
         blob_size += item.title.size();
     }
 
     const std::size_t records_at = layouts::ArticleHotHeaderSize + blob_size;
-    std::vector<std::uint8_t> payload(records_at + hot_items.size() * layouts::ArticleHotRecordSize, 0);
-    write_i32_le(payload.data() + 0, static_cast<std::int32_t>(hot_items.size()));
-    write_i32_le(payload.data() + 4, static_cast<std::int32_t>(blob_size));
+    const std::size_t total_payload = records_at + hot_items.size() * layouts::ArticleHotRecordSize;
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + total_payload, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay + 0, static_cast<std::int32_t>(hot_items.size()));
+    write_i32_le(pay + 4, static_cast<std::int32_t>(blob_size));
 
     std::int32_t offset = 0;
-    std::uint8_t* blob_base = payload.data() + layouts::ArticleHotHeaderSize;
+    std::uint8_t* blob_base = pay + layouts::ArticleHotHeaderSize;
     for (std::size_t i = 0; i < hot_items.size(); ++i) {
-        std::uint8_t* rec = payload.data() + records_at + i * layouts::ArticleHotRecordSize;
-        write_i32_le(rec + 0, hot_items[i].id);
-        write_i32_le(rec + layouts::ArticleHotViewsOffset, hot_items[i].views);
-        write_slice(rec + layouts::ArticleHotTitleOffset, blob_base, hot_items[i].title, offset);
+        const auto& item = *hot_items[i];
+        std::uint8_t* rec = pay + records_at + i * layouts::ArticleHotRecordSize;
+        write_i32_le(rec + 0, item.id);
+        write_i32_le(rec + layouts::ArticleHotViewsOffset, item.views);
+        write_slice(rec + layouts::ArticleHotTitleOffset, blob_base, item.title, offset);
     }
-    return Aeds::encode(FrameType::ArticleHot, payload);
+    Aeds::seal_in_place(frame, FrameType::ArticleHot);
+    return frame;
+}
+
+std::vector<std::uint8_t> encode_article_hot_frame(
+    std::int64_t generation,
+    std::span<const PublishedArticleRecord> hot_items) {
+    std::vector<const PublishedArticleRecord*> ptrs;
+    ptrs.reserve(hot_items.size());
+    for (const auto& a : hot_items) ptrs.push_back(&a);
+    return encode_article_hot_frame_ptrs(generation, ptrs);
 }
 
 std::vector<std::uint8_t> encode_related_reading_frame(
@@ -320,17 +352,18 @@ std::vector<std::uint8_t> encode_related_reading_frame(
     }
 
     const std::size_t blob_at = layouts::RelatedReadingHeaderSize + all.size() * layouts::RelatedReadingItemSize + 4;
-    std::vector<std::uint8_t> payload(blob_at + blob_len, 0);
-    write_i32_le(payload.data() + 0, static_cast<std::int32_t>(related_items.size()));
-    payload[layouts::RelatedReadingPreviousOffset] = previous_article.has_value() ? 1 : 0;
-    payload[layouts::RelatedReadingNextOffset] = next_article.has_value() ? 1 : 0;
-    write_i32_le(payload.data() + blob_at - 4, static_cast<std::int32_t>(blob_len));
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + blob_at + blob_len, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay + 0, static_cast<std::int32_t>(related_items.size()));
+    pay[layouts::RelatedReadingPreviousOffset] = previous_article.has_value() ? 1 : 0;
+    pay[layouts::RelatedReadingNextOffset] = next_article.has_value() ? 1 : 0;
+    write_i32_le(pay + blob_at - 4, static_cast<std::int32_t>(blob_len));
 
-    std::uint8_t* blob_base = payload.data() + blob_at;
+    std::uint8_t* blob_base = pay + blob_at;
     std::int32_t offset = 0;
     for (std::size_t i = 0; i < all.size(); ++i) {
         const auto* item = all[i];
-        std::uint8_t* row = payload.data() + layouts::RelatedReadingHeaderSize + i * layouts::RelatedReadingItemSize;
+        std::uint8_t* row = pay + layouts::RelatedReadingHeaderSize + i * layouts::RelatedReadingItemSize;
         write_i32_le(row + 0, item->id);
         write_i64_le(row + layouts::RelatedReadingItemCreatedAtOffset, item->created_at_ms);
         row[layouts::RelatedReadingItemHasSummaryOffset] = item->summary.has_value() ? 1 : 0;
@@ -340,7 +373,8 @@ std::vector<std::uint8_t> encode_related_reading_frame(
         }
         write_slice(row + layouts::RelatedReadingItemReasonOffset, blob_base, item->reason, offset);
     }
-    return Aeds::encode(FrameType::ArticleRelatedReading, payload);
+    Aeds::seal_in_place(frame, FrameType::ArticleRelatedReading);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_category_list_frame(
@@ -354,19 +388,21 @@ std::vector<std::uint8_t> encode_category_list_frame(
         blob_len += c.name.size();
     }
     const std::size_t records_at = layouts::TaxonomyHeaderBytes + blob_len;
-    std::vector<std::uint8_t> payload(records_at + categories.size() * layouts::TaxonomyListRecordSize, 0);
-    write_i32_le(payload.data() + 0, static_cast<std::int32_t>(categories.size()));
-    write_i32_le(payload.data() + 4, static_cast<std::int32_t>(blob_len));
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + records_at + categories.size() * layouts::TaxonomyListRecordSize, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay + 0, static_cast<std::int32_t>(categories.size()));
+    write_i32_le(pay + 4, static_cast<std::int32_t>(blob_len));
 
-    std::uint8_t* blob_base = payload.data() + layouts::TaxonomyHeaderBytes;
+    std::uint8_t* blob_base = pay + layouts::TaxonomyHeaderBytes;
     std::int32_t offset = 0;
     for (std::size_t i = 0; i < categories.size(); ++i) {
-        std::uint8_t* rec = payload.data() + records_at + i * layouts::TaxonomyListRecordSize;
+        std::uint8_t* rec = pay + records_at + i * layouts::TaxonomyListRecordSize;
         write_i32_le(rec + 0, categories[i].id);
         write_i32_le(rec + 4, categories[i].article_count);
         write_slice(rec + 8, blob_base, categories[i].name, offset);
     }
-    return Aeds::encode(FrameType::CategoryList, payload);
+    Aeds::seal_in_place(frame, FrameType::CategoryList);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_tag_list_frame(
@@ -382,19 +418,21 @@ std::vector<std::uint8_t> encode_tag_list_frame(
         blob_len += tags[i].name.size();
     }
     const std::size_t records_at = layouts::TaxonomyHeaderBytes + blob_len;
-    std::vector<std::uint8_t> payload(records_at + tags.size() * layouts::TaxonomyListRecordSize, 0);
-    write_i32_le(payload.data() + 0, static_cast<std::int32_t>(tags.size()));
-    write_i32_le(payload.data() + 4, static_cast<std::int32_t>(blob_len));
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + records_at + tags.size() * layouts::TaxonomyListRecordSize, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay + 0, static_cast<std::int32_t>(tags.size()));
+    write_i32_le(pay + 4, static_cast<std::int32_t>(blob_len));
 
-    std::uint8_t* blob_base = payload.data() + layouts::TaxonomyHeaderBytes;
+    std::uint8_t* blob_base = pay + layouts::TaxonomyHeaderBytes;
     std::int32_t offset = 0;
     for (std::size_t i = 0; i < tags.size(); ++i) {
-        std::uint8_t* rec = payload.data() + records_at + i * layouts::TaxonomyListRecordSize;
+        std::uint8_t* rec = pay + records_at + i * layouts::TaxonomyListRecordSize;
         write_i32_le(rec + 0, tags[i].id);
         write_i32_le(rec + 4, counts[i]);
         write_slice(rec + 8, blob_base, tags[i].name, offset);
     }
-    return Aeds::encode(FrameType::TagList, payload);
+    Aeds::seal_in_place(frame, FrameType::TagList);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_taxonomy_exact_metadata_frame(
@@ -410,15 +448,17 @@ std::vector<std::uint8_t> encode_taxonomy_exact_metadata_frame(
     check_utf8_no_nul(description, limits::TaxonomyDescriptionBytes, "Invalid taxonomy description");
     const std::size_t blob_len = name.size() + description.size();
     const std::size_t rec_at = layouts::TaxonomyHeaderBytes + blob_len;
-    std::vector<std::uint8_t> payload(rec_at + layouts::TaxonomyMetadataRecordSize, 0);
-    write_i32_le(payload.data() + 0, id);
-    write_i32_le(payload.data() + 4, static_cast<std::int32_t>(blob_len));
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + rec_at + layouts::TaxonomyMetadataRecordSize, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay + 0, id);
+    write_i32_le(pay + 4, static_cast<std::int32_t>(blob_len));
 
-    std::uint8_t* blob_base = payload.data() + layouts::TaxonomyHeaderBytes;
+    std::uint8_t* blob_base = pay + layouts::TaxonomyHeaderBytes;
     std::int32_t offset = 0;
-    write_slice(payload.data() + rec_at + 0, blob_base, name, offset);
-    write_slice(payload.data() + rec_at + 8, blob_base, description, offset);
-    return Aeds::encode(FrameType::TaxonomyExactMetadata, payload);
+    write_slice(pay + rec_at + 0, blob_base, name, offset);
+    write_slice(pay + rec_at + 8, blob_base, description, offset);
+    Aeds::seal_in_place(frame, FrameType::TaxonomyExactMetadata);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_seo_config_frame(const PublicSeoSettings& seo) {

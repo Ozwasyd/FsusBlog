@@ -48,10 +48,38 @@ public:
     void fsync_data() const;
     [[nodiscard]] StatInfo fstat_info() const;
     void fchmod_mode(std::uint32_t mode) const;
+    void preallocate(std::uint64_t size) const;
+
+    // Creates an unlinked 0600 temporary file (auto-reclaimed by OS on close/crash) for disk-spooled search shards
+    [[nodiscard]] static FileFd create_unlinked_temp(std::string_view dir_hint = {});
 
 private:
     int fd_ = -1;
 };
+
+// Zero-copy read-only mmap view (covers V1 MemoryMappedFile lexicon/shard mapping)
+class MmapView {
+public:
+    MmapView() noexcept = default;
+    ~MmapView();
+    MmapView(const MmapView&) = delete;
+    MmapView& operator=(const MmapView&) = delete;
+    MmapView(MmapView&& other) noexcept
+        : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)) {}
+    MmapView& operator=(MmapView&& other) noexcept;
+
+    [[nodiscard]] static MmapView map_readonly(const FileFd& file, std::size_t max_bytes = 256 * 1024 * 1024);
+    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept { return {data_, size_}; }
+    [[nodiscard]] bool valid() const noexcept { return data_ != nullptr; }
+    void unmap() noexcept;
+
+private:
+    const std::uint8_t* data_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+// Queries cgroup v2/v1 memory limit or host physical memory for adaptive cache residency budgets
+[[nodiscard]] std::uint64_t available_memory_bytes() noexcept;
 
 class DirFd {
 public:
@@ -152,6 +180,8 @@ private:
     int poll_fd_ = -1;
     int wake_read_fd_ = -1;
     int wake_write_fd_ = -1;
+    std::atomic<bool> wake_signaled_{false};
+    std::vector<std::uint8_t> scratch_events_;
 };
 
 [[nodiscard]] int create_nonblocking_listener(std::string_view bind_host, std::uint16_t port, int backlog = 1024);

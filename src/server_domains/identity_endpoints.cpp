@@ -281,12 +281,15 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, wire::routes::SignOut, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         if (auto reader = runtime.optional_reader(conn.get(), req)) {
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                 std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(reader->token_sha256)};
                 db.execute("DELETE FROM public.user_session WHERE digest = $1", p);
             });
+            if (runtime.session_cache) {
+                runtime.session_cache->invalidate_digest(reader->token_sha256);
+            }
         }
         auto resp = http::Response::aeds_empty_success();
         resp.set_no_store();
@@ -336,23 +339,31 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             throw BusinessError(Rejection::Invalid, "Invalid session identifier.");
         }
         auto target_dig = from_hex(*id_sv, true);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 2> p = {pg::PgParam::bytea(*target_dig), pg::PgParam::uuid(actor.uuid)};
             auto del = db.execute("DELETE FROM public.user_session WHERE digest = $1 AND user_id = $2", p);
             if (del == 0) throw BusinessError(Rejection::NotFound, "Session not found.");
         });
+        if (runtime.session_cache && target_dig && target_dig->size() == 32) {
+            std::array<std::uint8_t, 32> d{};
+            std::memcpy(d.data(), target_dig->data(), 32);
+            runtime.session_cache->invalidate_digest(d);
+        }
         return http::Response::aeds_empty_success();
     }, {RatePolicy::Command});
 
     router.add(Method::Post, wire::routes::SiteSessionsRevokeOthers, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea(actor.token_sha256)};
             db.execute("DELETE FROM public.user_session WHERE user_id = $1 AND digest <> $2", p);
         });
+        if (runtime.session_cache) {
+            runtime.session_cache->invalidate_actor(actor.uuid, false);
+        }
         return http::Response::aeds_empty_success();
     }, {RatePolicy::Command});
 
@@ -768,6 +779,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             }
         });
 
+        if (runtime.session_cache) {
+            runtime.session_cache->invalidate_actor(actor.uuid, false);
+        }
         auto resp = http::Response::aeds_owned(contracts::encode_mfa_setup_verified_frame(recovery_codes));
         resp.set_no_store();
         return resp;
@@ -1119,7 +1133,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, wire::routes::AdminSignOut, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         try {
             auto admin = runtime.require_admin(conn.get(), req, false);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -1137,6 +1151,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                         sp);
                 }
             });
+            if (runtime.session_cache) {
+                runtime.session_cache->invalidate_digest(admin.token_sha256);
+            }
         } catch (...) {}
         auto resp = http::Response::aeds_empty_success();
         resp.set_no_store();
@@ -1368,7 +1385,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 ap);
         });
 
-        (void)runtime.publications.rebuild_from_db(conn.get());
+        {
+            auto release_conn = std::move(conn);
+        }
+        (void)runtime.publications.refresh_coalesced(runtime.pool);
         wire::AdminSiteConfigState out;
         out.revision = next_rev;
         out.digest = next_dig;
@@ -1487,7 +1507,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 ap);
         });
 
-        (void)runtime.publications.rebuild_from_db(conn.get());
+        {
+            auto release_conn = std::move(conn);
+        }
+        (void)runtime.publications.refresh_coalesced(runtime.pool);
         wire::AdminSitePageRevision rev{cmd.slug, next_rev, to_lower_hex(next_dig_arr), cmd.markdown};
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(rev));
         resp.set_no_store();
@@ -1522,7 +1545,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             (void)admin;
         });
 
-        (void)runtime.publications.rebuild_from_db(conn.get());
+        {
+            auto release_conn = std::move(conn);
+        }
+        (void)runtime.publications.refresh_coalesced(runtime.pool);
         wire::Writer w;
         w.i32(cat_id);
         w.i64(tax_rev);
@@ -1559,7 +1585,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             (void)admin;
         });
 
-        (void)runtime.publications.rebuild_from_db(conn.get());
+        {
+            auto release_conn = std::move(conn);
+        }
+        (void)runtime.publications.refresh_coalesced(runtime.pool);
         wire::Writer w;
         w.i32(tag_id);
         w.i64(tax_rev);

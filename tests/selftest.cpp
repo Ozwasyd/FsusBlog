@@ -24,19 +24,146 @@ void check(bool cond, std::string_view msg) {
     }
 }
 
+std::span<const std::uint8_t> as_bytes(std::string_view s) noexcept {
+    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
+}
+
+bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+        char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+std::span<const std::uint8_t> resp_body_span(const http::Response& r) noexcept {
+    return r.shared_body.empty() ? std::span<const std::uint8_t>(r.owned_body) : r.shared_body;
+}
+
+std::optional<std::string_view> resp_header(const http::Response& r, std::string_view name) noexcept {
+    for (const auto& h : r.headers) {
+        if (ascii_iequals(h.name, name)) return h.value;
+    }
+    return std::nullopt;
+}
+
+// Helper for raw HTTP/1.1 loopback requests using pure-std sys::BlockingSocket
+struct RawHttpResult {
+    int status = 0;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::vector<std::uint8_t> body;
+
+    [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept {
+        for (const auto& [k, v] : headers) {
+            if (ascii_iequals(k, name)) return v;
+        }
+        return std::nullopt;
+    }
+};
+
+RawHttpResult http_loopback_request(
+    std::uint16_t port,
+    std::string_view method,
+    std::string_view path,
+    std::string_view extra_headers = {}) {
+    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+    std::string req = std::format(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{}\r\n",
+        method, path, port, extra_headers);
+    sock.write_all(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
+
+    std::string hdr_buf;
+    hdr_buf.reserve(512);
+    while (hdr_buf.size() < 65536) {
+        std::uint8_t b = 0;
+        sock.read_exact(std::span<std::uint8_t>(&b, 1));
+        hdr_buf.push_back(static_cast<char>(b));
+        if (hdr_buf.size() >= 4 && hdr_buf.ends_with("\r\n\r\n")) break;
+    }
+    check(hdr_buf.ends_with("\r\n\r\n"), "HTTP loopback response header framing");
+
+    RawHttpResult out;
+    std::size_t pos = 0;
+    auto line_end = hdr_buf.find("\r\n");
+    std::string_view status_line(hdr_buf.data(), line_end);
+    auto sp1 = status_line.find(' ');
+    check(sp1 != std::string_view::npos, "HTTP status line space");
+    auto sp2 = status_line.find(' ', sp1 + 1);
+    std::string_view code_sv = (sp2 == std::string_view::npos)
+        ? status_line.substr(sp1 + 1)
+        : status_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    int code = 0;
+    auto [cp, ec] = std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(), code);
+    check(ec == std::errc{} && cp == code_sv.data() + code_sv.size(), "HTTP status parse");
+    out.status = code;
+
+    pos = line_end + 2;
+    std::size_t content_length = 0;
+    while (pos < hdr_buf.size()) {
+        auto nl = hdr_buf.find("\r\n", pos);
+        if (nl == std::string::npos || nl == pos) break;
+        std::string_view line(hdr_buf.data() + pos, nl - pos);
+        auto colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            std::string_view k = line.substr(0, colon);
+            std::string_view v = line.substr(colon + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+            out.headers.emplace_back(std::string(k), std::string(v));
+            if (ascii_iequals(k, "Content-Length")) {
+                std::size_t cl = 0;
+                (void)std::from_chars(v.data(), v.data() + v.size(), cl);
+                content_length = cl;
+            }
+        }
+        pos = nl + 2;
+    }
+    if (content_length > 0 && method != "HEAD") {
+        out.body.resize(content_length);
+        sock.read_exact(out.body);
+    }
+    return out;
+}
+
 void test_aeds_and_wire() {
     check(wire::known(wire::FrameType::ArticleList), "known(ArticleList)");
     check(wire::known(wire::FrameType::PublicSearchResult), "known(PublicSearchResult)");
     check(!wire::known(static_cast<wire::FrameType>(65534)), "!known(65534)");
 
     auto empty_ok = wire::Aeds::encode_empty_success();
-    auto ok_pay = wire::Aeds::decode(empty_ok, wire::FrameType::EmptySuccess);
+    auto empty_view = wire::Aeds::empty_success_frame_view();
+    check(crypto::fixed_time_equals(empty_ok, empty_view), "Pre-baked EmptySuccess frame view parity");
+    auto ok_pay = wire::Aeds::decode(empty_view, wire::FrameType::EmptySuccess);
     check(ok_pay.size() == 4 && ok_pay[0] == 1, "EmptySuccess decode");
+
+    // In-place single-buffer Writer::for_aeds_frame + Aeds::seal_writer
+    wire::Writer w = wire::Writer::for_aeds_frame(32);
+    w.i32(99);
+    w.text("in-place-aeds", 64);
+    auto framed = wire::Aeds::seal_writer(std::move(w), wire::FrameType::Draft);
+    auto dec_pay = wire::Aeds::decode(framed, wire::FrameType::Draft);
+    wire::Reader dr(dec_pay);
+    check(dr.i32() == 99 && dr.text(64) == "in-place-aeds", "In-place AEDS seal_writer parity");
+    dr.finish();
 
     wire::Draft d{42, 7, "C++23 Modules", "Zero external libraries.", true};
     auto frame = wire::Aeds::encode_record(d);
     auto d2 = wire::Aeds::decode_record<wire::Draft>(frame);
     check(d == d2, "Draft roundtrip");
+
+    // Zero-copy pointer-span list & hot encoders match value-span encoders bit-for-bit
+    std::vector<contracts::PublishedArticleRecord> recs(2);
+    recs[0].id = 11; recs[0].title = "First"; recs[0].views = 50; recs[0].published_at_ms = 1730000000000LL;
+    recs[1].id = 12; recs[1].title = "Second"; recs[1].views = 80; recs[1].published_at_ms = 1730000100000LL;
+    std::array<const contracts::PublishedArticleRecord*, 2> ptrs = {&recs[0], &recs[1]};
+    auto list_val = contracts::encode_article_list_frame(5, 2, recs, "cur-1");
+    auto list_ptr = contracts::encode_article_list_frame_ptrs(5, 2, ptrs, "cur-1");
+    check(list_val == list_ptr, "encode_article_list_frame_ptrs bit-exact parity");
+    auto hot_val = contracts::encode_article_hot_frame(5, recs);
+    auto hot_ptr = contracts::encode_article_hot_frame_ptrs(5, ptrs);
+    check(hot_val == hot_ptr, "encode_article_hot_frame_ptrs bit-exact parity");
 
     // Flip 1 bit -> CRC16 Slice-by-8 must reject
     frame.back() ^= 0x01;
@@ -47,72 +174,147 @@ void test_aeds_and_wire() {
         caught = true;
     }
     check(caught, "CRC16 Slice-by-8 corruption detection");
-    std::cout << "  [PASS] AEDS v2 Slice-by-8 CRC16, 65536-bit Frame Bitset & Wire Record Codec\n";
+    std::cout << "  [PASS] AEDS v2 In-Place Framing, Zero-Copy Ptr Encoders, Slice-by-8 CRC16 & Record Codec\n";
 }
 
-void test_crypto_suite() {
+void test_low_level_primitives_and_crypto() {
+    // Hardware SHA-256 (NIST short + multi-KB streaming)
     auto h = crypto::Sha256::hash("abc");
     check(to_lower_hex(h) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 NIST vector");
+    std::vector<std::uint8_t> big(8197);
+    for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<std::uint8_t>((i * 73 + 19) & 0xFFu);
+    crypto::Sha256 st_sha;
+    st_sha.update(std::span<const std::uint8_t>(big.data(), 137));
+    st_sha.update(std::span<const std::uint8_t>(big.data() + 137, 4096));
+    st_sha.update(std::span<const std::uint8_t>(big.data() + 4233, big.size() - 4233));
+    check(st_sha.finalize() == crypto::Sha256::hash(big), "SHA-256 hardware streaming parity");
 
+    // Zero-alloc PBKDF2-HMAC-SHA256 RFC 6070 vector (c=4096)
+    auto pbk = crypto::pbkdf2_hmac_sha256(as_bytes("password"), as_bytes("salt"), 4096);
+    check(to_lower_hex(pbk) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+          "Zero-alloc PBKDF2-HMAC-SHA256 RFC 6070 vector");
+
+    // Hardware AES-256-GCM + PMULL GHASH (short + 4 KiB unaligned payload)
     std::array<std::uint8_t, 32> key{};
     crypto::fill_random(key);
-    std::string secret_msg = "FsusBlogV3-AES256-GCM-Envelope";
-    std::span<const std::uint8_t> pt(reinterpret_cast<const std::uint8_t*>(secret_msg.data()), secret_msg.size());
     std::array<std::uint8_t, 4> aad = {1, 2, 3, 4};
-    auto sealed = crypto::seal_envelope(key, pt, aad);
-    check(sealed.size() == 12 + pt.size() + 16, "AES-256-GCM envelope length");
+    auto sealed = crypto::seal_envelope(key, big, aad);
+    check(sealed.size() == 12 + big.size() + 16, "AES-256-GCM 8KB envelope length");
     auto opened = crypto::open_envelope(key, sealed, aad);
-    check(opened.has_value() && crypto::fixed_time_equals(*opened, pt), "AES-256-GCM open");
-
-    sealed[15] ^= 0x80;
+    check(opened.has_value() && crypto::fixed_time_equals(*opened, big), "AES-256-GCM + PMULL 8KB open");
+    sealed[4000] ^= 0x80;
     check(!crypto::open_envelope(key, sealed, aad).has_value(), "AES-256-GCM tamper rejection");
 
-    // ECDSA P-256 keygen + PKCS#8 reload + SPKI parse + P1363 & DER sign/verify
+    // Hardware CRC-32 (RFC 1952 "123456789" -> 0xCBF43926 + unaligned tail slices)
+    check(zip::crc32(as_bytes("123456789")) == 0xCBF43926u, "Hardware CRC-32 standard check value");
+    std::uint32_t c_full = zip::crc32(big);
+    std::uint32_t c_part = zip::crc32(std::span<const std::uint8_t>(big.data(), 1003));
+    c_part = zip::crc32(std::span<const std::uint8_t>(big.data() + 1003, big.size() - 1003), c_part);
+    check(c_full == c_part, "Hardware CRC-32 incremental seed parity");
+
+    // ECDSA P-256 + Ed25519 + TOTP
     auto kp = crypto::p256_generate_keypair();
     auto reloaded = crypto::p256_load_pkcs8(kp.pkcs8_der);
     check(reloaded.has_value() && reloaded->uncompressed_public == kp.uncompressed_public, "P-256 PKCS#8 roundtrip");
     auto spki_pub = crypto::p256_parse_spki_public(kp.spki_der);
     check(spki_pub.has_value() && *spki_pub == kp.uncompressed_public, "P-256 SPKI parse");
+    auto sig_p1363 = crypto::p256_sign_p1363(kp.private_scalar, as_bytes("FsusBlogV3"));
+    check(crypto::p256_verify_p1363(kp.uncompressed_public, as_bytes("FsusBlogV3"), sig_p1363), "P-256 P1363 verify");
+    auto sig_der = crypto::p256_sign_der(kp.private_scalar, as_bytes("FsusBlogV3"));
+    check(crypto::p256_verify_der(kp.uncompressed_public, as_bytes("FsusBlogV3"), sig_der), "P-256 DER verify");
 
-    auto sig_p1363 = crypto::p256_sign_p1363(kp.private_scalar, pt);
-    check(crypto::p256_verify_p1363(kp.uncompressed_public, pt, sig_p1363), "P-256 P1363 verify");
-    auto sig_der = crypto::p256_sign_der(kp.private_scalar, pt);
-    check(crypto::p256_verify_der(kp.uncompressed_public, pt, sig_der), "P-256 DER verify");
-
-    // Ed25519 sign/verify
     std::array<std::uint8_t, 32> ed_seed{};
     crypto::fill_random(ed_seed);
     auto ed_pub = crypto::ed25519_public_from_seed(ed_seed);
-    auto ed_sig = crypto::ed25519_sign(ed_seed, pt);
-    check(crypto::ed25519_verify(ed_pub, pt, ed_sig), "Ed25519 sign/verify");
+    auto ed_sig = crypto::ed25519_sign(ed_seed, as_bytes("FsusBlogV3"));
+    check(crypto::ed25519_verify(ed_pub, as_bytes("FsusBlogV3"), ed_sig), "Ed25519 sign/verify");
 
-    // TOTP RFC 6238
     auto totp_seed = crypto::random_bytes(20);
     auto code_num = crypto::totp_compute(totp_seed, 1700000000);
-    std::string code_str = std::format("{:06}", code_num);
-    check(crypto::totp_verify(totp_seed, code_str, 1700000010, 1), "TOTP verify");
-    std::cout << "  [PASS] Crypto Suite (SHA-256/512, AES-256-GCM, ECDSA P-256, Ed25519, TOTP)\n";
+    check(crypto::totp_verify(totp_seed, std::format("{:06}", code_num), 1700000010, 1), "TOTP verify");
+
+    // SWAR UTF-8 fast-path (pure ASCII + mixed CJK + 4-byte emoji + invalid)
+    std::string ascii_long(257, 'A');
+    check(is_valid_utf8(ascii_long) && utf16_length(ascii_long) == 257 && utf8_codepoints(ascii_long) == 257,
+          "SWAR UTF-8 pure ASCII");
+    std::string mixed = "HelloWorld123456 繁简检索 \xF0\x9F\x9A\x80 End!";
+    check(is_valid_utf8(mixed), "SWAR UTF-8 mixed valid");
+    check(utf8_codepoints(mixed) == 17 + 4 + 1 + 1 + 5, "SWAR utf8_codepoints mixed");
+    check(utf16_length(mixed) == 17 + 4 + 1 + 2 + 5, "SWAR utf16_length surrogate pair");
+    std::string bad_utf8 = "abcdefg\xFFhijkl";
+    check(!is_valid_utf8(bad_utf8), "SWAR UTF-8 invalid byte rejection");
+
+    // StripedCounter concurrent stress (8 threads x 50,000 increments)
+    StripedCounter sc;
+    {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&sc]() {
+                for (int i = 0; i < 50000; ++i) sc.add(1);
+            });
+        }
+    }
+    check(sc.sum() == 400000ULL, "StripedCounter 8-thread exact sum");
+
+    // IpCidrTable merged-interval O(log N) lookup
+    IpCidrTable cidr;
+    check(cidr.add_cidr_v4("10.0.0.0/8"), "CIDR 10/8");
+    check(cidr.add_cidr_v4("10.12.0.0/16"), "CIDR nested 10.12/16");
+    check(cidr.add_cidr_v4("192.168.1.0/24"), "CIDR 192.168.1/24");
+    check(cidr.add_cidr_v4("192.168.2.0/24"), "CIDR adjacent 192.168.2/24");
+    cidr.finalize();
+    check(cidr.interval_count() == 2, "IpCidrTable merges nested & adjacent intervals");
+    check(cidr.contains_ip("10.255.255.254") && cidr.contains_ip("192.168.1.42") && cidr.contains_ip("192.168.2.99"),
+          "IpCidrTable positive matches");
+    check(!cidr.contains_ip("11.0.0.1") && !cidr.contains_ip("192.168.3.1"), "IpCidrTable negative matches");
+
+    // FlatAcAutomaton single-pass DFA scan
+    FlatAcAutomaton ac;
+    std::array<std::string_view, 3> pats = {"script", "onerror", "javascript:"};
+    ac.build(pats, true);
+    check(ac.contains_any("<img ONERROR=alert(1)>"), "FlatAcAutomaton case-insensitive hit");
+    check(!ac.contains_any("clean markdown content"), "FlatAcAutomaton clean text");
+    std::size_t hits = 0;
+    std::uint32_t seen_mask = 0;
+    ac.scan("Try JavaScript: with <SCRIPT> and onError", [&](const FlatAcAutomaton::Match& m) {
+        ++hits;
+        seen_mask |= (1u << m.pattern_id);
+        return true;
+    });
+    // "JavaScript:" matches both suffix "script" (via dict_link) and "javascript:", plus "<SCRIPT>" and "onError" = 4 hits, all 3 pattern IDs
+    check(hits == 4 && seen_mask == 0b111u, "FlatAcAutomaton scan finds all 4 overlapping matches across all 3 patterns");
+
+    // OS memory budget + unlinked temp file + mmap
+    check(sys::available_memory_bytes() >= 64ULL * 1024 * 1024, "available_memory_bytes valid");
+    auto tmpf = sys::FileFd::create_unlinked_temp();
+    tmpf.write_all(as_bytes("FsusBlogV3-Mmap-Spool"));
+    auto mv = sys::MmapView::map_readonly(tmpf);
+    check(mv.valid() && crypto::fixed_time_equals(mv.bytes(), as_bytes("FsusBlogV3-Mmap-Spool")),
+          "Unlinked temp file + MmapView roundtrip");
+
+    std::cout << "  [PASS] Hardware Crypto (SHA-256/AES-GCM/PMULL/CRC32), SWAR UTF-8, StripedCounter, IpCidrTable, FlatAcAutomaton\n";
 }
 
 void test_zip_and_image_and_js() {
-    // DEFLATE / Zlib / Gzip / ZIP
     std::string sample;
-    for (int i = 0; i < 200; ++i) sample += "FsusBlogV3-ZeroCopy-SliceBy8-DEFLATE-Test! ";
-    std::span<const std::uint8_t> sb(reinterpret_cast<const std::uint8_t*>(sample.data()), sample.size());
-    auto gz = zip::gzip_compress(sb, 6);
-    auto ungz = zip::gzip_decompress(gz);
-    check(ungz.has_value() && crypto::fixed_time_equals(*ungz, sb), "Gzip roundtrip");
+    for (int i = 0; i < 200; ++i) sample += "FsusBlogV3-FastDEFLATE-Level1-And-Level6-Test! ";
+    auto sb = as_bytes(sample);
+    auto gz1 = zip::gzip_compress(sb, 1);
+    auto ungz1 = zip::gzip_decompress(gz1);
+    check(ungz1.has_value() && crypto::fixed_time_equals(*ungz1, sb), "Fast level-1 Gzip roundtrip");
+    auto gz6 = zip::gzip_compress(sb, 6);
+    auto ungz6 = zip::gzip_decompress(gz6);
+    check(ungz6.has_value() && crypto::fixed_time_equals(*ungz6, sb), "Level-6 Gzip roundtrip");
 
     std::array<zip::ZipEntry, 2> entries = {{
         {"mimetype", std::vector<std::uint8_t>{'o', 'k'}, true},
         {"body.txt", std::vector<std::uint8_t>(sb.begin(), sb.end()), false},
     }};
-    auto archive = zip::build_zip_archive(entries);
+    auto archive = zip::build_zip_archive(entries, 1);
     auto unpacked = zip::read_zip_archive(archive);
     check(unpacked.has_value() && unpacked->size() == 2 &&
-          crypto::fixed_time_equals((*unpacked)[1].data, sb), "ZIP archive roundtrip");
+          crypto::fixed_time_equals((*unpacked)[1].data, sb), "Fast level-1 ZIP archive roundtrip");
 
-    // PNG / JPEG / VP8L WebP codecs
     image::RgbaBitmap bmp;
     bmp.width = 4;
     bmp.height = 4;
@@ -135,7 +337,6 @@ void test_zip_and_image_and_js() {
     auto dec_webp = image::decode_static_webp(webp_bytes);
     check(dec_webp.has_value() && dec_webp->width == 4 && dec_webp->height == 4 && dec_webp->pixels == bmp.pixels, "Lossless VP8L WebP roundtrip");
 
-    // Deterministic ES Module JS Plugin Interpreter
     js::PurePluginRequest jreq{
         .id = "callout",
         .source = "export default { id: \"callout\", activate(ctx) { ctx.hooks.on(\"markdown.render.before\", (h) => h.next(h.payload.trim() + \"\\n\\nVerified!\")); } };",
@@ -152,10 +353,211 @@ void test_zip_and_image_and_js() {
         .timeout_ms = 50,
     };
     check(!js::run_pure_plugin(rand_req).has_value(), "Math.random deterministic block");
-    std::cout << "  [PASS] DEFLATE/ZIP, PNG/JPEG/VP8L WebP Codecs & Deterministic ES Module JS Sandbox\n";
+    std::cout << "  [PASS] Fast Level-1/6 DEFLATE/ZIP, PNG/JPEG/VP8L WebP Codecs & Deterministic ES Module JS Sandbox\n";
 }
 
-void test_http_pipeline_and_search_engine() {
+void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
+    // Generate 1,500 synthetic bilingual articles (newest-first)
+    constexpr std::size_t N = 1500;
+    std::vector<contracts::PublishedArticleRecord> docs;
+    docs.reserve(N);
+    for (std::size_t i = 0; i < N; ++i) {
+        contracts::PublishedArticleRecord r;
+        r.id = static_cast<std::int32_t>(N - i);
+        r.revision = 1;
+        r.revision_no = 1;
+        r.published_generation = static_cast<std::int64_t>(r.id);
+        r.publication_no = 1;
+        r.views = static_cast<std::int32_t>((i * 37) % 1000);
+        r.created_at_ms = 1730000000000LL - static_cast<std::int64_t>(i) * 60000LL;
+        r.published_at_ms = r.created_at_ms;
+        r.updated_at_ms = r.created_at_ms;
+        r.category_id = static_cast<std::int32_t>((i % 5) + 1);
+        r.category_name = std::format("Cat{}", r.category_id);
+        if (r.id == 777) {
+            r.title = "Quantum BlockMax WAND 繁體軟體架構";
+            r.summary = "深度剖析 Block-Max WAND 與增量 LSM 檢索索引。";
+            r.body_markdown = "使用硬件加速 SHA256 與 64-doc 區塊剪枝，達成毫秒級全站檢索。";
+        } else if (r.id == 333) {
+            r.title = "Quantum Compiler Optimization Guide";
+            r.summary = "ThinLTO and PGO for native engines.";
+            r.body_markdown = "Regular engineering article discussing compiler pipelines and software performance.";
+        } else {
+            r.title = std::format("Engineering Article #{} Systems Architecture", r.id);
+            r.summary = std::format("Summary notes for module {} with C++23 runtime telemetry.", r.id);
+            r.body_markdown = std::format(
+                "Paragraph body for document {}. Covers storage engines, HTTP reactor loops, "
+                "and PostgreSQL binary wire format batch {}.", r.id, r.id % 17);
+        }
+        r.tags.push_back({static_cast<std::int32_t>((i % 8) + 1), std::format("Tag{}", (i % 8) + 1), ""});
+        docs.push_back(std::move(r));
+    }
+
+    // 1. Build generation 1 with tight wide_ram_cap_bytes (32 KiB) to exercise disk-spooled wide corpus!
+    contracts::PublicSearchEngine eng1;
+    eng1.build_incremental(1, docs, nullptr, true, true, 32 * 1024);
+    auto st1 = eng1.build_stats();
+    check(st1.total_docs == N && st1.analyzed_docs == N && st1.reused_docs == 0, "Initial full LSM build stats");
+    check(st1.wide_spooled_to_disk, "Wide corpus auto-spools to unlinked temp file above RAM cap");
+    check(eng1.wide_shard_page_count() >= 1, "Wide shard page count >= 1");
+    for (std::size_t p = 0; p < eng1.wide_shard_page_count(); ++p) {
+        auto bytes = eng1.read_wide_shard_page_bytes(p);
+        check(bytes.has_value() && !bytes->empty(), "Disk-spooled wide shard pread succeeds");
+        check(to_lower_hex(crypto::Sha256::hash(*bytes)) == eng1.wide_shard_page_sha256(p),
+              "Disk-spooled wide shard SHA-256 bit-exact");
+    }
+
+    // 2. Block-Max WAND multi-term + SC/TC search ("软体" matches Traditional "軟體" via BMP table!) + lazy snippet extraction
+    auto page = eng1.search_page("quantum 软体", std::nullopt, std::nullopt, false, 0, 10);
+    check(!page.page_hits.empty() && page.page_hits[0].article_id == 777,
+          "Block-Max WAND ranks multi-term SC/TC hit #777 first");
+    check(!page.page_hits[0].snippet.empty() && !page.page_hits[0].highlights.empty(),
+          "Lazy snippet & UTF-16 highlights populated on returned page");
+
+    // Single-term high-frequency query over 1,500 docs -> verify WAND Top-K + cache SingleFlight
+    auto broad = eng1.search_page("engineering", std::nullopt, std::nullopt, false, 0, 10);
+    check(broad.page_hits.size() == 10 && broad.total_matches >= 1400 && broad.has_more,
+          "Block-Max WAND broad 1500-doc query returns top 10 with has_more");
+
+    std::atomic<int> compute_calls{0};
+    {
+        std::vector<std::jthread> workers;
+        for (int t = 0; t < 8; ++t) {
+            workers.emplace_back([&]() {
+                auto f = eng1.get_or_compute_cached_frame("v2|q=quantum|p=0", [&]() {
+                    compute_calls.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    return eng1.encode_public_search_v2_frame(1, page.total_matches, page.page_hits, docs);
+                });
+                check(f && !f->empty(), "PublicSearchCache returns valid frame");
+            });
+        }
+    }
+    check(compute_calls.load() == 1, "PublicSearchCache SingleFlight deduplicated 8 concurrent callers to 1");
+
+    // 3. LSM Incremental Rebuild: modify 1 doc (#777) + add 1 new doc (#1501) + delete 1 doc (#333)
+    auto docs2 = docs;
+    std::erase_if(docs2, [](const auto& a) { return a.id == 333; });
+    for (auto& a : docs2) {
+        if (a.id == 777) {
+            a.revision = 2;
+            a.title = "Quantum BlockMax WAND Updated V2";
+        }
+    }
+    contracts::PublishedArticleRecord added = docs2.front();
+    added.id = 1501;
+    added.published_generation = 1501;
+    added.title = "Freshly Published Hypernova Engine";
+    added.body_markdown = "Unique hypernova keyword for incremental LSM test.";
+    docs2.insert(docs2.begin(), std::move(added));
+
+    contracts::PublicSearchEngine eng2;
+    eng2.build_incremental(2, docs2, &eng1, true, true, 32 * 1024 * 1024);
+    auto st2 = eng2.build_stats();
+    check(st2.total_docs == N && st2.reused_docs == N - 2 && st2.analyzed_docs == 2,
+          "LSM incremental build reuses N-2 unchanged docs and analyzes only 2");
+    check(st2.segment_count == 2, "LSM incremental build appends delta segment");
+
+    auto hit_added = eng2.search_page("hypernova", std::nullopt, std::nullopt, false, 0, 10);
+    check(hit_added.total_matches == 1 && hit_added.page_hits[0].article_id == 1501, "New doc searchable in delta segment");
+    auto hit_deleted = eng2.search_page("compiler", std::nullopt, std::nullopt, false, 0, 10);
+    for (const auto& h : hit_deleted.page_hits) {
+        check(h.article_id != 333, "Deleted doc masked out by 64-bit tombstone bitset");
+    }
+
+    // 4. FSPT v4 Binary Delta Patch roundtrip (gen 1 -> gen 2)
+    auto delta = eng2.local_fspk_delta_for(eng1.local_fspk_etag());
+    check(delta.has_value() && !delta->empty(), "FSPT v4 delta patch generated for previous ETag");
+    auto reconstructed = contracts::apply_fspk_delta_patch(eng1.local_fspk_package(), *delta);
+    check(reconstructed.has_value() && crypto::fixed_time_equals(*reconstructed, eng2.local_fspk_package()),
+          "FSPT v4 delta patch reconstructs gen 2 FSPK corpus bit-for-bit");
+
+    // 5. LSM bounded compaction trigger (>6 live segments by editing 7 distinct docs across generations)
+    contracts::PublicSearchEngine prev_eng = std::move(eng2);
+    auto cur_docs = docs2;
+    bool saw_compaction = false;
+    for (int g = 3; g <= 10; ++g) {
+        const std::size_t target_idx = static_cast<std::size_t>(g);
+        cur_docs[target_idx].revision = 2;
+        cur_docs[target_idx].title = std::format("Compaction Edited Doc Gen {}", g);
+        contracts::PublicSearchEngine next_eng;
+        next_eng.build_incremental(g, cur_docs, &prev_eng, false, false);
+        if (next_eng.build_stats().segment_count == 1) saw_compaction = true;
+        prev_eng = std::move(next_eng);
+    }
+    check(saw_compaction, "LSM bounded physical compaction coalesces segments back to 1");
+    auto after_compact = prev_eng.search_page("hypernova", std::nullopt, std::nullopt, false, 0, 10);
+    check(after_compact.total_matches == 1 && after_compact.page_hits[0].article_id == 1501,
+          "Post-compaction search accuracy preserved");
+
+    std::cout << "  [PASS] Block-Max WAND (1500 docs), LSM Incremental + Compaction, FSPT v4 Delta & Disk-Spooled Wide Search\n";
+}
+
+void test_tiered_caches_and_projections() {
+    // 1. ColdArticleCache LRU + SingleFlight dedup
+    server::ColdArticleCache cold(1024 * 1024);
+    std::atomic<int> render_calls{0};
+    {
+        std::vector<std::jthread> ths;
+        for (int i = 0; i < 8; ++i) {
+            ths.emplace_back([&]() {
+                auto art = cold.get_or_render(42, [&]() {
+                    render_calls.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    auto a = std::make_shared<server::PublishedArticleArtifact>();
+                    a->detail_aeds = {1, 2, 3, 4};
+                    return a;
+                });
+                check(art && art->detail_aeds.size() == 4, "ColdArticleCache returned artifact");
+            });
+        }
+    }
+    check(render_calls.load() == 1, "ColdArticleCache SingleFlight collapsed 8 threads to 1 render");
+
+    // 2. RelatedReadingLru bounded eviction (MaxEntries = 256)
+    server::RelatedReadingLru rlru;
+    for (int i = 1; i <= 300; ++i) {
+        rlru.put(i, std::make_shared<std::vector<std::uint8_t>>(16, static_cast<std::uint8_t>(i & 0xFF)));
+    }
+    check(rlru.get(1) == nullptr, "RelatedReadingLru evicted oldest entry past 256 cap");
+    check(rlru.get(300) != nullptr, "RelatedReadingLru retained newest entry");
+
+    // 3. SessionProjection positive, negative, explicit digest & actor revocation
+    server::SessionProjection sc;
+    std::array<std::uint8_t, 32> d1{}, d2{}, d3{};
+    d1[0] = 1; d2[0] = 2; d3[0] = 3;
+    Uuid u1{}; u1.bytes[0] = 0xAA;
+    server::AuthenticatedActor actor{};
+    actor.uuid = u1;
+    actor.handle_or_name = "alice";
+    actor.expires_at_ms = unix_ms_now() + 60'000;
+    actor.token_sha256 = d1;
+
+    sc.store_positive(d1, actor, 15'000);
+    auto r1 = sc.lookup(d1, false);
+    check(r1.hit && r1.actor.has_value() && r1.actor->handle_or_name == "alice", "SessionProjection positive hit");
+
+    sc.store_negative(d2, false, 5'000);
+    auto r2 = sc.lookup(d2, false);
+    check(r2.hit && !r2.actor.has_value(), "SessionProjection negative hit");
+
+    sc.invalidate_digest(d1);
+    check(!sc.lookup(d1, false).hit, "SessionProjection invalidate_digest immediate eviction");
+
+    actor.token_sha256 = d3;
+    sc.store_positive(d3, actor, 15'000);
+    sc.invalidate_actor(u1, false);
+    check(!sc.lookup(d3, false).hit, "SessionProjection invalidate_actor evicts all actor sessions");
+
+    // 4. WebSocket shared pre-framed RFC 6455 binary frame builder
+    auto ws_frame = http::WebSocketConnection::encode_binary_frame(wire::Aeds::empty_success_frame_view());
+    check(ws_frame && ws_frame->size() == 2 + 20 && (*ws_frame)[0] == 0x82 && (*ws_frame)[1] == 20,
+          "WebSocket encode_binary_frame RFC 6455 framing");
+
+    std::cout << "  [PASS] Tiered ColdArticleCache SingleFlight, RelatedReadingLru, SessionProjection & Shared WS Frame\n";
+}
+
+void test_http_pipeline_router_gzip_and_live_reactor() {
     auto caps = server::SiteCapabilities{};
     std::string origin = std::format("{}://127.0.0.1:5080", "http");
     caps.public_origin = origin;
@@ -172,8 +574,14 @@ void test_http_pipeline_and_search_engine() {
     auto kp = crypto::p256_generate_keypair();
     caps.current_signing_key_id = "k-2026";
     caps.integrity_keys.push_back(server::IntegrityKeyConfig{
-        .key_id = "k-2026",
-        .public_key_b64url = base64url_encode(kp.spki_der),
+        "k-2026",
+        base64url_encode(kp.spki_der),
+        "ECDSA_P256_SHA256",
+        1,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
     });
 
     pg::PgConnectionConfig dummy_pg;
@@ -201,16 +609,29 @@ void test_http_pipeline_and_search_engine() {
     art.category_name = "系统架构";
     art.title = "FsusBlogV3 纯标准库 C++23 模块化特殊化引擎";
     art.summary = "零外部依赖下探 AEDS v2、InstanceLease 与 BM25 检索。";
-    art.body_markdown = "## 核心设计\n\n采用 C++23 `export module` 与繁简折叠检索（軟體 / 软件）实现极致吞吐。\n";
+    art.body_markdown = "## 核心设计\n\n采用 C++23 `export module` 与繁简折叠检索（軟體 / 软件）实现极致吞吐。\n"
+                        "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
+                        "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
+                        "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n";
     art.body_html = markdown::render_safe_html(art.body_markdown);
     art.tags.push_back({1, "C++23", "Modules"});
 
     snap->articles.push_back(art);
     snap->article_index_by_id[1] = 0;
     snap->categories.push_back({1, "系统架构", "", 1});
+    snap->category_index_by_id[1] = 0;
     snap->tags.push_back({1, "C++23", "Modules"});
     snap->tag_counts.push_back(1);
-    snap->preencoded_article_detail_aeds[1] = contracts::encode_article_detail_frame(snap->generation, art);
+    snap->tag_index_by_id[1] = 0;
+    snap->tag_index_by_name["c++23"] = 0;
+
+    auto art_blob = std::make_shared<server::PublishedArticleArtifact>();
+    art_blob->detail_aeds = contracts::encode_article_detail_frame(snap->generation, art);
+    art_blob->detail_aeds_gzip = zip::gzip_compress(art_blob->detail_aeds, 1);
+    art_blob->page_html = std::vector<std::uint8_t>(art.body_html.begin(), art.body_html.end());
+    art_blob->page_html_gzip = zip::gzip_compress(art_blob->page_html, 1);
+    snap->prewarmed_articles[1] = art_blob;
+
     snap->preencoded_categories_aeds = contracts::encode_category_list_frame(snap->generation, snap->categories);
     snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
     snap->preencoded_seo_aeds = contracts::encode_seo_config_frame(snap->seo);
@@ -243,6 +664,18 @@ void test_http_pipeline_and_search_engine() {
         if (req.path.starts_with("/api/")) return http::Response::aeds_error(404, "Unknown API route.", {}, req.trace_id);
         return http::Response::text("Not found.", 404);
     });
+
+    // Verify Radix Router nonblocking_fast_path classification & Work Pool offload
+    check(router.is_nonblocking_fast_path(http::Method::Get, "/api/binary/article/1.aeds"),
+          "Radix Router classifies ArticleDetail as nonblocking_fast_path");
+    check(router.is_nonblocking_fast_path(http::Method::Get, "/api/v2/public/search-corpus"),
+          "Radix Router classifies PublicSearchCorpus as nonblocking_fast_path");
+    check(router.is_nonblocking_fast_path(http::Method::Get, "/api/binary/article/hot/10.aeds"),
+          "Radix Router classifies PublicArticleHot as nonblocking_fast_path");
+    check(!router.is_nonblocking_fast_path(http::Method::Get, "/api/v2/public/search.aeds"),
+          "Radix Router offloads dynamic search to Work Thread Pool");
+    check(!router.is_nonblocking_fast_path(http::Method::Post, "/api/v2/media/upload.aeds"),
+          "Radix Router offloads media upload to Work Thread Pool");
 
     http::RequestPipelineConfig pcfg;
     pcfg.lease_is_current = []() { return true; };
@@ -281,26 +714,32 @@ void test_http_pipeline_and_search_engine() {
         return srv.dispatch_through_pipeline(req);
     };
 
-    // 1. ARD5 ArticleDetail
+    // 1. ARD5 ArticleDetail (raw + precompressed gzip negotiation)
     auto r_det = dispatch(http::Method::Get, "/api/binary/article/1.aeds");
     check(r_det.status == 200 && !r_det.shared_body.empty(), "ARD5 zero-copy shared_body");
     auto det_pay = wire::Aeds::decode(r_det.shared_body, wire::FrameType::ArticleDetail);
     check(read_u32_le(det_pay.data()) == wire::layouts::ArticleDetailV5Magic, "ARD5 magic verified");
 
-    // 2. SC/TC Folding Search (query Simplified "软件", matches Traditional "軟體" in article!)
+    auto r_det_gz = dispatch(http::Method::Get, "/api/binary/article/1.aeds", "", {{"Accept-Encoding", "br, gzip"}});
+    check(r_det_gz.status == 200 && resp_header(r_det_gz, "Content-Encoding") == "gzip",
+          "Precompressed Gzip negotiation on ArticleDetail");
+    auto det_ungz = zip::gzip_decompress(resp_body_span(r_det_gz));
+    check(det_ungz.has_value() && crypto::fixed_time_equals(*det_ungz, r_det.shared_body),
+          "Precompressed Gzip body decompresses bit-exact to raw ARD5 frame");
+
+    // 2. SC/TC Folding Search (cached zero-copy shared_body)
     auto r_v2 = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件");
-    check(r_v2.status == 200, "PublicSearchV2 200");
-    auto sr = wire::Aeds::decode_record<wire::PublicSearchResult>(r_v2.owned_body);
+    check(r_v2.status == 200 && !r_v2.shared_body.empty(), "PublicSearchV2 200 zero-copy cached frame");
+    auto sr = wire::Aeds::decode_record<wire::PublicSearchResult>(resp_body_span(r_v2));
     check(sr.total_count == 1 && sr.items.size() == 1 && sr.items[0].id == 1 && !sr.items[0].highlights.empty(),
           "BM25 SC/TC search + UTF-16 highlight verified");
 
     // 3. FSPK v4 Local Search Corpus + ETag + 304 + HEAD 204
     auto r_corp = dispatch(http::Method::Get, "/api/v2/public/search-corpus");
     check(r_corp.status == 200 && !r_corp.shared_body.empty(), "FSPK v4 corpus 200");
-    std::string corp_etag;
-    for (const auto& h : r_corp.headers) if (h.name == "ETag") corp_etag = h.value;
-    check(!corp_etag.empty(), "FSPK v4 ETag present");
-    auto r_304 = dispatch(http::Method::Get, "/api/v2/public/search-corpus", "", {{"If-None-Match", corp_etag}});
+    auto corp_etag = resp_header(r_corp, "ETag");
+    check(corp_etag.has_value() && !corp_etag->empty(), "FSPK v4 ETag present");
+    auto r_304 = dispatch(http::Method::Get, "/api/v2/public/search-corpus", "", {{"If-None-Match", std::string(*corp_etag)}});
     check(r_304.status == 304, "FSPK v4 If-None-Match 304");
     auto r_head = dispatch(http::Method::Head, "/api/v2/public/search-corpus", "generation=3");
     check(r_head.status == 204, "FSPK v4 HEAD 204");
@@ -333,7 +772,172 @@ void test_http_pipeline_and_search_engine() {
     auto r_csrf = dispatch(http::Method::Post, "/api/v2/media/upload.aeds", "", {{"Origin", bad_orig}});
     check(r_csrf.status == 403, "Cross-origin POST CSRF 403");
 
-    std::cout << "  [PASS] Zero-SQL PublicSnapshot, ARD5, SC/TC BM25 Search, FSPK v4, Wide Corpus & Security Pipeline\n";
+    // 6. Live TCP Loopback Reactor Test: Hybrid Fast-Path vs Work Thread Pool Isolation + Dynamic Gzip + sendfile
+    http::Router live_router;
+    std::string gzip_sample(4096, 'Z');
+    live_router.add(http::Method::Get, "/fast", [gzip_sample](const http::Request&) {
+        auto r = http::Response::text(gzip_sample, 200, "text/plain; charset=utf-8");
+        r.allow_dynamic_gzip = true;
+        return r;
+    }, {http::RatePolicy::None, false, false, true});
+
+    live_router.add(http::Method::Get, "/slow-blocking", [](const http::Request&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+        return http::Response::text("slow-ok", 200);
+    }, {http::RatePolicy::None, false, false, false});
+
+    // Progressive sendfile test backed by an unlinked temp file
+    std::string sf_payload(128 * 1024, 'M');
+    live_router.add(http::Method::Get, "/sendfile-test", [sf_payload](const http::Request&) {
+        auto f = sys::FileFd::create_unlinked_temp();
+        f.write_all(as_bytes(sf_payload));
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.sendfile_fd = f.release();
+        r.sendfile_offset = 0;
+        r.sendfile_length = sf_payload.size();
+        r.sendfile_burst_bytes = 64 * 1024;
+        r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        return r;
+    }, {http::RatePolicy::None, false, false, true});
+
+    http::RequestPipelineConfig live_cfg;
+    live_cfg.lease_is_current = []() { return true; };
+    live_cfg.work_threads = 4;
+
+    http::HttpServer live_srv(live_router, live_cfg);
+    // Use 1 I/O reactor thread intentionally to PROVE that a 160ms blocking route on the Work Pool
+    // NEVER blocks inline fast-path requests on the single kqueue/epoll reactor!
+    live_srv.bind_and_start("127.0.0.1", 0, 1);
+    const std::uint16_t port = live_srv.bound_port();
+
+    std::atomic<bool> slow_ok{false};
+    std::jthread slow_client([&]() {
+        auto res = http_loopback_request(port, "GET", "/slow-blocking");
+        slow_ok.store(res.status == 200 && res.body.size() == 7, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Fire 10 inline fast-path requests with Accept-Encoding: gzip while /slow-blocking is sleeping!
+    const auto t0 = monotonic_ns();
+    for (int i = 0; i < 10; ++i) {
+        auto res = http_loopback_request(port, "GET", "/fast", "Accept-Encoding: gzip\r\n");
+        check(res.status == 200 && res.header("Content-Encoding") == "gzip", "Live TCP dynamic Gzip 200");
+        auto ungz = zip::gzip_decompress(res.body);
+        check(ungz.has_value() && ungz->size() == gzip_sample.size(), "Live TCP Gzip payload intact");
+    }
+    const double fast_ms = static_cast<double>(monotonic_ns() - t0) / 1'000'000.0;
+    check(fast_ms < 100.0, "10 fast-path requests completed on 1 reactor thread while 160ms slow request ran on Work Pool");
+
+    // Verify progressive sendfile over live TCP
+    auto sf_res = http_loopback_request(port, "GET", "/sendfile-test");
+    check(sf_res.status == 200 && sf_res.body.size() == sf_payload.size() && sf_res.body[0] == 'M' && sf_res.body.back() == 'M',
+          "Live TCP progressive sendfile 128 KiB verified");
+
+    slow_client.join();
+    check(slow_ok.load(std::memory_order_acquire), "Slow work-pool request completed cleanly");
+    auto stats = live_srv.stats();
+    check(stats.fast_path_inline_total >= 11 && stats.worker_pool_total >= 1 && stats.gzip_responses_total >= 10,
+          "StripedCounter HttpServer telemetry accurate");
+    live_srv.stop();
+
+    std::cout << std::format(
+        "  [PASS] Radix Router, Hybrid Reactor/WorkPool Isolation ({:.1f} ms for 10 fast reqs during 160ms block), Gzip & Sendfile\n",
+        fast_ms);
+}
+
+void run_microbenchmarks() {
+    std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
+
+    // 1. Hardware SHA-256 throughput (1 MiB x 16 = 16 MiB)
+    std::vector<std::uint8_t> buf(1024 * 1024, 0x5Au);
+    auto t0 = monotonic_ns();
+    std::uint8_t sink = 0;
+    for (int i = 0; i < 16; ++i) {
+        buf[0] = static_cast<std::uint8_t>(i);
+        sink ^= crypto::Sha256::hash(buf)[0];
+    }
+    double sha_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+    std::cout << std::format("  SHA-256 (ARMv8 Crypto)      : {:8.1f} MB/s\n", 16.0 / sha_s);
+
+    // 2. Hardware AES-256-GCM + PMULL throughput (1 MiB x 8 = 8 MiB)
+    std::array<std::uint8_t, 32> key{};
+    std::array<std::uint8_t, 12> nonce{};
+    std::array<std::uint8_t, 16> tag{};
+    t0 = monotonic_ns();
+    for (int i = 0; i < 8; ++i) {
+        nonce[0] = static_cast<std::uint8_t>(i);
+        auto ct = crypto::aes256_gcm_seal(key, nonce, buf, {}, tag);
+        sink ^= ct[0] ^ tag[0];
+    }
+    double aes_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+    std::cout << std::format("  AES-256-GCM + PMULL         : {:8.1f} MB/s\n", 8.0 / aes_s);
+
+    // 3. Hardware CRC-32 throughput (1 MiB x 64 = 64 MiB)
+    t0 = monotonic_ns();
+    std::uint32_t crc_sink = 0;
+    for (int i = 0; i < 64; ++i) crc_sink ^= zip::crc32(buf);
+    double crc_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+    std::cout << std::format("  CRC-32 (ARMv8 CRC)          : {:8.1f} MB/s\n", 64.0 / crc_s);
+
+    // 4. In-place AEDS encode_record latency (100,000 ops)
+    wire::Draft draft{42, 7, "FsusBlogV3 Benchmark", "Short payload body for AEDS v2 framing.", true};
+    t0 = monotonic_ns();
+    for (int i = 0; i < 100000; ++i) {
+        auto f = wire::Aeds::encode_record(draft);
+        sink ^= f[15];
+    }
+    double aeds_ns = static_cast<double>(monotonic_ns() - t0) / 100000.0;
+    std::cout << std::format("  AEDS v2 In-Place Encode     : {:8.1f} ns/op\n", aeds_ns);
+
+    // 5. Radix Trie Router lookup latency (200,000 lookups)
+    http::Router r;
+    auto dummy_h = [](const http::Request&) { return http::Response::aeds_empty_success(); };
+    r.add(http::Method::Get, "/api/binary/articles.aeds", dummy_h);
+    r.add(http::Method::Get, "/api/binary/article/{id:int}.aeds", dummy_h);
+    r.add(http::Method::Get, "/api/v2/public/search.aeds", dummy_h);
+    r.add(http::Method::Get, "/public-media/{articleId:int}/{publicationId:long}/{digest}", dummy_h);
+    std::vector<std::pair<std::string, std::string>> params;
+    t0 = monotonic_ns();
+    for (int i = 0; i < 200000; ++i) {
+        auto m = r.match(http::Method::Get, "/api/binary/article/12345.aeds", params);
+        sink ^= static_cast<std::uint8_t>(m.handler != nullptr);
+    }
+    double route_ns = static_cast<double>(monotonic_ns() - t0) / 200000.0;
+    std::cout << std::format("  Radix Router Param Match    : {:8.1f} ns/op\n", route_ns);
+
+    // 6. Block-Max WAND search latency & LSM incremental 1-doc rebuild on 1,500 docs
+    std::vector<contracts::PublishedArticleRecord> docs(1500);
+    for (std::size_t i = 0; i < docs.size(); ++i) {
+        docs[i].id = static_cast<std::int32_t>(1500 - i);
+        docs[i].revision = 1;
+        docs[i].published_generation = docs[i].id;
+        docs[i].published_at_ms = 1730000000000LL - static_cast<std::int64_t>(i) * 1000LL;
+        docs[i].title = std::format("System Engine Architecture Article {}", i);
+        docs[i].summary = "Native C++23 module search and storage engine performance notes.";
+        docs[i].body_markdown = std::format("Detailed benchmark body {} for PostgreSQL wire and HTTP kqueue reactor.", i);
+    }
+    contracts::PublicSearchEngine e1;
+    e1.build_incremental(1, docs, nullptr, false, false);
+    t0 = monotonic_ns();
+    for (int i = 0; i < 1000; ++i) {
+        auto p = e1.search_page("engine reactor", std::nullopt, std::nullopt, false, 0, 10);
+        sink ^= static_cast<std::uint8_t>(p.page_hits.size());
+    }
+    double wand_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * 1000.0);
+    std::cout << std::format("  Block-Max WAND (1500 docs)  : {:8.1f} us/query\n", wand_us);
+
+    docs[0].revision = 2;
+    docs[0].title = "Updated System Engine Architecture Article 0";
+    contracts::PublicSearchEngine e2;
+    t0 = monotonic_ns();
+    e2.build_incremental(2, docs, &e1, false, false);
+    double lsm_ms = static_cast<double>(monotonic_ns() - t0) / 1e6;
+    std::cout << std::format("  LSM 1-Doc Incremental Index : {:8.3f} ms (1500 docs, {} reused)\n",
+                             lsm_ms, e2.build_stats().reused_docs);
+
+    if (sink == 0xFF && crc_sink == 0xFFFFFFFFu) std::cout << "";
 }
 
 } // namespace
@@ -341,9 +945,12 @@ void test_http_pipeline_and_search_engine() {
 int main() {
     std::cout << "Running FsusBlogV3 C++23 Module Self-Test Suite...\n";
     test_aeds_and_wire();
-    test_crypto_suite();
+    test_low_level_primitives_and_crypto();
     test_zip_and_image_and_js();
-    test_http_pipeline_and_search_engine();
-    std::cout << "ALL C++23 MODULE SELF-TESTS PASSED!\n";
+    test_wand_lsm_fspt_and_disk_spooled_wide_search();
+    test_tiered_caches_and_projections();
+    test_http_pipeline_router_gzip_and_live_reactor();
+    run_microbenchmarks();
+    std::cout << "\nALL C++23 MODULE SELF-TESTS PASSED!\n";
     return 0;
 }

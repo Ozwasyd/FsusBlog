@@ -77,6 +77,27 @@ public:
         write_u16_le(dst + header::CrcOffset, crc16(payload));
     }
 
+    // Zero-copy in-place sealing on a buffer whose first 16 bytes were pre-reserved for the AEDS header.
+    static void seal_in_place(std::vector<std::uint8_t>& frame, FrameType type) {
+        if (frame.size() < HeaderSize) {
+            throw ProtocolError("Buffer too small for in-place AEDS seal");
+        }
+        const std::size_t payload_len = frame.size() - HeaderSize;
+        if (!known(type) || payload_len > limits::MaxPayloadBytes) {
+            throw ProtocolError("Unsupported AEDS type or payload size");
+        }
+        write_header(frame.data(), type, std::span<const std::uint8_t>(frame.data() + HeaderSize, payload_len));
+    }
+
+    [[nodiscard]] static std::vector<std::uint8_t> seal_writer(Writer&& w, FrameType type) {
+        if (w.reserved_header() == HeaderSize) {
+            auto frame = w.take_buffer();
+            seal_in_place(frame, type);
+            return frame;
+        }
+        return encode(type, w.written());
+    }
+
     [[nodiscard]] static std::vector<std::uint8_t> encode(FrameType type, std::span<const std::uint8_t> payload) {
         if (!known(type) || payload.size() > limits::MaxPayloadBytes) {
             throw ProtocolError("Unsupported AEDS type or payload size");
@@ -128,9 +149,19 @@ public:
         return payload;
     }
 
+    [[nodiscard]] static std::span<const std::uint8_t> empty_success_frame_view() noexcept {
+        static const std::array<std::uint8_t, HeaderSize + 4> kPrebaked = []() {
+            std::array<std::uint8_t, HeaderSize + 4> f{};
+            f[HeaderSize + 0] = 1;
+            write_header(f.data(), FrameType::EmptySuccess, std::span<const std::uint8_t>(f.data() + HeaderSize, 4));
+            return f;
+        }();
+        return kPrebaked;
+    }
+
     [[nodiscard]] static std::vector<std::uint8_t> encode_empty_success() {
-        static constexpr std::uint8_t kPayload[4] = {1, 0, 0, 0};
-        return encode(FrameType::EmptySuccess, kPayload);
+        auto v = empty_success_frame_view();
+        return std::vector<std::uint8_t>(v.begin(), v.end());
     }
 
     [[nodiscard]] static std::vector<std::uint8_t> encode_error(
@@ -141,7 +172,8 @@ public:
         if (status < 400 || status > 599) {
             throw std::out_of_range("HTTP error status must be in 400..599");
         }
-        std::array<std::uint8_t, layouts::ErrorBytes> payload{};
+        std::vector<std::uint8_t> frame(HeaderSize + layouts::ErrorBytes, 0);
+        std::uint8_t* payload = frame.data() + HeaderSize;
         if (status == 400 || status == 422) {
             payload[0] = 1; payload[1] = 1;
         } else if (status == 401) {
@@ -155,22 +187,23 @@ public:
         } else {
             payload[0] = 6; payload[1] = 13;
         }
-        write_i32_le(payload.data() + layouts::ErrorStatusOffset, status);
-        write_fixed_utf8(message, std::span<std::uint8_t>(payload.data() + layouts::ErrorMessageOffset,
+        write_i32_le(payload + layouts::ErrorStatusOffset, status);
+        write_fixed_utf8(message, std::span<std::uint8_t>(payload + layouts::ErrorMessageOffset,
                                                           layouts::ErrorDetailsOffset - layouts::ErrorMessageOffset));
-        write_fixed_utf8(details, std::span<std::uint8_t>(payload.data() + layouts::ErrorDetailsOffset,
+        write_fixed_utf8(details, std::span<std::uint8_t>(payload + layouts::ErrorDetailsOffset,
                                                           layouts::ErrorTraceIdOffset - layouts::ErrorDetailsOffset));
-        write_fixed_utf8(trace_id, std::span<std::uint8_t>(payload.data() + layouts::ErrorTraceIdOffset,
+        write_fixed_utf8(trace_id, std::span<std::uint8_t>(payload + layouts::ErrorTraceIdOffset,
                                                            layouts::ErrorBytes - layouts::ErrorTraceIdOffset));
-        return encode(FrameType::ApiError, payload);
+        seal_in_place(frame, FrameType::ApiError);
+        return frame;
     }
 
     template <typename Record>
     [[nodiscard]] static std::vector<std::uint8_t> encode_record(const Record& value) {
         validate_record(value);
-        Writer w;
+        auto w = Writer::for_aeds_frame(256);
         write_fields(w, value);
-        return encode(Record::Frame, w.written());
+        return seal_writer(std::move(w), Record::Frame);
     }
 
     template <typename Record>

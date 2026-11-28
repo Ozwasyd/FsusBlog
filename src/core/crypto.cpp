@@ -1,3 +1,14 @@
+module;
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__AES__) || defined(__PCLMUL__) || defined(__SHA__)
+#include <immintrin.h>
+#endif
+#endif
+
 module fsus.crypto;
 
 import std;
@@ -43,6 +54,43 @@ constexpr std::array<std::uint32_t, 64> K256 = {
 };
 
 void sha256_compress(std::array<std::uint32_t, 8>& st, const std::uint8_t* blk) noexcept {
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
+    uint32x4_t abcd0 = vld1q_u32(st.data());
+    uint32x4_t efgh0 = vld1q_u32(st.data() + 4);
+    uint32x4_t abcd = abcd0;
+    uint32x4_t efgh = efgh0;
+
+    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 0)));
+    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
+    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
+    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
+
+    auto round4 = [&](uint32x4_t msg, std::size_t k_idx) noexcept {
+        uint32x4_t t = vaddq_u32(msg, vld1q_u32(K256.data() + k_idx));
+        uint32x4_t prev = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t);
+        efgh = vsha256h2q_u32(efgh, prev, t);
+    };
+
+    round4(m0, 0);
+    round4(m1, 4);
+    round4(m2, 8);
+    round4(m3, 12);
+
+    for (std::size_t r = 16; r < 64; r += 16) {
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        round4(m0, r);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        round4(m1, r + 4);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        round4(m2, r + 8);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        round4(m3, r + 12);
+    }
+
+    vst1q_u32(st.data(), vaddq_u32(abcd, abcd0));
+    vst1q_u32(st.data() + 4, vaddq_u32(efgh, efgh0));
+#else
     std::uint32_t w[64];
     for (int i = 0; i < 16; ++i) w[i] = read_u32_be(blk + i * 4);
     for (int i = 16; i < 64; ++i) {
@@ -63,6 +111,7 @@ void sha256_compress(std::array<std::uint32_t, 8>& st, const std::uint8_t* blk) 
     }
     st[0] += a; st[1] += b; st[2] += c; st[3] += d;
     st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+#endif
 }
 
 void sha512_compress(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk) noexcept {
@@ -337,14 +386,47 @@ std::array<std::uint8_t, 32> pbkdf2_hmac_sha256(
     std::span<const std::uint8_t> password,
     std::span<const std::uint8_t> salt,
     std::uint32_t iterations) {
-    std::vector<std::uint8_t> salt_blk(salt.size() + 4);
-    if (!salt.empty()) std::memcpy(salt_blk.data(), salt.data(), salt.size());
-    write_u32_be(salt_blk.data() + salt.size(), 1u);
+    // Pre-hash ipad/opad states ONCE outside the loop (eliminates 50% of SHA-256 compressions + all loop heap allocs)
+    std::array<std::uint8_t, 64> kpad{};
+    if (password.size() > 64) {
+        auto hk = Sha256::hash(password);
+        std::memcpy(kpad.data(), hk.data(), hk.size());
+    } else if (!password.empty()) {
+        std::memcpy(kpad.data(), password.data(), password.size());
+    }
+    std::array<std::uint8_t, 64> ipad{}, opad{};
+    for (std::size_t i = 0; i < 64; ++i) {
+        ipad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x36u);
+        opad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x5Cu);
+    }
+    Sha256 ipad_base;
+    ipad_base.update(ipad);
+    Sha256 opad_base;
+    opad_base.update(opad);
 
-    auto u = hmac_sha256(password, salt_blk);
+    std::array<std::uint8_t, 4> block_idx{};
+    write_u32_be(block_idx.data(), 1u);
+
+    auto fast_hmac = [&](std::span<const std::uint8_t> msg) noexcept -> std::array<std::uint8_t, 32> {
+        Sha256 inner = ipad_base;
+        inner.update(msg);
+        auto ih = inner.finalize();
+        Sha256 outer = opad_base;
+        outer.update(ih);
+        return outer.finalize();
+    };
+
+    Sha256 first_in = ipad_base;
+    if (!salt.empty()) first_in.update(salt);
+    first_in.update(block_idx);
+    auto first_ih = first_in.finalize();
+    Sha256 first_out = opad_base;
+    first_out.update(first_ih);
+    auto u = first_out.finalize();
+
     auto out = u;
     for (std::uint32_t iter = 2; iter <= iterations; ++iter) {
-        u = hmac_sha256(password, u);
+        u = fast_hmac(u);
         for (std::size_t i = 0; i < 32; ++i) out[i] ^= u[i];
     }
     return out;
@@ -424,6 +506,28 @@ struct Aes256Schedule {
     }
 
     [[nodiscard]] std::array<std::uint8_t, 16> encrypt_block(std::span<const std::uint8_t, 16> in) const noexcept {
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO))
+        uint8x16_t s = vld1q_u8(in.data());
+        for (std::size_t r = 0; r < 13; ++r) {
+            s = vaesmcq_u8(vaeseq_u8(s, vld1q_u8(rk.data() + r * 16)));
+        }
+        s = vaeseq_u8(s, vld1q_u8(rk.data() + 13 * 16));
+        s = veorq_u8(s, vld1q_u8(rk.data() + 14 * 16));
+        std::array<std::uint8_t, 16> out{};
+        vst1q_u8(out.data(), s);
+        return out;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__)
+        __m128i s = _mm_xor_si128(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data())),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk.data())));
+        for (std::size_t r = 1; r <= 13; ++r) {
+            s = _mm_aesenc_si128(s, _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk.data() + r * 16)));
+        }
+        s = _mm_aesenclast_si128(s, _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk.data() + 14 * 16)));
+        std::array<std::uint8_t, 16> out{};
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()), s);
+        return out;
+#else
         std::array<std::uint8_t, 16> s{};
         for (std::size_t i = 0; i < 16; ++i) s[i] = in[i] ^ rk[i];
 
@@ -455,11 +559,46 @@ struct Aes256Schedule {
             }
         }
         return s;
+#endif
     }
 };
 
-// Constant-time GF(2^128) multiplication for GHASH
+// Hardware PMULL / PCLMULQDQ or constant-time scalar GF(2^128) multiplication for GHASH
 std::array<std::uint8_t, 16> ghash_mul(const std::array<std::uint8_t, 16>& x, const std::array<std::uint8_t, 16>& h) noexcept {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+    // Bit-reflect each byte so polynomial coefficient x^0 sits at bit 0 of lane 0 and x^127 at bit 63 of lane 1
+    uint64x2_t a = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(x.data())));
+    uint64x2_t b = vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(h.data())));
+    poly64_t a0 = static_cast<poly64_t>(vgetq_lane_u64(a, 0));
+    poly64_t a1 = static_cast<poly64_t>(vgetq_lane_u64(a, 1));
+    poly64_t b0 = static_cast<poly64_t>(vgetq_lane_u64(b, 0));
+    poly64_t b1 = static_cast<poly64_t>(vgetq_lane_u64(b, 1));
+
+    // Karatsuba 128x128 carry-less multiply -> 256-bit polynomial (r0, r1, r2, r3)
+    uint64x2_t lo = vreinterpretq_u64_p128(vmull_p64(a0, b0));
+    uint64x2_t hi = vreinterpretq_u64_p128(vmull_p64(a1, b1));
+    uint64x2_t mid = vreinterpretq_u64_p128(vmull_p64(a0 ^ a1, b0 ^ b1));
+    mid = veorq_u64(veorq_u64(mid, lo), hi);
+
+    std::uint64_t r0 = vgetq_lane_u64(lo, 0);
+    std::uint64_t r1 = vgetq_lane_u64(lo, 1) ^ vgetq_lane_u64(mid, 0);
+    std::uint64_t r2 = vgetq_lane_u64(hi, 0) ^ vgetq_lane_u64(mid, 1);
+    std::uint64_t r3 = vgetq_lane_u64(hi, 1);
+
+    // Reduce mod x^128 + x^7 + x^2 + x + 1 (0x87)
+    constexpr poly64_t kPoly = 0x87ULL;
+    uint64x2_t t3 = vreinterpretq_u64_p128(vmull_p64(static_cast<poly64_t>(r3), kPoly));
+    r1 ^= vgetq_lane_u64(t3, 0);
+    r2 ^= vgetq_lane_u64(t3, 1);
+    uint64x2_t t2 = vreinterpretq_u64_p128(vmull_p64(static_cast<poly64_t>(r2), kPoly));
+    r0 ^= vgetq_lane_u64(t2, 0);
+    r1 ^= vgetq_lane_u64(t2, 1);
+
+    uint64x2_t res = vcombine_u64(vcreate_u64(r0), vcreate_u64(r1));
+    std::array<std::uint8_t, 16> out{};
+    vst1q_u8(out.data(), vrbitq_u8(vreinterpretq_u8_u64(res)));
+    return out;
+#else
     std::uint64_t z_hi = 0, z_lo = 0;
     std::uint64_t v_hi = read_u64_be(h.data());
     std::uint64_t v_lo = read_u64_be(h.data() + 8);
@@ -479,6 +618,7 @@ std::array<std::uint8_t, 16> ghash_mul(const std::array<std::uint8_t, 16>& x, co
     write_u64_be(out.data(), z_hi);
     write_u64_be(out.data() + 8, z_lo);
     return out;
+#endif
 }
 
 std::array<std::uint8_t, 16> compute_ghash(

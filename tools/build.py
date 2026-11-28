@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
 import platform
@@ -51,6 +52,13 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--pcm-only', action='store_true', help='Only generate sources and precompile .cppm -> .pcm')
     ap.add_argument('--clean', action='store_true', help='Clean build directory before building')
+    ap.add_argument('--no-lto', action='store_true', help='Disable ThinLTO for faster debug/incremental link')
+    ap.add_argument('--native', action='store_true', help='Enable -march=native/-mcpu=native tuning')
+    ap.add_argument('--pgo-gen', action='store_true', help='Build with PGO profile generation (-fprofile-instr-generate)')
+    ap.add_argument('--pgo-use', type=str, default='', help='Build with PGO profile data (-fprofile-instr-use=...)')
+    ap.add_argument('--selftest', action='store_true', help='Also build (and optionally run) tests/selftest.cpp')
+    ap.add_argument('--run-selftest', action='store_true', help='Build and immediately execute build/bin/fsusblog-selftest')
+    ap.add_argument('-j', '--jobs', type=int, default=max(1, min(8, os.cpu_count() or 4)), help='Parallel compilation jobs')
     args = ap.parse_args()
 
     repo = pathlib.Path(__file__).resolve().parent.parent
@@ -70,9 +78,40 @@ def main() -> int:
         run_cmd([sys.executable, str(repo / 'tools' / 'embed_resources.py')], 'embed_resources')
 
     clang, std_cppm, libcxx_dir = find_clang_and_std()
-    cxxflags = ['-std=c++23', '-O2']
-    if platform.machine() in ('arm64', 'aarch64'):
+    cxxflags = ['-std=c++23', '-O3', '-fomit-frame-pointer']
+    mach = platform.machine().lower()
+    if args.native:
+        if mach in ('arm64', 'aarch64'):
+            cxxflags.append('-mcpu=native')
+        else:
+            cxxflags.append('-march=native')
+    elif mach in ('arm64', 'aarch64'):
         cxxflags.append('-march=armv8-a+crc+crypto')
+    elif mach in ('x86_64', 'amd64'):
+        cxxflags.extend(['-msse4.2', '-maes', '-mpclmul'])
+
+    # ThinLTO + optional PGO for cross-module inlining across C++23 named modules
+    link_opt_flags = []
+    if not args.no_lto and not args.pcm_only:
+        cxxflags.append('-flto=thin')
+        link_opt_flags.append('-flto=thin')
+    if args.pgo_gen:
+        cxxflags.append('-fprofile-instr-generate')
+        link_opt_flags.append('-fprofile-instr-generate')
+    elif args.pgo_use:
+        cxxflags.append(f'-fprofile-instr-use={args.pgo_use}')
+        link_opt_flags.append(f'-fprofile-instr-use={args.pgo_use}')
+
+    # Detect flag changes so switching between O2/O3/LTO/PGO rebuilds cleanly without stale PCM/obj ABI mismatch
+    flags_stamp = build_dir / 'flags.stamp'
+    flags_sig = ' '.join(cxxflags)
+    if flags_stamp.exists() and flags_stamp.read_text(encoding='utf-8') != flags_sig:
+        shutil.rmtree(pcm_dir, ignore_errors=True)
+        shutil.rmtree(obj_dir, ignore_errors=True)
+        pcm_dir.mkdir(parents=True, exist_ok=True)
+        obj_dir.mkdir(parents=True, exist_ok=True)
+    flags_stamp.write_text(flags_sig, encoding='utf-8')
+
     warnflags = ['-Wall', '-Wextra', '-Wpedantic', '-Wno-unused-parameter']
 
     std_pcm = pcm_dir / 'std.pcm'
@@ -115,6 +154,7 @@ def main() -> int:
         visit(mname)
 
     pcm_objs = [std_obj]
+    pcm_obj_jobs = []
     for mname in ordered:
         src_file = modules[mname]['path']
         pcm_file = pcm_dir / f'{mname}.pcm'
@@ -132,7 +172,7 @@ def main() -> int:
             )
         if not args.pcm_only:
             if not obj_file.exists() or pcm_file.stat().st_mtime > obj_file.stat().st_mtime:
-                run_cmd([clang, *cxxflags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(pcm_file), '-o', str(obj_file)], f'pcm.o {mname}')
+                pcm_obj_jobs.append(([clang, *cxxflags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(pcm_file), '-o', str(obj_file)], f'pcm.o {mname}'))
             pcm_objs.append(obj_file)
 
     if args.pcm_only:
@@ -142,6 +182,8 @@ def main() -> int:
     cpp_files = sorted((repo / 'src').rglob('*.cpp'))
     lib_objs = []
     entry_mains = {}
+    compile_jobs = list(pcm_obj_jobs)
+
     for f in cpp_files:
         rel = f.relative_to(repo / 'src')
         stem_id = '__'.join(rel.parts) + '.o'
@@ -156,16 +198,38 @@ def main() -> int:
                 dep_mtimes.append((pcm_dir / f'{imp}.pcm').stat().st_mtime)
         if not obj_file.exists() or max(dep_mtimes) > obj_file.stat().st_mtime:
             print(f'  [CXX] src/{rel}')
-            run_cmd(
+            compile_jobs.append((
                 [clang, *cxxflags, *warnflags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(f), '-o', str(obj_file)],
                 f'cxx {rel}',
-            )
+            ))
         if f.name in ('server_main.cpp', 'cli_main.cpp', 'plugin_worker_main.cpp'):
             entry_mains[f.name] = obj_file
         else:
             lib_objs.append(obj_file)
 
-    ldflags = []
+    build_selftest = args.selftest or args.run_selftest
+    selftest_cpp = repo / 'tests' / 'selftest.cpp'
+    selftest_obj = obj_dir / 'tests__selftest.cpp.o'
+    if build_selftest and selftest_cpp.exists():
+        txt = selftest_cpp.read_text(encoding='utf-8')
+        dep_mtimes = [selftest_cpp.stat().st_mtime, std_pcm.stat().st_mtime]
+        for imp in IMPORT_RE.findall(txt):
+            if imp in modules:
+                dep_mtimes.append((pcm_dir / f'{imp}.pcm').stat().st_mtime)
+        if not selftest_obj.exists() or max(dep_mtimes) > selftest_obj.stat().st_mtime:
+            print('  [CXX] tests/selftest.cpp')
+            compile_jobs.append((
+                [clang, *cxxflags, *warnflags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(selftest_cpp), '-o', str(selftest_obj)],
+                'cxx tests/selftest.cpp',
+            ))
+
+    if compile_jobs:
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            futs = [pool.submit(run_cmd, cmd, desc) for cmd, desc in compile_jobs]
+            for fut in futs:
+                fut.result()
+
+    ldflags = [*link_opt_flags]
     if libcxx_dir:
         ldflags.extend([f'-L{libcxx_dir}', f'-Wl,-rpath,{libcxx_dir}'])
 
@@ -174,14 +238,33 @@ def main() -> int:
         ('fsusblog-cli', 'cli_main.cpp'),
         ('fsusblog-plugin-worker', 'plugin_worker_main.cpp'),
     ]
+    link_jobs = []
     for bin_name, main_cpp in targets:
         if main_cpp in entry_mains:
             out_bin = bin_dir / bin_name
             print(f'  [LINK] {out_bin.relative_to(repo)}')
-            run_cmd(
+            link_jobs.append((
                 [clang, *cxxflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(entry_mains[main_cpp]), *ldflags, '-o', str(out_bin)],
                 f'link {bin_name}',
-            )
+            ))
+
+    if build_selftest and selftest_cpp.exists():
+        out_bin = bin_dir / 'fsusblog-selftest'
+        print(f'  [LINK] {out_bin.relative_to(repo)}')
+        link_jobs.append((
+            [clang, *cxxflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(selftest_obj), *ldflags, '-o', str(out_bin)],
+            'link fsusblog-selftest',
+        ))
+
+    if link_jobs:
+        with ThreadPoolExecutor(max_workers=max(1, min(4, args.jobs))) as pool:
+            futs = [pool.submit(run_cmd, cmd, desc) for cmd, desc in link_jobs]
+            for fut in futs:
+                fut.result()
+
+    if args.run_selftest:
+        res = subprocess.run([str(bin_dir / 'fsusblog-selftest')])
+        return res.returncode
 
     return 0
 

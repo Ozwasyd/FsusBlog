@@ -11,6 +11,7 @@ module;
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -22,10 +23,12 @@ module;
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #include <sys/event.h>
+#include <sys/sysctl.h>
 #elif defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
+#include <sys/sysinfo.h>
 #endif
 
 module fsus.sys;
@@ -247,6 +250,120 @@ void FileFd::fchmod_mode(std::uint32_t mode) const {
     if (fd_ < 0 || ::fchmod(fd_, static_cast<mode_t>(mode)) != 0) {
         throw std::runtime_error("fchmod failed");
     }
+}
+
+void FileFd::preallocate(std::uint64_t size) const {
+    if (fd_ < 0) throw std::runtime_error("Invalid FileFd for preallocate");
+#if defined(__APPLE__)
+    fstore_t fs{};
+    fs.fst_flags = F_ALLOCATECONTIG;
+    fs.fst_posmode = F_PEOFPOSMODE;
+    fs.fst_offset = 0;
+    fs.fst_length = static_cast<off_t>(size);
+    if (::fcntl(fd_, F_PREALLOCATE, &fs) < 0) {
+        fs.fst_flags = F_ALLOCATEALL;
+        (void)::fcntl(fd_, F_PREALLOCATE, &fs);
+    }
+    if (::ftruncate(fd_, static_cast<off_t>(size)) != 0) {
+        throw std::runtime_error("ftruncate failed");
+    }
+#elif defined(__linux__)
+    if (::posix_fallocate(fd_, 0, static_cast<off_t>(size)) != 0) {
+        if (::ftruncate(fd_, static_cast<off_t>(size)) != 0) {
+            throw std::runtime_error("ftruncate failed");
+        }
+    }
+#else
+    if (::ftruncate(fd_, static_cast<off_t>(size)) != 0) {
+        throw std::runtime_error("ftruncate failed");
+    }
+#endif
+}
+
+FileFd FileFd::create_unlinked_temp(std::string_view dir_hint) {
+    std::string dir(dir_hint);
+    if (dir.empty()) {
+        if (auto t = getenv_opt("TMPDIR"); t && !t->empty()) dir = *t;
+        else dir = "/tmp";
+    }
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        std::array<std::uint8_t, 12> rnd{};
+        fill_entropy(rnd);
+        std::string path = std::format("{}/.fsus_spool_{}", dir, to_lower_hex(rnd));
+        int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            (void)::unlink(path.c_str());
+            return FileFd(fd);
+        }
+        if (errno != EEXIST) {
+            throw std::runtime_error("Failed to create unlinked temp file in " + dir);
+        }
+    }
+    throw std::runtime_error("Exhausted attempts creating unlinked temp file");
+}
+
+MmapView::~MmapView() { unmap(); }
+
+MmapView& MmapView::operator=(MmapView&& other) noexcept {
+    if (this != &other) {
+        unmap();
+        data_ = std::exchange(other.data_, nullptr);
+        size_ = std::exchange(other.size_, 0);
+    }
+    return *this;
+}
+
+void MmapView::unmap() noexcept {
+    if (data_ != nullptr && size_ > 0) {
+        ::munmap(const_cast<std::uint8_t*>(data_), size_);
+    }
+    data_ = nullptr;
+    size_ = 0;
+}
+
+MmapView MmapView::map_readonly(const FileFd& file, std::size_t max_bytes) {
+    auto st = file.fstat_info();
+    if (!st.is_regular || st.size == 0) return MmapView{};
+    if (st.size > max_bytes) throw BusinessError(Rejection::Invalid, "Mapped file exceeds byte budget.");
+    void* ptr = ::mmap(nullptr, static_cast<std::size_t>(st.size), PROT_READ, MAP_PRIVATE, file.native(), 0);
+    if (ptr == MAP_FAILED) throw std::runtime_error("mmap failed");
+    MmapView view;
+    view.data_ = static_cast<const std::uint8_t*>(ptr);
+    view.size_ = static_cast<std::size_t>(st.size);
+    return view;
+}
+
+std::uint64_t available_memory_bytes() noexcept {
+    std::uint64_t host_mem = 0;
+#if defined(__APPLE__)
+    std::size_t sz = sizeof(host_mem);
+    int mib[2] = {CTL_HW, HW_MEMSIZE};
+    if (::sysctl(mib, 2, &host_mem, &sz, nullptr, 0) != 0) host_mem = 0;
+#elif defined(__linux__)
+    // Check cgroup v2 memory.max first for container-aware cache residency scaling (V1 parity)
+    auto read_cg = [](const char* p) noexcept -> std::uint64_t {
+        int fd = ::open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return 0;
+        char buf[64]{};
+        ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        ::close(fd);
+        if (n <= 0) return 0;
+        std::string_view sv(buf, static_cast<std::size_t>(n));
+        while (!sv.empty() && (sv.back() == '\n' || sv.back() == '\r' || sv.back() == ' ')) sv.remove_suffix(1);
+        if (sv == "max") return 0;
+        std::uint64_t v = 0;
+        auto [ep, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+        if (ec == std::errc{} && ep == sv.data() + sv.size() && v > 0 && v < (1ULL << 50)) return v;
+        return 0;
+    };
+    struct sysinfo si{};
+    if (::sysinfo(&si) == 0) host_mem = static_cast<std::uint64_t>(si.totalram) * static_cast<std::uint64_t>(si.mem_unit);
+    std::uint64_t cg = read_cg("/sys/fs/cgroup/memory.max");
+    if (cg == 0) cg = read_cg("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+    if (cg > 0 && (host_mem == 0 || cg < host_mem)) host_mem = cg;
+#endif
+    return host_mem > 0 ? host_mem : (2ULL * 1024ULL * 1024ULL * 1024ULL);
 }
 
 DirFd::~DirFd() { close(); }
@@ -563,8 +680,37 @@ void BlockingSocket::write_all(std::span<const std::uint8_t> data) {
 }
 
 void BlockingSocket::writev_all(std::span<const std::span<const std::uint8_t>> buffers) {
-    for (auto b : buffers) {
-        if (!b.empty()) write_all(b);
+    if (buffers.empty()) return;
+    std::size_t idx = 0;
+    std::size_t cur_off = 0;
+    while (idx < buffers.size()) {
+        std::array<struct iovec, 16> iov{};
+        std::size_t cnt = 0;
+        for (std::size_t j = idx; j < buffers.size() && cnt < iov.size(); ++j) {
+            std::size_t start = (j == idx) ? cur_off : 0;
+            if (start >= buffers[j].size()) continue;
+            iov[cnt].iov_base = const_cast<std::uint8_t*>(buffers[j].data() + start);
+            iov[cnt].iov_len = buffers[j].size() - start;
+            ++cnt;
+        }
+        if (cnt == 0) break;
+        ssize_t n = ::writev(fd_, iov.data(), static_cast<int>(cnt));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("Socket writev failed");
+        }
+        std::size_t rem = static_cast<std::size_t>(n);
+        while (idx < buffers.size() && rem > 0) {
+            std::size_t avail = buffers[idx].size() - cur_off;
+            if (rem < avail) {
+                cur_off += rem;
+                rem = 0;
+            } else {
+                rem -= avail;
+                ++idx;
+                cur_off = 0;
+            }
+        }
     }
 }
 
@@ -630,19 +776,15 @@ EventPoller::~EventPoller() {
 
 void EventPoller::add_or_modify(int fd, std::uint64_t user_data, bool want_read, bool want_write) {
 #if defined(__APPLE__)
+    // Single-syscall batched kqueue filter update (EV_ADD | EV_DISABLE avoids ENOENT and cuts syscalls in half)
     struct kevent changes[2]{};
-    if (want_read) {
-        EV_SET(&changes[0], fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, reinterpret_cast<void*>(user_data));
-    } else {
-        EV_SET(&changes[0], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
-    }
-    if (want_write) {
-        EV_SET(&changes[1], fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, reinterpret_cast<void*>(user_data));
-    } else {
-        EV_SET(&changes[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
-    }
-    ::kevent(poll_fd_, &changes[0], 1, nullptr, 0, nullptr);
-    ::kevent(poll_fd_, &changes[1], 1, nullptr, 0, nullptr);
+    EV_SET(&changes[0], fd, EVFILT_READ,
+           want_read ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
+           0, 0, reinterpret_cast<void*>(user_data));
+    EV_SET(&changes[1], fd, EVFILT_WRITE,
+           want_write ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
+           0, 0, reinterpret_cast<void*>(user_data));
+    ::kevent(poll_fd_, changes, 2, nullptr, 0, nullptr);
 #elif defined(__linux__)
     struct epoll_event ev{};
     ev.events = (want_read ? EPOLLIN : 0) | (want_write ? EPOLLOUT : 0);
@@ -658,22 +800,26 @@ void EventPoller::remove(int fd) noexcept {
     struct kevent changes[2]{};
     EV_SET(&changes[0], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
     EV_SET(&changes[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
-    ::kevent(poll_fd_, &changes[0], 1, nullptr, 0, nullptr);
-    ::kevent(poll_fd_, &changes[1], 1, nullptr, 0, nullptr);
+    ::kevent(poll_fd_, changes, 2, nullptr, 0, nullptr);
 #elif defined(__linux__)
     ::epoll_ctl(poll_fd_, EPOLL_CTL_DEL, fd, nullptr);
 #endif
 }
 
 void EventPoller::wake() noexcept {
-    std::uint8_t byte = 1;
-    (void)::write(wake_write_fd_, &byte, 1);
+    // Coalesce concurrent wake() syscalls into a single pipe write
+    if (!wake_signaled_.exchange(true, std::memory_order_acq_rel)) {
+        std::uint8_t byte = 1;
+        (void)::write(wake_write_fd_, &byte, 1);
+    }
 }
 
 std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
     if (out_events.empty()) return 0;
 #if defined(__APPLE__)
-    std::vector<struct kevent> kevs(out_events.size());
+    const std::size_t need_bytes = out_events.size() * sizeof(struct kevent);
+    if (scratch_events_.size() < need_bytes) scratch_events_.resize(need_bytes);
+    auto* kevs = reinterpret_cast<struct kevent*>(scratch_events_.data());
     struct timespec ts{};
     struct timespec* tsp = nullptr;
     if (timeout_ms >= 0) {
@@ -681,41 +827,46 @@ std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
         ts.tv_nsec = (timeout_ms % 1000) * 1'000'000L;
         tsp = &ts;
     }
-    int n = ::kevent(poll_fd_, nullptr, 0, kevs.data(), static_cast<int>(kevs.size()), tsp);
+    int n = ::kevent(poll_fd_, nullptr, 0, kevs, static_cast<int>(out_events.size()), tsp);
     if (n <= 0) return 0;
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
-        int fd = static_cast<int>(kevs[static_cast<std::size_t>(i)].ident);
+        int fd = static_cast<int>(kevs[i].ident);
         if (fd == wake_read_fd_) {
+            wake_signaled_.store(false, std::memory_order_release);
             std::uint8_t drain[64];
             while (::read(wake_read_fd_, drain, sizeof(drain)) > 0) {}
             continue;
         }
         Event ev{};
         ev.fd = fd;
-        ev.user_data = reinterpret_cast<std::uint64_t>(kevs[static_cast<std::size_t>(i)].udata);
-        ev.readable = (kevs[static_cast<std::size_t>(i)].filter == EVFILT_READ);
-        ev.writable = (kevs[static_cast<std::size_t>(i)].filter == EVFILT_WRITE);
-        ev.hangup_or_error = (kevs[static_cast<std::size_t>(i)].flags & (EV_EOF | EV_ERROR)) != 0;
+        ev.user_data = reinterpret_cast<std::uint64_t>(kevs[i].udata);
+        ev.readable = (kevs[i].filter == EVFILT_READ);
+        ev.writable = (kevs[i].filter == EVFILT_WRITE);
+        ev.hangup_or_error = (kevs[i].flags & (EV_EOF | EV_ERROR)) != 0;
         out_events[count++] = ev;
     }
     return count;
 #elif defined(__linux__)
-    std::vector<struct epoll_event> evs(out_events.size());
-    int n = ::epoll_wait(poll_fd_, evs.data(), static_cast<int>(evs.size()), timeout_ms);
+    const std::size_t need_bytes = out_events.size() * sizeof(struct epoll_event);
+    if (scratch_events_.size() < need_bytes) scratch_events_.resize(need_bytes);
+    auto* evs = reinterpret_cast<struct epoll_event*>(scratch_events_.data());
+    int n = ::epoll_wait(poll_fd_, evs, static_cast<int>(out_events.size()), timeout_ms);
     if (n <= 0) return 0;
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
-        if (evs[static_cast<std::size_t>(i)].data.u64 == std::numeric_limits<std::uint64_t>::max()) {
+        if (evs[i].data.u64 == std::numeric_limits<std::uint64_t>::max()) {
+            wake_signaled_.store(false, std::memory_order_release);
             std::uint8_t drain[64];
             while (::read(wake_read_fd_, drain, sizeof(drain)) > 0) {}
             continue;
         }
         Event ev{};
-        ev.user_data = evs[static_cast<std::size_t>(i)].data.u64;
-        ev.readable = (evs[static_cast<std::size_t>(i)].events & EPOLLIN) != 0;
-        ev.writable = (evs[static_cast<std::size_t>(i)].events & EPOLLOUT) != 0;
-        ev.hangup_or_error = (evs[static_cast<std::size_t>(i)].events & (EPOLLHUP | EPOLLERR)) != 0;
+        ev.user_data = evs[i].data.u64;
+        ev.fd = static_cast<int>(ev.user_data & 0xFFFFFFFFULL);
+        ev.readable = (evs[i].events & EPOLLIN) != 0;
+        ev.writable = (evs[i].events & EPOLLOUT) != 0;
+        ev.hangup_or_error = (evs[i].events & (EPOLLHUP | EPOLLERR)) != 0;
         out_events[count++] = ev;
     }
     return count;
@@ -742,6 +893,9 @@ int create_nonblocking_listener(std::string_view bind_host, std::uint16_t port, 
         set_cloexec_nonblock(fd, true);
         int one = 1;
         ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#if defined(SO_REUSEPORT)
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
         if (rp->ai_family == AF_INET6) {
             int v6only = (h == "::" || h == "[::]") ? 0 : 1;
             ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));

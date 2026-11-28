@@ -462,6 +462,17 @@ PgParam PgParam::text_array(std::span<const std::string> vals) {
                    std::vector<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()),
                                              reinterpret_cast<const std::uint8_t*>(s.data()) + s.size())};
 }
+PgParam PgParam::date_array(std::span<const std::string> iso_dates) {
+    std::string s = "{";
+    for (std::size_t i = 0; i < iso_dates.size(); ++i) {
+        if (i > 0) s.push_back(',');
+        s += iso_dates[i];
+    }
+    s.push_back('}');
+    return PgParam{oid::DateArray, false, false,
+                   std::vector<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()),
+                                             reinterpret_cast<const std::uint8_t*>(s.data()) + s.size())};
+}
 PgParam PgParam::uuid_array(std::span<const Uuid> vals) {
     std::string s = "{";
     for (std::size_t i = 0; i < vals.size(); ++i) {
@@ -475,15 +486,17 @@ PgParam PgParam::uuid_array(std::span<const Uuid> vals) {
 }
 
 bool PgCell::as_bool(bool def) const {
-    if (is_null || bytes.empty()) return def;
-    if (is_binary) return bytes[0] != 0;
-    char c = static_cast<char>(bytes[0]);
+    auto b = raw_span();
+    if (is_null || b.empty()) return def;
+    if (is_binary) return b[0] != 0;
+    char c = static_cast<char>(b[0]);
     return c == 't' || c == 'T' || c == '1' || c == 'y' || c == 'Y';
 }
 
 std::int16_t PgCell::as_i16(std::int16_t def) const {
-    if (is_null || bytes.empty()) return def;
-    if (is_binary && bytes.size() == 2) return read_i16_be(bytes.data());
+    auto b = raw_span();
+    if (is_null || b.empty()) return def;
+    if (is_binary && b.size() == 2) return read_i16_be(b.data());
     auto sv = as_str_view();
     std::int16_t v = def;
     std::from_chars(sv.data(), sv.data() + sv.size(), v);
@@ -491,10 +504,11 @@ std::int16_t PgCell::as_i16(std::int16_t def) const {
 }
 
 std::int32_t PgCell::as_i32(std::int32_t def) const {
-    if (is_null || bytes.empty()) return def;
+    auto b = raw_span();
+    if (is_null || b.empty()) return def;
     if (is_binary) {
-        if (bytes.size() == 4) return read_i32_be(bytes.data());
-        if (bytes.size() == 2) return read_i16_be(bytes.data());
+        if (b.size() == 4) return read_i32_be(b.data());
+        if (b.size() == 2) return read_i16_be(b.data());
     }
     auto sv = as_str_view();
     std::int32_t v = def;
@@ -503,11 +517,12 @@ std::int32_t PgCell::as_i32(std::int32_t def) const {
 }
 
 std::int64_t PgCell::as_i64(std::int64_t def) const {
-    if (is_null || bytes.empty()) return def;
+    auto b = raw_span();
+    if (is_null || b.empty()) return def;
     if (is_binary) {
-        if (bytes.size() == 8) return read_i64_be(bytes.data());
-        if (bytes.size() == 4) return read_i32_be(bytes.data());
-        if (bytes.size() == 2) return read_i16_be(bytes.data());
+        if (b.size() == 8) return read_i64_be(b.data());
+        if (b.size() == 4) return read_i32_be(b.data());
+        if (b.size() == 2) return read_i16_be(b.data());
     }
     auto sv = as_str_view();
     std::int64_t v = def;
@@ -516,10 +531,11 @@ std::int64_t PgCell::as_i64(std::int64_t def) const {
 }
 
 double PgCell::as_f64(double def) const {
-    if (is_null || bytes.empty()) return def;
+    auto b = raw_span();
+    if (is_null || b.empty()) return def;
     if (is_binary) {
-        if (bytes.size() == 8) return std::bit_cast<double>(read_u64_be(bytes.data()));
-        if (bytes.size() == 4) return static_cast<double>(std::bit_cast<float>(read_u32_be(bytes.data())));
+        if (b.size() == 8) return std::bit_cast<double>(read_u64_be(b.data()));
+        if (b.size() == 4) return static_cast<double>(std::bit_cast<float>(read_u32_be(b.data())));
     }
     std::string s = as_str();
     char* endp = nullptr;
@@ -529,17 +545,32 @@ double PgCell::as_f64(double def) const {
 
 std::string PgCell::as_str() const {
     if (is_null) return {};
+    if (is_binary) {
+        auto b = raw_span();
+        if (type_oid == oid::Bool && b.size() == 1) return b[0] ? "t" : "f";
+        if (type_oid == oid::Int2 && b.size() == 2) return std::to_string(read_i16_be(b.data()));
+        if (type_oid == oid::Int4 && b.size() == 4) return std::to_string(read_i32_be(b.data()));
+        if (type_oid == oid::Int8 && b.size() == 8) return std::to_string(read_i64_be(b.data()));
+        if (type_oid == oid::Oid && b.size() == 4) return std::to_string(read_u32_be(b.data()));
+        if (type_oid == oid::Uuid && b.size() == 16) return as_uuid().to_string();
+        if ((type_oid == oid::Timestamptz || type_oid == oid::Timestamp) && b.size() == 8) {
+            return format_iso8601_utc(as_unix_ms());
+        }
+        if (type_oid == oid::Bytea) return "\\x" + to_lower_hex(b);
+    }
     return std::string(as_str_view());
 }
 
 std::string_view PgCell::as_str_view() const noexcept {
-    if (is_null || bytes.empty()) return {};
-    return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    auto b = raw_span();
+    if (is_null || b.empty()) return {};
+    return std::string_view(reinterpret_cast<const char*>(b.data()), b.size());
 }
 
 std::vector<std::uint8_t> PgCell::as_bytes() const {
     if (is_null) return {};
-    if (is_binary) return bytes;
+    auto b = raw_span();
+    if (is_binary) return std::vector<std::uint8_t>(b.begin(), b.end());
     auto sv = as_str_view();
     if (sv.starts_with("\\x") || sv.starts_with("\\X")) {
         if (auto dec = from_hex(sv.substr(2), false)) return *dec;
@@ -568,9 +599,10 @@ std::vector<std::uint8_t> PgCell::as_bytes() const {
 
 Uuid PgCell::as_uuid() const {
     if (is_null) return Uuid{};
-    if (is_binary && bytes.size() == 16) {
+    auto b = raw_span();
+    if (is_binary && b.size() == 16) {
         Uuid u{};
-        std::memcpy(u.bytes.data(), bytes.data(), 16);
+        std::memcpy(u.bytes.data(), b.data(), 16);
         return u;
     }
     if (auto u = Uuid::parse(as_str_view())) return *u;
@@ -578,9 +610,10 @@ Uuid PgCell::as_uuid() const {
 }
 
 std::int64_t PgCell::as_unix_ms() const {
-    if (is_null || bytes.empty()) return 0;
-    if (is_binary && bytes.size() == 8) {
-        std::int64_t pg_us = read_i64_be(bytes.data());
+    auto b = raw_span();
+    if (is_null || b.empty()) return 0;
+    if (is_binary && b.size() == 8) {
+        std::int64_t pg_us = read_i64_be(b.data());
         return kPgEpochUnixMs + (pg_us / 1000LL);
     }
     return parse_pg_timestamp_text_ms(as_str_view());
@@ -588,7 +621,7 @@ std::int64_t PgCell::as_unix_ms() const {
 
 std::vector<std::int32_t> PgCell::as_i32_array() const {
     std::vector<std::int32_t> out;
-    if (is_null || bytes.empty()) return out;
+    if (is_null || raw_span().empty()) return out;
     for (const auto& el : parse_pg_text_array_elements(as_str_view())) {
         std::int32_t v = 0;
         std::from_chars(el.data(), el.data() + el.size(), v);
@@ -599,7 +632,7 @@ std::vector<std::int32_t> PgCell::as_i32_array() const {
 
 std::vector<std::int64_t> PgCell::as_i64_array() const {
     std::vector<std::int64_t> out;
-    if (is_null || bytes.empty()) return out;
+    if (is_null || raw_span().empty()) return out;
     for (const auto& el : parse_pg_text_array_elements(as_str_view())) {
         std::int64_t v = 0;
         std::from_chars(el.data(), el.data() + el.size(), v);
@@ -609,11 +642,45 @@ std::vector<std::int64_t> PgCell::as_i64_array() const {
 }
 
 std::vector<std::string> PgCell::as_text_array() const {
-    if (is_null || bytes.empty()) return {};
+    if (is_null || raw_span().empty()) return {};
     return parse_pg_text_array_elements(as_str_view());
 }
 
+namespace {
+
+[[nodiscard]] constexpr bool supports_binary_result_oid(std::uint32_t type_oid) noexcept {
+    switch (type_oid) {
+        case oid::Bool:
+        case oid::Int2:
+        case oid::Int4:
+        case oid::Int8:
+        case oid::Oid:
+        case oid::Float4:
+        case oid::Float8:
+        case oid::Bytea:
+        case oid::Uuid:
+        case oid::Timestamp:
+        case oid::Timestamptz:
+            return true;
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
 struct PgConnection::Impl {
+    struct ColDesc {
+        std::string name;
+        std::uint32_t type_oid = 0;
+        bool is_binary = false;
+        bool want_binary = false;
+    };
+    struct CachedStmt {
+        std::string name;
+        std::vector<ColDesc> cols;
+    };
+
     PgConnectionConfig cfg;
     sys::BlockingSocket sock;
     std::int32_t backend_pid = 0;
@@ -621,7 +688,24 @@ struct PgConnection::Impl {
     char tx_status = 'I';
     bool healthy = false;
     std::uint64_t next_stmt_seq = 0;
-    std::unordered_map<std::string, std::string> prepared_cache;
+    std::unordered_map<std::string, CachedStmt> prepared_cache;
+    std::deque<PgNotification> pending_notifications;
+    std::vector<std::uint8_t> reusable_pkt;
+
+    static PgNotification parse_notification(std::span<const std::uint8_t> body) {
+        PgNotification n;
+        if (body.size() < 5) return n;
+        n.backend_pid = read_i32_be(body.data());
+        std::size_t off = 4;
+        std::size_t nul1 = off;
+        while (nul1 < body.size() && body[nul1] != 0) ++nul1;
+        n.channel.assign(reinterpret_cast<const char*>(body.data() + off), nul1 - off);
+        off = std::min(body.size(), nul1 + 1);
+        std::size_t nul2 = off;
+        while (nul2 < body.size() && body[nul2] != 0) ++nul2;
+        n.payload.assign(reinterpret_cast<const char*>(body.data() + off), nul2 - off);
+        return n;
+    }
 
     struct RawMsg {
         char type = 0;
@@ -859,12 +943,6 @@ struct PgConnection::Impl {
         }
     }
 
-    struct ColDesc {
-        std::string name;
-        std::uint32_t type_oid = 0;
-        bool is_binary = false;
-    };
-
     static std::vector<ColDesc> parse_row_description(std::span<const std::uint8_t> body) {
         std::vector<ColDesc> cols;
         if (body.size() < 2) return cols;
@@ -879,10 +957,10 @@ struct PgConnection::Impl {
             cd.name.assign(reinterpret_cast<const char*>(body.data() + off), nul - off);
             off = nul + 1;
             if (off + 18 > body.size()) break;
-            // table_oid(4), col_attr(2), type_oid(4), type_size(2), type_mod(4), format_code(2)
             cd.type_oid = read_u32_be(body.data() + off + 6);
             std::int16_t fmt = read_i16_be(body.data() + off + 16);
             cd.is_binary = (fmt == 1);
+            cd.want_binary = supports_binary_result_oid(cd.type_oid);
             off += 18;
             cols.push_back(std::move(cd));
         }
@@ -907,10 +985,9 @@ struct PgConnection::Impl {
             if (len < 0) {
                 cell.is_null = true;
             } else {
-                cell.is_null = false;
                 auto ulen = static_cast<std::size_t>(len);
                 if (off + ulen > body.size()) throw PgError("Truncated PostgreSQL DataRow cell.");
-                cell.bytes.assign(body.data() + off, body.data() + off + ulen);
+                cell.assign_bytes(body.data() + off, ulen);
                 off += ulen;
             }
         }
@@ -979,7 +1056,6 @@ void PgConnection::execute_batch_sql(std::string_view multi_sql) {
 PgResult PgConnection::query(std::string_view sql, std::span<const PgParam> params) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
 
-    // Build cache key from SQL + parameter OIDs
     std::string cache_key;
     cache_key.reserve(sql.size() + 1 + params.size() * 4);
     cache_key.append(sql);
@@ -990,18 +1066,21 @@ PgResult PgConnection::query(std::string_view sql, std::span<const PgParam> para
         cache_key.append(oid_buf, 4);
     }
 
-    bool can_cache = (impl_->prepared_cache.size() < 256 && impl_->tx_status != 'E');
+    bool can_cache = (impl_->prepared_cache.size() < 512 && impl_->tx_status != 'E');
     std::string stmt_name;
     bool need_parse = true;
+    const Impl::CachedStmt* cached = nullptr;
     auto it = impl_->prepared_cache.find(cache_key);
     if (it != impl_->prepared_cache.end()) {
-        stmt_name = it->second;
+        cached = &it->second;
+        stmt_name = cached->name;
         need_parse = false;
     } else if (can_cache) {
         stmt_name = std::format("s{}", ++impl_->next_stmt_seq);
     }
 
-    std::vector<std::uint8_t> pkt;
+    auto& pkt = impl_->reusable_pkt;
+    pkt.clear();
     pkt.reserve(sql.size() + 128 + params.size() * 16);
 
     if (need_parse) {
@@ -1028,13 +1107,21 @@ PgResult PgConnection::query(std::string_view sql, std::span<const PgParam> para
                 pkt.insert(pkt.end(), p.raw.begin(), p.raw.end());
             }
         }
-        // Request text format (0) for all result columns (universal OID support; PgCell decodes text & \x bytea seamlessly)
-        append_i16_be(pkt, 1);
-        append_i16_be(pkt, 0);
+        // Cached statements: request per-column binary format (1) for fixed/binary OIDs, skipping Describe Portal!
+        if (cached != nullptr && !cached->cols.empty()) {
+            append_i16_be(pkt, static_cast<std::int16_t>(cached->cols.size()));
+            for (const auto& cd : cached->cols) {
+                append_i16_be(pkt, cd.want_binary ? 1 : 0);
+            }
+        } else {
+            append_i16_be(pkt, 1);
+            append_i16_be(pkt, 0);
+        }
         mb.finish();
     }
 
-    {
+    // Only emit Describe Portal on cache miss (eliminates RowDescription roundtrip/parsing on every hot query!)
+    if (need_parse || cached == nullptr) {
         MsgBuilder mb('D', pkt);
         append_u8(pkt, static_cast<std::uint8_t>('P'));
         append_cstr(pkt, "");
@@ -1056,23 +1143,33 @@ PgResult PgConnection::query(std::string_view sql, std::span<const PgParam> para
     impl_->sock.write_all(pkt);
 
     PgResult res;
-    std::vector<Impl::ColDesc> cols;
+    std::vector<Impl::ColDesc> cols_owned;
+    std::span<const Impl::ColDesc> active_cols;
+    if (cached != nullptr && !cached->cols.empty()) {
+        active_cols = cached->cols;
+        res.column_names.reserve(cached->cols.size());
+        for (const auto& c : cached->cols) res.column_names.push_back(c.name);
+    }
+
     std::optional<PgError> pending_err;
     bool parse_succeeded = !need_parse;
 
     while (true) {
         auto m = impl_->read_message();
         if (m.type == '1') {
-            parse_succeeded = true; // ParseComplete
+            parse_succeeded = true;
         } else if (m.type == '2' || m.type == 'n' || m.type == 'N' || m.type == 'S') {
-            continue; // BindComplete / NoData / Notice / ParameterStatus
+            continue;
+        } else if (m.type == 'A') {
+            impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
         } else if (m.type == 'T') {
-            cols = Impl::parse_row_description(m.body);
+            cols_owned = Impl::parse_row_description(m.body);
+            active_cols = cols_owned;
             res.column_names.clear();
-            res.column_names.reserve(cols.size());
-            for (const auto& c : cols) res.column_names.push_back(c.name);
+            res.column_names.reserve(cols_owned.size());
+            for (const auto& c : cols_owned) res.column_names.push_back(c.name);
         } else if (m.type == 'D') {
-            res.rows.push_back(Impl::parse_data_row(m.body, cols));
+            res.rows.push_back(Impl::parse_data_row(m.body, active_cols));
         } else if (m.type == 'C') {
             std::size_t nul = 0;
             while (nul < m.body.size() && m.body[nul] != 0) ++nul;
@@ -1087,9 +1184,15 @@ PgResult PgConnection::query(std::string_view sql, std::span<const PgParam> para
     }
 
     if (need_parse && parse_succeeded && !stmt_name.empty() && !pending_err) {
-        impl_->prepared_cache.emplace(std::move(cache_key), std::move(stmt_name));
+        for (auto& c : cols_owned) c.is_binary = c.want_binary;
+        impl_->prepared_cache.emplace(std::move(cache_key), Impl::CachedStmt{std::move(stmt_name), std::move(cols_owned)});
     }
-    if (pending_err) throw *pending_err;
+    if (pending_err) {
+        if (!need_parse && pending_err->sqlstate == "0A000") {
+            impl_->prepared_cache.erase(cache_key);
+        }
+        throw *pending_err;
+    }
     return res;
 }
 
@@ -1101,6 +1204,103 @@ std::optional<PgCell> PgConnection::scalar(std::string_view sql, std::span<const
     auto r = query(sql, params);
     if (r.empty() || r[0].size() == 0 || r[0][0].is_null) return std::nullopt;
     return std::move(r.rows[0].cells[0]);
+}
+
+std::int64_t PgConnection::copy_in_binary(std::string_view copy_sql, std::span<const std::uint8_t> binary_stream) {
+    if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
+    auto& pkt = impl_->reusable_pkt;
+    pkt.clear();
+    {
+        MsgBuilder mb('Q', pkt);
+        append_cstr(pkt, copy_sql);
+        mb.finish();
+    }
+    impl_->sock.write_all(pkt);
+
+    bool copy_in_ready = false;
+    std::optional<PgError> pending_err;
+    while (!copy_in_ready) {
+        auto m = impl_->read_message();
+        if (m.type == 'G') {
+            copy_in_ready = true;
+        } else if (m.type == 'A') {
+            impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
+        } else if (m.type == 'E' && !pending_err) {
+            pending_err.emplace(Impl::decode_error_response(m.body));
+        } else if (m.type == 'Z') {
+            if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
+            break;
+        }
+    }
+    if (pending_err) throw *pending_err;
+    if (!copy_in_ready) throw PgError("PostgreSQL did not enter CopyIn state.");
+
+    // Stream binary COPY chunks via scatter-gather writev_all (64 KiB frames)
+    constexpr std::size_t kChunk = 65536;
+    std::size_t off = 0;
+    while (off < binary_stream.size()) {
+        std::size_t take = std::min<std::size_t>(kChunk, binary_stream.size() - off);
+        std::uint8_t hdr[5];
+        hdr[0] = 'd';
+        write_i32_be(hdr + 1, static_cast<std::int32_t>(4 + take));
+        std::array<std::span<const std::uint8_t>, 2> vecs = {
+            std::span<const std::uint8_t>(hdr, 5),
+            binary_stream.subspan(off, take),
+        };
+        impl_->sock.writev_all(vecs);
+        off += take;
+    }
+    static constexpr std::uint8_t kCopyDone[5] = {'c', 0, 0, 0, 4};
+    impl_->sock.write_all(kCopyDone);
+
+    std::int64_t affected = 0;
+    while (true) {
+        auto m = impl_->read_message();
+        if (m.type == 'C') {
+            std::size_t nul = 0;
+            while (nul < m.body.size() && m.body[nul] != 0) ++nul;
+            affected = parse_command_affected_rows(std::string_view(reinterpret_cast<const char*>(m.body.data()), nul));
+        } else if (m.type == 'A') {
+            impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
+        } else if (m.type == 'E' && !pending_err) {
+            pending_err.emplace(Impl::decode_error_response(m.body));
+        } else if (m.type == 'Z') {
+            if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
+            break;
+        }
+    }
+    if (pending_err) throw *pending_err;
+    return affected;
+}
+
+void PgConnection::listen(std::string_view channel) {
+    for (char c : channel) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+            throw PgError("Invalid PostgreSQL LISTEN channel identifier.");
+        }
+    }
+    execute_batch_sql(std::format("LISTEN {}", channel));
+}
+
+std::optional<PgNotification> PgConnection::poll_notification(int timeout_ms) {
+    if (!impl_ || !impl_->sock.valid()) return std::nullopt;
+    if (!impl_->pending_notifications.empty()) {
+        auto n = std::move(impl_->pending_notifications.front());
+        impl_->pending_notifications.pop_front();
+        return n;
+    }
+    if (!impl_->sock.poll_readable(timeout_ms)) return std::nullopt;
+    while (impl_->sock.poll_readable(0)) {
+        auto m = impl_->read_message();
+        if (m.type == 'A') {
+            impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
+            break;
+        }
+    }
+    if (impl_->pending_notifications.empty()) return std::nullopt;
+    auto n = std::move(impl_->pending_notifications.front());
+    impl_->pending_notifications.pop_front();
+    return n;
 }
 
 PgTransaction::PgTransaction(PgConnection& conn, IsolationLevel level, bool read_only) : conn_(conn) {
@@ -1135,56 +1335,95 @@ void PgTransaction::rollback() noexcept {
 }
 
 PgPool::Lease::~Lease() {
-    if (pool_ && conn_) pool_->release(std::move(conn_));
+    if (pool_ && conn_) {
+        std::int64_t held_ns = monotonic_ns() - acquired_ns_;
+        pool_->release(std::move(conn_), cls_, held_ns);
+    }
 }
 
 PgPool::PgPool(PgConnectionConfig cfg, std::size_t max_connections)
-    : cfg_(std::move(cfg)), max_size_(std::max<std::size_t>(1, max_connections)) {}
+    : cfg_(std::move(cfg)), max_size_(std::max<std::size_t>(1, max_connections)) {
+    // 4-Class workload bulkhead quotas (PublicRead gets full pool; Background capped to never starve reads!)
+    class_caps_[static_cast<std::size_t>(DbClass::PublicRead)] = max_size_;
+    class_caps_[static_cast<std::size_t>(DbClass::AuthSession)] = std::max<std::size_t>(1, (max_size_ * 3) / 4);
+    class_caps_[static_cast<std::size_t>(DbClass::Mutation)] = std::max<std::size_t>(1, (max_size_ * 5) / 8);
+    class_caps_[static_cast<std::size_t>(DbClass::Background)] = std::max<std::size_t>(1, max_size_ / 4);
+}
 
 PgPool::~PgPool() {
     std::lock_guard lk(mu_);
     idle_.clear();
 }
 
-PgPool::Lease PgPool::acquire() {
+PgPool::Lease PgPool::acquire(DbClass cls) {
+    const std::size_t ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
     std::unique_ptr<PgConnection> conn;
     {
         std::unique_lock lk(mu_);
-        while (idle_.empty() && active_total_ >= max_size_) {
+        while (class_active_[ci] >= class_caps_[ci] || (idle_.empty() && active_total_ >= max_size_)) {
             cv_.wait(lk);
         }
         while (!idle_.empty()) {
             conn = std::move(idle_.back());
             idle_.pop_back();
             if (conn && conn->is_healthy()) {
-                return Lease(*this, std::move(conn));
+                ++class_active_[ci];
+                return Lease(*this, std::move(conn), cls);
             }
             --active_total_;
             conn.reset();
         }
         ++active_total_;
+        ++class_active_[ci];
     }
 
     try {
         auto fresh = std::make_unique<PgConnection>(cfg_);
-        return Lease(*this, std::move(fresh));
+        return Lease(*this, std::move(fresh), cls);
     } catch (...) {
         std::lock_guard lk(mu_);
         --active_total_;
-        cv_.notify_one();
+        if (class_active_[ci] > 0) --class_active_[ci];
+        cv_.notify_all();
         throw;
     }
 }
 
-void PgPool::release(std::unique_ptr<PgConnection> conn) noexcept {
+std::unique_ptr<PgConnection> PgPool::open_dedicated() const {
+    return std::make_unique<PgConnection>(cfg_);
+}
+
+std::uint64_t PgPool::p99_lease_us(DbClass cls) const noexcept {
+    const std::size_t ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
+    std::array<std::uint32_t, 64> copy{};
+    std::size_t cnt = 0;
+    for (std::size_t i = 0; i < 64; ++i) {
+        std::uint32_t v = latency_rings_[ci].samples_us[i].load(std::memory_order_relaxed);
+        if (v > 0) copy[cnt++] = v;
+    }
+    if (cnt == 0) return 0;
+    std::sort(copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(cnt));
+    std::size_t idx = (cnt * 99) / 100;
+    if (idx >= cnt) idx = cnt - 1;
+    return copy[idx];
+}
+
+void PgPool::release(std::unique_ptr<PgConnection> conn, DbClass cls, std::int64_t held_ns) noexcept {
+    const std::size_t ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
+    if (held_ns > 0) {
+        auto us = static_cast<std::uint32_t>(std::min<std::int64_t>(held_ns / 1000LL, 0xFFFFFFFFLL));
+        std::uint32_t slot = latency_rings_[ci].write_idx.fetch_add(1, std::memory_order_relaxed) & 63u;
+        latency_rings_[ci].samples_us[slot].store(std::max<std::uint32_t>(1, us), std::memory_order_relaxed);
+    }
     bool healthy = conn && conn->is_healthy();
     std::lock_guard lk(mu_);
+    if (class_active_[ci] > 0) --class_active_[ci];
     if (healthy) {
         idle_.push_back(std::move(conn));
     } else {
         --active_total_;
     }
-    cv_.notify_one();
+    cv_.notify_all();
 }
 
 } // namespace fsus::pg

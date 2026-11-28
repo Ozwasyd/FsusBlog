@@ -141,11 +141,22 @@ struct Uuid {
     }
 };
 
-// Strict RFC 3629 UTF-8 validation (rejects surrogates, overlongs, > U+10FFFF)
+// Strict RFC 3629 UTF-8 validation with SWAR 8-byte ASCII fast-path (rejects surrogates, overlongs, > U+10FFFF)
 [[nodiscard]] constexpr bool is_valid_utf8(std::span<const std::uint8_t> data) noexcept {
     std::size_t i = 0;
     const std::size_t n = data.size();
     while (i < n) {
+        if consteval {
+            if (data[i] < 0x80) { ++i; continue; }
+        } else {
+            while (i + 8 <= n) {
+                std::uint64_t w;
+                std::memcpy(&w, data.data() + i, 8);
+                if ((w & 0x8080808080808080ULL) != 0) break;
+                i += 8;
+            }
+            if (i >= n) break;
+        }
         std::uint8_t b0 = data[i];
         if (b0 < 0x80) {
             ++i;
@@ -189,6 +200,16 @@ struct Uuid {
     std::size_t i = 0;
     const std::size_t n = utf8.size();
     while (i < n) {
+        if !consteval {
+            while (i + 8 <= n) {
+                std::uint64_t w;
+                std::memcpy(&w, utf8.data() + i, 8);
+                if ((w & 0x8080808080808080ULL) != 0) break;
+                units += 8;
+                i += 8;
+            }
+            if (i >= n) break;
+        }
         auto b = static_cast<std::uint8_t>(utf8[i]);
         if (b < 0x80) {
             units += 1;
@@ -209,8 +230,25 @@ struct Uuid {
 
 [[nodiscard]] constexpr std::size_t utf8_codepoints(std::string_view utf8) noexcept {
     std::size_t cps = 0;
-    for (char c : utf8) {
-        if ((static_cast<std::uint8_t>(c) & 0xC0u) != 0x80u) ++cps;
+    std::size_t i = 0;
+    const std::size_t n = utf8.size();
+    if !consteval {
+        while (i + 8 <= n) {
+            std::uint64_t w;
+            std::memcpy(&w, utf8.data() + i, 8);
+            if ((w & 0x8080808080808080ULL) == 0) {
+                cps += 8;
+                i += 8;
+                continue;
+            }
+            // Count non-continuation bytes: byte is continuation iff (b & 0xC0) == 0x80
+            std::uint64_t cont = ((w & 0x8080808080808080ULL) & (~w << 1));
+            cps += 8 - static_cast<std::size_t>(std::popcount(cont));
+            i += 8;
+        }
+    }
+    for (; i < n; ++i) {
+        if ((static_cast<std::uint8_t>(utf8[i]) & 0xC0u) != 0x80u) ++cps;
     }
     return cps;
 }
@@ -446,6 +484,240 @@ inline void write_i64_be(std::uint8_t* p, std::int64_t v) noexcept { write_u64_b
     return base64_decode(input, true, false);
 }
 
+// ============================================================================
+// Low-level Zero-Abstraction Performance Primitives (fused from V1 & V2):
+//  1. 128-byte cache-line-padded StripedCounter (eliminates cross-core false sharing)
+//  2. Flat Sorted Merged-Interval IpCidrTable (O(log N) binary search, zero heap per lookup)
+//  3. Compact Flat Aho-Corasick Multi-Pattern Automaton (single-pass O(len) scan)
+// ============================================================================
+struct alignas(128) CounterStripe {
+    std::atomic<std::uint64_t> value{0};
+};
+
+class StripedCounter {
+public:
+    static constexpr std::size_t NumStripes = 64;
+
+    void add(std::uint64_t delta = 1) noexcept {
+        stripes_[thread_stripe()].value.fetch_add(delta, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t sum() const noexcept {
+        std::uint64_t total = 0;
+        for (const auto& s : stripes_) {
+            total += s.value.load(std::memory_order_relaxed);
+        }
+        return total;
+    }
+
+    void reset() noexcept {
+        for (auto& s : stripes_) s.value.store(0, std::memory_order_relaxed);
+    }
+
+private:
+    static std::size_t thread_stripe() noexcept {
+        static std::atomic<std::size_t> next_id{0};
+        thread_local const std::size_t id = next_id.fetch_add(1, std::memory_order_relaxed) & (NumStripes - 1);
+        return id;
+    }
+    std::array<CounterStripe, NumStripes> stripes_{};
+};
+
+class IpCidrTable {
+public:
+    struct RangeV4 {
+        std::uint32_t lo = 0;
+        std::uint32_t hi = 0;
+    };
+
+    void clear() { ranges_v4_.clear(); }
+
+    bool add_cidr_v4(std::string_view cidr) {
+        auto slash = cidr.find('/');
+        std::string_view ip_part = (slash == std::string_view::npos) ? cidr : cidr.substr(0, slash);
+        int prefix = 32;
+        if (slash != std::string_view::npos) {
+            auto psv = cidr.substr(slash + 1);
+            auto [p, ec] = std::from_chars(psv.data(), psv.data() + psv.size(), prefix);
+            if (ec != std::errc{} || p != psv.data() + psv.size() || prefix < 0 || prefix > 32) return false;
+        }
+        auto ip = parse_ipv4(ip_part);
+        if (!ip) return false;
+        std::uint32_t mask = (prefix == 0) ? 0u : (~0u << (32 - prefix));
+        std::uint32_t lo = *ip & mask;
+        std::uint32_t hi = lo | (~mask);
+        ranges_v4_.push_back(RangeV4{lo, hi});
+        return true;
+    }
+
+    void finalize() {
+        if (ranges_v4_.empty()) return;
+        std::sort(ranges_v4_.begin(), ranges_v4_.end(), [](const RangeV4& a, const RangeV4& b) {
+            return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+        });
+        std::size_t out = 0;
+        for (std::size_t i = 1; i < ranges_v4_.size(); ++i) {
+            if (static_cast<std::uint64_t>(ranges_v4_[i].lo) <= static_cast<std::uint64_t>(ranges_v4_[out].hi) + 1ULL) {
+                ranges_v4_[out].hi = std::max(ranges_v4_[out].hi, ranges_v4_[i].hi);
+            } else {
+                ranges_v4_[++out] = ranges_v4_[i];
+            }
+        }
+        ranges_v4_.resize(out + 1);
+    }
+
+    [[nodiscard]] bool contains_v4(std::uint32_t ip_host_order) const noexcept {
+        if (ranges_v4_.empty()) return false;
+        std::size_t lo = 0, hi = ranges_v4_.size();
+        while (lo < hi) {
+            std::size_t mid = lo + ((hi - lo) >> 1);
+            if (ranges_v4_[mid].lo <= ip_host_order) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == 0) return false;
+        return ip_host_order <= ranges_v4_[lo - 1].hi;
+    }
+
+    [[nodiscard]] bool contains_ip(std::string_view ip_text) const noexcept {
+        auto ip = parse_ipv4(ip_text);
+        return ip.has_value() && contains_v4(*ip);
+    }
+
+    [[nodiscard]] std::size_t interval_count() const noexcept { return ranges_v4_.size(); }
+
+    [[nodiscard]] static std::optional<std::uint32_t> parse_ipv4(std::string_view s) noexcept {
+        std::uint32_t out = 0;
+        std::size_t pos = 0;
+        for (int octet = 0; octet < 4; ++octet) {
+            if (pos >= s.size()) return std::nullopt;
+            std::size_t dot = (octet < 3) ? s.find('.', pos) : s.size();
+            if (dot == std::string_view::npos || dot == pos) return std::nullopt;
+            unsigned val = 0;
+            auto [p, ec] = std::from_chars(s.data() + pos, s.data() + dot, val);
+            if (ec != std::errc{} || p != s.data() + dot || val > 255) return std::nullopt;
+            out = (out << 8) | val;
+            pos = dot + 1;
+        }
+        return out;
+    }
+
+private:
+    std::vector<RangeV4> ranges_v4_;
+};
+
+// Compact flat-array Aho-Corasick multi-pattern matcher (zero heap allocations during scan)
+class FlatAcAutomaton {
+public:
+    struct Match {
+        std::uint32_t pattern_id = 0;
+        std::uint32_t end_offset = 0;
+        std::uint32_t length = 0;
+    };
+
+    void clear() {
+        nodes_.clear();
+        pattern_lens_.clear();
+    }
+
+    void build(std::span<const std::string_view> patterns, bool ascii_case_insensitive = true) {
+        nodes_.clear();
+        pattern_lens_.clear();
+        case_insensitive_ = ascii_case_insensitive;
+        nodes_.emplace_back(); // root = 0
+
+        for (std::size_t pid = 0; pid < patterns.size(); ++pid) {
+            std::string_view pat = patterns[pid];
+            pattern_lens_.push_back(static_cast<std::uint32_t>(pat.size()));
+            if (pat.empty()) continue;
+            std::uint32_t cur = 0;
+            for (char raw_ch : pat) {
+                std::uint8_t c = norm_byte(static_cast<std::uint8_t>(raw_ch));
+                std::int32_t nxt = nodes_[cur].next[c];
+                if (nxt < 0) {
+                    nxt = static_cast<std::int32_t>(nodes_.size());
+                    nodes_[cur].next[c] = nxt;
+                    nodes_.emplace_back();
+                }
+                cur = static_cast<std::uint32_t>(nxt);
+            }
+            if (nodes_[cur].out_pattern < 0) {
+                nodes_[cur].out_pattern = static_cast<std::int32_t>(pid);
+            }
+        }
+
+        // BFS failure & DFA transition completion (direct table jump, zero failure loop during scan!)
+        std::vector<std::uint32_t> q;
+        q.reserve(nodes_.size());
+        for (int c = 0; c < 256; ++c) {
+            if (nodes_[0].next[c] >= 0) {
+                std::uint32_t child = static_cast<std::uint32_t>(nodes_[0].next[c]);
+                nodes_[child].fail = 0;
+                q.push_back(child);
+            } else {
+                nodes_[0].next[c] = 0;
+            }
+        }
+        std::size_t qh = 0;
+        while (qh < q.size()) {
+            std::uint32_t u = q[qh++];
+            std::uint32_t f = nodes_[u].fail;
+            nodes_[u].dict_link = (nodes_[f].out_pattern >= 0) ? static_cast<std::int32_t>(f) : nodes_[f].dict_link;
+            for (int c = 0; c < 256; ++c) {
+                std::int32_t v = nodes_[u].next[c];
+                if (v >= 0) {
+                    nodes_[static_cast<std::size_t>(v)].fail = static_cast<std::uint32_t>(nodes_[f].next[c]);
+                    q.push_back(static_cast<std::uint32_t>(v));
+                } else {
+                    nodes_[u].next[c] = nodes_[f].next[c];
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] bool contains_any(std::string_view text) const noexcept {
+        if (nodes_.empty()) return false;
+        std::uint32_t state = 0;
+        for (char raw_ch : text) {
+            state = static_cast<std::uint32_t>(nodes_[state].next[norm_byte(static_cast<std::uint8_t>(raw_ch))]);
+            if (nodes_[state].out_pattern >= 0 || nodes_[state].dict_link >= 0) return true;
+        }
+        return false;
+    }
+
+    template <typename Callback>
+    void scan(std::string_view text, Callback&& cb) const {
+        if (nodes_.empty()) return;
+        std::uint32_t state = 0;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            state = static_cast<std::uint32_t>(nodes_[state].next[norm_byte(static_cast<std::uint8_t>(text[i]))]);
+            for (std::int32_t cur = (nodes_[state].out_pattern >= 0) ? static_cast<std::int32_t>(state) : nodes_[state].dict_link;
+                 cur >= 0;
+                 cur = nodes_[static_cast<std::size_t>(cur)].dict_link) {
+                std::uint32_t pid = static_cast<std::uint32_t>(nodes_[static_cast<std::size_t>(cur)].out_pattern);
+                if (!cb(Match{pid, static_cast<std::uint32_t>(i + 1), pattern_lens_[pid]})) return;
+            }
+        }
+    }
+
+private:
+    struct Node {
+        std::array<std::int32_t, 256> next;
+        std::uint32_t fail = 0;
+        std::int32_t out_pattern = -1;
+        std::int32_t dict_link = -1;
+        Node() noexcept { next.fill(-1); }
+    };
+
+    [[nodiscard]] std::uint8_t norm_byte(std::uint8_t b) const noexcept {
+        if (case_insensitive_ && b >= 'A' && b <= 'Z') return static_cast<std::uint8_t>(b - 'A' + 'a');
+        return b;
+    }
+
+    std::vector<Node> nodes_;
+    std::vector<std::uint32_t> pattern_lens_;
+    bool case_insensitive_ = true;
+};
+
 namespace wire {
 
 class Writer {
@@ -453,35 +725,67 @@ public:
     Writer() { buf_.reserve(256); }
     explicit Writer(std::size_t reserve_bytes) { buf_.reserve(reserve_bytes); }
 
+    // Single-buffer in-place AEDS framing (fuses V1 AedsFrameBufferWriter directly into wire::Writer):
+    // Reserves bytes [0..15] for the AEDS header so sealing requires zero extra allocation & zero memcpy.
+    [[nodiscard]] static Writer for_aeds_frame(std::size_t reserve_payload = 256) {
+        Writer w;
+        w.buf_.reserve(16 + reserve_payload);
+        w.buf_.resize(16, 0);
+        w.header_reserved_ = 16;
+        return w;
+    }
+
     Writer& u8(std::uint8_t v) { buf_.push_back(v); return *this; }
-    Writer& u16(std::uint16_t v) { std::uint8_t t[2]; write_u16_le(t, v); buf_.insert(buf_.end(), t, t + 2); return *this; }
+    Writer& u16(std::uint16_t v) {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 2);
+        write_u16_le(buf_.data() + off, v);
+        return *this;
+    }
     Writer& i16(std::int16_t v) { return u16(static_cast<std::uint16_t>(v)); }
-    Writer& u32(std::uint32_t v) { std::uint8_t t[4]; write_u32_le(t, v); buf_.insert(buf_.end(), t, t + 4); return *this; }
+    Writer& u32(std::uint32_t v) {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 4);
+        write_u32_le(buf_.data() + off, v);
+        return *this;
+    }
     Writer& i32(std::int32_t v) { return u32(static_cast<std::uint32_t>(v)); }
-    Writer& u64(std::uint64_t v) { std::uint8_t t[8]; write_u64_le(t, v); buf_.insert(buf_.end(), t, t + 8); return *this; }
+    Writer& u64(std::uint64_t v) {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 8);
+        write_u64_le(buf_.data() + off, v);
+        return *this;
+    }
     Writer& i64(std::int64_t v) { return u64(static_cast<std::uint64_t>(v)); }
     Writer& boolean(bool v) { return u8(v ? 1 : 0); }
 
     Writer& uuid(const Uuid& v) {
-        buf_.insert(buf_.end(), v.bytes.begin(), v.bytes.end());
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 16);
+        std::memcpy(buf_.data() + off, v.bytes.data(), 16);
         return *this;
     }
 
     Writer& text(std::string_view v, std::uint32_t limit) {
         if (v.size() > limit) throw ProtocolError("AEDS text exceeds its byte limit");
         if (!is_valid_utf8(v)) throw ProtocolError("Invalid AEDS UTF-8");
-        i32(static_cast<std::int32_t>(v.size()));
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 4 + v.size());
+        write_i32_le(buf_.data() + off, static_cast<std::int32_t>(v.size()));
         if (!v.empty()) {
-            const auto* p = reinterpret_cast<const std::uint8_t*>(v.data());
-            buf_.insert(buf_.end(), p, p + v.size());
+            std::memcpy(buf_.data() + off + 4, v.data(), v.size());
         }
         return *this;
     }
 
     Writer& i32s(std::span<const std::int32_t> values, std::uint32_t limit) {
         if (values.size() > limit) throw ProtocolError("AEDS collection exceeds its item limit");
-        i32(static_cast<std::int32_t>(values.size()));
-        for (std::int32_t x : values) i32(x);
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 4 + values.size() * 4);
+        write_i32_le(buf_.data() + off, static_cast<std::int32_t>(values.size()));
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            write_i32_le(buf_.data() + off + 4 + i * 4, values[i]);
+        }
         return *this;
     }
 
@@ -501,20 +805,33 @@ public:
     }
 
     Writer& fixed_bytes(std::span<const std::uint8_t> data) {
-        buf_.insert(buf_.end(), data.begin(), data.end());
+        if (!data.empty()) {
+            const std::size_t off = buf_.size();
+            buf_.resize(off + data.size());
+            std::memcpy(buf_.data() + off, data.data(), data.size());
+        }
         return *this;
     }
 
     Writer& bytes(std::span<const std::uint8_t> data) {
-        i32(static_cast<std::int32_t>(data.size()));
-        return fixed_bytes(data);
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 4 + data.size());
+        write_i32_le(buf_.data() + off, static_cast<std::int32_t>(data.size()));
+        if (!data.empty()) {
+            std::memcpy(buf_.data() + off + 4, data.data(), data.size());
+        }
+        return *this;
     }
 
-    [[nodiscard]] std::span<const std::uint8_t> written() const noexcept { return buf_; }
+    [[nodiscard]] std::span<const std::uint8_t> written() const noexcept {
+        return std::span<const std::uint8_t>(buf_.data() + header_reserved_, buf_.size() - header_reserved_);
+    }
+    [[nodiscard]] std::size_t reserved_header() const noexcept { return header_reserved_; }
     [[nodiscard]] std::vector<std::uint8_t> take_buffer() noexcept { return std::move(buf_); }
 
 private:
     std::vector<std::uint8_t> buf_;
+    std::size_t header_reserved_ = 0;
 };
 
 class Reader {

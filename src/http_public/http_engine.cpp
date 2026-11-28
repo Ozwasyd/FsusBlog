@@ -4,6 +4,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.zip;
 import fsus.aeds;
 import fsus.pg;
 
@@ -328,8 +329,22 @@ Response Response::aeds_shared(std::shared_ptr<const void> guard, std::span<cons
     return r;
 }
 
+Response Response::aeds_shared_gz(
+    std::shared_ptr<const void> guard,
+    std::span<const std::uint8_t> frame,
+    std::span<const std::uint8_t> gzip_frame,
+    int status_code) {
+    Response r;
+    r.status = status_code;
+    r.content_type = std::string(wire::Aeds::ContentType);
+    r.lifetime_guard = std::move(guard);
+    r.shared_body = frame;
+    r.precompressed_gzip_body = gzip_frame;
+    return r;
+}
+
 Response Response::aeds_empty_success() {
-    return aeds_owned(wire::Aeds::encode_empty_success(), 200);
+    return aeds_shared({}, wire::Aeds::empty_success_frame_view(), 200);
 }
 
 Response Response::aeds_error(int status_code, std::string_view message, std::string_view details, std::string_view trace_id) {
@@ -356,6 +371,20 @@ Response Response::html_shared(std::shared_ptr<const void> guard, std::span<cons
     return r;
 }
 
+Response Response::html_shared_gz(
+    std::shared_ptr<const void> guard,
+    std::span<const std::uint8_t> html_utf8,
+    std::span<const std::uint8_t> gzip_html,
+    int status_code) {
+    Response r;
+    r.status = status_code;
+    r.content_type = "text/html; charset=utf-8";
+    r.lifetime_guard = std::move(guard);
+    r.shared_body = html_utf8;
+    r.precompressed_gzip_body = gzip_html;
+    return r;
+}
+
 Response Response::bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code) {
     Response r;
     r.status = status_code;
@@ -364,8 +393,49 @@ Response Response::bytes_owned(std::vector<std::uint8_t> data, std::string_view 
     return r;
 }
 
-// Segment-aware Route Compiler & Matcher
+std::shared_ptr<const std::vector<std::uint8_t>> WebSocketConnection::encode_binary_frame(std::span<const std::uint8_t> payload) {
+    auto frm = std::make_shared<std::vector<std::uint8_t>>();
+    frm->reserve(10 + payload.size());
+    frm->push_back(0x82u);
+    if (payload.size() < 126) {
+        frm->push_back(static_cast<std::uint8_t>(payload.size()));
+    } else if (payload.size() <= 0xFFFFu) {
+        frm->push_back(126);
+        std::uint8_t len2[2];
+        write_u16_be(len2, static_cast<std::uint16_t>(payload.size()));
+        frm->insert(frm->end(), len2, len2 + 2);
+    } else {
+        frm->push_back(127);
+        std::uint8_t len8[8];
+        write_u64_be(len8, static_cast<std::uint64_t>(payload.size()));
+        frm->insert(frm->end(), len8, len8 + 8);
+    }
+    if (!payload.empty()) {
+        frm->insert(frm->end(), payload.begin(), payload.end());
+    }
+    return frm;
+}
+
+// =============================================================================
+// Compiled O(1) Static-Hash + Segment Radix Trie Router (zero heap alloc per match)
+// =============================================================================
 namespace {
+
+struct TransparentStrHash {
+    using is_transparent = void;
+    [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
+        // FNV-1a 64-bit
+        std::uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : sv) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        return static_cast<std::size_t>(h);
+    }
+    [[nodiscard]] std::size_t operator()(const std::string& s) const noexcept {
+        return (*this)(std::string_view(s));
+    }
+};
 
 enum class RouteParamConstraint : std::uint8_t { Any = 0, Int32 = 1, Int64 = 2, Guid = 3 };
 
@@ -376,23 +446,32 @@ struct RouteSegSpec {
     std::string param_name;
     std::string suffix;
     RouteParamConstraint constraint = RouteParamConstraint::Any;
+    int specificity = 0;
+
+    bool same_pattern(const RouteSegSpec& o) const noexcept {
+        return is_param == o.is_param && literal == o.literal && prefix == o.prefix &&
+               param_name == o.param_name && suffix == o.suffix && constraint == o.constraint;
+    }
 };
 
-std::vector<std::string_view> split_path_segments(std::string_view path) {
-    std::vector<std::string_view> out;
+constexpr std::size_t kMaxRouteSegments = 16;
+
+std::size_t split_path_segments_stack(std::string_view path, std::array<std::string_view, kMaxRouteSegments>& out) noexcept {
+    std::size_t count = 0;
     std::size_t i = 0;
     while (i < path.size()) {
         while (i < path.size() && path[i] == '/') ++i;
         if (i >= path.size()) break;
+        if (count >= kMaxRouteSegments) return kMaxRouteSegments + 1;
         std::size_t slash = path.find('/', i);
         if (slash == std::string_view::npos) {
-            out.push_back(path.substr(i));
+            out[count++] = path.substr(i);
             break;
         }
-        out.push_back(path.substr(i, slash - i));
+        out[count++] = path.substr(i, slash - i);
         i = slash + 1;
     }
-    return out;
+    return count;
 }
 
 RouteSegSpec parse_seg_spec(std::string_view raw) {
@@ -402,82 +481,190 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     if (lb == std::string_view::npos || rb == std::string_view::npos) {
         spec.is_param = false;
         spec.literal = std::string(raw);
+        spec.specificity = 10;
         return spec;
     }
     spec.is_param = true;
     spec.prefix = std::string(raw.substr(0, lb));
     spec.suffix = std::string(raw.substr(rb + 1));
+    spec.specificity = (!spec.prefix.empty() || !spec.suffix.empty()) ? 3 : 1;
     std::string_view inside = raw.substr(lb + 1, rb - lb - 1);
     if (auto col = inside.find(':'); col != std::string_view::npos) {
         spec.param_name = std::string(inside.substr(0, col));
         std::string_view c = inside.substr(col + 1);
-        if (c == "int") spec.constraint = RouteParamConstraint::Int32;
-        else if (c == "long") spec.constraint = RouteParamConstraint::Int64;
-        else if (c == "guid") spec.constraint = RouteParamConstraint::Guid;
+        if (c == "int") { spec.constraint = RouteParamConstraint::Int32; spec.specificity += 1; }
+        else if (c == "long") { spec.constraint = RouteParamConstraint::Int64; spec.specificity += 1; }
+        else if (c == "guid") { spec.constraint = RouteParamConstraint::Guid; spec.specificity += 1; }
     } else {
         spec.param_name = std::string(inside);
     }
     return spec;
 }
 
-bool match_segment(const RouteSegSpec& spec, std::string_view actual, std::string& out_val) {
+bool match_segment(const RouteSegSpec& spec, std::string_view actual, std::string* out_val) {
     if (!spec.is_param) {
         return actual == spec.literal;
     }
     if (actual.size() <= spec.prefix.size() + spec.suffix.size()) return false;
     if (!actual.starts_with(spec.prefix) || !actual.ends_with(spec.suffix)) return false;
     std::string_view mid = actual.substr(spec.prefix.size(), actual.size() - spec.prefix.size() - spec.suffix.size());
-    auto decoded = url_decode(mid, false);
-    if (!decoded || decoded->empty()) return false;
+
+    // Fast path: if mid contains no '%', avoid url_decode allocation during constraint checks!
+    std::string decoded_storage;
+    std::string_view val_sv = mid;
+    if (mid.contains('%')) {
+        auto decoded = url_decode(mid, false);
+        if (!decoded || decoded->empty()) return false;
+        decoded_storage = std::move(*decoded);
+        val_sv = decoded_storage;
+    } else if (mid.empty()) {
+        return false;
+    }
 
     if (spec.constraint == RouteParamConstraint::Int32) {
         std::int32_t v = 0;
-        auto [p, ec] = std::from_chars(decoded->data(), decoded->data() + decoded->size(), v);
-        if (ec != std::errc{} || p != decoded->data() + decoded->size()) return false;
+        auto [p, ec] = std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), v);
+        if (ec != std::errc{} || p != val_sv.data() + val_sv.size()) return false;
     } else if (spec.constraint == RouteParamConstraint::Int64) {
         std::int64_t v = 0;
-        auto [p, ec] = std::from_chars(decoded->data(), decoded->data() + decoded->size(), v);
-        if (ec != std::errc{} || p != decoded->data() + decoded->size()) return false;
+        auto [p, ec] = std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), v);
+        if (ec != std::errc{} || p != val_sv.data() + val_sv.size()) return false;
     } else if (spec.constraint == RouteParamConstraint::Guid) {
-        if (!Uuid::parse(*decoded).has_value()) return false;
+        if (!Uuid::parse(val_sv).has_value()) return false;
     }
-    out_val = std::move(*decoded);
+    if (out_val) {
+        if (!decoded_storage.empty()) *out_val = std::move(decoded_storage);
+        else out_val->assign(val_sv.data(), val_sv.size());
+    }
     return true;
+}
+
+[[nodiscard]] bool client_accepts_gzip(const Request& req) noexcept {
+    auto ae = req.header("Accept-Encoding");
+    if (!ae || ae->empty()) return false;
+    std::string_view sv = *ae;
+    while (!sv.empty()) {
+        auto comma = sv.find(',');
+        std::string_view item = trim_ows(comma == std::string_view::npos ? sv : sv.substr(0, comma));
+        std::string_view enc = item;
+        bool rejected = false;
+        if (auto semi = item.find(';'); semi != std::string_view::npos) {
+            enc = trim_ows(item.substr(0, semi));
+            std::string_view qpart = trim_ows(item.substr(semi + 1));
+            if (qpart.starts_with("q=0") && !qpart.starts_with("q=0.")) rejected = true;
+            else if (qpart == "q=0.0" || qpart == "q=0.00" || qpart == "q=0.000") rejected = true;
+        }
+        if (!rejected && (ascii_iequals(enc, "gzip") || ascii_iequals(enc, "x-gzip"))) {
+            return true;
+        }
+        if (comma == std::string_view::npos) break;
+        sv.remove_prefix(comma + 1);
+    }
+    return false;
 }
 
 } // namespace
 
+struct Router::CompiledWsRoute {
+    std::string exact_path;
+    bool has_params = false;
+    std::vector<RouteSegSpec> segs;
+    WebSocketHandler handler;
+    bool admin_only = false;
+};
+
 struct Router::Node {
-    struct CompiledRoute {
-        Method method;
-        std::vector<RouteSegSpec> segs;
+    struct MethodEntry {
+        bool present = false;
         RouteHandler handler;
-        RouteMetadata meta;
-        int specificity = 0;
+        RouteMetadata meta{};
     };
-    std::vector<CompiledRoute> routes;
+    struct EndpointLeaf {
+        std::array<MethodEntry, 7> methods{};
+        bool any_method = false;
+    };
+    struct TrieNode {
+        EndpointLeaf leaf;
+        std::unordered_map<std::string, std::unique_ptr<TrieNode>, TransparentStrHash, std::equal_to<>> literal_children;
+        struct ParamChild {
+            RouteSegSpec spec;
+            std::unique_ptr<TrieNode> child;
+        };
+        std::vector<ParamChild> param_children;
+    };
+
+    // O(1) static exact route table (zero segment splitting, zero allocations!)
+    std::unordered_map<std::string, EndpointLeaf, TransparentStrHash, std::equal_to<>> exact_routes;
+    TrieNode trie_root;
 };
 
 Router::Router() : root_(std::make_unique<Node>()) {}
 Router::~Router() = default;
 
 void Router::add(Method method, std::string_view pattern, RouteHandler handler, RouteMetadata meta) {
-    Node::CompiledRoute cr;
-    cr.method = method;
-    cr.handler = std::move(handler);
-    cr.meta = meta;
-    for (auto seg : split_path_segments(pattern)) {
-        auto sp = parse_seg_spec(seg);
-        if (!sp.is_param) cr.specificity += 10;
-        else if (!sp.prefix.empty() || !sp.suffix.empty()) cr.specificity += 3;
-        else cr.specificity += 1;
-        cr.segs.push_back(std::move(sp));
+    const std::size_t m_idx = static_cast<std::size_t>(method);
+    if (m_idx >= 7) return;
+
+    std::array<std::string_view, kMaxRouteSegments> segs{};
+    std::size_t nseg = split_path_segments_stack(pattern, segs);
+    if (nseg > kMaxRouteSegments) return;
+
+    bool has_param = false;
+    std::vector<RouteSegSpec> specs;
+    specs.reserve(nseg);
+    for (std::size_t i = 0; i < nseg; ++i) {
+        auto sp = parse_seg_spec(segs[i]);
+        if (sp.is_param) has_param = true;
+        specs.push_back(std::move(sp));
     }
-    root_->routes.push_back(std::move(cr));
-    std::stable_sort(root_->routes.begin(), root_->routes.end(),
-                     [](const Node::CompiledRoute& a, const Node::CompiledRoute& b) {
-                         return a.specificity > b.specificity;
-                     });
+
+    // Insert into Trie (always, so fallback/405 resolution across static + parametric sibling patterns stays exact)
+    Node::TrieNode* cur = &root_->trie_root;
+    for (const auto& sp : specs) {
+        if (!sp.is_param) {
+            auto it = cur->literal_children.find(sp.literal);
+            if (it == cur->literal_children.end()) {
+                auto nxt = std::make_unique<Node::TrieNode>();
+                auto* ptr = nxt.get();
+                cur->literal_children.emplace(sp.literal, std::move(nxt));
+                cur = ptr;
+            } else {
+                cur = it->second.get();
+            }
+        } else {
+            Node::TrieNode* found = nullptr;
+            for (auto& pc : cur->param_children) {
+                if (pc.spec.same_pattern(sp)) {
+                    found = pc.child.get();
+                    break;
+                }
+            }
+            if (!found) {
+                auto nxt = std::make_unique<Node::TrieNode>();
+                found = nxt.get();
+                cur->param_children.push_back(Node::TrieNode::ParamChild{sp, std::move(nxt)});
+                std::stable_sort(cur->param_children.begin(), cur->param_children.end(),
+                                 [](const auto& a, const auto& b) {
+                                     return a.spec.specificity > b.spec.specificity;
+                                 });
+            }
+            cur = found;
+        }
+    }
+
+    if (!has_param) {
+        std::string canonical = "/";
+        for (std::size_t i = 0; i < nseg; ++i) {
+            if (i > 0) canonical.push_back('/');
+            canonical.append(segs[i]);
+        }
+        auto& exact_leaf = root_->exact_routes[canonical];
+        exact_leaf.any_method = true;
+        exact_leaf.methods[m_idx] = Node::MethodEntry{true, handler, meta};
+    }
+
+    cur->leaf.any_method = true;
+    cur->leaf.methods[m_idx] = Node::MethodEntry{true, std::move(handler), meta};
 }
 
 void Router::add_methods(std::span<const Method> methods, std::string_view pattern, RouteHandler handler, RouteMetadata meta) {
@@ -485,96 +672,287 @@ void Router::add_methods(std::span<const Method> methods, std::string_view patte
 }
 
 void Router::add_websocket(std::string_view exact_path, WebSocketHandler ws_handler, bool admin_only_origin) {
-    ws_routes_.emplace_back(std::string(exact_path), std::move(ws_handler), admin_only_origin);
+    CompiledWsRoute r;
+    r.exact_path = std::string(exact_path);
+    r.handler = std::move(ws_handler);
+    r.admin_only = admin_only_origin;
+    std::array<std::string_view, kMaxRouteSegments> segs{};
+    std::size_t n = split_path_segments_stack(exact_path, segs);
+    if (n <= kMaxRouteSegments) {
+        r.segs.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            auto sp = parse_seg_spec(segs[i]);
+            if (sp.is_param) r.has_params = true;
+            r.segs.push_back(std::move(sp));
+        }
+    }
+    ws_routes_.push_back(std::move(r));
 }
 
 void Router::set_fallback(RouteHandler fallback_handler) {
     fallback_ = std::move(fallback_handler);
 }
 
+namespace {
+
+void collect_allowed(const std::array<bool, 7>& present, std::vector<Method>& out) {
+    for (std::size_t m = 0; m < 7; ++m) {
+        if (present[m]) {
+            auto mm = static_cast<Method>(m);
+            if (std::find(out.begin(), out.end(), mm) == out.end()) out.push_back(mm);
+        }
+    }
+}
+
+} // namespace
+
 Router::MatchResult Router::match(
     Method method,
     std::string_view path,
     std::vector<std::pair<std::string, std::string>>& out_params) const {
     MatchResult res{};
-    const auto actual_segs = split_path_segments(path);
-    std::vector<std::pair<std::string, std::string>> candidate_params;
+    out_params.clear();
+    const std::size_t m_idx = static_cast<std::size_t>(method);
 
-    const Node::CompiledRoute* head_fallback_get = nullptr;
-    std::vector<std::pair<std::string, std::string>> head_fallback_params;
-
-    for (const auto& cr : root_->routes) {
-        if (cr.segs.size() != actual_segs.size()) continue;
-        candidate_params.clear();
-        bool ok = true;
-        for (std::size_t i = 0; i < cr.segs.size(); ++i) {
-            std::string val;
-            if (!match_segment(cr.segs[i], actual_segs[i], val)) {
-                ok = false;
-                break;
-            }
-            if (cr.segs[i].is_param) {
-                candidate_params.emplace_back(cr.segs[i].param_name, std::move(val));
-            }
-        }
-        if (!ok) continue;
-
-        if (cr.method == method) {
-            out_params = std::move(candidate_params);
-            res.handler = &cr.handler;
-            res.meta = cr.meta;
+    // 1. O(1) exact static route fast-path (zero segment split, zero allocations)
+    if (auto it = root_->exact_routes.find(path); it != root_->exact_routes.end()) {
+        const auto& leaf = it->second;
+        if (m_idx < 7 && leaf.methods[m_idx].present) {
+            res.handler = &leaf.methods[m_idx].handler;
+            res.meta = leaf.methods[m_idx].meta;
             return res;
         }
-        if (method == Method::Head && cr.method == Method::Get && !head_fallback_get) {
-            head_fallback_get = &cr;
-            head_fallback_params = candidate_params;
-        }
-        res.path_matched_other_method = true;
-        if (std::find(res.allowed_methods.begin(), res.allowed_methods.end(), cr.method) == res.allowed_methods.end()) {
-            res.allowed_methods.push_back(cr.method);
+        if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
+            res.handler = &leaf.methods[static_cast<std::size_t>(Method::Get)].handler;
+            res.meta = leaf.methods[static_cast<std::size_t>(Method::Get)].meta;
+            return res;
         }
     }
 
-    if (head_fallback_get) {
-        out_params = std::move(head_fallback_params);
-        res.handler = &head_fallback_get->handler;
-        res.meta = head_fallback_get->meta;
-        res.path_matched_other_method = false;
+    // 2. Compiled Segment Radix Trie traversal (stack-only segment array)
+    std::array<std::string_view, kMaxRouteSegments> segs{};
+    const std::size_t nseg = split_path_segments_stack(path, segs);
+    if (nseg > kMaxRouteSegments) return res;
+
+    struct BestMatch {
+        const Node::MethodEntry* entry = nullptr;
+        const Node::MethodEntry* head_get = nullptr;
+        std::vector<std::pair<std::string, std::string>> params;
+        std::vector<std::pair<std::string, std::string>> head_params;
+        std::array<bool, 7> other_methods{};
+        bool any_other = false;
+    } best;
+
+    std::vector<std::pair<std::string, std::string>> cur_params;
+    cur_params.reserve(4);
+
+    auto dfs = [&](auto&& self, const Node::TrieNode& node, std::size_t depth) -> bool {
+        if (depth == nseg) {
+            if (!node.leaf.any_method) return false;
+            if (m_idx < 7 && node.leaf.methods[m_idx].present) {
+                best.entry = &node.leaf.methods[m_idx];
+                best.params = cur_params;
+                return true;
+            }
+            if (method == Method::Head && !best.head_get &&
+                node.leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
+                best.head_get = &node.leaf.methods[static_cast<std::size_t>(Method::Get)];
+                best.head_params = cur_params;
+            }
+            for (std::size_t m = 0; m < 7; ++m) {
+                if (node.leaf.methods[m].present) {
+                    best.other_methods[m] = true;
+                    best.any_other = true;
+                }
+            }
+            return false;
+        }
+
+        // Literal children have highest specificity — probe O(1) hash map first
+        if (auto lit = node.literal_children.find(segs[depth]); lit != node.literal_children.end()) {
+            if (self(self, *lit->second, depth + 1)) return true;
+        }
+
+        // Parametric children sorted by descending specificity
+        for (const auto& pc : node.param_children) {
+            std::string val;
+            if (!match_segment(pc.spec, segs[depth], &val)) continue;
+            cur_params.emplace_back(pc.spec.param_name, std::move(val));
+            bool exact = self(self, *pc.child, depth + 1);
+            cur_params.pop_back();
+            if (exact) return true;
+        }
+        return false;
+    };
+
+    (void)dfs(dfs, root_->trie_root, 0);
+
+    if (best.entry) {
+        out_params = std::move(best.params);
+        res.handler = &best.entry->handler;
+        res.meta = best.entry->meta;
         return res;
     }
-
-    if (!res.path_matched_other_method && fallback_ && (method == Method::Get || method == Method::Head)) {
+    if (best.head_get) {
+        out_params = std::move(best.head_params);
+        res.handler = &best.head_get->handler;
+        res.meta = best.head_get->meta;
+        return res;
+    }
+    if (best.any_other) {
+        res.path_matched_other_method = true;
+        collect_allowed(best.other_methods, res.allowed_methods);
+        return res;
+    }
+    if (fallback_ && (method == Method::Get || method == Method::Head)) {
         res.handler = &fallback_;
     }
     return res;
 }
 
-const WebSocketHandler* Router::match_websocket(std::string_view path, bool& out_admin_only) const noexcept {
-    // Also support prefix/pattern match for `/api/v2/admin/identity/inbox/{id:long}/wake`
-    const auto actual_segs = split_path_segments(path);
-    for (const auto& [pat, h, adm] : ws_routes_) {
-        if (pat == path) {
-            out_admin_only = adm;
-            return &h;
+bool Router::is_nonblocking_fast_path(Method method, std::string_view path) const noexcept {
+    if (method != Method::Get && method != Method::Head) return false;
+    const std::size_t m_idx = static_cast<std::size_t>(method);
+
+    if (auto it = root_->exact_routes.find(path); it != root_->exact_routes.end()) {
+        const auto& leaf = it->second;
+        if (m_idx < 7 && leaf.methods[m_idx].present) return leaf.methods[m_idx].meta.nonblocking_fast_path;
+        if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
+            return leaf.methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path;
         }
-        auto psegs = split_path_segments(pat);
-        if (psegs.size() == actual_segs.size()) {
+        return false;
+    }
+
+    std::array<std::string_view, kMaxRouteSegments> segs{};
+    const std::size_t nseg = split_path_segments_stack(path, segs);
+    if (nseg > kMaxRouteSegments) return false;
+
+    auto dfs = [&](auto&& self, const Node::TrieNode& node, std::size_t depth) noexcept -> int {
+        if (depth == nseg) {
+            if (!node.leaf.any_method) return -1;
+            if (m_idx < 7 && node.leaf.methods[m_idx].present) {
+                return node.leaf.methods[m_idx].meta.nonblocking_fast_path ? 1 : 0;
+            }
+            if (method == Method::Head && node.leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
+                return node.leaf.methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path ? 1 : 0;
+            }
+            return 0;
+        }
+        if (auto lit = node.literal_children.find(segs[depth]); lit != node.literal_children.end()) {
+            int r = self(self, *lit->second, depth + 1);
+            if (r >= 0) return r;
+        }
+        for (const auto& pc : node.param_children) {
+            try {
+                if (!match_segment(pc.spec, segs[depth], nullptr)) continue;
+            } catch (...) {
+                return 0;
+            }
+            int r = self(self, *pc.child, depth + 1);
+            if (r >= 0) return r;
+        }
+        return -1;
+    };
+
+    return dfs(dfs, root_->trie_root, 0) == 1;
+}
+
+const WebSocketHandler* Router::match_websocket(std::string_view path, bool& out_admin_only) const noexcept {
+    std::array<std::string_view, kMaxRouteSegments> actual_segs{};
+    const std::size_t nseg = split_path_segments_stack(path, actual_segs);
+    for (const auto& r : ws_routes_) {
+        if (!r.has_params) {
+            if (r.exact_path == path) {
+                out_admin_only = r.admin_only;
+                return &r.handler;
+            }
+            continue;
+        }
+        if (r.segs.size() == nseg) {
             bool ok = true;
-            std::string dummy;
-            for (std::size_t i = 0; i < psegs.size(); ++i) {
-                if (!match_segment(parse_seg_spec(psegs[i]), actual_segs[i], dummy)) {
+            for (std::size_t i = 0; i < nseg; ++i) {
+                try {
+                    if (!match_segment(r.segs[i], actual_segs[i], nullptr)) {
+                        ok = false;
+                        break;
+                    }
+                } catch (...) {
                     ok = false;
                     break;
                 }
             }
             if (ok) {
-                out_admin_only = adm;
-                return &h;
+                out_admin_only = r.admin_only;
+                return &r.handler;
             }
         }
     }
     return nullptr;
 }
+
+// =============================================================================
+// 64-Shard O(1) GCRA Per-IP Rate Limiter (131,072 IP capacity, zero global lock,
+// zero alloc on hot IP lookup, O(1) LRU tail eviction — fuses V2 PublicMediaAddressRate)
+// =============================================================================
+namespace {
+
+class ShardedGcraLimiter {
+public:
+    static constexpr std::size_t NumShards = 64;
+    static constexpr std::size_t MaxEntriesPerShard = 2048; // 64 * 2048 = 131,072 IPs
+
+    [[nodiscard]] bool allow(std::string_view ip, std::size_t policy_slot, int rate_per_sec) {
+        if (rate_per_sec <= 0) return false;
+        const std::size_t hash = TransparentStrHash{}(ip);
+        Shard& sh = shards_[hash & (NumShards - 1)];
+        const std::int64_t now_ns = monotonic_ns();
+        const std::int64_t emission_ns = 1'000'000'000LL / static_cast<std::int64_t>(rate_per_sec);
+        const std::int64_t burst_tokens = std::max<std::int64_t>(4, rate_per_sec);
+        const std::int64_t burst_ns = emission_ns * burst_tokens;
+        const std::size_t slot = std::min<std::size_t>(policy_slot, 3);
+
+        std::lock_guard lk(sh.mu);
+        auto it = sh.index.find(ip);
+        if (it != sh.index.end()) {
+            auto list_it = it->second;
+            std::int64_t tat = std::max(now_ns, list_it->tat_ns[slot]);
+            if (tat - now_ns > burst_ns) {
+                return false;
+            }
+            list_it->tat_ns[slot] = tat + emission_ns;
+            sh.lru.splice(sh.lru.begin(), sh.lru, list_it);
+            return true;
+        }
+
+        if (sh.lru.size() >= MaxEntriesPerShard) {
+            auto& victim = sh.lru.back();
+            sh.index.erase(victim.ip);
+            sh.lru.pop_back();
+        }
+        Entry e;
+        e.ip = std::string(ip);
+        e.tat_ns[slot] = now_ns + emission_ns;
+        sh.lru.push_front(std::move(e));
+        sh.index.emplace(std::string_view(sh.lru.front().ip), sh.lru.begin());
+        return true;
+    }
+
+private:
+    struct Entry {
+        std::string ip;
+        std::array<std::int64_t, 4> tat_ns{};
+    };
+
+    struct alignas(64) Shard {
+        std::mutex mu;
+        std::list<Entry> lru;
+        std::unordered_map<std::string_view, std::list<Entry>::iterator, TransparentStrHash, std::equal_to<>> index;
+    };
+
+    std::array<Shard, NumShards> shards_;
+};
+
+} // namespace
 
 struct HttpServer::Impl {
     Router& router;
@@ -582,19 +960,28 @@ struct HttpServer::Impl {
     ImmediateConcurrencyLimiter query_limiter;
     ImmediateConcurrencyLimiter command_limiter;
     ImmediateConcurrencyLimiter pdf_limiter;
+    ShardedGcraLimiter gcra_limiter;
+
+    StripedCounter stat_requests;
+    StripedCounter stat_fast_inline;
+    StripedCounter stat_worker_pool;
+    StripedCounter stat_gzip_served;
+    StripedCounter stat_rate_limited;
 
     int listener_fd = -1;
     std::uint16_t local_port = 0;
     std::atomic<bool> internal_stop{false};
     std::vector<std::jthread> workers;
 
-    // Lightweight per-IP sliding window rate limiter
-    struct IpBucket {
-        std::int64_t window_sec = 0;
-        int count = 0;
+    // Dedicated bounded Work Thread Pool for blocking DB/disk/export/mutation handlers
+    struct WorkTask {
+        std::function<void()> fn;
     };
-    std::mutex rate_mu;
-    std::unordered_map<std::string, IpBucket> ip_buckets;
+    std::mutex work_mu;
+    std::condition_variable work_cv;
+    std::deque<WorkTask> work_queue;
+    std::vector<std::jthread> work_threads;
+    static constexpr std::size_t kMaxWorkQueue = 4096;
 
     Impl(Router& r, RequestPipelineConfig pcfg)
         : router(r),
@@ -603,19 +990,57 @@ struct HttpServer::Impl {
           command_limiter(std::max(1, pcfg.command_permits)),
           pdf_limiter(std::max(1, pcfg.pdf_permits)) {}
 
-    bool check_ip_rate(std::string_view ip, int limit_per_sec) {
-        std::int64_t now_s = unix_ms_now() / 1000;
-        std::lock_guard lk(rate_mu);
-        if (ip_buckets.size() > 8192) ip_buckets.clear();
-        auto& b = ip_buckets[std::string(ip)];
-        if (b.window_sec != now_s) {
-            b.window_sec = now_s;
-            b.count = 1;
-            return true;
+    bool enqueue_work(std::function<void()> fn) {
+        {
+            std::lock_guard lk(work_mu);
+            if (work_queue.size() >= kMaxWorkQueue) return false;
+            work_queue.push_back(WorkTask{std::move(fn)});
         }
-        if (b.count >= limit_per_sec) return false;
-        ++b.count;
+        work_cv.notify_one();
         return true;
+    }
+
+    void start_work_pool() {
+        std::size_t n = cfg.work_threads;
+        if (n == 0) {
+            unsigned hw = std::thread::hardware_concurrency();
+            n = std::clamp<std::size_t>(hw == 0 ? 8 : static_cast<std::size_t>(hw) * 2, 8, 32);
+        }
+        work_threads.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            work_threads.emplace_back([this]() {
+                while (true) {
+                    WorkTask task;
+                    {
+                        std::unique_lock lk(work_mu);
+                        work_cv.wait(lk, [this]() {
+                            return internal_stop.load(std::memory_order_acquire) || !work_queue.empty();
+                        });
+                        if (work_queue.empty()) {
+                            if (internal_stop.load(std::memory_order_acquire)) break;
+                            continue;
+                        }
+                        task = std::move(work_queue.front());
+                        work_queue.pop_front();
+                    }
+                    try { task.fn(); } catch (...) {}
+                }
+            });
+        }
+    }
+
+    void stop_work_pool() noexcept {
+        internal_stop.store(true, std::memory_order_release);
+        work_cv.notify_all();
+        work_threads.clear();
+        std::lock_guard lk(work_mu);
+        work_queue.clear();
+    }
+
+    bool check_ip_rate(std::string_view ip, std::size_t policy_slot, int limit_per_sec) {
+        bool ok = gcra_limiter.allow(ip, policy_slot, limit_per_sec);
+        if (!ok) stat_rate_limited.add();
+        return ok;
     }
 
     void apply_security_headers(const Request& req, Response& resp) const {
@@ -665,7 +1090,42 @@ struct HttpServer::Impl {
         return true;
     }
 
+    void maybe_apply_gzip(const Request& req, Response& resp) {
+        if (resp.status != 200 || req.method == Method::Head || resp.sendfile_fd >= 0) return;
+        for (const auto& h : resp.headers) {
+            if (ascii_iequals(h.name, "Content-Encoding")) return;
+        }
+        if (!client_accepts_gzip(req)) return;
+
+        std::span<const std::uint8_t> raw = !resp.shared_body.empty()
+            ? resp.shared_body
+            : std::span<const std::uint8_t>(resp.owned_body);
+        if (raw.empty()) return;
+
+        if (!resp.precompressed_gzip_body.empty() && resp.precompressed_gzip_body.size() < raw.size()) {
+            resp.shared_body = resp.precompressed_gzip_body;
+            resp.owned_body.clear();
+            resp.set_header("Content-Encoding", "gzip");
+            resp.set_header("Vary", "Accept-Encoding");
+            stat_gzip_served.add();
+            return;
+        }
+
+        if (resp.allow_dynamic_gzip && raw.size() >= 1024 && raw.size() <= 4 * 1024 * 1024) {
+            auto gz = zip::gzip_compress(raw, 1);
+            if (gz.size() + 64 < raw.size()) {
+                resp.shared_body = {};
+                resp.lifetime_guard.reset();
+                resp.owned_body = std::move(gz);
+                resp.set_header("Content-Encoding", "gzip");
+                resp.set_header("Vary", "Accept-Encoding");
+                stat_gzip_served.add();
+            }
+        }
+    }
+
     Response dispatch(Request& req) {
+        stat_requests.add();
         if (req.trace_id.empty()) req.trace_id = make_trace_id();
 
         if (cfg.trust_loopback_proxy && req.peer_is_loopback) {
@@ -726,18 +1186,22 @@ struct HttpServer::Impl {
             return make_pipeline_error(req, 403, "Cross-site mutation rejected.", "csrf_origin_rejected");
         }
 
-        // Rate & Immediate Concurrency Limiters
+        // Sharded O(1) GCRA Rate & Immediate Concurrency Limiters
         std::optional<ImmediateConcurrencyLimiter::Permit> permit;
         if (matched.meta.rate_policy == RatePolicy::Command) {
-            if (!check_ip_rate(req.remote_ip, 60)) return make_pipeline_error(req, 429, "Too many requests.");
+            if (!check_ip_rate(req.remote_ip, 1, 60)) return make_pipeline_error(req, 429, "Too many requests.");
             permit.emplace(command_limiter.try_acquire());
             if (!*permit) return make_pipeline_error(req, 503, "Server command concurrency budget exhausted.");
         } else if (matched.meta.rate_policy == RatePolicy::PdfExport) {
-            if (!check_ip_rate(req.remote_ip, 6)) return make_pipeline_error(req, 429, "Too many PDF export requests.");
+            if (!check_ip_rate(req.remote_ip, 2, 6)) return make_pipeline_error(req, 429, "Too many PDF export requests.");
             permit.emplace(pdf_limiter.try_acquire());
             if (!*permit) return make_pipeline_error(req, 503, "PDF export worker capacity busy.");
-        } else if (matched.meta.rate_policy == RatePolicy::Query || matched.meta.rate_policy == RatePolicy::PublicMedia) {
-            if (!check_ip_rate(req.remote_ip, 400)) return make_pipeline_error(req, 429, "Too many requests.");
+        } else if (matched.meta.rate_policy == RatePolicy::PublicMedia) {
+            if (!check_ip_rate(req.remote_ip, 3, 400)) return make_pipeline_error(req, 429, "Too many requests.");
+            permit.emplace(query_limiter.try_acquire());
+            if (!*permit) return make_pipeline_error(req, 503, "Server query concurrency budget exhausted.");
+        } else if (matched.meta.rate_policy == RatePolicy::Query) {
+            if (!check_ip_rate(req.remote_ip, 0, 400)) return make_pipeline_error(req, 429, "Too many requests.");
             permit.emplace(query_limiter.try_acquire());
             if (!*permit) return make_pipeline_error(req, 503, "Server query concurrency budget exhausted.");
         }
@@ -774,9 +1238,14 @@ struct HttpServer::Impl {
 
         // Final post-commit lease verification for non-error responses on protected endpoints
         if (resp.status < 500 && cfg.lease_is_current && !cfg.lease_is_current()) {
+            if (resp.sendfile_fd >= 0) {
+                sys::close_fd(resp.sendfile_fd);
+                resp.sendfile_fd = -1;
+            }
             return make_pipeline_error(req, 503, "This operation is temporarily unavailable.", "lease_unavailable");
         }
 
+        maybe_apply_gzip(req, resp);
         apply_security_headers(req, resp);
         if (cfg.observe_traffic) {
             try { cfg.observe_traffic(req, resp.status); } catch (...) {}
@@ -787,104 +1256,160 @@ struct HttpServer::Impl {
 
 namespace {
 
+// Zero-copy shared pre-framed WebSocket connection with bounded backpressure & writev batching
+// (fuses V1 SharedNotificationStreamFrame + NotificationStreamFramePump directly into the socket layer)
 class SocketWsConn final : public WebSocketConnection {
 public:
+    static constexpr std::size_t kMaxPendingFrames = 64;
+    static constexpr std::size_t kMaxPendingBytes = 512 * 1024;
+
     SocketWsConn(int fd, sys::EventPoller& poller) : fd_(fd), poller_(poller) {}
 
     bool send_binary(std::span<const std::uint8_t> payload) override {
-        return enqueue_frame(0x82u, payload);
+        return send_preframed(WebSocketConnection::encode_binary_frame(payload));
     }
+
     bool send_text(std::string_view payload) override {
-        return enqueue_frame(0x81u, std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size()));
+        auto frm = std::make_shared<std::vector<std::uint8_t>>();
+        frm->reserve(10 + payload.size());
+        frm->push_back(0x81u);
+        if (payload.size() < 126) {
+            frm->push_back(static_cast<std::uint8_t>(payload.size()));
+        } else if (payload.size() <= 0xFFFFu) {
+            frm->push_back(126);
+            std::uint8_t len2[2];
+            write_u16_be(len2, static_cast<std::uint16_t>(payload.size()));
+            frm->insert(frm->end(), len2, len2 + 2);
+        } else {
+            frm->push_back(127);
+            std::uint8_t len8[8];
+            write_u64_be(len8, static_cast<std::uint64_t>(payload.size()));
+            frm->insert(frm->end(), len8, len8 + 8);
+        }
+        const auto* p = reinterpret_cast<const std::uint8_t*>(payload.data());
+        if (!payload.empty()) frm->insert(frm->end(), p, p + payload.size());
+        return send_preframed(std::move(frm));
     }
+
+    bool send_preframed(std::shared_ptr<const std::vector<std::uint8_t>> shared_frame) override {
+        if (!is_open() || !shared_frame || shared_frame->empty()) return false;
+        return enqueue_shared(std::move(shared_frame), false);
+    }
+
     void close(std::uint16_t code, std::string_view reason) override {
         bool expected = true;
         if (!open_.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) return;
-        std::vector<std::uint8_t> body;
-        body.resize(2 + reason.size());
-        write_u16_be(body.data(), code);
-        if (!reason.empty()) std::memcpy(body.data() + 2, reason.data(), reason.size());
-        (void)enqueue_frame(0x88u, body, true);
+        auto frm = std::make_shared<std::vector<std::uint8_t>>();
+        std::size_t plen = 2 + std::min<std::size_t>(123, reason.size());
+        frm->reserve(2 + plen);
+        frm->push_back(0x88u);
+        frm->push_back(static_cast<std::uint8_t>(plen));
+        std::uint8_t c2[2];
+        write_u16_be(c2, code);
+        frm->insert(frm->end(), c2, c2 + 2);
+        if (plen > 2) {
+            const auto* p = reinterpret_cast<const std::uint8_t*>(reason.data());
+            frm->insert(frm->end(), p, p + (plen - 2));
+        }
+        (void)enqueue_shared(std::move(frm), true);
     }
-    bool is_open() const noexcept override { return open_.load(std::memory_order_acquire); }
 
+    bool is_open() const noexcept override { return open_.load(std::memory_order_acquire); }
     void mark_closed() noexcept { open_.store(false, std::memory_order_release); }
 
     bool flush_pending() {
         std::lock_guard lk(mu_);
-        while (out_off_ < out_buf_.size()) {
-            sys::IoSpan sp{out_buf_.data() + out_off_, out_buf_.size() - out_off_};
+        while (!queue_.empty()) {
+            std::array<sys::IoSpan, 16> spans{};
+            std::size_t cnt = 0;
+            for (const auto& item : queue_) {
+                if (cnt >= spans.size()) break;
+                spans[cnt++] = sys::IoSpan{item.buf->data() + item.off, item.buf->size() - item.off};
+            }
             bool wb = false;
-            auto n = sys::writev_nonblocking(fd_, std::span<const sys::IoSpan>(&sp, 1), wb);
+            auto n = sys::writev_nonblocking(fd_, std::span<const sys::IoSpan>(spans.data(), cnt), wb);
             if (n > 0) {
-                out_off_ += static_cast<std::size_t>(n);
+                std::size_t rem = static_cast<std::size_t>(n);
+                pending_bytes_ = (rem <= pending_bytes_) ? (pending_bytes_ - rem) : 0;
+                while (rem > 0 && !queue_.empty()) {
+                    auto& front = queue_.front();
+                    std::size_t avail = front.buf->size() - front.off;
+                    if (rem < avail) {
+                        front.off += rem;
+                        rem = 0;
+                    } else {
+                        rem -= avail;
+                        queue_.pop_front();
+                    }
+                }
             } else if (wb) {
-                return true; // still has pending bytes
+                return true;
             } else {
                 open_.store(false, std::memory_order_release);
+                queue_.clear();
+                pending_bytes_ = 0;
                 return false;
             }
         }
-        out_buf_.clear();
-        out_off_ = 0;
         return false;
     }
 
     bool enqueue_raw(std::span<const std::uint8_t> raw) {
-        std::lock_guard lk(mu_);
-        out_buf_.insert(out_buf_.end(), raw.begin(), raw.end());
-        poller_.add_or_modify(fd_, static_cast<std::uint64_t>(fd_), true, true);
-        poller_.wake();
-        return true;
+        auto buf = std::make_shared<std::vector<std::uint8_t>>(raw.begin(), raw.end());
+        return enqueue_shared(std::move(buf), true);
     }
 
 private:
-    bool enqueue_frame(std::uint8_t first_byte, std::span<const std::uint8_t> payload, bool allow_when_closing = false) {
+    struct PendingChunk {
+        std::shared_ptr<const std::vector<std::uint8_t>> buf;
+        std::size_t off = 0;
+    };
+
+    bool enqueue_shared(std::shared_ptr<const std::vector<std::uint8_t>> buf, bool allow_when_closing) {
         if (!allow_when_closing && !is_open()) return false;
-        std::vector<std::uint8_t> frm;
-        frm.reserve(10 + payload.size());
-        frm.push_back(first_byte);
-        if (payload.size() < 126) {
-            frm.push_back(static_cast<std::uint8_t>(payload.size()));
-        } else if (payload.size() <= 0xFFFFu) {
-            frm.push_back(126);
-            std::uint8_t len2[2];
-            write_u16_be(len2, static_cast<std::uint16_t>(payload.size()));
-            frm.insert(frm.end(), len2, len2 + 2);
-        } else {
-            frm.push_back(127);
-            std::uint8_t len8[8];
-            write_u64_be(len8, static_cast<std::uint64_t>(payload.size()));
-            frm.insert(frm.end(), len8, len8 + 8);
+        std::lock_guard lk(mu_);
+        if (!allow_when_closing &&
+            (queue_.size() >= kMaxPendingFrames || pending_bytes_ + buf->size() > kMaxPendingBytes)) {
+            // Backpressure eviction of slow consumer
+            open_.store(false, std::memory_order_release);
+            poller_.wake();
+            return false;
         }
-        frm.insert(frm.end(), payload.begin(), payload.end());
-        return enqueue_raw(frm);
+        pending_bytes_ += buf->size();
+        queue_.push_back(PendingChunk{std::move(buf), 0});
+        poller_.add_or_modify(fd_, static_cast<std::uint64_t>(fd_), true, true);
+        poller_.wake();
+        return true;
     }
 
     int fd_;
     sys::EventPoller& poller_;
     std::atomic<bool> open_{true};
     std::mutex mu_;
-    std::vector<std::uint8_t> out_buf_;
-    std::size_t out_off_ = 0;
+    std::deque<PendingChunk> queue_;
+    std::size_t pending_bytes_ = 0;
 };
 
 struct ConnState {
     int fd = -1;
+    std::uint64_t conn_id = 0;
     std::string remote_ip;
     bool is_loopback = false;
     bool keep_alive = true;
     bool is_websocket = false;
+    bool in_flight_async = false;
+    bool want_read = false;
+    bool want_write = false;
 
     std::vector<std::uint8_t> in_buf;
     std::size_t in_consumed = 0;
 
-    // Scatter-gather zero-copy HTTP response state
+    // Scatter-gather zero-copy HTTP response state + progressive paced sendfile state
     std::string resp_header_bytes;
     Response active_resp;
     std::size_t hdr_sent = 0;
     std::size_t body_sent = 0;
+    std::int64_t sendfile_next_ns = 0;
     bool has_active_resp = false;
 
     // WebSocket state
@@ -893,7 +1418,7 @@ struct ConnState {
 };
 
 constexpr std::size_t kMaxHttpHeaderBytes = 32 * 1024;
-constexpr std::size_t kMaxHttpBodyBytes = 24 * 1024 * 1024; // 20 MiB PrivateMediaBytes + framing headroom
+constexpr std::size_t kMaxHttpBodyBytes = 24 * 1024 * 1024;
 
 enum class ParseStep { Incomplete, Ready, BadRequest, PayloadTooLarge };
 
@@ -937,18 +1462,28 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     else out_req.method = Method::Other;
 
     if (auto qpos = target.find('?'); qpos != std::string_view::npos) {
-        auto dec_path = url_decode(target.substr(0, qpos), false);
-        if (!dec_path) return ParseStep::BadRequest;
-        out_req.path = std::move(*dec_path);
+        std::string_view raw_p = target.substr(0, qpos);
+        if (!raw_p.contains('%')) {
+            if (!is_valid_utf8(raw_p)) return ParseStep::BadRequest;
+            out_req.path.assign(raw_p.data(), raw_p.size());
+        } else {
+            auto dec_path = url_decode(raw_p, false);
+            if (!dec_path) return ParseStep::BadRequest;
+            out_req.path = std::move(*dec_path);
+        }
         out_req.raw_query = std::string(target.substr(qpos + 1));
         parse_query_string(out_req.raw_query, out_req.query_params);
     } else {
-        auto dec_path = url_decode(target, false);
-        if (!dec_path) return ParseStep::BadRequest;
-        out_req.path = std::move(*dec_path);
+        if (!target.contains('%')) {
+            if (!is_valid_utf8(target)) return ParseStep::BadRequest;
+            out_req.path.assign(target.data(), target.size());
+        } else {
+            auto dec_path = url_decode(target, false);
+            if (!dec_path) return ParseStep::BadRequest;
+            out_req.path = std::move(*dec_path);
+        }
     }
 
-    // Reject path traversal segments
     if (out_req.path.contains("/../") || out_req.path.ends_with("/..")) return ParseStep::BadRequest;
 
     bool has_content_len = false;
@@ -967,7 +1502,7 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
         std::string_view hval = trim_ows(line.substr(col + 1));
 
         if (ascii_iequals(hname, "Transfer-Encoding")) {
-            return ParseStep::BadRequest; // Disallow ambiguous chunked smuggling; all AEDS/media clients send Content-Length
+            return ParseStep::BadRequest;
         }
         if (ascii_iequals(hname, "Content-Length")) {
             if (has_content_len) return ParseStep::BadRequest;
@@ -976,7 +1511,7 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
             if (ec != std::errc{} || p != hval.data() + hval.size()) return ParseStep::BadRequest;
             if (content_len > kMaxHttpBodyBytes) return ParseStep::PayloadTooLarge;
         } else if (ascii_iequals(hname, "Host")) {
-            if (!out_req.host.empty()) return ParseStep::BadRequest; // Reject duplicate Host header
+            if (!out_req.host.empty()) return ParseStep::BadRequest;
             out_req.host = std::string(hval);
         } else if (ascii_iequals(hname, "Connection")) {
             if (ascii_iequals(hval, "close")) cs.keep_alive = false;
@@ -1013,16 +1548,28 @@ std::string serialize_http_headers(const Request& req, const Response& resp, boo
 
     std::string out;
     out.reserve(512);
-    out += std::format("HTTP/1.1 {} {}\r\n", resp.status, status_reason(resp.status));
+    out += "HTTP/1.1 ";
+    char num_buf[32];
+    auto [ep1, ec1] = std::to_chars(num_buf, num_buf + sizeof(num_buf), resp.status);
+    out.append(num_buf, ep1);
+    out.push_back(' ');
+    out += status_reason(resp.status);
+    out += "\r\n";
+
     if (resp.status != 204 && resp.status != 304) {
-        out += std::format("Content-Type: {}\r\n", resp.content_type);
-    }
-    if (resp.status != 204 && resp.status != 304) {
-        out += std::format("Content-Length: {}\r\n", content_len);
+        if (!resp.content_type.empty()) {
+            out += "Content-Type: ";
+            out += resp.content_type;
+            out += "\r\n";
+        }
+        out += "Content-Length: ";
+        auto [ep2, ec2] = std::to_chars(num_buf, num_buf + sizeof(num_buf), content_len);
+        out.append(num_buf, ep2);
+        out += "\r\n";
     } else {
         out += "Content-Length: 0\r\n";
     }
-    out += std::format("Connection: {}\r\n", keep_alive ? "keep-alive" : "close");
+    out += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
     for (const auto& h : resp.headers) {
         if (ascii_iequals(h.name, "Content-Length") || ascii_iequals(h.name, "Content-Type") ||
             ascii_iequals(h.name, "Connection")) {
@@ -1038,11 +1585,20 @@ std::string serialize_http_headers(const Request& req, const Response& resp, boo
     return out;
 }
 
+void strip_head_body(Response& resp) noexcept {
+    if (resp.sendfile_fd >= 0) {
+        sys::close_fd(resp.sendfile_fd);
+        resp.sendfile_fd = -1;
+    }
+    resp.shared_body = {};
+    resp.precompressed_gzip_body = {};
+    resp.owned_body.clear();
+}
+
 } // namespace
 
 HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
     : impl_(std::make_unique<Impl>(router, std::move(pipeline_cfg))) {
-    // Serve static files from web_dist_dir as fallback when present
     if (!impl_->cfg.web_dist_dir.empty()) {
         std::string dist_root = impl_->cfg.web_dist_dir;
         router.set_fallback([dist_root](const Request& req) -> Response {
@@ -1093,33 +1649,62 @@ Response HttpServer::dispatch_through_pipeline(Request& req) {
     return impl_->dispatch(req);
 }
 
+HttpServerStats HttpServer::stats() const noexcept {
+    if (!impl_) return {};
+    return HttpServerStats{
+        .requests_total = impl_->stat_requests.sum(),
+        .fast_path_inline_total = impl_->stat_fast_inline.sum(),
+        .worker_pool_total = impl_->stat_worker_pool.sum(),
+        .gzip_responses_total = impl_->stat_gzip_served.sum(),
+        .rate_limited_total = impl_->stat_rate_limited.sum(),
+    };
+}
+
 void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::size_t io_threads) {
     impl_->listener_fd = sys::create_nonblocking_listener(host, port, 1024);
     impl_->local_port = sys::socket_local_port(impl_->listener_fd);
     impl_->internal_stop.store(false, std::memory_order_release);
+    impl_->start_work_pool();
 
     if (io_threads == 0) {
         unsigned hw = std::thread::hardware_concurrency();
         io_threads = std::clamp<std::size_t>(hw == 0 ? 4 : hw, 2, 8);
     }
 
-    // Acceptor + per-worker kqueue/epoll event loops with round-robin socket handoff
+    struct CompletedResp {
+        int fd = -1;
+        std::uint64_t conn_id = 0;
+        bool keep_alive = true;
+        std::string header_bytes;
+        Response resp;
+    };
+
     struct WorkerCtx {
         sys::EventPoller poller;
         std::mutex incoming_mu;
         std::vector<sys::AcceptedClient> incoming_clients;
+        std::mutex completed_mu;
+        std::vector<CompletedResp> completed;
     };
     auto worker_ctxs = std::make_shared<std::vector<std::unique_ptr<WorkerCtx>>>();
     for (std::size_t i = 0; i < io_threads; ++i) {
         worker_ctxs->push_back(std::make_unique<WorkerCtx>());
     }
+    auto next_conn_id = std::make_shared<std::atomic<std::uint64_t>>(1);
 
     for (std::size_t wi = 0; wi < io_threads; ++wi) {
-        impl_->workers.emplace_back([this, worker_ctxs, wi]() {
+        impl_->workers.emplace_back([this, worker_ctxs, wi, next_conn_id]() {
             auto& wctx = *(*worker_ctxs)[wi];
             std::unordered_map<int, ConnState> conns;
             std::array<sys::EventPoller::Event, 128> evs{};
             std::array<std::uint8_t, 16384> rbuf{};
+
+            auto set_interest = [&](ConnState& cs, bool want_r, bool want_w) {
+                if (cs.want_read == want_r && cs.want_write == want_w) return;
+                cs.want_read = want_r;
+                cs.want_write = want_w;
+                wctx.poller.add_or_modify(cs.fd, static_cast<std::uint64_t>(cs.fd), want_r, want_w);
+            };
 
             auto close_conn = [&](int cfd) {
                 auto it = conns.find(cfd);
@@ -1146,7 +1731,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::span<const std::uint8_t> body_span =
                     !r.shared_body.empty() ? r.shared_body : std::span<const std::uint8_t>(r.owned_body);
 
-                // Step 1: Scatter-gather writev(header + memory body) in a single syscall!
+                // Step 1: Scatter-gather writev(header + memory body) in a single syscall
                 while (cs.hdr_sent < cs.resp_header_bytes.size() ||
                        (r.sendfile_fd < 0 && cs.body_sent < body_span.size())) {
                     std::array<sys::IoSpan, 2> iov{};
@@ -1175,22 +1760,49 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             cs.body_sent += (rem - hdr_rem);
                         }
                     } else if (wb) {
-                        wctx.poller.add_or_modify(cs.fd, static_cast<std::uint64_t>(cs.fd), false, true);
+                        set_interest(cs, false, true);
                         return true;
                     } else {
                         return false;
                     }
                 }
 
-                // Step 2: Zero-copy sendfile if response carries a file descriptor
+                // Step 2: Zero-copy sendfile (with optional progressive burst+paced streaming & revocation checks)
                 while (r.sendfile_fd >= 0 && cs.body_sent < r.sendfile_length) {
+                    const bool paced = (r.sendfile_burst_bytes > 0 && r.sendfile_pace_bytes_per_sec > 0 &&
+                                        cs.body_sent >= r.sendfile_burst_bytes);
+                    if (paced) {
+                        std::int64_t now_ns = monotonic_ns();
+                        if (cs.sendfile_next_ns > now_ns) {
+                            // Yield reactor until pacing window opens (never block other connections!)
+                            set_interest(cs, false, false);
+                            return true;
+                        }
+                        if (r.sendfile_still_valid && !r.sendfile_still_valid()) {
+                            return false; // Media publication revoked mid-stream -> abort cleanly
+                        }
+                    }
+                    std::size_t to_send = r.sendfile_length - cs.body_sent;
+                    if (paced) {
+                        to_send = std::min<std::size_t>(to_send, 65536);
+                    } else if (r.sendfile_burst_bytes > 0 && cs.body_sent < r.sendfile_burst_bytes) {
+                        to_send = std::min<std::size_t>(to_send, r.sendfile_burst_bytes - cs.body_sent);
+                    }
                     bool wb = false;
                     auto sent = sys::sendfile_nonblocking(
-                        cs.fd, r.sendfile_fd, r.sendfile_offset + cs.body_sent, r.sendfile_length - cs.body_sent, wb);
+                        cs.fd, r.sendfile_fd, r.sendfile_offset + cs.body_sent, to_send, wb);
                     if (sent > 0) {
                         cs.body_sent += static_cast<std::size_t>(sent);
+                        if (paced && cs.body_sent < r.sendfile_length) {
+                            std::int64_t delay_ns =
+                                (static_cast<std::int64_t>(sent) * 1'000'000'000LL) /
+                                static_cast<std::int64_t>(r.sendfile_pace_bytes_per_sec);
+                            cs.sendfile_next_ns = monotonic_ns() + std::max<std::int64_t>(delay_ns, 1'000'000LL);
+                            set_interest(cs, false, false);
+                            return true;
+                        }
                     } else if (wb) {
-                        wctx.poller.add_or_modify(cs.fd, static_cast<std::uint64_t>(cs.fd), false, true);
+                        set_interest(cs, false, true);
                         return true;
                     } else {
                         return false;
@@ -1206,12 +1818,127 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 cs.resp_header_bytes.clear();
                 cs.hdr_sent = 0;
                 cs.body_sent = 0;
+                cs.sendfile_next_ns = 0;
                 if (!cs.keep_alive) return false;
-                wctx.poller.add_or_modify(cs.fd, static_cast<std::uint64_t>(cs.fd), true, false);
+                set_interest(cs, true, false);
+                return true;
+            };
+
+            auto process_http_requests = [&](ConnState& cs) -> bool {
+                while (!cs.has_active_resp && !cs.in_flight_async && !cs.is_websocket &&
+                       (cs.in_buf.size() > cs.in_consumed)) {
+                    Request req;
+                    auto step = try_parse_http_request(cs, req);
+                    if (step == ParseStep::Incomplete) break;
+                    if (step == ParseStep::BadRequest || step == ParseStep::PayloadTooLarge) {
+                        cs.keep_alive = false;
+                        req.trace_id = make_trace_id();
+                        int st = (step == ParseStep::PayloadTooLarge) ? 413 : 400;
+                        cs.active_resp = Response::text(st == 413 ? "Payload too large." : "Bad HTTP request.", st);
+                        cs.resp_header_bytes = serialize_http_headers(req, cs.active_resp, false);
+                        cs.has_active_resp = true;
+                        if (!try_flush_http(cs)) return false;
+                        break;
+                    }
+
+                    // WebSocket Upgrade
+                    auto upg = req.header("Upgrade");
+                    if (req.method == Method::Get && upg && ascii_iequals(*upg, "websocket")) {
+                        req.trace_id = make_trace_id();
+                        bool admin_only = false;
+                        const auto* wsh = impl_->router.match_websocket(req.path, admin_only);
+                        auto ws_key = req.header("Sec-WebSocket-Key");
+                        auto ws_ver = req.header("Sec-WebSocket-Version");
+                        if (!wsh || !ws_key || !ws_ver || *ws_ver != "13" ||
+                            !impl_->verify_same_origin_mutation(req, admin_only)) {
+                            cs.keep_alive = false;
+                            cs.active_resp = impl_->make_pipeline_error(req, wsh ? 403 : 404, "WebSocket upgrade rejected.");
+                            cs.resp_header_bytes = serialize_http_headers(req, cs.active_resp, false);
+                            cs.has_active_resp = true;
+                            if (!try_flush_http(cs)) return false;
+                            break;
+                        }
+                        Response reject_resp;
+                        if (wsh->authorize && !wsh->authorize(req, reject_resp)) {
+                            cs.keep_alive = false;
+                            impl_->apply_security_headers(req, reject_resp);
+                            cs.active_resp = std::move(reject_resp);
+                            cs.resp_header_bytes = serialize_http_headers(req, cs.active_resp, false);
+                            cs.has_active_resp = true;
+                            if (!try_flush_http(cs)) return false;
+                            break;
+                        }
+
+                        std::string accept_in = std::string(*ws_key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+                        auto sha1_dig = crypto::sha1(std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t*>(accept_in.data()), accept_in.size()));
+                        std::string accept_b64 = base64_encode(sha1_dig);
+                        std::string hs = std::format(
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            "Sec-WebSocket-Accept: {}\r\n"
+                            "X-Fsus-Trace-Id: {}\r\n\r\n",
+                            accept_b64, req.trace_id);
+
+                        cs.is_websocket = true;
+                        cs.ws_handler = wsh;
+                        cs.ws_conn = std::make_shared<SocketWsConn>(cs.fd, wctx.poller);
+                        cs.ws_conn->enqueue_raw(std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t*>(hs.data()), hs.size()));
+                        cs.ws_conn->flush_pending();
+                        if (wsh->on_open) {
+                            try { wsh->on_open(cs.ws_conn, req); } catch (...) {}
+                        }
+                        break;
+                    }
+
+                    // Hybrid Dispatch: pure in-memory PublicSnapshot fast-path executes inline on Reactor
+                    // (zero thread-hop); all DB/disk/mutation/export routes execute on bounded Work Thread Pool!
+                    if (impl_->router.is_nonblocking_fast_path(req.method, req.path)) {
+                        impl_->stat_fast_inline.add();
+                        Response resp = impl_->dispatch(req);
+                        cs.resp_header_bytes = serialize_http_headers(req, resp, cs.keep_alive);
+                        if (req.method == Method::Head) strip_head_body(resp);
+                        cs.active_resp = std::move(resp);
+                        cs.has_active_resp = true;
+                        if (!try_flush_http(cs)) return false;
+                    } else {
+                        impl_->stat_worker_pool.add();
+                        cs.in_flight_async = true;
+                        set_interest(cs, false, false);
+                        int cfd = cs.fd;
+                        std::uint64_t cid = cs.conn_id;
+                        bool ka = cs.keep_alive;
+                        auto req_ptr = std::make_shared<Request>(std::move(req));
+                        bool queued = impl_->enqueue_work([this, worker_ctxs, wi, cfd, cid, ka, req_ptr]() {
+                            Response resp = impl_->dispatch(*req_ptr);
+                            std::string hdrs = serialize_http_headers(*req_ptr, resp, ka);
+                            if (req_ptr->method == Method::Head) strip_head_body(resp);
+                            auto& dst_ctx = *(*worker_ctxs)[wi];
+                            {
+                                std::lock_guard lk(dst_ctx.completed_mu);
+                                dst_ctx.completed.push_back(CompletedResp{cfd, cid, ka, std::move(hdrs), std::move(resp)});
+                            }
+                            dst_ctx.poller.wake();
+                        });
+                        if (!queued) {
+                            cs.in_flight_async = false;
+                            cs.keep_alive = false;
+                            req_ptr->trace_id = make_trace_id();
+                            cs.active_resp = impl_->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated.");
+                            cs.resp_header_bytes = serialize_http_headers(*req_ptr, cs.active_resp, false);
+                            cs.has_active_resp = true;
+                            if (!try_flush_http(cs)) return false;
+                        }
+                        break;
+                    }
+                }
                 return true;
             };
 
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
+                // 1. Accept handoffs from acceptor
                 {
                     std::vector<sys::AcceptedClient> batch;
                     {
@@ -1221,14 +1948,68 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     for (auto& ac : batch) {
                         ConnState cs;
                         cs.fd = ac.fd;
+                        cs.conn_id = next_conn_id->fetch_add(1, std::memory_order_relaxed);
                         cs.remote_ip = std::move(ac.remote_ip);
                         cs.is_loopback = ac.is_loopback;
-                        conns.emplace(ac.fd, std::move(cs));
-                        wctx.poller.add_or_modify(ac.fd, static_cast<std::uint64_t>(ac.fd), true, false);
+                        auto [it, _] = conns.emplace(ac.fd, std::move(cs));
+                        set_interest(it->second, true, false);
                     }
                 }
 
-                std::size_t nev = wctx.poller.wait(evs, 200);
+                // 2. Drain completed responses from Work Thread Pool
+                {
+                    std::vector<CompletedResp> done;
+                    {
+                        std::lock_guard lk(wctx.completed_mu);
+                        done.swap(wctx.completed);
+                    }
+                    for (auto& item : done) {
+                        auto it = conns.find(item.fd);
+                        if (it == conns.end() || it->second.conn_id != item.conn_id) {
+                            if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
+                            continue;
+                        }
+                        ConnState& cs = it->second;
+                        cs.in_flight_async = false;
+                        cs.keep_alive = item.keep_alive;
+                        cs.resp_header_bytes = std::move(item.header_bytes);
+                        cs.active_resp = std::move(item.resp);
+                        cs.has_active_resp = true;
+                        if (!try_flush_http(cs)) {
+                            close_conn(cs.fd);
+                            continue;
+                        }
+                        if (!cs.has_active_resp && !cs.in_flight_async && cs.in_buf.size() > cs.in_consumed) {
+                            if (!process_http_requests(cs)) {
+                                close_conn(cs.fd);
+                            }
+                        }
+                    }
+                }
+
+                // 3. Flush any progressive-paced sendfile connections whose pacing window opened
+                bool any_paced = false;
+                {
+                    std::int64_t now_ns = 0;
+                    std::vector<int> dead_fds;
+                    for (auto& [cfd, cs] : conns) {
+                        if (cs.has_active_resp && cs.sendfile_next_ns > 0) {
+                            if (now_ns == 0) now_ns = monotonic_ns();
+                            if (now_ns >= cs.sendfile_next_ns) {
+                                cs.sendfile_next_ns = 0;
+                                if (!try_flush_http(cs)) {
+                                    dead_fds.push_back(cfd);
+                                    continue;
+                                }
+                            }
+                            if (cs.has_active_resp && cs.sendfile_next_ns > 0) any_paced = true;
+                        }
+                    }
+                    for (int dfd : dead_fds) close_conn(dfd);
+                }
+
+                const int poll_ms = any_paced ? 8 : 200;
+                std::size_t nev = wctx.poller.wait(evs, poll_ms);
                 for (std::size_t ei = 0; ei < nev; ++ei) {
                     int cfd = evs[ei].fd;
                     auto it = conns.find(cfd);
@@ -1247,7 +2028,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 close_conn(cfd);
                                 continue;
                             }
-                            wctx.poller.add_or_modify(cfd, static_cast<std::uint64_t>(cfd), true, still_pending);
+                            set_interest(cs, true, still_pending);
                         }
                         if (evs[ei].readable) {
                             bool wb = false;
@@ -1258,14 +2039,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             }
                             if (nr > 0) {
                                 cs.in_buf.insert(cs.in_buf.end(), rbuf.data(), rbuf.data() + nr);
-                                // Decode RFC 6455 client-masked frames
                                 bool fatal_ws = false;
                                 while (cs.in_buf.size() - cs.in_consumed >= 2) {
                                     const std::uint8_t* p = cs.in_buf.data() + cs.in_consumed;
                                     const std::size_t rem = cs.in_buf.size() - cs.in_consumed;
                                     std::uint8_t op = p[0] & 0x0Fu;
                                     bool masked = (p[1] & 0x80u) != 0;
-                                    if (!masked) { fatal_ws = true; break; } // RFC 6455 requires client masking
+                                    if (!masked) { fatal_ws = true; break; }
                                     std::uint64_t plen = p[1] & 0x7Fu;
                                     std::size_t hdr_sz = 2;
                                     if (plen == 126) {
@@ -1286,10 +2066,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                         msg_data[bi] = enc[bi] ^ mask_key[bi & 3];
                                     }
                                     cs.in_consumed += hdr_sz + 4 + static_cast<std::size_t>(plen);
-                                    if (op == 0x8) { // Close
+                                    if (op == 0x8) {
                                         fatal_ws = true;
                                         break;
-                                    } else if (op == 0x9) { // Ping -> Pong
+                                    } else if (op == 0x9) {
                                         std::vector<std::uint8_t> pong;
                                         pong.push_back(0x8Au);
                                         pong.push_back(static_cast<std::uint8_t>(std::min<std::size_t>(125, msg_data.size())));
@@ -1304,7 +2084,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     cs.in_buf.clear();
                                     cs.in_consumed = 0;
                                 }
-                                if (fatal_ws) {
+                                if (fatal_ws || !cs.ws_conn->is_open()) {
                                     close_conn(cfd);
                                     continue;
                                 }
@@ -1321,7 +2101,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                     }
 
-                    if (evs[ei].readable && !cs.has_active_resp) {
+                    if (evs[ei].readable && !cs.has_active_resp && !cs.in_flight_async) {
                         bool wb = false;
                         auto nr = sys::recv_nonblocking(cfd, rbuf, wb);
                         if (nr <= 0 && !wb) {
@@ -1333,90 +2113,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                     }
 
-                    while (!cs.has_active_resp && !cs.is_websocket && (cs.in_buf.size() > cs.in_consumed)) {
-                        Request req;
-                        auto step = try_parse_http_request(cs, req);
-                        if (step == ParseStep::Incomplete) break;
-                        if (step == ParseStep::BadRequest || step == ParseStep::PayloadTooLarge) {
-                            cs.keep_alive = false;
-                            req.trace_id = make_trace_id();
-                            int st = (step == ParseStep::PayloadTooLarge) ? 413 : 400;
-                            cs.active_resp = Response::text(st == 413 ? "Payload too large." : "Bad HTTP request.", st);
-                            cs.resp_header_bytes = serialize_http_headers(req, cs.active_resp, false);
-                            cs.has_active_resp = true;
-                            if (!try_flush_http(cs)) close_conn(cfd);
-                            break;
-                        }
-
-                        // Check WebSocket Upgrade
-                        auto upg = req.header("Upgrade");
-                        if (req.method == Method::Get && upg && ascii_iequals(*upg, "websocket")) {
-                            req.trace_id = make_trace_id();
-                            bool admin_only = false;
-                            const auto* wsh = impl_->router.match_websocket(req.path, admin_only);
-                            auto ws_key = req.header("Sec-WebSocket-Key");
-                            auto ws_ver = req.header("Sec-WebSocket-Version");
-                            if (!wsh || !ws_key || !ws_ver || *ws_ver != "13" ||
-                                !impl_->verify_same_origin_mutation(req, admin_only)) {
-                                cs.keep_alive = false;
-                                cs.active_resp = impl_->make_pipeline_error(req, wsh ? 403 : 404, "WebSocket upgrade rejected.");
-                                cs.resp_header_bytes = serialize_http_headers(req, cs.active_resp, false);
-                                cs.has_active_resp = true;
-                                if (!try_flush_http(cs)) close_conn(cfd);
-                                break;
-                            }
-                            Response reject_resp;
-                            if (wsh->authorize && !wsh->authorize(req, reject_resp)) {
-                                cs.keep_alive = false;
-                                impl_->apply_security_headers(req, reject_resp);
-                                cs.active_resp = std::move(reject_resp);
-                                cs.resp_header_bytes = serialize_http_headers(req, cs.active_resp, false);
-                                cs.has_active_resp = true;
-                                if (!try_flush_http(cs)) close_conn(cfd);
-                                break;
-                            }
-
-                            std::string accept_in = std::string(*ws_key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-                            auto sha1_dig = crypto::sha1(std::span<const std::uint8_t>(
-                                reinterpret_cast<const std::uint8_t*>(accept_in.data()), accept_in.size()));
-                            std::string accept_b64 = base64_encode(sha1_dig);
-                            std::string hs = std::format(
-                                "HTTP/1.1 101 Switching Protocols\r\n"
-                                "Upgrade: websocket\r\n"
-                                "Connection: Upgrade\r\n"
-                                "Sec-WebSocket-Accept: {}\r\n"
-                                "X-Fsus-Trace-Id: {}\r\n\r\n",
-                                accept_b64, req.trace_id);
-
-                            cs.is_websocket = true;
-                            cs.ws_handler = wsh;
-                            cs.ws_conn = std::make_shared<SocketWsConn>(cfd, wctx.poller);
-                            cs.ws_conn->enqueue_raw(std::span<const std::uint8_t>(
-                                reinterpret_cast<const std::uint8_t*>(hs.data()), hs.size()));
-                            cs.ws_conn->flush_pending();
-                            if (wsh->on_open) {
-                                try { wsh->on_open(cs.ws_conn, req); } catch (...) {}
-                            }
-                            break;
-                        }
-
-                        // Standard HTTP/1.1 request through pipeline
-                        Response resp = impl_->dispatch(req);
-                        cs.resp_header_bytes = serialize_http_headers(req, resp, cs.keep_alive);
-                        if (req.method == Method::Head) {
-                            // Preserve Content-Length in serialized header, strip body payload
-                            if (resp.sendfile_fd >= 0) {
-                                sys::close_fd(resp.sendfile_fd);
-                                resp.sendfile_fd = -1;
-                            }
-                            resp.shared_body = {};
-                            resp.owned_body.clear();
-                        }
-                        cs.active_resp = std::move(resp);
-                        cs.has_active_resp = true;
-                        if (!try_flush_http(cs)) {
+                    if (!cs.has_active_resp && !cs.in_flight_async && !cs.is_websocket) {
+                        if (!process_http_requests(cs)) {
                             close_conn(cfd);
-                            break;
+                            continue;
                         }
                     }
                 }
@@ -1425,10 +2125,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::vector<int> open_fds;
             for (const auto& [fd_key, _] : conns) open_fds.push_back(fd_key);
             for (int cfd : open_fds) close_conn(cfd);
+            std::lock_guard lk(wctx.completed_mu);
+            for (auto& item : wctx.completed) {
+                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
+            }
+            wctx.completed.clear();
         });
     }
 
-    // Acceptor thread multiplexing listener_fd across workers
+    // Acceptor thread multiplexing listener_fd across I/O workers
     impl_->workers.emplace_back([this, worker_ctxs, io_threads]() {
         sys::EventPoller accept_poller;
         accept_poller.add_or_modify(impl_->listener_fd, 1, true, false);
@@ -1465,8 +2170,8 @@ void HttpServer::run_until_stopped(std::atomic<bool>& stop_flag) {
 
 void HttpServer::stop() noexcept {
     if (!impl_) return;
-    impl_->internal_stop.store(true, std::memory_order_release);
-    impl_->workers.clear(); // joins all jthreads
+    impl_->stop_work_pool();
+    impl_->workers.clear();
     if (impl_->listener_fd >= 0) {
         sys::close_fd(impl_->listener_fd);
         impl_->listener_fd = -1;
