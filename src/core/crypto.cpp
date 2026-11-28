@@ -70,58 +70,61 @@ void sha256_compress_blocks_shani(std::array<std::uint32_t, 8>& st, const std::u
         __m128i m2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 32)), shuf_mask);
         __m128i m3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 48)), shuf_mask);
 
-        auto rnd4 = [&](__m128i msg, std::size_t k_idx) noexcept {
-            __m128i t = _mm_add_epi32(msg, _mm_load_si128(reinterpret_cast<const __m128i*>(K256.data() + k_idx)));
-            st1 = _mm_sha256rnds2_epu32(st1, st0, t);
-            t = _mm_shuffle_epi32(t, 0x0E);
-            st0 = _mm_sha256rnds2_epu32(st0, st1, t);
-        };
+        #define SHA256_SHANI_RND4(MSG, KIDX)                                                               \
+            do {                                                                                           \
+                __m128i t_ = _mm_add_epi32(                                                                \
+                    (MSG), _mm_load_si128(reinterpret_cast<const __m128i*>(K256.data() + (KIDX))));        \
+                st1 = _mm_sha256rnds2_epu32(st1, st0, t_);                                                 \
+                t_ = _mm_shuffle_epi32(t_, 0x0E);                                                          \
+                st0 = _mm_sha256rnds2_epu32(st0, st1, t_);                                                 \
+            } while (0)
 
         // Rounds 0..15 with pipelined schedule preparation
-        rnd4(m0, 0);
+        SHA256_SHANI_RND4(m0, 0);
         m0 = _mm_sha256msg1_epu32(m0, m1);
-        rnd4(m1, 4);
+        SHA256_SHANI_RND4(m1, 4);
         m1 = _mm_sha256msg1_epu32(m1, m2);
-        rnd4(m2, 8);
+        SHA256_SHANI_RND4(m2, 8);
         m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
         m0 = _mm_sha256msg2_epu32(m0, m3);
         m2 = _mm_sha256msg1_epu32(m2, m3);
-        rnd4(m3, 12);
+        SHA256_SHANI_RND4(m3, 12);
         m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
         m1 = _mm_sha256msg2_epu32(m1, m0);
 
         for (std::size_t r = 16; r < 48; r += 16) {
             m3 = _mm_sha256msg1_epu32(m3, m0);
-            rnd4(m0, r);
+            SHA256_SHANI_RND4(m0, r);
             m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
             m2 = _mm_sha256msg2_epu32(m2, m1);
 
             m0 = _mm_sha256msg1_epu32(m0, m1);
-            rnd4(m1, r + 4);
+            SHA256_SHANI_RND4(m1, r + 4);
             m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
             m3 = _mm_sha256msg2_epu32(m3, m2);
 
             m1 = _mm_sha256msg1_epu32(m1, m2);
-            rnd4(m2, r + 8);
+            SHA256_SHANI_RND4(m2, r + 8);
             m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
             m0 = _mm_sha256msg2_epu32(m0, m3);
 
             m2 = _mm_sha256msg1_epu32(m2, m3);
-            rnd4(m3, r + 12);
+            SHA256_SHANI_RND4(m3, r + 12);
             m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
             m1 = _mm_sha256msg2_epu32(m1, m0);
         }
 
         // Rounds 48..63 (no more message schedule needed after m3)
         m3 = _mm_sha256msg1_epu32(m3, m0);
-        rnd4(m0, 48);
+        SHA256_SHANI_RND4(m0, 48);
         m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
         m2 = _mm_sha256msg2_epu32(m2, m1);
-        rnd4(m1, 52);
+        SHA256_SHANI_RND4(m1, 52);
         m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
         m3 = _mm_sha256msg2_epu32(m3, m2);
-        rnd4(m2, 56);
-        rnd4(m3, 60);
+        SHA256_SHANI_RND4(m2, 56);
+        SHA256_SHANI_RND4(m3, 60);
+        #undef SHA256_SHANI_RND4
 
         st0 = _mm_add_epi32(st0, abef_save);
         st1 = _mm_add_epi32(st1, cdgh_save);
