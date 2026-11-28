@@ -81,24 +81,34 @@ def main() -> int:
 
     clang, std_cppm, libcxx_dir = find_clang_and_std()
     cxxflags = ['-std=c++23', '-O3', '-fomit-frame-pointer']
+    pcm_obj_flags = ['-std=c++23', '-O3', '-fomit-frame-pointer']
     link_opt_flags = []
     if sys.platform.startswith('linux'):
         cxxflags.extend(['-stdlib=libc++', '-pthread'])
+        pcm_obj_flags.append('-pthread')
         link_opt_flags.extend(['-stdlib=libc++', '-pthread'])
+        # LLVM 19 libc++ gates std::jthread behind -fexperimental-library; LLVM 20+ enables it by default
+        ver_out = subprocess.run([clang, '--version'], capture_output=True, text=True).stdout
+        vm = re.search(r'clang version (\d+)\.', ver_out)
+        if vm and int(vm.group(1)) < 20:
+            cxxflags.append('-fexperimental-library')
+            link_opt_flags.append('-fexperimental-library')
     mach = platform.machine().lower()
     if args.native:
-        if mach in ('arm64', 'aarch64'):
-            cxxflags.append('-mcpu=native')
-        else:
-            cxxflags.append('-march=native')
+        arch_flags = ['-mcpu=native'] if mach in ('arm64', 'aarch64') else ['-march=native']
     elif mach in ('arm64', 'aarch64'):
-        cxxflags.append('-march=armv8-a+crc+crypto')
+        arch_flags = ['-march=armv8-a+crc+crypto']
     elif mach in ('x86_64', 'amd64'):
-        cxxflags.extend(['-msse4.2', '-maes', '-mpclmul'])
+        arch_flags = ['-msse4.2', '-maes', '-mpclmul']
+    else:
+        arch_flags = []
+    cxxflags.extend(arch_flags)
+    pcm_obj_flags.extend(arch_flags)
 
     # ThinLTO + optional PGO for cross-module inlining across C++23 named modules
     if not args.no_lto and not args.pcm_only:
         cxxflags.append('-flto=thin')
+        pcm_obj_flags.append('-flto=thin')
         link_opt_flags.append('-flto=thin')
         if sys.platform.startswith('linux'):
             lld_bin = shutil.which('ld.lld-20') or shutil.which('ld.lld-19') or shutil.which('ld.lld')
@@ -108,9 +118,11 @@ def main() -> int:
                 link_opt_flags.append('-fuse-ld=lld')
     if args.pgo_gen:
         cxxflags.append('-fprofile-instr-generate')
+        pcm_obj_flags.append('-fprofile-instr-generate')
         link_opt_flags.append('-fprofile-instr-generate')
     elif args.pgo_use:
         cxxflags.append(f'-fprofile-instr-use={args.pgo_use}')
+        pcm_obj_flags.append(f'-fprofile-instr-use={args.pgo_use}')
         link_opt_flags.append(f'-fprofile-instr-use={args.pgo_use}')
 
     # Detect flag changes so switching between O2/O3/LTO/PGO rebuilds cleanly without stale PCM/obj ABI mismatch
@@ -131,7 +143,7 @@ def main() -> int:
         print('Precompiling C++23 module std...')
         run_cmd([clang, *cxxflags, '-Wno-reserved-module-identifier', '--precompile', std_cppm, '-o', str(std_pcm)], 'std.pcm')
     if not args.pcm_only and (not std_obj.exists() or std_pcm.stat().st_mtime > std_obj.stat().st_mtime):
-        run_cmd([clang, *cxxflags, '-c', str(std_pcm), '-o', str(std_obj)], 'std.pcm.o')
+        run_cmd([clang, *pcm_obj_flags, '-c', str(std_pcm), '-o', str(std_obj)], 'std.pcm.o')
 
     cppm_files = sorted((repo / 'src').rglob('*.cppm'))
     modules = {}
@@ -183,7 +195,7 @@ def main() -> int:
             )
         if not args.pcm_only:
             if not obj_file.exists() or pcm_file.stat().st_mtime > obj_file.stat().st_mtime:
-                pcm_obj_jobs.append(([clang, *cxxflags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(pcm_file), '-o', str(obj_file)], f'pcm.o {mname}'))
+                pcm_obj_jobs.append(([clang, *pcm_obj_flags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(pcm_file), '-o', str(obj_file)], f'pcm.o {mname}'))
             pcm_objs.append(obj_file)
 
     if args.pcm_only:
@@ -255,7 +267,7 @@ def main() -> int:
             out_bin = bin_dir / bin_name
             print(f'  [LINK] {out_bin.relative_to(repo)}')
             link_jobs.append((
-                [clang, *cxxflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(entry_mains[main_cpp]), *ldflags, '-o', str(out_bin)],
+                [clang, *ldflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(entry_mains[main_cpp]), '-o', str(out_bin)],
                 f'link {bin_name}',
             ))
 
@@ -263,7 +275,7 @@ def main() -> int:
         out_bin = bin_dir / 'fsusblog-selftest'
         print(f'  [LINK] {out_bin.relative_to(repo)}')
         link_jobs.append((
-            [clang, *cxxflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(selftest_obj), *ldflags, '-o', str(out_bin)],
+            [clang, *ldflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(selftest_obj), '-o', str(out_bin)],
             'link fsusblog-selftest',
         ))
 
