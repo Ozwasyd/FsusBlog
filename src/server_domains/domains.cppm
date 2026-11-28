@@ -15,7 +15,27 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
 void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_identity_authoring_community_admin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+
+struct ContentScreeningDecision {
+    bool blocked = false;
+    bool requires_moderation = true;
+    double spam_score = 0.0;
+    std::string reason;
+    std::vector<std::string> matched_sensitive;
+    std::vector<std::string> matched_ad;
+};
+
+// Screens comment text using FlatAcAutomaton + TC/SC folding + signed token-weight anti-spam + legal region/article policy
+[[nodiscard]] ContentScreeningDecision screen_comment_content(
+    ServerRuntimeContext& runtime,
+    pg::PgConnection& db,
+    std::int32_t article_id,
+    std::string_view region_code,
+    std::string_view body,
+    bool is_anonymous);
 
 // Background worker ticks & publication hooks
 void run_author_text_rebuild_tick(ServerRuntimeContext& runtime);

@@ -991,6 +991,94 @@ def main() -> int:
         ntf_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "notify", "lyuao", "System Check", "All systems nominal"], env=env, check=True, capture_output=True, text=True).stdout)
         assert ntf_out["sequence"] >= 1
 
+        # 14. Phase 5 E2E: V1 Content Filter (FlatAcAutomaton + TC/SC), Anti-Spam, Legal Region Policy,
+        #     RFC 9474 Blind RSA-PSS Anonymous Credential -> Credential-Free Ticket -> Anonymous Comment -> Governance
+        # 14a) Load sensitive dictionary ("违禁词") + reload -> test TC input "這是違禁詞" is blocked!
+        dict_body = encode_aeds(240, json.dumps({"id": "sens-v1", "kind": "sensitive", "name": "Sensitive", "content": "违禁词\nspamtoken"}).encode())
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/moderation/dictionaries/reload", dict_body, auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["reloaded"] is True
+        prev_req = encode_aeds(240, json.dumps({"text": "這是一條包含違禁詞的測試", "articleId": art_id, "regionCode": "CN"}).encode())
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/moderation/replay/preview", prev_req, auth_hdrs)
+        assert st == 200
+        prev_res = json.loads(decode_aeds(raw)[1])
+        assert prev_res["blocked"] is True and len(prev_res["matchedSensitive"]) >= 1
+
+        # 14b) Region legal policy + effective policy
+        reg_req = encode_aeds(240, json.dumps({"regionCode": "EU", "commentMode": "moderated", "requirePreModeration": True, "allowAnonymous": True}).encode())
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/moderation/runtime/region-state", reg_req, auth_hdrs)
+        assert st == 200
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/moderation/effective-policy/EU", headers=auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["regionCode"] == "EU"
+
+        # 14c) ZK Anonymous Credential Root, Circuit, Blind Issuer + Real RFC 9474 Blind RSA-PSS Issuance -> Anonymous Comment!
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/anonymous-credential/root")
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["circuitId"] == "fsus.anonymous.comment.v5"
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/anonymous-credential/circuit")
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["curve"] == "bn254"
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/anonymous-credential/blind-issuer")
+        assert st == 200
+        bi = json.loads(decode_aeds(raw)[1])
+        n_int = int(bi["nHex"], 16)
+        e_int = int(bi["eHex"], 16)
+        mod_bytes = bi["modBytes"]
+        em_bits = n_int.bit_length() - 1
+        em_len = (em_bits + 7) // 8
+
+        # Pure-Python EMSA-PSS-SHA256 + RFC 9474 blinding
+        cred_msg = b"fsus.anonymous.comment.v5:epoch=1:cred=test001"
+        m_hash = hashlib.sha256(cred_msg).digest()
+        pss_salt = os.urandom(32)
+        h_pss = hashlib.sha256(b"\x00" * 8 + m_hash + pss_salt).digest()
+        db_len = em_len - 32 - 1
+        db = b"\x00" * (db_len - 33) + b"\x01" + pss_salt
+        mask = b"".join(hashlib.sha256(h_pss + struct.pack(">I", c)).digest() for c in range((db_len + 31) // 32))[:db_len]
+        masked_db = bytearray(a ^ b for a, b in zip(db, mask))
+        unused = 8 * em_len - em_bits
+        if unused > 0:
+            masked_db[0] &= (0xFF >> unused)
+        em = bytes(masked_db) + h_pss + b"\xbc"
+        m_int = int.from_bytes(em, "big")
+        r_blind = 133713371337
+        blinded_int = (m_int * pow(r_blind, e_int, n_int)) % n_int
+        blinded_hex = blinded_int.to_bytes(mod_bytes, "big").hex()
+
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/anonymous-credential/blind-issue", encode_aeds(240, json.dumps({"blindedMessageHex": blinded_hex}).encode()), reader_mut)
+        assert st == 200
+        bi_res = json.loads(decode_aeds(raw)[1])
+        z_int = int(bi_res["blindSignatureHex"], 16)
+        unblinded_sig = ((z_int * pow(r_blind, -1, n_int)) % n_int).to_bytes(mod_bytes, "big").hex()
+
+        # Verify credential-free invariant: passing Cookie to anonymous-ticket MUST be rejected (400)!
+        nul_hex = hashlib.sha256(b"nullifier-art1-anon1").hexdigest()
+        tkt_req = encode_aeds(240, json.dumps({
+            "articleId": art_id, "epoch": 1, "scope": f"comment:v1:article:{art_id}:top",
+            "nullifierHash": nul_hex, "credentialMessage": cred_msg.decode(), "credentialSignatureHex": unblinded_sig,
+        }).encode())
+        st, _, _, _ = http_req(http_port, "POST", "/api/binary/comment/anonymous-ticket", tkt_req, reader_mut)
+        assert st == 400, f"Anonymous ticket MUST reject requests carrying Cookie, got {st}"
+
+        # Without Cookie -> succeeds and issues HMAC-signed anonymous ticket!
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/comment/anonymous-ticket", tkt_req, base_mut)
+        assert st == 200
+        anon_ticket = json.loads(decode_aeds(raw)[1])["ticket"]
+
+        # Submit credential-free anonymous comment!
+        anon_sub = encode_aeds(240, json.dumps({
+            "ticket": anon_ticket, "body": "Zero-knowledge anonymous comment in V3!",
+            "displayName": "AnonScholar", "managementPublicKeyHex": "11" * 32,
+        }).encode())
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/comment/anonymous", anon_sub, base_mut)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["commentId"] > 0
+
+        # Admin anonymous governance: status + nullifier block + credential revoke + full revocation snapshot
+        st, _, _, raw = http_req(http_port, "GET", "/api/binary/admin/anonymous-governance/status", headers=auth_hdrs)
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["nullifierTotal"] >= 1
+        st, _, _, raw = http_req(http_port, "POST", "/api/binary/admin/anonymous-governance/credentials/revoke", encode_aeds(240, json.dumps({"epoch": 1, "credentialHash": "aa" * 32}).encode()), auth_hdrs)
+        assert st == 200
+        rev_res = json.loads(decode_aeds(raw)[1])
+        st, _, _, raw = http_req(http_port, "GET", f"/api/binary/anonymous-credential/revocation/1/{rev_res['revocationVersion']}/{rev_res['revocationRoot']}/full.aeds")
+        assert st == 200
+
         def burst_worker(i: int) -> None:
             p = f"/api/binary/article/{art_id}.aeds" if (i % 3 == 0) else (
                 "/api/binary/article/hot/10.aeds" if (i % 3 == 1) else f"/api/v2/public/search.aeds?q={q_enc}"

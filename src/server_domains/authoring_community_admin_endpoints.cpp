@@ -1690,6 +1690,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             auto open_w = db.scalar("SELECT 1 FROM public.comment_public_write WHERE article_id = $1", wp);
             if (!open_w) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
 
+            auto screen = screen_comment_content(
+                runtime, db, sub.article_id, req.header("X-Fsus-Region").value_or(""), sub.body, false);
+            if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
+
             auto next_id_cell = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))");
             std::int64_t cid = next_id_cell ? next_id_cell->as_i64() : 1;
 
@@ -1779,6 +1783,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::array<pg::PgParam, 1> wp = {pg::PgParam::i32(sub.article_id)};
             auto open_w = db.scalar("SELECT 1 FROM public.comment_public_write WHERE article_id = $1", wp);
             if (!open_w) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
+
+            auto screen = screen_comment_content(
+                runtime, db, sub.article_id, req.header("X-Fsus-Region").value_or(""), sub.body, false);
+            if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
 
             std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(sub.article_id), pg::PgParam::i64(sub.parent_id)};
             auto prows = db.query(
@@ -2502,6 +2510,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     map_admin_governance_endpoints(router, runtime);
     map_comments_extended_endpoints(router, runtime);
     map_proofs_appearance_plugin_endpoints(router, runtime);
+    map_v1_moderation_filter_endpoints(router, runtime);
+    map_v1_zk_comments_endpoints(router, runtime);
 }
 
 // =============================================================================
