@@ -168,21 +168,15 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             resp.set_no_store();
             resp.set_header(wire::headers::AccessExpiresAtUtc, format_iso8601_utc(reader->expires_at_ms));
             resp.set_header(wire::headers::CurrentSession, reader->session_id_hex);
-            if (runtime.capabilities.site_persistent_refresh) {
-                std::array<pg::PgParam, 1> fp = {pg::PgParam::bytea(reader->token_sha256)};
-                auto fam = conn.get().scalar(
-                    "SELECT family_id FROM public.site_session_refresh "
-                    "WHERE access_digest = $1 AND idle_expires_at > pg_catalog.clock_timestamp()",
-                    fp);
-                if (fam && !fam->is_null) {
-                    resp.set_header(wire::headers::SiteRefresh, "persistent");
-                    auto fam_u = fam->as_uuid();
-                    crypto::Sha256 sha;
-                    sha.update(std::string_view("FsusBlog v2 site session continuity"));
-                    sha.update(reader->uuid.bytes);
-                    sha.update(fam_u.bytes);
-                    resp.set_header(wire::headers::SiteSessionContinuity, to_lower_hex(sha.finalize()));
-                }
+            if (runtime.capabilities.site_persistent_refresh &&
+                reader->refresh_family_id.has_value() &&
+                unix_ms_now() < reader->refresh_idle_expires_at_ms) {
+                resp.set_header(wire::headers::SiteRefresh, "persistent");
+                crypto::Sha256 sha;
+                sha.update(std::string_view("FsusBlog v2 site session continuity"));
+                sha.update(reader->uuid.bytes);
+                sha.update(reader->refresh_family_id->bytes);
+                resp.set_header(wire::headers::SiteSessionContinuity, to_lower_hex(sha.finalize()));
             }
             return resp;
         }

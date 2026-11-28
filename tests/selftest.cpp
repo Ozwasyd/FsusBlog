@@ -1620,12 +1620,89 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     std::cout << "  [PASS] Adversarial Cold-Cache Stampede, Live Snapshot Swaps, Slowloris/SlowDrain Isolation & Peak Throughput\n";
 }
 
+void test_pg_wire_sbo_binary_arrays_and_rowview() {
+    // 1. Verify 32-byte SBO PgParam performs ZERO heap allocations for scalars, UUIDs, SHA-256 digests, short text, and empty arrays
+    auto p_bool = pg::PgParam::boolean(true);
+    auto p_i16 = pg::PgParam::i16(-1234);
+    auto p_i32 = pg::PgParam::i32(424242);
+    auto p_i64 = pg::PgParam::i64(9'000'000'000'123LL);
+    auto p_f64 = pg::PgParam::f64(3.1415926535);
+    Uuid u{};
+    for (std::size_t i = 0; i < 16; ++i) u.bytes[i] = static_cast<std::uint8_t>(0xA0 + i);
+    auto p_uuid = pg::PgParam::uuid(u);
+    auto p_ts = pg::PgParam::timestamptz_ms(1'730'000'000'500LL);
+    std::array<std::uint8_t, 32> dig{};
+    for (std::size_t i = 0; i < 32; ++i) dig[i] = static_cast<std::uint8_t>(i * 7);
+    auto p_dig = pg::PgParam::bytea(dig);
+    auto p_txt = pg::PgParam::text("hello-pg18-sbo");
+    auto p_empty_arr = pg::PgParam::i32_array({});
+
+    check(!p_bool.use_heap && p_bool.data_span().size() == 1 && p_bool.data_span()[0] == 1, "PgParam::boolean SBO");
+    check(!p_i16.use_heap && p_i16.data_span().size() == 2, "PgParam::i16 SBO");
+    check(!p_i32.use_heap && p_i32.data_span().size() == 4, "PgParam::i32 SBO");
+    check(!p_i64.use_heap && p_i64.data_span().size() == 8, "PgParam::i64 SBO");
+    check(!p_f64.use_heap && p_f64.data_span().size() == 8, "PgParam::f64 SBO");
+    check(!p_uuid.use_heap && p_uuid.data_span().size() == 16, "PgParam::uuid SBO");
+    check(!p_ts.use_heap && p_ts.data_span().size() == 8, "PgParam::timestamptz_ms SBO");
+    check(!p_dig.use_heap && p_dig.data_span().size() == 32, "PgParam::bytea 32-byte SHA-256 digest fits inline SBO");
+    check(!p_txt.use_heap && p_txt.data_span().size() == 14, "PgParam::text short SBO");
+    check(!p_empty_arr.use_heap && p_empty_arr.is_binary && p_empty_arr.data_span().size() == 12, "PgParam empty binary array SBO");
+
+    // 2. Verify native PostgreSQL binary array encode -> PgCell binary decode roundtrip
+    std::array<std::int32_t, 4> i32s = {-7, 0, 42, 1'000'001};
+    auto pa32 = pg::PgParam::i32_array(i32s);
+    check(pa32.is_binary && pa32.type_oid == pg::oid::Int4Array, "PgParam::i32_array binary wire");
+    pg::PgCell c32;
+    c32.type_oid = pg::oid::Int4Array;
+    c32.is_binary = true;
+    c32.assign_bytes(pa32.data_span().data(), pa32.data_span().size());
+    auto dec32 = c32.as_i32_array();
+    check(dec32.size() == 4 && dec32[0] == -7 && dec32[2] == 42 && dec32[3] == 1'000'001, "PgCell binary int4[] decode");
+    check(c32.as_str() == "{-7,0,42,1000001}", "PgCell binary int4[] as_str fallback");
+
+    std::array<std::int64_t, 3> i64s = {-9'000'000'000LL, 0LL, 9'000'000'000LL};
+    auto pa64 = pg::PgParam::i64_array(i64s);
+    pg::PgCell c64;
+    c64.type_oid = pg::oid::Int8Array;
+    c64.is_binary = true;
+    c64.assign_bytes(pa64.data_span().data(), pa64.data_span().size());
+    auto dec64 = c64.as_i64_array();
+    check(dec64.size() == 3 && dec64[0] == -9'000'000'000LL && dec64[2] == 9'000'000'000LL, "PgCell binary int8[] decode");
+
+    std::array<std::string, 3> txts = {"alpha", "beta,with,commas", "gamma\"quote"};
+    auto patxt = pg::PgParam::text_array(txts);
+    pg::PgCell ctxt;
+    ctxt.type_oid = pg::oid::TextArray;
+    ctxt.is_binary = true;
+    ctxt.assign_bytes(patxt.data_span().data(), patxt.data_span().size());
+    auto dectxt = ctxt.as_text_array();
+    check(dectxt.size() == 3 && dectxt[0] == "alpha" && dectxt[1] == "beta,with,commas" && dectxt[2] == "gamma\"quote",
+          "PgCell binary text[] decode preserves commas and quotes without escaping");
+
+    // 3. Verify zero-copy PgRowView direct decoding over wire buffers
+    std::array<pg::PgRowView::CellSlice, 6> slices = {{
+        {p_bool.data_span().data(), p_bool.data_span().size(), pg::oid::Bool, false, true},
+        {p_i32.data_span().data(), p_i32.data_span().size(), pg::oid::Int4, false, true},
+        {p_i64.data_span().data(), p_i64.data_span().size(), pg::oid::Int8, false, true},
+        {p_uuid.data_span().data(), p_uuid.data_span().size(), pg::oid::Uuid, false, true},
+        {p_ts.data_span().data(), p_ts.data_span().size(), pg::oid::Timestamptz, false, true},
+        {p_txt.data_span().data(), p_txt.data_span().size(), pg::oid::Text, false, false},
+    }};
+    pg::PgRowView rv(slices.data(), slices.size());
+    check(rv.as_bool(0) == true && rv.as_i32(1) == 424242 && rv.as_i64(2) == 9'000'000'000'123LL &&
+          rv.as_uuid(3) == u && rv.as_unix_ms(4) == 1'730'000'000'500LL && rv.as_str_view(5) == "hello-pg18-sbo",
+          "PgRowView zero-copy binary + text field decoding");
+
+    std::cout << "  [PASS] PostgreSQL v3 Wire 32B-SBO, Native Binary Arrays & Zero-Copy PgRowView\n";
+}
+
 } // namespace
 
 int main() {
     std::cout << "Running FsusBlogV3 C++23 Module Self-Test Suite...\n";
     test_aeds_and_wire();
     test_low_level_primitives_and_crypto();
+    test_pg_wire_sbo_binary_arrays_and_rowview();
     test_wait_free_striped_rcu();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();

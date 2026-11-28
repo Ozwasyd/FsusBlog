@@ -44,7 +44,7 @@ CREATE TABLE public.authoring_workspace (
     focused_group integer NOT NULL DEFAULT 0 CHECK (focused_group >= 0 AND focused_group <= 1),
     CHECK (cardinality(tabs) + cardinality(secondary_tabs) <= 100),
     CHECK (focused_group = 0 OR secondary_active_article_id > 0)
-);
+) WITH (fillfactor = 80);
 
 CREATE TABLE public.author_recent_open_collection (
     site_id uuid NOT NULL,
@@ -436,6 +436,7 @@ CREATE TABLE public.private_media (
     UNIQUE (owner_id, command_id)
 );
 CREATE INDEX private_media_owner_listing ON public.private_media (owner_id, created_at DESC, id DESC) WHERE phase = 1;
+CREATE INDEX private_media_phase_cleanup ON public.private_media (phase, created_at) WHERE phase <> 1;
 
 CREATE TABLE public.article_revision_media (
     article_id integer NOT NULL,
@@ -498,6 +499,7 @@ CREATE TABLE public.article_publication_media (
     FOREIGN KEY (article_id, revision, asset_id)
         REFERENCES public.article_revision_media (article_id, revision, asset_id)
 );
+CREATE INDEX article_publication_media_cover ON public.article_publication_media (article_id, publication_id, asset_id) INCLUDE (content_hash, format, length);
 
 CREATE TABLE public.article_publication_cover (
     article_id integer NOT NULL,
@@ -546,5 +548,6 @@ CREATE TABLE public.author_document_export (
     CHECK ((state = 3) = (output_digest IS NOT NULL))
 );
 CREATE INDEX author_document_export_pending ON public.author_document_export (state, created_at, owner_id, id);
+CREATE INDEX author_document_export_queued ON public.author_document_export (created_at ASC, owner_id, id) WHERE state = 1;
 CREATE INDEX author_document_export_expiry ON public.author_document_export (expires_at);
 CREATE INDEX author_document_export_article ON public.author_document_export (owner_id, article_id, created_at, id);

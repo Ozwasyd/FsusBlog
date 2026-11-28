@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
         }
 
         pg::PgPool pool(pg_cfg, 32);
+        pool.prewarm(4);
         server::Publications publications(caps, lease);
         server::InboxStreamHub inbox_hub;
         Uuid inst_id{};

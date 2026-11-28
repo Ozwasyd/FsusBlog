@@ -373,6 +373,20 @@ private:
     std::condition_variable coord_cv_;
     bool build_in_flight_ = false;
     std::mutex rebuild_mu_;
+
+    // Cached optional schema table existence flags (probed once in 1 RTT; zero pg_class lookups on hot rebuilds!)
+    struct SchemaTableFlags {
+        bool initialized = false;
+        bool taxonomy_epoch = false;
+        bool site_config_override = false;
+        bool site_page_content = false;
+        bool article_read_total = false;
+        bool article_publication_media = false;
+        bool article_publication_cover = false;
+    };
+    mutable std::mutex flags_mu_;
+    mutable SchemaTableFlags table_flags_{};
+    SchemaTableFlags ensure_table_flags(pg::PgConnection& db) const;
 };
 
 // Zero-copy shared-frame WebSocket hub with 250ms wake burst coalescing (V1 + V2 fusion)
@@ -410,6 +424,8 @@ struct AuthenticatedActor {
     std::array<std::uint8_t, 32> token_sha256{};
     std::string session_id_hex;
     std::string permission_session;
+    std::optional<Uuid> refresh_family_id;
+    std::int64_t refresh_idle_expires_at_ms = 0;
 };
 
 enum class AdminStepUpAction : std::int32_t {

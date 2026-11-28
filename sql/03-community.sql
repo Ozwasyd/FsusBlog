@@ -10,7 +10,7 @@ CREATE TABLE public.inbox_conversation (
     last_message_id bigint,
     last_message_at timestamptz NOT NULL,
     UNIQUE (account_id, id)
-);
+) WITH (fillfactor = 80);
 
 CREATE TABLE public.inbox_message (
     conversation_id bigint NOT NULL REFERENCES public.inbox_conversation (id),
@@ -41,7 +41,7 @@ CREATE TABLE public.inbox_command (
 CREATE TABLE public.inbox_delivery (
     account_id uuid PRIMARY KEY REFERENCES public.blog_user (id),
     last_sequence bigint NOT NULL CHECK (last_sequence >= 0)
-);
+) WITH (fillfactor = 80);
 
 CREATE TABLE public.inbox_event (
     account_id uuid NOT NULL REFERENCES public.inbox_delivery (account_id),
@@ -140,6 +140,11 @@ CREATE TABLE public.comment (
     CHECK (reply_to_id IS NULL OR reply_to_id < id)
 );
 CREATE INDEX comment_scope_parent ON public.comment (article_id, parent_id, id);
+CREATE INDEX comment_public_roots ON public.comment (article_id, id DESC) WHERE parent_id IS NULL AND moderation_status = 1;
+CREATE INDEX comment_public_thread ON public.comment (article_id, root_id, id ASC) WHERE moderation_status = 1;
+CREATE INDEX comment_public_children ON public.comment (article_id, parent_id, id ASC) WHERE moderation_status = 1;
+CREATE INDEX comment_pending_moderation ON public.comment (created_at DESC, id DESC) WHERE moderation_status = 0 AND NOT deleted;
+CREATE INDEX comment_by_id ON public.comment (id) INCLUDE (article_id, moderation_status, deleted);
 
 CREATE TABLE public.comment_blocked_region (
     article_id integer NOT NULL,
@@ -220,6 +225,7 @@ CREATE TABLE public.comment_account_owner (
     UNIQUE (article_id, comment_id, user_id),
     FOREIGN KEY (article_id, comment_id) REFERENCES public.comment (article_id, id)
 );
+CREATE INDEX comment_account_owner_user ON public.comment_account_owner (user_id, comment_id DESC) INCLUDE (article_id);
 
 CREATE TABLE public.comment_author_delete_challenge (
     digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
@@ -287,6 +293,7 @@ CREATE TABLE public.comment_author_edited (
     FOREIGN KEY (article_id, comment_id, user_id) REFERENCES public.comment_account_owner (article_id, comment_id, user_id),
     CONSTRAINT comment_author_edited_next_version_check CHECK (comment_version = previous_version + 1)
 );
+CREATE INDEX comment_author_edited_by_id ON public.comment_author_edited (comment_id, comment_version ASC);
 
 CREATE TABLE public.comment_author_edit_outbox (
     article_id integer NOT NULL,

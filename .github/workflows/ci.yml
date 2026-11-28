@@ -42,7 +42,13 @@ jobs:
           CLANGXX: /usr/bin/clang++-19
           STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
         run: |
-          python3 tools/build.py --clean --run-selftest
+          python3 tools/build.py --clean --run-selftest --pg-bench
+
+      - name: Run Isolated Vanilla PostgreSQL 18 EXPLAIN & Wire-Engine Benchmark Proof
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/bench_pg18.py
 
       - name: Run Isolated PostgreSQL 18 Full E2E Suite
         env:
@@ -69,7 +75,11 @@ jobs:
 
       - name: Build (-O3 ThinLTO) and Run Self-Test + Adversarial Tail-Latency Suite
         run: |
-          python3 tools/build.py --clean --run-selftest
+          python3 tools/build.py --clean --run-selftest --pg-bench
+
+      - name: Run Isolated Vanilla PostgreSQL 18 EXPLAIN & Wire-Engine Benchmark Proof
+        run: |
+          PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/bench_pg18.py
 
       - name: Run Isolated PostgreSQL 18 Full E2E Suite
         run: |

@@ -1,0 +1,928 @@
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.crypto;
+import fsus.pg;
+import fsus.contracts;
+import fsus.server.context;
+
+using namespace fsus;
+
+namespace {
+
+void require(bool cond, std::string_view msg) {
+    if (!cond) {
+        std::cerr << "[PG18-BENCH FAIL] " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+struct LatencyStats {
+    double wall_ms = 0.0;
+    double qps = 0.0;
+    double p50_us = 0.0;
+    double p95_us = 0.0;
+    double p99_us = 0.0;
+    double max_us = 0.0;
+};
+
+LatencyStats summarize(std::vector<double>& samples_us, double wall_s, std::size_t ops) {
+    std::sort(samples_us.begin(), samples_us.end());
+    auto pct = [&](double p) -> double {
+        if (samples_us.empty()) return 0.0;
+        std::size_t idx = std::min(samples_us.size() - 1,
+                                   static_cast<std::size_t>(p * static_cast<double>(samples_us.size() - 1)));
+        return samples_us[idx];
+    };
+    return LatencyStats{
+        .wall_ms = wall_s * 1000.0,
+        .qps = static_cast<double>(ops) / std::max(1e-9, wall_s),
+        .p50_us = pct(0.50),
+        .p95_us = pct(0.95),
+        .p99_us = pct(0.99),
+        .max_us = samples_us.empty() ? 0.0 : samples_us.back(),
+    };
+}
+
+std::string explain_analyze(pg::PgConnection& db, std::string_view sql, std::span<const pg::PgParam> params = {}) {
+    std::string ex_sql = "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ";
+    ex_sql += sql;
+    std::string out;
+    (void)db.query_each(ex_sql, params, [&out](const pg::PgRowView& rv) {
+        if (rv.size() > 0) {
+            out += rv.as_str_view(0);
+            out.push_back('\n');
+        }
+    });
+    return out;
+}
+
+Uuid make_deterministic_uuid(std::uint64_t hi, std::uint64_t lo) noexcept {
+    Uuid u{};
+    write_u64_be(u.bytes.data(), hi);
+    write_u64_be(u.bytes.data() + 8, lo);
+    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x40u);
+    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
+    return u;
+}
+
+std::array<std::uint8_t, 32> make_digest(std::string_view tag, std::uint64_t idx) noexcept {
+    std::string s = std::format("{}:{}", tag, idx);
+    return crypto::Sha256::hash(s);
+}
+
+void write_pg_timestamptz_field(pg::PgBinaryCopyWriter& w, std::int64_t unix_ms) {
+    constexpr std::int64_t kPgEpochUnixMs = 946'684'800'000LL;
+    w.field_i64((unix_ms - kPgEpochUnixMs) * 1000LL);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::cerr << "Usage: fsusblog-pgbench <postgresql-conn-string>\n";
+        return 2;
+    }
+
+    try {
+        const std::string conn_str = argv[1];
+        auto cfg = pg::PgConnectionConfig::parse(conn_str);
+        pg::PgConnection db(cfg);
+
+        // =====================================================================
+        // 1. Verify 100% Vanilla Stock PostgreSQL 18 (ZERO Extensions) & GUCs
+        // =====================================================================
+        std::cout << "========================================================================\n";
+        std::cout << "  FsusBlogV3 Vanilla PostgreSQL 18 Query & Wire-Engine Proof Benchmark\n";
+        std::cout << "========================================================================\n";
+
+        auto ver = db.scalar("SELECT version()");
+        auto jit = db.scalar("SHOW jit");
+        auto rpc = db.scalar("SHOW random_page_cost");
+        auto wmem = db.scalar("SHOW work_mem");
+        auto scom = db.scalar("SHOW synchronous_commit");
+        std::vector<std::string> exts;
+        (void)db.query_each("SELECT extname FROM pg_catalog.pg_extension ORDER BY extname", {},
+                            [&exts](const pg::PgRowView& rv) { exts.push_back(rv.as_str(0)); });
+
+        std::cout << "  PostgreSQL Version : " << (ver ? ver->as_str() : "?") << "\n";
+        std::cout << "  Extensions         : ";
+        for (std::size_t i = 0; i < exts.size(); ++i) std::cout << (i ? ", " : "") << exts[i];
+        std::cout << " (strictly vanilla: plpgsql only!)\n";
+        std::cout << "  Startup GUCs       : jit=" << (jit ? jit->as_str() : "?")
+                  << ", random_page_cost=" << (rpc ? rpc->as_str() : "?")
+                  << ", work_mem=" << (wmem ? wmem->as_str() : "?")
+                  << ", synchronous_commit=" << (scom ? scom->as_str() : "?") << "\n\n";
+
+        require(exts.size() == 1 && exts[0] == "plpgsql", "Database MUST have zero extensions (only built-in plpgsql)");
+        require(jit && jit->as_str() == "off", "StartupMessage GUC jit=off must be active");
+        require(rpc && rpc->as_str() == "1.1", "StartupMessage GUC random_page_cost=1.1 must be active");
+        require(wmem && wmem->as_str() == "16MB", "StartupMessage GUC work_mem=16MB must be active");
+        require(scom && scom->as_str() == "on", "ACID durability invariant synchronous_commit=on must remain enabled");
+
+        // =====================================================================
+        // 2. Bulk-Seed Realistic Multi-Table Dataset via Native Binary COPY
+        // =====================================================================
+        constexpr int kNumAdmins = 200;
+        constexpr int kNumUsers = 5000;
+        constexpr int kNumCats = 20;
+        constexpr int kNumTags = 50;
+        constexpr int kNumArticles = 2000;
+        constexpr int kNumComments = 20000;
+        const std::int64_t now_ms = unix_ms_now();
+        const std::int64_t exp_ms = now_ms + 86'400'000LL;
+
+        std::vector<Uuid> admin_ids(kNumAdmins);
+        std::vector<std::array<std::uint8_t, 32>> admin_digests(kNumAdmins);
+        std::vector<Uuid> user_ids(kNumUsers);
+        std::vector<std::array<std::uint8_t, 32>> user_digests(kNumUsers);
+
+        std::cout << "[Stage 1] Seeding realistic dataset via native PG Wire v3 Binary COPY...\n";
+        const std::int64_t seed_t0 = monotonic_ns();
+        {
+            pg::PgTransaction tx(db, pg::IsolationLevel::ReadCommitted, false);
+
+            // Admin principals + sessions (200 rows so PG 18 planner genuinely uses Index-Only Scans)
+            {
+                pg::PgBinaryCopyWriter w;
+                for (int i = 0; i < kNumAdmins; ++i) {
+                    admin_ids[i] = make_deterministic_uuid(0xAA01, static_cast<std::uint64_t>(i + 1));
+                    auto uh = make_digest("admin_uh", static_cast<std::uint64_t>(i + 1));
+                    w.begin_row(5);
+                    w.field_uuid(admin_ids[i]);
+                    w.field_text(std::format("admin_{:04d}", i));
+                    w.field_bytes(uh);
+                    w.field_bool(true);
+                    w.field_i64(1);
+                }
+                auto n = db.copy_in_binary(
+                    "COPY public.admin_principal (id, handle, user_handle, enabled, generation) FROM STDIN (FORMAT BINARY)",
+                    w.finish());
+                require(n == kNumAdmins, "admin_principal Binary COPY row count");
+            }
+            {
+                pg::PgBinaryCopyWriter w;
+                for (int i = 0; i < kNumAdmins; ++i) {
+                    admin_digests[i] = make_digest("admin_sess", static_cast<std::uint64_t>(i + 1));
+                    w.begin_row(4);
+                    w.field_bytes(admin_digests[i]);
+                    w.field_uuid(admin_ids[i]);
+                    w.field_i64(1);
+                    write_pg_timestamptz_field(w, exp_ms);
+                }
+                auto n = db.copy_in_binary(
+                    "COPY public.admin_session (digest, principal_id, generation, expires_at) FROM STDIN (FORMAT BINARY)",
+                    w.finish());
+                require(n == kNumAdmins, "admin_session Binary COPY row count");
+            }
+
+            // 5,000 blog_user + passkey_subject + user_session + 2,500 site_session_refresh
+            {
+                pg::PgBinaryCopyWriter w;
+                for (int i = 0; i < kNumUsers; ++i) {
+                    user_ids[i] = make_deterministic_uuid(0xBB01, static_cast<std::uint64_t>(i + 1));
+                    w.begin_row(4);
+                    w.field_uuid(user_ids[i]);
+                    w.field_text(std::format("reader_{:05d}", i));
+                    w.field_bool(true);
+                    w.field_i64(1);
+                }
+                auto n = db.copy_in_binary(
+                    "COPY public.blog_user (id, name, enabled, generation) FROM STDIN (FORMAT BINARY)",
+                    w.finish());
+                require(n == kNumUsers, "blog_user Binary COPY row count");
+            }
+            {
+                pg::PgBinaryCopyWriter w;
+                for (int i = 0; i < kNumUsers; ++i) {
+                    auto uh = make_digest("user_uh", static_cast<std::uint64_t>(i + 1));
+                    w.begin_row(3);
+                    w.field_uuid(user_ids[i]);
+                    w.field_i32(i + 1);
+                    w.field_bytes(uh);
+                }
+                auto n = db.copy_in_binary(
+                    "COPY public.passkey_subject (user_id, account_id, user_handle) FROM STDIN (FORMAT BINARY)",
+                    w.finish());
+                require(n == kNumUsers, "passkey_subject Binary COPY row count");
+            }
+            {
+                pg::PgBinaryCopyWriter w;
+                for (int i = 0; i < kNumUsers; ++i) {
+                    user_digests[i] = make_digest("user_sess", static_cast<std::uint64_t>(i + 1));
+                    w.begin_row(4);
+                    w.field_bytes(user_digests[i]);
+                    w.field_uuid(user_ids[i]);
+                    w.field_i64(1);
+                    write_pg_timestamptz_field(w, exp_ms);
+                }
+                auto n = db.copy_in_binary(
+                    "COPY public.user_session (digest, user_id, generation, expires_at) FROM STDIN (FORMAT BINARY)",
+                    w.finish());
+                require(n == kNumUsers, "user_session Binary COPY row count");
+            }
+            {
+                pg::PgBinaryCopyWriter w;
+                for (int i = 0; i < kNumUsers / 2; ++i) {
+                    auto fam_id = make_deterministic_uuid(0xCC01, static_cast<std::uint64_t>(i + 1));
+                    auto rdig = make_digest("refresh_tok", static_cast<std::uint64_t>(i + 1));
+                    w.begin_row(7);
+                    w.field_uuid(fam_id);
+                    w.field_bytes(user_digests[i]);
+                    w.field_bytes(rdig);
+                    w.field_i64(1);
+                    write_pg_timestamptz_field(w, exp_ms);
+                    write_pg_timestamptz_field(w, exp_ms + 86'400'000LL);
+                    write_pg_timestamptz_field(w, now_ms);
+                }
+                auto n = db.copy_in_binary(
+                    "COPY public.site_session_refresh "
+                    "(family_id, access_digest, refresh_digest, generation, idle_expires_at, absolute_expires_at, rotated_at) "
+                    "FROM STDIN (FORMAT BINARY)",
+                    w.finish());
+                require(n == kNumUsers / 2, "site_session_refresh Binary COPY row count");
+            }
+
+            // Categories & tags
+            {
+                pg::PgBinaryCopyWriter w;
+                for (int c = 1; c <= kNumCats; ++c) {
+                    w.begin_row(3);
+                    w.field_i32(c);
+                    w.field_text(std::format("Category {:02d}", c));
+                    w.field_text(std::format("Systems category #{}", c));
+                }
+                (void)db.copy_in_binary("COPY public.category (id, name, description) FROM STDIN (FORMAT BINARY)", w.finish());
+            }
+            {
+                pg::PgBinaryCopyWriter w;
+                for (int t = 1; t <= kNumTags; ++t) {
+                    w.begin_row(3);
+                    w.field_i32(t);
+                    w.field_text(std::format("tag-{:02d}", t));
+                    w.field_text(std::format("Topic tag #{}", t));
+                }
+                (void)db.copy_in_binary("COPY public.tag (id, name, description) FROM STDIN (FORMAT BINARY)", w.finish());
+            }
+
+            // 2,000 articles + revisions + publications + taxonomy + rights + views (FKs are DEFERRABLE INITIALLY DEFERRED!)
+            {
+                pg::PgBinaryCopyWriter wa, wr, wp, wc, wt, wv, wrr, wpr;
+                for (int a = 1; a <= kNumArticles; ++a) {
+                    const auto& owner = admin_ids[static_cast<std::size_t>(a % kNumAdmins)];
+                    const std::int64_t ts = now_ms - static_cast<std::int64_t>(kNumArticles - a) * 60'000LL;
+                    const std::string title = std::format("PostgreSQL 18 Internals Deep Dive #{}", a);
+                    const std::string body = std::format(
+                        "## Article #{}\n\nVanilla PostgreSQL 18 Index-Only Scans, Partial Indexes, HOT updates, and PG v3 Pipeline Mode.\n",
+                        a);
+                    const std::string summary = std::format("Deep engineering benchmark article #{} covering vanilla PG18 performance.", a);
+
+                    wa.begin_row(9);
+                    wa.field_uuid(owner);
+                    wa.field_i64(1);
+                    wa.field_text(title);
+                    wa.field_text(body);
+                    wa.field_i64(1);
+                    wa.field_i32(1);
+                    wa.field_bool(false);
+                    write_pg_timestamptz_field(wa, ts);
+                    write_pg_timestamptz_field(wa, ts);
+
+                    wr.begin_row(6);
+                    wr.field_i32(a);
+                    wr.field_i64(1);
+                    wr.field_text(title);
+                    wr.field_text(body);
+                    write_pg_timestamptz_field(wr, ts);
+                    wr.field_text(summary);
+
+                    wp.begin_row(5);
+                    wp.field_i32(a);
+                    wp.field_i64(a);
+                    wp.field_i64(1);
+                    wp.field_i32(1);
+                    write_pg_timestamptz_field(wp, ts);
+
+                    wc.begin_row(3);
+                    wc.field_i32(a);
+                    wc.field_i64(1);
+                    wc.field_i32(1 + (a % kNumCats));
+
+                    for (int k = 0; k < 3; ++k) {
+                        wt.begin_row(3);
+                        wt.field_i32(a);
+                        wt.field_i64(1);
+                        wt.field_i32(1 + ((a + k * 7) % kNumTags));
+                    }
+
+                    wv.begin_row(2);
+                    wv.field_i32(a);
+                    wv.field_i32(100 + ((a * 37) % 5000));
+
+                    wrr.begin_row(13);
+                    wrr.field_i32(a);
+                    wrr.field_i64(1);
+                    wrr.field_bool(true);
+                    wrr.field_text("CC-BY-4.0");
+                    wrr.field_text("FsusBlog");
+                    wrr.field_i32(2026);
+                    wrr.field_text("All rights reserved under CC-BY-4.0.");
+                    wrr.field_text("By FsusBlog");
+                    wrr.field_text("allow");
+                    wrr.field_i32(500);
+                    wrr.field_bool(true);
+                    wrr.field_bool(true);
+                    wrr.field_bool(false);
+
+                    wpr.begin_row(3);
+                    wpr.field_i32(a);
+                    wpr.field_i64(a);
+                    wpr.field_i64(1);
+                }
+                (void)db.copy_in_binary(
+                    "COPY public.article (owner_id, revision, title, body, published_revision, publication_count, deleted, created_at, updated_at) "
+                    "FROM STDIN (FORMAT BINARY)", wa.finish());
+                (void)db.copy_in_binary(
+                    "COPY public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                    "FROM STDIN (FORMAT BINARY)", wr.finish());
+                (void)db.copy_in_binary(
+                    "COPY public.article_publication (article_id, publication_id, revision, publication_no, published_at) "
+                    "FROM STDIN (FORMAT BINARY)", wp.finish());
+                (void)db.copy_in_binary(
+                    "COPY public.article_revision_category (article_id, revision, category_id) FROM STDIN (FORMAT BINARY)", wc.finish());
+                (void)db.copy_in_binary(
+                    "COPY public.article_revision_tag (article_id, revision, tag_id) FROM STDIN (FORMAT BINARY)", wt.finish());
+                (void)db.copy_in_binary(
+                    "COPY public.article_read_total (article_id, views) FROM STDIN (FORMAT BINARY)", wv.finish());
+                (void)db.copy_in_binary(
+                    "COPY public.article_revision_rights "
+                    "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+                    " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
+                    "FROM STDIN (FORMAT BINARY)", wrr.finish());
+                (void)db.copy_in_binary(
+                    "COPY public.article_publication_rights (article_id, publication_id, revision) FROM STDIN (FORMAT BINARY)", wpr.finish());
+            }
+
+            // 20,000 comments across 200 articles (100 comments/article: 60% approved roots, 35% approved replies, 5% pending moderation)
+            const std::int64_t c_t0 = monotonic_ns();
+            {
+                pg::PgBinaryCopyWriter wcom, wown;
+                for (int i = 1; i <= kNumComments; ++i) {
+                    const int art_id = 1 + ((i - 1) % 200);
+                    const int slot_in_art = (i - 1) / 200; // 0..99
+                    const bool is_root = (slot_in_art < 60);
+                    const std::int64_t cid = static_cast<std::int64_t>(i);
+                    const std::int64_t parent_id = is_root ? 0 : static_cast<std::int64_t>((slot_in_art % 50) * 200 + art_id);
+                    const std::int64_t root_id = is_root ? cid : parent_id;
+                    const std::int16_t mod_status = (i % 20 == 0) ? 0 : 1; // 5% pending moderation, 95% approved
+                    const std::int64_t ts = now_ms - static_cast<std::int64_t>(kNumComments - i) * 1000LL;
+
+                    wcom.begin_row(14);
+                    wcom.field_i32(art_id);
+                    wcom.field_i64(cid);
+                    if (is_root) wcom.field_null(); else wcom.field_i64(parent_id);
+                    wcom.field_i64(root_id);
+                    if (is_root) wcom.field_null(); else wcom.field_i32(0);
+                    if (is_root) wcom.field_null(); else wcom.field_i64(parent_id);
+                    wcom.field_i32(is_root ? 0 : 1);
+                    // smallint is 2 bytes BE in PG binary COPY — write via raw helper? Wait: PgBinaryCopyWriter has field_i32/i64!
+                    // Let's write 2-byte smallint via field_bytes!
+                    std::uint8_t s2[2];
+                    write_i16_be(s2, mod_status);
+                    wcom.field_bytes(s2);
+                    wcom.field_bool(false);
+                    wcom.field_text(std::format("Benchmark comment #{} on article {}", i, art_id));
+                    write_i16_be(s2, 1);
+                    wcom.field_bytes(s2);
+                    wcom.field_text(std::format("reader_{:05d}", i % kNumUsers));
+                    wcom.field_text("zh-CN");
+                    write_pg_timestamptz_field(wcom, ts);
+
+                    if (i <= 10000) {
+                        wown.begin_row(3);
+                        wown.field_i32(art_id);
+                        wown.field_i64(cid);
+                        wown.field_uuid(user_ids[static_cast<std::size_t>(i % kNumUsers)]);
+                    }
+                }
+                auto nc = db.copy_in_binary(
+                    "COPY public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
+                    "moderation_status, deleted, body, author_mode, display_name, display_language, created_at) "
+                    "FROM STDIN (FORMAT BINARY)", wcom.finish());
+                require(nc == kNumComments, "comment Binary COPY row count");
+                auto no = db.copy_in_binary(
+                    "COPY public.comment_account_owner (article_id, comment_id, user_id) FROM STDIN (FORMAT BINARY)",
+                    wown.finish());
+                require(no == 10000, "comment_account_owner Binary COPY row count");
+            }
+            const double copy_ms = static_cast<double>(monotonic_ns() - c_t0) / 1e6;
+            tx.commit();
+            const double seed_ms = static_cast<double>(monotonic_ns() - seed_t0) / 1e6;
+            std::cout << std::format(
+                "  Seeded 5K users/sessions + 200 admins + 2K published articles (6K tags, 2K rights) + 20K comments in {:.1f} ms\n"
+                "  Binary COPY (30,000 comment+owner rows) throughput: {:.0f} rows/sec ({:.1f} ms)\n\n",
+                seed_ms, 30000.0 / (copy_ms / 1000.0), copy_ms);
+        }
+
+        // Update visibility maps + planner statistics (essential for PG 18 Heap Fetches: 0 Index-Only Scans!)
+        db.execute_batch_sql("VACUUM ANALYZE");
+
+        // =====================================================================
+        // 3. EXPLAIN (ANALYZE, BUFFERS) Proof on Real Vanilla PostgreSQL 18
+        // =====================================================================
+        std::cout << "[Stage 2] Verifying REAL PostgreSQL 18 EXPLAIN (ANALYZE, BUFFERS) Execution Plans...\n";
+
+        auto check_plan = [&](std::string_view label,
+                              std::string_view sql,
+                              std::span<const pg::PgParam> params,
+                              std::span<const std::string_view> must_contain,
+                              std::span<const std::string_view> must_not_contain = {}) {
+            std::string plan = explain_analyze(db, sql, params);
+            // Print condensed key lines (Scan / Execution Time / Heap Fetches)
+            std::cout << "  --- " << label << " ---\n";
+            std::size_t pos = 0;
+            while (pos < plan.size()) {
+                auto nl = plan.find('\n', pos);
+                std::string_view line = (nl == std::string::npos) ? std::string_view(plan).substr(pos)
+                                                                  : std::string_view(plan).substr(pos, nl - pos);
+                if (line.contains("Scan") || line.contains("Heap Fetches") ||
+                    line.contains("Execution Time") || line.contains("Planning Time") ||
+                    line.contains("Buffers:")) {
+                    std::cout << "    " << line << "\n";
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            for (auto needle : must_contain) {
+                if (!plan.contains(needle)) {
+                    std::cerr << "\nFULL PLAN:\n" << plan << "\n";
+                    require(false, std::format("{} plan missing expected '{}'", label, needle));
+                }
+            }
+            for (auto bad : must_not_contain) {
+                if (plan.contains(bad)) {
+                    std::cerr << "\nFULL PLAN:\n" << plan << "\n";
+                    require(false, std::format("{} plan contained forbidden '{}'", label, bad));
+                }
+            }
+        };
+
+        const std::string kReaderAuthSql =
+            "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at, "
+            "       sr.family_id, sr.idle_expires_at "
+            "FROM public.user_session s "
+            "JOIN public.blog_user u ON u.id = s.user_id "
+            "LEFT JOIN public.passkey_subject ps ON ps.user_id = u.id "
+            "LEFT JOIN public.site_session_refresh sr ON sr.access_digest = s.digest AND sr.idle_expires_at > pg_catalog.clock_timestamp() "
+            "WHERE s.digest = $1 AND u.enabled AND s.generation = u.generation "
+            "  AND s.expires_at > pg_catalog.clock_timestamp()";
+        {
+            std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(user_digests[42])};
+            std::array<std::string_view, 5> want = {
+                "Index Only Scan using user_session_auth_cover",
+                "Index Only Scan using blog_user_auth_cover",
+                "Index Only Scan using passkey_subject_account_cover",
+                "Index Only Scan using site_session_refresh_access_cover",
+                "Heap Fetches: 0",
+            };
+            std::array<std::string_view, 1> forbid = {"Seq Scan"};
+            check_plan("1. Reader Auth 4-Table Covering Index-Only Join", kReaderAuthSql, p, want, forbid);
+        }
+
+        const std::string kAdminAuthSql =
+            "SELECT ap.id, ap.handle, ap.generation, s.expires_at "
+            "FROM public.admin_session s "
+            "JOIN public.admin_principal ap ON ap.id = s.principal_id "
+            "WHERE s.digest = $1 AND ap.enabled AND s.generation = ap.generation "
+            "  AND s.expires_at > pg_catalog.clock_timestamp()";
+        {
+            std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(admin_digests[7])};
+            std::array<std::string_view, 3> want = {
+                "Index Only Scan using admin_session_auth_cover",
+                "Index Only Scan using admin_principal_auth_cover",
+                "Heap Fetches: 0",
+            };
+            std::array<std::string_view, 1> forbid = {"Seq Scan"};
+            check_plan("2. Admin Auth 2-Table Covering Index-Only Join", kAdminAuthSql, p, want, forbid);
+        }
+
+        {
+            std::array<pg::PgParam, 1> p = {pg::PgParam::i32(1)};
+            std::array<std::string_view, 1> want = {"comment_public_roots"};
+            std::array<std::string_view, 1> forbid = {"Seq Scan"};
+            check_plan(
+                "3. Public Root Comments Partial Index Pagination",
+                "SELECT id, body, display_name, created_at FROM public.comment "
+                "WHERE article_id = $1 AND parent_id IS NULL AND moderation_status = 1 "
+                "ORDER BY id DESC LIMIT 20",
+                p, want, forbid);
+        }
+
+        {
+            std::array<std::string_view, 1> want = {"comment_pending_moderation"};
+            std::array<std::string_view, 1> forbid = {"Seq Scan"};
+            check_plan(
+                "4. Admin Pending Moderation Partial Index Queue (5% of 20K rows)",
+                "SELECT article_id, id, body, created_at FROM public.comment "
+                "WHERE moderation_status = 0 AND NOT deleted ORDER BY created_at DESC, id DESC LIMIT 20",
+                {}, want, forbid);
+        }
+
+        {
+            std::array<pg::PgParam, 1> p = {pg::PgParam::i64(12345)};
+            std::array<std::string_view, 2> want = {"Index Only Scan using comment_by_id", "Heap Fetches: 0"};
+            std::array<std::string_view, 1> forbid = {"Seq Scan"};
+            check_plan(
+                "5. Comment Lookup By ID Alone (Covering Index-Only Scan)",
+                "SELECT article_id, moderation_status, deleted FROM public.comment WHERE id = $1",
+                p, want, forbid);
+        }
+
+        {
+            std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(user_ids[10])};
+            std::array<std::string_view, 2> want = {"Index Only Scan using comment_account_owner_user", "Heap Fetches: 0"};
+            std::array<std::string_view, 1> forbid = {"Seq Scan"};
+            check_plan(
+                "6. User Owned Comments Lookup (Covering Index-Only Scan)",
+                "SELECT comment_id, article_id FROM public.comment_account_owner WHERE user_id = $1 ORDER BY comment_id DESC LIMIT 20",
+                p, want, forbid);
+        }
+
+        {
+            std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin_ids[1])};
+            std::array<std::string_view, 2> want = {"Index Only Scan using article_owner_updated", "Heap Fetches: 0"};
+            std::array<std::string_view, 1> forbid = {"Seq Scan"};
+            check_plan(
+                "7. Author Article Listing (Covering Index-Only Scan)",
+                "SELECT id, revision, published_revision, deleted, created_at FROM public.article "
+                "WHERE owner_id = $1 ORDER BY updated_at DESC, id DESC LIMIT 20",
+                p, want, forbid);
+        }
+
+        std::cout << "  [PASS] All 7 EXPLAIN (ANALYZE, BUFFERS) plans verified: 0 Seq Scans, 100% Covering/Partial Index Scans!\n\n";
+
+        // =====================================================================
+        // 4. Real Latency & Throughput Benchmarks on Vanilla PostgreSQL 18
+        // =====================================================================
+        std::cout << "[Stage 3] Running Real Vanilla PostgreSQL 18 Latency & Throughput Benchmarks...\n";
+        volatile std::uint64_t sink = 0;
+
+        // Bench 1: Prepared Binary 4-Table Index-Only Auth Join (Single Conn, 3,000 queries)
+        {
+            // Warm prepared plan
+            {
+                std::array<pg::PgParam, 1> wp = {pg::PgParam::bytea(user_digests[0])};
+                (void)db.query_each(kReaderAuthSql, wp, [](const pg::PgRowView&) {});
+            }
+            const std::uint64_t hits_before = db.prepared_cache_hits();
+            const std::uint64_t misses_before = db.prepared_cache_misses();
+
+            constexpr int kN = 3000;
+            std::vector<double> lats;
+            lats.reserve(kN);
+            std::uint64_t found_cnt = 0;
+            const std::int64_t t0 = monotonic_ns();
+            for (int i = 0; i < kN; ++i) {
+                std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(user_digests[static_cast<std::size_t>(i % kNumUsers)])};
+                const std::int64_t q0 = monotonic_ns();
+                (void)db.query_each(kReaderAuthSql, p, [&](const pg::PgRowView& rv) {
+                    found_cnt += static_cast<std::uint64_t>(rv.as_i32(4));
+                });
+                lats.push_back(static_cast<double>(monotonic_ns() - q0) / 1000.0);
+            }
+            const double wall_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+            sink ^= found_cnt;
+            auto st = summarize(lats, wall_s, kN);
+            const std::uint64_t d_hits = db.prepared_cache_hits() - hits_before;
+            const std::uint64_t d_misses = db.prepared_cache_misses() - misses_before;
+            require(d_hits == kN && d_misses == 0, "Prepared statement cache must achieve 100% hit rate on hot queries");
+            std::cout << std::format(
+                "  [1] 4-Table Index-Only Auth Join (1C, 3K)  : {:8.0f} QPS | P50={:5.1f}us P95={:5.1f}us P99={:6.1f}us | cache={}/{}\n",
+                st.qps, st.p50_us, st.p95_us, st.p99_us, d_hits, d_hits + d_misses);
+        }
+
+        // Bench 2: PG v3 Pipeline Mode (8 queries / 1 RTT) vs 8 Sequential Queries (8 RTTs)
+        {
+            constexpr int kRounds = 400;
+            constexpr int kBatch = 8;
+            std::vector<double> seq_lats, pipe_lats;
+            seq_lats.reserve(kRounds);
+            pipe_lats.reserve(kRounds);
+
+            std::uint64_t seq_acc = 0;
+            const std::int64_t st0 = monotonic_ns();
+            for (int r = 0; r < kRounds; ++r) {
+                const std::int64_t q0 = monotonic_ns();
+                for (int k = 0; k < kBatch; ++k) {
+                    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(user_digests[static_cast<std::size_t>((r * kBatch + k) % kNumUsers)])};
+                    (void)db.query_each(kReaderAuthSql, p, [&seq_acc](const pg::PgRowView& rv) {
+                        seq_acc += static_cast<std::uint64_t>(rv.as_i32(4));
+                    });
+                }
+                seq_lats.push_back(static_cast<double>(monotonic_ns() - q0) / 1000.0);
+            }
+            const double seq_s = static_cast<double>(monotonic_ns() - st0) / 1e9;
+            auto st_seq = summarize(seq_lats, seq_s, kRounds * kBatch);
+
+            std::uint64_t pipe_acc = 0;
+            const std::int64_t pt0 = monotonic_ns();
+            for (int r = 0; r < kRounds; ++r) {
+                std::array<std::array<pg::PgParam, 1>, kBatch> p_storage{};
+                std::array<pg::PgPipelineItem, kBatch> items{};
+                for (int k = 0; k < kBatch; ++k) {
+                    p_storage[k] = {pg::PgParam::bytea(user_digests[static_cast<std::size_t>((r * kBatch + k) % kNumUsers)])};
+                    items[k] = pg::PgPipelineItem{
+                        kReaderAuthSql,
+                        p_storage[k],
+                        [&pipe_acc](const pg::PgRowView& rv) { pipe_acc += static_cast<std::uint64_t>(rv.as_i32(4)); },
+                        false,
+                    };
+                }
+                const std::int64_t q0 = monotonic_ns();
+                (void)db.execute_pipeline(items);
+                pipe_lats.push_back(static_cast<double>(monotonic_ns() - q0) / 1000.0);
+            }
+            const double pipe_s = static_cast<double>(monotonic_ns() - pt0) / 1e9;
+            auto st_pipe = summarize(pipe_lats, pipe_s, kRounds * kBatch);
+            require(seq_acc == pipe_acc && seq_acc > 0, "Pipeline and Sequential must produce exact identical query checksum");
+            sink ^= pipe_acc;
+            std::cout << std::format(
+                "  [2] 8-Query Batch Sequential (8 RTTs)      : {:8.0f} QPS | batch P50={:5.1f}us P99={:6.1f}us\n"
+                "  [2] 8-Query PG v3 Pipeline   (1 RTT)       : {:8.0f} QPS | batch P50={:5.1f}us P99={:6.1f}us | Speedup={:.2f}x\n",
+                st_seq.qps, st_seq.p50_us, st_seq.p99_us,
+                st_pipe.qps, st_pipe.p50_us, st_pipe.p99_us,
+                st_pipe.qps / std::max(1.0, st_seq.qps));
+        }
+
+        // Bench 3: Zero-Copy Streaming `query_each` (64K RX + PgRowView) vs Materialized `query()` (`PgResult`)
+        {
+            const std::string kBulkSql =
+                "SELECT ap.article_id, ap.revision, ap.publication_id, ar.title, ar.body, a.created_at, a.updated_at "
+                "FROM public.article_publication ap "
+                "JOIN public.article a ON a.id = ap.article_id "
+                "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
+                "WHERE NOT a.deleted ORDER BY a.created_at DESC, a.id DESC";
+            // Warm cache
+            (void)db.query_each(kBulkSql, {}, [](const pg::PgRowView&) {});
+
+            constexpr int kIters = 21;
+            std::vector<double> mat_samples, zc_samples;
+            mat_samples.reserve(kIters);
+            zc_samples.reserve(kIters);
+            std::uint64_t mat_sum = 0;
+            std::uint64_t zc_sum = 0;
+            // Interleave materialized PgResult and zero-copy PgRowView runs so OS/background jitter never biases either side
+            for (int i = 0; i < kIters; ++i) {
+                const std::int64_t mt0 = monotonic_ns();
+                auto res = db.query(kBulkSql);
+                for (const auto& r : res.rows) {
+                    mat_sum += static_cast<std::uint64_t>(r[0].as_i32()) + r[3].as_str_view().size() + r[4].as_str_view().size();
+                }
+                mat_samples.push_back(static_cast<double>(monotonic_ns() - mt0) / 1e6);
+
+                const std::int64_t zt0 = monotonic_ns();
+                (void)db.query_each(kBulkSql, {}, [&zc_sum](const pg::PgRowView& rv) {
+                    zc_sum += static_cast<std::uint64_t>(rv.as_i32(0)) + rv.as_str_view(3).size() + rv.as_str_view(4).size();
+                });
+                zc_samples.push_back(static_cast<double>(monotonic_ns() - zt0) / 1e6);
+            }
+            std::sort(mat_samples.begin(), mat_samples.end());
+            std::sort(zc_samples.begin(), zc_samples.end());
+            const double mat_ms = mat_samples[mat_samples.size() / 2];
+            const double zc_ms = zc_samples[zc_samples.size() / 2];
+            require(mat_sum == zc_sum && zc_sum > 0, "Zero-copy query_each must match materialized query() byte-for-byte");
+            sink ^= zc_sum;
+            std::cout << std::format(
+                "  [3] Bulk 2K Articles Scan (PgResult P50)   : {:6.2f} ms/scan ({:.0f} rows/sec)\n"
+                "  [3] Bulk 2K Articles Scan (Zero-Copy P50)  : {:6.2f} ms/scan ({:.0f} rows/sec) | Speedup={:.2f}x\n",
+                mat_ms, kNumArticles / (mat_ms / 1000.0),
+                zc_ms, kNumArticles / (zc_ms / 1000.0),
+                mat_ms / std::max(1e-6, zc_ms));
+        }
+
+        // Bench 4: copy_revision_metadata 6-Statement Pipeline (1 RTT) vs 6 Sequential Executes (6 RTTs)
+        {
+            constexpr int kRounds = 150;
+            std::array<pg::PgParam, 3> p = {pg::PgParam::i32(1), pg::PgParam::i64(1), pg::PgParam::i64(2)};
+            std::array<std::string_view, 6> sqls = {
+                "UPDATE public.article_revision dst SET author_summary = src.author_summary FROM public.article_revision src WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3",
+                "INSERT INTO public.article_revision_category (article_id, revision, category_id) SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2",
+                "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2",
+                "INSERT INTO public.article_revision_rights (article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) SELECT $1, $3, enabled, license_type, copyright_holder, copyright_year, rights_statement, attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2",
+                "INSERT INTO public.article_revision_media (article_id, revision, asset_id) SELECT $1, $3, asset_id FROM public.article_revision_media WHERE article_id = $1 AND revision = $2",
+                "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2",
+            };
+
+            auto run_copy_round = [&](bool use_pipeline) -> double {
+                pg::PgTransaction tx(db, pg::IsolationLevel::ReadCommitted, false);
+                db.execute("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES (1, 2, 't', 'b', now())");
+                const std::int64_t q0 = monotonic_ns();
+                if (use_pipeline) {
+                    std::array<pg::PgPipelineItem, 6> items{};
+                    for (std::size_t k = 0; k < 6; ++k) items[k] = {sqls[k], p, {}, true};
+                    (void)db.execute_pipeline(items);
+                } else {
+                    for (std::size_t k = 0; k < 6; ++k) (void)db.execute(sqls[k], p);
+                }
+                const double us = static_cast<double>(monotonic_ns() - q0) / 1000.0;
+                tx.rollback();
+                return us;
+            };
+            // Warm
+            (void)run_copy_round(false);
+            (void)run_copy_round(true);
+
+            std::vector<double> seq_us, pipe_us;
+            seq_us.reserve(kRounds);
+            pipe_us.reserve(kRounds);
+            double seq_sum = 0.0, pipe_sum = 0.0;
+            for (int r = 0; r < kRounds; ++r) { double u = run_copy_round(false); seq_us.push_back(u); seq_sum += u; }
+            for (int r = 0; r < kRounds; ++r) { double u = run_copy_round(true); pipe_us.push_back(u); pipe_sum += u; }
+            auto ss = summarize(seq_us, seq_sum / 1e6, kRounds);
+            auto sp = summarize(pipe_us, pipe_sum / 1e6, kRounds);
+            std::cout << std::format(
+                "  [4] copy_revision_metadata 6x Sequential   : P50={:5.1f}us P99={:6.1f}us\n"
+                "  [4] copy_revision_metadata 1-RTT Pipeline  : P50={:5.1f}us P99={:6.1f}us | Speedup={:.2f}x\n",
+                ss.p50_us, ss.p99_us, sp.p50_us, sp.p99_us, ss.p50_us / std::max(1e-6, sp.p50_us));
+        }
+
+        // Bench 5: Real InstanceLease Protected Transaction + Publications::rebuild_from_db() over 2,000 Published Articles
+        {
+            pg::InstanceLease lease(cfg);
+            auto rep = lease.start();
+            require(rep.ok, "InstanceLease::start schema verification must succeed");
+
+            // Protected tx latency (300 txns with pipelined 1-RTT BEGIN+lock+ownership)
+            constexpr int kTx = 300;
+            std::vector<double> tx_us;
+            tx_us.reserve(kTx);
+            const std::int64_t tt0 = monotonic_ns();
+            for (int i = 0; i < kTx; ++i) {
+                const std::int64_t q0 = monotonic_ns();
+                lease.run_protected_on(db, [&](pg::PgConnection& c) {
+                    std::array<pg::PgParam, 1> p = {pg::PgParam::i32(1 + (i % kNumArticles))};
+                    (void)c.execute("UPDATE public.article_read_total SET views = views + 1 WHERE article_id = $1", p);
+                });
+                tx_us.push_back(static_cast<double>(monotonic_ns() - q0) / 1000.0);
+            }
+            const double tx_s = static_cast<double>(monotonic_ns() - tt0) / 1e9;
+            auto st_tx = summarize(tx_us, tx_s, kTx);
+            std::cout << std::format(
+                "  [5] InstanceLease Protected Tx (1-RTT BGN) : {:8.0f} TPS | P50={:5.1f}us P99={:6.1f}us (ACID sync_commit=on)\n",
+                st_tx.qps, st_tx.p50_us, st_tx.p99_us);
+
+            // Real Publications::rebuild_from_db over 2,000 published articles + 6,000 tags + 2,000 rights
+            server::SiteCapabilities caps{};
+            caps.db_connection_string = conn_str;
+            caps.public_origin = "http://127.0.0.1:5080";
+            caps.public_scheme = "http";
+            caps.public_authority = "127.0.0.1:5080";
+            caps.local_search_corpus = true;
+            caps.wide_search_corpus = false;
+
+            server::Publications pubs(caps, lease);
+            const std::int64_t r0 = monotonic_ns();
+            auto snap1 = pubs.rebuild_from_db(db);
+            const double cold_rebuild_ms = static_cast<double>(monotonic_ns() - r0) / 1e6;
+            require(snap1 && snap1->articles.size() == kNumArticles, "Cold rebuild_from_db must load all 2,000 articles");
+
+            const std::int64_t r1 = monotonic_ns();
+            auto snap2 = pubs.rebuild_from_db(db);
+            const double warm_rebuild_ms = static_cast<double>(monotonic_ns() - r1) / 1e6;
+            require(snap2 && snap2->articles.size() == kNumArticles, "Warm rebuild_from_db must load all 2,000 articles");
+            std::cout << std::format(
+                "  [6] Publications::rebuild_from_db (2K art) : cold={:6.1f} ms | warm incremental (pipelined zero-copy)={:5.1f} ms\n",
+                cold_rebuild_ms, warm_rebuild_ms);
+            lease.stop();
+        }
+
+        // Bench 6: 8-Thread Concurrent PgPool Sustained Throughput (8 x 1,000 = 8,000 4-Table Index-Only Queries!)
+        {
+            constexpr int kThreads = 8;
+            constexpr int kPerThread = 1000;
+            pg::PgPool pool(cfg, 16);
+            pool.prewarm(kThreads);
+
+            std::vector<std::vector<double>> per_t(kThreads);
+            std::atomic<std::size_t> ok{0}, errs{0};
+            std::atomic<std::uint64_t> checksum{0};
+
+            // Warm prepared statements on all 8 pooled connections
+            {
+                std::vector<std::jthread> warmers;
+                for (int t = 0; t < kThreads; ++t) {
+                    warmers.emplace_back([&]() {
+                        auto c = pool.acquire(pg::DbClass::AuthSession);
+                        std::array<pg::PgParam, 1> wp = {pg::PgParam::bytea(user_digests[0])};
+                        (void)c->query_each(kReaderAuthSql, wp, [](const pg::PgRowView&) {});
+                    });
+                }
+            }
+
+            const std::int64_t ct0 = monotonic_ns();
+            {
+                std::vector<std::jthread> workers;
+                workers.reserve(kThreads);
+                for (int t = 0; t < kThreads; ++t) {
+                    workers.emplace_back([&, t]() {
+                        auto& v = per_t[static_cast<std::size_t>(t)];
+                        v.reserve(kPerThread);
+                        std::uint64_t local_sum = 0;
+                        for (int i = 0; i < kPerThread; ++i) {
+                            try {
+                                const std::int64_t q0 = monotonic_ns();
+                                auto c = pool.acquire(pg::DbClass::AuthSession);
+                                std::array<pg::PgParam, 1> p = {
+                                    pg::PgParam::bytea(user_digests[static_cast<std::size_t>((t * 503 + i) % kNumUsers)])
+                                };
+                                (void)c->query_each(kReaderAuthSql, p, [&local_sum](const pg::PgRowView& rv) {
+                                    local_sum += static_cast<std::uint64_t>(rv.as_i32(4));
+                                });
+                                v.push_back(static_cast<double>(monotonic_ns() - q0) / 1000.0);
+                                ok.fetch_add(1, std::memory_order_relaxed);
+                            } catch (...) {
+                                errs.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                        checksum.fetch_add(local_sum, std::memory_order_relaxed);
+                    });
+                }
+            }
+            const double wall_s = static_cast<double>(monotonic_ns() - ct0) / 1e9;
+            std::vector<double> all_lats;
+            all_lats.reserve(kThreads * kPerThread);
+            for (const auto& v : per_t) all_lats.insert(all_lats.end(), v.begin(), v.end());
+            auto st = summarize(all_lats, wall_s, ok.load());
+            sink ^= checksum.load();
+            require(ok.load() == kThreads * kPerThread && errs.load() == 0,
+                    "8-thread PgPool benchmark must succeed 100% (0 errors)");
+            std::cout << std::format(
+                "  [7] 8-Thread PgPool 4-Table Index-Only QPS : {:8.0f} QPS | ok={}/{} err={} | P50={:5.1f}us P95={:5.1f}us P99={:6.1f}us\n",
+                st.qps, ok.load(), kThreads * kPerThread, errs.load(), st.p50_us, st.p95_us, st.p99_us);
+        }
+
+        // Bench 7: 8-Thread Pipelined PgPool Sustained Throughput (8 threads x 200 batches x 8 queries = 12,800 real PG18 4-table queries!)
+        {
+            constexpr int kThreads = 8;
+            constexpr int kBatches = 200;
+            constexpr int kBatchSz = 8;
+            pg::PgPool pool(cfg, 16);
+            pool.prewarm(kThreads);
+
+            std::vector<std::vector<double>> per_t(kThreads);
+            std::atomic<std::size_t> ok_q{0}, errs{0};
+            std::atomic<std::uint64_t> checksum{0};
+
+            const std::int64_t ct0 = monotonic_ns();
+            {
+                std::vector<std::jthread> workers;
+                workers.reserve(kThreads);
+                for (int t = 0; t < kThreads; ++t) {
+                    workers.emplace_back([&, t]() {
+                        auto& v = per_t[static_cast<std::size_t>(t)];
+                        v.reserve(kBatches);
+                        std::uint64_t local_sum = 0;
+                        auto c = pool.acquire(pg::DbClass::AuthSession);
+                        for (int b = 0; b < kBatches; ++b) {
+                            try {
+                                std::array<std::array<pg::PgParam, 1>, kBatchSz> ps{};
+                                std::array<pg::PgPipelineItem, kBatchSz> items{};
+                                for (int k = 0; k < kBatchSz; ++k) {
+                                    ps[k] = {pg::PgParam::bytea(user_digests[static_cast<std::size_t>((t * 997 + b * kBatchSz + k) % kNumUsers)])};
+                                    items[k] = {kReaderAuthSql, ps[k], [&local_sum](const pg::PgRowView& rv) {
+                                        local_sum += static_cast<std::uint64_t>(rv.as_i32(4));
+                                    }, false};
+                                }
+                                const std::int64_t q0 = monotonic_ns();
+                                (void)c->execute_pipeline(items);
+                                v.push_back(static_cast<double>(monotonic_ns() - q0) / 1000.0);
+                                ok_q.fetch_add(kBatchSz, std::memory_order_relaxed);
+                            } catch (...) {
+                                errs.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                        checksum.fetch_add(local_sum, std::memory_order_relaxed);
+                    });
+                }
+            }
+            const double wall_s = static_cast<double>(monotonic_ns() - ct0) / 1e9;
+            std::vector<double> all_lats;
+            all_lats.reserve(kThreads * kBatches);
+            for (const auto& v : per_t) all_lats.insert(all_lats.end(), v.begin(), v.end());
+            auto st = summarize(all_lats, wall_s, ok_q.load());
+            sink ^= checksum.load();
+            require(ok_q.load() == kThreads * kBatches * kBatchSz && errs.load() == 0,
+                    "8-thread Pipelined PgPool benchmark must succeed 100% (0 errors)");
+            std::cout << std::format(
+                "  [8] 8-Thread Pipelined 4-Table Index-Only  : {:8.0f} QPS | ok={}/{} err={} | batch-8 P50={:5.1f}us P99={:6.1f}us\n",
+                st.qps, ok_q.load(), kThreads * kBatches * kBatchSz, errs.load(), st.p50_us, st.p99_us);
+        }
+
+        if (sink == 0xDEAD'BEEF'CAFE'BABEULL) std::cout << "";
+        std::cout << "\nALL VANILLA POSTGRESQL 18 EXPLAIN & PERFORMANCE PROOFS PASSED!\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "[PG18-BENCH FATAL] " << ex.what() << "\n";
+        return 1;
+    }
+}

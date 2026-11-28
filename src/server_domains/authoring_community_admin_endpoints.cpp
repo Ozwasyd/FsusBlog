@@ -110,35 +110,45 @@ void copy_revision_metadata(pg::PgConnection& db, std::int32_t article_id, std::
         pg::PgParam::i64(from_rev),
         pg::PgParam::i64(to_rev),
     };
-    db.execute(
-        "UPDATE public.article_revision dst SET author_summary = src.author_summary "
-        "FROM public.article_revision src "
-        "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3",
-        p);
-    db.execute(
-        "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
-        "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2",
-        p);
-    db.execute(
-        "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
-        "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2",
-        p);
-    db.execute(
-        "INSERT INTO public.article_revision_rights "
-        "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-        " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-        "SELECT $1, $3, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-        "       attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled "
-        "FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2",
-        p);
-    db.execute(
-        "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
-        "SELECT $1, $3, asset_id FROM public.article_revision_media WHERE article_id = $1 AND revision = $2",
-        p);
-    db.execute(
-        "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
-        "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2",
-        p);
+    // Execute all 6 revision-metadata copy statements in ONE PostgreSQL v3 Pipeline RTT (6 RTTs -> 1 RTT!)
+    std::array<pg::PgPipelineItem, 6> pipe = {{
+        {
+            "UPDATE public.article_revision dst SET author_summary = src.author_summary "
+            "FROM public.article_revision src "
+            "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3",
+            p, {}, true,
+        },
+        {
+            "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
+            "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2",
+            p, {}, true,
+        },
+        {
+            "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
+            "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2",
+            p, {}, true,
+        },
+        {
+            "INSERT INTO public.article_revision_rights "
+            "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+            " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
+            "SELECT $1, $3, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+            "       attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled "
+            "FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2",
+            p, {}, true,
+        },
+        {
+            "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
+            "SELECT $1, $3, asset_id FROM public.article_revision_media WHERE article_id = $1 AND revision = $2",
+            p, {}, true,
+        },
+        {
+            "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
+            "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2",
+            p, {}, true,
+        },
+    }};
+    (void)db.execute_pipeline(pipe);
 }
 
 [[nodiscard]] std::vector<std::uint8_t> build_docx_export(std::string_view title, std::string_view body_md) {

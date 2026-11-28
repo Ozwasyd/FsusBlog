@@ -105,7 +105,7 @@ CREATE TABLE public.article_read_hour (
     hour_utc timestamptz NOT NULL CHECK (isfinite(hour_utc)) CHECK (hour_utc = date_trunc('hour', hour_utc, 'UTC')),
     count bigint NOT NULL CHECK (count > 0),
     PRIMARY KEY (article_id, hour_utc)
-);
+) WITH (fillfactor = 80);
 
 CREATE TABLE public.article_read_dwell (
     article_id integer NOT NULL REFERENCES public.article (id) CHECK (article_id > 0),
@@ -113,7 +113,7 @@ CREATE TABLE public.article_read_dwell (
     bucket integer NOT NULL CHECK (bucket BETWEEN 0 AND 3),
     count bigint NOT NULL CHECK (count > 0),
     PRIMARY KEY (article_id, day_utc, bucket)
-);
+) WITH (fillfactor = 80);
 
 CREATE TABLE public.article_read_epoch (
     singleton boolean PRIMARY KEY CHECK (singleton),
@@ -132,4 +132,4 @@ CREATE TABLE public.site_traffic_daily (
     region text NOT NULL CHECK (region ~ '^([A-Z]{2}(-[A-Z0-9]{1,3})?|unknown)$'),
     views bigint NOT NULL CHECK (views > 0),
     PRIMARY KEY (day, region)
-);
+) WITH (fillfactor = 80);

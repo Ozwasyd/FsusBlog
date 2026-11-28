@@ -60,6 +60,7 @@ def main() -> int:
     ap.add_argument('--pgo-use', type=str, default='', help='Build with PGO profile data (-fprofile-instr-use=...)')
     ap.add_argument('--selftest', action='store_true', help='Also build (and optionally run) tests/selftest.cpp')
     ap.add_argument('--run-selftest', action='store_true', help='Build and immediately execute build/bin/fsusblog-selftest')
+    ap.add_argument('--pg-bench', action='store_true', help='Also build tests/pg_bench.cpp -> build/bin/fsusblog-pgbench')
     ap.add_argument('-j', '--jobs', type=int, default=max(1, min(8, os.cpu_count() or 4)), help='Parallel compilation jobs')
     args = ap.parse_args()
 
@@ -246,6 +247,21 @@ def main() -> int:
                 'cxx tests/selftest.cpp',
             ))
 
+    pgbench_cpp = repo / 'tests' / 'pg_bench.cpp'
+    pgbench_obj = obj_dir / 'tests__pg_bench.cpp.o'
+    if args.pg_bench and pgbench_cpp.exists():
+        txt = pgbench_cpp.read_text(encoding='utf-8')
+        dep_mtimes = [pgbench_cpp.stat().st_mtime, std_pcm.stat().st_mtime]
+        for imp in IMPORT_RE.findall(txt):
+            if imp in modules:
+                dep_mtimes.append((pcm_dir / f'{imp}.pcm').stat().st_mtime)
+        if not pgbench_obj.exists() or max(dep_mtimes) > pgbench_obj.stat().st_mtime:
+            print('  [CXX] tests/pg_bench.cpp')
+            compile_jobs.append((
+                [clang, *cxxflags, *warnflags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(pgbench_cpp), '-o', str(pgbench_obj)],
+                'cxx tests/pg_bench.cpp',
+            ))
+
     if compile_jobs:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futs = [pool.submit(run_cmd, cmd, desc) for cmd, desc in compile_jobs]
@@ -277,6 +293,14 @@ def main() -> int:
         link_jobs.append((
             [clang, *ldflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(selftest_obj), '-o', str(out_bin)],
             'link fsusblog-selftest',
+        ))
+
+    if args.pg_bench and pgbench_cpp.exists():
+        out_bin = bin_dir / 'fsusblog-pgbench'
+        print(f'  [LINK] {out_bin.relative_to(repo)}')
+        link_jobs.append((
+            [clang, *ldflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(pgbench_obj), '-o', str(out_bin)],
+            'link fsusblog-pgbench',
         ))
 
     if link_jobs:

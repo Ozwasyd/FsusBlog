@@ -58,23 +58,40 @@ struct PgConnectionConfig {
     [[nodiscard]] static PgConnectionConfig parse(std::string_view conn_str);
 };
 
+// Small-Buffer-Optimized (32-byte inline SBO) PostgreSQL parameter: zero heap allocs for bool/i16/i32/i64/f64/uuid/timestamptz/SHA-256 digests/short text
 struct PgParam {
+    static constexpr std::size_t InlineCap = 32;
+
     std::uint32_t type_oid = 0;
     bool is_null = true;
     bool is_binary = false;
+    bool use_heap = false;
+    std::uint8_t inline_len = 0;
+    std::array<std::uint8_t, InlineCap> inline_buf{};
     std::vector<std::uint8_t> raw;
 
-    static PgParam null(std::uint32_t oid_hint = 0) { return PgParam{oid_hint, true, false, {}}; }
-    static PgParam boolean(bool v);
-    static PgParam i16(std::int16_t v);
-    static PgParam i32(std::int32_t v);
-    static PgParam i64(std::int64_t v);
-    static PgParam f64(double v);
+    [[nodiscard]] std::span<const std::uint8_t> data_span() const noexcept {
+        if (is_null) return {};
+        if (use_heap) return raw;
+        return std::span<const std::uint8_t>(inline_buf.data(), inline_len);
+    }
+
+    static PgParam null(std::uint32_t oid_hint = 0) noexcept {
+        PgParam p;
+        p.type_oid = oid_hint;
+        p.is_null = true;
+        return p;
+    }
+    static PgParam boolean(bool v) noexcept;
+    static PgParam i16(std::int16_t v) noexcept;
+    static PgParam i32(std::int32_t v) noexcept;
+    static PgParam i64(std::int64_t v) noexcept;
+    static PgParam f64(double v) noexcept;
     static PgParam text(std::string_view s);
     static PgParam jsonb(std::string_view json_str);
     static PgParam bytea(std::span<const std::uint8_t> b);
-    static PgParam uuid(const Uuid& u);
-    static PgParam timestamptz_ms(std::int64_t unix_ms);
+    static PgParam uuid(const Uuid& u) noexcept;
+    static PgParam timestamptz_ms(std::int64_t unix_ms) noexcept;
     static PgParam i32_array(std::span<const std::int32_t> vals);
     static PgParam i64_array(std::span<const std::int64_t> vals);
     static PgParam text_array(std::span<const std::string> vals);
@@ -82,9 +99,9 @@ struct PgParam {
     static PgParam uuid_array(std::span<const Uuid> vals);
 };
 
-// Small-Buffer-Optimized (24-byte inline SSO) PostgreSQL cell: eliminates ~90% of per-cell heap allocations
+// Small-Buffer-Optimized (32-byte inline SSO) PostgreSQL cell: zero heap allocs for scalars, UUIDs, and SHA-256 digests
 struct PgCell {
-    static constexpr std::size_t InlineCap = 24;
+    static constexpr std::size_t InlineCap = 32;
 
     bool is_null = true;
     bool is_binary = false;
@@ -203,6 +220,53 @@ private:
     std::vector<std::uint8_t> buf_;
 };
 
+// Zero-copy streaming row view pointing directly into PgConnection's 64 KiB socket RX buffer!
+// Valid only for the duration of the row callback; eliminates PgRow / PgCell / vector heap churn on bulk scans.
+class PgRowView {
+public:
+    struct CellSlice {
+        const std::uint8_t* ptr = nullptr;
+        std::size_t len = 0;
+        std::uint32_t type_oid = 0;
+        bool is_null = true;
+        bool is_binary = false;
+    };
+
+    PgRowView(const CellSlice* cells, std::size_t count) noexcept : cells_(cells), count_(count) {}
+
+    [[nodiscard]] std::size_t size() const noexcept { return count_; }
+    [[nodiscard]] bool is_null(std::size_t idx) const noexcept { return idx >= count_ || cells_[idx].is_null; }
+    [[nodiscard]] std::uint32_t type_oid(std::size_t idx) const noexcept { return idx < count_ ? cells_[idx].type_oid : 0; }
+    [[nodiscard]] bool is_binary(std::size_t idx) const noexcept { return idx < count_ && cells_[idx].is_binary; }
+    [[nodiscard]] std::span<const std::uint8_t> raw_span(std::size_t idx) const noexcept {
+        if (idx >= count_ || cells_[idx].is_null) return {};
+        return std::span<const std::uint8_t>(cells_[idx].ptr, cells_[idx].len);
+    }
+
+    [[nodiscard]] bool as_bool(std::size_t idx, bool def = false) const noexcept;
+    [[nodiscard]] std::int16_t as_i16(std::size_t idx, std::int16_t def = 0) const noexcept;
+    [[nodiscard]] std::int32_t as_i32(std::size_t idx, std::int32_t def = 0) const noexcept;
+    [[nodiscard]] std::int64_t as_i64(std::size_t idx, std::int64_t def = 0) const noexcept;
+    [[nodiscard]] double as_f64(std::size_t idx, double def = 0.0) const;
+    [[nodiscard]] std::string_view as_str_view(std::size_t idx) const noexcept;
+    [[nodiscard]] std::string as_str(std::size_t idx) const;
+    [[nodiscard]] std::span<const std::uint8_t> as_bytes_view(std::size_t idx) const noexcept;
+    [[nodiscard]] std::vector<std::uint8_t> as_bytes(std::size_t idx) const;
+    [[nodiscard]] Uuid as_uuid(std::size_t idx) const noexcept;
+    [[nodiscard]] std::int64_t as_unix_ms(std::size_t idx) const;
+
+private:
+    const CellSlice* cells_ = nullptr;
+    std::size_t count_ = 0;
+};
+
+struct PgPipelineItem {
+    std::string_view sql;
+    std::span<const PgParam> params{};
+    std::function<void(const PgRowView&)> on_row;
+    bool skip_describe = false;
+};
+
 struct PgRow {
     std::vector<PgCell> cells;
     [[nodiscard]] const PgCell& operator[](std::size_t idx) const { return cells.at(idx); }
@@ -232,12 +296,19 @@ public:
     [[nodiscard]] std::int32_t backend_pid() const noexcept;
     [[nodiscard]] std::int32_t secret_key() const noexcept;
     [[nodiscard]] bool is_healthy() const noexcept;
+    [[nodiscard]] bool in_transaction() const noexcept;
     void set_command_timeout_ms(int timeout_ms);
     void close() noexcept;
 
     void execute_batch_sql(std::string_view multi_sql);
 
     [[nodiscard]] PgResult query(std::string_view sql, std::span<const PgParam> params = {});
+    // Zero-copy streaming query directly over the 64 KiB socket RX buffer (zero PgRow/PgCell allocations!)
+    std::int64_t query_each(std::string_view sql, std::span<const PgParam> params,
+                            const std::function<void(const PgRowView&)>& on_row);
+    // Native PostgreSQL v3 Pipeline Mode: pack N prepared/extended commands + ONE Sync into 1 network RTT!
+    std::vector<std::int64_t> execute_pipeline(std::span<const PgPipelineItem> items);
+
     std::int64_t execute(std::string_view sql, std::span<const PgParam> params = {});
     [[nodiscard]] std::optional<PgCell> scalar(std::string_view sql, std::span<const PgParam> params = {});
 
@@ -247,6 +318,10 @@ public:
     // Native PG Wire v3 LISTEN / async NotificationResponse reader (for dedicated non-pooled connections)
     void listen(std::string_view channel);
     [[nodiscard]] std::optional<PgNotification> poll_notification(int timeout_ms);
+
+    // Telemetry counters for wire-protocol & prepared-cache observability
+    [[nodiscard]] std::uint64_t prepared_cache_hits() const noexcept;
+    [[nodiscard]] std::uint64_t prepared_cache_misses() const noexcept;
 
 private:
     struct Impl;
@@ -269,7 +344,9 @@ enum class IsolationLevel : std::uint8_t {
 
 class PgTransaction {
 public:
+    struct AlreadyBegun {};
     PgTransaction(PgConnection& conn, IsolationLevel level = IsolationLevel::ReadCommitted, bool read_only = false);
+    PgTransaction(PgConnection& conn, AlreadyBegun) noexcept : conn_(conn), active_(true) {}
     ~PgTransaction();
     PgTransaction(const PgTransaction&) = delete;
     PgTransaction& operator=(const PgTransaction&) = delete;
@@ -311,6 +388,7 @@ public:
     ~PgPool();
 
     [[nodiscard]] Lease acquire(DbClass cls = DbClass::PublicRead);
+    void prewarm(std::size_t count);
     // Dedicated non-pooled connection for LISTEN/NOTIFY, pg_temp dedup sessions, or long-lived locks
     [[nodiscard]] std::unique_ptr<PgConnection> open_dedicated() const;
     [[nodiscard]] std::uint64_t p99_lease_us(DbClass cls) const noexcept;
@@ -323,6 +401,7 @@ private:
     std::array<std::size_t, 4> class_caps_{};
     std::array<std::size_t, 4> class_active_{};
     std::size_t active_total_ = 0;
+    std::size_t waiters_ = 0;
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<std::unique_ptr<PgConnection>> idle_;
@@ -395,8 +474,8 @@ public:
     template <typename Fn>
     auto run_protected_on(PgConnection& db, Fn&& fn, IsolationLevel level = IsolationLevel::ReadCommitted) {
         require_current();
-        PgTransaction tx(db, level, false);
-        enter_protected_tx(db);
+        begin_and_enter_protected_tx(db, level);
+        PgTransaction tx(db, PgTransaction::AlreadyBegun{});
         if constexpr (std::is_void_v<std::invoke_result_t<Fn, PgConnection&>>) {
             fn(db);
             require_current();
@@ -412,7 +491,7 @@ public:
     }
 
 private:
-    void enter_protected_tx(PgConnection& db);
+    void begin_and_enter_protected_tx(PgConnection& db, IsolationLevel level);
     bool verify_ownership_on(PgConnection& db);
     void heartbeat_loop();
 

@@ -663,6 +663,10 @@ BlockingSocket BlockingSocket::connect_unix(std::string_view socket_path, int ti
     int one = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+    // Raise AF_UNIX stream buffers from macOS 8 KiB default to 256 KiB so bulk PG scans & pipelines fill 64 KiB RX batches without context-switch stalls
+    int sockbuf = 262144;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
     if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&addr), sizeof(addr)) != 0) {
         ::close(fd);
         throw std::runtime_error("Unix socket connect failed: " + std::string(socket_path));

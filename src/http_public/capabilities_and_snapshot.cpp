@@ -218,16 +218,6 @@ struct ParsedOrigin {
     return proj;
 }
 
-[[nodiscard]] bool table_exists(pg::PgConnection& db, std::string_view relname) {
-    std::array<pg::PgParam, 1> p = {pg::PgParam::text(relname)};
-    auto c = db.scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c "
-        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE n.nspname = 'public' AND c.relname = $1 AND c.relkind = 'r')",
-        p);
-    return c && c->as_bool();
-}
-
 } // namespace
 
 SiteCapabilities SiteCapabilities::from_environment() {
@@ -646,6 +636,42 @@ std::shared_ptr<const PublicSnapshot> Publications::refresh_coalesced(pg::PgPool
     return current();
 }
 
+Publications::SchemaTableFlags Publications::ensure_table_flags(pg::PgConnection& db) const {
+    {
+        std::lock_guard lk(flags_mu_);
+        if (table_flags_.initialized) return table_flags_;
+    }
+    SchemaTableFlags f{};
+    static const std::array<std::string, 6> kProbeNames = {
+        "taxonomy_epoch",
+        "site_config_override",
+        "site_page_content",
+        "article_read_total",
+        "article_publication_media",
+        "article_publication_cover",
+    };
+    std::array<pg::PgParam, 1> p = {pg::PgParam::text_array(kProbeNames)};
+    (void)db.query_each(
+        "SELECT c.relname "
+        "FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])",
+        p,
+        [&f](const pg::PgRowView& rv) {
+            auto name = rv.as_str_view(0);
+            if (name == "taxonomy_epoch") f.taxonomy_epoch = true;
+            else if (name == "site_config_override") f.site_config_override = true;
+            else if (name == "site_page_content") f.site_page_content = true;
+            else if (name == "article_read_total") f.article_read_total = true;
+            else if (name == "article_publication_media") f.article_publication_media = true;
+            else if (name == "article_publication_cover") f.article_publication_cover = true;
+        });
+    f.initialized = true;
+    std::lock_guard lk(flags_mu_);
+    table_flags_ = f;
+    return f;
+}
+
 void Publications::refresh_hot_articles_from_db(pg::PgConnection& db) {
     auto snap = current();
     if (!snap || !lease_.is_current()) return;
@@ -654,32 +680,33 @@ void Publications::refresh_hot_articles_from_db(pg::PgConnection& db) {
     ranked.reserve(wire::limits::PublicArticleHotMaxSize);
 
     try {
-        if (table_exists(db, "article_read_total")) {
+        const auto flags = ensure_table_flags(db);
+        if (flags.article_read_total) {
             std::array<pg::PgParam, 1> p = {pg::PgParam::i32(static_cast<std::int32_t>(wire::limits::PublicArticleHotMaxSize))};
-            // Index-friendly CTE (V2 PublicHotArticles.ReadCurrent parity)
-            auto rows = db.query(
+            std::vector<contracts::PublishedArticleRecord> overlay;
+            overlay.reserve(wire::limits::PublicArticleHotMaxSize);
+            std::unordered_set<std::int32_t> seen;
+            seen.reserve(wire::limits::PublicArticleHotMaxSize * 2);
+
+            (void)db.query_each(
                 "WITH active AS NOT MATERIALIZED ("
                 "  SELECT a.id FROM public.article_publication ap JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted"
                 ") "
                 "SELECT art.article_id, art.views FROM public.article_read_total art "
                 "JOIN active act ON act.id = art.article_id "
                 "ORDER BY art.views DESC, art.article_id DESC LIMIT $1",
-                p);
-
-            std::vector<contracts::PublishedArticleRecord> overlay;
-            overlay.reserve(rows.row_count());
-            std::unordered_set<std::int32_t> seen;
-            for (const auto& r : rows.rows) {
-                std::int32_t aid = r[0].as_i32();
-                auto it = snap->article_index_by_id.find(aid);
-                if (it == snap->article_index_by_id.end()) continue;
-                seen.insert(aid);
-                contracts::PublishedArticleRecord copy;
-                copy.id = aid;
-                copy.views = r[1].as_i32();
-                copy.title = snap->articles[it->second].title;
-                overlay.push_back(std::move(copy));
-            }
+                p,
+                [&](const pg::PgRowView& rv) {
+                    std::int32_t aid = rv.as_i32(0);
+                    auto it = snap->article_index_by_id.find(aid);
+                    if (it == snap->article_index_by_id.end()) return;
+                    seen.insert(aid);
+                    contracts::PublishedArticleRecord copy;
+                    copy.id = aid;
+                    copy.views = rv.as_i32(1);
+                    copy.title = snap->articles[it->second].title;
+                    overlay.push_back(std::move(copy));
+                });
             for (std::uint32_t idx : snap->popular_article_order) {
                 if (overlay.size() >= wire::limits::PublicArticleHotMaxSize) break;
                 const auto& a = snap->articles[idx];
@@ -710,85 +737,21 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
     snap->compliance = caps_.baseline_compliance;
 
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
+    const auto flags = ensure_table_flags(db);
+    const bool has_views_tbl = flags.article_read_total;
+    const bool has_pub_media = flags.article_publication_media;
+    const bool has_pub_cover = flags.article_publication_cover && has_pub_media;
 
     {
         pg::PgTransaction tx(db, pg::IsolationLevel::RepeatableRead, true);
 
-        auto max_pub = db.scalar("SELECT COALESCE(MAX(publication_id), 0) FROM public.article_publication");
-        auto tax_ep = table_exists(db, "taxonomy_epoch")
-                          ? db.scalar("SELECT COALESCE(MAX(revision), 0) FROM public.taxonomy_epoch")
-                          : std::nullopt;
-        std::int64_t gen = 1 + (max_pub ? max_pub->as_i64() : 0) + (tax_ep ? tax_ep->as_i64() : 0);
+        std::int64_t max_pub_id = 0;
+        std::int64_t tax_ep_rev = 0;
+        std::int64_t cfg_rev = 0;
+        std::int64_t pages_rev_sum = 0;
 
-        if (table_exists(db, "site_config_override")) {
-            auto cfg_rows = db.query(
-                "SELECT revision, seo_json, compliance_json "
-                "FROM public.site_config_override WHERE singleton");
-            if (!cfg_rows.empty()) {
-                const auto& r = cfg_rows[0];
-                std::int64_t crev = r[0].as_i64();
-                gen += crev;
-                snap->seo.revision = crev;
-                snap->compliance.revision = crev;
-                if (!r[1].is_null) {
-                    if (auto sj = json::parse(r[1].as_str()); sj && sj->is_object()) {
-                        if (const auto* v = sj->find("title"); v && v->is_string() && !v->as_str().empty()) snap->seo.title = std::string(v->as_str());
-                        if (const auto* v = sj->find("description"); v && v->is_string()) snap->seo.description = std::string(v->as_str());
-                        if (const auto* v = sj->find("keywords"); v && v->is_string()) snap->seo.keywords = std::string(v->as_str());
-                        if (const auto* v = sj->find("author"); v && v->is_string()) snap->seo.author = std::string(v->as_str());
-                        if (const auto* v = sj->find("ogImage"); v && v->is_string()) snap->seo.og_image = std::string(v->as_str());
-                        if (const auto* v = sj->find("faviconSvgUrl"); v && v->is_string()) snap->seo.favicon_svg_url = std::string(v->as_str());
-                        if (const auto* v = sj->find("faviconIcoUrl"); v && v->is_string()) snap->seo.favicon_ico_url = std::string(v->as_str());
-                        if (const auto* v = sj->find("faviconPngUrl"); v && v->is_string()) snap->seo.favicon_png_url = std::string(v->as_str());
-                        if (const auto* v = sj->find("appleTouchIconUrl"); v && v->is_string()) snap->seo.apple_touch_icon_url = std::string(v->as_str());
-                        if (const auto* v = sj->find("manifestName"); v && v->is_string() && !v->as_str().empty()) snap->seo.manifest_name = std::string(v->as_str());
-                        if (const auto* v = sj->find("manifestShortName"); v && v->is_string() && !v->as_str().empty()) snap->seo.manifest_short_name = std::string(v->as_str());
-                        if (const auto* v = sj->find("pwaIcon192Url"); v && v->is_string()) snap->seo.pwa_icon_192_url = std::string(v->as_str());
-                        if (const auto* v = sj->find("pwaIcon512Url"); v && v->is_string()) snap->seo.pwa_icon_512_url = std::string(v->as_str());
-                        if (const auto* v = sj->find("pwaMaskableIconUrl"); v && v->is_string()) snap->seo.pwa_maskable_icon_url = std::string(v->as_str());
-                        if (const auto* v = sj->find("themeColor"); v && v->is_string() && !v->as_str().empty()) snap->seo.theme_color = std::string(v->as_str());
-                        if (const auto* v = sj->find("backgroundColor"); v && v->is_string() && !v->as_str().empty()) snap->seo.background_color = std::string(v->as_str());
-                        if (const auto* v = sj->find("siteLogoUrl"); v && v->is_string()) snap->seo.site_logo_url = std::string(v->as_str());
-                        if (const auto* v = sj->find("siteLogoDarkUrl"); v && v->is_string()) snap->seo.site_logo_dark_url = std::string(v->as_str());
-                        if (const auto* v = sj->find("siteWordmarkUrl"); v && v->is_string()) snap->seo.site_wordmark_url = std::string(v->as_str());
-                    }
-                }
-                if (!r[2].is_null) {
-                    if (auto cj = json::parse(r[2].as_str()); cj && cj->is_object()) {
-                        if (const auto* v = cj->find("enabled"); v && v->is_bool()) snap->compliance.enabled = v->as_bool();
-                        if (const auto* v = cj->find("regionMode"); v && v->is_string() && !v->as_str().empty()) snap->compliance.region_mode = std::string(v->as_str());
-                        if (const auto* v = cj->find("copyrightStartYear"); v && v->is_number()) snap->compliance.copyright_start_year = static_cast<std::int32_t>(v->as_i64(2026));
-                        if (const auto* v = cj->find("copyrightOwner"); v && v->is_string()) snap->compliance.copyright_owner = std::string(v->as_str());
-                        if (const auto* v = cj->find("copyrightText"); v && v->is_string()) snap->compliance.copyright_text = std::string(v->as_str());
-                        if (const auto* v = cj->find("contentLicenseName"); v && v->is_string()) snap->compliance.content_license_name = std::string(v->as_str());
-                        if (const auto* v = cj->find("contentLicenseUrl"); v && v->is_string()) snap->compliance.content_license_url = std::string(v->as_str());
-                        if (const auto* v = cj->find("icpRecordNumber"); v && v->is_string()) snap->compliance.icp_record_number = std::string(v->as_str());
-                        if (const auto* v = cj->find("icpRecordUrl"); v && v->is_string()) snap->compliance.icp_record_url = std::string(v->as_str());
-                        if (const auto* v = cj->find("policeRecordNumber"); v && v->is_string()) snap->compliance.police_record_number = std::string(v->as_str());
-                        if (const auto* v = cj->find("policeRecordUrl"); v && v->is_string()) snap->compliance.police_record_url = std::string(v->as_str());
-                        if (const auto* v = cj->find("policeBadgeIconUrl"); v && v->is_string()) snap->compliance.police_badge_icon_url = std::string(v->as_str());
-                        if (const auto* v = cj->find("operatorName"); v && v->is_string()) snap->compliance.operator_name = std::string(v->as_str());
-                        if (const auto* v = cj->find("contactEmail"); v && v->is_string()) snap->compliance.contact_email = std::string(v->as_str());
-                    }
-                }
-            }
-        }
-
-        if (table_exists(db, "site_page_content")) {
-            auto pg_rows = db.query("SELECT slug, revision, markdown FROM public.site_page_content WHERE revision > 0 AND markdown IS NOT NULL");
-            for (const auto& r : pg_rows.rows) {
-                std::int64_t prev = r[1].as_i64();
-                gen += prev;
-                db_pages[r[0].as_str()] = {prev, r[2].as_str()};
-            }
-        }
-
-        snap->generation = std::max<std::int64_t>(1, gen);
-        snap->generation_header = std::to_string(snap->generation);
-
-        bool has_views_tbl = table_exists(db, "article_read_total");
-        bool has_pub_media = table_exists(db, "article_publication_media");
-        bool has_pub_cover = table_exists(db, "article_publication_cover") && has_pub_media;
+        std::unordered_map<std::int32_t, std::vector<contracts::TagItem>> tags_by_article;
+        std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
 
         std::string art_sql = std::format(
             "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
@@ -814,115 +777,243 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
                   "LEFT JOIN public.article_publication_media apm ON apm.article_id = apc.article_id AND apm.publication_id = apc.publication_id AND apm.asset_id = apc.asset_id"
                 : "");
 
-        auto art_rows = db.query(art_sql);
+        struct RawCatRow { std::int32_t id; std::string name; std::string desc; };
+        struct RawTagRow { std::int32_t id; std::string name; std::string desc; };
+        std::vector<RawCatRow> raw_cats;
+        std::vector<RawTagRow> raw_tags;
 
-        auto tag_rows = db.query(
+        // Pack ALL snapshot read queries into ONE SINGLE PostgreSQL v3 Pipeline RTT with zero-copy PgRowView streaming!
+        std::vector<pg::PgPipelineItem> pipe;
+        pipe.reserve(10);
+
+        pipe.push_back({
+            "SELECT COALESCE(MAX(publication_id), 0) FROM public.article_publication",
+            {},
+            [&max_pub_id](const pg::PgRowView& rv) { if (rv.size() > 0) max_pub_id = rv.as_i64(0); },
+            false,
+        });
+        if (flags.taxonomy_epoch) {
+            pipe.push_back({
+                "SELECT COALESCE(MAX(revision), 0) FROM public.taxonomy_epoch",
+                {},
+                [&tax_ep_rev](const pg::PgRowView& rv) { if (rv.size() > 0) tax_ep_rev = rv.as_i64(0); },
+                false,
+            });
+        }
+        if (flags.site_config_override) {
+            pipe.push_back({
+                "SELECT revision, seo_json, compliance_json FROM public.site_config_override WHERE singleton",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() < 3) return;
+                    std::int64_t crev = rv.as_i64(0);
+                    cfg_rev += crev;
+                    snap->seo.revision = crev;
+                    snap->compliance.revision = crev;
+                    if (!rv.is_null(1)) {
+                        if (auto sj = json::parse(rv.as_str_view(1)); sj && sj->is_object()) {
+                            if (const auto* v = sj->find("title"); v && v->is_string() && !v->as_str().empty()) snap->seo.title = std::string(v->as_str());
+                            if (const auto* v = sj->find("description"); v && v->is_string()) snap->seo.description = std::string(v->as_str());
+                            if (const auto* v = sj->find("keywords"); v && v->is_string()) snap->seo.keywords = std::string(v->as_str());
+                            if (const auto* v = sj->find("author"); v && v->is_string()) snap->seo.author = std::string(v->as_str());
+                            if (const auto* v = sj->find("ogImage"); v && v->is_string()) snap->seo.og_image = std::string(v->as_str());
+                            if (const auto* v = sj->find("faviconSvgUrl"); v && v->is_string()) snap->seo.favicon_svg_url = std::string(v->as_str());
+                            if (const auto* v = sj->find("faviconIcoUrl"); v && v->is_string()) snap->seo.favicon_ico_url = std::string(v->as_str());
+                            if (const auto* v = sj->find("faviconPngUrl"); v && v->is_string()) snap->seo.favicon_png_url = std::string(v->as_str());
+                            if (const auto* v = sj->find("appleTouchIconUrl"); v && v->is_string()) snap->seo.apple_touch_icon_url = std::string(v->as_str());
+                            if (const auto* v = sj->find("manifestName"); v && v->is_string() && !v->as_str().empty()) snap->seo.manifest_name = std::string(v->as_str());
+                            if (const auto* v = sj->find("manifestShortName"); v && v->is_string() && !v->as_str().empty()) snap->seo.manifest_short_name = std::string(v->as_str());
+                            if (const auto* v = sj->find("pwaIcon192Url"); v && v->is_string()) snap->seo.pwa_icon_192_url = std::string(v->as_str());
+                            if (const auto* v = sj->find("pwaIcon512Url"); v && v->is_string()) snap->seo.pwa_icon_512_url = std::string(v->as_str());
+                            if (const auto* v = sj->find("pwaMaskableIconUrl"); v && v->is_string()) snap->seo.pwa_maskable_icon_url = std::string(v->as_str());
+                            if (const auto* v = sj->find("themeColor"); v && v->is_string() && !v->as_str().empty()) snap->seo.theme_color = std::string(v->as_str());
+                            if (const auto* v = sj->find("backgroundColor"); v && v->is_string() && !v->as_str().empty()) snap->seo.background_color = std::string(v->as_str());
+                            if (const auto* v = sj->find("siteLogoUrl"); v && v->is_string()) snap->seo.site_logo_url = std::string(v->as_str());
+                            if (const auto* v = sj->find("siteLogoDarkUrl"); v && v->is_string()) snap->seo.site_logo_dark_url = std::string(v->as_str());
+                            if (const auto* v = sj->find("siteWordmarkUrl"); v && v->is_string()) snap->seo.site_wordmark_url = std::string(v->as_str());
+                        }
+                    }
+                    if (!rv.is_null(2)) {
+                        if (auto cj = json::parse(rv.as_str_view(2)); cj && cj->is_object()) {
+                            if (const auto* v = cj->find("enabled"); v && v->is_bool()) snap->compliance.enabled = v->as_bool();
+                            if (const auto* v = cj->find("regionMode"); v && v->is_string() && !v->as_str().empty()) snap->compliance.region_mode = std::string(v->as_str());
+                            if (const auto* v = cj->find("copyrightStartYear"); v && v->is_number()) snap->compliance.copyright_start_year = static_cast<std::int32_t>(v->as_i64(2026));
+                            if (const auto* v = cj->find("copyrightOwner"); v && v->is_string()) snap->compliance.copyright_owner = std::string(v->as_str());
+                            if (const auto* v = cj->find("copyrightText"); v && v->is_string()) snap->compliance.copyright_text = std::string(v->as_str());
+                            if (const auto* v = cj->find("contentLicenseName"); v && v->is_string()) snap->compliance.content_license_name = std::string(v->as_str());
+                            if (const auto* v = cj->find("contentLicenseUrl"); v && v->is_string()) snap->compliance.content_license_url = std::string(v->as_str());
+                            if (const auto* v = cj->find("icpRecordNumber"); v && v->is_string()) snap->compliance.icp_record_number = std::string(v->as_str());
+                            if (const auto* v = cj->find("icpRecordUrl"); v && v->is_string()) snap->compliance.icp_record_url = std::string(v->as_str());
+                            if (const auto* v = cj->find("policeRecordNumber"); v && v->is_string()) snap->compliance.police_record_number = std::string(v->as_str());
+                            if (const auto* v = cj->find("policeRecordUrl"); v && v->is_string()) snap->compliance.police_record_url = std::string(v->as_str());
+                            if (const auto* v = cj->find("policeBadgeIconUrl"); v && v->is_string()) snap->compliance.police_badge_icon_url = std::string(v->as_str());
+                            if (const auto* v = cj->find("operatorName"); v && v->is_string()) snap->compliance.operator_name = std::string(v->as_str());
+                            if (const auto* v = cj->find("contactEmail"); v && v->is_string()) snap->compliance.contact_email = std::string(v->as_str());
+                        }
+                    }
+                },
+                false,
+            });
+        }
+        if (flags.site_page_content) {
+            pipe.push_back({
+                "SELECT slug, revision, markdown FROM public.site_page_content WHERE revision > 0 AND markdown IS NOT NULL",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() < 3) return;
+                    std::int64_t prev = rv.as_i64(1);
+                    pages_rev_sum += prev;
+                    db_pages[rv.as_str(0)] = {prev, rv.as_str(2)};
+                },
+                false,
+            });
+        }
+        pipe.push_back({
+            art_sql,
+            {},
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() < 14) return;
+                contracts::PublishedArticleRecord rec;
+                rec.id = rv.as_i32(0);
+                rec.revision = rv.as_i64(1);
+                rec.revision_no = static_cast<std::int32_t>(std::min<std::int64_t>(rec.revision, 2'000'000'000LL));
+                rec.published_generation = rv.as_i64(2);
+                rec.publication_no = rv.as_i32(3, 1);
+                rec.title = rv.as_str(4);
+                rec.body_markdown = rv.as_str(5);
+                rec.summary = rv.as_str(6);
+                rec.created_at_ms = rv.as_unix_ms(7);
+                rec.updated_at_ms = rv.as_unix_ms(8);
+                rec.published_at_ms = rv.as_unix_ms(9);
+                rec.category_id = rv.as_i32(10);
+                rec.category_name = rv.as_str(11);
+                rec.views = rv.as_i32(12);
+                auto cover_hex = rv.as_str_view(13);
+                if (!cover_hex.empty()) {
+                    rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
+                }
+                if (rec.summary.empty()) {
+                    auto ext = markdown::extract_for_search(rec.body_markdown);
+                    if (!ext.body_text.empty()) {
+                        std::size_t cut = std::min<std::size_t>(240, ext.body_text.size());
+                        while (cut > 0 && cut < ext.body_text.size() &&
+                               (static_cast<std::uint8_t>(ext.body_text[cut]) & 0xC0u) == 0x80u) {
+                            --cut;
+                        }
+                        rec.summary = ext.body_text.substr(0, cut);
+                    }
+                }
+                snap->articles.push_back(std::move(rec));
+            },
+            false,
+        });
+        pipe.push_back({
             "SELECT ap.article_id, t.id, t.name, COALESCE(t.description, '') "
             "FROM public.article_publication ap "
             "JOIN public.article a ON a.id = ap.article_id "
             "JOIN public.article_revision_tag artg ON artg.article_id = ap.article_id AND artg.revision = ap.revision "
             "JOIN public.tag t ON t.id = artg.tag_id "
             "WHERE NOT a.deleted "
-            "ORDER BY ap.article_id ASC, t.id ASC");
-
-        std::unordered_map<std::int32_t, std::vector<contracts::TagItem>> tags_by_article;
-        for (const auto& tr : tag_rows.rows) {
-            tags_by_article[tr[0].as_i32()].push_back(contracts::TagItem{
-                tr[1].as_i32(), tr[2].as_str(), tr[3].as_str()
-            });
-        }
-
-        auto rights_rows = db.query(
+            "ORDER BY ap.article_id ASC, t.id ASC",
+            {},
+            [&tags_by_article](const pg::PgRowView& rv) {
+                if (rv.size() < 4) return;
+                tags_by_article[rv.as_i32(0)].push_back(contracts::TagItem{
+                    rv.as_i32(1), rv.as_str(2), rv.as_str(3)
+                });
+            },
+            false,
+        });
+        pipe.push_back({
             "SELECT apr.article_id, apr.id, arr.enabled, arr.license_type, arr.copyright_holder, "
             "       arr.copyright_year, arr.rights_statement, arr.attribution_template, arr.copy_policy, "
             "       arr.max_excerpt_chars, arr.allow_code_copy, arr.show_public_badge, arr.proof_binding_enabled "
             "FROM public.article_publication ap "
             "JOIN public.article_publication_rights apr ON apr.publication_id = ap.publication_id "
-            "JOIN public.article_revision_rights arr ON arr.article_id = apr.article_id AND arr.revision = apr.revision");
-
-        std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
-        for (const auto& rr : rights_rows.rows) {
-            contracts::ArticleRightsSummary rs;
-            rs.snapshot_id = rr[1].as_i64();
-            rs.enabled = rr[2].as_bool();
-            rs.license_type = rr[3].as_str();
-            rs.copyright_holder = rr[4].as_str();
-            rs.copyright_year = rr[5].as_i32();
-            rs.rights_statement = rr[6].as_str();
-            rs.attribution_template = rr[7].as_str();
-            rs.copy_policy = rr[8].as_str();
-            rs.max_excerpt_chars = rr[9].as_i32();
-            rs.allow_code_copy = rr[10].as_bool();
-            rs.show_public_badge = rr[11].as_bool();
-            rs.proof_binding_enabled = rr[12].as_bool();
-            rights_by_article[rr[0].as_i32()] = std::move(rs);
-        }
-
-        // Load Zero-DB PublishedMediaProjection (V2 parity) inside the same consistent RepeatableRead snapshot!
+            "JOIN public.article_revision_rights arr ON arr.article_id = apr.article_id AND arr.revision = apr.revision",
+            {},
+            [&rights_by_article](const pg::PgRowView& rv) {
+                if (rv.size() < 13) return;
+                contracts::ArticleRightsSummary rs;
+                rs.snapshot_id = rv.as_i64(1);
+                rs.enabled = rv.as_bool(2);
+                rs.license_type = rv.as_str(3);
+                rs.copyright_holder = rv.as_str(4);
+                rs.copyright_year = rv.as_i32(5);
+                rs.rights_statement = rv.as_str(6);
+                rs.attribution_template = rv.as_str(7);
+                rs.copy_policy = rv.as_str(8);
+                rs.max_excerpt_chars = rv.as_i32(9);
+                rs.allow_code_copy = rv.as_bool(10);
+                rs.show_public_badge = rv.as_bool(11);
+                rs.proof_binding_enabled = rv.as_bool(12);
+                rights_by_article[rv.as_i32(0)] = std::move(rs);
+            },
+            false,
+        });
         if (has_pub_media) {
-            auto mrows = db.query(
+            pipe.push_back({
                 "SELECT apm.article_id, apm.publication_id, apm.content_hash, apm.format, apm.length "
                 "FROM public.article_publication_media apm "
                 "JOIN public.article_publication ap ON ap.article_id = apm.article_id AND ap.publication_id = apm.publication_id "
-                "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted");
-            snap->published_media.reserve(mrows.row_count());
-            for (const auto& mr : mrows.rows) {
-                auto dig = mr[2].as_bytes();
-                if (dig.size() != 32) continue;
-                PublishedMediaKey key{};
-                key.article_id = mr[0].as_i32();
-                key.publication_id = mr[1].as_i64();
-                std::memcpy(key.digest.data(), dig.data(), 32);
-                snap->published_media.emplace(key, PublishedMediaMeta{mr[3].as_i16(), static_cast<std::size_t>(mr[4].as_i32())});
-            }
+                "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted",
+                {},
+                [&snap](const pg::PgRowView& rv) {
+                    if (rv.size() < 5) return;
+                    PublishedMediaKey key{};
+                    if (rv.is_binary(2)) {
+                        auto dig = rv.as_bytes_view(2);
+                        if (dig.size() != 32) return;
+                        std::memcpy(key.digest.data(), dig.data(), 32);
+                    } else {
+                        auto dig = rv.as_bytes(2);
+                        if (dig.size() != 32) return;
+                        std::memcpy(key.digest.data(), dig.data(), 32);
+                    }
+                    key.article_id = rv.as_i32(0);
+                    key.publication_id = rv.as_i64(1);
+                    snap->published_media.emplace(key, PublishedMediaMeta{rv.as_i16(3), static_cast<std::size_t>(rv.as_i32(4))});
+                },
+                false,
+            });
         }
+        pipe.push_back({
+            "SELECT id, name, COALESCE(description, '') FROM public.category ORDER BY id ASC",
+            {},
+            [&raw_cats](const pg::PgRowView& rv) {
+                if (rv.size() >= 3) raw_cats.push_back({rv.as_i32(0), rv.as_str(1), rv.as_str(2)});
+            },
+            false,
+        });
+        pipe.push_back({
+            "SELECT id, name, COALESCE(description, '') FROM public.tag ORDER BY id ASC",
+            {},
+            [&raw_tags](const pg::PgRowView& rv) {
+                if (rv.size() >= 3) raw_tags.push_back({rv.as_i32(0), rv.as_str(1), rv.as_str(2)});
+            },
+            false,
+        });
+
+        (void)db.execute_pipeline(pipe);
+        tx.commit();
+
+        std::int64_t gen = 1 + max_pub_id + tax_ep_rev + cfg_rev + pages_rev_sum;
+        snap->generation = std::max<std::int64_t>(1, gen);
+        snap->generation_header = std::to_string(snap->generation);
 
         std::unordered_map<std::int32_t, std::int32_t> cat_counts;
         std::unordered_map<std::int32_t, std::int32_t> tag_counts_map;
+        snap->article_index_by_id.reserve(snap->articles.size());
 
-        snap->articles.reserve(art_rows.row_count());
-        snap->article_index_by_id.reserve(art_rows.row_count());
-
-        for (std::size_t row_i = 0; row_i < art_rows.row_count(); ++row_i) {
-            const auto& ar = art_rows[row_i];
-            contracts::PublishedArticleRecord rec;
-            rec.id = ar[0].as_i32();
-            rec.revision = ar[1].as_i64();
-            rec.revision_no = static_cast<std::int32_t>(std::min<std::int64_t>(rec.revision, 2'000'000'000LL));
-            rec.published_generation = ar[2].as_i64();
-            rec.publication_no = ar[3].as_i32(1);
-            rec.title = ar[4].as_str();
-            rec.body_markdown = ar[5].as_str();
-            rec.summary = ar[6].as_str();
-            rec.created_at_ms = ar[7].as_unix_ms();
-            rec.updated_at_ms = ar[8].as_unix_ms();
-            rec.published_at_ms = ar[9].as_unix_ms();
-            rec.category_id = ar[10].as_i32();
-            rec.category_name = ar[11].as_str();
-            rec.views = ar[12].as_i32();
-            std::string cover_hex = ar[13].as_str();
-            if (!cover_hex.empty()) {
-                rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
-            }
-            if (rec.summary.empty()) {
-                auto ext = markdown::extract_for_search(rec.body_markdown);
-                if (!ext.body_text.empty()) {
-                    std::size_t cut = std::min<std::size_t>(240, ext.body_text.size());
-                    while (cut > 0 && cut < ext.body_text.size() &&
-                           (static_cast<std::uint8_t>(ext.body_text[cut]) & 0xC0u) == 0x80u) {
-                        --cut;
-                    }
-                    rec.summary = ext.body_text.substr(0, cut);
-                }
-            }
+        for (std::size_t row_i = 0; row_i < snap->articles.size(); ++row_i) {
+            auto& rec = snap->articles[row_i];
             if (auto tit = tags_by_article.find(rec.id); tit != tags_by_article.end()) {
                 rec.tags = std::move(tit->second);
             }
             if (auto rit = rights_by_article.find(rec.id); rit != rights_by_article.end()) {
                 rec.rights = std::move(rit->second);
             }
-
-            const auto pos_idx = static_cast<std::uint32_t>(snap->articles.size());
+            const auto pos_idx = static_cast<std::uint32_t>(row_i);
             if (rec.category_id > 0) {
                 ++cat_counts[rec.category_id];
                 snap->articles_by_category[rec.category_id].push_back(pos_idx);
@@ -935,10 +1026,7 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
                 auto& rw = snap->related_tag_window[tg.id];
                 if (rw.size() < PublicSnapshot::kRelatedCandidateWindow) rw.push_back(pos_idx);
             }
-
-            // Defer body_html rendering for cold articles (> 1200) and reuse from prev_snap when unchanged!
             if (row_i < 20) {
-                // Top 20 needed for JSON feed content_html
                 if (prev_snap) {
                     if (auto pit = prev_snap->article_index_by_id.find(rec.id);
                         pit != prev_snap->article_index_by_id.end() &&
@@ -949,35 +1037,25 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
                 }
                 if (rec.body_html.empty()) rec.body_html = markdown::render_safe_html(rec.body_markdown);
             }
-
             snap->article_index_by_id[rec.id] = pos_idx;
-            snap->articles.push_back(std::move(rec));
         }
 
-        auto all_cats = db.query("SELECT id, name, COALESCE(description, '') FROM public.category ORDER BY id ASC");
-        snap->categories.reserve(all_cats.row_count());
-        for (const auto& cr : all_cats.rows) {
-            std::int32_t cid = cr[0].as_i32();
-            snap->category_index_by_id[cid] = snap->categories.size();
+        snap->categories.reserve(raw_cats.size());
+        for (auto& cr : raw_cats) {
+            snap->category_index_by_id[cr.id] = snap->categories.size();
             snap->categories.push_back(contracts::CategoryItem{
-                cid, cr[1].as_str(), cr[2].as_str(), cat_counts[cid]
+                cr.id, std::move(cr.name), std::move(cr.desc), cat_counts[cr.id]
             });
         }
-
-        auto all_tags = db.query("SELECT id, name, COALESCE(description, '') FROM public.tag ORDER BY id ASC");
-        snap->tags.reserve(all_tags.row_count());
-        snap->tag_counts.reserve(all_tags.row_count());
-        for (const auto& tr : all_tags.rows) {
-            std::int32_t tid = tr[0].as_i32();
-            std::string tname = tr[1].as_str();
+        snap->tags.reserve(raw_tags.size());
+        snap->tag_counts.reserve(raw_tags.size());
+        for (auto& tr : raw_tags) {
             std::size_t idx = snap->tags.size();
-            snap->tag_index_by_id[tid] = idx;
-            snap->tag_index_by_name[tname] = idx;
-            snap->tags.push_back(contracts::TagItem{tid, std::move(tname), tr[2].as_str()});
-            snap->tag_counts.push_back(tag_counts_map[tid]);
+            snap->tag_index_by_id[tr.id] = idx;
+            snap->tag_index_by_name[tr.name] = idx;
+            snap->tags.push_back(contracts::TagItem{tr.id, std::move(tr.name), std::move(tr.desc)});
+            snap->tag_counts.push_back(tag_counts_map[tr.id]);
         }
-
-        tx.commit();
     }
 
     const std::string default_base = std::format("{}://{}", "http", "localhost");
@@ -1474,31 +1552,41 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     }
 
     std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(digest)};
-    auto rows = db.query(
-        "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at "
+    std::optional<AuthenticatedActor> found;
+    (void)db.query_each(
+        "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at, "
+        "       sr.family_id, sr.idle_expires_at "
         "FROM public.user_session s "
         "JOIN public.blog_user u ON u.id = s.user_id "
         "LEFT JOIN public.passkey_subject ps ON ps.user_id = u.id "
+        "LEFT JOIN public.site_session_refresh sr ON sr.access_digest = s.digest AND sr.idle_expires_at > pg_catalog.clock_timestamp() "
         "WHERE s.digest = $1 AND u.enabled AND s.generation = u.generation "
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
-        p);
-    if (rows.empty()) {
+        p,
+        [&](const pg::PgRowView& rv) {
+            if (found.has_value() || rv.size() < 8) return;
+            AuthenticatedActor actor;
+            actor.uuid = rv.as_uuid(0);
+            actor.handle_or_name = rv.as_str(1);
+            actor.generation = rv.as_i64(2);
+            actor.expires_at_ms = rv.as_unix_ms(3);
+            actor.account_id = rv.as_i32(4);
+            if (!rv.is_null(5)) actor.totp_verified_at_ms = rv.as_unix_ms(5);
+            if (!rv.is_null(6)) {
+                actor.refresh_family_id = rv.as_uuid(6);
+                actor.refresh_idle_expires_at_ms = rv.as_unix_ms(7);
+            }
+            actor.is_admin = false;
+            actor.token_sha256 = digest;
+            actor.session_id_hex = to_lower_hex(digest);
+            found.emplace(std::move(actor));
+        });
+    if (!found.has_value()) {
         if (session_cache) session_cache->store_negative(digest, false, 2000);
         return std::nullopt;
     }
-
-    AuthenticatedActor actor;
-    actor.uuid = rows[0][0].as_uuid();
-    actor.handle_or_name = rows[0][1].as_str();
-    actor.generation = rows[0][2].as_i64();
-    actor.expires_at_ms = rows[0][3].as_unix_ms();
-    actor.account_id = rows[0][4].as_i32();
-    if (!rows[0][5].is_null) actor.totp_verified_at_ms = rows[0][5].as_unix_ms();
-    actor.is_admin = false;
-    actor.token_sha256 = digest;
-    actor.session_id_hex = to_lower_hex(digest);
-    if (session_cache) session_cache->store_positive(digest, actor, 15000);
-    return actor;
+    if (session_cache) session_cache->store_positive(digest, *found, 15000);
+    return found;
 }
 
 AuthenticatedActor ServerRuntimeContext::require_reader(
@@ -1747,30 +1835,34 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     }
 
     std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(digest)};
-    auto rows = db.query(
+    std::optional<AuthenticatedActor> found;
+    (void)db.query_each(
         "SELECT ap.id, ap.handle, ap.generation, s.expires_at "
         "FROM public.admin_session s "
         "JOIN public.admin_principal ap ON ap.id = s.principal_id "
         "WHERE s.digest = $1 AND ap.enabled AND s.generation = ap.generation "
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
-        p);
-    if (rows.empty()) {
+        p,
+        [&](const pg::PgRowView& rv) {
+            if (found.has_value() || rv.size() < 4) return;
+            AuthenticatedActor actor;
+            actor.uuid = rv.as_uuid(0);
+            actor.account_id = 1;
+            actor.handle_or_name = rv.as_str(1);
+            actor.generation = rv.as_i64(2);
+            actor.expires_at_ms = rv.as_unix_ms(3);
+            actor.is_admin = true;
+            actor.token_sha256 = digest;
+            actor.session_id_hex = to_lower_hex(digest);
+            actor.permission_session = expected_perm;
+            found.emplace(std::move(actor));
+        });
+    if (!found.has_value()) {
         if (session_cache) session_cache->store_negative(digest, true, 2000);
         throw BusinessError(Rejection::Unauthorized, "Administrator session invalid or expired.");
     }
-
-    AuthenticatedActor actor;
-    actor.uuid = rows[0][0].as_uuid();
-    actor.account_id = 1;
-    actor.handle_or_name = rows[0][1].as_str();
-    actor.generation = rows[0][2].as_i64();
-    actor.expires_at_ms = rows[0][3].as_unix_ms();
-    actor.is_admin = true;
-    actor.token_sha256 = digest;
-    actor.session_id_hex = to_lower_hex(digest);
-    actor.permission_session = expected_perm;
-    if (session_cache) session_cache->store_positive(digest, actor, 5000);
-    return actor;
+    if (session_cache) session_cache->store_positive(digest, *found, 5000);
+    return std::move(*found);
 }
 
 } // namespace fsus::server
