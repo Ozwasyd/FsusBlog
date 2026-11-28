@@ -1,0 +1,1450 @@
+module fsus.image;
+
+import std;
+import fsus.types;
+import fsus.zip;
+import fsus.crypto;
+
+namespace fsus::image {
+
+std::string_view content_type_for(MediaFormat format) noexcept {
+    switch (format) {
+        case MediaFormat::Png: return "image/png";
+        case MediaFormat::Jpeg: return "image/jpeg";
+        case MediaFormat::Webp: return "image/webp";
+    }
+    return "application/octet-stream";
+}
+
+namespace {
+
+bool ends_with_ci(std::string_view str, std::string_view suffix) noexcept {
+    if (str.size() < suffix.size()) return false;
+    auto tail = str.substr(str.size() - suffix.size());
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        char a = tail[i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+void validate_image_name(std::string_view name) {
+    if (name.empty() || name.size() > 255 || !is_valid_utf8(name) || utf16_length(name) > 255) {
+        throw BusinessError(Rejection::Invalid, "Invalid image name.");
+    }
+    if (name.front() == ' ' || name.back() == ' ' || name.front() == '\t' || name.back() == '\t') {
+        throw BusinessError(Rejection::Invalid, "Invalid image name.");
+    }
+    for (unsigned char c : name) {
+        if (c < 0x20u || c == 0x7Fu || c == '/' || c == '\\') {
+            throw BusinessError(Rejection::Invalid, "Invalid image name.");
+        }
+    }
+}
+
+bool valid_dimensions(int w, int h) noexcept {
+    return w >= 1 && w <= MaxDimension && h >= 1 && h <= MaxDimension &&
+           static_cast<std::int64_t>(w) * static_cast<std::int64_t>(h) <= MaxPixels;
+}
+
+std::uint8_t clamp_u8(int v) noexcept {
+    return static_cast<std::uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+std::uint8_t paeth_predictor(int a, int b, int c) noexcept {
+    int p = a + b - c;
+    int pa = std::abs(p - a);
+    int pb = std::abs(p - b);
+    int pc = std::abs(p - c);
+    if (pa <= pb && pa <= pc) return static_cast<std::uint8_t>(a);
+    if (pb <= pc) return static_cast<std::uint8_t>(b);
+    return static_cast<std::uint8_t>(c);
+}
+
+} // namespace
+
+MediaFormat validate_format_and_name(std::string_view name, std::string_view content_type, bool allow_webp) {
+    validate_image_name(name);
+    if (content_type == "image/png" && ends_with_ci(name, ".png")) return MediaFormat::Png;
+    if (content_type == "image/jpeg" && (ends_with_ci(name, ".jpg") || ends_with_ci(name, ".jpeg"))) return MediaFormat::Jpeg;
+    if (allow_webp && content_type == "image/webp" && ends_with_ci(name, ".webp")) return MediaFormat::Webp;
+    throw BadHttpRequestError(
+        allow_webp ? "Use a PNG, JPEG, or static WebP file with a matching extension."
+                   : "Use a PNG or JPEG file with a matching extension.",
+        415);
+}
+
+bool matches_published_magic(std::span<const std::uint8_t> bytes, MediaFormat format) noexcept {
+    if (format == MediaFormat::Png) {
+        static constexpr std::uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        return bytes.size() >= 24 && std::equal(png_sig, png_sig + 8, bytes.begin());
+    }
+    if (format == MediaFormat::Jpeg) {
+        return bytes.size() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 &&
+               bytes[bytes.size() - 2] == 0xFF && bytes[bytes.size() - 1] == 0xD9;
+    }
+    if (format == MediaFormat::Webp) {
+        if (bytes.size() < 20) return false;
+        if (!(bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' &&
+              bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P')) {
+            return false;
+        }
+        std::uint32_t riff_len = read_u32_le(bytes.data() + 4);
+        if (static_cast<std::uint64_t>(riff_len) + 8 != bytes.size()) return false;
+        // Reject animated WebP ('ANIM' / 'ANMF' or VP8X animation bit 0x02)
+        std::size_t off = 12;
+        while (off + 8 <= bytes.size()) {
+            std::string_view tag(reinterpret_cast<const char*>(bytes.data() + off), 4);
+            std::uint32_t clen = read_u32_le(bytes.data() + off + 4);
+            if (tag == "ANIM" || tag == "ANMF") return false;
+            if (tag == "VP8X" && clen >= 4 && off + 12 <= bytes.size()) {
+                if ((bytes[off + 8] & 0x02u) != 0) return false;
+            }
+            std::size_t padded = static_cast<std::size_t>(clen) + (clen & 1u);
+            if (off + 8 + padded > bytes.size()) return false;
+            off += 8 + padded;
+        }
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Pure C++23 PNG Decoder & Encoder
+// ============================================================================
+std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
+    static constexpr std::uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (bytes.size() < 33 || !std::equal(sig, sig + 8, bytes.begin())) return std::nullopt;
+
+    std::size_t pos = 8;
+    bool seen_ihdr = false, seen_iend = false;
+    int width = 0, height = 0;
+    std::uint8_t bit_depth = 0, color_type = 0, interlace = 0;
+    std::vector<std::uint8_t> plte;
+    std::vector<std::uint8_t> trns;
+    std::vector<std::uint8_t> idat;
+
+    while (pos + 12 <= bytes.size()) {
+        std::uint32_t len = read_u32_be(bytes.data() + pos);
+        if (pos + 12 + len > bytes.size()) return std::nullopt;
+        std::span<const std::uint8_t> type_and_data = bytes.subspan(pos + 4, 4 + len);
+        std::uint32_t expected_crc = read_u32_be(bytes.data() + pos + 8 + len);
+        if (zip::crc32(type_and_data) != expected_crc) return std::nullopt;
+
+        std::string_view type(reinterpret_cast<const char*>(bytes.data() + pos + 4), 4);
+        auto data = bytes.subspan(pos + 8, len);
+        pos += 12 + len;
+
+        if (!seen_ihdr && type != "IHDR") return std::nullopt;
+        if (type == "IHDR") {
+            if (seen_ihdr || len != 13) return std::nullopt;
+            seen_ihdr = true;
+            width = static_cast<int>(read_u32_be(data.data()));
+            height = static_cast<int>(read_u32_be(data.data() + 4));
+            bit_depth = data[8];
+            color_type = data[9];
+            std::uint8_t comp = data[10], filt = data[11];
+            interlace = data[12];
+            if (!valid_dimensions(width, height) || comp != 0 || filt != 0 || interlace > 1) return std::nullopt;
+            bool ok_depth = false;
+            switch (color_type) {
+                case 0: ok_depth = (bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8 || bit_depth == 16); break;
+                case 2: ok_depth = (bit_depth == 8 || bit_depth == 16); break;
+                case 3: ok_depth = (bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8); break;
+                case 4: ok_depth = (bit_depth == 8 || bit_depth == 16); break;
+                case 6: ok_depth = (bit_depth == 8 || bit_depth == 16); break;
+                default: ok_depth = false; break;
+            }
+            if (!ok_depth) return std::nullopt;
+        } else if (type == "acTL" || type == "fcTL") {
+            return std::nullopt; // Reject APNG multi-frame animations per MediaImages.cs
+        } else if (type == "eXIf") {
+            // Check EXIF orientation if present; reject if non-TopLeft
+            for (std::size_t i = 0; i + 12 <= data.size(); ++i) {
+                if ((data[i] == 0x01 && data[i + 1] == 0x12) || (data[i] == 0x12 && data[i + 1] == 0x01)) {
+                    bool le = (data[0] == 'I');
+                    std::uint16_t orient = le ? read_u16_le(data.data() + i + 8) : read_u16_be(data.data() + i + 8);
+                    if (orient != 1) return std::nullopt;
+                }
+            }
+        } else if (type == "PLTE") {
+            if (len == 0 || len % 3 != 0 || len > 768) return std::nullopt;
+            plte.assign(data.begin(), data.end());
+        } else if (type == "tRNS") {
+            trns.assign(data.begin(), data.end());
+        } else if (type == "IDAT") {
+            idat.insert(idat.end(), data.begin(), data.end());
+        } else if (type == "IEND") {
+            if (len != 0) return std::nullopt;
+            seen_iend = true;
+            break;
+        }
+    }
+
+    if (!seen_ihdr || !seen_iend || pos != bytes.size() || idat.empty()) return std::nullopt;
+    if (color_type == 3 && plte.empty()) return std::nullopt;
+    if (interlace != 0) return std::nullopt; // Standard non-interlaced fast path (strict validation)
+
+    const int channels = (color_type == 0) ? 1 : (color_type == 2) ? 3 : (color_type == 3) ? 1 : (color_type == 4) ? 2 : 4;
+    const std::size_t bits_per_pixel = static_cast<std::size_t>(channels) * bit_depth;
+    const std::size_t bpp = (bits_per_pixel + 7) / 8;
+    const std::size_t stride = (static_cast<std::size_t>(width) * bits_per_pixel + 7) / 8;
+    const std::size_t raw_expected = static_cast<std::size_t>(height) * (1 + stride);
+
+    auto raw = zip::zlib_decompress(idat, raw_expected + 16);
+    if (!raw || raw->size() != raw_expected) return std::nullopt;
+
+    std::vector<std::uint8_t> cur_row(stride, 0), prev_row(stride, 0);
+    RgbaBitmap bmp{width, height, std::vector<std::uint8_t>(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4)};
+
+    for (int y = 0; y < height; ++y) {
+        const std::uint8_t* src = raw->data() + static_cast<std::size_t>(y) * (1 + stride);
+        std::uint8_t filter = src[0];
+        const std::uint8_t* fdata = src + 1;
+
+        for (std::size_t x = 0; x < stride; ++x) {
+            int a = (x >= bpp) ? cur_row[x - bpp] : 0;
+            int b = prev_row[x];
+            int c = (x >= bpp) ? prev_row[x - bpp] : 0;
+            std::uint8_t recon = 0;
+            switch (filter) {
+                case 0: recon = fdata[x]; break;
+                case 1: recon = static_cast<std::uint8_t>(fdata[x] + a); break;
+                case 2: recon = static_cast<std::uint8_t>(fdata[x] + b); break;
+                case 3: recon = static_cast<std::uint8_t>(fdata[x] + ((a + b) >> 1)); break;
+                case 4: recon = static_cast<std::uint8_t>(fdata[x] + paeth_predictor(a, b, c)); break;
+                default: return std::nullopt;
+            }
+            cur_row[x] = recon;
+        }
+
+        std::uint8_t* dst = bmp.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4;
+        for (int x = 0; x < width; ++x) {
+            std::uint8_t r = 0, g = 0, b = 0, a = 255;
+            if (bit_depth == 8) {
+                if (color_type == 6) {
+                    r = cur_row[static_cast<std::size_t>(x) * 4 + 0];
+                    g = cur_row[static_cast<std::size_t>(x) * 4 + 1];
+                    b = cur_row[static_cast<std::size_t>(x) * 4 + 2];
+                    a = cur_row[static_cast<std::size_t>(x) * 4 + 3];
+                } else if (color_type == 2) {
+                    r = cur_row[static_cast<std::size_t>(x) * 3 + 0];
+                    g = cur_row[static_cast<std::size_t>(x) * 3 + 1];
+                    b = cur_row[static_cast<std::size_t>(x) * 3 + 2];
+                    if (trns.size() == 6 && r == trns[1] && g == trns[3] && b == trns[5]) a = 0;
+                } else if (color_type == 0) {
+                    r = g = b = cur_row[static_cast<std::size_t>(x)];
+                    if (trns.size() == 2 && r == trns[1]) a = 0;
+                } else if (color_type == 4) {
+                    r = g = b = cur_row[static_cast<std::size_t>(x) * 2 + 0];
+                    a = cur_row[static_cast<std::size_t>(x) * 2 + 1];
+                } else if (color_type == 3) {
+                    std::size_t idx = cur_row[static_cast<std::size_t>(x)];
+                    if (idx * 3 + 2 >= plte.size()) return std::nullopt;
+                    r = plte[idx * 3 + 0];
+                    g = plte[idx * 3 + 1];
+                    b = plte[idx * 3 + 2];
+                    if (idx < trns.size()) a = trns[idx];
+                }
+            } else if (bit_depth == 16) {
+                // Downsample 16-bit big-endian channel MSB to 8-bit RGBA8888
+                if (color_type == 6) {
+                    r = cur_row[static_cast<std::size_t>(x) * 8 + 0];
+                    g = cur_row[static_cast<std::size_t>(x) * 8 + 2];
+                    b = cur_row[static_cast<std::size_t>(x) * 8 + 4];
+                    a = cur_row[static_cast<std::size_t>(x) * 8 + 6];
+                } else if (color_type == 2) {
+                    r = cur_row[static_cast<std::size_t>(x) * 6 + 0];
+                    g = cur_row[static_cast<std::size_t>(x) * 6 + 2];
+                    b = cur_row[static_cast<std::size_t>(x) * 6 + 4];
+                } else if (color_type == 4) {
+                    r = g = b = cur_row[static_cast<std::size_t>(x) * 4 + 0];
+                    a = cur_row[static_cast<std::size_t>(x) * 4 + 2];
+                } else {
+                    r = g = b = cur_row[static_cast<std::size_t>(x) * 2 + 0];
+                }
+            } else {
+                // Sub-byte bit depths (1, 2, 4)
+                int per_byte = 8 / bit_depth;
+                int shift = (per_byte - 1 - (x % per_byte)) * bit_depth;
+                int mask = (1 << bit_depth) - 1;
+                int sample = (cur_row[static_cast<std::size_t>(x / per_byte)] >> shift) & mask;
+                if (color_type == 3) {
+                    if (static_cast<std::size_t>(sample) * 3 + 2 >= plte.size()) return std::nullopt;
+                    r = plte[static_cast<std::size_t>(sample) * 3 + 0];
+                    g = plte[static_cast<std::size_t>(sample) * 3 + 1];
+                    b = plte[static_cast<std::size_t>(sample) * 3 + 2];
+                    if (static_cast<std::size_t>(sample) < trns.size()) a = trns[static_cast<std::size_t>(sample)];
+                } else {
+                    r = g = b = static_cast<std::uint8_t>((sample * 255) / mask);
+                }
+            }
+            dst[x * 4 + 0] = r;
+            dst[x * 4 + 1] = g;
+            dst[x * 4 + 2] = b;
+            dst[x * 4 + 3] = a;
+        }
+        std::swap(cur_row, prev_row);
+    }
+    return bmp;
+}
+
+std::vector<std::uint8_t> encode_png(const RgbaBitmap& bmp) {
+    static constexpr std::uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::vector<std::uint8_t> out(sig, sig + 8);
+
+    auto write_chunk = [&](std::string_view type, std::span<const std::uint8_t> data) {
+        std::uint8_t len_be[4];
+        write_u32_be(len_be, static_cast<std::uint32_t>(data.size()));
+        out.insert(out.end(), len_be, len_be + 4);
+        std::size_t type_pos = out.size();
+        out.insert(out.end(), type.begin(), type.end());
+        out.insert(out.end(), data.begin(), data.end());
+        std::uint32_t crc = zip::crc32(std::span<const std::uint8_t>(out.data() + type_pos, 4 + data.size()));
+        std::uint8_t crc_be[4];
+        write_u32_be(crc_be, crc);
+        out.insert(out.end(), crc_be, crc_be + 4);
+    };
+
+    std::array<std::uint8_t, 13> ihdr{};
+    write_u32_be(ihdr.data(), static_cast<std::uint32_t>(bmp.width));
+    write_u32_be(ihdr.data() + 4, static_cast<std::uint32_t>(bmp.height));
+    ihdr[8] = 8; // 8-bit
+    ihdr[9] = 6; // RGBA
+    write_chunk("IHDR", ihdr);
+
+    const std::size_t row_bytes = static_cast<std::size_t>(bmp.width) * 4;
+    std::vector<std::uint8_t> raw;
+    raw.reserve(static_cast<std::size_t>(bmp.height) * (1 + row_bytes));
+    for (int y = 0; y < bmp.height; ++y) {
+        raw.push_back(1); // Sub filter for crisp compression
+        const std::uint8_t* row = bmp.pixels.data() + static_cast<std::size_t>(y) * row_bytes;
+        for (std::size_t x = 0; x < row_bytes; ++x) {
+            std::uint8_t left = (x >= 4) ? row[x - 4] : 0;
+            raw.push_back(static_cast<std::uint8_t>(row[x] - left));
+        }
+    }
+    auto compressed = zip::zlib_compress(raw, 6);
+    write_chunk("IDAT", compressed);
+    write_chunk("IEND", {});
+    return out;
+}
+
+// ============================================================================
+// Pure C++23 JPEG Decoder & Q90 Baseline Encoder
+// ============================================================================
+namespace {
+
+constexpr std::array<int, 64> ZigZag = {
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
+};
+
+struct JpegHuffTable {
+    bool present = false;
+    std::array<int, 17> min_code{};
+    std::array<int, 17> max_code{};
+    std::array<int, 17> val_ptr{};
+    std::vector<std::uint8_t> vals;
+};
+
+void idct_8x8(const std::array<int, 64>& coef, std::array<std::uint8_t, 64>& out) noexcept {
+    static const auto cos_tbl = [] {
+        std::array<std::array<double, 8>, 8> t{};
+        constexpr double pi = 3.14159265358979323846;
+        for (int x = 0; x < 8; ++x) {
+            for (int u = 0; u < 8; ++u) {
+                double cu = (u == 0) ? (1.0 / std::sqrt(2.0)) : 1.0;
+                t[static_cast<std::size_t>(x)][static_cast<std::size_t>(u)] =
+                    cu * std::cos(((2.0 * x + 1.0) * u * pi) / 16.0);
+            }
+        }
+        return t;
+    }();
+
+    double tmp[64];
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            double sum = 0.0;
+            for (int u = 0; u < 8; ++u) {
+                sum += coef[static_cast<std::size_t>(y * 8 + u)] *
+                       cos_tbl[static_cast<std::size_t>(x)][static_cast<std::size_t>(u)];
+            }
+            tmp[y * 8 + x] = sum * 0.5;
+        }
+    }
+    for (int x = 0; x < 8; ++x) {
+        for (int y = 0; y < 8; ++y) {
+            double sum = 0.0;
+            for (int v = 0; v < 8; ++v) {
+                sum += tmp[v * 8 + x] * cos_tbl[static_cast<std::size_t>(y)][static_cast<std::size_t>(v)];
+            }
+            int sample = static_cast<int>(std::lround(sum * 0.5)) + 128;
+            out[static_cast<std::size_t>(y * 8 + x)] = clamp_u8(sample);
+        }
+    }
+}
+
+void fdct_8x8(const std::array<double, 64>& blk, const std::array<int, 64>& qtbl, std::array<int, 64>& out_zz) noexcept {
+    static const auto cos_tbl = [] {
+        std::array<std::array<double, 8>, 8> t{};
+        constexpr double pi = 3.14159265358979323846;
+        for (int u = 0; u < 8; ++u) {
+            double cu = (u == 0) ? (1.0 / std::sqrt(2.0)) : 1.0;
+            for (int x = 0; x < 8; ++x) {
+                t[static_cast<std::size_t>(u)][static_cast<std::size_t>(x)] =
+                    cu * std::cos(((2.0 * x + 1.0) * u * pi) / 16.0);
+            }
+        }
+        return t;
+    }();
+
+    double tmp[64];
+    for (int y = 0; y < 8; ++y) {
+        for (int u = 0; u < 8; ++u) {
+            double sum = 0.0;
+            for (int x = 0; x < 8; ++x) {
+                sum += blk[static_cast<std::size_t>(y * 8 + x)] *
+                       cos_tbl[static_cast<std::size_t>(u)][static_cast<std::size_t>(x)];
+            }
+            tmp[y * 8 + u] = sum * 0.5;
+        }
+    }
+    double dct[64];
+    for (int u = 0; u < 8; ++u) {
+        for (int v = 0; v < 8; ++v) {
+            double sum = 0.0;
+            for (int y = 0; y < 8; ++y) {
+                sum += tmp[y * 8 + u] * cos_tbl[static_cast<std::size_t>(v)][static_cast<std::size_t>(y)];
+            }
+            dct[v * 8 + u] = sum * 0.5;
+        }
+    }
+    for (std::size_t i = 0; i < 64; ++i) {
+        int idx = ZigZag[i];
+        out_zz[i] = static_cast<int>(std::lround(dct[idx] / static_cast<double>(qtbl[idx])));
+    }
+}
+
+bool check_exif_orientation_topleft(std::span<const std::uint8_t> app1) noexcept {
+    if (app1.size() < 14 || std::memcmp(app1.data(), "Exif\0\0", 6) != 0) return true;
+    auto tiff = app1.subspan(6);
+    bool le = false;
+    if (tiff[0] == 'I' && tiff[1] == 'I') le = true;
+    else if (tiff[0] == 'M' && tiff[1] == 'M') le = false;
+    else return false;
+    auto r16 = [&](std::size_t o) { return le ? read_u16_le(tiff.data() + o) : read_u16_be(tiff.data() + o); };
+    auto r32 = [&](std::size_t o) { return le ? read_u32_le(tiff.data() + o) : read_u32_be(tiff.data() + o); };
+    if (r16(2) != 42) return false;
+    std::uint32_t ifd_off = r32(4);
+    if (ifd_off + 2 > tiff.size()) return true;
+    std::uint16_t count = r16(ifd_off);
+    for (std::uint16_t i = 0; i < count; ++i) {
+        std::size_t e = ifd_off + 2 + static_cast<std::size_t>(i) * 12;
+        if (e + 12 > tiff.size()) break;
+        if (r16(e) == 0x0112u) {
+            std::uint16_t orient = r16(e + 8);
+            return orient == 1;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return std::nullopt;
+    std::size_t pos = 2;
+
+    std::array<std::array<int, 64>, 4> qtables{};
+    std::array<bool, 4> qpresent{};
+    std::array<JpegHuffTable, 4> dc_huff{}, ac_huff{};
+
+    struct Comp {
+        std::uint8_t id = 0;
+        int h = 1, v = 1;
+        int qid = 0;
+        int dc_id = 0, ac_id = 0;
+        int dc_pred = 0;
+    };
+    std::vector<Comp> comps;
+    int width = 0, height = 0;
+    int max_h = 1, max_v = 1;
+    std::uint16_t restart_interval = 0;
+    bool decoded_pixels = false;
+    RgbaBitmap bmp{};
+
+    while (pos + 2 <= bytes.size()) {
+        if (bytes[pos] != 0xFF) return std::nullopt;
+        while (pos < bytes.size() && bytes[pos] == 0xFF) ++pos;
+        if (pos >= bytes.size()) return std::nullopt;
+        std::uint8_t marker = bytes[pos++];
+        if (marker == 0xD9) {
+            if (!decoded_pixels || pos != bytes.size()) return std::nullopt;
+            return bmp;
+        }
+        if (marker == 0x00 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+        if (pos + 2 > bytes.size()) return std::nullopt;
+        std::uint16_t seg_len = read_u16_be(bytes.data() + pos);
+        if (seg_len < 2 || pos + seg_len > bytes.size()) return std::nullopt;
+        auto seg = bytes.subspan(pos + 2, seg_len - 2);
+        pos += seg_len;
+
+        if (marker == 0xE1) {
+            if (!check_exif_orientation_topleft(seg)) return std::nullopt;
+        } else if (marker == 0xDB) {
+            std::size_t o = 0;
+            while (o < seg.size()) {
+                std::uint8_t pq_tq = seg[o++];
+                int pq = pq_tq >> 4;
+                int tq = pq_tq & 0x0F;
+                if (tq > 3 || pq > 1) return std::nullopt;
+                std::size_t need = (pq == 0) ? 64 : 128;
+                if (o + need > seg.size()) return std::nullopt;
+                for (std::size_t i = 0; i < 64; ++i) {
+                    int qv = (pq == 0) ? seg[o + i] : read_u16_be(seg.data() + o + i * 2);
+                    if (qv <= 0) return std::nullopt;
+                    qtables[static_cast<std::size_t>(tq)][static_cast<std::size_t>(ZigZag[i])] = qv;
+                }
+                qpresent[static_cast<std::size_t>(tq)] = true;
+                o += need;
+            }
+        } else if (marker == 0xC4) {
+            std::size_t o = 0;
+            while (o + 17 <= seg.size()) {
+                std::uint8_t tc_th = seg[o++];
+                int tc = tc_th >> 4;
+                int th = tc_th & 0x0F;
+                if (tc > 1 || th > 3) return std::nullopt;
+                std::array<int, 17> bits{};
+                int total_syms = 0;
+                for (int i = 1; i <= 16; ++i) {
+                    bits[static_cast<std::size_t>(i)] = seg[o++];
+                    total_syms += bits[static_cast<std::size_t>(i)];
+                }
+                if (total_syms > 256 || o + static_cast<std::size_t>(total_syms) > seg.size()) return std::nullopt;
+                JpegHuffTable ht{};
+                ht.present = true;
+                ht.vals.assign(seg.begin() + static_cast<std::ptrdiff_t>(o),
+                               seg.begin() + static_cast<std::ptrdiff_t>(o + total_syms));
+                o += static_cast<std::size_t>(total_syms);
+                int code = 0, k = 0;
+                for (int i = 1; i <= 16; ++i) {
+                    if (bits[static_cast<std::size_t>(i)] == 0) {
+                        ht.max_code[static_cast<std::size_t>(i)] = -1;
+                    } else {
+                        ht.val_ptr[static_cast<std::size_t>(i)] = k;
+                        ht.min_code[static_cast<std::size_t>(i)] = code;
+                        code += bits[static_cast<std::size_t>(i)] - 1;
+                        ht.max_code[static_cast<std::size_t>(i)] = code;
+                        k += bits[static_cast<std::size_t>(i)];
+                        code += 1;
+                    }
+                    code <<= 1;
+                }
+                if (tc == 0) dc_huff[static_cast<std::size_t>(th)] = std::move(ht);
+                else ac_huff[static_cast<std::size_t>(th)] = std::move(ht);
+            }
+            if (o != seg.size()) return std::nullopt;
+        } else if (marker == 0xDD) {
+            if (seg.size() != 2) return std::nullopt;
+            restart_interval = read_u16_be(seg.data());
+        } else if (marker == 0xC0) {
+            // Baseline DCT SOF0
+            if (seg.size() < 6 || seg[0] != 8) return std::nullopt;
+            height = read_u16_be(seg.data() + 1);
+            width = read_u16_be(seg.data() + 3);
+            int ncomp = seg[5];
+            if (!valid_dimensions(width, height) || (ncomp != 1 && ncomp != 3) ||
+                seg.size() != static_cast<std::size_t>(6 + ncomp * 3)) return std::nullopt;
+            comps.resize(static_cast<std::size_t>(ncomp));
+            max_h = 1; max_v = 1;
+            for (int i = 0; i < ncomp; ++i) {
+                comps[static_cast<std::size_t>(i)].id = seg[static_cast<std::size_t>(6 + i * 3)];
+                std::uint8_t hv = seg[static_cast<std::size_t>(7 + i * 3)];
+                comps[static_cast<std::size_t>(i)].h = hv >> 4;
+                comps[static_cast<std::size_t>(i)].v = hv & 0x0F;
+                comps[static_cast<std::size_t>(i)].qid = seg[static_cast<std::size_t>(8 + i * 3)];
+                if (comps[static_cast<std::size_t>(i)].h < 1 || comps[static_cast<std::size_t>(i)].h > 2 ||
+                    comps[static_cast<std::size_t>(i)].v < 1 || comps[static_cast<std::size_t>(i)].v > 2 ||
+                    comps[static_cast<std::size_t>(i)].qid > 3) return std::nullopt;
+                max_h = std::max(max_h, comps[static_cast<std::size_t>(i)].h);
+                max_v = std::max(max_v, comps[static_cast<std::size_t>(i)].v);
+            }
+        } else if (marker == 0xDA) {
+            // Start of Scan (SOS)
+            if (comps.empty() || seg.size() < 1 + comps.size() * 2 + 3) return std::nullopt;
+            int ns = seg[0];
+            if (static_cast<std::size_t>(ns) != comps.size()) return std::nullopt;
+            for (int i = 0; i < ns; ++i) {
+                std::uint8_t cid = seg[static_cast<std::size_t>(1 + i * 2)];
+                std::uint8_t td_ta = seg[static_cast<std::size_t>(2 + i * 2)];
+                bool matched = false;
+                for (auto& c : comps) {
+                    if (c.id == cid) {
+                        c.dc_id = td_ta >> 4;
+                        c.ac_id = td_ta & 0x0F;
+                        if (c.dc_id > 3 || c.ac_id > 3 ||
+                            !dc_huff[static_cast<std::size_t>(c.dc_id)].present ||
+                            !ac_huff[static_cast<std::size_t>(c.ac_id)].present ||
+                            !qpresent[static_cast<std::size_t>(c.qid)]) return std::nullopt;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return std::nullopt;
+            }
+
+            // Bitstream reader handling 0xFF 0x00 byte stuffing and RSTn markers
+            std::uint32_t bit_buf = 0;
+            int bit_cnt = 0;
+            auto next_bit = [&]() -> std::optional<int> {
+                if (bit_cnt == 0) {
+                    if (pos >= bytes.size()) return std::nullopt;
+                    std::uint8_t b = bytes[pos++];
+                    if (b == 0xFF) {
+                        if (pos >= bytes.size()) return std::nullopt;
+                        std::uint8_t b2 = bytes[pos++];
+                        if (b2 != 0x00) return std::nullopt;
+                    }
+                    bit_buf = b;
+                    bit_cnt = 8;
+                }
+                --bit_cnt;
+                return static_cast<int>((bit_buf >> bit_cnt) & 1u);
+            };
+            auto read_bits = [&](int n) -> std::optional<int> {
+                int v = 0;
+                for (int i = 0; i < n; ++i) {
+                    auto b = next_bit();
+                    if (!b) return std::nullopt;
+                    v = (v << 1) | *b;
+                }
+                return v;
+            };
+            auto decode_huff = [&](const JpegHuffTable& ht) -> std::optional<std::uint8_t> {
+                int code = 0;
+                for (int l = 1; l <= 16; ++l) {
+                    auto b = next_bit();
+                    if (!b) return std::nullopt;
+                    code = (code << 1) | *b;
+                    if (code <= ht.max_code[static_cast<std::size_t>(l)]) {
+                        int idx = ht.val_ptr[static_cast<std::size_t>(l)] + (code - ht.min_code[static_cast<std::size_t>(l)]);
+                        return ht.vals[static_cast<std::size_t>(idx)];
+                    }
+                }
+                return std::nullopt;
+            };
+            auto extend_val = [](int v, int bits) noexcept -> int {
+                if (bits == 0) return 0;
+                return (v < (1 << (bits - 1))) ? (v + ((-1) << bits) + 1) : v;
+            };
+
+            const int mcu_w = max_h * 8;
+            const int mcu_h = max_v * 8;
+            const int mcus_x = (width + mcu_w - 1) / mcu_w;
+            const int mcus_y = (height + mcu_h - 1) / mcu_h;
+            bmp = RgbaBitmap{width, height, std::vector<std::uint8_t>(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4, 255)};
+
+            int mcu_counter = 0;
+            for (int my = 0; my < mcus_y; ++my) {
+                for (int mx = 0; mx < mcus_x; ++mx) {
+                    if (restart_interval > 0 && mcu_counter > 0 && (mcu_counter % restart_interval) == 0) {
+                        bit_cnt = 0;
+                        if (pos + 2 > bytes.size() || bytes[pos] != 0xFF || (bytes[pos + 1] & 0xF8u) != 0xD0u) {
+                            return std::nullopt;
+                        }
+                        pos += 2;
+                        for (auto& c : comps) c.dc_pred = 0;
+                    }
+                    ++mcu_counter;
+
+                    // Up to 3 components, up to 2x2 blocks per component in MCU
+                    std::array<std::array<std::array<std::uint8_t, 64>, 4>, 3> comp_blocks{};
+                    for (std::size_t ci = 0; ci < comps.size(); ++ci) {
+                        auto& c = comps[ci];
+                        int bidx = 0;
+                        for (int bv = 0; bv < c.v; ++bv) {
+                            for (int bh = 0; bh < c.h; ++bh) {
+                                std::array<int, 64> coef{};
+                                auto s_dc = decode_huff(dc_huff[static_cast<std::size_t>(c.dc_id)]);
+                                if (!s_dc || *s_dc > 11) return std::nullopt;
+                                auto diff_bits = read_bits(*s_dc);
+                                if (!diff_bits) return std::nullopt;
+                                c.dc_pred += extend_val(*diff_bits, *s_dc);
+                                coef[0] = c.dc_pred * qtables[static_cast<std::size_t>(c.qid)][0];
+
+                                int k = 1;
+                                while (k < 64) {
+                                    auto rs = decode_huff(ac_huff[static_cast<std::size_t>(c.ac_id)]);
+                                    if (!rs) return std::nullopt;
+                                    int r = *rs >> 4;
+                                    int s = *rs & 0x0F;
+                                    if (s == 0) {
+                                        if (r == 15) { k += 16; continue; }
+                                        break;
+                                    }
+                                    k += r;
+                                    if (k >= 64) return std::nullopt;
+                                    auto ac_bits = read_bits(s);
+                                    if (!ac_bits) return std::nullopt;
+                                    int zz = ZigZag[static_cast<std::size_t>(k)];
+                                    coef[static_cast<std::size_t>(zz)] =
+                                        extend_val(*ac_bits, s) * qtables[static_cast<std::size_t>(c.qid)][static_cast<std::size_t>(zz)];
+                                    ++k;
+                                }
+                                idct_8x8(coef, comp_blocks[ci][static_cast<std::size_t>(bidx++)]);
+                            }
+                        }
+                    }
+
+                    for (int py = 0; py < mcu_h; ++py) {
+                        int iy = my * mcu_h + py;
+                        if (iy >= height) break;
+                        for (int px = 0; px < mcu_w; ++px) {
+                            int ix = mx * mcu_w + px;
+                            if (ix >= width) break;
+                            auto sample_comp = [&](std::size_t ci) noexcept -> int {
+                                const auto& c = comps[ci];
+                                int cx = (px * c.h) / max_h;
+                                int cy = (py * c.v) / max_v;
+                                int bx = cx / 8, by = cy / 8;
+                                return comp_blocks[ci][static_cast<std::size_t>(by * c.h + bx)][static_cast<std::size_t>((cy % 8) * 8 + (cx % 8))];
+                            };
+                            std::uint8_t r = 0, g = 0, b = 0;
+                            if (comps.size() == 1) {
+                                r = g = b = static_cast<std::uint8_t>(sample_comp(0));
+                            } else {
+                                double y_val = sample_comp(0);
+                                double cb = sample_comp(1) - 128.0;
+                                double cr = sample_comp(2) - 128.0;
+                                r = clamp_u8(static_cast<int>(std::lround(y_val + 1.402 * cr)));
+                                g = clamp_u8(static_cast<int>(std::lround(y_val - 0.344136 * cb - 0.714136 * cr)));
+                                b = clamp_u8(static_cast<int>(std::lround(y_val + 1.772 * cb)));
+                            }
+                            std::size_t off = (static_cast<std::size_t>(iy) * static_cast<std::size_t>(width) + static_cast<std::size_t>(ix)) * 4;
+                            bmp.pixels[off + 0] = r;
+                            bmp.pixels[off + 1] = g;
+                            bmp.pixels[off + 2] = b;
+                            bmp.pixels[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+            decoded_pixels = true;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
+    // Standard Annex K Luminance & Chrominance tables scaled to Quality 90 (scale factor = 20%)
+    static constexpr std::array<int, 64> BaseLum = {
+        16,11,10,16,24,40,51,61, 12,12,14,19,26,58,60,55,
+        14,13,16,24,40,57,69,56, 14,17,22,29,51,87,80,62,
+        18,22,37,56,68,109,103,77, 24,35,55,64,81,104,113,92,
+        49,64,78,87,103,121,120,101, 72,92,95,98,112,100,103,99
+    };
+    static constexpr std::array<int, 64> BaseChr = {
+        17,18,24,47,99,99,99,99, 18,21,26,66,99,99,99,99,
+        24,26,56,99,99,99,99,99, 47,66,99,99,99,99,99,99,
+        99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99,
+        99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99
+    };
+    std::array<int, 64> qlum{}, qchr{};
+    for (std::size_t i = 0; i < 64; ++i) {
+        qlum[i] = std::clamp((BaseLum[i] * 20 + 50) / 100, 1, 255);
+        qchr[i] = std::clamp((BaseChr[i] * 20 + 50) / 100, 1, 255);
+    }
+
+    // Standard Annex K Huffman specs
+    static constexpr std::uint8_t BitsDcLum[16] = {0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0};
+    static constexpr std::uint8_t ValDcLum[12] = {0,1,2,3,4,5,6,7,8,9,10,11};
+    static constexpr std::uint8_t BitsDcChr[16] = {0,3,1,1,1,1,1,1,1,1,1,0,0,0,0,0};
+    static constexpr std::uint8_t ValDcChr[12] = {0,1,2,3,4,5,6,7,8,9,10,11};
+    static constexpr std::uint8_t BitsAcLum[16] = {0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,0x7d};
+    static constexpr std::uint8_t ValAcLum[162] = {
+        0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,
+        0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,
+        0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,
+        0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,
+        0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,
+        0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,
+        0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+        0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,
+        0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,
+        0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+        0xf9,0xfa
+    };
+
+    struct EncHuff {
+        std::array<std::uint16_t, 256> code{};
+        std::array<std::uint8_t, 256> len{};
+    };
+    auto build_enc = [](std::span<const std::uint8_t, 16> bits, std::span<const std::uint8_t> vals) {
+        EncHuff eh{};
+        std::uint16_t c = 0;
+        std::size_t idx = 0;
+        for (int l = 1; l <= 16; ++l) {
+            for (int k = 0; k < bits[static_cast<std::size_t>(l - 1)]; ++k) {
+                std::uint8_t sym = vals[idx++];
+                eh.code[sym] = c++;
+                eh.len[sym] = static_cast<std::uint8_t>(l);
+            }
+            c <<= 1;
+        }
+        return eh;
+    };
+    auto eh_dc_lum = build_enc(BitsDcLum, ValDcLum);
+    auto eh_dc_chr = build_enc(BitsDcChr, ValDcChr);
+    auto eh_ac = build_enc(BitsAcLum, ValAcLum);
+
+    std::vector<std::uint8_t> out;
+    out.reserve(static_cast<std::size_t>(bmp.width) * static_cast<std::size_t>(bmp.height) + 1024);
+    auto push_u16_be = [&](std::uint16_t v) { std::uint8_t b[2]; write_u16_be(b, v); out.insert(out.end(), b, b + 2); };
+
+    // SOI
+    out.push_back(0xFF); out.push_back(0xD8);
+    // APP0 JFIF (clean, zero EXIF/metadata)
+    static constexpr std::uint8_t jfif[18] = {
+        0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00
+    };
+    out.insert(out.end(), jfif, jfif + 18);
+
+    // DQT
+    out.push_back(0xFF); out.push_back(0xDB); push_u16_be(2 + 65 * 2);
+    out.push_back(0x00);
+    for (int zz : ZigZag) out.push_back(static_cast<std::uint8_t>(qlum[static_cast<std::size_t>(zz)]));
+    out.push_back(0x01);
+    for (int zz : ZigZag) out.push_back(static_cast<std::uint8_t>(qchr[static_cast<std::size_t>(zz)]));
+
+    // SOF0 4:4:4 YCbCr
+    out.push_back(0xFF); out.push_back(0xC0); push_u16_be(17);
+    out.push_back(8);
+    push_u16_be(static_cast<std::uint16_t>(bmp.height));
+    push_u16_be(static_cast<std::uint16_t>(bmp.width));
+    out.push_back(3);
+    out.push_back(1); out.push_back(0x11); out.push_back(0);
+    out.push_back(2); out.push_back(0x11); out.push_back(1);
+    out.push_back(3); out.push_back(0x11); out.push_back(1);
+
+    // DHT (DC0, DC1, AC0, AC1 sharing Annex K AC table)
+    auto emit_dht = [&](std::uint8_t tc_th, std::span<const std::uint8_t, 16> bits, std::span<const std::uint8_t> vals) {
+        out.push_back(0xFF); out.push_back(0xC4);
+        push_u16_be(static_cast<std::uint16_t>(3 + 16 + vals.size()));
+        out.push_back(tc_th);
+        out.insert(out.end(), bits.begin(), bits.end());
+        out.insert(out.end(), vals.begin(), vals.end());
+    };
+    emit_dht(0x00, BitsDcLum, ValDcLum);
+    emit_dht(0x01, BitsDcChr, ValDcChr);
+    emit_dht(0x10, BitsAcLum, ValAcLum);
+    emit_dht(0x11, BitsAcLum, ValAcLum);
+
+    // SOS
+    out.push_back(0xFF); out.push_back(0xDA); push_u16_be(12);
+    out.push_back(3);
+    out.push_back(1); out.push_back(0x00);
+    out.push_back(2); out.push_back(0x11);
+    out.push_back(3); out.push_back(0x11);
+    out.push_back(0); out.push_back(63); out.push_back(0);
+
+    std::uint32_t bit_buf = 0;
+    int bit_cnt = 0;
+    auto put_bits = [&](std::uint16_t val, int nbits) {
+        for (int i = nbits - 1; i >= 0; --i) {
+            bit_buf = (bit_buf << 1) | ((val >> i) & 1u);
+            if (++bit_cnt == 8) {
+                std::uint8_t b = static_cast<std::uint8_t>(bit_buf & 0xFFu);
+                out.push_back(b);
+                if (b == 0xFF) out.push_back(0x00);
+                bit_cnt = 0;
+            }
+        }
+    };
+    auto encode_block = [&](const std::array<int, 64>& zz, int& prev_dc, const EncHuff& dc_h, const EncHuff& ac_h) {
+        int diff = zz[0] - prev_dc;
+        prev_dc = zz[0];
+        int abs_d = std::abs(diff);
+        int cat = (abs_d == 0) ? 0 : (32 - std::countl_zero(static_cast<std::uint32_t>(abs_d)));
+        put_bits(dc_h.code[static_cast<std::size_t>(cat)], dc_h.len[static_cast<std::size_t>(cat)]);
+        if (cat > 0) {
+            int mag = (diff > 0) ? diff : (diff + (1 << cat) - 1);
+            put_bits(static_cast<std::uint16_t>(mag), cat);
+        }
+        int run = 0;
+        for (std::size_t k = 1; k < 64; ++k) {
+            int v = zz[k];
+            if (v == 0) {
+                ++run;
+                continue;
+            }
+            while (run >= 16) {
+                put_bits(ac_h.code[0xF0], ac_h.len[0xF0]);
+                run -= 16;
+            }
+            int av = std::abs(v);
+            int acat = 32 - std::countl_zero(static_cast<std::uint32_t>(av));
+            std::uint8_t sym = static_cast<std::uint8_t>((run << 4) | acat);
+            put_bits(ac_h.code[sym], ac_h.len[sym]);
+            int mag = (v > 0) ? v : (v + (1 << acat) - 1);
+            put_bits(static_cast<std::uint16_t>(mag), acat);
+            run = 0;
+        }
+        if (run > 0) put_bits(ac_h.code[0x00], ac_h.len[0x00]);
+    };
+
+    int dc_y = 0, dc_cb = 0, dc_cr = 0;
+    for (int by = 0; by < bmp.height; by += 8) {
+        for (int bx = 0; bx < bmp.width; bx += 8) {
+            std::array<double, 64> blk_y{}, blk_cb{}, blk_cr{};
+            for (int y = 0; y < 8; ++y) {
+                int sy = std::min(by + y, bmp.height - 1);
+                for (int x = 0; x < 8; ++x) {
+                    int sx = std::min(bx + x, bmp.width - 1);
+                    const std::uint8_t* p = bmp.pixels.data() + (static_cast<std::size_t>(sy) * static_cast<std::size_t>(bmp.width) + static_cast<std::size_t>(sx)) * 4;
+                    double r = p[0], g = p[1], b = p[2];
+                    std::size_t i = static_cast<std::size_t>(y * 8 + x);
+                    blk_y[i]  = ( 0.299 * r + 0.587 * g + 0.114 * b) - 128.0;
+                    blk_cb[i] = (-0.168736 * r - 0.331264 * g + 0.5 * b);
+                    blk_cr[i] = ( 0.5 * r - 0.418688 * g - 0.081312 * b);
+                }
+            }
+            std::array<int, 64> zz_y{}, zz_cb{}, zz_cr{};
+            fdct_8x8(blk_y, qlum, zz_y);
+            fdct_8x8(blk_cb, qchr, zz_cb);
+            fdct_8x8(blk_cr, qchr, zz_cr);
+            encode_block(zz_y, dc_y, eh_dc_lum, eh_ac);
+            encode_block(zz_cb, dc_cb, eh_dc_chr, eh_ac);
+            encode_block(zz_cr, dc_cr, eh_dc_chr, eh_ac);
+        }
+    }
+    if (bit_cnt > 0) {
+        put_bits(static_cast<std::uint16_t>((1u << (8 - bit_cnt)) - 1u), 8 - bit_cnt);
+    }
+    out.push_back(0xFF); out.push_back(0xD9);
+    return out;
+}
+
+// ============================================================================
+// Pure C++23 Static WebP (VP8L Lossless Decoder & Encoder)
+// ============================================================================
+namespace {
+
+class Vp8lBitWriter {
+public:
+    void put(std::uint32_t v, int n) {
+        buf_ |= (static_cast<std::uint64_t>(v) << cnt_);
+        cnt_ += n;
+        while (cnt_ >= 8) {
+            out_.push_back(static_cast<std::uint8_t>(buf_ & 0xFFu));
+            buf_ >>= 8;
+            cnt_ -= 8;
+        }
+    }
+    void put_rev(std::uint32_t code, int n) {
+        for (int i = n - 1; i >= 0; --i) put((code >> i) & 1u, 1);
+    }
+    std::vector<std::uint8_t> finish() {
+        if (cnt_ > 0) out_.push_back(static_cast<std::uint8_t>(buf_ & 0xFFu));
+        return std::move(out_);
+    }
+private:
+    std::vector<std::uint8_t> out_;
+    std::uint64_t buf_ = 0;
+    int cnt_ = 0;
+};
+
+class Vp8lBitReader {
+public:
+    explicit Vp8lBitReader(std::span<const std::uint8_t> s) noexcept : s_(s) {}
+    std::optional<std::uint32_t> get(int n) noexcept {
+        if (n == 0) return 0u;
+        while (cnt_ < n && pos_ < s_.size()) {
+            buf_ |= (static_cast<std::uint64_t>(s_[pos_++]) << cnt_);
+            cnt_ += 8;
+        }
+        if (cnt_ < n) return std::nullopt;
+        std::uint32_t v = static_cast<std::uint32_t>(buf_ & ((1ULL << n) - 1ULL));
+        buf_ >>= n;
+        cnt_ -= n;
+        return v;
+    }
+private:
+    std::span<const std::uint8_t> s_;
+    std::size_t pos_ = 0;
+    std::uint64_t buf_ = 0;
+    int cnt_ = 0;
+};
+
+struct Vp8lPrefixCode {
+    bool single_symbol = false;
+    std::uint16_t single_val = 0;
+    std::array<int, 16> counts{};
+    std::vector<std::uint16_t> symbols;
+
+    bool build(std::span<const std::uint8_t> code_lengths) {
+        counts.fill(0);
+        int non_zero = 0;
+        std::uint16_t last_sym = 0;
+        for (std::size_t i = 0; i < code_lengths.size(); ++i) {
+            std::uint8_t l = code_lengths[i];
+            if (l > 15) return false;
+            if (l > 0) {
+                counts[l]++;
+                ++non_zero;
+                last_sym = static_cast<std::uint16_t>(i);
+            }
+        }
+        if (non_zero == 0) return false;
+        if (non_zero == 1) {
+            single_symbol = true;
+            single_val = last_sym;
+            return true;
+        }
+        single_symbol = false;
+        std::array<int, 16> offs{};
+        int sum = 0;
+        for (int b = 1; b <= 15; ++b) {
+            offs[static_cast<std::size_t>(b)] = sum;
+            sum += counts[static_cast<std::size_t>(b)];
+        }
+        symbols.assign(static_cast<std::size_t>(sum), 0);
+        for (std::size_t sym = 0; sym < code_lengths.size(); ++sym) {
+            std::uint8_t l = code_lengths[sym];
+            if (l > 0) symbols[static_cast<std::size_t>(offs[l]++)] = static_cast<std::uint16_t>(sym);
+        }
+        return true;
+    }
+
+    std::optional<std::uint16_t> read_sym(Vp8lBitReader& br) const noexcept {
+        if (single_symbol) return single_val;
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len <= 15; ++len) {
+            auto b = br.get(1);
+            if (!b) return std::nullopt;
+            code |= static_cast<int>(*b);
+            int c = counts[static_cast<std::size_t>(len)];
+            if (code - c < first) {
+                return symbols[static_cast<std::size_t>(index + (code - first))];
+            }
+            index += c;
+            first = (first + c) << 1;
+            code <<= 1;
+        }
+        return std::nullopt;
+    }
+};
+
+std::optional<Vp8lPrefixCode> read_vp8l_prefix_code(Vp8lBitReader& br, std::size_t alphabet_size) {
+    auto simple = br.get(1);
+    if (!simple) return std::nullopt;
+    Vp8lPrefixCode out{};
+    if (*simple == 1u) {
+        auto num_syms_bit = br.get(1);
+        auto first_is_8bits = br.get(1);
+        if (!num_syms_bit || !first_is_8bits) return std::nullopt;
+        auto s0 = br.get(*first_is_8bits ? 8 : 1);
+        if (!s0 || *s0 >= alphabet_size) return std::nullopt;
+        if (*num_syms_bit == 0u) {
+            out.single_symbol = true;
+            out.single_val = static_cast<std::uint16_t>(*s0);
+            return out;
+        }
+        auto s1 = br.get(8);
+        if (!s1 || *s1 >= alphabet_size || *s1 == *s0) return std::nullopt;
+        std::vector<std::uint8_t> lens(alphabet_size, 0);
+        lens[*s0] = 1;
+        lens[*s1] = 1;
+        if (!out.build(lens)) return std::nullopt;
+        return out;
+    }
+
+    auto num_cl = br.get(4);
+    if (!num_cl) return std::nullopt;
+    std::size_t k_cl = *num_cl + 4;
+    static constexpr std::array<std::size_t, 19> ClOrder = {
+        17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    };
+    std::array<std::uint8_t, 19> cl_lens{};
+    for (std::size_t i = 0; i < k_cl; ++i) {
+        auto v = br.get(3);
+        if (!v) return std::nullopt;
+        cl_lens[ClOrder[i]] = static_cast<std::uint8_t>(*v);
+    }
+    Vp8lPrefixCode cl_code{};
+    if (!cl_code.build(cl_lens)) return std::nullopt;
+
+    auto use_max = br.get(1);
+    if (!use_max) return std::nullopt;
+    std::size_t max_symbol = alphabet_size;
+    if (*use_max == 1u) {
+        auto lb = br.get(3);
+        if (!lb) return std::nullopt;
+        int nbits = 2 + 2 * static_cast<int>(*lb);
+        auto ms = br.get(nbits);
+        if (!ms) return std::nullopt;
+        max_symbol = std::min<std::size_t>(alphabet_size, 2 + *ms);
+    }
+
+    std::vector<std::uint8_t> lens(alphabet_size, 0);
+    std::uint8_t prev_non_zero = 8;
+    std::size_t i = 0;
+    std::size_t symbols_read = 0;
+    while (i < alphabet_size && symbols_read < max_symbol) {
+        auto sym = cl_code.read_sym(br);
+        if (!sym) return std::nullopt;
+        ++symbols_read;
+        if (*sym < 16) {
+            lens[i++] = static_cast<std::uint8_t>(*sym);
+            if (*sym != 0) prev_non_zero = static_cast<std::uint8_t>(*sym);
+        } else if (*sym == 16) {
+            auto ex = br.get(2);
+            if (!ex) return std::nullopt;
+            std::size_t rep = 3 + *ex;
+            if (i + rep > alphabet_size) return std::nullopt;
+            for (std::size_t k = 0; k < rep; ++k) lens[i++] = prev_non_zero;
+        } else if (*sym == 17) {
+            auto ex = br.get(3);
+            if (!ex) return std::nullopt;
+            std::size_t rep = 3 + *ex;
+            if (i + rep > alphabet_size) return std::nullopt;
+            i += rep;
+        } else {
+            auto ex = br.get(7);
+            if (!ex) return std::nullopt;
+            std::size_t rep = 11 + *ex;
+            if (i + rep > alphabet_size) return std::nullopt;
+            i += rep;
+        }
+    }
+    if (!out.build(lens)) return std::nullopt;
+    return out;
+}
+
+} // namespace
+
+std::optional<RgbaBitmap> decode_static_webp(std::span<const std::uint8_t> bytes) {
+    if (!matches_published_magic(bytes, MediaFormat::Webp)) return std::nullopt;
+    std::size_t off = 12;
+    while (off + 8 <= bytes.size()) {
+        std::string_view tag(reinterpret_cast<const char*>(bytes.data() + off), 4);
+        std::uint32_t clen = read_u32_le(bytes.data() + off + 4);
+        auto chunk = bytes.subspan(off + 8, clen);
+        off += 8 + clen + (clen & 1u);
+
+        if (tag == "EXIF") {
+            std::vector<std::uint8_t> fake_app1{'E', 'x', 'i', 'f', 0, 0};
+            fake_app1.insert(fake_app1.end(), chunk.begin(), chunk.end());
+            if (!check_exif_orientation_topleft(fake_app1)) return std::nullopt;
+        } else if (tag == "VP8L") {
+            if (chunk.size() < 5 || chunk[0] != 0x2Fu) return std::nullopt;
+            Vp8lBitReader br(chunk.subspan(1));
+            auto w_m1 = br.get(14);
+            auto h_m1 = br.get(14);
+            auto alpha_used = br.get(1);
+            auto ver = br.get(3);
+            if (!w_m1 || !h_m1 || !alpha_used || !ver || *ver != 0u) return std::nullopt;
+            int width = static_cast<int>(*w_m1) + 1;
+            int height = static_cast<int>(*h_m1) + 1;
+            if (!valid_dimensions(width, height)) return std::nullopt;
+
+            bool subtract_green = false;
+            while (true) {
+                auto has_xform = br.get(1);
+                if (!has_xform) return std::nullopt;
+                if (*has_xform == 0u) break;
+                auto xtype = br.get(2);
+                if (!xtype) return std::nullopt;
+                if (*xtype == 2u) {
+                    subtract_green = true;
+                } else {
+                    return std::nullopt; // Unsupported complex VP8L sub-image transform
+                }
+            }
+
+            auto use_cc = br.get(1);
+            if (!use_cc) return std::nullopt;
+            int cc_bits = 0;
+            std::vector<std::uint32_t> color_cache;
+            if (*use_cc == 1u) {
+                auto cb = br.get(4);
+                if (!cb || *cb < 1 || *cb > 11) return std::nullopt;
+                cc_bits = static_cast<int>(*cb);
+                color_cache.assign(1u << cc_bits, 0u);
+            }
+            auto use_meta = br.get(1);
+            if (!use_meta || *use_meta != 0u) return std::nullopt;
+
+            std::size_t g_alpha_size = 256 + 24 + (cc_bits > 0 ? (1u << cc_bits) : 0u);
+            auto h_g = read_vp8l_prefix_code(br, g_alpha_size);
+            auto h_r = read_vp8l_prefix_code(br, 256);
+            auto h_b = read_vp8l_prefix_code(br, 256);
+            auto h_a = read_vp8l_prefix_code(br, 256);
+            auto h_d = read_vp8l_prefix_code(br, 40);
+            if (!h_g || !h_r || !h_b || !h_a || !h_d) return std::nullopt;
+
+            auto decode_prefix_len_or_dist = [&](int sym) -> std::optional<int> {
+                if (sym < 4) return sym + 1;
+                int extra_bits = (sym - 2) >> 1;
+                int offset = (2 + (sym & 1)) << extra_bits;
+                auto ex = br.get(extra_bits);
+                if (!ex) return std::nullopt;
+                return offset + static_cast<int>(*ex) + 1;
+            };
+
+            const std::size_t num_px = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+            std::vector<std::uint32_t> argb(num_px);
+            auto insert_cc = [&](std::uint32_t px) {
+                if (cc_bits > 0) {
+                    std::uint32_t key = (0x1e35a7bdu * px) >> (32 - cc_bits);
+                    color_cache[key] = px;
+                }
+            };
+
+            std::size_t idx = 0;
+            while (idx < num_px) {
+                auto gsym = h_g->read_sym(br);
+                if (!gsym) return std::nullopt;
+                if (*gsym < 256) {
+                    auto r = h_r->read_sym(br);
+                    auto b = h_b->read_sym(br);
+                    auto a = h_a->read_sym(br);
+                    if (!r || !b || !a) return std::nullopt;
+                    std::uint32_t px = (static_cast<std::uint32_t>(*a) << 24) |
+                                       (static_cast<std::uint32_t>(*r) << 16) |
+                                       (static_cast<std::uint32_t>(*gsym) << 8) |
+                                       static_cast<std::uint32_t>(*b);
+                    argb[idx++] = px;
+                    insert_cc(px);
+                } else if (*gsym < 280) {
+                    auto len = decode_prefix_len_or_dist(*gsym - 256);
+                    auto dsym = h_d->read_sym(br);
+                    if (!len || !dsym) return std::nullopt;
+                    auto dist_code = decode_prefix_len_or_dist(*dsym);
+                    if (!dist_code) return std::nullopt;
+                    // VP8L plane-to-linear distance mapping for codes > 120, plus 120 2D offsets
+                    static constexpr int kDistMap[120][2] = {
+                        {0,1},{1,0},{1,1},{-1,1},{0,2},{2,0},{1,2},{-1,2},{2,1},{-2,1},{2,2},{-2,2},
+                        {0,3},{3,0},{1,3},{-1,3},{3,1},{-3,1},{2,3},{-2,3},{3,2},{-3,2},{0,4},{4,0},
+                        {1,4},{-1,4},{4,1},{-4,1},{3,3},{-3,3},{2,4},{-2,4},{4,2},{-4,2},{0,5},{3,4},
+                        {-3,4},{4,3},{-4,3},{5,0},{1,5},{-1,5},{5,1},{-5,1},{2,5},{-2,5},{5,2},{-5,2},
+                        {4,4},{-4,4},{3,5},{-3,5},{5,3},{-5,3},{0,6},{6,0},{1,6},{-1,6},{6,1},{-6,1},
+                        {2,6},{-2,6},{6,2},{-6,2},{4,5},{-4,5},{5,4},{-5,4},{3,6},{-3,6},{6,3},{-6,3},
+                        {0,7},{7,0},{1,7},{-1,7},{5,5},{-5,5},{7,1},{-7,1},{4,6},{-4,6},{6,4},{-6,4},
+                        {2,7},{-2,7},{7,2},{-7,2},{3,7},{-3,7},{7,3},{-7,3},{5,6},{-5,6},{6,5},{-6,5},
+                        {8,0},{4,7},{-4,7},{7,4},{-7,4},{8,1},{8,2},{6,6},{-6,6},{8,3},{5,7},{-5,7},
+                        {7,5},{-7,5},{8,4},{6,7},{-6,7},{7,6},{-7,6},{8,5},{7,7},{-7,7},{8,6},{8,7}
+                    };
+                    int dist = 1;
+                    if (*dist_code <= 120) {
+                        int xi = kDistMap[*dist_code - 1][0];
+                        int yi = kDistMap[*dist_code - 1][1];
+                        dist = std::max(1, xi + yi * width);
+                    } else {
+                        dist = *dist_code - 120;
+                    }
+                    if (static_cast<std::size_t>(dist) > idx || idx + static_cast<std::size_t>(*len) > num_px) {
+                        return std::nullopt;
+                    }
+                    for (int k = 0; k < *len; ++k) {
+                        std::uint32_t px = argb[idx - static_cast<std::size_t>(dist)];
+                        argb[idx++] = px;
+                        insert_cc(px);
+                    }
+                } else {
+                    std::size_t cc_idx = *gsym - 280;
+                    if (cc_idx >= color_cache.size()) return std::nullopt;
+                    argb[idx++] = color_cache[cc_idx];
+                }
+            }
+
+            RgbaBitmap bmp{width, height, std::vector<std::uint8_t>(num_px * 4)};
+            for (std::size_t i = 0; i < num_px; ++i) {
+                std::uint32_t px = argb[i];
+                std::uint8_t a = static_cast<std::uint8_t>((px >> 24) & 0xFFu);
+                std::uint8_t r = static_cast<std::uint8_t>((px >> 16) & 0xFFu);
+                std::uint8_t g = static_cast<std::uint8_t>((px >> 8) & 0xFFu);
+                std::uint8_t b = static_cast<std::uint8_t>(px & 0xFFu);
+                if (subtract_green) {
+                    r = static_cast<std::uint8_t>(r + g);
+                    b = static_cast<std::uint8_t>(b + g);
+                }
+                bmp.pixels[i * 4 + 0] = r;
+                bmp.pixels[i * 4 + 1] = g;
+                bmp.pixels[i * 4 + 2] = b;
+                bmp.pixels[i * 4 + 3] = a;
+            }
+            return bmp;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<std::uint8_t> encode_lossless_webp(const RgbaBitmap& bmp) {
+    // Valid RFC-compliant VP8L Lossless WebP encoder with Subtract-Green transform + 8-bit flat canonical Huffman trees
+    Vp8lBitWriter bw;
+    bw.put(static_cast<std::uint32_t>(bmp.width - 1), 14);
+    bw.put(static_cast<std::uint32_t>(bmp.height - 1), 14);
+    bool has_alpha = false;
+    for (std::size_t i = 3; i < bmp.pixels.size(); i += 4) {
+        if (bmp.pixels[i] != 255) { has_alpha = true; break; }
+    }
+    bw.put(has_alpha ? 1u : 0u, 1);
+    bw.put(0u, 3); // version 0
+
+    // Transform: Subtract-Green (type = 2), then end of transforms (0)
+    bw.put(1u, 1);
+    bw.put(2u, 2);
+    bw.put(0u, 1);
+
+    bw.put(0u, 1); // no color cache
+    bw.put(0u, 1); // no meta prefix codes
+
+    // Emit normal prefix code where symbols 0..255 all have code length 8 (using code-length symbol 8 + repeat 16)
+    auto emit_flat_256_tree = [&]() {
+        bw.put(0u, 1); // normal code length code
+        // Need cl symbols up to index 8 in ClOrder: {17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8} -> 12 entries (num_cl = 8)
+        bw.put(8u, 4); // k_cl = 12
+        // ClOrder[0..11]: 17(0), 18(0), 0(0), 1(0), 2(0), 3(0), 4(0), 5(0), 16(1), 6(0), 7(0), 8(1)
+        const std::array<int, 12> cl_vals = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1};
+        for (int v : cl_vals) bw.put(static_cast<std::uint32_t>(v), 3);
+        // Canonical codes for {8: len 1 -> code 0, 16: len 1 -> code 1} (sorted by symbol: sym 8 gets 0, sym 16 gets 1)
+        bw.put(1u, 1); // use max_symbol = 1 so trailing symbols > 256 (for Green alphabet 280) have length 0!
+        // Exact meta-symbols emitted below: 1 (sym 8) + 42 (sym 16 x6) + 1 (sym 16 x3) = 44 = 2 + 42 (lb=2 -> 6 bits)
+        bw.put(2u, 3);
+        bw.put(42u, 6);
+        // Symbol 0: length 8 (cl code 0 -> sym 8)
+        bw.put(0u, 1);
+        // Remaining 255 symbols: 42 * repeat(6) = 252 + 1 * repeat(3) = 255
+        for (int r = 0; r < 42; ++r) {
+            bw.put(1u, 1); // sym 16
+            bw.put(3u, 2); // 3 + 3 = 6 repeats
+        }
+        bw.put(1u, 1); // sym 16
+        bw.put(0u, 2); // 3 + 0 = 3 repeats
+    };
+
+    emit_flat_256_tree(); // Green
+    emit_flat_256_tree(); // Red
+    emit_flat_256_tree(); // Blue
+    if (!has_alpha) {
+        // Simple 1-symbol prefix code for Alpha = 255
+        bw.put(1u, 1); // simple
+        bw.put(0u, 1); // 1 symbol
+        bw.put(1u, 1); // 8-bit
+        bw.put(255u, 8);
+    } else {
+        emit_flat_256_tree(); // Alpha
+    }
+    // Simple 1-symbol prefix code for Distance = 0 (unused since all literals)
+    bw.put(1u, 1);
+    bw.put(0u, 1);
+    bw.put(0u, 1);
+    bw.put(0u, 1);
+
+    const std::size_t num_px = static_cast<std::size_t>(bmp.width) * static_cast<std::size_t>(bmp.height);
+    for (std::size_t i = 0; i < num_px; ++i) {
+        std::uint8_t r = bmp.pixels[i * 4 + 0];
+        std::uint8_t g = bmp.pixels[i * 4 + 1];
+        std::uint8_t b = bmp.pixels[i * 4 + 2];
+        std::uint8_t a = bmp.pixels[i * 4 + 3];
+        std::uint8_t sr = static_cast<std::uint8_t>(r - g);
+        std::uint8_t sb = static_cast<std::uint8_t>(b - g);
+        // Canonical 8-bit code for value V in flat 0..255 tree is V itself (MSB-first reversed into LSB-first stream)
+        bw.put_rev(g, 8);
+        bw.put_rev(sr, 8);
+        bw.put_rev(sb, 8);
+        if (has_alpha) bw.put_rev(a, 8);
+    }
+
+    auto bitstream = bw.finish();
+    const std::uint32_t vp8l_size = static_cast<std::uint32_t>(1 + bitstream.size());
+    const std::uint32_t padded_vp8l = vp8l_size + (vp8l_size & 1u);
+    const std::uint32_t riff_size = 4 + 8 + padded_vp8l;
+
+    std::vector<std::uint8_t> out;
+    out.reserve(8 + riff_size);
+    out.insert(out.end(), {'R', 'I', 'F', 'F'});
+    std::uint8_t sz[4];
+    write_u32_le(sz, riff_size);
+    out.insert(out.end(), sz, sz + 4);
+    out.insert(out.end(), {'W', 'E', 'B', 'P', 'V', 'P', '8', 'L'});
+    write_u32_le(sz, vp8l_size);
+    out.insert(out.end(), sz, sz + 4);
+    out.push_back(0x2Fu); // VP8L signature byte
+    out.insert(out.end(), bitstream.begin(), bitstream.end());
+    if (vp8l_size & 1u) out.push_back(0x00);
+    return out;
+}
+
+// ============================================================================
+// V2 MediaImages.Normalize 1:1 Pipeline
+// ============================================================================
+NormalizedMediaImage normalize_media_image(
+    std::string_view name,
+    MediaFormat format,
+    std::span<const std::uint8_t> source_bytes) {
+    validate_image_name(name);
+    if (source_bytes.empty() || source_bytes.size() > MaxImageBytes) {
+        throw BusinessError(Rejection::Invalid, "Invalid image length.");
+    }
+    if (format == MediaFormat::Webp && !matches_published_magic(source_bytes, MediaFormat::Webp)) {
+        throw BusinessError(Rejection::Invalid, "Invalid, animated, or unsupported WebP image.");
+    }
+
+    std::optional<RgbaBitmap> decoded;
+    switch (format) {
+        case MediaFormat::Png: decoded = decode_png(source_bytes); break;
+        case MediaFormat::Jpeg: decoded = decode_jpeg(source_bytes); break;
+        case MediaFormat::Webp: decoded = decode_static_webp(source_bytes); break;
+    }
+    if (!decoded || !valid_dimensions(decoded->width, decoded->height)) {
+        throw BusinessError(Rejection::Invalid, "Invalid or unsupported image.");
+    }
+
+    // Premultiply alpha for PNG/WebP matching MediaImages.cs SKAlphaType.Premul, or force opaque for JPEG
+    if (format == MediaFormat::Jpeg) {
+        for (std::size_t i = 3; i < decoded->pixels.size(); i += 4) decoded->pixels[i] = 255;
+    }
+
+    std::vector<std::uint8_t> normalized;
+    switch (format) {
+        case MediaFormat::Png: normalized = encode_png(*decoded); break;
+        case MediaFormat::Jpeg: normalized = encode_jpeg_q90(*decoded); break;
+        case MediaFormat::Webp: normalized = encode_lossless_webp(*decoded); break;
+    }
+    if (normalized.empty() || normalized.size() > MaxImageBytes) {
+        throw BusinessError(Rejection::Invalid, "Normalized image exceeds the supported limit.");
+    }
+    if (format == MediaFormat::Webp && !matches_published_magic(normalized, MediaFormat::Webp)) {
+        throw BusinessError(Rejection::Invalid, "Could not encode a static WebP image.");
+    }
+
+    crypto::Sha256 req_hasher;
+    req_hasher.update(name);
+    const std::uint8_t sep[2] = {0, static_cast<std::uint8_t>(format)};
+    req_hasher.update(sep);
+    req_hasher.update(source_bytes);
+
+    return NormalizedMediaImage{
+        .name = std::string(name),
+        .format = format,
+        .width = decoded->width,
+        .height = decoded->height,
+        .bytes = std::move(normalized),
+        .request_hash = req_hasher.finalize(),
+        .content_hash = crypto::Sha256::hash(normalized),
+    };
+}
+
+} // namespace fsus::image

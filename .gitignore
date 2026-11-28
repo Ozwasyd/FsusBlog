@@ -1,0 +1,18 @@
+# Build outputs & precompiled C++23 module artifacts
+/build/
+
+# macOS & editor files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local runtime state & secrets
+.env
+.env.*
+/data-local/

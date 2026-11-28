@@ -1,0 +1,193 @@
+export module fsus.crypto;
+
+import std;
+import fsus.types;
+
+export namespace fsus::crypto {
+
+// Constant-time comparison & CSPRNG
+[[nodiscard]] bool fixed_time_equals(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b) noexcept;
+[[nodiscard]] std::vector<std::uint8_t> random_bytes(std::size_t count);
+void fill_random(std::span<std::uint8_t> out);
+
+// Cryptographic Hashes (Pure C++23)
+class Sha256 {
+public:
+    Sha256() noexcept { reset(); }
+    void reset() noexcept;
+    void update(std::span<const std::uint8_t> data) noexcept;
+    void update(std::string_view text) noexcept {
+        update(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    }
+    [[nodiscard]] std::array<std::uint8_t, 32> finalize() noexcept;
+    [[nodiscard]] static std::array<std::uint8_t, 32> hash(std::span<const std::uint8_t> data) noexcept;
+    [[nodiscard]] static std::array<std::uint8_t, 32> hash(std::string_view text) noexcept {
+        return hash(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    }
+
+private:
+    std::array<std::uint32_t, 8> state_{};
+    std::array<std::uint8_t, 64> block_{};
+    std::uint64_t total_bytes_ = 0;
+    std::size_t buf_len_ = 0;
+};
+
+class Sha512 {
+public:
+    Sha512() noexcept { reset(); }
+    void reset() noexcept;
+    void update(std::span<const std::uint8_t> data) noexcept;
+    void update(std::string_view text) noexcept {
+        update(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    }
+    [[nodiscard]] std::array<std::uint8_t, 64> finalize() noexcept;
+    [[nodiscard]] static std::array<std::uint8_t, 64> hash(std::span<const std::uint8_t> data) noexcept;
+
+private:
+    std::array<std::uint64_t, 8> state_{};
+    std::array<std::uint8_t, 128> block_{};
+    std::uint64_t total_lo_ = 0;
+    std::uint64_t total_hi_ = 0;
+    std::size_t buf_len_ = 0;
+};
+
+// RFC 6455 WebSocket handshake & TOTP SHA-1
+[[nodiscard]] std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data) noexcept;
+[[nodiscard]] std::array<std::uint8_t, 20> hmac_sha1(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept;
+
+// HMAC, PBKDF2, HKDF
+[[nodiscard]] std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept;
+[[nodiscard]] std::array<std::uint8_t, 64> hmac_sha512(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept;
+[[nodiscard]] std::array<std::uint8_t, 32> pbkdf2_hmac_sha256(
+    std::span<const std::uint8_t> password,
+    std::span<const std::uint8_t> salt,
+    std::uint32_t iterations);
+[[nodiscard]] std::vector<std::uint8_t> hkdf_sha256(
+    std::span<const std::uint8_t> ikm,
+    std::span<const std::uint8_t> salt,
+    std::span<const std::uint8_t> info,
+    std::size_t length);
+
+// AES-256-GCM (12-byte nonce, 16-byte authentication tag)
+[[nodiscard]] std::vector<std::uint8_t> aes256_gcm_seal(
+    std::span<const std::uint8_t, 32> key,
+    std::span<const std::uint8_t, 12> nonce,
+    std::span<const std::uint8_t> plaintext,
+    std::span<const std::uint8_t> aad,
+    std::array<std::uint8_t, 16>& out_tag);
+
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> aes256_gcm_open(
+    std::span<const std::uint8_t, 32> key,
+    std::span<const std::uint8_t, 12> nonce,
+    std::span<const std::uint8_t> ciphertext,
+    std::span<const std::uint8_t> aad,
+    std::span<const std::uint8_t, 16> tag);
+
+// Convenience envelope: [12-byte random nonce][ciphertext][16-byte tag]
+[[nodiscard]] std::vector<std::uint8_t> seal_envelope(
+    std::span<const std::uint8_t, 32> key,
+    std::span<const std::uint8_t> plaintext,
+    std::span<const std::uint8_t> aad = {});
+
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> open_envelope(
+    std::span<const std::uint8_t, 32> key,
+    std::span<const std::uint8_t> envelope,
+    std::span<const std::uint8_t> aad = {});
+
+// ECDSA P-256 (secp256r1) with SHA-256 (supports IEEE P1363 64-byte r||s & ASN.1 DER signatures, PKCS#8 & SPKI DER keys)
+struct P256KeyPair {
+    std::array<std::uint8_t, 32> private_scalar{};
+    std::array<std::uint8_t, 65> uncompressed_public{}; // 0x04 || X(32) || Y(32)
+    std::vector<std::uint8_t> spki_der;
+    std::vector<std::uint8_t> pkcs8_der;
+};
+
+[[nodiscard]] P256KeyPair p256_generate_keypair();
+[[nodiscard]] std::optional<P256KeyPair> p256_load_pkcs8(std::span<const std::uint8_t> pkcs8_or_pem);
+[[nodiscard]] std::optional<std::array<std::uint8_t, 65>> p256_parse_spki_public(std::span<const std::uint8_t> spki_der);
+[[nodiscard]] std::vector<std::uint8_t> p256_encode_spki(std::span<const std::uint8_t, 65> uncompressed_public);
+
+// Signs message using SHA-256 + deterministic RFC 6979 / hedged P-256 ECDSA; returns IEEE P1363 (64 bytes r||s) or DER
+[[nodiscard]] std::array<std::uint8_t, 64> p256_sign_p1363(
+    std::span<const std::uint8_t, 32> private_scalar,
+    std::span<const std::uint8_t> message);
+[[nodiscard]] std::vector<std::uint8_t> p256_sign_der(
+    std::span<const std::uint8_t, 32> private_scalar,
+    std::span<const std::uint8_t> message);
+
+[[nodiscard]] bool p256_verify_p1363(
+    std::span<const std::uint8_t, 65> uncompressed_public,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t, 64> sig_r_s);
+[[nodiscard]] bool p256_verify_der(
+    std::span<const std::uint8_t, 65> uncompressed_public,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t> der_sig);
+
+// Ed25519 (COSE alg -8) & RSASSA-PKCS1-v1_5 SHA-256 (COSE alg -257) verification for WebAuthn Passkeys
+[[nodiscard]] bool ed25519_verify(
+    std::span<const std::uint8_t, 32> public_key,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t, 64> signature);
+[[nodiscard]] std::array<std::uint8_t, 64> ed25519_sign(
+    std::span<const std::uint8_t, 32> seed,
+    std::span<const std::uint8_t> message);
+[[nodiscard]] std::array<std::uint8_t, 32> ed25519_public_from_seed(std::span<const std::uint8_t, 32> seed);
+
+[[nodiscard]] bool rsa_pkcs1_sha256_verify(
+    std::span<const std::uint8_t> modulus_be,
+    std::span<const std::uint8_t> exponent_be,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t> signature);
+
+// TOTP (RFC 6238, 6 digits, 30s period, Base32 secret helper)
+[[nodiscard]] std::string base32_encode(std::span<const std::uint8_t> bytes);
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> base32_decode(std::string_view text);
+[[nodiscard]] std::uint32_t totp_compute(std::span<const std::uint8_t> secret, std::int64_t unix_seconds, int digits = 6, int step_seconds = 30);
+[[nodiscard]] bool totp_verify(std::span<const std::uint8_t> secret, std::string_view code, std::int64_t unix_seconds, int window_steps = 1);
+
+// WebAuthn / FIDO2 Passkey Ceremonies (CBOR + COSE + AuthenticatorData + ClientDataJSON, matching Fido2 4.0.1 in V2)
+struct WebAuthnAttestationResult {
+    std::vector<std::uint8_t> credential_id;
+    std::vector<std::uint8_t> cose_public_key;
+    std::uint32_t sign_count = 0;
+    Uuid aaguid{};
+    bool user_verified = false;
+    bool backup_eligible = false;
+    bool backup_state = false;
+};
+
+struct WebAuthnAssertionResult {
+    std::uint32_t sign_count = 0;
+    bool user_verified = false;
+    bool backup_eligible = false;
+    bool backup_state = false;
+};
+
+// Supported COSE algorithms matching Fido2 defaults: ES256 (-7), EdDSA (-8), RS256 (-257)
+inline constexpr std::array<std::int32_t, 3> DefaultCoseAlgorithms = {-7, -8, -257};
+
+[[nodiscard]] std::optional<WebAuthnAttestationResult> verify_webauthn_registration(
+    std::string_view expected_rp_id,
+    std::string_view expected_origin,
+    std::span<const std::uint8_t> expected_challenge,
+    std::span<const std::uint8_t> raw_id,
+    std::span<const std::uint8_t> client_data_json,
+    std::span<const std::uint8_t> attestation_object_cbor,
+    bool require_user_verification = true);
+
+[[nodiscard]] std::optional<WebAuthnAssertionResult> verify_webauthn_assertion(
+    std::string_view expected_rp_id,
+    std::string_view expected_origin,
+    std::span<const std::uint8_t> expected_challenge,
+    std::span<const std::uint8_t> stored_cose_public_key,
+    std::uint32_t stored_sign_count,
+    std::span<const std::uint8_t> authenticator_data,
+    std::span<const std::uint8_t> client_data_json,
+    std::span<const std::uint8_t> signature,
+    bool require_user_verification = true);
+
+// Scoped PoW SHA-256 leading zero bits verification
+[[nodiscard]] bool verify_leading_zero_bits(std::span<const std::uint8_t, 32> digest, std::uint32_t difficulty_bits) noexcept;
+
+} // namespace fsus::crypto

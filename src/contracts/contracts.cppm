@@ -1,0 +1,430 @@
+export module fsus.contracts;
+
+import std;
+import fsus.types;
+import fsus.aeds;
+
+export namespace fsus::contracts {
+
+struct TagItem {
+    std::int32_t id = 0;
+    std::string name;
+    std::string description;
+};
+
+struct CategoryItem {
+    std::int32_t id = 0;
+    std::string name;
+    std::string description;
+    std::int32_t article_count = 0;
+};
+
+struct ArticleRightsSummary {
+    std::int64_t snapshot_id = 0;
+    bool enabled = false;
+    bool allow_code_copy = true;
+    bool show_public_badge = false;
+    bool proof_binding_enabled = false;
+    std::int32_t copyright_year = 0;
+    std::int32_t max_excerpt_chars = 0;
+    std::string license_type;
+    std::string copyright_holder;
+    std::string rights_statement;
+    std::string attribution_template;
+    std::string copy_policy;
+};
+
+struct PublishedArticleRecord {
+    std::int32_t id = 0;
+    std::int64_t revision = 1;
+    std::int32_t revision_no = 1;
+    std::int64_t published_generation = 1;
+    std::int32_t publication_no = 1;
+    std::int32_t views = 0;
+    std::int64_t created_at_ms = 0;
+    std::int64_t published_at_ms = 0;
+    std::int64_t updated_at_ms = 0;
+    std::int64_t scheduled_at_ms = 0;
+    std::int32_t category_id = 0;
+    std::string category_name;
+    std::string title;
+    std::string summary;
+    std::string body_markdown;
+    std::string body_html;
+    std::string cover_url;
+    std::vector<TagItem> tags;
+    std::optional<ArticleRightsSummary> rights;
+};
+
+// Custom variable-layout AEDS v2 Wire Encoders & Decoders (1:1 with src/Contracts/*Wire.cs & PublicArticles.cs)
+[[nodiscard]] std::vector<std::uint8_t> encode_article_list_frame(
+    std::int64_t generation,
+    std::int32_t total_count,
+    std::span<const PublishedArticleRecord> items,
+    std::string_view next_cursor = {});
+
+[[nodiscard]] std::vector<std::uint8_t> encode_article_detail_frame(
+    std::int64_t generation,
+    const PublishedArticleRecord& article);
+
+[[nodiscard]] std::vector<std::uint8_t> encode_article_hot_frame(
+    std::int64_t generation,
+    std::span<const PublishedArticleRecord> hot_items);
+
+struct RelatedReadingEntry {
+    std::int32_t id = 0;
+    std::int64_t created_at_ms = 0;
+    std::string title;
+    std::optional<std::string> summary;
+    std::string reason;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> encode_related_reading_frame(
+    std::int64_t generation,
+    std::optional<RelatedReadingEntry> previous_article,
+    std::optional<RelatedReadingEntry> next_article,
+    std::span<const RelatedReadingEntry> related_items);
+
+[[nodiscard]] std::vector<std::uint8_t> encode_category_list_frame(
+    std::int64_t generation,
+    std::span<const CategoryItem> categories);
+
+[[nodiscard]] std::vector<std::uint8_t> encode_tag_list_frame(
+    std::int64_t generation,
+    std::span<const TagItem> tags,
+    std::span<const std::int32_t> counts);
+
+[[nodiscard]] std::vector<std::uint8_t> encode_taxonomy_exact_metadata_frame(
+    std::int64_t generation,
+    std::int32_t id,
+    bool is_tag,
+    std::string_view name,
+    std::string_view description,
+    std::int32_t article_count);
+
+struct PublicSeoSettings {
+    std::string title = "FsusBlog";
+    std::string description;
+    std::string keywords;
+    std::string author;
+    std::string og_image;
+    std::string base_url;
+    std::string favicon_svg_url;
+    std::string favicon_ico_url;
+    std::string favicon_png_url;
+    std::string apple_touch_icon_url;
+    std::string manifest_name = "FsusBlog";
+    std::string manifest_short_name = "FsusBlog";
+    std::string pwa_icon_192_url;
+    std::string pwa_icon_512_url;
+    std::string pwa_maskable_icon_url;
+    std::string theme_color = "#000000";
+    std::string background_color = "#000000";
+    std::string site_logo_url;
+    std::string site_logo_dark_url;
+    std::string site_wordmark_url;
+    std::string admin_logo_url;
+    std::string admin_collapsed_icon_url;
+    std::string login_logo_url;
+    std::string login_icon_url;
+    std::int64_t revision = 0;
+};
+
+struct PublicComplianceSettings {
+    bool enabled = false;
+    std::string region_mode = "global";
+    std::int32_t copyright_start_year = 2026;
+    std::string copyright_owner;
+    std::string copyright_text;
+    std::string content_license_name;
+    std::string content_license_url;
+    std::string icp_record_number;
+    std::string icp_record_url;
+    std::string police_record_number;
+    std::string police_record_url;
+    std::string police_badge_icon_url;
+    std::string operator_name;
+    std::string contact_email;
+    std::int64_t revision = 0;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> encode_seo_config_frame(const PublicSeoSettings& seo);
+[[nodiscard]] std::vector<std::uint8_t> encode_compliance_config_frame(const PublicComplianceSettings& compliance);
+[[nodiscard]] std::vector<std::uint8_t> encode_page_content_frame(
+    std::string_view slug,
+    std::int64_t revision,
+    std::int64_t updated_at_ms,
+    std::string_view markdown_body);
+[[nodiscard]] std::pair<std::string, std::string> decode_page_content_update_frame(std::span<const std::uint8_t> frame);
+
+// Passkey, AuthLoginFlow, MFA & PoW custom POD frames (matching PasskeyWire.cs, MfaWire.cs, PowWire.cs)
+[[nodiscard]] std::vector<std::uint8_t> encode_auth_authenticated_reader_frame(
+    std::int32_t account_id,
+    std::optional<std::string_view> pending_mfa_token_43 = std::nullopt);
+[[nodiscard]] std::vector<std::uint8_t> encode_auth_authenticated_admin_frame();
+
+[[nodiscard]] std::vector<std::uint8_t> encode_passkey_login_begin_frame(
+    std::string_view state_token_43,
+    std::uint32_t timeout_ms,
+    std::string_view rp_id,
+    std::span<const std::uint8_t> challenge,
+    std::span<const std::vector<std::uint8_t>> allowed_credentials = {});
+
+[[nodiscard]] std::vector<std::uint8_t> encode_passkey_register_begin_frame(
+    std::string_view state_token_43,
+    std::uint32_t timeout_ms,
+    std::string_view rp_id,
+    std::string_view rp_name,
+    std::string_view user_name,
+    std::string_view user_display_name,
+    std::span<const std::uint8_t> user_handle,
+    std::span<const std::uint8_t> challenge,
+    std::span<const std::int32_t> cose_algs,
+    std::span<const std::vector<std::uint8_t>> excluded_credentials = {});
+
+struct PasskeyRegisterCompleteInput {
+    std::string state_token;
+    std::string credential_id;
+    std::vector<std::uint8_t> raw_id;
+    std::vector<std::uint8_t> client_data_json;
+    std::vector<std::uint8_t> attestation_object;
+    std::vector<std::int32_t> transports;
+};
+[[nodiscard]] PasskeyRegisterCompleteInput decode_passkey_register_complete_frame(std::span<const std::uint8_t> frame);
+
+struct PasskeyLoginCompleteInput {
+    std::string state_token;
+    std::string credential_id;
+    std::vector<std::uint8_t> raw_id;
+    std::vector<std::uint8_t> client_data_json;
+    std::vector<std::uint8_t> authenticator_data;
+    std::vector<std::uint8_t> signature;
+    std::vector<std::uint8_t> user_handle;
+    bool remember_me = false;
+};
+[[nodiscard]] PasskeyLoginCompleteInput decode_passkey_login_complete_frame(std::span<const std::uint8_t> frame, bool discoverable = true);
+
+// MfaWire encoders/decoders
+[[nodiscard]] std::vector<std::uint8_t> encode_mfa_setup_start_frame(
+    std::string_view seed_base32,
+    std::string_view otpauth_uri,
+    std::string_view issuer,
+    std::string_view account_name);
+[[nodiscard]] std::vector<std::uint8_t> encode_mfa_setup_verified_frame(std::span<const std::string> recovery_codes);
+[[nodiscard]] std::vector<std::uint8_t> encode_mfa_profile_frame(std::optional<std::int64_t> verified_at_ms);
+[[nodiscard]] std::vector<std::uint8_t> encode_mfa_challenge_result_frame(
+    bool verified,
+    std::string_view action,
+    std::optional<std::string_view> proof_token = std::nullopt,
+    std::optional<std::int32_t> account_id = std::nullopt);
+[[nodiscard]] std::string decode_mfa_single_field_frame(std::span<const std::uint8_t> frame, wire::FrameType expected_type, std::size_t max_bytes);
+
+struct MfaAttemptInput {
+    std::string token;
+    std::string action;
+    std::string code;
+    std::string recovery_code;
+};
+[[nodiscard]] MfaAttemptInput decode_mfa_challenge_verify_frame(std::span<const std::uint8_t> frame);
+
+// PowWire challenge & FPOW v1 header proof decoder
+struct PowProofInput {
+    std::string salt;
+    std::string nonce;
+    std::int32_t difficulty = 0;
+    std::int64_t timestamp_ms = 0;
+    std::string signature;
+    std::string client_nonce;
+};
+[[nodiscard]] std::vector<std::uint8_t> encode_pow_challenge_frame(
+    std::string_view salt_hex,
+    std::int32_t difficulty_bits,
+    std::int64_t issued_at_ms,
+    std::string_view signature_hex);
+[[nodiscard]] PowProofInput decode_pow_proof_header(std::string_view raw_header);
+
+// CommentReadWire & InboxWire & InboxReplayWire
+struct CommentAuthorWireView {
+    std::uint8_t mode = 3; // 1=LegacyPseudonymous, 3=Public, 4=ZkAnonymous
+    std::string display_name;
+    std::string display_language = "zh-CN";
+    std::string scope_label;
+};
+
+struct CommentNodeWireView {
+    std::int64_t id = 0;
+    std::optional<std::int64_t> parent_id;
+    std::int64_t root_id = 0;
+    std::optional<std::int64_t> reply_to_id;
+    std::int32_t depth = 0;
+    std::int32_t child_count = 0;
+    bool is_deleted = false;
+    bool has_more_children = false;
+    bool is_edited = false;
+    std::int64_t created_at_ms = 0;
+    std::string content;
+    CommentAuthorWireView author;
+    std::optional<CommentAuthorWireView> reply_to_author;
+};
+
+struct CommentRootWireView {
+    CommentNodeWireView node;
+    std::vector<CommentNodeWireView> children;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> encode_comment_roots_frame(
+    std::span<const CommentRootWireView> roots,
+    std::optional<std::int64_t> next_cursor);
+[[nodiscard]] std::vector<std::uint8_t> encode_comment_children_frame(
+    std::int64_t parent_id,
+    std::int64_t root_id,
+    std::span<const CommentNodeWireView> children,
+    std::optional<std::int64_t> next_cursor);
+[[nodiscard]] std::vector<std::uint8_t> encode_comment_context_frame(
+    const std::optional<CommentNodeWireView>& target,
+    std::span<const CommentNodeWireView> ancestors,
+    std::span<const CommentNodeWireView> siblings,
+    bool has_previous = false,
+    bool has_next = false);
+[[nodiscard]] std::vector<std::uint8_t> encode_comment_thread_frame(
+    std::int64_t root_id,
+    std::span<const CommentNodeWireView> replies,
+    std::optional<std::int64_t> next_cursor);
+
+struct InboxPreviewWireItem {
+    std::int32_t sender = 0;
+    std::int64_t created_at_ms = 0;
+    std::string body;
+    std::string name;
+};
+
+struct InboxListWireItem {
+    std::int64_t id = 0;
+    std::string subject;
+    std::int32_t status = 0;
+    std::int32_t unread_count = 0;
+    std::int64_t last_message_at_ms = 0;
+    std::int64_t updated_at_ms = 0;
+    bool is_system = false;
+    bool can_reply = true;
+    std::optional<InboxPreviewWireItem> last_message;
+};
+
+struct InboxMessageWireItem {
+    std::int64_t id = 0;
+    std::int64_t conversation_id = 0;
+    std::int32_t sender = 0;
+    std::int64_t created_at_ms = 0;
+    std::string body;
+    std::string name;
+    bool replayed = false;
+};
+
+struct InboxDetailWireItem {
+    std::int64_t id = 0;
+    std::string subject;
+    std::int32_t status = 0;
+    std::int32_t unread_count = 0;
+    std::int64_t last_message_at_ms = 0;
+    std::int64_t read_snapshot = 1;
+    bool is_system = false;
+    bool can_reply = true;
+    std::vector<InboxMessageWireItem> messages;
+    std::optional<std::int64_t> previous_read;
+    bool replayed = false;
+};
+
+[[nodiscard]] std::pair<std::string, std::string> decode_inbox_create_frame(std::span<const std::uint8_t> frame);
+[[nodiscard]] std::pair<std::int64_t, std::string> decode_inbox_reply_frame(std::span<const std::uint8_t> frame);
+[[nodiscard]] std::int64_t decode_inbox_read_frame(std::span<const std::uint8_t> frame);
+[[nodiscard]] std::string decode_admin_inbox_reply_frame(std::span<const std::uint8_t> frame);
+[[nodiscard]] std::pair<std::int32_t, std::string> decode_admin_inbox_status_frame(std::span<const std::uint8_t> frame);
+
+[[nodiscard]] std::vector<std::uint8_t> encode_inbox_list_frame(
+    std::span<const InboxListWireItem> items,
+    std::int32_t total,
+    std::string_view next_cursor = {});
+[[nodiscard]] std::vector<std::uint8_t> encode_inbox_detail_frame(
+    const InboxDetailWireItem& detail,
+    bool create_response = false);
+[[nodiscard]] std::vector<std::uint8_t> encode_inbox_message_frame(const InboxMessageWireItem& msg);
+[[nodiscard]] std::vector<std::uint8_t> encode_admin_inbox_status_result_frame(std::int32_t previous_status, std::int32_t current_status);
+
+struct InboxReplayWireEvent {
+    std::int64_t sequence = 0;
+    std::int32_t kind = 0;
+    std::int64_t conversation_id = 0;
+    std::int64_t message_id = 0;
+    std::int64_t occurred_at_ms = 0;
+};
+[[nodiscard]] std::vector<std::uint8_t> encode_inbox_replay_frame(
+    std::int64_t next_sequence,
+    bool has_more,
+    bool requires_resync,
+    std::span<const InboxReplayWireEvent> events);
+
+// FAS4 Server-Side BM25 Inverted Index & FSPK v4 / FHS2 v4 Local & Wide Search Corpus Builder
+struct SearchHit {
+    std::int32_t article_id = 0;
+    double score = 0.0;
+    wire::PublicSearchMatchTier match_tier = wire::PublicSearchMatchTier::Primary;
+    wire::PublicSearchSnippetField snippet_field = wire::PublicSearchSnippetField::None;
+    std::string snippet;
+    std::vector<wire::PublicSearchHighlight> highlights; // UTF-16 code unit [start, end)
+};
+
+class PublicSearchEngine {
+public:
+    PublicSearchEngine();
+    ~PublicSearchEngine();
+    PublicSearchEngine(PublicSearchEngine&&) noexcept;
+    PublicSearchEngine& operator=(PublicSearchEngine&&) noexcept;
+
+    void build(std::int64_t generation, std::span<const PublishedArticleRecord> articles, bool build_local_corpus, bool build_wide_corpus);
+
+    [[nodiscard]] std::vector<SearchHit> search(
+        std::string_view query_text,
+        std::optional<std::int32_t> category_id,
+        std::optional<std::int32_t> tag_id,
+        std::size_t limit = 100) const;
+
+    [[nodiscard]] std::vector<std::uint8_t> encode_legacy_fas4_frame(
+        std::int64_t generation,
+        std::span<const SearchHit> hits,
+        std::span<const PublishedArticleRecord> all_articles) const;
+
+    [[nodiscard]] std::vector<std::uint8_t> encode_public_search_v2_frame(
+        std::int64_t generation,
+        std::int32_t total_matches,
+        std::span<const SearchHit> page_hits,
+        std::span<const PublishedArticleRecord> all_articles,
+        std::string_view next_cursor = {}) const;
+
+    [[nodiscard]] std::span<const std::uint8_t> local_fspk_package() const noexcept;
+    [[nodiscard]] std::string_view local_fspk_etag() const noexcept;
+    [[nodiscard]] std::size_t local_fspk_page_count() const noexcept;
+    [[nodiscard]] std::span<const std::uint8_t> local_fspk_page(std::size_t page_index) const noexcept;
+    [[nodiscard]] std::span<const std::uint8_t> wide_manifest_frame() const noexcept;
+    [[nodiscard]] std::string_view wide_manifest_digest() const noexcept;
+    [[nodiscard]] std::optional<std::span<const std::uint8_t>> wide_shard_page(std::size_t page_index) const noexcept;
+    [[nodiscard]] std::string_view wide_shard_page_sha256(std::size_t page_index) const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Canonical Publication Hashing & Merkle Root
+[[nodiscard]] std::array<std::uint8_t, 32> compute_article_canonical_sha256(
+    std::int32_t article_id,
+    std::int64_t revision,
+    std::int64_t published_at_ms,
+    std::string_view title,
+    std::string_view summary,
+    std::string_view body_markdown,
+    std::int32_t category_id,
+    std::span<const std::int32_t> sorted_tag_ids);
+
+[[nodiscard]] std::array<std::uint8_t, 32> compute_merkle_root(std::span<const std::array<std::uint8_t, 32>> leaves);
+
+} // namespace fsus::contracts

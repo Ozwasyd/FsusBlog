@@ -1,0 +1,1762 @@
+module fsus.crypto;
+
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.json;
+
+namespace fsus::crypto {
+
+bool fixed_time_equals(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b) noexcept {
+    if (a.size() != b.size()) return false;
+    volatile std::uint8_t diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        diff = static_cast<std::uint8_t>(diff | (a[i] ^ b[i]));
+    }
+    return diff == 0;
+}
+
+void fill_random(std::span<std::uint8_t> out) {
+    sys::fill_entropy(out);
+}
+
+std::vector<std::uint8_t> random_bytes(std::size_t count) {
+    std::vector<std::uint8_t> out(count);
+    if (count > 0) fill_random(out);
+    return out;
+}
+
+// ============================================================================
+// SHA-256 & SHA-512 & SHA-1
+// ============================================================================
+namespace {
+
+constexpr std::array<std::uint32_t, 64> K256 = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+void sha256_compress(std::array<std::uint32_t, 8>& st, const std::uint8_t* blk) noexcept {
+    std::uint32_t w[64];
+    for (int i = 0; i < 16; ++i) w[i] = read_u32_be(blk + i * 4);
+    for (int i = 16; i < 64; ++i) {
+        std::uint32_t s0 = std::rotr(w[i - 15], 7) ^ std::rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        std::uint32_t s1 = std::rotr(w[i - 2], 17) ^ std::rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    auto [a, b, c, d, e, f, g, h] = st;
+    for (int i = 0; i < 64; ++i) {
+        std::uint32_t S1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
+        std::uint32_t ch = (e & f) ^ ((~e) & g);
+        std::uint32_t t1 = h + S1 + ch + K256[static_cast<std::size_t>(i)] + w[i];
+        std::uint32_t S0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
+        std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        std::uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+void sha512_compress(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk) noexcept {
+    static constexpr std::array<std::uint64_t, 80> K = {
+        0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+        0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+        0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+        0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+        0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+        0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+        0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+        0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+        0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+        0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+        0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+        0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+        0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+        0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+    };
+    std::uint64_t w[80];
+    for (int i = 0; i < 16; ++i) w[i] = read_u64_be(blk + i * 8);
+    for (int i = 16; i < 80; ++i) {
+        std::uint64_t s0 = std::rotr(w[i - 15], 1) ^ std::rotr(w[i - 15], 8) ^ (w[i - 15] >> 7);
+        std::uint64_t s1 = std::rotr(w[i - 2], 19) ^ std::rotr(w[i - 2], 61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    auto [a, b, c, d, e, f, g, h] = st;
+    for (int i = 0; i < 80; ++i) {
+        std::uint64_t S1 = std::rotr(e, 14) ^ std::rotr(e, 18) ^ std::rotr(e, 41);
+        std::uint64_t ch = (e & f) ^ ((~e) & g);
+        std::uint64_t t1 = h + S1 + ch + K[static_cast<std::size_t>(i)] + w[i];
+        std::uint64_t S0 = std::rotr(a, 28) ^ std::rotr(a, 34) ^ std::rotr(a, 39);
+        std::uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+        std::uint64_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+} // namespace
+
+void Sha256::reset() noexcept {
+    state_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+              0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    total_bytes_ = 0;
+    buf_len_ = 0;
+}
+
+void Sha256::update(std::span<const std::uint8_t> data) noexcept {
+    total_bytes_ += data.size();
+    std::size_t off = 0;
+    if (buf_len_ > 0) {
+        std::size_t take = std::min<std::size_t>(64 - buf_len_, data.size());
+        std::memcpy(block_.data() + buf_len_, data.data(), take);
+        buf_len_ += take;
+        off += take;
+        if (buf_len_ == 64) {
+            sha256_compress(state_, block_.data());
+            buf_len_ = 0;
+        }
+    }
+    while (off + 64 <= data.size()) {
+        sha256_compress(state_, data.data() + off);
+        off += 64;
+    }
+    if (off < data.size()) {
+        buf_len_ = data.size() - off;
+        std::memcpy(block_.data(), data.data() + off, buf_len_);
+    }
+}
+
+std::array<std::uint8_t, 32> Sha256::finalize() noexcept {
+    const std::uint64_t bit_len = total_bytes_ * 8ULL;
+    block_[buf_len_++] = 0x80u;
+    if (buf_len_ > 56) {
+        std::memset(block_.data() + buf_len_, 0, 64 - buf_len_);
+        sha256_compress(state_, block_.data());
+        buf_len_ = 0;
+    }
+    std::memset(block_.data() + buf_len_, 0, 56 - buf_len_);
+    write_u64_be(block_.data() + 56, bit_len);
+    sha256_compress(state_, block_.data());
+
+    std::array<std::uint8_t, 32> out{};
+    for (int i = 0; i < 8; ++i) write_u32_be(out.data() + i * 4, state_[static_cast<std::size_t>(i)]);
+    reset();
+    return out;
+}
+
+std::array<std::uint8_t, 32> Sha256::hash(std::span<const std::uint8_t> data) noexcept {
+    Sha256 h;
+    h.update(data);
+    return h.finalize();
+}
+
+void Sha512::reset() noexcept {
+    state_ = {0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+              0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
+    total_lo_ = 0;
+    total_hi_ = 0;
+    buf_len_ = 0;
+}
+
+void Sha512::update(std::span<const std::uint8_t> data) noexcept {
+    std::uint64_t old = total_lo_;
+    total_lo_ += data.size();
+    if (total_lo_ < old) ++total_hi_;
+    std::size_t off = 0;
+    if (buf_len_ > 0) {
+        std::size_t take = std::min<std::size_t>(128 - buf_len_, data.size());
+        std::memcpy(block_.data() + buf_len_, data.data(), take);
+        buf_len_ += take;
+        off += take;
+        if (buf_len_ == 128) {
+            sha512_compress(state_, block_.data());
+            buf_len_ = 0;
+        }
+    }
+    while (off + 128 <= data.size()) {
+        sha512_compress(state_, data.data() + off);
+        off += 128;
+    }
+    if (off < data.size()) {
+        buf_len_ = data.size() - off;
+        std::memcpy(block_.data(), data.data() + off, buf_len_);
+    }
+}
+
+std::array<std::uint8_t, 64> Sha512::finalize() noexcept {
+    std::uint64_t bits_hi = (total_hi_ << 3) | (total_lo_ >> 61);
+    std::uint64_t bits_lo = total_lo_ << 3;
+    block_[buf_len_++] = 0x80u;
+    if (buf_len_ > 112) {
+        std::memset(block_.data() + buf_len_, 0, 128 - buf_len_);
+        sha512_compress(state_, block_.data());
+        buf_len_ = 0;
+    }
+    std::memset(block_.data() + buf_len_, 0, 112 - buf_len_);
+    write_u64_be(block_.data() + 112, bits_hi);
+    write_u64_be(block_.data() + 120, bits_lo);
+    sha512_compress(state_, block_.data());
+
+    std::array<std::uint8_t, 64> out{};
+    for (int i = 0; i < 8; ++i) write_u64_be(out.data() + i * 8, state_[static_cast<std::size_t>(i)]);
+    reset();
+    return out;
+}
+
+std::array<std::uint8_t, 64> Sha512::hash(std::span<const std::uint8_t> data) noexcept {
+    Sha512 h;
+    h.update(data);
+    return h.finalize();
+}
+
+std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data) noexcept {
+    std::uint32_t h0 = 0x67452301u, h1 = 0xEFCDAB89u, h2 = 0x98BADCFEu, h3 = 0x10325476u, h4 = 0xC3D2E1F0u;
+    auto compress = [&](const std::uint8_t* blk) {
+        std::uint32_t w[80];
+        for (int i = 0; i < 16; ++i) w[i] = read_u32_be(blk + i * 4);
+        for (int i = 16; i < 80; ++i) w[i] = std::rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        std::uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; ++i) {
+            std::uint32_t f = 0, k = 0;
+            if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+            std::uint32_t t = std::rotl(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = std::rotl(b, 30); b = a; a = t;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    };
+    std::size_t off = 0;
+    while (off + 64 <= data.size()) {
+        compress(data.data() + off);
+        off += 64;
+    }
+    std::uint8_t tail[128]{};
+    std::size_t rem = data.size() - off;
+    if (rem > 0) std::memcpy(tail, data.data() + off, rem);
+    tail[rem] = 0x80u;
+    std::size_t total_blk = (rem >= 56) ? 128 : 64;
+    write_u64_be(tail + total_blk - 8, static_cast<std::uint64_t>(data.size()) * 8ULL);
+    compress(tail);
+    if (total_blk == 128) compress(tail + 64);
+
+    std::array<std::uint8_t, 20> out{};
+    write_u32_be(out.data() + 0, h0);
+    write_u32_be(out.data() + 4, h1);
+    write_u32_be(out.data() + 8, h2);
+    write_u32_be(out.data() + 12, h3);
+    write_u32_be(out.data() + 16, h4);
+    return out;
+}
+
+std::array<std::uint8_t, 20> hmac_sha1(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept {
+    std::array<std::uint8_t, 64> kpad{};
+    if (key.size() > 64) {
+        auto hk = sha1(key);
+        std::memcpy(kpad.data(), hk.data(), hk.size());
+    } else if (!key.empty()) {
+        std::memcpy(kpad.data(), key.data(), key.size());
+    }
+    std::vector<std::uint8_t> inner(64 + msg.size());
+    for (int i = 0; i < 64; ++i) inner[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(kpad[static_cast<std::size_t>(i)] ^ 0x36u);
+    if (!msg.empty()) std::memcpy(inner.data() + 64, msg.data(), msg.size());
+    auto ih = sha1(inner);
+
+    std::array<std::uint8_t, 84> outer{};
+    for (int i = 0; i < 64; ++i) outer[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(kpad[static_cast<std::size_t>(i)] ^ 0x5Cu);
+    std::memcpy(outer.data() + 64, ih.data(), 20);
+    return sha1(outer);
+}
+
+std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept {
+    std::array<std::uint8_t, 64> kpad{};
+    if (key.size() > 64) {
+        auto hk = Sha256::hash(key);
+        std::memcpy(kpad.data(), hk.data(), hk.size());
+    } else if (!key.empty()) {
+        std::memcpy(kpad.data(), key.data(), key.size());
+    }
+    std::array<std::uint8_t, 64> ipad{}, opad{};
+    for (std::size_t i = 0; i < 64; ++i) {
+        ipad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x36u);
+        opad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x5Cu);
+    }
+    Sha256 inner;
+    inner.update(ipad);
+    inner.update(msg);
+    auto ih = inner.finalize();
+
+    Sha256 outer;
+    outer.update(opad);
+    outer.update(ih);
+    return outer.finalize();
+}
+
+std::array<std::uint8_t, 64> hmac_sha512(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept {
+    std::array<std::uint8_t, 128> kpad{};
+    if (key.size() > 128) {
+        auto hk = Sha512::hash(key);
+        std::memcpy(kpad.data(), hk.data(), hk.size());
+    } else if (!key.empty()) {
+        std::memcpy(kpad.data(), key.data(), key.size());
+    }
+    std::array<std::uint8_t, 128> ipad{}, opad{};
+    for (std::size_t i = 0; i < 128; ++i) {
+        ipad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x36u);
+        opad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x5Cu);
+    }
+    Sha512 inner;
+    inner.update(ipad);
+    inner.update(msg);
+    auto ih = inner.finalize();
+
+    Sha512 outer;
+    outer.update(opad);
+    outer.update(ih);
+    return outer.finalize();
+}
+
+std::array<std::uint8_t, 32> pbkdf2_hmac_sha256(
+    std::span<const std::uint8_t> password,
+    std::span<const std::uint8_t> salt,
+    std::uint32_t iterations) {
+    std::vector<std::uint8_t> salt_blk(salt.size() + 4);
+    if (!salt.empty()) std::memcpy(salt_blk.data(), salt.data(), salt.size());
+    write_u32_be(salt_blk.data() + salt.size(), 1u);
+
+    auto u = hmac_sha256(password, salt_blk);
+    auto out = u;
+    for (std::uint32_t iter = 2; iter <= iterations; ++iter) {
+        u = hmac_sha256(password, u);
+        for (std::size_t i = 0; i < 32; ++i) out[i] ^= u[i];
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> hkdf_sha256(
+    std::span<const std::uint8_t> ikm,
+    std::span<const std::uint8_t> salt,
+    std::span<const std::uint8_t> info,
+    std::size_t length) {
+    static constexpr std::array<std::uint8_t, 32> zeros{};
+    auto prk = hmac_sha256(salt.empty() ? std::span<const std::uint8_t>(zeros) : salt, ikm);
+    std::vector<std::uint8_t> okm;
+    okm.reserve(length);
+    std::array<std::uint8_t, 32> t{};
+    std::uint8_t counter = 1;
+    while (okm.size() < length) {
+        std::vector<std::uint8_t> msg;
+        if (counter > 1) msg.insert(msg.end(), t.begin(), t.end());
+        msg.insert(msg.end(), info.begin(), info.end());
+        msg.push_back(counter++);
+        t = hmac_sha256(prk, msg);
+        std::size_t take = std::min<std::size_t>(32, length - okm.size());
+        okm.insert(okm.end(), t.begin(), t.begin() + static_cast<std::ptrdiff_t>(take));
+    }
+    return okm;
+}
+
+// ============================================================================
+// AES-256-GCM (NIST SP 800-38D)
+// ============================================================================
+namespace {
+
+constexpr std::array<std::uint8_t, 256> AesSbox = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+};
+
+struct Aes256Schedule {
+    std::array<std::uint8_t, 240> rk{};
+
+    explicit Aes256Schedule(std::span<const std::uint8_t, 32> key) noexcept {
+        std::memcpy(rk.data(), key.data(), 32);
+        std::uint8_t rcon = 1;
+        for (std::size_t i = 8; i < 60; ++i) {
+            std::uint8_t t[4];
+            std::memcpy(t, &rk[(i - 1) * 4], 4);
+            if (i % 8 == 0) {
+                std::uint8_t tmp = t[0];
+                t[0] = static_cast<std::uint8_t>(AesSbox[t[1]] ^ rcon);
+                t[1] = AesSbox[t[2]];
+                t[2] = AesSbox[t[3]];
+                t[3] = AesSbox[tmp];
+                rcon = static_cast<std::uint8_t>((rcon << 1) ^ ((rcon & 0x80u) ? 0x1Bu : 0u));
+            } else if (i % 8 == 4) {
+                for (int k = 0; k < 4; ++k) t[k] = AesSbox[t[k]];
+            }
+            for (int k = 0; k < 4; ++k) {
+                rk[i * 4 + static_cast<std::size_t>(k)] =
+                    static_cast<std::uint8_t>(rk[(i - 8) * 4 + static_cast<std::size_t>(k)] ^ t[k]);
+            }
+        }
+    }
+
+    [[nodiscard]] std::array<std::uint8_t, 16> encrypt_block(std::span<const std::uint8_t, 16> in) const noexcept {
+        std::array<std::uint8_t, 16> s{};
+        for (std::size_t i = 0; i < 16; ++i) s[i] = in[i] ^ rk[i];
+
+        auto xtime = [](std::uint8_t x) noexcept -> std::uint8_t {
+            return static_cast<std::uint8_t>((x << 1) ^ ((x & 0x80u) ? 0x1Bu : 0u));
+        };
+
+        for (int round = 1; round <= 14; ++round) {
+            std::array<std::uint8_t, 16> t{};
+            for (std::size_t i = 0; i < 16; ++i) t[i] = AesSbox[s[i]];
+            // ShiftRows
+            s[0] = t[0]; s[1] = t[5]; s[2] = t[10]; s[3] = t[15];
+            s[4] = t[4]; s[5] = t[9]; s[6] = t[14]; s[7] = t[3];
+            s[8] = t[8]; s[9] = t[13]; s[10] = t[2]; s[11] = t[7];
+            s[12] = t[12]; s[13] = t[1]; s[14] = t[6]; s[15] = t[11];
+
+            if (round < 14) {
+                for (std::size_t c = 0; c < 16; c += 4) {
+                    std::uint8_t a0 = s[c], a1 = s[c + 1], a2 = s[c + 2], a3 = s[c + 3];
+                    std::uint8_t all = a0 ^ a1 ^ a2 ^ a3;
+                    s[c + 0] ^= all ^ xtime(a0 ^ a1);
+                    s[c + 1] ^= all ^ xtime(a1 ^ a2);
+                    s[c + 2] ^= all ^ xtime(a2 ^ a3);
+                    s[c + 3] ^= all ^ xtime(a3 ^ a0);
+                }
+            }
+            for (std::size_t i = 0; i < 16; ++i) {
+                s[i] ^= rk[static_cast<std::size_t>(round) * 16 + i];
+            }
+        }
+        return s;
+    }
+};
+
+// Constant-time GF(2^128) multiplication for GHASH
+std::array<std::uint8_t, 16> ghash_mul(const std::array<std::uint8_t, 16>& x, const std::array<std::uint8_t, 16>& h) noexcept {
+    std::uint64_t z_hi = 0, z_lo = 0;
+    std::uint64_t v_hi = read_u64_be(h.data());
+    std::uint64_t v_lo = read_u64_be(h.data() + 8);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+        std::uint8_t byte = x[i];
+        for (int bit = 7; bit >= 0; --bit) {
+            std::uint64_t mask = -static_cast<std::uint64_t>((byte >> bit) & 1u);
+            z_hi ^= (v_hi & mask);
+            z_lo ^= (v_lo & mask);
+            std::uint64_t lsb = v_lo & 1ULL;
+            v_lo = (v_lo >> 1) | (v_hi << 63);
+            v_hi = (v_hi >> 1) ^ (lsb ? 0xE100000000000000ULL : 0ULL);
+        }
+    }
+    std::array<std::uint8_t, 16> out{};
+    write_u64_be(out.data(), z_hi);
+    write_u64_be(out.data() + 8, z_lo);
+    return out;
+}
+
+std::array<std::uint8_t, 16> compute_ghash(
+    const std::array<std::uint8_t, 16>& h,
+    std::span<const std::uint8_t> aad,
+    std::span<const std::uint8_t> ct) noexcept {
+    std::array<std::uint8_t, 16> y{};
+    auto absorb = [&](std::span<const std::uint8_t> data) {
+        std::size_t off = 0;
+        while (off + 16 <= data.size()) {
+            for (std::size_t i = 0; i < 16; ++i) y[i] ^= data[off + i];
+            y = ghash_mul(y, h);
+            off += 16;
+        }
+        if (off < data.size()) {
+            for (std::size_t i = 0; off + i < data.size(); ++i) y[i] ^= data[off + i];
+            y = ghash_mul(y, h);
+        }
+    };
+    absorb(aad);
+    absorb(ct);
+    std::array<std::uint8_t, 16> len_blk{};
+    write_u64_be(len_blk.data(), static_cast<std::uint64_t>(aad.size()) * 8ULL);
+    write_u64_be(len_blk.data() + 8, static_cast<std::uint64_t>(ct.size()) * 8ULL);
+    for (std::size_t i = 0; i < 16; ++i) y[i] ^= len_blk[i];
+    return ghash_mul(y, h);
+}
+
+void aes_gctr(
+    const Aes256Schedule& ks,
+    std::array<std::uint8_t, 16> cb,
+    std::span<const std::uint8_t> src,
+    std::span<std::uint8_t> dst) noexcept {
+    std::size_t off = 0;
+    while (off < src.size()) {
+        std::uint32_t ctr = read_u32_be(cb.data() + 12) + 1u;
+        write_u32_be(cb.data() + 12, ctr);
+        auto ek = ks.encrypt_block(cb);
+        std::size_t chunk = std::min<std::size_t>(16, src.size() - off);
+        for (std::size_t i = 0; i < chunk; ++i) dst[off + i] = src[off + i] ^ ek[i];
+        off += chunk;
+    }
+}
+
+} // namespace
+
+std::vector<std::uint8_t> aes256_gcm_seal(
+    std::span<const std::uint8_t, 32> key,
+    std::span<const std::uint8_t, 12> nonce,
+    std::span<const std::uint8_t> plaintext,
+    std::span<const std::uint8_t> aad,
+    std::array<std::uint8_t, 16>& out_tag) {
+    Aes256Schedule ks(key);
+    std::array<std::uint8_t, 16> zero_blk{};
+    auto h = ks.encrypt_block(zero_blk);
+
+    std::array<std::uint8_t, 16> j0{};
+    std::memcpy(j0.data(), nonce.data(), 12);
+    j0[15] = 1;
+
+    std::vector<std::uint8_t> ct(plaintext.size());
+    if (!plaintext.empty()) aes_gctr(ks, j0, plaintext, ct);
+
+    auto s = compute_ghash(h, aad, ct);
+    auto ej0 = ks.encrypt_block(j0);
+    for (std::size_t i = 0; i < 16; ++i) out_tag[i] = s[i] ^ ej0[i];
+    return ct;
+}
+
+std::optional<std::vector<std::uint8_t>> aes256_gcm_open(
+    std::span<const std::uint8_t, 32> key,
+    std::span<const std::uint8_t, 12> nonce,
+    std::span<const std::uint8_t> ciphertext,
+    std::span<const std::uint8_t> aad,
+    std::span<const std::uint8_t, 16> tag) {
+    Aes256Schedule ks(key);
+    std::array<std::uint8_t, 16> zero_blk{};
+    auto h = ks.encrypt_block(zero_blk);
+
+    std::array<std::uint8_t, 16> j0{};
+    std::memcpy(j0.data(), nonce.data(), 12);
+    j0[15] = 1;
+
+    auto s = compute_ghash(h, aad, ciphertext);
+    auto ej0 = ks.encrypt_block(j0);
+    std::array<std::uint8_t, 16> expected_tag{};
+    for (std::size_t i = 0; i < 16; ++i) expected_tag[i] = s[i] ^ ej0[i];
+    if (!fixed_time_equals(expected_tag, tag)) return std::nullopt;
+
+    std::vector<std::uint8_t> pt(ciphertext.size());
+    if (!ciphertext.empty()) aes_gctr(ks, j0, ciphertext, pt);
+    return pt;
+}
+
+std::vector<std::uint8_t> seal_envelope(
+    std::span<const std::uint8_t, 32> key,
+    std::span<const std::uint8_t> plaintext,
+    std::span<const std::uint8_t> aad) {
+    std::array<std::uint8_t, 12> nonce{};
+    fill_random(nonce);
+    std::array<std::uint8_t, 16> tag{};
+    auto ct = aes256_gcm_seal(key, nonce, plaintext, aad, tag);
+    std::vector<std::uint8_t> out;
+    out.reserve(12 + ct.size() + 16);
+    out.insert(out.end(), nonce.begin(), nonce.end());
+    out.insert(out.end(), ct.begin(), ct.end());
+    out.insert(out.end(), tag.begin(), tag.end());
+    return out;
+}
+
+std::optional<std::vector<std::uint8_t>> open_envelope(
+    std::span<const std::uint8_t, 32> key,
+    std::span<const std::uint8_t> envelope,
+    std::span<const std::uint8_t> aad) {
+    if (envelope.size() < 28) return std::nullopt;
+    std::span<const std::uint8_t, 12> nonce(envelope.data(), 12);
+    auto ct = envelope.subspan(12, envelope.size() - 28);
+    std::span<const std::uint8_t, 16> tag(envelope.data() + envelope.size() - 16, 16);
+    return aes256_gcm_open(key, nonce, ct, aad, tag);
+}
+
+// ============================================================================
+// Big-Integer Arithmetic & ECDSA P-256 (secp256r1) + RSA-SHA256 + Ed25519
+// ============================================================================
+namespace {
+
+// Arbitrary-precision unsigned integer (little-endian 32-bit limbs)
+struct BigUint {
+    std::vector<std::uint32_t> limbs; // normalized: no trailing zero limbs
+
+    void trim() {
+        while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
+    }
+
+    [[nodiscard]] bool is_zero() const noexcept { return limbs.empty(); }
+
+    static BigUint from_u32(std::uint32_t v) {
+        BigUint r;
+        if (v != 0) r.limbs.push_back(v);
+        return r;
+    }
+
+    static BigUint from_be_bytes(std::span<const std::uint8_t> bytes) {
+        BigUint r;
+        std::size_t n = bytes.size();
+        r.limbs.resize((n + 3) / 4, 0);
+        for (std::size_t i = 0; i < n; ++i) {
+            std::size_t rev = n - 1 - i;
+            r.limbs[rev / 4] |= (static_cast<std::uint32_t>(bytes[i]) << ((rev % 4) * 8));
+        }
+        r.trim();
+        return r;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> to_be_bytes(std::size_t fixed_len) const {
+        std::vector<std::uint8_t> out(fixed_len, 0);
+        for (std::size_t i = 0; i < fixed_len; ++i) {
+            std::size_t limb_idx = i / 4;
+            if (limb_idx < limbs.size()) {
+                out[fixed_len - 1 - i] = static_cast<std::uint8_t>((limbs[limb_idx] >> ((i % 4) * 8)) & 0xFFu);
+            }
+        }
+        return out;
+    }
+
+    [[nodiscard]] bool test_bit(std::size_t bit) const noexcept {
+        std::size_t li = bit / 32;
+        if (li >= limbs.size()) return false;
+        return ((limbs[li] >> (bit % 32)) & 1u) != 0;
+    }
+
+    [[nodiscard]] std::size_t bit_length() const noexcept {
+        if (limbs.empty()) return 0;
+        return (limbs.size() - 1) * 32 + (32 - static_cast<std::size_t>(std::countl_zero(limbs.back())));
+    }
+
+    [[nodiscard]] int cmp(const BigUint& o) const noexcept {
+        if (limbs.size() != o.limbs.size()) return limbs.size() < o.limbs.size() ? -1 : 1;
+        for (std::size_t i = limbs.size(); i > 0; --i) {
+            if (limbs[i - 1] != o.limbs[i - 1]) return limbs[i - 1] < o.limbs[i - 1] ? -1 : 1;
+        }
+        return 0;
+    }
+
+    [[nodiscard]] BigUint add(const BigUint& o) const {
+        BigUint r;
+        std::size_t n = std::max(limbs.size(), o.limbs.size());
+        r.limbs.resize(n, 0);
+        std::uint64_t carry = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            std::uint64_t s = carry + (i < limbs.size() ? limbs[i] : 0ULL) + (i < o.limbs.size() ? o.limbs[i] : 0ULL);
+            r.limbs[i] = static_cast<std::uint32_t>(s & 0xFFFFFFFFULL);
+            carry = s >> 32;
+        }
+        if (carry) r.limbs.push_back(static_cast<std::uint32_t>(carry));
+        r.trim();
+        return r;
+    }
+
+    // Assumes *this >= o
+    [[nodiscard]] BigUint sub(const BigUint& o) const {
+        BigUint r;
+        r.limbs.resize(limbs.size(), 0);
+        std::int64_t borrow = 0;
+        for (std::size_t i = 0; i < limbs.size(); ++i) {
+            std::int64_t d = static_cast<std::int64_t>(limbs[i]) - (i < o.limbs.size() ? o.limbs[i] : 0LL) - borrow;
+            if (d < 0) {
+                d += (1LL << 32);
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            r.limbs[i] = static_cast<std::uint32_t>(d);
+        }
+        r.trim();
+        return r;
+    }
+
+    [[nodiscard]] BigUint mul(const BigUint& o) const {
+        if (is_zero() || o.is_zero()) return BigUint{};
+        BigUint r;
+        r.limbs.assign(limbs.size() + o.limbs.size(), 0);
+        for (std::size_t i = 0; i < limbs.size(); ++i) {
+            std::uint64_t carry = 0;
+            for (std::size_t j = 0; j < o.limbs.size(); ++j) {
+                std::uint64_t cur = r.limbs[i + j] + static_cast<std::uint64_t>(limbs[i]) * o.limbs[j] + carry;
+                r.limbs[i + j] = static_cast<std::uint32_t>(cur & 0xFFFFFFFFULL);
+                carry = cur >> 32;
+            }
+            r.limbs[i + o.limbs.size()] += static_cast<std::uint32_t>(carry);
+        }
+        r.trim();
+        return r;
+    }
+
+    void shl1_add_bit(bool bit) {
+        std::uint32_t carry = bit ? 1u : 0u;
+        for (auto& limb : limbs) {
+            std::uint32_t next_carry = limb >> 31;
+            limb = (limb << 1) | carry;
+            carry = next_carry;
+        }
+        if (carry) limbs.push_back(carry);
+    }
+
+    [[nodiscard]] BigUint mod(const BigUint& m) const {
+        if (cmp(m) < 0) return *this;
+        BigUint rem{};
+        for (std::size_t b = bit_length(); b > 0; --b) {
+            rem.shl1_add_bit(test_bit(b - 1));
+            if (rem.cmp(m) >= 0) rem = rem.sub(m);
+        }
+        return rem;
+    }
+
+    [[nodiscard]] BigUint add_mod(const BigUint& o, const BigUint& m) const {
+        auto s = add(o);
+        return s.cmp(m) >= 0 ? s.sub(m) : s;
+    }
+
+    [[nodiscard]] BigUint sub_mod(const BigUint& o, const BigUint& m) const {
+        if (cmp(o) >= 0) return sub(o);
+        return add(m).sub(o);
+    }
+
+    [[nodiscard]] BigUint mul_mod(const BigUint& o, const BigUint& m) const {
+        return mul(o).mod(m);
+    }
+
+    [[nodiscard]] BigUint pow_mod(const BigUint& exp, const BigUint& m) const {
+        BigUint result = from_u32(1);
+        BigUint base = mod(m);
+        std::size_t bits = exp.bit_length();
+        for (std::size_t i = 0; i < bits; ++i) {
+            if (exp.test_bit(i)) result = result.mul_mod(base, m);
+            if (i + 1 < bits) base = base.mul_mod(base, m);
+        }
+        return result;
+    }
+
+    [[nodiscard]] BigUint inv_mod_prime(const BigUint& p) const {
+        return pow_mod(p.sub(from_u32(2)), p);
+    }
+};
+
+// NIST P-256 constants
+struct P256Curve {
+    BigUint p, a, b, n, gx, gy;
+
+    static const P256Curve& instance() {
+        static const P256Curve c = [] {
+            P256Curve out{};
+            out.p = BigUint::from_be_bytes(*from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
+            out.a = out.p.sub(BigUint::from_u32(3));
+            out.b = BigUint::from_be_bytes(*from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"));
+            out.n = BigUint::from_be_bytes(*from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
+            out.gx = BigUint::from_be_bytes(*from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"));
+            out.gy = BigUint::from_be_bytes(*from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"));
+            return out;
+        }();
+        return c;
+    }
+};
+
+struct P256Point {
+    BigUint X, Y, Z; // Jacobian: x = X/Z^2, y = Y/Z^3; infinity when Z == 0
+
+    [[nodiscard]] bool is_infinity() const noexcept { return Z.is_zero(); }
+
+    static P256Point infinity() { return P256Point{}; }
+    static P256Point from_affine(const BigUint& x, const BigUint& y) {
+        return P256Point{x, y, BigUint::from_u32(1)};
+    }
+};
+
+P256Point p256_double(const P256Point& P) {
+    if (P.is_infinity() || P.Y.is_zero()) return P256Point::infinity();
+    const auto& p = P256Curve::instance().p;
+    BigUint z2 = P.Z.mul_mod(P.Z, p);
+    BigUint m = P.X.sub_mod(z2, p).mul_mod(P.X.add_mod(z2, p), p);
+    m = m.add_mod(m, p).add_mod(m, p); // 3*(X - Z^2)*(X + Z^2) since a = -3
+    BigUint y2 = P.Y.mul_mod(P.Y, p);
+    BigUint s = P.X.mul_mod(y2, p);
+    s = s.add_mod(s, p);
+    s = s.add_mod(s, p); // 4*X*Y^2
+    BigUint x3 = m.mul_mod(m, p).sub_mod(s.add_mod(s, p), p);
+    BigUint y4 = y2.mul_mod(y2, p);
+    BigUint eight_y4 = y4.add_mod(y4, p);
+    eight_y4 = eight_y4.add_mod(eight_y4, p);
+    eight_y4 = eight_y4.add_mod(eight_y4, p);
+    BigUint y3 = m.mul_mod(s.sub_mod(x3, p), p).sub_mod(eight_y4, p);
+    BigUint z3 = P.Y.mul_mod(P.Z, p);
+    z3 = z3.add_mod(z3, p);
+    return P256Point{x3, y3, z3};
+}
+
+P256Point p256_add(const P256Point& P, const P256Point& Q) {
+    if (P.is_infinity()) return Q;
+    if (Q.is_infinity()) return P;
+    const auto& p = P256Curve::instance().p;
+    BigUint z1z1 = P.Z.mul_mod(P.Z, p);
+    BigUint z2z2 = Q.Z.mul_mod(Q.Z, p);
+    BigUint u1 = P.X.mul_mod(z2z2, p);
+    BigUint u2 = Q.X.mul_mod(z1z1, p);
+    BigUint s1 = P.Y.mul_mod(Q.Z, p).mul_mod(z2z2, p);
+    BigUint s2 = Q.Y.mul_mod(P.Z, p).mul_mod(z1z1, p);
+    if (u1.cmp(u2) == 0) {
+        if (s1.cmp(s2) != 0) return P256Point::infinity();
+        return p256_double(P);
+    }
+    BigUint h = u2.sub_mod(u1, p);
+    BigUint r = s2.sub_mod(s1, p);
+    BigUint hh = h.mul_mod(h, p);
+    BigUint hhh = h.mul_mod(hh, p);
+    BigUint v = u1.mul_mod(hh, p);
+    BigUint x3 = r.mul_mod(r, p).sub_mod(hhh, p).sub_mod(v.add_mod(v, p), p);
+    BigUint y3 = r.mul_mod(v.sub_mod(x3, p), p).sub_mod(s1.mul_mod(hhh, p), p);
+    BigUint z3 = P.Z.mul_mod(Q.Z, p).mul_mod(h, p);
+    return P256Point{x3, y3, z3};
+}
+
+P256Point p256_scalar_mul(const BigUint& k, const P256Point& base) {
+    P256Point R = P256Point::infinity();
+    P256Point addend = base;
+    std::size_t bits = k.bit_length();
+    for (std::size_t i = 0; i < bits; ++i) {
+        if (k.test_bit(i)) R = p256_add(R, addend);
+        if (i + 1 < bits) addend = p256_double(addend);
+    }
+    return R;
+}
+
+std::optional<std::pair<BigUint, BigUint>> p256_to_affine(const P256Point& P) {
+    if (P.is_infinity()) return std::nullopt;
+    const auto& p = P256Curve::instance().p;
+    BigUint z_inv = P.Z.inv_mod_prime(p);
+    BigUint z_inv2 = z_inv.mul_mod(z_inv, p);
+    BigUint z_inv3 = z_inv2.mul_mod(z_inv, p);
+    return std::make_pair(P.X.mul_mod(z_inv2, p), P.Y.mul_mod(z_inv3, p));
+}
+
+bool p256_is_on_curve(const BigUint& x, const BigUint& y) {
+    const auto& c = P256Curve::instance();
+    if (x.cmp(c.p) >= 0 || y.cmp(c.p) >= 0) return false;
+    BigUint lhs = y.mul_mod(y, c.p);
+    BigUint x2 = x.mul_mod(x, c.p);
+    BigUint rhs = x2.mul_mod(x, c.p).add_mod(c.a.mul_mod(x, c.p), c.p).add_mod(c.b, c.p);
+    return lhs.cmp(rhs) == 0;
+}
+
+// SPKI DER prefix for uncompressed EC P-256 public key (26 bytes + 65 bytes = 91 bytes)
+constexpr std::array<std::uint8_t, 26> P256SpkiPrefix = {
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+    0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00
+};
+
+// PKCS#8 v1 DER prefix for EC P-256 private scalar (36 bytes + 32 bytes scalar)
+constexpr std::array<std::uint8_t, 36> P256Pkcs8Prefix = {
+    0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+    0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x04, 0x27, 0x30, 0x25, 0x02, 0x01,
+    0x01, 0x04, 0x20, 0x00 // last byte overwritten: actually 35-byte prefix!
+};
+
+std::vector<std::uint8_t> der_encode_int32_bytes(std::span<const std::uint8_t, 32> be32) {
+    std::size_t start = 0;
+    while (start + 1 < 32 && be32[start] == 0) ++start;
+    std::vector<std::uint8_t> out;
+    out.push_back(0x02);
+    bool need_pad = (be32[start] & 0x80u) != 0;
+    out.push_back(static_cast<std::uint8_t>((32 - start) + (need_pad ? 1 : 0)));
+    if (need_pad) out.push_back(0x00);
+    out.insert(out.end(), be32.begin() + static_cast<std::ptrdiff_t>(start), be32.end());
+    return out;
+}
+
+std::optional<std::array<std::uint8_t, 64>> der_decode_ecdsa_sig(std::span<const std::uint8_t> der) {
+    if (der.size() < 8 || der[0] != 0x30) return std::nullopt;
+    std::size_t pos = 1;
+    std::size_t seq_len = der[pos++];
+    if (seq_len & 0x80u) {
+        std::size_t nbytes = seq_len & 0x7Fu;
+        if (nbytes == 0 || nbytes > 2 || pos + nbytes > der.size()) return std::nullopt;
+        seq_len = 0;
+        for (std::size_t i = 0; i < nbytes; ++i) seq_len = (seq_len << 8) | der[pos++];
+    }
+    if (pos + seq_len != der.size()) return std::nullopt;
+
+    auto read_int32 = [&](std::array<std::uint8_t, 32>& dst) -> bool {
+        if (pos + 2 > der.size() || der[pos++] != 0x02) return false;
+        std::size_t ilen = der[pos++];
+        if (ilen == 0 || ilen > 33 || pos + ilen > der.size()) return false;
+        auto slice = der.subspan(pos, ilen);
+        pos += ilen;
+        if ((slice[0] & 0x80u) != 0) return false;
+        if (slice.size() > 1 && slice[0] == 0 && (slice[1] & 0x80u) == 0) return false;
+        if (slice.size() == 33) {
+            if (slice[0] != 0) return false;
+            slice = slice.subspan(1);
+        }
+        dst.fill(0);
+        std::memcpy(dst.data() + (32 - slice.size()), slice.data(), slice.size());
+        return true;
+    };
+
+    std::array<std::uint8_t, 32> r{}, s{};
+    if (!read_int32(r) || !read_int32(s) || pos != der.size()) return std::nullopt;
+    std::array<std::uint8_t, 64> out{};
+    std::memcpy(out.data(), r.data(), 32);
+    std::memcpy(out.data() + 32, s.data(), 32);
+    return out;
+}
+
+} // namespace
+
+P256KeyPair p256_generate_keypair() {
+    const auto& c = P256Curve::instance();
+    while (true) {
+        std::array<std::uint8_t, 32> raw{};
+        fill_random(raw);
+        BigUint d = BigUint::from_be_bytes(raw);
+        if (d.is_zero() || d.cmp(c.n) >= 0) continue;
+        if (auto kp = p256_load_pkcs8(raw)) return *kp;
+    }
+}
+
+std::optional<P256KeyPair> p256_load_pkcs8(std::span<const std::uint8_t> pkcs8_or_pem) {
+    std::vector<std::uint8_t> der;
+    std::string_view sv(reinterpret_cast<const char*>(pkcs8_or_pem.data()), pkcs8_or_pem.size());
+    if (sv.find("-----BEGIN") != std::string_view::npos) {
+        std::string b64;
+        std::size_t line_start = 0;
+        while (line_start < sv.size()) {
+            std::size_t nl = sv.find('\n', line_start);
+            std::string_view line = (nl == std::string_view::npos) ? sv.substr(line_start) : sv.substr(line_start, nl - line_start);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (!line.empty() && !line.starts_with("-----")) b64.append(line);
+            if (nl == std::string_view::npos) break;
+            line_start = nl + 1;
+        }
+        auto dec = base64_decode(b64, false, true);
+        if (!dec) return std::nullopt;
+        der = std::move(*dec);
+    } else {
+        der.assign(pkcs8_or_pem.begin(), pkcs8_or_pem.end());
+    }
+
+    std::array<std::uint8_t, 32> scalar_bytes{};
+    bool found = false;
+    if (der.size() == 32) {
+        std::memcpy(scalar_bytes.data(), der.data(), 32);
+        found = true;
+    } else {
+        // Scan DER for OCTET STRING of length 32 (0x04 0x20 <32-byte private key>) following version 1 (0x02 0x01 0x01)
+        for (std::size_t i = 0; i + 37 <= der.size(); ++i) {
+            if (der[i] == 0x02 && der[i + 1] == 0x01 && der[i + 2] == 0x01 &&
+                der[i + 3] == 0x04 && der[i + 4] == 0x20) {
+                std::memcpy(scalar_bytes.data(), der.data() + i + 5, 32);
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return std::nullopt;
+
+    const auto& c = P256Curve::instance();
+    BigUint d = BigUint::from_be_bytes(scalar_bytes);
+    if (d.is_zero() || d.cmp(c.n) >= 0) return std::nullopt;
+
+    auto pub_pt = p256_scalar_mul(d, P256Point::from_affine(c.gx, c.gy));
+    auto aff = p256_to_affine(pub_pt);
+    if (!aff) return std::nullopt;
+
+    P256KeyPair kp{};
+    kp.private_scalar = scalar_bytes;
+    kp.uncompressed_public[0] = 0x04;
+    auto xb = aff->first.to_be_bytes(32);
+    auto yb = aff->second.to_be_bytes(32);
+    std::memcpy(kp.uncompressed_public.data() + 1, xb.data(), 32);
+    std::memcpy(kp.uncompressed_public.data() + 33, yb.data(), 32);
+    kp.spki_der = p256_encode_spki(kp.uncompressed_public);
+
+    kp.pkcs8_der.assign(P256Pkcs8Prefix.begin(), P256Pkcs8Prefix.begin() + 35);
+    kp.pkcs8_der.insert(kp.pkcs8_der.end(), scalar_bytes.begin(), scalar_bytes.end());
+    return kp;
+}
+
+std::optional<std::array<std::uint8_t, 65>> p256_parse_spki_public(std::span<const std::uint8_t> spki_der) {
+    std::span<const std::uint8_t> pt_bytes;
+    if (spki_der.size() == 65 && spki_der[0] == 0x04) {
+        pt_bytes = spki_der;
+    } else if (spki_der.size() == P256SpkiPrefix.size() + 65 &&
+               std::equal(P256SpkiPrefix.begin(), P256SpkiPrefix.end(), spki_der.begin()) &&
+               spki_der[P256SpkiPrefix.size()] == 0x04) {
+        pt_bytes = spki_der.subspan(P256SpkiPrefix.size(), 65);
+    } else {
+        return std::nullopt;
+    }
+    BigUint x = BigUint::from_be_bytes(pt_bytes.subspan(1, 32));
+    BigUint y = BigUint::from_be_bytes(pt_bytes.subspan(33, 32));
+    if (!p256_is_on_curve(x, y)) return std::nullopt;
+    std::array<std::uint8_t, 65> out{};
+    std::memcpy(out.data(), pt_bytes.data(), 65);
+    return out;
+}
+
+std::vector<std::uint8_t> p256_encode_spki(std::span<const std::uint8_t, 65> uncompressed_public) {
+    std::vector<std::uint8_t> out(P256SpkiPrefix.begin(), P256SpkiPrefix.end());
+    out.insert(out.end(), uncompressed_public.begin(), uncompressed_public.end());
+    return out;
+}
+
+std::array<std::uint8_t, 64> p256_sign_p1363(
+    std::span<const std::uint8_t, 32> private_scalar,
+    std::span<const std::uint8_t> message) {
+    const auto& c = P256Curve::instance();
+    BigUint d = BigUint::from_be_bytes(private_scalar);
+    auto h1 = Sha256::hash(message);
+    BigUint z = BigUint::from_be_bytes(h1).mod(c.n);
+
+    // RFC 6979 deterministic k generation over HMAC-SHA256
+    std::array<std::uint8_t, 32> v{};
+    v.fill(0x01);
+    std::array<std::uint8_t, 32> k_hmac{};
+    k_hmac.fill(0x00);
+
+    auto zb = z.to_be_bytes(32);
+    std::array<std::uint8_t, 97> seed_msg{};
+    std::memcpy(seed_msg.data(), v.data(), 32);
+    seed_msg[32] = 0x00;
+    std::memcpy(seed_msg.data() + 33, private_scalar.data(), 32);
+    std::memcpy(seed_msg.data() + 65, zb.data(), 32);
+    k_hmac = hmac_sha256(k_hmac, seed_msg);
+    v = hmac_sha256(k_hmac, v);
+    std::memcpy(seed_msg.data(), v.data(), 32);
+    seed_msg[32] = 0x01;
+    k_hmac = hmac_sha256(k_hmac, seed_msg);
+    v = hmac_sha256(k_hmac, v);
+
+    while (true) {
+        v = hmac_sha256(k_hmac, v);
+        BigUint k = BigUint::from_be_bytes(v);
+        if (!k.is_zero() && k.cmp(c.n) < 0) {
+            auto R = p256_to_affine(p256_scalar_mul(k, P256Point::from_affine(c.gx, c.gy)));
+            if (R) {
+                BigUint r = R->first.mod(c.n);
+                if (!r.is_zero()) {
+                    BigUint k_inv = k.inv_mod_prime(c.n);
+                    BigUint s = k_inv.mul_mod(z.add_mod(r.mul_mod(d, c.n), c.n), c.n);
+                    if (!s.is_zero()) {
+                        // Canonical low-S normalization
+                        BigUint half_n = c.n;
+                        if (s.add(s).cmp(c.n) > 0) s = c.n.sub(s);
+                        std::array<std::uint8_t, 64> sig{};
+                        auto rb = r.to_be_bytes(32);
+                        auto sb = s.to_be_bytes(32);
+                        std::memcpy(sig.data(), rb.data(), 32);
+                        std::memcpy(sig.data() + 32, sb.data(), 32);
+                        return sig;
+                    }
+                }
+            }
+        }
+        std::array<std::uint8_t, 33> retry{};
+        std::memcpy(retry.data(), v.data(), 32);
+        retry[32] = 0x00;
+        k_hmac = hmac_sha256(k_hmac, retry);
+        v = hmac_sha256(k_hmac, v);
+    }
+}
+
+std::vector<std::uint8_t> p256_sign_der(
+    std::span<const std::uint8_t, 32> private_scalar,
+    std::span<const std::uint8_t> message) {
+    auto rs = p256_sign_p1363(private_scalar, message);
+    auto r_der = der_encode_int32_bytes(std::span<const std::uint8_t, 32>(rs.data(), 32));
+    auto s_der = der_encode_int32_bytes(std::span<const std::uint8_t, 32>(rs.data() + 32, 32));
+    std::vector<std::uint8_t> out;
+    out.push_back(0x30);
+    out.push_back(static_cast<std::uint8_t>(r_der.size() + s_der.size()));
+    out.insert(out.end(), r_der.begin(), r_der.end());
+    out.insert(out.end(), s_der.begin(), s_der.end());
+    return out;
+}
+
+bool p256_verify_p1363(
+    std::span<const std::uint8_t, 65> uncompressed_public,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t, 64> sig_r_s) {
+    if (uncompressed_public[0] != 0x04) return false;
+    const auto& c = P256Curve::instance();
+    BigUint qx = BigUint::from_be_bytes(uncompressed_public.subspan(1, 32));
+    BigUint qy = BigUint::from_be_bytes(uncompressed_public.subspan(33, 32));
+    if (!p256_is_on_curve(qx, qy)) return false;
+
+    BigUint r = BigUint::from_be_bytes(sig_r_s.subspan(0, 32));
+    BigUint s = BigUint::from_be_bytes(sig_r_s.subspan(32, 32));
+    if (r.is_zero() || r.cmp(c.n) >= 0 || s.is_zero() || s.cmp(c.n) >= 0) return false;
+
+    auto digest = Sha256::hash(message);
+    BigUint z = BigUint::from_be_bytes(digest).mod(c.n);
+    BigUint w = s.inv_mod_prime(c.n);
+    BigUint u1 = z.mul_mod(w, c.n);
+    BigUint u2 = r.mul_mod(w, c.n);
+
+    auto G = P256Point::from_affine(c.gx, c.gy);
+    auto Q = P256Point::from_affine(qx, qy);
+    auto R = p256_add(p256_scalar_mul(u1, G), p256_scalar_mul(u2, Q));
+    auto aff = p256_to_affine(R);
+    if (!aff) return false;
+    return aff->first.mod(c.n).cmp(r) == 0;
+}
+
+bool p256_verify_der(
+    std::span<const std::uint8_t, 65> uncompressed_public,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t> der_sig) {
+    auto rs = der_decode_ecdsa_sig(der_sig);
+    if (!rs) return false;
+    return p256_verify_p1363(uncompressed_public, message, *rs);
+}
+
+// ============================================================================
+// Ed25519 (RFC 8032)
+// ============================================================================
+namespace {
+
+struct Ed25519Domain {
+    BigUint p, d, l, bx, by;
+
+    static const Ed25519Domain& instance() {
+        static const Ed25519Domain dom = [] {
+            Ed25519Domain out{};
+            out.p = BigUint::from_be_bytes(*from_hex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"));
+            out.d = BigUint::from_be_bytes(*from_hex("52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3"));
+            out.l = BigUint::from_be_bytes(*from_hex("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"));
+            out.bx = BigUint::from_be_bytes(*from_hex("216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a"));
+            out.by = BigUint::from_be_bytes(*from_hex("6666666666666666666666666666666666666666666666666666666666666658"));
+            return out;
+        }();
+        return dom;
+    }
+};
+
+struct EdPoint {
+    BigUint X, Y, Z, T; // Extended homogeneous: x=X/Z, y=Y/Z, x*y=T/Z
+};
+
+EdPoint ed_add(const EdPoint& P, const EdPoint& Q) {
+    const auto& dom = Ed25519Domain::instance();
+    const auto& p = dom.p;
+    BigUint A = P.Y.sub_mod(P.X, p).mul_mod(Q.Y.sub_mod(Q.X, p), p);
+    BigUint B = P.Y.add_mod(P.X, p).mul_mod(Q.Y.add_mod(Q.X, p), p);
+    BigUint two_d = dom.d.add_mod(dom.d, p);
+    BigUint C = P.T.mul_mod(two_d, p).mul_mod(Q.T, p);
+    BigUint D = P.Z.add_mod(P.Z, p).mul_mod(Q.Z, p);
+    BigUint E = B.sub_mod(A, p);
+    BigUint F = D.sub_mod(C, p);
+    BigUint G = D.add_mod(C, p);
+    BigUint H = B.add_mod(A, p);
+    return EdPoint{E.mul_mod(F, p), G.mul_mod(H, p), F.mul_mod(G, p), E.mul_mod(H, p)};
+}
+
+EdPoint ed_scalar_mul(const BigUint& s, EdPoint base) {
+    const auto& p = Ed25519Domain::instance().p;
+    EdPoint R{BigUint{}, BigUint::from_u32(1), BigUint::from_u32(1), BigUint{}};
+    std::size_t bits = s.bit_length();
+    for (std::size_t i = 0; i < bits; ++i) {
+        if (s.test_bit(i)) R = ed_add(R, base);
+        if (i + 1 < bits) base = ed_add(base, base);
+    }
+    (void)p;
+    return R;
+}
+
+BigUint from_le_bytes(std::span<const std::uint8_t> le) {
+    std::vector<std::uint8_t> be(le.rbegin(), le.rend());
+    return BigUint::from_be_bytes(be);
+}
+
+std::array<std::uint8_t, 32> ed_encode_point(const EdPoint& P) {
+    const auto& p = Ed25519Domain::instance().p;
+    BigUint z_inv = P.Z.inv_mod_prime(p);
+    BigUint x = P.X.mul_mod(z_inv, p);
+    BigUint y = P.Y.mul_mod(z_inv, p);
+    auto y_be = y.to_be_bytes(32);
+    std::array<std::uint8_t, 32> out{};
+    for (std::size_t i = 0; i < 32; ++i) out[i] = y_be[31 - i];
+    if (x.test_bit(0)) out[31] |= 0x80u;
+    return out;
+}
+
+std::optional<EdPoint> ed_decode_point(std::span<const std::uint8_t, 32> enc) {
+    const auto& dom = Ed25519Domain::instance();
+    const auto& p = dom.p;
+    std::array<std::uint8_t, 32> y_le{};
+    std::memcpy(y_le.data(), enc.data(), 32);
+    bool x_sign = (y_le[31] & 0x80u) != 0;
+    y_le[31] &= 0x7Fu;
+    BigUint y = from_le_bytes(y_le);
+    if (y.cmp(p) >= 0) return std::nullopt;
+
+    BigUint y2 = y.mul_mod(y, p);
+    BigUint u = y2.sub_mod(BigUint::from_u32(1), p);
+    BigUint v = dom.d.mul_mod(y2, p).add_mod(BigUint::from_u32(1), p);
+    // Candidate root x = u * v^3 * (u * v^7)^((p - 5)/8) mod p
+    BigUint v3 = v.mul_mod(v, p).mul_mod(v, p);
+    BigUint v7 = v3.mul_mod(v3, p).mul_mod(v, p);
+    BigUint exp = p.sub(BigUint::from_u32(5));
+    // Divide exp by 8:
+    BigUint exp_div8;
+    {
+        auto eb = exp.to_be_bytes(32);
+        std::uint8_t carry = 0;
+        for (auto& b : eb) {
+            std::uint8_t next = static_cast<std::uint8_t>(b & 0x07u);
+            b = static_cast<std::uint8_t>((b >> 3) | (carry << 5));
+            carry = next;
+        }
+        exp_div8 = BigUint::from_be_bytes(eb);
+    }
+    BigUint x = u.mul_mod(v3, p).mul_mod(u.mul_mod(v7, p).pow_mod(exp_div8, p), p);
+    BigUint vx2 = v.mul_mod(x.mul_mod(x, p), p);
+    if (vx2.cmp(u) != 0) {
+        if (vx2.cmp(p.sub_mod(u, p)) != 0) return std::nullopt;
+        // Multiply by sqrt(-1) = 2^((p-1)/4) mod p
+        BigUint exp_m1_div4;
+        auto eb = p.sub(BigUint::from_u32(1)).to_be_bytes(32);
+        std::uint8_t carry = 0;
+        for (auto& b : eb) {
+            std::uint8_t next = static_cast<std::uint8_t>(b & 0x03u);
+            b = static_cast<std::uint8_t>((b >> 2) | (carry << 6));
+            carry = next;
+        }
+        exp_m1_div4 = BigUint::from_be_bytes(eb);
+        BigUint sqrt_m1 = BigUint::from_u32(2).pow_mod(exp_m1_div4, p);
+        x = x.mul_mod(sqrt_m1, p);
+    }
+    if (x.is_zero() && x_sign) return std::nullopt;
+    if (x.test_bit(0) != x_sign) x = p.sub(x);
+    return EdPoint{x, y, BigUint::from_u32(1), x.mul_mod(y, p)};
+}
+
+} // namespace
+
+std::array<std::uint8_t, 32> ed25519_public_from_seed(std::span<const std::uint8_t, 32> seed) {
+    const auto& dom = Ed25519Domain::instance();
+    auto h = Sha512::hash(seed);
+    h[0] &= 248u;
+    h[31] &= 127u;
+    h[31] |= 64u;
+    BigUint s = from_le_bytes(std::span<const std::uint8_t>(h.data(), 32));
+    EdPoint B{dom.bx, dom.by, BigUint::from_u32(1), dom.bx.mul_mod(dom.by, dom.p)};
+    return ed_encode_point(ed_scalar_mul(s, B));
+}
+
+std::array<std::uint8_t, 64> ed25519_sign(
+    std::span<const std::uint8_t, 32> seed,
+    std::span<const std::uint8_t> message) {
+    const auto& dom = Ed25519Domain::instance();
+    auto h = Sha512::hash(seed);
+    h[0] &= 248u;
+    h[31] &= 127u;
+    h[31] |= 64u;
+    BigUint a = from_le_bytes(std::span<const std::uint8_t>(h.data(), 32));
+    EdPoint B{dom.bx, dom.by, BigUint::from_u32(1), dom.bx.mul_mod(dom.by, dom.p)};
+    auto A_enc = ed_encode_point(ed_scalar_mul(a, B));
+
+    Sha512 rh;
+    rh.update(std::span<const std::uint8_t>(h.data() + 32, 32));
+    rh.update(message);
+    auto r_digest = rh.finalize();
+    BigUint r = from_le_bytes(r_digest).mod(dom.l);
+    auto R_enc = ed_encode_point(ed_scalar_mul(r, B));
+
+    Sha512 kh;
+    kh.update(R_enc);
+    kh.update(A_enc);
+    kh.update(message);
+    BigUint k = from_le_bytes(kh.finalize()).mod(dom.l);
+    BigUint S = r.add_mod(k.mul_mod(a, dom.l), dom.l);
+
+    auto s_be = S.to_be_bytes(32);
+    std::array<std::uint8_t, 64> sig{};
+    std::memcpy(sig.data(), R_enc.data(), 32);
+    for (std::size_t i = 0; i < 32; ++i) sig[32 + i] = s_be[31 - i];
+    return sig;
+}
+
+bool ed25519_verify(
+    std::span<const std::uint8_t, 32> public_key,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t, 64> signature) {
+    const auto& dom = Ed25519Domain::instance();
+    BigUint S = from_le_bytes(signature.subspan(32, 32));
+    if (S.cmp(dom.l) >= 0) return false;
+
+    auto A = ed_decode_point(public_key);
+    auto R = ed_decode_point(std::span<const std::uint8_t, 32>(signature.data(), 32));
+    if (!A || !R) return false;
+
+    Sha512 kh;
+    kh.update(signature.subspan(0, 32));
+    kh.update(public_key);
+    kh.update(message);
+    BigUint k = from_le_bytes(kh.finalize()).mod(dom.l);
+
+    EdPoint B{dom.bx, dom.by, BigUint::from_u32(1), dom.bx.mul_mod(dom.by, dom.p)};
+    auto lhs = ed_encode_point(ed_scalar_mul(S, B));
+    auto rhs = ed_encode_point(ed_add(*R, ed_scalar_mul(k, *A)));
+    return fixed_time_equals(lhs, rhs);
+}
+
+bool rsa_pkcs1_sha256_verify(
+    std::span<const std::uint8_t> modulus_be,
+    std::span<const std::uint8_t> exponent_be,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t> signature) {
+    while (!modulus_be.empty() && modulus_be[0] == 0) modulus_be = modulus_be.subspan(1);
+    if (modulus_be.size() < 256 || modulus_be.size() > 512 || signature.size() != modulus_be.size()) {
+        return false;
+    }
+    BigUint n = BigUint::from_be_bytes(modulus_be);
+    BigUint e = BigUint::from_be_bytes(exponent_be);
+    BigUint s = BigUint::from_be_bytes(signature);
+    if (n.is_zero() || !n.test_bit(0) || e.cmp(BigUint::from_u32(3)) < 0 || s.cmp(n) >= 0) return false;
+
+    BigUint m = s.pow_mod(e, n);
+    auto em = m.to_be_bytes(modulus_be.size());
+
+    // DigestInfo prefix for SHA-256 (19 bytes) + 32-byte digest = 51 bytes
+    static constexpr std::array<std::uint8_t, 19> Sha256DigestInfo = {
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20
+    };
+    const std::size_t t_len = Sha256DigestInfo.size() + 32;
+    if (em.size() < t_len + 11) return false;
+
+    std::vector<std::uint8_t> expected(em.size(), 0xFFu);
+    expected[0] = 0x00;
+    expected[1] = 0x01;
+    expected[em.size() - t_len - 1] = 0x00;
+    std::memcpy(expected.data() + (em.size() - t_len), Sha256DigestInfo.data(), Sha256DigestInfo.size());
+    auto digest = Sha256::hash(message);
+    std::memcpy(expected.data() + (em.size() - 32), digest.data(), 32);
+    return fixed_time_equals(em, expected);
+}
+
+// ============================================================================
+// TOTP (RFC 6238) & Base32
+// ============================================================================
+std::string base32_encode(std::span<const std::uint8_t> bytes) {
+    static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    std::string out;
+    std::uint32_t buf = 0;
+    int bits = 0;
+    for (std::uint8_t b : bytes) {
+        buf = (buf << 8) | b;
+        bits += 8;
+        while (bits >= 5) {
+            bits -= 5;
+            out.push_back(alphabet[(buf >> bits) & 0x1Fu]);
+        }
+    }
+    if (bits > 0) {
+        out.push_back(alphabet[(buf << (5 - bits)) & 0x1Fu]);
+    }
+    return out;
+}
+
+std::optional<std::vector<std::uint8_t>> base32_decode(std::string_view text) {
+    std::vector<std::uint8_t> out;
+    std::uint32_t buf = 0;
+    int bits = 0;
+    for (char c : text) {
+        if (c == '=' || c == ' ' || c == '-') continue;
+        int v = -1;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a';
+        else if (c >= '2' && c <= '7') v = c - '2' + 26;
+        if (v < 0) return std::nullopt;
+        buf = (buf << 5) | static_cast<std::uint32_t>(v);
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<std::uint8_t>((buf >> bits) & 0xFFu));
+        }
+    }
+    return out;
+}
+
+std::uint32_t totp_compute(std::span<const std::uint8_t> secret, std::int64_t unix_seconds, int digits, int step_seconds) {
+    std::uint64_t counter = static_cast<std::uint64_t>(unix_seconds / step_seconds);
+    std::array<std::uint8_t, 8> msg{};
+    write_u64_be(msg.data(), counter);
+    auto mac = hmac_sha1(secret, msg);
+    std::size_t offset = mac[19] & 0x0Fu;
+    std::uint32_t bin_code = ((static_cast<std::uint32_t>(mac[offset] & 0x7Fu) << 24) |
+                              (static_cast<std::uint32_t>(mac[offset + 1]) << 16) |
+                              (static_cast<std::uint32_t>(mac[offset + 2]) << 8) |
+                              static_cast<std::uint32_t>(mac[offset + 3]));
+    std::uint32_t mod = 1;
+    for (int i = 0; i < digits; ++i) mod *= 10u;
+    return bin_code % mod;
+}
+
+bool totp_verify(std::span<const std::uint8_t> secret, std::string_view code, std::int64_t unix_seconds, int window_steps) {
+    if (code.size() != 6) return false;
+    std::uint32_t user_code = 0;
+    for (char c : code) {
+        if (c < '0' || c > '9') return false;
+        user_code = user_code * 10u + static_cast<std::uint32_t>(c - '0');
+    }
+    for (int step = -window_steps; step <= window_steps; ++step) {
+        if (totp_compute(secret, unix_seconds + static_cast<std::int64_t>(step) * 30LL) == user_code) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// Minimal Strict CBOR & COSE WebAuthn Verifier
+// ============================================================================
+namespace {
+
+struct CborItem {
+    enum class Kind : std::uint8_t { Int, Bytes, Text, Array, Map, Bool, Null };
+    Kind kind = Kind::Null;
+    std::int64_t int_val = 0;
+    std::vector<std::uint8_t> bytes_val;
+    std::string text_val;
+    std::vector<CborItem> array_val;
+    std::vector<std::pair<CborItem, CborItem>> map_val;
+
+    const CborItem* find_int_key(std::int64_t k) const noexcept {
+        if (kind != Kind::Map) return nullptr;
+        for (const auto& [mk, mv] : map_val) {
+            if (mk.kind == Kind::Int && mk.int_val == k) return &mv;
+        }
+        return nullptr;
+    }
+    const CborItem* find_text_key(std::string_view k) const noexcept {
+        if (kind != Kind::Map) return nullptr;
+        for (const auto& [mk, mv] : map_val) {
+            if (mk.kind == Kind::Text && mk.text_val == k) return &mv;
+        }
+        return nullptr;
+    }
+};
+
+std::optional<CborItem> decode_cbor_item(std::span<const std::uint8_t>& rem, int depth = 0) {
+    if (depth > 16 || rem.empty()) return std::nullopt;
+    std::uint8_t ib = rem[0];
+    rem = rem.subspan(1);
+    std::uint8_t major = ib >> 5;
+    std::uint8_t ai = ib & 0x1Fu;
+
+    auto read_arg = [&]() -> std::optional<std::uint64_t> {
+        if (ai < 24) return ai;
+        if (ai == 24) { if (rem.size() < 1) return std::nullopt; auto v = rem[0]; rem = rem.subspan(1); return v; }
+        if (ai == 25) { if (rem.size() < 2) return std::nullopt; auto v = read_u16_be(rem.data()); rem = rem.subspan(2); return v; }
+        if (ai == 26) { if (rem.size() < 4) return std::nullopt; auto v = read_u32_be(rem.data()); rem = rem.subspan(4); return v; }
+        if (ai == 27) { if (rem.size() < 8) return std::nullopt; auto v = read_u64_be(rem.data()); rem = rem.subspan(8); return v; }
+        return std::nullopt;
+    };
+
+    auto arg = read_arg();
+    if (!arg) return std::nullopt;
+
+    CborItem item{};
+    switch (major) {
+        case 0:
+            if (*arg > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return std::nullopt;
+            item.kind = CborItem::Kind::Int;
+            item.int_val = static_cast<std::int64_t>(*arg);
+            return item;
+        case 1:
+            if (*arg > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return std::nullopt;
+            item.kind = CborItem::Kind::Int;
+            item.int_val = -1 - static_cast<std::int64_t>(*arg);
+            return item;
+        case 2:
+            if (*arg > rem.size()) return std::nullopt;
+            item.kind = CborItem::Kind::Bytes;
+            item.bytes_val.assign(rem.begin(), rem.begin() + static_cast<std::ptrdiff_t>(*arg));
+            rem = rem.subspan(*arg);
+            return item;
+        case 3: {
+            if (*arg > rem.size()) return std::nullopt;
+            auto slice = rem.first(*arg);
+            if (!is_valid_utf8(slice)) return std::nullopt;
+            item.kind = CborItem::Kind::Text;
+            item.text_val.assign(reinterpret_cast<const char*>(slice.data()), slice.size());
+            rem = rem.subspan(*arg);
+            return item;
+        }
+        case 4:
+            if (*arg > 1024) return std::nullopt;
+            item.kind = CborItem::Kind::Array;
+            item.array_val.reserve(*arg);
+            for (std::uint64_t i = 0; i < *arg; ++i) {
+                auto elem = decode_cbor_item(rem, depth + 1);
+                if (!elem) return std::nullopt;
+                item.array_val.push_back(std::move(*elem));
+            }
+            return item;
+        case 5:
+            if (*arg > 1024) return std::nullopt;
+            item.kind = CborItem::Kind::Map;
+            item.map_val.reserve(*arg);
+            for (std::uint64_t i = 0; i < *arg; ++i) {
+                auto k = decode_cbor_item(rem, depth + 1);
+                auto v = decode_cbor_item(rem, depth + 1);
+                if (!k || !v) return std::nullopt;
+                item.map_val.emplace_back(std::move(*k), std::move(*v));
+            }
+            return item;
+        case 7:
+            if (ai == 20 || ai == 21) {
+                item.kind = CborItem::Kind::Bool;
+                item.int_val = (ai == 21) ? 1 : 0;
+                return item;
+            }
+            if (ai == 22) {
+                item.kind = CborItem::Kind::Null;
+                return item;
+            }
+            return std::nullopt;
+        default:
+            return std::nullopt;
+    }
+}
+
+bool verify_client_data_json(
+    std::span<const std::uint8_t> client_data_json,
+    std::string_view expected_type,
+    std::string_view expected_origin,
+    std::span<const std::uint8_t> expected_challenge) {
+    auto doc = json::parse(client_data_json, json::ParseOptions{.max_depth = 8, .reject_duplicate_keys = false});
+    if (!doc || !doc->is_object()) return false;
+    const auto* t = doc->find("type");
+    const auto* c = doc->find("challenge");
+    const auto* o = doc->find("origin");
+    if (!t || !t->is_string() || t->as_str() != expected_type) return false;
+    if (!o || !o->is_string() || o->as_str() != expected_origin) return false;
+    if (!c || !c->is_string()) return false;
+    auto chall = base64url_decode(c->as_str());
+    if (!chall || !fixed_time_equals(*chall, expected_challenge)) return false;
+    if (const auto* cross = doc->find("crossOrigin"); cross && cross->is_bool() && cross->as_bool()) return false;
+    return true;
+}
+
+bool verify_cose_signature(
+    std::span<const std::uint8_t> cose_key_bytes,
+    std::span<const std::uint8_t> signed_data,
+    std::span<const std::uint8_t> sig) {
+    std::span<const std::uint8_t> rem = cose_key_bytes;
+    auto key_map = decode_cbor_item(rem);
+    if (!key_map || !rem.empty() || key_map->kind != CborItem::Kind::Map) return false;
+    const auto* kty = key_map->find_int_key(1);
+    const auto* alg = key_map->find_int_key(3);
+    if (!kty || !alg || kty->kind != CborItem::Kind::Int || alg->kind != CborItem::Kind::Int) return false;
+
+    if (kty->int_val == 2 && alg->int_val == -7) {
+        // EC2 ES256 (P-256)
+        const auto* crv = key_map->find_int_key(-1);
+        const auto* x = key_map->find_int_key(-2);
+        const auto* y = key_map->find_int_key(-3);
+        if (!crv || crv->int_val != 1 || !x || !y ||
+            x->bytes_val.size() != 32 || y->bytes_val.size() != 32) return false;
+        std::array<std::uint8_t, 65> pub{};
+        pub[0] = 0x04;
+        std::memcpy(pub.data() + 1, x->bytes_val.data(), 32);
+        std::memcpy(pub.data() + 33, y->bytes_val.data(), 32);
+        return p256_verify_der(pub, signed_data, sig);
+    }
+    if (kty->int_val == 1 && alg->int_val == -8) {
+        // OKP EdDSA (Ed25519)
+        const auto* crv = key_map->find_int_key(-1);
+        const auto* x = key_map->find_int_key(-2);
+        if (!crv || crv->int_val != 6 || !x || x->bytes_val.size() != 32 || sig.size() != 64) return false;
+        return ed25519_verify(
+            std::span<const std::uint8_t, 32>(x->bytes_val.data(), 32),
+            signed_data,
+            std::span<const std::uint8_t, 64>(sig.data(), 64));
+    }
+    if (kty->int_val == 3 && alg->int_val == -257) {
+        // RSA RS256
+        const auto* n = key_map->find_int_key(-1);
+        const auto* e = key_map->find_int_key(-2);
+        if (!n || !e || n->bytes_val.empty() || e->bytes_val.empty()) return false;
+        return rsa_pkcs1_sha256_verify(n->bytes_val, e->bytes_val, signed_data, sig);
+    }
+    return false;
+}
+
+} // namespace
+
+std::optional<WebAuthnAttestationResult> verify_webauthn_registration(
+    std::string_view expected_rp_id,
+    std::string_view expected_origin,
+    std::span<const std::uint8_t> expected_challenge,
+    std::span<const std::uint8_t> raw_id,
+    std::span<const std::uint8_t> client_data_json,
+    std::span<const std::uint8_t> attestation_object_cbor,
+    bool require_user_verification) {
+    if (!verify_client_data_json(client_data_json, "webauthn.create", expected_origin, expected_challenge)) {
+        return std::nullopt;
+    }
+    std::span<const std::uint8_t> rem = attestation_object_cbor;
+    auto att_obj = decode_cbor_item(rem);
+    if (!att_obj || !rem.empty() || att_obj->kind != CborItem::Kind::Map) return std::nullopt;
+
+    const auto* auth_data_item = att_obj->find_text_key("authData");
+    if (!auth_data_item || auth_data_item->kind != CborItem::Kind::Bytes) return std::nullopt;
+    std::span<const std::uint8_t> ad = auth_data_item->bytes_val;
+    if (ad.size() < 55) return std::nullopt;
+
+    auto rp_hash = Sha256::hash(expected_rp_id);
+    if (!fixed_time_equals(ad.first(32), rp_hash)) return std::nullopt;
+
+    std::uint8_t flags = ad[32];
+    bool up = (flags & 0x01u) != 0;
+    bool uv = (flags & 0x04u) != 0;
+    bool be = (flags & 0x08u) != 0;
+    bool bs = (flags & 0x10u) != 0;
+    bool at = (flags & 0x40u) != 0;
+    if (!up || (require_user_verification && !uv) || !at || (bs && !be)) return std::nullopt;
+
+    std::uint32_t sign_count = read_u32_be(ad.data() + 33);
+    Uuid aaguid{};
+    std::memcpy(aaguid.bytes.data(), ad.data() + 37, 16);
+    std::uint16_t cred_len = read_u16_be(ad.data() + 53);
+    if (cred_len == 0 || cred_len > 1023 || ad.size() < 55u + cred_len) return std::nullopt;
+
+    auto cred_id = ad.subspan(55, cred_len);
+    if (!raw_id.empty() && !fixed_time_equals(cred_id, raw_id)) return std::nullopt;
+
+    std::span<const std::uint8_t> cose_tail = ad.subspan(55 + cred_len);
+    std::span<const std::uint8_t> cose_parse_rem = cose_tail;
+    auto cose_key = decode_cbor_item(cose_parse_rem);
+    if (!cose_key || cose_key->kind != CborItem::Kind::Map) return std::nullopt;
+    std::size_t cose_len = cose_tail.size() - cose_parse_rem.size();
+    auto cose_slice = cose_tail.first(cose_len);
+
+    // Validate COSE key is well-formed ES256 / EdDSA / RS256
+    const auto* kty = cose_key->find_int_key(1);
+    const auto* alg = cose_key->find_int_key(3);
+    if (!kty || !alg) return std::nullopt;
+    if (alg->int_val == -7) {
+        const auto* x = cose_key->find_int_key(-2);
+        const auto* y = cose_key->find_int_key(-3);
+        if (!x || !y || x->bytes_val.size() != 32 || y->bytes_val.size() != 32) return std::nullopt;
+        if (!p256_is_on_curve(BigUint::from_be_bytes(x->bytes_val), BigUint::from_be_bytes(y->bytes_val))) {
+            return std::nullopt;
+        }
+    } else if (alg->int_val == -8) {
+        const auto* x = cose_key->find_int_key(-2);
+        if (!x || x->bytes_val.size() != 32) return std::nullopt;
+    } else if (alg->int_val == -257) {
+        const auto* n = cose_key->find_int_key(-1);
+        const auto* e = cose_key->find_int_key(-2);
+        if (!n || !e || n->bytes_val.size() < 256) return std::nullopt;
+    } else {
+        return std::nullopt;
+    }
+
+    WebAuthnAttestationResult res{};
+    res.credential_id.assign(cred_id.begin(), cred_id.end());
+    res.cose_public_key.assign(cose_slice.begin(), cose_slice.end());
+    res.sign_count = sign_count;
+    res.aaguid = aaguid;
+    res.user_verified = uv;
+    res.backup_eligible = be;
+    res.backup_state = bs;
+    return res;
+}
+
+std::optional<WebAuthnAssertionResult> verify_webauthn_assertion(
+    std::string_view expected_rp_id,
+    std::string_view expected_origin,
+    std::span<const std::uint8_t> expected_challenge,
+    std::span<const std::uint8_t> stored_cose_public_key,
+    std::uint32_t stored_sign_count,
+    std::span<const std::uint8_t> authenticator_data,
+    std::span<const std::uint8_t> client_data_json,
+    std::span<const std::uint8_t> signature,
+    bool require_user_verification) {
+    if (authenticator_data.size() < 37) return std::nullopt;
+    if (!verify_client_data_json(client_data_json, "webauthn.get", expected_origin, expected_challenge)) {
+        return std::nullopt;
+    }
+    auto rp_hash = Sha256::hash(expected_rp_id);
+    if (!fixed_time_equals(authenticator_data.first(32), rp_hash)) return std::nullopt;
+
+    std::uint8_t flags = authenticator_data[32];
+    bool up = (flags & 0x01u) != 0;
+    bool uv = (flags & 0x04u) != 0;
+    bool be = (flags & 0x08u) != 0;
+    bool bs = (flags & 0x10u) != 0;
+    if (!up || (require_user_verification && !uv) || (bs && !be)) return std::nullopt;
+
+    std::uint32_t new_count = read_u32_be(authenticator_data.data() + 33);
+    // Strict counter rollback rejection matching V2 PasskeyStore (even if new_count == 0 when stored_sign_count > 0!)
+    if ((stored_sign_count > 0 || new_count > 0) && new_count <= stored_sign_count) {
+        return std::nullopt;
+    }
+
+    auto client_hash = Sha256::hash(client_data_json);
+    std::vector<std::uint8_t> signed_payload;
+    signed_payload.reserve(authenticator_data.size() + 32);
+    signed_payload.insert(signed_payload.end(), authenticator_data.begin(), authenticator_data.end());
+    signed_payload.insert(signed_payload.end(), client_hash.begin(), client_hash.end());
+
+    if (!verify_cose_signature(stored_cose_public_key, signed_payload, signature)) {
+        return std::nullopt;
+    }
+
+    return WebAuthnAssertionResult{
+        .sign_count = new_count,
+        .user_verified = uv,
+        .backup_eligible = be,
+        .backup_state = bs,
+    };
+}
+
+bool verify_leading_zero_bits(std::span<const std::uint8_t, 32> digest, std::uint32_t difficulty_bits) noexcept {
+    if (difficulty_bits > 256) return false;
+    std::uint32_t full_bytes = difficulty_bits / 8;
+    std::uint32_t rem_bits = difficulty_bits % 8;
+    for (std::uint32_t i = 0; i < full_bytes; ++i) {
+        if (digest[i] != 0) return false;
+    }
+    if (rem_bits > 0) {
+        std::uint8_t mask = static_cast<std::uint8_t>(0xFFu << (8u - rem_bits));
+        if ((digest[full_bytes] & mask) != 0) return false;
+    }
+    return true;
+}
+
+} // namespace fsus::crypto

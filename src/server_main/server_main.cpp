@@ -1,0 +1,133 @@
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.crypto;
+import fsus.aeds;
+import fsus.pg;
+import fsus.http;
+import fsus.server.context;
+import fsus.server.domains;
+
+int main(int argc, char** argv) {
+    using namespace fsus;
+
+    try {
+        std::string bind_host = sys::getenv_opt("FSUSBLOG_BIND_HOST").value_or("127.0.0.1");
+        std::uint16_t bind_port = 5080;
+        if (auto p_env = sys::getenv_opt("FSUSBLOG_PORT")) {
+            int pv = std::stoi(*p_env);
+            if (pv < 0 || pv > 65535) throw std::runtime_error("Invalid FSUSBLOG_PORT.");
+            bind_port = static_cast<std::uint16_t>(pv);
+        } else if (auto p2_env = sys::getenv_opt("PORT")) {
+            int pv = std::stoi(*p2_env);
+            if (pv < 0 || pv > 65535) throw std::runtime_error("Invalid PORT.");
+            bind_port = static_cast<std::uint16_t>(pv);
+        }
+
+        for (int i = 1; i < argc; ++i) {
+            std::string_view arg(argv[i]);
+            if (arg == "--host" && i + 1 < argc) {
+                bind_host = argv[++i];
+            } else if (arg == "--port" && i + 1 < argc) {
+                int pv = std::stoi(argv[++i]);
+                if (pv < 0 || pv > 65535) throw std::runtime_error("Invalid --port value.");
+                bind_port = static_cast<std::uint16_t>(pv);
+            }
+        }
+
+        auto caps = server::SiteCapabilities::from_environment();
+        auto pg_cfg = pg::PgConnectionConfig::parse(caps.db_connection_string);
+
+        pg::InstanceLease lease(pg_cfg);
+        pg::SchemaAdmission admission{
+            .article_summary = true,
+            .document_exports = caps.document_export_tasks,
+            .admin_identity = caps.admin_enabled,
+        };
+        auto schema_report = lease.start(admission);
+        if (!schema_report.ok) {
+            for (const auto& err : schema_report.errors) {
+                std::cerr << "[fsusblog-server] Schema admission rejected: " << err << "\n";
+            }
+            return 1;
+        }
+
+        pg::PgPool pool(pg_cfg, 32);
+        server::Publications publications(caps, lease);
+        {
+            auto init_conn = pool.acquire();
+            (void)publications.rebuild_from_db(init_conn.get());
+        }
+
+        server::InboxStreamHub inbox_hub;
+        Uuid inst_id{};
+        crypto::fill_random(inst_id.bytes);
+        inst_id.bytes[6] = static_cast<std::uint8_t>((inst_id.bytes[6] & 0x0Fu) | 0x40u);
+        inst_id.bytes[8] = static_cast<std::uint8_t>((inst_id.bytes[8] & 0x3Fu) | 0x80u);
+
+        server::ServerRuntimeContext runtime{
+            .capabilities = caps,
+            .lease = lease,
+            .pool = pool,
+            .publications = publications,
+            .inbox_hub = inbox_hub,
+            .instance_id = inst_id,
+            .started_at_ms = unix_ms_now(),
+        };
+        crypto::fill_random(runtime.cursor_key);
+        crypto::fill_random(runtime.pow_hmac_key);
+        crypto::fill_random(runtime.passkey_state_key);
+        crypto::fill_random(runtime.read_ticket_key);
+
+        http::Router router;
+        server::map_public_and_media_endpoints(router, runtime);
+        server::map_identity_authoring_community_admin_endpoints(router, runtime);
+
+        router.set_fallback([](const http::Request& req) {
+            if (req.path == "/api" || req.path.starts_with("/api/")) {
+                return http::Response::aeds_error(404, "Unknown API route.", {}, req.trace_id);
+            }
+            return http::Response::text("Not found.", 404, "text/plain; charset=utf-8");
+        });
+
+        http::RequestPipelineConfig pipe_cfg;
+        pipe_cfg.lease_is_current = [&lease]() { return lease.is_current(); };
+        pipe_cfg.trust_loopback_proxy = caps.trust_loopback_proxy;
+        pipe_cfg.public_media_enabled = !caps.public_media_root.empty();
+        pipe_cfg.has_publication_proofs = caps.native_v2_signing_enabled;
+        pipe_cfg.public_origin_scheme = caps.public_scheme;
+        pipe_cfg.public_origin_authority = caps.public_authority;
+        pipe_cfg.admin_origin_scheme = caps.admin_scheme;
+        pipe_cfg.admin_origin_authority = caps.admin_authority;
+        pipe_cfg.admin_enabled = caps.admin_enabled;
+        pipe_cfg.web_dist_dir = caps.web_dist_dir;
+
+        server::BackgroundWorkers workers(runtime);
+        workers.start();
+
+        http::HttpServer http_server(router, std::move(pipe_cfg));
+        http_server.bind_and_start(bind_host, bind_port, 0);
+
+        auto snap = publications.current();
+        std::cout << std::format(
+            "[fsusblog-server] Listening on {}:{} (generation={}, articles={}, tables={})\n",
+            bind_host,
+            http_server.bound_port(),
+            snap ? snap->generation : 0,
+            snap ? snap->articles.size() : 0,
+            schema_report.table_count);
+        std::cout.flush();
+
+        std::atomic<bool> stop_flag{false};
+        sys::install_termination_handlers(&stop_flag);
+        http_server.run_until_stopped(stop_flag);
+
+        workers.stop();
+        http_server.stop();
+        lease.stop();
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "[fsusblog-server] Fatal: " << ex.what() << "\n";
+        return 1;
+    }
+}

@@ -1,0 +1,1360 @@
+module fsus.js;
+
+import std;
+import fsus.types;
+import fsus.json;
+
+namespace fsus::js {
+
+namespace {
+
+struct JsError : std::runtime_error {
+    explicit JsError(std::string_view m) : std::runtime_error(std::string(m)) {}
+};
+
+// Pure deterministic ES Module subset AST & Evaluator matching V2 PurePluginInterpreter.cs
+struct JsVal;
+struct JsObj;
+struct JsArr;
+struct JsFn;
+
+using ObjPtr = std::shared_ptr<JsObj>;
+using ArrPtr = std::shared_ptr<JsArr>;
+using FnPtr = std::shared_ptr<JsFn>;
+
+struct Undefined {};
+
+struct JsVal {
+    std::variant<Undefined, std::nullptr_t, bool, double, std::string, ObjPtr, ArrPtr, FnPtr> v{Undefined{}};
+
+    [[nodiscard]] bool is_undef() const noexcept { return std::holds_alternative<Undefined>(v); }
+    [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(v); }
+    [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(v); }
+    [[nodiscard]] bool is_num() const noexcept { return std::holds_alternative<double>(v); }
+    [[nodiscard]] bool is_str() const noexcept { return std::holds_alternative<std::string>(v); }
+    [[nodiscard]] bool is_obj() const noexcept { return std::holds_alternative<ObjPtr>(v); }
+    [[nodiscard]] bool is_arr() const noexcept { return std::holds_alternative<ArrPtr>(v); }
+    [[nodiscard]] bool is_fn() const noexcept { return std::holds_alternative<FnPtr>(v); }
+
+    [[nodiscard]] bool truthy() const noexcept {
+        if (is_undef() || is_null()) return false;
+        if (auto* b = std::get_if<bool>(&v)) return *b;
+        if (auto* d = std::get_if<double>(&v)) return *d != 0.0 && !std::isnan(*d);
+        if (auto* s = std::get_if<std::string>(&v)) return !s->empty();
+        return true;
+    }
+
+    [[nodiscard]] std::string to_str() const {
+        if (is_undef()) return "undefined";
+        if (is_null()) return "null";
+        if (auto* b = std::get_if<bool>(&v)) return *b ? "true" : "false";
+        if (auto* d = std::get_if<double>(&v)) {
+            if (std::floor(*d) == *d && std::abs(*d) < 1e15) {
+                return std::to_string(static_cast<std::int64_t>(*d));
+            }
+            return std::format("{}", *d);
+        }
+        if (auto* s = std::get_if<std::string>(&v)) return *s;
+        return "[object Object]";
+    }
+};
+
+struct JsObj {
+    bool frozen = false;
+    std::vector<std::pair<std::string, JsVal>> props;
+
+    bool has_own(std::string_view k) const noexcept {
+        for (const auto& [pk, _] : props) {
+            if (pk == k) return true;
+        }
+        return false;
+    }
+    JsVal get(std::string_view k) const {
+        for (const auto& [pk, pv] : props) {
+            if (pk == k) return pv;
+        }
+        return JsVal{};
+    }
+    void set(std::string_view k, JsVal val) {
+        if (frozen) throw JsError("Cannot modify frozen object");
+        for (auto& [pk, pv] : props) {
+            if (pk == k) { pv = std::move(val); return; }
+        }
+        props.emplace_back(std::string(k), std::move(val));
+    }
+};
+
+struct JsArr {
+    bool frozen = false;
+    std::vector<JsVal> items;
+};
+
+struct Env {
+    std::shared_ptr<Env> parent;
+    std::unordered_map<std::string, std::pair<JsVal, bool>> vars; // val, is_const
+
+    void define(std::string name, JsVal val, bool is_const) {
+        vars[std::move(name)] = {std::move(val), is_const};
+    }
+    JsVal get(const std::string& name) const {
+        auto it = vars.find(name);
+        if (it != vars.end()) return it->second.first;
+        if (parent) return parent->get(name);
+        if (name == "undefined") return JsVal{};
+        if (name == "Date" || name == "Temporal" || name == "SharedArrayBuffer" || name == "Atomics") return JsVal{};
+        throw JsError("ReferenceError: " + name);
+    }
+    void assign(const std::string& name, JsVal val) {
+        auto it = vars.find(name);
+        if (it != vars.end()) {
+            if (it->second.second) throw JsError("TypeError: Assignment to constant variable");
+            it->second.first = std::move(val);
+            return;
+        }
+        if (parent) { parent->assign(name, std::move(val)); return; }
+        throw JsError("ReferenceError in strict mode: " + name);
+    }
+};
+
+struct Stmt;
+struct Expr;
+using StmtPtr = std::shared_ptr<Stmt>;
+using ExprPtr = std::shared_ptr<Expr>;
+
+struct RuntimeLimits {
+    std::int64_t deadline_ns = 0;
+    std::size_t statements = 0;
+    std::size_t recursion = 0;
+    std::size_t approx_bytes = 0;
+
+    void tick(std::size_t alloc_add = 0) {
+        if (++statements > MaxStatements) throw JsError("Statement budget exceeded");
+        approx_bytes += alloc_add;
+        if (approx_bytes > MaxMemoryBytes) throw JsError("Memory budget exceeded");
+        if ((statements & 63u) == 0 && monotonic_ns() > deadline_ns) throw JsError("Execution timeout");
+    }
+};
+
+struct JsFn {
+    std::vector<std::pair<std::string, ExprPtr>> params;
+    std::vector<StmtPtr> body;
+    ExprPtr expr_body;
+    std::shared_ptr<Env> closure;
+    std::function<JsVal(RuntimeLimits&, std::span<const JsVal>)> native;
+};
+
+enum class TokKind : std::uint8_t {
+    Eof, Ident, Num, Str, Punct, KwExport, KwDefault, KwConst, KwLet, KwFunction,
+    KwAsync, KwAwait, KwReturn, KwIf, KwElse, KwFor, KwWhile, KwOf, KwThrow, KwNew, KwTypeof, KwTrue, KwFalse, KwNull
+};
+
+struct Tok {
+    TokKind kind = TokKind::Eof;
+    std::string text;
+    double num = 0.0;
+};
+
+std::vector<Tok> tokenize(std::string_view src) {
+    std::vector<Tok> out;
+    std::size_t i = 0;
+    const std::size_t n = src.size();
+
+    while (i < n) {
+        char c = src[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { ++i; continue; }
+        if (i + 1 < n && c == '/' && src[i + 1] == '/') {
+            i += 2;
+            while (i < n && src[i] != '\n') ++i;
+            continue;
+        }
+        if (i + 1 < n && c == '/' && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) ++i;
+            if (i + 1 >= n) throw JsError("Unterminated comment");
+            i += 2;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`') {
+            char quote = c;
+            ++i;
+            std::string s;
+            while (i < n && src[i] != quote) {
+                if (src[i] == '\\') {
+                    ++i;
+                    if (i >= n) throw JsError("Unterminated string escape");
+                    switch (src[i]) {
+                        case 'n': s.push_back('\n'); break;
+                        case 'r': s.push_back('\r'); break;
+                        case 't': s.push_back('\t'); break;
+                        case '\\': s.push_back('\\'); break;
+                        case '\'': s.push_back('\''); break;
+                        case '"': s.push_back('"'); break;
+                        case '`': s.push_back('`'); break;
+                        default: s.push_back(src[i]); break;
+                    }
+                    ++i;
+                } else {
+                    if (quote == '`' && i + 1 < n && src[i] == '$' && src[i + 1] == '{') {
+                        throw JsError("Template interpolation unsupported; use concatenation");
+                    }
+                    s.push_back(src[i++]);
+                }
+            }
+            if (i >= n) throw JsError("Unterminated string literal");
+            ++i;
+            out.push_back(Tok{TokKind::Str, std::move(s), 0.0});
+            continue;
+        }
+        if ((c >= '0' && c <= '9')) {
+            std::size_t start = i;
+            while (i < n && ((src[i] >= '0' && src[i] <= '9') || src[i] == '.')) ++i;
+            std::string num_s(src.substr(start, i - start));
+            char* ep = nullptr;
+            double dv = std::strtod(num_s.c_str(), &ep);
+            if (!ep || *ep != '\0') throw JsError("Invalid number");
+            out.push_back(Tok{TokKind::Num, std::move(num_s), dv});
+            continue;
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$') {
+            std::size_t start = i;
+            while (i < n && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z') ||
+                             (src[i] >= '0' && src[i] <= '9') || src[i] == '_' || src[i] == '$')) ++i;
+            std::string id(src.substr(start, i - start));
+            if (id == "eval" || id == "Function" || id == "import") {
+                throw JsError("Dynamic compilation or external import forbidden");
+            }
+            TokKind k = TokKind::Ident;
+            if (id == "export") k = TokKind::KwExport;
+            else if (id == "default") k = TokKind::KwDefault;
+            else if (id == "const") k = TokKind::KwConst;
+            else if (id == "let") k = TokKind::KwLet;
+            else if (id == "function") k = TokKind::KwFunction;
+            else if (id == "async") k = TokKind::KwAsync;
+            else if (id == "await") k = TokKind::KwAwait;
+            else if (id == "return") k = TokKind::KwReturn;
+            else if (id == "if") k = TokKind::KwIf;
+            else if (id == "else") k = TokKind::KwElse;
+            else if (id == "for") k = TokKind::KwFor;
+            else if (id == "while") k = TokKind::KwWhile;
+            else if (id == "of") k = TokKind::KwOf;
+            else if (id == "throw") k = TokKind::KwThrow;
+            else if (id == "new") k = TokKind::KwNew;
+            else if (id == "typeof") k = TokKind::KwTypeof;
+            else if (id == "true") k = TokKind::KwTrue;
+            else if (id == "false") k = TokKind::KwFalse;
+            else if (id == "null") k = TokKind::KwNull;
+            out.push_back(Tok{k, std::move(id), 0.0});
+            continue;
+        }
+        static constexpr std::array<std::string_view, 14> MultiPunct = {
+            "===", "!==", "=>", "<=", ">=", "==", "!=", "&&", "||", "??", "+=", "-=", "++", "--"
+        };
+        bool matched_multi = false;
+        for (auto mp : MultiPunct) {
+            if (src.substr(i).starts_with(mp)) {
+                out.push_back(Tok{TokKind::Punct, std::string(mp), 0.0});
+                i += mp.size();
+                matched_multi = true;
+                break;
+            }
+        }
+        if (matched_multi) continue;
+        out.push_back(Tok{TokKind::Punct, std::string(1, c), 0.0});
+        ++i;
+    }
+    out.push_back(Tok{TokKind::Eof, "", 0.0});
+    return out;
+}
+
+struct Expr {
+    enum class Kind {
+        Lit, Ident, ObjLit, ArrLit, Member, Index, Call, FnExpr, Unary, Binary, Cond, Assign
+    } kind = Kind::Lit;
+    JsVal lit{};
+    std::string text;
+    std::vector<std::pair<std::string, ExprPtr>> obj_entries;
+    std::vector<ExprPtr> list;
+    ExprPtr a, b, c;
+    std::vector<std::pair<std::string, ExprPtr>> fn_params;
+    std::vector<StmtPtr> fn_body;
+};
+
+struct Stmt {
+    enum class Kind { Block, VarDecl, ExprStmt, ReturnStmt, IfStmt, WhileStmt, ForOfStmt, ExportDefault, ThrowStmt } kind = Kind::ExprStmt;
+    bool is_const = false;
+    std::string name;
+    ExprPtr expr;
+    std::vector<StmtPtr> block;
+    StmtPtr then_s, else_s;
+};
+
+class JsParser {
+public:
+    explicit JsParser(std::vector<Tok> toks) : toks_(std::move(toks)) {}
+
+    std::vector<StmtPtr> parse_module() {
+        std::vector<StmtPtr> stmts;
+        while (peek().kind != TokKind::Eof) {
+            stmts.push_back(parse_stmt());
+        }
+        return stmts;
+    }
+
+private:
+    std::vector<Tok> toks_;
+    std::size_t p_ = 0;
+
+    const Tok& peek(std::size_t off = 0) const {
+        return (p_ + off < toks_.size()) ? toks_[p_ + off] : toks_.back();
+    }
+    Tok next() {
+        return (p_ < toks_.size()) ? toks_[p_++] : toks_.back();
+    }
+    bool eat_punct(std::string_view s) {
+        if (peek().kind == TokKind::Punct && peek().text == s) { ++p_; return true; }
+        return false;
+    }
+    void req_punct(std::string_view s) {
+        if (!eat_punct(s)) throw JsError("Expected '" + std::string(s) + "'");
+    }
+    void eat_semi() { eat_punct(";"); }
+
+    std::vector<std::pair<std::string, ExprPtr>> parse_param_list() {
+        req_punct("(");
+        std::vector<std::pair<std::string, ExprPtr>> params;
+        if (!eat_punct(")")) {
+            while (true) {
+                if (peek().kind != TokKind::Ident) throw JsError("Expected parameter name");
+                std::string pname = next().text;
+                ExprPtr def_expr;
+                if (eat_punct("=")) def_expr = parse_expr();
+                params.emplace_back(std::move(pname), std::move(def_expr));
+                if (eat_punct(")")) break;
+                req_punct(",");
+                if (eat_punct(")")) break;
+            }
+        }
+        return params;
+    }
+
+    StmtPtr parse_stmt() {
+        const auto& t = peek();
+        if (t.kind == TokKind::Punct && t.text == "{") {
+            ++p_;
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::Block;
+            while (!eat_punct("}")) {
+                if (peek().kind == TokKind::Eof) throw JsError("Unterminated block");
+                s->block.push_back(parse_stmt());
+            }
+            return s;
+        }
+        if (t.kind == TokKind::KwExport) {
+            ++p_;
+            if (next().kind != TokKind::KwDefault) throw JsError("Only export default is supported");
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::ExportDefault;
+            s->expr = parse_expr();
+            eat_semi();
+            return s;
+        }
+        if (t.kind == TokKind::KwConst || t.kind == TokKind::KwLet) {
+            bool is_c = (next().kind == TokKind::KwConst);
+            if (peek().kind != TokKind::Ident) throw JsError("Expected identifier in declaration");
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::VarDecl;
+            s->is_const = is_c;
+            s->name = next().text;
+            if (eat_punct("=")) s->expr = parse_expr();
+            eat_semi();
+            return s;
+        }
+        if ((t.kind == TokKind::KwAsync && peek(1).kind == TokKind::KwFunction) || t.kind == TokKind::KwFunction) {
+            if (peek().kind == TokKind::KwAsync) ++p_;
+            ++p_; // function
+            if (peek().kind != TokKind::Ident) throw JsError("Expected function name");
+            std::string fname = next().text;
+            auto fn = std::make_shared<Expr>();
+            fn->kind = Expr::Kind::FnExpr;
+            fn->fn_params = parse_param_list();
+            auto body_blk = parse_stmt();
+            fn->fn_body = std::move(body_blk->block);
+            auto decl = std::make_shared<Stmt>();
+            decl->kind = Stmt::Kind::VarDecl;
+            decl->is_const = true;
+            decl->name = std::move(fname);
+            decl->expr = std::move(fn);
+            return decl;
+        }
+        if (t.kind == TokKind::KwReturn) {
+            ++p_;
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::ReturnStmt;
+            if (!(peek().kind == TokKind::Punct && (peek().text == ";" || peek().text == "}")) && peek().kind != TokKind::Eof) {
+                s->expr = parse_expr();
+            }
+            eat_semi();
+            return s;
+        }
+        if (t.kind == TokKind::KwThrow) {
+            ++p_;
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::ThrowStmt;
+            s->expr = parse_expr();
+            eat_semi();
+            return s;
+        }
+        if (t.kind == TokKind::KwIf) {
+            ++p_;
+            req_punct("(");
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::IfStmt;
+            s->expr = parse_expr();
+            req_punct(")");
+            s->then_s = parse_stmt();
+            if (peek().kind == TokKind::KwElse) {
+                ++p_;
+                s->else_s = parse_stmt();
+            }
+            return s;
+        }
+        if (t.kind == TokKind::KwWhile) {
+            ++p_;
+            req_punct("(");
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::WhileStmt;
+            s->expr = parse_expr();
+            req_punct(")");
+            s->then_s = parse_stmt();
+            return s;
+        }
+        if (t.kind == TokKind::KwFor) {
+            ++p_;
+            req_punct("(");
+            if (peek().kind == TokKind::KwConst || peek().kind == TokKind::KwLet) ++p_;
+            if (peek().kind != TokKind::Ident) throw JsError("Expected loop variable");
+            std::string var_name = next().text;
+            if (next().kind != TokKind::KwOf) throw JsError("Expected 'of' in for-of loop");
+            auto iter_expr = parse_expr();
+            req_punct(")");
+            auto body = parse_stmt();
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::ForOfStmt;
+            s->name = std::move(var_name);
+            s->expr = std::move(iter_expr);
+            s->then_s = std::move(body);
+            return s;
+        }
+        auto s = std::make_shared<Stmt>();
+        s->kind = Stmt::Kind::ExprStmt;
+        s->expr = parse_expr();
+        eat_semi();
+        return s;
+    }
+
+    ExprPtr parse_expr() { return parse_assign(); }
+
+    bool is_arrow_ahead() const {
+        if (peek().kind == TokKind::Ident && peek(1).kind == TokKind::Punct && peek(1).text == "=>") return true;
+        if (peek().kind == TokKind::Punct && peek().text == "(") {
+            int depth = 0;
+            std::size_t k = p_;
+            while (k < toks_.size()) {
+                if (toks_[k].kind == TokKind::Punct && toks_[k].text == "(") ++depth;
+                else if (toks_[k].kind == TokKind::Punct && toks_[k].text == ")") {
+                    if (--depth == 0) {
+                        return (k + 1 < toks_.size() && toks_[k + 1].kind == TokKind::Punct && toks_[k + 1].text == "=>");
+                    }
+                }
+                ++k;
+            }
+        }
+        return false;
+    }
+
+    ExprPtr parse_arrow() {
+        auto fn = std::make_shared<Expr>();
+        fn->kind = Expr::Kind::FnExpr;
+        if (peek().kind == TokKind::Ident) {
+            fn->fn_params.emplace_back(next().text, nullptr);
+        } else {
+            fn->fn_params = parse_param_list();
+        }
+        req_punct("=>");
+        if (peek().kind == TokKind::Punct && peek().text == "{") {
+            auto blk = parse_stmt();
+            fn->fn_body = std::move(blk->block);
+        } else {
+            fn->a = parse_assign();
+        }
+        return fn;
+    }
+
+    ExprPtr parse_assign() {
+        if (peek().kind == TokKind::KwAsync && (peek(1).kind == TokKind::Ident || (peek(1).kind == TokKind::Punct && peek(1).text == "("))) {
+            std::size_t saved = p_;
+            ++p_;
+            if (is_arrow_ahead()) return parse_arrow();
+            p_ = saved;
+        }
+        if (is_arrow_ahead()) return parse_arrow();
+
+        auto lhs = parse_cond();
+        if (peek().kind == TokKind::Punct && (peek().text == "=" || peek().text == "+=" || peek().text == "-=")) {
+            std::string op = next().text;
+            auto rhs = parse_assign();
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Assign;
+            e->text = std::move(op);
+            e->a = std::move(lhs);
+            e->b = std::move(rhs);
+            return e;
+        }
+        return lhs;
+    }
+
+    ExprPtr parse_cond() {
+        auto c = parse_nullish();
+        if (eat_punct("?")) {
+            auto t = parse_assign();
+            req_punct(":");
+            auto f = parse_assign();
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Cond;
+            e->a = std::move(c);
+            e->b = std::move(t);
+            e->c = std::move(f);
+            return e;
+        }
+        return c;
+    }
+
+    ExprPtr parse_bin_level(auto next_level, std::initializer_list<std::string_view> ops) {
+        auto left = (this->*next_level)();
+        while (peek().kind == TokKind::Punct) {
+            bool hit = false;
+            for (auto op : ops) {
+                if (peek().text == op) { hit = true; break; }
+            }
+            if (!hit) break;
+            std::string op = next().text;
+            auto right = (this->*next_level)();
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Binary;
+            e->text = std::move(op);
+            e->a = std::move(left);
+            e->b = std::move(right);
+            left = std::move(e);
+        }
+        return left;
+    }
+
+    ExprPtr parse_nullish() { return parse_bin_level(&JsParser::parse_or, {"??"}); }
+    ExprPtr parse_or()      { return parse_bin_level(&JsParser::parse_and, {"||"}); }
+    ExprPtr parse_and()     { return parse_bin_level(&JsParser::parse_eq, {"&&"}); }
+    ExprPtr parse_eq()      { return parse_bin_level(&JsParser::parse_rel, {"===", "!==", "==", "!="}); }
+    ExprPtr parse_rel()     { return parse_bin_level(&JsParser::parse_add, {"<", "<=", ">", ">="}); }
+    ExprPtr parse_add()     { return parse_bin_level(&JsParser::parse_mul, {"+", "-"}); }
+    ExprPtr parse_mul()     { return parse_bin_level(&JsParser::parse_unary, {"*", "/", "%"}); }
+
+    ExprPtr parse_unary() {
+        if (peek().kind == TokKind::KwAwait) {
+            ++p_;
+            return parse_unary(); // Synchronous deterministic resolution
+        }
+        if (peek().kind == TokKind::KwTypeof) {
+            ++p_;
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Unary;
+            e->text = "typeof";
+            e->a = parse_unary();
+            return e;
+        }
+        if (peek().kind == TokKind::KwNew) {
+            ++p_;
+            auto target = parse_postfix();
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Unary;
+            e->text = "new";
+            e->a = std::move(target);
+            return e;
+        }
+        if (peek().kind == TokKind::Punct && (peek().text == "!" || peek().text == "-" || peek().text == "+")) {
+            std::string op = next().text;
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Unary;
+            e->text = std::move(op);
+            e->a = parse_unary();
+            return e;
+        }
+        return parse_postfix();
+    }
+
+    ExprPtr parse_postfix() {
+        auto cur = parse_primary();
+        while (true) {
+            if (eat_punct(".")) {
+                const auto& m = next();
+                if (m.text.empty()) throw JsError("Expected property name");
+                auto e = std::make_shared<Expr>();
+                e->kind = Expr::Kind::Member;
+                e->a = std::move(cur);
+                e->text = m.text;
+                cur = std::move(e);
+            } else if (eat_punct("[")) {
+                auto idx = parse_expr();
+                req_punct("]");
+                auto e = std::make_shared<Expr>();
+                e->kind = Expr::Kind::Index;
+                e->a = std::move(cur);
+                e->b = std::move(idx);
+                cur = std::move(e);
+            } else if (eat_punct("(")) {
+                auto e = std::make_shared<Expr>();
+                e->kind = Expr::Kind::Call;
+                e->a = std::move(cur);
+                if (!eat_punct(")")) {
+                    while (true) {
+                        e->list.push_back(parse_expr());
+                        if (eat_punct(")")) break;
+                        req_punct(",");
+                        if (eat_punct(")")) break;
+                    }
+                }
+                cur = std::move(e);
+            } else {
+                break;
+            }
+        }
+        return cur;
+    }
+
+    ExprPtr parse_primary() {
+        const auto& t = peek();
+        if (t.kind == TokKind::Num) {
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Lit;
+            e->lit.v = next().num;
+            return e;
+        }
+        if (t.kind == TokKind::Str) {
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Lit;
+            e->lit.v = next().text;
+            return e;
+        }
+        if (t.kind == TokKind::KwTrue || t.kind == TokKind::KwFalse) {
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Lit;
+            e->lit.v = (next().kind == TokKind::KwTrue);
+            return e;
+        }
+        if (t.kind == TokKind::KwNull) {
+            ++p_;
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Lit;
+            e->lit.v = nullptr;
+            return e;
+        }
+        if ((t.kind == TokKind::KwAsync && peek(1).kind == TokKind::KwFunction) || t.kind == TokKind::KwFunction) {
+            if (peek().kind == TokKind::KwAsync) ++p_;
+            ++p_;
+            if (peek().kind == TokKind::Ident) ++p_; // optional name
+            auto fn = std::make_shared<Expr>();
+            fn->kind = Expr::Kind::FnExpr;
+            fn->fn_params = parse_param_list();
+            auto blk = parse_stmt();
+            fn->fn_body = std::move(blk->block);
+            return fn;
+        }
+        if (t.kind == TokKind::Ident) {
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::Ident;
+            e->text = next().text;
+            return e;
+        }
+        if (eat_punct("(")) {
+            auto inner = parse_expr();
+            req_punct(")");
+            return inner;
+        }
+        if (eat_punct("[")) {
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::ArrLit;
+            if (!eat_punct("]")) {
+                while (true) {
+                    e->list.push_back(parse_expr());
+                    if (eat_punct("]")) break;
+                    req_punct(",");
+                    if (eat_punct("]")) break;
+                }
+            }
+            return e;
+        }
+        if (eat_punct("{")) {
+            auto e = std::make_shared<Expr>();
+            e->kind = Expr::Kind::ObjLit;
+            if (!eat_punct("}")) {
+                while (true) {
+                    bool is_async_m = false;
+                    if (peek().kind == TokKind::KwAsync && peek(1).kind == TokKind::Ident) {
+                        is_async_m = true;
+                        ++p_;
+                    }
+                    std::string key;
+                    if (peek().kind == TokKind::Ident || peek().kind == TokKind::Str) {
+                        key = next().text;
+                    } else {
+                        throw JsError("Invalid object key");
+                    }
+                    if (peek().kind == TokKind::Punct && peek().text == "(") {
+                        auto mfn = std::make_shared<Expr>();
+                        mfn->kind = Expr::Kind::FnExpr;
+                        mfn->fn_params = parse_param_list();
+                        auto blk = parse_stmt();
+                        mfn->fn_body = std::move(blk->block);
+                        e->obj_entries.emplace_back(std::move(key), std::move(mfn));
+                    } else if (!is_async_m && eat_punct(":")) {
+                        e->obj_entries.emplace_back(std::move(key), parse_expr());
+                    } else if (!is_async_m) {
+                        auto id_e = std::make_shared<Expr>();
+                        id_e->kind = Expr::Kind::Ident;
+                        id_e->text = key;
+                        e->obj_entries.emplace_back(std::move(key), std::move(id_e));
+                    } else {
+                        throw JsError("Invalid method syntax");
+                    }
+                    if (eat_punct("}")) break;
+                    req_punct(",");
+                    if (eat_punct("}")) break;
+                }
+            }
+            return e;
+        }
+        throw JsError("Unexpected token in expression: " + t.text);
+    }
+};
+
+struct ReturnSignal {
+    JsVal value;
+};
+
+JsVal eval_expr(const Expr& e, const std::shared_ptr<Env>& env, RuntimeLimits& lim);
+void exec_stmts(std::span<const StmtPtr> stmts, const std::shared_ptr<Env>& env, RuntimeLimits& lim, std::optional<JsVal>* out_export = nullptr);
+
+JsVal invoke_fn(const FnPtr& fn, std::span<const JsVal> args, RuntimeLimits& lim) {
+    lim.tick();
+    if (++lim.recursion > MaxRecursionDepth) throw JsError("Recursion depth exceeded");
+    struct Guard { std::size_t& r; ~Guard() { --r; } } guard{lim.recursion};
+
+    if (fn->native) return fn->native(lim, args);
+    auto call_env = std::make_shared<Env>();
+    call_env->parent = fn->closure;
+    for (std::size_t i = 0; i < fn->params.size(); ++i) {
+        JsVal pval{};
+        if (i < args.size() && !args[i].is_undef()) {
+            pval = args[i];
+        } else if (fn->params[i].second) {
+            pval = eval_expr(*fn->params[i].second, call_env, lim);
+        }
+        call_env->define(fn->params[i].first, std::move(pval), false);
+    }
+    if (fn->expr_body) return eval_expr(*fn->expr_body, call_env, lim);
+    try {
+        exec_stmts(fn->body, call_env, lim);
+    } catch (ReturnSignal& ret) {
+        return std::move(ret.value);
+    }
+    return JsVal{};
+}
+
+JsVal eval_member_or_method(const JsVal& recv, const std::string& prop, RuntimeLimits& lim) {
+    if (recv.is_str()) {
+        const auto& s = std::get<std::string>(recv.v);
+        if (prop == "length") return JsVal{static_cast<double>(utf16_length(s))};
+        auto mfn = std::make_shared<JsFn>();
+        mfn->native = [s, prop](RuntimeLimits& l, std::span<const JsVal> args) -> JsVal {
+            if (prop == "trim") {
+                std::size_t a = 0, b = s.size();
+                while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+                while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+                return JsVal{s.substr(a, b - a)};
+            }
+            if (prop == "toLowerCase") {
+                std::string r = s;
+                for (char& c : r) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                return JsVal{std::move(r)};
+            }
+            if (prop == "toUpperCase") {
+                std::string r = s;
+                for (char& c : r) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                return JsVal{std::move(r)};
+            }
+            if (prop == "startsWith") {
+                std::string needle = args.empty() ? "" : args[0].to_str();
+                return JsVal{s.starts_with(needle)};
+            }
+            if (prop == "endsWith") {
+                std::string needle = args.empty() ? "" : args[0].to_str();
+                return JsVal{s.ends_with(needle)};
+            }
+            if (prop == "includes") {
+                std::string needle = args.empty() ? "" : args[0].to_str();
+                return JsVal{s.find(needle) != std::string::npos};
+            }
+            if (prop == "indexOf") {
+                std::string needle = args.empty() ? "" : args[0].to_str();
+                auto idx = s.find(needle);
+                return JsVal{idx == std::string::npos ? -1.0 : static_cast<double>(idx)};
+            }
+            if (prop == "slice" || prop == "substring") {
+                int len = static_cast<int>(s.size());
+                int st = args.empty() ? 0 : static_cast<int>(std::get_if<double>(&args[0].v) ? *std::get_if<double>(&args[0].v) : 0.0);
+                int ed = (args.size() < 2 || args[1].is_undef()) ? len : static_cast<int>(std::get_if<double>(&args[1].v) ? *std::get_if<double>(&args[1].v) : 0.0);
+                if (st < 0) st = std::max(0, len + st);
+                if (ed < 0) ed = std::max(0, len + ed);
+                st = std::clamp(st, 0, len);
+                ed = std::clamp(ed, st, len);
+                return JsVal{s.substr(static_cast<std::size_t>(st), static_cast<std::size_t>(ed - st))};
+            }
+            if (prop == "replace" || prop == "replaceAll") {
+                if (args.size() < 2) return JsVal{s};
+                std::string from = args[0].to_str();
+                std::string to = args[1].to_str();
+                if (from.empty()) return JsVal{prop == "replace" ? (to + s) : s};
+                std::string out;
+                std::size_t pos = 0;
+                while (true) {
+                    auto f = s.find(from, pos);
+                    if (f == std::string::npos) {
+                        out.append(s.substr(pos));
+                        break;
+                    }
+                    out.append(s.substr(pos, f - pos));
+                    out.append(to);
+                    pos = f + from.size();
+                    l.tick(to.size());
+                    if (prop == "replace") {
+                        out.append(s.substr(pos));
+                        break;
+                    }
+                }
+                return JsVal{std::move(out)};
+            }
+            if (prop == "split") {
+                std::string sep = args.empty() ? "" : args[0].to_str();
+                auto arr = std::make_shared<JsArr>();
+                if (sep.empty()) {
+                    for (char c : s) {
+                        if (arr->items.size() >= 65536) throw JsError("MaxArraySize exceeded");
+                        arr->items.push_back(JsVal{std::string(1, c)});
+                    }
+                } else {
+                    std::size_t pos = 0;
+                    while (true) {
+                        if (arr->items.size() >= 65536) throw JsError("MaxArraySize exceeded");
+                        auto f = s.find(sep, pos);
+                        if (f == std::string::npos) {
+                            arr->items.push_back(JsVal{s.substr(pos)});
+                            break;
+                        }
+                        arr->items.push_back(JsVal{s.substr(pos, f - pos)});
+                        pos = f + sep.size();
+                    }
+                }
+                l.tick(arr->items.size() * 16);
+                return JsVal{arr};
+            }
+            throw JsError("Unsupported string method: " + prop);
+        };
+        return JsVal{mfn};
+    }
+    if (recv.is_arr()) {
+        auto arr = std::get<ArrPtr>(recv.v);
+        if (prop == "length") return JsVal{static_cast<double>(arr->items.size())};
+        auto mfn = std::make_shared<JsFn>();
+        mfn->native = [arr, prop](RuntimeLimits& l, std::span<const JsVal> args) -> JsVal {
+            if (prop == "join") {
+                std::string sep = (args.empty() || args[0].is_undef()) ? "," : args[0].to_str();
+                std::string out;
+                for (std::size_t i = 0; i < arr->items.size(); ++i) {
+                    if (i > 0) out += sep;
+                    if (!arr->items[i].is_undef() && !arr->items[i].is_null()) out += arr->items[i].to_str();
+                    l.tick(8);
+                }
+                return JsVal{std::move(out)};
+            }
+            if (prop == "push") {
+                if (arr->frozen) throw JsError("Frozen array");
+                for (const auto& a : args) {
+                    if (arr->items.size() >= 65536) throw JsError("MaxArraySize exceeded");
+                    arr->items.push_back(a);
+                }
+                return JsVal{static_cast<double>(arr->items.size())};
+            }
+            if (prop == "map") {
+                if (args.empty() || !args[0].is_fn()) throw JsError("map expects function");
+                auto fn = std::get<FnPtr>(args[0].v);
+                auto mapped = std::make_shared<JsArr>();
+                mapped->items.reserve(arr->items.size());
+                for (std::size_t i = 0; i < arr->items.size(); ++i) {
+                    std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+                    mapped->items.push_back(invoke_fn(fn, cb_args, l));
+                }
+                return JsVal{mapped};
+            }
+            if (prop == "filter") {
+                if (args.empty() || !args[0].is_fn()) throw JsError("filter expects function");
+                auto fn = std::get<FnPtr>(args[0].v);
+                auto filtered = std::make_shared<JsArr>();
+                for (std::size_t i = 0; i < arr->items.size(); ++i) {
+                    std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+                    if (invoke_fn(fn, cb_args, l).truthy()) filtered->items.push_back(arr->items[i]);
+                }
+                return JsVal{filtered};
+            }
+            if (prop == "every") {
+                if (args.empty() || !args[0].is_fn()) throw JsError("every expects function");
+                auto fn = std::get<FnPtr>(args[0].v);
+                for (std::size_t i = 0; i < arr->items.size(); ++i) {
+                    std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+                    if (!invoke_fn(fn, cb_args, l).truthy()) return JsVal{false};
+                }
+                return JsVal{true};
+            }
+            throw JsError("Unsupported array method: " + prop);
+        };
+        return JsVal{mfn};
+    }
+    if (recv.is_obj()) {
+        return std::get<ObjPtr>(recv.v)->get(prop);
+    }
+    (void)lim;
+    throw JsError("Cannot read property '" + prop + "' of primitive/undefined");
+}
+
+JsVal eval_expr(const Expr& e, const std::shared_ptr<Env>& env, RuntimeLimits& lim) {
+    lim.tick();
+    switch (e.kind) {
+        case Expr::Kind::Lit:
+            return e.lit;
+        case Expr::Kind::Ident:
+            return env->get(e.text);
+        case Expr::Kind::ObjLit: {
+            auto o = std::make_shared<JsObj>();
+            for (const auto& [k, ve] : e.obj_entries) {
+                o->set(k, eval_expr(*ve, env, lim));
+            }
+            lim.tick(o->props.size() * 32);
+            return JsVal{o};
+        }
+        case Expr::Kind::ArrLit: {
+            if (e.list.size() > 65536) throw JsError("MaxArraySize exceeded");
+            auto a = std::make_shared<JsArr>();
+            a->items.reserve(e.list.size());
+            for (const auto& ie : e.list) a->items.push_back(eval_expr(*ie, env, lim));
+            lim.tick(a->items.size() * 16);
+            return JsVal{a};
+        }
+        case Expr::Kind::FnExpr: {
+            auto fn = std::make_shared<JsFn>();
+            fn->params = e.fn_params;
+            fn->body = e.fn_body;
+            fn->expr_body = e.a;
+            fn->closure = env;
+            return JsVal{fn};
+        }
+        case Expr::Kind::Member: {
+            auto recv = eval_expr(*e.a, env, lim);
+            return eval_member_or_method(recv, e.text, lim);
+        }
+        case Expr::Kind::Index: {
+            auto recv = eval_expr(*e.a, env, lim);
+            auto idx = eval_expr(*e.b, env, lim);
+            if (recv.is_arr() && idx.is_num()) {
+                int i = static_cast<int>(std::get<double>(idx.v));
+                const auto& items = std::get<ArrPtr>(recv.v)->items;
+                if (i >= 0 && static_cast<std::size_t>(i) < items.size()) return items[static_cast<std::size_t>(i)];
+                return JsVal{};
+            }
+            if (recv.is_obj()) return std::get<ObjPtr>(recv.v)->get(idx.to_str());
+            return JsVal{};
+        }
+        case Expr::Kind::Call: {
+            auto callee = eval_expr(*e.a, env, lim);
+            if (!callee.is_fn()) throw JsError("Value is not callable");
+            std::vector<JsVal> args;
+            args.reserve(e.list.size());
+            for (const auto& ae : e.list) args.push_back(eval_expr(*ae, env, lim));
+            return invoke_fn(std::get<FnPtr>(callee.v), args, lim);
+        }
+        case Expr::Kind::Unary: {
+            if (e.text == "typeof") {
+                JsVal v{};
+                if (e.a->kind == Expr::Kind::Ident) {
+                    try { v = env->get(e.a->text); } catch (...) { return JsVal{std::string("undefined")}; }
+                } else {
+                    v = eval_expr(*e.a, env, lim);
+                }
+                if (v.is_undef()) return JsVal{std::string("undefined")};
+                if (v.is_bool()) return JsVal{std::string("boolean")};
+                if (v.is_num()) return JsVal{std::string("number")};
+                if (v.is_str()) return JsVal{std::string("string")};
+                if (v.is_fn()) return JsVal{std::string("function")};
+                return JsVal{std::string("object")};
+            }
+            if (e.text == "new") {
+                // e.g., new Error('msg') -> invokes Error
+                return eval_expr(*e.a, env, lim);
+            }
+            auto v = eval_expr(*e.a, env, lim);
+            if (e.text == "!") return JsVal{!v.truthy()};
+            if (e.text == "-") return JsVal{-(v.is_num() ? std::get<double>(v.v) : 0.0)};
+            if (e.text == "+") return JsVal{v.is_num() ? std::get<double>(v.v) : 0.0};
+            throw JsError("Unknown unary op");
+        }
+        case Expr::Kind::Binary: {
+            if (e.text == "&&") {
+                auto l = eval_expr(*e.a, env, lim);
+                return l.truthy() ? eval_expr(*e.b, env, lim) : l;
+            }
+            if (e.text == "||") {
+                auto l = eval_expr(*e.a, env, lim);
+                return l.truthy() ? l : eval_expr(*e.b, env, lim);
+            }
+            if (e.text == "??") {
+                auto l = eval_expr(*e.a, env, lim);
+                return (l.is_undef() || l.is_null()) ? eval_expr(*e.b, env, lim) : l;
+            }
+            auto l = eval_expr(*e.a, env, lim);
+            auto r = eval_expr(*e.b, env, lim);
+            auto strict_eq = [](const JsVal& a, const JsVal& b) -> bool {
+                if (a.v.index() != b.v.index()) return false;
+                if (a.is_undef() || a.is_null()) return true;
+                if (a.is_bool()) return std::get<bool>(a.v) == std::get<bool>(b.v);
+                if (a.is_num()) return std::get<double>(a.v) == std::get<double>(b.v);
+                if (a.is_str()) return std::get<std::string>(a.v) == std::get<std::string>(b.v);
+                if (a.is_obj()) return std::get<ObjPtr>(a.v).get() == std::get<ObjPtr>(b.v).get();
+                if (a.is_arr()) return std::get<ArrPtr>(a.v).get() == std::get<ArrPtr>(b.v).get();
+                if (a.is_fn()) return std::get<FnPtr>(a.v).get() == std::get<FnPtr>(b.v).get();
+                return false;
+            };
+            if (e.text == "===" || e.text == "==") return JsVal{strict_eq(l, r)};
+            if (e.text == "!==" || e.text == "!=") return JsVal{!strict_eq(l, r)};
+            if (e.text == "+") {
+                if (l.is_str() || r.is_str()) {
+                    std::string cat = l.to_str() + r.to_str();
+                    lim.tick(cat.size());
+                    return JsVal{std::move(cat)};
+                }
+                return JsVal{(l.is_num() ? std::get<double>(l.v) : 0.0) + (r.is_num() ? std::get<double>(r.v) : 0.0)};
+            }
+            double ln = l.is_num() ? std::get<double>(l.v) : 0.0;
+            double rn = r.is_num() ? std::get<double>(r.v) : 0.0;
+            if (e.text == "-") return JsVal{ln - rn};
+            if (e.text == "*") return JsVal{ln * rn};
+            if (e.text == "/") return JsVal{ln / rn};
+            if (e.text == "%") return JsVal{std::fmod(ln, rn)};
+            if (e.text == "<") return JsVal{ln < rn};
+            if (e.text == "<=") return JsVal{ln <= rn};
+            if (e.text == ">") return JsVal{ln > rn};
+            if (e.text == ">=") return JsVal{ln >= rn};
+            throw JsError("Unknown binary operator: " + e.text);
+        }
+        case Expr::Kind::Cond: {
+            auto c = eval_expr(*e.a, env, lim);
+            return c.truthy() ? eval_expr(*e.b, env, lim) : eval_expr(*e.c, env, lim);
+        }
+        case Expr::Kind::Assign: {
+            auto rhs = eval_expr(*e.b, env, lim);
+            if (e.a->kind == Expr::Kind::Ident) {
+                if (e.text == "+=") {
+                    auto cur = env->get(e.a->text);
+                    if (cur.is_str() || rhs.is_str()) {
+                        std::string cat = cur.to_str() + rhs.to_str();
+                        lim.tick(cat.size());
+                        rhs = JsVal{std::move(cat)};
+                    } else {
+                        rhs = JsVal{(cur.is_num() ? std::get<double>(cur.v) : 0.0) + (rhs.is_num() ? std::get<double>(rhs.v) : 0.0)};
+                    }
+                } else if (e.text == "-=") {
+                    auto cur = env->get(e.a->text);
+                    rhs = JsVal{(cur.is_num() ? std::get<double>(cur.v) : 0.0) - (rhs.is_num() ? std::get<double>(rhs.v) : 0.0)};
+                }
+                env->assign(e.a->text, rhs);
+                return rhs;
+            }
+            if (e.a->kind == Expr::Kind::Member) {
+                auto recv = eval_expr(*e.a->a, env, lim);
+                if (!recv.is_obj()) throw JsError("Cannot set property on non-object");
+                std::get<ObjPtr>(recv.v)->set(e.a->text, rhs);
+                return rhs;
+            }
+            throw JsError("Invalid assignment target");
+        }
+    }
+    return JsVal{};
+}
+
+void exec_stmt(const Stmt& s, const std::shared_ptr<Env>& env, RuntimeLimits& lim, std::optional<JsVal>* out_export) {
+    lim.tick();
+    switch (s.kind) {
+        case Stmt::Kind::Block: {
+            auto blk_env = std::make_shared<Env>();
+            blk_env->parent = env;
+            exec_stmts(s.block, blk_env, lim, nullptr);
+            break;
+        }
+        case Stmt::Kind::VarDecl: {
+            JsVal init = s.expr ? eval_expr(*s.expr, env, lim) : JsVal{};
+            env->define(s.name, std::move(init), s.is_const);
+            break;
+        }
+        case Stmt::Kind::ExprStmt:
+            if (s.expr) (void)eval_expr(*s.expr, env, lim);
+            break;
+        case Stmt::Kind::ReturnStmt:
+            throw ReturnSignal{s.expr ? eval_expr(*s.expr, env, lim) : JsVal{}};
+        case Stmt::Kind::ThrowStmt: {
+            auto ex = s.expr ? eval_expr(*s.expr, env, lim) : JsVal{};
+            throw JsError(ex.to_str());
+        }
+        case Stmt::Kind::IfStmt:
+            if (eval_expr(*s.expr, env, lim).truthy()) exec_stmt(*s.then_s, env, lim, nullptr);
+            else if (s.else_s) exec_stmt(*s.else_s, env, lim, nullptr);
+            break;
+        case Stmt::Kind::WhileStmt:
+            while (eval_expr(*s.expr, env, lim).truthy()) {
+                exec_stmt(*s.then_s, env, lim, nullptr);
+            }
+            break;
+        case Stmt::Kind::ForOfStmt: {
+            auto seq = eval_expr(*s.expr, env, lim);
+            if (!seq.is_arr()) throw JsError("for-of requires iterable array");
+            for (const auto& item : std::get<ArrPtr>(seq.v)->items) {
+                auto loop_env = std::make_shared<Env>();
+                loop_env->parent = env;
+                loop_env->define(s.name, item, true);
+                exec_stmt(*s.then_s, loop_env, lim, nullptr);
+            }
+            break;
+        }
+        case Stmt::Kind::ExportDefault:
+            if (!out_export || out_export->has_value()) throw JsError("Invalid export default");
+            *out_export = eval_expr(*s.expr, env, lim);
+            break;
+    }
+}
+
+void exec_stmts(std::span<const StmtPtr> stmts, const std::shared_ptr<Env>& env, RuntimeLimits& lim, std::optional<JsVal>* out_export) {
+    for (const auto& st : stmts) exec_stmt(*st, env, lim, out_export);
+}
+
+std::shared_ptr<Env> build_deterministic_globals() {
+    auto g = std::make_shared<Env>();
+
+    auto err_fn = std::make_shared<JsFn>();
+    err_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+        return JsVal{args.empty() ? std::string("Error") : args[0].to_str()};
+    };
+    g->define("Error", JsVal{err_fn}, true);
+
+    auto obj_ns = std::make_shared<JsObj>();
+    auto freeze_fn = std::make_shared<JsFn>();
+    freeze_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+        if (args.empty()) return JsVal{};
+        if (args[0].is_obj()) std::get<ObjPtr>(args[0].v)->frozen = true;
+        else if (args[0].is_arr()) std::get<ArrPtr>(args[0].v)->frozen = true;
+        return args[0];
+    };
+    obj_ns->set("freeze", JsVal{freeze_fn});
+
+    auto has_own_fn = std::make_shared<JsFn>();
+    has_own_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+        if (args.size() < 2 || !args[0].is_obj()) return JsVal{false};
+        return JsVal{std::get<ObjPtr>(args[0].v)->has_own(args[1].to_str())};
+    };
+    obj_ns->set("hasOwn", JsVal{has_own_fn});
+
+    auto keys_fn = std::make_shared<JsFn>();
+    keys_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+        auto arr = std::make_shared<JsArr>();
+        if (!args.empty() && args[0].is_obj()) {
+            for (const auto& [k, _] : std::get<ObjPtr>(args[0].v)->props) {
+                arr->items.push_back(JsVal{k});
+            }
+        }
+        return JsVal{arr};
+    };
+    obj_ns->set("keys", JsVal{keys_fn});
+    obj_ns->frozen = true;
+    g->define("Object", JsVal{obj_ns}, true);
+
+    auto reflect_ns = std::make_shared<JsObj>();
+    reflect_ns->set("ownKeys", JsVal{keys_fn});
+    reflect_ns->frozen = true;
+    g->define("Reflect", JsVal{reflect_ns}, true);
+
+    // Deterministic Math: Math.random throws 'unavailable' matching V2 PurePluginInterpreter Bootstrap
+    auto math_ns = std::make_shared<JsObj>();
+    auto math_rand = std::make_shared<JsFn>();
+    math_rand->native = [](RuntimeLimits&, std::span<const JsVal>) -> JsVal {
+        throw JsError("unavailable");
+    };
+    math_ns->set("random", JsVal{math_rand});
+    math_ns->frozen = true;
+    g->define("Math", JsVal{math_ns}, true);
+
+    return g;
+}
+
+} // namespace
+
+std::optional<std::string> run_pure_plugin(const PurePluginRequest& req) {
+    if (req.id.empty() || req.id.size() > 128 || req.source.empty() ||
+        req.source.size() > MaxSourceBytes || req.markdown.size() > MaxMarkdownBytes ||
+        req.timeout_ms < 1 || req.timeout_ms > 250 ||
+        !is_valid_utf8(req.id) || !is_valid_utf8(req.source) || !is_valid_utf8(req.markdown)) {
+        return std::nullopt;
+    }
+
+    try {
+        RuntimeLimits lim{};
+        lim.deadline_ns = monotonic_ns() + static_cast<std::int64_t>(req.timeout_ms) * 1'000'000LL;
+        lim.approx_bytes = req.source.size() + req.markdown.size();
+
+        auto toks = tokenize(req.source);
+        JsParser parser(std::move(toks));
+        auto stmts = parser.parse_module();
+
+        auto env = build_deterministic_globals();
+        std::optional<JsVal> default_export;
+        exec_stmts(stmts, env, lim, &default_export);
+
+        if (!default_export || !default_export->is_obj()) return std::nullopt;
+        auto def = std::get<ObjPtr>(default_export->v);
+
+        // Exact V2 PurePluginInterpreter.__fsusRun contract enforcement:
+        if (!def->has_own("id")) return std::nullopt;
+        auto id_val = def->get("id");
+        if (!id_val.is_str() || std::get<std::string>(id_val.v) != req.id) return std::nullopt;
+        for (const auto& [k, _] : def->props) {
+            if (k != "id" && k != "hooks" && k != "activate") return std::nullopt;
+        }
+
+        FnPtr registered_handler;
+        auto register_on = [&](const std::string& hook_name, const JsVal& handler) {
+            if (hook_name != PureRenderHook || !handler.is_fn() || registered_handler) {
+                throw JsError("registration");
+            }
+            registered_handler = std::get<FnPtr>(handler.v);
+        };
+
+        if (def->has_own("hooks")) {
+            auto hooks_val = def->get("hooks");
+            if (!hooks_val.is_obj()) return std::nullopt;
+            for (const auto& [hk, hv] : std::get<ObjPtr>(hooks_val.v)->props) {
+                register_on(hk, hv);
+            }
+        }
+        if (def->has_own("activate")) {
+            auto act_val = def->get("activate");
+            if (!act_val.is_fn()) return std::nullopt;
+            auto hooks_api = std::make_shared<JsObj>();
+            auto on_fn = std::make_shared<JsFn>();
+            on_fn->native = [&](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+                if (args.size() < 2 || !args[0].is_str()) throw JsError("registration");
+                register_on(std::get<std::string>(args[0].v), args[1]);
+                return JsVal{};
+            };
+            hooks_api->set("on", JsVal{on_fn});
+            hooks_api->frozen = true;
+            auto cfg_obj = std::make_shared<JsObj>();
+            cfg_obj->frozen = true;
+            auto act_ctx = std::make_shared<JsObj>();
+            act_ctx->set("hooks", JsVal{hooks_api});
+            act_ctx->set("config", JsVal{cfg_obj});
+            act_ctx->frozen = true;
+            std::array<JsVal, 1> act_args = {JsVal{act_ctx}};
+            (void)invoke_fn(std::get<FnPtr>(act_val.v), act_args, lim);
+        }
+        if (!registered_handler) return std::nullopt;
+
+        auto next_fn = std::make_shared<JsFn>();
+        next_fn->native = [md = req.markdown](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            JsVal val = (args.empty() || args[0].is_undef()) ? JsVal{md} : args[0];
+            auto res = std::make_shared<JsObj>();
+            res->set("continue", JsVal{true});
+            res->set("value", std::move(val));
+            return JsVal{res};
+        };
+
+        auto empty_items = std::make_shared<JsObj>();
+        empty_items->frozen = true;
+        auto cur_hooks = std::make_shared<JsObj>();
+        cur_hooks->set("current", JsVal{std::string(PureRenderHook)});
+        cur_hooks->frozen = true;
+
+        auto hook_ctx = std::make_shared<JsObj>();
+        hook_ctx->set("hookName", JsVal{std::string(PureRenderHook)});
+        hook_ctx->set("payload", JsVal{req.markdown});
+        hook_ctx->set("items", JsVal{empty_items});
+        hook_ctx->set("hooks", JsVal{cur_hooks});
+        hook_ctx->set("next", JsVal{next_fn});
+        hook_ctx->frozen = true;
+
+        std::array<JsVal, 1> run_args = {JsVal{hook_ctx}};
+        JsVal raw = invoke_fn(registered_handler, run_args, lim);
+
+        std::string final_md;
+        if (raw.is_undef()) {
+            final_md = req.markdown;
+        } else if (raw.is_str()) {
+            final_md = std::get<std::string>(raw.v);
+        } else if (raw.is_obj()) {
+            auto ro = std::get<ObjPtr>(raw.v);
+            auto cont = ro->get("continue");
+            auto val = ro->get("value");
+            if (!cont.is_bool() || !std::get<bool>(cont.v) || !val.is_str()) return std::nullopt;
+            final_md = std::get<std::string>(val.v);
+        } else {
+            return std::nullopt;
+        }
+
+        if (final_md.size() > MaxMarkdownBytes || final_md.find('\0') != std::string::npos || !is_valid_utf8(final_md)) {
+            return std::nullopt;
+        }
+        return final_md;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+int execute_pure_plugin_stdio(std::span<const std::uint8_t> json_request_bytes, std::vector<std::uint8_t>& out_markdown) {
+    constexpr std::size_t MaximumRequest = (MaxMarkdownBytes + MaxSourceBytes) * 6 + 4096;
+    if (json_request_bytes.empty() || json_request_bytes.size() > MaximumRequest) return 2;
+
+    auto parsed = json::parse(json_request_bytes, json::ParseOptions{.max_depth = 4, .reject_duplicate_keys = true});
+    if (!parsed || !parsed->is_object()) return 2;
+
+    const auto& obj = parsed->as_object();
+    if (obj.size() != 4) return 2; // Disallow unmapped or missing members
+
+    PurePluginRequest req{};
+    bool has_id = false, has_source = false, has_md = false, has_timeout = false;
+    for (const auto& [k, v] : obj) {
+        if ((k == "id" || k == "Id") && v.is_string()) { req.id = std::string(v.as_str()); has_id = true; }
+        else if ((k == "source" || k == "Source") && v.is_string()) { req.source = std::string(v.as_str()); has_source = true; }
+        else if ((k == "markdown" || k == "Markdown") && v.is_string()) { req.markdown = std::string(v.as_str()); has_md = true; }
+        else if ((k == "timeoutMs" || k == "TimeoutMs") && v.is_int()) { req.timeout_ms = static_cast<int>(v.as_i64()); has_timeout = true; }
+        else return 2;
+    }
+    if (!has_id || !has_source || !has_md || !has_timeout) return 2;
+
+    auto res = run_pure_plugin(req);
+    if (!res) return 2;
+    out_markdown.assign(res->begin(), res->end());
+    return 0;
+}
+
+} // namespace fsus::js

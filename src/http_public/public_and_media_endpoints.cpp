@@ -1,0 +1,1427 @@
+module fsus.server.context;
+
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.crypto;
+import fsus.json;
+import fsus.image;
+import fsus.aeds;
+import fsus.contracts;
+import fsus.pg;
+import fsus.http;
+
+namespace fsus::server {
+
+namespace {
+
+[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view sv) noexcept {
+    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size());
+}
+
+[[nodiscard]] Uuid make_random_uuid_v4() {
+    Uuid u{};
+    crypto::fill_random(u.bytes);
+    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x40u);
+    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
+    return u;
+}
+
+[[nodiscard]] std::shared_ptr<const PublicSnapshot> require_snapshot(Publications& pubs) {
+    auto snap = pubs.current();
+    if (!snap) throw PublicUnavailableError();
+    return snap;
+}
+
+[[nodiscard]] std::optional<std::int64_t> parse_strict_i64(std::string_view sv) noexcept {
+    if (sv.empty() || sv.size() > 19) return std::nullopt;
+    std::int64_t val = 0;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
+    if (std::to_string(val) != sv) return std::nullopt;
+    return val;
+}
+
+[[nodiscard]] std::optional<std::int32_t> parse_strict_i32(std::string_view sv) noexcept {
+    auto v = parse_strict_i64(sv);
+    if (!v || *v < -2147483648LL || *v > 2147483647LL) return std::nullopt;
+    return static_cast<std::int32_t>(*v);
+}
+
+[[nodiscard]] bool is_lower_hex_64(std::string_view sv) noexcept {
+    return is_lower_hex(sv, 64);
+}
+
+[[nodiscard]] std::string make_list_cursor(
+    const std::array<std::uint8_t, 32>& key,
+    std::int64_t generation,
+    std::string_view scope,
+    std::int32_t offset) {
+    std::vector<std::uint8_t> raw;
+    raw.resize(20 + scope.size());
+    write_u32_le(raw.data(), wire::layouts::ArticleListCursorMagic);
+    write_i32_le(raw.data() + 4, static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion));
+    write_i64_le(raw.data() + 8, generation);
+    write_i32_le(raw.data() + 16, offset);
+    if (!scope.empty()) std::memcpy(raw.data() + 20, scope.data(), scope.size());
+    auto mac = crypto::hmac_sha256(key, raw);
+    raw.insert(raw.end(), mac.begin(), mac.begin() + 16);
+    return base64url_encode(raw);
+}
+
+[[nodiscard]] std::optional<std::int32_t> verify_list_cursor(
+    const std::array<std::uint8_t, 32>& key,
+    std::string_view token,
+    std::int64_t expected_gen,
+    std::string_view expected_scope) {
+    auto decoded = base64url_decode(token);
+    if (!decoded || decoded->size() != 20 + expected_scope.size() + 16) return std::nullopt;
+    std::span<const std::uint8_t> body(decoded->data(), decoded->size() - 16);
+    std::span<const std::uint8_t> sig(decoded->data() + decoded->size() - 16, 16);
+    auto mac = crypto::hmac_sha256(key, body);
+    if (!crypto::fixed_time_equals(sig, std::span<const std::uint8_t>(mac.data(), 16))) {
+        throw BusinessError(Rejection::Invalid, "Invalid pagination cursor.");
+    }
+    if (read_u32_le(body.data()) != wire::layouts::ArticleListCursorMagic ||
+        read_i32_le(body.data() + 4) != static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion)) {
+        throw BusinessError(Rejection::Invalid, "Invalid pagination cursor version.");
+    }
+    if (std::string_view(reinterpret_cast<const char*>(body.data() + 20), expected_scope.size()) != expected_scope) {
+        throw BusinessError(Rejection::Invalid, "Cursor scope mismatch.");
+    }
+    std::int64_t gen = read_i64_le(body.data() + 8);
+    if (gen != expected_gen) {
+        throw BusinessError(Rejection::Conflict, "The public articles changed. Reload from page 1.");
+    }
+    std::int32_t offset = read_i32_le(body.data() + 16);
+    if (offset < 0) throw BusinessError(Rejection::Invalid, "Invalid cursor offset.");
+    return offset;
+}
+
+[[nodiscard]] std::string make_search_cursor(
+    const std::array<std::uint8_t, 32>& key,
+    std::int64_t generation,
+    std::string_view query,
+    std::string_view sort_mode,
+    std::int32_t offset) {
+    auto qhash = crypto::Sha256::hash(std::format("{}|{}", sort_mode, query));
+    std::array<std::uint8_t, 44> payload{};
+    write_i64_le(payload.data(), generation);
+    write_i32_le(payload.data() + 8, offset);
+    std::memcpy(payload.data() + 12, qhash.data(), 32);
+    auto mac = crypto::hmac_sha256(key, payload);
+    std::array<std::uint8_t, 60> full{};
+    std::memcpy(full.data(), payload.data(), 44);
+    std::memcpy(full.data() + 44, mac.data(), 16);
+    return base64url_encode(full);
+}
+
+[[nodiscard]] std::int32_t verify_search_cursor(
+    const std::array<std::uint8_t, 32>& key,
+    std::string_view token,
+    std::int64_t expected_gen,
+    std::string_view query,
+    std::string_view sort_mode) {
+    auto decoded = base64url_decode(token);
+    if (!decoded || decoded->size() != 60) {
+        throw BusinessError(Rejection::Invalid, "Invalid search cursor.");
+    }
+    std::span<const std::uint8_t> payload(decoded->data(), 44);
+    std::span<const std::uint8_t> sig(decoded->data() + 44, 16);
+    auto mac = crypto::hmac_sha256(key, payload);
+    if (!crypto::fixed_time_equals(sig, std::span<const std::uint8_t>(mac.data(), 16))) {
+        throw BusinessError(Rejection::Invalid, "Invalid search cursor signature.");
+    }
+    auto qhash = crypto::Sha256::hash(std::format("{}|{}", sort_mode, query));
+    if (!crypto::fixed_time_equals(payload.subspan(12, 32), qhash)) {
+        throw BusinessError(Rejection::Invalid, "Search cursor does not match query.");
+    }
+    if (read_i64_le(payload.data()) != expected_gen) {
+        throw BusinessError(Rejection::Conflict, "The public search index changed. Reload from the first page.");
+    }
+    std::int32_t offset = read_i32_le(payload.data() + 8);
+    if (offset < 0) throw BusinessError(Rejection::Invalid, "Invalid search cursor offset.");
+    return offset;
+}
+
+[[nodiscard]] http::Response serve_article_list(
+    ServerRuntimeContext& runtime,
+    const http::Request& req,
+    std::string_view scope_tag,
+    int page,
+    int size,
+    std::optional<std::int32_t> filter_cat,
+    std::optional<std::int32_t> filter_tag) {
+    if (page < 1 || page > 10000 || size < 1 || size > 100) {
+        throw BusinessError(Rejection::Invalid, "Invalid article pagination parameters.");
+    }
+    auto snap = require_snapshot(runtime.publications);
+    auto keyword = req.query_bounded("keyword", 256);
+    auto sort_q = req.query_bounded("sort", 20);
+    std::string_view sort_mode = sort_q.value_or("latest");
+    if (sort_mode != "latest" && sort_mode != "popular" && sort_mode != "oldest") {
+        throw BusinessError(Rejection::Invalid, "Invalid article sort mode.");
+    }
+
+    std::vector<contracts::PublishedArticleRecord> filtered;
+    filtered.reserve(snap->articles.size());
+    for (const auto& a : snap->articles) {
+        if (filter_cat && a.category_id != *filter_cat) continue;
+        if (filter_tag) {
+            bool has_t = false;
+            for (const auto& tg : a.tags) {
+                if (tg.id == *filter_tag) { has_t = true; break; }
+            }
+            if (!has_t) continue;
+        }
+        if (keyword && !keyword->empty()) {
+            if (!a.title.contains(*keyword) && !a.summary.contains(*keyword)) continue;
+        }
+        filtered.push_back(a);
+    }
+
+    if (sort_mode == "popular") {
+        std::sort(filtered.begin(), filtered.end(), [](const auto& x, const auto& y) {
+            if (x.views != y.views) return x.views > y.views;
+            return x.id > y.id;
+        });
+    } else if (sort_mode == "oldest") {
+        std::reverse(filtered.begin(), filtered.end());
+    }
+
+    std::string full_scope = std::format("{}|{}|{}|{}|{}",
+        scope_tag, sort_mode, keyword.value_or(""),
+        filter_cat.value_or(0), filter_tag.value_or(0));
+
+    std::size_t start_idx = static_cast<std::size_t>(page - 1) * static_cast<std::size_t>(size);
+    if (auto cur = req.read_list_cursor()) {
+        if (auto off = verify_list_cursor(runtime.cursor_key, *cur, snap->generation, full_scope)) {
+            start_idx = static_cast<std::size_t>(*off);
+        }
+    }
+
+    std::span<const contracts::PublishedArticleRecord> slice{};
+    std::string next_cursor;
+    if (start_idx < filtered.size()) {
+        std::size_t count = std::min<std::size_t>(static_cast<std::size_t>(size), filtered.size() - start_idx);
+        slice = std::span<const contracts::PublishedArticleRecord>(filtered.data() + start_idx, count);
+        if (start_idx + count < filtered.size()) {
+            next_cursor = make_list_cursor(
+                runtime.cursor_key, snap->generation, full_scope,
+                static_cast<std::int32_t>(start_idx + count));
+        }
+    }
+
+    auto frame = contracts::encode_article_list_frame(
+        snap->generation, static_cast<std::int32_t>(filtered.size()), slice, next_cursor);
+    runtime.publications.require_same(snap);
+    auto resp = http::Response::aeds_owned(std::move(frame));
+    resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+    return resp;
+}
+
+[[nodiscard]] std::vector<std::uint8_t> build_private_media_items_frame(
+    pg::PgConnection& db,
+    Uuid owner_id,
+    bool single_only = false,
+    std::optional<Uuid> single_id = std::nullopt) {
+    pg::PgResult rows;
+    if (single_only && single_id.has_value()) {
+        std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(owner_id), pg::PgParam::uuid(*single_id)};
+        rows = db.query(
+            "SELECT id, name, format, length, width, height, created_at "
+            "FROM public.private_media WHERE owner_id = $1 AND id = $2 AND phase = 1",
+            p);
+    } else {
+        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(owner_id)};
+        rows = db.query(
+            "SELECT id, name, format, length, width, height, created_at "
+            "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
+            "ORDER BY created_at DESC, id DESC LIMIT 51",
+            p);
+    }
+    const bool has_more = !single_only && rows.row_count() > 50;
+    const std::size_t count = std::min<std::size_t>(50, rows.row_count());
+
+    wire::Writer w;
+    w.boolean(has_more);
+    w.i32(static_cast<std::int32_t>(count));
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& r = rows[i];
+        w.uuid(r[0].as_uuid());
+        w.text(r[1].as_str(), 255);
+        w.i32(r[2].as_i32());
+        w.i32(r[3].as_i32());
+        w.i32(r[4].as_i32());
+        w.i32(r[5].as_i32());
+        w.i64(r[6].as_unix_ms());
+    }
+    return wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written());
+}
+
+[[nodiscard]] bool if_none_match_matches(const http::Request& req, std::string_view quoted_etag) noexcept {
+    auto inm = req.header("If-None-Match");
+    if (!inm) return false;
+    std::string_view raw = *inm;
+    while (!raw.empty()) {
+        auto comma = raw.find(',');
+        std::string_view part = (comma == std::string_view::npos) ? raw : raw.substr(0, comma);
+        while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+        while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+        if (part == "*" || part == quoted_etag) return true;
+        if (comma == std::string_view::npos) break;
+        raw.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
+} // namespace
+
+void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
+    using http::Method;
+    using http::RatePolicy;
+    static constexpr std::array<Method, 2> kReadMethods = {Method::Get, Method::Head};
+
+    // 1. Public Article Lists & Detail
+    router.add(Method::Get, wire::routes::PublicList, [&runtime](const http::Request& req) {
+        int page = req.route_i32("page").value_or(0);
+        int size = req.route_i32("size").value_or(0);
+        return serve_article_list(runtime, req, "home", page, size, std::nullopt, std::nullopt);
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::PublicArchive, [&runtime](const http::Request& req) {
+        int page = req.route_i32("page").value_or(0);
+        int size = req.route_i32("size").value_or(0);
+        return serve_article_list(runtime, req, "archive", page, size, std::nullopt, std::nullopt);
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::PublicArticle, [&runtime](const http::Request& req) {
+        auto id_sv = req.route_param("id");
+        auto id_opt = id_sv ? parse_strict_i32(*id_sv) : std::nullopt;
+        if (!id_opt || *id_opt <= 0) {
+            return http::Response::aeds_error(404, "Article not found.", "article_not_found", req.trace_id);
+        }
+        auto snap = require_snapshot(runtime.publications);
+        auto it = snap->preencoded_article_detail_aeds.find(*id_opt);
+        runtime.publications.require_same(snap);
+        if (it == snap->preencoded_article_detail_aeds.end()) {
+            return http::Response::aeds_error(404, "Article not found.", "article_not_found", req.trace_id);
+        }
+        auto resp = http::Response::aeds_shared(snap, it->second);
+        resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+        if (auto idx_it = snap->article_index_by_id.find(*id_opt);
+            idx_it != snap->article_index_by_id.end() && !snap->articles[idx_it->second].cover_url.empty()) {
+            resp.set_header(wire::headers::PublicArticleMediaPresent, "1");
+        }
+        return resp;
+    }, {RatePolicy::Query});
+
+    // 2. Hot Articles & Related Reading
+    if (runtime.capabilities.public_hot_articles) {
+        router.add_methods(kReadMethods, wire::routes::PublicArticleHot, [&runtime](const http::Request& req) {
+            auto sz_sv = req.route_param("size");
+            auto count = sz_sv ? parse_strict_i32(*sz_sv) : std::nullopt;
+            if (!count || *count < 1 || *count > static_cast<std::int32_t>(wire::limits::PublicArticleHotMaxSize)) {
+                return http::Response::aeds_error(404, "Public article ranking size is unavailable.", {}, req.trace_id);
+            }
+            auto snap = require_snapshot(runtime.publications);
+            const bool is_head = (req.method == Method::Head);
+            auto gen_q = req.query_bounded("generation", 20);
+            if (is_head && !gen_q) {
+                return http::Response::aeds_error(400, "A publication generation is required.", {}, req.trace_id);
+            }
+            if (gen_q && *gen_q != snap->generation_header) {
+                return http::Response::aeds_error(409, "The public articles changed. Reload the ranking.", {}, req.trace_id);
+            }
+
+            std::string etag;
+            http::Response resp;
+            if (*count == 10 && !snap->preencoded_hot_top10_aeds.empty()) {
+                auto h = crypto::Sha256::hash(snap->preencoded_hot_top10_aeds);
+                etag = std::format("\"{}\"", to_lower_hex(h));
+                runtime.publications.require_same(snap);
+                if (is_head) {
+                    resp.status = 204;
+                } else {
+                    resp = http::Response::aeds_shared(snap, snap->preencoded_hot_top10_aeds);
+                }
+            } else {
+                std::vector<contracts::PublishedArticleRecord> sorted_hot = snap->articles;
+                std::sort(sorted_hot.begin(), sorted_hot.end(), [](const auto& x, const auto& y) {
+                    if (x.views != y.views) return x.views > y.views;
+                    return x.id > y.id;
+                });
+                if (sorted_hot.size() > static_cast<std::size_t>(*count)) {
+                    sorted_hot.resize(static_cast<std::size_t>(*count));
+                }
+                auto frame = contracts::encode_article_hot_frame(snap->generation, sorted_hot);
+                auto h = crypto::Sha256::hash(frame);
+                etag = std::format("\"{}\"", to_lower_hex(h));
+                runtime.publications.require_same(snap);
+                if (is_head) {
+                    resp.status = 204;
+                } else {
+                    resp = http::Response::aeds_owned(std::move(frame));
+                }
+            }
+            resp.set_header("ETag", etag);
+            resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+            if (!is_head && if_none_match_matches(req, etag)) {
+                http::Response not_mod;
+                not_mod.status = 304;
+                not_mod.set_header("ETag", etag);
+                return not_mod;
+            }
+            return resp;
+        }, {RatePolicy::Query});
+    }
+
+    router.add(Method::Get, wire::routes::PublicRelatedReading, [&runtime](const http::Request& req) {
+        std::int32_t article_id = req.route_i32("articleId").value_or(0);
+        auto snap = require_snapshot(runtime.publications);
+        auto idx_it = snap->article_index_by_id.find(article_id);
+        if (idx_it == snap->article_index_by_id.end()) {
+            return http::Response::aeds_error(404, "Article not found.", "article_not_found", req.trace_id);
+        }
+        const std::size_t idx = idx_it->second;
+        const auto& target = snap->articles[idx];
+        if (auto pub_q = req.query_bounded("publication", 19)) {
+            if (*pub_q != std::to_string(target.published_generation)) {
+                return http::Response::aeds_error(
+                    409, "The article changed. Reload its latest publication.", "article_publication_changed", req.trace_id);
+            }
+        }
+
+        std::vector<std::uint8_t> frame;
+        {
+            std::lock_guard lk(snap->related_mu);
+            if (auto cit = snap->related_aeds_cache.find(article_id); cit != snap->related_aeds_cache.end()) {
+                frame = cit->second;
+            }
+        }
+        if (frame.empty()) {
+            std::optional<contracts::RelatedReadingEntry> prev_entry;
+            std::optional<contracts::RelatedReadingEntry> next_entry;
+            if (idx + 1 < snap->articles.size()) {
+                const auto& p = snap->articles[idx + 1];
+                prev_entry = contracts::RelatedReadingEntry{p.id, p.created_at_ms, p.title, p.summary, "chronological"};
+            }
+            if (idx > 0) {
+                const auto& n = snap->articles[idx - 1];
+                next_entry = contracts::RelatedReadingEntry{n.id, n.created_at_ms, n.title, n.summary, "chronological"};
+            }
+
+            struct Candidate { int score; std::size_t pos; std::string reason; };
+            std::vector<Candidate> cands;
+            for (std::size_t i = 0; i < snap->articles.size(); ++i) {
+                if (i == idx) continue;
+                const auto& cand = snap->articles[i];
+                int sc = 0;
+                std::string rsn = "recent";
+                if (target.category_id > 0 && cand.category_id == target.category_id) {
+                    sc += 10;
+                    rsn = target.category_name.empty() ? "category" : target.category_name;
+                }
+                for (const auto& t1 : target.tags) {
+                    for (const auto& t2 : cand.tags) {
+                        if (t1.id == t2.id) {
+                            sc += 15;
+                            rsn = t1.name;
+                        }
+                    }
+                }
+                if (sc > 0) cands.push_back({sc, i, std::move(rsn)});
+            }
+            std::sort(cands.begin(), cands.end(), [&](const Candidate& a, const Candidate& b) {
+                if (a.score != b.score) return a.score > b.score;
+                return snap->articles[a.pos].id > snap->articles[b.pos].id;
+            });
+            std::vector<contracts::RelatedReadingEntry> rel;
+            const std::size_t cap = std::min<std::size_t>(wire::limits::RelatedReadingMaxItems, cands.size());
+            for (std::size_t i = 0; i < cap; ++i) {
+                const auto& c = snap->articles[cands[i].pos];
+                rel.push_back(contracts::RelatedReadingEntry{c.id, c.created_at_ms, c.title, c.summary, cands[i].reason});
+            }
+            frame = contracts::encode_related_reading_frame(snap->generation, prev_entry, next_entry, rel);
+            std::lock_guard lk(snap->related_mu);
+            snap->related_aeds_cache[article_id] = frame;
+        }
+
+        runtime.publications.require_same(snap);
+        auto resp = http::Response::aeds_owned(std::move(frame));
+        resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+        return resp;
+    }, {RatePolicy::Query});
+
+    // 3. Taxonomy & Filtered Article Lists
+    router.add(Method::Get, wire::routes::CategoryList, [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        auto resp = http::Response::aeds_shared(snap, snap->preencoded_categories_aeds);
+        resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+        return resp;
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::TagList, [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        auto resp = http::Response::aeds_shared(snap, snap->preencoded_tags_aeds);
+        resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+        return resp;
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::CategoryMetadata, [&runtime](const http::Request& req) {
+        std::int32_t cid = req.route_i32("id").value_or(0);
+        auto snap = require_snapshot(runtime.publications);
+        for (const auto& c : snap->categories) {
+            if (c.id == cid) {
+                auto frame = contracts::encode_taxonomy_exact_metadata_frame(
+                    snap->generation, c.id, false, c.name, c.description, c.article_count);
+                runtime.publications.require_same(snap);
+                return http::Response::aeds_owned(std::move(frame));
+            }
+        }
+        return http::Response::aeds_error(404, "Category not found.", {}, req.trace_id);
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::TagMetadata, [&runtime](const http::Request& req) {
+        std::int32_t tid = req.route_i32("id").value_or(0);
+        auto snap = require_snapshot(runtime.publications);
+        for (std::size_t i = 0; i < snap->tags.size(); ++i) {
+            if (snap->tags[i].id == tid) {
+                auto frame = contracts::encode_taxonomy_exact_metadata_frame(
+                    snap->generation, tid, true, snap->tags[i].name, snap->tags[i].description, snap->tag_counts[i]);
+                runtime.publications.require_same(snap);
+                return http::Response::aeds_owned(std::move(frame));
+            }
+        }
+        return http::Response::aeds_error(404, "Tag not found.", {}, req.trace_id);
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::TagMetadataByName, [&runtime](const http::Request& req) {
+        auto name = req.query_bounded("name", wire::limits::TaxonomyNameBytes);
+        if (!name || name->empty()) {
+            return http::Response::aeds_error(400, "Tag name is required.", {}, req.trace_id);
+        }
+        auto snap = require_snapshot(runtime.publications);
+        for (std::size_t i = 0; i < snap->tags.size(); ++i) {
+            if (snap->tags[i].name == *name) {
+                auto frame = contracts::encode_taxonomy_exact_metadata_frame(
+                    snap->generation, snap->tags[i].id, true, snap->tags[i].name, snap->tags[i].description, snap->tag_counts[i]);
+                runtime.publications.require_same(snap);
+                return http::Response::aeds_owned(std::move(frame));
+            }
+        }
+        return http::Response::aeds_error(404, "Tag not found.", {}, req.trace_id);
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::CategoryArticles, [&runtime](const http::Request& req) {
+        std::int32_t cid = req.route_i32("id").value_or(0);
+        int page = req.route_i32("page").value_or(0);
+        int size = req.route_i32("size").value_or(0);
+        return serve_article_list(runtime, req, "category", page, size, cid, std::nullopt);
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::TagArticles, [&runtime](const http::Request& req) {
+        std::int32_t tid = req.route_i32("id").value_or(0);
+        int page = req.route_i32("page").value_or(0);
+        int size = req.route_i32("size").value_or(0);
+        return serve_article_list(runtime, req, "tag", page, size, std::nullopt, tid);
+    }, {RatePolicy::Query});
+
+    // 4. SEO, Compliance & Site Pages
+    router.add(Method::Get, wire::routes::PublicSeo, [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        return http::Response::aeds_shared(snap, snap->preencoded_seo_aeds);
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::PublicCompliance, [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        return http::Response::aeds_shared(snap, snap->preencoded_compliance_aeds);
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::PublicSitePage, [&runtime](const http::Request& req) {
+        auto slug = req.route_param("slug");
+        if (!slug || slug->empty()) {
+            return http::Response::aeds_error(404, "Page not found.", {}, req.trace_id);
+        }
+        auto snap = require_snapshot(runtime.publications);
+        auto it = snap->preencoded_site_pages_aeds.find(std::string(*slug));
+        runtime.publications.require_same(snap);
+        if (it == snap->preencoded_site_pages_aeds.end()) {
+            return http::Response::aeds_error(404, "Page not found.", {}, req.trace_id);
+        }
+        return http::Response::aeds_shared(snap, it->second);
+    }, {RatePolicy::Query});
+
+    // 5. Public Search (FAS4 Legacy & PublicSearchResult v2) & Local/Wide Corpus
+    router.add(Method::Get, wire::routes::PublicSearch, [&runtime](const http::Request& req) {
+        auto q_raw = req.query_bounded("q", 256);
+        if (!q_raw) return http::Response::aeds_error(400, "A search term is required.", {}, req.trace_id);
+        std::string_view keyword = *q_raw;
+        while (!keyword.empty() && (keyword.front() == ' ' || keyword.front() == '\t')) keyword.remove_prefix(1);
+        while (!keyword.empty() && (keyword.back() == ' ' || keyword.back() == '\t')) keyword.remove_suffix(1);
+        if (keyword.empty() || !is_valid_utf8(keyword) || utf8_codepoints(keyword) > wire::limits::SearchQueryChars) {
+            return http::Response::aeds_error(400, "A search term is required.", {}, req.trace_id);
+        }
+
+        auto sort_q = req.query_bounded("sort", 20);
+        std::string_view sort_mode = sort_q.value_or("relevance");
+        if (sort_mode != "relevance" && sort_mode != "latest") {
+            return http::Response::aeds_error(400, "Invalid search sort mode.", {}, req.trace_id);
+        }
+
+        auto page_q = req.query_bounded("page", 10);
+        auto size_q = req.query_bounded("size", 10);
+        const bool paginated = page_q.has_value() || size_q.has_value();
+        int page = 1;
+        int size = paginated ? 10 : 200;
+        if (page_q) {
+            auto p = parse_strict_i32(*page_q);
+            if (!p || *p < 1 || *p > 10000) return http::Response::aeds_error(400, "Invalid search page.", {}, req.trace_id);
+            page = *p;
+        }
+        if (size_q) {
+            auto s = parse_strict_i32(*size_q);
+            if (!s || *s < 1 || *s > 100) return http::Response::aeds_error(400, "Invalid search page size.", {}, req.trace_id);
+            size = *s;
+        }
+
+        auto snap = require_snapshot(runtime.publications);
+        auto all_hits = snap->search_engine.search(keyword, std::nullopt, std::nullopt, 200);
+        if (sort_mode == "latest") {
+            std::sort(all_hits.begin(), all_hits.end(), [&](const contracts::SearchHit& a, const contracts::SearchHit& b) {
+                auto ia = snap->article_index_by_id.find(a.article_id);
+                auto ib = snap->article_index_by_id.find(b.article_id);
+                if (ia != snap->article_index_by_id.end() && ib != snap->article_index_by_id.end()) {
+                    const auto& ra = snap->articles[ia->second];
+                    const auto& rb = snap->articles[ib->second];
+                    if (ra.published_at_ms != rb.published_at_ms) return ra.published_at_ms > rb.published_at_ms;
+                }
+                return a.article_id > b.article_id;
+            });
+        }
+
+        const std::size_t total_matches = all_hits.size();
+        std::span<const contracts::SearchHit> slice{};
+        const std::size_t offset = paginated ? static_cast<std::size_t>(page - 1) * static_cast<std::size_t>(size) : 0;
+        if (offset < all_hits.size()) {
+            const std::size_t cnt = std::min<std::size_t>(static_cast<std::size_t>(size), all_hits.size() - offset);
+            slice = std::span<const contracts::SearchHit>(all_hits.data() + offset, cnt);
+        }
+
+        auto frame = snap->search_engine.encode_legacy_fas4_frame(snap->generation, slice, snap->articles);
+        runtime.publications.require_same(snap);
+        auto resp = http::Response::aeds_owned(std::move(frame));
+        resp.set_no_store();
+        resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+        resp.set_header(wire::headers::SearchTotal, std::to_string(total_matches));
+        return resp;
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::PublicSearchV2, [&runtime](const http::Request& req) {
+        auto q_raw = req.query_bounded("q", 512);
+        if (!q_raw) {
+            throw BusinessError(Rejection::Invalid, "Search query is required.");
+        }
+        std::string_view keyword = *q_raw;
+        while (!keyword.empty() && (keyword.front() == ' ' || keyword.front() == '\t')) keyword.remove_prefix(1);
+        while (!keyword.empty() && (keyword.back() == ' ' || keyword.back() == '\t')) keyword.remove_suffix(1);
+        if (keyword.empty() || !is_valid_utf8(keyword) || utf8_codepoints(keyword) > wire::limits::SearchQueryChars) {
+            throw BusinessError(Rejection::Invalid, "Search query is empty or exceeds the maximum length.");
+        }
+
+        auto sort_q = req.query_bounded("sort", 20);
+        std::string_view sort_mode = (!sort_q || sort_q->empty()) ? "relevance" : *sort_q;
+        if (sort_mode != "relevance" && sort_mode != "latest") {
+            throw BusinessError(Rejection::Invalid, "Invalid search sort mode.");
+        }
+
+        int size = 10;
+        if (auto sz_q = req.query_bounded("size", 10)) {
+            auto s = parse_strict_i32(*sz_q);
+            if (!s || *s < 1 || *s > static_cast<std::int32_t>(wire::limits::PublicSearchMaxPageSize)) {
+                throw BusinessError(Rejection::Invalid, "Invalid search page size.");
+            }
+            size = *s;
+        }
+
+        if (auto prof_q = req.query_bounded("profile", 32)) {
+            if (*prof_q != "3" && *prof_q != "bm25f-concept-v3") {
+                throw BusinessError(Rejection::Invalid, "Unsupported public search profile.");
+            }
+        }
+
+        auto snap = require_snapshot(runtime.publications);
+        std::size_t offset = 0;
+        if (auto cur = req.read_search_cursor()) {
+            offset = static_cast<std::size_t>(
+                verify_search_cursor(runtime.cursor_key, *cur, snap->generation, keyword, sort_mode));
+        }
+
+        auto all_hits = snap->search_engine.search(keyword, std::nullopt, std::nullopt, 500);
+        if (sort_mode == "latest") {
+            std::sort(all_hits.begin(), all_hits.end(), [&](const contracts::SearchHit& a, const contracts::SearchHit& b) {
+                auto ia = snap->article_index_by_id.find(a.article_id);
+                auto ib = snap->article_index_by_id.find(b.article_id);
+                if (ia != snap->article_index_by_id.end() && ib != snap->article_index_by_id.end()) {
+                    const auto& ra = snap->articles[ia->second];
+                    const auto& rb = snap->articles[ib->second];
+                    if (ra.published_at_ms != rb.published_at_ms) return ra.published_at_ms > rb.published_at_ms;
+                }
+                return a.article_id > b.article_id;
+            });
+        }
+
+        std::span<const contracts::SearchHit> page_hits{};
+        std::string next_cursor;
+        if (offset < all_hits.size()) {
+            std::size_t cnt = std::min<std::size_t>(static_cast<std::size_t>(size), all_hits.size() - offset);
+            page_hits = std::span<const contracts::SearchHit>(all_hits.data() + offset, cnt);
+            if (offset + cnt < all_hits.size()) {
+                next_cursor = make_search_cursor(
+                    runtime.cursor_key, snap->generation, keyword, sort_mode, static_cast<std::int32_t>(offset + cnt));
+            }
+        }
+
+        auto frame = snap->search_engine.encode_public_search_v2_frame(
+            snap->generation, static_cast<std::int32_t>(all_hits.size()), page_hits, snap->articles, next_cursor);
+        runtime.publications.require_same(snap);
+        auto resp = http::Response::aeds_owned(std::move(frame));
+        resp.set_no_store();
+        resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+        return resp;
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::PublicIndex, [&runtime](const http::Request& req) {
+        auto snap = require_snapshot(runtime.publications);
+        auto gen_q = req.query_bounded("generation", 20);
+        if (gen_q && *gen_q != snap->generation_header) {
+            return http::Response::aeds_error(409, "The search index changed. Reload it from page 1.", {}, req.trace_id);
+        }
+        int page = 1;
+        if (auto page_q = req.query_bounded("page", 10)) {
+            auto p = parse_strict_i32(*page_q);
+            if (!p || *p < 1 || (*p > 1 && !gen_q)) {
+                return http::Response::aeds_error(400, "Invalid search index page or missing generation.", {}, req.trace_id);
+            }
+            page = *p;
+        }
+        const std::size_t total_pages = snap->search_engine.local_fspk_page_count();
+        if (total_pages == 0 || static_cast<std::size_t>(page) > total_pages) {
+            return http::Response::aeds_error(404, "Index page not found.", {}, req.trace_id);
+        }
+        auto bytes = snap->search_engine.local_fspk_page(static_cast<std::size_t>(page - 1));
+        runtime.publications.require_same(snap);
+        auto resp = http::Response::aeds_shared(snap, bytes);
+        resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+        resp.set_header(wire::headers::SearchIndexPages, std::to_string(total_pages));
+        return resp;
+    }, {RatePolicy::Query});
+
+    if (runtime.capabilities.local_search_corpus) {
+        router.add_methods(kReadMethods, wire::routes::PublicSearchCorpus, [&runtime](const http::Request& req) {
+            auto snap = require_snapshot(runtime.publications);
+            auto gen_q = req.query_bounded("generation", 20);
+            auto page_q = req.query_bounded("page", 10);
+            int page = 1;
+            if (page_q) {
+                auto p = parse_strict_i32(*page_q);
+                if (!p || *p < 1) {
+                    return http::Response::aeds_error(400, "Invalid search corpus page.", {}, req.trace_id);
+                }
+                page = *p;
+            }
+            const bool is_head = (req.method == Method::Head);
+            if ((is_head || page > 1) && !gen_q) {
+                return http::Response::aeds_error(400, "A search generation is required.", {}, req.trace_id);
+            }
+            if (gen_q && *gen_q != snap->generation_header) {
+                return http::Response::aeds_error(409, "The search corpus changed. Reload it from page 1.", {}, req.trace_id);
+            }
+            const std::size_t page_count = snap->search_engine.local_fspk_page_count();
+            if (page_count == 0) {
+                return http::Response::aeds_error(503, "The search corpus is unavailable.", {}, req.trace_id);
+            }
+            if (static_cast<std::size_t>(page) > page_count) {
+                return http::Response::aeds_error(404, "Search corpus page not found.", {}, req.trace_id);
+            }
+
+            auto page_bytes = snap->search_engine.local_fspk_page(static_cast<std::size_t>(page - 1));
+            std::string etag(snap->search_engine.local_fspk_etag());
+            if (page > 1) {
+                auto h = crypto::Sha256::hash(page_bytes);
+                etag = std::format("\"{}\"", to_lower_hex(h));
+            }
+            runtime.publications.require_same(snap);
+
+            if (is_head) {
+                http::Response head_resp;
+                head_resp.status = 204;
+                head_resp.set_no_store();
+                head_resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+                head_resp.set_header(wire::headers::SearchIndexPages, std::to_string(page_count));
+                head_resp.set_header("ETag", etag);
+                return head_resp;
+            }
+
+            if (if_none_match_matches(req, etag)) {
+                http::Response not_mod;
+                not_mod.status = 304;
+                not_mod.set_no_store();
+                not_mod.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+                not_mod.set_header(wire::headers::SearchIndexPages, std::to_string(page_count));
+                not_mod.set_header("ETag", etag);
+                return not_mod;
+            }
+
+            auto resp = http::Response::aeds_shared(snap, page_bytes);
+            resp.set_no_store();
+            resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+            resp.set_header(wire::headers::SearchIndexPages, std::to_string(page_count));
+            resp.set_header("ETag", etag);
+            return resp;
+        }, {RatePolicy::Query});
+    }
+
+    if (runtime.capabilities.wide_search_corpus) {
+        router.add_methods(kReadMethods, wire::routes::PublicSearchWideManifest, [&runtime](const http::Request& req) {
+            runtime.lease.require_current();
+            auto snap = require_snapshot(runtime.publications);
+            auto manifest_bytes = snap->search_engine.wide_manifest_frame();
+            if (manifest_bytes.empty()) throw PublicUnavailableError();
+
+            const bool is_head = (req.method == Method::Head);
+            if (is_head) {
+                auto gen_q = req.query_bounded("generation", 19);
+                auto dig_q = req.query_bounded("digest", 64);
+                if (!gen_q || !dig_q) {
+                    throw BusinessError(Rejection::Invalid, "Provide the exact wide search corpus coordinates.");
+                }
+                auto parsed_gen = parse_strict_i64(*gen_q);
+                if (!parsed_gen) {
+                    throw BusinessError(Rejection::Invalid, "Use a canonical public search generation.");
+                }
+                if (!is_lower_hex_64(*dig_q)) {
+                    throw BusinessError(Rejection::Invalid, "Use the bound wide search manifest digest.");
+                }
+                if (*parsed_gen != snap->generation || *dig_q != snap->search_engine.wide_manifest_digest()) {
+                    throw BusinessError(Rejection::Conflict, "The wide search corpus changed.");
+                }
+            }
+
+            std::size_t wide_pages = 0;
+            while (snap->search_engine.wide_shard_page(wide_pages).has_value()) ++wide_pages;
+
+            runtime.lease.require_current();
+            runtime.publications.require_same(snap);
+
+            http::Response resp = is_head
+                ? http::Response{}
+                : http::Response::aeds_shared(snap, manifest_bytes);
+            if (is_head) resp.status = 204;
+            resp.set_no_store();
+            resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+            resp.set_header(wire::headers::SearchCorpusDigest, snap->search_engine.wide_manifest_digest());
+            resp.set_header(wire::headers::SearchIndexPages, std::to_string(wide_pages));
+            return resp;
+        }, {RatePolicy::Query});
+
+        router.add(Method::Get, wire::routes::PublicSearchWidePage, [&runtime](const http::Request& req) {
+            auto page_sv = req.route_param("page");
+            auto page_num = page_sv ? parse_strict_i32(*page_sv) : std::nullopt;
+            if (!page_num || *page_num < 1) {
+                throw BusinessError(Rejection::Invalid, "Use a canonical wide search page number.");
+            }
+            runtime.lease.require_current();
+            auto snap = require_snapshot(runtime.publications);
+
+            auto gen_q = req.query_bounded("generation", 19);
+            auto dig_q = req.query_bounded("digest", 64);
+            if (!gen_q || !dig_q) {
+                throw BusinessError(Rejection::Invalid, "Provide the exact wide search corpus coordinates.");
+            }
+            auto parsed_gen = parse_strict_i64(*gen_q);
+            if (!parsed_gen) {
+                throw BusinessError(Rejection::Invalid, "Use a canonical public search generation.");
+            }
+            if (!is_lower_hex_64(*dig_q)) {
+                throw BusinessError(Rejection::Invalid, "Use the bound wide search manifest digest.");
+            }
+            if (*parsed_gen != snap->generation || *dig_q != snap->search_engine.wide_manifest_digest()) {
+                throw BusinessError(Rejection::Conflict, "The wide search corpus changed.");
+            }
+
+            std::size_t wide_pages = 0;
+            while (snap->search_engine.wide_shard_page(wide_pages).has_value()) ++wide_pages;
+
+            const std::size_t idx = static_cast<std::size_t>(*page_num - 1);
+            auto shard = snap->search_engine.wide_shard_page(idx);
+            if (!shard) {
+                throw BusinessError(Rejection::NotFound, "Wide search corpus page not found.");
+            }
+            std::string etag = std::format("\"{}\"", snap->search_engine.wide_shard_page_sha256(idx));
+
+            runtime.lease.require_current();
+            runtime.publications.require_same(snap);
+
+            if (if_none_match_matches(req, etag)) {
+                http::Response not_mod;
+                not_mod.status = 304;
+                not_mod.set_no_store();
+                not_mod.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+                not_mod.set_header(wire::headers::SearchCorpusDigest, snap->search_engine.wide_manifest_digest());
+                not_mod.set_header(wire::headers::SearchIndexPages, std::to_string(wide_pages));
+                not_mod.set_header("ETag", etag);
+                return not_mod;
+            }
+
+            auto resp = http::Response::aeds_shared(snap, *shard);
+            resp.set_no_store();
+            resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+            resp.set_header(wire::headers::SearchCorpusDigest, snap->search_engine.wide_manifest_digest());
+            resp.set_header(wire::headers::SearchIndexPages, std::to_string(wide_pages));
+            resp.set_header("ETag", etag);
+            return resp;
+        }, {RatePolicy::Query});
+    }
+
+    // 6. Feeds, Sitemap, Robots, Manifest, Integrity Keys & Shell Pages
+    router.add(Method::Get, "/rss.xml", [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/rss+xml; charset=utf-8";
+        r.lifetime_guard = snap;
+        r.shared_body = snap->preencoded_rss_xml;
+        return r;
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, "/atom.xml", [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/atom+xml; charset=utf-8";
+        r.lifetime_guard = snap;
+        r.shared_body = snap->preencoded_atom_xml;
+        return r;
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, "/feed.json", [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/feed+json; charset=utf-8";
+        r.lifetime_guard = snap;
+        r.shared_body = snap->preencoded_feed_json;
+        return r;
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, "/sitemap.xml", [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/xml; charset=utf-8";
+        r.lifetime_guard = snap;
+        r.shared_body = snap->preencoded_sitemap_xml;
+        return r;
+    }, {RatePolicy::Query});
+
+    router.add(Method::Get, "/robots.txt", [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        http::Response r;
+        r.status = 200;
+        r.content_type = "text/plain; charset=utf-8";
+        r.lifetime_guard = snap;
+        r.shared_body = snap->preencoded_robots_txt;
+        return r;
+    });
+
+    router.add(Method::Get, "/manifest.webmanifest", [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/manifest+json; charset=utf-8";
+        r.lifetime_guard = snap;
+        r.shared_body = snap->preencoded_manifest_json;
+        return r;
+    });
+
+    router.add(Method::Get, "/integrity/keys.json", [&runtime](const http::Request&) {
+        json::Array keys_arr;
+        bool found_current = false;
+        for (const auto& k : runtime.capabilities.integrity_keys) {
+            if (k.key_id == runtime.capabilities.current_signing_key_id) found_current = true;
+            json::Object ko;
+            ko.emplace_back("keyId", k.key_id);
+            ko.emplace_back("algorithm", k.algorithm);
+            ko.emplace_back("version", static_cast<std::int64_t>(k.version));
+            ko.emplace_back("publicKey", k.public_key_b64url);
+            if (k.revoked_at_utc) ko.emplace_back("revokedAtUtc", *k.revoked_at_utc);
+            if (k.compromised_at_utc) ko.emplace_back("compromisedAtUtc", *k.compromised_at_utc);
+            keys_arr.emplace_back(std::move(ko));
+        }
+        json::Object root;
+        root.emplace_back("manifestVersion", std::int64_t{1});
+        root.emplace_back("kind", "integrity-key-registry");
+        root.emplace_back("hashAlgorithm", "sha256");
+        if (found_current) {
+            root.emplace_back("currentKeyId", runtime.capabilities.current_signing_key_id);
+        }
+        root.emplace_back("keys", std::move(keys_arr));
+        auto resp = http::Response::text(json::stringify(json::Value(std::move(root))), 200, "application/json; charset=utf-8");
+        resp.set_header("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+        resp.set_header("Vary", "Accept-Encoding");
+        return resp;
+    });
+
+    auto serve_article_html = [&runtime](const http::Request& req) {
+        std::int32_t id = req.route_i32("id").value_or(0);
+        auto snap = require_snapshot(runtime.publications);
+        auto it = snap->preencoded_article_html.find(id);
+        runtime.publications.require_same(snap);
+        if (it == snap->preencoded_article_html.end()) {
+            return http::Response::text("Article not found.", 404, "text/plain; charset=utf-8");
+        }
+        auto resp = http::Response::html_shared(snap, it->second);
+        if (auto idx_it = snap->article_index_by_id.find(id);
+            idx_it != snap->article_index_by_id.end() && !snap->articles[idx_it->second].cover_url.empty()) {
+            resp.set_header(wire::headers::PublicArticleMediaPresent, "1");
+        }
+        return resp;
+    };
+    router.add(Method::Get, "/article/{id:int}", serve_article_html, {RatePolicy::Query});
+    router.add(Method::Get, "/articles/{id:int}", serve_article_html, {RatePolicy::Query});
+
+    auto serve_shell = [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        auto r = http::Response::html_shared(snap, snap->preencoded_index_shell_html);
+        r.set_no_store();
+        return r;
+    };
+    router.add(Method::Get, "/", [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        return http::Response::html_shared(snap, snap->preencoded_index_shell_html);
+    });
+    for (std::string_view p : {"/archive", "/search", "/login", "/register", "/user/identity/mfa", "/user/messagebox"}) {
+        router.add(Method::Get, p, serve_shell);
+    }
+    router.add(Method::Get, "/user/comments", [&runtime](const http::Request&) {
+        auto snap = require_snapshot(runtime.publications);
+        runtime.publications.require_same(snap);
+        auto r = http::Response::html_shared(snap, snap->preencoded_index_shell_html);
+        r.set_no_store();
+        r.set_header("X-Robots-Tag", "noindex, nofollow");
+        return r;
+    });
+    router.add(Method::Get, "/user", [](const http::Request&) {
+        http::Response r;
+        r.status = 302;
+        r.set_no_store();
+        r.set_header("Location", "/user/identity/mfa");
+        return r;
+    });
+
+    router.add(Method::Get, "/health/ready", [&runtime](const http::Request&) {
+        http::Response r;
+        r.set_no_store();
+        r.status = (runtime.lease.is_current() && runtime.publications.current() != nullptr) ? 204 : 503;
+        return r;
+    });
+    router.add(Method::Get, "/healthz", [](const http::Request&) {
+        auto r = http::Response::text("ok", 200);
+        r.set_no_store();
+        return r;
+    });
+    router.add(Method::Get, "/readyz", [&runtime](const http::Request&) {
+        bool ready = runtime.lease.is_current() && runtime.publications.current() != nullptr;
+        auto r = http::Response::text(ready ? "ready" : "unavailable", ready ? 200 : 503);
+        r.set_no_store();
+        return r;
+    });
+
+    // 7. Public & Private Media Endpoints (Zero-copy sendfile + O_NOFOLLOW DirFd)
+    router.add_methods(kReadMethods, wire::routes::PublicArticleMediaFile, [&runtime](const http::Request& req) {
+        std::int32_t art_id = req.route_i32("id").value_or(0);
+        auto pub_sv = req.route_param("publication");
+        auto pub_id = pub_sv ? parse_strict_i64(*pub_sv) : std::nullopt;
+        auto dig_sv = req.route_param("digest");
+        if (art_id <= 0 || !pub_id || *pub_id <= 0 || !dig_sv || !is_lower_hex_64(*dig_sv)) {
+            return http::Response::text("Not found.", 404);
+        }
+        auto snap = require_snapshot(runtime.publications);
+        auto idx_it = snap->article_index_by_id.find(art_id);
+        if (idx_it == snap->article_index_by_id.end() ||
+            snap->articles[idx_it->second].published_generation != *pub_id) {
+            return http::Response::text("Not found.", 404);
+        }
+
+        auto conn = runtime.pool.acquire();
+        auto dig_bytes = from_hex(*dig_sv, true);
+        std::array<pg::PgParam, 3> p = {
+            pg::PgParam::i32(art_id),
+            pg::PgParam::i64(*pub_id),
+            pg::PgParam::bytea(*dig_bytes),
+        };
+        auto rows = conn.get().query(
+            "SELECT format, length FROM public.article_publication_media "
+            "WHERE article_id = $1 AND publication_id = $2 AND content_hash = $3",
+            p);
+        if (rows.empty()) return http::Response::text("Not found.", 404);
+
+        auto fmt = static_cast<image::MediaFormat>(rows[0][0].as_i16());
+        auto expected_len = static_cast<std::size_t>(rows[0][1].as_i32());
+        std::string etag = std::format("\"{}\"", *dig_sv);
+
+        if (if_none_match_matches(req, etag)) {
+            http::Response not_mod;
+            not_mod.status = 304;
+            not_mod.set_header("ETag", etag);
+            not_mod.set_header("Cache-Control", "public, max-age=31536000, immutable");
+            return not_mod;
+        }
+
+        try {
+            auto root = sys::DirFd::open_dir(runtime.capabilities.public_media_root, false, false);
+            auto f = root.open_readonly_no_follow(std::string(*dig_sv));
+            if (f.fstat_info().size != expected_len) return http::Response::text("Not found.", 404);
+            runtime.publications.require_same(snap);
+            http::Response resp;
+            resp.status = 200;
+            resp.content_type = std::string(image::content_type_for(fmt));
+            resp.set_header("ETag", etag);
+            resp.set_header("Cache-Control", "public, max-age=31536000, immutable");
+            if (req.method != Method::Head) {
+                resp.sendfile_fd = f.release();
+                resp.sendfile_offset = 0;
+                resp.sendfile_length = expected_len;
+            }
+            return resp;
+        } catch (...) {
+            return http::Response::text("Not found.", 404);
+        }
+    }, {RatePolicy::PublicMedia});
+
+    router.add(Method::Get, wire::routes::PrivateMediaList, [&runtime](const http::Request& req) {
+        auto conn = runtime.pool.acquire();
+        auto actor = runtime.require_admin(conn.get(), req, false);
+        auto frame = build_private_media_items_frame(conn.get(), actor.uuid);
+        auto resp = http::Response::aeds_owned(std::move(frame));
+        resp.set_no_store();
+        if (runtime.capabilities.private_media_resumable) {
+            resp.set_header(wire::headers::PrivateMediaResumable, "1");
+        }
+        if (runtime.lease.webp_media()) {
+            resp.set_header(wire::headers::PrivateMediaWebp, "1");
+        }
+        return resp;
+    }, {RatePolicy::Command});
+
+    router.add(Method::Post, wire::routes::PrivateMediaUpload, [&runtime](const http::Request& req) {
+        if (!req.header("Content-Length")) {
+            return http::Response::aeds_error(411, "Set Content-Length for private media.", {}, req.trace_id);
+        }
+        if (req.body.empty() || req.body.size() > image::MaxImageBytes) {
+            return http::Response::aeds_error(413, "Image exceeds the supported size limit.", {}, req.trace_id);
+        }
+        auto mut_id_sv = req.header(wire::headers::ClientMutationId);
+        auto cmd_uuid = mut_id_sv ? Uuid::parse(*mut_id_sv) : std::nullopt;
+        if (!cmd_uuid || cmd_uuid->is_empty()) {
+            throw BusinessError(Rejection::Invalid, "Invalid private media identifier.");
+        }
+        auto name_q = req.query_bounded("name", 255);
+        if (!name_q || name_q->empty()) {
+            throw BusinessError(Rejection::Invalid, "Set an image name.");
+        }
+        auto ctype = req.header("Content-Type").value_or("");
+        auto fmt = image::validate_format_and_name(*name_q, ctype, runtime.lease.webp_media());
+        auto norm = image::normalize_media_image(*name_q, fmt, req.body);
+
+        auto conn = runtime.pool.acquire();
+        auto actor = runtime.require_admin(conn.get(), req, false);
+
+        Uuid asset_id = make_random_uuid_v4();
+        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            std::array<pg::PgParam, 2> chk_p = {pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(*cmd_uuid)};
+            auto existing = db.query(
+                "SELECT id, request_hash FROM public.private_media WHERE owner_id = $1 AND command_id = $2",
+                chk_p);
+            if (!existing.empty()) {
+                if (!crypto::fixed_time_equals(existing[0][1].as_bytes(), norm.request_hash)) {
+                    throw BusinessError(Rejection::Conflict, "Idempotency key reused with different image payload.");
+                }
+                asset_id = existing[0][0].as_uuid();
+            } else {
+                auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, true, true);
+                root.atomic_write_file(asset_id.to_string(), norm.bytes);
+
+                std::array<pg::PgParam, 10> ins_p = {
+                    pg::PgParam::uuid(asset_id),
+                    pg::PgParam::uuid(actor.uuid),
+                    pg::PgParam::uuid(*cmd_uuid),
+                    pg::PgParam::bytea(norm.request_hash),
+                    pg::PgParam::bytea(norm.content_hash),
+                    pg::PgParam::text(norm.name),
+                    pg::PgParam::i16(static_cast<std::int16_t>(norm.format)),
+                    pg::PgParam::i32(static_cast<std::int32_t>(norm.bytes.size())),
+                    pg::PgParam::i32(norm.width),
+                    pg::PgParam::i32(norm.height),
+                };
+                db.execute(
+                    "INSERT INTO public.private_media "
+                    "(id, owner_id, command_id, request_hash, content_hash, name, format, length, width, height, phase) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)",
+                    ins_p);
+            }
+        });
+
+        auto frame = build_private_media_items_frame(conn.get(), actor.uuid, true, asset_id);
+        return http::Response::aeds_owned(std::move(frame));
+    }, {RatePolicy::Command});
+
+    router.add(Method::Post, wire::routes::PrivateMediaRemove, [&runtime](const http::Request& req) {
+        auto id_sv = req.route_param("id");
+        auto asset_uuid = id_sv ? Uuid::parse(*id_sv) : std::nullopt;
+        if (!asset_uuid || asset_uuid->is_empty()) {
+            throw BusinessError(Rejection::Invalid, "Invalid private media identifier.");
+        }
+        auto conn = runtime.pool.acquire();
+        auto actor = runtime.require_admin(conn.get(), req, false);
+        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*asset_uuid), pg::PgParam::uuid(actor.uuid)};
+            auto updated = db.execute(
+                "UPDATE public.private_media SET phase = 3 WHERE id = $1 AND owner_id = $2 AND phase = 1",
+                p);
+            if (updated == 0) {
+                throw BusinessError(Rejection::NotFound, "Private media not found.");
+            }
+            try {
+                auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, false, false);
+                (void)root.unlink_file(asset_uuid->to_string());
+            } catch (...) {}
+        });
+        return http::Response::aeds_empty_success();
+    }, {RatePolicy::Command});
+
+    router.add_methods(kReadMethods, wire::routes::PrivateMediaRead, [&runtime](const http::Request& req) {
+        auto hidden_404 = []() {
+            http::Response r;
+            r.status = 404;
+            r.content_type.clear();
+            r.set_header("Cache-Control", "private,no-store");
+            r.set_header("Pragma", "no-cache");
+            r.set_header("Referrer-Policy", "no-referrer");
+            r.set_header("X-Content-Type-Options", "nosniff");
+            return r;
+        };
+        if (req.header("Range").has_value()) return hidden_404();
+        if (!req.is_https && !req.peer_is_loopback) return hidden_404();
+        auto id_sv = req.route_param("id");
+        auto asset_uuid = id_sv ? Uuid::parse(*id_sv) : std::nullopt;
+        if (!asset_uuid || asset_uuid->is_empty()) return hidden_404();
+
+        try {
+            auto conn = runtime.pool.acquire();
+            auto actor = runtime.require_admin(conn.get(), req, false);
+            std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*asset_uuid), pg::PgParam::uuid(actor.uuid)};
+            auto rows = conn.get().query(
+                "SELECT format, length FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1",
+                p);
+            if (rows.empty()) return hidden_404();
+            auto fmt = static_cast<image::MediaFormat>(rows[0][0].as_i16());
+            auto len = static_cast<std::size_t>(rows[0][1].as_i32());
+
+            auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, false, false);
+            auto f = root.open_readonly_no_follow(asset_uuid->to_string());
+            if (f.fstat_info().size != len) return hidden_404();
+
+            http::Response resp;
+            resp.status = 200;
+            resp.content_type = std::string(image::content_type_for(fmt));
+            resp.set_header("Cache-Control", "private,no-store");
+            resp.set_header("Pragma", "no-cache");
+            resp.set_header("Referrer-Policy", "no-referrer");
+            if (req.method != Method::Head) {
+                resp.sendfile_fd = f.release();
+                resp.sendfile_offset = 0;
+                resp.sendfile_length = len;
+            }
+            return resp;
+        } catch (...) {
+            return hidden_404();
+        }
+    }, {RatePolicy::Query, false, true});
+
+    // 8. Article Read Proof & Site Subscription Endpoints
+    if (runtime.capabilities.article_read_proof) {
+        router.add(Method::Post, wire::routes::ArticleReadChallenge, [&runtime](const http::Request& req) {
+            std::int32_t art_id = req.route_i32("id").value_or(0);
+            auto pub_sv = req.route_param("publication");
+            auto pub_id = pub_sv ? parse_strict_i64(*pub_sv) : std::nullopt;
+            if (art_id <= 0 || !pub_id || *pub_id <= 0) {
+                throw BusinessError(Rejection::NotFound, "Article publication not found.");
+            }
+            auto snap = require_snapshot(runtime.publications);
+            auto idx_it = snap->article_index_by_id.find(art_id);
+            if (idx_it == snap->article_index_by_id.end() ||
+                snap->articles[idx_it->second].published_generation != *pub_id) {
+                throw BusinessError(Rejection::Conflict, "Article publication changed.");
+            }
+
+            (void)wire::Aeds::decode(req.require_aeds_body(64), wire::FrameType::ArticleReadChallengeRequest);
+
+            const std::int64_t issued_ms = unix_ms_now();
+            std::array<std::uint8_t, 24> ticket_body{};
+            write_i32_le(ticket_body.data(), art_id);
+            write_i64_le(ticket_body.data() + 4, *pub_id);
+            write_i64_le(ticket_body.data() + 12, issued_ms);
+            auto nonce4 = crypto::random_bytes(4);
+            std::memcpy(ticket_body.data() + 20, nonce4.data(), 4);
+            auto mac = crypto::hmac_sha256(runtime.read_ticket_key, ticket_body);
+
+            std::array<std::uint8_t, wire::layouts::ArticleReadTicketSize> ticket{};
+            std::memcpy(ticket.data(), ticket_body.data(), 24);
+            std::memcpy(ticket.data() + 24, mac.data(), 32);
+
+            wire::Writer w;
+            w.bytes(ticket);
+            w.i32(static_cast<std::int32_t>(wire::layouts::ArticleReadDwellMs));
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleReadChallenge, w.written()));
+            resp.set_no_store();
+            return resp;
+        }, {RatePolicy::Command});
+
+        router.add(Method::Post, wire::routes::ArticleReadSubmit, [&runtime](const http::Request& req) {
+            std::int32_t art_id = req.route_i32("id").value_or(0);
+            auto pub_sv = req.route_param("publication");
+            auto pub_id = pub_sv ? parse_strict_i64(*pub_sv) : std::nullopt;
+            if (art_id <= 0 || !pub_id || *pub_id <= 0) {
+                throw BusinessError(Rejection::NotFound, "Article publication not found.");
+            }
+            wire::Reader r(wire::Aeds::decode(req.require_aeds_body(256), wire::FrameType::ArticleReadSubmit));
+            auto ticket = r.bytes(wire::layouts::ArticleReadTicketSize);
+            std::int32_t dwell_ms = r.i32();
+            r.finish();
+
+            if (ticket.size() != wire::layouts::ArticleReadTicketSize) {
+                throw BusinessError(Rejection::Invalid, "Invalid article read ticket.");
+            }
+            std::span<const std::uint8_t> tb(ticket.data(), 24);
+            std::span<const std::uint8_t> sig(ticket.data() + 24, 32);
+            auto expected_mac = crypto::hmac_sha256(runtime.read_ticket_key, tb);
+            if (!crypto::fixed_time_equals(sig, expected_mac)) {
+                throw BusinessError(Rejection::Invalid, "Invalid article read ticket signature.");
+            }
+            if (read_i32_le(tb.data()) != art_id || read_i64_le(tb.data() + 4) != *pub_id) {
+                throw BusinessError(Rejection::Invalid, "Article read ticket coordinate mismatch.");
+            }
+            const std::int64_t issued_ms = read_i64_le(tb.data() + 12);
+            const std::int64_t now_ms = unix_ms_now();
+            if (now_ms - issued_ms < static_cast<std::int64_t>(wire::layouts::ArticleReadDwellMs) - 500 ||
+                now_ms - issued_ms > 3600'000LL) {
+                throw BusinessError(Rejection::Invalid, "Article read dwell window not satisfied.");
+            }
+
+            int bucket = 0;
+            if (dwell_ms >= 180'000) bucket = 3;
+            else if (dwell_ms >= 60'000) bucket = 2;
+            else if (dwell_ms >= 20'000) bucket = 1;
+
+            auto conn = runtime.pool.acquire();
+            std::int32_t new_views = 1;
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                auto ticket_digest = crypto::Sha256::hash(ticket);
+                std::array<pg::PgParam, 1> dp = {pg::PgParam::bytea(ticket_digest)};
+                auto ins = db.execute(
+                    "INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
+                    "VALUES ($1, pg_catalog.clock_timestamp() + interval '2 hours') ON CONFLICT DO NOTHING",
+                    dp);
+                if (ins > 0) {
+                    std::array<pg::PgParam, 1> ap = {pg::PgParam::i32(art_id)};
+                    auto v_cell = db.scalar(
+                        "INSERT INTO public.article_read_total (article_id, views) VALUES ($1, 1) "
+                        "ON CONFLICT (article_id) DO UPDATE SET views = public.article_read_total.views + 1 "
+                        "RETURNING views",
+                        ap);
+                    if (v_cell) new_views = v_cell->as_i32(1);
+
+                    db.execute(
+                        "INSERT INTO public.article_read_hour (article_id, hour_utc, count) "
+                        "VALUES ($1, date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC'), 1) "
+                        "ON CONFLICT (article_id, hour_utc) DO UPDATE SET count = public.article_read_hour.count + 1",
+                        ap);
+
+                    std::array<pg::PgParam, 2> bp = {pg::PgParam::i32(art_id), pg::PgParam::i32(bucket)};
+                    db.execute(
+                        "INSERT INTO public.article_read_dwell (article_id, day_utc, bucket, count) "
+                        "VALUES ($1, (pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date, $2, 1) "
+                        "ON CONFLICT (article_id, day_utc, bucket) DO UPDATE SET count = public.article_read_dwell.count + 1",
+                        bp);
+                }
+            });
+
+            wire::Writer w;
+            w.i32(art_id);
+            w.i32(new_views);
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleReadReceipt, w.written()));
+            resp.set_no_store();
+            return resp;
+        }, {RatePolicy::Command});
+    }
+
+    if (runtime.capabilities.subscription_hmac_key.has_value()) {
+        auto handle_sub = [&runtime](const http::Request& req, bool cancel) {
+            auto pref = wire::Aeds::decode_record<wire::SubscriptionPreferenceRequest>(
+                req.require_aeds_body(wire::limits::MaxSubscriptionPreferenceFrameBytes),
+                wire::limits::MaxSubscriptionPreferenceFrameBytes);
+            std::string norm_email = pref.email;
+            for (char& c : norm_email) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            auto email_key = crypto::hmac_sha256(*runtime.capabilities.subscription_hmac_key, as_bytes(norm_email));
+
+            auto conn = runtime.pool.acquire();
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                if (cancel) {
+                    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(email_key)};
+                    db.execute(
+                        "UPDATE public.site_subscription "
+                        "SET enabled = false, unsubscribed_at = pg_catalog.clock_timestamp(), "
+                        "    proof_digest = NULL, proof_expires_at = NULL "
+                        "WHERE email_key = $1",
+                        p);
+                } else {
+                    std::array<pg::PgParam, 2> p = {
+                        pg::PgParam::bytea(email_key),
+                        pg::PgParam::i16(static_cast<std::int16_t>(pref.channel)),
+                    };
+                    db.execute(
+                        "INSERT INTO public.site_subscription (email_key, channel, enabled, created_at) "
+                        "VALUES ($1, $2, true, pg_catalog.clock_timestamp()) "
+                        "ON CONFLICT (email_key) DO UPDATE SET "
+                        "channel = EXCLUDED.channel, enabled = true, unsubscribed_at = NULL",
+                        p);
+                }
+            });
+            return http::Response::aeds_empty_success();
+        };
+
+        router.add(Method::Post, wire::routes::SubscriptionEnroll, [handle_sub](const http::Request& req) {
+            return handle_sub(req, false);
+        }, {RatePolicy::Command});
+
+        router.add(Method::Post, wire::routes::SubscriptionCancel, [handle_sub](const http::Request& req) {
+            return handle_sub(req, true);
+        }, {RatePolicy::Command});
+    }
+}
+
+} // namespace fsus::server

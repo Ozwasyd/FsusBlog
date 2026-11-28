@@ -1,0 +1,14 @@
+[
+  {
+    "key": "home",
+    "href": "/"
+  },
+  {
+    "key": "archive",
+    "href": "/archive"
+  },
+  {
+    "key": "about",
+    "href": "/about"
+  }
+]

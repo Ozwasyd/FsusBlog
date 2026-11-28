@@ -1,0 +1,223 @@
+export module fsus.http;
+
+import std;
+import fsus.types;
+import fsus.aeds;
+
+export namespace fsus::http {
+
+enum class Method : std::uint8_t {
+    Get = 0,
+    Head = 1,
+    Post = 2,
+    Put = 3,
+    Delete = 4,
+    Options = 5,
+    Other = 6,
+};
+
+struct HeaderPair {
+    std::string name;
+    std::string value;
+};
+
+struct CookieOptions {
+    bool http_only = true;
+    bool secure = false;
+    std::string_view same_site = "Strict";
+    std::string_view path = "/";
+    std::optional<std::int64_t> expires_unix_ms;
+    std::optional<int> max_age_seconds;
+};
+
+class Request {
+public:
+    Method method = Method::Get;
+    std::string raw_method;
+    std::string scheme = "http";
+    std::string host;
+    std::string path;
+    std::string raw_query;
+    std::string remote_ip;
+    bool peer_is_loopback = false;
+    bool is_https = false;
+    std::string trace_id;
+
+    std::vector<HeaderPair> headers;
+    std::vector<std::pair<std::string, std::string>> query_params;
+    std::vector<std::pair<std::string, std::string>> cookies;
+    std::vector<std::pair<std::string, std::string>> route_params;
+    std::vector<std::uint8_t> body;
+
+    [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept;
+    [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::string_view> route_param(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::int32_t> route_i32(std::string_view name) const;
+
+    [[nodiscard]] std::optional<std::string_view> query_bounded(std::string_view name, std::size_t max_chars) const;
+    [[nodiscard]] std::optional<std::string_view> read_list_cursor() const;
+    [[nodiscard]] std::optional<std::string_view> read_search_cursor() const;
+    [[nodiscard]] std::span<const std::uint8_t> require_aeds_body(std::size_t max_bytes) const;
+};
+
+class Response {
+public:
+    int status = 200;
+    std::string content_type = "application/octet-stream";
+    std::vector<HeaderPair> headers;
+
+    std::shared_ptr<const void> lifetime_guard;
+    std::span<const std::uint8_t> shared_body{};
+    std::vector<std::uint8_t> owned_body;
+
+    int sendfile_fd = -1;
+    std::uint64_t sendfile_offset = 0;
+    std::size_t sendfile_length = 0;
+
+    void set_header(std::string_view name, std::string_view value);
+    void remove_header(std::string_view name);
+    void add_set_cookie(std::string_view name, std::string_view value, const CookieOptions& opts);
+    void clear_cookie(std::string_view name, bool secure);
+    void set_no_store();
+
+    static Response aeds_owned(std::vector<std::uint8_t> frame, int status_code = 200);
+    static Response aeds_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> frame, int status_code = 200);
+    static Response aeds_empty_success();
+    static Response aeds_error(int status_code, std::string_view message, std::string_view details, std::string_view trace_id);
+    static Response text(std::string body_text, int status_code = 200, std::string_view media_type = "text/plain; charset=utf-8");
+    static Response html_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, int status_code = 200);
+    static Response bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code = 200);
+};
+
+class WebSocketConnection {
+public:
+    virtual ~WebSocketConnection() = default;
+    virtual bool send_binary(std::span<const std::uint8_t> payload) = 0;
+    virtual bool send_text(std::string_view payload) = 0;
+    virtual void close(std::uint16_t code = 1000, std::string_view reason = {}) = 0;
+    [[nodiscard]] virtual bool is_open() const noexcept = 0;
+};
+
+struct WebSocketHandler {
+    std::function<bool(const Request&, Response& reject_resp)> authorize;
+    std::function<void(std::shared_ptr<WebSocketConnection>, const Request&)> on_open;
+    std::function<void(std::shared_ptr<WebSocketConnection>, std::span<const std::uint8_t>, bool is_binary)> on_message;
+    std::function<void(std::shared_ptr<WebSocketConnection>)> on_close;
+};
+
+class ImmediateConcurrencyLimiter {
+public:
+    explicit ImmediateConcurrencyLimiter(int permits) noexcept : limit_(permits) {}
+
+    class Permit {
+    public:
+        Permit() noexcept = default;
+        explicit Permit(ImmediateConcurrencyLimiter* owner) noexcept : owner_(owner) {}
+        ~Permit() {
+            if (owner_) owner_->active_.fetch_sub(1, std::memory_order_release);
+        }
+        Permit(const Permit&) = delete;
+        Permit& operator=(const Permit&) = delete;
+        Permit(Permit&& other) noexcept : owner_(std::exchange(other.owner_, nullptr)) {}
+        [[nodiscard]] explicit operator bool() const noexcept { return owner_ != nullptr; }
+    private:
+        ImmediateConcurrencyLimiter* owner_ = nullptr;
+    };
+
+    [[nodiscard]] Permit try_acquire() noexcept {
+        int cur = active_.load(std::memory_order_relaxed);
+        while (cur < limit_) {
+            if (active_.compare_exchange_weak(cur, cur + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+                return Permit(this);
+            }
+        }
+        return Permit{};
+    }
+
+private:
+    int limit_;
+    std::atomic<int> active_{0};
+};
+
+enum class RatePolicy : std::uint8_t {
+    None = 0,
+    Query = 1,
+    Command = 2,
+    PdfExport = 3,
+    PublicMedia = 4,
+};
+
+struct RouteMetadata {
+    RatePolicy rate_policy = RatePolicy::None;
+    bool admin_only_origin = false;
+    bool private_media_hide_errors = false;
+};
+
+using RouteHandler = std::function<Response(const Request&)>;
+
+class Router {
+public:
+    Router();
+    ~Router();
+
+    void add(Method method, std::string_view pattern, RouteHandler handler, RouteMetadata meta = {});
+    void add_methods(std::span<const Method> methods, std::string_view pattern, RouteHandler handler, RouteMetadata meta = {});
+    void add_websocket(std::string_view exact_path, WebSocketHandler ws_handler, bool admin_only_origin = false);
+    void set_fallback(RouteHandler fallback_handler);
+
+    struct MatchResult {
+        const RouteHandler* handler = nullptr;
+        RouteMetadata meta{};
+        bool path_matched_other_method = false;
+        std::vector<Method> allowed_methods;
+    };
+
+    [[nodiscard]] MatchResult match(Method method, std::string_view path, std::vector<std::pair<std::string, std::string>>& out_params) const;
+    [[nodiscard]] const WebSocketHandler* match_websocket(std::string_view path, bool& out_admin_only) const noexcept;
+
+private:
+    struct Node;
+    std::unique_ptr<Node> root_;
+    std::vector<std::tuple<std::string, WebSocketHandler, bool>> ws_routes_;
+    RouteHandler fallback_;
+};
+
+struct RequestPipelineConfig {
+    std::function<bool()> lease_is_current;
+    bool trust_loopback_proxy = false;
+    bool public_media_enabled = false;
+    bool has_publication_proofs = false;
+    std::optional<std::string> public_origin_scheme;
+    std::optional<std::string> public_origin_authority;
+    std::optional<std::string> admin_origin_scheme;
+    std::optional<std::string> admin_origin_authority;
+    bool admin_enabled = true;
+    std::string web_dist_dir;
+    int query_permits = 256;
+    int command_permits = 64;
+    int pdf_permits = 2;
+    std::function<void(const Request&, int status)> observe_traffic;
+};
+
+class HttpServer {
+public:
+    HttpServer(Router& router, RequestPipelineConfig pipeline_cfg);
+    ~HttpServer();
+
+    void bind_and_start(std::string_view host, std::uint16_t port, std::size_t io_threads = 0);
+    [[nodiscard]] std::uint16_t bound_port() const noexcept;
+    void run_until_stopped(std::atomic<bool>& stop_flag);
+    void stop() noexcept;
+
+    [[nodiscard]] Response dispatch_through_pipeline(Request& req);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+[[nodiscard]] std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_space = false);
+[[nodiscard]] std::string html_escape(std::string_view raw);
+
+} // namespace fsus::http

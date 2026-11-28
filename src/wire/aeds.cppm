@@ -1,0 +1,203 @@
+export module fsus.aeds;
+
+import std;
+import fsus.types;
+export import fsus.wire.generated;
+
+export namespace fsus::wire {
+
+namespace detail {
+
+consteval std::array<std::uint16_t, 8 * 256> build_crc16_slice8_table() noexcept {
+    std::array<std::uint16_t, 8 * 256> tbl{};
+    for (std::uint32_t i = 0; i < 256; ++i) {
+        std::uint32_t v = i;
+        for (int b = 0; b < 8; ++b) {
+            v = (v >> 1) ^ ((v & 1u) == 0 ? 0u : header::CrcPolynomial);
+        }
+        tbl[i] = static_cast<std::uint16_t>(v);
+    }
+    for (std::size_t idx = 256; idx < tbl.size(); ++idx) {
+        std::uint32_t prev = tbl[idx - 256];
+        tbl[idx] = static_cast<std::uint16_t>((prev >> 8) ^ tbl[prev & 0xFFu]);
+    }
+    return tbl;
+}
+
+alignas(64) inline constexpr std::array<std::uint16_t, 8 * 256> Crc16Table = build_crc16_slice8_table();
+
+} // namespace detail
+
+class Aeds {
+public:
+    static constexpr std::string_view ContentType = "application/octet-stream";
+    static constexpr std::size_t HeaderSize = header::HeaderSize;
+
+    [[nodiscard]] static std::uint16_t crc16(std::span<const std::uint8_t> payload) noexcept {
+        std::uint32_t crc = header::CrcInitial;
+        const std::uint8_t* ptr = payload.data();
+        std::size_t len = payload.size();
+        const auto& tbl = detail::Crc16Table;
+
+        while (len >= 8) {
+            std::uint64_t block = read_u64_le(ptr) ^ static_cast<std::uint64_t>(crc);
+            crc = std::uint32_t{tbl[7 * 256 + (block & 0xFFu)]}
+                ^ std::uint32_t{tbl[6 * 256 + ((block >> 8) & 0xFFu)]}
+                ^ std::uint32_t{tbl[5 * 256 + ((block >> 16) & 0xFFu)]}
+                ^ std::uint32_t{tbl[4 * 256 + ((block >> 24) & 0xFFu)]}
+                ^ std::uint32_t{tbl[3 * 256 + ((block >> 32) & 0xFFu)]}
+                ^ std::uint32_t{tbl[2 * 256 + ((block >> 40) & 0xFFu)]}
+                ^ std::uint32_t{tbl[1 * 256 + ((block >> 48) & 0xFFu)]}
+                ^ std::uint32_t{tbl[0 * 256 + ((block >> 56) & 0xFFu)]};
+            ptr += 8;
+            len -= 8;
+        }
+        while (len >= 4) {
+            std::uint32_t block = read_u32_le(ptr) ^ crc;
+            crc = std::uint32_t{tbl[3 * 256 + (block & 0xFFu)]}
+                ^ std::uint32_t{tbl[2 * 256 + ((block >> 8) & 0xFFu)]}
+                ^ std::uint32_t{tbl[1 * 256 + ((block >> 16) & 0xFFu)]}
+                ^ std::uint32_t{tbl[0 * 256 + ((block >> 24) & 0xFFu)]};
+            ptr += 4;
+            len -= 4;
+        }
+        for (std::size_t i = 0; i < len; ++i) {
+            crc = (crc >> 8) ^ tbl[(crc ^ ptr[i]) & 0xFFu];
+        }
+        return static_cast<std::uint16_t>(crc);
+    }
+
+    static void write_header(std::uint8_t* dst, FrameType type, std::span<const std::uint8_t> payload) noexcept {
+        write_u32_le(dst, header::Magic);
+        dst[header::VersionOffset] = static_cast<std::uint8_t>(header::Version);
+        dst[header::LengthOffset] = static_cast<std::uint8_t>(HeaderSize);
+        write_u16_le(dst + header::FlagsOffset, 0);
+        write_u16_le(dst + header::TypeOffset, static_cast<std::uint16_t>(type));
+        write_u32_le(dst + header::PayloadLengthOffset, static_cast<std::uint32_t>(payload.size()));
+        write_u16_le(dst + header::CrcOffset, crc16(payload));
+    }
+
+    [[nodiscard]] static std::vector<std::uint8_t> encode(FrameType type, std::span<const std::uint8_t> payload) {
+        if (!known(type) || payload.size() > limits::MaxPayloadBytes) {
+            throw ProtocolError("Unsupported AEDS type or payload size");
+        }
+        std::vector<std::uint8_t> frame(HeaderSize + payload.size());
+        write_header(frame.data(), type, payload);
+        if (!payload.empty()) {
+            std::memcpy(frame.data() + HeaderSize, payload.data(), payload.size());
+        }
+        return frame;
+    }
+
+    [[nodiscard]] static std::vector<std::uint8_t> encode(FrameType type, std::span<const std::uint8_t> prefix, std::span<const std::uint8_t> tail) {
+        if (!known(type) || prefix.size() > limits::MaxPayloadBytes || tail.size() > limits::MaxPayloadBytes - prefix.size()) {
+            throw ProtocolError("Unsupported AEDS type or payload size");
+        }
+        std::vector<std::uint8_t> frame(HeaderSize + prefix.size() + tail.size());
+        if (!prefix.empty()) std::memcpy(frame.data() + HeaderSize, prefix.data(), prefix.size());
+        if (!tail.empty()) std::memcpy(frame.data() + HeaderSize + prefix.size(), tail.data(), tail.size());
+        write_header(frame.data(), type, std::span<const std::uint8_t>(frame.data() + HeaderSize, prefix.size() + tail.size()));
+        return frame;
+    }
+
+    [[nodiscard]] static std::span<const std::uint8_t> decode_any(std::span<const std::uint8_t> frame, FrameType& out_type) {
+        if (frame.size() < HeaderSize ||
+            frame.size() - HeaderSize > limits::MaxPayloadBytes ||
+            read_u32_le(frame.data()) != header::Magic ||
+            frame[header::VersionOffset] != header::Version ||
+            frame[header::LengthOffset] != HeaderSize ||
+            read_u16_le(frame.data() + header::FlagsOffset) != 0) {
+            throw ProtocolError("Invalid AEDS header");
+        }
+        out_type = static_cast<FrameType>(read_u16_le(frame.data() + header::TypeOffset));
+        const auto payload = frame.subspan(HeaderSize);
+        if (!known(out_type) ||
+            read_u32_le(frame.data() + header::PayloadLengthOffset) != payload.size() ||
+            read_u16_le(frame.data() + header::CrcOffset) != crc16(payload)) {
+            throw ProtocolError("Invalid AEDS type, length, or checksum");
+        }
+        return payload;
+    }
+
+    [[nodiscard]] static std::span<const std::uint8_t> decode(std::span<const std::uint8_t> frame, FrameType expected) {
+        FrameType actual{};
+        auto payload = decode_any(frame, actual);
+        if (actual != expected) {
+            throw ProtocolError("Unexpected AEDS frame type");
+        }
+        return payload;
+    }
+
+    [[nodiscard]] static std::vector<std::uint8_t> encode_empty_success() {
+        static constexpr std::uint8_t kPayload[4] = {1, 0, 0, 0};
+        return encode(FrameType::EmptySuccess, kPayload);
+    }
+
+    [[nodiscard]] static std::vector<std::uint8_t> encode_error(
+        int status,
+        std::string_view message,
+        std::string_view details = {},
+        std::string_view trace_id = {}) {
+        if (status < 400 || status > 599) {
+            throw std::out_of_range("HTTP error status must be in 400..599");
+        }
+        std::array<std::uint8_t, layouts::ErrorBytes> payload{};
+        if (status == 400 || status == 422) {
+            payload[0] = 1; payload[1] = 1;
+        } else if (status == 401) {
+            payload[0] = 4; payload[1] = 2;
+        } else if (status == 403 || status == 423 || status == 428) {
+            payload[0] = 5; payload[1] = 3;
+        } else if (status == 404) {
+            payload[0] = 2; payload[1] = 4;
+        } else if (status == 409) {
+            payload[0] = 3; payload[1] = 5;
+        } else {
+            payload[0] = 6; payload[1] = 13;
+        }
+        write_i32_le(payload.data() + layouts::ErrorStatusOffset, status);
+        write_fixed_utf8(message, std::span<std::uint8_t>(payload.data() + layouts::ErrorMessageOffset,
+                                                          layouts::ErrorDetailsOffset - layouts::ErrorMessageOffset));
+        write_fixed_utf8(details, std::span<std::uint8_t>(payload.data() + layouts::ErrorDetailsOffset,
+                                                          layouts::ErrorTraceIdOffset - layouts::ErrorDetailsOffset));
+        write_fixed_utf8(trace_id, std::span<std::uint8_t>(payload.data() + layouts::ErrorTraceIdOffset,
+                                                           layouts::ErrorBytes - layouts::ErrorTraceIdOffset));
+        return encode(FrameType::ApiError, payload);
+    }
+
+    template <typename Record>
+    [[nodiscard]] static std::vector<std::uint8_t> encode_record(const Record& value) {
+        validate_record(value);
+        Writer w;
+        write_fields(w, value);
+        return encode(Record::Frame, w.written());
+    }
+
+    template <typename Record>
+    [[nodiscard]] static Record decode_record(std::span<const std::uint8_t> frame, std::uint32_t max_frame_bytes = 0) {
+        if (max_frame_bytes != 0 && frame.size() > max_frame_bytes) {
+            throw ProtocolError("AEDS frame exceeds maximum byte budget");
+        }
+        Reader r(decode(frame, Record::Frame));
+        Record val = Record::read_fields(r);
+        r.finish();
+        validate_record(val);
+        return val;
+    }
+
+private:
+    static void write_fixed_utf8(std::string_view src, std::span<std::uint8_t> dst) noexcept {
+        if (src.empty() || dst.empty()) return;
+        const std::size_t nul = src.find('\0');
+        if (nul != std::string_view::npos) src = src.substr(0, nul);
+        std::size_t cap = std::min(src.size(), dst.size());
+        while (cap > 0 && cap < src.size() && (static_cast<std::uint8_t>(src[cap]) & 0xC0u) == 0x80u) {
+            --cap;
+        }
+        if (cap > 0) {
+            std::memcpy(dst.data(), src.data(), cap);
+        }
+    }
+};
+
+} // namespace fsus::wire
