@@ -1382,9 +1382,17 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     SnapshotBuildInput input, std::shared_ptr<const PublicSnapshot> prev_snap) {
     auto& snap = input.snapshot;
     auto& db_pages = input.db_pages;
+    snap->derived_summaries.resize(snap->articles.size());
     // Copy immutable source bytes only after returning the database lease.
     for (const auto& [slot, previous_slot] : input.reused_bodies) {
-        snap->articles[slot].body_markdown = prev_snap->articles[previous_slot].body_markdown;
+        auto& next = snap->articles[slot];
+        const auto& previous = prev_snap->articles[previous_slot];
+        next.body_markdown = previous.body_markdown;
+        if (next.summary.empty() && previous_slot < prev_snap->derived_summaries.size() &&
+            prev_snap->derived_summaries[previous_slot]) {
+            next.summary = previous.summary;
+            snap->derived_summaries[slot] = true;
+        }
     }
     snap->generation_header = std::to_string(snap->generation);
     {
@@ -1399,7 +1407,8 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
 
         for (std::size_t row_i = 0; row_i < snap->articles.size(); ++row_i) {
             auto& rec = snap->articles[row_i];
-            if (rec.summary.empty()) {
+            if (rec.summary.empty() && !snap->derived_summaries[row_i]) {
+                snap->derived_summaries[row_i] = true;
                 auto ext = markdown::extract_for_search(rec.body_markdown);
                 if (!ext.body_text.empty()) {
                     std::size_t cut = std::min<std::size_t>(240, ext.body_text.size());

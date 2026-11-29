@@ -240,6 +240,8 @@ struct PublicSnapshot {
     std::string base_url;
 
     // Logical article-body columns received from PostgreSQL for this build.
+    // True when the snapshot's summary was derived from its immutable body.
+    std::vector<bool> derived_summaries;
     std::size_t body_rows_read = 0;
     std::size_t body_bytes_read = 0;
     std::vector<contracts::PublishedArticleRecord> articles;

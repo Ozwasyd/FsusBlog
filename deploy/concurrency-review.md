@@ -426,3 +426,29 @@ ReadyForQuery response measured 136.1 ms versus 79.2 ms for the
 same interval. Measurements exclude scheduled-worker polling and ignore
 the deliberately gated manual-overlap case. This is a synchronization
 cost test, not a WAN simulation or production latency guarantee.
+
+### Reuse of generated article summaries
+
+Warm refreshes reuse a generated summary only when the immutable body
+itself was reused and the database still provides no authored summary.
+An internal provenance bit distinguishes generated from authored summaries
+and remembers an empty generated result. An authored summary always wins;
+a changed revision computes any needed fallback from the new body.
+No SQL, schema, response format, or Markdown parsing rules changed.
+
+```sh
+FSUSBLOG_PGBENCH_SNAPSHOT_10K=1 FSUSBLOG_PGBENCH_MIXED_SUMMARIES=1 python3 tools/bench_pg18.py
+```
+
+This opt-in fixture starts with 5,000 authored and 5,000 absent summaries.
+It checks the genuinely empty result of an unclosed code fence, a changed
+article, an authored override and its removal, every warm/full summary,
+and the existing home, RSS, and prewarmed AEDS/HTML byte parity.
+
+On the MacBook with local PostgreSQL 18, two alternating runs per
+variant (three one-edit refreshes per run) gave median one-edit refresh
+125.3 → 80.7 ms, of which the interval outside the DB lease was
+74.0 → 30.8 ms. The DB lease was approximately flat (51.4 → 50.6 ms).
+The unchanged-refresh median was 123.4 → 80.5 ms. These are isolated
+snapshot rebuilds on the stated cohort, not request latency or a claim
+for sites with only authored summaries.

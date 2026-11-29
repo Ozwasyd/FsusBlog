@@ -453,7 +453,8 @@ void probe_async_pool_wait(const pg::PgConnectionConfig& cfg) {
 }
 
 void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionConfig& cfg,
-                                  server::Publications& pubs, const server::SiteCapabilities& caps, pg::InstanceLease& lease) {
+                                  server::Publications& pubs, const server::SiteCapabilities& caps, pg::InstanceLease& lease,
+                                  bool mixed_summaries) {
     using Class = pg::DbClass;
     const auto initial = pubs.current();
     require(initial && !initial->articles.empty(), "Snapshot read baseline needs seeded articles");
@@ -498,7 +499,7 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
             pg::PgTransaction tx(db);
             (void)db.execute(
                 "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
-                "SELECT ar.article_id, ar.revision+1, ar.title, ar.body || ' Baseline edit.', now(), ar.author_summary "
+                "SELECT ar.article_id, ar.revision+1, ar.title, 'Baseline edit. ' || ar.body, now(), ar.author_summary "
                 "FROM public.article_publication ap JOIN public.article_revision ar "
                 "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE ap.article_id=$1", key);
             (void)db.execute(
@@ -547,10 +548,33 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
             cold->preencoded_home_10.raw == changed_scope->preencoded_home_10.raw &&
             cold->preencoded_rss.raw == changed_scope->preencoded_rss.raw,
             "Warm and full reads produce the same home and RSS bytes");
+    for (const auto& article : cold->articles) {
+        const auto& warm = changed_scope->articles[changed_scope->article_index_by_id.at(article.id)];
+        require(warm.summary == article.summary, "Every generated and authored summary matches cold build");
+    }
     for (const auto& [article, artifact] : cold->prewarmed_articles) {
         const auto& warm = changed_scope->prewarmed_articles.at(article);
         require(artifact->detail_aeds == warm->detail_aeds && artifact->page_html == warm->page_html,
                 "Warm and full reads produce the same prewarmed AEDS and HTML bytes");
+    }
+    if (mixed_summaries) {
+        constexpr int blank_id = 2;
+        const auto& blank = cold->articles[cold->article_index_by_id.at(blank_id)];
+        require(blank.summary.empty(), "An unclosed code fence contributes no fallback text");
+        require(initial->articles.front().summary != previous->articles.front().summary &&
+                previous->articles.front().summary.starts_with("Baseline edit"),
+                "The changed publication generates a fresh fallback summary");
+        (void)db.execute_args("UPDATE public.article_revision SET author_summary = 'Authored override' "
+                              "WHERE article_id = $1 AND revision = $2", id, previous->articles.front().revision);
+        const auto explicit_snapshot = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(explicit_snapshot->body_rows_read == 0 && explicit_snapshot->articles.front().summary == "Authored override",
+                "A fresh authored summary has priority without refreshing the immutable body");
+        (void)db.execute_args("UPDATE public.article_revision SET author_summary = NULL "
+                              "WHERE article_id = $1 AND revision = $2", id, explicit_snapshot->articles.front().revision);
+        const auto cleared = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(cleared->body_rows_read == 0 && cleared->articles.front().summary == previous->articles.front().summary,
+                "Clearing an authored summary must not reuse the authored text");
+        std::cout << "  [snapshot-read] 5000 initial NULL author summaries, 5000 authored; explicit/cleared/empty fallback checks passed\n";
     }
     std::cout << std::format(
         "  [snapshot-read] category, rights and deletion visible; full-read parity for home, RSS and {} articles; "
@@ -690,6 +714,7 @@ int main(int argc, char** argv) {
         constexpr int kNumCats = 20;
         constexpr int kNumTags = 50;
         const bool snapshot_10k = sys::getenv_opt("FSUSBLOG_PGBENCH_SNAPSHOT_10K") == "1";
+        const bool mixed_summaries = snapshot_10k && sys::getenv_opt("FSUSBLOG_PGBENCH_MIXED_SUMMARIES") == "1";
         const int kNumArticles = snapshot_10k ? 10'000 : 2'000;
         constexpr int kNumComments = 20000;
         const std::int64_t now_ms = unix_ms_now();
@@ -845,6 +870,7 @@ int main(int argc, char** argv) {
                                 paragraph, a);
                         }
                     }
+                    if (mixed_summaries && a == 2) body = "~~~\nOnly an unterminated fenced block.";
                     const std::string summary = std::format("Deep engineering benchmark article #{} covering vanilla PG18 performance.", a);
 
                     wa.begin_row(9);
@@ -864,7 +890,8 @@ int main(int argc, char** argv) {
                     wr.field_text(title);
                     wr.field_text(body);
                     write_pg_timestamptz_field(wr, ts);
-                    wr.field_text(summary);
+                    if (mixed_summaries && a % 2 == 0) wr.field_null();
+                    else wr.field_text(summary);
 
                     wp.begin_row(5);
                     wp.field_i32(a);
@@ -1613,7 +1640,7 @@ int main(int argc, char** argv) {
                 std::cout << "  [6g] Format-specific cold HTML/AEDS matched prewarmed content and gzip byte-for-byte.\n";
             }
             if (snapshot_10k || sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_READ") == "1") {
-                probe_snapshot_read_baseline(db, cfg, pubs, caps, lease);
+                probe_snapshot_read_baseline(db, cfg, pubs, caps, lease, mixed_summaries);
             }
             lease.stop();
         }
