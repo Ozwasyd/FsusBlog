@@ -411,3 +411,18 @@ the commit returning fell from 214.8 ms to 39.5 ms. Claim to commit was
 277.5 ms versus 272.4 ms. This is an application-side estimate, excluding
 worker polling; it shows less time blocking other publishers, not a
 production tail-latency claim.
+
+For five signed receipts on an established chain the deferred append now
+sends all five proof/entry pairs and the final head in one ordered
+pipeline, rather than six synchronized database exchanges. Lock order,
+same-transaction rollback and the signing algorithm are unchanged. The
+empty-chain and immediate manual paths retain their existing behavior.
+
+In two alternating MacBook/PostgreSQL 18 diagnostic runs per version,
+direct loopback was effectively flat (median lock-query-return to
+commit-return 42.2 ms before and 41.5 ms after).
+An isolated loopback relay that added 8 ms to each PostgreSQL
+ReadyForQuery response measured 136.1 ms versus 79.2 ms for the
+same interval. Measurements exclude scheduled-worker polling and ignore
+the deliberately gated manual-overlap case. This is a synchronization
+cost test, not a WAN simulation or production latency guarantee.

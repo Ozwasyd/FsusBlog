@@ -166,6 +166,15 @@ void ScheduledTransparencyHead::finish(pg::PgConnection& db) {
     std::array<std::uint8_t, 32> previous{};
     const auto bytes = old[0][1].as_bytes();
     if (bytes.size() == 32) std::memcpy(previous.data(), bytes.data(), 32);
+    using P = pg::PgParam;
+    struct AppendParams {
+        std::array<P, 7> proof;
+        std::array<P, 5> entry;
+    };
+    std::vector<AppendParams> params;
+    params.reserve(receipts.size());
+    std::vector<pg::PgPipelineItem> pipe;
+    pipe.reserve(receipts.size() * 2 + 1);
     for (const auto& r : receipts) {
         ++seq;
         crypto::Sha256 hash;
@@ -173,26 +182,29 @@ void ScheduledTransparencyHead::finish(pg::PgConnection& db) {
         hash.update(previous);
         hash.update(r.receipt_sha);
         const auto next = hash.finalize();
-        using P = pg::PgParam;
-        const std::array proof = {
+        std::array proof = {
             P::i64(r.publication_id), P::text(r.origin), P::text(r.key_id), P::bytea(r.key_sha),
             P::bytea(r.signature), P::i64(seq), P::timestamptz_ms(r.published_at_ms),
         };
-        const std::array entry = {
+        std::array entry = {
             P::i64(seq), P::i64(r.publication_id), P::bytea(previous), P::bytea(r.receipt_sha), P::bytea(next),
         };
-        const std::array<pg::PgPipelineItem, 2> pipe = {{
-            {kInsertPublicationReceipt, proof, {}, true},
-            {kInsertTransparencyEntry, entry, {}, true},
-        }};
-        (void)db.execute_pipeline(pipe);
+        const auto& stored = params.emplace_back(AppendParams{std::move(proof), std::move(entry)});
+        pipe.push_back({kInsertPublicationReceipt, stored.proof, {}, true});
+        pipe.push_back({kInsertTransparencyEntry, stored.entry, {}, true});
         previous = next;
     }
     const auto& last = receipts.back();
     auto payload = std::format("fsusblog:transparency-head:v2|{}|{}|{}", last.origin, seq, to_lower_hex(previous));
     const auto sig = crypto::p256_sign_p1363(scalar, as_bytes(payload));
     wipe_scalar();
-    db.execute_args(kUpsertTransparencyHead, seq, previous, last.origin, last.key_id, last.key_sha, sig);
+    const std::array head = {
+        P::i64(seq), P::bytea(previous), P::text(last.origin), P::text(last.key_id),
+        P::bytea(last.key_sha), P::bytea(sig),
+    };
+    pipe.push_back({kUpsertTransparencyHead, head, {}, true});
+    // FIFO statement order preserves each proof's FK and the final head.
+    (void)db.execute_pipeline(pipe);
 }
 
 void record_publication_proof_v2(
