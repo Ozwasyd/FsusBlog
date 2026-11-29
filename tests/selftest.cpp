@@ -3076,6 +3076,65 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     std::cout << "  [PASS] Adversarial Cold-Cache Stampede, Live Snapshot Swaps, Slowloris/SlowDrain Isolation & Peak Throughput\n";
 }
 
+void test_pg_incremental_message_reader() {
+    using pg::wire_detail::MessageReader;
+    using pg::wire_detail::MessageView;
+    MessageReader rx;
+    MessageView out;
+    auto frame = [](char type, std::size_t size) {
+        std::vector<std::uint8_t> bytes(5 + size);
+        bytes[0] = static_cast<std::uint8_t>(type);
+        write_u32_be(bytes.data() + 1, static_cast<std::uint32_t>(4 + size));
+        for (std::size_t i = 0; i < size; ++i) bytes[5 + i] = static_cast<std::uint8_t>(i * 37);
+        return bytes;
+    };
+    auto feed = [&](std::span<const std::uint8_t> bytes) {
+        const auto space = rx.writable();
+        check(bytes.size() <= space.size(), "Fragment fits offered PG buffer");
+        std::ranges::copy(bytes, space.begin());
+        rx.commit(bytes.size());
+    };
+
+    const auto small = frame('D', 9);
+    check(!rx.take(out), "Empty PG decoder has no message");
+    feed(std::span(small).first(2));
+    check(!rx.take(out), "PG decoder retains a partial header");
+    feed(std::span(small).subspan(2, 5));
+    check(!rx.take(out) && rx.has_buffered(), "PG decoder retains a partial body");
+    feed(std::span(small).subspan(7));
+    check(rx.take(out) && out.type == 'D' && std::ranges::equal(out.body, std::span(small).subspan(5)),
+          "Fragmented PostgreSQL message yields the exact body");
+    check(!rx.has_buffered() && !rx.take(out), "PG message consumed exactly once");
+
+    const auto empty = frame('I', 0);
+    std::vector<std::uint8_t> pair(small);
+    pair.insert(pair.end(), empty.begin(), empty.end());
+    const auto* initial = rx.writable().data();
+    feed(pair);
+    check(rx.take(out) && out.body.data() == initial + 5, "Buffered PG row is borrowed without a copy");
+    check(rx.take(out) && out.type == 'I' && out.body.empty() && !rx.has_buffered(),
+          "Coalesced zero-body PG message preserves order");
+
+    for (const auto size : {MessageReader::BufferCapacity, MessageReader::BufferCapacity + 77}) {
+        const auto large = frame('D', size);
+        std::size_t pos = 0;
+        for (;;) {
+            const bool ready = rx.take(out);
+            if (ready) break;
+            check(pos < large.size(), "A completed PG body never asks for extra bytes");
+            const auto count = std::min({rx.writable().size(), large.size() - pos, std::size_t{4093}});
+            check(count > 0, "PG decoder always offers progress on incomplete inputs");
+            feed(std::span(large).subspan(pos, count));
+            pos += count;
+        }
+        check(pos == large.size() && out.type == 'D' && std::ranges::equal(out.body, std::span(large).subspan(5)),
+              "PG buffer compaction and overflow keep exact data");
+        check(!rx.take(out), "PG overflow state resets after delivery");
+        feed(empty);
+        check(rx.take(out) && out.type == 'I' && !rx.has_buffered(), "PG decoder resumes with next message");
+    }
+}
+
 void test_pg_wire_sbo_binary_arrays_and_rowview() {
     // 1. Verify 32-byte SBO PgParam performs ZERO heap allocations for scalars, UUIDs, SHA-256 digests, short text, and empty arrays
     auto p_bool = pg::PgParam::boolean(true);
@@ -3180,6 +3239,7 @@ int main() {
     test_fixed_huffman_packing_parity();
     test_low_level_primitives_and_crypto();
     test_utf8_ascii_prefix_boundaries();
+    test_pg_incremental_message_reader();
     test_pg_wire_sbo_binary_arrays_and_rowview();
     test_wait_free_striped_rcu();
     test_publication_reaper_lifetimes();

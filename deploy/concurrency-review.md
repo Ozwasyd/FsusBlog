@@ -240,3 +240,14 @@ verifies that the same connection accepts a follow-up SQL query after the
 pipeline drains. This prevents socket backpressure from forcing the two
 peers to wait on each other; it is **not** asynchronous SQL on the HTTP
 executor. The thread that calls the database still waits for readiness.
+
+### Resumable PostgreSQL message framing
+
+The message framer now separates parsing from transport. It first tries to
+borrow a complete message from the 64 KiB receive buffer; otherwise it
+retains the partial header or payload and exposes only the writable tail.
+Large messages resume directly in a bounded overflow buffer. The existing
+blocking and duplex drivers both use this framer; a future readiness
+driver can use the same parser without blocking for the rest of a message.
+Native tests cover split headers and bodies, coalesced messages, zero-copy
+views, and payloads at and above 64 KiB.

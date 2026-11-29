@@ -44,6 +44,37 @@ public:
     [[nodiscard]] bool is_serialization_failure() const noexcept { return sqlstate == "40001" || sqlstate == "40P01"; }
 };
 
+namespace wire_detail {
+
+// Transport-independent framing. A returned view is valid until the next
+// read advance, writable-span request or reset. Call writable() only after
+// take() returns false, then commit just the bytes written to that span.
+struct MessageView {
+    char type = 0;
+    std::span<const std::uint8_t> body;
+};
+
+class MessageReader {
+public:
+    static constexpr std::size_t BufferCapacity = 65'536;
+    [[nodiscard]] bool take(MessageView& out);
+    [[nodiscard]] std::span<std::uint8_t> writable() noexcept;
+    void commit(std::size_t bytes);
+    void reset() noexcept;
+    [[nodiscard]] bool has_buffered() const noexcept { return begin_ != end_ || needed_ != 0; }
+
+private:
+    std::array<std::uint8_t, BufferCapacity> buffer_{};
+    std::vector<std::uint8_t> overflow_;
+    std::size_t begin_ = 0;
+    std::size_t end_ = 0;
+    std::size_t needed_ = 0;
+    std::size_t overflow_filled_ = 0;
+    char pending_type_ = 0;
+};
+
+} // namespace wire_detail
+
 struct PgConnectionConfig {
     std::string host = "127.0.0.1";
     std::uint16_t port = 5432;

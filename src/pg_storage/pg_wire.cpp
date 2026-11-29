@@ -842,8 +842,74 @@ struct TransparentStrEq {
 
 } // namespace
 
+bool wire_detail::MessageReader::take(MessageView& out) {
+    if (needed_ == 0) {
+        if (end_ - begin_ < 5) return false;
+        const auto type = static_cast<char>(buffer_[begin_]);
+        const auto length = read_i32_be(buffer_.data() + begin_ + 1);
+        if (length < 4 || length > 256 * 1024 * 1024) {
+            throw PgError("Invalid PostgreSQL wire message length.");
+        }
+        const auto size = static_cast<std::size_t>(length - 4);
+        begin_ += 5;
+        if (size <= end_ - begin_) {
+            out = {type, std::span(buffer_).subspan(begin_, size)};
+            begin_ += size;
+            return true;
+        }
+        pending_type_ = type;
+        needed_ = size;
+        if (size > BufferCapacity) {
+            overflow_.resize(size);
+            overflow_filled_ = end_ - begin_;
+            if (overflow_filled_ != 0) {
+                std::memcpy(overflow_.data(), buffer_.data() + begin_, overflow_filled_);
+            }
+            begin_ = end_ = 0;
+        }
+    }
+    if (needed_ > BufferCapacity) {
+        if (overflow_filled_ < needed_) return false;
+        out = {pending_type_, std::span(overflow_).first(needed_)};
+        overflow_filled_ = 0;
+    } else {
+        if (end_ - begin_ < needed_) return false;
+        out = {pending_type_, std::span(buffer_).subspan(begin_, needed_)};
+        begin_ += needed_;
+    }
+    needed_ = 0;
+    return true;
+}
+
+std::span<std::uint8_t> wire_detail::MessageReader::writable() noexcept {
+    if (needed_ > BufferCapacity) return std::span(overflow_).subspan(overflow_filled_, needed_ - overflow_filled_);
+    if (begin_ == end_) {
+        begin_ = end_ = 0;
+    } else if (BufferCapacity - begin_ < (needed_ != 0 ? needed_ : 5)) {
+        const auto available = end_ - begin_;
+        std::memmove(buffer_.data(), buffer_.data() + begin_, available);
+        begin_ = 0;
+        end_ = available;
+    }
+    return std::span(buffer_).subspan(end_);
+}
+
+void wire_detail::MessageReader::commit(std::size_t bytes) {
+    if (needed_ > BufferCapacity) {
+        if (bytes > needed_ - overflow_filled_) throw PgError("PostgreSQL receive overflow.");
+        overflow_filled_ += bytes;
+    } else {
+        if (bytes > BufferCapacity - end_) throw PgError("PostgreSQL receive overflow.");
+        end_ += bytes;
+    }
+}
+
+void wire_detail::MessageReader::reset() noexcept {
+    begin_ = end_ = needed_ = overflow_filled_ = 0;
+    overflow_.clear();
+}
+
 struct PgConnection::Impl {
-    static constexpr std::size_t kRxBufCap = 65536;
     static constexpr std::size_t kMaxPreparedCache = 2048;
 
     struct ColDesc {
@@ -858,10 +924,7 @@ struct PgConnection::Impl {
         std::vector<std::uint8_t> bind_result_fmt_suffix;
         bool cols_known = false;
     };
-    struct MsgView {
-        char type = 0;
-        std::span<const std::uint8_t> body;
-    };
+    using MsgView = wire_detail::MessageView;
 
     PgConnectionConfig cfg;
     sys::BlockingSocket sock;
@@ -878,11 +941,7 @@ struct PgConnection::Impl {
     std::vector<std::uint8_t> reusable_pkt;
     std::string reusable_key_buf;
 
-    // 64 KiB buffered zero-copy RX ring (eliminates 2 recv() + 1 malloc per PG wire message!)
-    std::array<std::uint8_t, kRxBufCap> rx_buf{};
-    std::size_t rx_pos = 0;
-    std::size_t rx_len = 0;
-    std::vector<std::uint8_t> rx_overflow;
+    wire_detail::MessageReader rx;
 
     static void build_result_fmt_suffix(CachedStmt& cs) {
         cs.bind_result_fmt_suffix.clear();
@@ -930,77 +989,22 @@ struct PgConnection::Impl {
         return sock.read_some(dest);
     }
 
-    void ensure_rx_bytes(std::size_t need, std::span<const std::uint8_t>* pending) {
-        if (rx_len - rx_pos >= need) return;
-        if (kRxBufCap - rx_pos < need) {
-            const std::size_t avail = rx_len - rx_pos;
-            if (avail > 0) std::memmove(rx_buf.data(), rx_buf.data() + rx_pos, avail);
-            rx_pos = 0;
-            rx_len = avail;
-        }
-        while (rx_len - rx_pos < need) {
-            std::size_t n = 0;
-            try {
-                n = read_wire_bytes(std::span<std::uint8_t>(rx_buf.data() + rx_len, kRxBufCap - rx_len), pending);
-            } catch (const std::exception& e) {
-                healthy = false;
-                throw PgError(std::format("PostgreSQL socket read failed: {}", e.what()));
-            }
-            if (n == 0) {
-                healthy = false;
-                throw PgError("PostgreSQL peer closed connection unexpectedly.");
-            }
-            rx_len += n;
-        }
-    }
-
     MsgView read_message_view(std::span<const std::uint8_t>* pending = nullptr) {
-        // Safe to reclaim full 64 KiB buffer once previous MsgView is no longer live
-        if (rx_pos == rx_len) {
-            rx_pos = 0;
-            rx_len = 0;
-        }
-        ensure_rx_bytes(5, pending);
-        char type = static_cast<char>(rx_buf[rx_pos]);
-        std::int32_t len = read_i32_be(rx_buf.data() + rx_pos + 1);
-        if (len < 4 || len > 256 * 1024 * 1024) {
-            healthy = false;
-            throw PgError("Invalid PostgreSQL wire message length.");
-        }
-        rx_pos += 5;
-        const std::size_t body_len = static_cast<std::size_t>(len - 4);
-        if (body_len == 0) return MsgView{type, {}};
-
-        if (body_len <= kRxBufCap) {
-            ensure_rx_bytes(body_len, pending);
-            std::span<const std::uint8_t> body(rx_buf.data() + rx_pos, body_len);
-            rx_pos += body_len;
-            return MsgView{type, body};
-        }
-
-        // Large message (> 64 KiB, e.g., big Markdown document or export blob): assemble into rx_overflow
-        rx_overflow.resize(body_len);
-        const std::size_t avail = rx_len - rx_pos;
-        const std::size_t take = std::min(avail, body_len);
-        if (take > 0) {
-            std::memcpy(rx_overflow.data(), rx_buf.data() + rx_pos, take);
-            rx_pos += take;
-            if (rx_pos == rx_len) { rx_pos = 0; rx_len = 0; }
-        }
-        if (take < body_len) {
-            try {
-                auto rest = std::span(rx_overflow).subspan(take);
-                while (!rest.empty()) {
-                    const auto size = read_wire_bytes(rest, pending);
-                    if (!size) throw PgError("PostgreSQL peer closed connection unexpectedly.");
-                    rest = rest.subspan(size);
-                }
-            } catch (const std::exception& e) {
-                healthy = false;
-                throw PgError(std::format("PostgreSQL large message read failed: {}", e.what()));
+        try {
+            MsgView message;
+            while (!rx.take(message)) {
+                const auto size = read_wire_bytes(rx.writable(), pending);
+                if (size == 0) throw PgError("PostgreSQL peer closed connection unexpectedly.");
+                rx.commit(size);
             }
+            return message;
+        } catch (const PgError&) {
+            healthy = false;
+            throw;
+        } catch (const std::exception& e) {
+            healthy = false;
+            throw PgError(std::format("PostgreSQL socket read failed: {}", e.what()));
         }
-        return MsgView{type, rx_overflow};
     }
 
     static PgError decode_error_response(std::span<const std::uint8_t> body) {
@@ -1115,8 +1119,7 @@ struct PgConnection::Impl {
     }
 
     void connect_and_handshake() {
-        rx_pos = 0;
-        rx_len = 0;
+        rx.reset();
         if (!cfg.unix_socket_dir.empty()) {
             std::string sock_path = cfg.unix_socket_dir;
             if (!sock_path.contains(".s.PGSQL.")) {
@@ -1542,9 +1545,7 @@ void PgConnection::close() noexcept {
         } catch (...) {}
     }
     impl_->healthy = false;
-    impl_->rx_pos = 0;
-    impl_->rx_len = 0;
-    impl_->rx_overflow.clear();
+    impl_->rx.reset();
     impl_->sock.close();
 }
 
@@ -1894,9 +1895,9 @@ std::optional<PgNotification> PgConnection::poll_notification(int timeout_ms) {
         impl_->pending_notifications.pop_front();
         return n;
     }
-    const bool has_buffered = (impl_->rx_pos < impl_->rx_len);
+    const bool has_buffered = impl_->rx.has_buffered();
     if (!has_buffered && !impl_->sock.poll_readable(timeout_ms)) return std::nullopt;
-    while (impl_->rx_pos < impl_->rx_len || impl_->sock.poll_readable(0)) {
+    while (impl_->rx.has_buffered() || impl_->sock.poll_readable(0)) {
         auto m = impl_->read_message_view();
         if (m.type == 'A') {
             impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
