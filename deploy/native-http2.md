@@ -279,3 +279,11 @@ byte value at every offset in strings up to 80 bytes. A five-field block
 with a 1 KiB value encoded in 1,249→481 ns on arm64 and 5,877→1,804 ns
 on x64; the short-field fixture did not regress. This is encoder CPU
 time, not network latency.
+
+HPACK Huffman decode writes directly to a string buffer bounded by both
+the header budget and the five-bit minimum code length. The same nibble
+state machine still enforces padding and EOS. Differential checks covered
+every two-byte Huffman input and header-list boundary cases. For 8-byte
+decoded fields, the isolated decoder measured 35.7→27.0 ns on arm64 and
+142→111 ns on x64; for 1,024-byte fields, 2.77→2.48 µs and 9.60→9.38 µs.
+These fixtures do not measure end-to-end request latency.

@@ -246,23 +246,33 @@ struct Cursor {
             return DecodeStatus::Ok;
         }
 
-        dst.reserve(std::min<std::size_t>(limit, encoded.size() * 8 / 5));
-        std::uint8_t state = 0;
-        auto consume = [&](unsigned nibble) {
-            const auto step = Huffman.steps[static_cast<unsigned>(state) * 16 + nibble];
-            if (step & Invalid) return DecodeStatus::CompressionError;
-            state = static_cast<std::uint8_t>(step);
-            if (step & Emit) {
-                if (dst.size() == limit) return DecodeStatus::LimitExceeded;
-                dst.push_back(static_cast<char>(static_cast<std::uint8_t>(step >> 8)));
+        // HPACK's shortest code is five bits. Write into one bounded
+        // string buffer rather than growing it for each decoded symbol.
+        const auto capacity = std::min<std::size_t>(limit, encoded.size() * 8 / 5);
+        DecodeStatus status = DecodeStatus::Ok;
+        dst.resize_and_overwrite(capacity, [&](char* out, std::size_t) noexcept {
+            std::size_t size = 0;
+            std::uint8_t state = 0;
+            auto consume = [&](unsigned nibble) {
+                const auto step = Huffman.steps[static_cast<unsigned>(state) * 16 + nibble];
+                if (step & Invalid) return DecodeStatus::CompressionError;
+                state = static_cast<std::uint8_t>(step);
+                if (step & Emit) {
+                    if (size == capacity) return DecodeStatus::LimitExceeded;
+                    out[size++] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
+                }
+                return DecodeStatus::Ok;
+            };
+            for (std::uint8_t byte : encoded) {
+                status = consume(byte >> 4);
+                if (status != DecodeStatus::Ok) return size;
+                status = consume(byte & 15u);
+                if (status != DecodeStatus::Ok) return size;
             }
-            return DecodeStatus::Ok;
-        };
-        for (std::uint8_t byte : encoded) {
-            if (auto s = consume(byte >> 4); s != DecodeStatus::Ok) return s;
-            if (auto s = consume(byte & 15u); s != DecodeStatus::Ok) return s;
-        }
-        return Huffman.terminal[state] ? DecodeStatus::Ok : DecodeStatus::CompressionError;
+            if (!Huffman.terminal[state]) status = DecodeStatus::CompressionError;
+            return size;
+        });
+        return status;
     }
 };
 
