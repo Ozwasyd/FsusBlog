@@ -581,3 +581,14 @@ The pooled median of ten unchanged rebuilds per variant was 130.0 to
 13.1 ms; this is native index rebuild time, not publishing latency.
 Set `FSUSBLOG_SEARCH_OVER_CAP_SELFTEST=1` when running the native
 self-test to verify actual-size spool reuse and the return below the cap.
+
+### Parallelize cold search fingerprints within the existing budget
+
+Hash newly analyzed documents in their existing bounded analysis jobs
+instead of hashing all pending documents on the classification thread.
+Fingerprint inputs, worker limits and the ordered reduction are unchanged.
+
+Two interleaved MacBook runs per variant measured the 9,999-article
+PostgreSQL 18 fixture's cold snapshot at 205.6 to 193.6 ms (median);
+warm and one-edit runs were broadly flat. The cold runs are synthetic
+snapshot builds, not service startup or request latency.

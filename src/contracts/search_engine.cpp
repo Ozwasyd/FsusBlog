@@ -1285,12 +1285,8 @@ void PublicSearchEngine::build_incremental(
     const Impl* prev_impl = (previous && previous->impl_) ? previous->impl_.get() : nullptr;
 
     // 1. Classify in input order; only new or changed documents need tokenization.
-    struct PendingAnalysis {
-        std::size_t index;
-        std::array<std::uint8_t, 32> fingerprint;
-    };
     std::vector<std::shared_ptr<const AnalyzedDoc>> all_live_docs(articles.size());
-    std::vector<PendingAnalysis> pending;
+    std::vector<std::size_t> pending;
     std::unordered_set<std::int32_t> reused_ids;
     reused_ids.reserve(articles.size());
     std::size_t reused_cnt = 0;
@@ -1311,15 +1307,16 @@ void PublicSearchEngine::build_incremental(
                 }
             }
         }
-        pending.push_back({i, compute_search_doc_fingerprint(a)});
+        pending.push_back(i);
     }
 
     // The analyzer tables are immutable. Initialize on the caller so workers
     // don't all contend on the first static lookup during a cold start.
     if (pending.size() >= 32 && analysis_workers != 1) (void)AnalyzerTables::instance();
     sys::run_bounded_cpu_batch(pending.size(), analysis_workers, [&](std::size_t i) {
-        const auto& work = pending[i];
-        all_live_docs[work.index] = analyze_article_once(articles[work.index], work.fingerprint, need_corpus);
+        const auto slot = pending[i];
+        const auto& article = articles[slot];
+        all_live_docs[slot] = analyze_article_once(article, compute_search_doc_fingerprint(article), need_corpus);
     });
 
     // Keep input order for the floating-point reduction, LSM and corpus assembly.
@@ -1327,7 +1324,7 @@ void PublicSearchEngine::build_incremental(
     for (const auto& doc : all_live_docs) total_len += doc->doc_len;
     std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
     new_delta_docs.reserve(pending.size());
-    for (const auto& work : pending) new_delta_docs.push_back(all_live_docs[work.index]);
+    for (const auto slot : pending) new_delta_docs.push_back(all_live_docs[slot]);
     const auto analyzed_cnt = pending.size();
 
     next->live_doc_count = all_live_docs.size();
