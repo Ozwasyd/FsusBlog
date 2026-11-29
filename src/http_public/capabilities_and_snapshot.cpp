@@ -402,6 +402,14 @@ SiteCapabilities SiteCapabilities::from_environment() {
         .value_or(sys::getenv_opt("FSUSBLOG_WEB_DIST").value_or(""));
     caps.node_id = sys::getenv_opt("FSUSBLOG_NODE_ID").value_or("primary-0");
 
+    if (auto value = sys::getenv_opt("FSUSBLOG_SNAPSHOT_PREWARM_WORKERS")) {
+        auto [end, error] = std::from_chars(value->data(), value->data() + value->size(), caps.snapshot_prewarm_workers);
+        if (error != std::errc{} || end != value->data() + value->size() ||
+            caps.snapshot_prewarm_workers > SiteCapabilities::kMaxSnapshotPrewarmWorkers) {
+            throw std::runtime_error("FSUSBLOG_SNAPSHOT_PREWARM_WORKERS must be an integer from 0 to 4.");
+        }
+    }
+
     caps.trust_loopback_proxy = parse_env_bool("FSUSBLOG_TRUST_LOOPBACK_PROXY", false);
     caps.reader_registration = parse_env_bool("FSUSBLOG_READER_REGISTRATION", true);
     caps.site_persistent_refresh = sys::getenv_opt("FSUSBLOG_SITE_PERSISTENT_REFRESH").has_value()
@@ -1207,22 +1215,75 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
 
     // Tier-1 Prewarm: newest 1200 articles only, with O(1) cross-generation artifact reuse!
     const std::size_t prewarm_n = std::min<std::size_t>(PublicSnapshot::kArticlePrewarmLimit, snap->articles.size());
-    snap->prewarmed_articles.reserve(prewarm_n);
-    for (std::size_t i = 0; i < prewarm_n; ++i) {
-        const auto& a = snap->articles[i];
-        const bool has_pm = snap->articles_with_published_media.contains(a.id);
-        auto fp = compute_article_artifact_fingerprint(a, snap->seo.title, base);
-        if (prev_snap && prev_snap->web_template_html == snap->web_template_html &&
-            prev_snap->appearance_active == snap->appearance_active) {
+    // Compare shared metadata once, then have each worker fill only its own result slots.
+    const bool can_reuse = prev_snap && prev_snap->web_template_html == snap->web_template_html &&
+        prev_snap->appearance_active == snap->appearance_active;
+    const PublicSnapshot& source = *snap;
+    auto prepare_article = [&](std::size_t i) -> std::shared_ptr<const PublishedArticleArtifact> {
+        const auto& a = source.articles[i];
+        const bool has_pm = source.articles_with_published_media.contains(a.id);
+        const auto fp = compute_article_artifact_fingerprint(a, source.seo.title, base);
+        if (can_reuse) {
             if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                 pit != prev_snap->prewarmed_articles.end() && pit->second &&
                 pit->second->fingerprint == fp && pit->second->has_cover == (has_pm || !a.cover_url.empty())) {
-                snap->prewarmed_articles.emplace(a.id, pit->second);
-                continue;
+                return pit->second;
             }
         }
-        snap->prewarmed_articles.emplace(
-            a.id, render_article_artifact(snap->generation, a, has_pm, snap->appearance_active, snap->seo, base, snap->web_template_html, fp));
+        return render_article_artifact(
+            source.generation, a, has_pm, source.appearance_active, source.seo, base, source.web_template_html, fp);
+    };
+
+    const std::size_t max_workers = SiteCapabilities::kMaxSnapshotPrewarmWorkers;
+    const std::size_t requested_workers = caps_.snapshot_prewarm_workers == 0
+        ? std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 1, max_workers)
+        : std::min(caps_.snapshot_prewarm_workers, max_workers);
+    const std::size_t worker_count = std::min(requested_workers, std::max<std::size_t>(1, prewarm_n / 16));
+    snap->prewarmed_articles.reserve(prewarm_n);
+    if (worker_count == 1) {
+        for (std::size_t i = 0; i < prewarm_n; ++i) {
+            snap->prewarmed_articles.emplace(source.articles[i].id, prepare_article(i));
+        }
+    } else {
+        std::vector<std::shared_ptr<const PublishedArticleArtifact>> ready(prewarm_n);
+        std::array<std::exception_ptr, SiteCapabilities::kMaxSnapshotPrewarmWorkers> errors{};
+        std::atomic<std::size_t> next{0};
+        auto drain = [&](std::size_t worker) noexcept {
+            try {
+                constexpr std::size_t chunk = 4;
+                for (;;) {
+                    const auto first = next.fetch_add(chunk, std::memory_order_relaxed);
+                    if (first >= prewarm_n) break;
+                    for (auto i = first; i < std::min(first + chunk, prewarm_n); ++i) {
+                        ready[i] = prepare_article(i);
+                    }
+                }
+            } catch (...) {
+                errors[worker] = std::current_exception();
+            }
+        };
+        {
+            std::vector<std::jthread> helpers;
+            helpers.reserve(worker_count - 1);
+            for (std::size_t worker = 1; worker < worker_count; ++worker) {
+                try {
+                    helpers.emplace_back([&, worker] {
+                        sys::set_thread_worker_priority();
+                        drain(worker);
+                    });
+                } catch (const std::system_error&) {
+                    // Thread limit reached; the caller and any existing helpers finish the batch.
+                    break;
+                }
+            }
+            drain(0);
+        } // Join before reading results or publishing the candidate.
+        for (const auto& error : errors) {
+            if (error) std::rethrow_exception(error);
+        }
+        for (std::size_t i = 0; i < prewarm_n; ++i) {
+            snap->prewarmed_articles.emplace(source.articles[i].id, std::move(ready[i]));
+        }
     }
 
     // Pre-sort popular article index order (zero PublishedArticleRecord copies!)

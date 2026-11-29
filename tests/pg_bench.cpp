@@ -793,6 +793,41 @@ int main(int argc, char** argv) {
             std::cout << std::format(
                 "  [6] Publications::rebuild_from_db (2K art) : cold={:6.1f} ms | warm incremental (pipelined zero-copy)={:5.1f} ms\n",
                 cold_rebuild_ms, warm_rebuild_ms);
+            if (sys::getenv_opt("FSUSBLOG_PGBENCH_COMPARE_PREWARM") == "1") {
+                std::array<std::vector<double>, 2> samples;
+                // The reference belongs to pubs, which outlives all the short-lived candidates.
+                const auto& reference = snap1;
+                for (std::size_t round = 0; round < 3; ++round) {
+                    for (std::size_t offset = 0; offset < 2; ++offset) {
+                        const auto mode = (round + offset) % 2;
+                        caps.snapshot_prewarm_workers = mode == 0 ? 1 : 4;
+                        server::Publications candidate(caps, lease);
+                        const auto start = monotonic_ns();
+                        auto result = candidate.rebuild_from_db(db);
+                        samples[mode].push_back(static_cast<double>(monotonic_ns() - start) / 1e6);
+                        require(result && result->articles.size() == kNumArticles &&
+                            result->prewarmed_articles.size() == server::PublicSnapshot::kArticlePrewarmLimit,
+                            "Both worker modes must build the full expected prewarm set");
+                        require(reference->generation == result->generation, "Prewarm snapshot generation parity");
+                        for (const auto& [id, expected] : reference->prewarmed_articles) {
+                            const auto actual = result->prewarmed_articles.find(id);
+                            require(actual != result->prewarmed_articles.end() && expected && actual->second &&
+                                expected->has_cover == actual->second->has_cover &&
+                                expected->fingerprint == actual->second->fingerprint &&
+                                expected->detail_aeds == actual->second->detail_aeds &&
+                                expected->detail_aeds_gzip == actual->second->detail_aeds_gzip &&
+                                expected->page_html == actual->second->page_html &&
+                                expected->page_html_gzip == actual->second->page_html_gzip,
+                                "Serial and parallel prewarm artifacts must be byte-identical");
+                        }
+                    }
+                }
+                for (auto& timings : samples) std::sort(timings.begin(), timings.end());
+                std::cout << std::format(
+                    "  [6a] Cold snapshot prewarm (3 paired rebuilds, 1200 artifact sets byte-identical): "
+                    "1 worker median={:.2f} ms | 4 workers median={:.2f} ms | speedup={:.2f}x\n",
+                    samples[0][1], samples[1][1], samples[0][1] / samples[1][1]);
+            }
             lease.stop();
         }
 

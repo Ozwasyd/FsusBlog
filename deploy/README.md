@@ -41,6 +41,10 @@ export FSUSBLOG_PUBLIC_ORIGIN="https://blog.example.com"
 ./build/bin/fsusblog-server --host 127.0.0.1 --port 5080
 ```
 
+## Snapshot prewarm concurrency
+
+`FSUSBLOG_SNAPSHOT_PREWARM_WORKERS` controls CPU-only article prewarming after the snapshot database read. The default (`0`) uses up to half the reported hardware threads, capped at four total participants including the rebuild thread. Small batches remain serial. Set `1` for a single-vCPU deployment or for a serial performance baseline; set `2`–`4` to bound the work for the allotted CPU. Readers keep using the previous snapshot while a refresh runs; the candidate is published only once complete.
+
 ## Operations Scripts (`tools/`)
 
 - `tools/ops-backup.sh <OUT_DIR>`: Takes a deterministic `fsusblog-cli backup measure` manifest alongside a `pg_dump` custom-format archive and SHA-256 checksums.

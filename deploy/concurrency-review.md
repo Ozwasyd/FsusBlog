@@ -1,0 +1,19 @@
+# Concurrency review
+
+Baseline: FsusBlog V3 `f0dd732`. The goal is to remove avoidable waiting, not to remove synchronization required for correctness.
+
+| Path | Current behavior and next decision |
+| --- | --- |
+| HTTP and WebSocket | Multiple kqueue/epoll reactors serve memory hits; bounded worker pool handles blocking or expensive work. The reactors share the worker queue mutex. Measure time to enqueue and queue residence during mixed traffic before sharding queues. |
+| Cold article misses | Cache deduplicates the same article and caps renders at four. Waiting followers still occupy request workers, and one miss builds and compresses both AEDS and HTML. Measure pool queue time, single-flight wait, render permits, representation build/compression, and send separately. If contention is material, suspend followers without occupying worker threads before increasing the render cap. |
+| Publication and snapshots | Read a coherent database snapshot using one repeatable-read transaction and pipeline. Article prewarming now runs on bounded parallel lanes after the read transaction; readers retain the prior snapshot and no partially built candidate is published. The current caller still holds a pool slot while the post-transaction CPU stages run. Separate the database read from candidate construction so the slot can be returned earlier. Coalesced refresh callers still wait for publication; make only callers that do not require read-after-write visibility return early. Keep candidate publication and lease checks ordered. |
+| Snapshot shutdown | The existing reaper waits for all external snapshot owners before joining. An integration harness can hang if it holds a snapshot past destruction of its publisher. Keep reference lifetimes scoped; separately make teardown bounded while preserving off-reactor reclamation during normal operation. |
+| Search | Incremental construction reuses unchanged documents, but fingerprinting and analysis of changed documents run serially. Candidate: bounded per-document analysis, followed by deterministic merge and corpus page numbering. Compare query ranking, manifests and exact page bytes. Coordinate its CPU budget with prewarming instead of nesting pools. |
+| PostgreSQL | Multiple connections and the wire pipeline already allow concurrency, but waiting for a pool slot occupies a worker. Measure connection wait by class before changing admission or splitting pools. Do not parallelize a single transactional protocol stream or remove locks from dependent writes. |
+| Background jobs and exports | The maintenance loop invokes publication, exports, author-text, telemetry, vault sync and cleanup in sequence. Export claim and rendering currently share a protected transaction, including disk and PDF subprocess work. Separate scheduling and split claim, render and finalize only with an ownership/deadline fence, cancellation and crash-recovery tests. Do not release transaction ownership without defining recovery of running jobs. |
+
+## Verification
+
+- Existing local PostgreSQL 18 benchmark: `python3 tools/build.py --selftest --pg-bench`, then `FSUSBLOG_PGBENCH_COMPARE_PREWARM=1 python3 tools/bench_pg18.py`.
+- The opt-in comparison uses three serial/four-worker pairs in alternating order on the same isolated database. Each run creates a fresh in-memory publication snapshot (not a cold PostgreSQL cache). It checks every prewarmed article's fingerprint, cover flag, raw AEDS/HTML, and gzip bytes. Timing reports the whole snapshot rebuild, not HTTP latency or a CI performance gate.
+- To test production impact, compare time to visible publication and reader P99 against a serial run at the same resources and mixed request load. Keep output/error parity, CPU/memory, and queue depth in the record. A faster isolated rebuild does not prove faster user-facing requests.
