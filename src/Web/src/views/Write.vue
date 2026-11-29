@@ -400,7 +400,8 @@ function onMoreCommand(command: unknown) {
               </template>
               <template #import>
                 <DraftMarkdownImport v-if="paneFocused(pane) && canImportDraft" :key="credentialEpoch"
-                  @load="loadImportedDraft(pane, $event)" />
+                  :has-existing-content="Boolean(pane.draft.title || pane.draft.body)"
+                  :apply="draft => loadImportedDraft(pane, draft)" />
               </template>
               <template #after>
                 <template v-if="paneFocused(pane)">

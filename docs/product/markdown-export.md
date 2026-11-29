@@ -23,7 +23,7 @@
 
 > 基础文档格式（HTML / EPUB / PDF）不支持外部链接、Markdown 远程图片语法与 Mermaid/KaTeX 渲染围栏（遇此类输入返回 `400`，请改用原始 Markdown 导出）。
 
-- **Markdown 导入**：空白新建草稿页提供 **Import Markdown**（上传 UTF-8 `.md` 或粘贴文本），识别 `fsusblog-markdown-v2` frontmatter 提取标题并保留正文换行，拒绝不兼容旧备份头；仅载入当前草稿，需显式保存才生成服务端文章身份。
+- **Markdown 导入**：新建草稿与已有文章编辑页均提供 **Import Markdown**（上传 UTF-8 `.md` 或粘贴文本），支持 `fsusblog-markdown-v2` 导出头（LF/CRLF）、通用 YAML frontmatter 及纯 Markdown，自动按 frontmatter `title` / 首行 `#` 标题 / 文件名预填标题，继续拒绝损坏或不兼容的 FsusBlog 备份头；仅载入当前草稿，需显式保存才写入服务端。
 
 ## 3. 异步导出任务与导出回执
 

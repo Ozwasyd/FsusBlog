@@ -236,8 +236,7 @@ defineExpose({
 <template>
   <section :id="`workspace-source-${pane.tab.sessionId}`" class="workspace-source" tabindex="-1" :aria-label="groupName"
     :class="{ 'workspace-source--secondary': pane.tab.group === 'secondary', 'workspace-source--split': split }"
-    v-bind="{ hidden: concealed, inert: concealed }"
-    @compositionstart.capture="emit('compose', true)" @compositionend="emit('compose', false)">
+    v-bind="{ hidden: concealed, inert: concealed }">
     <header v-if="split" class="workspace-source__heading">
       <h2>{{ groupName }}</h2>
       <div class="workspace-source__heading-actions">
@@ -248,7 +247,8 @@ defineExpose({
     <div v-if="$slots.before" class="workspace-source__notices">
       <slot name="before" />
     </div>
-    <div class="workspace-source__header">
+    <div class="workspace-source__header"
+      @compositionstart.capture="emit('compose', true)" @compositionend.capture="emit('compose', false)">
       <label class="visually-hidden" :for="titleId">{{ t('author.authorTextSearch.title') }}</label>
       <input :id="titleId" ref="titleInput" class="workspace-source__title" type="text" :value="pane.draft.title"
         :placeholder="t('author.workspaceSourcePane.write.the.article.title')" :readonly="!focus" :disabled="focus && blocked"
@@ -270,7 +270,8 @@ defineExpose({
       </div>
     </div>
     <div v-if="$slots.import" class="workspace-source__import"><slot name="import" /></div>
-    <div class="workspace-source__body">
+    <div class="workspace-source__body"
+      @compositionstart.capture="emit('compose', true)" @compositionend.capture="emit('compose', false)">
       <FsusMarkdownEditor v-if="nativeMarkdown" ref="markdown" class="workspace-source__markdown" :textarea-id="bodyId"
         :locale-text="{ textarea: { source: t('author.authorTextSearch.body'), live: t('author.authorTextSearch.body') } }"
         :model-value="editorSource" @update:model-value="edit('body', $event)" :placeholder="t('author.workspaceSourcePane.start.writing.here')"

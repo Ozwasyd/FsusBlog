@@ -5,7 +5,7 @@ import { decodeArticleBodyEditsCommand, decodeDraftRevisionBodyEditChain, encode
 import { decodeArticleBodyInsertionsCommand, decodeDraftRevisionBodyInsertionChain, encodeArticleBodyInsertionsCommand } from '../../src/Contracts/article-body-insertion.ts';
 import { decodeArticleSummary, encodeArticleSummaryCommand } from '../../src/Contracts/article-summary.ts';
 import { FrameType, WireLimits } from '../../src/Contracts/wire.generated.ts';
-import { parseDraftMarkdown, readDraftMarkdownFile } from '../../src/Web/src/authoring/draftMarkdownImport.ts';
+import { parseDraftMarkdown, readDraftMarkdownFile, suggestDraftMarkdownTitle } from '../../src/Web/src/authoring/draftMarkdownImport.ts';
 import { appendByte, hexBytes, i32, i64, rejectInputs, rejectWrongLength, sha256Hex, text, withByte, withI64 } from './fixture-source.ts';
 
 const editKey = '11111111-1111-4111-8111-111111111111';
@@ -125,4 +125,20 @@ test('draft markdown import preserves frontmatter exports, rejects broken header
   ] as const) assert.throws(() => parseDraftMarkdown(md, title), pattern);
   await assert.rejects(readDraftMarkdownFile(new File([new Uint8Array([0xc3, 0x28])], 'invalid.md')), /UTF-8/);
   await assert.rejects(readDraftMarkdownFile(new File([new Uint8Array(WireLimits.BodyBytes + 2048)], 'oversize.md')), /size limit/);
+
+  const crlfExport = header('"Windows Export"', '5').replace(/\n/g, '\r\n') + 'Line 1\r\nLine 2\r\n';
+  assert.deepEqual(parseDraftMarkdown(crlfExport, ''), { title: 'Windows Export', body: 'Line 1\r\nLine 2\r\n' });
+
+  const genericYaml = '---\r\ntitle: "Obsidian 笔记"\r\ndate: 2026-11-29\r\ntags:\r\n  - notes\r\n---\r\n\r\n正文段落。\r\n';
+  assert.deepEqual(parseDraftMarkdown(genericYaml, ''), { title: 'Obsidian 笔记', body: '正文段落。\r\n' });
+  assert.deepEqual(parseDraftMarkdown(genericYaml, '手动覆盖标题'), { title: '手动覆盖标题', body: '正文段落。\r\n' });
+  const singleQuotedYaml = "\uFEFF---\ntitle: 'It''s YAML'\n---\n\nBody text";
+  assert.deepEqual(parseDraftMarkdown(singleQuotedYaml, ''), { title: "It's YAML", body: 'Body text' });
+
+  assert.deepEqual(parseDraftMarkdown('\uFEFF# 带 BOM 标题\n\n内容', '带 BOM 标题'), { title: '带 BOM 标题', body: '# 带 BOM 标题\n\n内容' });
+  assert.equal(suggestDraftMarkdownTitle(header('"Exported"') + 'Body', 'file.md'), '');
+  assert.equal(suggestDraftMarkdownTitle(genericYaml, 'fallback.md'), 'Obsidian 笔记');
+  assert.equal(suggestDraftMarkdownTitle('\uFEFF\n# 一级标题 ##\n\n正文', 'fallback.md'), '一级标题');
+  assert.equal(suggestDraftMarkdownTitle('没有一级标题的正文内容。', '梦.md'), '梦');
+  assert.equal(suggestDraftMarkdownTitle('正文', `${'字'.repeat(90)}.md`), '');
 });

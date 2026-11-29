@@ -133,7 +133,10 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
   const credential = session?.siteSessionId
   const cleanReady = !!credential && editable && canSwitch && !state.opening && !pending &&
     !recoveryBlocked && !hasConflict && !retry && tab?.risk === 'clean'
-  const canImportDraft = cleanReady && original?.id === 0 && original.title === '' && original.body === ''
+  const canImportDraft = !!credential && editable && !state.layoutRestoring && !state.propertyPending &&
+    !metadataDirty && !state.recoveryWorking && !state.closingTabs && !state.taxonomyModalActive &&
+    !state.opening && !pending && !recoveryBlocked && !hasConflict && !retry &&
+    (tab?.risk === 'clean' || tab?.risk === 'dirty')
   const canPreviewPlugin = cleanReady && original !== undefined && original.id > 0 && original.revision > 0n
   const canChangeSummary = !!credential && editable && tab?.risk === 'clean' && !state.closingTabs && !pending &&
     !recoveryBlocked && !hasConflict && !state.taxonomyDirty && validBody && validTitle
@@ -636,7 +639,10 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
       const next = { ...draft, ...imported }
       if (!registry.updateDraft(active, next)) return { imported: false }
       recovery.persist(next, registry.activeEditSequence)
-      patch({ notice: format('author.write.markdownLoadedSaveToKeepThisDraft') })
+      patch({
+        notice: format('author.write.markdownLoadedSaveToKeepThisDraft'),
+        ...(state.composing === active.sessionId ? { composing: undefined } : {}),
+      })
       return { imported: true, handle, sessionId: active.sessionId }
     },
 

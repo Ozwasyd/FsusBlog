@@ -207,14 +207,15 @@ export function useWriteWorkspace() {
     return () => { void focusSource(moved, epoch) }
   }
 
-  async function loadImportedDraft(pane: WorkspaceSource<Draft>, imported: DraftMarkdown): Promise<void> {
+  async function loadImportedDraft(pane: WorkspaceSource<Draft>, imported: DraftMarkdown): Promise<boolean> {
     const outcome = controller.loadImportedDraft(pane, imported)
-    if (!outcome.imported) return
+    if (!outcome.imported) return false
     await nextTick()
     if (!controller.lifetime.signal.aborted && credential.value === outcome.handle &&
         state.tab?.sessionId === outcome.sessionId) {
       document.getElementById('article-title')?.focus()
     }
+    return true
   }
 
   async function closeGroupTabs(event: MouseEvent, onlyRight: boolean): Promise<void> {

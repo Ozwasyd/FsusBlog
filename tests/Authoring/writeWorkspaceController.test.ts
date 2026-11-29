@@ -611,3 +611,35 @@ test('writeCommandAdapter selects exact transport, verifies save replies, and ma
   })
   assert.deepEqual(await summaryAdapter.updateSummary('summary')(baseDraft, signal, 'k-sum'), { kind: 'blocked', reason: 'unavailable' })
 })
+
+test('markdown import stays available during IME composition, dirty drafts, and existing saved articles', async () => {
+  const fresh = await openHarness({ initialArticleId: 0 })
+  const freshPane = fresh.snap().sourcePanes[0]!
+  assert.equal(fresh.flags().canImportDraft, true)
+
+  fresh.controller.changeComposition(freshPane, true)
+  assert.equal(fresh.flags().canSwitch, false)
+  assert.equal(fresh.flags().canImportDraft, true)
+  const freshOutcome = fresh.controller.loadImportedDraft(freshPane, { title: '梦', body: '正文内容' })
+  assert.equal(freshOutcome.imported, true)
+  assert.equal(fresh.snap().composing, undefined)
+  assert.equal(fresh.flags().canSwitch, true)
+  assert.equal(fresh.flags().canImportDraft, true)
+  fresh.assertOriginal('梦', '正文内容')
+  assert.equal(fresh.persistedRecovery.length, 1)
+
+  const existing = await openHarness({ initialArticleId: 10 })
+  const existingPane = existing.snap().sourcePanes[0]!
+  assert.equal(existing.flags().canImportDraft, true)
+  assert.equal(existing.controller.edit(existingPane, 'body', 'Body 10!', [{ offset: 7, removedLength: 0, insert: '!' }]), true)
+  assert.equal(existing.flags().canImportDraft, true)
+
+  const replaced = existing.controller.loadImportedDraft(existingPane, { title: '导入替换标题', body: '导入替换正文' })
+  assert.equal(replaced.imported, true)
+  existing.assertOriginal('导入替换标题', '导入替换正文')
+  assert.equal(existing.snap().original?.id, 10)
+  assert.equal(existing.snap().original?.revision, 3n)
+  await existing.save()
+  assert.ok(existing.events.some(event => event.startsWith('full:save:10:')))
+  assert.equal(existing.snap().original?.revision, 4n)
+})
