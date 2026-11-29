@@ -17,6 +17,7 @@ import fsus.pg;
 import fsus.http;
 import fsus.http2.frames;
 import fsus.http2.hpack;
+import fsus.http2.ingress;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -592,6 +593,67 @@ void test_http2_hpack() {
     std::vector<std::uint8_t> many(MaxFields + 1, 0x82u);
     check(limits.decode(many, fields) == Status::LimitExceeded && fields.empty(),
           "HPACK field count is bounded");
+}
+
+void test_http2_connection_ingress() {
+    using namespace http2;
+    using Event = IngressEvent;
+    HeaderBlockView header;
+    constexpr std::array<std::uint8_t, 18> settings{
+        0,5,0,0,0x80,0, 0,4,0,0,0xff,0xff, 0,1,0,0,0,0
+    };
+    constexpr FrameView empty_settings{{}, 0, 4, 0};
+    constexpr FrameView settings_ack{{}, 0, 4, 1};
+    constexpr std::array<std::uint8_t, 8> ping{0,1,2,3,4,5,6,7};
+    Ingress ingress;
+    check(ingress.accept({settings, 0, 4, 0}, header) == Event::PeerSettings &&
+          ingress.peer_settings().max_frame_payload == 32768 &&
+          ingress.peer_settings().header_table_size == 0 &&
+          ingress.peer_settings().initial_window_size == 65535,
+          "HTTP/2 initial SETTINGS are recorded in wire order");
+    check(ingress.accept(settings_ack, header) == Event::SettingsAck &&
+          ingress.accept({ping, 0, 6, 0}, header) == Event::Ping &&
+          ingress.accept({ping, 0, 6, 1}, header) == Event::PingAck,
+          "HTTP/2 settings and ping control events");
+
+    const auto encoded = from_hex("828684418cf1e3c2e5f23a6ba0ab90f4ff");
+    check(encoded.has_value(), "HPACK request bytes");
+    const std::span compressed{*encoded};
+    check(ingress.accept({compressed, 1, 1, 5}, header) == Event::HeaderBlock &&
+          header.compressed.data() == compressed.data() && header.stream_id == 1 && header.end_stream,
+          "Unfragmented HTTP/2 header block borrows frame bytes");
+    hpack::Decoder decoder;
+    std::vector<hpack::Header> fields;
+    check(decoder.decode(header.compressed, fields) == hpack::DecodeStatus::Ok &&
+          fields.size() == 4 && fields.back().value == "www.example.com", "HPACK consumes borrowed frame bytes");
+
+    // Length byte, one legacy priority field, the actual prefix, then padding.
+    std::vector<std::uint8_t> first{2, 0,0,0,1, 15};
+    first.insert(first.end(), compressed.begin(), compressed.begin() + 4);
+    first.insert(first.end(), {0u, 0u});
+    check(ingress.accept({first, 3, 1, 0x29}, header) == Event::Pending &&
+          ingress.accept({compressed.subspan(4, 5), 3, 9, 0}, header) == Event::Pending &&
+          ingress.accept({compressed.subspan(9), 3, 9, 4}, header) == Event::HeaderBlock &&
+          header.stream_id == 3 && header.end_stream && std::ranges::equal(header.compressed, compressed),
+          "HTTP/2 fragment assembly strips metadata and retains original END_STREAM");
+    check(decoder.decode(header.compressed, fields) == hpack::DecodeStatus::Ok && fields.size() == 4,
+          "HPACK consumes a complete fragmented block");
+
+    Ingress first_is_ack;
+    check(first_is_ack.accept(settings_ack, header) == Event::ProtocolError, "Peer must begin with non-ACK SETTINGS");
+    Ingress interrupted;
+    check(interrupted.accept(empty_settings, header) == Event::PeerSettings &&
+          interrupted.accept({compressed.first(4), 1, 1, 0}, header) == Event::Pending &&
+          interrupted.accept({ping, 0, 6, 0}, header) == Event::ProtocolError &&
+          interrupted.accept({compressed.subspan(4), 1, 9, 4}, header) == Event::Unusable,
+          "No interleaving of a fragmented HTTP/2 header block");
+    Ingress bounded;
+    check(bounded.accept(empty_settings, header) == Event::PeerSettings &&
+          bounded.accept({{}, 1, 1, 0}, header) == Event::Pending, "Start counting header fragments");
+    for (std::size_t i = 1; i < MaxHeaderFragments; ++i) {
+        check(bounded.accept({{}, 1, 9, 0}, header) == Event::Pending, "Count even empty CONTINUATION frames");
+    }
+    check(bounded.accept({{}, 1, 9, 4}, header) == Event::LimitExceeded, "Header fragment count is bounded");
 }
 
 void test_markdown_inline_run_boundaries() {
@@ -2639,6 +2701,7 @@ int main() {
     test_public_article_shell_splice();
     test_http2_frame_codec();
     test_http2_hpack();
+    test_http2_connection_ingress();
     test_markdown_inline_run_boundaries();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();

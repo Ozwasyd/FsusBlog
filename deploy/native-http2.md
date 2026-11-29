@@ -42,3 +42,17 @@ a bit-at-a-time reference, ARM64 took 55–328 ns instead of 100–583 ns for
 15/93/96-byte sample values; Xeon x64 took 122–1,012 ns instead of 922–4,845 ns.
 Both tests checked all byte values in 256 rotations. These are value-decode
 microbenchmarks, not complete compressed blocks or request throughput.
+
+The ingress state now accepts initial non-ACK SETTINGS, subsequent SETTINGS
+and PING events, and ordered HEADERS/CONTINUATION sequences. Complete single
+frames borrow their HPACK bytes without allocation. Fragmented blocks
+retain END_STREAM from HEADERS and use one connection buffer bounded to
+32 KiB and 64 total fragments per block. Padding and deprecated priority
+metadata never enter the decoder. Interleaving or wrong-stream continuation
+is terminal. Tests decode the same request from borrowed and fragmented input.
+
+Ingress only emits control events: it does not write SETTINGS/PING ACKs,
+apply peer window changes to streams, validate HTTP request semantics, or
+schedule DATA. It is not attached to a socket. Remaining work before a
+standard-client route test is the transport adapter, response encoding, and
+reactor-owned stream lifecycle and output flow control.
