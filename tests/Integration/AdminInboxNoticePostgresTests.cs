@@ -35,9 +35,9 @@ public sealed class AdminInboxNoticePostgresTests
             await Send(WireRoutes.AdminInboxSendNotice, Unauthorized, tok, payload, proof, sourceEvt);
         var parallel = await Work(firstToken, notice);
         const string system = "?status=system&shared=1";
-        await RejectWake("?status=system", $"fsus-v2-admin-session={otherAdmin}", BadRequest);
+        await RejectWake("?status=system", $"fsus-v2-session={otherAdmin}", BadRequest);
         await RejectWake(system, $"fsus-v2-session={strangerToken}", Unauthorized);
-        using var observer = AdminWakeClient($"fsus-v2-admin-session={otherAdmin}");
+        using var observer = AdminWakeClient($"fsus-v2-session={otherAdmin}");
         await observer.ConnectAsync(WakeUri(server, WireRoutes.AdminInboxQueueWake + system), ct);
         var receipts = await Task.WhenAll(
             Send(WireRoutes.AdminInboxSendNotice, OK, firstToken, notice, proof),
@@ -59,7 +59,7 @@ public sealed class AdminInboxNoticePostgresTests
         });
         await Send(WireRoutes.AdminInboxSendNotice, Unauthorized, firstToken, notice, proof);
         await Send(WireRoutes.AdminInboxSendNotice, Conflict, otherAdmin, notice, await Work(otherAdmin, notice));
-        await database.Exec("update public.admin_session set digest=$1 where principal_id=$2", Store.TokenDigest(replacement)!, primary);
+        await database.Exec("update public.user_session set digest=$1 where user_id=$2", Store.TokenDigest(replacement)!, primary);
         foreach (var bad in new[] { Wire.EncodeAdminInboxNotice(new(recipient, "", "Replacement text")), otherNotice })
             await Send(WireRoutes.AdminInboxSendNotice, Conflict, replacement, bad, await Work(replacement, bad));
 

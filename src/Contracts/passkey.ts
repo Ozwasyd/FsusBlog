@@ -15,14 +15,13 @@ export async function passkeyAvailable(signal?: AbortSignal): Promise<boolean> {
 }
 
 export type PasskeyLogin =
-  | { status: 'signed-in'; role: 'reader'; session: Session }
-  | { status: 'signed-in'; role: 'admin' }
+  | { status: 'signed-in'; role: 'reader' | 'admin'; session: Session }
   | { status: 'mfa'; token: string };
 
 export async function loginWithPasskey(signal?: AbortSignal, rememberMe = false): Promise<PasskeyLogin> {
   const assertion = await requestPasskeyAssertion(WireRoutes.PasskeyLoginBegin, signal, undefined, false, rememberMe);
   const flow = await post(WireRoutes.PasskeyLoginComplete, FrameType.AuthLoginFlow, decodeLoginFlow, signal, assertion);
-  if (flow.kind === 'admin') return { status: 'signed-in', role: 'admin' };
+  if (flow.kind === 'admin') return { status: 'signed-in', role: 'admin', session: await api.session(signal) };
   return flow.pending ? { status: 'mfa', token: flow.pending } : { status: 'signed-in', role: 'reader', session: await api.session(signal) };
 }
 

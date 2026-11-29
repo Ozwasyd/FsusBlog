@@ -5,7 +5,7 @@ import { FsusButton } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { propertyApi, type PropertyWorkspace } from '../../../Contracts/property-values'
 import { WireLimits } from '../../../Contracts/wire.generated'
-import { credentialEpoch, currentSession } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession } from '../session'
 import { showPropertyValue } from './propertyDisplay'
 
 const props = defineProps<{ articleId: number; revision: bigint; sourceRevision: bigint; label: string }>()

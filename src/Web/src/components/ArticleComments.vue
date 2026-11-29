@@ -43,6 +43,7 @@ const editBody = ref('')
 const editPending = ref(false)
 const editProblem = ref<MessageKey | ''>('')
 const editContent = computed(() => editBody.value.trim())
+const directEdit = computed(() => Boolean(currentSession.value?.canAuthor))
 const editReady = computed(() => !!editDetail.value && !editPending.value && !editProblem.value &&
   editContent.value.length > 0 && editContent.value.length <= 1000 && editContent.value !== editDetail.value.body)
 let editAction: AbortController | undefined
@@ -70,6 +71,12 @@ provide(commentReport, {
     if (reportingAvailable.value && !node.deleted) reportTarget.value = node.id
   },
 })
+
+function onDirectPublished(isReply: boolean) {
+  replyTarget.value = undefined
+  mutationNotice.value = isReply ? 'comment.replyPublished' : 'comment.published'
+  restart.value++
+}
 
 async function refreshAfterMutation(id: string, message: MessageKey) {
   const epoch = identityEpoch.value
@@ -137,10 +144,10 @@ async function saveEdit() {
   editAction = controller
   editPending.value = true
   try {
-    await editOwnComment(target.id, detail.currentVersion, editContent.value, target.session, controller.signal)
+    const receipt = await editOwnComment(target.id, detail.currentVersion, editContent.value, target.session, controller.signal)
     if (controller.signal.aborted) return
     closeEditor()
-    await refreshAfterMutation(target.id, 'comment.editSubmitted')
+    await refreshAfterMutation(target.id, receipt.moderationStatus === 1 ? 'comment.editSaved' : 'comment.editSubmitted')
   } catch (error) {
     if (!controller.signal.aborted)
       editProblem.value = error instanceof ApiError && error.status === 409
@@ -232,7 +239,7 @@ watch([() => props.articleId, () => props.publication, () => route.hash, restart
       :close-on-click-backdrop="false" :before-close="dismissEditor" width="min(calc(100vw - 2rem), 36rem)">
       <p v-if="editPending" role="status">{{ editDetail ? t('comment.editSaving') : t('comment.loadingOne') }}</p>
       <template v-if="editDetail">
-        <p>{{ t('comment.editReviewNotice') }}</p>
+        <p>{{ t(directEdit ? 'comment.editDirectNotice' : 'comment.editReviewNotice') }}</p>
         <FsusFormItem :label="t('comment.editedInput')">
           <FsusInput :model-value="editBody" @update:model-value="value => editBody = String(value)" type="textarea" v-bind="{ rows: 5, maxlength: 1000 }"
             :disabled="editPending" :readonly="!!editProblem" />
@@ -242,13 +249,13 @@ watch([() => props.articleId, () => props.publication, () => route.hash, restart
       <template #footer>
         <FsusButton native-type="button" @click="closeEditor">{{ editProblem ? t('comment.close') : t('comment.cancel') }}</FsusButton>
         <FsusButton v-if="editDetail && !editProblem" native-type="button" variant="primary" :disabled="!editReady"
-          :loading="editPending" @click="saveEdit">{{ t('comment.saveReview') }}</FsusButton>
+          :loading="editPending" @click="saveEdit">{{ t(directEdit ? 'comment.saveDirect' : 'comment.saveReview') }}</FsusButton>
       </template>
     </FsusDialog>
     <CommentReportDialog :article-id="articleId" :comment-id="reportTarget" @close="reportTarget = undefined" />
     <div v-if="publication" ref="composer" class="comment-composer-slot" tabindex="-1">
       <PublicCommentComposer :article-id="articleId" :publication="publication" :write-enabled="writeEnabled" :reply="replyTarget"
-        @availability="value => replyAvailable = value" @cancel="replyTarget = undefined" />
+        @availability="value => replyAvailable = value" @cancel="replyTarget = undefined" @published="onDirectPublished" />
     </div>
   </section>
 </template>

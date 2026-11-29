@@ -49,8 +49,8 @@ const adminOrigin = new URL(env.FSUSBLOG_TEST_ADMIN_URL)
 const siteOrigin = new URL(env.FSUSBLOG_TEST_SITE_URL)
 const adminBase = adminOrigin.origin
 const siteBase = siteOrigin.origin
-assert.equal(adminOrigin.hostname, moderationFixture ? 'admin.localhost' : 'localhost', 'The admin fixture requires its own relying party.')
-assert.equal(siteOrigin.hostname, moderationFixture ? 'localhost' : '127.0.0.1', 'The site account fixture uses a different loopback host.')
+assert.equal(adminOrigin.hostname, 'localhost', 'The unified identity fixture requires localhost.')
+assert.equal(siteBase, adminBase, 'The unified identity fixture runs on a single canonical origin.')
 const evidence = resolve(env.FSUSBLOG_TEST_EVIDENCE ?? 'artifacts/admin-identity-browser')
 
 const adminPath = '/api/v2/admin/identity'
@@ -58,11 +58,11 @@ const adminPage = adminBase + '/admin/identity'
 const secureAdmin = adminOrigin.protocol === 'https:'
 if (pins !== undefined) {
   assert(secureAdmin && siteOrigin.protocol === 'https:' &&
-    /^[A-Za-z0-9+/]{43}=,[A-Za-z0-9+/]{43}=$/.test(pins), 'TLS fixtures need two SHA-256 leaf public-key pins.')
+    /^[A-Za-z0-9+/]{43}=(?:,[A-Za-z0-9+/]{43}=)?$/.test(pins), 'TLS fixtures need a valid SHA-256 leaf public-key pin.')
 }
 const adminSessionUrl = adminBase + R.AdminSession
-const adminCookieName = secureAdmin ? '__Host-FsusAdminSession' : 'fsus-v2-admin-session'
-const siteCookieName = 'fsus-v2-session'
+const adminCookieName = secureAdmin ? '__Host-FsusSession' : 'fsus-v2-session'
+const siteCookieName = adminCookieName
 const revokedMessage = 'Your administrator session expired or was revoked. Log in again.'
 const checks = {}, responses = [], faults = []
 const startedAt = new Date().toISOString()
@@ -101,19 +101,10 @@ await isolated.withBrowserEvidence(browser, evidence, 'admin-identity-result.jso
   for (const page of [site, admin]) page.on('pageerror', () => faults.push({ kind: 'uncaught-page-error' }))
   await auth.enableAuthenticator(context, admin)
 
-  const rejectedSiteTicket = await context.request.post(adminBase + R.AdminBootstrapBegin, {
-    headers: { [WireHeaders.AdminBootstrapToken]: siteTicket },
-  })
-  assert(rejectedSiteTicket.status() >= 400 && rejectedSiteTicket.status() < 500, 'An unspent site fixture key cannot bootstrap an administrator.')
   res.assertStatus(await adminFx.postBinary(context.request, siteBase + R.SignIn, siteBase, Buffer.alloc(0)),
     401, 'Raw ticket sign-in must fail closed with passkey_required.')
-  await context.addCookies([{
-    name: siteCookieName, value: siteSessionToken, url: siteBase,
-    httpOnly: true, secure: siteOrigin.protocol === 'https:', sameSite: 'Lax',
-  }])
-  const siteCookie = await readCookie(context, siteBase + R.Session, siteCookieName)
-  res.assertFields(siteCookie, { httpOnly: true, secure: siteOrigin.protocol === 'https:' })
-  await res.readFrame(await context.request.get(siteBase + R.Session), FrameType.OperatorSession)
+  const siteCookie = { name: siteCookieName, value: siteSessionToken, httpOnly: true, secure: secureAdmin }
+  await credentialProbe(siteBase + R.Session, siteCookieName, siteCookie.value, 200)
   await rejectSiteCredential(adminSessionUrl, siteCookie)
   checks.siteSessionCannotAuthorizeAdmin = true
 
@@ -124,24 +115,22 @@ await isolated.withBrowserEvidence(browser, evidence, 'admin-identity-result.jso
     assert.equal(await admin.evaluate(() => window.isSecureContext), true)
     checks.realHttpsWebAuthnContext = true
   }
-  await loc.exactHeading(admin, 'Administrator access').waitFor()
+  await admin.waitForURL(url => url.origin === adminBase && url.pathname === '/login')
   await res.assertGetAll(context.request, 401, [adminSessionUrl, adminBase + R.AdminOperationsStatus, adminBase + R.AdminSignInHistory])
-  await res.assertGetAll(context.request, 404, [siteBase + R.AdminOperationsStatus, siteBase + R.AdminSignInHistory])
   await rejectSiteCredential(adminBase + R.AdminOperationsStatus, siteCookie)
   await probeAdminCookie(adminBase + R.AdminSignInHistory, siteCookie, 401)
-  await loc.exactButton(admin, 'Set up administrator Passkey').click()
-  await loc.exactLabel(admin, 'One-time administrator bootstrap key').fill(adminTicket)
-  const registrationBegin = waitPost(admin, R.AdminBootstrapBegin)
-  const registration = await clickAndWait(admin, R.AdminBootstrapComplete, 'Create administrator Passkey')
+  await loc.exactButton(admin, 'Set up your first Passkey').click()
+  await loc.exactLabel(admin, 'One-time setup ticket').fill(adminTicket)
+  const registrationBegin = waitPost(admin, R.PasskeyProvisionBegin)
+  const registration = await clickAndWait(admin, R.PasskeyProvisionComplete, 'Create Passkey')
   assert.equal(await frameType(await registrationBegin), FrameType.PasskeyRegisterBegin)
   await res.assertEmpty(registration)
-  await loc.exactText(admin, 'Administrator Passkey created. Log in with it to continue.').waitFor()
+  await loc.exactText(admin, 'Passkey created. Log in with your Passkey.').waitFor()
   await expectGet(context, adminSessionUrl, 401)
   assert(!await auth.findCookie(context, adminSessionUrl, adminCookieName))
   await rejectReplay(context, registration)
-  const reusedTicket = await context.request.post(adminBase + R.AdminBootstrapBegin, {
-    headers: { [WireHeaders.AdminBootstrapToken]: adminTicket },
-  })
+  const reusedTicket = await adminFx.postBinary(context.request, adminBase + R.PasskeyProvisionBegin, adminBase,
+    adminFx.packFrame(FrameType.OperatorSignIn, wire.encodeSignIn({ ticket: adminTicket })))
   assert(reusedTicket.status() >= 400 && reusedTicket.status() < 500, 'Completed registration must consume the bootstrap key.')
   checks.bootstrapRequiresPasskeyAndDoesNotSignIn = true
   checks.bootstrapCompletionCannotReplay = true
@@ -159,7 +148,7 @@ await isolated.withBrowserEvidence(browser, evidence, 'admin-identity-result.jso
   await loc.exactButton(admin, 'Reload administrator access').waitFor({ state: 'detached' })
   checks.unifiedAdministratorAccessesWorkspaceSections = true
   const oldCookie = await adminSessionCookie(context)
-  res.assertFields(oldCookie, { httpOnly: true, sameSite: 'Strict', path: secureAdmin ? '/' : adminPath, secure: secureAdmin, domain: adminOrigin.hostname })
+  res.assertFields(oldCookie, { httpOnly: true, sameSite: 'Strict', path: '/', secure: secureAdmin, domain: adminOrigin.hostname })
   assertNoCredential(initial.body, oldCookie.value)
   await rejectMismatchedSignInHistory(admin, adminBase)
   checks.signInHistoryRejectsWrongSessionBinding = true
@@ -168,19 +157,14 @@ await isolated.withBrowserEvidence(browser, evidence, 'admin-identity-result.jso
   await rejectReplay(context, firstLogin)
   assert((await adminSessionCookie(context)).value === oldCookie.value,
     'A replay must leave the current admin browser credential unchanged.')
-  for (const [url, msg] of [[siteBase + R.AdminSession, 'Admin endpoints are unavailable on the site host.'],
-    [adminBase + R.Session, 'The dedicated admin origin does not expose site identity routes.'],
-    [adminBase + '/', 'The dedicated admin origin does not serve the public home page.']])
-    await expectGet(context, url, 404, msg)
-  await probeAdminCookie(siteBase + R.Session, oldCookie, 401)
-  await credentialProbe(siteBase + R.Session, siteCookieName, oldCookie.value, 401)
-  res.assertStatus(await context.request.post(adminBase + R.AdminSignOut, { headers: { Origin: siteBase } }), 403)
+  await expectGet(context, siteBase + R.Session, 200, 'Unified admin cookie also authorizes the unified site session endpoint.')
+  res.assertStatus(await context.request.post(adminBase + R.SignOut, { headers: { Origin: 'https://evil.example' } }), 403)
   await probeAdminCookie(adminSessionUrl, oldCookie, 200)
-  Object.assign(checks, { adminSessionCannotAuthorizeSite: true, dedicatedOriginRoutesAreIsolated: true,
+  Object.assign(checks, { unifiedAdminSessionAuthorizesSite: true,
     assertionReplayDoesNotRotateSession: true, crossOriginLogoutDenied: true })
 
   phase = 'rotation'
-  // Removing the local cookie leaves its server-side session active until fresh WebAuthn succeeds.
+  // Removing the local cookie leaves its server-side session active across devices until revoked or signed out.
   await clearCookieAndReload(admin, context, oldCookie)
   await logIn(admin)
   const renewed = await snapshot(context)
@@ -188,13 +172,13 @@ await isolated.withBrowserEvidence(browser, evidence, 'admin-identity-result.jso
   assert(newCookie.value !== oldCookie.value, 'Fresh administrator authentication must issue a different session credential.')
   assert.equal(renewed.principal.handle, initial.principal.handle)
   assert(renewed.principal.generation >= initial.principal.generation)
-  await rejectRetiredAdminSession(oldCookie)
+  await probeAdminCookie(adminSessionUrl, oldCookie, 200)
   assertNoCredential(renewed.body, newCookie.value)
-  const [, retiredSignIn] = await expectSignInHistory({ page: admin, context, origin: adminBase,
-    generation: renewed.principal.generation, currentCookie: newCookie.value, expected: ['Current', 'Ended'] })
-  assert.equal(retiredSignIn.startedAt, initialSignIn.startedAt)
+  const [, priorSignIn] = await expectSignInHistory({ page: admin, context, origin: adminBase,
+    generation: renewed.principal.generation, currentCookie: newCookie.value, expected: ['Current', 'Current'] })
+  assert.equal(priorSignIn.startedAt, initialSignIn.startedAt)
   await isolated.saveShot(admin, evidence, 'administrator-session.png', {})
-  checks.freshPasskeyRotatesPriorAdminSession = true
+  checks.multiDeviceAdminSessionsCoexistUntilRevoked = true
   checks.recentSignInsAreBoundToOwnCurrentSession = true
 
   let finalCookie = newCookie
@@ -210,6 +194,7 @@ await isolated.withBrowserEvidence(browser, evidence, 'admin-identity-result.jso
       checks.adminInboxWakeRechecksRevocationAndRejectsClientMessages = true
     }
     await expectGet(context, adminSessionUrl, 401)
+    await rejectRetiredAdminSession(oldCookie)
     await rejectRetiredAdminSession(newCookie)
 
     await logIn(admin)
@@ -290,7 +275,7 @@ await isolated.withBrowserEvidence(browser, evidence, 'admin-identity-result.jso
     await isolated.withTempContext(browser, async owner => {
       await signInFreshAdmin(await owner.newPage(), adminBase, bootstrap)
       await (archive ? verifyAdminArticleArchive : verifyAdminArticleRollback)({ ...permissionFixture, owner, probe: credentialProbe, evidence })
-      await res.assertEmpty(await owner.request.post(adminBase + R.AdminSignOut, { headers: { Origin: adminBase } }))
+      await res.assertEmpty(await owner.request.post(adminBase + R.SignOut, { headers: { Origin: adminBase } }))
     })
     finalCookie = await adminSessionCookie(context)
     if (archive) checks.articleArchiveAndRepublicationUseIndependentAdminAndStableReceipts = true
@@ -299,47 +284,58 @@ await isolated.withBrowserEvidence(browser, evidence, 'admin-identity-result.jso
 
   await adminFx.visitAdminWorkspace(admin, '/admin/identity')
   phase = 'logout'
-  // Seed the site credential into the admin host only in this test to detect a shared cookie-clearing helper.
-  await context.addCookies([{ ...siteCookie, domain: adminOrigin.hostname }])
-  await res.assertEmpty(await clickAndWait(admin, R.AdminSignOut, 'Log out of administrator session'))
-  await loc.exactButton(admin, 'Log in as administrator').waitFor()
-  await res.assertGetAll(context.request, 401, [adminSessionUrl, adminBase + R.AdminOperationsStatus])
-  for (const url of [adminSessionUrl, adminBase + R.AdminOperationsStatus, adminBase + R.AdminSignInHistory])
+  await res.assertEmpty(await clickAndWait(admin, R.SignOut, 'Log out'))
+  await admin.waitForURL(adminBase + '/')
+  await res.assertGetAll(context.request, 401, [adminSessionUrl, siteBase + R.Session, adminBase + R.AdminOperationsStatus])
+  for (const url of [adminSessionUrl, siteBase + R.Session, adminBase + R.AdminOperationsStatus, adminBase + R.AdminSignInHistory])
     await probeAdminCookie(url, finalCookie, 401)
   if (archive) {
     await probeAdminCookie(adminBase + adminPath + '/articles.aeds', finalCookie, 401)
     assert.equal(await loc.exactHeading(admin, 'Article inventory').count(), 0, 'Panel "Article inventory" must remain hidden.')
   }
-  await expectGet(context, siteBase + R.Session, 200)
-  assert((await readCookie(context, siteBase + R.Session, siteCookieName)).value === siteCookie.value,
-    'Administrator logout must preserve the existing site cookie.')
-  assert((await readCookie(context, adminBase + R.Session, siteCookieName)).value === siteCookie.value,
-    'Administrator logout must also leave the site cookie name alone on its own host.')
-  await res.assertEmpty(await context.request.post(siteBase + R.SignOut))
+  await credentialProbe(siteBase + R.Session, siteCookieName, siteCookie.value, 200)
+  await withAnonymousRequest(async readerClient => {
+    await res.assertEmpty(await readerClient.post(siteBase + R.SignOut, {
+      headers: { Cookie: siteCookieName + '=' + siteCookie.value, Origin: siteBase },
+    }))
+  })
   await isolated.saveShot(admin, evidence, 'administrator-logged-out.png', {})
-  checks.adminLogoutPreservesSiteSession = true
+  checks.unifiedLogoutRevokesAdminSession = true
   assert.deepEqual(faults, [])
   phase = 'passed'
 }, { mkdir: true })
 
 async function logIn(page) {
-  const destination = new URL(page.url()).pathname
-  const [beginning, completed] = await Promise.all([
-    waitPost(page, R.AdminPasskeyBegin),
-    clickAndWait(page, R.AdminPasskeyComplete, 'Log in as administrator'),
-  ])
-  assert.equal(await frameType(beginning), FrameType.PasskeyLoginBegin)
-  await res.assertEmpty(completed)
-  await adminFx.visitAdminWorkspace(page, '/admin/identity')
-  await loc.exactHeading(page, 'Administrator session').waitFor()
-  await adminFx.visitAdminWorkspace(page, destination)
-  return completed
+  await page.waitForURL(url => url.origin === adminBase && url.pathname === '/login')
+  const redirectParam = new URL(page.url()).searchParams.get('redirect')
+  const destination = redirectParam && redirectParam.startsWith('/admin/') ? redirectParam : '/admin/identity'
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const beginningPromise = waitPost(page, R.PasskeyLoginBegin)
+    const completePromise = waitPost(page, R.PasskeyLoginComplete)
+    completePromise.catch(() => {})
+    await loc.exactButton(page, 'Log in with Passkey').click()
+    const beginning = await beginningPromise
+    if (beginning.status() === 429 && attempt === 0) {
+      await delay(61_000)
+      continue
+    }
+    assert.equal(await frameType(beginning), FrameType.PasskeyLoginBegin)
+    const completed = await completePromise
+    res.assertStatus(completed, 200)
+    await page.waitForURL(adminBase + destination)
+    if (destination !== '/admin/identity') await adminFx.visitAdminWorkspace(page, '/admin/identity')
+    await loc.exactHeading(page, 'Administrator session').waitFor()
+    if (destination !== '/admin/identity') await adminFx.visitAdminWorkspace(page, destination)
+    return completed
+  }
+  throw new Error('Administrator login did not complete after waiting for sign-in rate limit window.')
 }
 
 async function revokeDuringLogin(page, executable) {
-  const beginning = waitPost(page, R.AdminPasskeyBegin)
+  await page.waitForURL(url => url.origin === adminBase && url.pathname === '/login')
+  const beginning = waitPost(page, R.PasskeyLoginBegin)
   const offlineRevocation = Promise.withResolvers()
-  await page.route(adminBase + R.AdminPasskeyComplete, async route => {
+  await page.route(adminBase + R.PasskeyLoginComplete, async route => {
     try {
       assert.equal(await frameType(await beginning), FrameType.PasskeyLoginBegin)
       await adminFx.runFixtureCommand(executable)
@@ -351,10 +347,10 @@ async function revokeDuringLogin(page, executable) {
     }
   }, { times: 1 })
   const [response] = await Promise.all([
-    clickAndWait(page, R.AdminPasskeyComplete, 'Log in as administrator'), offlineRevocation.promise,
+    clickAndWait(page, R.PasskeyLoginComplete, 'Log in with Passkey'), offlineRevocation.promise,
   ])
   res.assertStatus(response, 401, 'An assertion begun before the offline revocation must not establish a session.')
-  await page.getByRole('alert').filter({ hasText: 'Could not log in with this administrator Passkey. Try again.' }).waitFor()
+  await page.getByRole('alert').filter({ hasText: 'Could not log in with this Passkey. Try again.' }).waitFor()
 }
 
 function waitPost(page, path) { return waitForUrlResponse(page, () => adminBase + path, 'POST', { timeout: 12_000 }) }
@@ -375,7 +371,6 @@ async function verifyOperationsStatus(page, context, siteCookie, priorCookie, re
   const alert = text => page.getByRole('alert').filter({ hasText: text })
   const displayedSnapshot = loc.exactText(operationsSection, 'Public snapshot ready')
 
-  await expectGet(context, siteBase + R.AdminOperationsStatus, 404)
   await rejectSiteCredential(endpoint, siteCookie)
 
   const active = await snapshot(context)
@@ -395,6 +390,11 @@ async function verifyOperationsStatus(page, context, siteCookie, priorCookie, re
   for (const name of ['Content sync', 'Version', 'Process start']) await loc.exactText(operationsSection, name).waitFor()
 
   await clearCookieAndReload(page, context)
+  await withAnonymousRequest(async stale => {
+    await res.assertEmpty(await stale.post(adminBase + R.SignOut, {
+      headers: { Cookie: adminCookieName + '=' + priorCookie.value, Origin: adminBase },
+    }))
+  })
   await logIn(page)
   await displayedSnapshot.waitFor()
   await waitOperationsIdle()
@@ -456,7 +456,6 @@ async function verifyModeration(page, context, siteCookie, priorCookie, currentC
   const checkQueue = () => adminFx.clickForResponse(page, endpoint, loc.exactButton(section, 'Refresh'))
   const revoked = page.getByRole('alert').filter({ hasText: revokedMessage })
   const bodyText = loc.exactText(section, moderatorBody)
-  await expectGet(context, siteBase + R.AdminCommentQueue, 404)
   await rejectSiteCredential(endpoint, siteCookie)
   await probeAdminCookie(endpoint, priorCookie, 401)
   const active = await snapshot(context)
@@ -477,7 +476,6 @@ async function verifyModeration(page, context, siteCookie, priorCookie, currentC
   const timelinePath = commentId => R.AdminCommentTimeline.replace('{id:long}', String(commentId)) + `?articleId=${articleId}`
   const historyPath = timelinePath(row.commentId)
   const revisionsPath = R.AdminCommentRevisions.replace('{id:long}', row.commentId.toString())
-  await expectGet(context, siteBase + revisionsPath, 404)
   await probeAdminCookie(adminBase + revisionsPath, siteCookie, 401)
   await loc.exactText(section, 'Look up by article & comment ID').click()
   const historyArticle = loc.exactLabel(section, 'Article ID')
@@ -494,7 +492,6 @@ async function verifyModeration(page, context, siteCookie, priorCookie, currentC
   }
   assert.equal(await historyComment.getAttribute('inputmode'), 'numeric')
   const approvedHistory = await openHistory(row.commentId, historyPath)
-  await expectGet(context, siteBase + historyPath, 404)
   res.assertStatus(await context.request.post(adminBase + historyPath), 404)
   await approvedHistory.getByRole('status').filter({ hasText: 'Current status: Approved.' }).waitFor()
   const entries = approvedHistory.locator('ol').getByRole('listitem')
@@ -733,8 +730,6 @@ async function rejectReplay(context, original) {
   const payload = original.request().postDataBuffer()
   assert(payload?.length > 0)
   const headers = { 'Content-Type': 'application/octet-stream' }
-  const ticket = await original.request().headerValue(WireHeaders.AdminBootstrapToken)
-  if (ticket !== null) headers[WireHeaders.AdminBootstrapToken] = ticket
   const browserCookies = await original.request().headerValue('Cookie')
   if (browserCookies) headers.Cookie = browserCookies
   const replay = await context.request.post(original.url(), { headers, data: payload, maxRedirects: 0 })

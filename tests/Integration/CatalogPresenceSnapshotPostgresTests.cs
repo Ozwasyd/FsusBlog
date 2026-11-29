@@ -39,7 +39,7 @@ public sealed class CatalogPresenceSnapshotPostgresTests
 
         recorder.Reset();
         Assert.False(await CurrentSchema.VerifyAsync(connection, ct));
-        Assert.Equal(17, recorder.SnapshotCommands().Count);
+        Assert.Equal(16, recorder.SnapshotCommands().Count);
 
         async Task RunReadOnlyTx(Func<NpgsqlTransaction, Task> body, bool commit = false)
         {

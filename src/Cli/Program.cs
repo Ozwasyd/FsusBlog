@@ -28,12 +28,16 @@ internal static partial class Cli
                   verify                 Check the current marker, shape and publication coordinates
                   init-secrets           Generate fresh independent 32-byte deployment secrets (TOTP, recovery pepper, subscription HMAC)
                   admin-identity bootstrap HANDLE
-                                         Create a unified administrator and issue a one-use Passkey invitation
-                  admin-identity rotate-passkey HANDLE
-                                         Revoke existing administrator access and issue a replacement invitation
-                  admin-identity revoke-all HANDLE
-                                         End administrator sessions and cancel pending invitations
-                  admin-identity disable HANDLE
+                                         Create an administrator account and issue a one-use Passkey ticket
+                  admin-identity promote NAME
+                                         Grant administrator role to an existing enabled user account
+                  admin-identity demote NAME
+                                         Revoke administrator role from an existing enabled administrator account
+                  admin-identity rotate-passkey NAME
+                                         Revoke existing administrator access and issue a replacement Passkey ticket
+                  admin-identity revoke-all NAME
+                                         End administrator sessions and cancel pending tickets
+                  admin-identity disable NAME
                                          Disable an administrator and remove authentication credentials
                   operator NAME [--reader]
                                          Create a reader account and issue an expiring one-use login ticket
@@ -355,9 +359,11 @@ internal static partial class Cli
         await CurrentSchema.VerifyAsync(connection, token);
         await using var transaction = await connection.BeginTransactionAsync(token);
         var userId = await FindUserAsync(connection, transaction, name, requireEnabled: false, token);
-        await ExecuteAsync(connection, transaction, "UPDATE public.blog_user SET generation = generation + 1 WHERE id = $1", token, userId);
+        await ExecuteAsync(connection, transaction,
+            "UPDATE public.blog_user SET generation = generation + 1, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $1",
+            token, userId);
         await ExecuteAsync(connection, transaction, "DELETE FROM public.login_ticket WHERE user_id = $1", token, userId);
-        await ExecuteAsync(connection, transaction, "DELETE FROM public.user_session WHERE user_id = $1", token, userId);
+        await AdminSignInHistory.RetireAsync(connection, transaction, userId, null, token);
         await transaction.CommitAsync(token);
         Console.WriteLine("Revoked sessions and unused login tickets.");
     }

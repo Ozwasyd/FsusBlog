@@ -6,7 +6,7 @@ import { draftTaxonomy, taxonomyList, type DraftTaxonomy, type TaxonomySelection
 import type { TaxonomyListItem } from '../../../Contracts/taxonomy'
 import { taxonomyMetadataAvailable, type AdminMetadataKind, type AdminTaxonomyMetadata } from '../../../Contracts/admin-tag-metadata'
 import { ApiError } from '../../../Contracts/client'
-import { invalidateSession } from '../authorSession'
+import { invalidateSession } from '../session'
 import AdminTagMetadata from './AdminTagMetadata.vue'
 
 const props = defineProps<{ articleId: number; revision: bigint; identity: number; disabled: boolean }>()

@@ -7,7 +7,7 @@ import { ApiError } from '../../../Contracts/client'
 import { cancelMediaUpload, finalizeMediaUpload, listMedia, mediaDate, mediaDigest, privateMediaHref, removeMedia,
   sendMediaPart, startMediaUpload, uploadMedia, type MediaUploadState, type PrivateMediaItem } from '../../../Contracts/private-media'
 import { forgetMediaRecovery, mediaRecovery } from '../mediaUploadRecovery'
-import { currentSession, identityEpoch, invalidateSession, refreshSession } from '../authorSession'
+import { currentAuthorSession as currentSession, identityEpoch, invalidateSession, refreshSession } from '../session'
 import { consumeAuthoringSessionPreload, readInitialPrivateMediaPage } from '../workspacePreload'
 
 const route = useRoute()

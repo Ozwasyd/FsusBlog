@@ -12,7 +12,7 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
     private const short RecoveryProof = 2;
 
     private sealed record RecoveryAccount(Guid Id, long Generation, byte[] Handle);
-    private sealed record EnrollmentState(byte[] Handle, byte[] Current, IReadOnlyList<byte[]> Credentials);
+    private sealed record EnrollmentState(byte[] Handle, string Name, bool IsAdmin, byte[] Current, IReadOnlyList<byte[]> Credentials);
     private sealed record EnrollmentIntent(string Session, string CredentialSet, string Options);
     private sealed record CredentialIntent(byte[] Target, long ExpectedRevision, string? Name, byte[] ProofCredential,
         string Options, long? CreatedAtTicks, long? RecoveryVersion, int? DeviceCount);
@@ -40,11 +40,11 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
         var digest = SHA256.HashData(Convert.FromHexString(ticket));
         return Run(async (db, tx) =>
         {
-            var (userId, generation) = await QueryRequired(db, tx, ct, """
-                select id,generation from public.blog_user
+            var (userId, generation, name, isAdmin) = await QueryRequired(db, tx, ct, """
+                select id,generation,name,role='admin' from public.blog_user
                 where enabled and id=(select user_id from public.login_ticket where digest=$1 and expires_at>clock_timestamp())
                 for update
-                """, r => (r.GetGuid(0), r.GetInt64(1)), Denied, digest);
+                """, r => (r.GetGuid(0), r.GetInt64(1), r.GetString(2), r.GetBoolean(3)), Denied, digest);
 
             if (await HasCredential(db, tx, userId, ct) || await CurrentSchema.RequiresSiteRecoveryAsync(db, tx, userId, ct)) throw Denied();
             if (await Execute(db, tx, ct, """
@@ -56,7 +56,7 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
                 """, userId, RandomNumberGenerator.GetBytes(WireLimits.PasskeyUserHandleBytes));
             var userHandle = (byte[])(await Scalar(db, tx, ct, "select user_handle from public.passkey_subject where user_id=$1", userId))!;
 
-            var options = _verifier.RequestRegistration(userHandle);
+            var options = isAdmin ? _verifier.RequestRegistration(userHandle, name, name) : _verifier.RequestRegistration(userHandle);
             var (token, binding) = (NewToken(), NewToken());
             await SaveChallenge(db, tx, token, options.ToJson(), userId, generation, TokenDigest(binding), ct);
             return (options.RegistrationFrame(token), binding);
@@ -82,21 +82,22 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
             await RegisterCredential(db, tx, accountId, request, options, ct);
 
             // Fail stale credential-attachment challenges and retire bootstrap sessions atomically.
-            await Execute(db, tx, ct, "update public.blog_user set generation=generation+1 where id=$1", accountId);
+            await Execute(db, tx, ct, "update public.blog_user set generation=generation+1,generation_changed_at=clock_timestamp() where id=$1", accountId);
             await Execute(db, tx, ct, "delete from public.login_ticket where user_id=$1", accountId);
-            await Execute(db, tx, ct, "delete from public.user_session where user_id=$1", accountId);
+            await Execute(db, tx, ct, "delete from public.passkey_challenge where user_id=$1", accountId);
+            await AdminSignInHistory.RetireAsync(db, tx, accountId, null, ct);
         }, ct);
     }
 
     internal sealed record UnifiedLoginResult(
-        SiteRefreshStore.Issued? ReaderSession,
+        SiteRefreshStore.Issued? Session,
         int AccountNumber,
+        bool IsAdmin,
         string? MfaToken,
-        string? MfaBinding,
-        string? AdminToken);
+        string? MfaBinding);
 
     internal async Task<UnifiedLoginResult> CompleteLogin(
-        PasskeyLoginRequest request, bool mfaEnabled, bool persistentEnabled, AdminPasskeyStore? adminStore, CancellationToken ct)
+        PasskeyLoginRequest request, bool mfaEnabled, bool persistentEnabled, CancellationToken ct)
     {
         await using var db = await source.OpenConnectionAsync(ct);
         var challenge = await Run(db, tx => ConsumeChallenge(db, tx, request.Token, null, ct), ct);
@@ -104,34 +105,48 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
 
         return await Run(db, async tx =>
         {
-            var reader = await QueryOneValue(db, tx, ct, """
-                select u.id,u.generation from public.blog_user u
+            var account = await QueryOneValue(db, tx, ct, """
+                select u.id,u.generation,u.role='admin',u.generation_changed_at from public.blog_user u
                 where u.enabled and u.id=(select user_id from public.passkey_credential where credential_id=$1)
                 for update
-                """, r => (Id: r.GetGuid(0), Generation: r.GetInt64(1)), request.RawId);
-            if (reader is var (userId, userGeneration))
+                """, r => (Id: r.GetGuid(0), Generation: r.GetInt64(1), IsAdmin: r.GetBoolean(2),
+                    GenerationChangedAt: r.GetFieldValue<DateTimeOffset>(3)), request.RawId);
+            if (account is not var (userId, userGeneration, isAdmin, generationChangedAt)) throw Denied();
+            if (challenge.StartedAt <= generationChangedAt) throw Denied();
+            if (request.RememberMe && !persistentEnabled)
+                throw new BusinessException(Rejection.Invalid, "Persistent Passkey sessions are not available.");
+            var number = await VerifyAssertion(db, tx, request, userId, AssertionOptions.FromJson(challenge.Options),
+                requireHandle: true, ct);
+            if (await MfaStore.IsEnabled(db, tx, userId, ct))
             {
-                if (request.RememberMe && !persistentEnabled)
-                    throw new BusinessException(Rejection.Invalid, "Persistent Passkey sessions are not available.");
-                var number = await VerifyAssertion(db, tx, request, userId, AssertionOptions.FromJson(challenge.Options),
-                    requireHandle: true, ct);
-                if (await MfaStore.IsEnabled(db, tx, userId, ct))
-                {
-                    if (!mfaEnabled) throw new PublicUnavailableException();
-                    var binding = NewToken();
-                    var actor = new MfaStore.Subject(userId, userGeneration, number, [.. MfaStore.FlowDigest(binding), .. request.RawId]);
-                    var mfa = await MfaStore.BeginFlow(db, tx, actor, MfaStore.Purpose.Login, request.RememberMe ? "persistent" : "", ct);
-                    return new UnifiedLoginResult(null, number, mfa, binding, null);
-                }
-                var session = await MfaStore.IssueSession(db, tx, userId, userGeneration, request.RawId, mfa: false, request.RememberMe, ct);
-                return new(session, number, null, null, null);
+                if (!mfaEnabled) throw new PublicUnavailableException();
+                var binding = NewToken();
+                var actor = new MfaStore.Subject(userId, userGeneration, number, [.. MfaStore.FlowDigest(binding), .. request.RawId]);
+                var mfa = await MfaStore.BeginFlow(db, tx, actor, MfaStore.Purpose.Login, request.RememberMe ? "persistent" : "", ct);
+                return new UnifiedLoginResult(null, number, isAdmin, mfa, binding);
             }
-
-            if (adminStore is null) throw Denied();
-            var adminToken = await adminStore.CompleteUnifiedLogin(db, tx, request, challenge.Options,
-                challenge.ExpiresAt - TimeSpan.FromSeconds(300), ct);
-            return new(null, 0, null, null, adminToken);
+            var session = await MfaStore.IssueSession(db, tx, userId, userGeneration, isAdmin, request.RawId, mfa: false, request.RememberMe, ct);
+            return new UnifiedLoginResult(session, number, isAdmin, null, null);
         }, ct);
+    }
+
+    internal (byte[] Frame, string OptionsJson) CreateAdminStepUpChallenge(string token, IReadOnlyList<byte[]> credentials)
+    {
+        var options = _verifier.RequestAssertion(credentials);
+        return (options.LoginFrame(token, credentials), options.ToJson());
+    }
+
+    internal async Task VerifyAdminStepUpAssertion(NpgsqlConnection db, NpgsqlTransaction tx, Guid userId,
+        PasskeyLoginRequest request, string optionsJson, CancellationToken ct)
+    {
+        try
+        {
+            await VerifyAssertion(db, tx, request, userId, AssertionOptions.FromJson(optionsJson), requireHandle: false, ct);
+        }
+        catch (BusinessException ex) when (ex.Rejection == Rejection.Unauthorized)
+        {
+            throw AdminSessionGate.Denied();
+        }
     }
 
     internal Task<byte[]> BeginSetupProof(string? session, CancellationToken ct) => Run(async (db, tx) =>
@@ -358,7 +373,7 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
 
             // Insert before deleting old credentials so an existing credential ID cannot be registered as new.
             var replacementId = await RegisterCredential(db, tx, account.Id, request, registration, ct);
-            await Execute(db, tx, ct, "delete from public.user_session where user_id=$1", account.Id);
+            await AdminSignInHistory.RetireAsync(db, tx, account.Id, null, ct);
             await Execute(db, tx, ct, "delete from public.passkey_credential where user_id=$1 and credential_id<>$2",
                 account.Id, replacementId);
             await RecoveryWrite(db, tx, ct, """
@@ -397,7 +412,9 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
                 await VerifyAssertion(db, tx, request, actor.Id, AssertionOptions.FromJson(approvedOptions), requireHandle: false, ct);
                 await RequireCurrentPasskeySession(db, tx, session, expected, ct);
 
-                var options = _verifier.RequestRegistration(state.Handle);
+                var options = state.IsAdmin
+                    ? _verifier.RequestRegistration(state.Handle, state.Name, state.Name)
+                    : _verifier.RequestRegistration(state.Handle);
                 var intent = new EnrollmentIntent(expected!, EnrollmentSet(state.Credentials), options.ToJson());
                 var token = NewToken();
                 await SaveChallenge(db, tx, token, JsonSerializer.Serialize(intent), actor.Id, actor.Generation,
@@ -616,8 +633,8 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
         await Execute(db, tx, ct, "select pg_advisory_xact_lock($1)", ChallengeBudgetLock);
         await Execute(db, tx, ct, "delete from public.passkey_challenge where expires_at<=clock_timestamp()");
         if (await Execute(db, tx, ct, """
-            insert into public.passkey_challenge(digest,user_id,generation,options,expires_at,binding_digest)
-            select $1,$2,$3,$4,clock_timestamp()+$7 * interval '1 second',$5
+            insert into public.passkey_challenge(digest,user_id,generation,options,expires_at,binding_digest,started_at)
+            select $1,$2,$3,$4,clock_timestamp()+$7 * interval '1 second',$5,clock_timestamp()
             where (select count(*) from public.passkey_challenge)<$6
             """, TokenDigest(token), Optional(NpgsqlDbType.Uuid, userId),
             Optional(NpgsqlDbType.Bigint, generation), options, Optional(NpgsqlDbType.Bytea, binding), ChallengeCapacity, lifetimeSeconds) != 1)
@@ -631,14 +648,14 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
         return challenge.UserId == actor.Id && challenge.Generation == actor.Generation ? challenge.Options : throw Denied();
     }
 
-    private static Task<(string Options, Guid? UserId, long? Generation, DateTimeOffset ExpiresAt)> ConsumeChallenge(NpgsqlConnection db,
+    private static Task<(string Options, Guid? UserId, long? Generation, DateTimeOffset ExpiresAt, DateTimeOffset StartedAt)> ConsumeChallenge(NpgsqlConnection db,
         NpgsqlTransaction tx, string token, byte[]? binding, CancellationToken ct) =>
         QueryRequired(db, tx, ct, """
             delete from public.passkey_challenge
             where digest=$1 and expires_at>clock_timestamp() and binding_digest is not distinct from $2
-            returning options,user_id,generation,expires_at
+            returning options,user_id,generation,expires_at,started_at
             """, r => (r.GetString(0), r.IsDBNull(1) ? (Guid?)null : r.GetGuid(1), r.IsDBNull(2) ? (long?)null : r.GetInt64(2),
-            r.GetFieldValue<DateTimeOffset>(3)), Denied, TokenDigest(token), Optional(NpgsqlDbType.Bytea, binding));
+            r.GetFieldValue<DateTimeOffset>(3), r.GetFieldValue<DateTimeOffset>(4)), Denied, TokenDigest(token), Optional(NpgsqlDbType.Bytea, binding));
 
     private static async Task<string> SaveRecoveryFlow(NpgsqlConnection db, NpgsqlTransaction tx, MfaStore.Subject actor,
         short purpose, short kind, string? options, int seconds, CancellationToken ct)
@@ -679,7 +696,7 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
     {
         foreach (var table in new[] { "login_ticket", "passkey_challenge", "mfa_flow", "site_recovery_flow" })
             await Execute(db, tx, ct, $"delete from public.{table} where user_id=$1", owner);
-        await RecoveryWrite(db, tx, ct, "update public.blog_user set generation=generation+1 where id=$1", owner);
+        await RecoveryWrite(db, tx, ct, "update public.blog_user set generation=generation+1,generation_changed_at=clock_timestamp() where id=$1", owner);
     }
 
     private static async Task RecoveryWrite(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct,
@@ -709,23 +726,29 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
         CancellationToken ct)
     {
         byte[]? handle = null, current = null;
+        string? name = null;
+        var isAdmin = false;
         var ids = new List<byte[]>();
         await ReadAll(db, tx, ct, """
-            select s.user_handle,u.passkey_credential_id,c.credential_id
-            from public.passkey_subject s join public.user_session u on u.user_id=s.user_id
-            join public.passkey_credential c on c.user_id=s.user_id
-            where s.user_id=$1 and u.digest=$2 and u.passkey_credential_id is not null
+            select s.user_handle,b.name,b.role='admin',u.passkey_credential_id,c.credential_id
+            from public.blog_user b
+            join public.passkey_subject s on s.user_id=b.id
+            join public.user_session u on u.user_id=b.id
+            join public.passkey_credential c on c.user_id=b.id
+            where b.id=$1 and u.digest=$2 and u.passkey_credential_id is not null
             order by c.credential_id limit $3
             """, r =>
         {
             handle ??= r.GetFieldValue<byte[]>(0);
-            current ??= r.GetFieldValue<byte[]>(1);
-            ids.Add(r.GetFieldValue<byte[]>(2));
+            name ??= r.GetString(1);
+            isAdmin = r.GetBoolean(2);
+            current ??= r.GetFieldValue<byte[]>(3);
+            ids.Add(r.GetFieldValue<byte[]>(4));
         }, actor.Id, actor.Scope, WireLimits.SitePasskeyListSize);
         if (handle is null) throw Denied();
         if (ids.Count >= WireLimits.SitePasskeyListSize)
             throw new BusinessException(Rejection.Conflict, "This account has reached its Passkey limit.");
-        return new(handle, current!, ids);
+        return new(handle, name!, isAdmin, current!, ids);
     }
 
     private static async Task<bool> ApplyRename(NpgsqlConnection db, NpgsqlTransaction tx, Guid user, CredentialIntent intent, CancellationToken ct) =>
@@ -748,7 +771,18 @@ internal sealed class PasskeyStore(NpgsqlDataSource source, PasskeyConfiguration
         if (target is null || target.Value.Metadata.Current != removingCurrent ||
             (recovery is not null ? rows.Count != intent.DeviceCount : rows.Count < 2) ||
             target.Value.Revision != intent.ExpectedRevision || target.CreatedAtTicks != intent.CreatedAtTicks) return false;
-        await Execute(db, tx, ct, "delete from public.user_session where user_id=$1 and ($3 or passkey_credential_id=$2)", actor.Id, credential, final);
+        await Execute(db, tx, ct, """
+            with retired as (
+                delete from public.user_session
+                where user_id=$1 and ($3 or passkey_credential_id=$2)
+                returning user_id,sign_in_id
+            )
+            update public.admin_sign_in sign_in
+            set ended_at=least(sign_in.expires_at,greatest(sign_in.started_at,date_trunc('milliseconds',clock_timestamp())))
+            from retired where retired.sign_in_id is not null
+                and sign_in.principal_id=retired.user_id and sign_in.id=retired.sign_in_id
+                and sign_in.ended_at is null
+            """, actor.Id, credential, final);
         // The pending login scope is the 32-byte cookie digest followed by the credential ID.
         await Execute(db, tx, ct, "delete from public.mfa_flow where user_id=$1 and kind=$2 and substring(scope from 33)=$3",
             actor.Id, (int)MfaStore.Purpose.Login, credential);

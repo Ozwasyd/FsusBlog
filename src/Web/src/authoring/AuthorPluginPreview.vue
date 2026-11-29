@@ -5,7 +5,7 @@ import { FsusButton } from '@ozwasyd/fsusui'
 import { renderMarkdownResultWithRuntime } from '@ozwasyd/fsusui/markdown'
 import { ApiError } from '../../../Contracts/aeds'
 import { previewArticlePlugin, reviewArticlePlugin, withdrawArticlePlugin } from '../../../Contracts/author-plugin-preview'
-import { credentialEpoch, currentSession, recheckCredential } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession, recheckCredential } from '../session'
 
 const props = defineProps<{ article: number; revision: bigint; active: boolean; disabled: boolean }>()
 const enabled = document.head.querySelector<HTMLMetaElement>('meta[name="fsus-author-plugin-preview"]')?.content === '1'

@@ -58,8 +58,8 @@ internal sealed class DocumentExportWorker(NpgsqlDataSource source, InstanceLeas
             SqlCommands.Execute(db, tx, ct, """
                 delete from public.author_document_export e
                 where e.expires_at<=statement_timestamp()
-                   or not exists (select from public.admin_principal p where p.id=e.owner_id
-                       and p.enabled and p.generation=e.author_generation)
+                   or not exists (select from public.blog_user p where p.id=e.owner_id
+                       and p.enabled and p.role='admin' and p.generation=e.author_generation)
                    or exists (select from public.article a where a.id=e.article_id and a.deleted)
                 """), ct);
 
@@ -131,10 +131,10 @@ internal sealed class DocumentExportWorker(NpgsqlDataSource source, InstanceLeas
                 await using var db = await source.OpenConnectionAsync(ct);
                 await using var check = Store.Sql(db, null, """
                     select exists(
-                        select from public.author_document_export e join public.admin_principal p on p.id=e.owner_id
+                        select from public.author_document_export e join public.blog_user p on p.id=e.owner_id
                         join public.article a on a.id=e.article_id
                         where e.owner_id=$1 and e.id=$2 and e.state=2 and e.expires_at>statement_timestamp()
-                        and p.enabled and p.generation=e.author_generation
+                        and p.enabled and p.role='admin' and p.generation=e.author_generation
                         and not a.deleted)
                     """, job.Owner, job.Request.Id);
                 check.CommandTimeout = 2;
@@ -181,8 +181,8 @@ internal sealed class DocumentExportWorker(NpgsqlDataSource source, InstanceLeas
     private static async Task RequireAuthority(NpgsqlConnection db, NpgsqlTransaction tx, Job job, CancellationToken ct)
     {
         if (await SqlCommands.Scalar(db, tx, ct, """
-            select true from public.admin_principal p
-            where p.id=$1 and p.generation=$2 and p.enabled
+            select true from public.blog_user p
+            where p.id=$1 and p.generation=$2 and p.enabled and p.role='admin'
             for share
             """, job.Owner, job.Generation) is not true)
             throw new BusinessException(Rejection.Forbidden, "Document export author authority changed.");

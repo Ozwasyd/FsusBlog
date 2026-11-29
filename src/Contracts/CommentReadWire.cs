@@ -2,7 +2,7 @@ namespace FsusBlog.V2.Contracts;
 
 public enum CommentAuthorMode : byte { LegacyPseudonymous = 1, Public = 3, ZkAnonymous = 4 }
 
-public sealed record CommentAuthor(CommentAuthorMode Mode, string DisplayName, string DisplayLanguage, string? ScopeLabel = null);
+public sealed record CommentAuthor(CommentAuthorMode Mode, string DisplayName, string DisplayLanguage, string? ScopeLabel = null, string? Badge = null);
 
 public sealed record CommentNode(long Id, long? ParentId, long RootId, long? ReplyToId, int Depth, int ChildCount,
     bool IsDeleted, bool HasMoreChildren, DateTimeOffset CreatedAt, string Content,
@@ -70,7 +70,7 @@ public static class CommentReadWire
 
     private static byte[] Author(CommentAuthor author)
     {
-        string[] strings = [author.DisplayName, author.DisplayLanguage, "", author.ScopeLabel ?? ""];
+        string[] strings = [author.DisplayName, author.DisplayLanguage, author.Badge ?? "", author.ScopeLabel ?? ""];
         var bytes = new byte[36 + strings.Sum(Utf8.GetByteCount)];
         bytes[0] = (byte)author.Mode;
         var offset = 0;

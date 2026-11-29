@@ -82,8 +82,8 @@ internal sealed class AuthorTextRebuildWorker(NpgsqlDataSource source, InstanceL
     private static async Task Process(NpgsqlConnection db, NpgsqlTransaction tx, Job job, CancellationToken ct)
     {
         await using (var account = Store.Sql(db, tx, """
-            select p.enabled and p.generation=$2
-            from public.admin_principal p where p.id=$1 for share
+            select p.enabled and p.role='admin' and p.generation=$2
+            from public.blog_user p where p.id=$1 for share
             """, job.Owner, job.OwnerGeneration))
         {
             account.CommandTimeout = 3;

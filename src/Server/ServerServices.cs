@@ -182,7 +182,7 @@ internal static class ServerServices
             options.AddImmediateConcurrency("inbox-stream", 32);
             if (capabilities.AdminInboxLive)
                 options.AddImmediateConcurrency(AdminInboxEndpoints.LivePolicy, 4);
-            if (capabilities.AdminIdentity is not null)
+            if (capabilities.AdminEnabled)
                 AdminIdentityEndpoints.AddRateLimits(options);
             if (capabilities.PrivateMediaRoot is { Length: > 0 })
                 MediaEndpoints.AddRateLimits(options);

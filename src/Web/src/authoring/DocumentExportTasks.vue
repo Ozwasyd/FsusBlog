@@ -8,7 +8,7 @@ import {
   readExportFormattingReceipt, hasExportWarnings, documentWarningLabels, type DocumentExportWarning,
   type DocumentExportFailure, type DocumentExportFormat, type DocumentExportStatus, type DocumentExportTask,
 } from '../../../Contracts/document-export-tasks'
-import { credentialEpoch, currentSession, identityEpoch, recheckCredential } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession, identityEpoch, recheckCredential } from '../session'
 import { downloadExport, exportFormatLabels } from './articleExport'
 
 const props = defineProps<{ article: number; revision: bigint; selected: bigint; active: boolean; disabled?: boolean }>()

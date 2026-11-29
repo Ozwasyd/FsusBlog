@@ -120,8 +120,8 @@ public sealed class PublicSiteConfigurationPostgresTests
         var baseSettings = new Dictionary<string, string>
         {
             ["FSUSBLOG_PUBLIC_ORIGIN"] = "https://blog.example.test",
-            ["FSUSBLOG_ADMIN_ORIGIN"] = ServerProcess.DefaultAdminOrigin,
-            ["FSUSBLOG_ADMIN_RP_ID"] = ServerProcess.DefaultAdminHost,
+            ["FSUSBLOG_PASSKEY_ORIGIN"] = ServerProcess.DefaultAdminOrigin,
+            ["FSUSBLOG_PASSKEY_RP_ID"] = ServerProcess.DefaultAdminHost,
             ["FSUSBLOG_PUBLIC_SEO__Title"] = "Baseline Journal",
             ["FSUSBLOG_PUBLIC_SEO__Description"] = "Baseline description",
             ["FSUSBLOG_PUBLIC_SEO__Author"] = "Baseline Author",

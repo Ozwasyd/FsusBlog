@@ -108,7 +108,7 @@ const listener = createServer().listen(0, '127.0.0.1', () => {
 JS
   )
   exec env -i PATH="$PATH" LC_ALL=C FSUSBLOG_DB="$(dsn "$1")" FSUSBLOG_WEB_DIST="$payload/web" \
-    FSUSBLOG_ADMIN_ORIGIN="http://localhost:$http_port" FSUSBLOG_ADMIN_RP_ID=localhost \
+    FSUSBLOG_PASSKEY_ORIGIN="http://localhost:$http_port" FSUSBLOG_PASSKEY_RP_ID=localhost \
     "$dotnet" "$payload/server/FsusBlog.V2.Server.dll" --urls "http://127.0.0.1:$http_port"
 }
 launch() {
@@ -136,14 +136,15 @@ openssl rand -hex 32 > "$run/admin-session"
 PGHOST="$primary_sock" PGPORT="$port" psql -XAtw -v ON_ERROR_STOP=1 \
   -v "session=$(<"$run/admin-session")" <<'SQL'
 WITH fixture AS (
-  SELECT id,generation FROM public.admin_principal WHERE handle='standby-fixture-author'
+  SELECT id,generation FROM public.blog_user WHERE name='standby-fixture-author' AND role='admin'
 ), credential AS (
-  INSERT INTO public.admin_passkey_credential(credential_id,principal_id,public_key,sign_count,backup_eligible,backed_up)
+  INSERT INTO public.passkey_credential(credential_id,user_id,public_key,sign_count,backup_eligible,backed_up)
   SELECT decode('01','hex'),id,decode('01','hex'),0,false,false FROM fixture
+  RETURNING credential_id,user_id
 )
-INSERT INTO public.admin_session(digest,principal_id,generation,expires_at)
-SELECT pg_catalog.sha256(decode(:'session','hex')),id,generation,clock_timestamp()+interval '10 minutes'
-FROM fixture;
+INSERT INTO public.user_session(digest,user_id,generation,expires_at,passkey_credential_id)
+SELECT pg_catalog.sha256(decode(:'session','hex')),f.id,f.generation,clock_timestamp()+interval '10 minutes',c.credential_id
+FROM fixture f JOIN credential c ON c.user_id=f.id;
 SQL
 PGHOST="$primary_sock" PGPORT="$port" pg_basebackup --no-password --checkpoint=fast --pgdata="$run/standby" -R -X stream
 pg_verifybackup "$run/standby"

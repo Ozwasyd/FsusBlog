@@ -11,7 +11,7 @@ public sealed class ArticleTrashPostgresTests
         var settings = new Dictionary<string, string>
         {
             ["FSUSBLOG_PUBLIC_ORIGIN"] = "https://blog.example.test",
-            ["FSUSBLOG_ADMIN_ORIGIN"] = ServerProcess.DefaultAdminOrigin,
+            ["FSUSBLOG_PASSKEY_ORIGIN"] = ServerProcess.DefaultAdminOrigin,
         };
         const string marker = "Article trash public marker";
         Draft restored;

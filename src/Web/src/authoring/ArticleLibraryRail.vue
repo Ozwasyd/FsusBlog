@@ -5,7 +5,7 @@ import { FsusButton, FsusDrawer } from '@ozwasyd/fsusui'
 import ArticleLibraryResults from './ArticleLibraryResults.vue'
 import ArticleLibraryRecent from './ArticleLibraryRecent.vue'
 import ArticleLibrarySaved from './ArticleLibrarySaved.vue'
-import { identityEpoch } from '../authorSession'
+import { identityEpoch } from '../session'
 
 const props = defineProps<{
   articleId?: number; articleRevision?: bigint; recentOpensVersion: number; disabled: boolean

@@ -37,7 +37,8 @@ export async function expectSignInHistory({ page, context, origin, generation, c
     const expiresAt = view.getBigInt64(at + 8, true)
     const endedAt = view.getBigInt64(at + 16, true)
     assert.equal(view.getUint8(at + 24), state === 'Current' ? 1 : 2)
-    assert.equal(expiresAt - startedAt, 7_200_000n)
+    assert(expiresAt - startedAt >= 28_795_000n && expiresAt - startedAt <= 28_805_000n,
+      `Expected ~8h unified session window, got ${expiresAt - startedAt}ms`)
     if (state === 'Current') assert.equal(endedAt, 0n)
     else assert(endedAt >= startedAt && endedAt < expiresAt)
     rows.push({ startedAt, expiresAt, endedAt })

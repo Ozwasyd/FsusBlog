@@ -15,21 +15,34 @@ internal static class FixtureSql
         return (id, token, digest);
     }
 
-    internal static Task<int> AdminPrincipalAsync(NpgsqlConnection db, NpgsqlTransaction? tx, CancellationToken ct,
-        Guid id, string handle, bool enabled = true, long generation = 1) => ExecuteAsync(db, tx, ct, """
-            insert into public.admin_principal(id,handle,user_handle,enabled,generation) values($1,$2,$3,$4,$5)
-            """, id, handle, RandomNumberGenerator.GetBytes(32), enabled, generation);
+    internal static async Task<int> AdminPrincipalAsync(NpgsqlConnection db, NpgsqlTransaction? tx, CancellationToken ct,
+        Guid id, string handle, bool enabled = true, long generation = 1)
+    {
+        var rows = await ExecuteAsync(db, tx, ct, """
+            insert into public.blog_user(id,name,role,enabled,generation) values($1,$2,'admin',$3,$4)
+            """, id, handle, enabled, generation);
+        await SitePasskeySubjectAsync(db, tx, ct, id);
+        return rows;
+    }
 
     internal const string AdminSessionSql = """
             with principal as (
-                insert into public.admin_principal(id,handle,user_handle,enabled,generation)
-                values($1,$2,$3,true,1) returning id
+                insert into public.blog_user(id,name,role,enabled,generation)
+                values($1,$2,'admin',true,1) returning id
+            ), subject as (
+                insert into public.passkey_subject(user_id,user_handle)
+                select id,$3 from principal
             ), credential as (
-                insert into public.admin_passkey_credential(credential_id,principal_id,public_key,sign_count,backup_eligible,backed_up)
-                select $4,id,$5,0,false,false from principal
+                insert into public.passkey_credential(credential_id,user_id,public_key,sign_count,backup_eligible,backed_up)
+                select $4,id,$5,0,false,false from principal returning credential_id,user_id
+            ), sign_in as (
+                insert into public.admin_sign_in(principal_id,started_at,expires_at)
+                select id,date_trunc('milliseconds',clock_timestamp()),date_trunc('milliseconds',clock_timestamp()+$7*interval '1 minute')
+                from principal returning id,principal_id,expires_at
             )
-            insert into public.admin_session(digest,principal_id,generation,expires_at)
-            select $6,id,1,clock_timestamp()+$7*interval '1 minute' from principal
+            insert into public.user_session(digest,user_id,generation,expires_at,passkey_credential_id,sign_in_id)
+            select $6,s.principal_id,1,s.expires_at,c.credential_id,s.id
+            from sign_in s join credential c on c.user_id=s.principal_id
             """;
 
     internal static object[] AdminSessionArguments(Guid id, string handle, byte[] userHandle, byte[] credential,

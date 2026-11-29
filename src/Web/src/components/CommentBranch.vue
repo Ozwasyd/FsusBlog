@@ -2,7 +2,7 @@
 import { siteLocale, t, type MessageKey } from '../siteLocale'
 import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { FsusAlert, FsusButton, FsusDialog } from '@ozwasyd/fsusui'
+import { FsusAlert, FsusButton, FsusDialog, FsusTag } from '@ozwasyd/fsusui'
 import { comments, type CommentNode } from '../../../Contracts/comment-read'
 import { deleteOwnComment } from '../../../Contracts/comment-author'
 import { ApiError } from '../../../Contracts/client'
@@ -39,6 +39,12 @@ const showEditAction = computed(() => Boolean(props.canEdit && !props.node.delet
 const showDeleteAction = computed(() => Boolean(props.canDelete && !props.node.deleted))
 const showReportAction = computed(() => Boolean(report?.available.value && !props.node.deleted))
 const hasActions = computed(() => showReplyToggle.value || showReplyAction.value || showEditAction.value || showDeleteAction.value || showReportAction.value)
+const officialBadge = computed(() => {
+  if (props.node.deleted) return null
+  if (props.node.author.badge === 'author') return { label: t('comment.badgeAuthor'), tone: 'info' as const }
+  if (props.node.author.badge === 'admin') return { label: t('comment.badgeAdmin'), tone: 'neutral' as const }
+  return null
+})
 
 onBeforeUnmount(() => {
   request?.abort()
@@ -115,6 +121,7 @@ function toggle(show = !expanded.value) {
       <header class="comment-byline">
         <div class="comment-identity">
           <strong class="comment-author" :class="{ 'is-muted': node.author.mode !== 'public' || node.deleted }">{{ node.author.displayName }}</strong>
+          <FsusTag v-if="officialBadge" class="comment-official-badge" size="sm" variant="subtle" :tone="officialBadge.tone">{{ officialBadge.label }}</FsusTag>
           <span v-if="node.author.mode !== 'public' && !node.deleted" class="comment-badge">{{ t('comment.anonymous') }}</span>
           <span v-if="node.replyToAuthor" class="comment-reply-target">{{ t('comment.replyTo', { name: node.replyToAuthor.displayName }) }}</span>
           <span v-if="node.edited" class="comment-meta-note">{{ t('comment.edited') }}</span>
@@ -167,8 +174,8 @@ function toggle(show = !expanded.value) {
 .comment-article { min-inline-size: 0; scroll-margin-block-start: 6.5rem; }
 .comment-article.is-target { padding-inline-start: .875rem; border-inline-start: 2px solid var(--fsus-scholarly-blue); }
 .comment-article:focus-visible { outline: 2px solid var(--fsus-scholarly-blue); outline-offset: 4px; border-radius: var(--fsus-radius-control-small); }
-.comment-byline { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .25rem 1rem; }
-.comment-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .5rem; min-inline-size: 0; }
+.comment-byline { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem 1rem; }
+.comment-identity { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .5rem; min-inline-size: 0; }
 .comment-author { color: var(--fsus-ink); font-size: .9375rem; font-weight: 700; line-height: 1.4; overflow-wrap: anywhere; }
 .comment-author.is-muted { color: var(--fsus-color-text-quiet); font-weight: 500; }
 .comment-badge { padding: 0 .45rem; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-pill); color: var(--fsus-color-text-quiet); font-size: .75rem; line-height: 1.6; }

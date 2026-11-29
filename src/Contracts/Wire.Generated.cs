@@ -803,10 +803,6 @@ public static class WireRoutes
     public const string SitePasskeyEnrollComplete = "/api/v2/identity/passkeys/enroll/complete.aeds";
     public const string SiteSessionRevoke = "/api/v2/identity/sessions/{id}/revoke.aeds";
     public const string SiteSessionsRevokeOthers = "/api/v2/identity/sessions/revoke-others.aeds";
-    public const string AdminBootstrapBegin = "/api/v2/admin/identity/bootstrap/begin.aeds";
-    public const string AdminBootstrapComplete = "/api/v2/admin/identity/bootstrap/complete.aeds";
-    public const string AdminPasskeyBegin = "/api/v2/admin/identity/passkey/begin.aeds";
-    public const string AdminPasskeyComplete = "/api/v2/admin/identity/passkey/complete.aeds";
     public const string AdminSession = "/api/v2/admin/identity/session.aeds";
     public const string AdminHandleStepUpBegin = "/api/v2/admin/identity/handle/step-up/begin.aeds";
     public const string AdminHandleStepUpComplete = "/api/v2/admin/identity/handle/step-up/complete.aeds";
@@ -817,7 +813,6 @@ public static class WireRoutes
     public const string AdminReaderStatusStepUpBegin = "/api/v2/admin/identity/readers/status/step-up/begin.aeds";
     public const string AdminReaderStatusStepUpComplete = "/api/v2/admin/identity/readers/status/step-up/complete.aeds";
     public const string AdminReaderStatusExecute = "/api/v2/admin/identity/readers/status/execute.aeds";
-    public const string AdminSignOut = "/api/v2/admin/identity/sign-out.aeds";
     public const string AdminStepUpBegin = "/api/v2/admin/identity/step-up/passkey/begin.aeds";
     public const string AdminStepUpComplete = "/api/v2/admin/identity/step-up/passkey/complete.aeds";
     public const string AdminCommentAppeals = "/api/v2/admin/identity/comments/appeals.aeds";
@@ -1000,6 +995,7 @@ public static class WireHeaders
     public const string CommentReplyEnabled = "X-Fsus-Comment-Reply-Enabled";
     public const string CommentAuthorEditEnabled = "X-Fsus-Comment-Author-Edit";
     public const string PublicCommentWriteEnabled = "X-Fsus-Comment-Write-Enabled";
+    public const string PublicCommentPowExempt = "X-Fsus-Comment-Pow-Exempt";
     public const string AdminModerationBatchEnabled = "X-Fsus-Admin-Moderation-Batch-Enabled";
     public const string SubscriptionProof = "X-Fsus-Subscription-Proof";
     public const string ClientMutationId = "X-Fsus-Client-Mutation-Id";
@@ -1032,7 +1028,6 @@ public static class WireHeaders
     public const string HtmlExportAttachment = "X-Fsus-Export-Attachment";
     public const string SiteRefresh = "X-Fsus-Site-Refresh";
     public const string SiteSessionContinuity = "X-Fsus-Site-Session-Continuity";
-    public const string AdminBootstrapToken = "X-Fsus-Admin-Bootstrap-Token";
     public const string AdminSitePageEditor = "X-Fsus-Admin-Site-Page-Editor";
     public const string AdminSiteConfigEnabled = "X-Fsus-Admin-Site-Config";
     public const string AdminPermissionSession = "X-Fsus-Admin-Permission-Session";

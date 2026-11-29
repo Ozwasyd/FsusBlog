@@ -11,8 +11,7 @@ import { saveWithBodyEdits, saveWithBodyInsertion, saveWithBodyInsertions } from
 import { editArticleMedia } from '../../../Contracts/article-media'
 import { publishArticleImages } from '../../../Contracts/published-media'
 import { t } from '../siteLocale'
-import { publicOriginBase } from '../siteBrand'
-import { credentialEpoch, currentSession, identityEpoch, recheckCredential, refreshSession } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession, identityEpoch, recheckCredential, refreshSession } from '../session'
 import { consumeAuthoringSessionPreload } from '../workspacePreload'
 import type WorkspaceTabs from './WorkspaceTabs.vue'
 import type { DraftMarkdown } from './draftMarkdownImport'
@@ -93,8 +92,7 @@ export function useWriteWorkspace() {
   const { metadataDirty, recoveryBlocked, pending, editable, credential, inputArticle } = flagRefs
   const openAddress = computed(() => inputArticle.value === undefined ? undefined : articleRouteDestination(inputArticle.value))
   const selectedPanelTitle = computed(() => state.tab?.title ? t('author.write.contentTitle', { title: state.tab.title }) : t('author.write.articleContent'))
-  const publicBase = publicOriginBase()
-  const publishedPath = computed(() => state.original?.published ? `${publicBase}/article/${state.original.id}` : '')
+  const publishedPath = computed(() => state.original?.published ? `/article/${state.original.id}` : '')
 
   let deferredFocus: Readonly<{ sessionId: number; epoch: number; pane: HTMLElement; current?: () => boolean }> | undefined
 

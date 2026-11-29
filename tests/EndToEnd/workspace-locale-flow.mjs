@@ -58,18 +58,15 @@ try {
   assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN')
 
   if (adminOrigin) {
-    // The test uses the separate, explicitly configured administrator origin.
     await context.addCookies([{ name: 'fsus_locale', value: 'en', url: adminOrigin }])
-    await page.goto(adminOrigin + '/admin/identity')
+    await page.goto(adminOrigin + '/login')
     await chooseLanguage(page, 'Interface language', '中文', 'zh-CN')
-    await roleWithExactName(page, 'heading', '管理员访问').waitFor()
-    assert.match(await page.title(), /^管理员访问/)
+    await roleWithExactName(page, 'heading', '登录').waitFor()
     assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN')
     await chooseLanguage(page, '界面语言', 'EN', 'en')
-    await roleWithExactName(page, 'heading', 'Administrator access').waitFor()
-    assert.match(await page.title(), /^Administrator access/)
+    await roleWithExactName(page, 'heading', 'Log in').waitFor()
     assert.equal(await page.locator('html').getAttribute('lang'), 'en')
-    console.log('Separate administrator origin language switch verified.')
+    console.log('Unified login language switch verified.')
   }
   assert.deepEqual(errors, [])
   await context.close()

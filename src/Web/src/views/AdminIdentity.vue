@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import type { InputHTMLAttributes } from 'vue'
-import type { HTMLAttributes } from 'vue'
+import type { InputHTMLAttributes, HTMLAttributes } from 'vue'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
-import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { ThemeMode } from '@ozwasyd/fsusui/theme'
 import AccountWorkspace from '../AccountWorkspace.vue'
@@ -21,14 +20,9 @@ import AdminSessionHistory from './AdminSessionHistory.vue'
 import AdminSystemDiagnostics from './AdminSystemDiagnostics.vue'
 import AdminAppearance from './AdminAppearance.vue'
 import { ApiError } from '../../../Contracts/aeds'
-import { passkeyAvailable } from '../../../Contracts/passkey'
-import { announceAdminAuthChange, clearAuthorSession, markAdminSessionHint } from '../authorSession'
-import { publicOriginBase } from '../siteBrand'
+import { currentAuthorSession, credentialEpoch, refreshSession, signOut } from '../session'
 import { readInitialAdminEntry } from '../workspacePreload'
-import {
-  bootstrapAdminPasskey, readAdminAuthority, signInAdmin, signOutAdmin, validAdminBootstrapToken,
-  type AdminAuthority, type AdminSession,
-} from '../../../Contracts/admin-identity'
+import { readAdminAuthority, type AdminAuthority, type AdminSession } from '../../../Contracts/admin-identity'
 import { executeAdminHandleRename, requestAdminHandleProof, validAdminHandle, type AdminHandleCommand } from '../../../Contracts/admin-handle'
 import { WireLimits } from '../../../Contracts/wire.generated'
 
@@ -38,17 +32,11 @@ const route = useRoute()
 const router = useRouter()
 const section = computed(() => adminWorkspacePages.find(page => page.name === route.name) ?? adminWorkspacePages.at(-1)!)
 const adminUsesHttps = globalThis.location?.protocol === 'https:'
-const splitAdminHost = Boolean(publicOriginBase())
-const unifiedLogin = ref(false)
 const lifetime = new AbortController()
 const authority = shallowRef<AdminAuthority | null>(null)
-const bootstrapOpen = ref(false)
-const ticket = ref('')
-const ticketValid = computed(() => validAdminBootstrapToken(ticket.value.trim()))
 const canUsePasskeys = globalThis.isSecureContext && typeof PublicKeyCredential === 'function'
 const busy = ref(false)
 const failure = ref<MessageKey | ''>('')
-const notice = ref<MessageKey | ''>('')
 const handleNotice = ref('')
 const handleDialogOpen = ref(false)
 const nextHandle = ref('')
@@ -67,7 +55,7 @@ const nextHandleValid = computed(() => validAdminHandle(trimmedNextHandle.value)
 const nextHandleChanged = computed(() =>
   authority.value?.status === 'active' && trimmedNextHandle.value !== authority.value.session.handle)
 const nextHandleInvalid = computed(() =>
-  nextHandleTouched.value && trimmedNextHandle.value.length> 0 && (!nextHandleValid.value || !nextHandleChanged.value))
+  nextHandleTouched.value && trimmedNextHandle.value.length > 0 && (!nextHandleValid.value || !nextHandleChanged.value))
 const canSubmitHandle = computed(() =>
   !handleSubmitting.value && nextHandleValid.value && nextHandleChanged.value)
 
@@ -86,13 +74,13 @@ function scheduleExpiry(session: AdminSession) {
   clearTimeout(expiryTimer)
   const remaining = session.expiresAt - Date.now()
   if (remaining <= 0) {
-    markAdminSessionHint(false)
     setAuthority({ status: 'signed-out' })
+    void redirectToLogin()
     return
   }
   expiryTimer = setTimeout(() => {
     if (authority.value?.status === 'active' && authority.value.session === session) {
-      scheduleExpiry(session)
+      void revalidateOnVisible()
     }
   }, Math.min(remaining, 2_147_483_647))
 }
@@ -112,31 +100,18 @@ function setAuthority(next: AdminAuthority | null) {
   resetSessionScope()
   if (next?.status === 'active') {
     if (next.session.expiresAt <= Date.now()) {
-      markAdminSessionHint(false)
       authority.value = { status: 'signed-out' }
       return
     }
-    markAdminSessionHint(true)
     authority.value = next
     scheduleExpiry(next.session)
-    closeBootstrap()
     return
-  } else if (next?.status === 'signed-out' || next?.status === 'unavailable') {
-    markAdminSessionHint(false)
   }
   authority.value = next
 }
 
-async function resolveUnifiedLogin(): Promise<boolean> {
-  if (splitAdminHost) return false
-  if (unifiedLogin.value) return true
-  const available = await passkeyAvailable(lifetime.signal).catch(() => false)
-  if (!lifetime.signal.aborted) unifiedLogin.value = available
-  return available
-}
-
-async function redirectToUnifiedLogin(): Promise<boolean> {
-  if (!(await resolveUnifiedLogin()) || lifetime.signal.aborted) return false
+async function redirectToLogin(): Promise<boolean> {
+  if (lifetime.signal.aborted) return false
   await router.replace({ name: 'login', query: { redirect: route.fullPath } })
   return true
 }
@@ -153,11 +128,12 @@ async function run(task: () => Promise<void>, onFailure: MessageKey) {
 function refresh() {
   return run(async () => {
     setAuthority(null)
+    await refreshSession(lifetime.signal).catch(() => {})
+    if (lifetime.signal.aborted) return
     const next = await readAdminAuthority(lifetime.signal)
     if (lifetime.signal.aborted) return
-    if (next.status === 'signed-out' && await redirectToUnifiedLogin()) return
+    if (next.status === 'signed-out' && await redirectToLogin()) return
     setAuthority(next)
-    if (next.status === 'active') void resolveUnifiedLogin()
   }, 'admin.accessCheckFailed')
 }
 
@@ -171,11 +147,13 @@ async function revalidateOnVisible() {
   revalidateRequest = check
   const signal = AbortSignal.any([lifetime.signal, check.signal])
   try {
+    await refreshSession(signal).catch(() => {})
+    if (signal.aborted || revalidateRequest !== check) return
     const next = await readAdminAuthority(signal)
     if (signal.aborted || revalidateRequest !== check) return
     if (next.status === 'signed-out') {
-      if (await redirectToUnifiedLogin()) return
       setAuthority(next)
+      await redirectToLogin()
       return
     }
     if (next.status === 'active' && sameAdminAuthority(authority.value, next)) {
@@ -186,11 +164,11 @@ async function revalidateOnVisible() {
       return
     }
     setAuthority(next)
-    if (next.status === 'active') void resolveUnifiedLogin()
   } catch {
     if (signal.aborted || revalidateRequest !== check) return
     if (authority.value?.status === 'active' && authority.value.session.expiresAt <= Date.now()) {
       setAuthority({ status: 'signed-out' })
+      void redirectToLogin()
     }
   } finally {
     if (revalidateRequest === check) revalidateRequest = undefined
@@ -203,13 +181,26 @@ function whenVisible() {
 
 const initialAdmin = readInitialAdminEntry()
 if (initialAdmin) {
-  unifiedLogin.value = initialAdmin.unifiedLogin
   setAuthority(initialAdmin.authority)
 }
 
+watch(credentialEpoch, () => {
+  if (busy.value || lifetime.signal.aborted) return
+  if (authority.value?.status !== 'active') return
+  const unified = currentAuthorSession.value
+  if (!unified) {
+    setAuthority({ status: 'signed-out' })
+    void redirectToLogin()
+    return
+  }
+  if (unified.permissionSession && unified.permissionSession !== authority.value.session.permissionSession) {
+    void revalidateOnVisible()
+  }
+})
+
 onMounted(() => {
   if (!initialAdmin) void refresh()
-  else if (authority.value?.status === 'signed-out' && unifiedLogin.value) void redirectToUnifiedLogin()
+  else if (authority.value?.status === 'signed-out') void redirectToLogin()
   document.addEventListener('visibilitychange', whenVisible)
 })
 onUnmounted(() => {
@@ -229,39 +220,8 @@ function handleSessionLoss(error: unknown): boolean {
   if (!(error instanceof ApiError) || error.status !== 401) return false
   setAuthority({ status: 'signed-out' })
   failure.value = 'admin.sessionLost'
-  if (unifiedLogin.value) void router.replace({ name: 'login', query: { redirect: route.fullPath } })
+  void redirectToLogin()
   return true
-}
-
-function closeBootstrap() {
-  bootstrapOpen.value = false
-  ticket.value = ''
-}
-
-function enroll() {
-  if (authority.value?.status !== 'signed-out' || !canUsePasskeys || !ticketValid.value) return
-  return run(async () => {
-    notice.value = ''
-    const key = ticket.value.trim()
-    ticket.value = ''
-    await bootstrapAdminPasskey(key, lifetime.signal)
-    if (lifetime.signal.aborted) return
-    closeBootstrap()
-    notice.value = 'admin.passkeyCreated'
-  }, 'admin.passkeyCreateFailed')
-}
-
-function logIn() {
-  if (authority.value?.status !== 'signed-out' || !canUsePasskeys) return
-  return run(async () => {
-    notice.value = ''
-    closeBootstrap()
-    const session = await signInAdmin(lifetime.signal)
-    if (!lifetime.signal.aborted) {
-      setAuthority({ status: 'active', session })
-      announceAdminAuthChange()
-    }
-  }, 'admin.passkeyLoginFailed')
 }
 
 function resetHandleForm(handle = '', open = false) {
@@ -322,6 +282,7 @@ async function submitHandleRename() {
     }
     closeHandleRename(true)
     handleNotice.value = receipt.handle
+    void refreshSession(lifetime.signal, false).catch(() => {})
   } catch (cause) {
     if (signal.aborted) return
     if (cause instanceof ApiError && cause.status === 401) {
@@ -334,7 +295,7 @@ async function submitHandleRename() {
     } else if (cause instanceof ApiError && cause.status === 428) {
       handleRetryCommand.value = null
       handleFailure.value = 'admin.renameHandleProofRequired'
-    } else if (submitted && (!(cause instanceof ApiError) || cause.status>= 500)) {
+    } else if (submitted && (!(cause instanceof ApiError) || cause.status >= 500)) {
       handleRetryCommand.value = command
       handleFailure.value = 'admin.renameHandleUnconfirmed'
     } else if (cause instanceof DOMException && cause.name === 'NotAllowedError') {
@@ -351,41 +312,42 @@ async function submitHandleRename() {
 function logOut() {
   if (authority.value?.status !== 'active') return
   return run(async () => {
-    notice.value = ''
     setAuthority(null)
-    await clearAuthorSession(lifetime.signal)
-    await signOutAdmin(lifetime.signal)
-    announceAdminAuthChange()
+    await signOut(lifetime.signal)
     if (lifetime.signal.aborted) return
-    if (unifiedLogin.value) {
-      await router.replace({ name: 'home' })
-      return
-    }
-    setAuthority({ status: 'signed-out' })
+    await router.replace({ name: 'home' })
   }, 'admin.logoutUnconfirmed')
 }
+
 const nativeInputAttrs = {
   handle: { id: 'admin-handle-rename-input' },
-  bootstrap: { id: 'admin-bootstrap-key' },
 } satisfies Record<string, InputHTMLAttributes>
-
 </script>
 
 <template>
-  <AccountWorkspace v-if="authority?.status === 'active'" :home="splitAdminHost ? '/admin/site' : '/'" :label="t('admin.menu')" :links="links"
+  <AccountWorkspace v-if="authority?.status === 'active'" home="/" :label="t('admin.menu')" :links="links"
     surface="task" :theme-mode="themeMode" @theme="emit('theme', $event)">
     <template #actions="{ drawer }">
       <FsusButton :variant="drawer ? 'default' : 'ghost'" :loading="busy" @click="logOut">{{ t('admin.logout') }}</FsusButton>
     </template>
     <main class="admin-workspace">
-      <FsusPageHeader :title="t(section.label)" :subtitle="section.section === 'identity' ? t('admin.accountSummary') : undefined"  v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes" />
+      <FsusPageHeader :title="t(section.label)" :subtitle="section.section === 'identity' ? t('admin.accountSummary') : undefined" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes" />
       <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
       <div class="admin-sections">
         <FsusSettingsSection v-if="section.section === 'identity'" v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-session-heading' }) as HTMLAttributes">
-          <header class="admin-section-header"><div><h2><span id="admin-session-heading">{{ t('admin.session') }}</span></h2><p>{{ t('admin.sessionSummary') }}</p></div><div class="admin-section-actions"><FsusInlineActions class="admin-session-actions" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-              <FsusTag size="sm" tone="success">{{ t('admin.sessionActive') }}</FsusTag>
-              <FsusButton v-if="canUsePasskeys" variant="ghost" :disabled="busy" @click="openHandleRename">{{ t('admin.renameHandle') }}</FsusButton>
-            </FsusInlineActions></div></header>
+          <header class="admin-section-header">
+            <div>
+              <h2><span id="admin-session-heading">{{ t('admin.session') }}</span></h2>
+              <p>{{ t('admin.sessionSummary') }}</p>
+            </div>
+            <div class="admin-section-actions">
+              <FsusInlineActions class="admin-session-actions" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+                <FsusTag size="sm" tone="success">{{ t('admin.sessionActive') }}</FsusTag>
+                <FsusButton variant="ghost" :disabled="busy" @click="router.push('/user/identity/mfa')">{{ t('admin.accountSecurityLink') }}</FsusButton>
+                <FsusButton v-if="canUsePasskeys" variant="ghost" :disabled="busy" @click="openHandleRename">{{ t('admin.renameHandle') }}</FsusButton>
+              </FsusInlineActions>
+            </div>
+          </header>
           <FsusAlert v-if="handleNotice" :title="t('admin.renameHandleSuccess', { handle: handleNotice })" tone="success" :closable="false" show-icon />
           <FsusKeyValueGrid v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <FsusKeyValueItem :label="t('admin.handle')"><code>{{ authority.session.handle }}</code></FsusKeyValueItem>
@@ -443,25 +405,10 @@ const nativeInputAttrs = {
     <div class="admin-login-surface">
       <FsusPageHeader :title="t('admin.access')" />
       <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
-      <FsusAlert v-if="notice" :title="t(notice)" tone="success" :closable="false" show-icon />
       <FsusAlert v-if="authority?.status === 'unavailable'" :title="t('admin.accessUnavailable')" tone="info" :closable="false" show-icon />
-      <template v-else-if="authority?.status === 'signed-out'">
-        <FsusAlert v-if="!canUsePasskeys" :title="t('admin.securePasskeyRequired')" tone="warning" :closable="false" show-icon />
-        <div v-else class="admin-login-panel">
-          <div class="admin-login-actions">
-            <FsusButton variant="primary" :loading="busy" @click="logIn">{{ t('admin.login') }}</FsusButton>
-            <FsusButton v-if="!bootstrapOpen" class="admin-setup-button" :disabled="busy" @click="bootstrapOpen = true">{{ t('admin.setupPasskey') }}</FsusButton>
-          </div>
-          <form v-if="bootstrapOpen" class="admin-bootstrap-form" @submit.prevent="enroll">
-            <label for="admin-bootstrap-key">{{ t('admin.bootstrapKey') }}</label>
-            <FsusInput v-bind="nativeInputAttrs.bootstrap" :model-value="ticket" @update:model-value="value => ticket = String(value)" type="password" autocomplete="off" :disabled="busy" />
-            <div class="admin-login-actions">
-              <FsusButton native-type="submit" variant="primary" :loading="busy" :disabled="!ticketValid">{{ t('admin.createPasskey') }}</FsusButton>
-              <FsusButton :disabled="busy" @click="closeBootstrap">{{ t('account.message19') }}</FsusButton>
-            </div>
-          </form>
-        </div>
-      </template>
+      <div v-else-if="authority?.status === 'signed-out'" class="admin-login-actions">
+        <FsusButton variant="primary" @click="redirectToLogin">{{ t('nav.login') }}</FsusButton>
+      </div>
       <div v-else-if="authority === null && busy" class="admin-status-skeleton">
         <FsusSkeleton :rows="2" animated />
         <p class="admin-status-text" role="status">{{ t('admin.checkingAccess') }}</p>
@@ -474,15 +421,11 @@ const nativeInputAttrs = {
 <style scoped>
 .admin-workspace { display: grid; gap: var(--fsus-space-5); min-width: 0; }
 .admin-sections { display: grid; gap: var(--fsus-space-6); min-width: 0; }
-.admin-sections> :deep(*) { margin-block: 0; }
+.admin-sections > :deep(*) { margin-block: 0; }
 .admin-status-skeleton { display: grid; gap: var(--fsus-space-3); justify-items: stretch; }
 .admin-status-text { margin: 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-body-md-size); }
 .admin-login-surface { display: grid; gap: var(--fsus-space-5); }
-.admin-login-panel { display: grid; gap: var(--fsus-space-4); padding: var(--fsus-space-6); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel); background: var(--fsus-paper); }
 .admin-login-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); align-items: center; }
-.admin-setup-button { margin-inline-start: 0; }
-.admin-bootstrap-form { display: grid; gap: var(--fsus-space-3); padding-block-start: var(--fsus-space-4); border-block-start: 1px solid var(--fsus-color-border-lighter); }
-.admin-bootstrap-form label { color: var(--fsus-color-text-primary); font-size: var(--fsus-typography-body-md-size); font-weight: 500; }
 .admin-session-actions { align-items: center; }
 .admin-handle-dialog-body { display: grid; gap: var(--fsus-space-3); }
 .admin-handle-desc { margin: 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); line-height: 1.55; }

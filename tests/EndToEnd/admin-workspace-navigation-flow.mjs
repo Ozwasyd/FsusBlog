@@ -8,10 +8,10 @@ import * as loc from './role-locators.mjs'
 import { assertEmptySuccess, enableAuthenticator, expect, launchIdentityBrowser } from './site-authentication-fixture.mjs'
 
 const admin = new URL(process.env.FSUSBLOG_TEST_ADMIN_URL ?? 'http://invalid.test')
-const site = new URL(process.env.FSUSBLOG_TEST_SITE_URL ?? 'http://invalid.test')
+const site = new URL(process.env.FSUSBLOG_TEST_SITE_URL ?? admin.origin)
 const ticket = process.env.FSUSBLOG_TEST_ADMIN_TICKET
 assert.equal(admin.hostname, 'localhost')
-assert.equal(site.hostname, '127.0.0.1')
+assert.equal(site.origin, admin.origin)
 assert(/^[0-9a-f]{64}$/.test(ticket ?? ''), 'Supply one unused synthetic administrator bootstrap ticket.')
 const routes = [
   ['/admin/articles', 'Articles'], ['/admin/interaction', 'Interaction'],
@@ -30,30 +30,29 @@ await withBrowserEvidence(browser, evidence, 'admin-workspace-result.json', fail
   const page = await context.newPage()
   page.on('pageerror', error => faults.push(error.message))
   await enableAuthenticator(context, page)
-  for (const [path] of [['/admin'], ['/admin/system'], ...routes]) {
-    assertStatus(await context.request.get(site.origin + path, { maxRedirects: 0 }), 404, `Public origin must refuse ${path}`)
-  }
-  checks.publicOriginRefusesAdministratorPages = true
 
-  async function clickMutation(path, name) {
+  async function clickMutation(path, name, expectEmpty = true) {
     const response = await clickForResponse(page, admin.origin + path, loc.exactButton(page, name), 'POST')
-    await assertEmptySuccess(response, 'Administrator mutation must not be cached.')
+    if (expectEmpty) await assertEmptySuccess(response, 'Administrator mutation must not be cached.')
+    else assertStatus(response, 200)
   }
 
   await page.goto(admin.origin + '/admin/identity')
-  await expect(loc.exactButton(page, 'Log in as administrator')).toBeVisible()
+  await page.waitForURL(url => url.origin === admin.origin && url.pathname === '/login')
+  await expect(loc.exactButton(page, 'Log in with Passkey')).toBeVisible()
   await expect(page.locator('.account-workspace')).toHaveCount(0)
-  await loc.exactButton(page, 'Set up administrator Passkey').click()
-  await loc.exactLabel(page, 'One-time administrator bootstrap key').fill(ticket)
-  await clickMutation(WireRoutes.AdminBootstrapComplete, 'Create administrator Passkey')
-  await expect(loc.exactText(page, 'Administrator Passkey created. Log in with it to continue.')).toBeVisible()
+  await loc.exactButton(page, 'Set up your first Passkey').click()
+  await loc.exactLabel(page, 'One-time setup ticket').fill(ticket)
+  await clickMutation(WireRoutes.PasskeyProvisionComplete, 'Create Passkey')
+  await expect(loc.exactText(page, 'Passkey created. Log in with your Passkey.')).toBeVisible()
   assertStatus(await context.request.get(admin.origin + WireRoutes.AdminSession), 401)
   await expect(page.locator('.account-workspace')).toHaveCount(0)
-  await clickMutation(WireRoutes.AdminPasskeyComplete, 'Log in as administrator')
+  await clickMutation(WireRoutes.PasskeyLoginComplete, 'Log in with Passkey', false)
+  await page.waitForURL(admin.origin + '/admin/identity')
   await expect(page.locator('.account-workspace')).toBeVisible()
   assertStatus(await context.request.get(admin.origin + WireRoutes.AdminSession), 200)
-  assert(!(await context.cookies()).some(cookie => cookie.name === 'fsus-v2-session'))
-  checks.distinctAdministratorSessionRequired = true
+  assertStatus(await context.request.get(admin.origin + WireRoutes.Session), 200)
+  checks.unifiedAdministratorSessionRequired = true
 
   await page.goto(admin.origin + '/admin')
   await page.waitForURL(admin.origin + '/admin/site')

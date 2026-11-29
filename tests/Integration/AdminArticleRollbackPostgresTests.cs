@@ -68,7 +68,7 @@ public sealed partial class AdminArticleRollbackPostgresTests
             where b.principal_id=$1 and b.command_id=$2 and b.reason=$3 and d.source_snapshot_id=1
                and r.copyright_holder='Original holder' and d.responsible_party='Historical claimant'
             """, admin.Id, intent.IdempotencyKey, intent.Reason));
-        await fixture.Exec("update public.admin_principal set enabled=false where id=$1", admin.Id);
+        await fixture.Exec("update public.blog_user set enabled=false where id=$1", admin.Id);
         await Denied(Rejection.Unauthorized, () => Perform(admin, null, intent));
 
         Task<AdminArticleRollbackReceipt> Perform((Guid Id, string Token, byte[] Digest) actor, string? assertion, AdminArticleRollbackIntent command) =>
@@ -184,7 +184,7 @@ public sealed partial class AdminArticleRollbackPostgresTests
               and r.copyright_holder='Original holder' and r.license_type='CC-BY-4.0' and d.responsible_party='Historical claimant'
             """, admin.Id, intent.IdempotencyKey, intent.Reason, result.PrivateReleaseId, result.RightsSnapshotId,
             result.ResponsibilitySnapshotId));
-        await fixture.Exec("update public.admin_principal set enabled=false where id=$1", admin.Id);
+        await fixture.Exec("update public.blog_user set enabled=false where id=$1", admin.Id);
         await Denied(Rejection.Unauthorized, () => Perform(admin, null, intent));
 
         // Restart through Kestrel to exercise the public representations and the owner's private draft.
@@ -330,7 +330,7 @@ public sealed partial class AdminArticleRollbackPostgresTests
     private static (AdminArticleRollbackStore Rollback, AdminArticleArchiveStore Archive) CreateStores(ScratchDatabase fixture)
     {
         var gate = new AdminSessionGate(fixture.DataSource, null);
-        var passkeys = new AdminPasskeyStore(fixture.DataSource, null, new PasskeyConfiguration(new Uri("https://localhost"), "localhost"));
+        var passkeys = new PasskeyStore(fixture.DataSource, new PasskeyConfiguration(new Uri("https://localhost"), "localhost"));
         var stepUp = new AdminStepUpService(gate, passkeys);
         return (new(gate, stepUp), new(gate, stepUp));
     }

@@ -15,7 +15,7 @@ import {
 import { CanvasController, type CanvasFormFields, type CanvasIdentity } from '../authoring/canvasController'
 import CanvasBoard from '../authoring/CanvasBoard.vue'
 import CanvasBundlePanel from '../authoring/CanvasBundlePanel.vue'
-import { credentialEpoch, currentSession, identityEpoch, invalidateSession, refreshSession } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession, identityEpoch, invalidateSession, refreshSession } from '../session'
 import { consumeAuthoringSessionPreload, readInitialCanvasDocuments } from '../workspacePreload'
 
 const route = useRoute(), router = useRouter()

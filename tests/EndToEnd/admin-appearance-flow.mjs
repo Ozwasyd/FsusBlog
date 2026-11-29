@@ -184,7 +184,7 @@ export async function verifyAppearanceActivation({ page, context, adminOrigin, s
   await adminFx.runFixtureCommand(revoke)
   for (const url of [stateUrl, historyUrl, ...(fontDetailUrl ? [fontDetailUrl] : [])]) await probe(url, adminCookieName, cookie.value, 401)
   await check()
-  await loc.exactButton(page, 'Log in as administrator').waitFor()
+  await loc.exactButton(page, 'Log in with Passkey').waitFor()
   await logIn(page)
   for (const url of [stateUrl, catalogUrl, historyUrl, ...(fontDetailUrl ? [fontDetailUrl] : [])]) assertStatus(await context.request.get(url), 200)
   return readCookie(context, stateUrl, adminCookieName)

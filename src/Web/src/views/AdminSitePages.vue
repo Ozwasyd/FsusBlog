@@ -16,7 +16,6 @@ import { isAdminSessionLost, useAdminRequests } from './adminSessionClear'
 const props = defineProps<{ sessionSignal: AbortSignal }>()
 const emit = defineEmits<{ 'session-lost': [error: unknown] }>()
 const nativeMarkdown = Boolean(import.meta.env.FSUS_MARKDOWN_NATIVE)
-const configuredPublicOrigin = document.head.querySelector<HTMLMetaElement>('meta[name="fsus-public-origin"]')?.content ?? ''
 
 const pages = shallowRef<Awaited<ReturnType<typeof readAdminSitePages>>>()
 const selected = shallowRef<Awaited<ReturnType<typeof readAdminSitePage>>>()
@@ -29,7 +28,7 @@ const error = ref<MessageKey | ''>('')
 
 const sectionDescription = computed(() =>
   pages.value ? t(pages.value.editor ? 'admin.sitePages.editorDesc' : 'admin.sitePages.readOnlyDesc') : '')
-const publicHref = (slug: SitePageSlug) => `${configuredPublicOrigin.replace(/\/+$/, '')}/${slug}`
+const publicHref = (slug: SitePageSlug) => `/${slug}`
 const pageTitle = (slug: SitePageSlug) => t(`policy.${slug}` as MessageKey)
 
 function clear() {

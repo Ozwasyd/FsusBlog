@@ -9,8 +9,8 @@ public sealed class SitePagesOnlinePostgresTests
         var settings = new Dictionary<string, string>
         {
             [PublicSiteConfiguration.OriginKey] = origin,
-            ["FSUSBLOG_ADMIN_ORIGIN"] = ServerProcess.DefaultAdminOrigin,
-            ["FSUSBLOG_ADMIN_RP_ID"] = ServerProcess.DefaultAdminHost,
+            ["FSUSBLOG_PASSKEY_ORIGIN"] = ServerProcess.DefaultAdminOrigin,
+            ["FSUSBLOG_PASSKEY_RP_ID"] = ServerProcess.DefaultAdminHost,
             ["FSUSBLOG_SITE_PAGES"] = "",
         };
         var aboutPage = WireRoutes.AdminSitePage.Replace("{slug}", "about");

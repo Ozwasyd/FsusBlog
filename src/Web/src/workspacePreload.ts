@@ -6,20 +6,9 @@ import type { listMedia } from '../../Contracts/private-media'
 import { readerRegistrationAvailable } from '../../Contracts/reader-registration'
 import { siteRecoveryAvailable } from '../../Contracts/recovery-key'
 import { siteRefreshAvailable } from '../../Contracts/site-refresh'
-import {
-  currentSession as currentAuthorSession,
-  hasAdminSessionHint,
-  markAdminSessionHint,
-  refreshSession as refreshAuthorSession,
-} from './authorSession'
-import {
-  currentSession as currentReaderSession,
-  refreshSession as refreshReaderSession,
-} from './session'
-import { publicOriginBase } from './siteBrand'
+import { currentAuthorSession, currentSession, refreshSession } from './session'
 
 export type InitialLoginState = Readonly<{
-  adminActive: boolean
   hasPasskeys: boolean
   canRegister: boolean
   hasPersistentPasskeys: boolean
@@ -27,7 +16,7 @@ export type InitialLoginState = Readonly<{
 }>
 
 export type InitialRegisterState = Readonly<{ available: boolean }>
-export type InitialAdminEntry = Readonly<{ authority: AdminAuthority; unifiedLogin: boolean }>
+export type InitialAdminEntry = Readonly<{ authority: AdminAuthority }>
 export type WorkspacePreloadOutcome = Readonly<{ redirect?: RouteLocationRaw }>
 export type InitialPrivateMediaPage = Awaited<ReturnType<typeof listMedia>>
 
@@ -43,8 +32,6 @@ type PreloadSlot = {
 let preloaded: PreloadSlot = {}
 const authoringRoutes = new Set<unknown>(['write', 'article-workspace', 'edit', 'canvas', 'canvas-document', 'private-media'])
 const isUserRoute = (route: Pick<RouteLocationNormalized, 'path'>) => route.path === '/user' || route.path.startsWith('/user/')
-const isAdminPath = (route: Pick<RouteLocationNormalized, 'path' | 'meta'>) =>
-  route.meta.adminSection !== undefined || route.path === '/admin' || route.path.startsWith('/admin/')
 
 export function clearWorkspacePreload(): void { preloaded = {} }
 
@@ -56,13 +43,11 @@ export async function preloadWorkspaceRoute(
   clearWorkspacePreload()
   try {
     if (to.name === 'login') {
-      const [adminAuthority, hasPasskeys] = await Promise.all([
-        readAdminAuthority(signal).catch(() => null),
+      const [, hasPasskeys] = await Promise.all([
+        currentSession.value ? Promise.resolve() : refreshSession(signal).catch(() => {}),
         passkeyAvailable(signal).catch(() => false),
       ])
       if (signal.aborted) return {}
-      const adminActive = adminAuthority?.status === 'active'
-      if (adminAuthority) markAdminSessionHint(adminActive)
       let canRegister = false, hasPersistentPasskeys = false, recoveryAvailable = false
       if (hasPasskeys) {
         ;[canRegister, hasPersistentPasskeys, recoveryAvailable] = await Promise.all([
@@ -72,7 +57,7 @@ export async function preloadWorkspaceRoute(
         ])
         if (signal.aborted) return {}
       }
-      preloaded.login = { adminActive, hasPasskeys, canRegister, hasPersistentPasskeys, recoveryAvailable }
+      preloaded.login = { hasPasskeys, canRegister, hasPersistentPasskeys, recoveryAvailable }
       return {}
     }
 
@@ -83,22 +68,19 @@ export async function preloadWorkspaceRoute(
     }
 
     if (to.meta.adminSection !== undefined && from.meta.adminSection === undefined) {
-      const splitAdminHost = Boolean(publicOriginBase())
-      const [authority, canUseUnifiedLogin] = await Promise.all([
-        readAdminAuthority(signal),
-        splitAdminHost ? Promise.resolve(false) : passkeyAvailable(signal).catch(() => false),
-      ])
+      await refreshSession(signal).catch(() => {})
       if (signal.aborted) return {}
-      if (authority.status === 'signed-out' && !splitAdminHost && canUseUnifiedLogin) {
-        markAdminSessionHint(false)
+      const authority = await readAdminAuthority(signal)
+      if (signal.aborted) return {}
+      if (authority.status === 'signed-out') {
         return { redirect: { name: 'login', query: { redirect: to.fullPath }, replace: true } }
       }
-      preloaded.admin = { authority, unifiedLogin: canUseUnifiedLogin }
+      preloaded.admin = { authority }
       return {}
     }
 
     if (authoringRoutes.has(to.name)) {
-      await refreshAuthorSession(signal)
+      await refreshSession(signal)
       if (signal.aborted) return {}
       preloaded.authoringReady = true
       if (currentAuthorSession.value?.canAuthor) {
@@ -116,12 +98,8 @@ export async function preloadWorkspaceRoute(
     }
 
     if (isUserRoute(to)) {
-      if (!currentReaderSession.value) await refreshReaderSession(signal).catch(() => {})
+      if (!currentSession.value) await refreshSession(signal).catch(() => {})
       return {}
-    }
-
-    if (isAdminPath(from) && hasAdminSessionHint() && !currentAuthorSession.value) {
-      await refreshAuthorSession(signal).catch(() => {})
     }
   } catch {
     // Each view owns retry, empty, and error states after takeover.

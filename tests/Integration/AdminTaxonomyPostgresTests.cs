@@ -29,7 +29,7 @@ public sealed class AdminTaxonomyPostgresTests
 
         await using var server = await ServerProcess.Start(fixture.ConnectionString, ct, new Dictionary<string, string>
         {
-            ["FSUSBLOG_ADMIN_ORIGIN"] = "http://localhost", ["FSUSBLOG_ADMIN_RP_ID"] = "localhost"
+            ["FSUSBLOG_PASSKEY_ORIGIN"] = "http://localhost", ["FSUSBLOG_PASSKEY_RP_ID"] = "localhost"
         });
         var categoryDependencies = WireRoutes.AdminCategories + "?dependency=";
         var tagDependencies = WireRoutes.AdminTags + "?dependency=";
@@ -68,7 +68,7 @@ public sealed class AdminTaxonomyPostgresTests
         var direct = new AdminTaxonomyStore(new AdminSessionGate(fixture.DataSource, null));
         await fixture.Exec("insert into public.blog_outbox(article_id,revision,kind) values($1,$2,'publish')", published.Id, published.Revision);
         await Assert.ThrowsAsync<PublicUnavailableException>(() => direct.Taxonomy(adminToken, false, QueryCollection.Empty, publications, ct));
-        await fixture.Exec("update public.admin_principal set generation=generation+1 where id=$1", admin);
+        await fixture.Exec("update public.blog_user set generation=generation+1 where id=$1", admin);
         await Get(WireRoutes.AdminTags, Unauthorized, adminToken);
         await Get(tagDependencies + "3", Unauthorized, adminToken);
 

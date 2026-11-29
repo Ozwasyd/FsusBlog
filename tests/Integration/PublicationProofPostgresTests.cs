@@ -17,7 +17,6 @@ public sealed class PublicationProofPostgresTests
             var aPath = PublicationFixture.PrivateKey(scratch, "a.pkcs8", previous);
             var bPath = PublicationFixture.PrivateKey(scratch, "b.pkcs8", next);
             var settings = PublicationFixture.NativeSettings(Origin, "a", aPath);
-            settings["FSUSBLOG_ADMIN_ORIGIN"] = "https://admin-proof.example.test";
             var mediaAvailable = OperatingSystem.IsMacOS() || OperatingSystem.IsLinux();
             if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
                 foreach (var (key, value) in MediaFixture.PublicSettings(
@@ -118,8 +117,8 @@ public sealed class PublicationProofPostgresTests
             {
                 var authoring = SiteAedsFixture.IsAuthoringRoute(url);
                 using var request = SiteAedsFixture.Request(method, url, body, null, mutation.HasValue ? handle : null);
-                if (authoring && body is not null) request.Headers.Add("Cookie", $"__Host-FsusAdminSession={session}");
-                PublicationFixture.Forward(request, authoring ? "admin-proof.example.test" : host);
+                if (authoring && body is not null) request.Headers.Add("Cookie", $"{ServerHttp.HttpsSessionCookie}={session}");
+                PublicationFixture.Forward(request, host);
                 if (mutation is { } key) request.Headers.Add(WireHeaders.ClientMutationId, key.ToString("D"));
                 var response = await server.Client.SendAsync(request, ct);
                 if (url.StartsWith("/integrity/v2", StringComparison.Ordinal)) Assert.True(response.Headers.CacheControl?.NoStore);
@@ -129,8 +128,8 @@ public sealed class PublicationProofPostgresTests
             async Task<(Draft Published, string Digest)> PublishCover(ServerProcess server, Draft draft)
             {
                 using var upload = SiteAedsFixture.Request(HttpMethod.Post, WireRoutes.PrivateMediaUpload + "?name=signed-cover.png", frame: null, null, handle);
-                upload.Headers.Add("Cookie", $"__Host-FsusAdminSession={session}");
-                PublicationFixture.Forward(upload, "admin-proof.example.test");
+                upload.Headers.Add("Cookie", $"{ServerHttp.HttpsSessionCookie}={session}");
+                PublicationFixture.Forward(upload, "proof.example.test");
                 upload.Headers.Add(WireHeaders.ClientMutationId, Guid.NewGuid().ToString("D"));
                 upload.Content = new ByteArrayContent(MediaFixture.SolidImage(SKEncodedImageFormat.Png, SKColors.SteelBlue));
                 upload.Content.Headers.ContentType = new("image/png");

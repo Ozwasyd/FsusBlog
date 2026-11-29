@@ -33,7 +33,7 @@ public sealed class PasskeyPostgresTests
     }
 
     [PostgresFact]
-    public async Task UnifiedPasskeyLoginRoutesReaderAndAdminToDistinctSessions()
+    public async Task UnifiedPasskeyLoginIssuesUnifiedHttpsCookieWithRoleBasedCapabilities()
     {
         if (OperatingSystem.IsWindows()) return;
         await using var fixture = await ScratchDatabase.CreateTimed(out var ct);
@@ -50,70 +50,74 @@ public sealed class PasskeyPostgresTests
         var readerUserId = Guid.NewGuid();
         var adminPrincipalId = Guid.NewGuid();
 
-        await fixture.SiteAccountAsync(readerUserId, "unified-reader");
-        await fixture.Exec("insert into public.passkey_subject(user_id,user_handle) values($1,$2)", readerUserId, readerHandle);
+        await fixture.Exec("""
+            insert into public.blog_user(id,name,role,enabled,generation,generation_changed_at)
+            values($1,'unified-reader','user',true,1,clock_timestamp()-interval '1 minute'),
+                  ($2,'unified-admin','admin',true,1,clock_timestamp()-interval '1 minute')
+            """, readerUserId, adminPrincipalId);
+        await fixture.Exec("""
+            insert into public.passkey_subject(user_id,user_handle) values($1,$2),($3,$4)
+            """, readerUserId, readerHandle, adminPrincipalId, adminHandle);
         await fixture.Exec("""
             insert into public.passkey_credential(credential_id,user_id,public_key,sign_count,backup_eligible,backed_up)
-            values($1,$2,$3,0,false,false)
-            """, readerCredId, readerUserId, EncodeCoseEs256PublicKey(readerKey));
-        await fixture.Exec("""
-            insert into public.admin_principal(id,handle,user_handle,enabled,generation,generation_changed_at)
-            values($1,'unified-admin',$2,true,1,clock_timestamp()-interval '1 minute')
-            """, adminPrincipalId, adminHandle);
-        await fixture.Exec("""
-            insert into public.admin_passkey_credential(credential_id,principal_id,public_key,sign_count,backup_eligible,backed_up)
-            values($1,$2,$3,0,false,false)
-            """, adminCredId, adminPrincipalId, EncodeCoseEs256PublicKey(adminKey));
+            values($1,$2,$3,0,false,false),($4,$5,$6,0,false,false)
+            """, readerCredId, readerUserId, EncodeCoseEs256PublicKey(readerKey),
+            adminCredId, adminPrincipalId, EncodeCoseEs256PublicKey(adminKey));
 
         static void AttachHttps(HttpRequestMessage request) => SiteAedsFixture.ForwardHttps(request, host, clientIp);
 
         await using (var server = await SiteAedsFixture.StartForwardedSite(fixture, origin, clientIp, ct))
         {
-            // 1. Reader Passkey on unified /api/binary/auth/passkey/login/complete issues ONLY reader cookie & "anonymous_account"
+            // 1. Reader Passkey on unified /api/binary/auth/passkey/login/complete issues __Host-FsusSession & "anonymous_account"
             var readerBegin = await BeginLogin(server);
             var readerComplete = await CompleteLogin(server, BuildLoginAssertionFrame(
                 readerBegin.Token, readerBegin.Challenge, host, origin, readerCredId, readerHandle, readerKey, signCount: 1, rememberMe: false));
             Assert.Equal(HttpStatusCode.OK, readerComplete.Status);
             Assert.Equal("anonymous_account", ReadAuthLoginRole(readerComplete.Body));
-            var readerCookie = Assert.Single(readerComplete.Cookies, c => c.StartsWith("fsus-v2-session=", StringComparison.Ordinal));
-            Assert.DoesNotContain(readerComplete.Cookies, c => c.StartsWith("__Host-FsusAdminSession=", StringComparison.Ordinal));
+            var readerCookie = Assert.Single(readerComplete.Cookies, c => c.StartsWith($"{ServerHttp.HttpsSessionCookie}=", StringComparison.Ordinal));
             Assert.Equal(HttpStatusCode.OK, await Probe(server, WireRoutes.Session, readerCookie));
             Assert.Equal(HttpStatusCode.Unauthorized, await Probe(server, WireRoutes.AdminSession, readerCookie));
             Assert.Equal(HttpStatusCode.Unauthorized, await Probe(server, WireRoutes.AuthoringSession, readerCookie));
 
-            // 2. Admin Passkey on the EXACT SAME unified endpoint issues ONLY admin cookie & "administrator" (and ignores RememberMe)
+            // 2. Admin Passkey on the EXACT SAME unified endpoint issues __Host-FsusSession + optional refresh + "administrator"
+            //    and grants access to BOTH unified site endpoints AND admin/authoring endpoints.
             var adminBegin = await BeginLogin(server);
             var adminComplete = await CompleteLogin(server, BuildLoginAssertionFrame(
                 adminBegin.Token, adminBegin.Challenge, host, origin, adminCredId, adminHandle, adminKey, signCount: 1, rememberMe: true));
             Assert.Equal(HttpStatusCode.OK, adminComplete.Status);
             Assert.Equal("administrator", ReadAuthLoginRole(adminComplete.Body));
-            var adminCookie = Assert.Single(adminComplete.Cookies, c => c.StartsWith("__Host-FsusAdminSession=", StringComparison.Ordinal));
-            Assert.DoesNotContain(adminComplete.Cookies, c => c.StartsWith("fsus-v2-session=", StringComparison.Ordinal));
-            Assert.DoesNotContain(adminComplete.Cookies, c => c.StartsWith("__Secure-FsusSiteRefresh=", StringComparison.Ordinal));
+            var adminCookie = Assert.Single(adminComplete.Cookies, c => c.StartsWith($"{ServerHttp.HttpsSessionCookie}=", StringComparison.Ordinal));
+            Assert.Contains(adminComplete.Cookies, c => c.StartsWith("__Secure-FsusSiteRefresh=", StringComparison.Ordinal));
+            Assert.Equal(HttpStatusCode.OK, await Probe(server, WireRoutes.Session, adminCookie));
             Assert.Equal(HttpStatusCode.OK, await Probe(server, WireRoutes.AdminSession, adminCookie));
             Assert.Equal(HttpStatusCode.OK, await Probe(server, WireRoutes.AuthoringSession, adminCookie));
-            Assert.Equal(HttpStatusCode.Unauthorized, await Probe(server, WireRoutes.Session, adminCookie));
 
-            // 3. Challenge started before admin generation_changed_at is rejected fail-closed
+            // 3. Challenge started before account generation_changed_at is rejected fail-closed
             var staleBegin = await BeginLogin(server);
             await fixture.Exec(
-                "update public.admin_principal set generation=generation+1,generation_changed_at=clock_timestamp()+interval '1 minute' where id=$1",
+                "update public.blog_user set generation=generation+1,generation_changed_at=clock_timestamp()+interval '1 minute' where id=$1",
                 adminPrincipalId);
             var staleComplete = await CompleteLogin(server, BuildLoginAssertionFrame(
                 staleBegin.Token, staleBegin.Challenge, host, origin, adminCredId, adminHandle, adminKey, signCount: 2, rememberMe: false));
             Assert.Equal(HttpStatusCode.Unauthorized, staleComplete.Status);
             await fixture.Exec(
-                "update public.admin_principal set generation_changed_at=clock_timestamp()-interval '1 minute' where id=$1",
+                "update public.blog_user set generation_changed_at=clock_timestamp()-interval '1 minute' where id=$1",
                 adminPrincipalId);
         }
 
-        // 4. When FSUSBLOG_ADMIN_ORIGIN="" disables admin, admin Passkey fails closed (401) on unified login
-        await using (var publicOnly = await SiteAedsFixture.StartForwardedSite(fixture, origin, clientIp, ct, ("FSUSBLOG_ADMIN_ORIGIN", "")))
+        // 4. When FSUSBLOG_ADMIN_ENABLED=false disables admin, admin still logs in as normal site session
+        //    ("anonymous_account") while all admin/authoring routes remain fail-closed (404).
+        await using (var publicOnly = await SiteAedsFixture.StartForwardedSite(fixture, origin, clientIp, ct, (SiteCapabilities.AdminEnabledSetting, "false")))
         {
             var disabledBegin = await BeginLogin(publicOnly);
             var disabledComplete = await CompleteLogin(publicOnly, BuildLoginAssertionFrame(
                 disabledBegin.Token, disabledBegin.Challenge, host, origin, adminCredId, adminHandle, adminKey, signCount: 3, rememberMe: false));
-            Assert.Equal(HttpStatusCode.Unauthorized, disabledComplete.Status);
+            Assert.Equal(HttpStatusCode.OK, disabledComplete.Status);
+            Assert.Equal("anonymous_account", ReadAuthLoginRole(disabledComplete.Body));
+            var disabledCookie = Assert.Single(disabledComplete.Cookies, c => c.StartsWith($"{ServerHttp.HttpsSessionCookie}=", StringComparison.Ordinal));
+            Assert.Equal(HttpStatusCode.OK, await Probe(publicOnly, WireRoutes.Session, disabledCookie));
+            Assert.Equal(HttpStatusCode.NotFound, await Probe(publicOnly, WireRoutes.AdminSession, disabledCookie));
+            Assert.Equal(HttpStatusCode.NotFound, await Probe(publicOnly, WireRoutes.AuthoringSession, disabledCookie));
         }
 
         async Task<(string Token, byte[] Challenge)> BeginLogin(ServerProcess server)

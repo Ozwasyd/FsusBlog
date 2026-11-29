@@ -8,6 +8,7 @@ namespace FsusBlog.V2.Server.Operations;
 internal sealed class SiteCapabilities
 {
     internal const string DataDirSetting = "FSUSBLOG_DATA_DIR";
+    internal const string AdminEnabledSetting = "FSUSBLOG_ADMIN_ENABLED";
     internal const string PublicCommentsSetting = "FSUSBLOG_PUBLIC_COMMENT_SUBMISSIONS";
     internal const string ReaderRegistrationSetting = "FSUSBLOG_READER_REGISTRATION";
     internal const string PublicSearchModeSetting = "FSUSBLOG_PUBLIC_SEARCH_MODE";
@@ -18,7 +19,7 @@ internal sealed class SiteCapabilities
     internal bool TrustLoopbackProxy { get; }
     internal PublicSiteConfiguration PublicSite { get; }
     internal PasskeyConfiguration? SitePasskey { get; }
-    internal PasskeyConfiguration? AdminIdentity { get; }
+    internal bool AdminEnabled { get; }
     internal RecoveryKeySecret? RecoveryKey { get; }
     internal SubscriptionIdentity? Subscription { get; }
     internal PdfDocumentExport? PdfExport { get; }
@@ -67,14 +68,12 @@ internal sealed class SiteCapabilities
         bool trustLoopbackProxy,
         PublicSiteConfiguration publicSite,
         PasskeyConfiguration? sitePasskey,
-        PasskeyConfiguration? adminIdentity,
         RecoveryKeySecret? recoveryKey,
         SubscriptionIdentity? subscription)
     {
         TrustLoopbackProxy = trustLoopbackProxy;
         PublicSite = publicSite;
         SitePasskey = sitePasskey;
-        AdminIdentity = adminIdentity;
         RecoveryKey = recoveryKey;
         Subscription = subscription;
 
@@ -129,9 +128,14 @@ internal sealed class SiteCapabilities
         if (subscription is not null && publicSite.Origin is null)
             throw new InvalidOperationException("Subscription preferences require an explicit public HTTPS origin.");
 
-        var hasAdmin = adminIdentity is not null;
-        var httpsAdmin = adminIdentity?.Origin.Scheme == Uri.UriSchemeHttps;
-        var loopbackAdmin = adminIdentity is { Origin: { Scheme: "http", IsLoopback: true } };
+        var requestedAdmin = ReadOptionalBool(configuration, AdminEnabledSetting);
+        AdminEnabled = requestedAdmin ?? (sitePasskey is not null);
+        if (AdminEnabled && sitePasskey is null)
+            throw new InvalidOperationException("Administration requires a canonical site Passkey origin.");
+
+        var hasAdmin = AdminEnabled;
+        var httpsAdmin = hasAdmin && sitePasskey?.Origin.Scheme == Uri.UriSchemeHttps;
+        var loopbackAdmin = hasAdmin && sitePasskey is { Origin: { Scheme: "http", IsLoopback: true } };
         SiteTrafficReadable = requestedTraffic != false && (SiteTraffic || loopbackAdmin);
 
         AdminInboxReplies = hasAdmin && Enabled(AdminInboxEndpoints.ReplySetting);
@@ -143,27 +147,27 @@ internal sealed class SiteCapabilities
         AdminCommentBatch = hasAdmin && Enabled(AdminModerationBatchEndpoints.Setting);
 
         AdminArticleRollback = ResolveRequired(ReadOptionalBool(configuration, AdminArticleRollbackEndpoints.Setting), hasAdmin,
-            "Published article rollback requires an administrator origin.");
+            "Published article rollback requires administration to be enabled.");
 
         AdminTagMetadata = ResolveRequired(ReadOptionalBool(configuration, AdminTagMetadataEndpoints.Setting), hasAdmin,
-            "Tag metadata editing requires an administrator origin.");
+            "Tag metadata editing requires administration to be enabled.");
 
         AdminCategoryMetadata = ResolveRequired(ReadOptionalBool(configuration, AdminTagMetadataEndpoints.CategorySetting), hasAdmin,
-            "Category metadata editing requires an administrator origin.");
+            "Category metadata editing requires administration to be enabled.");
 
         var siteAndAdminReady = (httpsAdmin && publicSite.Origin is not null) || loopbackAdmin;
         SitePageEditor = ResolveRequired(ReadOptionalBool(configuration, SitePages.EditorSetting), siteAndAdminReady,
-            "The site page editor requires HTTPS administrator and public origins or a loopback administrator origin.");
+            "The site page editor requires an enabled HTTPS public origin or loopback Passkey origin.");
 
         var requestedSiteConfigEditor = ReadOptionalBool(configuration, PublicSiteConfiguration.EditorSetting);
         SiteConfigEditor = ResolveRequired(requestedSiteConfigEditor, siteAndAdminReady,
-            "The site configuration editor requires HTTPS administrator and public origins or a loopback administrator origin.");
+            "The site configuration editor requires an enabled HTTPS public origin or loopback Passkey origin.");
         SiteConfigOverrideActive = requestedSiteConfigEditor ?? true;
 
         OnlineAppearance = ReadOptionalBool(configuration, AppearanceAssets.OnlineSetting) ??
             (AppearanceRoot is not null && siteAndAdminReady);
         if (OnlineAppearance && !siteAndAdminReady)
-            throw new InvalidOperationException("Online appearance requires HTTPS administrator and public origins or a loopback administrator origin.");
+            throw new InvalidOperationException("Online appearance requires an enabled HTTPS public origin or loopback Passkey origin.");
         if (OnlineAppearance && string.IsNullOrWhiteSpace(AppearanceRoot))
             throw new InvalidOperationException("Online appearance requires a signed deployment registry.");
 
@@ -185,10 +189,9 @@ internal sealed class SiteCapabilities
         var trustLoopbackProxy = LoopbackProxy.ReadConfiguration(configuration);
         var publicSite = PublicSiteConfiguration.Read(configuration);
         var sitePasskey = PasskeyConfiguration.Read(configuration, publicSite.Origin);
-        var adminIdentity = AdminIdentityEndpoints.ReadConfiguration(configuration, publicSite.Origin);
         var recoveryKey = RecoveryKeySecret.Read(configuration);
         var subscription = SubscriptionIdentity.Read(configuration[SubscriptionIdentity.KeySetting]);
-        return new(configuration, webDist, trustLoopbackProxy, publicSite, sitePasskey, adminIdentity, recoveryKey, subscription);
+        return new(configuration, webDist, trustLoopbackProxy, publicSite, sitePasskey, recoveryKey, subscription);
     }
 
     internal static bool? ReadOptionalBool(IConfiguration configuration, string key)

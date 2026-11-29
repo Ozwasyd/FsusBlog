@@ -89,27 +89,9 @@ public sealed class PageShellAssemblyTests
             ["public-initial", "site-auth-header", "fsus-public-origin"]);
 
         // 5. Admin & authoring shell (/admin*, /admin/articles/write, /admin/canvas, /admin/assets)
-        AssertMarkers(Encoding.UTF8.GetString(pages.AdminPage(site.Origin)),
-            [noIndex, "<meta name=\"fsus-public-origin\" content=\"https://blog.example.test\">",
-             "<meta name=\"fsus-site-title\" content=\"Fsu &lt;Blog&gt; &amp; Notes\">", DocumentExportEndpoints.Marker, "<div id=\"app\"></div>"],
-            ["/site-appearance/", "public-initial", "site-auth-header", "rel=\"canonical\"", DistributionSnapshot.RssPath, "name=\"author\""]);
-
-        // Admin shell without configured public origin omits fsus-public-origin cleanly
-        AssertMarkers(Encoding.UTF8.GetString(pages.AdminPage(null)),
-            [noIndex], ["fsus-public-origin", "/site-appearance/"]);
-    }
-
-    [Fact]
-    public void AdminPageHtmlEncodesPublicOriginAndRejectsNullBytes()
-    {
-        var pages = WebPages.Create(BaselineTemplate, new PageShellCapabilities());
-        var encoded = Encoding.UTF8.GetString(pages.AdminPage("https://blog.example.test/\"<>&'"));
-        Assert.Contains(
-            "<meta name=\"fsus-public-origin\" content=\"https://blog.example.test/&quot;&lt;&gt;&amp;&#x27;\">",
-            encoded, StringComparison.Ordinal);
-        Assert.Equal(1, CountOccurrences(encoded, "fsus-public-origin"));
-
-        Assert.Throws<InvalidOperationException>(() => pages.AdminPage("https://blog.example.test\0evil"));
+        AssertMarkers(Encoding.UTF8.GetString(pages.AdminPage()),
+            [noIndex, "<meta name=\"fsus-site-title\" content=\"Fsu &lt;Blog&gt; &amp; Notes\">", DocumentExportEndpoints.Marker, "<div id=\"app\"></div>"],
+            ["fsus-public-origin", "/site-appearance/", "public-initial", "site-auth-header", "rel=\"canonical\"", DistributionSnapshot.RssPath, "name=\"author\""]);
     }
 
     [Fact]
@@ -120,9 +102,9 @@ public sealed class PageShellAssemblyTests
 
         // Repeated renders on the same WebPages instance must remain pure and produce identical output
         var pages = WebPages.Create(BaselineTemplate, new PageShellCapabilities(DocumentExportTasks: true), site, appearance);
-        var first = Encoding.UTF8.GetString(pages.AdminPage("https://blog.example.test"));
-        Assert.Equal(first, Encoding.UTF8.GetString(pages.AdminPage("https://blog.example.test")));
-        AssertOnce(first, "fsus-public-origin", "name=\"robots\"", "fsus-site-title", DocumentExportEndpoints.Marker);
+        var first = Encoding.UTF8.GetString(pages.AdminPage());
+        Assert.Equal(first, Encoding.UTF8.GetString(pages.AdminPage()));
+        AssertOnce(first, "name=\"robots\"", "fsus-site-title", DocumentExportEndpoints.Marker);
 
         // Direct WebPages construction with pre-existing head meta/stylesheet still must not duplicate tags
         var prePopulated = "<!doctype html><html lang=\"en\"><head>" +
@@ -130,14 +112,13 @@ public sealed class PageShellAssemblyTests
             "<meta name=\"robots\" content=\"noindex, follow\">" +
             "<meta name=\"fsus-locale\" content=\"en\">" +
             "<meta name=\"fsus-site-title\" content=\"Existing\">" +
-            "<meta name=\"fsus-public-origin\" content=\"https://existing.test\">" +
             "</head><body><!--fsus-public-content--></body></html>";
         var direct = new WebPages(prePopulated, site, appearance);
         var directPublic = Encoding.UTF8.GetString(direct.PublicPage("hello", noIndex: true, locale: "en"));
         AssertOnce(directPublic, "/site-appearance/current.css", "name=\"robots\"", "name=\"fsus-locale\"", "name=\"fsus-site-title\"");
 
-        var directAdmin = Encoding.UTF8.GetString(direct.AdminPage("https://other.test"));
-        AssertOnce(directAdmin, "name=\"fsus-public-origin\"", "name=\"robots\"");
+        var directAdmin = Encoding.UTF8.GetString(direct.AdminPage());
+        AssertOnce(directAdmin, "name=\"robots\"");
 
         // Content containing </head> or slot marker must not inject head metadata inside body
         var trickyContent = "<pre></head><!--fsus-public-content--></pre>";
@@ -155,7 +136,6 @@ public sealed class PageShellAssemblyTests
     [InlineData("<html><head></head><head></HEAD><body><!--fsus-public-content--></body></html>", "duplicate closing head tags")]
     [InlineData("<html><body><!--fsus-public-content--></body></head></html>", "invalid head/content slot order")]
     [InlineData("<html><head><meta name=\"fsus-pdf-export\" content=\"1\"></head><body><!--fsus-public-content--></body></html>", "must not pre-define server marker")]
-    [InlineData("<html><head><meta name='fsus-public-origin' content='https://evil.test'></head><body><!--fsus-public-content--></body></html>", "must not pre-define server marker")]
     [InlineData("<html><head><meta name = fsus-locale content=en></head><body><!--fsus-public-content--></body></html>", "must not pre-define server marker")]
     [InlineData("<html><head><link rel=\"stylesheet\" href=\"/site-appearance/current.css\"></head><body><!--fsus-public-content--></body></html>", "must not pre-define site appearance")]
     public void PrepareTemplateFailsClosedOnMalformedOrTamperedShellInputs(string rawHtml, string expectedReason)

@@ -10,9 +10,10 @@ import type { PublicCommentEligibility } from '../../../Contracts/wire.generated
 import { currentSession, identityEpoch } from '../session'
 
 const props = defineProps<{ articleId: number; publication: bigint; writeEnabled?: boolean; reply?: { id: string; name: string } }>()
-const emit = defineEmits<{ availability: [value: boolean]; cancel: [] }>()
+const emit = defineEmits<{ availability: [value: boolean]; cancel: []; published: [isReply: boolean] }>()
 const route = useRoute()
-const eligibility = shallowRef<PublicCommentEligibility & { canReply: boolean }>()
+const eligibility = shallowRef<PublicCommentEligibility & { canReply: boolean; powExempt: boolean }>()
+const directPublish = computed(() => Boolean(eligibility.value?.powExempt))
 const body = ref('')
 const confirm = ref(false)
 const pending = ref(false)
@@ -88,14 +89,19 @@ async function send() {
   const epoch = identityEpoch.value
   try {
     const receipt = await submitPublicComment(props.articleId, props.publication, eligibility.value.displayName,
-      candidate.value.body, candidate.value.id, controller.signal, reply)
+      candidate.value.body, candidate.value.id, controller.signal, reply, eligibility.value.powExempt)
     if (controller.signal.aborted || identityEpoch.value !== epoch) return
     candidate.value = undefined
     body.value = ''
     confirm.value = false
-    result.value = receipt.moderationStatus === 0
-      ? target ? 'comment.replySubmitted' : 'comment.submitted'
-      : 'comment.confirmed'
+    if (receipt.moderationStatus === 1) {
+      result.value = ''
+      emit('published', Boolean(target))
+    } else {
+      result.value = receipt.moderationStatus === 0
+        ? target ? 'comment.replySubmitted' : 'comment.submitted'
+        : 'comment.confirmed'
+    }
   } catch (error) {
     if (!controller.signal.aborted && identityEpoch.value === epoch) {
       problem.value = error instanceof ApiError && (error.status === 401 || error.status === 403)
@@ -118,10 +124,12 @@ async function send() {
       <FsusInput :model-value="body" @update:model-value="value => body = String(value)" type="textarea" v-bind="{ rows: 4, maxlength: 1000 }" :disabled="pending" />
     </FsusFormItem>
     <FsusCheckbox :model-value="confirm" :disabled="pending" @update:model-value="value => confirm = value === true">
-      {{ t('comment.publishAs', { name: eligibility.displayName }) }}
+      {{ t(directPublish ? 'comment.publishDirectlyAs' : 'comment.publishAs', { name: eligibility.displayName }) }}
     </FsusCheckbox>
     <div class="public-comment-composer-actions">
-      <FsusButton class="public-comment-btn" variant="primary" native-type="submit" :disabled="!ready" :loading="pending">{{ t('comment.submit') }}</FsusButton>
+      <FsusButton class="public-comment-btn" variant="primary" native-type="submit" :disabled="!ready" :loading="pending">
+        {{ directPublish ? t(reply ? 'comment.publishReplyDirect' : 'comment.publishDirect') : t('comment.submit') }}
+      </FsusButton>
       <FsusButton v-if="reply" class="public-comment-btn" native-type="button" @click="emit('cancel')">{{ t('comment.cancelReply') }}</FsusButton>
     </div>
     <p v-if="pending" class="public-comment-status" role="status">{{ t('comment.submitting') }}</p>

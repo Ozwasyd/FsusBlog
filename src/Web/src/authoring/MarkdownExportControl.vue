@@ -4,7 +4,7 @@ import { onScopeDispose, ref, watch } from 'vue'
 import { FsusButton } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { exportArticleRevision, type ArticleExportFormat } from '../../../Contracts/markdown-export'
-import { credentialEpoch, currentSession, identityEpoch, recheckCredential } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession, identityEpoch, recheckCredential } from '../session'
 import { downloadExport, exportFormatLabels } from './articleExport'
 
 const props = withDefaults(defineProps<{

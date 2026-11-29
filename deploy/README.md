@@ -5,15 +5,15 @@ FsusBlog v2 默认采用**统一单域名架构**：公开站点（`/`、`/archi
 安全边界由多层纵深防御共同保障，无需维护第二套管理域名与证书：
 
 - **严格 CSP 与 XSS 清洗**：服务端在所有响应上统一输出 `Content-Security-Policy`（`default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`，公开内容经安全 Markdown 渲染器输出，禁止原始 HTML 与不安全 URL 协议。
-- **统一登录与按身份分流**：普通用户与管理员共用 `/login` Passkey 登录入口（支持一次性票据与管理员引导密钥），服务端按 Passkey 归属表自动签发各自隔离的会话 Cookie，登录成功后分别跳转到普通用户后台（`/user/identity/mfa`）与管理后台（`/admin/site`）。
-- **身份与凭据隔离**：普通读者（`blog_user` / `passkey_credential` / `fsus-v2-session`）与管理员（`admin_principal` / `admin_passkey_credential` / `__Host-FsusAdminSession`）在数据库表、Passkey 凭据表、会话 Cookie 与会话接口（`/api/v2/identity/session.aeds` vs `/api/v2/admin/identity/session.aeds` & `/api/v2/authoring/session.aeds`）上完全隔离。
+- **统一登录与单会话账户系统**：普通用户与管理员共用统一账户表（`blog_user`）、多设备 Passkey 凭据表（`passkey_credential`）、单会话表（`user_session`）与单会话 Cookie（HTTPS 下为 `__Host-FsusSession`，本机回环开发为 `fsus-v2-session`）。共用 `/login` Passkey 登录入口（支持一次性票据与管理员引导密钥），登录成功后管理员默认跳转至 `/admin/site`（或返回原目标路径），普通用户默认跳转至 `/user/identity/mfa`；两者均可直接访问个人安全页管理多设备 Passkey、TOTP、恢复密钥与公开显示名。
+- **离线角色授权与 fail-closed 鉴权**：`role`（`user` / `admin`）仅可通过离线 CLI（`admin-identity bootstrap|promote|demote|...`）变更，服务端无任何在线提权路径；在线用户治理明确排除并拒绝修改管理员账户。
 - **高危操作防护**：保留 `SameSite=Strict`、`HttpOnly`、`X-Fsus-Admin-Permission-Session` 防串响应头、45 秒一次性 Passkey 二次验证（Step-Up）、双人申诉复核与全写操作同源校验。
 
 ## 最小应用配置
 
 带作者章节标题搜索的发布包包含从本仓内嵌源码（`src/Server/Authoring/FsusMarkdown/`）编译的本机 Markdown 解析器。用 `tools/build-release.sh` 在与部署环境兼容的系统和 CPU 架构上构建，构建机需要支持 C++23 的 C++ 编译器。`release.txt` 中的 `server_rid` 标记目标运行时。Linux 部署请使用对应 Linux 包，macOS 部署请使用对应 macOS 包。
 
-Kestrel 仅监听本机回环地址 `127.0.0.1:5080`，由同机 Nginx 或 Caddy 终结 TLS。最小单域名配置如下（未显式设置 `FSUSBLOG_PASSKEY_ORIGIN` / `FSUSBLOG_ADMIN_ORIGIN` 时，自动从 `FSUSBLOG_PUBLIC_ORIGIN` 推导对应的 Origin 与 RP ID）：
+Kestrel 仅监听本机回环地址 `127.0.0.1:5080`，由同机 Nginx 或 Caddy 终结 TLS。最小单域名配置如下（未显式设置 `FSUSBLOG_PASSKEY_ORIGIN` 时，自动从 `FSUSBLOG_PUBLIC_ORIGIN` 推导规范站点 Origin 与 RP ID，并默认启用管理与创作后台）：
 
 ```bash
 export FSUSBLOG_DB='Host=127.0.0.1;Port=5432;Username=fsusblog;Database=fsusblog'
@@ -60,10 +60,9 @@ caddy run --config deploy/Caddyfile --adapter caddyfile
 
 公开图片启用时，Kestrel 先校验单跳转发的真实客户端地址，再对图片按每 IP 10 次/秒和额外 30 次突发配额准入（拒绝时返回 429 与 `Retry-After`），并保留每 IP 每分钟 600 次的兜底限额；验证后的图片最多同时持有四份缓冲，代理模式的长 GET 先发送 1 MiB，后续按最高 8 MiB/s 逐段发送。证书由部署方更新并重启代理进程。见[本机负载与代理入口](../tests/Performance/README.md)。
 
-## 可选：关闭后台或拆分独立管理域名
+## 可选：关闭管理后台（纯公开只读节点）
 
-- **纯公开只读节点**：若希望在配置了 `FSUSBLOG_PUBLIC_ORIGIN` 的公开实例上完全关闭管理后台，显式设置 `FSUSBLOG_ADMIN_ORIGIN=""`。启动后所有 `/admin/*`、`/api/v2/admin/identity/*`、`/api/v2/authoring/*` 与 `/api/v2/media/*` 路由均 fail-closed 返回 404。
-- **可选独立管理域名**：如果运维策略明确要求将管理后台拆分到独立子域（如 `https://manage.example.org`），可显式配置 `FSUSBLOG_ADMIN_ORIGIN=https://manage.example.org`（未指定 `FSUSBLOG_ADMIN_RP_ID` 时自动取主机名），Nginx 侧为其配置独立 `server` 块或使用 [`deploy/Caddyfile.admin`](Caddyfile.admin)。注意管理路由只接受与 `FSUSBLOG_ADMIN_ORIGIN` 完全匹配的 scheme、Host 和端口。
+- **纯公开只读节点**：若希望在配置了 `FSUSBLOG_PUBLIC_ORIGIN` 的公开实例上完全关闭管理后台，显式设置 `FSUSBLOG_ADMIN_ENABLED=false`。启动后所有 `/admin/*`、`/api/v2/admin/identity/*`、`/api/v2/authoring/*`、`/api/v2/media/*` 与 `/api/binary/author/comments/*` 路由均 fail-closed 返回 404，且 `/api/v2/identity/session.aeds` 对管理员也不再暴露管理能力标志。系统仅支持单域名规范源部署，不提供独立管理域名拆分。
 
 ## 站点访问统计
 

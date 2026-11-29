@@ -13,7 +13,7 @@ internal sealed class Store(NpgsqlDataSource source, InstanceLease? lease = null
         return InstanceLease.RunProtected(source, lease, async (db, tx) =>
         {
             var (id, name, generation) = await QueryRequired(db, tx, ct, """
-                select id,name,generation from public.blog_user where enabled and
+                select id,name,generation from public.blog_user where enabled and role='user' and
                     id=(select user_id from public.login_ticket where digest=$1 and expires_at>clock_timestamp()) for update
                 """, r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), Unauthenticated, ticket);
             if (await CurrentSchema.RequiresSiteRecoveryAsync(db, tx, id, ct)) throw Unauthenticated();
@@ -55,11 +55,13 @@ internal sealed class Store(NpgsqlDataSource source, InstanceLease? lease = null
                     and id=(select user_id from public.user_session where digest=$1) for update
                     """, digest) is null) throw Unauthenticated();
                 actor = await QueryRequired(db, tx, ct, """
-                    select u.id,u.name,u.generation,s.expires_at
+                    select u.id,u.name,u.generation,s.expires_at,
+                           (u.role='admin' and s.passkey_credential_id is not null
+                            and exists (select from public.passkey_credential where user_id=u.id)) as can_author
                     from public.blog_user u join public.user_session s on s.user_id=u.id
                     where u.enabled and s.digest=$1 and u.generation=s.generation and s.expires_at>clock_timestamp()
                     """ + (lockAccount ? " for update of s" : " for share of u,s"),
-                    r => new Identity(r.GetGuid(0), r.GetString(1), r.GetInt64(2), false, r.GetFieldValue<DateTimeOffset>(3)),
+                    r => new Identity(r.GetGuid(0), r.GetString(1), r.GetInt64(2), r.GetBoolean(4), r.GetFieldValue<DateTimeOffset>(3)),
                     Unauthenticated, digest);
             }
             var result = await run(db, tx, actor);
@@ -71,14 +73,14 @@ internal sealed class Store(NpgsqlDataSource source, InstanceLease? lease = null
     internal static async Task<Identity> VerifyLiveAdminAsync(NpgsqlConnection db, NpgsqlTransaction tx, byte[] digest, CancellationToken ct)
     {
         var (principal, handle, generation) = await QueryRequired(db, tx, ct, """
-            select id,handle,generation from public.admin_principal where enabled
-            and id=(select principal_id from public.admin_session where digest=$1)
+            select id,name,generation from public.blog_user where enabled and role='admin'
+            and id=(select user_id from public.user_session where digest=$1)
             for share
             """, r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), Unauthenticated, digest);
         var expiresAt = await Scalar(db, tx, ct, """
-            select expires_at from public.admin_session where digest=$1 and principal_id=$2 and generation=$3
-            and expires_at>clock_timestamp()
-            and exists (select from public.admin_passkey_credential where principal_id=$2)
+            select expires_at from public.user_session where digest=$1 and user_id=$2 and generation=$3
+            and passkey_credential_id is not null and expires_at>clock_timestamp()
+            and exists (select from public.passkey_credential where user_id=$2)
             for share
             """, digest, principal, generation) is DateTime expiry
             ? new DateTimeOffset(expiry)
@@ -88,7 +90,7 @@ internal sealed class Store(NpgsqlDataSource source, InstanceLease? lease = null
 
     internal Task SignOut(string? token, CancellationToken ct) =>
         TokenDigest(token) is not { } digest ? Task.CompletedTask :
-        InstanceLease.RunProtected(source, lease, (db, tx) => SqlCommands.Execute(db, tx, ct, "delete from public.user_session where digest=$1", digest), ct);
+        InstanceLease.RunProtected(source, lease, (db, tx) => AdminSignInHistory.RetireAsync(db, tx, null, digest, ct), ct);
 
     internal static async Task<ArticleState> Find(NpgsqlConnection db, NpgsqlTransaction tx, Identity actor, int id, bool locking,
         CancellationToken ct, bool includeDeleted = false)

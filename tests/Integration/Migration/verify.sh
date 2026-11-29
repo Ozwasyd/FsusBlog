@@ -50,7 +50,7 @@ unset ticket digest
 "${psql_source[@]}" <<'SQL'
 BEGIN;
 INSERT INTO public.article (owner_id, revision, title, body, deleted, published_revision, publication_count)
-    SELECT id, 2, 'Private draft', 'Unpublished changes', false, 1, 1 FROM public.admin_principal WHERE handle = 'native-author';
+    SELECT id, 2, 'Private draft', 'Unpublished changes', false, 1, 1 FROM public.blog_user WHERE name = 'native-author' AND role = 'admin';
 INSERT INTO public.article_revision (article_id, revision, title, body, happened_at)
     SELECT id, 1, 'Public article', 'Published body', now() FROM public.article
     UNION ALL
@@ -80,7 +80,7 @@ FSUSBLOG_DB="$settings;Database=$restore_db" "${cli[@]}" verify
 source_site=$("${psql_source[@]}" -Atc 'SELECT site_id FROM public.authoring_recovery_site WHERE singleton')
 restore_site=$("${psql_restore[@]}" -Atc 'SELECT site_id FROM public.authoring_recovery_site WHERE singleton')
 [[ -n "$source_site" && "$source_site" == "$restore_site" ]]
-[[ "$("${psql_restore[@]}" -qAtc 'SELECT generation FROM public.blog_user')" == 2 ]]
+[[ "$("${psql_restore[@]}" -qAtc "SELECT generation FROM public.blog_user WHERE name = 'Native reader'")" == 2 ]]
 read_public="SELECT r.title FROM public.article_publication p
 JOIN public.article_revision r ON (r.article_id, r.revision) = (p.article_id, p.revision)"
 [[ "$("${psql_restore[@]}" -qAtc "$read_public")" == 'Public article' ]]
@@ -100,8 +100,8 @@ INSERT INTO public.blog_outbox (article_id, revision, kind)
 SELECT article_id, revision, CASE kind WHEN 'retained-active' THEN 'publish' ELSE 'retract' END
 FROM public.article_publication_history WHERE kind IN ('retained-active', 'retained-hidden');
 
-INSERT INTO public.admin_principal (id, handle, user_handle, enabled, generation)
-VALUES ('27d50f12-dd1a-4747-8752-d1d59dc8903a', 'cli-history-fixture', decode(repeat('5a',32),'hex'), true, 1);
+INSERT INTO public.blog_user (id, name, role, enabled, generation)
+VALUES ('27d50f12-dd1a-4747-8752-d1d59dc8903a', 'cli-history-fixture', 'admin', true, 1);
 INSERT INTO public.article (owner_id, revision, title, body, deleted, published_revision, publication_count)
 SELECT '27d50f12-dd1a-4747-8752-d1d59dc8903a', 5, 'Draft after archive restore', 'Private draft body', false, 4, 4
 RETURNING id AS article \gset

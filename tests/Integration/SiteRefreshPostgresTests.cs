@@ -181,7 +181,7 @@ public sealed class SiteRefreshPostgresTests
 
     private static Task<SiteRefreshStore.Issued> Issue(ScratchDatabase fixture, Guid owner, byte[] credential,
         bool persistent, CancellationToken ct) =>
-        fixture.InTx((db, tx) => MfaStore.IssueSession(db, tx, owner, 1, credential, mfa: true, persistent, ct), ct);
+        fixture.InTx((db, tx) => MfaStore.IssueSession(db, tx, owner, 1, isAdmin: false, credential, mfa: true, persistent, ct), ct);
 
     private static Task<(Guid Id, long Generation, DateTimeOffset Idle, DateTimeOffset Absolute, DateTimeOffset RotatedAt)>
         ReadFamily(ScratchDatabase fixture, string? refresh) => fixture.QueryRow("""

@@ -10,8 +10,8 @@ public sealed class AdminClusterPostgresTests
         var siteUser = await fixture.SignInSiteUser("cluster-site-user", ct);
         var settings = new Dictionary<string, string>
         {
-            ["FSUSBLOG_ADMIN_ORIGIN"] = "http://localhost",
-            ["FSUSBLOG_ADMIN_RP_ID"] = "localhost",
+            ["FSUSBLOG_PASSKEY_ORIGIN"] = "http://localhost",
+            ["FSUSBLOG_PASSKEY_RP_ID"] = "localhost",
             ["FSUSBLOG_NODE_ID"] = "controlled-fixture",
         };
         await using var first = await ServerProcess.Start(fixture.ConnectionString, ct, settings);
@@ -42,7 +42,7 @@ public sealed class AdminClusterPostgresTests
         var successor = await Observation(second, token);
         Assert.Equal((original.NodeId, true), (successor.NodeId, successor.SnapshotReady));
         Assert.NotEqual(original.InstanceId, successor.InstanceId);
-        await fixture.Exec("update public.admin_principal set generation=2 where id=$1", admin);
+        await fixture.Exec("update public.blog_user set generation=2 where id=$1", admin);
         await Denied(second, Unauthorized, token);
 
         async Task<AdminClusterStatus> Observation(ServerProcess server, string credential)

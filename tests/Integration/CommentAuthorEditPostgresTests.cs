@@ -235,7 +235,7 @@ public sealed partial class AdminModerationPostgresTests
         }
         using (var history = DecodeJson(await History(OK, moderator.Token, replyHistory + "?before=2&articleId=1"), FrameType.CommentRevisionList))
             Assert.Equal(1, Assert.Single(history.RootElement.EnumerateArray()).GetProperty("version").GetInt32());
-        await fixture.Exec("update public.admin_principal set generation=generation+1 where id=$1", moderator.Id);
+        await fixture.Exec("update public.blog_user set generation=generation+1 where id=$1", moderator.Id);
         await History(Unauthorized, moderator.Token);
         await History(Unauthorized, moderator.Token, timelineRoute);
 

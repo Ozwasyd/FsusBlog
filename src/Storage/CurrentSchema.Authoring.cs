@@ -61,7 +61,7 @@ internal static partial class CurrentSchema
 
     private static readonly SchemaFacts AuthorRecentOpenShape = Tables(
         Table("author_recent_open_collection site_id:uuid owner_id:uuid revision:int8",
-            "p site_id,owner_id", "f owner_id public.admin_principal:id", Pos("revision")),
+            "p site_id,owner_id", "f owner_id public.blog_user:id", Pos("revision")),
         Table("author_recent_open site_id:uuid owner_id:uuid article_id:int4 article_revision:int8 sequence:int8 opened_at:timestamptz",
             "p site_id,owner_id,article_id", "u site_id,owner_id,sequence", "f article_id public.article:id",
             "f site_id,owner_id public.author_recent_open_collection:site_id,owner_id", Pos("article_revision", "sequence")),
@@ -77,7 +77,7 @@ internal static partial class CurrentSchema
     private static SchemaFacts GetAuthorTextIndexShape(bool hasSummary, bool hasHeading) => Tables(
         Table("author_text_document owner_id:uuid article_id:int4 revision:int8 profile:int4 title_digest:bytea body_digest:bytea" +
                 (hasSummary ? " summary_digest:bytea" : ""),
-            "p owner_id,article_id", "f owner_id public.admin_principal:id",
+            "p owner_id,article_id", "f owner_id public.blog_user:id",
             "f article_id,revision public.article_revision:article_id,revision",
             hasHeading ? "c profile profile>=1ANDprofile<=3" : hasSummary ? "c profile profile>=1ANDprofile<=2" : "c profile profile=1",
             Bytes32(hasSummary ? ["title_digest", "body_digest", "summary_digest"] : ["title_digest", "body_digest"])),
@@ -152,7 +152,7 @@ internal static partial class CurrentSchema
 
     private static readonly SchemaFacts AuthorTextRebuildShape = Table(
         "author_text_rebuild_job owner_id:uuid profile:int4 definition_id:uuid owner_generation:int8 schema_revision:int8 definition_revision:int8 available_at:timestamptz",
-        "f owner_id public.admin_principal:id", "c profile profile>=1ANDprofile<=4", Pos("owner_generation"),
+        "f owner_id public.blog_user:id", "c profile profile>=1ANDprofile<=4", Pos("owner_generation"),
         "c schema_revision,definition_revision schema_revision>=definition_revision", NonNeg("definition_revision"),
         "c available_at isfinite(available_at)", "p owner_id,profile,definition_id", "u available_at,owner_id,profile,definition_id");
 
@@ -163,7 +163,7 @@ internal static partial class CurrentSchema
         "authoring_workspace user_id:uuid schema_version:int4 revision:int8 updated_at:timestamptz active_article_id:int4 tabs:_int4" +
             (layout ? " inspector_open:bool=false" : "") +
             (groups ? " secondary_active_article_id:int4=0 secondary_tabs:_int4='{}'::integer[] focused_group:int4=0" : ""),
-        "p user_id", "f user_id public.admin_principal:id", "c schema_version schema_version=1",
+        "p user_id", "f user_id public.blog_user:id", "c schema_version schema_version=1",
         Pos("revision"), NonNeg("active_article_id"), "c tabs cardinality(tabs)<=100",
         (groups ? new[]
         {
@@ -199,7 +199,7 @@ internal static partial class CurrentSchema
 
     private static readonly SchemaFacts CanvasShape = Tables(
         Table("authoring_canvas id:uuid owner_id:uuid revision:int8 title:text viewport_x:int4 viewport_y:int4 viewport_zoom:int4 deleted:bool touched_at:timestamptz",
-            "p id", "f owner_id public.admin_principal:id", Pos("revision"), "c viewport_zoom viewport_zoom>=100ANDviewport_zoom<=4000"),
+            "p id", "f owner_id public.blog_user:id", Pos("revision"), "c viewport_zoom viewport_zoom>=100ANDviewport_zoom<=4000"),
         Table("canvas_node canvas_id:uuid id:uuid kind:int4 x:int4 y:int4 width:int4 height:int4 article_id:int4? anchor:text? pinned_revision:int8? note:text? member_ids:_uuid",
             "p canvas_id,id", "f canvas_id public.authoring_canvas:id", "f article_id public.article:id",
             "f article_id,pinned_revision public.article_revision:article_id,revision", "c kind kind>=0ANDkind<=4"),
@@ -209,7 +209,7 @@ internal static partial class CurrentSchema
             "f canvas_id,target_node_id public.canvas_node:canvas_id,id", NonNeg("sort_order")),
         Table("canvas_document_event canvas_id:uuid revision:int8 actor_id:uuid command_id:uuid command_kind:int4 fingerprint:bytea title:text viewport_x:int4 viewport_y:int4 viewport_zoom:int4 deleted:bool node_count:int4 edge_count:int4 touched_at:timestamptz",
             "p canvas_id,revision", "u canvas_id,command_id", "f canvas_id public.authoring_canvas:id",
-            "f actor_id public.admin_principal:id", Pos("revision"), Bytes32("fingerprint"),
+            "f actor_id public.blog_user:id", Pos("revision"), Bytes32("fingerprint"),
             "c node_count node_count>=0ANDnode_count<=10000", "c edge_count edge_count>=0ANDedge_count<=10000"),
         Table("canvas_link_plan id:uuid canvas_id:uuid edge_id:uuid canvas_revision:int8 host_revision:int8 target_revision:int8 source_offset:int4 insert_digest:bytea session_digest:bytea session_generation:int8 expires_at:timestamptz applied_article_id:int4? applied_revision:int8? applied_canvas_revision:int8?",
             "p id", Pos("canvas_revision", "host_revision", "target_revision", "session_generation"), NonNeg("source_offset"),
@@ -221,7 +221,7 @@ internal static partial class CurrentSchema
             "author_generation:int8 format:int2 state:int2 failure:int2=0 provider:int2=1 created_at:timestamptz " +
             "started_at:timestamptz? finished_at:timestamptz? expires_at:timestamptz source_digest:bytea output_digest:bytea? output:bytea?" +
             (attachments ? " attachment_id:uuid?" : "") + (imageList ? " attachment_ids:_uuid?" : ""),
-        "p owner_id,id", "f owner_id public.admin_principal:id delete-cascade",
+        "p owner_id,id", "f owner_id public.blog_user:id delete-cascade",
         "f article_id,source_revision public.article_revision:article_id,revision delete-cascade",
         "c source_revision,expected_revision source_revision>=1ANDsource_revision<=expected_revision", Pos("author_generation"),
         "c format format>=1ANDformat<=4", "c state state>=1ANDstate<=7", "c failure failure>=0ANDfailure<=4",
@@ -286,7 +286,7 @@ internal static partial class CurrentSchema
     }
 
     private static readonly SchemaFacts PropertyShape = Tables(
-        Table("property_schema owner_id:uuid revision:int8", "p owner_id", "f owner_id public.admin_principal:id", NonNeg("revision")),
+        Table("property_schema owner_id:uuid revision:int8", "p owner_id", "f owner_id public.blog_user:id", NonNeg("revision")),
         Table("property_definition owner_id:uuid id:uuid machine_key:text revision:int8 digest:text shape:jsonb",
             "p owner_id,id", "u owner_id,machine_key", "f owner_id public.property_schema:owner_id",
             Pos("revision"), "c digest char_length(digest)=64"),
@@ -351,7 +351,7 @@ internal static partial class CurrentSchema
 
     private static readonly SchemaFacts SavedViewShape = Tables(
         Table("author_saved_view_collection site_id:uuid owner_id:uuid revision:int8",
-            "p site_id,owner_id", "f owner_id public.admin_principal:id", Pos("revision")),
+            "p site_id,owner_id", "f owner_id public.blog_user:id", Pos("revision")),
         Table("author_saved_view site_id:uuid owner_id:uuid id:uuid revision:int8 name:text name_key:bytea definition:bytea digest:bytea retired:bool",
             "p site_id,owner_id,id", "f site_id,owner_id public.author_saved_view_collection:site_id,owner_id",
             Pos("revision"), "c name octet_length(name)<=512", "c definition octet_length(definition)<=262288", Bytes32("digest")),

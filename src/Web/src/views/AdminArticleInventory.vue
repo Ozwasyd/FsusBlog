@@ -14,7 +14,6 @@ import { executeTrashPublication, executeTrashRestore, readTrashPublication, rea
 import { listAdminArticles, type AuthorArticlePage, type AuthorArticleQuery, type AuthorArticleRow } from '../../../Contracts/author-articles'
 import type { AdminArticleTrashPublicationIntent, AdminArticleTrashPublicationPreview, AdminArticleTrashRestoreIntent } from '../../../Contracts/wire.generated'
 import { useDelayedBusy } from '../delayedBusy'
-import { publicOriginBase } from '../siteBrand'
 
 const props = withDefaults(defineProps<{
   sessionSignal: AbortSignal
@@ -42,7 +41,6 @@ const publication = shallowRef<AdminArticleTrashPublicationPreview>()
 const reason = ref('')
 const selected = shallowRef<AuthorArticleRow>()
 const retry = shallowRef<AdminArticleTrashRestoreIntent | AdminArticleTrashPublicationIntent>()
-const publicBase = publicOriginBase()
 const restoring = ref(false)
 const restoreFailure = ref<MessageKey | ''>('')
 const deleteTarget = shallowRef<AuthorArticleRow>()
@@ -269,7 +267,7 @@ async function confirmDelete() {
             {{ restoreAvailable ? t('admin.inventory.restoreDraft') : t('admin.inventory.review') }}
           </FsusButton>
           <FsusInlineActions v-else>
-            <FsusButton v-if="row.state === 'published'" tag="a" variant="ghost" size="sm" class="inventory-action-link" v-bind="{ href: `${publicBase}/article/${row.id}`, target: '_blank', rel: 'noopener' }">
+            <FsusButton v-if="row.state === 'published'" tag="a" variant="ghost" size="sm" class="inventory-action-link" v-bind="{ href: `/article/${row.id}`, target: '_blank', rel: 'noopener' }">
               {{ t('account.message93') }}
             </FsusButton>
             <RouterLink :to="{ name: 'edit', params: { id: row.id } }" custom v-slot="{ href, navigate }">

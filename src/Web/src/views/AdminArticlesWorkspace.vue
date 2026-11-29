@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, reactive, ref, shallowRef, watch } from
 import { useRoute } from 'vue-router'
 import { FsusAlert, FsusTabs, FsusTabPane } from '@ozwasyd/fsusui'
 import { t } from '../siteLocale'
-import { currentSession, refreshSession } from '../authorSession'
+import { currentAuthorSession as currentSession, refreshSession } from '../session'
 import { savedViewLink } from '../authoring/savedViewLink'
 import AdminArticleInventory from './AdminArticleInventory.vue'
 import AdminTaxonomy from './AdminTaxonomy.vue'

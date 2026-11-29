@@ -6,7 +6,7 @@ import { FsusButton, FsusLink } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { savedViewPlacement, type SavedViewPlacement } from '../../../Contracts/saved-views'
 import { WireLimits } from '../../../Contracts/wire.generated'
-import { credentialEpoch, currentSession } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession } from '../session'
 import { savedViewRoute } from './savedViewLink'
 
 defineProps<{ active: boolean; disabled: boolean }>()

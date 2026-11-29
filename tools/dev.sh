@@ -235,7 +235,7 @@ db_empty() {
 }
 
 ensure_dev_admin() {
-  if db_empty "public.admin_principal WHERE handle = 'dev-admin'"; then
+  if db_empty "public.blog_user WHERE name = 'dev-admin' AND role = 'admin'"; then
     admin_bootstrap_key=$("${cli[@]}" admin-identity bootstrap dev-admin)
   fi
 }
@@ -268,7 +268,7 @@ if (( seed_demo )); then
       fi
       cat <<SQL
 WITH owner AS (
-  SELECT id FROM public.admin_principal WHERE handle = 'dev-admin'
+  SELECT id FROM public.blog_user WHERE name = 'dev-admin' AND role = 'admin'
 ),
 $article AS (
   INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted, created_at, updated_at)
@@ -507,7 +507,7 @@ SQL
 BEGIN;
 
 WITH p AS (
-  SELECT id FROM public.admin_principal WHERE handle = 'dev-admin' LIMIT 1
+  SELECT id FROM public.blog_user WHERE name = 'dev-admin' AND role = 'admin' LIMIT 1
 ), seeded(slug, markdown) AS (
   VALUES
     ('about', E'这是一个运行在 **FsusBlog V2** 上的本地演示站点，面向长期写作、可验证发布与极简阅读体验。\n\n## 技术特点\n\n- **AEDS v2 二进制协议**：前后端全链路使用强类型二进制帧传输，无冗余 JSON 兼容层。\n- **Fail-Closed 安全设计**：Passkey Step-Up、Scoped PoW 与严格 CSP 默认启用。\n- **即时在线编辑**：站点配置与固定页面可在 `/admin/site` 经 Passkey 验证后热刷新生效。\n\n> 提示：你现在就可以在管理后台的「站点页面」里修改本页内容，并实时预览 Markdown 渲染效果。\n'),
@@ -532,41 +532,43 @@ fi
 if (( dev_admin_session )); then
   ensure_dev_admin
   dev_admin_cookie=$(openssl rand -hex 32)
-  "${psql_db[@]}" -c "
-    WITH p AS (
-      SELECT id, generation FROM public.admin_principal WHERE handle = 'dev-admin'
-    ), cred AS (
-      INSERT INTO public.admin_passkey_credential (credential_id, principal_id, public_key, sign_count, backup_eligible, backed_up)
-      SELECT decode('64657661646d696e', 'hex'), id, decode('64657661646d696e', 'hex'), 0, false, false FROM p
-      ON CONFLICT (principal_id) DO NOTHING
-    ), ret AS (
-      DELETE FROM public.admin_session WHERE principal_id IN (SELECT id FROM p)
-    ), si AS (
-      INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at)
-      SELECT id, clock_timestamp(), clock_timestamp() + interval '24 hours' FROM p
-      RETURNING principal_id, id
-    )
-    INSERT INTO public.admin_session (digest, principal_id, generation, expires_at, sign_in_id)
-    SELECT pg_catalog.sha256(decode('$dev_admin_cookie', 'hex')), p.id, p.generation, clock_timestamp() + interval '24 hours', si.id
-    FROM p JOIN si ON si.principal_id = p.id;
-  "
+  "${psql_db[@]}" <<SQL >/dev/null
+BEGIN;
+INSERT INTO public.passkey_subject (user_id, user_handle)
+SELECT id, decode(repeat('11', 32), 'hex') FROM public.blog_user WHERE name = 'dev-admin' AND role = 'admin'
+ON CONFLICT (user_id) DO NOTHING;
+INSERT INTO public.passkey_credential (credential_id, user_id, public_key, sign_count, backup_eligible, backed_up)
+SELECT decode('64657661646d696e', 'hex'), id, decode('64657661646d696e', 'hex'), 0, false, false
+FROM public.blog_user WHERE name = 'dev-admin' AND role = 'admin'
+ON CONFLICT (credential_id) DO NOTHING;
+DELETE FROM public.user_session WHERE user_id IN (SELECT id FROM public.blog_user WHERE name = 'dev-admin' AND role = 'admin');
+WITH p AS (
+  SELECT id, generation FROM public.blog_user WHERE name = 'dev-admin' AND role = 'admin'
+), si AS (
+  INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at)
+  SELECT id, clock_timestamp(), clock_timestamp() + interval '24 hours' FROM p
+  RETURNING principal_id, id
+)
+INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, sign_in_id)
+SELECT pg_catalog.sha256(decode('$dev_admin_cookie', 'hex')), p.id, p.generation, clock_timestamp() + interval '24 hours', decode('64657661646d696e', 'hex'), si.id
+FROM p JOIN si ON si.principal_id = p.id;
+COMMIT;
+SQL
   printf '%s\n' "$dev_admin_cookie" | write_secret "$dev_root/dev-admin-session.txt"
 fi
 
 export FSUSBLOG_DATA_DIR="$site_data"
-export FSUSBLOG_ADMIN_ORIGIN="${FSUSBLOG_ADMIN_ORIGIN:-http://localhost:$web_port}"
-export FSUSBLOG_ADMIN_RP_ID="${FSUSBLOG_ADMIN_RP_ID:-localhost}"
 export FSUSBLOG_PASSKEY_ORIGIN="${FSUSBLOG_PASSKEY_ORIGIN:-http://localhost:$web_port}"
 export FSUSBLOG_PASSKEY_RP_ID="${FSUSBLOG_PASSKEY_RP_ID:-localhost}"
 
 if (( db_only )); then
   printf '\n=== FsusBlog V2 Local Dev PostgreSQL Ready ===\n'
-  for var in FSUSBLOG_DB FSUSBLOG_DATA_DIR FSUSBLOG_ADMIN_ORIGIN FSUSBLOG_ADMIN_RP_ID FSUSBLOG_PASSKEY_ORIGIN FSUSBLOG_PASSKEY_RP_ID; do
+  for var in FSUSBLOG_DB FSUSBLOG_DATA_DIR FSUSBLOG_PASSKEY_ORIGIN FSUSBLOG_PASSKEY_RP_ID; do
     printf '  %s=%s\n' "$var" "${!var}"
   done
   [[ -n "$admin_bootstrap_key" ]] && printf '  Admin bootstrap key (dev-admin): %s\n' "$admin_bootstrap_key"
   [[ -n "$reader_login_ticket" ]] && printf '  Reader login ticket (dev-reader): %s\n' "$reader_login_ticket"
-  [[ -n "$dev_admin_cookie" ]] && printf '  Dev admin cookie (fsus-v2-admin-session on localhost:%s): %s\n' "$web_port" "$dev_admin_cookie"
+  [[ -n "$dev_admin_cookie" ]] && printf '  Dev admin cookie (fsus-v2-session on localhost:%s): %s\n' "$web_port" "$dev_admin_cookie"
   printf '\nPress Ctrl+C to stop PostgreSQL (data persists in .dev-data/).\n'
   if (( started_pg )); then
     while true; do sleep 60; done
@@ -635,7 +637,7 @@ if [[ -n "$reader_login_ticket" ]]; then
 fi
 if [[ -n "$dev_admin_cookie" ]]; then
   printf ' Dev admin session cookie (24h, set on http://localhost:%s):\n' "$web_port"
-  printf '   Cookie name : fsus-v2-admin-session\n'
+  printf '   Cookie name : fsus-v2-session\n'
   printf '   Cookie value: %s\n' "$dev_admin_cookie"
   printf '   Saved in    : .dev-data/dev-admin-session.txt\n'
 fi

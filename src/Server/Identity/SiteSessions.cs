@@ -34,14 +34,27 @@ internal static class SiteSessions
             var digest = Store.TokenDigest(token)!;
             RequireCurrent(actor.Id, digest, expectedCurrent);
             if (target is null)
-                return await SqlCommands.Execute(db, tx, ct, "delete from public.user_session where user_id=$1 and digest<>$2", actor.Id, digest);
+            {
+                await AdminSignInHistory.RetireOthersAsync(db, tx, actor.Id, digest, ct);
+                return 0;
+            }
             if (!Wire.ValidSiteSessionId(target)) throw NotFound();
             if (target == expectedCurrent) throw new BusinessException(Rejection.Conflict, "Use log out to end this browser session.");
-            var removed = await SqlCommands.Execute(db, tx, ct, $"""
-                delete from public.user_session s where s.user_id=$1 and s.generation=$2 and {Lifetime(persistent)}>clock_timestamp()
-                and pg_catalog.sha256($3 || pg_catalog.uuid_send(s.user_id) || s.digest)=$4
-                """, actor.Id, actor.Generation, IdDomain, Convert.FromHexString(target));
-            return removed == 1 ? removed : throw NotFound();
+            var removed = (long)(await SqlCommands.Scalar(db, tx, ct, $"""
+                with retired as (
+                    delete from public.user_session s where s.user_id=$1 and s.generation=$2 and {Lifetime(persistent)}>clock_timestamp()
+                    and pg_catalog.sha256($3 || pg_catalog.uuid_send(s.user_id) || s.digest)=$4
+                    returning s.user_id,s.sign_in_id
+                ), stamped as (
+                    update public.admin_sign_in sign_in
+                    set ended_at=least(sign_in.expires_at,greatest(sign_in.started_at,date_trunc('milliseconds',clock_timestamp())))
+                    from retired where retired.sign_in_id is not null
+                        and sign_in.principal_id=retired.user_id and sign_in.id=retired.sign_in_id
+                        and sign_in.ended_at is null
+                )
+                select count(*) from retired
+                """, actor.Id, actor.Generation, IdDomain, Convert.FromHexString(target)))!;
+            return removed == 1 ? (int)removed : throw NotFound();
         }, ct);
 
     private static string Lifetime(bool persistent) => persistent

@@ -13,7 +13,7 @@ public sealed class MfaRecoveryRegenerationPostgresTests
         var sessions = new Store(fixture.DataSource);
         var owner = await AddAccount(fixture, "MFA regeneration owner", secrets, ct);
         var foreign = await AddAccount(fixture, "MFA regeneration foreign", secrets, ct);
-        var sibling = await fixture.InTx((db, tx) => MfaStore.IssueSession(db, tx, owner.Id, 1, owner.Credential, mfa: true, persistent: false, ct));
+        var sibling = await fixture.InTx((db, tx) => MfaStore.IssueSession(db, tx, owner.Id, 1, isAdmin: false, owner.Credential, mfa: true, persistent: false, ct));
         var ownerHandle = SiteSessions.Id(owner.Id, Store.TokenDigest(owner.Session.Access)!);
         var siblingHandle = SiteSessions.Id(owner.Id, Store.TokenDigest(sibling.Access)!);
 
@@ -130,7 +130,7 @@ public sealed class MfaRecoveryRegenerationPostgresTests
                 }
                 finally { CryptographicOperations.ZeroMemory(raw); }
             }
-            var issued = await MfaStore.IssueSession(db, tx, account, 1, credential, mfa: true, persistent: true, ct);
+            var issued = await MfaStore.IssueSession(db, tx, account, 1, isAdmin: false, credential, mfa: true, persistent: true, ct);
             return new FixtureAccount(account, credential, sealedSeed, replayFloor, issued, codes);
         }, ct);
 

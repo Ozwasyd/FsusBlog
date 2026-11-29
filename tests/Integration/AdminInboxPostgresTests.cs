@@ -235,7 +235,7 @@ public sealed class AdminInboxPostgresTests
             """, user, replyId));
         Assert.Equal((27L, 26L), (await fixture.Scalar<long>("select count(*) from public.inbox_message where conversation_id=26"),
             await fixture.Scalar<long>("select read_through from public.inbox_conversation where id=26")));
-        await fixture.Exec("update public.admin_principal set generation=generation+1 where id=$1", admin);
+        await fixture.Exec("update public.blog_user set generation=generation+1 where id=$1", admin);
         await Get(thread, Unauthorized, adminToken);
         await Status(statusPow, Unauthorized, adminToken, await Version(otherToken), close, nonce);
 
@@ -243,7 +243,7 @@ public sealed class AdminInboxPostgresTests
 
         async Task<ClientWebSocket> Observe(string wakePath)
         {
-            var socket = AdminWakeClient($"fsus-v2-admin-session={otherToken}", collect: false);
+            var socket = AdminWakeClient($"fsus-v2-session={otherToken}", collect: false);
             try { await socket.ConnectAsync(WakeUri(server, wakePath), ct); return socket; }
             catch { socket.Dispose(); throw; }
         }

@@ -9,8 +9,7 @@ import SiteHeaderPreferences from './SiteHeaderPreferences.vue'
 import { siteLocale, t } from './siteLocale'
 import SiteAuthLayout from './SiteAuthLayout.vue'
 import AccountWorkspace from './AccountWorkspace.vue'
-import { currentSession, refreshSession, signOut } from './session'
-import { currentSession as currentAuthorSession, hasAdminSessionHint, observeAdminAuth, refreshSession as refreshAuthorSession } from './authorSession'
+import { currentAuthorSession, currentSession, refreshSession, signOut } from './session'
 import { observeSiteRefresh, siteRenewalDelay } from './site-refresh-coordination'
 import { isSitePageSlug, sitePages } from './sitePageEntry'
 import { consumeFallbackRouteFade, findActiveRouteSurface, focusRouteContent } from './routeTransition'
@@ -126,11 +125,12 @@ const adminArea = computed(() => route.meta.adminSection !== undefined)
 const adminAuthoringArea = computed(() => route.path.startsWith('/admin/') && route.meta.adminSection === undefined && route.name !== 'missing')
 const accountArea = computed(() => route.path.startsWith('/user/') && route.name !== 'missing')
 const accountLinks = computed(() => currentSession.value ? [
+  ...(currentAuthorSession.value ? [{ to: '/admin/site', label: t('nav.admin') }] : []),
   { to: '/user/identity/mfa', label: t('nav.security') },
   { to: '/user/messagebox', label: t('nav.messages') },
   { to: '/user/comments', label: t('page.own-comments') },
 ] : [])
-const authHref = computed(() => (currentSession.value || currentAuthorSession.value) ? '' : '/login')
+const authHref = computed(() => currentSession.value ? '' : '/login')
 const authLabel = computed(() => t('nav.login'))
 watch(() => route.path, () => {
   searchQuery.value = ''
@@ -194,13 +194,7 @@ function contactLink(value: string) {
   return /^[A-Za-z0-9._+@-]+$/.test(value) ? `mailto:${value}` : undefined
 }
 const sync = () => {
-  if (adminArea.value) return
-  if (adminAuthoringArea.value) {
-    void refreshAuthorSession(lifetime.signal).catch(() => {})
-    return
-  }
   void refreshSession(lifetime.signal).catch(() => {})
-  if (hasAdminSessionHint()) void refreshAuthorSession(lifetime.signal).catch(() => {})
 }
 const whenVisible = () => { if (document.visibilityState === 'visible') sync() }
 const onPageShow = () => {
@@ -225,10 +219,9 @@ const onStorage = (event: StorageEvent) => {
 }
 let stopThemeMode: (() => void) | undefined
 let stopSiteRefresh: (() => void) | undefined
-let stopAdminAuth: (() => void) | undefined
-watch([() => currentSession.value?.siteRefresh, () => currentSession.value?.expiresAt, () => adminArea.value, () => adminAuthoringArea.value],
-  ([mode, expiresAt, admin, authoring], _, cleanup) => {
-    if (mode !== 'persistent' || expiresAt === undefined || admin || authoring) return
+watch([() => currentSession.value?.siteRefresh, () => currentSession.value?.expiresAt],
+  ([mode, expiresAt], _, cleanup) => {
+    if (mode !== 'persistent' || expiresAt === undefined) return
     const timer = setTimeout(whenVisible, siteRenewalDelay(expiresAt))
     cleanup(() => clearTimeout(timer))
   })
@@ -268,11 +261,7 @@ onMounted(() => {
   })
   reconcileTheme()
   stopSiteRefresh = observeSiteRefresh(() => {
-    if (!adminArea.value && !adminAuthoringArea.value) void refreshSession(lifetime.signal, false).catch(() => {})
-  })
-  stopAdminAuth = observeAdminAuth(() => {
-    if (adminAuthoringArea.value || (!adminArea.value && hasAdminSessionHint()))
-      void refreshAuthorSession(lifetime.signal, false).catch(() => {})
+    void refreshSession(lifetime.signal, false).catch(() => {})
   })
   sync()
   window.addEventListener('pageshow', onPageShow)
@@ -284,7 +273,6 @@ onUnmounted(() => {
   lifetime.abort()
   stopThemeMode?.()
   stopSiteRefresh?.()
-  stopAdminAuth?.()
   window.removeEventListener('pageshow', onPageShow)
   window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener('storage', onStorage)

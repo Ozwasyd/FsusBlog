@@ -33,10 +33,12 @@ internal sealed class CommentReadStore(NpgsqlDataSource source)
                 case when a.id is not null then c.display_name end as display_name,
                 case when a.id is not null then c.display_language end as display_language,
                 case when a.id is not null then c.scope_label end as scope_label,
+                case when a.id is not null then c.author_badge end as author_badge,
                 case when ar.id is not null then target.author_mode end as reply_author_mode,
                 case when ar.id is not null then target.display_name end as reply_display_name,
                 case when ar.id is not null then target.display_language end as reply_display_language,
-                case when ar.id is not null then target.scope_label end as reply_scope_label
+                case when ar.id is not null then target.scope_label end as reply_scope_label,
+                case when ar.id is not null then target.author_badge end as reply_author_badge
             from chain join public.comment c on c.article_id=$1 and c.id=chain.id
             left join approved a on a.id=c.id
             left join counts on counts.parent_id=c.id
@@ -147,8 +149,8 @@ internal sealed class CommentReadStore(NpgsqlDataSource source)
         {
             var visible = reader.GetBoolean(7);
             var children = reader.GetInt32(5);
-            var replyId = visible && !reader.IsDBNull(14) ? NullableId(reader, 3) : null;
-            var replyAuthor = visible && !reader.IsDBNull(3) ? (replyId is null ? Tombstone : ReadAuthor(reader, 14)) : null;
+            var replyId = visible && !reader.IsDBNull(15) ? NullableId(reader, 3) : null;
+            var replyAuthor = visible && !reader.IsDBNull(3) ? (replyId is null ? Tombstone : ReadAuthor(reader, 15)) : null;
             return new CommentNode(reader.GetInt64(0), NullableId(reader, 1), reader.GetInt64(2),
                 replyId, reader.GetInt32(4), children, !visible, children > 0,
                 reader.GetFieldValue<DateTimeOffset>(6), visible ? reader.GetString(9) : "该回复已删除",
@@ -159,5 +161,6 @@ internal sealed class CommentReadStore(NpgsqlDataSource source)
 
     private static CommentAuthor ReadAuthor(NpgsqlDataReader reader, int index) => new(
         (CommentAuthorMode)reader.GetInt16(index), reader.GetString(index + 1), reader.GetString(index + 2),
-        reader.IsDBNull(index + 3) ? null : reader.GetString(index + 3));
+        reader.IsDBNull(index + 3) ? null : reader.GetString(index + 3),
+        reader.IsDBNull(index + 4) ? null : reader.GetString(index + 4));
 }

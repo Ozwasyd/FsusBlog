@@ -152,7 +152,7 @@ public sealed partial class NightlyFixturePostgresTests
         var store = new AdminArticleArchiveStore(archiveGate, new AdminStepUpService(archiveGate));
         var session = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
         if (await FixtureSql.ScalarAsync(db, null, ct,
-            "select exists (select from public.admin_principal where id=$1)", ArchiveAdministrator) is true)
+            "select exists (select from public.blog_user where id=$1 and role='admin')", ArchiveAdministrator) is true)
             await Protected(db, lease, ct, async tx =>
             {
                 await ReadCheckpoint(db, tx, binding, ct);
@@ -504,13 +504,13 @@ public sealed partial class NightlyFixturePostgresTests
     {
         await Exec1(db, tx, ct, """
             with replaced as (
-                delete from public.admin_session s using public.admin_principal p
-                where s.principal_id=$1 and s.generation=1 and p.id=s.principal_id
-                    and p.handle='nightly-fixture-archive' and p.enabled and p.generation=1
-                returning s.principal_id
+                delete from public.user_session s using public.blog_user p
+                where s.user_id=$1 and s.generation=1 and p.id=s.user_id
+                    and p.name='nightly-fixture-archive' and p.role='admin' and p.enabled and p.generation=1
+                returning s.user_id,s.passkey_credential_id
             )
-            insert into public.admin_session(digest,principal_id,generation,expires_at)
-            select $2,principal_id,1,clock_timestamp()+interval '2 minutes'
+            insert into public.user_session(digest,user_id,generation,expires_at,passkey_credential_id)
+            select $2,user_id,1,clock_timestamp()+interval '2 minutes',passkey_credential_id
             from replaced
             """, ArchiveAdministrator, nextSessionDigest);
         await RequireSql(db, tx, ct,

@@ -7,7 +7,7 @@
 ## 1. 启用与单源自动推导
 
 - 配置 `FSUSBLOG_PUBLIC_ORIGIN`（HTTPS）后，读者 Passkey 自动复用同一 Origin 与主机名作为 RP ID；也可通过 `FSUSBLOG_PASSKEY_ORIGIN` 与 `FSUSBLOG_PASSKEY_RP_ID` 显式覆盖（生产必须 HTTPS，显式提供不匹配 RP ID 启动即失败；显式设为 `""` 静默关闭读者 Passkey 并同步关闭读者自助注册与持久续期）。
-- 统一单域名模式下，普通读者与管理员共用 `/login` Passkey 登录页，服务端按凭据归属表（`passkey_credential` vs `admin_passkey_credential`）自动分流签发隔离会话 Cookie（`fsus-v2-session` vs `__Host-FsusAdminSession`）。管理员身份规则见 [独立管理员身份](admin-identity.md)。
+- 单域名规范源下，普通读者与管理员共用统一账户表（`blog_user`）、多设备 Passkey 凭据表（`passkey_credential`）、统一登录页 `/login` 与单会话 Cookie（HTTPS 下为 `__Host-FsusSession`，本机回环开发为 `fsus-v2-session`）；两者均可使用多设备 Passkey、TOTP、恢复密钥与持久刷新续期链。管理员身份与离线角色规则见 [统一账户与管理员身份](admin-identity.md)。
 
 ## 2. 登录、首枚绑定与自助注册
 

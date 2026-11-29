@@ -4,8 +4,8 @@ public sealed partial class AdminModerationPostgresTests
 {
     private static readonly Dictionary<string, string> AdminOriginSettings = new()
     {
-        ["FSUSBLOG_ADMIN_ORIGIN"] = "http://localhost",
-        ["FSUSBLOG_ADMIN_RP_ID"] = "localhost",
+        ["FSUSBLOG_PASSKEY_ORIGIN"] = "http://localhost",
+        ["FSUSBLOG_PASSKEY_RP_ID"] = "localhost",
     };
 
     [PostgresFact]
@@ -437,7 +437,7 @@ public sealed partial class AdminModerationPostgresTests
         var afterExpiry = await service.AcquireCommentClaim(success.Admin.Token, target, ct);
         Assert.Equal(reclaimed.ClaimGeneration + 1, afterExpiry.ClaimGeneration);
 
-        await fixture.Exec("delete from public.admin_session where digest=$1", success.Admin.Digest);
+        await fixture.Exec("delete from public.user_session where digest=$1", success.Admin.Digest);
         await Denied(Rejection.Unauthorized, () => service.RenewCommentClaim(success.Admin.Token, afterExpiry, ct));
         await Denied(Rejection.Unauthorized, () => service.ReleaseCommentClaim(success.Admin.Token, afterExpiry, ct));
         var afterRevocation = await service.AcquireCommentClaim(conflict.Admin.Token, target, ct);
@@ -510,7 +510,7 @@ public sealed partial class AdminModerationPostgresTests
         AdminCommentAppealStore Appeals, AdminCommentHistoryStore History) CreateStores(ScratchDatabase fixture)
     {
         var gate = new AdminSessionGate(fixture.DataSource, null);
-        var passkeys = new AdminPasskeyStore(fixture.DataSource, null, new PasskeyConfiguration(new Uri("http://localhost"), "localhost"));
+        var passkeys = new PasskeyStore(fixture.DataSource, new PasskeyConfiguration(new Uri("http://localhost"), "localhost"));
         var stepUp = new AdminStepUpService(gate, passkeys);
         return (gate, new AdminModerationStore(gate, stepUp), new AdminModerationBatchStore(gate, stepUp),
             new AdminCommentAppealStore(gate, stepUp), new AdminCommentHistoryStore(gate));
@@ -570,7 +570,6 @@ public sealed partial class AdminModerationPostgresTests
     {
         if (bodies.Length == 0) bodies = ["Awaiting review"];
         var member = Guid.NewGuid();
-        await fixture.SiteAccountAsync(member, "Site fixture", ct: ct);
         await fixture.AdminPrincipalAsync(member, "site-fixture", ct: ct);
         await fixture.Exec("""
             with article as (

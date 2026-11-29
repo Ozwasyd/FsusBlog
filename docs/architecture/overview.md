@@ -77,14 +77,14 @@ flowchart LR
 
 ---
 
-## 5. 身份隔离与纵深安全架构
+## 5. 统一账户与纵深安全架构
 
-FsusBlog v2 默认采用**统一单域名 HTTPS 部署**（也可按需显式拆分独立管理域名或关闭全部后台路由），安全边界由多层独立约束共同保证：
+FsusBlog v2 采用**统一单域名 HTTPS 部署**（可通过 `FSUSBLOG_ADMIN_ENABLED=false` 一键关闭全部后台路由成为纯公开只读节点），安全边界由多层独立约束共同保证：
 
 | 防护层 | 核心机制 |
 | --- | --- |
-| 角色与表隔离 | 系统仅保留普通读者 `User`（`blog_user` / `passkey_credential` / `fsus-v2-session`）与统一管理员 `Admin`（`admin_principal` / `admin_passkey_credential` / `__Host-FsusAdminSession`），会话端点（`/api/v2/identity/session.aeds` vs `/api/v2/admin/identity/session.aeds` & `/api/v2/authoring/session.aeds`）完全分离 |
-| 统一入口与同源防护 | `/login` 按 Passkey 归属表自动分流；全站统一输出严格 `Content-Security-Policy`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin` 与 `SameSite=Strict` + `HttpOnly` Cookie；安全 Markdown 渲染禁用原始 HTML 与不安全协议 |
+| 统一账户与离线角色边界 | 普通读者（`role='user'`）与管理员（`role='admin'`）共用统一账户表 `blog_user`、多设备 Passkey 表 `passkey_credential`、会话表 `user_session` 与单会话 Cookie（HTTPS 下 `__Host-FsusSession`，本机回环开发 `fsus-v2-session`）；角色变更仅允许通过离线 CLI（`admin-identity bootstrap|promote|demote`）执行，无在线提权入口，且读者治理排除并拒绝操作管理员账号 |
+| 统一入口与同源防护 | 全站统一 `/login` Passkey 登录与首枚绑定（支持多设备 Passkey、TOTP、恢复密钥与持久刷新链）；全站统一输出严格 `Content-Security-Policy`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin` 与 `SameSite=Strict` + `HttpOnly` Cookie；安全 Markdown 渲染禁用原始 HTML 与不安全协议 |
 | 写操作防重放与二次验证 | 高危管理变更强制 45 秒一次性 Passkey Step-Up、作用域绑定 PoW、乐观并发 CAS、幂等键与 `X-Fsus-Admin-Permission-Session` 防串响应校验 |
 | 反代单跳信任边界 | `FSUSBLOG_TRUST_LOOPBACK_PROXY=true` 仅信任本机回环单跳转发头，拒绝客户端伪造头或多跳 `X-Forwarded-For`（fail-closed 返回 400） |
 | 能力统一解析 | 启动期由 [`SiteCapabilities`](../../src/Server/Operations/SiteCapabilities.cs) 统一求值所有成熟能力的默认激活与显式关闭（`FSUSBLOG_*=false` 或空字符串），关闭后不挂载对应路由。详见 [站点能力默认开启与静默覆盖](../product/site-capabilities.md) |

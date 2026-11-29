@@ -103,7 +103,7 @@ internal static partial class CurrentSchema
 
     private static SchemaFacts GetMediaShape(bool imported) => Tables(
         Table($"private_media id:uuid owner_id:uuid command_id:uuid{(imported ? "?" : "")} request_hash:bytea{(imported ? "?" : "")} content_hash:bytea name:text format:int2 length:int4 width:int4 height:int4 phase:int2 created_at:timestamptz=now{(imported ? " import_origin_id:uuid?" : "")}",
-            "p id", "u owner_id,command_id", "f owner_id public.admin_principal:id",
+            "p id", "u owner_id,command_id", "f owner_id public.blog_user:id",
             Bytes32("request_hash", "content_hash"), "c name octet_length(name)>=1ANDoctet_length(name)<=255",
             MediaDimensionConstraints, "c phase phase>=0ANDphase<=3",
             (imported ? new[]
@@ -123,7 +123,7 @@ internal static partial class CurrentSchema
 
     private static readonly SchemaFacts MediaUploadShape = Tables(
         Table("private_media_upload id:uuid owner_id:uuid command_id:uuid name:text format:int2 length:int4 part_size:int4 digest:bytea expires_at:timestamptz asset_id:uuid? complete:bool=false",
-            "p id", "u owner_id,command_id", "f owner_id public.admin_principal:id", "f asset_id public.private_media:id",
+            "p id", "u owner_id,command_id", "f owner_id public.blog_user:id", "f asset_id public.private_media:id",
             "c name octet_length(name)>=1ANDoctet_length(name)<=255", "c format format>=1ANDformat<=2",
             "c length length>=1ANDlength<=20971520", "c part_size part_size>=65536ANDpart_size<=2097152",
             Bytes32("digest"), "c complete,asset_id NOTcompleteORasset_idISNOTNULL"),

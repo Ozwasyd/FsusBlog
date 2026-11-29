@@ -162,7 +162,7 @@ public sealed class MarkdownExportPostgresTests
         foreach (var deletedPath in new[] { export, word, html, epub })
             await ReadExport(deletedPath, owner, NotFound, "", "");
 
-        await fixture.Exec("delete from public.admin_session where digest=$1", Store.TokenDigest(owner)!);
+        await fixture.Exec("delete from public.user_session where digest=$1", Store.TokenDigest(owner)!);
         foreach (var unauthPath in new[] { export, word, linkedHtml })
             await ReadExport(unauthPath, owner, Unauthorized, "", "");
 
@@ -253,7 +253,7 @@ public sealed class MarkdownExportPostgresTests
             await ReadPdf(server.Client, PathFor(bad, bad.Revision, "pdf"), owner, BadRequest, ct);
         }
 
-        await fixture.Exec("delete from public.admin_session where digest=$1", Store.TokenDigest(owner)!);
+        await fixture.Exec("delete from public.user_session where digest=$1", Store.TokenDigest(owner)!);
         await ReadPdf(server.Client, path, owner, Unauthorized, ct);
     }
 

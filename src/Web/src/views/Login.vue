@@ -4,13 +4,14 @@ import { computed, onMounted, onUnmounted, ref, type InputHTMLAttributes } from 
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { FsusAlert, FsusButton, FsusCheckbox, FsusTransition, FsusInput } from '@ozwasyd/fsusui'
 import { WireLimits } from '../../../Contracts/wire.generated'
-import { readAdminAuthority } from '../../../Contracts/admin-identity'
 import { passkeyAvailable } from '../../../Contracts/passkey'
 import { readerRegistrationAvailable } from '../../../Contracts/reader-registration'
 import { validMfaFactor } from '../../../Contracts/mfa'
 import { siteRefreshAvailable } from '../../../Contracts/site-refresh'
-import { markAdminSessionHint } from '../authorSession'
-import { cancelMfaLogin, currentSession, registerFirstPasskey, signInWithMfa, signInWithPasskey } from '../session'
+import {
+  cancelMfaLogin, currentAuthorSession, currentSession, refreshSession,
+  registerFirstPasskey, signInWithMfa, signInWithPasskey,
+} from '../session'
 import { readInitialLoginState } from '../workspacePreload'
 import SiteRecoveryLogin from './SiteRecoveryLogin.vue'
 
@@ -19,12 +20,12 @@ const setupTicketInputAttrs = {
   id: 'passkey-setup-ticket', autocorrect: 'off', autocapitalize: 'none', spellcheck: false,
 } satisfies InputHTMLAttributes
 
-function safeRedirect(raw: unknown, role: 'admin' | 'reader'): string | null {
+function safeRedirect(raw: unknown, allowAdmin: boolean): string | null {
   const value = typeof raw === 'string' ? raw : Array.isArray(raw) && typeof raw[0] === 'string' ? raw[0] : ''
   if (!value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null
+  if (value === '/login' || value === '/register') return null
   const isAdminPath = value === '/admin' || value.startsWith('/admin/')
-  if (role === 'admin') return isAdminPath ? value : null
-  return !isAdminPath && value !== '/login' && value !== '/register' ? value : null
+  return allowAdmin || !isAdminPath ? value : null
 }
 
 const route = useRoute()
@@ -45,31 +46,25 @@ const hasPasskeys = ref(initialLogin?.hasPasskeys ?? false)
 const canRegister = ref(initialLogin?.canRegister ?? false)
 const hasPersistentPasskeys = ref(initialLogin?.hasPersistentPasskeys ?? false)
 const rememberMe = ref(false)
-const adminActive = ref(initialLogin?.adminActive ?? false)
 const pending = ref<string | null>(null)
 const factor = ref('')
 const lifetime = new AbortController()
-const adminRedirect = computed(() => safeRedirect(route.query.redirect, 'admin'))
-const readerRedirect = computed(() => safeRedirect(route.query.redirect, 'reader'))
-const wantsAdmin = computed(() => adminRedirect.value !== null)
-const wantsReader = computed(() => readerRedirect.value !== null)
-const alreadySignedIn = computed(() => wantsAdmin.value
-  ? adminActive.value
-  : wantsReader.value
-    ? Boolean(currentSession.value)
-    : Boolean(currentSession.value || adminActive.value))
+const adminActive = computed(() => Boolean(currentAuthorSession.value))
+const adminRedirect = computed(() => safeRedirect(route.query.redirect, true))
+const readerRedirect = computed(() => safeRedirect(route.query.redirect, false))
+const wantsAdmin = computed(() => {
+  const target = adminRedirect.value
+  return target !== null && (target === '/admin' || target.startsWith('/admin/'))
+})
+const alreadySignedIn = computed(() => wantsAdmin.value ? adminActive.value : Boolean(currentSession.value))
 
 onUnmounted(() => {
   lifetime.abort()
   if (pending.value) cancelMfaLogin(pending.value)
 })
 onMounted(async () => {
+  if (!currentSession.value) void refreshSession(lifetime.signal).catch(() => {})
   if (initialLogin) return
-  void readAdminAuthority(lifetime.signal).then(authority => {
-    if (lifetime.signal.aborted) return
-    adminActive.value = authority.status === 'active'
-    markAdminSessionHint(adminActive.value)
-  }).catch(() => {})
   try { hasPasskeys.value = await passkeyAvailable(lifetime.signal) }
   catch { hasPasskeys.value = false }
   finally { checkingPasskeys.value = false }
@@ -121,8 +116,7 @@ async function usePasskey(register: boolean) {
       if (lifetime.signal.aborted) return
       if (result.kind === 'mfa') {
         pending.value = result.token
-      } else if (result.kind === 'admin') {
-        adminActive.value = true
+      } else if (result.kind === 'admin' || currentAuthorSession.value) {
         await router.replace(adminRedirect.value ?? { name: 'admin-site' })
       } else if (result.kind === 'reader' && currentSession.value) {
         await router.replace(readerRedirect.value ?? { name: 'security' })
@@ -146,7 +140,11 @@ async function verifyFactor() {
     if (!lifetime.signal.aborted && currentSession.value) {
       factor.value = ''
       pending.value = null
-      await router.replace(readerRedirect.value ?? { name: 'security' })
+      if (currentAuthorSession.value) {
+        await router.replace(adminRedirect.value ?? { name: 'admin-site' })
+      } else {
+        await router.replace(readerRedirect.value ?? { name: 'security' })
+      }
     }
   } catch {
     if (!lifetime.signal.aborted) failure.value = 'login.factorFailed'

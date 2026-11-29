@@ -31,12 +31,13 @@ public sealed class AdminEffectivePermissionsPostgresTests
         var newToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
         await fixture.InTx(async (db, tx) =>
         {
-            await FixtureSql.ExecuteAsync(db, tx, ct, "update public.admin_principal set generation=generation+1 where id=$1", owner);
-            await FixtureSql.ExecuteAsync(db, tx, ct, "delete from public.admin_session where principal_id=$1", owner);
+            await FixtureSql.ExecuteAsync(db, tx, ct, "update public.blog_user set generation=generation+1,generation_changed_at=clock_timestamp() where id=$1", owner);
+            var cred = (byte[])(await FixtureSql.ScalarAsync(db, tx, ct, "select credential_id from public.passkey_credential where user_id=$1 limit 1", owner))!;
+            await FixtureSql.ExecuteAsync(db, tx, ct, "delete from public.user_session where user_id=$1", owner);
             await FixtureSql.ExecuteAsync(db, tx, ct, """
-                insert into public.admin_session(digest,principal_id,generation,expires_at)
-                    values($2,$1,2,clock_timestamp()+interval '10 minutes')
-                """, owner, Store.TokenDigest(newToken)!);
+                insert into public.user_session(digest,user_id,generation,expires_at,passkey_credential_id)
+                    values($2,$1,2,clock_timestamp()+interval '10 minutes',$3)
+                """, owner, Store.TokenDigest(newToken)!, cred);
         }, ct);
         await Denied(() => store.SessionWithPermissionBinding(firstToken, ct));
         var renewed = await store.SessionWithPermissionBinding(newToken, ct);
@@ -45,7 +46,7 @@ public sealed class AdminEffectivePermissionsPostgresTests
         await operations.OperationsStatus(newToken, publications, ct);
         await commentQueue.CommentQueue(newToken, QueryCollection.Empty, ct);
         Assert.Equal(sibling.PermissionSession, (await store.SessionWithPermissionBinding(secondToken, ct)).PermissionSession);
-        await fixture.Exec("update public.admin_principal set enabled=false where id=$1", other);
+        await fixture.Exec("update public.blog_user set enabled=false where id=$1", other);
         await Denied(() => store.SessionWithPermissionBinding(secondToken, ct));
     }
 
@@ -58,20 +59,25 @@ public sealed class AdminEffectivePermissionsPostgresTests
         var unifiedSecret = result.Output.Trim();
         Assert.Matches("^[0-9a-f]{64}$", unifiedSecret);
 
-        var principalId = await fixture.Scalar<Guid>("select id from public.admin_principal where handle=$1 and enabled", "unified-admin");
+        var principalId = await fixture.Scalar<Guid>("select id from public.blog_user where name=$1 and role='admin' and enabled", "unified-admin");
         Assert.Equal(1L, await fixture.Scalar<long>(
-            "select count(*) from public.admin_invitation where principal_id=$1 and digest=$2",
+            "select count(*) from public.login_ticket where user_id=$1 and digest=$2",
             principalId, SHA256.HashData(Convert.FromHexString(unifiedSecret))));
 
         var token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+        var cred = RandomNumberGenerator.GetBytes(32);
         await fixture.Exec("""
-            insert into public.admin_passkey_credential(credential_id,principal_id,public_key,sign_count,backup_eligible,backed_up)
+            insert into public.passkey_subject(user_id,user_handle)
+            values($1,$2)
+            """, principalId, RandomNumberGenerator.GetBytes(32));
+        await fixture.Exec("""
+            insert into public.passkey_credential(credential_id,user_id,public_key,sign_count,backup_eligible,backed_up)
             values($1,$2,$3,0,false,false)
-            """, RandomNumberGenerator.GetBytes(32), principalId, new byte[] { 1 });
+            """, cred, principalId, new byte[] { 1 });
         await fixture.Exec("""
-            insert into public.admin_session(digest,principal_id,generation,expires_at)
-            values($1,$2,1,clock_timestamp()+interval '10 minutes')
-            """, Store.TokenDigest(token)!, principalId);
+            insert into public.user_session(digest,user_id,generation,expires_at,passkey_credential_id)
+            values($1,$2,1,clock_timestamp()+interval '10 minutes',$3)
+            """, Store.TokenDigest(token)!, principalId, cred);
 
         var adminStore = new AdminSessionGate(fixture.DataSource, null);
         var publications = PublicationFixture.Project(fixture.DataSource);

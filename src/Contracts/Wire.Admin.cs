@@ -522,7 +522,7 @@ public static partial class Wire
             var signIn = value.SignIns[index];
             var valid = signIn?.State switch
             {
-                AdminSignInState.Current => index == 0 && signIn.EndedAt == 0,
+                AdminSignInState.Current => signIn.EndedAt == 0,
                 AdminSignInState.Ended => signIn.EndedAt >= signIn.StartedAt && signIn.EndedAt < signIn.ExpiresAt,
                 AdminSignInState.Expired => signIn.EndedAt == signIn.ExpiresAt,
                 _ => false

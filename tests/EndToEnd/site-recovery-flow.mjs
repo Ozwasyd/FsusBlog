@@ -20,7 +20,7 @@ const evidence = resolve(process.env.FSUSBLOG_TEST_EVIDENCE ?? 'artifacts/site-r
 const browser = await auth.launchIdentityBrowser(pins)
 const state = { origin, phase: 'bootstrap', checks: {}, responses: [], faults: [], secrets: [ownerTicket, peerTicket] }
 const { checks, responses, faults, secrets } = state
-const siteCookieName = 'fsus-v2-session', rebindCookieName = 'fsus-v2-site-recovery'
+const siteCookieName = origin.startsWith('https://') ? '__Host-FsusSession' : 'fsus-v2-session', rebindCookieName = 'fsus-v2-site-recovery'
 const recoveryFailed = 'Could not recover this account. Check your Recovery Key and try again.'
 const emptySuccess = reply => auth.assertEmptySuccess(reply, 'Recovery response may be stored.')
 

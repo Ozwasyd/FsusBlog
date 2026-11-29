@@ -110,10 +110,10 @@ export async function editOwnComment(id: string, expectedVersion: number, conten
   return post(path, FrameType.CommentAuthorMutationResult, payload => {
     const value = parse(payload);
     if (value.success !== true || value.code !== 'ok' || value.currentVersion !== expectedVersion + 1 ||
-        value.moderationStatus !== 0 || typeof value.editedAtUtc !== 'string' ||
+        (value.moderationStatus !== 0 && value.moderationStatus !== 1) || typeof value.editedAtUtc !== 'string' ||
         !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?Z$/.test(value.editedAtUtc) ||
         !Number.isFinite(Date.parse(value.editedAtUtc)))
       throw new ProtocolError('Invalid comment edit result');
-    return { currentVersion: value.currentVersion, editedAtUtc: value.editedAtUtc };
+    return { currentVersion: value.currentVersion, moderationStatus: value.moderationStatus, editedAtUtc: value.editedAtUtc };
   }, signal, frame, headers(handle));
 }

@@ -42,7 +42,7 @@ public sealed class AdminOperationsPostgresTests
         Assert.True(caughtUp.PublicationWatermark > lagging.PublicationWatermark);
         Assert.Equal((0L, 0L), (caughtUp.PendingPublicationEvents, caughtUp.OldestPendingAt));
 
-        await fixture.Exec("update public.admin_principal set generation=generation+1 where id=$1", admin);
+        await fixture.Exec("update public.blog_user set generation=generation+1 where id=$1", admin);
         await Denied(Rejection.Unauthorized, () => adminStore.OperationsStatus(key, publications, ct));
     }
 }

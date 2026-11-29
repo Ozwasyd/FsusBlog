@@ -4,7 +4,8 @@ namespace FsusBlog.V2.Server;
 
 internal sealed record RequestGuardOptions(
     Func<bool> LeaseIsCurrent,
-    PasskeyConfiguration? AdminIdentity,
+    bool AdminEnabled,
+    PasskeyConfiguration? SiteOrigin,
     bool TrustLoopbackProxy,
     bool PublicMediaEnabled,
     bool HasPublicationProofs,
@@ -41,7 +42,8 @@ internal static class ServerPipeline
         var hasPublicationProofs = app.Services.GetService<PublicationProofs>() is not null;
         var guardOptions = new RequestGuardOptions(
             LeaseIsCurrent: () => lease.IsCurrent,
-            AdminIdentity: capabilities.AdminIdentity,
+            AdminEnabled: capabilities.AdminEnabled,
+            SiteOrigin: capabilities.SitePasskey,
             TrustLoopbackProxy: capabilities.TrustLoopbackProxy,
             PublicMediaEnabled: bootstrap.PublicMediaEnabled,
             HasPublicationProofs: hasPublicationProofs,
@@ -89,7 +91,7 @@ internal static class ServerPipeline
                 ServerHttp.NoStore(ctx);
                 throw new PublicUnavailableException();
             }
-            if (!AdminIdentityEndpoints.IsAllowed(ctx, options.AdminIdentity))
+            if (!AdminIdentityEndpoints.IsAllowed(ctx, options.AdminEnabled, options.SiteOrigin))
             {
                 ServerHttp.NoStore(ctx);
                 throw new BusinessException(Rejection.NotFound, "This route is unavailable on the current origin.");

@@ -155,10 +155,10 @@ internal static class AccountAndSiteVectors
         var rows = typical.SignIns;
         AdminSignInHistorySnapshot Edit(int index, AdminSignIn row) =>
             typical with { SignIns = [.. rows.Select((item, at) => at == index ? row : item)] };
+        var multiActive = Edit(1, rows[1] with { EndedAt = 0, State = AdminSignInState.Current });
+        Require(Wire.DecodeAdminSignInHistorySnapshot(Wire.EncodeAdminSignInHistorySnapshot(multiActive)).SignIns.SequenceEqual(multiActive.SignIns), "multi-active");
         RejectEach([
             typical with { Generation = 0 }, typical with { Generation = -1 }, new AdminSignInHistorySnapshot(2, Full(51)),
-            typical with { SignIns = [rows[1], rows[0], rows[2], rows[3]] },
-            Edit(1, rows[1] with { EndedAt = 0, State = AdminSignInState.Current }),
             Edit(0, rows[0] with { EndedAt = rows[0].StartedAt }),
             Edit(1, rows[1] with { EndedAt = rows[1].ExpiresAt }), Edit(1, rows[1] with { EndedAt = rows[1].StartedAt - 1 }),
             Edit(1, rows[1] with { EndedAt = 0 }), Edit(2, rows[2] with { EndedAt = rows[2].ExpiresAt - 1 }),
@@ -170,7 +170,7 @@ internal static class AccountAndSiteVectors
 
         var rejectPayloads = File.ReadAllLines(Path.Combine(fixtures, "admin-sign-in-history-reject.txt"))
             .Where(line => !string.IsNullOrWhiteSpace(line)).ToArray();
-        Require(rejectPayloads.Length == 23);
+        Require(rejectPayloads.Length == 21);
         RejectEach(rejectPayloads, line => Wire.DecodeAdminSignInHistorySnapshot(Aeds.Encode(FrameType.AdminSignInHistory, HexBytes(line.Split(' ', 2)[1].Trim()))));
         var typicalFrame = Hex(fixtures, "admin-sign-in-history.hex");
         RejectTruncations(typicalFrame, span => Wire.DecodeAdminSignInHistorySnapshot(span));

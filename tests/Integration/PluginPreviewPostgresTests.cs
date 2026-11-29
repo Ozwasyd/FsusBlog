@@ -108,7 +108,7 @@ public sealed class PluginPreviewPostgresTests
         await Preview(server.Client, current, owner, HttpStatusCode.NotFound, sendOrigin: false);
         await CheckStatusAsync(HttpStatusCode.NotFound, https.GetAsync($"/article/{current.Id}", ct));
 
-        await fixture.Exec("delete from public.admin_session where digest=$1", Store.TokenDigest(owner.Token)!);
+        await fixture.Exec("delete from public.user_session where digest=$1", Store.TokenDigest(owner.Token)!);
         await Preview(https, current, owner, HttpStatusCode.Unauthorized);
         Assert.Equal(currentBody, await fixture.Scalar<string>(
             "select body from public.article_revision where article_id=$1 and revision=$2", current.Id, current.Revision));

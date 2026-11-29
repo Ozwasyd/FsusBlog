@@ -41,6 +41,9 @@ export type Session = Readonly<WireSession & {
   siteSessionId?: string;
   siteRefresh?: 'persistent';
   siteSessionContinuity?: string;
+  permissionSession?: string;
+  appearanceEnabled?: boolean;
+  siteConfigEnabled?: boolean;
 }>;
 
 export function validSiteSessionId(value: string): boolean {
@@ -108,13 +111,24 @@ function readSession(payload: Uint8Array, headers: Headers): Session {
   const handle = headers.get(WireHeaders.CurrentSession);
   const refresh = headers.get(WireHeaders.SiteRefresh);
   const continuity = headers.get(WireHeaders.SiteSessionContinuity);
+  const permission = headers.get(WireHeaders.AdminPermissionSession);
   if (session.name.length === 0 || session.generation <= 0n || !Number.isFinite(expiresAt) ||
       (handle !== null && !validSiteSessionId(handle)) || (refresh !== null && refresh !== 'persistent') ||
-      (continuity !== null && (refresh !== 'persistent' || handle === null || !validSiteSessionId(continuity))))
+      (continuity !== null && (refresh !== 'persistent' || handle === null || !validSiteSessionId(continuity))) ||
+      (permission !== null && !/^[a-f0-9]{64}$/.test(permission)))
     throw new ProtocolError('Invalid operator session');
-  return { ...session, expiresAt, ...(handle !== null ? { siteSessionId: handle } : {}),
+  return {
+    ...session,
+    expiresAt,
+    ...(handle !== null ? { siteSessionId: handle } : {}),
     ...(refresh === 'persistent' ? { siteRefresh: refresh } : {}),
-    ...(continuity !== null ? { siteSessionContinuity: continuity } : {}) };
+    ...(continuity !== null ? { siteSessionContinuity: continuity } : {}),
+    ...(permission !== null ? { permissionSession: permission } : {}),
+    ...(session.canAuthor ? {
+      appearanceEnabled: headers.get(WireHeaders.AdminAppearanceEnabled) === '1',
+      siteConfigEnabled: headers.get(WireHeaders.AdminSiteConfigEnabled) === '1',
+    } : {}),
+  };
 }
 
 function readDraft(payload: Uint8Array): Draft {

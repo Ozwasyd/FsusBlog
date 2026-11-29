@@ -101,7 +101,7 @@ public sealed class DistributionPostgresTests
             await using var server = await ServerProcess.Start(database.ConnectionString, ct, new Dictionary<string, string>
             {
                 [PublicSiteConfiguration.OriginKey] = Origin,
-                ["FSUSBLOG_ADMIN_ORIGIN"] = ServerProcess.DefaultAdminOrigin,
+                ["FSUSBLOG_PASSKEY_ORIGIN"] = ServerProcess.DefaultAdminOrigin,
                 ["FSUSBLOG_SITE_PAGES"] = path
             });
             var client = server.Client;

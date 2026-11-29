@@ -19,10 +19,30 @@ internal enum AdminStepUpAction
 }
 
 // Manages administrator Step-Up challenges and single-use proof consumption inside the live session transaction.
-internal sealed class AdminStepUpService(AdminSessionGate gate, AdminPasskeyStore? passkeys = null)
+internal sealed class AdminStepUpService(AdminSessionGate gate, PasskeyStore? passkeys = null)
 {
     private const short StepUpChallenge = 1;
     private const short StepUpProof = 2;
+    private static readonly string[] AllStepUpTables =
+    [
+        "public.admin_step_up",
+        "public.admin_site_page_step_up",
+        "public.admin_article_rollback_step_up",
+        "public.admin_appearance_step_up",
+        "public.comment_appeal_admin_step_up",
+        "public.admin_comment_batch_step_up",
+        "public.admin_root_comment_pow_step_up",
+        "public.admin_article_trash_step_up",
+        "public.admin_reader_governance_step_up",
+        "public.admin_site_config_step_up",
+        "public.admin_handle_step_up"
+    ];
+
+    internal static async Task ClearSessionAsync(NpgsqlConnection db, NpgsqlTransaction tx, byte[] sessionDigest, CancellationToken ct)
+    {
+        foreach (var table in AllStepUpTables)
+            await SqlCommands.Execute(db, tx, ct, $"delete from {table} where session_digest=$1", sessionDigest);
+    }
 
     internal Task<byte[]> BeginModerationStepUp(string? session, AdminModerationIntent intent, CancellationToken ct) =>
         BeginStepUp(session, IntentDigest(intent), (db, tx, _) => CheckPendingComment(db, tx, intent, locked: false, ct), ct);
@@ -35,11 +55,12 @@ internal sealed class AdminStepUpService(AdminSessionGate gate, AdminPasskeyStor
         return gate.WithLiveAdmin(session, async (db, tx, admin) =>
         {
             await verifyTarget(db, tx, admin);
-            var credential = (await SqlCommands.Scalar(db, tx, ct, """
-                select credential_id from public.admin_passkey_credential where principal_id=$1
-                """, admin.Id) as byte[]) ?? throw AdminSessionGate.Denied();
+            var credentials = await SqlCommands.QueryList(db, tx, ct, """
+                select credential_id from public.passkey_credential where user_id=$1 order by credential_id limit $2
+                """, r => r.GetFieldValue<byte[]>(0), admin.Id, WireLimits.SitePasskeyListSize + 1);
+            if (credentials.Count is 0 or > WireLimits.SitePasskeyListSize) throw AdminSessionGate.Denied();
             var token = AdminSql.Token();
-            var (frame, optionsJson) = verifier.CreateStepUpChallenge(token, credential);
+            var (frame, optionsJson) = verifier.CreateAdminStepUpChallenge(token, credentials);
             await SaveStepUp(db, tx, admin, token, action, StepUpChallenge, bodyDigest, optionsJson, 120, ct);
             return frame;
         }, ct);
@@ -88,11 +109,9 @@ internal sealed class AdminStepUpService(AdminSessionGate gate, AdminPasskeyStor
 
         return await gate.WithLiveAdmin(session, async (db, tx, admin) =>
         {
-            var handle = (await SqlCommands.Scalar(db, tx, ct,
-                "select user_handle from public.admin_principal where id=$1", admin.Id) as byte[]) ?? throw AdminSessionGate.Denied();
             try
             {
-                await verifier.VerifyStepUpAssertion(db, tx, admin.Id, handle, request, challenge.Options, ct);
+                await verifier.VerifyAdminStepUpAssertion(db, tx, admin.Id, request, challenge.Options, ct);
             }
             catch (BusinessException ex) when (articleTransition && ex.Rejection == Rejection.Unauthorized)
             {
@@ -134,7 +153,7 @@ internal sealed class AdminStepUpService(AdminSessionGate gate, AdminPasskeyStor
             """, proofDigest, admin.Id, admin.Digest, admin.Snapshot.Generation, StepUpProof, (int)action, bodyDigest) == 1;
     }
 
-    private AdminPasskeyStore RequirePasskeys() =>
+    private PasskeyStore RequirePasskeys() =>
         passkeys ?? throw new InvalidOperationException("Administrator Passkey verification is not configured.");
 
     private static async Task CheckPendingComment(NpgsqlConnection db, NpgsqlTransaction tx, AdminModerationIntent intent,

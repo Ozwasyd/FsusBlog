@@ -27,7 +27,7 @@ internal static partial class CurrentSchema
         Table("admin_article_rollback principal_id:uuid command_id:uuid fingerprint:bytea article_id:int4 previous_revision:int8 source_revision:int8 revision:int8 source_publication_id:int8 previous_publication_id:int8 publication_id:int8 publication_no:int4 published_at:timestamptz rights_snapshot_id:int8 responsibility_snapshot_id:int8 reason:text" +
                 (draft ? " destination:int4=2" : "") + (archive ? " from_archive:bool=false" : "") + (trash ? " from_trash:bool=false" : ""),
             "p principal_id,command_id", "u article_id,revision", "u publication_id",
-            "f principal_id public.admin_principal:id",
+            "f principal_id public.blog_user:id",
             "f article_id,previous_revision public.article_revision:article_id,revision",
             "f article_id,source_revision public.article_revision:article_id,revision",
             "f article_id,revision public.article_revision:article_id,revision",
@@ -76,7 +76,7 @@ internal static partial class CurrentSchema
 
     private static readonly SchemaFacts AdminArticleTrashRestoreShape = Tables(
         Table("admin_article_trash_restore principal_id:uuid command_id:uuid fingerprint:bytea article_id:int4 previous_revision:int8 revision:int8 happened_at:timestamptz=clock_timestamp",
-            "p principal_id,command_id", "u article_id,revision", "f principal_id public.admin_principal:id",
+            "p principal_id,command_id", "u article_id,revision", "f principal_id public.blog_user:id",
             "f article_id,previous_revision public.article_revision:article_id,revision",
             "f article_id,revision public.article_revision:article_id,revision",
             Bytes32("fingerprint"), "c previous_revision,revision previous_revision=(revision-1)"),
@@ -89,7 +89,7 @@ internal static partial class CurrentSchema
 
     private static readonly SchemaFacts AdminCommentBatchShape = Tables(
         Table("admin_comment_batch id:int8:a principal_id:uuid session_reference:bytea decision:int2 item_count:int4 decided_at:timestamptz",
-            "p id", "f principal_id public.admin_principal:id", Bytes32("session_reference"),
+            "p id", "f principal_id public.blog_user:id", Bytes32("session_reference"),
             "c decision decision>=1ANDdecision<=2", "c item_count item_count>=2ANDitem_count<=20"),
         Table("admin_comment_batch_item batch_id:int8 moderation_id:int8",
             "p batch_id,moderation_id", "u moderation_id",
@@ -104,23 +104,23 @@ internal static partial class CurrentSchema
     private static readonly SchemaFacts AdminInboxNoticeShape = Table(
         "inbox_admin_notice source_event_id:int8 account_id:uuid conversation_id:int8 message_id:int8 principal_id:uuid session_reference:bytea fingerprint:bytea sent_at:timestamptz",
         "p source_event_id", "u conversation_id", "f account_id,conversation_id public.inbox_conversation:account_id,id",
-        "f conversation_id,message_id public.inbox_message:conversation_id,id", "f principal_id public.admin_principal:id",
+        "f conversation_id,message_id public.inbox_message:conversation_id,id", "f principal_id public.blog_user:id",
         Pos("source_event_id"), Bytes32("session_reference", "fingerprint"));
 
     private static readonly SchemaFacts AdminInboxReadShape = Table(
         "inbox_admin_read conversation_id:int8 read_through:int8 read_at:timestamptz principal_id:uuid session_reference:bytea",
         "p conversation_id", "f conversation_id,read_through public.inbox_message:conversation_id,id",
-        "f principal_id public.admin_principal:id", Bytes32("session_reference"));
+        "f principal_id public.blog_user:id", Bytes32("session_reference"));
 
     private static readonly SchemaFacts AdminInboxReplyShape = Table(
         "inbox_admin_reply principal_id:uuid command_id:text fingerprint:bytea session_reference:bytea conversation_id:int8 message_id:int8",
-        "p principal_id,command_id", "u message_id", "f principal_id public.admin_principal:id",
+        "p principal_id,command_id", "u message_id", "f principal_id public.blog_user:id",
         "f conversation_id,message_id public.inbox_message:conversation_id,id",
         "c command_id octet_length(command_id)>=1ANDoctet_length(command_id)<=64", Bytes32("fingerprint", "session_reference"));
 
     private static readonly SchemaFacts AdminInboxStatusShape = Table(
         "inbox_admin_status id:int8:d conversation_id:int8 principal_id:uuid session_reference:bytea previous_status:int2 current_status:int2 reason:text happened_at:timestamptz",
-        "p id", "f conversation_id public.inbox_conversation:id", "f principal_id public.admin_principal:id",
+        "p id", "f conversation_id public.inbox_conversation:id", "f principal_id public.blog_user:id",
         Bytes32("session_reference"), "c previous_status previous_status>=0ANDprevious_status<=2",
         "c current_status current_status>=0ANDcurrent_status<=2", "c reason octet_length(reason)>=1ANDoctet_length(reason)<=1024",
         "c current_status,previous_status current_status<>previous_status");
@@ -132,7 +132,7 @@ internal static partial class CurrentSchema
 
     private static SchemaFacts MetadataCommand(string taxonomy) => Table(
         $"admin_{taxonomy}_metadata_command principal_id:uuid request_id:uuid {taxonomy}_id:int4 revision:int8 old_name:text old_description:text name:text description:text changed:bool fingerprint:bytea session_reference:bytea happened_at:timestamptz",
-        "p principal_id,request_id", "f principal_id public.admin_principal:id", $"f {taxonomy}_id public.{taxonomy}:id",
+        "p principal_id,request_id", "f principal_id public.blog_user:id", $"f {taxonomy}_id public.{taxonomy}:id",
         NonNeg("revision"), Bytes32("fingerprint", "session_reference"));
 
     private static readonly RelationGroup AdminTagMetadataRelations = Relations(AdminTagMetadataShape, "The administrator tag metadata schema is incomplete.");
@@ -154,7 +154,7 @@ internal static partial class CurrentSchema
             "c theme_digest theme_digest=''::textORtheme_digest~'^[0-9a-f]{64}$'::text",
             "c font_digest font_digest=''::textORfont_digest~'^[0-9a-f]{64}$'::text"),
         Table("appearance_activation_audit revision:int8 principal_id:uuid rollback:bool previous_theme_digest:text previous_font_digest:text theme_digest:text font_digest:text happened_at:timestamptz",
-            "p revision", Pos("revision"), "f principal_id public.admin_principal:id"),
+            "p revision", Pos("revision"), "f principal_id public.blog_user:id"),
         StepUpShape("admin_appearance_step_up", "action=4"));
 
     private static readonly RelationGroup AppearanceActivationRelations = Relations(AppearanceActivationShape, "Appearance activation schema is partially installed.");
@@ -185,7 +185,7 @@ internal static partial class CurrentSchema
             "p user_id", "u account_id", "u user_handle", "f user_id public.blog_user:id", Pos("account_id"), Bytes32("user_handle")),
         Table("passkey_credential credential_id:bytea user_id:uuid public_key:bytea sign_count:int8 backup_eligible:bool backed_up:bool created_at:timestamptz=now last_used_at:timestamptz?",
             "u credential_id,user_id", PasskeyCredentialConstraints("user_id", "public.passkey_subject:user_id")),
-        Table("passkey_challenge digest:bytea user_id:uuid? generation:int8? options:text expires_at:timestamptz binding_digest:bytea?",
+        Table("passkey_challenge digest:bytea user_id:uuid? generation:int8? options:text expires_at:timestamptz binding_digest:bytea? started_at:timestamptz=clock_timestamp",
             "p digest", "f user_id public.passkey_subject:user_id", Bytes32("digest", "binding_digest"),
             "c options octet_length(options)>=1ANDoctet_length(options)<=8192",
             "c user_id,generation,binding_digest user_idISNULLANDgenerationISNULLANDbinding_digestISNULLORuser_idISNOTNULLANDgenerationISNOTNULLANDgeneration>0ANDbinding_digestISNOTNULL"),
@@ -201,7 +201,7 @@ internal static partial class CurrentSchema
         Singleton("root_comment_pow_policy singleton:bool generation:int8 proof_seconds:int4",
             Pos("generation"), "c proof_seconds proof_seconds>=60ANDproof_seconds<=120"),
         Table("root_comment_pow_policy_audit generation:int8 principal_id:uuid previous_seconds:int4 proof_seconds:int4 rollback:bool happened_at:timestamptz",
-            "p generation", "f principal_id public.admin_principal:id", "c generation generation>1",
+            "p generation", "f principal_id public.blog_user:id", "c generation generation>1",
             "c previous_seconds previous_seconds>=60ANDprevious_seconds<=120",
             "c proof_seconds proof_seconds>=60ANDproof_seconds<=120",
             "c previous_seconds,proof_seconds previous_seconds<>proof_seconds"),
@@ -231,7 +231,7 @@ internal static partial class CurrentSchema
             NonNeg("revision"), "c seo_json octet_length(seo_json)<=16384", "c compliance_json octet_length(compliance_json)<=16384",
             "c revision,seo_json,compliance_json revision=0ANDseo_jsonISNULLANDcompliance_jsonISNULLORrevision>0ANDseo_jsonISNOTNULLANDcompliance_jsonISNOTNULL"),
         Table("site_config_audit revision:int8 principal_id:uuid previous_digest:bytea next_digest:bytea happened_at:timestamptz",
-            "p revision", Pos("revision"), "f principal_id public.admin_principal:id", Bytes32("previous_digest", "next_digest")),
+            "p revision", Pos("revision"), "f principal_id public.blog_user:id", Bytes32("previous_digest", "next_digest")),
         StepUpShape("admin_site_config_step_up", "action=13"));
 
     private static readonly RelationGroup SiteConfigOverrideRelations = Relations(SiteConfigOverrideShape, "The site configuration override schema is partially installed.");
@@ -253,7 +253,7 @@ internal static partial class CurrentSchema
             "c markdown octet_length(markdown)<=600000",
             "c revision,markdown revision=0ANDmarkdownISNULLORrevision>0ANDmarkdownISNOTNULL"),
         Table("site_page_publish_audit slug:text revision:int8 principal_id:uuid previous_digest:bytea next_digest:bytea happened_at:timestamptz",
-            "p slug,revision", "f slug public.site_page_content:slug", "f principal_id public.admin_principal:id",
+            "p slug,revision", "f slug public.site_page_content:slug", "f principal_id public.blog_user:id",
             Pos("revision"), Bytes32("previous_digest", "next_digest")),
         StepUpShape("admin_site_page_step_up", "action=2"));
 

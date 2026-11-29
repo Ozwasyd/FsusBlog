@@ -15,7 +15,7 @@ const site = new URL(process.env.FSUSBLOG_TEST_SITE_URL ?? 'http://invalid.test'
 const readerTicket = process.env.FSUSBLOG_TEST_SITE_TICKET
 const readerName = process.env.FSUSBLOG_TEST_READER_NAME ?? 'alice-reader'
 const readerDisplay = process.env.FSUSBLOG_TEST_READER_DISPLAY ?? 'Alice Reader'
-assert(admin.protocol === 'https:' && admin.hostname === 'admin.localhost')
+assert(admin.protocol === 'https:' && admin.hostname === 'localhost')
 assert(site.protocol === 'https:' && site.hostname === 'localhost' && site.port === admin.port)
 assert(/^[0-9a-f]{64}$/.test(ticket ?? ''), 'Supply one unused synthetic administrator bootstrap ticket.')
 assert(/^[0-9a-f]{64}$/.test(readerTicket ?? ''), 'Supply one unused synthetic reader setup ticket.')
@@ -39,9 +39,8 @@ await withBrowserEvidence(browser, evidence, 'result.json', failure => ({
   const page = await adminContext.newPage()
   page.on('pageerror', error => faults.push(error.message))
   await Promise.all([
-    ...[WireRoutes.AdminBootstrapComplete, WireRoutes.AdminPasskeyComplete].map(async path => {
-      await assertEmptySuccess(await waitForPathResponse(page, () => path, 'POST'), 'Administrator mutation must not be cached.')
-    }),
+    waitForPathResponse(page, () => WireRoutes.PasskeyProvisionComplete, 'POST').then(r => assertEmptySuccess(r, 'Provision must not be cached.')),
+    waitForPathResponse(page, () => WireRoutes.PasskeyLoginComplete, 'POST').then(r => assertStatus(r, 200)),
     signInFreshAdmin(page, admin.origin, ticket),
   ])
   await expect(page.locator('.account-workspace')).toBeVisible()

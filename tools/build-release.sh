@@ -136,7 +136,7 @@ for name in "${wasm_stems[@]}"; do
     exit 1
   fi
 done
-cp -- "$scratch/source/deploy"/{nginx.conf.example,Caddyfile,Caddyfile.admin,README.md,fsusblog-daily-checkpoint.service,fsusblog-daily-checkpoint.timer} "$scratch/package/"
+cp -- "$scratch/source/deploy"/{nginx.conf.example,Caddyfile,README.md,fsusblog-daily-checkpoint.service,fsusblog-daily-checkpoint.timer} "$scratch/package/"
 {
   printf 'fsusblog_commit=%s\nfsusui_package=%s\nfsusui_commit=%s\n' "$rev" "$ui_pkg_id" "$ui_commit"
   printf 'server_rid=%s\nheading_parser=%s\n' "$server_rid" "$heading_parser"
