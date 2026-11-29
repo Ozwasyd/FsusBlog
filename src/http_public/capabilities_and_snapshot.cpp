@@ -141,6 +141,39 @@ struct ParsedOrigin {
     return std::string(result, sizeof(result) - 1);
 }
 
+// Sitemap rows only need a UTC day. Keep the most recent day on the stack so
+// consecutive articles on that day can share the conversion.
+class SitemapDates {
+public:
+    void append(std::string& out, std::int64_t positive_ms) {
+        using namespace std::chrono;
+        const auto day = positive_ms / 86'400'000;
+        constexpr auto limit = sys_days{year{10000}/January/1}.time_since_epoch().count();
+        if (day >= limit) {
+            out += format_rfc3339(positive_ms).substr(0, 10);
+            return;
+        }
+        if (day != day_) {
+            const year_month_day date{sys_days{days{day}}};
+            auto put2 = [this](std::size_t i, unsigned n) {
+                text_[i] = static_cast<char>('0' + n / 10);
+                text_[i + 1] = static_cast<char>('0' + n % 10);
+            };
+            const auto y = static_cast<unsigned>(static_cast<int>(date.year()));
+            put2(0, y / 100);
+            put2(2, y % 100);
+            put2(5, static_cast<unsigned>(date.month()));
+            put2(8, static_cast<unsigned>(date.day()));
+            day_ = day;
+        }
+        out.append(text_, sizeof(text_) - 1);
+    }
+
+private:
+    std::int64_t day_ = -1;
+    char text_[11] = "0000-00-00";
+};
+
 [[nodiscard]] std::vector<std::uint8_t> str_to_bytes(std::string_view s) {
     return std::vector<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()),
                                      reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
@@ -1656,6 +1689,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             locs.push_back({std::format("/tag/{}", t.id), latest_ms});
         }
 
+        SitemapDates dates;
         auto build_urlset = [&](std::span<const SmLoc> slice) {
             std::string sm;
             sm.reserve(128 + slice.size() * 96);
@@ -1663,7 +1697,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             for (const auto& loc : slice) {
                 sm += "<url><loc>"; sm += esc_base; sm += loc.path; sm += "</loc>";
                 if (loc.mod_ms > 0) {
-                    sm += "<lastmod>"; sm += format_rfc3339(loc.mod_ms).substr(0, 10); sm += "</lastmod>";
+                    sm += "<lastmod>";
+                    dates.append(sm, loc.mod_ms);
+                    sm += "</lastmod>";
                 }
                 sm += "</url>";
             }

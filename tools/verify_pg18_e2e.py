@@ -751,6 +751,8 @@ int main(void) {
                 rss = ET.fromstring(body)
             elif p == "/feed/atom.xml":
                 atom = ET.fromstring(body)
+            elif p == "/sitemap.xml":
+                sitemap = ET.fromstring(body)
 
         atom_ns = {"a": "http://www.w3.org/2005/Atom"}
         article_path = f"/article/{art_id}"
@@ -767,6 +769,15 @@ int main(void) {
 
         assert rss_item.findtext("pubDate") == rss_time(atom_entry.findtext("a:published", "", atom_ns))
         assert rss.findtext("channel/lastBuildDate") == rss_time(atom.findtext("a:updated", "", atom_ns))
+
+        sm_ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+        sm_article = next(
+            url for url in sitemap.findall("s:url", sm_ns)
+            if url.findtext("s:loc", "", sm_ns).endswith(article_path)
+        )
+        assert sm_article.findtext("s:lastmod", "", sm_ns) == max(
+            atom_entry.findtext("a:published", "", atom_ns), atom_entry.findtext("a:updated", "", atom_ns)
+        )[:10]
 
         st, _, _, raw_det = http_req(http_port, "GET", f"/api/binary/article/{art_id}.aeds")
         assert st == 200 and decode_aeds(raw_det)[0] == 2
