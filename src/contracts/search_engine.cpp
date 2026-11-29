@@ -1438,14 +1438,34 @@ void PublicSearchEngine::build_incremental(
         std::vector<PageMeta> page_metas;
         std::int64_t running_offset = 0;
 
-        auto emit_page = [&](std::span<const AnalyzedDoc* const> slice) {
-            PageCacheKey key;
-            key.docs.reserve(slice.size());
-            for (const auto* d : slice) key.docs.emplace_back(d->article.id, d->fingerprint);
+        using DocSlice = std::span<const AnalyzedDoc* const>;
+        std::vector<DocSlice> slices;
+        if (asc.empty()) {
+            slices.emplace_back();
+        } else {
+            std::size_t start = 0;
+            std::size_t projected = 0;
+            for (std::size_t i = 0; i < asc.size(); ++i) {
+                const std::size_t count_in_page = i - start;
+                if (count_in_page > 0 &&
+                    (count_in_page >= wire::limits::SearchIndexPageSize ||
+                     projected + asc[i]->corpus_estimated_bytes > wire::limits::SearchCorpusPageBytes - 512)) {
+                    slices.emplace_back(asc.data() + start, count_in_page);
+                    start = i;
+                    projected = 0;
+                }
+                projected += asc[i]->corpus_estimated_bytes;
+            }
+            slices.emplace_back(asc.data() + start, asc.size() - start);
+        }
 
-            SharedPageRecord rec;
-            rec.key = std::move(key);
-            bool reused = false;
+        built_pages.resize(slices.size());
+        std::vector<std::size_t> pages_to_encode;
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            auto& rec = built_pages[i];
+            rec.key.docs.reserve(slices[i].size());
+            for (const auto* d : slices[i]) rec.key.docs.emplace_back(d->article.id, d->fingerprint);
+
             if (!rec.key.docs.empty()) {
                 if (auto pit = prev_pages_by_first_id.find(rec.key.docs.front().first);
                     pit != prev_pages_by_first_id.end() && pit->second->key == rec.key) {
@@ -1455,59 +1475,47 @@ void PublicSearchEngine::build_incremental(
                     rec.sha256 = pit->second->sha256;
                     rec.sha256_hex = pit->second->sha256_hex;
                     rec.quoted_etag = pit->second->quoted_etag;
-                    reused = true;
                     ++reused_pages;
+                    continue;
                 }
             }
-            if (!reused) {
-                auto raw = std::make_shared<std::vector<std::uint8_t>>(encode_fspk_v4_shard(slice));
-                rec.byte_length = raw->size();
-                rec.sha256 = crypto::Sha256::hash(*raw);
-                rec.sha256_hex = to_lower_hex(rec.sha256);
-                rec.quoted_etag = std::format("\"{}\"", rec.sha256_hex);
-                if (raw->size() >= 1024 && raw->size() <= 4 * 1024 * 1024) {
-                    auto gz = zip::gzip_compress(*raw, 1);
-                    if (gz.size() + 64 < raw->size()) {
-                        rec.gzip_bytes = std::make_shared<std::vector<std::uint8_t>>(std::move(gz));
-                    }
-                }
-                rec.ram_bytes = std::move(raw);
-            }
+            pages_to_encode.push_back(i);
+        }
 
-            PageMeta pm{
-                static_cast<std::int32_t>(built_pages.size() + 1),
+        // Only changed slices need workers. Each builds its own slot; offsets,
+        // the aggregate digest, patches, and spooling retain page order.
+        sys::run_bounded_cpu_batch(pages_to_encode.size(), analysis_workers, [&](std::size_t job) {
+            const auto i = pages_to_encode[job];
+            auto& rec = built_pages[i];
+            auto raw = std::make_shared<std::vector<std::uint8_t>>(encode_fspk_v4_shard(slices[i]));
+            rec.byte_length = raw->size();
+            rec.sha256 = crypto::Sha256::hash(*raw);
+            rec.sha256_hex = to_lower_hex(rec.sha256);
+            rec.quoted_etag = std::format("\"{}\"", rec.sha256_hex);
+            if (raw->size() >= 1024 && raw->size() <= 4 * 1024 * 1024) {
+                auto gz = zip::gzip_compress(*raw, 1);
+                if (gz.size() + 64 < raw->size()) {
+                    rec.gzip_bytes = std::make_shared<std::vector<std::uint8_t>>(std::move(gz));
+                }
+            }
+            rec.ram_bytes = std::move(raw);
+        });
+
+        page_metas.reserve(built_pages.size());
+        for (std::size_t i = 0; i < built_pages.size(); ++i) {
+            const auto slice = slices[i];
+            auto& rec = built_pages[i];
+            page_metas.push_back(PageMeta{
+                static_cast<std::int32_t>(i + 1),
                 static_cast<std::int32_t>(slice.size()),
                 slice.empty() ? 0 : slice.front()->article.id,
                 slice.empty() ? 0 : slice.back()->article.id,
                 running_offset,
                 static_cast<std::int32_t>(rec.byte_length),
                 rec.sha256,
-            };
+            });
             rec.spool_offset = static_cast<std::uint64_t>(running_offset);
             running_offset += static_cast<std::int64_t>(rec.byte_length);
-            built_pages.push_back(std::move(rec));
-            page_metas.push_back(pm);
-        };
-
-        if (asc.empty()) {
-            emit_page({});
-        } else {
-            std::size_t start = 0;
-            std::size_t projected = 0;
-            for (std::size_t i = 0; i < asc.size(); ++i) {
-                std::size_t count_in_page = i - start;
-                if (count_in_page > 0 &&
-                    (count_in_page >= wire::limits::SearchIndexPageSize ||
-                     projected + asc[i]->corpus_estimated_bytes > wire::limits::SearchCorpusPageBytes - 512)) {
-                    emit_page(std::span<const AnalyzedDoc* const>(asc.data() + start, count_in_page));
-                    start = i;
-                    projected = 0;
-                }
-                projected += asc[i]->corpus_estimated_bytes;
-            }
-            if (start < asc.size()) {
-                emit_page(std::span<const AnalyzedDoc* const>(asc.data() + start, asc.size() - start));
-            }
         }
 
         // Local FSPK corpus (shares std::shared_ptr buffers with wide — ZERO deep copy!)

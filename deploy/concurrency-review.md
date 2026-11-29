@@ -481,3 +481,18 @@ gave a warm median of 80.8 to 71.2 ms without a change and 82.9 to 72.8 ms
 with one edited revision (six samples per variant per case). For the edit,
 time outside the database lease went from 31.6 to 20.6 ms. These are
 snapshot rebuild timings, not production request latencies.
+
+### Parallel encoding of uncached search shards
+
+Shard boundaries and reuse checks are still computed in document order.
+Only uncached shards enter the existing bounded search worker batch.
+The coordinator then assigns file offsets, computes the concatenated
+local SHA-256, emits manifests and patches, and writes the wide spool in
+page order. Parallel work does not change artifact bytes.
+
+On the MacBook, two interleaved baseline and candidate runs of the opt-in
+PostgreSQL 18 mixed-summary fixture measured the cold ~10,000-article
+rebuild median at 260.1 to 211.6 ms with local corpus only, and 256.2 to
+219.5 ms with local plus wide corpus. Warm rebuild work outside the
+database lease and fixture peak RSS were comparable to baseline. These
+are local rebuild measurements, not production request latencies.

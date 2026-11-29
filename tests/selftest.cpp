@@ -1460,6 +1460,51 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
           (!serial_patch || std::ranges::equal(*serial_patch, *parallel_patch)),
           "Serial and parallel incremental builds emit identical FSPT patches");
 
+    {
+        // More than 32 uncached shards exercises actual shard worker fanout
+        // on both the cold build and a warm update with a small reused tail.
+        constexpr std::size_t kPages = 34;
+        constexpr std::size_t kChangedPages = 32;
+        constexpr auto kDocsPerPage = wire::limits::SearchIndexPageSize;
+        std::vector<contracts::PublishedArticleRecord> sharded(kPages * kDocsPerPage, docs.front());
+        for (std::size_t i = 0; i < sharded.size(); ++i) {
+            sharded[i].id = static_cast<std::int32_t>(i + 1);
+        }
+        contracts::PublicSearchEngine serial, parallel;
+        serial.build_incremental(1, sharded, nullptr, true, true, 1, 1);
+        parallel.build_incremental(1, sharded, nullptr, true, true, 1, 4);
+        check(serial.local_fspk_page_count() == kPages &&
+              serial.build_stats().wide_spooled_to_disk && parallel.build_stats().wide_spooled_to_disk,
+              "Parallel shard regression fixture fans out and spools wide pages");
+        check_worker_parity(serial, parallel, sharded, 1);
+        check(!serial.wide_manifest_frame_gzip().empty() &&
+              std::ranges::equal(serial.wide_manifest_frame_gzip(), parallel.wide_manifest_frame_gzip()) &&
+              !serial.local_fspk_page_gzip(0).empty(),
+              "Compressed wide manifest and local shard are exercised");
+
+        for (std::size_t p = 0; p < kChangedPages; ++p) ++sharded[p * kDocsPerPage].revision;
+        contracts::PublicSearchEngine serial_next, parallel_next;
+        serial_next.build_incremental(2, sharded, &serial, true, true, 1, 1);
+        parallel_next.build_incremental(2, sharded, &parallel, true, true, 1, 4);
+        check(serial_next.build_stats().reused_fspk_pages == kPages - kChangedPages &&
+              parallel_next.build_stats().reused_fspk_pages == kPages - kChangedPages &&
+              parallel_next.build_stats().wide_spooled_to_disk,
+              "Warm shard build preserves unchanged pages and spools wide corpus");
+        check_worker_parity(serial_next, parallel_next, sharded, 2);
+        const auto sp = serial_next.local_fspk_delta_for(serial.local_fspk_etag());
+        const auto pp = parallel_next.local_fspk_delta_for(parallel.local_fspk_etag());
+        check(sp && pp && std::ranges::equal(*sp, *pp),
+              "Parallel encoding emits identical first-page FSPT patch");
+        for (std::size_t p = 1; p < kPages; ++p) {
+            const auto sv = serial_next.local_fspk_v2_patch_for(p, 1, serial.local_fspk_page_etag(p));
+            const auto pv = parallel_next.local_fspk_v2_patch_for(p, 1, parallel.local_fspk_page_etag(p));
+            check(sv.has_value() == (p < kChangedPages) && sv.has_value() == pv.has_value() &&
+                  (!sv || (sv->target_digest_hex == pv->target_digest_hex &&
+                           std::ranges::equal(sv->bytes, pv->bytes))),
+                  "Parallel encoding emits identical continuation patches only for changed pages");
+        }
+    }
+
     // Every indexed input invalidates independently, even when revision is
     // unchanged. Same-length body edits must compare contents, not size.
     std::array fields{docs[0], docs[1]};
