@@ -129,10 +129,15 @@ export function useWriteWorkspace() {
   onMounted(() => { void controller.mountSessionCheck(preloadedAuth); toggleListeners('addEventListener') })
   onUnmounted(() => { controller.dispose(); unsubscribeController(); toggleListeners('removeEventListener') })
 
-  async function focusSource(target: WorkspaceTab, epoch: number, whenFocusLost?: () => boolean): Promise<void> {
+  async function focusSource(
+    target: WorkspaceTab,
+    epoch: number,
+    whenFocusLost?: () => boolean,
+    isFocusLost: () => boolean = () => document.activeElement === document.body,
+  ): Promise<void> {
     await nextTick()
     if (epoch !== identityEpoch.value || state.tab?.sessionId !== target.sessionId || !editable.value) return
-    if (whenFocusLost && (document.activeElement !== document.body || !whenFocusLost())) return
+    if (whenFocusLost && (!isFocusLost() || !whenFocusLost())) return
     if (!recoveryBlocked.value && !pending.value && !metadataDirty.value) {
       document.getElementById('article-body')?.focus({ preventScroll: true })
       return
@@ -169,7 +174,7 @@ export function useWriteWorkspace() {
   }
 
   async function reopenRecent(item: RecentlyClosed, event: MouseEvent,
-    dialog?: Readonly<{ afterClose: (focus: () => void) => void; current: () => boolean }>): Promise<void> {
+    dialog?: Readonly<{ afterClose: (focus: () => void) => void; current: () => boolean; focusLost?: () => boolean }>): Promise<void> {
     const opener = event.currentTarget
     const current = controller.registry.activeTab
     const epoch = identityEpoch.value
@@ -178,7 +183,7 @@ export function useWriteWorkspace() {
     if (controller.registry.recentlyClosed.some(entry => entry.articleId === item.articleId)) return
     const restore = () => {
       void focusSource(current, epoch, () => !controller.lifetime.signal.aborted && route.path === path &&
-        dialog?.current() !== false && !opener.isConnected)
+        (dialog ? dialog.current() : !opener.isConnected), dialog?.focusLost)
     }
     if (dialog) dialog.afterClose(restore)
     else restore()

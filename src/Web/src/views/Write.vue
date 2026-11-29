@@ -151,12 +151,25 @@ async function runCloseGroupTabs(event: MouseEvent, onlyRight: boolean) {
 
 function runReopenRecent(item: RecentlyClosed, event: MouseEvent) {
   const generation = workspaceDialogGeneration
+  const opener = event.currentTarget
+  const leavingDialog = opener instanceof HTMLElement ? opener.closest('[role="dialog"]') : null
   let closed = false
   let restore: (() => void) | undefined
-  workspaceDialogFocus = () => { closed = true; restore?.() }
+  let settledFocus: Element | null = null
+  workspaceDialogFocus = () => {
+    closed = true
+    settledFocus = document.activeElement
+    restore?.()
+  }
   workspaceDialogOpen.value = false
   void reopenRecent(item, event, {
     current: () => generation === workspaceDialogGeneration && !workspaceDialogOpen.value,
+    focusLost: () => {
+      const active = document.activeElement
+      return active === document.body || active === opener ||
+        (leavingDialog !== null && leavingDialog.contains(active)) ||
+        (active !== null && active === settledFocus && (!active.isConnected || active.getAttribute('role') === 'menuitem'))
+    },
     afterClose(focus) {
       restore = focus
       if (closed) focus()
@@ -415,23 +428,6 @@ function onMoreCommand(command: unknown) {
               <template #after>
                 <template v-if="paneFocused(pane)">
                   <p v-if="recoveryFailure" role="status">{{ t('author.write.localDraftRecoveryIsUnavailableSaveToKeep') }}</p>
-                  <section v-if="recoveryItems.length" class="studio-recovery" aria-labelledby="draft-recovery-title">
-                    <h2 id="draft-recovery-title">{{ t('author.write.recoverAnUnsavedDraft') }}</h2>
-                    <p>{{ t('author.write.unsavedTextIsStoredInThisBrowserFor') }}</p>
-                    <div v-for="item in recoveryItems" :key="`${item.writer}-${item.editSequence}`" class="studio-recovery__item">
-                      <h3>{{ item.title || t('author.write.untitledDraft') }}</h3>
-                      <p v-if="item.relationship === 'compare'">{{ t('author.write.thisRecoveryCopyAndTheServerDraftHave') }}</p>
-                      <details>
-                        <summary>{{ t('author.write.compareDrafts') }}</summary>
-                        <h4>{{ t('author.write.serverDraft') }}</h4><pre>{{ original?.body }}</pre>
-                        <h4>{{ t('author.write.recoveryCopy') }}</h4><pre>{{ item.body }}</pre>
-                      </details>
-                      <div class="studio-recovery__actions">
-                        <FsusButton size="sm" variant="primary" native-type="button" :disabled="pending || recoveryWorking || articleDirty" @click="restoreDraft(item)">{{ t('author.write.restoreDraft') }}</FsusButton>
-                        <FsusButton size="sm" native-type="button" :disabled="pending || recoveryWorking" @click="recovery.remove(item)">{{ t('author.write.discardRecoveryCopy') }}</FsusButton>
-                      </div>
-                    </div>
-                  </section>
                   <p v-if="!validBody" role="alert">{{ t('author.write.theArticleExceedsTheSizeLimit') }}</p>
                 </template>
               </template>
@@ -447,6 +443,44 @@ function onMoreCommand(command: unknown) {
       </div>
       <div ref="rightDock" class="studio-dock studio-dock--right" />
     </div>
+
+    <FsusDialog
+      v-if="authorizationReady && currentSession?.canAuthor"
+      :open="Boolean(editable && recoveryItems.length)"
+      :title="t('author.write.recoverAnUnsavedDraft')"
+      width="min(42rem, calc(100vw - 2rem))"
+      :close-on-click-backdrop="false"
+      :close-on-escape="false"
+      :show-close="false"
+      destroy-on-close
+    >
+      <div class="studio-recovery">
+        <p class="studio-recovery__lead">{{ t('author.write.unsavedTextIsStoredInThisBrowserFor') }}</p>
+        <article v-for="item in recoveryItems" :key="`${item.writer}-${item.editSequence}`" class="studio-recovery__item">
+          <div class="studio-recovery__item-head">
+            <h3 class="studio-recovery__item-title">{{ item.title || t('author.write.untitledDraft') }}</h3>
+            <p v-if="item.relationship === 'compare'" class="studio-recovery__item-note">{{ t('author.write.thisRecoveryCopyAndTheServerDraftHave') }}</p>
+          </div>
+          <details class="studio-recovery__compare">
+            <summary class="studio-recovery__summary">{{ t('author.write.compareDrafts') }}</summary>
+            <div class="studio-recovery__diff">
+              <div class="studio-recovery__pane">
+                <h4>{{ t('author.write.serverDraft') }}</h4>
+                <pre>{{ original?.body }}</pre>
+              </div>
+              <div class="studio-recovery__pane studio-recovery__pane--local">
+                <h4>{{ t('author.write.recoveryCopy') }}</h4>
+                <pre>{{ item.body }}</pre>
+              </div>
+            </div>
+          </details>
+          <div class="studio-recovery__actions">
+            <FsusButton size="sm" native-type="button" :disabled="pending || recoveryWorking" @click="recovery.remove(item)">{{ t('author.write.discardRecoveryCopy') }}</FsusButton>
+            <FsusButton size="sm" variant="primary" native-type="button" :disabled="pending || recoveryWorking || articleDirty" @click="restoreDraft(item)">{{ t('author.write.restoreDraft') }}</FsusButton>
+          </div>
+        </article>
+      </div>
+    </FsusDialog>
 
     <FsusDialog v-if="authorizationReady && currentSession?.canAuthor" v-model:open="workspaceDialogOpen"
       :title="t('author.write.workspaceToolsTitle')" destroy-on-close width="min(34rem, calc(100vw - 2rem))"
@@ -535,7 +569,7 @@ function onMoreCommand(command: unknown) {
 .studio-canvas { min-block-size: 0; min-inline-size: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding-inline: var(--fsusblog-page-gutter); }
 .studio-state, .studio-empty { inline-size: min(36rem, 100%); margin-inline: auto; padding-block: clamp(2rem, 8vh, 5rem); display: grid; gap: var(--fsus-space-4); }
 .studio-empty__prompt { margin: 0; font-size: 1rem; color: var(--fsus-color-text-muted); }
-.studio-empty__actions, .studio-recovery__actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); }
+.studio-empty__actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); }
 .studio-empty__form { padding-block-start: var(--fsus-space-4); border-block-start: 1px solid var(--fsus-border); }
 .studio-empty__recent h2 { margin: 0 0 var(--fsus-space-2); font-size: var(--fsus-typography-heading-sm-size); }
 .editor-document { min-inline-size: 0; min-block-size: 100%; display: flex; flex-direction: column; }
@@ -549,9 +583,34 @@ function onMoreCommand(command: unknown) {
 .workspace-splitter:hover::before, .workspace-splitter:focus-visible::before { border-inline-start-color: var(--fsus-color-action-primary); }
 .workspace-splitter:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: -2px; }
 .write-notice { margin: 0; font-size: .875rem; color: var(--fsus-color-text-muted); }
-.studio-recovery { display: grid; gap: var(--fsus-space-2); padding: var(--fsus-space-4); border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-panel); background: var(--fsus-paper); }
-.studio-recovery h2, .studio-recovery h3, .studio-recovery p { margin: 0; }
-.studio-recovery__item, .workspace-dialog, .workspace-open { display: grid; gap: var(--fsus-space-2); }
+.studio-recovery { display: grid; gap: var(--fsus-space-4); }
+.studio-recovery__lead { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.6; color: var(--fsus-color-text-muted); }
+.studio-recovery__item { display: grid; gap: var(--fsus-space-3); padding: var(--fsus-space-4); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-page); }
+.studio-recovery__item-head { display: grid; gap: var(--fsus-space-1); }
+.studio-recovery__item-title { margin: 0; font-size: var(--fsus-typography-body-md-size); font-weight: 600; line-height: 1.4; color: var(--fsus-ink); overflow-wrap: anywhere; }
+.studio-recovery__item-note { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.studio-recovery__compare { display: grid; }
+.studio-recovery__summary { list-style: none; display: inline-flex; align-items: center; gap: .5rem; inline-size: fit-content; min-block-size: 2rem; padding: .25rem .5rem; margin-inline-start: -.5rem; border-radius: var(--fsus-radius-control); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); font-weight: 500; cursor: pointer; user-select: none; transition: color var(--fsus-motion-control-fast) var(--fsus-motion-standard), background-color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+.studio-recovery__summary::-webkit-details-marker { display: none; }
+.studio-recovery__summary::before { content: ""; inline-size: .45rem; block-size: .45rem; flex-shrink: 0; border-inline-end: 1.5px solid currentColor; border-block-end: 1.5px solid currentColor; rotate: -45deg; translate: -1px 0; }
+.studio-recovery__compare[open] > .studio-recovery__summary::before { rotate: 45deg; translate: 0 -1px; }
+@media (prefers-reduced-motion: no-preference) {
+  .studio-recovery__summary::before { transition: rotate var(--fsus-motion-control-fast) var(--fsus-motion-standard), translate var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+}
+.studio-recovery__summary:hover { color: var(--fsus-ink); background: var(--fsus-color-fill-light); }
+.studio-recovery__summary:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 2px; }
+.studio-recovery__compare::details-content { interpolate-size: allow-keywords; overflow: clip; contain: layout; }
+.studio-recovery__compare:not([open])::details-content { block-size: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .studio-recovery__compare::details-content { transition: block-size, content-visibility, display; transition-duration: var(--fsus-motion-control); transition-timing-function: var(--fsus-motion-standard); transition-behavior: allow-discrete; }
+}
+.studio-recovery__diff { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: var(--fsus-space-3); padding-block-start: var(--fsus-space-2); }
+.studio-recovery__pane { display: grid; grid-template-rows: auto minmax(0, 1fr); min-inline-size: 0; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-paper); overflow: hidden; }
+.studio-recovery__pane h4 { margin: 0; padding: .45rem .75rem; border-block-end: 1px solid var(--fsus-color-border-lighter); background: var(--fsus-color-fill-light); font-size: var(--fsus-typography-caption-sm-size); font-weight: 500; line-height: 1.3; color: var(--fsus-color-text-muted); }
+.studio-recovery__pane--local h4 { color: var(--fsus-scholarly-blue); }
+.studio-recovery__pane pre { margin: 0; padding: .75rem; max-block-size: 13rem; overflow: auto; overscroll-behavior: contain; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .8125rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fsus-ink); }
+.studio-recovery__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-3); border-block-start: 1px solid var(--fsus-color-border-lighter); }
+.workspace-dialog, .workspace-open { display: grid; gap: var(--fsus-space-2); }
 .workspace-dialog > :deep(:first-child) { border-block-start: 0; padding-block-start: 0; }
 .workspace-open label { font-size: .8125rem; color: var(--fsus-color-text-muted); }
 .workspace-open-field { max-inline-size: min(100%, 16rem); }
