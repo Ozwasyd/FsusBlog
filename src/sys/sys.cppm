@@ -191,6 +191,10 @@ public:
     void writev_all(std::span<const std::span<const std::uint8_t>> buffers);
     void read_exact(std::span<std::uint8_t> dst);
     [[nodiscard]] std::size_t read_some(std::span<std::uint8_t> dst);
+    // Full-duplex exchanges can drain reads while the peer is still
+    // consuming the remaining output. Does not alter the descriptor mode.
+    [[nodiscard]] std::size_t read_with_pending_write(std::span<std::uint8_t> dst,
+        std::span<const std::uint8_t>& pending, int timeout_ms);
     [[nodiscard]] bool poll_readable(int timeout_ms) const;
 
 private:

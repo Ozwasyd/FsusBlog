@@ -768,6 +768,46 @@ std::size_t BlockingSocket::read_some(std::span<std::uint8_t> dst) {
     }
 }
 
+std::size_t BlockingSocket::read_with_pending_write(
+    std::span<std::uint8_t> dst, std::span<const std::uint8_t>& pending, int timeout_ms) {
+    if (dst.empty()) return 0;
+    if (pending.empty()) return read_some(dst);
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (timeout_ms > 0 && left <= 0) throw std::runtime_error("Socket duplex I/O timed out");
+        struct pollfd event{fd_, static_cast<short>(POLLIN | (pending.empty() ? 0 : POLLOUT)), 0};
+        const auto ready = ::poll(&event, 1, timeout_ms > 0 ? static_cast<int>(left) : -1);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0 || (event.revents & POLLNVAL)) throw std::runtime_error("Socket duplex poll failed or timed out");
+
+        if (event.revents & POLLOUT && !pending.empty()) {
+            constexpr int flags = MSG_DONTWAIT
+#if !defined(__APPLE__)
+                | MSG_NOSIGNAL
+#endif
+                ;
+            const auto slice = pending.first(std::min<std::size_t>(pending.size(), 64 * 1024));
+            const auto n = ::send(fd_, slice.data(), slice.size(), flags);
+            if (n > 0) pending = pending.subspan(static_cast<std::size_t>(n));
+            else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                throw std::runtime_error("Socket duplex send failed");
+            }
+        }
+        if (event.revents & (POLLIN | POLLHUP | POLLERR)) {
+            const auto n = ::recv(fd_, dst.data(), dst.size(), MSG_DONTWAIT);
+            if (n >= 0) return static_cast<std::size_t>(n);
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                throw std::runtime_error("Socket duplex recv failed");
+            }
+            if ((event.revents & (POLLHUP | POLLERR)) && errno != EINTR) {
+                throw std::runtime_error("Socket duplex peer closed");
+            }
+        }
+    }
+}
+
 bool BlockingSocket::poll_readable(int timeout_ms) const {
     struct pollfd pfd{fd_, POLLIN, 0};
     int r = ::poll(&pfd, 1, timeout_ms);

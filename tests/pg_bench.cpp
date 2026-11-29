@@ -79,6 +79,51 @@ void write_pg_timestamptz_field(pg::PgBinaryCopyWriter& w, std::int64_t unix_ms)
     w.field_i64((unix_ms - kPgEpochUnixMs) * 1000LL);
 }
 
+void probe_pipeline_duplex(pg::PgConnectionConfig cfg) {
+    cfg.command_timeout_ms = 4'000;
+    pg::PgConnection db(cfg);
+    constexpr std::size_t commands = 24;
+    constexpr std::int32_t input_bytes = 48 * 1024, output_bytes = 96 * 1024;
+    std::vector<std::array<pg::PgParam, 3>> params;
+    params.reserve(commands);
+    std::string payload(input_bytes, 'a');
+    for (std::size_t i = 0; i < commands; ++i) {
+        params.push_back({pg::PgParam::i32(static_cast<std::int32_t>(i)),
+                          pg::PgParam::text(payload), pg::PgParam::i32(output_bytes)});
+    }
+    std::array<pg::PgPipelineItem, commands> batch;
+    constexpr std::string_view sql = "SELECT $1::int4, octet_length($2::text), repeat('p', $3::int4)";
+    std::size_t seen = 0;
+    bool throw_in_callback = false;
+    for (std::size_t i = 0; i < commands; ++i) {
+        batch[i] = {sql, params[i], [&, i](const pg::PgRowView& row) {
+            const auto body = row.as_str_view(2);
+            require(i == seen++ && row.as_i32(0) == static_cast<std::int32_t>(i) &&
+                    row.as_i32(1) == input_bytes &&
+                    body.size() == output_bytes && body.find_first_not_of('p') == std::string_view::npos,
+                    "Large duplex pipeline preserves callback order and full row bytes");
+            if (throw_in_callback && i == 1) throw std::runtime_error("controlled callback failure");
+        }, false};
+    }
+    const auto affected = db.execute_pipeline(batch);
+    require(seen == commands && affected.size() == commands && db.is_healthy(),
+            "Large bidirectional pipeline reaches ReadyForQuery");
+    seen = 0;
+    throw_in_callback = true;
+    try {
+        (void)db.execute_pipeline(batch);
+        require(false, "Pipeline must rethrow callback error after draining");
+    } catch (const std::runtime_error& e) {
+        require(std::string_view(e.what()) == "controlled callback failure", "Callback error is not masked by I/O");
+    }
+    const auto one = db.scalar("SELECT 1::int4");
+    require(seen == 2 && db.is_healthy() && !db.in_transaction() && one && one->as_i32() == 1,
+            "Drained duplex pipeline leaves the connection synchronized and reusable");
+    std::cout << std::format(
+        "  [pipeline-duplex] {} commands, {} KiB bound input and {} KiB output, ordered rows and callback recovery\n",
+        commands, commands * input_bytes / 1024, commands * output_bytes / 1024);
+}
+
 void probe_pool_wait_worker_contention(const pg::PgConnectionConfig& cfg) {
     using namespace std::chrono_literals;
     using Class = pg::DbClass;
@@ -462,6 +507,7 @@ int main(int argc, char** argv) {
         const std::string conn_str = argv[1];
         auto cfg = pg::PgConnectionConfig::parse(conn_str);
         pg::PgConnection db(cfg);
+        if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_PIPELINE_DUPLEX") == "1") probe_pipeline_duplex(cfg);
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_POOL_WAIT") == "1") {
             probe_pool_wait_worker_contention(cfg);
             probe_async_pool_wait(cfg);

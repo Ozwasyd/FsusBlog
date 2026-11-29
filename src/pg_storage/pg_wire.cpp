@@ -925,7 +925,12 @@ struct PgConnection::Impl {
         return n;
     }
 
-    void ensure_rx_bytes(std::size_t need) {
+    std::size_t read_wire_bytes(std::span<std::uint8_t> dest, std::span<const std::uint8_t>* pending) {
+        if (pending && !pending->empty()) return sock.read_with_pending_write(dest, *pending, cfg.command_timeout_ms);
+        return sock.read_some(dest);
+    }
+
+    void ensure_rx_bytes(std::size_t need, std::span<const std::uint8_t>* pending) {
         if (rx_len - rx_pos >= need) return;
         if (kRxBufCap - rx_pos < need) {
             const std::size_t avail = rx_len - rx_pos;
@@ -936,7 +941,7 @@ struct PgConnection::Impl {
         while (rx_len - rx_pos < need) {
             std::size_t n = 0;
             try {
-                n = sock.read_some(std::span<std::uint8_t>(rx_buf.data() + rx_len, kRxBufCap - rx_len));
+                n = read_wire_bytes(std::span<std::uint8_t>(rx_buf.data() + rx_len, kRxBufCap - rx_len), pending);
             } catch (const std::exception& e) {
                 healthy = false;
                 throw PgError(std::format("PostgreSQL socket read failed: {}", e.what()));
@@ -949,13 +954,13 @@ struct PgConnection::Impl {
         }
     }
 
-    MsgView read_message_view() {
+    MsgView read_message_view(std::span<const std::uint8_t>* pending = nullptr) {
         // Safe to reclaim full 64 KiB buffer once previous MsgView is no longer live
         if (rx_pos == rx_len) {
             rx_pos = 0;
             rx_len = 0;
         }
-        ensure_rx_bytes(5);
+        ensure_rx_bytes(5, pending);
         char type = static_cast<char>(rx_buf[rx_pos]);
         std::int32_t len = read_i32_be(rx_buf.data() + rx_pos + 1);
         if (len < 4 || len > 256 * 1024 * 1024) {
@@ -967,7 +972,7 @@ struct PgConnection::Impl {
         if (body_len == 0) return MsgView{type, {}};
 
         if (body_len <= kRxBufCap) {
-            ensure_rx_bytes(body_len);
+            ensure_rx_bytes(body_len, pending);
             std::span<const std::uint8_t> body(rx_buf.data() + rx_pos, body_len);
             rx_pos += body_len;
             return MsgView{type, body};
@@ -984,7 +989,12 @@ struct PgConnection::Impl {
         }
         if (take < body_len) {
             try {
-                sock.read_exact(std::span<std::uint8_t>(rx_overflow.data() + take, body_len - take));
+                auto rest = std::span(rx_overflow).subspan(take);
+                while (!rest.empty()) {
+                    const auto size = read_wire_bytes(rest, pending);
+                    if (!size) throw PgError("PostgreSQL peer closed connection unexpectedly.");
+                    rest = rest.subspan(size);
+                }
             } catch (const std::exception& e) {
                 healthy = false;
                 throw PgError(std::format("PostgreSQL large message read failed: {}", e.what()));
@@ -1673,7 +1683,21 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
         MsgBuilder mb('S', pkt);
         mb.finish();
     }
-    impl_->sock.write_all(pkt);
+    // Keep the small one-shot path. A packet larger than this conservative
+    // bound can fill the peer's socket while it is trying to send rows back.
+    struct PipelineSync {
+        Impl& connection;
+        bool reached_ready = false;
+        ~PipelineSync() {
+            if (!reached_ready) {
+                connection.healthy = false;
+                connection.sock.close();
+            }
+        }
+    } sync{*impl_};
+    std::span<const std::uint8_t> pending;
+    if (pkt.size() > 16 * 1024) pending = pkt;
+    else impl_->sock.write_all(pkt);
 
     std::size_t cur_idx = 0;
     std::size_t err_idx = n;
@@ -1681,7 +1705,7 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
     std::exception_ptr callback_err;
 
     while (true) {
-        auto m = impl_->read_message_view();
+        auto m = impl_->read_message_view(&pending);
         if (m.type == 'A') {
             impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
         } else if (m.type == 'N' || m.type == 'S') {
@@ -1692,6 +1716,8 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
                 err_idx = cur_idx;
             }
         } else if (m.type == 'Z') {
+            if (!pending.empty()) throw PgError("PostgreSQL replied before pipeline Sync was sent.");
+            sync.reached_ready = true;
             if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
             break;
         } else if (pending_err || cur_idx >= n) {

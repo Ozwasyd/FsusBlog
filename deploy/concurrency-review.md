@@ -219,3 +219,24 @@ before sending the second request. The second returns a retryable AEDS
 503 before the lock is released, RSS remains readable, and both the
 first and a subsequent authenticated request return the original AEDS
 bytes after release.
+
+### Duplex PostgreSQL pipeline
+
+Large extended-protocol batches now advance outgoing bytes while draining
+incoming rows, rather than writing the entire batch before reading. This
+uses readiness polling and nonblocking syscalls on the existing socket;
+small batches retain the one-shot send path. Ordering, callback delivery,
+one final Sync and draining through ReadyForQuery are unchanged. Errors
+that leave the exchange unsynchronized now discard that connection.
+
+```sh
+python3 tools/build.py --pg-bench
+FSUSBLOG_PGBENCH_PROBE_PIPELINE_DUPLEX=1 python3 tools/bench_pg18.py --tcp
+```
+
+The probe sends 24 commands with 1,152 KiB of bound input and reads 2,304 KiB
+of rows. It checks order and contents, then makes one callback fail and
+verifies that the same connection accepts a follow-up SQL query after the
+pipeline drains. This prevents socket backpressure from forcing the two
+peers to wait on each other; it is **not** asynchronous SQL on the HTTP
+executor. The thread that calls the database still waits for readiness.
