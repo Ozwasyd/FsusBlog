@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from 'vue'
 import {
-  ElAlert, ElButton, ElDistributionBarRow, ElDistributionList, ElEmptyState,
-  ElKpiGroup, ElPaginationBar, ElSettingsSection, ElSkeleton, ElStatistic, ElTable, ElTableColumn,
-} from '@ozwasyd/element-plus'
+  FsusAlert, FsusButton, FsusDistributionList, FsusEmptyState, FsusInlineActions,
+  FsusKpiGroup, FsusProgress, FsusSettingsSection, FsusSkeleton, FsusStatistic, FsusTable,
+  type FsusTableColumnDef,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import type { AdminSession } from '../../../Contracts/admin-identity'
 import { readAdminSiteTraffic } from '../../../Contracts/admin-site-traffic'
@@ -46,6 +47,10 @@ function regionName(code: string) {
   try { return regionNames.value.of(code.toUpperCase()) ?? code } catch { return code }
 }
 const number = (value: number) => new Intl.NumberFormat(siteLocale.value).format(value)
+const dailyColumns = computed<FsusTableColumnDef[]>(() => [
+  { key: 'date', prop: 'date', label: t('admin.traffic.date'), minWidth: 120 },
+  { key: 'views', prop: 'views', label: t('admin.traffic.views'), minWidth: 90, align: 'right' },
+])
 
 function setDailyPage(next: number) {
   dailyPage.value = Math.min(Math.max(1, next), dailyPageCount.value)
@@ -81,29 +86,29 @@ onMounted(() => { void load() })
 </script>
 
 <template>
-  <ElSettingsSection class="admin-traffic" ariaLabelledby="admin-traffic-heading" v-bind="{ 'aria-busy': busy }" density="compact">
-    <template #title>
-      <span id="admin-traffic-heading">{{ t('admin.traffic.title') }}</span>
-    </template>
-    <template #description>{{ t('admin.traffic.period') }}</template>
-    <template #actions>
-      <ElButton :loading="refreshLoading" @click="load">{{ t('admin.traffic.refresh') }}</ElButton>
-    </template>
+  <FsusSettingsSection class="admin-traffic" v-bind="{ 'aria-busy': busy, 'aria-labelledby': 'admin-traffic-heading' }">
+    <header class="traffic-heading">
+      <div>
+        <h2 id="admin-traffic-heading">{{ t('admin.traffic.title') }}</h2>
+        <p>{{ t('admin.traffic.period') }}</p>
+      </div>
+      <FsusButton :loading="refreshLoading" @click="load">{{ t('admin.traffic.refresh') }}</FsusButton>
+    </header>
 
     <div v-if="busy && !observation" class="traffic-loading" role="status">
       <p>{{ t('admin.traffic.loading') }}</p>
-      <ElSkeleton :rows="4" />
+      <FsusSkeleton :rows="4" />
     </div>
-    <ElAlert v-else-if="error" :title="t(error)" type="error" :closable="false" />
-    <ElEmptyState v-else-if="observation && !observation.enabled" :title="t('admin.traffic.disabled')" :description="t('admin.traffic.disabledHint')" role="status" />
+    <FsusAlert v-else-if="error" :title="t(error)" tone="danger" :closable="false" />
+    <FsusEmptyState v-else-if="observation && !observation.enabled" :title="t('admin.traffic.disabled')" :description="t('admin.traffic.disabledHint')" role="status" />
     <template v-else-if="observation">
-      <ElKpiGroup density="compact">
-        <ElStatistic class="traffic-total" :title="t('admin.traffic.total')" :value="total" :formatter="number" />
-      </ElKpiGroup>
+      <FsusKpiGroup>
+        <FsusStatistic class="traffic-total" :title="t('admin.traffic.total')" :value="number(total)" />
+      </FsusKpiGroup>
       <div class="traffic-grid">
         <section class="traffic-card" aria-labelledby="traffic-trend-heading">
           <h3 id="traffic-trend-heading">{{ t('admin.traffic.trend') }}</h3>
-          <ElEmptyState v-if="total === 0" :title="t('admin.traffic.empty')" role="status" />
+          <FsusEmptyState v-if="total === 0" :title="t('admin.traffic.empty')" role="status" />
           <template v-else>
             <svg class="traffic-chart" viewBox="0 0 300 100" role="img" :aria-label="t('admin.traffic.chart')">
               <line x1="0" y1="90" x2="300" y2="90" class="traffic-axis" />
@@ -113,47 +118,48 @@ onMounted(() => { void load() })
           </template>
           <details v-if="observation.days.length" class="traffic-details">
             <summary>{{ t('admin.traffic.dailyData') }}</summary>
-            <ElTable :data="pagedDays" border stripe>
-              <ElTableColumn prop="date" :label="t('admin.traffic.date')" min-width="120" />
-              <ElTableColumn prop="views" :label="t('admin.traffic.views')" min-width="90" align="right">
-                <template #default="{ row }">{{ number(row.views) }}</template>
-              </ElTableColumn>
-            </ElTable>
-            <ElPaginationBar v-if="dailyPageCount > 1" class="traffic-pagination" density="compact" :ariaLabel="t('admin.traffic.dailyPagination')">
-              <template #summary>
-                <span class="traffic-page-status" role="status">{{ t('admin.traffic.dailyPageSummary', { page: currentDailyPage, total: dailyPageCount }) }}</span>
-              </template>
-              <template #pagination>
-                <ElButton size="small" native-type="button" :disabled="currentDailyPage <= 1" @click="setDailyPage(currentDailyPage - 1)">{{ t('reading.previous') }}</ElButton>
-                <ElButton size="small" native-type="button" :disabled="currentDailyPage >= dailyPageCount" @click="setDailyPage(currentDailyPage + 1)">{{ t('reading.next') }}</ElButton>
-              </template>
-            </ElPaginationBar>
+            <FsusTable :data="pagedDays" :columns="dailyColumns" row-key="date" border stripe>
+              <template #cell-views="{ row }">{{ number(row.views) }}</template>
+            </FsusTable>
+            <FsusInlineActions v-if="dailyPageCount > 1" class="traffic-pagination" v-bind="{ 'role': 'group', 'aria-label': t('admin.traffic.dailyPagination') }">
+              <span class="traffic-page-status" role="status">{{ t('admin.traffic.dailyPageSummary', { page: currentDailyPage, total: dailyPageCount }) }}</span>
+              <FsusButton size="sm" native-type="button" :disabled="currentDailyPage <= 1" @click="setDailyPage(currentDailyPage - 1)">{{ t('reading.previous') }}</FsusButton>
+              <FsusButton size="sm" native-type="button" :disabled="currentDailyPage >= dailyPageCount" @click="setDailyPage(currentDailyPage + 1)">{{ t('reading.next') }}</FsusButton>
+            </FsusInlineActions>
           </details>
         </section>
         <section class="traffic-card" aria-labelledby="traffic-regions-heading">
           <h3 id="traffic-regions-heading">{{ t('admin.traffic.regions') }}</h3>
-          <ElEmptyState v-if="!observation.regionsConfigured" :title="t('admin.traffic.regionsUnconfigured')" role="status" />
-          <ElEmptyState v-else-if="!regions.length" :title="t('admin.traffic.regionsEmpty')" role="status" />
-          <ElDistributionList v-else density="compact">
-            <ElDistributionBarRow v-for="row in regions" :key="row.region" :label="regionName(row.region)" :value="number(row.views)" :ratio="row.views / regionPeak" />
-          </ElDistributionList>
+          <FsusEmptyState v-if="!observation.regionsConfigured" :title="t('admin.traffic.regionsUnconfigured')" role="status" />
+          <FsusEmptyState v-else-if="!regions.length" :title="t('admin.traffic.regionsEmpty')" role="status" />
+          <FsusDistributionList v-else>
+            <div v-for="row in regions" :key="row.region" class="traffic-region">
+              <div class="traffic-region-meta"><span>{{ regionName(row.region) }}</span><span>{{ number(row.views) }}</span></div>
+              <FsusProgress :percentage="row.views / regionPeak * 100" :show-text="false" :aria-label="regionName(row.region)" />
+            </div>
+          </FsusDistributionList>
         </section>
       </div>
     </template>
-  </ElSettingsSection>
+  </FsusSettingsSection>
 </template>
 
 <style scoped>
+.traffic-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
+.traffic-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-md-size); }
+.traffic-heading p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-muted); }
+.traffic-region { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); }
+.traffic-region-meta { display: flex; justify-content: space-between; gap: var(--fsus-space-3); font-variant-numeric: tabular-nums; }
 .traffic-loading { display: grid; gap: 8px; }
-.traffic-loading p { margin: 0; font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); }
+.traffic-loading p { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-muted); }
 .traffic-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); align-items: start; gap: 16px; }
-.traffic-card { display: grid; align-content: start; gap: 12px; padding: 16px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--el-bg-color); }
-.traffic-card h3 { margin: 0; font-size: var(--el-font-size-base); font-weight: 600; color: var(--el-text-color-primary); }
+.traffic-card { display: grid; align-content: start; gap: 12px; padding: 16px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); }
+.traffic-card h3 { margin: 0; font-size: var(--fsus-typography-body-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
 .traffic-chart { width: 100%; height: auto; overflow: visible; }
-.traffic-axis { stroke: var(--el-border-color); stroke-width: 1; }
-.traffic-line { fill: none; stroke: var(--el-color-primary); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-.traffic-range { display: flex; justify-content: space-between; margin: 0; font-size: var(--el-font-size-extra-small); font-variant-numeric: tabular-nums; color: var(--el-text-color-secondary); }
+.traffic-axis { stroke: var(--fsus-color-border-subtle); stroke-width: 1; }
+.traffic-line { fill: none; stroke: var(--fsus-color-action-primary); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.traffic-range { display: flex; justify-content: space-between; margin: 0; font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; color: var(--fsus-color-text-muted); }
 .traffic-details { display: grid; gap: 10px; }
-.traffic-details summary { cursor: pointer; font-size: var(--el-font-size-small); font-weight: 500; color: var(--el-text-color-regular); }
+.traffic-details summary { cursor: pointer; font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-primary); }
 .traffic-page-status { font-variant-numeric: tabular-nums; }
 </style>

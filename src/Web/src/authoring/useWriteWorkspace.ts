@@ -1,6 +1,6 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
-import type { ElInput } from '@ozwasyd/element-plus'
+import type { FsusInput } from '@ozwasyd/fsusui'
 import { api, type Draft } from '../../../Contracts/client'
 import { assignTaxonomy } from '../../../Contracts/taxonomy-client'
 import { rollbackDraft } from '../../../Contracts/revision-history'
@@ -32,7 +32,7 @@ import type { RecentlyClosed, WorkspaceGroup, WorkspaceSource, WorkspaceTab } fr
 export function useWriteWorkspace() {
   const route = useRoute(), router = useRouter()
   const id = computed(() => articleRouteId(route.name, route.params.id))
-  const tabsControl = ref<InstanceType<typeof WorkspaceTabs>>(), articleInput = ref<InstanceType<typeof ElInput>>(), reload = ref(0)
+  const tabsControl = ref<InstanceType<typeof WorkspaceTabs>>(), articleInput = ref<InstanceType<typeof FsusInput>>(), reload = ref(0)
 
   const recovery = editorRecovery()
   const { candidates: recoveryItems, failure: recoveryFailure, guarded: recoveryChecking } = recovery

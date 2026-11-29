@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { ElAlert, ElButton, ElDialog, ElOption, ElSelect, ElSettingsSection } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusDialog, FsusSelect, FsusSettingsSection } from '@ozwasyd/fsusui'
 import { draftTaxonomy, taxonomyList, type DraftTaxonomy, type TaxonomySelection } from '../../../Contracts/taxonomy-client'
 import type { TaxonomyListItem } from '../../../Contracts/taxonomy'
 import { taxonomyMetadataAvailable, type AdminMetadataKind, type AdminTaxonomyMetadata } from '../../../Contracts/admin-tag-metadata'
@@ -23,6 +23,13 @@ const loading = ref(false)
 const error = ref('')
 const retry = ref(0)
 const maxTags = 32
+const categorySelectOptions = computed(() => [
+  { value: 0, label: t('author.taxonomy.noCategory') },
+  ...categoryOptions.value.map(item => ({ value: item.id, label: item.name })),
+])
+const tagSelectOptions = computed(() => tagOptions.value.map(item => ({
+  value: item.id, label: item.name, disabled: tags.value.length >= maxTags && !tags.value.includes(item.id),
+})))
 const lifetime = new AbortController()
 let opener: HTMLElement | undefined
 
@@ -112,49 +119,52 @@ async function handleCreated(created: AdminTaxonomyMetadata) {
 
 const handleSessionLost = () => { void closeCreate(); invalidateSession() }
 const reset = () => { category.value = original.value?.categoryId ?? 0; tags.value = [...(original.value?.tagIds ?? [])] }
+
+function selectTags(value: unknown) {
+  if (props.disabled || !Array.isArray(value) || value.length > maxTags ||
+      !value.every((id): id is number => typeof id === 'number')) return
+  tags.value = [...value]
+}
 </script>
 
 <template>
-  <ElSettingsSection density="compact" title-tag="h3" ariaLabelledby="editor-taxonomy-title">
-    <template #title><span id="editor-taxonomy-title">{{ t('author.taxonomy.classification') }}</span></template>
+  <FsusSettingsSection title="" v-bind="{ 'aria-labelledby': 'editor-taxonomy-title' }">
+    <h3 id="editor-taxonomy-title">{{ t('author.taxonomy.classification') }}</h3>
     <p v-if="loading" class="taxonomy-status" role="status">{{ t('author.taxonomy.loadingClassification') }}</p>
     <template v-else-if="error">
-      <ElAlert :title="error" type="error" :closable="false" />
-      <ElButton :disabled="props.disabled" @click="retry++">{{ t('author.taxonomy.retryClassification') }}</ElButton>
+      <FsusAlert :title="error" tone="danger" :closable="false" />
+      <FsusButton :disabled="props.disabled" @click="retry++">{{ t('author.taxonomy.retryClassification') }}</FsusButton>
     </template>
     <div v-else-if="original" class="taxonomy-fields">
       <div class="taxonomy-field">
         <div class="editor-taxonomy-label-row">
-          <label for="edit-category">{{ t('page.category') }}</label>
-          <ElButton v-if="canCreateCategory" native-type="button" text size="small" :disabled="props.disabled || !!creatingKind" @click="openCreate('category', $event)">{{ t('admin.taxonomy.m41', { kind: t('admin.taxonomy.kindCategory') }) }}</ElButton>
+          <span>{{ t('page.category') }}</span>
+          <FsusButton v-if="canCreateCategory" native-type="button" variant="ghost" size="sm" :disabled="props.disabled || !!creatingKind" @click="openCreate('category', $event)">{{ t('admin.taxonomy.m41', { kind: t('admin.taxonomy.kindCategory') }) }}</FsusButton>
         </div>
-        <ElSelect id="edit-category" v-model="category" :ariaLabel="t('page.category')" :disabled="props.disabled" filterable>
-          <ElOption :value="0" :label="t('author.taxonomy.noCategory')" />
-          <ElOption v-for="item in categoryOptions" :key="item.id" :value="item.id" :label="item.name" />
-        </ElSelect>
+        <FsusSelect v-bind="{ id: 'edit-category', 'aria-label': t('page.category') }"
+          v-model="category" :options="categorySelectOptions" :disabled="props.disabled" filterable />
       </div>
       <div class="taxonomy-field">
         <div class="editor-taxonomy-label-row">
-          <label for="edit-tags">{{ t('admin.taxonomy.m6') }}</label>
-          <ElButton v-if="canCreateTag" native-type="button" text size="small" :disabled="props.disabled || !!creatingKind" @click="openCreate('tag', $event)">{{ t('admin.taxonomy.m41', { kind: t('admin.taxonomy.kindTag') }) }}</ElButton>
+          <span>{{ t('admin.taxonomy.m6') }}</span>
+          <FsusButton v-if="canCreateTag" native-type="button" variant="ghost" size="sm" :disabled="props.disabled || !!creatingKind" @click="openCreate('tag', $event)">{{ t('admin.taxonomy.m41', { kind: t('admin.taxonomy.kindTag') }) }}</FsusButton>
         </div>
-        <ElSelect id="edit-tags" v-model="tags" :ariaLabel="t('admin.taxonomy.m6')" :disabled="props.disabled" :multiple-limit="maxTags" multiple filterable>
-          <ElOption v-for="item in tagOptions" :key="item.id" :value="item.id" :label="item.name" />
-        </ElSelect>
+        <FsusSelect v-bind="{ id: 'edit-tags', 'aria-label': t('admin.taxonomy.m6') }" :model-value="tags" :options="tagSelectOptions"
+          :disabled="props.disabled" multiple filterable @update:model-value="selectTags" />
       </div>
       <div class="editor-taxonomy-actions">
-        <ElButton size="small" :disabled="props.disabled || !dirty" @click="emit('save', selected)">{{ t('author.taxonomy.saveClassification') }}</ElButton>
-        <ElButton v-if="dirty" size="small" :disabled="props.disabled" text @click="reset">{{ t('author.taxonomy.discardClassificationChanges') }}</ElButton>
+        <FsusButton size="sm" :disabled="props.disabled || !dirty" @click="emit('save', selected)">{{ t('author.taxonomy.saveClassification') }}</FsusButton>
+        <FsusButton v-if="dirty" size="sm" :disabled="props.disabled" variant="ghost" @click="reset">{{ t('author.taxonomy.discardClassificationChanges') }}</FsusButton>
       </div>
     </div>
-    <ElDialog :model-value="creatingKind !== undefined" :title="createDialogTitle" width="min(30rem, 92vw)" append-to-body @update:model-value="visible => { if (!visible) closeCreate() }">
+    <FsusDialog :open="creatingKind !== undefined" :title="createDialogTitle" width="min(30rem, 92vw)" @update:open="visible => { if (!visible) closeCreate() }">
       <AdminTagMetadata v-if="creatingKind" :key="`create-${creatingKind}`" :kind="creatingKind" :id="0" @close="closeCreate()" @saved="handleCreated" @session-lost="handleSessionLost" />
-    </ElDialog>
-  </ElSettingsSection>
+    </FsusDialog>
+  </FsusSettingsSection>
 </template>
 
 <style scoped>
-.taxonomy-status { margin: 0; color: var(--fsus-muted); font-size: var(--fsus-font-size-sm, 0.875rem); }
+.taxonomy-status { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-body-md-size); }
 .taxonomy-fields { display: grid; gap: var(--fsus-space-3); min-inline-size: 0; }
 .taxonomy-field { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
 .editor-taxonomy-label-row { display: flex; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ElAlert, ElButton, ElCollapseTransition, ElInput } from '@ozwasyd/element-plus'
+import { computed, onMounted, onUnmounted, ref, watch, type InputHTMLAttributes } from 'vue'
+import { FsusAlert, FsusButton, FsusTransition, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import {
   beginSitePasskeyReplacement,
@@ -11,6 +11,10 @@ import {
   verifySiteRecoveryKey,
 } from '../../../Contracts/recovery-key'
 import { identityEpoch } from '../session'
+
+const recoveryLoginInputAttrs = {
+  id: 'site-recovery-login-key', autocorrect: 'off', autocapitalize: 'none', spellcheck: false,
+} satisfies InputHTMLAttributes
 
 const props = withDefaults(defineProps<{ disabled: boolean; hideTrigger?: boolean; initialAvailable?: boolean }>(), {
   hideTrigger: false,
@@ -141,37 +145,39 @@ async function replacePasskey() {
 <template>
   <section v-if="available" class="site-recovery-login"
     :class="{ 'is-embedded': hideTrigger }" :aria-label="t('login.recovery.label')">
-    <ElButton v-if="!hideTrigger && stage === 'closed'" text native-type="button" :disabled="disabled" @click="stage = 'key'">
+    <FsusButton variant="ghost" v-if="!hideTrigger && stage === 'closed'" native-type="button" :disabled="disabled" @click="stage = 'key'">
       {{ t('login.recovery.open') }}
-    </ElButton>
-    <ElCollapseTransition>
+    </FsusButton>
+    <FsusTransition preset="list-settle">
       <div v-if="stage !== 'closed'" class="auth-disclosure">
         <div class="auth-disclosure__inner">
-          <ElAlert v-if="stage === 'finished'" :title="t('login.recovery.finished')" type="success" :closable="false" show-icon />
+          <FsusAlert v-if="stage === 'finished'" :title="t('login.recovery.finished')" tone="success" :closable="false" show-icon />
           <form v-else class="recovery-login-form auth-secondary-panel" @submit.prevent="replacePasskey">
             <p class="auth-secondary-hint">{{ t('login.recovery.explanation') }}</p>
             <div v-if="stage === 'key'" class="auth-secondary-field">
-              <label for="site-recovery-login-key">{{ t('login.recovery.key') }}</label>
-              <ElInput
-                id="site-recovery-login-key"
-                v-model="key"
-                type="password"
-                autocomplete="off"
-                v-bind="{ autocorrect: 'off', autocapitalize: 'none', spellcheck: false }"
-                :disabled="busy || disabled"
-              />
+              <FsusFormItem>
+                <label for="site-recovery-login-key">{{ t('login.recovery.key') }}</label>
+                <FsusInput
+                  v-bind="recoveryLoginInputAttrs"
+                  :model-value="key"
+                  @update:model-value="value => key = String(value)"
+                  type="password"
+                  autocomplete="off"
+                  :disabled="busy || disabled"
+                />
+              </FsusFormItem>
             </div>
-            <ElAlert v-if="failure" :title="t(failure)" type="error" :closable="false" show-icon />
+            <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
             <div class="auth-secondary-actions">
-              <ElButton type="primary" native-type="submit" :loading="busy" :disabled="disabled || (stage === 'key' && !keyValid && !busy)">
+              <FsusButton variant="primary" native-type="submit" :loading="busy" :disabled="disabled || (stage === 'key' && !keyValid && !busy)">
                 {{ t(stage === 'complete' && failure ? 'login.recovery.retry' : 'login.recovery.replace') }}
-              </ElButton>
-              <ElButton class="recovery-cancel" native-type="button" @click="clearRecovery">{{ t('login.recovery.cancel') }}</ElButton>
+              </FsusButton>
+              <FsusButton class="recovery-cancel" native-type="button" @click="clearRecovery">{{ t('login.recovery.cancel') }}</FsusButton>
             </div>
           </form>
         </div>
       </div>
-    </ElCollapseTransition>
+    </FsusTransition>
   </section>
 </template>
 

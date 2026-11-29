@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import type { HTMLAttributes } from 'vue'
+import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue'
 import {
-  ElAlert, ElButton, ElCheckbox, ElFormSection, ElInlineActions, ElInput, ElMarkdownRenderer,
-  ElRadioButton, ElRadioGroup, ElSkeleton, ElTag,
-} from '@ozwasyd/element-plus'
+  FsusAlert, FsusButton, FsusCheckbox, FsusFormSection, FsusInlineActions, FsusRadioButton, FsusRadioGroup, FsusSkeleton, FsusTag,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { publishAdminSitePage, readSitePageRevision, validPageMarkdown } from '../../../Contracts/admin-site-pages'
 import type { SitePageSlug } from '../../../Contracts/site-pages'
@@ -50,10 +51,10 @@ const valid = computed(() => validPageMarkdown(markdown.value))
 const dirty = computed(() => Boolean(page.value) && markdown.value !== page.value!.markdown)
 const canPublish = computed(() => Boolean(page.value) && !busy.value && !stale.value && valid.value && dirty.value && confirmed.value)
 
-const revisionTagType = computed(() => (page.value && page.value.revision > 0n ? 'success' : 'info'))
+const revisionTagType = computed(() => (page.value && page.value.revision> 0n ? 'success' : 'info'))
 const revisionLabel = computed(() => {
   if (!page.value) return ''
-  if (page.value.revision > 0n) return t('admin.sitePages.publishedRev', { revision: page.value.revision.toString() })
+  if (page.value.revision> 0n) return t('admin.sitePages.publishedRev', { revision: page.value.revision.toString() })
   return props.configured ? t('admin.sitePages.baselineRev') : t('admin.sitePages.newRev')
 })
 
@@ -165,90 +166,90 @@ onScopeDispose(() => lifetime.abort())
 
 <template>
   <section class="site-page-editor" :aria-label="t('admin.editPageContent', { slug })" :aria-busy="busy">
-    <ElFormSection density="compact">
-      <ElAlert v-if="error" :title="t(error)" type="error" :closable="false" show-icon />
-      <ElAlert v-if="updated" :title="t('admin.pagePublished', { slug })" type="success" :closable="false" show-icon>
+    <FsusFormSection v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+      <FsusAlert v-if="error" :title="t(error)" tone="danger" :closable="false" show-icon />
+      <FsusAlert v-if="updated" :title="t('admin.pagePublished', { slug })" tone="success" :closable="false" show-icon>
         <a class="site-page-published-link" :href="publicHref" target="_blank" rel="noopener noreferrer">{{ t('admin.sitePages.openPublic') }} /{{ slug }} ↗</a>
-      </ElAlert>
-      <ElSkeleton v-if="busy && !page" :rows="5" />
+      </FsusAlert>
+      <FsusSkeleton v-if="busy && !page" :rows="5" />
 
       <template v-if="page">
         <div class="site-page-editor-bar">
           <div class="site-page-editor-meta">
             <strong class="site-page-editor-title">{{ title }}</strong>
             <code class="site-page-editor-slug">/{{ slug }}</code>
-            <ElTag size="small" :type="revisionTagType">{{ revisionLabel }}</ElTag>
+            <FsusTag size="sm" :tone="revisionTagType">{{ revisionLabel }}</FsusTag>
             <span class="site-page-budget" :class="{ 'site-page-budget--over': !valid }">{{ byteBudgetLabel }}</span>
-            <ElButton v-if="canInsertTemplate" text size="small" :disabled="busy" @click="insertStarterTemplate">{{ t('admin.sitePages.insertTemplate') }}</ElButton>
+            <FsusButton v-if="canInsertTemplate" variant="ghost" size="sm" :disabled="busy" @click="insertStarterTemplate">{{ t('admin.sitePages.insertTemplate') }}</FsusButton>
           </div>
-          <ElRadioGroup :model-value="effectiveMode" size="small" :label="t('admin.sitePages.viewMode')" @update:model-value="setMode">
-            <ElRadioButton v-if="!narrowViewport" value="split">{{ t('admin.sitePages.modeSplit') }}</ElRadioButton>
-            <ElRadioButton value="edit">{{ t('admin.sitePages.modeEdit') }}</ElRadioButton>
-            <ElRadioButton value="preview">{{ t('admin.sitePages.modePreview') }}</ElRadioButton>
-          </ElRadioGroup>
+          <FsusRadioGroup :model-value="effectiveMode" size="sm" @update:model-value="setMode" v-bind="({ 'aria-label': t('admin.sitePages.viewMode') }) as HTMLAttributes">
+            <FsusRadioButton v-if="!narrowViewport" value="split">{{ t('admin.sitePages.modeSplit') }}</FsusRadioButton>
+            <FsusRadioButton value="edit">{{ t('admin.sitePages.modeEdit') }}</FsusRadioButton>
+            <FsusRadioButton value="preview">{{ t('admin.sitePages.modePreview') }}</FsusRadioButton>
+          </FsusRadioGroup>
         </div>
 
         <div class="site-page-workspace" :class="{ 'site-page-workspace--split': effectiveMode === 'split' }">
           <div v-show="effectiveMode !== 'preview'" class="site-page-pane">
             <label :for="`site-page-editor-${slug}`" class="site-page-pane-label">{{ t('admin.pageMarkdownEditor', { slug }) }}</label>
-            <ElInput :id="`site-page-editor-${slug}`" v-model="markdown" class="site-page-textarea" type="textarea"
-              :autosize="{ minRows: 12, maxRows: 24 }" :placeholder="t('admin.sitePages.placeholder')"
-              v-bind="{ maxlength: WireLimits.PageContentChars, 'aria-invalid': valid ? 'false' : 'true', 'aria-describedby': !valid ? `site-page-size-error-${slug}` : undefined }"
-              :disabled="busy" @input="confirmed = false; updated = false" />
+            <textarea :id="`site-page-editor-${slug}`" v-model="markdown" class="site-page-textarea auth-native-textarea"
+              :rows="12" style="field-sizing: content; max-block-size: calc(24 * 1lh + var(--fsus-space-4)); overflow: auto" :placeholder="t('admin.sitePages.placeholder')"
+              v-bind="({ maxlength: WireLimits.PageContentChars, 'aria-invalid': valid ? 'false' : 'true', 'aria-describedby': !valid ? `site-page-size-error-${slug}` : undefined }) as HTMLAttributes"
+              :disabled="busy" @input="confirmed = false; updated = false"></textarea>
           </div>
 
           <div v-if="effectiveMode !== 'edit'" class="site-page-pane">
             <span class="site-page-pane-label">{{ t('admin.sitePages.previewLabel') }}</span>
             <div class="site-page-preview-surface blog-markdown">
               <p v-if="markdown.trim().length === 0" class="site-page-preview-empty">{{ t('admin.sitePages.previewEmpty') }}</p>
-              <ElMarkdownRenderer v-else-if="nativeMarkdown" :content="markdown" mode="preview" />
+              <FsusMarkdownRenderer v-else-if="nativeMarkdown" :content="markdown" mode="preview" />
               <pre v-else class="site-page-preview-fallback">{{ markdown }}</pre>
             </div>
           </div>
         </div>
 
-        <ElAlert v-if="!valid" v-bind="{ id: `site-page-size-error-${slug}` }" :title="t('admin.markdownTooLarge')" type="warning" :closable="false" show-icon />
+        <FsusAlert v-if="!valid" v-bind="({ id: `site-page-size-error-${slug}` }) as HTMLAttributes" :title="t('admin.markdownTooLarge')" tone="warning" :closable="false" show-icon />
 
         <div class="site-page-commit">
-          <div v-if="dirty" class="site-page-dirty-row"><ElTag size="small" type="warning">{{ t('admin.siteConfig.unsaved') }}</ElTag></div>
-          <ElCheckbox v-if="!stale" :model-value="confirmed" :disabled="busy" @update:model-value="confirmed = $event === true">
+          <div v-if="dirty" class="site-page-dirty-row"><FsusTag size="sm" tone="warning">{{ t('admin.siteConfig.unsaved') }}</FsusTag></div>
+          <FsusCheckbox v-if="!stale" :model-value="confirmed" :disabled="busy" @update:model-value="confirmed = $event === true">
             {{ t('admin.replacePublicPage', { slug }) }}
-          </ElCheckbox>
-          <ElInlineActions>
-            <ElButton v-if="!stale" type="primary" :loading="busy" :disabled="!canPublish" @click="publish">{{ t('admin.publishPasskey') }}</ElButton>
-            <ElButton v-if="dirty && !stale" :disabled="busy" @click="discardChanges">{{ t('admin.sitePages.discard') }}</ElButton>
-            <ElButton v-if="stale" :loading="busy" @click="load">{{ t('admin.reloadPublished') }}</ElButton>
-            <ElButton :disabled="busy" @click="emit('close')">{{ t('admin.closeEditor') }}</ElButton>
-          </ElInlineActions>
+          </FsusCheckbox>
+          <FsusInlineActions>
+            <FsusButton v-if="!stale" variant="primary" :loading="busy" :disabled="!canPublish" @click="publish">{{ t('admin.publishPasskey') }}</FsusButton>
+            <FsusButton v-if="dirty && !stale" :disabled="busy" @click="discardChanges">{{ t('admin.sitePages.discard') }}</FsusButton>
+            <FsusButton v-if="stale" :loading="busy" @click="load">{{ t('admin.reloadPublished') }}</FsusButton>
+            <FsusButton :disabled="busy" @click="emit('close')">{{ t('admin.closeEditor') }}</FsusButton>
+          </FsusInlineActions>
         </div>
       </template>
 
-      <ElInlineActions v-else-if="!busy">
-        <ElButton @click="load">{{ t('admin.reloadPublished') }}</ElButton>
-        <ElButton @click="emit('close')">{{ t('admin.closeEditor') }}</ElButton>
-      </ElInlineActions>
-    </ElFormSection>
+      <FsusInlineActions v-else-if="!busy">
+        <FsusButton @click="load">{{ t('admin.reloadPublished') }}</FsusButton>
+        <FsusButton @click="emit('close')">{{ t('admin.closeEditor') }}</FsusButton>
+      </FsusInlineActions>
+    </FsusFormSection>
   </section>
 </template>
 
 <style scoped>
-.site-page-editor { margin-block: 12px 4px; padding: 16px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-panel, 10px); background: var(--el-bg-color); }
-.site-page-published-link { display: inline-block; margin-block-start: 4px; font-size: var(--el-font-size-small); color: var(--el-color-primary); text-decoration: none; }
+.site-page-editor { margin-block: 12px 4px; padding: 16px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 10px); background: var(--fsus-color-surface-base); }
+.site-page-published-link { display: inline-block; margin-block-start: 4px; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-action-primary); text-decoration: none; }
 .site-page-published-link:hover, .site-page-published-link:focus-visible { text-decoration: underline; }
 .site-page-editor-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
 .site-page-editor-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.site-page-editor-title { font-size: var(--el-font-size-base); font-weight: 600; color: var(--el-text-color-primary); }
-.site-page-editor-slug { font-size: var(--el-font-size-extra-small); color: var(--el-text-color-secondary); }
-.site-page-budget { font-size: var(--el-font-size-extra-small); font-variant-numeric: tabular-nums; color: var(--el-text-color-secondary); }
-.site-page-budget--over { color: var(--el-color-danger); font-weight: 600; }
+.site-page-editor-title { font-size: var(--fsus-typography-body-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
+.site-page-editor-slug { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-quiet); }
+.site-page-budget { font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; color: var(--fsus-color-text-quiet); }
+.site-page-budget--over { color: var(--fsus-color-status-danger); font-weight: 600; }
 .site-page-workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .site-page-workspace--split { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
 .site-page-pane { display: flex; flex-direction: column; gap: 6px; min-inline-size: 0; }
-.site-page-pane-label { font-size: var(--el-font-size-extra-small); font-weight: 500; color: var(--el-text-color-secondary); }
+.site-page-pane-label { font-size: var(--fsus-typography-caption-sm-size); font-weight: 500; color: var(--fsus-color-text-quiet); }
 .site-page-textarea { flex: 1; }
-.site-page-preview-surface { flex: 1; min-block-size: 17.5rem; max-block-size: 34rem; overflow: auto; padding: 12px 14px; border: 1px solid var(--el-border-color); border-radius: var(--el-border-radius-base); background: var(--el-fill-color-blank); }
-.site-page-preview-empty { margin: 0; font-size: var(--el-font-size-small); color: var(--el-text-color-placeholder); }
-.site-page-preview-fallback { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--el-font-size-small); line-height: 1.55; }
-.site-page-commit { display: grid; gap: 10px; padding-block-start: 12px; border-block-start: 1px solid var(--el-border-color-lighter); }
+.site-page-preview-surface { flex: 1; min-block-size: 17.5rem; max-block-size: 34rem; overflow: auto; padding: 12px 14px; border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-base); }
+.site-page-preview-empty { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-muted); }
+.site-page-preview-fallback { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fsus-typography-caption-md-size); line-height: 1.55; }
+.site-page-commit { display: grid; gap: 10px; padding-block-start: 12px; border-block-start: 1px solid var(--fsus-color-border-lighter); }
 .site-page-dirty-row { display: flex; align-items: center; }
 </style>

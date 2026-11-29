@@ -2,7 +2,7 @@
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
-import { ElAlert, ElButton, ElCheckbox, ElInput } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusCheckbox, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { commentEligibility, submitPublicComment } from '../../../Contracts/comment-write'
 import { passkeyAvailable } from '../../../Contracts/passkey'
@@ -114,17 +114,19 @@ async function send() {
 <template>
   <form v-if="eligibility" class="public-comment-composer" @submit.prevent="send">
     <h3>{{ reply ? t('comment.replyTo', { name: reply.name }) : t('comment.leave') }}</h3>
-    <ElInput v-model="body" type="textarea" :label="reply ? t('comment.reply') : t('comment.bodyLabel')" v-bind="{ rows: 4, maxlength: 1000 }" :disabled="pending" />
-    <ElCheckbox :model-value="confirm" :disabled="pending" @update:model-value="value => confirm = value === true">
+    <FsusFormItem :label="reply ? t('comment.reply') : t('comment.bodyLabel')">
+      <FsusInput :model-value="body" @update:model-value="value => body = String(value)" type="textarea" v-bind="{ rows: 4, maxlength: 1000 }" :disabled="pending" />
+    </FsusFormItem>
+    <FsusCheckbox :model-value="confirm" :disabled="pending" @update:model-value="value => confirm = value === true">
       {{ t('comment.publishAs', { name: eligibility.displayName }) }}
-    </ElCheckbox>
+    </FsusCheckbox>
     <div class="public-comment-composer-actions">
-      <ElButton class="public-comment-btn" type="primary" native-type="submit" :disabled="!ready" :loading="pending">{{ t('comment.submit') }}</ElButton>
-      <ElButton v-if="reply" class="public-comment-btn" native-type="button" @click="emit('cancel')">{{ t('comment.cancelReply') }}</ElButton>
+      <FsusButton class="public-comment-btn" variant="primary" native-type="submit" :disabled="!ready" :loading="pending">{{ t('comment.submit') }}</FsusButton>
+      <FsusButton v-if="reply" class="public-comment-btn" native-type="button" @click="emit('cancel')">{{ t('comment.cancelReply') }}</FsusButton>
     </div>
     <p v-if="pending" class="public-comment-status" role="status">{{ t('comment.submitting') }}</p>
     <p v-if="result" class="public-comment-status" role="status">{{ t(result) }}</p>
-    <ElAlert v-if="problem" :title="t(problem)" type="error" :closable="false" />
+    <FsusAlert v-if="problem" :title="t(problem)" tone="danger" :closable="false" :show-icon="false" />
   </form>
   <p v-else-if="showSignIn" class="public-comment-sign-in">
     <span class="muted">{{ t('comment.signInPrompt') }}</span>

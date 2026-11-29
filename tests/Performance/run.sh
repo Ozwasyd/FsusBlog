@@ -162,7 +162,7 @@ print(h.hexdigest())'
 }
 commit=$(git rev-parse HEAD)
 candidate=$(source_hash)
-ui_pkg="$repo/src/Web/node_modules/@ozwasyd/element-plus"
+ui_pkg="$repo/src/Web/node_modules/@ozwasyd/fsusui"
 ui_package=$(node -p "const p = require('$ui_pkg/package.json'); p.name + '@' + p.version")
 {
   printf 'command=tests/Performance/run.sh %q %q' "$mode" "$output_arg"
@@ -204,7 +204,7 @@ git ls-files -c -o --exclude-standard -z -- '*lock.json' '*lock.yaml' 'global.js
 ui_inputs() {
   (
     cd "$ui_pkg"
-    shasum -a 256 package.json es/wasm/dist/{ep_wasm.mjs,ep_wasm.wasm,markdown_basic.js,markdown_basic.wasm,markdown_simd.js,markdown_simd.wasm}
+    shasum -a 256 package.json dist/wasm/{ep_wasm.mjs,ep_wasm.wasm,markdown_basic.js,markdown_basic.wasm,markdown_simd.js,markdown_simd.wasm,markdown-heavy-feature-frame.mjs}
   )
 }
 ui_inputs > "$evidence/fsusui-inputs.sha256"

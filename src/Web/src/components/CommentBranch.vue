@@ -2,7 +2,7 @@
 import { siteLocale, t, type MessageKey } from '../siteLocale'
 import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { ElAlert, ElButton, ElDialog } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusDialog } from '@ozwasyd/fsusui'
 import { comments, type CommentNode } from '../../../Contracts/comment-read'
 import { deleteOwnComment } from '../../../Contracts/comment-author'
 import { ApiError } from '../../../Contracts/client'
@@ -126,35 +126,35 @@ function toggle(show = !expanded.value) {
       <p class="comment-text" :lang="node.author.language">{{ node.content }}</p>
       <p v-if="removalError" class="comment-error" role="alert">{{ t(removalError) }}</p>
       <footer v-if="hasActions" class="comment-actions">
-        <ElButton v-if="showReplyAction" class="comment-action" text size="small" @click="reply?.start(node)">{{ t('comment.reply') }}</ElButton>
-        <ElButton v-if="showReplyToggle" class="comment-action" text size="small"
+        <FsusButton v-if="showReplyAction" class="comment-action" variant="ghost" size="sm" @click="reply?.start(node)">{{ t('comment.reply') }}</FsusButton>
+        <FsusButton v-if="showReplyToggle" class="comment-action" variant="ghost" size="sm"
           v-bind="{ 'aria-expanded': expanded, 'aria-controls': `comment-replies-${node.id}` }" @click="toggle()">
           {{ expanded ? t('comment.hideReplies') : t('comment.showReplies', { count: node.childCount }) }}
-        </ElButton>
-        <ElButton v-if="showEditAction" class="comment-action" text size="small" @click="openEditor?.(node)">{{ t('comment.editMine') }}</ElButton>
-        <ElButton v-if="showDeleteAction" class="comment-action comment-action--danger" text size="small" :loading="removing" @click="confirmRemoval = true">
+        </FsusButton>
+        <FsusButton v-if="showEditAction" class="comment-action" variant="ghost" size="sm" @click="openEditor?.(node)">{{ t('comment.editMine') }}</FsusButton>
+        <FsusButton v-if="showDeleteAction" class="comment-action comment-action--danger" variant="ghost" size="sm" :loading="removing" @click="confirmRemoval = true">
           {{ t('comment.deleteMine') }}
-        </ElButton>
-        <ElButton v-if="showReportAction" class="comment-action" text size="small" @click="report?.start(node)">{{ t('comment.report') }}</ElButton>
+        </FsusButton>
+        <FsusButton v-if="showReportAction" class="comment-action" variant="ghost" size="sm" @click="report?.start(node)">{{ t('comment.report') }}</FsusButton>
       </footer>
-      <ElDialog v-if="showDeleteAction" v-model="confirmRemoval" :title="t('comment.deleteTitle')"
-        append-to-body :close-on-click-modal="false" width="min(calc(100vw - 2rem), 28rem)">
+      <FsusDialog v-if="showDeleteAction" v-model:open="confirmRemoval" :title="t('comment.deleteTitle')"
+        :close-on-click-backdrop="false" width="min(calc(100vw - 2rem), 28rem)">
         <p>{{ t('comment.deleteNotice') }}</p>
         <template #footer>
-          <ElButton native-type="button" @click="confirmRemoval = false">{{ t('comment.keep') }}</ElButton>
-          <ElButton native-type="button" type="danger" @click="removeOwn">{{ t('comment.delete') }}</ElButton>
+          <FsusButton native-type="button" @click="confirmRemoval = false">{{ t('comment.keep') }}</FsusButton>
+          <FsusButton native-type="button" variant="danger" @click="removeOwn">{{ t('comment.delete') }}</FsusButton>
         </template>
-      </ElDialog>
+      </FsusDialog>
       <div v-if="showReplyToggle" v-show="expanded" :id="`comment-replies-${node.id}`" class="comment-replies">
         <ol v-if="children.length > 0" class="comment-children" :class="{ 'is-deep': node.depth >= 3 }" role="list">
           <CommentBranch v-for="child in children" :key="child.id" :article-id="articleId" :node="child" :target="target"
             :can-delete="previewDeletions?.has(child.id) || authorActions.deletable.has(child.id)"
             :can-edit="previewEdits?.has(child.id) || authorActions.editable.has(child.id)" :thread-open="threadOpen" />
         </ol>
-        <ElAlert v-if="failed" class="comment-replies-alert" type="error" :title="t('comment.repliesFailed')" :closable="false" />
-        <ElButton v-if="!done && children.length < 300" class="comment-action comment-replies-more" text size="small" :loading="loading" @click="more">
+        <FsusAlert v-if="failed" class="comment-replies-alert" tone="danger" :title="t('comment.repliesFailed')" :closable="false" :show-icon="false" />
+        <FsusButton v-if="!done && children.length < 300" class="comment-action comment-replies-more" variant="ghost" size="sm" :loading="loading" @click="more">
           {{ failed ? t('comment.retryReplies') : t('comment.moreReplies') }}
-        </ElButton>
+        </FsusButton>
         <p v-if="!done && children.length >= 300" class="comment-limit-note" role="status">{{ t('comment.branchLimit') }}</p>
       </div>
     </article>
@@ -162,7 +162,7 @@ function toggle(show = !expanded.value) {
 </template>
 
 <style scoped>
-.comment-node { padding-block: 1.25rem; border-block-end: 1px solid var(--el-border-color-lighter); }
+.comment-node { padding-block: 1.25rem; border-block-end: 1px solid var(--fsus-color-border-lighter); }
 .comment-node:last-child { border-block-end-color: var(--fsus-border); }
 .comment-article { min-inline-size: 0; scroll-margin-block-start: 6.5rem; }
 .comment-article.is-target { padding-inline-start: .875rem; border-inline-start: 2px solid var(--fsus-scholarly-blue); }
@@ -177,12 +177,12 @@ function toggle(show = !expanded.value) {
 .comment-time-link:hover, .comment-time-link:focus-visible { color: var(--fsus-scholarly-blue); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .25em; }
 .comment-text { margin: .625rem 0 0; color: var(--fsus-ink); font-size: .9375rem; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
 .comment-article.is-deleted .comment-text { color: var(--fsus-color-text-quiet); }
-.comment-error { margin: .5rem 0 0; color: var(--el-color-danger); font-size: .875rem; }
+.comment-error { margin: .5rem 0 0; color: var(--fsus-color-status-danger); font-size: .875rem; }
 .comment-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .125rem .25rem; margin-block-start: .5rem; margin-inline-start: -8px; }
 .comment-action { color: var(--fsus-color-text-quiet); font-size: .8125rem; font-weight: 500; transition: color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
 .comment-action + .comment-action { margin-inline-start: 0; }
 .comment-action:hover, .comment-action:focus-visible { color: var(--fsus-scholarly-blue); }
-.comment-action--danger:hover, .comment-action--danger:focus-visible { color: var(--el-color-danger); }
+.comment-action--danger:hover, .comment-action--danger:focus-visible { color: var(--fsus-color-status-danger); }
 .comment-replies { margin-block-start: .75rem; }
 .comment-children { margin: 0; padding: 0 0 0 1.25rem; list-style: none; border-inline-start: 2px solid var(--fsus-border); }
 .comment-children.is-deep { border-inline-start-style: dotted; }

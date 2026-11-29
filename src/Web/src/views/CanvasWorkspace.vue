@@ -2,9 +2,9 @@
 import { t } from '../siteLocale'
 import { computed, nextTick, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, RouterLink, useRoute, useRouter } from 'vue-router'
-import { ElAlert, ElButton, ElDialog, ElMessageBox } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusDialog } from '@ozwasyd/fsusui'
 import { api } from '../../../Contracts/client'
-import { canvasGraph, defaultCanvasViewport, type CanvasGraphEdge, type CanvasNode } from '../../../Contracts/canvas-graph'
+import { canvasGraph, defaultCanvasViewport, type CanvasGraphEdge, type CanvasGraphHeader, type CanvasNode } from '../../../Contracts/canvas-graph'
 import { confirmCanvasLink, previewCanvasLink } from '../../../Contracts/canvas-links'
 import { canvasBundle } from '../../../Contracts/canvas-bundle'
 import { cancelCanvasEditorHandoff, canvasEditorHandoffKey, offerCanvasEditorHandoff } from '../authoring/canvasEditorHandoff'
@@ -53,7 +53,15 @@ const controller = new CanvasController({
 })
 
 const state = shallowRef(controller.state)
+const pendingDelete = shallowRef<{ document: CanvasGraphHeader; revision: bigint; token: number }>()
 const unsubscribe = controller.subscribe(() => { state.value = controller.state })
+
+watch(state, () => {
+  const pending = pendingDelete.value
+  if (pending && (!state.value.authorized || controller.contextToken !== pending.token ||
+    state.value.document !== pending.document || state.value.document.revision !== pending.revision))
+    pendingDelete.value = undefined
+}, { flush: 'sync' })
 
 watch([documentId, identityEpoch, currentSession, ready], () => {
   controller.syncContext({ documentId: documentId.value, identity: currentIdentity(), identityEpoch: identityEpoch.value, ready: ready.value, initialDocuments: initialCanvasDocuments })
@@ -127,13 +135,19 @@ function setMembers(event: Event) {
     controller.setFrameMembers(memberChoices.value, Array.from(event.target.selectedOptions, option => option.value))
 }
 
-async function deleteDocument() {
-  const selected = state.value.document, token = controller.contextToken
-  if (!selected || state.value.disabled) return
-  try { await ElMessageBox.confirm(t('author.canvas.delete_this_canvas_and_its_nodes_and_edges'), t('author.canvas.delete_canvas'), { confirmButtonText: t('account.message94') }) }
-  catch { return }
-  if (ownerLife.signal.aborted || controller.contextToken !== token) return
-  await controller.deleteDocument(selected)
+function deleteDocument() {
+  const selected = state.value.document
+  if (!selected || state.value.disabled || !controller.isAuthorized() || ownerLife.signal.aborted) return
+  pendingDelete.value = { document: selected, revision: selected.revision, token: controller.contextToken }
+}
+
+async function confirmDeleteDocument() {
+  const pending = pendingDelete.value
+  pendingDelete.value = undefined
+  if (!pending || ownerLife.signal.aborted || controller.contextToken !== pending.token ||
+    !controller.isAuthorized() || state.value.disabled || state.value.document !== pending.document ||
+    state.value.document.revision !== pending.revision) return
+  await controller.deleteDocument(pending.document)
 }
 
 async function travel(action: 'undo' | 'redo') {
@@ -169,11 +183,11 @@ function historyShortcut(event: KeyboardEvent) {
       </div>
       <div v-if="state.authorized && ready" class="canvas-toolbar">
         <template v-if="!documentId">
-          <ElButton type="primary" :disabled="state.disabled" @click="controller.openTitleForm()">{{ t('author.canvas.new_canvas') }}</ElButton>
+          <FsusButton variant="primary" :disabled="state.disabled" @click="controller.openTitleForm()">{{ t('author.canvas.new_canvas') }}</FsusButton>
           <CanvasBundlePanel :key="identityEpoch" :disabled="state.disabled" @imported="openImported" @pending="controller.setBundlePending($event)" @expired="invalidateSession()" />
         </template>
         <template v-else-if="state.document">
-          <ElButton :disabled="state.disabled" @click="controller.openTitleForm()">{{ t('author.canvas.rename_canvas') }}</ElButton>
+          <FsusButton :disabled="state.disabled" @click="controller.openTitleForm()">{{ t('author.canvas.rename_canvas') }}</FsusButton>
           <a v-if="!state.disabled" :href="canvasBundle.downloadHref(state.document.id, state.document.revision)" download="canvas.fsuscanvas"
             class="canvas-bundle-export" :title="t('author.canvas.download_revision_revision_notes_are_unencrypted', { revision: String(state.document.revision) })">{{ t('author.canvas.export_canvas_bundle') }}</a>
         </template>
@@ -183,12 +197,12 @@ function historyShortcut(event: KeyboardEvent) {
     <p v-if="!ready" role="status">{{ t('author.canvas.verifying_author_session') }}</p>
     <RouterLink v-else-if="!state.authorized" :to="{ name: 'login', query: { redirect: route.fullPath } }">{{ t('author.canvas.log_in_to_access_canvas') }}</RouterLink>
     <template v-else>
-      <ElAlert v-if="error" type="error" :title="error" :closable="false" />
+      <FsusAlert v-if="error" tone="danger" :title="error" :closable="false" />
       <p v-if="message" role="status">{{ message }}</p>
       <p v-if="state.loading && !state.document" role="status">{{ t('author.canvas.loading_canvas') }}</p>
       <div v-if="state.stale || state.retry || state.graphReadFailure" class="canvas-toolbar">
-        <ElButton v-if="state.stale || state.graphReadFailure" :disabled="state.loading" @click="controller.load()">{{ t('author.canvas.reload_canvas') }}</ElButton>
-        <ElButton v-if="state.retry" :disabled="state.working" @click="controller.send(state.retry)">{{ t('author.canvas.retry_change') }}</ElButton>
+        <FsusButton v-if="state.stale || state.graphReadFailure" :disabled="state.loading" @click="controller.load()">{{ t('author.canvas.reload_canvas') }}</FsusButton>
+        <FsusButton v-if="state.retry" :disabled="state.working" @click="controller.send(state.retry)">{{ t('author.canvas.retry_change') }}</FsusButton>
       </div>
       <section v-if="!documentId && !state.loading" :aria-label="t('author.canvas.canvas_documents')">
         <p v-if="!state.documents.length">{{ t('author.canvas.no_canvases_yet') }}</p>
@@ -202,16 +216,16 @@ function historyShortcut(event: KeyboardEvent) {
 
       <section v-if="state.document" :aria-label="t('author.canvas.canvas_document')">
         <div ref="tools" class="canvas-toolbar" role="group" :aria-label="t('author.canvas.canvas_tools')">
-          <ElButton class="canvas-undo" native-type="button" :disabled="!state.historyActionAvailable.undo" @click="travel('undo')">{{ t('author.canvas.undo') }}</ElButton>
-          <ElButton class="canvas-redo" native-type="button" :disabled="!state.historyActionAvailable.redo" @click="travel('redo')">{{ t('author.canvas.redo') }}</ElButton>
-          <ElButton v-if="state.historyFailure" native-type="button" :disabled="state.disabled || state.historyLoading" @click="controller.loadHistory()">{{ t('author.canvas.retry_canvas_history') }}</ElButton>
-          <ElButton native-type="button" :disabled="state.disabled" @click="controller.openNodeForm('plain-text-note')">{{ t('author.canvas.add_note') }}</ElButton>
-          <ElButton native-type="button" :disabled="state.disabled" @click="controller.openNodeForm('article-reference')">{{ t('author.canvas.add_reference') }}</ElButton>
-          <ElButton native-type="button" :disabled="state.disabled" @click="controller.openNodeForm('group-frame')">{{ t('author.canvas.add_frame') }}</ElButton>
-          <ElButton native-type="button" :disabled="state.disabled || !state.selectedNode" @click="controller.openEdgeForm()">{{ t('author.canvas.connect') }}</ElButton>
-          <ElButton native-type="button" :disabled="state.disabled" @click="controller.zoom(-250)">{{ t('author.canvas.zoom_out') }}</ElButton>
-          <ElButton native-type="button" :disabled="state.disabled" @click="controller.zoom(250)">{{ t('author.canvas.zoom_in') }}</ElButton>
-          <ElButton native-type="button" :disabled="state.disabled" @click="controller.saveViewport(defaultCanvasViewport)">{{ t('author.canvas.reset_view') }}</ElButton>
+          <FsusButton class="canvas-undo" native-type="button" :disabled="!state.historyActionAvailable.undo" @click="travel('undo')">{{ t('author.canvas.undo') }}</FsusButton>
+          <FsusButton class="canvas-redo" native-type="button" :disabled="!state.historyActionAvailable.redo" @click="travel('redo')">{{ t('author.canvas.redo') }}</FsusButton>
+          <FsusButton v-if="state.historyFailure" native-type="button" :disabled="state.disabled || state.historyLoading" @click="controller.loadHistory()">{{ t('author.canvas.retry_canvas_history') }}</FsusButton>
+          <FsusButton native-type="button" :disabled="state.disabled" @click="controller.openNodeForm('plain-text-note')">{{ t('author.canvas.add_note') }}</FsusButton>
+          <FsusButton native-type="button" :disabled="state.disabled" @click="controller.openNodeForm('article-reference')">{{ t('author.canvas.add_reference') }}</FsusButton>
+          <FsusButton native-type="button" :disabled="state.disabled" @click="controller.openNodeForm('group-frame')">{{ t('author.canvas.add_frame') }}</FsusButton>
+          <FsusButton native-type="button" :disabled="state.disabled || !state.selectedNode" @click="controller.openEdgeForm()">{{ t('author.canvas.connect') }}</FsusButton>
+          <FsusButton native-type="button" :disabled="state.disabled" @click="controller.zoom(-250)">{{ t('author.canvas.zoom_out') }}</FsusButton>
+          <FsusButton native-type="button" :disabled="state.disabled" @click="controller.zoom(250)">{{ t('author.canvas.zoom_in') }}</FsusButton>
+          <FsusButton native-type="button" :disabled="state.disabled" @click="controller.saveViewport(defaultCanvasViewport)">{{ t('author.canvas.reset_view') }}</FsusButton>
           <button type="button" class="canvas-mode" :aria-pressed="state.view === 'outline'" @click="controller.setView(state.view === 'canvas' ? 'outline' : 'canvas')">{{ t('author.canvas.outline') }}</button>
         </div>
         <div ref="graph" class="canvas-graph">
@@ -238,8 +252,8 @@ function historyShortcut(event: KeyboardEvent) {
               </li>
             </ul>
             <div class="canvas-toolbar" role="group" :aria-label="t('author.canvas.outline_pages')">
-              <ElButton :disabled="state.outlinePage === 0" @click="controller.previousOutlinePage()">{{ t('author.canvas.previous_outline_page') }}</ElButton>
-              <ElButton :disabled="!hasNextOutline" @click="controller.nextOutlinePage()">{{ t('author.canvas.next_outline_page') }}</ElButton>
+              <FsusButton :disabled="state.outlinePage === 0" @click="controller.previousOutlinePage()">{{ t('author.canvas.previous_outline_page') }}</FsusButton>
+              <FsusButton :disabled="!hasNextOutline" @click="controller.nextOutlinePage()">{{ t('author.canvas.next_outline_page') }}</FsusButton>
             </div>
           </section>
           <aside class="canvas-selection" :aria-label="t('author.canvas.selected_canvas_record')">
@@ -250,7 +264,7 @@ function historyShortcut(event: KeyboardEvent) {
               <p v-if="'anchor' in state.selectedNode">{{ t('author.canvas.anchor_anchor', { anchor: state.selectedNode.anchor }) }}</p>
               <p v-if="state.selectedNode.kind === 'group-frame'">{{ t(state.selectedNode.memberIds.length === 1 ? 'author.canvas.count_member' : 'author.canvas.count_members', { count: state.selectedNode.memberIds.length }) }}</p>
               <div v-if="state.selectedReference" class="canvas-reference-preview" role="region" :aria-label="t('author.canvas.canvas_reference_preview')">
-                <ElButton native-type="button" :disabled="state.disabled || state.referenceLoading" @click="controller.resolveReference()">{{ t('author.canvas.resolve_reference') }}</ElButton>
+                <FsusButton native-type="button" :disabled="state.disabled || state.referenceLoading" @click="controller.resolveReference()">{{ t('author.canvas.resolve_reference') }}</FsusButton>
                 <p v-if="state.referenceLoading" role="status">{{ t('author.canvas.resolving_reference') }}</p>
                 <p v-if="state.referenceError" role="alert">{{ t('author.canvas.could_not_resolve_the_reference_try_again') }}</p>
                 <template v-if="state.reference">
@@ -259,26 +273,26 @@ function historyShortcut(event: KeyboardEvent) {
                     <h3 v-if="state.reference.title">{{ state.reference.title }}</h3>
                     <p>{{ state.reference.pinned ? t('author.canvas.pinned_revision') : t('author.canvas.resolved_revision') }} {{ state.reference.articleRevision }}</p>
                     <p v-if="state.reference.state === 'resolved' && state.reference.excerpt" class="canvas-reference-excerpt">{{ state.reference.excerpt }}</p>
-                    <ElButton v-if="state.canOpenReference" native-type="button" :disabled="state.disabled || state.referenceLoading" @click="controller.openReference()">{{ t('author.canvas.open_in_editor') }}</ElButton>
+                    <FsusButton v-if="state.canOpenReference" native-type="button" :disabled="state.disabled || state.referenceLoading" @click="controller.openReference()">{{ t('author.canvas.open_in_editor') }}</FsusButton>
                     <p v-if="referenceOpenNotice" role="status">{{ referenceOpenNotice }}</p>
                   </template>
                 </template>
               </div>
               <div class="canvas-toolbar">
-                <ElButton v-if="state.view === 'outline'" :disabled="state.disabled" @click="controller.showNode()">{{ t('author.canvas.show_on_canvas') }}</ElButton>
-                <ElButton :disabled="state.disabled" @click="controller.openNodeForm(state.selectedNode.kind, true)">{{ t('author.canvas.edit_node') }}</ElButton>
-                <ElButton :disabled="state.disabled" @click="controller.patch([{ kind: 'remove-node', id: state.selectedNode.id }])">{{ t('author.canvas.remove_node') }}</ElButton>
+                <FsusButton v-if="state.view === 'outline'" :disabled="state.disabled" @click="controller.showNode()">{{ t('author.canvas.show_on_canvas') }}</FsusButton>
+                <FsusButton :disabled="state.disabled" @click="controller.openNodeForm(state.selectedNode.kind, true)">{{ t('author.canvas.edit_node') }}</FsusButton>
+                <FsusButton :disabled="state.disabled" @click="controller.patch([{ kind: 'remove-node', id: state.selectedNode.id }])">{{ t('author.canvas.remove_node') }}</FsusButton>
               </div>
             </template>
             <template v-else-if="state.selectedEdge">
               <h2>{{ state.selectedEdge.kind === 'visual-only' ? t('author.canvas.visual_connection') : t('author.canvas.explicit_reference') }}</h2>
               <p>{{ edgeLabel(state.selectedEdge) }}</p>
               <div class="canvas-toolbar">
-                <ElButton v-if="state.activeLink" :disabled="state.disabled" @click="controller.prepareLink()">
+                <FsusButton v-if="state.activeLink" :disabled="state.disabled" @click="controller.prepareLink()">
                   {{ state.selectedEdge.kind === 'visual-only' ? t('author.canvas.review_visual_connection') : t('author.canvas.review_article_link') }}
-                </ElButton>
-                <ElButton :disabled="state.disabled" @click="controller.openEdgeForm(state.selectedEdge)">{{ t('author.canvas.edit_edge') }}</ElButton>
-                <ElButton :disabled="state.disabled" @click="controller.patch([{ kind: 'remove-edge', id: state.selectedEdge.id }])">{{ t('author.canvas.remove_edge') }}</ElButton>
+                </FsusButton>
+                <FsusButton :disabled="state.disabled" @click="controller.openEdgeForm(state.selectedEdge)">{{ t('author.canvas.edit_edge') }}</FsusButton>
+                <FsusButton :disabled="state.disabled" @click="controller.patch([{ kind: 'remove-edge', id: state.selectedEdge.id }])">{{ t('author.canvas.remove_edge') }}</FsusButton>
               </div>
             </template>
             <template v-else>
@@ -290,17 +304,26 @@ function historyShortcut(event: KeyboardEvent) {
         <footer class="canvas-toolbar canvas-footer">
           <span>{{ t('author.canvas.revision_revision_nodes_nodecount_nodes_edges_edgecount_edges', { revision: String(state.document.revision), nodes: state.nodes.length, nodeCount: state.document.nodeCount, edges: state.edges.length, edgeCount: state.document.edgeCount }) }}</span>
           <p v-if="state.loadingAll" role="status">{{ t('author.canvas.loading_progress_of_total_records', { progress: state.bulkProgress, total: state.document.nodeCount + state.document.edgeCount }) }}</p>
-          <ElButton v-if="state.offset !== null" :disabled="state.disabled" @click="controller.load(true)">{{ t('author.canvas.load_more_records') }}</ElButton>
-          <ElButton v-if="state.offset !== null" :disabled="state.disabled" @click="controller.loadAll()">{{ t('author.canvas.load_all_records') }}</ElButton>
-          <ElButton type="danger" text :disabled="state.disabled" @click="deleteDocument">{{ t('author.canvas.delete_canvas') }}</ElButton>
+          <FsusButton v-if="state.offset !== null" :disabled="state.disabled" @click="controller.load(true)">{{ t('author.canvas.load_more_records') }}</FsusButton>
+          <FsusButton v-if="state.offset !== null" :disabled="state.disabled" @click="controller.loadAll()">{{ t('author.canvas.load_all_records') }}</FsusButton>
+          <FsusButton variant="danger" :disabled="state.disabled" @click="deleteDocument">{{ t('author.canvas.delete_canvas') }}</FsusButton>
         </footer>
       </section>
     </template>
 
-    <ElDialog v-if="state.authorized" :model-value="!!state.form" :title="state.form === 'title' ? (state.document ? t('author.canvas.rename_canvas') : t('author.canvas.new_canvas')) :
+    <FsusDialog v-if="state.authorized" :open="!!pendingDelete" :title="t('author.canvas.delete_canvas')"
+      @update:open="open => { if (!open) pendingDelete = undefined }">
+      <p>{{ t('author.canvas.delete_this_canvas_and_its_nodes_and_edges') }}</p>
+      <template #footer>
+        <FsusButton variant="ghost" @click="pendingDelete = undefined">{{ t('nav.cancel') }}</FsusButton>
+        <FsusButton variant="danger" :disabled="state.disabled" @click="confirmDeleteDocument">{{ t('account.message94') }}</FsusButton>
+      </template>
+    </FsusDialog>
+
+    <FsusDialog v-if="state.authorized" :open="!!state.form" :title="state.form === 'title' ? (state.document ? t('author.canvas.rename_canvas') : t('author.canvas.new_canvas')) :
       state.form === 'node' ? (state.editingNode ? t('author.canvas.edit_node') : t('author.canvas.add_node')) : (state.editingEdge ? t('author.canvas.edit_edge') : t('author.canvas.connect_nodes'))"
-      append-to-body :close-on-click-modal="!formLocked" :close-on-press-escape="!formLocked"
-      :show-close="!formLocked" @close="() => { if (!formLocked) controller.closeForm() }">
+      :close-on-click-backdrop="!formLocked" :close-on-escape="!formLocked"
+      :show-close="!formLocked" @update:open="open => { if (!open && !formLocked) controller.closeForm() }">
       <form v-if="formAction" :key="state.form" class="canvas-form" @submit.prevent="formAction.save()">
         <template v-if="state.form === 'title'">
           <label for="canvas-name">{{ t('author.canvas.canvas_title') }}</label>
@@ -349,26 +372,26 @@ function historyShortcut(event: KeyboardEvent) {
           <label for="canvas-edge-label">{{ t('author.canvas.edge_label_optional') }}</label>
           <input id="canvas-edge-label" v-model="label" maxlength="128" :disabled="formLocked" />
         </template>
-        <ElButton native-type="submit" type="primary" :disabled="formLocked || !formAction.ready()">{{ t(formAction.label) }}</ElButton>
+        <FsusButton class="canvas-form-submit" native-type="submit" variant="primary" :disabled="formLocked || !formAction.ready()">{{ t(formAction.label) }}</FsusButton>
       </form>
       <p v-if="state.form && error" role="alert">{{ error }}</p>
-      <ElButton v-if="state.retry" :disabled="state.working" @click="controller.send(state.retry)">{{ t('author.canvas.retry_change') }}</ElButton>
-      <ElButton v-else-if="state.form" :disabled="state.working" @click="controller.closeForm()">{{ t('nav.cancel') }}</ElButton>
-    </ElDialog>
+      <FsusButton v-if="state.retry" :disabled="state.working" @click="controller.send(state.retry)">{{ t('author.canvas.retry_change') }}</FsusButton>
+      <FsusButton v-else-if="state.form" :disabled="state.working" @click="controller.closeForm()">{{ t('nav.cancel') }}</FsusButton>
+    </FsusDialog>
 
-    <ElDialog v-if="state.authorized" :model-value="!!state.plan" :title="t('author.canvas.review_article_link')" append-to-body :show-close="!linkLocked"
-      :close-on-press-escape="!linkLocked" :close-on-click-modal="!linkLocked" @close="controller.cancelLink()">
+    <FsusDialog v-if="state.authorized" :open="!!state.plan" :title="t('author.canvas.review_article_link')" :show-close="!linkLocked"
+      :close-on-escape="!linkLocked" :close-on-click-backdrop="!linkLocked" @update:open="open => { if (!open && !linkLocked) controller.cancelLink() }">
       <div v-if="state.plan">
         <p>{{ t('author.canvas.add_this_markdown_to_the_end_of_article_article_s_private_draft', { article: state.plan.hostArticleId }) }}</p>
         <p v-if="state.plan.edgeKind === 'visual-only'">{{ t('author.canvas.use_the_selected_visual_connection_as_an_article_link_the_connection_stays_in_the_canvas') }}</p>
         <pre class="canvas-link-preview">{{ state.plan.insertedMarkdown }}</pre>
         <p v-if="error" role="alert">{{ error }}</p>
         <div class="canvas-toolbar">
-          <ElButton :disabled="linkLocked" @click="controller.cancelLink()">{{ t('nav.cancel') }}</ElButton>
-          <ElButton type="primary" :disabled="state.linkPending" @click="controller.applyLink()">{{ state.linkUnconfirmed ? t('author.canvas.retry_confirmation') : t('author.canvas.confirm_link') }}</ElButton>
+          <FsusButton :disabled="linkLocked" @click="controller.cancelLink()">{{ t('nav.cancel') }}</FsusButton>
+          <FsusButton variant="primary" :disabled="state.linkPending" @click="controller.applyLink()">{{ state.linkUnconfirmed ? t('author.canvas.retry_confirmation') : t('author.canvas.confirm_link') }}</FsusButton>
         </div>
       </div>
-    </ElDialog>
+    </FsusDialog>
   </main>
 </template>
 
@@ -378,24 +401,23 @@ function historyShortcut(event: KeyboardEvent) {
 .canvas-header { justify-content: space-between; margin-bottom: 1rem; }
 .canvas-header h1 { margin: .25rem 0 0; overflow-wrap: anywhere; }
 .canvas-toolbar { margin: .5rem 0; }
-.canvas-toolbar :deep(.el-button + .el-button) { margin-left: 0; }
 .canvas-list { list-style: none; padding: 0; }
-.canvas-list li { display: flex; gap: 1rem; justify-content: space-between; border-bottom: 1px solid var(--fsus-border); padding: .8rem 0; }
-.canvas-mode, .canvas-outline button { background: var(--fsus-paper); color: inherit; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control); padding: .45rem .65rem; font: inherit; cursor: pointer; }
+.canvas-list li { display: flex; gap: 1rem; justify-content: space-between; border-bottom: 1px solid var(--fsus-color-border-subtle); padding: .8rem 0; }
+.canvas-mode, .canvas-outline button { background: var(--fsus-color-surface-base); color: inherit; border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); padding: .45rem .65rem; font: inherit; cursor: pointer; }
 .canvas-mode[aria-pressed="true"], .canvas-outline button[aria-pressed="true"] { color: var(--fsus-color-action-primary); border-color: currentColor; }
 @media (forced-colors: active) { .canvas-mode[aria-pressed="true"], .canvas-outline button[aria-pressed="true"] { outline: 2px solid Highlight; } }
 .canvas-graph { display: grid; grid-template-columns: minmax(0, 1fr) 16rem; gap: 1rem; }
-.canvas-selection, .canvas-outline { border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-panel); padding: .8rem; min-width: 0; overflow-wrap: anywhere; }
+.canvas-selection, .canvas-outline { border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-panel); padding: .8rem; min-width: 0; overflow-wrap: anywhere; }
 .canvas-selection p { white-space: pre-wrap; }
 .canvas-reference-preview h3 { margin: .6rem 0 .35rem; }
-.canvas-reference-excerpt { border-inline-start: 2px solid var(--fsus-border); padding-inline-start: .6rem; }
+.canvas-reference-excerpt { border-inline-start: 2px solid var(--fsus-color-border-subtle); padding-inline-start: .6rem; }
 .canvas-selection h2, .canvas-outline h2 { margin: 0 0 .5rem; font-size: 1.1rem; }
 .canvas-outline input { display: block; max-width: 100%; margin-block: .25rem .9rem; }
 .canvas-outline ul { list-style: none; margin: 0 0 1rem; padding: 0; display: grid; gap: .4rem; }
 .canvas-form { display: grid; gap: .6rem; }
-.canvas-form input, .canvas-form select, .canvas-form textarea { font: inherit; color: inherit; background: var(--fsus-paper); border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control); padding: .5rem; min-width: 0; }
-.canvas-form :deep(.el-button) { justify-self: start; }
-.canvas-link-preview { white-space: pre-wrap; overflow-wrap: anywhere; padding: .8rem; border: 1px solid var(--fsus-border); }
+.canvas-form input, .canvas-form select, .canvas-form textarea { font: inherit; color: inherit; background: var(--fsus-color-surface-base); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); padding: .5rem; min-width: 0; }
+.canvas-form-submit { justify-self: start; }
+.canvas-link-preview { white-space: pre-wrap; overflow-wrap: anywhere; padding: .8rem; border: 1px solid var(--fsus-color-border-subtle); }
 .canvas-footer { margin-top: .8rem; justify-content: space-between; }
 @media (max-width: 700px) { .canvas-graph { grid-template-columns: minmax(0, 1fr); gap: .7rem; } }
 </style>

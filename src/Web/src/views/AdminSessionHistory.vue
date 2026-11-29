@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { onMounted, onUnmounted, ref, shallowRef } from 'vue'
-import { ElAlert, ElButton, ElEmptyState, ElMetadataItem, ElMetadataRow, ElResourceList, ElResourceListItem, ElSettingsSection, ElSkeleton, ElTag } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusEmptyState, FsusMetadataItem, FsusMetadataRow, FsusResourceList, FsusResourceListItem, FsusSettingsSection, FsusSkeleton, FsusTag } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import type { AdminSession } from '../../../Contracts/admin-identity'
 import { readAdminSessionHistory, type AdminSessionHistoryRow } from '../../../Contracts/admin-session-history'
@@ -41,42 +41,47 @@ async function loadHistory() {
 </script>
 
 <template>
-  <ElSettingsSection
+  <FsusSettingsSection
     class="admin-session-history"
-    ariaLabelledby="admin-session-history-heading"
-    :description="t('admin.sessionHistorySummary')"
-    density="compact"
-  >
-    <template #title><span id="admin-session-history-heading">{{ t('admin.sessionHistory') }}</span></template>
-    <template #actions>
-      <ElButton text :loading="refreshLoading" @click="loadHistory">{{ t('account.inboxRefresh') }}</ElButton>
-    </template>
-    <ElAlert v-if="failure" :title="t('admin.sessionHistoryFailed')" type="error" :closable="false" show-icon />
-    <ElSkeleton v-else-if="loading && !history" :rows="2" animated />
-    <ElEmptyState v-else-if="history?.length === 0" :title="t('admin.noSessionHistory')" role="status" />
-    <ElResourceList v-else-if="history" density="compact">
-      <ElResourceListItem
+
+
+  v-bind="{ 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-session-history-heading' }">
+    <header class="session-history-heading">
+      <div>
+        <h2 id="admin-session-history-heading">{{ t('admin.sessionHistory') }}</h2>
+        <p>{{ t('admin.sessionHistorySummary') }}</p>
+      </div>
+      <FsusButton variant="ghost" :loading="refreshLoading" @click="loadHistory">{{ t('account.inboxRefresh') }}</FsusButton>
+    </header>
+    <FsusAlert v-if="failure" :title="t('admin.sessionHistoryFailed')" tone="danger" :closable="false" show-icon />
+    <FsusSkeleton v-else-if="loading && !history" :rows="2" animated />
+    <FsusEmptyState v-else-if="history?.length === 0" :title="t('admin.noSessionHistory')" role="status" />
+    <FsusResourceList v-else-if="history" v-bind="{ 'data-fsus-density': 'compact' }">
+      <FsusResourceListItem
         v-for="(row, index) in history"
         :key="index"
         :title="`${t('admin.signedIn')} · ${new Date(row.startedAt).toLocaleString()}`"
-        density="compact"
-      >
-        <template #badge>
-          <ElTag size="small" :type="stateTagType(row.state)">{{ stateLabel(row.state) }}</ElTag>
-        </template>
-        <ElMetadataRow density="compact">
-          <ElMetadataItem :label="t('admin.scheduledExpiry')">
+
+      v-bind="{ 'data-fsus-density': 'compact' }">
+
+          <FsusTag size="sm" :tone="stateTagType(row.state)">{{ stateLabel(row.state) }}</FsusTag>
+
+        <FsusMetadataRow v-bind="{ 'data-fsus-density': 'compact' }">
+          <FsusMetadataItem :label="t('admin.scheduledExpiry')">
             <time :datetime="new Date(row.expiresAt).toISOString()">{{ new Date(row.expiresAt).toLocaleString() }}</time>
-          </ElMetadataItem>
-          <ElMetadataItem v-if="row.state === 'ended' && row.endedAt !== null" :label="t('admin.endedAt')">
+          </FsusMetadataItem>
+          <FsusMetadataItem v-if="row.state === 'ended' && row.endedAt !== null" :label="t('admin.endedAt')">
             <time :datetime="new Date(row.endedAt).toISOString()">{{ new Date(row.endedAt).toLocaleString() }}</time>
-          </ElMetadataItem>
-        </ElMetadataRow>
-      </ElResourceListItem>
-    </ElResourceList>
-  </ElSettingsSection>
+          </FsusMetadataItem>
+        </FsusMetadataRow>
+      </FsusResourceListItem>
+    </FsusResourceList>
+  </FsusSettingsSection>
 </template>
 
 <style scoped>
 .admin-session-history { min-width: 0; }
+.session-history-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
+.session-history-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-md-size); }
+.session-history-heading p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-muted); }
 </style>

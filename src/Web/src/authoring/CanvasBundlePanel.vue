@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
-import { computed, nextTick, onScopeDispose, ref, shallowRef } from 'vue'
-import { ElButton, ElDialog } from '@ozwasyd/element-plus'
+import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { FsusButton, FsusDialog } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { WireLimits } from '../../../Contracts/wire.generated'
 import { canvasBundle, type CanvasBundleExecute, type CanvasBundleMapping, type CanvasBundlePlan } from '../../../Contracts/canvas-bundle'
@@ -60,9 +60,12 @@ function close() {
     clear()
   }
 }
-function restore() {
-  void nextTick(() => opener.value?.focus())
-}
+watch(open, (shown, _, cleanup) => {
+  if (shown) return
+  let current = true
+  cleanup(() => { current = false })
+  void nextTick(() => { if (current && !open.value && opener.value?.isConnected) opener.value.focus() })
+}, { flush: 'post' })
 onScopeDispose(() => { active?.abort(); emit('pending', false) })
 
 async function load(event: Event) {
@@ -135,10 +138,10 @@ async function apply() {
 </script>
 
 <template>
-  <ElButton native-type="button" :disabled="props.disabled" @click="begin">{{ t('author.canvasBundle.open') }}</ElButton>
-  <ElDialog :model-value="open" :title="t('author.canvasBundle.title')" append-to-body
-    :show-close="!applying && !retry" :close-on-click-modal="!applying && !retry" :close-on-press-escape="!applying && !retry"
-    @close="close" @closed="restore">
+  <FsusButton native-type="button" :disabled="props.disabled" @click="begin">{{ t('author.canvasBundle.open') }}</FsusButton>
+  <FsusDialog :open="open" :title="t('author.canvasBundle.title')"
+    :show-close="!applying && !retry" :close-on-click-backdrop="!applying && !retry" :close-on-escape="!applying && !retry"
+    @update:open="value => { if (!value) close() }">
     <div v-if="open" class="bundle-intake">
       <p>{{ t('author.canvasBundle.explanation') }}</p>
       <label for="canvas-bundle-file">{{ t('author.canvasBundle.file') }}</label>
@@ -164,24 +167,23 @@ async function apply() {
           </template>
         </div>
         <div v-if="refs > size" class="bundle-actions">
-          <ElButton :disabled="page === 0" @click="page--">{{ t('author.canvasBundle.previous') }}</ElButton>
-          <ElButton :disabled="(page + 1) * size >= refs" @click="page++">{{ t('author.canvasBundle.more') }}</ElButton>
+          <FsusButton :disabled="page === 0" @click="page--">{{ t('author.canvasBundle.previous') }}</FsusButton>
+          <FsusButton :disabled="(page + 1) * size >= refs" @click="page++">{{ t('author.canvasBundle.more') }}</FsusButton>
         </div>
       </template>
       <div class="bundle-actions">
-        <ElButton :disabled="applying || !!retry" @click="close">{{ t('nav.cancel') }}</ElButton>
-        <ElButton v-if="plan" type="primary" :disabled="applying || (!retry && !canImport)" @click="apply">
+        <FsusButton :disabled="applying || !!retry" @click="close">{{ t('nav.cancel') }}</FsusButton>
+        <FsusButton v-if="plan" variant="primary" :disabled="applying || (!retry && !canImport)" @click="apply">
           {{ t(retry && !applying ? 'author.canvasBundle.retry' : 'author.canvasBundle.create') }}
-        </ElButton>
+        </FsusButton>
       </div>
     </div>
-  </ElDialog>
+  </FsusDialog>
 </template>
 
 <style scoped>
 .bundle-intake,.bundle-reference { display:grid; gap:.45rem; }
-.bundle-reference { padding-block:.5rem; border-block-end:1px solid var(--fsus-border); }
-.bundle-reference input { font:inherit; background:var(--fsus-paper); border:1px solid var(--fsus-border); color:inherit; padding:.45rem; }
+.bundle-reference { padding-block:.5rem; border-block-end:1px solid var(--fsus-color-border-subtle); }
+.bundle-reference input { font:inherit; background:var(--fsus-color-surface-base); border:1px solid var(--fsus-color-border-subtle); color:inherit; padding:.45rem; }
 .bundle-actions { display:flex; flex-wrap:wrap; gap:.5rem; padding-block-start:.5rem; }
-.bundle-actions :deep(.el-button + .el-button) { margin-inline-start:0; }
 </style>

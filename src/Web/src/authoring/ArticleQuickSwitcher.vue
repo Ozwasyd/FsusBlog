@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
-import { ElButton, ElDialog, ElInput } from '@ozwasyd/element-plus'
+import { FsusButton, FsusDialog } from '@ozwasyd/fsusui'
 import { listAuthorArticles, type AuthorArticleState } from '../../../Contracts/author-articles'
 import { listRecentOpens } from '../../../Contracts/author-recent-opens'
 import { ApiError } from '../../../Contracts/client'
@@ -27,7 +27,7 @@ const keyword = ref('')
 const query = computed(() => keyword.value.trim())
 const rows = shallowRef<readonly Result[]>([])
 const index = ref(0)
-const search = shallowRef<InstanceType<typeof ElInput>>()
+const search = shallowRef<HTMLInputElement>()
 const loading = ref(false)
 const busy = ref(false)
 const message = ref('')
@@ -201,6 +201,16 @@ function opened() {
   if (open.value) search.value?.focus()
 }
 
+watch(open, (shown, _, cleanup) => {
+  let current = true
+  cleanup(() => { current = false })
+  void nextTick(() => {
+    if (!current || open.value !== shown) return
+    if (shown) opened()
+    else closed()
+  })
+}, { flush: 'post' })
+
 watch([identityEpoch, credentialEpoch, () => currentSession.value?.siteSessionId], () => {
   focusAfterClose = undefined
   menuOpener = null
@@ -212,14 +222,13 @@ defineExpose({ show, close })
 </script>
 
 <template>
-  <ElButton v-if="!hideLauncher" :text="quietLauncher" :size="quietLauncher ? 'small' : undefined"
+  <FsusButton v-if="!hideLauncher" :variant="quietLauncher ? 'ghost' : 'default'" :size="quietLauncher ? 'sm' : undefined"
     native-type="button" :disabled="disabled" v-bind="{ 'aria-keyshortcuts': 'Control+O Meta+O' }" @click="show()">
     {{ t('author.articleQuickSwitcher.quick.switch.articles') }}
-  </ElButton>
-  <ElDialog v-model="open" :title="t('author.articleQuickSwitcher.quick.switch.articles')" append-to-body destroy-on-close width="min(34rem, calc(100vw - 2rem))"
-    top="min(12vh, 6rem)" :show-close="false" :close-on-click-modal="false" :before-close="beforeClose"
-    @opened="opened" @closed="closed">
-    <ElInput ref="search" v-model="keyword" :label="t('author.articleQuickSwitcher.search.draft.titles')" autocomplete="off"
+  </FsusButton>
+  <FsusDialog v-model:open="open" :title="t('author.articleQuickSwitcher.quick.switch.articles')" destroy-on-close width="min(34rem, calc(100vw - 2rem))"
+    :show-close="false" :close-on-click-backdrop="false" :before-close="beforeClose">
+    <input ref="search" v-model="keyword" class="quick-search" type="text" :aria-label="t('author.articleQuickSwitcher.search.draft.titles')" autocomplete="off"
       v-bind="{ role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': rows.length > 0, 'aria-controls': listId,
         'aria-activedescendant': selected ? optionId(selected.id) : undefined, maxlength: WireLimits.AuthorArticleKeywordChars }"
       @keydown="onKeys" />
@@ -235,15 +244,17 @@ defineExpose({ show, close })
       </li>
     </ul>
     <template #footer>
-      <ElButton v-if="otherGroup" native-type="button" :disabled="!selected || busy || disabled"
-        @click="selected && choose(selected, 'other-group')">{{ t('author.articleQuickSwitcher.open.in.other.group') }}</ElButton>
-      <ElButton v-if="failure" native-type="button" text @click="retry++; nextTick(() => search?.focus())">{{ t('author.articleQuickSwitcher.refresh.results') }}</ElButton>
-      <ElButton native-type="button" @click="close">{{ t('nav.cancel') }}</ElButton>
+      <FsusButton v-if="otherGroup" native-type="button" :disabled="!selected || busy || disabled"
+        @click="selected && choose(selected, 'other-group')">{{ t('author.articleQuickSwitcher.open.in.other.group') }}</FsusButton>
+      <FsusButton v-if="failure" native-type="button" variant="ghost" @click="retry++; nextTick(() => search?.focus())">{{ t('author.articleQuickSwitcher.refresh.results') }}</FsusButton>
+      <FsusButton native-type="button" @click="close">{{ t('nav.cancel') }}</FsusButton>
     </template>
-  </ElDialog>
+  </FsusDialog>
 </template>
 
 <style scoped>
+.quick-search { box-sizing: border-box; inline-size: 100%; min-block-size: var(--fsus-control-height); padding: var(--fsus-space-2) var(--fsus-space-3); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-base); color: var(--fsus-color-text-primary); font: inherit; }
+.quick-search:focus-visible { outline: var(--fsus-focus-ring-width) solid var(--fsus-color-focus-ring); outline-offset: 2px; }
 .quick-results { display: grid; gap: var(--fsus-space-1); overflow: auto; max-block-size: min(46vh, 20rem); margin: var(--fsus-space-2) 0 0; padding: 0; list-style: none; }
 .quick-results [role="option"] { display: grid; gap: var(--fsus-space-1); padding: var(--fsus-space-2); border: 1px solid transparent; border-radius: var(--fsus-radius-control); cursor: pointer; overflow-wrap: anywhere; }
 .quick-results [aria-selected="true"] { border-color: var(--fsus-color-action-primary); }

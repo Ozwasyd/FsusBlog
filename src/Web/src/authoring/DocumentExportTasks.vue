@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { ElAlert, ElButton, ElOption, ElSelect } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusSelect } from '@ozwasyd/fsusui'
 import { ApiError, ProtocolError } from '../../../Contracts/aeds'
 import {
   cancelDocumentExportTask, createDocumentExportTask, downloadDocumentExportTask, listDocumentExportTasks,
@@ -194,28 +194,27 @@ onScopeDispose(stop)
       <p>{{ t('author.documentExportTasks.source.revision', { p0: String(selected) }) }}</p>
       <div class="document-export-controls">
         <div class="document-export-format">
-          <ElSelect v-model="format" :ariaLabel="t('author.documentExportTasks.export.format')" :disabled="disabled || busy">
-            <ElOption v-for="value in formats" :key="value" :value="value" :label="exportFormatLabels[value]" />
-          </ElSelect>
+          <FsusSelect v-model="format" :disabled="disabled || busy" :options="formats.map(value => ({ value, label: exportFormatLabels[value] }))"
+            v-bind="{ 'aria-label': t('author.documentExportTasks.export.format') }" />
         </div>
-        <ElButton native-type="button" :disabled="disabled || busy" @click="create">{{ t('author.documentExportTasks.create.export.task') }}</ElButton>
-        <ElButton native-type="button" text :disabled="loading || busy" @click="load">{{ t('author.documentExportTasks.refresh.tasks') }}</ElButton>
+        <FsusButton native-type="button" :disabled="disabled || busy" @click="create">{{ t('author.documentExportTasks.create.export.task') }}</FsusButton>
+        <FsusButton variant="ghost" native-type="button" :disabled="loading || busy" @click="load">{{ t('author.documentExportTasks.refresh.tasks') }}</FsusButton>
       </div>
       <p v-if="loading && !loaded" role="status">{{ t('author.documentExportTasks.loading.export.tasks') }}</p>
       <p v-else-if="loaded && !tasks.length" role="status">{{ t('author.documentExportTasks.no.export.tasks.for.this.article') }}</p>
-      <ElAlert v-if="listError" :title="listError" type="error" :closable="false" />
-      <ElAlert v-if="actionError" :title="actionError" type="error" :closable="false" />
+      <FsusAlert :show-icon="false" v-if="listError" :title="listError" tone="danger" :closable="false" />
+      <FsusAlert :show-icon="false" v-if="actionError" :title="actionError" tone="danger" :closable="false" />
       <ul v-if="tasks.length" class="document-export-list" :aria-label="t('author.documentExportTasks.recent.export.tasks')">
         <li v-for="task in tasks" :key="task.id">
           <strong>{{ t('author.revisionHistory.revision', { p0: String(exportFormatLabels[task.format]), p1: String(task.sourceRevision) }) }}</strong>
           <span role="status">{{ task.status === 'succeeded' && !downloadable(task) ? t('admin.sessionExpired') : t(states[task.status]) }}</span>
           <span v-if="task.failure !== 'none'">{{ t(failures[task.failure]) }}</span>
           <div v-if="cancelable(task) || downloadable(task)">
-            <ElButton v-if="cancelable(task)" native-type="button" text :disabled="busy" @click="cancel(task)">{{ t('author.documentExportTasks.cancel.task') }}</ElButton>
+            <FsusButton variant="ghost" v-if="cancelable(task)" native-type="button" :disabled="busy" @click="cancel(task)">{{ t('author.documentExportTasks.cancel.task') }}</FsusButton>
             <template v-if="downloadable(task)">
-              <ElButton native-type="button" text :disabled="busy" @click="download(task)">{{ t('author.documentExportTasks.download.export') }}</ElButton>
-              <ElButton native-type="button" text :disabled="busy" @click="download(task, 'receipt')">{{ t('author.documentExportTasks.download.receipt') }}</ElButton>
-              <ElButton v-if="hasExportWarnings(task.format)" native-type="button" text :disabled="busy" @click="download(task, 'review')">{{ t('author.documentExportTasks.review.formatting', { p0: String(exportFormatLabels[task.format]) }) }}</ElButton>
+              <FsusButton variant="ghost" native-type="button" :disabled="busy" @click="download(task)">{{ t('author.documentExportTasks.download.export') }}</FsusButton>
+              <FsusButton variant="ghost" native-type="button" :disabled="busy" @click="download(task, 'receipt')">{{ t('author.documentExportTasks.download.receipt') }}</FsusButton>
+              <FsusButton variant="ghost" v-if="hasExportWarnings(task.format)" native-type="button" :disabled="busy" @click="download(task, 'review')">{{ t('author.documentExportTasks.review.formatting', { p0: String(exportFormatLabels[task.format]) }) }}</FsusButton>
             </template>
           </div>
           <div v-if="downloadable(task) && formattingWarnings?.id === task.id" role="status">

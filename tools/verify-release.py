@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 
 SUM = re.compile(r"([a-f0-9]{64})  (.+)")
 COMMIT = re.compile(r"[a-f0-9]{40}")
-PACKAGE_ID = re.compile(r"@ozwasyd/element-plus@[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?")
+PACKAGE_ID = re.compile(r"@ozwasyd/(?:element-plus|fsusui)@[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?")
 PACKAGE = "fsusblog-v2.tar.gz"
 HISTORY = "history.bundle"
 
@@ -77,8 +77,11 @@ def verify_payload(archive: Path, expected: dict[str, str]) -> dict[str, str]:
     if missing := expected.keys() - seen:
         raise ValueError(f"Package is missing {min(missing)}")
     ensure(COMMIT.fullmatch(coordinates.get("fsusblog_commit", "")), "Missing or invalid release commit coordinates")
-    ensure(PACKAGE_ID.fullmatch(coordinates.get("fsusui_package", "")) or COMMIT.fullmatch(coordinates.get("fsusui_commit", "")),
+    package_id = coordinates.get("fsusui_package")
+    ensure(PACKAGE_ID.fullmatch(package_id) if package_id is not None else COMMIT.fullmatch(coordinates.get("fsusui_commit", "")),
            "Missing or invalid FsusUI release coordinates")
+    if package_id is not None and package_id.startswith("@ozwasyd/fsusui@"):
+        ensure(COMMIT.fullmatch(coordinates.get("fsusui_commit", "")), "Missing FsusUI source commit")
     ensure(coordinates.get("web") == "web/" and "web/index.html" in seen, "Missing built web entry point")
     cli_path = coordinates.get("cli")
     ensure(cli_path is None or cli_path == "cli/FsusBlog.V2.Cli.dll", "Invalid release CLI coordinates")
@@ -111,12 +114,17 @@ def verify_history(bundle: Path, commit: str) -> int:
         return int(command("rev-list", "--count", "refs/heads/candidate"))
 
 
-def verify_wasm(inputs: dict[str, str], payload: dict[str, str]) -> None:
-    for stem in ("ep_wasm", "markdown_basic", "markdown_simd"):
+def verify_wasm(inputs: dict[str, str], payload: dict[str, str], package_id: str = "") -> None:
+    required = ["ep_wasm.wasm", "markdown_basic.wasm", "markdown_simd.wasm"]
+    if package_id.startswith("@ozwasyd/fsusui@"):
+        loaders = {"ep_wasm.mjs", "markdown_basic.js", "markdown_simd.js", "markdown-heavy-feature-frame.mjs"}
+        ensure(set(inputs) == set(required) | loaders, "Incomplete FsusUI runtime asset manifest")
+    for asset in required:
+        stem, extension = asset.rsplit(".", 1)
         matches = [digest for name, digest in payload.items()
-                   if name.startswith(f"web/assets/{stem}-") and name.endswith(".wasm")]
-        ensure(len(matches) == 1 and matches[0] == inputs.get(f"{stem}.wasm"),
-               f"Bundled Wasm differs from the reported FsusUI input: {stem}")
+                   if name.startswith(f"web/assets/{stem}-") and name.endswith(f".{extension}")]
+        ensure(len(matches) == 1 and matches[0] == inputs.get(asset),
+               f"Bundled runtime differs from the reported FsusUI input: {asset}")
 
 
 def main() -> None:
@@ -131,7 +139,7 @@ def main() -> None:
                 ensure(file_sha256(file) == digest, f"Release checksum mismatch: {name}")
         payload = read_manifest(directory / "payload.sha256", "./")
         coordinates = verify_payload(directory / PACKAGE, payload)
-        verify_wasm(read_manifest(directory / "fsusui-wasm.sha256"), payload)
+        verify_wasm(read_manifest(directory / "fsusui-wasm.sha256"), payload, coordinates.get("fsusui_package", ""))
         commits = verify_history(directory / HISTORY, coordinates["fsusblog_commit"])
     except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")

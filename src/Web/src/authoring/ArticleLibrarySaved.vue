@@ -2,7 +2,7 @@
 import { t } from '../siteLocale'
 import { nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { ElButton, ElLink } from '@ozwasyd/element-plus'
+import { FsusButton, FsusLink } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { savedViewPlacement, type SavedViewPlacement } from '../../../Contracts/saved-views'
 import { WireLimits } from '../../../Contracts/wire.generated'
@@ -80,18 +80,18 @@ onBeforeUnmount(() => request?.abort())
   <nav v-if="active" ref="navigation" :aria-label="t('author.articleLibrarySaved.pinned.saved.views')" class="pinned-views">
     <p v-if="loading" role="status">{{ t('author.articleLibrarySaved.loading.pinned.views') }}</p>
     <p v-else-if="failure" role="alert">{{ failure }}</p>
-    <ElButton v-if="failure" text native-type="button" @click="load()">{{ t('author.articleLibrarySaved.reload.pinned.views') }}</ElButton>
+    <FsusButton variant="ghost" v-if="failure" native-type="button" @click="load()">{{ t('author.articleLibrarySaved.reload.pinned.views') }}</FsusButton>
     <p v-if="placement?.pins.length === 0" role="status">{{ t('author.articleLibrarySaved.no.pinned.views.on.this.page') }}</p>
     <ul v-if="placement?.pins.length">
       <li v-for="view in placement.pins" :key="view.id">
         <RouterLink :to="{ name: savedViewRoute, query: { view: view.id, viewSchema: '1' } }" custom v-slot="{ href, navigate }">
-          <ElLink :href="href" :disabled="disabled" @click="navigate">{{ view.name }}</ElLink>
+          <FsusLink class="pinned-view-link" :href="href" :disabled="disabled" @click="navigate">{{ view.name }}</FsusLink>
         </RouterLink>
       </li>
     </ul>
     <div v-if="offset || placement?.offset" class="pinned-pages">
-      <ElButton text native-type="button" :disabled="!offset" @click="movePage(-1)">{{ t('author.articleLibrarySaved.previous.pinned.views') }}</ElButton>
-      <ElButton text native-type="button" :disabled="!placement?.offset" @click="movePage(1)">{{ t('author.articleLibrarySaved.next.pinned.views') }}</ElButton>
+      <FsusButton variant="ghost" native-type="button" :disabled="!offset" @click="movePage(-1)">{{ t('author.articleLibrarySaved.previous.pinned.views') }}</FsusButton>
+      <FsusButton variant="ghost" native-type="button" :disabled="!placement?.offset" @click="movePage(1)">{{ t('author.articleLibrarySaved.next.pinned.views') }}</FsusButton>
     </div>
   </nav>
 </template>
@@ -99,6 +99,6 @@ onBeforeUnmount(() => request?.abort())
 <style scoped>
 .pinned-views ul { list-style: none; padding: 0; margin-block: 0; }
 .pinned-views li { padding-block: var(--fsus-space-1); overflow-wrap: anywhere; }
-.pinned-views .el-link { min-block-size: var(--fsus-control-height-action); max-inline-size: 100%; text-align: start; }
+.pinned-views .pinned-view-link { min-block-size: var(--fsus-control-height-action); max-inline-size: 100%; text-align: start; }
 .pinned-pages { display: flex; flex-wrap: wrap; justify-content: space-between; }
 </style>

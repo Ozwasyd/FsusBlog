@@ -1,5 +1,5 @@
-import { createMarkdownSourceCoordinateMap } from '@ozwasyd/element-plus/markdown-runtime'
-import type { MarkdownEditorTransactionEvent } from '@ozwasyd/element-plus'
+import { createMarkdownSourceCoordinateMap } from '@ozwasyd/fsusui/markdown'
+import type { MarkdownEditorTransactionEvent } from '@ozwasyd/fsusui/markdown'
 import type { BodyEdit } from '../../../Contracts/article-body-insertion'
 import { WireLimits } from '../../../Contracts/wire.generated'
 import { restoreCrlf, validBoundary } from './sourceCoordinates'

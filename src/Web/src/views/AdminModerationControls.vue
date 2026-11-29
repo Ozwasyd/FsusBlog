@@ -1,11 +1,13 @@
 <script setup lang="ts">
+import type { InputHTMLAttributes } from 'vue'
+import type { HTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
-  ElAlert, ElButton, ElCheckbox, ElCopyableDetail, ElDialog, ElEmptyState,
-  ElInlineActions, ElInput, ElResourceList, ElResourceListItem,
-  ElSkeleton, ElTag, ElTimeline, ElTimelineItem,
-} from '@ozwasyd/element-plus'
+  FsusFormItem, FsusInput, FsusAlert, FsusButton, FsusCheckbox, FsusCopyableDetail, FsusDialog, FsusEmptyState,
+  FsusInlineActions, FsusResourceList, FsusResourceListItem,
+  FsusSkeleton, FsusTag, FsusTimeline, FsusTimelineItem,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { type AdminCommentCursor } from '../../../Contracts/admin-identity'
 import { validModerationReason } from '../../../Contracts/admin-moderation'
@@ -60,7 +62,7 @@ const batchExpiry = computed(() => state.value.batchClaims?.length ? Math.min(..
 const selectedTargets = computed(() => state.value.queue?.comments.filter(row => state.value.selected.has(coordinate(row))) ?? [])
 const visibleComments = computed(() => state.value.batchClaims ? selectedTargets.value : state.value.queue?.comments ?? [])
 const batchAvailable = computed(() => state.value.queue?.batchEnabled === true &&
-  state.value.queue.comments.length >= WireLimits.AdminModerationBatchMinimum && !state.value.claim)
+  state.value.queue.comments.length>= WireLimits.AdminModerationBatchMinimum && !state.value.claim)
 const historyArticle = computed({ get: () => state.value.historyArticle, set: value => controller.setHistoryArticle(value) })
 const historyComment = computed({ get: () => state.value.historyComment, set: value => controller.setHistoryComment(value) })
 const historyDialogOpen = computed({ get: () => state.value.historyDialogOpen, set: open => controller.setHistoryDialogOpen(open) })
@@ -74,18 +76,25 @@ const refreshRequested = ref(false)
 watch(() => state.value.busy, active => { if (!active) refreshRequested.value = false }, { flush: 'sync' })
 const refreshLoading = useDelayedBusy(() => state.value.busy && refreshRequested.value)
 const load = (after: AdminCommentCursor | null = null) => { refreshRequested.value = after === null; return controller.load(after) }
+const nativeInputAttrs = {
+  batchReason: { id: 'admin-moderation-batch-reason' },
+  reason: { id: 'admin-moderation-reason' },
+  historyArticle: { id: 'admin-comment-history-article' },
+  historyComment: { id: 'admin-comment-history-comment' },
+} satisfies Record<string, InputHTMLAttributes>
+
 </script>
 
 <template>
   <section class="admin-moderation" aria-labelledby="admin-moderation-heading">
     <h2 id="admin-moderation-heading" class="moderation-sr-title">{{ t('admin.moderation.m32') }}</h2>
     <div class="moderation-panel-actions">
-      <ElButton text :disabled="Boolean(state.claim || state.batchClaims)" :loading="refreshLoading" @click="load()">{{ t('account.inboxRefresh') }}</ElButton>
+      <FsusButton variant="ghost" :disabled="Boolean(state.claim || state.batchClaims)" :loading="refreshLoading" @click="load()">{{ t('account.inboxRefresh') }}</FsusButton>
     </div>
 
-    <ElAlert v-if="state.failure" :title="displayMessage(state.failure)" type="error" :closable="false" show-icon />
-    <ElAlert v-if="state.notice" :title="displayMessage(state.notice)" type="success" :closable="false" show-icon />
-    <ElSkeleton v-if="state.busy && !state.queue" animated />
+    <FsusAlert v-if="state.failure" :title="displayMessage(state.failure)" tone="danger" :closable="false" show-icon />
+    <FsusAlert v-if="state.notice" :title="displayMessage(state.notice)" tone="success" :closable="false" show-icon />
+    <FsusSkeleton v-if="state.busy && !state.queue" animated />
 
     <template v-if="state.queue">
       <div v-if="batchAvailable" class="moderation-batch-panel">
@@ -96,27 +105,27 @@ const load = (after: AdminCommentCursor | null = null) => { refreshRequested.val
             {{ t('admin.moderation.m45') }}
             <time :datetime="new Date(batchExpiry).toISOString()">{{ new Date(batchExpiry).toLocaleTimeString() }}</time>
           </p>
-          <div class="moderation-field">
-            <label for="admin-moderation-batch-reason">{{ t('admin.moderation.m46') }}</label>
-            <ElInput id="admin-moderation-batch-reason" v-model="batchReason" type="textarea" :disabled="state.busy" />
-          </div>
+          <FsusFormItem class="moderation-field">
+          <label for="admin-moderation-batch-reason">{{ t('admin.moderation.m46') }}</label>
+          <FsusInput v-bind="nativeInputAttrs.batchReason" type="textarea" :model-value="batchReason" @update:model-value="value => batchReason = String(value)" :disabled="state.busy" />
+          </FsusFormItem>
           <p v-if="trimmedBatchReason && !batchReasonValid" class="moderation-validation">{{ t('admin.moderation.m47') }}</p>
-          <ElInlineActions>
-            <ElButton type="primary" :disabled="state.busy || !batchReasonValid" @click="controller.decideBatch(1)">{{ t('admin.moderation.m48') }}</ElButton>
-            <ElButton :disabled="state.busy || !batchReasonValid" @click="controller.decideBatch(2)">{{ t('admin.moderation.m49') }}</ElButton>
-            <ElButton :disabled="state.busy" @click="controller.cancelBatch()">{{ t('admin.moderation.m50') }}</ElButton>
-          </ElInlineActions>
+          <FsusInlineActions>
+            <FsusButton variant="primary" :disabled="state.busy || !batchReasonValid" @click="controller.decideBatch(1)">{{ t('admin.moderation.m48') }}</FsusButton>
+            <FsusButton :disabled="state.busy || !batchReasonValid" @click="controller.decideBatch(2)">{{ t('admin.moderation.m49') }}</FsusButton>
+            <FsusButton :disabled="state.busy" @click="controller.cancelBatch()">{{ t('admin.moderation.m50') }}</FsusButton>
+          </FsusInlineActions>
         </template>
         <div v-else class="moderation-batch-bar">
-          <ElButton :disabled="state.busy || state.selected.size < WireLimits.AdminModerationBatchMinimum" @click="controller.startBatch()">{{ t('admin.moderation.m51') }}</ElButton>
+          <FsusButton :disabled="state.busy || state.selected.size < WireLimits.AdminModerationBatchMinimum" @click="controller.startBatch()">{{ t('admin.moderation.m51') }}</FsusButton>
           <p class="moderation-status" role="status">
             {{ t('admin.moderation.m70', { count: state.selected.size, min: WireLimits.AdminModerationBatchMinimum, max: WireLimits.AdminModerationBatchCount }) }}
           </p>
         </div>
       </div>
 
-      <ElEmptyState v-if="state.queue.comments.length === 0" :title="t('admin.moderation.m52')" role="status" />
-      <ElResourceList v-else class="moderation-comments" density="compact">
+      <FsusEmptyState v-if="state.queue.comments.length === 0" :title="t('admin.moderation.m52')" role="status" />
+      <FsusResourceList v-else class="moderation-comments" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
         <div v-for="item in visibleComments" :key="`${item.articleId}-${item.commentId}`" class="moderation-comment-row" role="listitem">
           <article class="moderation-comment-card">
             <header class="moderation-comment-header">
@@ -128,40 +137,40 @@ const load = (after: AdminCommentCursor | null = null) => { refreshRequested.val
             </header>
             <p class="moderation-body">{{ item.body }}</p>
             <div class="moderation-comment-controls">
-              <ElCheckbox v-if="batchAvailable" class="moderation-selection" :model-value="state.selected.has(coordinate(item))"
-                :disabled="state.busy || Boolean(state.batchClaims) || (state.selected.size >= WireLimits.AdminModerationBatchCount && !state.selected.has(coordinate(item)))"
+              <FsusCheckbox v-if="batchAvailable" class="moderation-selection" :model-value="state.selected.has(coordinate(item))"
+                :disabled="state.busy || Boolean(state.batchClaims) || (state.selected.size>= WireLimits.AdminModerationBatchCount && !state.selected.has(coordinate(item)))"
                 @update:model-value="controller.select(item, $event === true)">
                 {{ t('admin.moderation.m72', { comment: item.commentId.toString() }) }}
-              </ElCheckbox>
+              </FsusCheckbox>
               <div v-if="state.claim && controller.isClaimed(item)" class="moderation-claim">
                 <p class="moderation-status" role="status">{{ t('admin.moderation.m53') }}</p>
                 <p class="moderation-expiry">
                   {{ t('admin.moderation.m54') }}
                   <time :datetime="new Date(Number(state.claim.expiresAt)).toISOString()">{{ new Date(Number(state.claim.expiresAt)).toLocaleTimeString() }}</time>
                 </p>
-                <div class="moderation-field">
-                  <label for="admin-moderation-reason">{{ t('admin.moderation.m55') }}</label>
-                  <ElInput id="admin-moderation-reason" v-model="reason" type="textarea" :disabled="state.busy" />
-                </div>
+                <FsusFormItem class="moderation-field">
+          <label for="admin-moderation-reason">{{ t('admin.moderation.m55') }}</label>
+          <FsusInput v-bind="nativeInputAttrs.reason" type="textarea" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="state.busy" />
+                </FsusFormItem>
                 <p v-if="trimmedReason && !reasonValid" class="moderation-validation">{{ t('admin.moderation.m47') }}</p>
-                <ElInlineActions>
-                  <ElButton type="primary" :disabled="state.busy || !reasonValid" @click="controller.decide(1)">{{ t('admin.moderation.m56') }}</ElButton>
-                  <ElButton :disabled="state.busy || !reasonValid" @click="controller.decide(2)">{{ t('admin.moderation.m57') }}</ElButton>
-                  <ElButton :disabled="state.busy" @click="controller.renew()">{{ t('admin.moderation.m58') }}</ElButton>
-                  <ElButton :disabled="state.busy" @click="controller.release()">{{ t('admin.moderation.m59') }}</ElButton>
-                </ElInlineActions>
+                <FsusInlineActions>
+                  <FsusButton variant="primary" :disabled="state.busy || !reasonValid" @click="controller.decide(1)">{{ t('admin.moderation.m56') }}</FsusButton>
+                  <FsusButton :disabled="state.busy || !reasonValid" @click="controller.decide(2)">{{ t('admin.moderation.m57') }}</FsusButton>
+                  <FsusButton :disabled="state.busy" @click="controller.renew()">{{ t('admin.moderation.m58') }}</FsusButton>
+                  <FsusButton :disabled="state.busy" @click="controller.release()">{{ t('admin.moderation.m59') }}</FsusButton>
+                </FsusInlineActions>
               </div>
-              <ElInlineActions v-else-if="!state.batchClaims">
-                <ElButton :disabled="state.busy || Boolean(state.claim) || state.selected.size > 0" @click="controller.claimForReview(item)">{{ t('admin.moderation.m60') }}</ElButton>
-                <ElButton text :disabled="state.busy" @click="controller.openCommentHistory(item)">{{ t('admin.moderation.inspectHistory') }}</ElButton>
-              </ElInlineActions>
+              <FsusInlineActions v-else-if="!state.batchClaims">
+                <FsusButton :disabled="state.busy || Boolean(state.claim) || state.selected.size> 0" @click="controller.claimForReview(item)">{{ t('admin.moderation.m60') }}</FsusButton>
+                <FsusButton variant="ghost" :disabled="state.busy" @click="controller.openCommentHistory(item)">{{ t('admin.moderation.inspectHistory') }}</FsusButton>
+              </FsusInlineActions>
             </div>
           </article>
         </div>
-      </ElResourceList>
+      </FsusResourceList>
 
       <div v-if="state.queue.next" class="moderation-more">
-        <ElButton text :disabled="state.busy || Boolean(state.claim || state.batchClaims)" @click="load(state.queue.next)">{{ t('admin.taxonomy.m32') }}</ElButton>
+        <FsusButton variant="ghost" :disabled="state.busy || Boolean(state.claim || state.batchClaims)" @click="load(state.queue.next)">{{ t('admin.taxonomy.m32') }}</FsusButton>
       </div>
     </template>
 
@@ -169,36 +178,36 @@ const load = (after: AdminCommentCursor | null = null) => { refreshRequested.val
       <summary>{{ t('admin.moderation.lookupById') }}</summary>
       <form id="admin-comment-history-form" class="moderation-lookup-form" @submit.prevent="controller.loadHistory()">
         <div class="moderation-lookup-fields">
-          <div class="moderation-field">
-            <label for="admin-comment-history-article">{{ t('admin.moderation.m35') }}</label>
-            <ElInput id="admin-comment-history-article" v-model="historyArticle" v-bind="{ inputmode: 'numeric', maxlength: 10 }" :disabled="state.busy" />
-          </div>
-          <div class="moderation-field">
-            <label for="admin-comment-history-comment">{{ t('admin.moderation.m36') }}</label>
-            <ElInput id="admin-comment-history-comment" v-model="historyComment" v-bind="{ inputmode: 'numeric', maxlength: 19 }" :disabled="state.busy" />
-          </div>
+          <FsusFormItem class="moderation-field">
+          <label for="admin-comment-history-article">{{ t('admin.moderation.m35') }}</label>
+          <FsusInput :model-value="historyArticle" @update:model-value="value => historyArticle = String(value)" v-bind="{ ...nativeInputAttrs.historyArticle, ...({ inputmode: 'numeric', maxlength: 10 }) }" :disabled="state.busy" />
+          </FsusFormItem>
+          <FsusFormItem class="moderation-field">
+          <label for="admin-comment-history-comment">{{ t('admin.moderation.m36') }}</label>
+          <FsusInput :model-value="historyComment" @update:model-value="value => historyComment = String(value)" v-bind="{ ...nativeInputAttrs.historyComment, ...({ inputmode: 'numeric', maxlength: 19 }) }" :disabled="state.busy" />
+          </FsusFormItem>
         </div>
-        <ElInlineActions>
-          <ElButton native-type="submit" :disabled="!canReadHistory">{{ t('admin.moderation.m37') }}</ElButton>
-          <ElButton :disabled="!canReadHistory" @click="controller.loadRevisions()">{{ t('admin.moderation.m38') }}</ElButton>
-        </ElInlineActions>
+        <FsusInlineActions>
+          <FsusButton native-type="submit" :disabled="!canReadHistory">{{ t('admin.moderation.m37') }}</FsusButton>
+          <FsusButton :disabled="!canReadHistory" @click="controller.loadRevisions()">{{ t('admin.moderation.m38') }}</FsusButton>
+        </FsusInlineActions>
       </form>
     </details>
 
-    <ElDialog :model-value="historyDialogOpen" :title="t('admin.moderation.historyTitle', { article: historyArticle, comment: historyComment })"
-      width="min(36rem, 92vw)" @update:model-value="visible => { if (!visible) historyDialogOpen = false }">
+    <FsusDialog :open="historyDialogOpen" :title="t('admin.moderation.historyTitle', { article: historyArticle, comment: historyComment })"
+      width="min(36rem, 92vw)" @update:open="visible => { if (!visible) historyDialogOpen = false }">
       <div class="moderation-history-dialog">
-        <ElSkeleton v-if="state.historyLoading" animated />
-        <ElAlert v-else-if="state.historyError" :title="t(state.historyError)" type="error" :closable="false" />
+        <FsusSkeleton v-if="state.historyLoading" animated />
+        <FsusAlert v-else-if="state.historyError" :title="t(state.historyError)" tone="danger" :closable="false" />
         <template v-else>
           <template v-if="state.history">
             <p class="moderation-status" role="status">
               {{ t('admin.moderation.m67', { status: t(state.history.deleted ? 'admin.moderation.m7' : statuses[state.history.currentStatus]) }) }}
             </p>
-            <ElAlert v-if="!state.history.consistent" :title="t('admin.moderation.m39')" type="warning" :closable="false" />
-            <ElEmptyState v-if="state.history.events.length === 0" :title="t('admin.moderation.m40')" />
-            <ElTimeline v-else class="moderation-timeline">
-              <ElTimelineItem v-for="(event, index) in state.history.events" :key="index" :timestamp="new Date(event.occurredAtUtc).toLocaleString()" placement="top">
+            <FsusAlert v-if="!state.history.consistent" :title="t('admin.moderation.m39')" tone="warning" :closable="false" />
+            <FsusEmptyState v-if="state.history.events.length === 0" :title="t('admin.moderation.m40')" />
+            <FsusTimeline v-else class="moderation-timeline">
+              <FsusTimelineItem v-for="(event, index) in state.history.events" :key="index" :timestamp="new Date(event.occurredAtUtc).toLocaleString()">
                 <div class="moderation-timeline-event">
                   <div class="moderation-timeline-head">
                     <strong>{{ Object.hasOwn(eventLabels, event.eventType) ? t(eventLabels[event.eventType]) : event.eventType }}</strong>
@@ -208,33 +217,33 @@ const load = (after: AdminCommentCursor | null = null) => { refreshRequested.val
                   </div>
                   <p v-if="event.reasonCode" class="moderation-body">{{ event.reasonCode }}</p>
                 </div>
-              </ElTimelineItem>
-            </ElTimeline>
+              </FsusTimelineItem>
+            </FsusTimeline>
           </template>
 
           <template v-if="state.revisions">
             <h4 class="moderation-subheading">{{ t('admin.moderation.m41') }}</h4>
-            <ElResourceList class="moderation-revisions" density="compact">
-              <ElResourceListItem v-for="revision in state.revisions.rows" :key="revision.version" :title="t('admin.moderation.m68', { version: revision.version })">
-                <template #badge><ElTag size="small" type="info">{{ revision.operation }}</ElTag></template>
-                <template #meta><time :datetime="revision.createdAtUtc">{{ new Date(revision.createdAtUtc).toLocaleString() }}</time></template>
+            <FsusResourceList class="moderation-revisions" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+              <FsusResourceListItem v-for="revision in state.revisions.rows" :key="revision.version" :title="t('admin.moderation.m68', { version: revision.version })">
+                <FsusTag size="sm" tone="info">{{ revision.operation }}</FsusTag>
+                <time :datetime="revision.createdAtUtc">{{ new Date(revision.createdAtUtc).toLocaleString() }}</time>
                 <p class="moderation-body">{{ revision.content }}</p>
                 <details class="moderation-digest-details">
                   <summary>{{ t('admin.moderation.m42') }}</summary>
-                  <ElCopyableDetail :value="revision.contentSha256" />
+                  <FsusCopyableDetail :value="revision.contentSha256" />
                 </details>
-              </ElResourceListItem>
-            </ElResourceList>
-            <ElInlineActions v-if="state.revisions.next">
-              <ElButton :disabled="!canReadHistory" @click="controller.loadRevisions(state.revisions.next)">{{ t('admin.moderation.m43') }}</ElButton>
-            </ElInlineActions>
+              </FsusResourceListItem>
+            </FsusResourceList>
+            <FsusInlineActions v-if="state.revisions.next">
+              <FsusButton :disabled="!canReadHistory" @click="controller.loadRevisions(state.revisions.next)">{{ t('admin.moderation.m43') }}</FsusButton>
+            </FsusInlineActions>
           </template>
         </template>
       </div>
       <template #footer>
-        <ElInlineActions><ElButton @click="historyDialogOpen = false">{{ t('comment.close') }}</ElButton></ElInlineActions>
+        <FsusInlineActions><FsusButton @click="historyDialogOpen = false">{{ t('comment.close') }}</FsusButton></FsusInlineActions>
       </template>
-    </ElDialog>
+    </FsusDialog>
   </section>
 </template>
 
@@ -242,33 +251,33 @@ const load = (after: AdminCommentCursor | null = null) => { refreshRequested.val
 @use '../review-panel' as layout;
 @use '../shared-fields' as fields;
 @include layout.review-panel('.admin-moderation', '.moderation-sr-title', '.moderation-panel-actions', '.moderation-comments');
-.moderation-lookup-details { border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-panel, 12px); padding: 12px 16px; background: var(--fsus-color-surface-raised, var(--el-fill-color-light)); }
-.moderation-lookup-details summary { cursor: pointer; font-size: var(--el-font-size-small); font-weight: 500; color: var(--el-text-color-secondary); }
+.moderation-lookup-details { border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); padding: 12px 16px; background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); }
+.moderation-lookup-details summary { cursor: pointer; font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-quiet); }
 .moderation-lookup-form { margin-top: 12px; }
 .moderation-lookup-form, .moderation-claim, .moderation-timeline-event, .moderation-history-dialog { display: grid; gap: 10px; }
 .moderation-lookup-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .moderation-field { display: grid; gap: 6px; }
 .moderation-field label { @include fields.admin-label; }
 .moderation-status, .moderation-expiry, .moderation-validation, .moderation-subheading, .moderation-body, .moderation-comment-meta { margin: 0; }
-.moderation-status, .moderation-expiry, .moderation-comment-meta { font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); }
-.moderation-validation { font-size: var(--el-font-size-small); color: var(--el-color-danger); }
-.moderation-subheading { font-size: var(--el-font-size-base); font-weight: 600; color: var(--el-text-color-primary); }
+.moderation-status, .moderation-expiry, .moderation-comment-meta { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.moderation-validation { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-status-danger); }
+.moderation-subheading { font-size: var(--fsus-typography-body-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
 .moderation-timeline { padding-inline-start: 4px; overflow-wrap: anywhere; }
-.moderation-timeline-head { font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); }
-.moderation-timeline-head strong { color: var(--el-text-color-primary); }
-.moderation-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--el-font-size-base); line-height: 1.5; color: var(--el-text-color-primary); }
+.moderation-timeline-head { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.moderation-timeline-head strong { color: var(--fsus-color-text-primary); }
+.moderation-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fsus-typography-body-md-size); line-height: 1.5; color: var(--fsus-color-text-primary); }
 .moderation-digest-details { display: grid; gap: 6px; }
-.moderation-digest-details summary { cursor: pointer; font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); }
-.moderation-batch-panel { display: grid; gap: 10px; padding: 12px 16px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-raised, var(--el-fill-color-light)); }
+.moderation-digest-details summary { cursor: pointer; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.moderation-batch-panel { display: grid; gap: 10px; padding: 12px 16px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); }
 .moderation-batch-panel h3, .moderation-batch-panel p { margin: 0; }
 .moderation-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .moderation-comment-row { padding: 14px 16px; }
-.moderation-comment-row + .moderation-comment-row { border-top: 1px solid var(--el-border-color-lighter); }
+.moderation-comment-row + .moderation-comment-row { border-top: 1px solid var(--fsus-color-border-lighter); }
 .moderation-comment-card { display: grid; gap: 10px; }
 .moderation-comment-header { display: grid; gap: 4px; }
 .moderation-comment-header h3 { @include layout.review-item-heading; }
 .moderation-comment-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-.moderation-selection { max-width: 100%; height: auto; min-height: var(--el-checkbox-height, 2rem); margin-inline: 0; white-space: normal; overflow-wrap: anywhere; }
-.moderation-claim { width: 100%; padding: 12px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-surface-raised, var(--el-fill-color-light)); }
+.moderation-selection { max-width: 100%; height: auto; min-height: var(--fsus-control-height); margin-inline: 0; white-space: normal; overflow-wrap: anywhere; }
+.moderation-claim { width: 100%; padding: 12px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); }
 .moderation-more { display: flex; justify-content: flex-start; }
 </style>

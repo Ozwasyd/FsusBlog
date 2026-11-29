@@ -2,7 +2,7 @@
 import { t, type MessageKey } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
-import { ElAlert, ElButton, ElDialog, ElInput } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusDialog, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { commentAuthorEditDetail, editOwnComment } from '../../../Contracts/comment-author'
 import { comments, type CommentContext, type CommentNode, type CommentRoot } from '../../../Contracts/comment-read'
 import { ApiError } from '../../../Contracts/client'
@@ -223,26 +223,28 @@ watch([() => props.articleId, () => props.publication, () => route.hash, restart
         :can-edit="authorActions.editable.has(root.node.id)" :preview-edits="authorActions.editable" :thread-open="!root.node.deleted" />
     </ol>
     <p v-else-if="!loading && !failed" class="comment-empty muted">{{ t('comment.empty') }}</p>
-    <ElAlert v-if="failed" class="comment-alert" type="error" :title="t('comment.loadFailed')" :closable="false" />
+    <FsusAlert v-if="failed" class="comment-alert" tone="danger" :title="t('comment.loadFailed')" :closable="false" :show-icon="false" />
     <div v-if="failed || (next && !loading)" class="comment-list-footer">
-      <ElButton v-if="failed" text @click="roots.length && next ? load(true) : restart++">{{ t('comment.retry') }}</ElButton>
-      <ElButton v-else-if="next && !loading" text @click="load(true)">{{ t('comment.more') }}</ElButton>
+      <FsusButton v-if="failed" variant="ghost" @click="roots.length && next ? load(true) : restart++">{{ t('comment.retry') }}</FsusButton>
+      <FsusButton v-else-if="next && !loading" variant="ghost" @click="load(true)">{{ t('comment.more') }}</FsusButton>
     </div>
-    <ElDialog :model-value="!!editTarget" :title="t('comment.editTitle')" append-to-body destroy-on-close
-      :close-on-click-modal="false" :before-close="dismissEditor" width="min(calc(100vw - 2rem), 36rem)">
+    <FsusDialog :open="!!editTarget" :title="t('comment.editTitle')" destroy-on-close
+      :close-on-click-backdrop="false" :before-close="dismissEditor" width="min(calc(100vw - 2rem), 36rem)">
       <p v-if="editPending" role="status">{{ editDetail ? t('comment.editSaving') : t('comment.loadingOne') }}</p>
       <template v-if="editDetail">
         <p>{{ t('comment.editReviewNotice') }}</p>
-        <ElInput v-model="editBody" type="textarea" :label="t('comment.editedInput')" v-bind="{ rows: 5, maxlength: 1000 }"
-          :disabled="editPending" :readonly="!!editProblem" />
+        <FsusFormItem :label="t('comment.editedInput')">
+          <FsusInput :model-value="editBody" @update:model-value="value => editBody = String(value)" type="textarea" v-bind="{ rows: 5, maxlength: 1000 }"
+            :disabled="editPending" :readonly="!!editProblem" />
+        </FsusFormItem>
       </template>
-      <ElAlert v-if="editProblem" :title="t(editProblem)" type="error" :closable="false" />
+      <FsusAlert v-if="editProblem" :title="t(editProblem)" tone="danger" :closable="false" :show-icon="false" />
       <template #footer>
-        <ElButton native-type="button" @click="closeEditor">{{ editProblem ? t('comment.close') : t('comment.cancel') }}</ElButton>
-        <ElButton v-if="editDetail && !editProblem" native-type="button" type="primary" :disabled="!editReady"
-          :loading="editPending" @click="saveEdit">{{ t('comment.saveReview') }}</ElButton>
+        <FsusButton native-type="button" @click="closeEditor">{{ editProblem ? t('comment.close') : t('comment.cancel') }}</FsusButton>
+        <FsusButton v-if="editDetail && !editProblem" native-type="button" variant="primary" :disabled="!editReady"
+          :loading="editPending" @click="saveEdit">{{ t('comment.saveReview') }}</FsusButton>
       </template>
-    </ElDialog>
+    </FsusDialog>
     <CommentReportDialog :article-id="articleId" :comment-id="reportTarget" @close="reportTarget = undefined" />
     <div v-if="publication" ref="composer" class="comment-composer-slot" tabindex="-1">
       <PublicCommentComposer :article-id="articleId" :publication="publication" :write-enabled="writeEnabled" :reply="replyTarget"

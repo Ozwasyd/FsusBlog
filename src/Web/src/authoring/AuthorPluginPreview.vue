@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, h, onScopeDispose, ref, shallowRef, useId, watch, type VNodeChild } from 'vue'
-import { ElButton } from '@ozwasyd/element-plus'
-import { renderMarkdownResultWithRuntime } from '@ozwasyd/element-plus/markdown-runtime'
+import { FsusButton } from '@ozwasyd/fsusui'
+import { renderMarkdownResultWithRuntime } from '@ozwasyd/fsusui/markdown'
 import { ApiError } from '../../../Contracts/aeds'
 import { previewArticlePlugin, reviewArticlePlugin, withdrawArticlePlugin } from '../../../Contracts/author-plugin-preview'
 import { credentialEpoch, currentSession, recheckCredential } from '../authorSession'
@@ -122,11 +122,11 @@ onScopeDispose(reset)
   <section v-if="enabled && active" class="plugin-preview" :aria-label="t('author.authorPluginPreview.signed.plugin.preview')">
     <p v-if="consent" role="status">{{ t('author.authorPluginPreview.allow.v.to.read.the.saved.markdown.of', { p0: String(consent.plugin), p1: String(consent.version), p2: String(revision) }) }}</p>
     <p v-if="consent">Package SHA-256 <code>{{ consent.digest }}</code></p>
-    <ElButton native-type="button" :disabled="!canPreview || pending === 'withdraw'"
+    <FsusButton native-type="button" :disabled="!canPreview || pending === 'withdraw'"
       v-bind="{ 'aria-controls': regionId }" @click="pending ? reset() : run()">
       {{ pending === 'withdraw' ? t('author.authorPluginPreview.cancelling.access') : pending ? t('author.authorPluginPreview.cancel.preview') : consent ? t('author.authorPluginPreview.run.plugin.preview') : t('author.authorPluginPreview.review.plugin.access') }}
-    </ElButton>
-    <ElButton v-if="consent && !pending" native-type="button" text @click="run(true)">{{ t('nav.cancel') }}</ElButton>
+    </FsusButton>
+    <FsusButton variant="ghost" v-if="consent && !pending" native-type="button" @click="run(true)">{{ t('nav.cancel') }}</FsusButton>
     <p v-if="disabled">{{ t('author.authorPluginPreview.save.the.current.draft.before.running.the.preview') }}</p>
     <p v-if="failure" role="alert">{{ failure }}</p>
     <p role="status">{{ pending === 'withdraw' ? t('author.authorPluginPreview.cancelling') : pending === 'run' ? t('author.authorPluginPreview.running') :

@@ -100,15 +100,17 @@ await withBrowserEvidence(browser, evidence, 'admin-workspace-result.json', fail
     await menuTrigger.click()
     const drawer = loc.exactDialog(page, 'Admin menu')
     await expect(drawer).toBeVisible()
-    const layout = await page.evaluate(() => {
-      const body = document.querySelector('.el-drawer__body')
-      const groups = [...document.querySelectorAll('.account-workspace-drawer [role="radiogroup"]')]
-      const logout = document.querySelector('.account-workspace-drawer-actions button')
+    const layout = await drawer.evaluate(panel => {
+      const content = panel.querySelector('.account-workspace-drawer')
+      const body = content?.parentElement
+      if (!body) throw new Error('Missing admin drawer content')
+      const groups = [...content.querySelectorAll('[role="radiogroup"]')]
+      const logout = content.querySelector('.account-workspace-drawer-actions button')
       const rect = el => { const b = el?.getBoundingClientRect(); return b ? { x: b.x, width: b.width, height: b.height } : null }
       return {
         pageOverflowX: document.documentElement.scrollWidth > window.innerWidth,
-        bodyOverflowX: !!body && body.scrollWidth > body.clientWidth,
-        dropdownCount: document.querySelectorAll('.account-workspace-drawer .el-dropdown').length,
+        bodyOverflowX: body.scrollWidth > body.clientWidth,
+        dropdownCount: content.querySelectorAll('[aria-haspopup="menu"]').length,
         groupRects: groups.map(rect),
         logoutRect: rect(logout),
       }

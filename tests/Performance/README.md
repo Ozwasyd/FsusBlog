@@ -29,7 +29,7 @@
 
 ## 2. 本机运行命令
 
-在仓库根目录执行（先离线恢复 `src/Web` 锁定依赖，含 `@ozwasyd/element-plus`）：
+在仓库根目录执行（先离线恢复 `src/Web` 锁定依赖，含 `@ozwasyd/fsusui`）：
 
 ```bash
 export DOTNET_BIN=/absolute/path/to/dotnet

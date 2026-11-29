@@ -46,7 +46,7 @@ function withIsolatedPage(reducedMotion, disableViewTransition, run) {
       if (request.isNavigationRequest() && request.resourceType() === 'document') docs.push(request.url())
     })
     await page.goto(origin)
-    await page.locator('.el-public-shell').waitFor()
+    await page.locator('.blog-public-shell').waitFor()
     await run(page, errors, docs)
     assert.deepEqual(errors, [])
   })

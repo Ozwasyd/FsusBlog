@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, siteLocale } from '../siteLocale'
 import { ref, shallowRef, watch } from 'vue'
-import { ElButton } from '@ozwasyd/element-plus'
+import { FsusButton } from '@ozwasyd/fsusui'
 import { listRecentOpens, type RecentOpenCursor, type RecentOpens } from '../../../Contracts/author-recent-opens'
 import { ApiError } from '../../../Contracts/client'
 import { currentSession, identityEpoch } from '../authorSession'
@@ -79,7 +79,7 @@ function keyEvent(event: KeyboardEvent, id: number) {
   <section v-if="active" :aria-label="t('author.articleLibraryRecent.recent.article.opens')">
     <p v-if="loading" role="status">{{ t('author.articleLibraryRecent.loading.recent.opens') }}</p>
     <p v-else-if="failed" role="alert">{{ t('author.articleLibraryRecent.could.not.load.recent.opens') }}</p>
-    <ElButton v-if="failed" text native-type="button" @click="retry++">{{ t('author.articleLibraryRecent.retry.recent.opens') }}</ElButton>
+    <FsusButton variant="ghost" v-if="failed" native-type="button" @click="retry++">{{ t('author.articleLibraryRecent.retry.recent.opens') }}</FsusButton>
     <p v-if="page?.items.length === 0" role="status">{{ t('author.articleLibraryRecent.no.recent.opens') }}</p>
     <ul v-if="page?.items.length" ref="results" class="recent-results" @keydown="moveLibraryFocus($event, results)">
       <li v-for="item in page.items" :key="item.articleId">
@@ -91,8 +91,8 @@ function keyEvent(event: KeyboardEvent, id: number) {
       </li>
     </ul>
     <div v-if="cursors.length > 1 || page?.next" class="recent-pages">
-      <ElButton text native-type="button" :disabled="loading || !page || cursors.length === 1" @click="movePage(false)">{{ t('author.articleLibraryRecent.previous.recent.opens') }}</ElButton>
-      <ElButton text native-type="button" :disabled="loading || !page?.next" @click="movePage(true)">{{ t('author.articleLibraryRecent.next.recent.opens') }}</ElButton>
+      <FsusButton variant="ghost" native-type="button" :disabled="loading || !page || cursors.length === 1" @click="movePage(false)">{{ t('author.articleLibraryRecent.previous.recent.opens') }}</FsusButton>
+      <FsusButton variant="ghost" native-type="button" :disabled="loading || !page?.next" @click="movePage(true)">{{ t('author.articleLibraryRecent.next.recent.opens') }}</FsusButton>
     </div>
   </section>
 </template>

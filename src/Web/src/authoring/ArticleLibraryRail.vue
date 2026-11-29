@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch, type ComponentPublicInstance } from 'vue'
-import { ElButton, ElDrawer } from '@ozwasyd/element-plus'
+import { FsusButton, FsusDrawer } from '@ozwasyd/fsusui'
 import ArticleLibraryResults from './ArticleLibraryResults.vue'
 import ArticleLibraryRecent from './ArticleLibraryRecent.vue'
 import ArticleLibrarySaved from './ArticleLibrarySaved.vue'
@@ -64,6 +64,15 @@ watch(visible, open => {
   mode.value = 'all'
   emit('visibility', open)
 }, { flush: 'sync' })
+watch([visible, compact], ([open, narrow], _, cleanup) => {
+  if (!open || !narrow) return
+  const intent = generation
+  let current = true
+  cleanup(() => { current = false })
+  void nextTick(() => {
+    if (current && visible.value && compact.value && generation === intent && mode.value === 'all') results.value?.focus()
+  })
+}, { flush: 'post' })
 
 function recentSupport(supported: boolean) {
   recentAvailable.value = supported
@@ -106,7 +115,7 @@ function close(restoreFocus = true) {
   shouldRefocus = restoreFocus
   visible.value = false
   const intent = closing = ++generation
-  if (!compact.value && restoreFocus) void nextTick(() => refocus(intent))
+  if (restoreFocus) void nextTick(() => refocus(intent))
 }
 
 async function activate(id: number, separate: boolean) {
@@ -124,23 +133,23 @@ defineExpose({ open, close, toggle, visible })
 
 <template>
   <div v-if="!compact" class="library-rail">
-    <ElButton ref="launcherBtn" class="library-launcher" text size="small" :bg="visible" :type="visible ? 'primary' : 'default'"
-      native-type="button" v-bind="{ 'aria-expanded': visible, 'aria-controls': paneId }" @click="toggle">{{ title }}</ElButton>
+    <FsusButton ref="launcherBtn" class="library-launcher" size="sm" :variant="visible ? 'secondary' : 'ghost'"
+      native-type="button" v-bind="{ 'aria-expanded': visible, 'aria-controls': paneId }" @click="toggle">{{ title }}</FsusButton>
   </div>
   <Teleport v-if="!compact" :to="dockTarget ?? 'body'" :disabled="!dockTarget">
     <aside v-show="visible" :id="sectionId" class="library-pane" :class="{ 'library-pane--docked': Boolean(dockTarget) }"
       :aria-label="title" @keydown.esc.stop.prevent="close()">
       <header class="library-pane__header">
         <h2>{{ title }}</h2>
-        <ElButton text size="small" native-type="button" @click="close()">{{ t('author.articleLibraryRail.close.library') }}</ElButton>
+        <FsusButton variant="ghost" size="sm" native-type="button" @click="close()">{{ t('author.articleLibraryRail.close.library') }}</FsusButton>
       </header>
       <div ref="desktop" class="library-pane__body" />
     </aside>
   </Teleport>
-  <ElDrawer v-if="compact" :model-value="visible" :title="title" direction="ltr" size="min(25rem, 100%)" append-to-body
-    @close="close()" @closed="refocus()" @open-auto-focus="results?.focus()">
+  <FsusDrawer v-if="compact" :open="visible" :title="title" placement="left" size="min(25rem, 100%)"
+    @update:open="value => { if (!value) close() }">
     <div :id="sectionId" ref="drawer" />
-  </ElDrawer>
+  </FsusDrawer>
   <div ref="parking" hidden />
   <Teleport v-if="target" :to="target">
     <template v-if="visible">
@@ -161,14 +170,14 @@ defineExpose({ open, close, toggle, visible })
 
 <style scoped>
 .library-rail { display: inline-flex; align-items: center; }
-.library-pane { position: absolute; z-index: 15; inset-block-start: calc(100% + var(--fsus-space-2)); inset-inline-start: 0; inline-size: min(23rem, calc(100vw - 4rem)); max-block-size: min(38rem, 62dvh); display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-panel); background: var(--fsus-paper); }
-.library-pane--docked { position: static; z-index: auto; inset: auto; inline-size: 17rem; block-size: 100%; max-block-size: none; border: 0; border-inline-end: 1px solid var(--fsus-border); border-radius: 0; }
-.library-pane__header { display: flex; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); padding: var(--fsus-space-3) var(--fsus-space-4); border-block-end: 1px solid var(--fsus-border); }
+.library-pane { position: absolute; z-index: 15; inset-block-start: calc(100% + var(--fsus-space-2)); inset-inline-start: 0; inline-size: min(23rem, calc(100vw - 4rem)); max-block-size: min(38rem, 62dvh); display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-panel); background: var(--fsus-color-surface-base); }
+.library-pane--docked { position: static; z-index: auto; inset: auto; inline-size: 17rem; block-size: 100%; max-block-size: none; border: 0; border-inline-end: 1px solid var(--fsus-color-border-subtle); border-radius: 0; }
+.library-pane__header { display: flex; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); padding: var(--fsus-space-3) var(--fsus-space-4); border-block-end: 1px solid var(--fsus-color-border-subtle); }
 .library-pane__header h2 { font-size: var(--fsus-typography-heading-sm-size); font-weight: 600; margin: 0; }
 .library-pane__body { min-block-size: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: var(--fsus-space-3); }
-.library-modes { display: flex; flex-wrap: wrap; gap: .25rem; margin-block: 0 var(--fsus-space-3); padding: .2rem; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control); background: var(--fsus-page); }
+.library-modes { display: flex; flex-wrap: wrap; gap: .25rem; margin-block: 0 var(--fsus-space-3); padding: .2rem; border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-page); }
 .library-modes button { flex: 1 1 auto; min-block-size: 2rem; padding-inline: var(--fsus-space-2); border: 0; border-radius: var(--fsus-radius-control-small); background: transparent; color: var(--fsus-color-text-muted); font: inherit; font-size: .8125rem; font-weight: 500; cursor: pointer; }
-.library-modes button:hover { color: var(--fsus-ink); }
-.library-modes button[aria-pressed='true'] { background: var(--fsus-paper); color: var(--fsus-ink); font-weight: 600; box-shadow: 0 1px 2px rgb(0 0 0 / 6%); }
+.library-modes button:hover { color: var(--fsus-color-text-primary); }
+.library-modes button[aria-pressed='true'] { background: var(--fsus-color-surface-base); color: var(--fsus-color-text-primary); font-weight: 600; box-shadow: 0 1px 2px rgb(0 0 0 / 6%); }
 .library-modes button:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: -2px; }
 </style>

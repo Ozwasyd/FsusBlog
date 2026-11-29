@@ -53,7 +53,9 @@ async function registerReader(page) {
 
 async function publisherPasskeyLogin(page, bootstrap) {
   assert(bootstrap)
-  await signInFreshSite(page, origin, bootstrap, '/admin/identity')
+  await signInFreshSite(page, origin, bootstrap, '/admin/identity', {
+    registrationPath: WireRoutes.AdminBootstrapComplete,
+  })
   const handle = await author.readSession(page.context())
   assert.match(handle, /^[a-f0-9]{64}$/)
   return { [WireHeaders.CurrentSession]: handle }

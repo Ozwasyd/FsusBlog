@@ -1,10 +1,15 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
-import { computed, onBeforeUnmount, ref } from 'vue'
-import { ElAlert, ElButton, ElInput, ElRadio, ElRadioGroup, ElTaskPageHeader } from '@ozwasyd/element-plus'
+import { computed, onBeforeUnmount, ref, type InputHTMLAttributes } from 'vue'
+import { FsusAlert, FsusButton, FsusFormItem, FsusInput, FsusRadio, FsusRadioGroup } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { cancelSubscription, enrollSubscription, type SubscriptionChannel } from '../../../Contracts/subscription-preference'
 import { WireLimits } from '../../../Contracts/wire.generated'
+
+const emailInputAttrs = { id: 'subscription-email' } satisfies InputHTMLAttributes
+const proofInputAttrs = {
+  id: 'subscription-proof', 'aria-describedby': 'subscription-proof-description',
+} satisfies InputHTMLAttributes
 
 const removing = ref(false)
 const channel = ref<SubscriptionChannel>('rss')
@@ -70,7 +75,7 @@ onBeforeUnmount(() => request?.abort())
 
 <template>
   <article class="reading-column editorial-page subscription-page">
-    <ElTaskPageHeader :title="t('account.message173')" density="compact" />
+    <h1>{{ t('account.message173') }}</h1>
     <section class="subscription-section" aria-labelledby="subscription-feeds-heading">
       <h2 id="subscription-feeds-heading">{{ t('account.message174') }}</h2>
       <p>{{ t('account.message175') }}</p>
@@ -84,30 +89,33 @@ onBeforeUnmount(() => request?.abort())
       <h2 id="subscription-preference-heading">{{ t('page.subscribe') }}</h2>
       <p>{{ t('account.message177') }}</p>
       <div class="subscription-modes" role="group" :aria-label="t('account.message178')">
-        <ElButton native-type="button" :type="removing ? undefined : 'primary'" :disabled="pending"
-          v-bind="{ 'aria-pressed': !removing }" @click="selectMode(false)">{{ t('account.message179') }}</ElButton>
-        <ElButton native-type="button" :type="removing ? 'primary' : undefined" :disabled="pending"
-          v-bind="{ 'aria-pressed': removing }" @click="selectMode(true)">{{ t('account.message180') }}</ElButton>
+        <FsusButton native-type="button" :variant="removing ? 'default' : 'primary'" :disabled="pending"
+          v-bind="{ 'aria-pressed': !removing }" @click="selectMode(false)">{{ t('account.message179') }}</FsusButton>
+        <FsusButton native-type="button" :variant="removing ? 'primary' : 'default'" :disabled="pending"
+          v-bind="{ 'aria-pressed': removing }" @click="selectMode(true)">{{ t('account.message180') }}</FsusButton>
       </div>
       <form class="subscription-form" :aria-label="action" :aria-busy="pending" novalidate @submit.prevent="submit">
-        <label for="subscription-email">{{ t('account.message181') }}</label>
-        <ElInput id="subscription-email" v-model="email" type="email" autocomplete="off" :disabled="pending" />
+        <FsusFormItem>
+          <label for="subscription-email">{{ t('account.message181') }}</label>
+          <FsusInput v-bind="emailInputAttrs" :model-value="email" type="email" autocomplete="off" :disabled="pending"
+            @update:model-value="value => { email = String(value) }" />
+        </FsusFormItem>
         <fieldset class="subscription-channels">
           <legend>{{ t('account.message182') }}</legend>
-          <ElRadioGroup :model-value="channel" :disabled="pending" @update:model-value="selectChannel">
-            <ElRadio value="rss">{{ t('account.message183') }}</ElRadio>
-            <ElRadio value="email">{{ t('account.message184') }}</ElRadio>
-          </ElRadioGroup>
+          <FsusRadioGroup :model-value="channel" :disabled="pending" @update:model-value="selectChannel">
+            <FsusRadio value="rss">{{ t('account.message183') }}</FsusRadio>
+            <FsusRadio value="email">{{ t('account.message184') }}</FsusRadio>
+          </FsusRadioGroup>
         </fieldset>
-        <template v-if="removing">
+        <FsusFormItem v-if="removing">
           <label for="subscription-proof">{{ t('account.message185') }}</label>
-          <ElInput id="subscription-proof" v-model="proof" type="password" autocomplete="off" :disabled="pending"
-            v-bind="{ 'aria-describedby': 'subscription-proof-description' }" />
+          <FsusInput v-bind="proofInputAttrs" :model-value="proof" type="password" autocomplete="off" :disabled="pending"
+            @update:model-value="value => { proof = String(value) }" />
           <p id="subscription-proof-description" class="subscription-note">{{ t('account.message186') }}</p>
-        </template>
-        <ElButton native-type="submit" type="primary" :loading="pending">{{ action }}</ElButton>
+        </FsusFormItem>
+        <FsusButton class="subscription-submit" native-type="submit" variant="primary" :loading="pending">{{ action }}</FsusButton>
       </form>
-      <ElAlert v-if="feedback" :title="feedback.text" :type="feedback.type" :closable="false" show-icon />
+      <FsusAlert v-if="feedback" :title="feedback.text" :tone="feedback.type === 'error' ? 'danger' : 'success'" :closable="false" show-icon />
     </section>
   </article>
 </template>
@@ -115,13 +123,12 @@ onBeforeUnmount(() => request?.abort())
 <style scoped>
 .subscription-page { display: grid; gap: var(--fsus-space-6); }
 .subscription-section { display: grid; gap: var(--fsus-space-3); }
-h2, p, .subscription-feeds { margin: 0; }
+h1, h2, p, .subscription-feeds { margin: 0; }
 .subscription-feeds, .subscription-modes { display: flex; flex-wrap: wrap; gap: var(--fsus-space-3); }
 .subscription-feeds { padding: 0; list-style: none; }
 .subscription-feeds a { display: inline-flex; align-items: center; min-height: 2.75rem; }
-.subscription-modes > :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .subscription-form { display: grid; gap: var(--fsus-space-2); max-width: 26rem; }
-.subscription-form > :deep(.el-button) { justify-self: start; margin-block-start: var(--fsus-space-2); }
+.subscription-submit { justify-self: start; margin-block-start: var(--fsus-space-2); }
 .subscription-channels { border: 0; padding: 0; margin: var(--fsus-space-2) 0; }
 .subscription-channels legend { padding: 0; }
 .subscription-note { color: var(--fsus-color-text-muted); }

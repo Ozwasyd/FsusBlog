@@ -3,7 +3,8 @@ import { t } from '../siteLocale'
 import { siteTitle } from '../siteBrand'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
-import { ElAlert, ElButton, ElMarkdownRenderer } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton } from '@ozwasyd/fsusui'
+import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { api, ApiError, ProtocolError } from '../../../Contracts/client'
 import { fetchPublicArticleMedia, managedArticleCoverDigest, type PublicArticleImage } from '../../../Contracts/published-media'
 import { useArticleReadProof } from '../article-read-proof'
@@ -14,7 +15,7 @@ import ArticleNeighbors from '../components/ArticleNeighbors.vue'
 const route = useRoute()
 const article = shallowRef<Awaited<ReturnType<typeof api.publicArticle>>>()
 const readBody = ref<HTMLElement | null>(null)
-const markdown = ref<InstanceType<typeof ElMarkdownRenderer>>()
+const markdown = ref<InstanceType<typeof FsusMarkdownRenderer>>()
 const renderedArticle = shallowRef<typeof article.value>()
 const images = shallowRef<readonly PublicArticleImage[]>()
 const failedImages = shallowRef<ReadonlySet<string>>(new Set())
@@ -98,7 +99,7 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
   <section v-else-if="error" class="reading-column editorial-page">
     <h1>{{ t(error === 'missing' ? 'reading.articleMissing' : 'reading.articleFailed') }}</h1>
     <p v-if="error === 'missing'">{{ t('reading.withdrawn') }}</p>
-    <ElButton v-if="error === 'failed'" @click="retry++">{{ t('reading.retry') }}</ElButton>
+    <FsusButton v-if="error === 'failed'" @click="retry++">{{ t('reading.retry') }}</FsusButton>
     <RouterLink v-else to="/">{{ t('reading.returnHome') }}</RouterLink>
   </section>
   <article v-else-if="article" class="reading-column editorial-page article-body" v-bind="{ 'data-fsus-surface': 'reading' }">
@@ -111,9 +112,9 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
         <RouterLink v-for="tag in article.tags" :key="tag.id" :to="{ name: 'tag', params: { id: tag.id } }">#{{ tag.name }}</RouterLink>
       </div>
     </header>
-    <ElAlert v-if="!nativeMarkdown" :title="t('reading.formatUnavailable')" type="info" :closable="false" />
+    <FsusAlert v-if="!nativeMarkdown" :title="t('reading.formatUnavailable')" tone="info" :closable="false" :show-icon="false" />
     <div ref="readBody" class="blog-markdown blog-markdown--article" v-bind="{ 'data-fsus-article-read-body': '' }">
-      <ElMarkdownRenderer v-if="nativeMarkdown" ref="markdown" :key="`${article.id}:${article.publication}`" :content="article.body"
+      <FsusMarkdownRenderer v-if="nativeMarkdown" ref="markdown" :key="`${article.id}:${article.publication}`" :content="article.body"
         :content-version="article.publication.toString()" mode="article" @render-complete="renderedArticle = article" />
       <pre v-else class="article-source">{{ article.body }}</pre>
     </div>
@@ -126,7 +127,7 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
     </section>
     <div v-if="imageLoadFailed || failedImages.size" class="article-image-error">
       <p>{{ t('reading.imagesFailed') }}</p>
-      <ElButton @click="retry++">{{ t('reading.reloadImages') }}</ElButton>
+      <FsusButton @click="retry++">{{ t('reading.reloadImages') }}</FsusButton>
     </div>
     <ArticleNeighbors :article-id="article.id" :publication="article.publication" />
     <ArticleComments :key="article.id" :article-id="article.id" :publication="article.publication" />

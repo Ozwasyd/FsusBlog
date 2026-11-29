@@ -2,9 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type ComponentPublicInstance } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import {
-  ElAlert, ElButton, ElDialog, ElDropdown, ElDropdownItem, ElDropdownMenu,
-  ElInput, ElSettingsSection, ElTag,
-} from '@ozwasyd/element-plus'
+  FsusAlert, FsusButton, FsusDialog, FsusDropdown, FsusDropdownItem, FsusDropdownMenu,
+  FsusInput, FsusSettingsSection, FsusTag, FsusFormItem } from '@ozwasyd/fsusui'
 import { t } from '../siteLocale'
 import ArticleTaxonomy from './ArticleTaxonomy.vue'
 import ArticleProperties from './ArticleProperties.vue'
@@ -35,7 +34,7 @@ const leftDock = ref<HTMLElement>()
 const rightDock = ref<HTMLElement>()
 const outlineLauncherSlot = ref<HTMLElement>()
 const moreTrigger = ref<ComponentPublicInstance & { ref?: HTMLButtonElement }>()
-const dialogArticleInput = ref<InstanceType<typeof ElInput>>()
+const dialogArticleInput = ref<InstanceType<typeof FsusInput>>()
 const workspaceDialogOpen = ref(false)
 let workspaceDialogFocus: (() => void) | undefined
 let workspaceDialogGeneration = 0
@@ -124,7 +123,18 @@ function finishWorkspaceDialogClose() {
   workspaceDialogFocus = undefined
   if (!workspaceDialogOpen.value) focus?.()
 }
-const focusDialogArticleInput = () => { dialogArticleInput.value?.focus() }
+function onWorkspaceDialogOpen() {
+  const generation = workspaceDialogGeneration
+  void nextTick(() => {
+    if (workspaceDialogOpen.value && workspaceDialogGeneration === generation) dialogArticleInput.value?.focus()
+  })
+}
+function onWorkspaceDialogClose() {
+  const generation = workspaceDialogGeneration
+  void nextTick(() => {
+    if (!workspaceDialogOpen.value && workspaceDialogGeneration === generation) finishWorkspaceDialogClose()
+  })
+}
 const submitOpenArticle = (splitGroup = false) => { if (inputArticle.value !== undefined) workspaceDialogOpen.value = false; openArticle(splitGroup) }
 const runArrangeGroups = (destination?: WorkspaceGroup) => { workspaceDialogFocus = arrangeGroups(destination); workspaceDialogOpen.value = false }
 const runEqualizeGroups = () => { resizePrimary(50) }
@@ -193,21 +203,21 @@ function onMoreCommand(command: unknown) {
             :activate="activateQuickResult" :article-href="quickResultHref" :hide-launcher="compactViewport" quiet-launcher
             @activated="focusQuickResult" />
         </template>
-        <ElTag v-if="editable && id !== undefined && !compactViewport" class="studio-desktop-only" size="small" :type="statusTagType" disable-transitions>{{ statusLabel }}</ElTag>
+        <FsusTag v-if="editable && id !== undefined && !compactViewport" class="studio-desktop-only" size="sm" :tone="statusTagType">{{ statusLabel }}</FsusTag>
       </div>
       <div class="studio-topbar__right">
         <template v-if="editable && id !== undefined">
           <span v-if="retry" class="studio-action-slot">
-            <ElButton type="primary" size="small" :disabled="closingTabs || pending" @click="submit(retry)">{{ t('nav.retry') }}</ElButton>
+            <FsusButton variant="primary" size="sm" :disabled="closingTabs || pending" @click="submit(retry)">{{ t('nav.retry') }}</FsusButton>
           </span>
           <span v-else class="studio-action-slot">
-            <ElButton native-type="button" size="small" :disabled="cannotWrite || !articleDirty" @click="submit('save')">{{ t('author.write.saveDraft') }}</ElButton>
+            <FsusButton native-type="button" size="sm" :disabled="cannotWrite || !articleDirty" @click="submit('save')">{{ t('author.write.saveDraft') }}</FsusButton>
           </span>
           <span v-if="!retry" class="studio-action-slot">
-            <ElButton native-type="button" size="small" :type="original?.published ? 'default' : 'primary'"
+            <FsusButton native-type="button" size="sm" :variant="original?.published ? 'default' : 'primary'"
               :disabled="cannotWrite || dirty || id === 0 || !original?.body.trim()" @click="submit('publish')">
               {{ original?.published ? t('author.write.publishRevision') : t('author.write.publishArticle') }}
-            </ElButton>
+            </FsusButton>
           </span>
           <span v-if="original && original.id > 0" class="studio-action-slot">
             <EditorInspector v-slot="{ ready: inspectorReady }" :pane-target="rightDock"
@@ -239,38 +249,39 @@ function onMoreCommand(command: unknown) {
               :can-rollback="editable && !dirty && !pending && !recoveryBlocked && !retry && !hasConflict"
               @restore="submit('rollback-history', undefined, $event)" @comparison-modal="setRevisionComparisonActive"
               @historical-revealed="finishHistoricalSeek" @historical-closed="closeHistoricalSeek" />
-            <ElSettingsSection density="compact" title-tag="h3" :title="t('author.editorInspector.export')">
+            <FsusSettingsSection>
+          <h3 class="inspector-section-title">{{ t('author.editorInspector.export') }}</h3>
               <div class="inspector-export-grid">
                 <MarkdownExportControl v-for="format in exportFormats" :key="format ?? 'md'"
                   :article="original.id" :revision="original.revision" :selected="original.revision"
-                  size="small" block :disabled="pending || hasConflict" v-bind="format ? { format } : {}" />
+                  size="sm" block :disabled="pending || hasConflict" v-bind="format ? { format } : {}" />
               </div>
               <DocumentExportTasks :article="original.id" :revision="original.revision" :selected="original.revision"
                 :active="inspectorReady && !revisionComparisonActive" :disabled="pending || hasConflict" />
               <AuthorPluginPreview :article="original.id" :revision="original.revision"
                 :active="inspectorReady && !revisionComparisonActive" :disabled="!canPreviewPlugin" />
-            </ElSettingsSection>
+            </FsusSettingsSection>
             </EditorInspector>
           </span>
         </template>
-        <ElDropdown v-if="authorizationReady && currentSession?.canAuthor" trigger="click" placement="bottom-end" @command="onMoreCommand">
-          <ElButton ref="moreTrigger" class="studio-more-trigger" text size="small" native-type="button"
-            v-bind="{ 'aria-label': t('author.write.moreActions') }">···</ElButton>
+        <FsusDropdown v-if="authorizationReady && currentSession?.canAuthor" trigger="click" placement="bottom-end" @command="onMoreCommand">
+          <FsusButton variant="ghost" ref="moreTrigger" class="studio-more-trigger" size="sm" native-type="button"
+            v-bind="{ 'aria-label': t('author.write.moreActions') }">···</FsusButton>
           <template #dropdown>
-            <ElDropdownMenu>
+            <FsusDropdownMenu>
               <template v-if="compactViewport">
-                <ElDropdownItem command="library" :disabled="!canSwitch">{{ t('author.articleLibraryRail.article.library') }}</ElDropdownItem>
-                <ElDropdownItem v-if="editable" command="outline" :disabled="!canOpenOutlineFromMenu">{{ t('author.canvas.outline') }}</ElDropdownItem>
-                <ElDropdownItem command="quick-switch" :disabled="!canSwitch || revisionComparisonActive">{{ t('author.articleQuickSwitcher.quick.switch.articles') }}</ElDropdownItem>
+                <FsusDropdownItem command="library" :disabled="!canSwitch">{{ t('author.articleLibraryRail.article.library') }}</FsusDropdownItem>
+                <FsusDropdownItem v-if="editable" command="outline" :disabled="!canOpenOutlineFromMenu">{{ t('author.canvas.outline') }}</FsusDropdownItem>
+                <FsusDropdownItem command="quick-switch" :disabled="!canSwitch || revisionComparisonActive">{{ t('author.articleQuickSwitcher.quick.switch.articles') }}</FsusDropdownItem>
               </template>
-              <ElDropdownItem command="new-draft" :divided="compactViewport">{{ t('author.write.newDraft') }}</ElDropdownItem>
-              <ElDropdownItem command="workspace" :disabled="!canSwitch">{{ t('author.write.workspaceTools') }}</ElDropdownItem>
-              <ElDropdownItem v-if="!persistentWorkspace && id !== undefined" command="open-saved-workspace" :disabled="!canSwitch">{{ t('author.write.openSavedWorkspace') }}</ElDropdownItem>
-              <ElDropdownItem command="canvases">{{ t('page.canvas') }}</ElDropdownItem>
-              <ElDropdownItem v-if="editable && original?.published && !retry" command="withdraw" divided :disabled="cannotWrite || dirty">{{ t('author.write.withdraw') }}</ElDropdownItem>
-            </ElDropdownMenu>
+              <FsusDropdownItem command="new-draft" :divided="compactViewport">{{ t('author.write.newDraft') }}</FsusDropdownItem>
+              <FsusDropdownItem command="workspace" :disabled="!canSwitch">{{ t('author.write.workspaceTools') }}</FsusDropdownItem>
+              <FsusDropdownItem v-if="!persistentWorkspace && id !== undefined" command="open-saved-workspace" :disabled="!canSwitch">{{ t('author.write.openSavedWorkspace') }}</FsusDropdownItem>
+              <FsusDropdownItem command="canvases">{{ t('page.canvas') }}</FsusDropdownItem>
+              <FsusDropdownItem v-if="editable && original?.published && !retry" command="withdraw" divided :disabled="cannotWrite || dirty">{{ t('author.write.withdraw') }}</FsusDropdownItem>
+            </FsusDropdownMenu>
           </template>
-        </ElDropdown>
+        </FsusDropdown>
       </div>
     </header>
 
@@ -280,15 +291,15 @@ function onMoreCommand(command: unknown) {
           :can-move-background="canMoveBackgroundTab"
           @activate="navigateTo($event.articleId)" @pin="togglePin" @close="closeTab" @move="moveBackgroundTab" />
         <div v-if="twoSources && !showComparison" class="studio-tabs__groups" role="group" :aria-label="t('author.write.articleGroups')">
-          <ElButton v-for="pane in selectedPanes" :key="pane.tab.sessionId" text size="small" native-type="button"
+          <FsusButton variant="ghost" v-for="pane in selectedPanes" :key="pane.tab.sessionId" size="sm" native-type="button"
             :disabled="!canSwitch || pane.tab.active" @click="focusGroup(pane.tab)">
             {{ pane.tab.group === 'main' ? t('author.write.focusPrimaryGroup') : t('author.write.focusSecondaryGroup') }}
-          </ElButton>
+          </FsusButton>
         </div>
-        <ElButton v-if="tab && (hasSecondaryGroup || activeGroupTabs.length > 1)" text size="small" native-type="button"
+        <FsusButton variant="ghost" v-if="tab && (hasSecondaryGroup || activeGroupTabs.length > 1)" size="sm" native-type="button"
           @click="openWorkspaceDialog">
           {{ hasSecondaryGroup ? t('author.write.groupActions') : t('author.write.tabActions') }}
-        </ElButton>
+        </FsusButton>
       </div>
       <div v-if="hasWorkspaceNotices" class="studio-notices">
         <p v-if="opening" role="status">{{ t('author.write.openingArticle') }}</p>
@@ -307,27 +318,28 @@ function onMoreCommand(command: unknown) {
           <p role="status">{{ t('author.write.openingTheEditor') }}</p>
         </div>
         <div v-else-if="!currentSession?.canAuthor" class="studio-state">
-          <ElAlert :title="failure || t('author.write.logInWithAnAuthorAccountToWrite')" type="info" :closable="false" />
+          <FsusAlert :show-icon="false" :title="failure || t('author.write.logInWithAnAuthorAccountToWrite')" tone="info" :closable="false" />
           <p><RouterLink :to="{ name: 'login', query: { redirect: route.fullPath } }">{{ t('page.login') }}</RouterLink></p>
         </div>
         <section v-else-if="id === undefined" class="studio-empty" :aria-label="t('page.article-workspace')">
           <p class="studio-empty__prompt" role="status">{{ t('author.write.openAnArticleOrStartANewDraft') }}</p>
           <div class="studio-empty__actions">
             <span class="studio-action-slot">
-              <ElButton type="primary" size="small" native-type="button" @click="router.push({ name: 'write', state: persistentWorkspace ? workspaceState : undefined })">{{ t('author.write.newDraft') }}</ElButton>
+              <FsusButton variant="primary" size="sm" native-type="button" @click="router.push({ name: 'write', state: persistentWorkspace ? workspaceState : undefined })">{{ t('author.write.newDraft') }}</FsusButton>
             </span>
             <span class="studio-action-slot">
-              <ElButton size="small" native-type="button" :disabled="!canSwitch" @click="quickSwitcher?.show()">{{ t('author.articleQuickSwitcher.quick.switch.articles') }}</ElButton>
+              <FsusButton size="sm" native-type="button" :disabled="!canSwitch" @click="quickSwitcher?.show()">{{ t('author.articleQuickSwitcher.quick.switch.articles') }}</FsusButton>
             </span>
             <span class="studio-action-slot">
-              <ElButton size="small" native-type="button" :disabled="!canSwitch" @click="libraryRail?.open()">{{ t('author.articleLibraryRail.article.library') }}</ElButton>
+              <FsusButton size="sm" native-type="button" :disabled="!canSwitch" @click="libraryRail?.open()">{{ t('author.articleLibraryRail.article.library') }}</FsusButton>
             </span>
           </div>
           <form class="workspace-open studio-empty__form" @submit.prevent="openArticle()">
-            <label for="workspace-article-id">{{ t('admin.moderation.m35') }}</label>
-            <ElInput id="workspace-article-id" ref="articleInput" v-model="openInput" class="workspace-open-field" :disabled="!canSwitch" />
+            <FsusFormItem :label="t('admin.moderation.m35')">
+              <FsusInput ref="articleInput" :model-value="openInput" @update:model-value="openInput = String($event)" class="workspace-open-field" :disabled="!canSwitch" />
+            </FsusFormItem>
             <div class="workspace-open__actions">
-              <ElButton native-type="submit" size="small" :disabled="!canSwitch">{{ t('author.write.openArticle') }}</ElButton>
+              <FsusButton native-type="submit" size="sm" :disabled="!canSwitch">{{ t('author.write.openArticle') }}</FsusButton>
               <RouterLink v-if="openAddress" class="workspace-open__link" :to="openAddress" target="_blank" rel="noopener">{{ t('author.write.openInBrowserTab') }}</RouterLink>
             </div>
           </form>
@@ -335,16 +347,16 @@ function onMoreCommand(command: unknown) {
             <h2>{{ t('author.write.recentlyClosed') }}</h2>
             <ul class="workspace-recent-list">
               <li v-for="item in recentlyClosed" :key="item.articleId">
-                <ElButton text size="small" native-type="button" :disabled="!canSwitch" @click="reopenRecent(item, $event)">
+                <FsusButton variant="ghost" size="sm" native-type="button" :disabled="!canSwitch" @click="reopenRecent(item, $event)">
                   {{ t('author.write.reopenTitle', { title: item.title }) }}
-                </ElButton>
+                </FsusButton>
               </li>
             </ul>
           </section>
         </section>
         <div v-else-if="!editable" class="studio-state">
-          <ElAlert :title="failure" type="error" :closable="false" />
-          <ElButton class="retry" @click="reload++">{{ t('reading.retry') }}</ElButton>
+          <FsusAlert :show-icon="false" :title="failure" tone="danger" :closable="false" />
+          <FsusButton class="retry" @click="reload++">{{ t('reading.retry') }}</FsusButton>
         </div>
         <section
           v-if="authorizationReady && currentSession?.canAuthor && sourcePanes.length"
@@ -381,8 +393,8 @@ function onMoreCommand(command: unknown) {
                   <p v-if="notice" class="write-notice" role="status">
                     {{ notice }} <a v-if="publishedPath" :href="publishedPath" target="_blank" rel="noopener">{{ t('author.write.readThePublishedArticle') }}</a>
                   </p>
-                  <ElAlert v-if="failure" :title="failure" type="error" :closable="false" show-icon />
-                  <ElButton v-if="hasConflict" class="retry" size="small" @click="reloadDraft">{{ t('author.write.loadLatestRevision') }}</ElButton>
+                  <FsusAlert v-if="failure" :title="failure" tone="danger" :closable="false" show-icon />
+                  <FsusButton v-if="hasConflict" class="retry" size="sm" @click="reloadDraft">{{ t('author.write.loadLatestRevision') }}</FsusButton>
                   <p v-if="recoveryChecking" role="status">{{ t('author.write.checkingLocalDraftRecovery') }}</p>
                 </template>
               </template>
@@ -405,8 +417,8 @@ function onMoreCommand(command: unknown) {
                         <h4>{{ t('author.write.recoveryCopy') }}</h4><pre>{{ item.body }}</pre>
                       </details>
                       <div class="studio-recovery__actions">
-                        <ElButton size="small" type="primary" native-type="button" :disabled="pending || recoveryWorking || articleDirty" @click="restoreDraft(item)">{{ t('author.write.restoreDraft') }}</ElButton>
-                        <ElButton size="small" native-type="button" :disabled="pending || recoveryWorking" @click="recovery.remove(item)">{{ t('author.write.discardRecoveryCopy') }}</ElButton>
+                        <FsusButton size="sm" variant="primary" native-type="button" :disabled="pending || recoveryWorking || articleDirty" @click="restoreDraft(item)">{{ t('author.write.restoreDraft') }}</FsusButton>
+                        <FsusButton size="sm" native-type="button" :disabled="pending || recoveryWorking" @click="recovery.remove(item)">{{ t('author.write.discardRecoveryCopy') }}</FsusButton>
                       </div>
                     </div>
                   </section>
@@ -426,61 +438,64 @@ function onMoreCommand(command: unknown) {
       <div ref="rightDock" class="studio-dock studio-dock--right" />
     </div>
 
-    <ElDialog v-if="authorizationReady && currentSession?.canAuthor" v-model="workspaceDialogOpen"
-      :title="t('author.write.workspaceToolsTitle')" append-to-body destroy-on-close width="min(34rem, calc(100vw - 2rem))"
-      @opened="focusDialogArticleInput" @closed="finishWorkspaceDialogClose">
+    <FsusDialog v-if="authorizationReady && currentSession?.canAuthor" v-model:open="workspaceDialogOpen"
+      :title="t('author.write.workspaceToolsTitle')" destroy-on-close width="min(34rem, calc(100vw - 2rem))"
+      @open="onWorkspaceDialogOpen" @close="onWorkspaceDialogClose">
       <div class="workspace-dialog">
-        <ElSettingsSection density="compact" title-tag="h3" :title="t('author.write.openArticle')">
+        <FsusSettingsSection>
+          <h3 class="inspector-section-title">{{ t('author.write.openArticle') }}</h3>
           <form class="workspace-open" @submit.prevent="submitOpenArticle(false)">
-            <label :for="id === undefined ? 'workspace-dialog-article-id' : 'workspace-article-id'">{{ t('admin.moderation.m35') }}</label>
-            <ElInput :id="id === undefined ? 'workspace-dialog-article-id' : 'workspace-article-id'" ref="dialogArticleInput"
-              v-model="openInput" class="workspace-open-field" :disabled="!canSwitch" />
+            <FsusFormItem :label="t('admin.moderation.m35')">
+              <FsusInput ref="dialogArticleInput"
+                :model-value="openInput" @update:model-value="openInput = String($event)" class="workspace-open-field" :disabled="!canSwitch" />
+            </FsusFormItem>
             <div class="workspace-open__actions">
-              <ElButton native-type="submit" type="primary" size="small" :disabled="!canSwitch">{{ t('author.write.openArticle') }}</ElButton>
-              <ElButton v-if="tab" native-type="button" size="small" :disabled="!canSwitch || inputArticle === undefined"
-                @click="submitOpenArticle(true)">{{ t('author.write.openInOtherGroup') }}</ElButton>
+              <FsusButton native-type="submit" variant="primary" size="sm" :disabled="!canSwitch">{{ t('author.write.openArticle') }}</FsusButton>
+              <FsusButton v-if="tab" native-type="button" size="sm" :disabled="!canSwitch || inputArticle === undefined"
+                @click="submitOpenArticle(true)">{{ t('author.write.openInOtherGroup') }}</FsusButton>
               <RouterLink v-if="openAddress" class="workspace-open__link" :to="openAddress" target="_blank" rel="noopener">{{ t('author.write.openInBrowserTab') }}</RouterLink>
             </div>
           </form>
           <p v-if="navigationNotice" class="workspace-dialog__notice" role="alert">{{ navigationNotice }}</p>
-        </ElSettingsSection>
+        </FsusSettingsSection>
 
-        <ElSettingsSection v-if="tab" density="compact" title-tag="h3"
-          :title="hasSecondaryGroup ? t('author.write.groupActions') : activeGroupTabs.length > 1 ? t('author.write.tabActions') : t('author.write.currentArticle')">
+        <FsusSettingsSection v-if="tab">
+          <h3 class="inspector-section-title">{{ hasSecondaryGroup ? t('author.write.groupActions') : activeGroupTabs.length > 1 ? t('author.write.tabActions') : t('author.write.currentArticle') }}</h3>
           <div class="workspace-dialog__actions">
             <template v-if="workspaceTabs.length === 1 && tab.risk !== 'blocked'">
-              <ElButton size="small" native-type="button" :disabled="cannotPinActiveTab"
+              <FsusButton size="sm" native-type="button" :disabled="cannotPinActiveTab"
                 v-bind="{ 'aria-label': t('author.workspaceTabs.pin.action', { action: tab.mode === 'pinned' ? t('author.workspaceTabs.unpin') : t('author.workspaceTabs.pin'), title: activeTabTitle }), 'aria-pressed': tab.mode === 'pinned' }"
-                @click="togglePinFromDialog">{{ tab.mode === 'pinned' ? t('author.workspaceTabs.unpin') : t('author.workspaceTabs.pin') }}</ElButton>
-              <ElButton size="small" native-type="button" :disabled="!canSwitch"
+                @click="togglePinFromDialog">{{ tab.mode === 'pinned' ? t('author.workspaceTabs.unpin') : t('author.workspaceTabs.pin') }}</FsusButton>
+              <FsusButton size="sm" native-type="button" :disabled="!canSwitch"
                 v-bind="{ 'aria-label': t('author.workspaceTabs.close.article', { title: activeTabTitle }) }"
-                @click="runCloseActiveTab">{{ t('comment.close') }}</ElButton>
+                @click="runCloseActiveTab">{{ t('comment.close') }}</FsusButton>
             </template>
             <template v-if="hasSecondaryGroup">
-              <ElButton size="small" native-type="button" :disabled="!canArrangeGroups || tab.group === 'main'" @click="runArrangeGroups('main')">{{ t('author.write.moveToPrimaryGroup') }}</ElButton>
-              <ElButton size="small" native-type="button" :disabled="!canArrangeGroups || tab.group === 'secondary'" @click="runArrangeGroups('secondary')">{{ t('author.write.moveToSecondaryGroup') }}</ElButton>
-              <ElButton size="small" native-type="button" :disabled="!canArrangeGroups" @click="runArrangeGroups()">{{ t('author.write.mergeGroups') }}</ElButton>
-              <ElButton v-if="showComparison" size="small" native-type="button" @click="runEqualizeGroups">{{ t('author.write.equalizeGroupWidths') }}</ElButton>
+              <FsusButton size="sm" native-type="button" :disabled="!canArrangeGroups || tab.group === 'main'" @click="runArrangeGroups('main')">{{ t('author.write.moveToPrimaryGroup') }}</FsusButton>
+              <FsusButton size="sm" native-type="button" :disabled="!canArrangeGroups || tab.group === 'secondary'" @click="runArrangeGroups('secondary')">{{ t('author.write.moveToSecondaryGroup') }}</FsusButton>
+              <FsusButton size="sm" native-type="button" :disabled="!canArrangeGroups" @click="runArrangeGroups()">{{ t('author.write.mergeGroups') }}</FsusButton>
+              <FsusButton v-if="showComparison" size="sm" native-type="button" @click="runEqualizeGroups">{{ t('author.write.equalizeGroupWidths') }}</FsusButton>
             </template>
             <template v-if="activeGroupTabs.length > 1">
-              <ElButton size="small" native-type="button" :disabled="!canCloseGroupTabs" @click="runCloseGroupTabs($event, false)">{{ t('author.write.closeOtherTabs') }}</ElButton>
-              <ElButton size="small" native-type="button" :disabled="!canCloseGroupTabs || activeGroupIndex === activeGroupTabs.length - 1"
-                @click="runCloseGroupTabs($event, true)">{{ t('author.write.closeTabsToTheRight') }}</ElButton>
+              <FsusButton size="sm" native-type="button" :disabled="!canCloseGroupTabs" @click="runCloseGroupTabs($event, false)">{{ t('author.write.closeOtherTabs') }}</FsusButton>
+              <FsusButton size="sm" native-type="button" :disabled="!canCloseGroupTabs || activeGroupIndex === activeGroupTabs.length - 1"
+                @click="runCloseGroupTabs($event, true)">{{ t('author.write.closeTabsToTheRight') }}</FsusButton>
             </template>
-            <ElButton v-if="!persistentWorkspace && id !== undefined" text size="small" native-type="button" :disabled="!canSwitch"
-              @click="workspaceDialogOpen = false; openSavedWorkspace()">{{ t('author.write.openSavedWorkspace') }}</ElButton>
+            <FsusButton variant="ghost" v-if="!persistentWorkspace && id !== undefined" size="sm" native-type="button" :disabled="!canSwitch"
+              @click="workspaceDialogOpen = false; openSavedWorkspace()">{{ t('author.write.openSavedWorkspace') }}</FsusButton>
           </div>
-        </ElSettingsSection>
+        </FsusSettingsSection>
 
-        <ElSettingsSection v-if="recentlyClosed.length" density="compact" title-tag="h3" :title="t('author.write.recentlyClosed')">
+        <FsusSettingsSection v-if="recentlyClosed.length">
+          <h3 class="inspector-section-title">{{ t('author.write.recentlyClosed') }}</h3>
           <ul class="workspace-recent-list">
             <li v-for="item in recentlyClosed" :key="item.articleId">
-              <ElButton text size="small" native-type="button" :disabled="!canSwitch" @click="runReopenRecent(item, $event)">{{ t('author.write.reopenTitle', { title: item.title }) }}</ElButton>
+              <FsusButton variant="ghost" size="sm" native-type="button" :disabled="!canSwitch" @click="runReopenRecent(item, $event)">{{ t('author.write.reopenTitle', { title: item.title }) }}</FsusButton>
             </li>
           </ul>
-        </ElSettingsSection>
+        </FsusSettingsSection>
       </div>
-    </ElDialog>
+    </FsusDialog>
   </main>
 </template>
 
@@ -493,7 +508,7 @@ function onMoreCommand(command: unknown) {
 .studio-action-slot { display: inline-flex; align-items: center; flex: 0 0 auto; }
 .studio-topbar__slot { display: contents; }
 .studio-back { display: inline-flex; align-items: center; gap: var(--fsus-space-1); min-block-size: 2rem; padding-inline: var(--fsus-space-2); border-radius: var(--fsus-radius-control); color: var(--fsus-color-text-muted); font-size: .875rem; font-weight: 500; text-decoration: none; white-space: nowrap; }
-.studio-back:hover { color: var(--fsus-ink); background: var(--el-fill-color-light); }
+.studio-back:hover { color: var(--fsus-ink); background: var(--fsus-color-fill-light); }
 .studio-divider { inline-size: 1px; block-size: 1rem; background: var(--fsus-border); flex: 0 0 auto; }
 .studio-heading { margin: 0; font-size: .875rem; font-weight: 600; color: var(--fsus-ink); white-space: nowrap; }
 .studio-more-trigger { font-weight: 700; letter-spacing: .06em; min-inline-size: 2rem; padding-inline: var(--fsus-space-2); }
@@ -503,7 +518,7 @@ function onMoreCommand(command: unknown) {
 .studio-notices { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-1) var(--fsus-space-4); padding: var(--fsus-space-1) var(--fsus-space-4); background: var(--fsus-paper); border-block-start: 1px solid var(--fsus-border); }
 .studio-subbar > .studio-notices:first-child { border-block-start: 0; }
 .studio-notices p { margin: 0; font-size: .8125rem; color: var(--fsus-color-text-muted); }
-.studio-notices p[role="alert"] { color: var(--el-color-danger); }
+.studio-notices p[role="alert"] { color: var(--fsus-color-status-danger); }
 .studio-body { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; min-block-size: 0; min-inline-size: 0; overflow: hidden; }
 .studio-dock { display: flex; min-block-size: 0; overflow: hidden; }
 .studio-dock:empty { display: none; }
@@ -533,7 +548,7 @@ function onMoreCommand(command: unknown) {
 .workspace-open__actions, .workspace-dialog__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); }
 .workspace-open__link { font-size: .875rem; color: var(--fsus-color-action-primary); text-decoration: none; }
 .workspace-open__link:hover { text-decoration: underline; }
-.workspace-dialog__notice { margin: var(--fsus-space-2) 0 0; font-size: .8125rem; color: var(--el-color-danger); }
+.workspace-dialog__notice { margin: var(--fsus-space-2) 0 0; font-size: .8125rem; color: var(--fsus-color-status-danger); }
 .workspace-recent-list { display: grid; gap: var(--fsus-space-1); margin: 0; padding: 0; list-style: none; }
 .inspector-export-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: var(--fsus-space-2); min-inline-size: 0; }
 @media (max-width: 1023px) {

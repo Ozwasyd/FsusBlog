@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import type { InputHTMLAttributes } from 'vue'
+import type { HTMLAttributes } from 'vue'
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  ElAlert, ElButton, ElDialog, ElEmptyState, ElInlineActions, ElInput,
-  ElRadioButton, ElRadioGroup, ElResourceList, ElResourceListItem, ElSkeleton, ElTag,
-} from '@ozwasyd/element-plus'
+  FsusFormItem, FsusInput, FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions, FsusRadioButton, FsusRadioGroup, FsusResourceList, FsusResourceListItem, FsusSkeleton, FsusTag,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import type { AdminSession } from '../../../Contracts/admin-identity'
 import {
@@ -176,7 +177,7 @@ async function submitGovernance() {
     } else if (cause instanceof ApiError && cause.status === 428) {
       retryCommand.value = null
       dialogFailure.value = 'admin.readers.proofRequired'
-    } else if (submitted && (!(cause instanceof ApiError) || cause.status >= 500)) {
+    } else if (submitted && (!(cause instanceof ApiError) || cause.status>= 500)) {
       retryCommand.value = command
       dialogFailure.value = 'admin.readers.unconfirmed'
     } else if (cause instanceof DOMException && cause.name === 'NotAllowedError') {
@@ -200,7 +201,7 @@ function formatTime(unixMs: bigint): string {
 
 function securitySummary(item: AdminReaderAccount): string {
   const parts = [
-    item.passkeyCount > 0
+    item.passkeyCount> 0
       ? t('admin.readers.passkeyCount', { count: item.passkeyCount })
       : t('admin.readers.noPasskey'),
     t('admin.readers.activeSessions', { count: item.activeSessionCount }),
@@ -217,6 +218,11 @@ watch(() => props.sessionSignal, signal => {
 onMounted(() => {
   if (!props.sessionSignal.aborted && page.value === null) void load(false, 'initial')
 })
+const nativeInputAttrs = {
+  keyword: { id: 'admin-readers-keyword' },
+  reason: { id: 'admin-reader-governance-reason' },
+} satisfies Record<string, InputHTMLAttributes>
+
 </script>
 
 <template>
@@ -227,96 +233,96 @@ onMounted(() => {
       <div class="readers-search-region" role="search">
         <form class="readers-search-form" @submit.prevent="submitSearch">
           <label for="admin-readers-keyword">{{ t('admin.readers.searchLabel') }}</label>
-          <ElInput id="admin-readers-keyword" v-model="keyword" :placeholder="t('admin.readers.searchPlaceholder')" :disabled="submitting" clearable
-            v-bind="{ maxlength: WireLimits.AdminReaderKeywordChars, autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false', enterkeyhint: 'search' }" />
-          <ElButton native-type="submit" :disabled="submitting" :loading="searchLoading">{{ t('page.search') }}</ElButton>
+          <FsusInput type="search" :model-value="keyword" @update:model-value="value => keyword = String(value)" :placeholder="t('admin.readers.searchPlaceholder')" :disabled="submitting"
+            v-bind="{ ...nativeInputAttrs.keyword, ...({ maxlength: WireLimits.AdminReaderKeywordChars, autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false', enterkeyhint: 'search' }) }" clearable />
+          <FsusButton native-type="submit" :disabled="submitting" :loading="searchLoading">{{ t('page.search') }}</FsusButton>
         </form>
       </div>
       <div class="readers-filter-row">
-        <ElRadioGroup class="readers-status-group fsus-radio-group--touch" size="small" :label="t('admin.readers.statusFilter')"
-          :model-value="statusFilter" :disabled="submitting" @update:model-value="selectStatus">
-          <ElRadioButton value="all">{{ page ? t('admin.readers.filterAllCount', { count: page.enabledTotal + page.disabledTotal }) : t('account.message129') }}</ElRadioButton>
-          <ElRadioButton value="enabled">{{ page ? t('admin.readers.filterEnabledCount', { count: page.enabledTotal }) : t('admin.readers.filterEnabled') }}</ElRadioButton>
-          <ElRadioButton value="disabled">{{ page ? t('admin.readers.filterDisabledCount', { count: page.disabledTotal }) : t('admin.readers.filterDisabled') }}</ElRadioButton>
-        </ElRadioGroup>
-        <ElInlineActions>
-          <ElButton v-if="appliedKeyword || statusFilter !== 'all'" text :disabled="submitting" @click="clearSearch">{{ t('admin.readers.resetFilters') }}</ElButton>
-          <ElButton text :loading="refreshLoading" :disabled="submitting" @click="load(false, 'refresh')">{{ t('account.inboxRefresh') }}</ElButton>
-        </ElInlineActions>
+        <FsusRadioGroup class="readers-status-group fsus-radio-group--touch" size="sm"
+          :model-value="statusFilter" :disabled="submitting" @update:model-value="selectStatus" v-bind="({ 'aria-label': t('admin.readers.statusFilter') }) as HTMLAttributes">
+          <FsusRadioButton value="all">{{ page ? t('admin.readers.filterAllCount', { count: page.enabledTotal + page.disabledTotal }) : t('account.message129') }}</FsusRadioButton>
+          <FsusRadioButton value="enabled">{{ page ? t('admin.readers.filterEnabledCount', { count: page.enabledTotal }) : t('admin.readers.filterEnabled') }}</FsusRadioButton>
+          <FsusRadioButton value="disabled">{{ page ? t('admin.readers.filterDisabledCount', { count: page.disabledTotal }) : t('admin.readers.filterDisabled') }}</FsusRadioButton>
+        </FsusRadioGroup>
+        <FsusInlineActions>
+          <FsusButton v-if="appliedKeyword || statusFilter !== 'all'" variant="ghost" :disabled="submitting" @click="clearSearch">{{ t('admin.readers.resetFilters') }}</FsusButton>
+          <FsusButton variant="ghost" :loading="refreshLoading" :disabled="submitting" @click="load(false, 'refresh')">{{ t('account.inboxRefresh') }}</FsusButton>
+        </FsusInlineActions>
       </div>
     </div>
 
-    <ElAlert v-if="failure" :title="t(failure)" type="error" :closable="false" show-icon />
-    <ElAlert v-if="notice" :title="t(notice, noticeParams)" type="success" :closable="false" show-icon />
-    <ElSkeleton v-if="loading && page === null" :rows="4" animated />
+    <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
+    <FsusAlert v-if="notice" :title="t(notice, noticeParams)" tone="success" :closable="false" show-icon />
+    <FsusSkeleton v-if="loading && page === null" :rows="4" animated />
 
     <template v-else-if="page">
       <p class="readers-summary" role="status">{{ t('admin.readers.countSummary', { count: page.total }) }}</p>
-      <ElEmptyState v-if="items.length === 0" :title="t(appliedKeyword || statusFilter !== 'all' ? 'admin.readers.emptyFiltered' : 'admin.readers.empty')" role="status" />
-      <ElResourceList v-else class="readers-list" density="compact">
-        <ElResourceListItem v-for="item in items" :key="item.userId" :title="accountLabel(item)">
-          <template #meta>
+      <FsusEmptyState v-if="items.length === 0" :title="t(appliedKeyword || statusFilter !== 'all' ? 'admin.readers.emptyFiltered' : 'admin.readers.empty')" role="status" />
+      <FsusResourceList v-else class="readers-list" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+        <FsusResourceListItem v-for="item in items" :key="item.userId" :title="accountLabel(item)">
+
             <div class="readers-item-tags">
-              <ElTag size="small" :type="item.enabled ? 'success' : 'danger'">{{ t(item.enabled ? 'admin.readers.filterEnabled' : 'admin.readers.filterDisabled') }}</ElTag>
-              <span v-if="item.accountId > 0" class="readers-mono">#{{ item.accountId }}</span>
+              <FsusTag size="sm" :tone="item.enabled ? 'success' : 'danger'">{{ t(item.enabled ? 'admin.readers.filterEnabled' : 'admin.readers.filterDisabled') }}</FsusTag>
+              <span v-if="item.accountId> 0" class="readers-mono">#{{ item.accountId }}</span>
               <span v-if="item.displayName && item.displayName !== item.name" class="readers-mono">{{ item.name }}</span>
               <span>{{ t('admin.readers.generation', { generation: item.generation.toString() }) }}</span>
             </div>
             <p class="readers-meta-line">{{ securitySummary(item) }}</p>
-            <p v-if="item.registeredAtUnixMs > 0n || item.lastUsedAtUnixMs > 0n" class="readers-meta-line">
-              <template v-if="item.registeredAtUnixMs > 0n">
+            <p v-if="item.registeredAtUnixMs> 0n || item.lastUsedAtUnixMs> 0n" class="readers-meta-line">
+              <template v-if="item.registeredAtUnixMs> 0n">
                 {{ t('admin.readers.registeredAt') }}
                 <time :datetime="new Date(Number(item.registeredAtUnixMs)).toISOString()">{{ formatTime(item.registeredAtUnixMs) }}</time>
               </template>
-              <template v-if="item.registeredAtUnixMs > 0n && item.lastUsedAtUnixMs > 0n"> · </template>
-              <template v-if="item.lastUsedAtUnixMs > 0n">
+              <template v-if="item.registeredAtUnixMs> 0n && item.lastUsedAtUnixMs> 0n"> · </template>
+              <template v-if="item.lastUsedAtUnixMs> 0n">
                 {{ t('admin.readers.lastUsedAt') }}
                 <time :datetime="new Date(Number(item.lastUsedAtUnixMs)).toISOString()">{{ formatTime(item.lastUsedAtUnixMs) }}</time>
               </template>
             </p>
-            <p v-if="item.lastGovernanceAtUnixMs > 0n" class="readers-meta-line readers-audit-line">
+            <p v-if="item.lastGovernanceAtUnixMs> 0n" class="readers-meta-line readers-audit-line">
               {{ t('admin.readers.lastGovernance', { actor: item.lastGovernanceActor, time: formatTime(item.lastGovernanceAtUnixMs), reason: item.lastGovernanceReason }) }}
             </p>
-          </template>
+
           <template #actions>
-            <ElButton v-if="item.enabled" text type="danger" :disabled="submitting" @click="openAction(item, false)">{{ t('admin.readers.disableAction') }}</ElButton>
-            <ElButton v-else text :disabled="submitting" @click="openAction(item, true)">{{ t('admin.readers.enableAction') }}</ElButton>
+            <FsusButton v-if="item.enabled" variant="danger" :disabled="submitting" @click="openAction(item, false)">{{ t('admin.readers.disableAction') }}</FsusButton>
+            <FsusButton v-else variant="ghost" :disabled="submitting" @click="openAction(item, true)">{{ t('admin.readers.enableAction') }}</FsusButton>
           </template>
-        </ElResourceListItem>
-      </ElResourceList>
+        </FsusResourceListItem>
+      </FsusResourceList>
 
       <div v-if="page.hasMore" class="readers-more">
-        <ElButton text :loading="moreLoading" :disabled="submitting" @click="load(true, 'more')">{{ t('admin.readers.loadMore') }}</ElButton>
+        <FsusButton variant="ghost" :loading="moreLoading" :disabled="submitting" @click="load(true, 'more')">{{ t('admin.readers.loadMore') }}</FsusButton>
       </div>
     </template>
 
-    <ElDialog :model-value="target !== null" :title="t(targetEnabled ? 'admin.readers.enableDialogTitle' : 'admin.readers.disableDialogTitle')"
-      append-to-body width="min(30rem, calc(100vw - 2rem))" :close-on-press-escape="!submitting" :close-on-click-modal="!submitting"
-      :show-close="!submitting" @update:model-value="open => { if (!open) closeDialog() }">
+    <FsusDialog :open="target !== null" :title="t(targetEnabled ? 'admin.readers.enableDialogTitle' : 'admin.readers.disableDialogTitle')"
+      width="min(30rem, calc(100vw - 2rem))" :close-on-escape="!submitting" :close-on-click-backdrop="!submitting"
+      :show-close="!submitting" @update:open="open => { if (!open) closeDialog() }">
       <form v-if="target" id="admin-reader-governance-form" class="readers-dialog-body" @submit.prevent="submitGovernance">
-        <ElAlert v-if="dialogFailure" :title="t(dialogFailure)" type="error" :closable="false" show-icon />
+        <FsusAlert v-if="dialogFailure" :title="t(dialogFailure)" tone="danger" :closable="false" show-icon />
         <p class="readers-dialog-target">
           <strong>{{ accountLabel(target) }}</strong>
-          <span v-if="target.accountId > 0" class="readers-mono"> #{{ target.accountId }}</span>
+          <span v-if="target.accountId> 0" class="readers-mono"> #{{ target.accountId }}</span>
         </p>
         <p class="readers-dialog-desc">{{ t(targetEnabled ? 'admin.readers.enableConsequence' : 'admin.readers.disableConsequence', { sessions: target.activeSessionCount }) }}</p>
-        <div class="readers-field">
+        <FsusFormItem class="readers-field">
           <label for="admin-reader-governance-reason">{{ t('admin.readers.reasonLabel') }}</label>
-          <ElInput id="admin-reader-governance-reason" v-model="reason" type="textarea" :disabled="submitting" :placeholder="t('admin.readers.reasonPlaceholder')"
-            v-bind="{ maxlength: WireLimits.AdminReaderReasonChars, 'aria-describedby': 'admin-reader-governance-reason-hint', 'aria-invalid': reasonInvalid ? 'true' : undefined }"
+          <FsusInput type="textarea" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="submitting" :placeholder="t('admin.readers.reasonPlaceholder')"
+            v-bind="{ ...nativeInputAttrs.reason, ...({ maxlength: WireLimits.AdminReaderReasonChars, 'aria-describedby': 'admin-reader-governance-reason-hint', 'aria-invalid': reasonInvalid ? 'true' : undefined }) }"
             @input="onReasonInput" @blur="reasonTouched = true" />
           <p id="admin-reader-governance-reason-hint" :class="reasonInvalid ? 'readers-validation' : 'readers-hint'">{{ t('admin.readers.reasonHint') }}</p>
-        </div>
+        </FsusFormItem>
       </form>
       <template #footer>
-        <ElInlineActions>
-          <ElButton :disabled="submitting" @click="closeDialog()">{{ t('nav.cancel') }}</ElButton>
-          <ElButton native-type="submit" v-bind="{ form: 'admin-reader-governance-form' }" :type="targetEnabled ? 'primary' : 'danger'" :loading="submitting" :disabled="submitting">
+        <FsusInlineActions>
+          <FsusButton :disabled="submitting" @click="closeDialog()">{{ t('nav.cancel') }}</FsusButton>
+          <FsusButton native-type="submit" v-bind="{ form: 'admin-reader-governance-form' }" :variant="targetEnabled ? 'primary' : 'danger'" :loading="submitting" :disabled="submitting">
             {{ retryCommand ? t('admin.readers.retryConfirm') : t(targetEnabled ? 'admin.readers.confirmEnable' : 'admin.readers.confirmDisable') }}
-          </ElButton>
-        </ElInlineActions>
+          </FsusButton>
+        </FsusInlineActions>
       </template>
-    </ElDialog>
+    </FsusDialog>
   </section>
 </template>
 
@@ -331,19 +337,19 @@ onMounted(() => {
 .readers-search-form label, .readers-field label { @include fields.admin-label; }
 .readers-filter-row { @include collection.toolbar; }
 .readers-status-group { max-inline-size: 100%; }
-.readers-summary { margin: 0; color: var(--el-text-color-secondary); font-size: var(--el-font-size-small); }
+.readers-summary { margin: 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
 .readers-item-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-end: 4px; }
-.readers-mono { font-family: var(--el-font-family-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); overflow-wrap: anywhere; }
-.readers-meta-line { margin: 2px 0 0; color: var(--el-text-color-secondary); font-size: var(--el-font-size-small); line-height: 1.5; overflow-wrap: anywhere; }
-.readers-audit-line { color: var(--el-text-color-regular); }
+.readers-mono { font-family: var(--fsus-typography-family-monospace, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); overflow-wrap: anywhere; }
+.readers-meta-line { margin: 2px 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; overflow-wrap: anywhere; }
+.readers-audit-line { color: var(--fsus-color-text-primary); }
 .readers-more { display: flex; justify-content: flex-start; }
 .readers-dialog-body { display: grid; gap: 12px; }
 .readers-dialog-target, .readers-dialog-desc { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
-.readers-dialog-desc { color: var(--el-text-color-secondary); font-size: var(--el-font-size-small); }
+.readers-dialog-desc { color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
 .readers-field { display: grid; gap: 6px; }
-.readers-hint, .readers-validation { margin: 0; font-size: var(--el-font-size-small); }
-.readers-hint { color: var(--el-text-color-secondary); }
-.readers-validation { color: var(--el-color-danger); }
+.readers-hint, .readers-validation { margin: 0; font-size: var(--fsus-typography-caption-md-size); }
+.readers-hint { color: var(--fsus-color-text-quiet); }
+.readers-validation { color: var(--fsus-color-status-danger); }
 @media (max-width: 40rem) {
   .readers-search-form { grid-template-columns: minmax(0, 1fr) auto; }
   .readers-search-form label { grid-column: 1 / -1; }

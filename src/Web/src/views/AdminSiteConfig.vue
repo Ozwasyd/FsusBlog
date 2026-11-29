@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import type { HTMLAttributes, InputHTMLAttributes } from 'vue'
 import { computed, nextTick, onMounted, onScopeDispose, reactive, ref, shallowRef } from 'vue'
 import {
-  ElAlert, ElButton, ElCheckbox, ElFormSection, ElInlineActions, ElInput, ElRadioButton, ElRadioGroup,
-  ElSettingsSection, ElSkeleton, ElTabPane, ElTabs, ElTag,
-} from '@ozwasyd/element-plus'
+  FsusInput, FsusAlert, FsusButton, FsusCheckbox, FsusFormSection, FsusInlineActions, FsusRadioButton, FsusRadioGroup,
+  FsusSettingsSection, FsusSkeleton, FsusTabPane, FsusTabs, FsusTag,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import {
   readAdminSiteConfig, saveAdminSiteConfig, validCopyrightStartYear, validSiteColor, validSiteEmail, validSiteText, validSiteUrl,
@@ -115,7 +116,7 @@ const selectTab = (value: string | number) => { activeTab.value = value === 'bra
 
 function stateToForm(source: AdminSiteConfigState): FormModel {
   return {
-    ...textFields(field => field === 'copyrightStartYear' ? (source.copyrightStartYear > 0 ? String(source.copyrightStartYear) : '') : source[field]),
+    ...textFields(field => field === 'copyrightStartYear' ? (source.copyrightStartYear> 0 ? String(source.copyrightStartYear) : '') : source[field]),
     complianceEnabled: source.complianceEnabled,
     regionMode: source.regionMode === 'mainland-cn' ? 'mainland-cn' : 'global',
   }
@@ -207,7 +208,7 @@ function buildCommand(current: AdminSiteConfigState): AdminSiteConfigCommand {
     expectedRevision: current.revision, expectedDigest: current.digest,
     ...textFields(field => form[field].trim()),
     complianceEnabled: form.complianceEnabled, regionMode: form.regionMode,
-    copyrightStartYear: year && year > 0 ? year : 0,
+    copyrightStartYear: year && year> 0 ? year : 0,
   }
 }
 
@@ -240,12 +241,12 @@ const previewWordmark = computed(() => activePreview(safeBrandAssetUrl(form.site
 const previewPoliceBadge = computed(() => activePreview(safeBrandAssetUrl(form.policeBadgeIconUrl)))
 const manifestPreviewName = computed(() => form.manifestName.trim() || form.title.trim() || "Fsu's Blog")
 const manifestPreviewShortName = computed(() => form.manifestShortName.trim() || manifestPreviewName.value)
-const manifestIconCount = computed(() => [form.pwaIcon192Url, form.pwaIcon512Url, form.pwaMaskableIconUrl].filter(v => safeBrandAssetUrl(v).length > 0).length)
+const manifestIconCount = computed(() => [form.pwaIcon192Url, form.pwaIcon512Url, form.pwaMaskableIconUrl].filter(v => safeBrandAssetUrl(v).length> 0).length)
 
 const currentYear = new Date().getFullYear()
 const previewCopyright = computed(() => {
   const start = form.complianceEnabled ? parseYear(form.copyrightStartYear) : null
-  const years = start && start >= 1990 && start < currentYear ? `${start}–${currentYear}` : currentYear
+  const years = start && start>= 1990 && start < currentYear ? `${start}–${currentYear}` : currentYear
   const owner = (form.complianceEnabled ? form.copyrightOwner.trim() : '') || form.author.trim()
   const statement = (form.complianceEnabled ? form.copyrightText.trim() : '') || t('nav.rightsReserved')
   return ['©', years, owner, statement].filter(Boolean).join(' ')
@@ -343,36 +344,26 @@ async function submit() {
 
 onMounted(() => { void load() })
 onScopeDispose(clearAnnouncement)
+const colorInputAttrs = (field: 'themeColor' | 'backgroundColor') => ({ id: `site-config-field-${field}`, ...fieldInputAttrs(field, !!visibleError(field), { hintId: fieldId('hint', field), identifier: true }) } satisfies InputHTMLAttributes)
 </script>
 
 <template>
-  <ElSettingsSection class="admin-site-config" ariaLabelledby="admin-site-config-heading" :description="sectionDescription || undefined" v-bind="{ 'aria-busy': loading || saving }" density="compact">
-    <template #title>
-      <span id="admin-site-config-heading">{{ t('admin.siteConfig.title') }}</span>
-    </template>
-    <template #actions>
-      <ElButton native-type="button" :loading="refreshLoading" :disabled="saving" @click="load">{{ t('admin.siteConfig.refresh') }}</ElButton>
-    </template>
+  <FsusSettingsSection class="admin-site-config" v-bind="({ ...({ 'aria-busy': loading || saving }), 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-site-config-heading' }) as HTMLAttributes">
+    <header class="admin-section-header"><div><h2><span id="admin-site-config-heading">{{ t('admin.siteConfig.title') }}</span></h2><p>{{ sectionDescription || undefined }}</p></div><div class="admin-section-actions"><FsusButton native-type="button" :loading="refreshLoading" :disabled="saving" @click="load">{{ t('admin.siteConfig.refresh') }}</FsusButton></div></header>
 
     <div class="visually-hidden" aria-live="polite">{{ liveAnnouncement }}</div>
 
-    <ElAlert v-if="error" :title="t(error)" type="error" :closable="false" show-icon />
-    <ElAlert v-if="notice" :title="t(notice)" type="success" :closable="false" show-icon />
+    <FsusAlert v-if="error" :title="t(error)" tone="danger" :closable="false" show-icon />
+    <FsusAlert v-if="notice" :title="t(notice)" tone="success" :closable="false" show-icon />
 
     <div v-if="loading && !state" class="site-config-loading" role="status">
       <p>{{ t('admin.siteConfig.loading') }}</p>
-      <ElSkeleton :rows="5" />
+      <FsusSkeleton :rows="5" />
     </div>
 
     <form v-else-if="state" class="site-config-form" aria-labelledby="admin-site-config-heading" novalidate @submit.prevent="submit">
-      <ElTabs :model-value="activeTab" class="site-config-tabs" @update:model-value="selectTab">
-        <ElTabPane name="seo">
-          <template #label>
-            <span class="site-config-tab-label">
-              {{ t('admin.siteConfig.tabSeo') }}
-              <ElTag v-if="tabErrorCount.seo > 0" type="danger" size="small">{{ tabErrorCount.seo }}</ElTag>
-            </span>
-          </template>
+      <FsusTabs :model-value="activeTab" class="site-config-tabs" @update:model-value="selectTab">
+        <FsusTabPane name="seo" :label="t('admin.siteConfig.tabSeo') + (tabErrorCount.seo> 0 ? ` (${tabErrorCount.seo})` : '')">
           <div class="site-config-split">
             <div class="site-config-fields">
               <AdminSiteConfigFields :fields="seoFields" :controls="fieldControls" />
@@ -397,15 +388,9 @@ onScopeDispose(clearAnnouncement)
               </div>
             </aside>
           </div>
-        </ElTabPane>
+        </FsusTabPane>
 
-        <ElTabPane name="brand">
-          <template #label>
-            <span class="site-config-tab-label">
-              {{ t('admin.siteConfig.tabBrand') }}
-              <ElTag v-if="tabErrorCount.brand > 0" type="danger" size="small">{{ tabErrorCount.brand }}</ElTag>
-            </span>
-          </template>
+        <FsusTabPane name="brand" :label="t('admin.siteConfig.tabBrand') + (tabErrorCount.brand> 0 ? ` (${tabErrorCount.brand})` : '')">
           <div class="site-config-split">
             <div class="site-config-fields">
               <fieldset class="config-fieldset">
@@ -431,12 +416,12 @@ onScopeDispose(clearAnnouncement)
                     <div class="config-color-row">
                       <input class="config-color-picker" type="color" :value="pickerColor(form[field], fallback)"
                         :aria-label="t(fieldLabel(field))" :disabled="saving" @input="onColorPicker(field, $event)">
-                      <ElInput :id="`site-config-field-${field}`" v-model="form[field]" :placeholder="fallback" :disabled="saving"
-                        v-bind="fieldInputAttrs(field, !!visibleError(field), { hintId: fieldId('hint', field), identifier: true })"
+                      <FsusInput :model-value="form[field]" @update:model-value="value => form[field] = String(value)" :placeholder="fallback" :disabled="saving"
+                        v-bind="colorInputAttrs(field)"
                         @blur="onBlur(field)" @input="onInput(field)" />
-                      <ElButton v-if="form[field]" native-type="button" text :disabled="saving" @click="clearColor(field)">
+                      <FsusButton v-if="form[field]" native-type="button" variant="ghost" :disabled="saving" @click="clearColor(field)">
                         {{ t('admin.siteConfig.clearColor') }}
-                      </ElButton>
+                      </FsusButton>
                     </div>
                     <p v-if="visibleError(field)" :id="`site-config-error-${field}`" class="config-error">{{ errorMessage(visibleError(field)!) }}</p>
                   </div>
@@ -488,31 +473,25 @@ onScopeDispose(clearAnnouncement)
               </div>
             </aside>
           </div>
-        </ElTabPane>
+        </FsusTabPane>
 
-        <ElTabPane name="compliance">
-          <template #label>
-            <span class="site-config-tab-label">
-              {{ t('admin.siteConfig.tabCompliance') }}
-              <ElTag v-if="tabErrorCount.compliance > 0" type="danger" size="small">{{ tabErrorCount.compliance }}</ElTag>
-            </span>
-          </template>
+        <FsusTabPane name="compliance" :label="t('admin.siteConfig.tabCompliance') + (tabErrorCount.compliance> 0 ? ` (${tabErrorCount.compliance})` : '')">
           <div class="site-config-split">
             <div class="site-config-fields">
               <div class="config-toggle-block">
-                <ElCheckbox :model-value="form.complianceEnabled" :disabled="saving"
+                <FsusCheckbox :model-value="form.complianceEnabled" :disabled="saving"
                   @update:model-value="form.complianceEnabled = $event === true; confirmed = false; notice = ''">
                   {{ t('admin.siteConfig.complianceEnabled') }}
-                </ElCheckbox>
+                </FsusCheckbox>
               </div>
 
               <fieldset class="config-fieldset">
                 <legend>{{ t('admin.siteConfig.regionMode') }}</legend>
-                <ElRadioGroup :model-value="form.regionMode" :disabled="saving"
+                <FsusRadioGroup :model-value="form.regionMode" :disabled="saving"
                   @update:model-value="form.regionMode = $event === 'mainland-cn' ? 'mainland-cn' : 'global'; confirmed = false; notice = ''">
-                  <ElRadioButton value="global">{{ t('admin.siteConfig.regionGlobal') }}</ElRadioButton>
-                  <ElRadioButton value="mainland-cn">{{ t('admin.siteConfig.regionMainland') }}</ElRadioButton>
-                </ElRadioGroup>
+                  <FsusRadioButton value="global">{{ t('admin.siteConfig.regionGlobal') }}</FsusRadioButton>
+                  <FsusRadioButton value="mainland-cn">{{ t('admin.siteConfig.regionMainland') }}</FsusRadioButton>
+                </FsusRadioGroup>
               </fieldset>
 
               <fieldset class="config-fieldset">
@@ -567,79 +546,84 @@ onScopeDispose(clearAnnouncement)
               </div>
             </aside>
           </div>
-        </ElTabPane>
-      </ElTabs>
+        </FsusTabPane>
+      </FsusTabs>
 
-      <ElFormSection class="site-config-commit" density="compact">
+      <FsusFormSection class="site-config-commit" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
         <div v-if="isDirty" class="site-config-dirty-row">
-          <ElTag type="warning" size="small">{{ t('admin.siteConfig.unsaved') }}</ElTag>
+          <FsusTag tone="warning" size="sm">{{ t('admin.siteConfig.unsaved') }}</FsusTag>
         </div>
-        <ElCheckbox v-if="!stale" :model-value="confirmed" :disabled="saving || !isDirty" @update:model-value="confirmed = $event === true">
+        <FsusCheckbox v-if="!stale" :model-value="confirmed" :disabled="saving || !isDirty" @update:model-value="confirmed = $event === true">
           {{ t('admin.siteConfig.confirmSave') }}
-        </ElCheckbox>
-        <ElInlineActions>
-          <ElButton v-if="!stale" native-type="submit" type="primary" :loading="saving" :disabled="loading || saving || !isDirty || !confirmed">
+        </FsusCheckbox>
+        <FsusInlineActions>
+          <FsusButton v-if="!stale" native-type="submit" variant="primary" :loading="saving" :disabled="loading || saving || !isDirty || !confirmed">
             {{ t('admin.siteConfig.savePasskey') }}
-          </ElButton>
-          <ElButton v-if="isDirty && !stale" native-type="button" :disabled="loading || saving" @click="resetForm">
+          </FsusButton>
+          <FsusButton v-if="isDirty && !stale" native-type="button" :disabled="loading || saving" @click="resetForm">
             {{ t('admin.siteConfig.discard') }}
-          </ElButton>
-          <ElButton v-if="stale" native-type="button" :loading="loading" @click="load">
+          </FsusButton>
+          <FsusButton v-if="stale" native-type="button" :loading="loading" @click="load">
             {{ t('admin.siteConfig.reload') }}
-          </ElButton>
-        </ElInlineActions>
-      </ElFormSection>
+          </FsusButton>
+        </FsusInlineActions>
+      </FsusFormSection>
     </form>
-  </ElSettingsSection>
+  </FsusSettingsSection>
 </template>
 
 <style scoped>
 .site-config-loading { display: grid; gap: 8px; }
-.site-config-loading p { margin: 0; font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); }
+.site-config-loading p { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .site-config-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-inline-size: 0; }
 .site-config-tabs { min-inline-size: 0; }
 .site-config-tab-label, .manifest-swatch-val { display: inline-flex; align-items: center; gap: 6px; }
 .site-config-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, 21rem); gap: 24px; align-items: start; padding-block-start: 8px; }
 .site-config-fields { display: grid; gap: 18px; min-inline-size: 0; }
-.config-fieldset { display: grid; gap: 14px; margin: 0; padding: 14px 16px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-panel, 10px); min-inline-size: 0; }
-.config-fieldset legend { padding-inline: 6px; font-size: var(--el-font-size-small); font-weight: 600; color: var(--el-text-color-primary); }
+.config-fieldset { display: grid; gap: 14px; margin: 0; padding: 14px 16px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 10px); min-inline-size: 0; }
+.config-fieldset legend { padding-inline: 6px; font-size: var(--fsus-typography-caption-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
 .config-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 14px 16px; }
 .site-config-fields :deep(.config-field) { display: grid; align-content: start; gap: 4px; min-inline-size: 0; }
-.site-config-fields :deep(.config-field label), .config-readonly-label { font-size: var(--el-font-size-small); font-weight: 500; color: var(--el-text-color-primary); }
-.site-config-fields :deep(.config-hint) { margin: 0; font-size: var(--el-font-size-extra-small); line-height: 1.45; color: var(--el-text-color-secondary); }
-.site-config-fields :deep(.config-error) { margin: 2px 0 0; font-size: var(--el-font-size-extra-small); line-height: 1.4; color: var(--el-color-danger); }
-.config-origin-value { display: block; padding: 8px 10px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--el-border-radius-base); background: var(--el-fill-color-light); font-size: var(--el-font-size-small); color: var(--el-text-color-regular); overflow-wrap: anywhere; }
+.site-config-fields :deep(.config-field label), .config-readonly-label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-primary); }
+.site-config-fields :deep(.config-hint) { margin: 0; font-size: var(--fsus-typography-caption-sm-size); line-height: 1.45; color: var(--fsus-color-text-quiet); }
+.site-config-fields :deep(.config-error) { margin: 2px 0 0; font-size: var(--fsus-typography-caption-sm-size); line-height: 1.4; color: var(--fsus-color-status-danger); }
+.config-origin-value { display: block; padding: 8px 10px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-color-fill-light); font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-primary); overflow-wrap: anywhere; }
 .config-color-row { display: flex; align-items: center; gap: 8px; }
-.config-color-picker { inline-size: 36px; block-size: 32px; padding: 2px; border: 1px solid var(--el-border-color); border-radius: var(--el-border-radius-base); background: var(--el-bg-color); cursor: pointer; flex-shrink: 0; }
+.config-color-picker { inline-size: 36px; block-size: 32px; padding: 2px; border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-base); cursor: pointer; flex-shrink: 0; }
 .config-toggle-block { padding-block: 4px; }
 .site-config-preview-col { display: grid; gap: 14px; min-inline-size: 0; }
-.preview-card { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-panel, 10px); background: var(--el-bg-color); }
-.preview-card-title { margin: 0; font-size: var(--el-font-size-small); font-weight: 600; color: var(--el-text-color-primary); }
+.preview-card { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 10px); background: var(--fsus-color-surface-base); }
+.preview-card-title { margin: 0; font-size: var(--fsus-typography-caption-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
 .search-preview-box { display: grid; gap: 4px; }
-.search-preview-url { margin: 0; font-size: var(--el-font-size-extra-small); color: var(--el-text-color-secondary); overflow-wrap: anywhere; }
-.search-preview-title { margin: 0; font-size: var(--el-font-size-medium); font-weight: 600; color: var(--el-color-primary); overflow-wrap: anywhere; }
-.search-preview-desc { margin: 0; font-size: var(--el-font-size-small); line-height: 1.5; color: var(--el-text-color-regular); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.search-preview-og { margin-block-start: 6px; inline-size: 100%; max-block-size: 150px; object-fit: cover; border-radius: var(--el-border-radius-base); border: 1px solid var(--el-border-color-lighter); }
-.brand-preview-strip { display: grid; gap: 6px; padding: 10px 12px; border-radius: var(--el-border-radius-base); border: 1px solid var(--el-border-color-lighter); }
+.search-preview-url { margin: 0; font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-quiet); overflow-wrap: anywhere; }
+.search-preview-title { margin: 0; font-size: var(--fsus-typography-body-lg-size); font-weight: 600; color: var(--fsus-color-action-primary); overflow-wrap: anywhere; }
+.search-preview-desc { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-primary); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.search-preview-og { margin-block-start: 6px; inline-size: 100%; max-block-size: 150px; object-fit: cover; border-radius: var(--fsus-radius-control); border: 1px solid var(--fsus-color-border-lighter); }
+.brand-preview-strip { display: grid; gap: 6px; padding: 10px 12px; border-radius: var(--fsus-radius-control); border: 1px solid var(--fsus-color-border-lighter); }
 .brand-preview-strip--light { background: #ffffff; color: #1c1917; }
 .brand-preview-strip--dark { background: #141413; color: #f4f2ee; }
-.brand-preview-tag { font-size: var(--el-font-size-extra-small); opacity: 0.7; }
-.brand-preview-text { font-size: var(--el-font-size-medium); font-weight: 700; line-height: 1.25; }
-.manifest-summary-list { display: grid; gap: 6px; margin: 0; font-size: var(--el-font-size-small); }
-.manifest-summary-list > div { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.manifest-summary-list dt { color: var(--el-text-color-secondary); font-family: var(--el-font-family-mono, ui-monospace, monospace); font-size: var(--el-font-size-extra-small); }
-.manifest-summary-list dd { margin: 0; color: var(--el-text-color-primary); text-align: end; overflow-wrap: anywhere; }
-.manifest-swatch { inline-size: 14px; block-size: 14px; border-radius: 3px; border: 1px solid var(--el-border-color); flex-shrink: 0; }
-.manifest-meta { margin: 0; font-size: var(--el-font-size-extra-small); color: var(--el-text-color-secondary); }
-.manifest-link { font-size: var(--el-font-size-small); color: var(--el-color-primary); text-decoration: none; }
+.brand-preview-tag { font-size: var(--fsus-typography-caption-sm-size); opacity: 0.7; }
+.brand-preview-text { font-size: var(--fsus-typography-body-lg-size); font-weight: 700; line-height: 1.25; }
+.manifest-summary-list { display: grid; gap: 6px; margin: 0; font-size: var(--fsus-typography-caption-md-size); }
+.manifest-summary-list> div { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.manifest-summary-list dt { color: var(--fsus-color-text-quiet); font-family: var(--fsus-typography-family-monospace, ui-monospace, monospace); font-size: var(--fsus-typography-caption-sm-size); }
+.manifest-summary-list dd { margin: 0; color: var(--fsus-color-text-primary); text-align: end; overflow-wrap: anywhere; }
+.manifest-swatch { inline-size: 14px; block-size: 14px; border-radius: 3px; border: 1px solid var(--fsus-color-border-subtle); flex-shrink: 0; }
+.manifest-meta { margin: 0; font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-quiet); }
+.manifest-link { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-action-primary); text-decoration: none; }
 .manifest-link:hover, .manifest-link:focus-visible { text-decoration: underline; }
-.footer-preview-box { display: grid; gap: 6px; font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); }
-.footer-preview-brand { color: var(--el-text-color-primary); }
+.footer-preview-box { display: grid; gap: 6px; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.footer-preview-brand { color: var(--fsus-color-text-primary); }
 .footer-preview-copyright, .footer-preview-note { margin: 0; line-height: 1.5; }
-.footer-preview-note { font-size: var(--el-font-size-extra-small); }
-.footer-preview-links { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: var(--el-font-size-extra-small); }
-.site-config-commit { padding-block-start: 12px; border-block-start: 1px solid var(--el-border-color-lighter); }
+.footer-preview-note { font-size: var(--fsus-typography-caption-sm-size); }
+.footer-preview-links { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: var(--fsus-typography-caption-sm-size); }
+.site-config-commit { padding-block-start: 12px; border-block-start: 1px solid var(--fsus-color-border-lighter); }
 .site-config-dirty-row { display: flex; align-items: center; }
 @media (max-width: 900px) { .site-config-split { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 640px) { .config-grid-2 { grid-template-columns: minmax(0, 1fr); } }
+
+.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); }
+.admin-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.admin-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
+.admin-section-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }
 </style>

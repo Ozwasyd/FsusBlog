@@ -3,7 +3,7 @@ import { t, type MessageKey } from '../siteLocale'
 import ArchiveTimeline from '../components/ArchiveTimeline.vue'
 import { computed, onScopeDispose, shallowRef, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
-import { ElAlert, ElButton, ElInput, ElLink, ElPaginationBar } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusInput, FsusLink } from '@ozwasyd/fsusui'
 import {
   api, ApiError, sliceSnippetHighlights,
   type ArticleCard, type PublicSearchResultItem, type PublicSearchTotalRelationKind,
@@ -287,14 +287,13 @@ const date = (value: number) => new Date(value).toISOString().slice(0, 10)
     <p v-if="filter?.description">{{ filter.description }}</p>
     <div v-if="isSearch" role="search">
       <form class="search-form" action="/search" method="GET" @submit.prevent="search">
-        <ElInput
-          v-model="input"
-          :label="t('reading.searchLabel')"
+        <FsusInput class="public-search-field"
+          :model-value="input" @update:model-value="value => input = String(value)"
           :placeholder="t('reading.searchPlaceholder')"
-          v-bind="{ name: 'q', autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false', enterkeyhint: 'search' }"
+          v-bind="{ name: 'q', 'aria-label': t('reading.searchLabel'), autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false', enterkeyhint: 'search' }"
         />
         <input v-if="searchSort !== 'relevance'" type="hidden" name="sort" :value="searchSort">
-        <ElButton type="primary" native-type="submit" :disabled="searchTooLong">{{ t('page.search') }}</ElButton>
+        <FsusButton variant="primary" native-type="submit" :disabled="searchTooLong">{{ t('page.search') }}</FsusButton>
       </form>
       <div v-if="searchReady && searchTotal > 0" class="search-toolbar">
         <span class="metadata">{{ searchCountText }}</span>
@@ -320,9 +319,9 @@ const date = (value: number) => new Date(value).toISOString().slice(0, 10)
         <li v-for="(item, index) in visibleHotArticles" :key="item.id">
           <span class="popular-rank" aria-hidden="true">{{ String(index + 1).padStart(2, '0') }}</span>
           <RouterLink :to="{ name: 'article', params: { id: item.id } }" custom v-slot="{ href, navigate }">
-            <ElLink class="popular-article-link" :href="href" :underline="false" @click="navigate">
+            <FsusLink class="popular-article-link" :href="href" underline="never" @click="navigate">
               <span class="popular-article-title">{{ item.title }}</span>
-            </ElLink>
+            </FsusLink>
           </RouterLink>
           <span class="popular-views">{{ t(item.views === 1 ? 'reading.verifiedRead' : 'reading.verifiedReads', { count: readCount.format(item.views) }) }}</span>
         </li>
@@ -337,16 +336,16 @@ const date = (value: number) => new Date(value).toISOString().slice(0, 10)
     <template v-else-if="searchCursorIssue">
       <p role="status">{{ t(searchCursorIssue === 'generation' ? 'reading.searchGenerationChanged' : 'reading.searchCursorExpired') }}</p>
       <RouterLink v-if="page > 1 || cursor" :to="{ name: 'search', query: searchRouteQuery(query, searchSort) }">{{ t('reading.firstPage') }}</RouterLink>
-      <ElButton v-else class="retry" @click="reload++">{{ t('reading.retry') }}</ElButton>
+      <FsusButton v-else class="retry" @click="reload++">{{ t('reading.retry') }}</FsusButton>
     </template>
     <template v-else-if="searchBudgetExceeded">
-      <ElAlert :title="t('reading.searchBudgetExceeded')" type="error" :closable="false" show-icon />
-      <ElButton class="retry" @click="reload++">{{ t('reading.retry') }}</ElButton>
+      <FsusAlert :title="t('reading.searchBudgetExceeded')" tone="danger" :closable="false" show-icon />
+      <FsusButton class="retry" @click="reload++">{{ t('reading.retry') }}</FsusButton>
     </template>
     <p v-else-if="missing" class="muted"><RouterLink to="/archive">{{ t('reading.browseArchive') }}</RouterLink></p>
     <template v-else-if="failed">
-      <ElAlert :title="t('reading.listFailed')" type="error" :closable="false" show-icon />
-      <ElButton class="retry" @click="reload++">{{ t('reading.retry') }}</ElButton>
+      <FsusAlert :title="t('reading.listFailed')" tone="danger" :closable="false" show-icon />
+      <FsusButton class="retry" @click="reload++">{{ t('reading.retry') }}</FsusButton>
     </template>
     <p v-else-if="searchPageOutOfRange" class="muted" role="status">{{ t('reading.searchPageEmpty') }}</p>
     <ArchiveTimeline v-else-if="isArchive" :heading="heading" :items="articles" :total="archiveTotal" />
@@ -383,30 +382,31 @@ const date = (value: number) => new Date(value).toISOString().slice(0, 10)
         </article>
       </li>
     </ol>
-    <ElPaginationBar v-if="pagination" :key="pagination.label" :ariaLabel="t(pagination.label)" class="page-links">
-      <template #summary>
-        <span aria-current="page">{{ t('reading.pageNumber', { page }) }}</span>
-      </template>
-      <template #pagination>
+    <nav v-if="pagination" :key="pagination.label" :aria-label="t(pagination.label)" class="page-links public-pagination">
+      <span aria-current="page">{{ t('reading.pageNumber', { page }) }}</span>
+      <div class="public-pagination-controls">
         <RouterLink v-for="link in pagination.links" :key="link.direction" :to="{ query: link.query }" custom v-slot="{ href, navigate }">
-          <ElButton tag="a" v-bind="{ href }" @click="navigate">{{ t(link.label) }}</ElButton>
+          <FsusButton tag="a" v-bind="{ href }" @click="navigate">{{ t(link.label) }}</FsusButton>
         </RouterLink>
-      </template>
-    </ElPaginationBar>
+      </div>
+    </nav>
   </section>
 </template>
 
 <style scoped>
+.public-search-field { flex: 1; min-inline-size: 0; }
+.public-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .75rem; }
+.public-pagination-controls { display: flex; flex-wrap: wrap; gap: .75rem; }
 .archive-page-header { padding-block-end: 1.25rem; margin-block-end: 2.75rem; }
 .archive-page-header h1 { margin: 0; font-size: clamp(1.625rem, 1.25rem + 1.5vw, 2rem); line-height: 1.25; }
 .popular-articles { margin-block: 0 1.25rem; }
 .popular-articles h2 { display: flex; align-items: center; gap: 1rem; margin: 0 0 .5rem; color: var(--fsus-color-text-quiet); font-size: .8125rem; font-weight: 500; line-height: 1.5; }
 .popular-articles h2::after { content: ''; flex: 1; block-size: 1px; background: var(--fsus-border); }
 .popular-articles ol { margin: 0; padding: 0; list-style: none; }
-.popular-articles li { display: grid; grid-template-columns: 2rem minmax(0, 1fr) auto; column-gap: 1rem; align-items: baseline; min-block-size: 44px; padding-block: .625rem; border-block-end: 1px solid var(--el-border-color-lighter); }
+.popular-articles li { display: grid; grid-template-columns: 2rem minmax(0, 1fr) auto; column-gap: 1rem; align-items: baseline; min-block-size: 44px; padding-block: .625rem; border-block-end: 1px solid var(--fsus-color-border-lighter); }
 .popular-articles li:last-child { border-block-end-color: var(--fsus-border); }
 .popular-rank { color: var(--fsus-color-text-quiet); font-size: .8125rem; font-weight: 500; line-height: 1.5; font-variant-numeric: tabular-nums; transition: color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
-.popular-article-link { --el-link-text-color: var(--fsus-ink); --el-link-hover-text-color: var(--fsus-scholarly-blue); --el-link-font-size: 1rem; --el-link-font-weight: 500; justify-content: flex-start; justify-self: start; max-inline-size: 100%; margin: 0 -4px; padding: .125rem 4px; line-height: 1.45; text-align: start; overflow-wrap: anywhere; transition: color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+.popular-article-link { color: var(--fsus-ink); font-size: 1rem; font-weight: 500; justify-content: flex-start; justify-self: start; max-inline-size: 100%; margin: 0 -4px; padding: .125rem 4px; line-height: 1.45; text-align: start; overflow-wrap: anywhere; transition: color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
 .popular-article-link:hover, .popular-article-link:focus-visible { color: var(--fsus-scholarly-blue); opacity: 1; }
 .popular-article-title { text-decoration-thickness: 1px; text-underline-offset: .25em; }
 .popular-article-link:hover .popular-article-title, .popular-article-link:focus-visible .popular-article-title { text-decoration: underline; }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, ref, shallowRef, useId, watch } from 'vue'
-import { ElAlert, ElButton, ElInput } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusInput, FsusFormItem } from '@ozwasyd/fsusui'
 import { draftSummary, type DraftSummaryEdit } from '../../../Contracts/article-summary-client'
 import type { ArticleSummary } from '../../../Contracts/article-summary'
 import { ApiError } from '../../../Contracts/client'
@@ -31,7 +31,7 @@ const disclosure = ref<HTMLDetailsElement>()
 const retry = ref(0)
 const loaded = shallowRef<ArticleSummary>()
 const text = ref('')
-const input = ref<InstanceType<typeof ElInput>>()
+const input = ref<InstanceType<typeof FsusInput>>()
 const loading = ref(false)
 const error = ref('')
 const dirty = computed(() => !!loaded.value && text.value !== loaded.value.text)
@@ -85,14 +85,14 @@ watch([() => props.sourceTarget, () => props.inspectorReady, expanded, loading, 
   async ([seek, inspectorReady, visible, working, summary, failure, control], _, cleanup) => {
     if (!seek || !inspectorReady || !visible || working) return
     if (failure) { emit('sourceRevealed', seek, false); return }
-    const textarea = control?.textarea
+    const textarea = control?.ref
     if (!summary || !(textarea instanceof HTMLTextAreaElement)) return
     let active = true
     cleanup(() => { active = false })
     const current = () => active && props.sourceTarget === seek && seek.current() && props.inspectorReady &&
       disclosure.value?.open === true && props.canChange && !dirty.value && loaded.value === summary && text.value === summary.text &&
       props.articleId === summary.id && props.revision === summary.revision && seek.target.field === 'summary' &&
-      seek.target.articleId === summary.id && seek.target.revision === summary.revision && input.value?.textarea === textarea &&
+      seek.target.articleId === summary.id && seek.target.revision === summary.revision && input.value?.ref === textarea &&
       textarea.isConnected && !textarea.disabled && !textarea.readOnly && !textarea.closest('[inert]') && textarea.getClientRects().length > 0
     const previousFocus = document.activeElement
     let success = false
@@ -140,19 +140,21 @@ function save() {
     <summary>{{ t('author.articleSummary.article.summary') }}</summary>
     <p v-if="loading" role="status">{{ t('author.articleSummary.loading.summary') }}</p>
     <template v-else-if="error">
-      <ElAlert :title="error" type="error" :closable="false" />
-      <ElButton native-type="button" text @click="retry++">{{ t('author.articleSummary.retry.summary') }}</ElButton>
+      <FsusAlert :show-icon="false" :title="error" tone="danger" :closable="false" />
+      <FsusButton variant="ghost" native-type="button" @click="retry++">{{ t('author.articleSummary.retry.summary') }}</FsusButton>
     </template>
     <div v-else-if="loaded" class="summary-fields">
       <p :id="descriptionId">{{ t('author.articleSummary.leave.empty.to.use.the.generated.summary') }}</p>
-      <ElInput ref="input" v-model="text" type="textarea" :label="t('author.articleSummary.summary.text')" :disabled="!canChange"
-        v-bind="{ maxlength: WireLimits.ArticleSummaryEditChars, 'aria-describedby': descriptionId }" />
+      <FsusFormItem :label="t('author.articleSummary.summary.text')">
+        <FsusInput ref="input" :model-value="text" @update:model-value="text = String($event)" type="textarea" :disabled="!canChange"
+          :maxlength="WireLimits.ArticleSummaryEditChars" v-bind="{ 'aria-describedby': descriptionId }" />
+      </FsusFormItem>
       <p v-if="dirty && !valid" role="status">{{ t('author.articleSummary.use.plain.text.up.to.characters', { p0: String(WireLimits.ArticleSummaryEditChars) }) }}</p>
       <p v-else-if="saving" role="status">{{ t('author.articleSummary.saving.summary') }}</p>
       <div class="summary-actions">
-        <ElButton native-type="button" size="small" :disabled="!canChange || !dirty || !valid" @click="save">{{ t('author.articleSummary.save.summary') }}</ElButton>
-        <ElButton v-if="text" native-type="button" size="small" :disabled="!canChange" text @click="setText('')">{{ t('author.articleSummary.clear.summary') }}</ElButton>
-        <ElButton v-if="dirty" native-type="button" size="small" :disabled="!canChange" text @click="setText(loaded.text)">{{ t('author.articleSummary.discard.summary.changes') }}</ElButton>
+        <FsusButton native-type="button" size="sm" :disabled="!canChange || !dirty || !valid" @click="save">{{ t('author.articleSummary.save.summary') }}</FsusButton>
+        <FsusButton variant="ghost" v-if="text" native-type="button" size="sm" :disabled="!canChange" @click="setText('')">{{ t('author.articleSummary.clear.summary') }}</FsusButton>
+        <FsusButton variant="ghost" v-if="dirty" native-type="button" size="sm" :disabled="!canChange" @click="setText(loaded.text)">{{ t('author.articleSummary.discard.summary.changes') }}</FsusButton>
       </div>
     </div>
   </details>
@@ -163,5 +165,4 @@ summary { cursor: pointer; }
 .summary-fields { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); }
 .summary-fields p { margin-block: 0; }
 .summary-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); }
-.summary-actions :deep(.el-button + .el-button) { margin-inline-start: 0; }
 </style>

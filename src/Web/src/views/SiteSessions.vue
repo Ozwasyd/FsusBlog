@@ -2,16 +2,16 @@
 import { siteLocale, t } from '../siteLocale'
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
-  ElAlert,
-  ElButton,
-  ElInlineActions,
-  ElMetadataItem,
-  ElMetadataRow,
-  ElResourceList,
-  ElResourceListItem,
-  ElSkeleton,
-  ElTag,
-} from '@ozwasyd/element-plus'
+  FsusAlert,
+  FsusButton,
+  FsusInlineActions,
+  FsusMetadataItem,
+  FsusMetadataRow,
+  FsusResourceList,
+  FsusResourceListItem,
+  FsusSkeleton,
+  FsusTag,
+} from '@ozwasyd/fsusui'
 import { listSiteSessions, revokeSiteSessions, type SessionList } from '../../../Contracts/site-sessions'
 import { ApiError } from '../../../Contracts/client'
 import SecuritySectionCard from '../components/SecuritySectionCard.vue'
@@ -89,47 +89,52 @@ async function run(kind: 'load' | 'revoke', action: (id: string, signal: AbortSi
     :has-body="Boolean(error || showSkeleton || list)"
   >
     <template #actions>
-      <ElInlineActions density="compact">
-        <ElButton native-type="button" text :loading="refreshLoading" @click="load">{{ t('account.message74') }}</ElButton>
-        <ElButton
+      <FsusInlineActions>
+        <FsusButton variant="ghost" native-type="button" :loading="refreshLoading" @click="load">{{ t('account.message74') }}</FsusButton>
+        <FsusButton
           v-if="list && list.sessions.length > 1"
           native-type="button"
-          text
-          type="danger"
+          variant="danger"
           :disabled="busy"
           @click="revoke()"
-        >{{ t('account.message75') }}</ElButton>
-      </ElInlineActions>
+        >{{ t('account.message75') }}</FsusButton>
+      </FsusInlineActions>
     </template>
 
-    <ElAlert v-if="error" :title="error" type="error" :closable="false" show-icon />
-    <ElSkeleton v-else-if="showSkeleton" :rows="2" animated />
+    <FsusAlert v-if="error" :title="error" tone="danger" :closable="false" show-icon />
+    <FsusSkeleton v-else-if="showSkeleton" :rows="2" animated />
 
-    <ElResourceList v-else-if="list" divided>
-      <ElResourceListItem
+    <FsusResourceList v-else-if="list">
+      <FsusResourceListItem
         v-for="item in list.sessions"
         :key="item.id"
         :title="item.current ? t('account.message69') : t('account.message70')"
       >
-        <template v-if="item.current" #badge>
-          <ElTag size="small" type="success" disable-transitions>{{ t('admin.sessionCurrent') }}</ElTag>
+        <template v-if="item.current">
+          <FsusTag size="sm" tone="success">{{ t('admin.sessionCurrent') }}</FsusTag>
         </template>
         <template v-if="!item.current" #actions>
-          <ElButton native-type="button" text type="danger" :disabled="busy" @click="revoke(item.id)">
+          <FsusButton variant="danger" native-type="button" :disabled="busy" @click="revoke(item.id)">
             {{ t('account.message73') }}
-          </ElButton>
+          </FsusButton>
         </template>
-        <ElMetadataRow density="compact">
-          <ElMetadataItem :label="t('account.sessionIdLabel')" :value="item.id.slice(0, 10)" monospace />
-          <ElMetadataItem
+        <FsusMetadataRow>
+          <FsusMetadataItem :label="t('account.sessionIdLabel')">
+            <code class="session-identifier">{{ item.id.slice(0, 10) }}</code>
+          </FsusMetadataItem>
+          <FsusMetadataItem
             :label="t('account.sessionMethodLabel')"
             :value="item.method === 'ticket' ? t('account.message71') : item.mfa ? t('account.message72') : t('account.message29')"
           />
-          <ElMetadataItem :label="t('account.sessionExpiresLabel')">
+          <FsusMetadataItem :label="t('account.sessionExpiresLabel')">
             <time :datetime="new Date(item.expiresAt).toISOString()">{{ dateTime.format(new Date(item.expiresAt)) }}</time>
-          </ElMetadataItem>
-        </ElMetadataRow>
-      </ElResourceListItem>
-    </ElResourceList>
+          </FsusMetadataItem>
+        </FsusMetadataRow>
+      </FsusResourceListItem>
+    </FsusResourceList>
   </SecuritySectionCard>
 </template>
+
+<style scoped>
+.session-identifier { font-family: var(--fsus-typography-family-monospace); }
+</style>

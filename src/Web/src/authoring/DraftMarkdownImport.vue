@@ -2,7 +2,7 @@
 import { t } from '../siteLocale'
 import { draftMarkdownErrorMessage } from './draftMarkdownErrorMessage'
 import { nextTick, onScopeDispose, ref, useId } from 'vue'
-import { ElAlert, ElButton, ElInput } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusInput, FsusFormItem } from '@ozwasyd/fsusui'
 import { maxDraftMarkdownCharacters, parseDraftMarkdown, readDraftMarkdownFile, type DraftMarkdown } from './draftMarkdownImport'
 
 const emit = defineEmits<{ load: [draft: DraftMarkdown] }>()
@@ -11,8 +11,8 @@ const reading = ref(false)
 const source = ref('')
 const title = ref('')
 const error = ref('')
-const input = ref<InstanceType<typeof ElInput>>()
-const launcher = ref<InstanceType<typeof ElButton>>()
+const input = ref<InstanceType<typeof FsusInput>>()
+const launcher = ref<InstanceType<typeof FsusButton>>()
 const id = useId()
 const sourceAttributes = { rows: 6, maxlength: maxDraftMarkdownCharacters }
 const titleAttributes = { maxlength: 256 }
@@ -32,13 +32,13 @@ async function cancel() {
   title.value = ''
   error.value = ''
   await nextTick()
-  if (!open.value && launcher.value?.$el instanceof HTMLElement) launcher.value.$el.focus()
+  if (!open.value && launcher.value?.ref instanceof HTMLElement) launcher.value.ref.focus()
 }
 
-function paste(value: string) {
+function paste(value: string | number) {
   ++readTicket
   reading.value = false
-  source.value = value
+  source.value = String(value)
   error.value = ''
 }
 
@@ -74,20 +74,22 @@ onScopeDispose(() => { ++readTicket })
 </script>
 
 <template>
-  <ElButton v-if="!open" ref="launcher" text size="small" native-type="button" @click="begin">{{ t('author.draftMarkdownImport.import.markdown') }}</ElButton>
+  <FsusButton variant="ghost" v-if="!open" ref="launcher" size="sm" native-type="button" @click="begin">{{ t('author.draftMarkdownImport.import.markdown') }}</FsusButton>
   <section v-else :aria-labelledby="`${id}-heading`" class="markdown-import">
     <h3 :id="`${id}-heading`">{{ t('author.draftMarkdownImport.import.markdown') }}</h3>
     <label :for="`${id}-file`">{{ t('author.draftMarkdownImport.markdown.file') }}</label>
     <input :id="`${id}-file`" type="file" accept=".md,.markdown,text/markdown,text/plain" @change="chooseFile" />
-    <label :for="`${id}-source`">{{ t('author.draftMarkdownImport.markdown.to.import') }}</label>
-    <ElInput :id="`${id}-source`" ref="input" :model-value="source" csp-safe type="textarea"
-      v-bind="sourceAttributes" @update:model-value="paste" />
-    <label :for="`${id}-title`">{{ t('author.draftMarkdownImport.title.for.plain.markdown') }}</label>
-    <ElInput :id="`${id}-title`" v-model="title" v-bind="titleAttributes" />
-    <ElAlert v-if="error" :title="error" type="error" :closable="false" />
+    <FsusFormItem :label="t('author.draftMarkdownImport.markdown.to.import')">
+      <FsusInput ref="input" :model-value="source" type="textarea"
+        v-bind="sourceAttributes" @update:model-value="paste" />
+    </FsusFormItem>
+    <FsusFormItem :label="t('author.draftMarkdownImport.title.for.plain.markdown')">
+      <FsusInput :model-value="title" @update:model-value="title = String($event)" v-bind="titleAttributes" />
+    </FsusFormItem>
+    <FsusAlert :show-icon="false" v-if="error" :title="error" tone="danger" :closable="false" />
     <div class="markdown-import__actions">
-      <ElButton type="primary" size="small" native-type="button" :loading="reading" @click="load">{{ t('author.draftMarkdownImport.load.into.draft') }}</ElButton>
-      <ElButton size="small" native-type="button" @click="cancel">{{ t('author.draftMarkdownImport.cancel.import') }}</ElButton>
+      <FsusButton variant="primary" size="sm" native-type="button" :loading="reading" @click="load">{{ t('author.draftMarkdownImport.load.into.draft') }}</FsusButton>
+      <FsusButton size="sm" native-type="button" @click="cancel">{{ t('author.draftMarkdownImport.cancel.import') }}</FsusButton>
     </div>
   </section>
 </template>

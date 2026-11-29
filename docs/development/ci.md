@@ -24,7 +24,7 @@ GitHub 托管的 `ubuntu-24.04` runner 为一次性执行环境，不接入生�
 
 首次依赖获取允许联网，仅访问配置的公共注册表与官方分发源。NuGet 先从 nuget.org 按锁文件获取，再用原有空源 `NuGet.Config` 恢复；第二次离线恢复关闭在线审计查询，首次恢复不关闭默认 NuGet 审计。前端先按锁文件 fetch，再以 `--offline --frozen-lockfile --ignore-scripts` 安装。没有跨信任边界共享依赖缓存，也不修改锁文件以迁就环境。此流程不是“整个 runner 断网运行”的证明。
 
-前端 `@ozwasyd/element-plus` 来自 GitHub Packages。工作流仅在包获取步骤提供短期 `GITHUB_TOKEN`，使用临时 npm 配置并在退出时删除；测试阶段不注入这个 Token。包管理者必须在该包的 **Manage Actions access** 中给 `Ozwasyd/FsusBlog` 读取权限。缺少权限时 fetch 会明确失败，不回退到其他包、不伪装成功。外部 fork PR 同样可能需要包访问配置或 GitHub 的首次运行审批；不要改为 `pull_request_target` 执行不可信代码，也不要为此注入长期 PAT。
+前端 `@ozwasyd/fsusui` 来自 GitHub Packages。工作流仅在包获取步骤提供短期 `GITHUB_TOKEN`，使用临时 npm 配置并在退出时删除；测试阶段不注入这个 Token。包管理者必须在该包的 **Manage Actions access** 中给 `Ozwasyd/FsusBlog` 读取权限。缺少权限时 fetch 会明确失败，不回退到其他包、不伪装成功。外部 fork PR 同样可能需要包访问配置或 GitHub 的首次运行审批；不要改为 `pull_request_target` 执行不可信代码，也不要为此注入长期 PAT。
 
 PostgreSQL、Chromium 的补丁版本和 runner 镜像会更新，运行记录保留实际工具链信息。当前 CI 不是完全可复现的签名发布构建，不生成生产发布资格。
 
