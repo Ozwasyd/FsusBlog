@@ -780,19 +780,67 @@ int main(int argc, char** argv) {
             caps.local_search_corpus = true;
             caps.wide_search_corpus = false;
 
+            pg::PgPool snapshot_pool(cfg, 1);
+            snapshot_pool.prewarm(1);
             server::Publications pubs(caps, lease);
             const std::int64_t r0 = monotonic_ns();
-            auto snap1 = pubs.rebuild_from_db(db);
+            auto snap1 = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
             const double cold_rebuild_ms = static_cast<double>(monotonic_ns() - r0) / 1e6;
             require(snap1 && snap1->articles.size() == kNumArticles, "Cold rebuild_from_db must load all 2,000 articles");
 
             const std::int64_t r1 = monotonic_ns();
-            auto snap2 = pubs.rebuild_from_db(db);
+            auto snap2 = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
             const double warm_rebuild_ms = static_cast<double>(monotonic_ns() - r1) / 1e6;
             require(snap2 && snap2->articles.size() == kNumArticles, "Warm rebuild_from_db must load all 2,000 articles");
             std::cout << std::format(
                 "  [6] Publications::rebuild_from_db (2K art) : cold={:6.1f} ms | warm incremental (pipelined zero-copy)={:5.1f} ms\n",
                 cold_rebuild_ms, warm_rebuild_ms);
+            const auto snapshot_lease_us = snapshot_pool.p99_lease_us(pg::DbClass::PublicRead);
+            require(snapshot_lease_us > 0, "Snapshot read lease must be returned");
+            std::cout << std::format("  [6b] PG connection lease (two snapshot rebuilds, max)={:.2f} ms\n",
+                                    static_cast<double>(snapshot_lease_us) / 1000.0);
+            if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_LEASE") == "1") {
+                pg::PgPool one_slot(cfg, 1);
+                one_slot.prewarm(1);
+                server::Publications concurrent_pubs(caps, lease);
+                auto previous = std::make_shared<server::PublicSnapshot>();
+                previous->generation = -1; // Identifiable previous snapshot with no artifacts to reuse.
+                concurrent_pubs.store_snapshot(previous);
+                std::exception_ptr build_error;
+                std::atomic<bool> finished{false};
+                std::jthread builder([&] {
+                    try {
+                        (void)concurrent_pubs.refresh_coalesced(one_slot);
+                    } catch (...) {
+                        build_error = std::current_exception();
+                    }
+                    finished.store(true, std::memory_order_release);
+                });
+
+                // A lease latency sample appears when the sole connection is returned.
+                while (!finished.load(std::memory_order_acquire) &&
+                       one_slot.p99_lease_us(pg::DbClass::PublicRead) == 0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+                const auto read_hold_us = one_slot.p99_lease_us(pg::DbClass::PublicRead);
+                bool read_before_publication = false;
+                {
+                    auto conn = one_slot.acquire(pg::DbClass::AuthSession);
+                    auto one = conn->scalar("SELECT 1::int4");
+                    require(one && one->as_i32() == 1, "Independent query reuses the one-slot pool");
+                    read_before_publication = concurrent_pubs.current().get() == previous.get();
+                }
+                builder.join();
+                if (build_error) std::rethrow_exception(build_error);
+                const auto completed = concurrent_pubs.current();
+                require(completed && completed.get() != previous.get() && completed->articles.size() == kNumArticles &&
+                        completed->prewarmed_articles.size() == server::PublicSnapshot::kArticlePrewarmLimit &&
+                        completed->search_engine.build_stats().total_docs == kNumArticles,
+                        "Publish one complete candidate while previous readers keep their snapshot");
+                std::cout << std::format(
+                    "  [6c] One-slot probe: read lease={:.2f} ms | independent query before publication={}\n",
+                    static_cast<double>(read_hold_us) / 1000.0, read_before_publication);
+            }
             if (sys::getenv_opt("FSUSBLOG_PGBENCH_COMPARE_PREWARM") == "1") {
                 std::array<std::vector<double>, 2> samples;
                 // The reference belongs to pubs, which outlives all the short-lived candidates.
@@ -803,7 +851,7 @@ int main(int argc, char** argv) {
                         caps.snapshot_prewarm_workers = mode == 0 ? 1 : 4;
                         server::Publications candidate(caps, lease);
                         const auto start = monotonic_ns();
-                        auto result = candidate.rebuild_from_db(db);
+                        auto result = candidate.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
                         samples[mode].push_back(static_cast<double>(monotonic_ns() - start) / 1e6);
                         require(result && result->articles.size() == kNumArticles &&
                             result->prewarmed_articles.size() == server::PublicSnapshot::kArticlePrewarmLimit,

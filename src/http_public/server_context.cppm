@@ -339,7 +339,7 @@ public:
         }
     }
 
-    std::shared_ptr<const PublicSnapshot> rebuild_from_db(pg::PgConnection& db);
+    std::shared_ptr<const PublicSnapshot> rebuild_from_db(pg::PgPool& pool, pg::DbClass db_class);
 
     // Out-of-transaction coalesced single-candidate refresh (fuses V2 PublicSnapshotCoordinator)
     std::shared_ptr<const PublicSnapshot> refresh_coalesced(pg::PgPool& pool);
@@ -385,6 +385,11 @@ private:
     std::condition_variable coord_cv_;
     bool build_in_flight_ = false;
     std::mutex rebuild_mu_;
+
+    struct SnapshotBuildInput;
+    SnapshotBuildInput load_snapshot_inputs(pg::PgConnection& db);
+    std::shared_ptr<const PublicSnapshot> assemble_snapshot(SnapshotBuildInput input,
+                                                            std::shared_ptr<const PublicSnapshot> previous);
 
     // Cached optional schema table existence flags (probed once in 1 RTT; zero pg_class lookups on hot rebuilds!)
     struct SchemaTableFlags {

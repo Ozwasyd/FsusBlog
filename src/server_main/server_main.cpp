@@ -77,10 +77,7 @@ int main(int argc, char** argv) {
 
         // Bind HMAC cursor key before initial snapshot build so pre-encoded Home10/20 & Archive10 cursors are signed
         publications.set_cursor_key(runtime.cursor_key);
-        {
-            auto init_conn = pool.acquire(pg::DbClass::Background);
-            (void)publications.rebuild_from_db(init_conn.get());
-        }
+        (void)publications.rebuild_from_db(pool, pg::DbClass::Background);
 
         http::Router router;
         server::map_public_and_media_endpoints(router, runtime);

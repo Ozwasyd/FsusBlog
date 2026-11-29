@@ -762,8 +762,7 @@ std::shared_ptr<const PublicSnapshot> Publications::refresh_coalesced(pg::PgPool
         std::shared_ptr<const PublicSnapshot> result;
         std::exception_ptr err;
         try {
-            auto conn = pool.acquire(pg::DbClass::PublicRead);
-            result = rebuild_from_db(conn.get());
+            result = rebuild_from_db(pool, pg::DbClass::PublicRead);
         } catch (...) {
             err = std::current_exception();
         }
@@ -874,16 +873,36 @@ void Publications::refresh_hot_articles_from_db(pg::PgConnection& db) {
     } catch (...) {}
 }
 
-std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnection& db) {
+struct Publications::SnapshotBuildInput {
+    struct RawCatRow { std::int32_t id; std::string name; std::string desc; };
+    struct RawTagRow { std::int32_t id; std::string name; std::string desc; };
+
+    std::shared_ptr<PublicSnapshot> snapshot;
+    std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
+    std::unordered_map<std::int32_t, std::vector<contracts::TagItem>> tags_by_article;
+    std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
+    std::vector<RawCatRow> raw_cats;
+    std::vector<RawTagRow> raw_tags;
+};
+
+std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgPool& pool, pg::DbClass db_class) {
     std::lock_guard rebuild_lk(rebuild_mu_);
     lease_.require_current();
+    auto previous = current();
+    auto input = [&] {
+        auto conn = pool.acquire(db_class);
+        return load_snapshot_inputs(conn.get());
+    }(); // Return the committed read connection before candidate assembly.
+    return assemble_snapshot(std::move(input), std::move(previous));
+}
 
-    auto prev_snap = current();
-    auto snap = std::make_shared<PublicSnapshot>();
+Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnection& db) {
+    SnapshotBuildInput input;
+    auto& snap = input.snapshot;
+    snap = std::make_shared<PublicSnapshot>();
     snap->seo = caps_.baseline_seo;
     snap->compliance = caps_.baseline_compliance;
-
-    std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
+    auto& db_pages = input.db_pages;
     const auto flags = ensure_table_flags(db);
     const bool has_views_tbl = flags.article_read_total;
     const bool has_pub_media = flags.article_publication_media;
@@ -897,8 +916,8 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
         std::int64_t cfg_rev = 0;
         std::int64_t pages_rev_sum = 0;
 
-        std::unordered_map<std::int32_t, std::vector<contracts::TagItem>> tags_by_article;
-        std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
+        auto& tags_by_article = input.tags_by_article;
+        auto& rights_by_article = input.rights_by_article;
 
         std::string art_sql = std::format(
             "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
@@ -924,10 +943,8 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
                   "LEFT JOIN public.article_publication_media apm ON apm.article_id = apc.article_id AND apm.publication_id = apc.publication_id AND apm.asset_id = apc.asset_id"
                 : "");
 
-        struct RawCatRow { std::int32_t id; std::string name; std::string desc; };
-        struct RawTagRow { std::int32_t id; std::string name; std::string desc; };
-        std::vector<RawCatRow> raw_cats;
-        std::vector<RawTagRow> raw_tags;
+        auto& raw_cats = input.raw_cats;
+        auto& raw_tags = input.raw_tags;
 
         // Pack ALL snapshot read queries into ONE SINGLE PostgreSQL v3 Pipeline RTT with zero-copy PgRowView streaming!
         std::vector<pg::PgPipelineItem> pipe;
@@ -1147,7 +1164,20 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
 
         std::int64_t gen = 1 + max_pub_id + tax_ep_rev + cfg_rev + pages_rev_sum;
         snap->generation = std::max<std::int64_t>(1, gen);
-        snap->generation_header = std::to_string(snap->generation);
+    }
+    return input;
+}
+
+std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
+    SnapshotBuildInput input, std::shared_ptr<const PublicSnapshot> prev_snap) {
+    auto& snap = input.snapshot;
+    auto& db_pages = input.db_pages;
+    snap->generation_header = std::to_string(snap->generation);
+    {
+        auto tags_by_article = std::move(input.tags_by_article);
+        auto rights_by_article = std::move(input.rights_by_article);
+        auto raw_cats = std::move(input.raw_cats);
+        auto raw_tags = std::move(input.raw_tags);
 
         std::unordered_map<std::int32_t, std::int32_t> cat_counts;
         std::unordered_map<std::int32_t, std::int32_t> tag_counts_map;
