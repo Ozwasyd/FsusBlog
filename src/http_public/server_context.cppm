@@ -264,6 +264,7 @@ struct PublicSnapshot {
     // Zero-DB Public Media Projection (V2 PublishedMediaProjection parity)
     std::unordered_map<PublishedMediaKey, PublishedMediaMeta, PublishedMediaKeyHash> published_media;
     std::unordered_set<std::int32_t> articles_with_published_media;
+    std::unordered_map<std::int32_t, std::vector<std::uint8_t>> public_article_media_frames;
 
     contracts::PublicSeoSettings seo;
     contracts::PublicComplianceSettings compliance;

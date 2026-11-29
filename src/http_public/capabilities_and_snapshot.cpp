@@ -978,6 +978,11 @@ void Publications::refresh_hot_articles_from_db(pg::PgPool& pool, pg::DbClass db
 struct Publications::SnapshotBuildInput {
     struct RawCatRow { std::int32_t id; std::string name; std::string desc; };
     struct RawTagRow { std::int32_t id; std::string name; std::string desc; };
+    struct RawMediaRow {
+        std::array<std::uint8_t, 32> digest;
+        std::int32_t ordinal, format, length, width, height;
+    };
+    std::unordered_map<std::int32_t, std::vector<RawMediaRow>> media_by_article;
 
     std::shared_ptr<PublicSnapshot> snapshot;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
@@ -1219,13 +1224,14 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         });
         if (has_pub_media) {
             pipe.push_back({
-                "SELECT apm.article_id, apm.publication_id, apm.content_hash, apm.format, apm.length "
+                "SELECT apm.article_id, apm.publication_id, apm.content_hash, apm.format, apm.length, "
+                "apm.ordinal, apm.width, apm.height "
                 "FROM public.article_publication_media apm "
                 "JOIN public.article_publication ap ON ap.article_id = apm.article_id AND ap.publication_id = apm.publication_id "
                 "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted",
                 {},
-                [&snap](const pg::PgRowView& rv) {
-                    if (rv.size() < 5) return;
+                [&snap, &media = input.media_by_article](const pg::PgRowView& rv) {
+                    if (rv.size() < 8) return;
                     PublishedMediaKey key{};
                     if (rv.is_binary(2)) {
                         auto dig = rv.as_bytes_view(2);
@@ -1238,8 +1244,11 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                     }
                     key.article_id = rv.as_i32(0);
                     key.publication_id = rv.as_i64(1);
-                    snap->published_media.emplace(key, PublishedMediaMeta{rv.as_i16(3), static_cast<std::size_t>(rv.as_i32(4))});
+                    const auto format = rv.as_i16(3);
+                    const auto length = rv.as_i32(4);
+                    snap->published_media.emplace(key, PublishedMediaMeta{format, static_cast<std::size_t>(length)});
                     snap->articles_with_published_media.insert(key.article_id);
+                    media[key.article_id].push_back({key.digest, rv.as_i32(5), format, length, rv.as_i32(6), rv.as_i32(7)});
                 },
                 false,
             });
@@ -1318,7 +1327,19 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 if (rec.body_html.empty()) rec.body_html = markdown::render_safe_html(rec.body_markdown);
             }
             snap->article_index_by_id[rec.id] = pos_idx;
+            if (auto media = input.media_by_article.find(rec.id); media != input.media_by_article.end()) {
+                auto& rows = media->second;
+                std::ranges::sort(rows, {}, &SnapshotBuildInput::RawMediaRow::ordinal);
+                wire::Writer w;
+                w.i32(rec.id).i64(rec.published_generation).i32(static_cast<std::int32_t>(rows.size()));
+                for (const auto& row : rows) {
+                    w.fixed_bytes(row.digest).i32(row.format).i32(row.length).i32(row.width).i32(row.height);
+                }
+                snap->public_article_media_frames.emplace(rec.id,
+                    wire::Aeds::encode(wire::FrameType::PublicArticleMedia, w.written()));
+            }
         }
+        input.media_by_article.clear();
 
         snap->categories.reserve(raw_cats.size());
         for (auto& cr : raw_cats) {

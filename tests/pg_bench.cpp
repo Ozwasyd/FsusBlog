@@ -4,6 +4,7 @@ import fsus.sys;
 import fsus.crypto;
 import fsus.pg;
 import fsus.http;
+import fsus.aeds;
 import fsus.contracts;
 import fsus.server.context;
 import fsus.server.domains;
@@ -152,6 +153,80 @@ void probe_pool_wait_worker_contention(const pg::PgConnectionConfig& cfg) {
                                 read_wait, read_lease, auth_wait, auth_lease);
         srv.stop();
     }
+}
+
+void seed_public_media_projection(pg::PgConnection& db) {
+    db.execute("INSERT INTO public.article_publication_history "
+               "(article_id, event_no, revision, publication_no, publication_id, kind, reason, happened_at) "
+               "SELECT article_id, 1, revision, publication_no, publication_id, 'publish', 'local projection fixture', published_at "
+               "FROM public.article_publication WHERE article_id=1 ON CONFLICT DO NOTHING");
+    for (int ordinal : {2, 1}) {
+        const auto asset = make_deterministic_uuid(0xFA11, static_cast<std::uint64_t>(ordinal));
+        const auto digest = make_digest("projection", static_cast<std::uint64_t>(ordinal));
+        const std::array p{pg::PgParam::uuid(asset), pg::PgParam::bytea(digest), pg::PgParam::i32(ordinal)};
+        db.execute("INSERT INTO public.private_media "
+                   "(id, owner_id, command_id, request_hash, content_hash, name, format, length, width, height, phase) "
+                   "SELECT $1, owner_id, $1, $2, $2, 'fixture', 1, $3 + 16, $3 + 32, $3 + 64, 1 FROM public.article WHERE id=1", p);
+        db.execute("INSERT INTO public.article_revision_media (article_id,revision,asset_id) "
+                   "SELECT article_id, revision, $1 FROM public.article_publication WHERE article_id=1",
+                   std::span(p).first(1));
+        db.execute("INSERT INTO public.article_publication_media "
+                   "(article_id,publication_id,revision,ordinal,asset_id,content_hash,format,length,width,height) "
+                   "SELECT ap.article_id,ap.publication_id,ap.revision,$3,m.id,m.content_hash,m.format,m.length,m.width,m.height "
+                   "FROM public.article_publication ap JOIN public.private_media m ON m.id=$1 "
+                   "WHERE ap.article_id=1 AND m.content_hash=$2", p);
+    }
+}
+
+void probe_public_media_projection(pg::PgConnection& db, pg::PgPool& pool, pg::InstanceLease& lease,
+                                   server::SiteCapabilities& caps, server::Publications& pubs) {
+    server::InboxStreamHub inbox;
+    server::ServerRuntimeContext runtime{.capabilities = caps, .lease = lease, .pool = pool,
+                                         .publications = pubs, .inbox_hub = inbox};
+    http::Router router;
+    server::map_media_and_export_endpoints(router, runtime);
+    http::RequestPipelineConfig config;
+    config.work_threads = 1;
+    config.lease_is_current = [&] { return lease.is_current(); };
+    http::HttpServer srv(router, config);
+    srv.bind_and_start("127.0.0.1", 0, 1);
+    auto read = [port = srv.bound_port()](std::string_view path) {
+        auto client = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
+        const auto request = std::format("GET {} HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n", path, port);
+        client.write_all(std::span(reinterpret_cast<const std::uint8_t*>(request.data()), request.size()));
+        std::string reply;
+        std::array<std::uint8_t, 512> chunk{};
+        while (const auto size = client.read_some(chunk)) reply.append(reinterpret_cast<const char*>(chunk.data()), size);
+        return reply;
+    };
+    auto hold = pool.acquire(pg::DbClass::Background);
+    for (const int art : {1, 2}) {
+        const auto pub = pubs.current();
+        const auto id = pub->articles.at(pub->article_index_by_id.at(art)).published_generation;
+        const std::array p{pg::PgParam::i32(art), pg::PgParam::i64(id)};
+        auto rows = db.query("SELECT content_hash, format, length, width, height FROM public.article_publication_media "
+                             "WHERE article_id=$1 AND publication_id=$2 ORDER BY ordinal LIMIT 32", p);
+        require(rows.row_count() == (art == 1 ? 2u : 0u), "Fixture has both populated and empty lists");
+        wire::Writer w;
+        w.i32(art).i64(id).i32(static_cast<std::int32_t>(rows.row_count()));
+        for (const auto& r : rows.rows) {
+            w.fixed_bytes(r[0].as_bytes()).i32(r[1].as_i16()).i32(r[2].as_i32()).i32(r[3].as_i32()).i32(r[4].as_i32());
+        }
+        const auto expected = wire::Aeds::encode(wire::FrameType::PublicArticleMedia, w.written());
+        const auto reply = read(std::format("/api/v2/public/articles/{}/{}/media.aeds", art, id));
+        const auto split = reply.find("\r\n\r\n");
+        require(reply.starts_with("HTTP/1.1 200") && split != std::string::npos &&
+                reply.substr(0, split).find("no-store") != std::string::npos &&
+                std::string_view(reply).substr(split + 4) == std::string_view(reinterpret_cast<const char*>(expected.data()), expected.size()),
+                "Live media projection returns former SQL bytes with no-store while its sole pooled connection is pinned");
+        require(read(std::format("/api/v2/public/articles/{}/{}/media.aeds", art, id + 1)).starts_with("HTTP/1.1 404"),
+                "Media projection still rejects publication mismatch");
+    }
+    const auto stats = srv.stats();
+    require(stats.fast_path_inline_total == 4 && stats.worker_pool_total == 0,
+            "All media projection requests completed on the reactor without occupying a worker");
+    srv.stop();
+    std::cout << "  [public-media] pinned PG slot: populated/empty SQL byte parity, stale 404, 0 worker handoffs\n";
 }
 
 } // namespace
@@ -864,6 +939,8 @@ int main(int argc, char** argv) {
             pg::PgPool snapshot_pool(cfg, 1);
             snapshot_pool.prewarm(1);
             server::Publications pubs(caps, lease);
+            const bool probe_media = sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_PUBLIC_MEDIA") == "1";
+            if (probe_media) seed_public_media_projection(db);
             const std::int64_t r0 = monotonic_ns();
             auto snap1 = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
             const double cold_rebuild_ms = static_cast<double>(monotonic_ns() - r0) / 1e6;
@@ -876,6 +953,7 @@ int main(int argc, char** argv) {
             std::cout << std::format(
                 "  [6] Publications::rebuild_from_db (2K art) : cold={:6.1f} ms | warm incremental (pipelined zero-copy)={:5.1f} ms\n",
                 cold_rebuild_ms, warm_rebuild_ms);
+            if (probe_media) probe_public_media_projection(db, snapshot_pool, lease, caps, pubs);
             const auto snapshot_lease_us = snapshot_pool.p99_lease_us(pg::DbClass::PublicRead);
             require(snapshot_lease_us > 0, "Snapshot read lease must be returned");
             std::cout << std::format("  [6b] PG connection lease (two snapshot rebuilds, max)={:.2f} ms\n",

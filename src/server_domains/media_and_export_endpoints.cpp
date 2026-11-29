@@ -1227,20 +1227,18 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         if (it == snap->article_index_by_id.end() || snap->articles[it->second].published_generation != pub_id) {
             throw BusinessError(Rejection::NotFound, "Article publication not found.");
         }
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(pub_id)};
-        auto rows = conn.get().query(
-            "SELECT content_hash, format, length, width, height FROM public.article_publication_media "
-            "WHERE article_id = $1 AND publication_id = $2 ORDER BY ordinal ASC LIMIT 32", p);
-        wire::Writer w;
-        w.i32(art_id).i64(pub_id).i32(static_cast<std::int32_t>(rows.row_count()));
-        for (const auto& r : rows.rows) {
-            w.fixed_bytes(r[0].as_bytes()).i32(r[1].as_i16()).i32(r[2].as_i32()).i32(r[3].as_i32()).i32(r[4].as_i32());
+        runtime.publications.require_same(snap);
+        http::Response resp;
+        if (auto frame = snap->public_article_media_frames.find(art_id); frame != snap->public_article_media_frames.end()) {
+            resp = http::Response::aeds_shared(snap, frame->second);
+        } else {
+            wire::Writer w;
+            w.i32(art_id).i64(pub_id).i32(0);
+            resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PublicArticleMedia, w.written()));
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PublicArticleMedia, w.written()));
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query});
+    }, {RatePolicy::Query, false, false, true});
 
     // =========================================================================
     // 3. Async Document Exports (4 routes: Create, Cancel, Download, TaskList)
