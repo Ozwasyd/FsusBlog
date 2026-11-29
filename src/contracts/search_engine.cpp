@@ -1214,6 +1214,9 @@ struct PublicSearchEngine::Impl {
     std::unordered_map<std::uint32_t, std::uint32_t> global_df; // term_hash -> live global df across all segments
 
     // Local FSPK v4 Corpus (shared zero-copy buffers) + FSPT v4 Delta Patch from previous generation
+    // Unfinalized SHA-256 states for the ordered concatenation through each
+    // local page. These belong to this immutable generation.
+    std::vector<crypto::Sha256> local_prefix_sha;
     std::vector<SharedPageRecord> local_pages;
     std::string local_etag;
     std::string prev_local_etag;
@@ -1521,11 +1524,31 @@ void PublicSearchEngine::build_incremental(
         // Local FSPK corpus (shares std::shared_ptr buffers with wide — ZERO deep copy!)
         if (build_local_corpus && built_pages.size() <= wire::limits::SearchCorpusMaxPages &&
             static_cast<std::uint64_t>(running_offset) <= wire::limits::SearchCorpusTotalBytes) {
-            crypto::Sha256 all_sha;
-            for (const auto& pg : built_pages) {
-                if (pg.ram_bytes) all_sha.update(*pg.ram_bytes);
+            auto& prefix = next->local_prefix_sha;
+            prefix.reserve(built_pages.size());
+            std::size_t reused_prefix = 0;
+            if (prev_impl) {
+                const std::size_t common = std::min(built_pages.size(), prev_impl->local_prefix_sha.size());
+                while (reused_prefix < common && built_pages[reused_prefix].ram_bytes &&
+                       built_pages[reused_prefix].ram_bytes == prev_impl->local_pages[reused_prefix].ram_bytes) {
+                    ++reused_prefix;
+                }
+                prefix.insert(prefix.end(), prev_impl->local_prefix_sha.begin(),
+                              prev_impl->local_prefix_sha.begin() + reused_prefix);
             }
-            next->local_etag = std::format("\"{}\"", to_lower_hex(all_sha.finalize()));
+
+            if (prev_impl && reused_prefix == built_pages.size() && reused_prefix == prev_impl->local_pages.size()) {
+                next->local_etag = prev_impl->local_etag;
+            } else {
+                crypto::Sha256 all_sha;
+                if (!prefix.empty()) all_sha = prefix.back();
+                for (std::size_t p = reused_prefix; p < built_pages.size(); ++p) {
+                    const auto& bytes = built_pages[p].ram_bytes;
+                    if (bytes) all_sha.update(*bytes);
+                    prefix.push_back(all_sha);
+                }
+                next->local_etag = std::format("\"{}\"", to_lower_hex(all_sha.finalize()));
+            }
             next->local_pages = built_pages; // copies only shared_ptr handles!
 
             // Compute FSPT v4 binary delta patch against previous generation's local page 0 (V3 header)

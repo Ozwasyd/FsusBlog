@@ -1505,6 +1505,41 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         }
     }
 
+    {
+        // Warm reuse after no edit, a tail edit, a front edit and tail
+        // removal must still hash the exact ordered raw page concatenation.
+        std::vector<contracts::PublishedArticleRecord> corpus(docs.begin(), docs.end());
+        contracts::PublicSearchEngine previous;
+        previous.build_incremental(1, corpus, nullptr, true, false, 1, 1);
+        auto check_etag = [&](std::int64_t gen) {
+            contracts::PublicSearchEngine warm, cold;
+            warm.build_incremental(gen, corpus, &previous, true, false, 1, 1);
+            cold.build_incremental(gen, corpus, nullptr, true, false, 1, 1);
+            std::vector<std::uint8_t> raw_corpus;
+            for (std::size_t p = 0; p < cold.local_fspk_page_count(); ++p) {
+                const auto bytes = cold.local_fspk_page(p);
+                check(std::ranges::equal(bytes, warm.local_fspk_page(p)),
+                      "Warm and cold builds emit the same raw page bytes");
+                raw_corpus.insert(raw_corpus.end(), bytes.begin(), bytes.end());
+            }
+            const auto expected = std::format("\"{}\"", to_lower_hex(crypto::Sha256::hash(raw_corpus)));
+            check(warm.local_fspk_page_count() == cold.local_fspk_page_count() &&
+                  warm.local_fspk_etag() == expected && cold.local_fspk_etag() == expected,
+                  "Whole-corpus ETag is SHA-256 of the ordered raw page bytes");
+            previous = std::move(warm);
+        };
+        check_etag(2);
+        ++corpus.back().revision;
+        check_etag(3);
+        ++corpus.front().revision;
+        check_etag(4);
+        corpus.resize(1200);
+        check_etag(5);
+        corpus.clear();
+        check_etag(6);
+        check_etag(7);
+    }
+
     // Every indexed input invalidates independently, even when revision is
     // unchanged. Same-length body edits must compare contents, not size.
     std::array fields{docs[0], docs[1]};

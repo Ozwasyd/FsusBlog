@@ -496,3 +496,19 @@ rebuild median at 260.1 to 211.6 ms with local corpus only, and 256.2 to
 219.5 ms with local plus wide corpus. Warm rebuild work outside the
 database lease and fixture peak RSS were comparable to baseline. These
 are local rebuild measurements, not production request latencies.
+
+### Reuse of the ordered local-corpus ETag prefix
+
+The local corpus ETag still hashes the concatenation of all raw pages,
+in order. Each immutable generation stores its bounded, unfinalized
+SHA-256 state after each page. Rebuilds reuse only a contiguous prefix
+whose pages share the identical immutable byte buffers at the same
+positions, and hash the remaining suffix. Exact equality of every page
+also permits reuse of the final ETag.
+
+In two interleaved runs each of the 10,000-article PostgreSQL 18 fixture
+on the MacBook, warm median rebuild time fell from 74.1 to 66.8 ms
+without edits and from 75.6 to 69.8 ms with one edit. Outside the database
+lease, the corresponding medians were 20.5 to 14.0 ms and 23.2 to 16.2 ms.
+Cold medians and fixture peak RSS stayed roughly flat. These are local
+snapshot timings, not production request latencies.
