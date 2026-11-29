@@ -567,7 +567,7 @@ or re-enabling local artifacts use the normal build path as needed.
 
 In a separate interleaved MacBook A/B test using the same 8,000 articles
 and 63,790,608-byte corpus with local artifacts disabled, the pooled
-median of ten unchanged rebuilds per version fell from 114.0 to 9.8 ms.
+median of ten unchanged rebuilds per version fell from 114.9 to 9.8 ms.
 Both versions reused the spool file; the new path also avoided shard
 encoding, compression and hashing. This measures the native search
 rebuild, not overall publishing or online latency.
