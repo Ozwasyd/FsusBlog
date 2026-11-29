@@ -661,6 +661,30 @@ private:
     std::array<std::atomic<std::size_t>, 4> slot_waiters_{};
 };
 
+// Bounded, single-threaded readiness driver for already-acquired leases.
+// Row/done callbacks must be short and may not block or stop the scheduler.
+// Stop and drain this driver before destroying the source pool.
+class PgQueryScheduler {
+public:
+    using Clock = std::chrono::steady_clock;
+    using Row = std::function<void(const PgRowView&)>;
+    using Done = std::function<void(std::exception_ptr)>;
+
+    explicit PgQueryScheduler(std::size_t capacity = 64);
+    ~PgQueryScheduler();
+    PgQueryScheduler(const PgQueryScheduler&) = delete;
+    PgQueryScheduler& operator=(const PgQueryScheduler&) = delete;
+    // A rejected submission returns the lease and does not call done.
+    // A successful one returns/discards its lease before calling done once.
+    [[nodiscard]] bool submit(PgPool::Lease lease, std::string_view sql, std::span<const PgParam> params,
+                              Clock::time_point deadline, std::stop_token cancel, Row row, Done done);
+    void stop() noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 namespace locks {
 inline constexpr std::int64_t Ownership = 0x46535553'424C4F47LL;
 inline constexpr std::int32_t HandoffClass = 0x46535553;

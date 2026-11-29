@@ -151,6 +151,70 @@ void probe_stepped_query(const pg::PgConnectionConfig& cfg) {
                  " callback recovery, deadline and cancel passed\n";
 }
 
+void probe_query_scheduler(const pg::PgConnectionConfig& cfg) {
+    using namespace std::chrono_literals;
+    using Class = pg::DbClass;
+    using Clock = pg::PgQueryScheduler::Clock;
+    pg::PgPool pool(cfg, 3);
+    pool.prewarm(3);
+    pg::PgConnection blocker(cfg);
+    (void)blocker.scalar("SELECT pg_advisory_lock(881943)");
+    pg::PgQueryScheduler scheduler(2);
+    constexpr std::string_view locked = "SELECT 7::int4 FROM pg_advisory_xact_lock(881943)";
+    const auto deadline = [] { return Clock::now() + 5s; };
+    std::promise<std::exception_ptr> slow, cancelled, fast, expired, stopped;
+    auto slow_result = slow.get_future();
+    auto cancelled_result = cancelled.get_future();
+    auto fast_result = fast.get_future();
+    auto expired_result = expired.get_future();
+    auto stopped_result = stopped.get_future();
+    std::stop_source cancel;
+    auto record = [](auto& promise) {
+        return [&promise](std::exception_ptr error) { promise.set_value(std::move(error)); };
+    };
+    auto await = [](auto& future) {
+        require(future.wait_for(4s) == std::future_status::ready, "Scheduled query completes within the fixture deadline");
+        return future.get();
+    };
+    int slow_value = 0;
+    require(scheduler.submit(pool.acquire(Class::PublicRead), locked, {}, deadline(), {},
+                [&](const pg::PgRowView& row) { slow_value = row.as_i32(0); }, record(slow)) &&
+            scheduler.submit(pool.acquire(Class::PublicRead), locked, {}, deadline(), cancel.get_token(), {}, record(cancelled)),
+            "Two locked queries occupy scheduler capacity");
+    require(!scheduler.submit(pool.acquire(Class::PublicRead), "SELECT 1", {}, deadline(), {}, {},
+                [](auto) { require(false, "Rejected scheduler submission has no completion"); }),
+            "Scheduler keeps its total queue and active count bounded");
+    cancel.request_stop();
+    require(static_cast<bool>(await(cancelled_result)), "Cancellation wakes the readiness driver");
+
+    const std::array large{pg::PgParam::text(std::string(150 * 1024, 'q'))};
+    std::size_t size = 0;
+    require(scheduler.submit(pool.acquire(Class::PublicRead), "SELECT $1::text", large, deadline(), {},
+                [&](const pg::PgRowView& row) { size = row.as_str_view(0).size(); }, record(fast)),
+            "Register independent query on the same driver");
+    require(!await(fast_result) && size == 150 * 1024 && slow_result.wait_for(0s) == std::future_status::timeout,
+            "Driver completes an independent large query while the first SQL is locked");
+
+    require(scheduler.submit(pool.acquire(Class::PublicRead), locked, {}, Clock::now() + 100ms, {}, {}, record(expired)),
+            "Register query with a short deadline");
+    require(static_cast<bool>(await(expired_result)), "Deadline expires even with no socket readability");
+
+    (void)blocker.scalar("SELECT pg_advisory_unlock(881943)");
+    require(!await(slow_result) && slow_value == 7, "Original SQL resumes on the same driver");
+    (void)blocker.scalar("SELECT pg_advisory_lock(881943)");
+    require(scheduler.submit(pool.acquire(Class::PublicRead), locked, {}, deadline(), {}, {}, record(stopped)),
+            "Register query before scheduler shutdown");
+    scheduler.stop();
+    require(static_cast<bool>(await(stopped_result)), "Shutdown completes all outstanding jobs");
+    (void)blocker.scalar("SELECT pg_advisory_unlock(881943)");
+    auto a = pool.try_acquire_available(Class::PublicRead);
+    auto b = pool.try_acquire_available(Class::PublicRead);
+    auto c = pool.try_acquire_available(Class::PublicRead);
+    require(a && b && c && a->get().is_healthy() && b->get().is_healthy() && c->get().is_healthy(),
+            "Driver releases capacity and never recycles an unsynchronized connection");
+    std::cout << "  [query-scheduler] one reactor advanced locked and independent SQL; capacity, deadline, cancellation and shutdown passed\n";
+}
+
 void probe_pipeline_duplex(pg::PgConnectionConfig cfg) {
     cfg.command_timeout_ms = 4'000;
     pg::PgConnection db(cfg);
@@ -579,6 +643,7 @@ int main(int argc, char** argv) {
         const std::string conn_str = argv[1];
         auto cfg = pg::PgConnectionConfig::parse(conn_str);
         pg::PgConnection db(cfg);
+        if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_QUERY_SCHEDULER") == "1") probe_query_scheduler(cfg);
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_STEPPED_QUERY") == "1") probe_stepped_query(cfg);
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_PIPELINE_DUPLEX") == "1") probe_pipeline_duplex(cfg);
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_POOL_WAIT") == "1") {

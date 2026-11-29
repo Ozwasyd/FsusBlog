@@ -272,3 +272,23 @@ The probe holds one SQL statement behind a transaction lock, completes a
 separate 150 KiB query on the same driving thread before releasing it,
 then resumes the first query. It checks overlap rejection, callback
 recovery, deadline and cancellation as well.
+
+### Shared SQL readiness driver
+
+A bounded scheduler can now take ownership of already-acquired leases
+and drive their stepped queries on one readiness thread. It handles
+socket interest, bounded work slices, query deadlines and stop-token
+wakes. It returns a synchronized lease before signaling completion,
+and discards a cancelled, timed-out or unsynchronized connection.
+Callers must drain it before destroying the source pool and must keep
+row and completion callbacks short. The scheduler is not yet installed
+in any production HTTP route.
+
+```sh
+FSUSBLOG_PGBENCH_PROBE_QUERY_SCHEDULER=1 python3 tools/bench_pg18.py --tcp
+```
+
+The fixture asserts the scheduler capacity bound, completes an
+independent 150 KiB query while another remains locked in PostgreSQL,
+and verifies cancellation, expiry without readability, shutdown and
+full pool-capacity recovery.
