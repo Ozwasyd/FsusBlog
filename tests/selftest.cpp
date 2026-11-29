@@ -313,6 +313,18 @@ void test_low_level_primitives_and_crypto() {
             check(zip::crc32(bytes, 0) == ref_crc32(bytes, 0), "CRC32 large stripe with residual parity");
         }
     }
+    std::vector<std::uint8_t> adler_max(65536 + 16, 0xffu);
+    for (std::size_t offset = 0; offset < 16; ++offset) {
+        const auto random_bytes = std::span<const std::uint8_t>(big).subspan(offset);
+        const auto max_bytes = std::span<const std::uint8_t>(adler_max).subspan(offset);
+        for (const std::size_t size : {63, 64, 65, 127, 128, 129, 4079, 4080, 4081, 5551, 5552, 5553, 8179}) {
+            check(zip::adler32(random_bytes.first(size)) == ref_adler32(random_bytes.first(size)) &&
+                  zip::adler32(max_bytes.first(size)) == ref_adler32(max_bytes.first(size)),
+                  "Adler32 vector batches preserve unaligned tails and worst-case sums");
+        }
+        check(zip::adler32(max_bytes.first(65536)) == ref_adler32(max_bytes.first(65536)),
+              "Adler32 long all-255 input stays exact across many vector batches");
+    }
     std::uint32_t c_full = zip::crc32(big);
     std::uint32_t c_part = zip::crc32(std::span<const std::uint8_t>(big.data(), 1003));
     c_part = zip::crc32(std::span<const std::uint8_t>(big.data() + 1003, big.size() - 1003), c_part);

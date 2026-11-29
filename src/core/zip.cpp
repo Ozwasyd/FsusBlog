@@ -578,6 +578,37 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
     std::size_t rem = data.size();
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
+#if defined(__aarch64__)
+    // Keep column totals and inter-block sums in vectors; only reduce after a full batch.
+    if (rem >= 128) {
+        const uint16x8_t w_lo{16, 15, 14, 13, 12, 11, 10, 9};
+        const uint16x8_t w_hi{8, 7, 6, 5, 4, 3, 2, 1};
+        while (rem >= 16) {
+            const std::size_t blocks = std::min<std::size_t>(rem >> 4, 255);
+            uint32x4_t prev = vdupq_n_u32(0);
+            uint32x4_t run = vdupq_n_u32(0);
+            uint16x8_t col_lo = vdupq_n_u16(0);
+            uint16x8_t col_hi = vdupq_n_u16(0);
+            for (std::size_t b = 0; b < blocks; ++b, p += 16) {
+                const uint8x16_t v = vld1q_u8(p);
+                prev = vaddq_u32(prev, run);
+                run = vpadalq_u16(run, vpaddlq_u8(v));
+                col_lo = vaddw_u8(col_lo, vget_low_u8(v));
+                col_hi = vaddw_high_u8(col_hi, v);
+            }
+            auto weights = vmull_u16(vget_low_u16(col_lo), vget_low_u16(w_lo));
+            weights = vmlal_high_u16(weights, col_lo, w_lo);
+            weights = vmlal_u16(weights, vget_low_u16(col_hi), vget_low_u16(w_hi));
+            weights = vmlal_high_u16(weights, col_hi, w_hi);
+            const std::uint64_t s2_wide = static_cast<std::uint64_t>(s2)
+                + 16ULL * (static_cast<std::uint64_t>(blocks) * s1 + vaddvq_u32(prev))
+                + vaddvq_u32(weights);
+            s1 = static_cast<std::uint32_t>((static_cast<std::uint64_t>(s1) + vaddvq_u32(run)) % Mod);
+            s2 = static_cast<std::uint32_t>(s2_wide % Mod);
+            rem -= blocks << 4;
+        }
+    }
+#endif
     static constexpr std::uint8_t kWeights[16] = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
     const uint8x16_t vw = vld1q_u8(kWeights);
     const uint8x8_t vw_lo = vget_low_u8(vw);
@@ -605,6 +636,49 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
         rem -= blocks << 4;
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+#if defined(__SSSE3__)
+    // PMADDUBSW's largest pair is 255 * (16 + 15), well below signed 16-bit saturation.
+    if (rem >= 16) {
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i weights = _mm_setr_epi8(16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+        const __m128i ones = _mm_set1_epi16(1);
+        if (rem == 16) {
+            // One vector cannot reach the modulus, even for sixteen bytes of 0xFF.
+            const auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+            const auto sad = _mm_sad_epu8(v, zero);
+            const auto sum = _mm_cvtsi128_si32(_mm_add_epi64(sad, _mm_srli_si128(sad, 8)));
+            const auto weighted = _mm_madd_epi16(_mm_maddubs_epi16(v, weights), ones);
+            const auto half = _mm_add_epi32(weighted, _mm_srli_si128(weighted, 8));
+            const auto wsum = _mm_cvtsi128_si32(_mm_add_epi32(half, _mm_srli_si128(half, 4)));
+            return (static_cast<std::uint32_t>(16 + wsum) << 16) | static_cast<std::uint32_t>(1 + sum);
+        }
+        while (rem >= 16) {
+            const std::size_t blocks = std::min<std::size_t>(rem >> 4, 347);
+            __m128i run = zero;
+            __m128i prev = zero;
+            __m128i v_wsum = _mm_setzero_si128();
+            for (std::size_t b = 0; b < blocks; ++b, p += 16) {
+                prev = _mm_add_epi64(prev, run);
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+                run = _mm_add_epi64(run, _mm_sad_epu8(v, zero));
+                v_wsum = _mm_add_epi32(v_wsum, _mm_madd_epi16(_mm_maddubs_epi16(v, weights), ones));
+            }
+            const auto sum_lanes = [](__m128i v) {
+                return static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm_add_epi64(v, _mm_srli_si128(v, 8))));
+            };
+            const auto s1_run = sum_lanes(run);
+            const auto sum_prev_s1 = sum_lanes(prev);
+            __m128i h1 = _mm_add_epi32(v_wsum, _mm_srli_si128(v_wsum, 8));
+            __m128i h2 = _mm_add_epi32(h1, _mm_srli_si128(h1, 4));
+            std::uint32_t wsum = static_cast<std::uint32_t>(_mm_cvtsi128_si32(h2));
+            std::uint64_t s2_wide = static_cast<std::uint64_t>(s2)
+                + 16ULL * (static_cast<std::uint64_t>(blocks) * s1 + sum_prev_s1) + wsum;
+            s1 = static_cast<std::uint32_t>((static_cast<std::uint64_t>(s1) + s1_run) % Mod);
+            s2 = static_cast<std::uint32_t>(s2_wide % Mod);
+            rem -= blocks << 4;
+        }
+    }
+#else
     const __m128i zero = _mm_setzero_si128();
     const __m128i w_lo = _mm_setr_epi16(16, 15, 14, 13, 12, 11, 10, 9);
     const __m128i w_hi = _mm_setr_epi16(8, 7, 6, 5, 4, 3, 2, 1);
@@ -633,6 +707,7 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
         s2 = static_cast<std::uint32_t>(s2_wide % Mod);
         rem -= blocks << 4;
     }
+#endif
 #endif
     while (rem > 0) {
         std::size_t chunk = std::min<std::size_t>(rem, 5552);
