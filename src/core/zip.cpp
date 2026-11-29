@@ -429,9 +429,39 @@ inline void emit_fixed_lit(BitWriter& bw, std::uint16_t sym) {
     bw.write_bits(FixedLitCodes[sym], FixedLitLens[sym]);
 }
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+// Distances 1–256 need at most 11 bits: keep the encoded word and its width together.
+consteval std::array<std::uint16_t, 256> build_near_distances() noexcept {
+    std::array<std::uint16_t, 256> packed{};
+    const auto codes = build_dist_code_lut();
+    for (unsigned i = 0; i < packed.size(); ++i) {
+        const auto code = codes[i];
+        packed[i] = FixedDistRev5[code] | ((i + 1 - DistBase[code]) << 5) | ((5u + DistExtra[code]) << 11);
+    }
+    return packed;
+}
+inline constexpr auto NearDistance = build_near_distances();
+#endif
+
 // A Fixed-Huffman length/distance pair needs at most 31 bits, so append it in one write.
 inline void emit_fixed_match(BitWriter& bw, int length, int distance) {
     const auto token = PackedLength[static_cast<std::size_t>(length)];
+#if defined(__aarch64__) || defined(_M_ARM64)
+    std::uint64_t dword;
+    int width;
+    if (distance <= 256) {
+        const auto near_token = NearDistance[static_cast<std::size_t>(distance - 1)];
+        dword = near_token & 0x7ffu;
+        width = near_token >> 11;
+    } else {
+        const auto d = static_cast<std::size_t>(distance - 1);
+        const auto dcode = DistCodeLut[256 + (d >> 7)];
+        dword = FixedDistRev5[dcode] | (static_cast<std::uint64_t>(distance - DistBase[dcode]) << 5);
+        width = 5 + DistExtra[dcode];
+    }
+    const int prefix_bits = static_cast<int>(token >> 16);
+    bw.write_bits((token & 0xffffu) | (dword << prefix_bits), prefix_bits + width);
+#else
     const std::size_t dcode = (distance <= 256)
         ? DistCodeLut[static_cast<std::size_t>(distance - 1)]
         : DistCodeLut[static_cast<std::size_t>(256 + ((distance - 1) >> 7))];
@@ -440,6 +470,7 @@ inline void emit_fixed_match(BitWriter& bw, int length, int distance) {
                                 (static_cast<std::uint64_t>(distance - DistBase[dcode]) << 5);
     const int prefix_bits = static_cast<int>(token >> 16);
     bw.write_bits((token & 0xffffu) | (dword << prefix_bits), prefix_bits + 5 + dex);
+#endif
 }
 
 } // namespace
