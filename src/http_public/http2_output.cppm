@@ -1,0 +1,45 @@
+export module fsus.http2.output;
+
+import std;
+import fsus.http;
+import fsus.http2.connection;
+import fsus.http2.frames;
+import fsus.sys;
+
+export namespace fsus::http2 {
+
+enum class WriteResult { Empty, Progress, Blocked, Failed };
+
+class OutputQueue {
+public:
+    using Write = std::function<std::ptrdiff_t(std::span<const sys::IoSpan>, bool&)>;
+    static constexpr std::size_t FrameCap = 128;
+    static constexpr std::size_t WireCap = 512 * 1024;
+    static constexpr std::size_t OwnerCap = 2 * Connection::BufferedBodyCap;
+
+    // A reactor checks these before accepting a complete input frame or
+    // running a full Connection::pump sweep. Pressure pauses production.
+    [[nodiscard]] bool can_accept() const noexcept;
+    [[nodiscard]] bool can_pump() const noexcept;
+
+    [[nodiscard]] bool push(std::span<const std::uint8_t> header,
+                            std::span<const std::uint8_t> payload, const Connection::Owner& owner);
+    [[nodiscard]] WriteResult flush(const Write& writer);
+    [[nodiscard]] bool empty() const noexcept { return frames_.empty(); }
+
+private:
+    struct Frame {
+        std::array<std::uint8_t, FrameHeaderSize> header{};
+        std::vector<std::uint8_t> copied;
+        std::span<const std::uint8_t> data;
+        Connection::Owner owner;
+        std::size_t sent = 0;
+    };
+    struct Charge { std::size_t frames = 0, bytes = 0; };
+    std::deque<Frame> frames_;
+    std::unordered_map<const http::Response*, Charge> owners_;
+    std::size_t wire_ = 0;
+    std::size_t owned_ = 0;
+};
+
+} // namespace fsus::http2

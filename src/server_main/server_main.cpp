@@ -5,6 +5,7 @@ import fsus.crypto;
 import fsus.aeds;
 import fsus.pg;
 import fsus.http;
+import fsus.http2.listener;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -165,6 +166,16 @@ int main(int argc, char** argv) {
         http::HttpServer http_server(router, std::move(pipe_cfg));
         http_server.bind_and_start(bind_host, bind_port, 0);
 
+        std::unique_ptr<http2::LoopbackListener> h2;
+        if (auto env = sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PORT")) {
+            unsigned port = 0;
+            const auto [end, error] = std::from_chars(env->data(), env->data() + env->size(), port);
+            if (error != std::errc{} || end != env->data() + env->size() || port > 65535) {
+                throw std::runtime_error("Invalid FSUSBLOG_H2_LOOPBACK_PORT.");
+            }
+            h2 = std::make_unique<http2::LoopbackListener>(http_server, static_cast<std::uint16_t>(port));
+        }
+
         auto snap = publications.current();
         std::cout << std::format(
             "[fsusblog-server] Listening on {}:{} (generation={}, articles={}, tables={})\n",
@@ -173,12 +184,16 @@ int main(int argc, char** argv) {
             snap ? snap->generation : 0,
             snap ? snap->articles.size() : 0,
             schema_report.table_count);
+        if (h2) {
+            std::cout << std::format("[fsusblog-server] Experimental h2c listening on 127.0.0.1:{}\n", h2->port());
+        }
         std::cout.flush();
 
         std::atomic<bool> stop_flag{false};
         sys::install_termination_handlers(&stop_flag);
         http_server.run_until_stopped(stop_flag);
 
+        if (h2) h2->stop();
         workers.stop();
         http_server.stop();
         lease.stop();

@@ -24,14 +24,17 @@ std::uint32_t read32(std::span<const std::uint8_t> p) noexcept {
            (std::uint32_t{p[2]} << 8) | p[3];
 }
 bool emit(const Connection::Sink& sink, std::uint8_t type, std::uint8_t flags, std::uint32_t stream,
-          std::span<const std::uint8_t> payload = {}) {
+          std::span<const std::uint8_t> payload = {}, const Connection::Owner& owner = {}) {
     std::array<std::uint8_t, FrameHeaderSize> header{};
     return payload.size() <= MaxFramePayload &&
            write_frame_header(header, static_cast<std::uint32_t>(payload.size()), type, flags, stream) &&
-           sink(header, payload);
+           sink(header, payload, owner);
 }
 std::span<const std::uint8_t> body(const http::Response& response) noexcept {
     return response.shared_body.empty() ? std::span<const std::uint8_t>(response.owned_body) : response.shared_body;
+}
+std::size_t response_cost(const http::Response& response) noexcept {
+    return std::max(body(response).size(), response.owned_body.capacity());
 }
 bool equals_lower(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
@@ -61,7 +64,7 @@ Connection::Stream* Connection::find(std::uint32_t id) noexcept {
 
 void Connection::release(Stream& stream) noexcept {
     buffered_ -= stream.request.body.size();
-    if (stream.replied) pending_output_ -= body(stream.response).size() - stream.sent;
+    if (stream.response) owned_response_bytes_ -= response_cost(*stream.response);
     // Release allocations rather than retaining up to a body cap per idle slot.
     stream = {};
 }
@@ -75,6 +78,10 @@ bool Connection::connection_error(const Sink& sink, std::uint32_t code) {
     (void)emit(sink, Goaway, 0, 0, payload);
     stopped_ = true;
     return false;
+}
+
+void Connection::reject_frame_size(const Sink& sink) {
+    (void)connection_error(sink, FrameSize);
 }
 
 bool Connection::stream_error(const Sink& sink, std::uint32_t id, std::uint32_t code) {
@@ -99,7 +106,7 @@ bool Connection::finish(Stream& stream, const Sink& sink, const Dispatch& dispat
     const auto size = body(response).size();
     const bool no_content = response.status == 204 || response.status == 304;
     const bool end = no_content || stream.request.method == http::Method::Head || size == 0;
-    if (!end && size > BufferedBodyCap - pending_output_) return stream_error(sink, stream.id, Calm);
+    if (!end && response_cost(response) > BufferedBodyCap - owned_response_bytes_) return stream_error(sink, stream.id, Calm);
 
     hpack::ResponseEncoder encoder(encoded_);
     if (!encoder.begin(response.status)) return stream_error(sink, stream.id, Internal);
@@ -131,10 +138,10 @@ bool Connection::finish(Stream& stream, const Sink& sink, const Dispatch& dispat
     if (end) {
         release(stream);
     } else {
-        pending_output_ += size;
+        owned_response_bytes_ += response_cost(response);
         buffered_ -= stream.request.body.size();
         stream.request = {};
-        stream.response = std::move(response);
+        stream.response = std::make_shared<http::Response>(std::move(response));
         stream.replied = true;
     }
     return true;
@@ -246,16 +253,15 @@ std::optional<std::size_t> Connection::pump(const Sink& sink) {
         auto& stream = streams_[cursor_];
         cursor_ = (cursor_ + 1) % StreamCap;
         if (!stream.replied || stream.send_credit <= 0) continue;
-        const auto remaining = body(stream.response).subspan(stream.sent);
-        const auto cap = ingress_.peer_settings().max_frame_payload;
+        const auto remaining = body(*stream.response).subspan(stream.sent);
+        constexpr auto cap = DefaultMaxFramePayload;
         const auto n = std::min({remaining.size(), static_cast<std::size_t>(cap),
                                  static_cast<std::size_t>(send_credit_), static_cast<std::size_t>(stream.send_credit)});
         const bool last = n == remaining.size();
-        if (!emit(sink, Data, last ? End : 0, stream.id, remaining.first(n))) return std::nullopt;
+        if (!emit(sink, Data, last ? End : 0, stream.id, remaining.first(n), stream.response)) return std::nullopt;
         stream.sent += n;
         send_credit_ -= static_cast<std::int64_t>(n);
         stream.send_credit -= static_cast<std::int64_t>(n);
-        pending_output_ -= n;
         advanced += n;
         if (last) release(stream);
     }

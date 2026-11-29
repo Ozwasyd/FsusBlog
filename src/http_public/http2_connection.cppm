@@ -9,15 +9,18 @@ import fsus.http2.ingress;
 export namespace fsus::http2 {
 
 // Experimental cleartext connection driver. No socket or worker policy is
-// selected here. The sink consumes both spans synchronously in wire order.
+// selected here. A sink must copy the header and any unowned payload before
+// returning, or consume them synchronously. DATA may retain its response owner.
 class Connection {
 public:
-    using Sink = std::function<bool(std::span<const std::uint8_t>, std::span<const std::uint8_t>)>;
+    using Owner = std::shared_ptr<const http::Response>;
+    using Sink = std::function<bool(std::span<const std::uint8_t>, std::span<const std::uint8_t>, const Owner&)>;
     using Dispatch = std::function<http::Response(http::Request&)>;
     static constexpr std::size_t StreamCap = 16;
     static constexpr std::size_t BufferedBodyCap = 4 * 1024 * 1024;
 
     [[nodiscard]] bool begin(const Sink& sink);
+    void reject_frame_size(const Sink& sink);
     [[nodiscard]] bool accept(const FrameView& frame, const Sink& sink, const Dispatch& dispatch);
     // One fair sweep. Return nullopt on a sink failure; zero means blocked/idle.
     [[nodiscard]] std::optional<std::size_t> pump(const Sink& sink);
@@ -26,7 +29,7 @@ private:
     struct Stream {
         http::Request request;
         std::optional<std::size_t> length;
-        http::Response response;
+        Owner response;
         std::int64_t send_credit = 65'535;
         std::size_t sent = 0;
         std::uint32_t id = 0;
@@ -41,7 +44,7 @@ private:
     std::uint32_t initial_credit_ = 65'535;
     std::int64_t send_credit_ = 65'535;
     std::size_t buffered_ = 0;
-    std::size_t pending_output_ = 0;
+    std::size_t owned_response_bytes_ = 0;
     std::size_t cursor_ = 0;
     bool begun_ = false;
     bool stopped_ = false;

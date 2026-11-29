@@ -461,6 +461,12 @@ def main() -> int:
         checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
         http_port = free_tcp_port()
+        h2_port = None
+        if os.environ.get("FSUSBLOG_E2E_H2") == "1":
+            h2_port = free_tcp_port()
+            while h2_port == http_port:
+                h2_port = free_tcp_port()
+            env["FSUSBLOG_H2_LOOPBACK_PORT"] = str(h2_port)
         origin = f"http://127.0.0.1:{http_port}"
         env["FSUSBLOG_PUBLIC_ORIGIN"] = origin
         env["FSUSBLOG_ADMIN_ORIGIN"] = origin
@@ -784,6 +790,19 @@ int main(void) {
         st, gz_hdrs, _, gz_det = http_req(http_port, "GET", f"/api/binary/article/{art_id}.aeds", headers={"Accept-Encoding": "gzip"})
         assert st == 200 and gz_hdrs.get("content-encoding") == "gzip" and "accept-encoding" in gz_hdrs.get("vary", "").lower()
         assert gzip.decompress(gz_det) == raw_det
+
+        if h2_port is not None:
+            output = tmpdir / "h2-body.bin"
+            for path in ("/feed/rss.xml", f"/api/binary/article/{art_id}.aeds"):
+                st, _, _, expected = http_req(http_port, "GET", path)
+                result = subprocess.run(
+                    ["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error",
+                     "--noproxy", "*", "--max-time", "5", "--output", str(output),
+                     "--write-out", "%{http_version}", f"http://127.0.0.1:{h2_port}{path}"],
+                    capture_output=True, text=True, check=True, timeout=7,
+                )
+                assert st == 200 and result.stdout == "2" and output.read_bytes() == expected, path
+            print("HTTP/2 V3 RSS and AEDS routes matched HTTP/1.1 bytes.")
 
         # 10. Search Corpus LSM Incremental Rebuild + Pre-encoded Projections
         st, corp1_hdrs, _, corp1 = http_req(http_port, "GET", "/api/v2/public/search-corpus")

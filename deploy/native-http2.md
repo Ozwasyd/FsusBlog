@@ -92,3 +92,23 @@ Before production use, the main reactor needs per-stream worker completions,
 write-ready scheduling with partial writes, receive-credit batching, bounded
 idle/shutdown handling, and support for paced files/deferred responses. The
 prototype does not support HTTP trailers, CONNECT, TLS, or HTTP/3.
+
+The experimental transport is integrated in the V3 executable as a separate,
+default-off listener. Set `FSUSBLOG_H2_LOOPBACK_PORT=5081` to enable it on
+127.0.0.1; zero requests an ephemeral port. The ordinary HTTP/1.1 bind
+configuration is unchanged. Cleartext prior knowledge is required
+(`curl --http2-prior-knowledge http://127.0.0.1:5081/feed/rss.xml`).
+
+A dedicated event loop uses nonblocking gather writes. Queue cursors survive
+short writes and EAGAIN, and borrowed DATA holds its response owner until the
+last queued reference drains. The queue is bounded by 128 frames, 512 KiB
+of queued wire bytes and 8 MiB of referenced response data (excluding shared
+snapshot internals); per-connection active response and inbound request
+budgets are separate. Read and generation interest pause when queue space
+cannot accept a complete frame batch. The test mode now drives this same
+listener; `FSUSBLOG_E2E_H2=1` additionally exercises the actual V3 executable
+with PostgreSQL and compares ordinary RSS and article AEDS against HTTP/1.1.
+
+This remains experimental: routing is shared, but the local loop dispatches
+synchronously, does not handle sendfile/deferred replies, and has not been
+through a fair production 1.1/2 benchmark. It doesn't expose HTTPS or HTTP/3.
