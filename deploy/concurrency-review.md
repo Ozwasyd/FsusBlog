@@ -540,3 +540,18 @@ took about 12.7 to 10.5 ms. A separate PostgreSQL 18 test with roughly
 took 84.5 to 80.8 ms. Ordinary warm and cold rebuilds stayed broadly
 flat. These measurements describe bulk shard invalidation, not
 online search latency.
+
+### Reuse unchanged disk-backed wide search shards
+
+When a rebuild crosses the wide search RAM budget and produces an
+identical ordered manifest digest, it shares the previous snapshot's
+unlinked spool file. The generation-specific manifest is still rebuilt.
+Changed content goes to a distinct file; readers of an older snapshot
+retain access until the last owner releases it.
+
+On the MacBook, an 8,000-article fixture with both local and wide corpora
+enabled and the default 32 MiB wide RAM cap spooled 63,790,608 bytes.
+Across two interleaved runs per version (five warm rebuilds in each
+run), the pooled median unchanged rebuild fell from 24.6 to 10.2 ms,
+and the rebuild skipped writing the ~61 MiB file. This measures the
+native search rebuild, not a PostgreSQL transaction or online request.

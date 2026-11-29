@@ -1579,6 +1579,55 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
               "Canonical posting positions preserve legacy raw, wide, gzip and patch bytes");
     }
 
+    {
+        // Tiny budget forces the production spool path without a large fixture.
+        auto corpus = std::span(docs).first(400);
+        contracts::PublicSearchEngine original, same, edited_index, ram, spilled, wide_only;
+        original.build_incremental(10, corpus, nullptr, true, true, 1, 1);
+        same.build_incremental(11, corpus, &original, true, true, 1, 1);
+        const auto start_slice = original.wide_shard_spool_slice(0);
+        const auto same_slice = same.wide_shard_spool_slice(0);
+        const auto old_bytes = original.read_wide_shard_page_bytes(0);
+        check(start_slice && same_slice && old_bytes && start_slice->fd == same_slice->fd &&
+              same_slice->offset == start_slice->offset && same_slice->length == start_slice->length &&
+              same.wide_manifest_digest() == original.wide_manifest_digest() &&
+              !std::ranges::equal(same.wide_manifest_frame(), original.wide_manifest_frame()),
+              "Unchanged bytes share a file but versioned manifest differs");
+        for (std::size_t p = 0; p < same.wide_shard_page_count(); ++p) {
+            auto src = original.read_wide_shard_page_bytes(p);
+            auto dst = same.read_wide_shard_page_bytes(p);
+            check(src && dst && src == dst, "Shared spool returns all original shard bytes");
+        }
+
+        auto changed = std::vector(corpus.begin(), corpus.end());
+        ++changed.back().revision; // Lowest ID is on the first corpus page.
+        edited_index.build_incremental(12, changed, &same, true, true, 1, 1);
+        const auto new_slice = edited_index.wide_shard_spool_slice(0);
+        const auto new_bytes = edited_index.read_wide_shard_page_bytes(0);
+        check(new_slice && new_bytes && new_slice->fd != same_slice->fd && new_bytes != old_bytes &&
+              original.read_wide_shard_page_bytes(0) == old_bytes,
+              "Changed bytes use a distinct file without disturbing old readers");
+        original = contracts::PublicSearchEngine{};
+        check(same.read_wide_shard_page_bytes(0) == old_bytes &&
+              edited_index.read_wide_shard_page_bytes(0) == new_bytes,
+              "Old file remains readable through its remaining snapshot owner");
+
+        ram.build_incremental(13, corpus, nullptr, true, true, 32 * 1024 * 1024, 1);
+        spilled.build_incremental(14, corpus, &ram, true, true, 1, 1);
+        check(!ram.wide_shard_spool_slice(0) && spilled.wide_shard_spool_slice(0) &&
+              spilled.read_wide_shard_page_bytes(0) == old_bytes,
+              "RAM to disk transition creates a compatible spool");
+        wide_only.build_incremental(15, corpus, &same, false, true, 1, 1);
+        contracts::PublicSearchEngine wide_only_next;
+        wide_only_next.build_incremental(16, corpus, &wide_only, false, true, 1, 1);
+        const auto wide_slice = wide_only.wide_shard_spool_slice(0);
+        const auto wide_next_slice = wide_only_next.wide_shard_spool_slice(0);
+        check(wide_slice && wide_next_slice && wide_slice->fd == wide_next_slice->fd &&
+              wide_only_next.local_fspk_page_count() == 0 &&
+              wide_only_next.read_wide_shard_page_bytes(0) == old_bytes,
+              "Wide-only re-encoding still preserves identical file reuse");
+    }
+
     // Every indexed input invalidates independently, even when revision is
     // unchanged. Same-length body edits must compare contents, not size.
     std::array fields{docs[0], docs[1]};

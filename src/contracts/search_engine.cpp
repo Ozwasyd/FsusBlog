@@ -1238,7 +1238,7 @@ struct PublicSearchEngine::Impl {
 
     // Wide FSPK v4 Corpus (either shared RAM buffers OR unlinked 0600 disk-spool file when > 32 MiB!)
     std::vector<SharedPageRecord> wide_pages;
-    sys::FileFd wide_spool_fd;
+    std::shared_ptr<const sys::FileFd> wide_spool_fd;
     std::vector<std::uint8_t> wide_manifest_aeds;
     std::vector<std::uint8_t> wide_manifest_gzip;
     std::string wide_manifest_digest_hex;
@@ -1665,18 +1665,21 @@ void PublicSearchEngine::build_incremental(
             next->wide_manifest_digest_hex = to_lower_hex(mdigest);
 
             if (static_cast<std::size_t>(running_offset) > wide_ram_cap_bytes && running_offset > 0) {
-                // Spool wide shards into an unlinked 0600 temp file and release RAM buffers!
-                auto spool_fd = sys::FileFd::create_unlinked_temp();
-                std::uint64_t off = 0;
-                for (auto& pg : built_pages) {
-                    if (pg.ram_bytes && !pg.ram_bytes->empty()) {
-                        spool_fd.pwrite_all(*pg.ram_bytes, off);
-                        pg.spool_offset = off;
-                        off += pg.ram_bytes->size();
+                // The digest binds the ordered page lengths, offsets and SHA-256
+                // values, not the versioned manifest's generation field.
+                if (prev_impl && prev_impl->wide_spool_fd &&
+                    prev_impl->wide_manifest_digest_hex == next->wide_manifest_digest_hex) {
+                    next->wide_spool_fd = prev_impl->wide_spool_fd;
+                } else {
+                    auto fd = sys::FileFd::create_unlinked_temp();
+                    for (const auto& pg : built_pages) {
+                        if (pg.ram_bytes && !pg.ram_bytes->empty()) {
+                            fd.pwrite_all(*pg.ram_bytes, pg.spool_offset);
+                        }
                     }
-                    pg.ram_bytes.reset(); // Release wide RAM!
+                    next->wide_spool_fd = std::make_shared<const sys::FileFd>(std::move(fd));
                 }
-                next->wide_spool_fd = std::move(spool_fd);
+                for (auto& pg : built_pages) pg.ram_bytes.reset();
                 next->stats.wide_spooled_to_disk = true;
             }
             next->wide_pages = std::move(built_pages);
@@ -2400,19 +2403,19 @@ std::optional<std::span<const std::uint8_t>> PublicSearchEngine::wide_shard_page
 }
 
 std::optional<WideSpoolSlice> PublicSearchEngine::wide_shard_spool_slice(std::size_t page_index) const noexcept {
-    if (!impl_ || page_index >= impl_->wide_pages.size() || !impl_->wide_spool_fd.valid()) return std::nullopt;
+    if (!impl_ || page_index >= impl_->wide_pages.size() || !impl_->wide_spool_fd) return std::nullopt;
     const auto& pg = impl_->wide_pages[page_index];
     if (pg.ram_bytes) return std::nullopt;
-    return WideSpoolSlice{impl_->wide_spool_fd.native(), pg.spool_offset, pg.byte_length};
+    return WideSpoolSlice{impl_->wide_spool_fd->native(), pg.spool_offset, pg.byte_length};
 }
 
 std::optional<std::vector<std::uint8_t>> PublicSearchEngine::read_wide_shard_page_bytes(std::size_t page_index) const {
     if (!impl_ || page_index >= impl_->wide_pages.size()) return std::nullopt;
     const auto& pg = impl_->wide_pages[page_index];
     if (pg.ram_bytes) return *pg.ram_bytes;
-    if (!impl_->wide_spool_fd.valid()) return std::nullopt;
+    if (!impl_->wide_spool_fd) return std::nullopt;
     std::vector<std::uint8_t> buf(pg.byte_length);
-    if (pg.byte_length > 0 && impl_->wide_spool_fd.pread_exact(buf, pg.spool_offset) != pg.byte_length) {
+    if (pg.byte_length > 0 && impl_->wide_spool_fd->pread_exact(buf, pg.spool_offset) != pg.byte_length) {
         return std::nullopt;
     }
     return buf;
