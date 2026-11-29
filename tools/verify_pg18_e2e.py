@@ -803,6 +803,14 @@ int main(void) {
                 )
                 assert st == 200 and result.stdout == "2" and output.read_bytes() == expected, path
             print("HTTP/2 V3 RSS and AEDS routes matched HTTP/1.1 bytes.")
+            if os.environ.get("FSUSBLOG_E2E_H2_BENCH") == "1":
+                subprocess.run(
+                    [sys.executable, str(REPO / "tools" / "bench_http_protocols.py"),
+                     f"http://127.0.0.1:{http_port}", f"http://127.0.0.1:{h2_port}",
+                     f"/api/binary/article/{art_id}.aeds"],
+                    check=True,
+                )
+
 
         # 10. Search Corpus LSM Incremental Rebuild + Pre-encoded Projections
         st, corp1_hdrs, _, corp1 = http_req(http_port, "GET", "/api/v2/public/search-corpus")

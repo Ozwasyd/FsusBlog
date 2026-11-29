@@ -120,3 +120,27 @@ blocked route does not prevent another curl client from completing.
 This remains experimental: the workers are not the common server worker
 lanes, sendfile/deferred replies are not supported, and no fair production
 1.1/2 benchmark has been established. It does not expose HTTPS or HTTP/3.
+
+## Paired loopback comparison
+
+Run `FSUSBLOG_E2E_H2=1 FSUSBLOG_E2E_H2_BENCH=1 python3 tools/verify_pg18_e2e.py`
+on a local build, or point `tools/bench_http_protocols.py` at the two
+127.0.0.1 listeners and a read-only path. The script verifies exact response
+bytes first, then checks version, status, response size and new TCP connection
+counts for every batch. It alternates the order within five pairs of 96
+requests and compares sequential with eight concurrent transfers.
+
+One MacBook run, same warm PostgreSQL fixture and 1,676-byte article AEDS:
+
+| Client workload | HTTP/1.1 | HTTP/2 |
+| --- | --- | --- |
+| Sequential, one TCP connection each | 3,132 req/s; p95 0.221 ms | 2,764 req/s; p95 0.248 ms |
+| Eight concurrent transfers | 4,457 req/s; p95 0.977 ms; eight TCP connections | 3,246 req/s; p95 1.151 ms; one TCP connection |
+
+Batch throughput includes the curl process; latency is the median of the
+per-batch client-side percentiles. At eight-way concurrency the throughput
+ranges overlapped (2,513–5,020 for HTTP/1.1 and 2,295–4,284 for HTTP/2).
+This compares the current implementations, not the protocols in isolation:
+the ordinary listener can serve this hot route on an I/O lane, while the
+experimental listener goes through a worker handoff. There is no WAN/TLS or
+HTTP/3 measurement. Keep HTTP/1.1 as the default for now.
