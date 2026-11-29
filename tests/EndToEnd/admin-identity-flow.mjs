@@ -497,7 +497,7 @@ async function verifyModeration(page, context, siteCookie, priorCookie, currentC
   await expectGet(context, siteBase + historyPath, 404)
   res.assertStatus(await context.request.post(adminBase + historyPath), 404)
   await approvedHistory.getByRole('status').filter({ hasText: 'Current status: Approved.' }).waitFor()
-  const entries = approvedHistory.locator('ul').getByRole('listitem')
+  const entries = approvedHistory.locator('ol').getByRole('listitem')
   assert.deepEqual(await entries.locator('strong').allTextContents(), ['Submitted', 'Approved'])
   assert((await entries.nth(1).textContent()).includes('Moderation integration fixture'))
   await isolated.withViewport(page, 375, 800, async () => {
@@ -538,7 +538,7 @@ async function verifyModeration(page, context, siteCookie, priorCookie, currentC
         await loc.exactHeading(revisionHistory, 'Saved comment revisions').waitFor()
         await revisionHistory.and(page.locator(':focus-within')).waitFor()
         const items = revisionHistory.getByRole('listitem').filter({ has: page.getByText(/^Revision \d+$/, { exact: true }) })
-        assert.deepEqual(await items.locator('strong').allTextContents(), ['Revision 2', 'Revision 1'])
+        assert.deepEqual(await items.getByText(/^Revision \d+$/, { exact: true }).allTextContents(), ['Revision 2', 'Revision 1'])
         assert.equal(await items.first().locator('p').textContent(), edited.editedBody)
         assert.equal(await items.last().locator('p').textContent(), edited.originalBody)
         await loc.exactText(items.last(), 'Content SHA-256').click()

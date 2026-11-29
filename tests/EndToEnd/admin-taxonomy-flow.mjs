@@ -98,7 +98,9 @@ export async function verifyTaxonomy({ page, context, adminOrigin, siteOrigin, a
     return adminFx.clickForResponse(page, endpoint, selectedTab ? loc.exactButton(panel, 'Refresh list') : button)
   }
 
-  const taxonomyRow = name => scrollRegion.getByRole('row').filter({ has: loc.roleWithExactName(page, 'rowheader', name) })
+  function taxonomyRow(name) {
+    return scrollRegion.getByRole('row').filter({ has: loc.roleWithExactName(page, 'rowheader', name) })
+  }
 
   async function assertRow(name, [published, drafts, scheduled, retracted, deleted, retained]) {
     const row = taxonomyRow(name)
