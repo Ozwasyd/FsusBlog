@@ -349,3 +349,20 @@ to spot this repeated CPU saving, not to certify tail latency or x64
 performance. The deterministic signing self-test uses the
 [RFC 6979 P-256 vectors](https://www.rfc-editor.org/rfc/rfc6979.html#appendix-A.2.5)
 with the server's existing low-S normalization.
+
+### Concurrent publication and transparency-chain probe
+
+For a local semantic regression check rather than a CI performance gate:
+
+```sh
+FSUSBLOG_E2E_PUBLISH_CONTENTION=1 python3 tools/verify_pg18_e2e.py
+```
+
+The isolated PostgreSQL fixture starts eight different draft publishes
+at one barrier. It verifies overlap, gap-free transparency sequences,
+entry-digest linkage, the same public head as the last entry, visibility,
+and that a stale revision and command replay don't advance that head.
+The reported wall time covers the whole burst. Receipt signing and
+head signing are separate, and the head signature is calculated while
+holding the shared row lock. A whole-request measurement alone cannot
+attribute the elapsed time to that lock.

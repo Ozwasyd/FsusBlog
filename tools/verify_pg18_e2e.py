@@ -482,6 +482,76 @@ def benchmark_mixed_arrivals(http_port: int, origin: str, article_id: int, auth:
     print("Warm publication key: secure permissions rechecked; failed publish rolled back.", flush=True)
 
 
+def probe_publish_head_contention(http_port, auth, sql):
+    import threading
+
+    def head():
+        status, _, _, payload = http_req(http_port, "GET", "/integrity/v2/log/head.json")
+        assert status == 200
+        return json.loads(payload)
+
+    before = head()
+    n = 8
+    tasks = []
+    for i in range(n):
+        title = aeds_text(f"Head contention fixture {i}")
+        body = aeds_text("# Distinct drafts\n\nParallel transparency chain test.")
+        draft = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + title + body
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, draft), auth)
+        assert st == 200, f"draft {i}: {st}"
+        article, rev = struct.unpack_from("<iq", decode_aeds(raw)[1])
+        idempotency = uuid.uuid4().bytes
+        publish = struct.pack("<iq", article, rev) + idempotency + title + body
+        tasks.append((article, encode_aeds(32771, publish)))
+        if i == 0:
+            stale = struct.pack("<iq", article, rev + 1) + idempotency + title + body
+            st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, stale), auth)
+            assert st == 409 and head() == before, f"stale revision changed log: HTTP {st}"
+
+    barrier = threading.Barrier(n, timeout=5)
+    def publish(task):
+        article, payload = task
+        barrier.wait()
+        start = time.perf_counter()
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", payload, auth)
+        end = time.perf_counter()
+        assert st == 200, f"Concurrent publish {article}: {st} {raw[:160]!r}"
+        return (start, end)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as workers:
+        sample = list(workers.map(publish, tasks))
+    assert max(s for s,e in sample) < min(e for s,e in sample), "publish requests did not overlap"
+
+    after = head()
+    assert after["seq"] == before["seq"] + n
+    rows = sql(
+        "SELECT concat_ws('|', t.seq, p.article_id, encode(t.prev_sha256,'hex'), "
+        "encode(t.receipt_sha256,'hex'), encode(t.entry_sha256,'hex')) "
+        "FROM public.article_publication_transparency t JOIN public.article_publication p "
+        "ON p.publication_id=t.publication_id "
+        f"WHERE t.seq > {int(before['seq'])} ORDER BY t.seq"
+    ).splitlines()
+    assert len(rows) == n
+    prev = before["entrySha256"]
+    actual = set()
+    for index, row in enumerate(rows, 1):
+        seq, article, old, receipt, entry = row.split("|")
+        assert int(seq) == before["seq"] + index and old == prev
+        assert entry == hashlib.sha256(b"fsusblog:transparency-entry:v2" + bytes.fromhex(old + receipt)).hexdigest()
+        actual.add(int(article))
+        prev = entry
+    assert actual == {article for article, payload in tasks} and prev == after["entrySha256"]
+
+    for article, payload in tasks:
+        st, _, _, raw = http_req(http_port, "GET", f"/api/binary/article/{article}.aeds")
+        assert st == 200 and raw, f"article {article} is not immediately visible"
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", payload, auth)
+        assert st == 200, f"command replay failed: {st}"
+    assert head() == after, "idempotent replay advanced the head"
+    durations = sorted(round((e-s)*1000,2) for s,e in sample)
+    print("Concurrent publication: " + json.dumps({"count": n,"durations_ms": durations,
+          "wall_ms": round((max(e for s,e in sample)-min(s for s,e in sample))*1000,2)}), flush=True)
+
+
 def main() -> int:
     tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="fsusv3_", dir="/tmp"))
     pgdata = tmpdir / "pg"
@@ -2014,6 +2084,9 @@ int main(void) {
             assert st == 200 and json.loads(decode_aeds(raw)[1])["updated"] is True, f"Single-slot options audit: {st}"
             assert int(export_sql("SELECT count(*) FROM public.v1_audit_log WHERE action='waf.options.update'")) == waf_audits + 1
             print("Single-slot PostgreSQL HTTP: cache warm, integrity fix, published import and options audit passed.")
+
+        if os.environ.get("FSUSBLOG_E2E_PUBLISH_CONTENTION") == "1":
+            probe_publish_head_contention(http_port, auth_hdrs, export_sql)
 
         if os.environ.get("FSUSBLOG_E2E_MIXED_ARRIVALS") == "1":
             benchmark_mixed_arrivals(http_port, origin, art_id, auth_hdrs, signing_key_path)
