@@ -344,7 +344,7 @@ async function leave() {
                 <RouterLink v-if="currentSession" class="site-header-text-action" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
                 <RouterLink v-if="authHref" class="site-header-text-action" :to="authHref">{{ authLabel }}</RouterLink>
               </div>
-              <FsusButton ref="publicMenuButton" class="public-header-menu-trigger" variant="ghost"
+              <FsusButton ref="publicMenuButton" class="public-header-menu-trigger site-header-text-action" variant="ghost"
                 :ariaLabel="t('nav.menu')" v-bind="{ 'aria-expanded': publicMenuOpen, 'aria-controls': 'public-header-menu' }"
                 @click="togglePublicMenu">{{ t('nav.menu') }}</FsusButton>
             </div>
@@ -359,10 +359,14 @@ async function leave() {
             <FsusButton variant="ghost" @click="togglePublicSearch">{{ t('nav.cancel') }}</FsusButton>
           </form>
           <nav v-if="publicMenuOpen" id="public-header-menu" class="public-header-menu" :aria-label="t('nav.primary')">
-            <RouterLink v-for="item in publicNavigation" :key="item.key" :to="item.href">{{ item.label }}</RouterLink>
-            <RouterLink v-if="authHref" class="site-header-text-action" :to="authHref">{{ authLabel }}</RouterLink>
-            <RouterLink v-if="currentAuthorSession" class="site-header-text-action" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
-            <RouterLink v-if="currentSession" class="site-header-text-action" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
+            <div class="public-menu-links">
+              <RouterLink v-for="item in publicNavigation" :key="item.key" :to="item.href">{{ item.label }}</RouterLink>
+            </div>
+            <div v-if="currentAuthorSession || currentSession || authHref" class="public-menu-links public-menu-account-links">
+              <RouterLink v-if="currentAuthorSession" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
+              <RouterLink v-if="currentSession" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
+              <RouterLink v-if="authHref" :to="authHref">{{ authLabel }}</RouterLink>
+            </div>
             <div class="public-menu-preferences"><SiteHeaderPreferences mobile :theme-mode="themeMode" @theme="useTheme" /></div>
           </nav>
         </header>
@@ -406,7 +410,3 @@ async function leave() {
   </div>
   </FsusConfigProvider>
 </template>
-
-<style scoped>
-.public-menu-preferences { padding-block: .375rem 0; }
-</style>
