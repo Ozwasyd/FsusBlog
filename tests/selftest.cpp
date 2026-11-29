@@ -431,6 +431,35 @@ void test_low_level_primitives_and_crypto() {
     std::cout << "  [PASS] Hardware Crypto (SHA-256/AES-GCM/PMULL/CRC32), SWAR UTF-8, StripedCounter, IpCidrTable, FlatAcAutomaton\n";
 }
 
+void test_public_article_timestamp_rendering() {
+    using namespace std::chrono;
+    auto utc_ms = [](sys_days day) {
+        return duration_cast<milliseconds>(day.time_since_epoch()).count();
+    };
+    const std::array<std::int64_t, 10> times{
+        utc_ms(year{0}/January/1) - 1, utc_ms(year{0}/January/1),
+        -1001, -1, 0, 1,
+        utc_ms(year{2000}/February/29) + 86'399'999,
+        utc_ms(year{2100}/March/1),
+        utc_ms(year{10000}/January/1) - 1, utc_ms(year{10000}/January/1),
+    };
+    server::PublicSnapshot snap;
+    snap.web_template_html = "<html lang=\"en\"><head><title>Fsu's Blog</title></head>"
+                             "<body><!--fsus-public-content--></body></html>";
+    for (const auto ms : times) {
+        auto& a = snap.articles.emplace_back();
+        a.id = static_cast<std::int32_t>(snap.articles.size());
+        a.title = "UTC timestamp check";
+        a.published_at_ms = ms;
+        snap.article_index_by_id[a.id] = snap.articles.size() - 1;
+        const auto artifact = snap.resolve_article_artifact(a.id, server::ArticleArtifactFormat::Html);
+        const std::string_view html{reinterpret_cast<const char*>(artifact->page_html.data()), artifact->page_html.size()};
+        const auto stamp = format_iso8601_utc(ms);
+        const auto expected = std::format("<time datetime=\"{}\">{}</time>", stamp, stamp);
+        check(html.contains(expected), "Public article timestamp preserves UTC millisecond formatting");
+    }
+}
+
 void test_markdown_inline_run_boundaries() {
     using Pair = std::pair<std::string_view, std::string_view>;
     constexpr std::array cases{
@@ -2472,6 +2501,7 @@ int main() {
     test_pg_wire_sbo_binary_arrays_and_rowview();
     test_wait_free_striped_rcu();
     test_publication_reaper_lifetimes();
+    test_public_article_timestamp_rendering();
     test_markdown_inline_run_boundaries();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();

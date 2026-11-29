@@ -80,7 +80,34 @@ struct ParsedOrigin {
 }
 
 [[nodiscard]] std::string format_rfc3339(std::int64_t unix_ms) {
-    return format_iso8601_utc(unix_ms);
+    using namespace std::chrono;
+    const sys_time<milliseconds> time{milliseconds{unix_ms}};
+    // Use the same millisecond precision as the generic formatter. Preserve its
+    // year formatting outside the four-digit range.
+    constexpr sys_days first = year{0}/January/1;
+    constexpr sys_days limit = year{10000}/January/1;
+    if (time < first || time >= limit) return format_iso8601_utc(unix_ms);
+
+    const auto day_point = floor<days>(time);
+    const year_month_day date{day_point};
+    const hh_mm_ss clock{time - day_point};
+    auto y = static_cast<unsigned>(static_cast<int>(date.year()));
+    auto ms = static_cast<unsigned>(clock.subseconds().count());
+    char result[] = "0000-00-00T00:00:00.000Z";
+    auto put2 = [&result](int i, unsigned n) {
+        result[i] = static_cast<char>('0' + n / 10);
+        result[i + 1] = static_cast<char>('0' + n % 10);
+    };
+    put2(0, y / 100);
+    put2(2, y % 100);
+    put2(5, static_cast<unsigned>(date.month()));
+    put2(8, static_cast<unsigned>(date.day()));
+    put2(11, static_cast<unsigned>(clock.hours().count()));
+    put2(14, static_cast<unsigned>(clock.minutes().count()));
+    put2(17, static_cast<unsigned>(clock.seconds().count()));
+    result[20] = static_cast<char>('0' + ms / 100);
+    put2(21, ms % 100);
+    return std::string(result, sizeof(result) - 1);
 }
 
 [[nodiscard]] std::string format_rfc2822(std::int64_t unix_ms) {
@@ -297,11 +324,12 @@ struct ParsedOrigin {
 
     if (!format || *format == ArticleArtifactFormat::Html) {
         std::string body_html = a.body_html.empty() ? markdown::render_safe_html(a.body_markdown) : a.body_html;
+        const auto published_at = format_rfc3339(a.published_at_ms);
         std::string inner_content = std::format(
             "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content>"
             "<article class=\"reading-column editorial-page article-body\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
             "<div class=\"blog-markdown\">{}</div></article></main></div>",
-            xml_escape(a.title), format_rfc3339(a.published_at_ms), format_rfc3339(a.published_at_ms), body_html);
+            xml_escape(a.title), published_at, published_at, body_html);
         std::string page_html = render_v2_shell_html(
             web_template, appearance_active, {}, seo, base, inner_content, a.title, a.summary, "zh-CN", false, false,
             std::format("/article/{}", a.id));
