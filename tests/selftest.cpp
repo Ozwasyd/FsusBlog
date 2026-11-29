@@ -670,6 +670,8 @@ void test_http2_request_and_response_fields() {
           "HTTP/2 response encoder emits indexed status, indexed names and literal names");
     const auto old_size = block.size();
     check(!encoder.append("Connection", "close") && !encoder.append("Upgrade", "websocket") &&
+          !encoder.append("Transfer-Encoding", "chunked") &&
+          !encoder.append(":status", "200") && !encoder.append("Content Type", "text/plain") &&
           !encoder.append("x-field", " leading") && block.size() == old_size,
           "HTTP/2 encoder rejects forbidden response fields without changing output");
     Decoder decoder;

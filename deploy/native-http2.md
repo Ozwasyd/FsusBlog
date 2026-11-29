@@ -261,3 +261,12 @@ The queue-only fixture with 16 eight-byte frames measured 36.2→11.2
 ns/frame on arm64 and 191.7→48.1 ns/frame on x64. The 32-byte copied and
 512-byte borrowed cases did not slow down in the same fixture. It uses
 a simulated writer, not a real socket.
+
+HPACK response encoding uses a fixed-cost fingerprint to select the
+static-name slot. Full comparison still decides matches; names that miss
+the static table keep explicit token validation. In five-header encoder
+fixtures, a static-name-heavy response took 233→148 ns on arm64 and
+1,447→807 ns on x64. Mixed and custom-only fixtures also improved.
+A before/after comparison checked emitted bytes and acceptance for every
+static name and all single-byte substitutions in it. This is encoder
+CPU time, not request latency.

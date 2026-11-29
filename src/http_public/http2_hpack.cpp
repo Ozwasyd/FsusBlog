@@ -355,10 +355,13 @@ constexpr unsigned char lower(unsigned char c) noexcept {
     return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c - 'A' + 'a') : c;
 }
 
-constexpr std::uint32_t static_name_hash(std::string_view name) noexcept {
-    std::uint32_t hash = 2166136261u;
-    for (unsigned char c : name) hash = (hash ^ lower(c)) * 16777619u;
-    return hash;
+// The fingerprint only selects a slot. The full case-insensitive
+// comparison still decides the match, including for non-static names.
+constexpr std::size_t static_name_hash(std::string_view name) noexcept {
+    const auto folded = [](char c) { return static_cast<unsigned char>(c) | 0x20u; };
+    const auto size = name.size();
+    return folded(name.front()) + 59 * folded(name[size / 2]) +
+           17 * folded(name.back()) + 19 * size;
 }
 
 constexpr auto StaticNames = [] consteval {
@@ -443,16 +446,21 @@ bool ResponseEncoder::begin(int status) {
 bool ResponseEncoder::append(std::string_view name, std::string_view value, bool never_index) {
     if (!started_ || fields_ >= MaxFields || name.empty() || remaining_ < 32 || name.size() > remaining_ - 32 ||
         value.size() > remaining_ - 32 - name.size()) return false;
-    for (unsigned char c : name) {
-        if ((lower(c) >= 'a' && lower(c) <= 'z') || (c >= '0' && c <= '9')) continue;
-        if (std::string_view("!#$%&'*+-.^`_|~").find(static_cast<char>(c)) == std::string_view::npos) return false;
+    if (name.front() == ':') return false;
+    const auto index = find_static_name(name);
+    // A full static match already proves the name is a valid HTTP token.
+    if (index == 0) {
+        for (unsigned char c : name) {
+            const auto lc = lower(c);
+            if ((lc >= 'a' && lc <= 'z') || (c >= '0' && c <= '9')) continue;
+            if (std::string_view("!#$%&'*+-.^`_|~").find(static_cast<char>(c)) == std::string_view::npos) return false;
+        }
     }
     for (unsigned char c : value) {
         if ((c < 0x20u && c != '\t') || c == 0x7fu) return false;
     }
     if (!value.empty() && (value.front() == ' ' || value.front() == '\t' ||
                           value.back() == ' ' || value.back() == '\t')) return false;
-    const auto index = find_static_name(name);
     if (index == 57 || same_lower_name(name, "connection") ||
         same_lower_name(name, "keep-alive") || same_lower_name(name, "proxy-connection") ||
         same_lower_name(name, "upgrade") || same_lower_name(name, "te")) return false;
