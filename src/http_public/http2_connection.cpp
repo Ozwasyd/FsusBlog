@@ -280,32 +280,49 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
 
 std::optional<std::size_t> Connection::pump(const Sink& sink) {
     if (!begun_ || stopped_) return std::nullopt;
+    // A sweep-local credit counter improves dense ARM64 runs. Keep the
+    // existing accounting path on other targets.
+#if defined(__aarch64__) || defined(_M_ARM64)
+    constexpr bool local_credit = true;
+#else
+    constexpr bool local_credit = false;
+#endif
+    if constexpr (local_credit) {
+        if (send_ready_ == 0 || send_credit_ <= 0) return 0;
+    }
+    auto remaining_credit = send_credit_;
+    auto& credit = local_credit ? remaining_credit : send_credit_;
     const auto start = cursor_;
     // Snapshot the eligible slots in cyclic order. Each gets at most one
     // frame in this sweep; idle and flow-controlled slots are never touched.
     auto ready = std::rotr(send_ready_, static_cast<int>(start));
     std::size_t advanced = 0;
-    while (ready != 0 && send_credit_ > 0) {
+    while (ready != 0 && (local_credit || credit > 0)) {
         const auto slot = (start + static_cast<unsigned>(std::countr_zero(ready))) % StreamCap;
         ready &= static_cast<ReadyMask>(ready - 1u);
         auto& stream = streams_[slot];
         const auto remaining = body(*stream.response).subspan(stream.sent);
         constexpr auto cap = DefaultMaxFramePayload;
         const auto n = std::min({remaining.size(), static_cast<std::size_t>(cap),
-                                 static_cast<std::size_t>(send_credit_), static_cast<std::size_t>(stream.send_credit)});
+                                 static_cast<std::size_t>(credit), static_cast<std::size_t>(stream.send_credit)});
         const bool last = n == remaining.size();
         if (!emit(sink, Data, last ? End : 0, stream.id, remaining.first(n), stream.response)) {
             cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
+            if constexpr (local_credit) send_credit_ = credit;
             return std::nullopt;
         }
         stream.sent += n;
-        send_credit_ -= static_cast<std::int64_t>(n);
+        credit -= static_cast<std::int64_t>(n);
         stream.send_credit -= static_cast<std::int64_t>(n);
         advanced += n;
         if (last) release(stream);
         else if (stream.send_credit == 0) send_ready_ &= static_cast<ReadyMask>(~(1u << slot));
-        if (send_credit_ == 0) cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
+        if (credit == 0) {
+            cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
+            if constexpr (local_credit) break;
+        }
     }
+    if constexpr (local_credit) send_credit_ = credit;
     return advanced;
 }
 

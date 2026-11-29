@@ -776,6 +776,19 @@ void test_http2_data_windows() {
     check(total == 140'000 &&
           std::ranges::count_if(sent,[](const Output& f){return f.type == 0 && (f.flags & 1);}) == 2,
           "HTTP/2 stream DATA ends after both full bodies");
+
+    Connection dense;
+    sent.clear();
+    check(dense.begin(sink) && dense.accept({{},0,4,0}, sink, dispatch), "Begin dense HTTP/2 sweep");
+    for (std::uint32_t id = 1; id <= 9; id += 2) {
+        check(dense.accept({request,id,1,5}, sink, dispatch), "Queue response for dense sweep");
+    }
+    check(dense.pump(sink) == 65'535 && sent.back().id == 7 &&
+          dense.pump(sink) == 0, "Connection window stops the sweep before the fifth stream");
+    constexpr std::array<std::uint8_t, 4> frame_credit{0,0,0x40,0};
+    check(dense.accept({frame_credit,0,8,0}, sink, dispatch) &&
+          dense.pump(sink) == 16'384 && sent.back().id == 9,
+          "Window refill resumes at the next stream, not the start of the array");
 }
 
 void test_http2_late_completion() {

@@ -235,3 +235,12 @@ and 15.9→6.5 ns with one; the x64 VPS measured 45.9→8.7 and 112.6→23.0 ns.
 With all 16 ready and only four frames fitting the connection window, the
 same fixture was slower (27.8→30.6 ns arm64, 124→131 ns x64). It uses a
 stub sink and does not model network or handler performance.
+
+On ARM64 the sweep now carries one local connection-credit counter and
+writes it back on exit, without changing per-stream accounting. In the
+same synthetic 16-ready-slot fixture, this took 29.1 ns versus 31.5 ns for
+the mask-only implementation and 31.1 ns for the original scan. The
+single-stream result stayed near 6.3 ns. The x64 version keeps the
+mask-only accounting because the local-counter variant did not show a
+consistent gain there. A connection-state test checks that refilling an
+exhausted window resumes at the fifth stream after four streams send.
