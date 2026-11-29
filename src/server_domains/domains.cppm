@@ -347,14 +347,18 @@ void materialize_publication_media(
     std::int64_t revision);
 // Scoped to a single scheduled-publication database transaction.
 struct ScheduledTransparencyHead {
-    bool fallback = false;
-    bool pending = false;
-    std::int64_t seq = 0;
-    std::array<std::uint8_t, 32> entry{};
-    std::array<std::uint8_t, 32> key_sha{};
+    struct Receipt {
+        std::int64_t publication_id;
+        std::int64_t published_at_ms;
+        std::array<std::uint8_t, 32> key_sha;
+        std::array<std::uint8_t, 32> receipt_sha;
+        std::array<std::uint8_t, 64> signature;
+        std::string origin;
+        std::string key_id;
+    };
+    std::vector<Receipt> receipts;
+    // Only the last file-validated scalar is retained, inside this transaction.
     std::array<std::uint8_t, 32> scalar{};
-    std::string origin;
-    std::string key_id;
 
     ScheduledTransparencyHead() = default;
     ScheduledTransparencyHead(const ScheduledTransparencyHead&) = delete;

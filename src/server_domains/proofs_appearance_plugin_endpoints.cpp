@@ -146,13 +146,53 @@ constexpr std::string_view kUpsertTransparencyHead =
             "attested_at = EXCLUDED.attested_at, signature = EXCLUDED.signature";
 }
 
+namespace {
+constexpr std::string_view kInsertPublicationReceipt =
+            "INSERT INTO public.article_publication_proof "
+            "(publication_id, origin, key_id, key_version, key_sha256, issued_at, signature, transparency_seq) "
+            "VALUES ($1, $2, $3, 1, $4, $7, $5, $6) ON CONFLICT DO NOTHING";
+constexpr std::string_view kInsertTransparencyEntry =
+            "INSERT INTO public.article_publication_transparency (seq, publication_id, prev_sha256, receipt_sha256, entry_sha256) "
+            "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING";
+}
+
 void ScheduledTransparencyHead::finish(pg::PgConnection& db) {
-    if (!pending) return;
-    auto payload = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, seq, to_lower_hex(entry));
+    if (receipts.empty()) return;
+    // Article writes and receipt signing are complete; acquire the shared
+    // head row only for the ordered append and commit.
+    auto old = db.query("SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE");
+    if (old.empty()) throw pg::PgError("Established transparency head vanished during scheduled batch.");
+    auto seq = old[0][0].as_i64();
+    std::array<std::uint8_t, 32> previous{};
+    const auto bytes = old[0][1].as_bytes();
+    if (bytes.size() == 32) std::memcpy(previous.data(), bytes.data(), 32);
+    for (const auto& r : receipts) {
+        ++seq;
+        crypto::Sha256 hash;
+        hash.update("fsusblog:transparency-entry:v2");
+        hash.update(previous);
+        hash.update(r.receipt_sha);
+        const auto next = hash.finalize();
+        using P = pg::PgParam;
+        const std::array proof = {
+            P::i64(r.publication_id), P::text(r.origin), P::text(r.key_id), P::bytea(r.key_sha),
+            P::bytea(r.signature), P::i64(seq), P::timestamptz_ms(r.published_at_ms),
+        };
+        const std::array entry = {
+            P::i64(seq), P::i64(r.publication_id), P::bytea(previous), P::bytea(r.receipt_sha), P::bytea(next),
+        };
+        const std::array<pg::PgPipelineItem, 2> pipe = {{
+            {kInsertPublicationReceipt, proof, {}, true},
+            {kInsertTransparencyEntry, entry, {}, true},
+        }};
+        (void)db.execute_pipeline(pipe);
+        previous = next;
+    }
+    const auto& last = receipts.back();
+    auto payload = std::format("fsusblog:transparency-head:v2|{}|{}|{}", last.origin, seq, to_lower_hex(previous));
     const auto sig = crypto::p256_sign_p1363(scalar, as_bytes(payload));
-    wipe_scalar(); // Do not retain the temporary scalar during the network write.
-    db.execute_args(kUpsertTransparencyHead, seq, entry, origin, key_id, key_sha, sig);
-    pending = false;
+    wipe_scalar();
+    db.execute_args(kUpsertTransparencyHead, seq, previous, last.origin, last.key_id, last.key_sha, sig);
 }
 
 void record_publication_proof_v2(
@@ -249,24 +289,20 @@ void record_publication_proof_v2(
     auto sig = crypto::p256_sign_p1363(*scalar, as_bytes(receipt_payload));
     auto receipt_sha = crypto::Sha256::hash(receipt_payload);
 
-    bool defer = deferred_head && !deferred_head->fallback;
-    std::int64_t next_seq = 1;
+    if (deferred_head) {
+        deferred_head->receipts.push_back(ScheduledTransparencyHead::Receipt{
+            publication_id, published_at_ms, spki_sha, receipt_sha, sig, std::move(origin), std::move(key_id),
+        });
+        deferred_head->scalar = *scalar;
+        return;
+    }
+
+    auto prev_head = db.query("SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE");
+    std::int64_t next_seq = prev_head.empty() ? 1 : prev_head[0][0].as_i64() + 1;
     std::array<std::uint8_t, 32> prev_sha{};
-    // The singleton row lock acquired on the first entry remains held until commit.
-    if (defer && deferred_head->pending) {
-        next_seq = deferred_head->seq + 1;
-        prev_sha = deferred_head->entry;
-    } else {
-        auto prev_head = db.query("SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE");
-        if (prev_head.empty()) {
-            // Keep the original initialization path when there isn't a row to lock.
-            if (defer) deferred_head->fallback = true;
-            defer = false;
-        } else {
-            next_seq = prev_head[0][0].as_i64() + 1;
-            auto pb = prev_head[0][1].as_bytes();
-            if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
-        }
+    if (!prev_head.empty()) {
+        auto pb = prev_head[0][1].as_bytes();
+        if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
     }
     crypto::Sha256 eh;
     eh.update("fsusblog:transparency-entry:v2");
@@ -274,11 +310,8 @@ void record_publication_proof_v2(
     eh.update(receipt_sha);
     auto entry_sha = eh.finalize();
 
-    std::array<std::uint8_t, 64> head_sig{};
-    if (!defer) {
-        std::string head_msg = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
-        head_sig = crypto::p256_sign_p1363(*scalar, as_bytes(head_msg));
-    }
+    std::string head_msg = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
+    auto head_sig = crypto::p256_sign_p1363(*scalar, as_bytes(head_msg));
 
     // A single ordered pipeline sync, not concurrent statements. The foreign
     // keys require proof -> digest entry -> singleton head in this transaction.
@@ -297,14 +330,11 @@ void record_publication_proof_v2(
     };
     const std::array<pg::PgPipelineItem, 3> pipe = {{
         {
-            "INSERT INTO public.article_publication_proof "
-            "(publication_id, origin, key_id, key_version, key_sha256, issued_at, signature, transparency_seq) "
-            "VALUES ($1, $2, $3, 1, $4, $7, $5, $6) ON CONFLICT DO NOTHING",
+            kInsertPublicationReceipt,
             proof, {}, true,
         },
         {
-            "INSERT INTO public.article_publication_transparency (seq, publication_id, prev_sha256, receipt_sha256, entry_sha256) "
-            "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            kInsertTransparencyEntry,
             entry, {}, true,
         },
         {
@@ -312,16 +342,7 @@ void record_publication_proof_v2(
             head, {}, true,
         },
     }};
-    (void)db.execute_pipeline(std::span(pipe).first(defer ? 2 : 3));
-    if (defer) {
-        deferred_head->seq = next_seq;
-        deferred_head->entry = entry_sha;
-        deferred_head->key_sha = spki_sha;
-        deferred_head->origin = std::move(origin);
-        deferred_head->key_id = std::move(key_id);
-        deferred_head->scalar = *scalar;
-        deferred_head->pending = true;
-    }
+    (void)db.execute_pipeline(pipe);
 }
 
 void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeContext& runtime) {

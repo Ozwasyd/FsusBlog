@@ -396,3 +396,18 @@ A fresh chain and a single scheduled entry keep the immediate path.
 The opt-in fixture faults the final head update and checks that all
 five scheduled jobs remain available to retry with neither receipts
 nor a head committed. Signing and public snapshot semantics are unchanged.
+
+On established chains, multi-article batches now prepare and sign
+receipts before acquiring that singleton row lock. The ordered append and
+the single final head signature stay under the lock, in the same database
+transaction as the article writes. The probe gates the worker on both
+sides of lock acquisition: manual publish can append first while the
+worker is still preparing, and waits once the worker holds the head.
+It recomputes the chain across both transactions in both orders.
+
+In one matched MacBook/PostgreSQL 18 diagnostic comparison of an ordinary
+five-article batch, the interval from the head-lock query returning to
+the commit returning fell from 214.8 ms to 39.5 ms. Claim to commit was
+277.5 ms versus 272.4 ms. This is an application-side estimate, excluding
+worker polling; it shows less time blocking other publishers, not a
+production tail-latency claim.

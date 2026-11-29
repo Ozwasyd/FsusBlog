@@ -708,6 +708,107 @@ def probe_scheduled_head_batch(port, auth, sql, admin_sql, signing_key_path):
           "committed_transactions":len({tx for tx,seq in writes}),"ready_to_observed_ms":round(observed_ms,1)}),flush=True)
 
 
+def probe_scheduled_manual_interleave(port, auth, sql, admin_sql, psql, *, before_head):
+    def head():
+        st,_,_,raw=http_req(port,"GET","/integrity/v2/log/head.json")
+        assert st==200
+        return json.loads(raw)
+    def make(i):
+        title, body=aeds_text(f"Cross-transaction {i}"),aeds_text("Serialized head fixture")
+        draft=struct.pack("<iq",0,0)+uuid.uuid4().bytes+title+body
+        st,_,_,raw=http_req(port,"POST","/api/v2/authoring/save.aeds",encode_aeds(32771,draft),auth)
+        assert st==200
+        aid,rev=struct.unpack_from("<iq",decode_aeds(raw)[1])
+        cmd=struct.pack("<iq",aid,rev)+uuid.uuid4().bytes
+        return aid,cmd,encode_aeds(32771,cmd+title+body)
+
+    prev=head()
+    drafts=[make(i) for i in range(6)]
+    for aid,cmd,body in drafts[:5]:
+        plan=encode_aeds(32826,cmd+struct.pack("<q",int(time.time()*1000)+90_000))
+        st,_,_,_=http_req(port,"POST","/api/v2/authoring/schedule.aeds",plan,auth)
+        assert st==200
+    ids=",".join(str(t[0]) for t in drafts[:5])
+    table, operation, condition = (
+        ("article_schedule", "DELETE", f"OLD.article_id IN ({ids})")
+        if before_head else
+        ("publication_transparency_head", "UPDATE", f"NEW.seq = {int(prev['seq'])+5}")
+    )
+    old_or_new = "OLD" if before_head else "NEW"
+    admin_sql(f"""
+        CREATE OR REPLACE FUNCTION public.e2e_pause_batch_head() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+        SET search_path = pg_catalog, public AS $$
+        BEGIN
+            IF {condition} THEN
+                PERFORM pg_advisory_xact_lock(741951, 2);
+            END IF;
+            RETURN {old_or_new};
+        END
+        $$;
+        CREATE TRIGGER e2e_pause_batch_head BEFORE {operation} ON public.{table}
+        FOR EACH ROW EXECUTE FUNCTION public.e2e_pause_batch_head()
+    """)
+    def wait_sql(query,timeout,reason):
+        until=time.monotonic()+timeout
+        while time.monotonic()<until:
+            if admin_sql(query)=="t":return
+            time.sleep(0.04)
+        raise AssertionError(reason)
+    with subprocess.Popen(psql + ["-XqAt"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as gate:
+        assert gate.stdin is not None and gate.stdout is not None
+        gate.stdin.write("SELECT pg_advisory_lock(741951,2);\n\\echo held-batch-head-gate\n")
+        gate.stdin.flush()
+        gate_ready=gate.stdout.readline().strip() or gate.stdout.readline().strip()
+        assert gate_ready=="held-batch-head-gate", gate_ready
+        try:
+            admin_sql(f"UPDATE public.article_schedule SET due_at=pg_catalog.clock_timestamp() WHERE article_id IN ({ids})")
+            wait_sql("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND classid=741951 AND objid=2 AND NOT granted)",
+                     8, "background batch did not reach the test gate")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+                manual=workers.submit(http_req,port,"POST","/api/v2/authoring/publish.aeds",drafts[5][2],auth)
+                try:
+                    if before_head:
+                        st, _, _, _ = manual.result(timeout=5)
+                        assert st == 200, st
+                        assert head()["seq"] == prev["seq"] + 1
+                        assert sql(f"SELECT count(*) FROM public.article_publication WHERE article_id IN ({ids})") == "0"
+                    else:
+                        wait_sql("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='fsus_app' AND wait_event_type='Lock' "
+                                 "AND query LIKE 'SELECT seq, entry_sha256 FROM public.publication_transparency_head%FOR UPDATE')",
+                                 4, "manual publication did not wait on the same head")
+                        assert not manual.done() and head() == prev
+                finally:
+                    gate.stdin.write("SELECT pg_advisory_unlock(741951,2);\n\\q\n")
+                    gate.stdin.flush()
+                st,_,_,_=manual.result(timeout=8)
+                assert st==200, st
+        finally:
+            if gate.poll() is None:
+                gate.stdin.close()
+            gate.wait(timeout=5)
+    admin_sql(f"DROP TRIGGER e2e_pause_batch_head ON public.{table}")
+    wait_sql(f"SELECT EXISTS(SELECT FROM public.publication_transparency_head WHERE seq = {int(prev['seq'])+6})",
+             5, "scheduled/manual chain did not reach six entries")
+    after = head()
+    rows = sql(
+        "SELECT p.article_id, encode(t.prev_sha256, 'hex'), encode(t.receipt_sha256, 'hex'), encode(t.entry_sha256, 'hex') "
+        "FROM public.article_publication_transparency t JOIN public.article_publication p USING(publication_id) "
+        f"WHERE t.seq > {int(prev['seq'])} ORDER BY t.seq"
+    ).splitlines()
+    order = []
+    previous = prev["entrySha256"]
+    for row in rows:
+        aid, predecessor, receipt, entry = row.split("|")
+        assert predecessor == previous
+        assert hashlib.sha256(b"fsusblog:transparency-entry:v2" + bytes.fromhex(predecessor + receipt)).hexdigest() == entry
+        previous = entry
+        order.append(int(aid))
+    assert len(order) == 6 and previous == after["entrySha256"]
+    scheduled, manual = (order[1:], order[0]) if before_head else (order[:5], order[-1])
+    assert set(scheduled) == {v[0] for v in drafts[:5]} and manual == drafts[5][0], order
+    print(f"Scheduled/manual transparency ordering verified (gate before head: {before_head}).", flush=True)
+
+
 def main() -> int:
     tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="fsusv3_", dir="/tmp"))
     pgdata = tmpdir / "pg"
@@ -2258,6 +2359,14 @@ int main(void) {
                     env=pg_env, check=True, capture_output=True, text=True,
                 ).stdout.strip()
             probe_scheduled_head_batch(http_port, auth_hdrs, export_sql, schedule_admin_sql, signing_key_path)
+            schedule_psql = [
+                str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "postgres",
+                "-d", "fsusblog_v3", "-v", "ON_ERROR_STOP=1",
+            ]
+            for before_head in (True, False):
+                probe_scheduled_manual_interleave(
+                    http_port, auth_hdrs, export_sql, schedule_admin_sql, schedule_psql, before_head=before_head,
+                )
 
         if os.environ.get("FSUSBLOG_E2E_MIXED_ARRIVALS") == "1":
             benchmark_mixed_arrivals(http_port, origin, art_id, auth_hdrs, signing_key_path)
