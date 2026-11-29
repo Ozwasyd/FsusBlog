@@ -345,6 +345,29 @@ void materialize_publication_media(
     std::int32_t article_id,
     std::int64_t publication_id,
     std::int64_t revision);
+// Scoped to a single scheduled-publication database transaction.
+struct ScheduledTransparencyHead {
+    bool fallback = false;
+    bool pending = false;
+    std::int64_t seq = 0;
+    std::array<std::uint8_t, 32> entry{};
+    std::array<std::uint8_t, 32> key_sha{};
+    std::array<std::uint8_t, 32> scalar{};
+    std::string origin;
+    std::string key_id;
+
+    ScheduledTransparencyHead() = default;
+    ScheduledTransparencyHead(const ScheduledTransparencyHead&) = delete;
+    ScheduledTransparencyHead& operator=(const ScheduledTransparencyHead&) = delete;
+    ~ScheduledTransparencyHead() { wipe_scalar(); }
+
+    void wipe_scalar() noexcept {
+        volatile std::uint8_t* bytes = scalar.data();
+        for (std::size_t i = 0; i < scalar.size(); ++i) bytes[i] = 0;
+    }
+
+    void finish(pg::PgConnection& db);
+};
 void record_publication_proof_v2(
     ServerRuntimeContext& runtime,
     pg::PgConnection& db,
@@ -355,7 +378,8 @@ void record_publication_proof_v2(
     std::int64_t published_at_ms,
     std::string_view transition,
     std::int64_t rights_snapshot_id,
-    std::int64_t outbox_id);
+    std::int64_t outbox_id,
+    ScheduledTransparencyHead* deferred_head = nullptr);
 void deliver_approved_reply_notice(
     ServerRuntimeContext& runtime,
     pg::PgConnection& db,

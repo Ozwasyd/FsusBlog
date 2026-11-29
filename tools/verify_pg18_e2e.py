@@ -609,8 +609,38 @@ def probe_scheduled_head_batch(port, auth, sql, admin_sql, signing_key_path):
     selection = ",".join(map(str,ids))
     assert head() == prior
     assert sql(f"SELECT count(*) FROM public.article_schedule WHERE article_id IN ({selection})") == "5"
+    admin_sql(f"""
+        CREATE SEQUENCE public.e2e_batch_failure_seen;
+        CREATE FUNCTION public.e2e_reject_batch_head() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+        SET search_path = pg_catalog, public AS $$
+        BEGIN
+            IF NEW.seq = {int(prior['seq']) + 5} THEN
+                PERFORM nextval('public.e2e_batch_failure_seen');
+                RAISE EXCEPTION 'scheduled head rollback fixture';
+            END IF;
+            RETURN NEW;
+        END
+        $$;
+        CREATE TRIGGER e2e_reject_batch_head BEFORE UPDATE ON public.publication_transparency_head
+        FOR EACH ROW EXECUTE FUNCTION public.e2e_reject_batch_head()
+    """)
+    try:
+        admin_sql(f"UPDATE public.article_schedule SET due_at=pg_catalog.clock_timestamp() WHERE article_id IN ({selection})")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if admin_sql("SELECT is_called FROM public.e2e_batch_failure_seen") == "t":
+                break
+            time.sleep(0.06)
+        else:
+            raise AssertionError("scheduled publication did not exercise last head failure")
+        assert head() == prior
+        assert sql(f"SELECT count(*) FROM public.article_publication WHERE article_id IN ({selection})") == "0"
+        assert sql(f"SELECT count(*) FROM public.article_schedule WHERE article_id IN ({selection})") == "5"
+        assert admin_sql("SELECT count(*) FROM public.e2e_head_writes") == "0"
+    finally:
+        admin_sql("DROP TRIGGER e2e_reject_batch_head ON public.publication_transparency_head")
+    print("Batch final-head failure: all five publications and preceding writes rolled back.", flush=True)
     start = time.monotonic()
-    admin_sql(f"UPDATE public.article_schedule SET due_at=pg_catalog.clock_timestamp() WHERE article_id IN ({selection})")
     while time.monotonic()-start < 10:
         end_head = head()
         if end_head["seq"] == prior["seq"] + 5:
@@ -624,6 +654,7 @@ def probe_scheduled_head_batch(port, auth, sql, admin_sql, signing_key_path):
     audits = admin_sql("SELECT concat_ws('|', tx, seq) FROM public.e2e_head_writes ORDER BY seq").splitlines()
     writes = [tuple(map(int,v.split("|"))) for v in audits]
     assert len({tx for tx,seq in writes})==1
+    assert len(writes)==1, "established head should be written once per batch"
     assert writes[-1][1] == end_head["seq"]
 
     key = signing_key_path.read_bytes()

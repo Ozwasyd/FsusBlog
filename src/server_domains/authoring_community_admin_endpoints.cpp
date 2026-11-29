@@ -2488,6 +2488,7 @@ struct BackgroundWorkers::Impl {
                             "JOIN public.article a ON a.id = s.article_id "
                             "WHERE s.due_at <= pg_catalog.clock_timestamp() AND NOT a.deleted AND a.revision = s.revision "
                             "FOR UPDATE SKIP LOCKED LIMIT 5");
+                        ScheduledTransparencyHead scheduled_head;
                         for (const auto& r : due_rows.rows) {
                             std::int32_t aid = r[0].as_i32();
                             std::int64_t rev = r[1].as_i64();
@@ -2546,10 +2547,12 @@ struct BackgroundWorkers::Impl {
                             std::int64_t outbox_id = ob_id_c ? ob_id_c->as_i64() : 0;
                             record_publication_proof_v2(
                                 runtime, db, aid, pub_id, rev, next_pub_no, pub_ts_ms,
-                                hist_kind, rights_snapshot_id, outbox_id);
+                                hist_kind, rights_snapshot_id, outbox_id,
+                                due_rows.rows.size() > 1 ? &scheduled_head : nullptr);
                             db.execute("DELETE FROM public.article_schedule WHERE article_id = $1", dp);
                             published_any = true;
                         }
+                        scheduled_head.finish(db);
                         db.execute("DELETE FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp()");
                     });
                 }

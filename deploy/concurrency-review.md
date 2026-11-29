@@ -388,3 +388,11 @@ continue the digest chain, intermediate heads aren't externally visible,
 the articles reach the public snapshot and replay doesn't advance the head.
 Its reported ready-to-observed time includes the worker's polling interval
 and does not isolate signing or lock duration.
+
+For an established transparency chain the worker now appends signed
+receipts as before but signs and writes the final batch head once.
+The same singleton row lock protects append order through commit.
+A fresh chain and a single scheduled entry keep the immediate path.
+The opt-in fixture faults the final head update and checks that all
+five scheduled jobs remain available to retry with neither receipts
+nor a head committed. Signing and public snapshot semantics are unchanged.
