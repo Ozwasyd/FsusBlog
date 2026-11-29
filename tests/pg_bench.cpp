@@ -155,6 +155,68 @@ void probe_pool_wait_worker_contention(const pg::PgConnectionConfig& cfg) {
     }
 }
 
+void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionConfig& cfg,
+                                  server::Publications& pubs) {
+    using Class = pg::DbClass;
+    const auto initial = pubs.current();
+    require(initial && !initial->articles.empty(), "Snapshot read baseline needs seeded articles");
+    const auto id = initial->articles.front().id;
+    const std::array key{pg::PgParam::i32(id)};
+    auto rebuild = [&](std::string_view label, bool changed) {
+        const auto previous = pubs.current();
+        // A new prewarmed pool makes the per-class lease sample exclusive
+        // to this rebuild. No induced contention in this fixture.
+        pg::PgPool pool(cfg, 1);
+        pool.prewarm(1);
+        const auto start = monotonic_ns();
+        const auto next = pubs.rebuild_from_db(pool, Class::PublicRead);
+        const auto total_us = (monotonic_ns() - start) / 1000;
+        const auto lease_us = pool.p99_lease_us(Class::PublicRead);
+        require(next && next->articles.size() == previous->articles.size() && lease_us > 0 &&
+                pool.p99_slot_wait_us(Class::PublicRead) == 0, "Isolate one snapshot DB lease");
+        std::size_t body_bytes = 0, changed_bytes = 0, changed_bodies = 0;
+        for (const auto& article : next->articles) {
+            body_bytes += article.body_markdown.size();
+            const auto& old = previous->articles[previous->article_index_by_id.at(article.id)];
+            if (article.body_markdown == old.body_markdown) continue;
+            require(article.id == id && article.revision == old.revision + 1 &&
+                    article.published_generation > old.published_generation,
+                    "Only the fixture publication changes its body");
+            changed_bytes += article.body_markdown.size();
+            ++changed_bodies;
+        }
+        require(changed_bodies == static_cast<std::size_t>(changed), "Expected count of changed article bodies");
+        std::cout << std::format(
+            "  [snapshot-read] case={} articles={} full_body_payload_bytes={} changed_bodies={} "
+            "changed_body_bytes={} total_us={} db_lease_us={} outside_lease_us={}\n",
+            label, next->articles.size(), body_bytes, changed_bodies, changed_bytes,
+            total_us, lease_us, total_us - static_cast<std::int64_t>(lease_us));
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        rebuild("unchanged", false);
+        {
+            pg::PgTransaction tx(db);
+            (void)db.execute(
+                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                "SELECT ar.article_id, ar.revision+1, ar.title, ar.body || ' Baseline edit.', now(), ar.author_summary "
+                "FROM public.article_publication ap JOIN public.article_revision ar "
+                "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE ap.article_id=$1", key);
+            (void)db.execute(
+                "UPDATE public.article_publication SET revision=revision+1, publication_no=publication_no+1, "
+                "publication_id=(SELECT MAX(publication_id)+1 FROM public.article_publication), published_at=now() "
+                "WHERE article_id=$1", key);
+            (void)db.execute(
+                "UPDATE public.article a SET revision=ap.revision, published_revision=ap.revision, "
+                "publication_count=ap.publication_no, body=ar.body, updated_at=now() "
+                "FROM public.article_publication ap JOIN public.article_revision ar "
+                "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE a.id=ap.article_id AND a.id=$1", key);
+            tx.commit();
+        }
+        rebuild("one-new-revision", true);
+    }
+}
+
 void seed_public_media_projection(pg::PgConnection& db) {
     db.execute("INSERT INTO public.article_publication_history "
                "(article_id, event_no, revision, publication_no, publication_id, kind, reason, happened_at) "
@@ -1194,6 +1256,9 @@ int main(int argc, char** argv) {
                         cold.try_resolve_article_artifact_nonblocking(src.id, Format::Aeds) == aeds,
                         "Cold HTML matches prewarm bytes without doing AEDS work or displacing the cached AEDS");
                 std::cout << "  [6g] Format-specific cold HTML/AEDS matched prewarmed content and gzip byte-for-byte.\n";
+            }
+            if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_READ") == "1") {
+                probe_snapshot_read_baseline(db, cfg, pubs);
             }
             lease.stop();
         }

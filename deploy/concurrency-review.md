@@ -83,3 +83,39 @@ Baseline: FsusBlog V3 `f0dd732`. The goal is to remove avoidable waiting, not to
 - HTML shell assembly replaces each first marker in place, appends the existing escaped SEO attributes directly to one head buffer, and borrows the immutable rendered article body when present. The replacement order, escaping and metadata flags are unchanged. Old/new standalone shell comparisons covered public, admin and no-index modes, templates up to 128 KiB, content up to 32 KiB, duplicate content markers and missing head markers. With the smallest and 8 KiB templates, ARM64 shell CPU fell about 17–47%; native Xeon x64 shell measurements ranged from flat to 48% less. Large synthetic x64 templates were allocator-sensitive and are not used for the estimate. Actual MacBook uncached HTML artifact comparisons matched all raw and gzip bytes: the two short articles used 7–9% less CPU, and larger articles were within 2%. These are not HTTP latency measurements.
 - RSS dates use a fixed English weekday/month table and UTC seconds, preserving the original millisecond-to-second floor and `+0000` suffix. Years outside 0000–9999 still use the generic formatter. Native ARM64 and x64 standalone tests matched 30,000 sampled dates and explicit epoch, leap-day and year boundaries. The x64 formatter median was 531.98→71.16 ns; the MacBook standalone formatter result was toolchain-sensitive (390.57 µs→44.45 ns), and is not a rebuild estimate. On the MacBook, seven alternating pairs over the same seeded PostgreSQL 18 database (2,000 published articles) changed the cold snapshot median from 42.07 to 39.61 ms and the incremental median from 14.05 to 14.27 ms (approximately flat). All 50 item dates, the build date, the 16,352-byte RSS and the 1,423-byte gzip were identical. The HTTP E2E suite also compares RSS date text to independent formatting of the matching Atom timestamps.
 - Sitemap lastmod emits only the UTC day and reuses the most recently rendered day within the snapshot. Entries without a positive timestamp are still omitted; dates outside the four-digit range still use the previous formatting. For isolated sets of 2,000 dates, native ARM64 used 10–26 µs instead of 88–95 µs; native x64 used 13–95 µs instead of 223–287 µs. Both matched 30,000 sampled dates and boundary cases. The MacBook's paired PostgreSQL 18 snapshot measurements were 38.52→38.26 ms cold and 14.68→13.85 ms incremental; only the date kernel's speedup is isolated. All 2,072 dates, the 164,594-byte sitemap XML and 9,411-byte gzip were identical. The HTTP E2E suite also checks the article sitemap date against the matching Atom entry.
+
+## Database optimization baseline
+
+Run these opt-in probes against the temporary, locally seeded PostgreSQL 18
+instance. They are neither CI thresholds nor production benchmarks:
+
+```sh
+python3 tools/build.py --pg-bench
+FSUSBLOG_PGBENCH_PROBE_POOL_WAIT=1 \
+FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_READ=1 python3 tools/bench_pg18.py
+```
+
+The snapshot probe runs three pairs: an unchanged rebuild followed by a
+rebuild after one fresh publication revision. It verifies body and version
+changes, logs logical body bytes in the resulting corpus and changed bodies,
+and records rebuild time, database lease hold, and time outside that lease.
+The current full-read query returns all projected article bodies. The
+reported bytes describe that body payload, not complete PostgreSQL traffic,
+disk reads, or a future incremental loader's measured traffic. Lease hold
+includes query processing, transfer, and row decoding; time outside it is
+wall time, not an isolated CPU sample.
+
+MacBook, Unix socket, 2,000 seeded articles: the one-change rebuilds
+loaded about 225 KB of logical body payload for 128–158 bytes of changed
+body data. Median rebuild time was 19.41 ms (15.09 ms lease hold); an
+unchanged rebuild took 18.65 ms (14.98 ms lease hold). The separate
+one-slot pool probe confirmed that two database waiters stall a DB-free
+general-worker route when only two workers are available. A third worker
+lets it start before the lease is returned. The artificial hold duration
+does not predict production latency.
+
+Use the same cases to judge the first manifest-based loader and the first
+asynchronous pool admission change. The larger 10,000-article fixture,
+fixed-arrival mixed workload (hot and distinct cold reads, publishing, and
+export), and production-like network and storage measurements remain separate
+acceptance work.
