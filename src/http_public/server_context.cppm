@@ -349,22 +349,14 @@ public:
 
 
     // 30s background hot-articles refresh without rebuilding the full PublicSnapshot (V2 PublicHotArticles)
-    void refresh_hot_articles_from_db(pg::PgConnection& db);
+    void refresh_hot_articles_from_db(pg::PgPool& pool, pg::DbClass db_class);
 
     // During service, keeps displaced snapshots alive until the background reaper is their sole owner.
     void retire_off_reactor(std::shared_ptr<const void> obj) noexcept;
 
-    void store_snapshot(std::shared_ptr<const PublicSnapshot> next) noexcept {
-        snap_rcu_.store(std::move(next), [this](std::shared_ptr<const PublicSnapshot> old) noexcept {
-            retire_off_reactor(std::move(old));
-        });
-    }
-
-    void store_hot_projection(std::shared_ptr<const HotArticlesProjection> next) noexcept {
-        hot_rcu_.store(std::move(next), [this](std::shared_ptr<const HotArticlesProjection> old) noexcept {
-            retire_off_reactor(std::move(old));
-        });
-    }
+    void store_snapshot(std::shared_ptr<const PublicSnapshot> next,
+                        std::shared_ptr<const HotArticlesProjection> initial_hot = {}) noexcept;
+    bool store_hot_if_current(std::shared_ptr<const HotArticlesProjection> next) noexcept;
 
     void set_cursor_key(const std::array<std::uint8_t, 32>& key) noexcept { cursor_key_ = key; }
 
@@ -374,6 +366,9 @@ private:
     std::array<std::uint8_t, 32> cursor_key_{};
     WaitFreeStripedRcu<PublicSnapshot> snap_rcu_;
     WaitFreeStripedRcu<HotArticlesProjection> hot_rcu_;
+    std::mutex publication_swap_mu_; // Writer-only; readers do not acquire it.
+    void store_hot_unlocked(std::shared_ptr<const HotArticlesProjection> next) noexcept;
+
 
     // Off-reactor asynchronous destructor queue (prevents ~PublicSnapshot() from ever stalling a reactor thread!)
     std::mutex retired_mu_;

@@ -989,6 +989,27 @@ int main(int argc, char** argv) {
                         "Audit chain links commit order, skips rolled-back entry and accepts subsequent writes");
                 std::cout << "  [6e] Audit transactions serialized through commit; rollback left the next hash link intact.\n";
             }
+            if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_HOT_REFRESH") == "1") {
+                constexpr std::int32_t first_id = 1;
+                constexpr std::int32_t views = 9'000'000;
+                {
+                    const std::array p = {pg::PgParam::i32(first_id), pg::PgParam::i32(views)};
+                    (void)db.execute("UPDATE public.article_read_total SET views=$2 WHERE article_id=$1", p);
+                }
+                const auto before = pubs.current();
+                require(before && before->article_index_by_id.contains(first_id), "Known hot article exists in snapshot");
+                auto expected = before->articles[before->article_index_by_id.at(first_id)];
+                expected.views = views;
+                const std::array<const contracts::PublishedArticleRecord*, 1> first_rank = {&expected};
+                const auto frame = contracts::encode_article_hot_frame_ptrs(before->generation, first_rank);
+                pubs.refresh_hot_articles_from_db(snapshot_pool, pg::DbClass::Background);
+                const auto hot = pubs.current_hot();
+                require(hot && hot->bound_snapshot.lock().get() == before.get() &&
+                        hot->frames_by_size.size() > 1 && hot->frames_by_size[1].raw == frame &&
+                        snapshot_pool.p99_lease_us(pg::DbClass::Background) > 0,
+                        "Hot refresh on a one-slot pool returns its lease and preserves ranking and exact bytes");
+                std::cout << "  [6f] Hot refresh returned the sole DB lease and encoded the updated top article byte-for-byte.\n";
+            }
             lease.stop();
         }
 

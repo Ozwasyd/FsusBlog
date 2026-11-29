@@ -2993,10 +2993,7 @@ struct BackgroundWorkers::Impl {
             // 3. Every 30s (15 ticks): Refresh HotArticlesProjection, Media Orphan GC & 29-day Traffic Prune
             if ((tick % 15) == 0) {
                 if (runtime.capabilities.public_hot_articles) {
-                    try {
-                        auto conn = runtime.pool.acquire(pg::DbClass::Background);
-                        runtime.publications.refresh_hot_articles_from_db(conn.get());
-                    } catch (...) {}
+                    runtime.publications.refresh_hot_articles_from_db(runtime.pool, pg::DbClass::Background);
                 }
                 run_media_orphan_gc_tick(runtime);
                 if (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic) {

@@ -1515,7 +1515,14 @@ void test_publication_reaper_lifetimes() {
     live->generation = 42;
     publisher->store_snapshot(live);
     auto hot = std::make_shared<server::HotArticlesProjection>();
-    publisher->store_hot_projection(hot);
+    hot->bound_snapshot = live;
+    check(publisher->store_hot_if_current(hot), "Current hot ranking is accepted");
+
+    auto superseded = std::make_shared<server::HotArticlesProjection>();
+    superseded->generation = hot->generation;
+    superseded->bound_snapshot = old;
+    check(!publisher->store_hot_if_current(superseded) && publisher->current_hot().get() == hot.get(),
+          "Old snapshot hot ranking cannot replace current ranking, even at the same generation number");
     std::weak_ptr<const server::PublicSnapshot> old_weak = old, live_weak = live;
     std::weak_ptr<const server::HotArticlesProjection> hot_weak = hot;
 

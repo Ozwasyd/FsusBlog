@@ -852,58 +852,80 @@ Publications::SchemaTableFlags Publications::ensure_table_flags(pg::PgConnection
     return f;
 }
 
-void Publications::refresh_hot_articles_from_db(pg::PgConnection& db) {
+void Publications::store_hot_unlocked(std::shared_ptr<const HotArticlesProjection> next) noexcept {
+    hot_rcu_.store(std::move(next), [this](std::shared_ptr<const HotArticlesProjection> old) noexcept {
+        retire_off_reactor(std::move(old));
+    });
+}
+
+void Publications::store_snapshot(std::shared_ptr<const PublicSnapshot> next,
+                                  std::shared_ptr<const HotArticlesProjection> initial_hot) noexcept {
+    std::lock_guard lk(publication_swap_mu_);
+    snap_rcu_.store(std::move(next), [this](std::shared_ptr<const PublicSnapshot> old) noexcept {
+        retire_off_reactor(std::move(old));
+    });
+    if (initial_hot) store_hot_unlocked(std::move(initial_hot));
+}
+
+bool Publications::store_hot_if_current(std::shared_ptr<const HotArticlesProjection> next) noexcept {
+    if (!next) return false;
+    const auto bound = next->bound_snapshot.lock();
+    if (!bound) return false;
+    std::lock_guard lk(publication_swap_mu_);
+    if (!is_current_raw(bound.get())) return false;
+    store_hot_unlocked(std::move(next));
+    return true;
+}
+
+void Publications::refresh_hot_articles_from_db(pg::PgPool& pool, pg::DbClass db_class) {
     auto snap = current();
     if (!snap || !lease_.is_current()) return;
 
-    std::vector<const contracts::PublishedArticleRecord*> ranked;
-    ranked.reserve(wire::limits::PublicArticleHotMaxSize);
-
     try {
-        const auto flags = ensure_table_flags(db);
-        if (flags.article_read_total) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::i32(static_cast<std::int32_t>(wire::limits::PublicArticleHotMaxSize))};
-            std::vector<contracts::PublishedArticleRecord> overlay;
-            overlay.reserve(wire::limits::PublicArticleHotMaxSize);
-            std::unordered_set<std::int32_t> seen;
-            seen.reserve(wire::limits::PublicArticleHotMaxSize * 2);
-
-            (void)db.query_each(
+        std::vector<std::pair<std::int32_t, std::int32_t>> views;
+        views.reserve(wire::limits::PublicArticleHotMaxSize);
+        {
+            auto conn = pool.acquire(db_class);
+            if (!ensure_table_flags(conn.get()).article_read_total) return;
+            const std::array p = {pg::PgParam::i32(static_cast<std::int32_t>(wire::limits::PublicArticleHotMaxSize))};
+            (void)conn->query_each(
                 "WITH active AS NOT MATERIALIZED ("
                 "  SELECT a.id FROM public.article_publication ap JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted"
                 ") "
                 "SELECT art.article_id, art.views FROM public.article_read_total art "
                 "JOIN active act ON act.id = art.article_id "
                 "ORDER BY art.views DESC, art.article_id DESC LIMIT $1",
-                p,
-                [&](const pg::PgRowView& rv) {
-                    std::int32_t aid = rv.as_i32(0);
-                    auto it = snap->article_index_by_id.find(aid);
-                    if (it == snap->article_index_by_id.end()) return;
-                    seen.insert(aid);
-                    contracts::PublishedArticleRecord copy;
-                    copy.id = aid;
-                    copy.views = rv.as_i32(1);
-                    copy.title = snap->articles[it->second].title;
-                    overlay.push_back(std::move(copy));
-                });
-            for (std::uint32_t idx : snap->popular_article_order) {
-                if (overlay.size() >= wire::limits::PublicArticleHotMaxSize) break;
-                const auto& a = snap->articles[idx];
-                if (seen.insert(a.id).second) {
-                    contracts::PublishedArticleRecord copy;
-                    copy.id = a.id;
-                    copy.views = a.views;
-                    copy.title = a.title;
-                    overlay.push_back(std::move(copy));
-                }
-            }
-            for (const auto& rec : overlay) ranked.push_back(&rec);
-            if (is_current_raw(snap.get())) {
-                store_hot_projection(build_hot_projection_from_ptrs(snap, ranked));
-            }
-            return;
+                p, [&](const pg::PgRowView& row) { views.emplace_back(row.as_i32(0), row.as_i32(1)); });
         }
+
+        if (!is_current_raw(snap.get()) || !lease_.is_current()) return;
+        std::vector<contracts::PublishedArticleRecord> overlay;
+        overlay.reserve(wire::limits::PublicArticleHotMaxSize);
+        std::unordered_set<std::int32_t> seen;
+        seen.reserve(wire::limits::PublicArticleHotMaxSize * 2);
+        auto append = [&](const contracts::PublishedArticleRecord& a, std::int32_t count) {
+            contracts::PublishedArticleRecord copy;
+            copy.id = a.id;
+            copy.views = count;
+            copy.title = a.title;
+            overlay.push_back(std::move(copy));
+        };
+        for (const auto& [id, count] : views) {
+            if (auto it = snap->article_index_by_id.find(id); it != snap->article_index_by_id.end()) {
+                seen.insert(id);
+                append(snap->articles[it->second], count);
+            }
+        }
+        for (std::uint32_t idx : snap->popular_article_order) {
+            if (overlay.size() >= wire::limits::PublicArticleHotMaxSize) break;
+            const auto& a = snap->articles[idx];
+            if (seen.insert(a.id).second) append(a, a.views);
+        }
+        std::vector<const contracts::PublishedArticleRecord*> ranked;
+        ranked.reserve(overlay.size());
+        for (const auto& rec : overlay) ranked.push_back(&rec);
+        auto hot = build_hot_projection_from_ptrs(snap, ranked);
+        if (lease_.is_current()) (void)store_hot_if_current(std::move(hot));
     } catch (...) {}
 }
 
@@ -1587,8 +1609,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         caps_.snapshot_search_workers);
 
     lease_.require_current();
-    store_snapshot(snap);
-    store_hot_projection(std::move(hot_proj));
+    store_snapshot(snap, std::move(hot_proj));
     return snap;
 }
 

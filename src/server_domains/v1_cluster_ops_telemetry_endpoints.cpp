@@ -415,9 +415,9 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         } else {
             throw BusinessError(Rejection::Invalid, "Unknown cache action.");
         }
+        if (refresh) runtime.publications.refresh_hot_articles_from_db(runtime.pool, pg::DbClass::Mutation);
         {
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-            if (refresh) runtime.publications.refresh_hot_articles_from_db(conn.get());
             record_v1_audit_event(runtime, &conn.get(), "admin", admin.handle_or_name, "admin", "cache.action", "cache", action, "ok");
         }
         auto snap = runtime.publications.current();
