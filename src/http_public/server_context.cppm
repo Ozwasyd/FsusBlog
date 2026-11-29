@@ -343,6 +343,10 @@ public:
 
     // Out-of-transaction coalesced single-candidate refresh (fuses V2 PublicSnapshotCoordinator)
     std::shared_ptr<const PublicSnapshot> refresh_coalesced(pg::PgPool& pool);
+    // Background commits do not wait for the new public snapshot.
+    void request_background_refresh();
+    void run_background_refresh(pg::PgPool& pool, std::stop_token stop);
+
 
     // 30s background hot-articles refresh without rebuilding the full PublicSnapshot (V2 PublicHotArticles)
     void refresh_hot_articles_from_db(pg::PgConnection& db);
@@ -382,10 +386,13 @@ private:
     std::atomic<std::uint64_t> requested_epoch_{0};
     std::atomic<std::uint64_t> built_epoch_{0};
     std::mutex coord_mu_;
-    std::condition_variable coord_cv_;
+    std::condition_variable_any coord_cv_;
+    std::uint64_t background_requested_epoch_ = 0; // Guarded by coord_mu_.
     bool build_in_flight_ = false;
     std::mutex rebuild_mu_;
 
+    std::shared_ptr<const PublicSnapshot> build_requested_snapshot(pg::PgPool& pool,
+                                                                  std::unique_lock<std::mutex>& lk);
     struct SnapshotBuildInput;
     SnapshotBuildInput load_snapshot_inputs(pg::PgConnection& db);
     std::shared_ptr<const PublicSnapshot> assemble_snapshot(SnapshotBuildInput input,

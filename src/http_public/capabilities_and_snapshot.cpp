@@ -745,41 +745,67 @@ void Publications::retire_off_reactor(std::shared_ptr<const void> obj) noexcept 
     } catch (...) {}
 }
 
+std::shared_ptr<const PublicSnapshot> Publications::build_requested_snapshot(
+    pg::PgPool& pool, std::unique_lock<std::mutex>& lk) {
+    build_in_flight_ = true;
+    const auto building_for = requested_epoch_.load(std::memory_order_acquire);
+    lk.unlock();
+
+    std::shared_ptr<const PublicSnapshot> result;
+    std::exception_ptr error;
+    try {
+        result = rebuild_from_db(pool, pg::DbClass::PublicRead);
+    } catch (...) {
+        error = std::current_exception();
+    }
+
+    lk.lock();
+    build_in_flight_ = false;
+    if (!error) built_epoch_.store(building_for, std::memory_order_release);
+    coord_cv_.notify_all();
+    if (error) std::rethrow_exception(error);
+    return result;
+}
+
 std::shared_ptr<const PublicSnapshot> Publications::refresh_coalesced(pg::PgPool& pool) {
-    const std::uint64_t target = requested_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const auto target = requested_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::unique_lock lk(coord_mu_);
     while (built_epoch_.load(std::memory_order_acquire) < target) {
         if (build_in_flight_) {
-            coord_cv_.wait(lk, [&]() {
+            coord_cv_.wait(lk, [&] {
                 return !build_in_flight_ || built_epoch_.load(std::memory_order_acquire) >= target;
             });
-            continue;
-        }
-        build_in_flight_ = true;
-        std::uint64_t building_for = requested_epoch_.load(std::memory_order_acquire);
-        lk.unlock();
-
-        std::shared_ptr<const PublicSnapshot> result;
-        std::exception_ptr err;
-        try {
-            result = rebuild_from_db(pool, pg::DbClass::PublicRead);
-        } catch (...) {
-            err = std::current_exception();
-        }
-
-        lk.lock();
-        build_in_flight_ = false;
-        if (!err) {
-            std::uint64_t cur = built_epoch_.load(std::memory_order_relaxed);
-            while (cur < building_for && !built_epoch_.compare_exchange_weak(cur, building_for, std::memory_order_release)) {}
-        }
-        coord_cv_.notify_all();
-        if (err) std::rethrow_exception(err);
-        if (built_epoch_.load(std::memory_order_acquire) >= target) {
-            return result;
+        } else {
+            return build_requested_snapshot(pool, lk);
         }
     }
     return current();
+}
+
+void Publications::request_background_refresh() {
+    {
+        std::lock_guard lk(coord_mu_);
+        background_requested_epoch_ = requested_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+    coord_cv_.notify_all();
+}
+
+void Publications::run_background_refresh(pg::PgPool& pool, std::stop_token stop) {
+    sys::set_thread_worker_priority();
+    std::unique_lock lk(coord_mu_);
+    auto has_pending_build = [&] {
+        return !build_in_flight_ && built_epoch_.load(std::memory_order_acquire) < background_requested_epoch_;
+    };
+    while (coord_cv_.wait(lk, stop, has_pending_build) && !stop.stop_requested()) {
+        try {
+            (void)build_requested_snapshot(pool, lk);
+        } catch (...) {
+            // Keep the epoch pending; retry without a busy loop or blocking other maintenance.
+            coord_cv_.wait_for(lk, stop, std::chrono::seconds(1), [&] {
+                return built_epoch_.load(std::memory_order_acquire) >= background_requested_epoch_;
+            });
+        }
+    }
 }
 
 Publications::SchemaTableFlags Publications::ensure_table_flags(pg::PgConnection& db) const {

@@ -210,7 +210,7 @@ VaultWatcherState& vault_state() {
     return s;
 }
 
-std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_view vault_dir) {
+std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_view vault_dir, bool wait_for_visibility) {
     if (vault_dir.empty()) return 0;
     auto st = sys::stat_path(vault_dir);
     if (!st.exists || !st.is_directory) return 0;
@@ -253,7 +253,14 @@ std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_vie
             if (pm.publish) need_refresh = true;
         }
     });
-    if (need_refresh) (void)runtime.publications.refresh_coalesced(runtime.pool);
+    if (need_refresh) {
+        { auto release_conn = std::move(conn); }
+        if (wait_for_visibility) {
+            (void)runtime.publications.refresh_coalesced(runtime.pool);
+        } else {
+            runtime.publications.request_background_refresh();
+        }
+    }
     vault_state().synced_count.fetch_add(imported, std::memory_order_relaxed);
     return imported;
 }
@@ -262,7 +269,7 @@ std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_vie
 
 void run_v1_vault_sync_tick(ServerRuntimeContext& runtime) {
     if (auto vdir = sys::getenv_opt("FSUSBLOG_VAULT_DIR"); vdir && !vdir->empty()) {
-        try { (void)sync_vault_directory(runtime, *vdir); } catch (...) {}
+        try { (void)sync_vault_directory(runtime, *vdir, false); } catch (...) {}
     }
 }
 
@@ -1012,11 +1019,13 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     // =========================================================================
     router.add(Method::Post, "/api/binary/author/ops/vault/sync", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        (void)runtime.require_admin(conn.get(), req, false);
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+            (void)runtime.require_admin(conn.get(), req, false);
+        }
         std::string vdir = doc.find("vaultDir") ? std::string(doc.find("vaultDir")->as_str())
             : sys::getenv_opt("FSUSBLOG_VAULT_DIR").value_or("");
-        std::int64_t synced = vdir.empty() ? 0 : sync_vault_directory(runtime, vdir);
+        std::int64_t synced = vdir.empty() ? 0 : sync_vault_directory(runtime, vdir, true);
         json::Object o;
         o.emplace_back("syncedNow", synced);
         o.emplace_back("totalSynced", vault_state().synced_count.load(std::memory_order_relaxed));

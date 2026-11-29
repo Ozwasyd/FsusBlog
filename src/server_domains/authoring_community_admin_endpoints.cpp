@@ -2866,6 +2866,7 @@ struct BackgroundWorkers::Impl {
     std::jthread worker;
     std::jthread listen_worker;
     std::jthread export_worker;
+    std::jthread snapshot_worker;
 
     explicit Impl(ServerRuntimeContext& rt) : runtime(rt) {}
 
@@ -2967,9 +2968,7 @@ struct BackgroundWorkers::Impl {
                         db.execute("DELETE FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp()");
                     });
                 }
-                if (published_any) {
-                    (void)runtime.publications.refresh_coalesced(runtime.pool);
-                }
+                if (published_any) runtime.publications.request_background_refresh();
             } catch (...) {}
 
             // 1b. Every 4s (2 ticks): AuthorTextRebuildWorker (dirty drafts + property text jobs)
@@ -3062,6 +3061,10 @@ void BackgroundWorkers::start() {
     impl_->stop_flag.store(false, std::memory_order_release);
     impl_->worker = std::jthread([this]() { impl_->loop(); });
     impl_->listen_worker = std::jthread([this]() { impl_->listen_loop(); });
+    impl_->snapshot_worker = std::jthread([this](std::stop_token stop) {
+        auto& rt = impl_->runtime;
+        rt.publications.run_background_refresh(rt.pool, stop);
+    });
     if (impl_->runtime.capabilities.document_export_tasks) {
         impl_->export_worker = std::jthread([this](std::stop_token stop) { impl_->export_loop(stop); });
     }
@@ -3072,6 +3075,7 @@ void BackgroundWorkers::stop() noexcept {
     if (!impl_) return;
     impl_->stop_flag.store(true, std::memory_order_release);
     impl_->export_worker.request_stop();
+    impl_->snapshot_worker.request_stop();
     if (impl_->worker.joinable()) {
         impl_->worker.join();
     }
@@ -3080,6 +3084,9 @@ void BackgroundWorkers::stop() noexcept {
     }
     if (impl_->export_worker.joinable()) {
         impl_->export_worker.join();
+    }
+    if (impl_->snapshot_worker.joinable()) {
+        impl_->snapshot_worker.join();
     }
 }
 

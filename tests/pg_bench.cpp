@@ -841,6 +841,50 @@ int main(int argc, char** argv) {
                     "  [6c] One-slot probe: read lease={:.2f} ms | independent query before publication={}\n",
                     static_cast<double>(read_hold_us) / 1000.0, read_before_publication);
             }
+            if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_BACKGROUND_REFRESH") == "1") {
+                pg::PgPool one_slot(cfg, 1);
+                one_slot.prewarm(1);
+                server::Publications queued(caps, lease);
+                auto previous = std::make_shared<server::PublicSnapshot>();
+                previous->generation = -1;
+                queued.store_snapshot(previous);
+                std::jthread worker([&](std::stop_token stop) { queued.run_background_refresh(one_slot, stop); });
+                std::promise<void> submitted;
+                auto submission = submitted.get_future();
+                std::jthread requester;
+                bool accepted_while_held = false;
+                bool old_while_held = false;
+                {
+                    auto held = one_slot.acquire(pg::DbClass::Mutation);
+                    requester = std::jthread([&] {
+                        try {
+                            for (int i = 0; i < 16; ++i) queued.request_background_refresh();
+                            submitted.set_value();
+                        } catch (...) {
+                            submitted.set_exception(std::current_exception());
+                        }
+                    });
+                    accepted_while_held = submission.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+                    old_while_held = queued.current().get() == previous.get();
+                }
+                requester.join();
+                submission.get();
+                require(accepted_while_held && old_while_held,
+                        "Background refresh requests return while sole connection is occupied");
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (queued.current().get() == previous.get() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                worker.request_stop();
+                worker.join();
+                auto published = queued.current();
+                require(published && published.get() != previous.get() &&
+                        published->articles.size() == kNumArticles &&
+                        published->search_engine.build_stats().total_docs == kNumArticles,
+                        "Background worker alone must publish a complete snapshot");
+                std::cout << "  [6d] 16 background refresh requests returned while the sole DB slot was held; "
+                             "worker published a complete snapshot after release.\n";
+            }
             if (sys::getenv_opt("FSUSBLOG_PGBENCH_COMPARE_PREWARM") == "1") {
                 std::array<std::vector<double>, 2> samples;
                 // The reference belongs to pubs, which outlives all the short-lived candidates.

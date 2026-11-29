@@ -476,6 +476,12 @@ def main() -> int:
         env["FSUSBLOG_APPEARANCE_ROOT"] = str(appearance_dir)
         env["FSUSBLOG_CHECKPOINT_ARCHIVE_PATH"] = str(checkpoints_dir)
 
+        probe_background = os.environ.get("FSUSBLOG_E2E_BACKGROUND_REFRESH") == "1"
+        background_vault_dir = tmpdir / "asynchronous-vault"
+        if probe_background:
+            background_vault_dir.mkdir()
+            env["FSUSBLOG_VAULT_DIR"] = str(background_vault_dir.resolve())
+
         pause_export = os.environ.get("FSUSBLOG_E2E_PAUSE_EXPORT") == "1"
         if pause_export:
             # Exercise the existing renderer subprocess interface with a controlled, isolated fixture.
@@ -1497,6 +1503,40 @@ int main(void) {
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(burst_worker, range(32)))
+
+        if probe_background:
+            current_revision = int(export_sql(f"SELECT revision FROM public.article WHERE id = {art_id}"))
+            due = int(time.time() * 1000)
+            payload = struct.pack("<iq", art_id, current_revision) + uuid.uuid4().bytes + struct.pack("<q", due)
+            st, _, _, schedule = http_req(
+                http_port, "POST", "/api/v2/authoring/schedule.aeds", encode_aeds(32826, payload), auth_hdrs,
+            )
+            assert st == 200 and decode_aeds(schedule)[0] == 32825, f"Could not schedule article: {st}"
+            _, scheduled_revision = struct.unpack_from("<iq", decode_aeds(schedule)[1])
+            for _ in range(48):
+                st, _, _, raw = http_req(http_port, "GET", f"/api/binary/article/{art_id}.aeds")
+                if st == 200:
+                    detail = decode_aeds(raw)[1]
+                    record_offset = struct.unpack_from("<i", detail, 12)[0]
+                    published_revision = struct.unpack_from("<q", detail, record_offset + 48)[0]
+                    if published_revision == scheduled_revision:
+                        break
+                time.sleep(0.125)
+            else:
+                raise AssertionError("Scheduled publication did not reach the public snapshot in the background")
+
+            (background_vault_dir / "refresh.md").write_text(
+                "---\ntitle: Background Vault Refresh\npublished: true\n---\nVerified from automatic vault sync.\n",
+                encoding="utf-8",
+            )
+            for _ in range(100):
+                st, _, _, raw = http_req(http_port, "GET", "/api/binary/article/list/home/1/10.aeds")
+                if st == 200 and b"Background Vault Refresh" in decode_aeds(raw)[1]:
+                    break
+                time.sleep(0.15)
+            else:
+                raise AssertionError("Periodic vault import did not reach the public snapshot in the background")
+            print("Scheduled publish and automatic vault import reached the public snapshot.")
 
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 200
