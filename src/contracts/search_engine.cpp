@@ -1253,49 +1253,54 @@ void PublicSearchEngine::build_incremental(
     const PublicSearchEngine* previous,
     bool build_local_corpus,
     bool build_wide_corpus,
-    std::size_t wide_ram_cap_bytes) {
+    std::size_t wide_ram_cap_bytes,
+    std::size_t analysis_workers) {
     auto next = std::make_unique<Impl>();
     next->generation = generation;
     const bool need_corpus = build_local_corpus || build_wide_corpus;
 
     const Impl* prev_impl = (previous && previous->impl_) ? previous->impl_.get() : nullptr;
 
-    // 1. Fingerprint every article and classify unchanged vs added/modified (zero re-tokenization for unchanged!)
-    std::unordered_map<std::int32_t, std::array<std::uint8_t, 32>> next_fps;
-    next_fps.reserve(articles.size());
-
-    std::vector<std::shared_ptr<const AnalyzedDoc>> all_live_docs;
-    all_live_docs.reserve(articles.size());
-    std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
-
+    // 1. Classify in input order; only new or changed documents need tokenization.
+    struct PendingAnalysis {
+        std::size_t index;
+        std::array<std::uint8_t, 32> fingerprint;
+    };
+    std::vector<std::shared_ptr<const AnalyzedDoc>> all_live_docs(articles.size());
+    std::vector<PendingAnalysis> pending;
     std::unordered_set<std::int32_t> reused_ids;
     reused_ids.reserve(articles.size());
-
-    double total_len = 0.0;
     std::size_t reused_cnt = 0;
-    std::size_t analyzed_cnt = 0;
 
-    for (const auto& a : articles) {
+    for (std::size_t i = 0; i < articles.size(); ++i) {
+        const auto& a = articles[i];
         auto fp = compute_search_doc_fingerprint(a);
-        next_fps.emplace(a.id, fp);
-
         const AnalyzedDoc* prev_doc = prev_impl ? prev_impl->find_doc(a.id) : nullptr;
         if (prev_doc && prev_doc->fingerprint == fp && (!need_corpus || !prev_doc->corpus_terms.empty() || a.title.empty())) {
-            // Exact content match -> reuse immutable AnalyzedDoc directly (zero Markdown parse, zero tokenization!)
-            auto [psi, pli] = prev_impl->doc_loc_by_id.at(a.id);
-            auto reused_sp = prev_impl->segments[psi].seg->docs[pli];
-            total_len += reused_sp->doc_len;
-            all_live_docs.push_back(reused_sp);
+            const auto [psi, pli] = prev_impl->doc_loc_by_id.at(a.id);
+            all_live_docs[i] = prev_impl->segments[psi].seg->docs[pli];
             reused_ids.insert(a.id);
             ++reused_cnt;
         } else {
-            auto fresh = analyze_article_once(a, fp, need_corpus);
-            total_len += fresh->doc_len;
-            all_live_docs.push_back(fresh);
-            new_delta_docs.push_back(std::move(fresh));
-            ++analyzed_cnt;
+            pending.push_back({i, fp});
         }
     }
+
+    // The analyzer tables are immutable. Initialize on the caller so workers
+    // don't all contend on the first static lookup during a cold start.
+    if (pending.size() >= 32 && analysis_workers != 1) (void)AnalyzerTables::instance();
+    sys::run_bounded_cpu_batch(pending.size(), analysis_workers, [&](std::size_t i) {
+        const auto& work = pending[i];
+        all_live_docs[work.index] = analyze_article_once(articles[work.index], work.fingerprint, need_corpus);
+    });
+
+    // Keep input order for the floating-point reduction, LSM and corpus assembly.
+    double total_len = 0.0;
+    for (const auto& doc : all_live_docs) total_len += doc->doc_len;
+    std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
+    new_delta_docs.reserve(pending.size());
+    for (const auto& work : pending) new_delta_docs.push_back(all_live_docs[work.index]);
+    const auto analyzed_cnt = pending.size();
 
     next->live_doc_count = all_live_docs.size();
     next->avgdl = all_live_docs.empty() ? 1.0f : static_cast<float>(total_len / static_cast<double>(all_live_docs.size()));

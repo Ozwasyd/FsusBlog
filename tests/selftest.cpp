@@ -580,6 +580,83 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     check(reconstructed.has_value() && crypto::fixed_time_equals(*reconstructed, eng2.local_fspk_package()),
           "FSPT v4 delta patch reconstructs gen 2 FSPK corpus bit-for-bit");
 
+    auto check_worker_parity = [&](const auto& serial, const auto& parallel, const auto& corpus, std::int64_t gen) {
+        check(std::ranges::equal(serial.local_fspk_package(), parallel.local_fspk_package()) &&
+              serial.local_fspk_etag() == parallel.local_fspk_etag(),
+              "Serial and parallel search builds emit identical local corpus bytes");
+        check(serial.local_fspk_page_count() == parallel.local_fspk_page_count(), "Local shard count matches");
+        for (std::size_t p = 0; p < serial.local_fspk_page_count(); ++p) {
+            check(std::ranges::equal(serial.local_fspk_page(p), parallel.local_fspk_page(p)) &&
+                  std::ranges::equal(serial.local_fspk_page_gzip(p), parallel.local_fspk_page_gzip(p)),
+                  "Serial and parallel local shard bytes match");
+        }
+        check(std::ranges::equal(serial.wide_manifest_frame(), parallel.wide_manifest_frame()) &&
+              serial.wide_manifest_digest() == parallel.wide_manifest_digest() &&
+              serial.wide_shard_page_count() == parallel.wide_shard_page_count(),
+              "Serial and parallel search builds emit identical wide manifest and page count");
+        for (std::size_t p = 0; p < serial.wide_shard_page_count(); ++p) {
+            auto serial_page = serial.read_wide_shard_page_bytes(p);
+            auto parallel_page = parallel.read_wide_shard_page_bytes(p);
+            check(serial_page.has_value() && parallel_page.has_value() && serial_page == parallel_page &&
+                  serial.wide_shard_page_sha256(p) == parallel.wide_shard_page_sha256(p),
+                  "Serial and parallel wide shard bytes and digest match");
+        }
+        for (std::string_view query : {"quantum 软体", "engineering", "hypernova"}) {
+            for (bool latest : {false, true}) {
+                const auto x = serial.search_page(query, std::nullopt, std::nullopt, latest, 0, 10);
+                const auto y = parallel.search_page(query, std::nullopt, std::nullopt, latest, 0, 10);
+                check(x.has_more == y.has_more &&
+                      serial.encode_public_search_v2_frame(gen, x.total_matches, x.page_hits, corpus, {},
+                          x.total_relation, x.primary_count, x.relaxed_count) ==
+                      parallel.encode_public_search_v2_frame(gen, y.total_matches, y.page_hits, corpus, {},
+                          y.total_relation, y.primary_count, y.relaxed_count),
+                      "Serial and parallel search ranking, highlights and encoded results match");
+            }
+        }
+    };
+
+    contracts::PublicSearchEngine serial_cold;
+    contracts::PublicSearchEngine parallel_cold;
+    serial_cold.build_incremental(1, docs, nullptr, true, true, 32 * 1024, 1);
+    parallel_cold.build_incremental(1, docs, nullptr, true, true, 32 * 1024, 4);
+    check_worker_parity(serial_cold, parallel_cold, docs, 1);
+
+    auto edited = docs;
+    for (std::size_t i = 0; i < 64; ++i) {
+        ++edited[i].revision;
+        edited[i].body_markdown += " Updated architecture hypernova.";
+    }
+    contracts::PublicSearchEngine serial_delta;
+    contracts::PublicSearchEngine parallel_delta;
+    serial_delta.build_incremental(2, edited, &serial_cold, true, true, 32 * 1024, 1);
+    parallel_delta.build_incremental(2, edited, &parallel_cold, true, true, 32 * 1024, 4);
+    check(serial_delta.build_stats().analyzed_docs == 64 && parallel_delta.build_stats().analyzed_docs == 64 &&
+          parallel_delta.build_stats().reused_docs == N - 64, "Parallel incremental build analyzes only changed documents");
+    check_worker_parity(serial_delta, parallel_delta, edited, 2);
+    auto serial_patch = serial_delta.local_fspk_delta_for(serial_cold.local_fspk_etag());
+    auto parallel_patch = parallel_delta.local_fspk_delta_for(parallel_cold.local_fspk_etag());
+    check(serial_patch.has_value() == parallel_patch.has_value() &&
+          (!serial_patch || std::ranges::equal(*serial_patch, *parallel_patch)),
+          "Serial and parallel incremental builds emit identical FSPT patches");
+
+    std::cout << "  [PASS] Serial/parallel search parity (1500 docs cold, 64 changes incremental)\n";
+    if (sys::getenv_opt("FSUSBLOG_SEARCH_BENCH_COMPARE") == "1") {
+        std::array<std::array<double, 3>, 2> samples{};
+        for (std::size_t round = 0; round < 3; ++round) {
+            for (std::size_t offset = 0; offset < 2; ++offset) {
+                const auto mode = (round + offset) % 2;
+                contracts::PublicSearchEngine engine;
+                const auto start = std::chrono::steady_clock::now();
+                engine.build_incremental(1, docs, nullptr, true, true, 32 * 1024, mode == 0 ? 1 : 4);
+                samples[mode][round] = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+            }
+        }
+        for (auto& timings : samples) std::sort(timings.begin(), timings.end());
+        std::cout << std::format("  Search index cold build (3 paired runs): 1 worker={:.2f} ms | 4 workers={:.2f} ms | {:.2f}x\n",
+                                 samples[0][1], samples[1][1], samples[0][1] / samples[1][1]);
+    }
+
     // 5. LSM bounded compaction trigger (>6 live segments by editing 7 distinct docs across generations)
     contracts::PublicSearchEngine prev_eng = std::move(eng2);
     auto cur_docs = docs2;

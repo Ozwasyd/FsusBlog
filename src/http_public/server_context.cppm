@@ -49,8 +49,8 @@ struct SiteCapabilities {
     std::string traffic_regions_path;
     std::string web_dist_dir = ".";
     std::string node_id;
-    static constexpr std::size_t kMaxSnapshotPrewarmWorkers = 4;
     std::size_t snapshot_prewarm_workers = 0; // Auto; 1 forces serial execution.
+    std::size_t snapshot_search_workers = 0;
 
     bool trust_loopback_proxy = false;
     bool reader_registration = false;

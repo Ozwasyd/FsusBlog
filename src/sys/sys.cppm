@@ -27,6 +27,57 @@ void install_termination_handlers(std::atomic<bool>* stop_flag) noexcept;
 void set_thread_io_priority() noexcept;
 void set_thread_worker_priority() noexcept;
 
+inline constexpr std::size_t kMaxBatchWorkers = 4;
+
+// Each index must be independent. Workers claim chunks without sharing result
+// state; the caller may inspect results or publish them only after this returns.
+template <typename Fn>
+void run_bounded_cpu_batch(std::size_t count, std::size_t requested_workers, Fn&& fn) {
+    const auto budget = requested_workers == 0
+        ? std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 1, kMaxBatchWorkers)
+        : std::min(requested_workers, kMaxBatchWorkers);
+    const auto worker_count = std::min(budget, std::max<std::size_t>(1, count / 16));
+    if (worker_count == 1) {
+        for (std::size_t i = 0; i < count; ++i) fn(i);
+        return;
+    }
+
+    std::array<std::exception_ptr, kMaxBatchWorkers> errors{};
+    std::atomic<std::size_t> next{0};
+    auto drain = [&](std::size_t worker) noexcept {
+        try {
+            constexpr std::size_t chunk = 4;
+            for (;;) {
+                const auto first = next.fetch_add(chunk, std::memory_order_relaxed);
+                if (first >= count) break;
+                for (auto i = first; i < count && i - first < chunk; ++i) fn(i);
+            }
+        } catch (...) {
+            errors[worker] = std::current_exception();
+        }
+    };
+    {
+        std::vector<std::jthread> helpers;
+        helpers.reserve(worker_count - 1);
+        for (std::size_t worker = 1; worker < worker_count; ++worker) {
+            try {
+                helpers.emplace_back([&, worker] {
+                    set_thread_worker_priority();
+                    drain(worker);
+                });
+            } catch (const std::system_error&) {
+                // Runtime thread limit: the caller and any existing helpers finish the batch.
+                break;
+            }
+        }
+        drain(0);
+    }
+    for (const auto& error : errors) {
+        if (error) std::rethrow_exception(error);
+    }
+}
+
+
 // Capability-safe POSIX File Descriptor & Directory Descriptor wrappers (openat / unlinkat / renameat / fsync)
 class FileFd {
 public:

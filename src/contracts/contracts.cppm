@@ -466,7 +466,8 @@ public:
         const PublicSearchEngine* previous,
         bool build_local_corpus,
         bool build_wide_corpus,
-        std::size_t wide_ram_cap_bytes = 32 * 1024 * 1024);
+        std::size_t wide_ram_cap_bytes = 32 * 1024 * 1024,
+        std::size_t analysis_workers = 0);
 
     [[nodiscard]] std::vector<SearchHit> search(
         std::string_view query_text,
