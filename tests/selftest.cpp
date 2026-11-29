@@ -1490,6 +1490,56 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
     };
 }
 
+void test_publication_reaper_lifetimes() {
+    server::SiteCapabilities caps{};
+    pg::InstanceLease lease(pg::PgConnectionConfig{});
+    auto publisher = std::make_unique<server::Publications>(caps, lease);
+    const auto test_thread = std::this_thread::get_id();
+    std::promise<std::thread::id> reclaimed;
+    auto reclaimed_future = reclaimed.get_future();
+    auto disposable = std::shared_ptr<server::PublicSnapshot>(
+        new server::PublicSnapshot, [&](auto* ptr) {
+            delete ptr;
+            reclaimed.set_value(std::this_thread::get_id());
+        });
+
+    publisher->store_snapshot(disposable);
+    auto old = std::make_shared<server::PublicSnapshot>();
+    old->generation = 41;
+    publisher->store_snapshot(old);
+    disposable.reset();
+    check(reclaimed_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
+          reclaimed_future.get() != test_thread, "Live publisher reclaims displaced snapshots off the caller thread");
+
+    auto live = std::make_shared<server::PublicSnapshot>();
+    live->generation = 42;
+    publisher->store_snapshot(live);
+    auto hot = std::make_shared<server::HotArticlesProjection>();
+    publisher->store_hot_projection(hot);
+    std::weak_ptr<const server::PublicSnapshot> old_weak = old, live_weak = live;
+    std::weak_ptr<const server::HotArticlesProjection> hot_weak = hot;
+
+    std::promise<void> stopped;
+    auto stopped_future = stopped.get_future();
+    std::jthread closer([pub = std::move(publisher), &stopped]() mutable {
+        pub.reset();
+        stopped.set_value();
+    });
+    const bool stopped_without_readers = stopped_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (stopped_without_readers) {
+        check(old->generation == 41 && live->generation == 42 && hot.use_count() == 1,
+              "Outstanding snapshot and projection owners remain valid after publisher destruction");
+    }
+    // Release before joining so this regression also reports failure on the old code.
+    old.reset();
+    live.reset();
+    hot.reset();
+    closer.join();
+    check(stopped_without_readers && old_weak.expired() && live_weak.expired() && hot_weak.expired(),
+          "Publisher exits before outside readers release snapshots, without leaking ownership");
+    std::cout << "  [PASS] Publication reaper keeps live off-thread reclamation and bounded shutdown\n";
+}
+
 void test_wait_free_striped_rcu() {
     struct TrackedGen {
         std::int64_t gen = 0;
@@ -1901,6 +1951,7 @@ int main() {
     test_low_level_primitives_and_crypto();
     test_pg_wire_sbo_binary_arrays_and_rowview();
     test_wait_free_striped_rcu();
+    test_publication_reaper_lifetimes();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();
     test_wand_lsm_fspt_and_disk_spooled_wide_search();

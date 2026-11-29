@@ -351,7 +351,7 @@ public:
     // 30s background hot-articles refresh without rebuilding the full PublicSnapshot (V2 PublicHotArticles)
     void refresh_hot_articles_from_db(pg::PgConnection& db);
 
-    // Keeps displaced snapshots alive until refcount == 1 and destroys them ONLY on the background reaper thread
+    // During service, keeps displaced snapshots alive until the background reaper is their sole owner.
     void retire_off_reactor(std::shared_ptr<const void> obj) noexcept;
 
     void store_snapshot(std::shared_ptr<const PublicSnapshot> next) noexcept {
@@ -379,7 +379,7 @@ private:
     std::mutex retired_mu_;
     std::condition_variable retired_cv_;
     std::vector<std::shared_ptr<const void>> retired_objects_;
-    std::atomic<bool> reaper_stop_{false};
+    bool reaper_stop_ = false; // Guarded by retired_mu_.
     std::jthread reaper_thread_;
 
     // Single-candidate coordinator state

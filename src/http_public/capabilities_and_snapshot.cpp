@@ -697,12 +697,18 @@ Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& leas
             });
 
             std::vector<std::shared_ptr<const void>> to_destroy;
+            bool stopping = false;
             {
                 std::unique_lock lk(retired_mu_);
                 retired_cv_.wait_for(lk, std::chrono::milliseconds(25), [this]() {
-                    return reaper_stop_.load(std::memory_order_acquire);
+                    return reaper_stop_;
                 });
-                if (!retired_objects_.empty()) {
+                stopping = reaper_stop_;
+                if (stopping) {
+                    // Callers have stopped using the publisher. Drop its ownership;
+                    // external shared_ptrs can safely outlive it.
+                    to_destroy.swap(retired_objects_);
+                } else if (!retired_objects_.empty()) {
                     std::vector<std::shared_ptr<const void>> still_busy;
                     still_busy.reserve(retired_objects_.size());
                     for (auto& obj : retired_objects_) {
@@ -714,25 +720,27 @@ Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& leas
                     }
                     retired_objects_.swap(still_busy);
                 }
-                if (reaper_stop_.load(std::memory_order_acquire) && retired_objects_.empty()) {
-                    break;
-                }
             }
-            // Destroy displaced snapshots & projections strictly OFF the reactor threads!
+            // Free unowned snapshots on this thread, outside the queue mutex.
             to_destroy.clear();
+            if (stopping) break;
         }
     });
 }
 
 Publications::~Publications() {
-    // Release RCU slot references first so reaper can reclaim remaining retired snapshots cleanly
+    // All callers using the publisher must already be stopped. Owned snapshots
+    // returned via shared_ptr do not have to be released before destruction.
     snap_rcu_.reset_all([this](std::shared_ptr<const PublicSnapshot> old) noexcept {
         retire_off_reactor(std::move(old));
     });
     hot_rcu_.reset_all([this](std::shared_ptr<const HotArticlesProjection> old) noexcept {
         retire_off_reactor(std::move(old));
     });
-    reaper_stop_.store(true, std::memory_order_release);
+    {
+        std::lock_guard lk(retired_mu_);
+        reaper_stop_ = true;
+    }
     retired_cv_.notify_all();
     if (reaper_thread_.joinable()) reaper_thread_.join();
 }
