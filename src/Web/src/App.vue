@@ -349,26 +349,38 @@ async function leave() {
                 @click="togglePublicMenu">{{ t('nav.menu') }}</FsusButton>
             </div>
           </div>
-          <form v-if="publicSearchOpen && !searchPage" id="public-header-search" class="public-header-search"
-            role="search" action="/search" method="GET" @submit.prevent="search(searchQuery)">
-            <FsusFormItem class="public-header-search-field">
-              <template #label><span class="visually-hidden">{{ t('nav.search') }}</span></template>
-              <FsusInput ref="publicSearchField" :model-value="searchQuery" @update:model-value="value => searchQuery = String(value)" type="search" name="q" :placeholder="t('nav.search')" />
-            </FsusFormItem>
-            <FsusButton variant="primary" native-type="submit">{{ t('nav.search') }}</FsusButton>
-            <FsusButton variant="ghost" @click="togglePublicSearch">{{ t('nav.cancel') }}</FsusButton>
-          </form>
-          <nav v-if="publicMenuOpen" id="public-header-menu" class="public-header-menu" :aria-label="t('nav.primary')">
-            <div class="public-menu-links">
-              <RouterLink v-for="item in publicNavigation" :key="item.key" :to="item.href">{{ item.label }}</RouterLink>
+          <Transition name="public-header-disclosure">
+            <div v-if="publicSearchOpen && !searchPage" class="public-header-disclosure">
+              <div class="public-header-disclosure__inner">
+                <form id="public-header-search" class="public-header-search"
+                  role="search" action="/search" method="GET" @submit.prevent="search(searchQuery)">
+                  <FsusFormItem class="public-header-search-field">
+                    <template #label><span class="visually-hidden">{{ t('nav.search') }}</span></template>
+                    <FsusInput ref="publicSearchField" :model-value="searchQuery" @update:model-value="value => searchQuery = String(value)" type="search" name="q" :placeholder="t('nav.search')" />
+                  </FsusFormItem>
+                  <FsusButton variant="primary" native-type="submit">{{ t('nav.search') }}</FsusButton>
+                  <FsusButton variant="ghost" @click="togglePublicSearch">{{ t('nav.cancel') }}</FsusButton>
+                </form>
+              </div>
             </div>
-            <div v-if="currentAuthorSession || currentSession || authHref" class="public-menu-links public-menu-account-links">
-              <RouterLink v-if="currentAuthorSession" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
-              <RouterLink v-if="currentSession" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
-              <RouterLink v-if="authHref" :to="authHref">{{ authLabel }}</RouterLink>
+          </Transition>
+          <Transition name="public-header-disclosure">
+            <div v-if="publicMenuOpen" class="public-header-disclosure">
+              <div class="public-header-disclosure__inner">
+                <nav id="public-header-menu" class="public-header-menu" :aria-label="t('nav.primary')">
+                  <div class="public-menu-links">
+                    <RouterLink v-for="item in publicNavigation" :key="item.key" :to="item.href">{{ item.label }}</RouterLink>
+                  </div>
+                  <div v-if="currentAuthorSession || currentSession || authHref" class="public-menu-links public-menu-account-links">
+                    <RouterLink v-if="currentAuthorSession" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
+                    <RouterLink v-if="currentSession" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
+                    <RouterLink v-if="authHref" :to="authHref">{{ authLabel }}</RouterLink>
+                  </div>
+                  <div class="public-menu-preferences"><SiteHeaderPreferences mobile :theme-mode="themeMode" @theme="useTheme" /></div>
+                </nav>
+              </div>
             </div>
-            <div class="public-menu-preferences"><SiteHeaderPreferences mobile :theme-mode="themeMode" @theme="useTheme" /></div>
-          </nav>
+          </Transition>
         </header>
       </template>
       <div id="page-content" ref="publicContent" tabindex="-1">
