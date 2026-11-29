@@ -538,6 +538,12 @@ struct ServerRuntimeContext {
     std::array<std::uint8_t, 32> read_ticket_key{};
 
     mutable std::shared_ptr<SessionProjection> session_cache = std::make_shared<SessionProjection>();
+    struct ProofKeyFingerprint {
+        std::array<std::uint8_t, 32> file_sha256;
+        std::array<std::uint8_t, 32> spki_sha256;
+    };
+    std::mutex proof_key_fingerprint_mu{};
+    std::optional<ProofKeyFingerprint> proof_key_fingerprint{};
     mutable std::shared_ptr<SiteTrafficAggregator> traffic_agg = std::make_shared<SiteTrafficAggregator>();
 
     pg::PgQueryScheduler* query_scheduler = nullptr;

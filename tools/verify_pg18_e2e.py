@@ -429,7 +429,8 @@ def verify_media_pool_contention(
     print("Private media contention: retryable timeout, RSS available, exact AEDS recovery.")
 
 
-def benchmark_mixed_arrivals(http_port: int, origin: str, article_id: int, auth: dict[str, str]) -> None:
+def benchmark_mixed_arrivals(http_port: int, origin: str, article_id: int, auth: dict[str, str],
+                             signing_key_path: pathlib.Path) -> None:
     from bench_http_arrivals import Request, run
 
     # Real, isolated service operations. Pre-create drafts; publish each exactly once.
@@ -457,6 +458,28 @@ def benchmark_mixed_arrivals(http_port: int, origin: str, article_id: int, auth:
     print("Mixed fixed arrivals: " + json.dumps(result, sort_keys=True), flush=True)
     assert result["total"]["scheduled"] == len(workload)
     assert result["total"]["ok"] == len(workload), "Unexpected responses in fixed-arrival smoke run"
+
+    # A warm fingerprint cache must not bypass secure opening or change proof state.
+    status, _, _, head_before = http_req(http_port, "GET", "/integrity/v2/log/head.json")
+    assert status == 200
+    draft_title, draft_body = aeds_text("Key permission recheck"), aeds_text("fixture")
+    draft = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + draft_title + draft_body
+    status, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, draft), auth)
+    assert status == 200
+    draft_id, revision = struct.unpack_from("<iq", decode_aeds(raw)[1])
+    command = struct.pack("<iq", draft_id, revision) + uuid.uuid4().bytes + draft_title + draft_body
+    signing_key_path.chmod(0o640)
+    try:
+        status, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds",
+                                   encode_aeds(32771, command), auth)
+        assert status == 500, f"Publishing with insecure key permissions must fail, got {status}"
+    finally:
+        signing_key_path.chmod(0o600)
+    status, _, _, head_after = http_req(http_port, "GET", "/integrity/v2/log/head.json")
+    assert status == 200 and head_before == head_after, "Failed publish advanced the signed log"
+    status, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, command), auth)
+    assert status == 200, "Rollback must allow the identical command after restoring key permissions"
+    print("Warm publication key: secure permissions rechecked; failed publish rolled back.", flush=True)
 
 
 def main() -> int:
@@ -1993,7 +2016,7 @@ int main(void) {
             print("Single-slot PostgreSQL HTTP: cache warm, integrity fix, published import and options audit passed.")
 
         if os.environ.get("FSUSBLOG_E2E_MIXED_ARRIVALS") == "1":
-            benchmark_mixed_arrivals(http_port, origin, art_id, auth_hdrs)
+            benchmark_mixed_arrivals(http_port, origin, art_id, auth_hdrs, signing_key_path)
 
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 200

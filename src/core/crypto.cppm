@@ -103,6 +103,7 @@ struct P256KeyPair {
 };
 
 [[nodiscard]] P256KeyPair p256_generate_keypair();
+[[nodiscard]] std::optional<std::array<std::uint8_t, 32>> p256_load_private_scalar(std::span<const std::uint8_t> pkcs8_or_pem);
 [[nodiscard]] std::optional<P256KeyPair> p256_load_pkcs8(std::span<const std::uint8_t> pkcs8_or_pem);
 [[nodiscard]] std::optional<std::array<std::uint8_t, 65>> p256_parse_spki_public(std::span<const std::uint8_t> spki_der);
 [[nodiscard]] std::vector<std::uint8_t> p256_encode_spki(std::span<const std::uint8_t, 65> uncompressed_public);

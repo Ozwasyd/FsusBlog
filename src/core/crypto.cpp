@@ -1767,7 +1767,7 @@ P256KeyPair p256_generate_keypair() {
     }
 }
 
-std::optional<P256KeyPair> p256_load_pkcs8(std::span<const std::uint8_t> pkcs8_or_pem) {
+std::optional<std::array<std::uint8_t, 32>> p256_load_private_scalar(std::span<const std::uint8_t> pkcs8_or_pem) {
     std::vector<std::uint8_t> der;
     std::string_view sv(reinterpret_cast<const char*>(pkcs8_or_pem.data()), pkcs8_or_pem.size());
     if (sv.find("-----BEGIN") != std::string_view::npos) {
@@ -1810,12 +1810,20 @@ std::optional<P256KeyPair> p256_load_pkcs8(std::span<const std::uint8_t> pkcs8_o
     BigUint d = BigUint::from_be_bytes(scalar_bytes);
     if (d.is_zero() || d.cmp(c.n) >= 0) return std::nullopt;
 
+    return scalar_bytes;
+}
+
+std::optional<P256KeyPair> p256_load_pkcs8(std::span<const std::uint8_t> pkcs8_or_pem) {
+    auto scalar_bytes = p256_load_private_scalar(pkcs8_or_pem);
+    if (!scalar_bytes) return std::nullopt;
+    const auto& c = P256Curve::instance();
+    const auto d = BigUint::from_be_bytes(*scalar_bytes);
     auto pub_pt = p256_scalar_mul(d, P256Point::from_affine(c.gx, c.gy));
     auto aff = p256_to_affine(pub_pt);
     if (!aff) return std::nullopt;
 
     P256KeyPair kp{};
-    kp.private_scalar = scalar_bytes;
+    kp.private_scalar = *scalar_bytes;
     kp.uncompressed_public[0] = 0x04;
     auto xb = aff->first.to_be_bytes(32);
     auto yb = aff->second.to_be_bytes(32);
@@ -1824,7 +1832,7 @@ std::optional<P256KeyPair> p256_load_pkcs8(std::span<const std::uint8_t> pkcs8_o
     kp.spki_der = p256_encode_spki(kp.uncompressed_public);
 
     kp.pkcs8_der.assign(P256Pkcs8Prefix.begin(), P256Pkcs8Prefix.begin() + 35);
-    kp.pkcs8_der.insert(kp.pkcs8_der.end(), scalar_bytes.begin(), scalar_bytes.end());
+    kp.pkcs8_der.insert(kp.pkcs8_der.end(), scalar_bytes->begin(), scalar_bytes->end());
     return kp;
 }
 

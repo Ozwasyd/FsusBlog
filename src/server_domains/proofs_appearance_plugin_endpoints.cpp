@@ -154,9 +154,32 @@ void record_publication_proof_v2(
     }
 
     auto key_raw = sys::read_file_secure_0600(runtime.capabilities.native_v2_private_key_file, 16384);
-    auto kp = crypto::p256_load_pkcs8(key_raw);
-    if (!kp) return;
-    auto spki_sha = crypto::Sha256::hash(kp->spki_der);
+    // Keep checking the live file and its permissions. Cache only the public
+    // fingerprint, keyed by the exact file contents; never retain the scalar.
+    const auto file_sha = crypto::Sha256::hash(key_raw);
+    std::optional<std::array<std::uint8_t, 32>> cached_spki_sha;
+    {
+        std::lock_guard lock(runtime.proof_key_fingerprint_mu);
+        const auto& cached = runtime.proof_key_fingerprint;
+        if (cached && crypto::fixed_time_equals(cached->file_sha256, file_sha)) {
+            cached_spki_sha = cached->spki_sha256;
+        }
+    }
+
+    std::array<std::uint8_t, 32> spki_sha;
+    std::optional<std::array<std::uint8_t, 32>> scalar;
+    if (cached_spki_sha) {
+        scalar = crypto::p256_load_private_scalar(key_raw);
+        if (!scalar) return;
+        spki_sha = *cached_spki_sha;
+    } else {
+        auto kp = crypto::p256_load_pkcs8(key_raw);
+        if (!kp) return;
+        scalar = kp->private_scalar;
+        spki_sha = crypto::Sha256::hash(kp->spki_der);
+        std::lock_guard lock(runtime.proof_key_fingerprint_mu);
+        runtime.proof_key_fingerprint = ServerRuntimeContext::ProofKeyFingerprint{file_sha, spki_sha};
+    }
     std::string key_id = runtime.capabilities.current_signing_key_id.empty() ? "key-v1" : runtime.capabilities.current_signing_key_id;
     std::string origin = runtime.capabilities.public_origin.value_or("https://localhost");
 
@@ -198,7 +221,7 @@ void record_publication_proof_v2(
         "fsusblog:publication-proof:v2|{}|{}|{}|{}|{}|{}|{}",
         origin, article_id, publication_id, revision, publication_no,
         to_lower_hex(content_sha), to_lower_hex(policy_sha));
-    auto sig = crypto::p256_sign_p1363(kp->private_scalar, as_bytes(receipt_payload));
+    auto sig = crypto::p256_sign_p1363(*scalar, as_bytes(receipt_payload));
     auto receipt_sha = crypto::Sha256::hash(receipt_payload);
 
     // Append to transparency log chain
@@ -225,7 +248,7 @@ void record_publication_proof_v2(
         next_seq, publication_id, prev_sha, receipt_sha, entry_sha);
 
     std::string head_msg = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
-    auto head_sig = crypto::p256_sign_p1363(kp->private_scalar, as_bytes(head_msg));
+    auto head_sig = crypto::p256_sign_p1363(*scalar, as_bytes(head_msg));
     db.execute_args("INSERT INTO public.publication_transparency_head "
         "(singleton, seq, entry_sha256, origin, key_id, key_version, key_sha256, attested_at, signature) "
         "VALUES (true, $1, $2, $3, $4, 1, $5, pg_catalog.clock_timestamp(), $6) "
