@@ -62,7 +62,83 @@ struct Value {
         }
         return nullptr;
     }
+
+    [[nodiscard]] std::string_view str_or(std::string_view key, std::string_view def = {}) const noexcept {
+        if (const auto* v = find(key); v && v->is_string()) return v->as_str();
+        return def;
+    }
+    [[nodiscard]] bool bool_or(std::string_view key, bool def = false) const noexcept {
+        if (const auto* v = find(key); v && v->is_bool()) return v->as_bool();
+        return def;
+    }
+    [[nodiscard]] std::int64_t i64_or(std::string_view key, std::int64_t def = 0) const noexcept {
+        if (const auto* v = find(key); v && v->is_number()) return v->as_i64(def);
+        return def;
+    }
+    [[nodiscard]] std::int32_t i32_or(std::string_view key, std::int32_t def = 0) const noexcept {
+        return static_cast<std::int32_t>(i64_or(key, def));
+    }
+    [[nodiscard]] double f64_or(std::string_view key, double def = 0.0) const noexcept {
+        if (const auto* v = find(key); v && v->is_number()) return v->as_f64(def);
+        return def;
+    }
+
+    template <typename T>
+    void assign_if(std::string_view key, T& dst, bool non_empty_only = false) const {
+        const auto* v = find(key);
+        if (!v) return;
+        if constexpr (std::same_as<T, std::string>) {
+            if (v->is_string() && (!non_empty_only || !v->as_str().empty())) dst = std::string(v->as_str());
+        } else if constexpr (std::same_as<T, std::optional<std::string>>) {
+            if (v->is_string() && (!non_empty_only || !v->as_str().empty())) dst = std::string(v->as_str());
+        } else if constexpr (std::same_as<T, bool>) {
+            if (v->is_bool()) dst = v->as_bool();
+        } else if constexpr (std::integral<T>) {
+            if (v->is_number()) dst = static_cast<T>(v->as_i64(static_cast<std::int64_t>(dst)));
+        } else if constexpr (std::floating_point<T>) {
+            if (v->is_number()) dst = static_cast<T>(v->as_f64(static_cast<double>(dst)));
+        }
+    }
 };
+
+namespace detail {
+template <typename V>
+[[nodiscard]] inline Value to_value(V&& v) {
+    using D = std::remove_cvref_t<V>;
+    if constexpr (std::same_as<D, Value>) {
+        return std::forward<V>(v);
+    } else if constexpr (std::integral<D> && !std::same_as<D, bool>) {
+        return Value(static_cast<std::int64_t>(v));
+    } else {
+        return Value(std::forward<V>(v));
+    }
+}
+
+inline void append_kv(Object&) noexcept {}
+
+template <typename V, typename... Rest>
+inline void append_kv(Object& o, std::string_view key, V&& val, Rest&&... rest) {
+    o.emplace_back(std::string(key), to_value(std::forward<V>(val)));
+    append_kv(o, std::forward<Rest>(rest)...);
+}
+} // namespace detail
+
+template <typename... Args>
+    requires (sizeof...(Args) % 2 == 0)
+[[nodiscard]] inline Value obj(Args&&... args) {
+    Object o;
+    o.reserve(sizeof...(Args) / 2);
+    detail::append_kv(o, std::forward<Args>(args)...);
+    return Value(std::move(o));
+}
+
+template <typename... Args>
+[[nodiscard]] inline Value arr(Args&&... args) {
+    Array a;
+    a.reserve(sizeof...(Args));
+    (a.emplace_back(detail::to_value(std::forward<Args>(args))), ...);
+    return Value(std::move(a));
+}
 
 struct ParseOptions {
     std::size_t max_depth = 32;

@@ -14,10 +14,6 @@ namespace fsus::cli {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view sv) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size());
-}
-
 [[nodiscard]] pg::PgConnection connect_db() {
     auto db_env = sys::getenv_opt("FSUSBLOG_DB");
     if (!db_env || db_env->empty()) {
@@ -29,12 +25,8 @@ namespace {
 }
 
 [[nodiscard]] std::int64_t parse_i64_arg(std::string_view s, std::string_view name) {
-    std::int64_t v = 0;
-    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (ec != std::errc{} || ptr != s.data() + s.size()) {
-        throw std::runtime_error(std::format("Invalid integer for {}: {}", name, s));
-    }
-    return v;
+    if (auto v = parse_int<std::int64_t>(s)) return *v;
+    throw std::runtime_error(std::format("Invalid integer for {}: {}", name, s));
 }
 
 [[nodiscard]] std::string format_utc_day(std::int64_t unix_ms) {
@@ -57,11 +49,7 @@ namespace {
 
 [[nodiscard]] json::Value load_ext_state(const sys::DirFd& dir) {
     if (!dir.stat_no_follow("registry.json").exists) {
-        json::Object root;
-        root.emplace_back("version", std::int64_t{1});
-        root.emplace_back("trustedKeys", json::Array{});
-        root.emplace_back("packages", json::Array{});
-        return json::Value(std::move(root));
+        return json::obj("version", std::int64_t{1}, "trustedKeys", json::Array{}, "packages", json::Array{});
     }
     auto raw = dir.open_readonly_no_follow("registry.json").read_all(4 * 1024 * 1024);
     auto parsed = json::parse(raw);
@@ -89,16 +77,15 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
 
     pg::PgResult rows;
     if (filter_pub) {
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i64(*filter_pub)};
-        rows = db.query(
-            "SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
+        rows = db.query_args("SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
             "       COALESCE(ar.author_summary, ''), ar.body, COALESCE(arc.category_id, 0), "
             "       encode(c.content_sha256, 'hex') "
             "FROM public.article_publication ap "
             "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
             "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
             "LEFT JOIN public.article_publication_canonical c ON c.publication_id = ap.publication_id "
-            "WHERE ap.publication_id = $1", p);
+            "WHERE ap.publication_id = $1",
+            *filter_pub);
     } else {
         rows = db.query(
             "SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
@@ -117,9 +104,8 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
     for (const auto& r : rows.rows) {
         std::int32_t aid = r[1].as_i32();
         std::int64_t rev = r[2].as_i64();
-        std::array<pg::PgParam, 2> tp = {pg::PgParam::i32(aid), pg::PgParam::i64(rev)};
-        auto trows = db.query(
-            "SELECT tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2 ORDER BY tag_id ASC", tp);
+        auto trows = db.query_args("SELECT tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2 ORDER BY tag_id ASC",
+            aid, rev);
         std::vector<std::int32_t> tids;
         for (const auto& tr : trows.rows) tids.push_back(tr[0].as_i32());
 
@@ -132,13 +118,12 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
         leaves.push_back(computed);
     }
     auto root = contracts::compute_merkle_root(leaves);
-    json::Object out;
-    out.emplace_back("ok", mismatched == 0);
-    out.emplace_back("publicationCount", static_cast<std::int64_t>(leaves.size()));
-    out.emplace_back("canonicalVerified", verified);
-    out.emplace_back("canonicalMismatched", mismatched);
-    out.emplace_back("merkleRootSha256", to_lower_hex(root));
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "ok", mismatched == 0,
+        "publicationCount", leaves.size(),
+        "canonicalVerified", verified,
+        "canonicalMismatched", mismatched,
+        "merkleRootSha256", to_lower_hex(root))) << "\n";
     return mismatched == 0 ? 0 : 1;
 }
 
@@ -184,12 +169,10 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
             auto active_lease = db.scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted)");
             (void)active_lease;
-            std::array<pg::PgParam, 2> p = {pg::PgParam::text(key_id), pg::PgParam::bytea(spki_sha)};
-            db.execute(
-                "INSERT INTO public.publication_proof_key (key_id, version, spki_sha256, not_before, not_after) "
+            db.execute_args("INSERT INTO public.publication_proof_key (key_id, version, spki_sha256, not_before, not_after) "
                 "VALUES ($1, 1, $2, pg_catalog.clock_timestamp() - interval '1 minute', pg_catalog.clock_timestamp() + interval '10 years') "
                 "ON CONFLICT (key_id) DO UPDATE SET spki_sha256 = EXCLUDED.spki_sha256, version = public.publication_proof_key.version",
-                p);
+                key_id, spki_sha);
             tx.commit();
             registered_in_db = true;
         }
@@ -245,8 +228,8 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
         const std::string day = format_utc_day(now_ms);
 
         // Compute Merkle root across all transparency entries up to seq
-        std::array<pg::PgParam, 1> sp = {pg::PgParam::i64(seq)};
-        auto erows = db.query("SELECT entry_sha256 FROM public.article_publication_transparency WHERE seq <= $1 ORDER BY seq ASC", sp);
+        auto erows = db.query_args("SELECT entry_sha256 FROM public.article_publication_transparency WHERE seq <= $1 ORDER BY seq ASC",
+            seq);
         std::vector<std::array<std::uint8_t, 32>> leaves;
         for (const auto& er : erows.rows) {
             auto b = er[0].as_bytes();
@@ -291,14 +274,13 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
         }
         dir.fsync_dir();
 
-        json::Object out;
-        out.emplace_back("ok", true);
-        out.emplace_back("archiveDir", archive_dir);
-        out.emplace_back("seq", seq);
-        out.emplace_back("day", day);
-        out.emplace_back("merkleRootSha256", merkle_hex);
-        out.emplace_back("checkpointSha256", to_lower_hex(crypto::Sha256::hash(payload)));
-        std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+        std::cout << json::stringify(json::obj(
+            "ok", true,
+            "archiveDir", archive_dir,
+            "seq", seq,
+            "day", day,
+            "merkleRootSha256", merkle_hex,
+            "checkpointSha256", to_lower_hex(crypto::Sha256::hash(payload)))) << "\n";
         return 0;
     }
 
@@ -413,10 +395,7 @@ int cmd_extension_ext(std::span<const std::string_view> rest) {
     if (sub == "init") {
         auto state = load_ext_state(dir);
         save_ext_state(dir, state);
-        json::Object out;
-        out.emplace_back("initialized", true);
-        out.emplace_back("root", ext_store_root());
-        std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+        std::cout << json::stringify(json::obj("initialized", true, "root", ext_store_root())) << "\n";
         return 0;
     }
     auto state = load_ext_state(dir);
@@ -480,10 +459,7 @@ int cmd_extension_ext(std::span<const std::string_view> rest) {
             }
         }
         save_ext_state(dir, state);
-        json::Object out;
-        out.emplace_back("id", pkg_id);
-        out.emplace_back("status", next_status);
-        std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+        std::cout << json::stringify(json::obj("id", pkg_id, "status", next_status)) << "\n";
         return 0;
     }
     throw std::runtime_error(std::format("Unknown extension subcommand: {}", sub));
@@ -503,18 +479,13 @@ int cmd_comment_ext(std::span<const std::string_view> rest) {
 
     if (sub == "handle") {
         if (args.size() < 2) throw std::runtime_error("Usage: fsusblog-cli comment handle <USER_NAME> <DISPLAY_NAME>");
-        std::array<pg::PgParam, 1> up = {pg::PgParam::text(args[0])};
-        auto uid = db.scalar("SELECT id FROM public.blog_user WHERE name = $1", up);
+        auto uid = db.scalar_args("SELECT id FROM public.blog_user WHERE name = $1", args[0]);
         if (!uid) throw std::runtime_error("Reader account not found.");
-        std::array<pg::PgParam, 2> hp = {pg::PgParam::uuid(uid->as_uuid()), pg::PgParam::text(args[1])};
-        db.execute(
-            "INSERT INTO public.comment_public_handle (user_id, display_name) VALUES ($1, $2) "
-            "ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name", hp);
+        db.execute_args("INSERT INTO public.comment_public_handle (user_id, display_name) VALUES ($1, $2) "
+            "ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name",
+            uid->as_uuid(), args[1]);
         tx.commit();
-        json::Object out;
-        out.emplace_back("user", std::string(args[0]));
-        out.emplace_back("displayName", std::string(args[1]));
-        std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+        std::cout << json::stringify(json::obj("user", std::string(args[0]), "displayName", std::string(args[1]))) << "\n";
         return 0;
     }
 
@@ -529,10 +500,7 @@ int cmd_comment_ext(std::span<const std::string_view> rest) {
             db.execute("DELETE FROM public.comment_public_write WHERE article_id = $1", p);
         }
         tx.commit();
-        json::Object out;
-        out.emplace_back("articleId", static_cast<std::int64_t>(aid));
-        out.emplace_back("publicWriteOpen", open);
-        std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+        std::cout << json::stringify(json::obj("articleId", static_cast<std::int64_t>(aid), "publicWriteOpen", open)) << "\n";
         return 0;
     }
 
@@ -545,26 +513,22 @@ int cmd_comment_ext(std::span<const std::string_view> rest) {
         std::int16_t next_status = (args[2] == "approve" || args[2] == "1") ? 1
             : (args[2] == "reject" || args[2] == "2") ? 2 : 3;
         std::string reason(args[3]);
-        std::array<pg::PgParam, 2> cp = {pg::PgParam::i32(aid), pg::PgParam::i64(cid)};
-        auto cur = db.query("SELECT moderation_status FROM public.comment WHERE article_id = $1 AND id = $2 FOR UPDATE", cp);
+        auto cur = db.query_args("SELECT moderation_status FROM public.comment WHERE article_id = $1 AND id = $2 FOR UPDATE",
+            aid, cid);
         if (cur.empty()) throw std::runtime_error("Comment not found.");
         std::int16_t prev = cur[0][0].as_i16();
 
-        std::array<pg::PgParam, 3> up = {pg::PgParam::i16(next_status), pg::PgParam::i32(aid), pg::PgParam::i64(cid)};
-        db.execute("UPDATE public.comment SET moderation_status = $1, moderation_version = moderation_version + 1 WHERE article_id = $2 AND id = $3", up);
-        std::array<pg::PgParam, 5> lp = {
-            pg::PgParam::i32(aid), pg::PgParam::i64(cid), pg::PgParam::i16(prev), pg::PgParam::i16(next_status), pg::PgParam::text(reason),
-        };
-        db.execute(
-            "INSERT INTO public.comment_moderation_log (article_id, comment_id, previous_status, next_status, moderator_db_role, reason) "
-            "VALUES ($1, $2, $3, $4, current_user, $5)", lp);
+        db.execute_args("UPDATE public.comment SET moderation_status = $1, moderation_version = moderation_version + 1 WHERE article_id = $2 AND id = $3",
+            static_cast<std::int16_t>(next_status), aid, cid);
+        db.execute_args("INSERT INTO public.comment_moderation_log (article_id, comment_id, previous_status, next_status, moderator_db_role, reason) "
+            "VALUES ($1, $2, $3, $4, current_user, $5)",
+            aid, cid, static_cast<std::int16_t>(prev), static_cast<std::int16_t>(next_status), reason);
         tx.commit();
-        json::Object out;
-        out.emplace_back("articleId", static_cast<std::int64_t>(aid));
-        out.emplace_back("commentId", cid);
-        out.emplace_back("previousStatus", static_cast<std::int64_t>(prev));
-        out.emplace_back("nextStatus", static_cast<std::int64_t>(next_status));
-        std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+        std::cout << json::stringify(json::obj(
+            "articleId", static_cast<std::int64_t>(aid),
+            "commentId", cid,
+            "previousStatus", static_cast<std::int64_t>(prev),
+            "nextStatus", static_cast<std::int64_t>(next_status))) << "\n";
         return 0;
     }
 
@@ -633,14 +597,13 @@ int cmd_article_public_media_ext(std::span<const std::string_view> rest) {
         }
     }
 
-    json::Object out;
-    out.emplace_back("ok", (missing_cnt == 0 && corrupt_cnt == 0) || (do_rebuild && rebuilt_cnt >= missing_cnt + corrupt_cnt));
-    out.emplace_back("totalAssets", static_cast<std::int64_t>(rows.row_count()));
-    out.emplace_back("verified", ok_cnt);
-    out.emplace_back("missing", missing_cnt);
-    out.emplace_back("corrupt", corrupt_cnt);
-    out.emplace_back("rebuilt", rebuilt_cnt);
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "ok", (missing_cnt == 0 && corrupt_cnt == 0) || (do_rebuild && rebuilt_cnt >= missing_cnt + corrupt_cnt),
+        "totalAssets", rows.row_count(),
+        "verified", ok_cnt,
+        "missing", missing_cnt,
+        "corrupt", corrupt_cnt,
+        "rebuilt", rebuilt_cnt)) << "\n";
     return (missing_cnt == 0 && corrupt_cnt == 0) || do_rebuild ? 0 : 1;
 }
 
@@ -657,22 +620,18 @@ int cmd_article_responsibility_ext(std::span<const std::string_view> rest) {
     auto db = connect_db();
     pg::PgTransaction tx(db);
 
-    std::array<pg::PgParam, 5> p = {
-        pg::PgParam::i32(aid), pg::PgParam::i64(rev),
-        pg::PgParam::text(rest[3]), pg::PgParam::text(rest[4]), pg::PgParam::text(rest[5]),
-    };
-    auto snap_id = db.scalar(
-        "INSERT INTO public.article_revision_responsibility "
+    auto snap_id = db.scalar_args("INSERT INTO public.article_revision_responsibility "
         "(article_id, revision, responsible_party, basis, reference, recorded_by) "
         "VALUES ($1, $2, $3, $4, $5, 'fsusblog-cli') "
         "ON CONFLICT (article_id, revision) DO UPDATE SET "
         "responsible_party = EXCLUDED.responsible_party, basis = EXCLUDED.basis, "
         "reference = EXCLUDED.reference, recorded_at = pg_catalog.clock_timestamp() "
-        "RETURNING id", p)->as_i64();
+        "RETURNING id",
+        aid, rev, rest[3], rest[4], rest[5])->as_i64();
 
     // If this revision is actively published, also bind article_publication_responsibility
-    std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(aid), pg::PgParam::i64(rev)};
-    if (auto pub_c = db.scalar("SELECT publication_id FROM public.article_publication WHERE article_id = $1 AND revision = $2", ap)) {
+    if (auto pub_c = db.scalar_args("SELECT publication_id FROM public.article_publication WHERE article_id = $1 AND revision = $2",
+        aid, rev)) {
         std::array<pg::PgParam, 4> bp = {
             pg::PgParam::i64(pub_c->as_i64()), pg::PgParam::i32(aid), pg::PgParam::i64(rev), pg::PgParam::i64(snap_id),
         };
@@ -682,12 +641,11 @@ int cmd_article_responsibility_ext(std::span<const std::string_view> rest) {
     }
     tx.commit();
 
-    json::Object out;
-    out.emplace_back("snapshotId", snap_id);
-    out.emplace_back("articleId", static_cast<std::int64_t>(aid));
-    out.emplace_back("revision", rev);
-    out.emplace_back("responsibleParty", std::string(rest[3]));
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "snapshotId", snap_id,
+        "articleId", static_cast<std::int64_t>(aid),
+        "revision", rev,
+        "responsibleParty", std::string(rest[3]))) << "\n";
     return 0;
 }
 
@@ -722,22 +680,17 @@ int cmd_site_subscription_ext(std::span<const std::string_view> rest) {
 
     auto db = connect_db();
     pg::PgTransaction tx(db);
-    std::array<pg::PgParam, 4> p = {
-        pg::PgParam::bytea(proof_digest), pg::PgParam::timestamptz_ms(exp_ms),
-        pg::PgParam::bytea(email_key), pg::PgParam::i16(channel),
-    };
-    auto upd = db.execute(
-        "UPDATE public.site_subscription SET proof_digest = $1, proof_expires_at = $2 "
-        "WHERE email_key = $3 AND channel = $4 AND enabled", p);
+    auto upd = db.execute_args("UPDATE public.site_subscription SET proof_digest = $1, proof_expires_at = $2 "
+        "WHERE email_key = $3 AND channel = $4 AND enabled",
+        proof_digest, pg::PgTimestamptz{exp_ms}, email_key, static_cast<std::int16_t>(channel));
     if (upd == 0) throw std::runtime_error("Active subscription not found for email/channel.");
     tx.commit();
 
-    json::Object out;
-    out.emplace_back("issued", true);
-    out.emplace_back("channel", static_cast<std::int64_t>(channel));
-    out.emplace_back("cancelProof", proof_hex);
-    out.emplace_back("expiresAtUtc", format_iso8601_utc(exp_ms));
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "issued", true,
+        "channel", static_cast<std::int64_t>(channel),
+        "cancelProof", proof_hex,
+        "expiresAtUtc", format_iso8601_utc(exp_ms))) << "\n";
     return 0;
 }
 
@@ -754,43 +707,32 @@ int cmd_notify_ext(std::span<const std::string_view> rest) {
     if (auto u = Uuid::parse(rest[0]); u && !u->is_empty()) {
         account_id = *u;
     } else {
-        std::array<pg::PgParam, 1> np = {pg::PgParam::text(rest[0])};
-        auto uid = db.scalar("SELECT id FROM public.blog_user WHERE name = $1", np);
+        auto uid = db.scalar_args("SELECT id FROM public.blog_user WHERE name = $1", rest[0]);
         if (!uid) throw std::runtime_error("Recipient account not found.");
         account_id = uid->as_uuid();
     }
 
-    std::array<pg::PgParam, 2> cp = {pg::PgParam::uuid(account_id), pg::PgParam::text(rest[1])};
-    auto conv_id = db.scalar(
-        "INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
-        "VALUES ($1, $2, 0, true, pg_catalog.clock_timestamp()) RETURNING id", cp)->as_i64();
-    std::array<pg::PgParam, 2> mp = {pg::PgParam::i64(conv_id), pg::PgParam::text(rest[2])};
-    auto msg_id = db.scalar(
-        "INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
-        "VALUES ($1, 2, false, $2, pg_catalog.clock_timestamp()) RETURNING id", mp)->as_i64();
-    std::array<pg::PgParam, 2> up = {pg::PgParam::i64(msg_id), pg::PgParam::i64(conv_id)};
-    db.execute("UPDATE public.inbox_conversation SET last_message_id = $1 WHERE id = $2", up);
+    auto conv_id = db.scalar_args("INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
+        "VALUES ($1, $2, 0, true, pg_catalog.clock_timestamp()) RETURNING id",
+        account_id, rest[1])->as_i64();
+    auto msg_id = db.scalar_args("INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+        "VALUES ($1, 2, false, $2, pg_catalog.clock_timestamp()) RETURNING id",
+        conv_id, rest[2])->as_i64();
+    db.execute_args("UPDATE public.inbox_conversation SET last_message_id = $1 WHERE id = $2", msg_id, conv_id);
 
-    std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(account_id)};
-    auto seq = db.scalar(
-        "INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
+    auto seq = db.scalar_args("INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
         "ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 RETURNING last_sequence",
-        dp)->as_i64();
-    std::array<pg::PgParam, 5> ep = {
-        pg::PgParam::uuid(account_id), pg::PgParam::i64(seq), pg::PgParam::i16(12),
-        pg::PgParam::i64(conv_id), pg::PgParam::i64(msg_id),
-    };
-    db.execute("INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())", ep);
-    std::array<pg::PgParam, 1> wp = {pg::PgParam::text(account_id.to_string())};
-    db.execute("SELECT pg_catalog.pg_notify('fsus_v2_inbox', $1)", wp);
+        account_id)->as_i64();
+    db.execute_args("INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
+        account_id, seq, static_cast<std::int16_t>(12), conv_id, msg_id);
+    db.execute_args("SELECT pg_catalog.pg_notify('fsus_v2_inbox', $1)", account_id.to_string());
     tx.commit();
 
-    json::Object out;
-    out.emplace_back("accountId", account_id.to_string());
-    out.emplace_back("conversationId", conv_id);
-    out.emplace_back("messageId", msg_id);
-    out.emplace_back("sequence", seq);
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "accountId", account_id.to_string(),
+        "conversationId", conv_id,
+        "messageId", msg_id,
+        "sequence", seq)) << "\n";
     return 0;
 }
 
@@ -840,11 +782,7 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
         overall_hash.update(tdig);
         overall_hash.update("\n");
         if (rcnt > 0) {
-            json::Object rm;
-            rm.emplace_back("table", tname);
-            rm.emplace_back("rows", rcnt);
-            rm.emplace_back("sha256", tdig);
-            rel_manifest.emplace_back(std::move(rm));
+            rel_manifest.emplace_back(json::obj("table", tname, "rows", rcnt, "sha256", tdig));
         }
     }
     tx.commit();
@@ -905,12 +843,11 @@ int cmd_platform_plugin_render_ext(std::span<const std::string_view> rest) {
         } else {
             md.assign((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
         }
-        json::Object jreq;
-        jreq.emplace_back("id", plugin_id);
-        jreq.emplace_back("source", src);
-        jreq.emplace_back("markdown", md);
-        jreq.emplace_back("timeoutMs", std::int64_t{200});
-        std::string s = json::stringify(json::Value(std::move(jreq)));
+        std::string s = json::stringify(json::obj(
+            "id", plugin_id,
+            "source", src,
+            "markdown", md,
+            "timeoutMs", std::int64_t{200}));
         req_bytes.assign(s.begin(), s.end());
     } else if (!rest.empty()) {
         std::ifstream ifs(std::string(rest[0]), std::ios::binary);

@@ -16,18 +16,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view sv) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size());
-}
-
-[[nodiscard]] Uuid make_random_uuid_v4() {
-    Uuid u{};
-    crypto::fill_random(u.bytes);
-    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x40u);
-    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
-    return u;
-}
-
 [[nodiscard]] std::shared_ptr<const PublicSnapshot> require_snapshot(Publications& pubs) {
     auto snap = pubs.current();
     if (!snap) throw PublicUnavailableError();
@@ -59,42 +47,17 @@ http::Response defer_article_response(ColdArticleCache::WaitRegistration wait,
     return pending;
 }
 
-[[nodiscard]] std::optional<std::int64_t> parse_strict_i64(std::string_view sv) noexcept {
-    if (sv.empty() || sv.size() > 19) return std::nullopt;
-    if (sv[0] == '+') return std::nullopt;
-    if (sv.size() > 1 && sv[0] == '0') return std::nullopt;
-    if (sv[0] == '-' && (sv.size() == 1 || sv[1] == '0')) return std::nullopt;
-    std::int64_t val = 0;
-    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
-    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
-    return val;
-}
-
-[[nodiscard]] std::optional<std::int32_t> parse_strict_i32(std::string_view sv) noexcept {
-    auto v = parse_strict_i64(sv);
-    if (!v || *v < -2147483648LL || *v > 2147483647LL) return std::nullopt;
-    return static_cast<std::int32_t>(*v);
-}
-
-[[nodiscard]] bool is_lower_hex_64(std::string_view sv) noexcept {
-    return is_lower_hex(sv, 64);
-}
+using ListCursor = crypto::SignedCursor<16, std::uint32_t, std::int32_t, std::int64_t, std::int32_t>;
+using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::array<std::uint8_t, 32>>;
 
 [[nodiscard]] std::string make_list_cursor(
     const std::array<std::uint8_t, 32>& key,
     std::int64_t generation,
     std::string_view scope,
     std::int32_t offset) {
-    std::vector<std::uint8_t> raw;
-    raw.resize(20 + scope.size());
-    write_u32_le(raw.data(), wire::layouts::ArticleListCursorMagic);
-    write_i32_le(raw.data() + 4, static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion));
-    write_i64_le(raw.data() + 8, generation);
-    write_i32_le(raw.data() + 16, offset);
-    if (!scope.empty()) std::memcpy(raw.data() + 20, scope.data(), scope.size());
-    auto mac = crypto::hmac_sha256(key, raw);
-    raw.insert(raw.end(), mac.begin(), mac.begin() + 16);
-    return base64url_encode(raw);
+    return ListCursor::encode_scoped(
+        key, scope, wire::layouts::ArticleListCursorMagic,
+        static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion), generation, offset);
 }
 
 [[nodiscard]] std::optional<std::int32_t> verify_list_cursor(
@@ -102,26 +65,16 @@ http::Response defer_article_response(ColdArticleCache::WaitRegistration wait,
     std::string_view token,
     std::int64_t expected_gen,
     std::string_view expected_scope) {
-    auto decoded = base64url_decode(token);
-    if (!decoded || decoded->size() != 20 + expected_scope.size() + 16) return std::nullopt;
-    std::span<const std::uint8_t> body(decoded->data(), decoded->size() - 16);
-    std::span<const std::uint8_t> sig(decoded->data() + decoded->size() - 16, 16);
-    auto mac = crypto::hmac_sha256(key, body);
-    if (!crypto::fixed_time_equals(sig, std::span<const std::uint8_t>(mac.data(), 16))) {
-        throw BusinessError(Rejection::Invalid, "Invalid pagination cursor.");
-    }
-    if (read_u32_le(body.data()) != wire::layouts::ArticleListCursorMagic ||
-        read_i32_le(body.data() + 4) != static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion)) {
+    auto fields = ListCursor::decode_scoped(key, token, expected_scope);
+    if (!fields) throw BusinessError(Rejection::Invalid, "Invalid pagination cursor.");
+    auto [magic, ver, gen, offset] = *fields;
+    if (magic != wire::layouts::ArticleListCursorMagic ||
+        ver != static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion)) {
         throw BusinessError(Rejection::Invalid, "Invalid pagination cursor version.");
     }
-    if (std::string_view(reinterpret_cast<const char*>(body.data() + 20), expected_scope.size()) != expected_scope) {
-        throw BusinessError(Rejection::Invalid, "Cursor scope mismatch.");
-    }
-    std::int64_t gen = read_i64_le(body.data() + 8);
     if (gen != expected_gen) {
         throw BusinessError(Rejection::Conflict, "The public articles changed. Reload from page 1.");
     }
-    std::int32_t offset = read_i32_le(body.data() + 16);
     if (offset < 0) throw BusinessError(Rejection::Invalid, "Invalid cursor offset.");
     return offset;
 }
@@ -133,15 +86,7 @@ http::Response defer_article_response(ColdArticleCache::WaitRegistration wait,
     std::string_view sort_mode,
     std::int32_t offset) {
     auto qhash = crypto::Sha256::hash(std::format("{}|{}", sort_mode, query));
-    std::array<std::uint8_t, 44> payload{};
-    write_i64_le(payload.data(), generation);
-    write_i32_le(payload.data() + 8, offset);
-    std::memcpy(payload.data() + 12, qhash.data(), 32);
-    auto mac = crypto::hmac_sha256(key, payload);
-    std::array<std::uint8_t, 60> full{};
-    std::memcpy(full.data(), payload.data(), 44);
-    std::memcpy(full.data() + 44, mac.data(), 16);
-    return base64url_encode(full);
+    return SearchCursor::encode(key, generation, offset, qhash);
 }
 
 [[nodiscard]] std::int32_t verify_search_cursor(
@@ -150,24 +95,16 @@ http::Response defer_article_response(ColdArticleCache::WaitRegistration wait,
     std::int64_t expected_gen,
     std::string_view query,
     std::string_view sort_mode) {
-    auto decoded = base64url_decode(token);
-    if (!decoded || decoded->size() != 60) {
-        throw BusinessError(Rejection::Invalid, "Invalid search cursor.");
-    }
-    std::span<const std::uint8_t> payload(decoded->data(), 44);
-    std::span<const std::uint8_t> sig(decoded->data() + 44, 16);
-    auto mac = crypto::hmac_sha256(key, payload);
-    if (!crypto::fixed_time_equals(sig, std::span<const std::uint8_t>(mac.data(), 16))) {
-        throw BusinessError(Rejection::Invalid, "Invalid search cursor signature.");
-    }
-    auto qhash = crypto::Sha256::hash(std::format("{}|{}", sort_mode, query));
-    if (!crypto::fixed_time_equals(payload.subspan(12, 32), qhash)) {
+    auto fields = SearchCursor::decode(key, token);
+    if (!fields) throw BusinessError(Rejection::Invalid, "Invalid search cursor.");
+    auto [gen, offset, qhash] = *fields;
+    auto expected_hash = crypto::Sha256::hash(std::format("{}|{}", sort_mode, query));
+    if (!crypto::fixed_time_equals(qhash, expected_hash)) {
         throw BusinessError(Rejection::Invalid, "Search cursor does not match query.");
     }
-    if (read_i64_le(payload.data()) != expected_gen) {
+    if (gen != expected_gen) {
         throw BusinessError(Rejection::Conflict, "The public search index changed. Reload from the first page.");
     }
-    std::int32_t offset = read_i32_le(payload.data() + 8);
     if (offset < 0) throw BusinessError(Rejection::Invalid, "Invalid search cursor offset.");
     return offset;
 }
@@ -313,31 +250,21 @@ http::Response defer_article_response(ColdArticleCache::WaitRegistration wait,
     std::optional<Uuid> before_id = std::nullopt) {
     pg::PgResult rows;
     if (single_only && single_id.has_value()) {
-        std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(owner_id), pg::PgParam::uuid(*single_id)};
-        rows = db.query(
-            "SELECT id, name, format, length, width, height, created_at "
+        rows = db.query_args("SELECT id, name, format, length, width, height, created_at "
             "FROM public.private_media WHERE owner_id = $1 AND id = $2 AND phase = 1",
-            p);
+            owner_id, *single_id);
     } else if (before_ticks.has_value() && before_id.has_value()) {
         std::int64_t before_ms = (*before_ticks - 621355968000000000LL) / 10000LL;
-        std::array<pg::PgParam, 3> p = {
-            pg::PgParam::uuid(owner_id),
-            pg::PgParam::i64(before_ms),
-            pg::PgParam::uuid(*before_id),
-        };
-        rows = db.query(
-            "SELECT id, name, format, length, width, height, created_at "
+        rows = db.query_args("SELECT id, name, format, length, width, height, created_at "
             "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
             "  AND (FLOOR(EXTRACT(EPOCH FROM created_at) * 1000)::bigint, id) < ($2, $3) "
             "ORDER BY created_at DESC, id DESC LIMIT 51",
-            p);
+            owner_id, before_ms, *before_id);
     } else {
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(owner_id)};
-        rows = db.query(
-            "SELECT id, name, format, length, width, height, created_at "
+        rows = db.query_args("SELECT id, name, format, length, width, height, created_at "
             "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
             "ORDER BY created_at DESC, id DESC LIMIT 51",
-            p);
+            owner_id);
     }
     const bool has_more = !single_only && rows.row_count() > 50;
     const std::size_t count = std::min<std::size_t>(50, rows.row_count());
@@ -402,7 +329,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
     router.add(Method::Get, wire::routes::PublicArticle, [&runtime](const http::Request& req) {
         auto id_sv = req.route_param("id");
-        auto id_opt = id_sv ? parse_strict_i32(*id_sv) : std::nullopt;
+        auto id_opt = id_sv ? parse_int<std::int32_t>(*id_sv, true) : std::nullopt;
         if (!id_opt || *id_opt <= 0) {
             return http::Response::aeds_error(404, "Article not found.", "article_not_found", req.trace_id);
         }
@@ -482,7 +409,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
     if (runtime.capabilities.public_hot_articles) {
         router.add_methods(kReadMethods, wire::routes::PublicArticleHot, [&runtime](const http::Request& req) {
             auto sz_sv = req.route_param("size");
-            auto count = sz_sv ? parse_strict_i32(*sz_sv) : std::nullopt;
+            auto count = sz_sv ? parse_int<std::int32_t>(*sz_sv, true) : std::nullopt;
             if (!count || *count < 1 || *count > static_cast<std::int32_t>(wire::limits::PublicArticleHotMaxSize)) {
                 return http::Response::aeds_error(404, "Public article ranking size is unavailable.", {}, req.trace_id);
             }
@@ -814,12 +741,12 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         int page = 1;
         int size = paginated ? 10 : 200;
         if (page_q) {
-            auto p = parse_strict_i32(*page_q);
+            auto p = parse_int<std::int32_t>(*page_q, true);
             if (!p || *p < 1 || *p > 10000) return http::Response::aeds_error(400, "Invalid search page.", {}, req.trace_id);
             page = *p;
         }
         if (size_q) {
-            auto s = parse_strict_i32(*size_q);
+            auto s = parse_int<std::int32_t>(*size_q, true);
             if (!s || *s < 1 || *s > 100) return http::Response::aeds_error(400, "Invalid search page size.", {}, req.trace_id);
             size = *s;
         }
@@ -859,7 +786,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
         int size = 10;
         if (auto sz_q = req.query_bounded("size", 10)) {
-            auto s = parse_strict_i32(*sz_q);
+            auto s = parse_int<std::int32_t>(*sz_q, true);
             if (!s || *s < 1 || *s > static_cast<std::int32_t>(wire::limits::PublicSearchMaxPageSize)) {
                 throw BusinessError(Rejection::Invalid, "Invalid search page size.");
             }
@@ -910,7 +837,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
         int page = 1;
         if (auto page_q = req.query_bounded("page", 10)) {
-            auto p = parse_strict_i32(*page_q);
+            auto p = parse_int<std::int32_t>(*page_q, true);
             if (!p || *p < 1 || (*p > 1 && !gen_q)) {
                 return http::Response::aeds_error(400, "Invalid search index page or missing generation.", {}, req.trace_id);
             }
@@ -947,7 +874,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             auto page_q = req.query_bounded("page", 10);
             int page = 1;
             if (page_q) {
-                auto p = parse_strict_i32(*page_q);
+                auto p = parse_int<std::int32_t>(*page_q, true);
                 if (!p || *p < 1) {
                     return http::Response::aeds_error(400, "Invalid search corpus page.", {}, req.trace_id);
                 }
@@ -1000,7 +927,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 auto inm_hdr = req.header("If-None-Match");
                 if (base_gen_q && accept_hdr && inm_hdr &&
                     accept_hdr->find("application/vnd.fsus.search-patch") != std::string_view::npos) {
-                    if (auto base_gen = parse_strict_i64(*base_gen_q)) {
+                    if (auto base_gen = parse_int<std::int64_t>(*base_gen_q, true)) {
                         if (auto v2p = snap->search_engine.local_fspk_v2_patch_for(pidx, *base_gen, *inm_hdr)) {
                             http::Response resp;
                             resp.status = 200;
@@ -1055,11 +982,11 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 if (!gen_q || !dig_q) {
                     throw BusinessError(Rejection::Invalid, "Provide the exact wide search corpus coordinates.");
                 }
-                auto parsed_gen = parse_strict_i64(*gen_q);
+                auto parsed_gen = parse_int<std::int64_t>(*gen_q, true);
                 if (!parsed_gen) {
                     throw BusinessError(Rejection::Invalid, "Use a canonical public search generation.");
                 }
-                if (!is_lower_hex_64(*dig_q)) {
+                if (!is_lower_hex(*dig_q, 64)) {
                     throw BusinessError(Rejection::Invalid, "Use the bound wide search manifest digest.");
                 }
                 if (*parsed_gen != snap->generation || *dig_q != snap->search_engine.wide_manifest_digest()) {
@@ -1084,7 +1011,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
         router.add(Method::Get, wire::routes::PublicSearchWidePage, [&runtime](const http::Request& req) {
             auto page_sv = req.route_param("page");
-            auto page_num = page_sv ? parse_strict_i32(*page_sv) : std::nullopt;
+            auto page_num = page_sv ? parse_int<std::int32_t>(*page_sv, true) : std::nullopt;
             if (!page_num || *page_num < 1) {
                 throw BusinessError(Rejection::Invalid, "Use a canonical wide search page number.");
             }
@@ -1096,11 +1023,11 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             if (!gen_q || !dig_q) {
                 throw BusinessError(Rejection::Invalid, "Provide the exact wide search corpus coordinates.");
             }
-            auto parsed_gen = parse_strict_i64(*gen_q);
+            auto parsed_gen = parse_int<std::int64_t>(*gen_q, true);
             if (!parsed_gen) {
                 throw BusinessError(Rejection::Invalid, "Use a canonical public search generation.");
             }
-            if (!is_lower_hex_64(*dig_q)) {
+            if (!is_lower_hex(*dig_q, 64)) {
                 throw BusinessError(Rejection::Invalid, "Use the bound wide search manifest digest.");
             }
             if (*parsed_gen != snap->generation || *dig_q != snap->search_engine.wide_manifest_digest()) {
@@ -1465,9 +1392,9 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
     router.add_methods(kReadMethods, wire::routes::PublicArticleMediaFile, [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("id").value_or(0);
         auto pub_sv = req.route_param("publication");
-        auto pub_id = pub_sv ? parse_strict_i64(*pub_sv) : std::nullopt;
+        auto pub_id = pub_sv ? parse_int<std::int64_t>(*pub_sv, true) : std::nullopt;
         auto dig_sv = req.route_param("digest");
-        if (art_id <= 0 || !pub_id || *pub_id <= 0 || !dig_sv || !is_lower_hex_64(*dig_sv)) {
+        if (art_id <= 0 || !pub_id || *pub_id <= 0 || !dig_sv || !is_lower_hex(*dig_sv, 64)) {
             return http::Response::text("Not found.", 404);
         }
         auto snap = require_snapshot(runtime.publications);
@@ -1562,7 +1489,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             if (!before_q || !before_id_q) {
                 throw BusinessError(Rejection::Invalid, "Invalid private media cursor.");
             }
-            before_ticks = parse_strict_i64(*before_q);
+            before_ticks = parse_int<std::int64_t>(*before_q, true);
             before_id = Uuid::parse(*before_id_q);
             if (!before_ticks || *before_ticks < 621355968000000000LL || !before_id || before_id->is_empty()) {
                 throw BusinessError(Rejection::Invalid, "Invalid private media cursor.");
@@ -1605,12 +1532,10 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_admin(conn.get(), req, false);
 
-        Uuid asset_id = make_random_uuid_v4();
+        Uuid asset_id = crypto::make_uuid_v4();
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> chk_p = {pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(*cmd_uuid)};
-            auto existing = db.query(
-                "SELECT id, request_hash FROM public.private_media WHERE owner_id = $1 AND command_id = $2",
-                chk_p);
+            auto existing = db.query_args("SELECT id, request_hash FROM public.private_media WHERE owner_id = $1 AND command_id = $2",
+                actor.uuid, *cmd_uuid);
             if (!existing.empty()) {
                 if (!crypto::fixed_time_equals(existing[0][1].as_bytes(), norm.request_hash)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different image payload.");
@@ -1620,23 +1545,19 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, true, true);
                 root.atomic_write_file(asset_id.to_string(), norm.bytes);
 
-                std::array<pg::PgParam, 10> ins_p = {
-                    pg::PgParam::uuid(asset_id),
-                    pg::PgParam::uuid(actor.uuid),
-                    pg::PgParam::uuid(*cmd_uuid),
-                    pg::PgParam::bytea(norm.request_hash),
-                    pg::PgParam::bytea(norm.content_hash),
-                    pg::PgParam::text(norm.name),
-                    pg::PgParam::i16(static_cast<std::int16_t>(norm.format)),
-                    pg::PgParam::i32(static_cast<std::int32_t>(norm.bytes.size())),
-                    pg::PgParam::i32(norm.width),
-                    pg::PgParam::i32(norm.height),
-                };
-                db.execute(
-                    "INSERT INTO public.private_media "
+                db.execute_args("INSERT INTO public.private_media "
                     "(id, owner_id, command_id, request_hash, content_hash, name, format, length, width, height, phase) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)",
-                    ins_p);
+                    asset_id,
+                    actor.uuid,
+                    *cmd_uuid,
+                    norm.request_hash,
+                    norm.content_hash,
+                    norm.name,
+                    static_cast<std::int16_t>(norm.format),
+                    static_cast<std::int32_t>(norm.bytes.size()),
+                    norm.width,
+                    norm.height);
             }
         });
 
@@ -1660,10 +1581,9 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 throw BusinessError(Rejection::NotFound, "Private media not found.");
             }
             // V2 EnsureUnreferenced invariant: cannot delete private media still referenced by any revision or publication
-            std::array<pg::PgParam, 1> ap = {pg::PgParam::uuid(*asset_uuid)};
-            auto in_use = db.scalar(
-                "SELECT EXISTS (SELECT 1 FROM public.article_revision_media WHERE asset_id = $1) "
-                "    OR EXISTS (SELECT 1 FROM public.article_publication_media WHERE asset_id = $1)", ap);
+            auto in_use = db.scalar_args("SELECT EXISTS (SELECT 1 FROM public.article_revision_media WHERE asset_id = $1) "
+                "    OR EXISTS (SELECT 1 FROM public.article_publication_media WHERE asset_id = $1)",
+                *asset_uuid);
             if (in_use && in_use->as_bool()) {
                 throw BusinessError(Rejection::Conflict, "Private media is still referenced by an article.");
             }
@@ -1699,10 +1619,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         try {
             auto conn = runtime.pool.acquire();
             auto actor = runtime.require_admin(conn.get(), req, false);
-            std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*asset_uuid), pg::PgParam::uuid(actor.uuid)};
-            auto rows = conn.get().query(
-                "SELECT format, length FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1",
-                p);
+            auto rows = conn.get().query_args("SELECT format, length FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1",
+                *asset_uuid, actor.uuid);
             if (rows.empty()) return hidden_404();
             auto fmt = static_cast<image::MediaFormat>(rows[0][0].as_i16());
             auto len = static_cast<std::size_t>(rows[0][1].as_i32());
@@ -1733,7 +1651,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         router.add(Method::Post, wire::routes::ArticleReadChallenge, [&runtime](const http::Request& req) {
             std::int32_t art_id = req.route_i32("id").value_or(0);
             auto pub_sv = req.route_param("publication");
-            auto pub_id = pub_sv ? parse_strict_i64(*pub_sv) : std::nullopt;
+            auto pub_id = pub_sv ? parse_int<std::int64_t>(*pub_sv, true) : std::nullopt;
             if (art_id <= 0 || !pub_id || *pub_id <= 0) {
                 throw BusinessError(Rejection::NotFound, "Article publication not found.");
             }
@@ -1771,7 +1689,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         router.add(Method::Post, wire::routes::ArticleReadSubmit, [&runtime](const http::Request& req) {
             std::int32_t art_id = req.route_i32("id").value_or(0);
             auto pub_sv = req.route_param("publication");
-            auto pub_id = pub_sv ? parse_strict_i64(*pub_sv) : std::nullopt;
+            auto pub_id = pub_sv ? parse_int<std::int64_t>(*pub_sv, true) : std::nullopt;
             if (art_id <= 0 || !pub_id || *pub_id <= 0) {
                 throw BusinessError(Rejection::NotFound, "Article publication not found.");
             }
@@ -1837,13 +1755,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             if (!ticket_dedup.try_mark_seen(ticket_digest)) {
                 auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
                 runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                    std::array<pg::PgParam, 3> cte_p = {
-                        pg::PgParam::bytea(ticket_digest),
-                        pg::PgParam::i32(art_id),
-                        pg::PgParam::i32(bucket),
-                    };
-                    auto v_cell = db.scalar(
-                        "WITH ins_ticket AS ("
+                    auto v_cell = db.scalar_args("WITH ins_ticket AS ("
                         "  INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
                         "  VALUES ($1, pg_catalog.clock_timestamp() + interval '2 hours') "
                         "  ON CONFLICT DO NOTHING RETURNING 1 AS ok"
@@ -1862,7 +1774,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                         "  ON CONFLICT (article_id, day_utc, bucket) DO UPDATE SET count = public.article_read_dwell.count + 1"
                         ") "
                         "SELECT EXISTS(SELECT 1 FROM ins_ticket)",
-                        cte_p);
+                        ticket_digest, art_id, bucket);
                     counted = v_cell && v_cell->as_bool();
                 });
             }
@@ -1936,15 +1848,10 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                         "  AND proof_expires_at > pg_catalog.clock_timestamp()",
                         p);
                 } else {
-                    std::array<pg::PgParam, 2> p = {
-                        pg::PgParam::bytea(email_key),
-                        pg::PgParam::i16(static_cast<std::int16_t>(pref.channel)),
-                    };
-                    db.execute(
-                        "INSERT INTO public.site_subscription (email_key, channel, enabled, created_at) "
+                    db.execute_args("INSERT INTO public.site_subscription (email_key, channel, enabled, created_at) "
                         "VALUES ($1, $2, true, pg_catalog.clock_timestamp()) "
                         "ON CONFLICT (email_key) DO NOTHING",
-                        p);
+                        email_key, static_cast<std::int16_t>(pref.channel));
                 }
             });
             auto resp = http::Response::aeds_empty_success();

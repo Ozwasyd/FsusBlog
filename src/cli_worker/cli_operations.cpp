@@ -40,19 +40,6 @@ constexpr std::int64_t kBootstrapAdvisoryLock = 4815262471654073021LL;
     return pg::PgConnection(cfg);
 }
 
-[[nodiscard]] Uuid make_uuid_v4() {
-    Uuid u{};
-    crypto::fill_random(u.bytes);
-    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x40u);
-    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
-    return u;
-}
-
-[[nodiscard]] std::pair<std::string, std::array<std::uint8_t, 32>> make_secret_token() {
-    auto raw = crypto::random_bytes(32);
-    return {base64url_encode(raw), crypto::Sha256::hash(raw)};
-}
-
 [[nodiscard]] bool is_valid_admin_handle(std::string_view h) noexcept {
     if (h.empty() || h.size() > 64) return false;
     if (!(h[0] >= 'a' && h[0] <= 'z')) return false;
@@ -174,8 +161,7 @@ int cmd_apply(std::span<const std::string_view> rest) {
     }
 
     pg::PgTransaction tx(db);
-    std::array<pg::PgParam, 1> lp = {pg::PgParam::i64(kBootstrapAdvisoryLock)};
-    auto locked = db.scalar("SELECT pg_catalog.pg_try_advisory_xact_lock($1)", lp);
+    auto locked = db.scalar_args("SELECT pg_catalog.pg_try_advisory_xact_lock($1)", kBootstrapAdvisoryLock);
     if (!locked || !locked->as_bool()) {
         throw std::runtime_error("Another bootstrap/apply operation is currently holding the advisory lock.");
     }
@@ -202,11 +188,10 @@ int cmd_apply(std::span<const std::string_view> rest) {
         return 1;
     }
 
-    json::Object out;
-    out.emplace_back("applied", true);
-    out.emplace_back("schemaVersion", std::int64_t{1});
-    out.emplace_back("tableCount", static_cast<std::int64_t>(report.table_count));
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "applied", true,
+        "schemaVersion", std::int64_t{1},
+        "tableCount", static_cast<std::int64_t>(report.table_count))) << "\n";
     return 0;
 }
 
@@ -216,14 +201,13 @@ int cmd_verify() {
     json::Array errs;
     for (const auto& e : report.errors) errs.emplace_back(e);
 
-    json::Object out;
-    out.emplace_back("ok", report.ok);
-    out.emplace_back("tableCount", static_cast<std::int64_t>(report.table_count));
-    out.emplace_back("webpMedia", report.webp_media);
-    out.emplace_back("rootCommentPowInstalled", report.root_comment_pow_installed);
-    out.emplace_back("authorTextRebuildInstalled", report.author_text_rebuild_installed);
-    out.emplace_back("errors", std::move(errs));
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "ok", report.ok,
+        "tableCount", static_cast<std::int64_t>(report.table_count),
+        "webpMedia", report.webp_media,
+        "rootCommentPowInstalled", report.root_comment_pow_installed,
+        "authorTextRebuildInstalled", report.author_text_rebuild_installed,
+        "errors", std::move(errs))) << "\n";
     return report.ok ? 0 : 1;
 }
 
@@ -239,18 +223,12 @@ int cmd_inventory(std::span<const std::string_view> rest) {
         std::string tname = r[0].as_str();
         if (with_counts) {
             auto cnt = db.scalar(std::format("SELECT COUNT(*) FROM public.\"{}\"", tname));
-            json::Object item;
-            item.emplace_back("table", tname);
-            item.emplace_back("rows", cnt ? cnt->as_i64() : 0);
-            tables.emplace_back(std::move(item));
+            tables.emplace_back(json::obj("table", tname, "rows", cnt ? cnt->as_i64() : 0));
         } else {
             tables.emplace_back(tname);
         }
     }
-    json::Object root;
-    root.emplace_back("tableCount", static_cast<std::int64_t>(rows.row_count()));
-    root.emplace_back("tables", std::move(tables));
-    std::cout << json::stringify(json::Value(std::move(root))) << "\n";
+    std::cout << json::stringify(json::obj("tableCount", rows.row_count(), "tables", std::move(tables))) << "\n";
     return 0;
 }
 
@@ -268,30 +246,21 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
     pg::PgTransaction tx(db);
 
     if (sub == "bootstrap" || sub == "rotate-passkey") {
-        std::array<pg::PgParam, 1> hp = {pg::PgParam::text(handle)};
-        auto existing = db.query("SELECT id, generation FROM public.admin_principal WHERE handle = $1 FOR UPDATE", hp);
+        auto existing = db.query_args("SELECT id, generation FROM public.admin_principal WHERE handle = $1 FOR UPDATE", handle);
         Uuid pid{};
         std::int64_t next_gen = 1;
         if (existing.empty()) {
-            pid = make_uuid_v4();
+            pid = crypto::make_uuid_v4();
             auto uh = crypto::random_bytes(32);
-            std::array<pg::PgParam, 3> ip = {
-                pg::PgParam::uuid(pid),
-                pg::PgParam::text(handle),
-                pg::PgParam::bytea(uh),
-            };
-            db.execute(
-                "INSERT INTO public.admin_principal (id, handle, user_handle, enabled, generation) "
+            db.execute_args("INSERT INTO public.admin_principal (id, handle, user_handle, enabled, generation) "
                 "VALUES ($1, $2, $3, true, 1)",
-                ip);
+                pid, handle, uh);
         } else {
             pid = existing[0][0].as_uuid();
             next_gen = existing[0][1].as_i64() + 1;
-            std::array<pg::PgParam, 2> up = {pg::PgParam::i64(next_gen), pg::PgParam::uuid(pid)};
-            db.execute(
-                "UPDATE public.admin_principal SET enabled = true, generation = $1, "
+            db.execute_args("UPDATE public.admin_principal SET enabled = true, generation = $1, "
                 "generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $2",
-                up);
+                next_gen, pid);
             std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
             db.execute(
                 "UPDATE public.admin_sign_in SET ended_at = LEAST(pg_catalog.clock_timestamp(), expires_at) "
@@ -300,54 +269,37 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
             db.execute("DELETE FROM public.admin_passkey_credential WHERE principal_id = $1", dp);
         }
 
-        auto [tok, dig] = make_secret_token();
+        auto [tok, dig] = crypto::generate_token_43();
         const std::int64_t exp_ms = unix_ms_now() + 30 * 60 * 1000LL;
-        std::array<pg::PgParam, 4> inv_p = {
-            pg::PgParam::bytea(dig),
-            pg::PgParam::uuid(pid),
-            pg::PgParam::i64(next_gen),
-            pg::PgParam::timestamptz_ms(exp_ms),
-        };
-        db.execute(
-            "INSERT INTO public.admin_invitation (digest, principal_id, generation, expires_at) "
+        db.execute_args("INSERT INTO public.admin_invitation (digest, principal_id, generation, expires_at) "
             "VALUES ($1, $2, $3, $4) "
             "ON CONFLICT (principal_id) DO UPDATE SET digest = EXCLUDED.digest, "
             "generation = EXCLUDED.generation, expires_at = EXCLUDED.expires_at",
-            inv_p);
+            dig, pid, next_gen, pg::PgTimestamptz{exp_ms});
 
-        std::array<pg::PgParam, 2> aud_p = {pg::PgParam::uuid(pid), pg::PgParam::text(sub)};
-        db.execute(
-            "INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
+        db.execute_args("INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
             "VALUES ($1, $2, pg_catalog.clock_timestamp(), 'fsusblog-cli')",
-            aud_p);
+            pid, sub);
         tx.commit();
 
-        json::Object out;
-        out.emplace_back("principalId", pid.to_string());
-        out.emplace_back("handle", std::string(handle));
-        out.emplace_back("generation", next_gen);
-        out.emplace_back("bootstrapToken", tok);
-        out.emplace_back("expiresAtUtc", format_iso8601_utc(exp_ms));
-        std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+        std::cout << json::stringify(json::obj(
+            "principalId", pid.to_string(),
+            "handle", std::string(handle),
+            "generation", next_gen,
+            "bootstrapToken", tok,
+            "expiresAtUtc", format_iso8601_utc(exp_ms))) << "\n";
         return 0;
     }
 
     if (sub == "revoke-all" || sub == "disable") {
         bool disable_flag = (sub == "disable");
-        std::array<pg::PgParam, 1> hp = {pg::PgParam::text(handle)};
-        auto rows = db.query("SELECT id, generation FROM public.admin_principal WHERE handle = $1 FOR UPDATE", hp);
+        auto rows = db.query_args("SELECT id, generation FROM public.admin_principal WHERE handle = $1 FOR UPDATE", handle);
         if (rows.empty()) throw std::runtime_error("Admin principal not found.");
         Uuid pid = rows[0][0].as_uuid();
         std::int64_t next_gen = rows[0][1].as_i64() + 1;
-        std::array<pg::PgParam, 3> up = {
-            pg::PgParam::boolean(!disable_flag),
-            pg::PgParam::i64(next_gen),
-            pg::PgParam::uuid(pid),
-        };
-        db.execute(
-            "UPDATE public.admin_principal SET enabled = $1, generation = $2, "
+        db.execute_args("UPDATE public.admin_principal SET enabled = $1, generation = $2, "
             "generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $3",
-            up);
+            !disable_flag, next_gen, pid);
         std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
         db.execute(
             "UPDATE public.admin_sign_in SET ended_at = LEAST(pg_catalog.clock_timestamp(), expires_at) "
@@ -356,12 +308,11 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
         db.execute("DELETE FROM public.admin_invitation WHERE principal_id = $1", dp);
         tx.commit();
 
-        json::Object out;
-        out.emplace_back("principalId", pid.to_string());
-        out.emplace_back("handle", std::string(handle));
-        out.emplace_back("enabled", !disable_flag);
-        out.emplace_back("generation", next_gen);
-        std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+        std::cout << json::stringify(json::obj(
+            "principalId", pid.to_string(),
+            "handle", std::string(handle),
+            "enabled", !disable_flag,
+            "generation", next_gen)) << "\n";
         return 0;
     }
 
@@ -379,55 +330,43 @@ int cmd_operator_or_ticket(std::string_view name, bool ensure_admin) {
     auto urows = db.query("SELECT id, generation FROM public.blog_user WHERE name = $1 FOR UPDATE", np);
     Uuid uid{};
     if (urows.empty()) {
-        uid = make_uuid_v4();
-        std::array<pg::PgParam, 2> ip = {pg::PgParam::uuid(uid), pg::PgParam::text(name)};
-        db.execute("INSERT INTO public.blog_user (id, name, enabled, generation) VALUES ($1, $2, true, 1)", ip);
+        uid = crypto::make_uuid_v4();
+        db.execute_args("INSERT INTO public.blog_user (id, name, enabled, generation) VALUES ($1, $2, true, 1)", uid, name);
     } else {
         uid = urows[0][0].as_uuid();
-        std::array<pg::PgParam, 1> ep = {pg::PgParam::uuid(uid)};
-        db.execute("UPDATE public.blog_user SET enabled = true WHERE id = $1", ep);
+        db.execute_args("UPDATE public.blog_user SET enabled = true WHERE id = $1", uid);
     }
 
     if (ensure_admin && is_valid_admin_handle(name)) {
         auto arows = db.query("SELECT id FROM public.admin_principal WHERE handle = $1", np);
         if (arows.empty()) {
-            Uuid pid = make_uuid_v4();
+            Uuid pid = crypto::make_uuid_v4();
             auto uh = crypto::random_bytes(32);
-            std::array<pg::PgParam, 3> ap = {
-                pg::PgParam::uuid(pid), pg::PgParam::text(name), pg::PgParam::bytea(uh),
-            };
-            db.execute(
-                "INSERT INTO public.admin_principal (id, handle, user_handle, enabled, generation) "
+            db.execute_args("INSERT INTO public.admin_principal (id, handle, user_handle, enabled, generation) "
                 "VALUES ($1, $2, $3, true, 1)",
-                ap);
+                pid, name, uh);
         }
     }
 
-    auto [ticket_tok, ticket_dig] = make_secret_token();
+    auto [ticket_tok, ticket_dig] = crypto::generate_token_43();
     const std::int64_t exp_ms = unix_ms_now() + 15 * 60 * 1000LL;
-    std::array<pg::PgParam, 3> tp = {
-        pg::PgParam::bytea(ticket_dig),
-        pg::PgParam::uuid(uid),
-        pg::PgParam::timestamptz_ms(exp_ms),
-    };
-    db.execute("INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)", tp);
+    db.execute_args("INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)",
+        ticket_dig, uid, pg::PgTimestamptz{exp_ms});
     tx.commit();
 
-    json::Object out;
-    out.emplace_back("userId", uid.to_string());
-    out.emplace_back("name", std::string(name));
-    out.emplace_back("ticket", ticket_tok);
-    out.emplace_back("expiresAtUtc", format_iso8601_utc(exp_ms));
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "userId", uid.to_string(),
+        "name", std::string(name),
+        "ticket", ticket_tok,
+        "expiresAtUtc", format_iso8601_utc(exp_ms))) << "\n";
     return 0;
 }
 
 int cmd_revoke(std::string_view name) {
     auto db = connect_from_env();
     pg::PgTransaction tx(db);
-    std::array<pg::PgParam, 1> p = {pg::PgParam::text(name)};
-    auto rows = db.query(
-        "UPDATE public.blog_user SET generation = generation + 1 WHERE name = $1 RETURNING id, generation", p);
+    auto rows = db.query_args("UPDATE public.blog_user SET generation = generation + 1 WHERE name = $1 RETURNING id, generation",
+        name);
     if (rows.empty()) throw std::runtime_error("User not found.");
     Uuid uid = rows[0][0].as_uuid();
     std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(uid)};
@@ -435,11 +374,10 @@ int cmd_revoke(std::string_view name) {
     db.execute("DELETE FROM public.login_ticket WHERE user_id = $1", dp);
     tx.commit();
 
-    json::Object out;
-    out.emplace_back("userId", uid.to_string());
-    out.emplace_back("name", std::string(name));
-    out.emplace_back("generation", rows[0][1].as_i64());
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "userId", uid.to_string(),
+        "name", std::string(name),
+        "generation", rows[0][1].as_i64())) << "\n";
     return 0;
 }
 

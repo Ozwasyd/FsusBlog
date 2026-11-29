@@ -141,6 +141,49 @@ struct Uuid {
     }
 };
 
+struct UuidHash {
+    std::size_t operator()(const Uuid& u) const noexcept {
+        std::uint64_t lo = 0, hi = 0;
+        std::memcpy(&lo, u.bytes.data(), 8);
+        std::memcpy(&hi, u.bytes.data() + 8, 8);
+        return static_cast<std::size_t>(lo ^ (hi * 0x9E3779B97F4A7C15ULL));
+    }
+};
+
+// Shared zero-copy / parsing / SQL utilities
+[[nodiscard]] inline std::span<const std::uint8_t> as_bytes(std::string_view sv) noexcept {
+    return {reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size()};
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> to_bytes(std::string_view sv) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(sv.data());
+    return {p, p + sv.size()};
+}
+
+template <std::integral T>
+[[nodiscard]] inline std::optional<T> parse_int(std::string_view sv, bool strict = false) noexcept {
+    if (sv.empty() || sv.size() > 20) return std::nullopt;
+    if (strict) {
+        if (sv[0] == '+') return std::nullopt;
+        if (sv.size() > 1 && sv[0] == '0') return std::nullopt;
+        if (sv[0] == '-' && (sv.size() == 1 || sv[1] == '0')) return std::nullopt;
+    }
+    T val{};
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
+    return val;
+}
+
+[[nodiscard]] inline std::string escape_sql_like(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\\' || c == '%' || c == '_') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
 namespace detail {
 
 // Strict scalar rules also serve constexpr and non-ARM builds.
@@ -309,82 +352,47 @@ namespace detail {
     return std::format("{:%Y-%m-%dT%H:%M:%S}Z", tp);
 }
 
-// Little-endian & Big-endian unaligned load/store
-[[nodiscard]] inline std::uint16_t read_u16_le(const std::uint8_t* p) noexcept {
-    std::uint16_t v;
+// Little-endian & Big-endian unaligned load/store (generic template + named aliases)
+template <std::integral T, std::endian E>
+[[nodiscard]] inline T read_int(const std::uint8_t* p) noexcept {
+    std::make_unsigned_t<T> v{};
     std::memcpy(&v, p, sizeof(v));
-    if constexpr (std::endian::native == std::endian::big) v = std::byteswap(v);
-    return v;
+    if constexpr (sizeof(T) > 1 && std::endian::native != E) v = std::byteswap(v);
+    return static_cast<T>(v);
 }
-[[nodiscard]] inline std::int16_t read_i16_le(const std::uint8_t* p) noexcept { return static_cast<std::int16_t>(read_u16_le(p)); }
-[[nodiscard]] inline std::uint32_t read_u32_le(const std::uint8_t* p) noexcept {
-    std::uint32_t v;
-    std::memcpy(&v, p, sizeof(v));
-    if constexpr (std::endian::native == std::endian::big) v = std::byteswap(v);
-    return v;
-}
-[[nodiscard]] inline std::int32_t read_i32_le(const std::uint8_t* p) noexcept { return static_cast<std::int32_t>(read_u32_le(p)); }
-[[nodiscard]] inline std::uint64_t read_u64_le(const std::uint8_t* p) noexcept {
-    std::uint64_t v;
-    std::memcpy(&v, p, sizeof(v));
-    if constexpr (std::endian::native == std::endian::big) v = std::byteswap(v);
-    return v;
-}
-[[nodiscard]] inline std::int64_t read_i64_le(const std::uint8_t* p) noexcept { return static_cast<std::int64_t>(read_u64_le(p)); }
 
-inline void write_u16_le(std::uint8_t* p, std::uint16_t v) noexcept {
-    if constexpr (std::endian::native == std::endian::big) v = std::byteswap(v);
+template <std::integral T, std::endian E>
+inline void write_int(std::uint8_t* p, T val) noexcept {
+    auto v = static_cast<std::make_unsigned_t<T>>(val);
+    if constexpr (sizeof(T) > 1 && std::endian::native != E) v = std::byteswap(v);
     std::memcpy(p, &v, sizeof(v));
 }
-inline void write_i16_le(std::uint8_t* p, std::int16_t v) noexcept { write_u16_le(p, static_cast<std::uint16_t>(v)); }
-inline void write_u32_le(std::uint8_t* p, std::uint32_t v) noexcept {
-    if constexpr (std::endian::native == std::endian::big) v = std::byteswap(v);
-    std::memcpy(p, &v, sizeof(v));
-}
-inline void write_i32_le(std::uint8_t* p, std::int32_t v) noexcept { write_u32_le(p, static_cast<std::uint32_t>(v)); }
-inline void write_u64_le(std::uint8_t* p, std::uint64_t v) noexcept {
-    if constexpr (std::endian::native == std::endian::big) v = std::byteswap(v);
-    std::memcpy(p, &v, sizeof(v));
-}
-inline void write_i64_le(std::uint8_t* p, std::int64_t v) noexcept { write_u64_le(p, static_cast<std::uint64_t>(v)); }
 
-[[nodiscard]] inline std::uint16_t read_u16_be(const std::uint8_t* p) noexcept {
-    std::uint16_t v;
-    std::memcpy(&v, p, sizeof(v));
-    if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
-    return v;
-}
-[[nodiscard]] inline std::int16_t read_i16_be(const std::uint8_t* p) noexcept { return static_cast<std::int16_t>(read_u16_be(p)); }
-[[nodiscard]] inline std::uint32_t read_u32_be(const std::uint8_t* p) noexcept {
-    std::uint32_t v;
-    std::memcpy(&v, p, sizeof(v));
-    if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
-    return v;
-}
-[[nodiscard]] inline std::int32_t read_i32_be(const std::uint8_t* p) noexcept { return static_cast<std::int32_t>(read_u32_be(p)); }
-[[nodiscard]] inline std::uint64_t read_u64_be(const std::uint8_t* p) noexcept {
-    std::uint64_t v;
-    std::memcpy(&v, p, sizeof(v));
-    if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
-    return v;
-}
-[[nodiscard]] inline std::int64_t read_i64_be(const std::uint8_t* p) noexcept { return static_cast<std::int64_t>(read_u64_be(p)); }
+[[nodiscard]] inline std::uint16_t read_u16_le(const std::uint8_t* p) noexcept { return read_int<std::uint16_t, std::endian::little>(p); }
+[[nodiscard]] inline std::int16_t read_i16_le(const std::uint8_t* p) noexcept { return read_int<std::int16_t, std::endian::little>(p); }
+[[nodiscard]] inline std::uint32_t read_u32_le(const std::uint8_t* p) noexcept { return read_int<std::uint32_t, std::endian::little>(p); }
+[[nodiscard]] inline std::int32_t read_i32_le(const std::uint8_t* p) noexcept { return read_int<std::int32_t, std::endian::little>(p); }
+[[nodiscard]] inline std::uint64_t read_u64_le(const std::uint8_t* p) noexcept { return read_int<std::uint64_t, std::endian::little>(p); }
+[[nodiscard]] inline std::int64_t read_i64_le(const std::uint8_t* p) noexcept { return read_int<std::int64_t, std::endian::little>(p); }
+inline void write_u16_le(std::uint8_t* p, std::uint16_t v) noexcept { write_int<std::uint16_t, std::endian::little>(p, v); }
+inline void write_i16_le(std::uint8_t* p, std::int16_t v) noexcept { write_int<std::int16_t, std::endian::little>(p, v); }
+inline void write_u32_le(std::uint8_t* p, std::uint32_t v) noexcept { write_int<std::uint32_t, std::endian::little>(p, v); }
+inline void write_i32_le(std::uint8_t* p, std::int32_t v) noexcept { write_int<std::int32_t, std::endian::little>(p, v); }
+inline void write_u64_le(std::uint8_t* p, std::uint64_t v) noexcept { write_int<std::uint64_t, std::endian::little>(p, v); }
+inline void write_i64_le(std::uint8_t* p, std::int64_t v) noexcept { write_int<std::int64_t, std::endian::little>(p, v); }
 
-inline void write_u16_be(std::uint8_t* p, std::uint16_t v) noexcept {
-    if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
-    std::memcpy(p, &v, sizeof(v));
-}
-inline void write_i16_be(std::uint8_t* p, std::int16_t v) noexcept { write_u16_be(p, static_cast<std::uint16_t>(v)); }
-inline void write_u32_be(std::uint8_t* p, std::uint32_t v) noexcept {
-    if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
-    std::memcpy(p, &v, sizeof(v));
-}
-inline void write_i32_be(std::uint8_t* p, std::int32_t v) noexcept { write_u32_be(p, static_cast<std::uint32_t>(v)); }
-inline void write_u64_be(std::uint8_t* p, std::uint64_t v) noexcept {
-    if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
-    std::memcpy(p, &v, sizeof(v));
-}
-inline void write_i64_be(std::uint8_t* p, std::int64_t v) noexcept { write_u64_be(p, static_cast<std::uint64_t>(v)); }
+[[nodiscard]] inline std::uint16_t read_u16_be(const std::uint8_t* p) noexcept { return read_int<std::uint16_t, std::endian::big>(p); }
+[[nodiscard]] inline std::int16_t read_i16_be(const std::uint8_t* p) noexcept { return read_int<std::int16_t, std::endian::big>(p); }
+[[nodiscard]] inline std::uint32_t read_u32_be(const std::uint8_t* p) noexcept { return read_int<std::uint32_t, std::endian::big>(p); }
+[[nodiscard]] inline std::int32_t read_i32_be(const std::uint8_t* p) noexcept { return read_int<std::int32_t, std::endian::big>(p); }
+[[nodiscard]] inline std::uint64_t read_u64_be(const std::uint8_t* p) noexcept { return read_int<std::uint64_t, std::endian::big>(p); }
+[[nodiscard]] inline std::int64_t read_i64_be(const std::uint8_t* p) noexcept { return read_int<std::int64_t, std::endian::big>(p); }
+inline void write_u16_be(std::uint8_t* p, std::uint16_t v) noexcept { write_int<std::uint16_t, std::endian::big>(p, v); }
+inline void write_i16_be(std::uint8_t* p, std::int16_t v) noexcept { write_int<std::int16_t, std::endian::big>(p, v); }
+inline void write_u32_be(std::uint8_t* p, std::uint32_t v) noexcept { write_int<std::uint32_t, std::endian::big>(p, v); }
+inline void write_i32_be(std::uint8_t* p, std::int32_t v) noexcept { write_int<std::int32_t, std::endian::big>(p, v); }
+inline void write_u64_be(std::uint8_t* p, std::uint64_t v) noexcept { write_int<std::uint64_t, std::endian::big>(p, v); }
+inline void write_i64_be(std::uint8_t* p, std::int64_t v) noexcept { write_int<std::int64_t, std::endian::big>(p, v); }
 
 // Branchless 256-byte lookup tables for Hex & Base64 / Base64Url
 namespace detail {
@@ -811,6 +819,202 @@ private:
     }
 
     std::unique_ptr<State> state_;
+};
+
+// Generic Bounded Sharded LRU Cache (count- or weight-bounded, optional nonblocking try_lock & SingleFlight)
+template <typename K, typename V, std::size_t NumShards = 1, typename Hash = std::hash<K>, bool SingleFlight = false>
+class ShardedLruCache {
+    static_assert(NumShards >= 1 && (NumShards & (NumShards - 1)) == 0, "NumShards must be a power of 2");
+
+    struct Empty {};
+    struct InFlight {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        V val{};
+        std::exception_ptr err;
+    };
+    struct Entry {
+        K key;
+        V value;
+        std::size_t weight = 1;
+    };
+    struct alignas(64) Shard {
+        mutable std::mutex mu;
+        std::list<Entry> lru;
+        std::unordered_map<K, typename std::list<Entry>::iterator, Hash> index;
+        std::size_t current_weight = 0;
+        [[no_unique_address]] std::conditional_t<SingleFlight, std::unordered_map<K, std::shared_ptr<InFlight>, Hash>, Empty> pending{};
+    };
+
+    Shard& shard_for(const K& key) const noexcept {
+        if constexpr (NumShards == 1) return shards_[0];
+        else return shards_[Hash{}(key) & (NumShards - 1)];
+    }
+
+    void insert_locked(Shard& sh, const K& key, V val, std::size_t weight) const {
+        if (weight > max_weight_per_shard_) return;
+        if (auto it = sh.index.find(key); it != sh.index.end()) {
+            sh.current_weight = (it->second->weight <= sh.current_weight) ? (sh.current_weight - it->second->weight) : 0;
+            sh.lru.erase(it->second);
+            sh.index.erase(it);
+        }
+        while (sh.current_weight + weight > max_weight_per_shard_ && !sh.lru.empty()) {
+            auto& victim = sh.lru.back();
+            sh.current_weight = (victim.weight <= sh.current_weight) ? (sh.current_weight - victim.weight) : 0;
+            sh.index.erase(victim.key);
+            sh.lru.pop_back();
+        }
+        sh.current_weight += weight;
+        sh.lru.push_front(Entry{key, std::move(val), weight});
+        sh.index.emplace(sh.lru.front().key, sh.lru.begin());
+    }
+
+public:
+    explicit ShardedLruCache(std::size_t max_weight_per_shard) noexcept
+        : max_weight_per_shard_(std::max<std::size_t>(1, max_weight_per_shard)) {}
+
+    [[nodiscard]] std::optional<V> try_get_nonblocking(const K& key) const noexcept {
+        Shard& sh = shard_for(key);
+        std::unique_lock lk(sh.mu, std::try_to_lock);
+        if (!lk.owns_lock()) return std::nullopt;
+        auto it = sh.index.find(key);
+        if (it == sh.index.end()) return std::nullopt;
+        return it->second->value;
+    }
+
+    [[nodiscard]] std::optional<V> get(const K& key) const {
+        Shard& sh = shard_for(key);
+        std::lock_guard lk(sh.mu);
+        auto it = sh.index.find(key);
+        if (it == sh.index.end()) return std::nullopt;
+        sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+        return it->second->value;
+    }
+
+    template <typename ValidFn>
+    [[nodiscard]] std::optional<V> get_if(const K& key, ValidFn&& is_valid) const {
+        Shard& sh = shard_for(key);
+        std::lock_guard lk(sh.mu);
+        auto it = sh.index.find(key);
+        if (it == sh.index.end()) return std::nullopt;
+        if (!is_valid(it->second->value)) {
+            sh.current_weight = (it->second->weight <= sh.current_weight) ? (sh.current_weight - it->second->weight) : 0;
+            sh.lru.erase(it->second);
+            sh.index.erase(it);
+            return std::nullopt;
+        }
+        sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+        return it->second->value;
+    }
+
+    void put(const K& key, V val, std::size_t weight = 1) {
+        Shard& sh = shard_for(key);
+        std::lock_guard lk(sh.mu);
+        insert_locked(sh, key, std::move(val), weight);
+    }
+
+    void erase(const K& key) {
+        Shard& sh = shard_for(key);
+        std::lock_guard lk(sh.mu);
+        if (auto it = sh.index.find(key); it != sh.index.end()) {
+            sh.current_weight = (it->second->weight <= sh.current_weight) ? (sh.current_weight - it->second->weight) : 0;
+            sh.lru.erase(it->second);
+            sh.index.erase(it);
+        }
+    }
+
+    template <typename Pred>
+    void erase_if(Pred&& pred) {
+        for (auto& sh : shards_) {
+            std::lock_guard lk(sh.mu);
+            for (auto it = sh.lru.begin(); it != sh.lru.end();) {
+                if (pred(it->key, it->value)) {
+                    sh.current_weight = (it->weight <= sh.current_weight) ? (sh.current_weight - it->weight) : 0;
+                    sh.index.erase(it->key);
+                    it = sh.lru.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    void clear() {
+        for (auto& sh : shards_) {
+            std::lock_guard lk(sh.mu);
+            sh.lru.clear();
+            sh.index.clear();
+            sh.current_weight = 0;
+        }
+    }
+
+    [[nodiscard]] std::size_t size() const {
+        std::size_t total = 0;
+        for (const auto& sh : shards_) {
+            std::lock_guard lk(sh.mu);
+            total += sh.lru.size();
+        }
+        return total;
+    }
+
+    template <typename LoadFn, typename WeightFn>
+        requires SingleFlight
+    [[nodiscard]] V get_or_load(const K& key, LoadFn&& load_fn, WeightFn&& weight_fn) {
+        Shard& sh = shard_for(key);
+        std::shared_ptr<InFlight> flight;
+        bool is_leader = false;
+        {
+            std::lock_guard lk(sh.mu);
+            if (auto it = sh.index.find(key); it != sh.index.end()) {
+                sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+                return it->second->value;
+            }
+            if (auto pit = sh.pending.find(key); pit != sh.pending.end()) {
+                flight = pit->second;
+            } else {
+                flight = std::make_shared<InFlight>();
+                sh.pending.emplace(key, flight);
+                is_leader = true;
+            }
+        }
+        if (!is_leader) {
+            std::unique_lock flk(flight->mu);
+            flight->cv.wait(flk, [&]() { return flight->done; });
+            if (flight->err) std::rethrow_exception(flight->err);
+            return flight->val;
+        }
+        V produced{};
+        std::exception_ptr captured;
+        try {
+            produced = load_fn();
+        } catch (...) {
+            captured = std::current_exception();
+        }
+        {
+            std::lock_guard lk(sh.mu);
+            sh.pending.erase(key);
+            if (!captured && static_cast<bool>(produced)) {
+                std::size_t w = weight_fn(produced);
+                if (w <= max_weight_per_shard_ && !sh.index.contains(key)) {
+                    insert_locked(sh, key, produced, w);
+                }
+            }
+        }
+        {
+            std::lock_guard flk(flight->mu);
+            flight->val = produced;
+            flight->err = captured;
+            flight->done = true;
+        }
+        flight->cv.notify_all();
+        if (captured) std::rethrow_exception(captured);
+        return produced;
+    }
+
+private:
+    std::size_t max_weight_per_shard_;
+    mutable std::array<Shard, NumShards> shards_{};
 };
 
 class IpCidrTable {

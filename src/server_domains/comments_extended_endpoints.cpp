@@ -15,28 +15,13 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::optional<std::int64_t> parse_i64(std::string_view sv) noexcept {
-    if (sv.empty() || sv.size() > 19) return std::nullopt;
-    std::int64_t v = 0;
-    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
-    return v;
-}
-
-[[nodiscard]] std::pair<std::string, std::array<std::uint8_t, 32>> gen_tok43() {
-    auto raw = crypto::random_bytes(32);
-    return {base64url_encode(raw), crypto::Sha256::hash(raw)};
-}
-
 [[nodiscard]] std::optional<std::array<std::uint8_t, 32>> digest_tok43(std::string_view tok) {
     if (auto raw = base64url_decode(tok); raw && raw->size() == 32) return crypto::Sha256::hash(*raw);
     return std::nullopt;
 }
 
 [[nodiscard]] std::vector<std::uint8_t> encode_json_frame(wire::FrameType ft, const json::Value& v) {
-    std::string s = json::stringify(v);
-    std::span<const std::uint8_t> sp(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
-    return wire::Aeds::encode(ft, sp);
+    return wire::Aeds::encode(ft, as_bytes(json::stringify(v)));
 }
 
 [[nodiscard]] std::string compute_pow_policy_digest(std::int64_t gen, std::int32_t secs) {
@@ -52,14 +37,13 @@ void deliver_approved_reply_notice(
     std::int64_t reply_id,
     std::int64_t moderation_version) {
     // Notify parent comment owner if this is a reply to another user's comment
-    std::array<pg::PgParam, 2> p = {pg::PgParam::i32(article_id), pg::PgParam::i64(reply_id)};
-    auto rows = db.query(
-        "SELECT p_own.user_id, c.display_name, LEFT(c.body, 300), a.title, c_own.user_id "
+    auto rows = db.query_args("SELECT p_own.user_id, c.display_name, LEFT(c.body, 300), a.title, c_own.user_id "
         "FROM public.comment c "
         "JOIN public.comment_account_owner c_own ON c_own.article_id = c.article_id AND c_own.comment_id = c.id "
         "JOIN public.comment_account_owner p_own ON p_own.article_id = c.article_id AND p_own.comment_id = c.parent_id "
         "JOIN public.article a ON a.id = c.article_id "
-        "WHERE c.article_id = $1 AND c.id = $2 AND c.parent_id IS NOT NULL", p);
+        "WHERE c.article_id = $1 AND c.id = $2 AND c.parent_id IS NOT NULL",
+        article_id, reply_id);
     if (rows.empty()) return;
     Uuid recipient = rows[0][0].as_uuid();
     Uuid reply_author = rows[0][4].as_uuid();
@@ -67,38 +51,25 @@ void deliver_approved_reply_notice(
 
     std::string subj = std::format("New reply on: {}", rows[0][3].as_str().substr(0, 120));
     std::string body = std::format("{} replied to your comment:\n\n{}", rows[0][1].as_str(), rows[0][2].as_str());
-    std::array<pg::PgParam, 2> cp = {pg::PgParam::uuid(recipient), pg::PgParam::text(subj)};
-    auto conv_id = db.scalar(
-        "INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
-        "VALUES ($1, $2, 2, true, pg_catalog.clock_timestamp()) RETURNING id", cp)->as_i64();
-    std::array<pg::PgParam, 2> mp = {pg::PgParam::i64(conv_id), pg::PgParam::text(body)};
-    auto msg_id = db.scalar(
-        "INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
-        "VALUES ($1, 2, false, $2, pg_catalog.clock_timestamp()) RETURNING id", mp)->as_i64();
-    std::array<pg::PgParam, 2> up = {pg::PgParam::i64(msg_id), pg::PgParam::i64(conv_id)};
-    db.execute("UPDATE public.inbox_conversation SET last_message_id = $1 WHERE id = $2", up);
+    auto conv_id = db.scalar_args("INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
+        "VALUES ($1, $2, 2, true, pg_catalog.clock_timestamp()) RETURNING id",
+        recipient, subj)->as_i64();
+    auto msg_id = db.scalar_args("INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+        "VALUES ($1, 2, false, $2, pg_catalog.clock_timestamp()) RETURNING id",
+        conv_id, body)->as_i64();
+    db.execute_args("UPDATE public.inbox_conversation SET last_message_id = $1 WHERE id = $2", msg_id, conv_id);
 
-    std::array<pg::PgParam, 6> np = {
-        pg::PgParam::i32(article_id), pg::PgParam::i64(reply_id), pg::PgParam::uuid(recipient),
-        pg::PgParam::i64(conv_id), pg::PgParam::i64(msg_id), pg::PgParam::i64(moderation_version),
-    };
-    db.execute(
-        "INSERT INTO public.comment_reply_notice "
+    db.execute_args("INSERT INTO public.comment_reply_notice "
         "(article_id, reply_id, recipient_id, conversation_id, message_id, moderation_version, delivered_at) "
-        "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp()) ON CONFLICT DO NOTHING", np);
+        "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp()) ON CONFLICT DO NOTHING",
+        article_id, reply_id, recipient, conv_id, msg_id, moderation_version);
 
-    std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(recipient)};
-    auto seq = db.scalar(
-        "INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
+    auto seq = db.scalar_args("INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
         "ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 RETURNING last_sequence",
-        dp)->as_i64();
-    std::array<pg::PgParam, 5> ep = {
-        pg::PgParam::uuid(recipient), pg::PgParam::i64(seq), pg::PgParam::i16(12),
-        pg::PgParam::i64(conv_id), pg::PgParam::i64(msg_id),
-    };
-    db.execute("INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())", ep);
-    std::array<pg::PgParam, 1> wp = {pg::PgParam::text(recipient.to_string())};
-    db.execute("SELECT pg_catalog.pg_notify('fsus_v2_inbox', $1)", wp);
+        recipient)->as_i64();
+    db.execute_args("INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
+        recipient, seq, static_cast<std::int16_t>(12), conv_id, msg_id);
+    db.execute_args("SELECT pg_catalog.pg_notify('fsus_v2_inbox', $1)", recipient.to_string());
     runtime.inbox_hub.notify_reader(recipient, wire::Aeds::empty_success_frame_view());
 }
 
@@ -127,11 +98,11 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     // =========================================================================
     router.add(Method::Get, wire::routes::CommentContext, [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("articleId").value_or(0);
-        auto cid = parse_i64(req.route_param("commentId").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("commentId").value_or(""));
         if (art_id <= 0 || !cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         std::int32_t window = 6;
         if (auto wq = req.query_bounded("window", 8)) {
-            if (auto wv = parse_i64(*wq); wv && *wv >= 2 && *wv <= 20) window = static_cast<std::int32_t>(*wv);
+            if (auto wv = parse_int<std::int64_t>(*wq); wv && *wv >= 2 && *wv <= 20) window = static_cast<std::int32_t>(*wv);
         }
         auto make_ctx_resp = [&](std::vector<std::uint8_t> frame) {
             auto resp = http::Response::aeds_owned(std::move(frame));
@@ -240,22 +211,22 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
 
     router.add(Method::Get, wire::routes::CommentThread, [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("articleId").value_or(0);
-        auto root_id = parse_i64(req.route_param("rootId").value_or(""));
+        auto root_id = parse_int<std::int64_t>(req.route_param("rootId").value_or(""));
         if (art_id <= 0 || !root_id || *root_id <= 0) throw BusinessError(Rejection::NotFound, "Comment thread not found.");
         auto snap = runtime.publications.current();
         if (!snap || !snap->article_index_by_id.contains(art_id)) throw BusinessError(Rejection::NotFound, "Article not found.");
-        std::int64_t after_id = parse_i64(req.query_bounded("cursor", 19).value_or("")).value_or(0);
+        std::int64_t after_id = parse_int<std::int64_t>(req.query_bounded("cursor", 19).value_or("")).value_or(0);
 
         auto rows = [&] {
             auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-            std::array<pg::PgParam, 3> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(*root_id), pg::PgParam::i64(after_id)};
-            return conn.get().query(
+            return conn.get().query_args(
                 "SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode, "
                 "       c.display_name, c.display_language, COALESCE(c.scope_label, ''), c.created_at, (c.edited_at IS NOT NULL) "
                 "FROM public.comment c "
                 "WHERE c.article_id = $1 AND c.root_id = $2 AND c.id <> $2 AND c.moderation_status = 1 AND c.id > $3 "
                 "  AND NOT EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
-                "ORDER BY c.id ASC LIMIT 51", p);
+                "ORDER BY c.id ASC LIMIT 51",
+                art_id, *root_id, after_id);
         }();
         bool has_more = rows.row_count() > 50;
         std::size_t cnt = std::min<std::size_t>(50, rows.row_count());
@@ -286,14 +257,12 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     }, {RatePolicy::Query});
 
     router.add(Method::Get, wire::routes::CommentReportAvailability, [](const http::Request&) {
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        return resp;
+        return aeds_empty_no_store();
     }, {RatePolicy::Query});
 
     router.add(Method::Post, wire::routes::CommentReport, [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("articleId").value_or(0);
-        auto cid = parse_i64(req.route_param("id").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (art_id <= 0 || !cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         auto pay = wire::Aeds::decode(req.require_aeds_body(wire::limits::CommentReportFrameBytes), wire::FrameType::CommentReportRequest);
         auto doc = json::parse(pay);
@@ -317,28 +286,29 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         bool dup = false;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> ep = {pg::PgParam::i32(art_id), pg::PgParam::i64(*cid), pg::PgParam::uuid(actor.uuid)};
-            auto ex = db.scalar("SELECT id FROM public.comment_report WHERE article_id = $1 AND comment_id = $2 AND reporter_id = $3", ep);
+            auto ex = db.scalar_args("SELECT id FROM public.comment_report WHERE article_id = $1 AND comment_id = $2 AND reporter_id = $3",
+                art_id, *cid, actor.uuid);
             if (ex) {
                 rep_id = ex->as_i64();
                 dup = true;
                 return;
             }
-            std::array<pg::PgParam, 2> cp = {pg::PgParam::i32(art_id), pg::PgParam::i64(*cid)};
-            if (!db.scalar("SELECT 1 FROM public.comment WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted", cp)) {
+            if (!db.scalar_args("SELECT 1 FROM public.comment WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted",
+                art_id, *cid)) {
                 throw BusinessError(Rejection::NotFound, "Comment not found.");
             }
             std::array<std::uint8_t, 8> rnd{};
             crypto::fill_random(rnd);
             rep_id = unix_ms_now() * 1000LL + static_cast<std::int64_t>(read_u64_le(rnd.data()) % 1000ULL);
-            std::array<pg::PgParam, 7> ip = {
-                pg::PgParam::i64(rep_id), pg::PgParam::i32(art_id), pg::PgParam::i64(*cid),
-                pg::PgParam::uuid(actor.uuid), pg::PgParam::i64(pub_id),
-                pg::PgParam::text(reason), detail.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(detail),
-            };
-            db.execute(
-                "INSERT INTO public.comment_report (id, article_id, comment_id, reporter_id, publication_id, reason_code, detail, created_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, pg_catalog.clock_timestamp())", ip);
+            db.execute_args("INSERT INTO public.comment_report (id, article_id, comment_id, reporter_id, publication_id, reason_code, detail, created_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, pg_catalog.clock_timestamp())",
+                rep_id,
+                art_id,
+                *cid,
+                actor.uuid,
+                pub_id,
+                reason,
+                detail.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(detail));
         });
 
         json::Object out;
@@ -375,14 +345,11 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
         wire::Writer w;
-        std::array<pg::PgParam, 3> p = {
-            pg::PgParam::i32(art_id), pg::PgParam::uuid(actor.uuid), pg::PgParam::i64_array(ids)
-        };
-        auto rows = conn.get().query(
-            "SELECT c.id "
+        auto rows = conn.get().query_args("SELECT c.id "
             "FROM public.comment c "
             "JOIN public.comment_account_owner o ON o.article_id = c.article_id AND o.comment_id = c.id "
-            "WHERE c.article_id = $1 AND o.user_id = $2 AND NOT c.deleted AND c.id = ANY($3::bigint[])", p);
+            "WHERE c.article_id = $1 AND o.user_id = $2 AND NOT c.deleted AND c.id = ANY($3::bigint[])",
+            art_id, actor.uuid, ids);
         w.i32(static_cast<std::int32_t>(rows.row_count()));
         for (const auto& row : rows.rows) {
             w.i64(row[0].as_i64());
@@ -394,7 +361,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     }, {RatePolicy::Query});
 
     router.add(Method::Post, wire::routes::CommentAuthorChallenge, [&runtime](const http::Request& req) {
-        auto cid = parse_i64(req.route_param("id").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         auto pay = wire::Aeds::decode(req.require_aeds_body(wire::limits::CommentAuthorProofFrameBytes), wire::FrameType::CommentManagementChallengeRequest);
         auto doc = json::parse(pay);
@@ -402,68 +369,55 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
-        auto [tok, dig] = gen_tok43();
+        auto [tok, dig] = crypto::generate_token_43();
         const std::int64_t exp_ms = unix_ms_now() + 5 * 60 * 1000LL;
         std::int64_t cur_ver = 1;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> op = {pg::PgParam::i64(*cid), pg::PgParam::uuid(actor.uuid)};
-            auto rows = db.query(
-                "SELECT c.article_id, c.moderation_version, c.moderation_status, c.deleted, "
+            auto rows = db.query_args("SELECT c.article_id, c.moderation_version, c.moderation_status, c.deleted, "
                 "       COALESCE(ap.publication_id, 1) "
                 "FROM public.comment c "
                 "JOIN public.comment_account_owner o ON o.article_id = c.article_id AND o.comment_id = c.id "
                 "LEFT JOIN public.article_publication ap ON ap.article_id = c.article_id "
-                "WHERE c.id = $1 AND o.user_id = $2", op);
+                "WHERE c.id = $1 AND o.user_id = $2",
+                *cid, actor.uuid);
             if (rows.empty() || rows[0][3].as_bool()) throw BusinessError(Rejection::NotFound, "Owned comment not found.");
             std::int32_t art_id = rows[0][0].as_i32();
             cur_ver = rows[0][1].as_i64();
             std::int64_t pub_id = rows[0][4].as_i64();
 
             if (purpose == "edit") {
-                std::array<pg::PgParam, 9> ip = {
-                    pg::PgParam::bytea(dig), pg::PgParam::i32(art_id), pg::PgParam::i64(*cid),
-                    pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea(actor.token_sha256),
-                    pg::PgParam::i64(actor.generation), pg::PgParam::i64(cur_ver), pg::PgParam::i64(pub_id),
-                    pg::PgParam::timestamptz_ms(exp_ms),
-                };
-                db.execute(
-                    "INSERT INTO public.comment_author_edit_challenge "
+                db.execute_args("INSERT INTO public.comment_author_edit_challenge "
                     "(digest, article_id, comment_id, user_id, session_digest, generation, comment_version, publication_id, expires_at) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) "
                     "ON CONFLICT (article_id, comment_id, session_digest) DO UPDATE SET "
                     "digest = EXCLUDED.digest, generation = EXCLUDED.generation, comment_version = EXCLUDED.comment_version, expires_at = EXCLUDED.expires_at",
-                    ip);
+                    dig, art_id, *cid, actor.uuid, actor.token_sha256, actor.generation, cur_ver, pub_id, pg::PgTimestamptz{exp_ms});
             } else if (purpose == "appeal") {
-                std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(art_id), pg::PgParam::i64(*cid)};
-                auto adv = db.scalar("SELECT id FROM public.admin_comment_moderation WHERE article_id = $1 AND comment_id = $2 AND next_status = 2 ORDER BY id DESC LIMIT 1", ap);
+                auto adv = db.scalar_args("SELECT id FROM public.admin_comment_moderation WHERE article_id = $1 AND comment_id = $2 AND next_status = 2 ORDER BY id DESC LIMIT 1",
+                    art_id, *cid);
                 if (!adv) throw BusinessError(Rejection::Conflict, "No adverse moderation record eligible for appeal.");
-                std::array<pg::PgParam, 9> ip = {
-                    pg::PgParam::bytea(dig), pg::PgParam::i32(art_id), pg::PgParam::i64(*cid),
-                    pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea(actor.token_sha256),
-                    pg::PgParam::i64(actor.generation), pg::PgParam::i64(adv->as_i64()),
-                    pg::PgParam::i64(cur_ver), pg::PgParam::timestamptz_ms(exp_ms),
-                };
-                db.execute(
-                    "INSERT INTO public.comment_appeal_challenge "
+                db.execute_args("INSERT INTO public.comment_appeal_challenge "
                     "(digest, article_id, comment_id, user_id, session_digest, generation, adverse_id, comment_version, expires_at) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) "
                     "ON CONFLICT (article_id, comment_id, session_digest) DO UPDATE SET "
                     "digest = EXCLUDED.digest, adverse_id = EXCLUDED.adverse_id, comment_version = EXCLUDED.comment_version, expires_at = EXCLUDED.expires_at",
-                    ip);
+                    dig,
+                    art_id,
+                    *cid,
+                    actor.uuid,
+                    actor.token_sha256,
+                    actor.generation,
+                    adv->as_i64(),
+                    cur_ver,
+                    pg::PgTimestamptz{exp_ms});
             } else {
-                std::array<pg::PgParam, 8> ip = {
-                    pg::PgParam::bytea(dig), pg::PgParam::i32(art_id), pg::PgParam::i64(*cid),
-                    pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea(actor.token_sha256),
-                    pg::PgParam::i64(actor.generation), pg::PgParam::i64(cur_ver), pg::PgParam::timestamptz_ms(exp_ms),
-                };
-                db.execute(
-                    "INSERT INTO public.comment_author_delete_challenge "
+                db.execute_args("INSERT INTO public.comment_author_delete_challenge "
                     "(digest, article_id, comment_id, user_id, session_digest, generation, comment_version, expires_at) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
                     "ON CONFLICT (article_id, comment_id, session_digest) DO UPDATE SET "
                     "digest = EXCLUDED.digest, generation = EXCLUDED.generation, comment_version = EXCLUDED.comment_version, expires_at = EXCLUDED.expires_at",
-                    ip);
+                    dig, art_id, *cid, actor.uuid, actor.token_sha256, actor.generation, cur_ver, pg::PgTimestamptz{exp_ms});
             }
         });
 
@@ -479,26 +433,23 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     }, {RatePolicy::Command});
 
     router.add(Method::Get, wire::routes::CommentAuthorEditDetail, [&runtime](const http::Request& req) {
-        auto cid = parse_i64(req.route_param("id").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i64(*cid), pg::PgParam::uuid(actor.uuid)};
-        auto rows = conn.get().query(
-            "SELECT c.article_id, COALESCE(ap.publication_id, 1), c.moderation_version, c.body "
+        auto rows = conn.get().query_args("SELECT c.article_id, COALESCE(ap.publication_id, 1), c.moderation_version, c.body "
             "FROM public.comment c "
             "JOIN public.comment_account_owner o ON o.article_id = c.article_id AND o.comment_id = c.id "
             "LEFT JOIN public.article_publication ap ON ap.article_id = c.article_id "
-            "WHERE c.id = $1 AND o.user_id = $2 AND NOT c.deleted", p);
+            "WHERE c.id = $1 AND o.user_id = $2 AND NOT c.deleted",
+            *cid, actor.uuid);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Comment not found.");
         wire::CommentAuthorEditDetail det{rows[0][0].as_i32(), rows[0][1].as_i64(), rows[0][2].as_i64(), rows[0][3].as_str()};
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(det));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(det);
     }, {RatePolicy::Query});
 
     router.add(Method::Post, wire::routes::CommentAuthorEdit, [&runtime](const http::Request& req) {
-        auto cid = parse_i64(req.route_param("id").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         auto pay = wire::Aeds::decode(req.require_aeds_body(wire::limits::CommentAuthorEditFrameBytes), wire::FrameType::CommentAuthorEditRequest);
         auto doc = json::parse(pay);
@@ -516,22 +467,17 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         std::int64_t edited_ms = unix_ms_now();
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 5> cp = {
-                pg::PgParam::bytea(*cdig), pg::PgParam::i64(*cid), pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::bytea(actor.token_sha256), pg::PgParam::i64(actor.generation),
-            };
-            auto ch = db.query(
-                "DELETE FROM public.comment_author_edit_challenge "
+            auto ch = db.query_args("DELETE FROM public.comment_author_edit_challenge "
                 "WHERE digest = $1 AND comment_id = $2 AND user_id = $3 AND session_digest = $4 AND generation = $5 "
-                "  AND expires_at > pg_catalog.clock_timestamp() RETURNING article_id, comment_version", cp);
+                "  AND expires_at > pg_catalog.clock_timestamp() RETURNING article_id, comment_version",
+                *cdig, *cid, actor.uuid, actor.token_sha256, actor.generation);
             if (ch.empty()) throw BusinessError(Rejection::Unauthorized, "Comment edit challenge expired or invalid.");
             std::int32_t art_id = ch[0][0].as_i32();
 
-            std::array<pg::PgParam, 2> qp = {pg::PgParam::i32(art_id), pg::PgParam::i64(*cid)};
-            auto cur = db.query(
-                "SELECT moderation_version, moderation_status, body, deleted, "
+            auto cur = db.query_args("SELECT moderation_version, moderation_status, body, deleted, "
                 "       (created_at >= pg_catalog.clock_timestamp() - interval '30 minutes') "
-                "FROM public.comment WHERE article_id = $1 AND id = $2 FOR UPDATE", qp);
+                "FROM public.comment WHERE article_id = $1 AND id = $2 FOR UPDATE",
+                art_id, *cid);
             if (cur.empty() || cur[0][3].as_bool() || !cur[0][4].as_bool()) {
                 throw BusinessError(Rejection::Conflict, "Comment edit window closed or comment unavailable.");
             }
@@ -543,29 +489,30 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             std::string prev_body = cur[0][2].as_str();
             next_ver = prev_ver + 1;
 
-            std::array<pg::PgParam, 4> up = {
-                pg::PgParam::i32(art_id), pg::PgParam::i64(*cid), pg::PgParam::text(new_body), pg::PgParam::i64(next_ver),
-            };
-            auto ts = db.scalar(
-                "UPDATE public.comment SET body = $3, moderation_status = 0, moderation_version = $4, edited_at = pg_catalog.clock_timestamp() "
-                "WHERE article_id = $1 AND id = $2 RETURNING edited_at", up);
+            auto ts = db.scalar_args("UPDATE public.comment SET body = $3, moderation_status = 0, moderation_version = $4, edited_at = pg_catalog.clock_timestamp() "
+                "WHERE article_id = $1 AND id = $2 RETURNING edited_at",
+                art_id, *cid, new_body, next_ver);
             if (ts) edited_ms = ts->as_unix_ms();
 
             auto prev_d = crypto::Sha256::hash(prev_body);
             auto next_d = crypto::Sha256::hash(new_body);
-            std::array<pg::PgParam, 11> ep = {
-                pg::PgParam::i32(art_id), pg::PgParam::i64(*cid), pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::i64(next_ver), pg::PgParam::i64(prev_ver), pg::PgParam::i16(prev_st),
-                pg::PgParam::text(prev_body), pg::PgParam::text(new_body),
-                pg::PgParam::bytea(prev_d), pg::PgParam::bytea(next_d), pg::PgParam::timestamptz_ms(edited_ms),
-            };
-            db.execute(
-                "INSERT INTO public.comment_author_edited "
+            db.execute_args("INSERT INTO public.comment_author_edited "
                 "(article_id, comment_id, user_id, comment_version, previous_version, previous_status, moderation_status, "
                 " previous_body, body, previous_body_digest, body_digest, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11)", ep);
-            std::array<pg::PgParam, 3> obp = {pg::PgParam::i32(art_id), pg::PgParam::i64(*cid), pg::PgParam::i64(next_ver)};
-            db.execute("INSERT INTO public.comment_author_edit_outbox (article_id, comment_id, comment_version, event_type) VALUES ($1, $2, $3, 'CommentEdited')", obp);
+                "VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11)",
+                art_id,
+                *cid,
+                actor.uuid,
+                next_ver,
+                prev_ver,
+                static_cast<std::int16_t>(prev_st),
+                prev_body,
+                new_body,
+                prev_d,
+                next_d,
+                pg::PgTimestamptz{edited_ms});
+            db.execute_args("INSERT INTO public.comment_author_edit_outbox (article_id, comment_id, comment_version, event_type) VALUES ($1, $2, $3, 'CommentEdited')",
+                art_id, *cid, next_ver);
         });
 
         json::Object out;
@@ -580,7 +527,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     }, {RatePolicy::Command});
 
     router.add(Method::Post, wire::routes::CommentAuthorDelete, [&runtime](const http::Request& req) {
-        auto cid = parse_i64(req.route_param("id").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         auto pay = wire::Aeds::decode(req.require_aeds_body(wire::limits::CommentAuthorProofFrameBytes), wire::FrameType::CommentAuthorStatusRequest);
         auto doc = json::parse(pay);
@@ -592,14 +539,10 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         std::int64_t next_ver = 0;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 5> cp = {
-                pg::PgParam::bytea(*cdig), pg::PgParam::i64(*cid), pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::bytea(actor.token_sha256), pg::PgParam::i64(actor.generation),
-            };
-            auto ch = db.query(
-                "DELETE FROM public.comment_author_delete_challenge "
+            auto ch = db.query_args("DELETE FROM public.comment_author_delete_challenge "
                 "WHERE digest = $1 AND comment_id = $2 AND user_id = $3 AND session_digest = $4 AND generation = $5 "
-                "  AND expires_at > pg_catalog.clock_timestamp() RETURNING article_id", cp);
+                "  AND expires_at > pg_catalog.clock_timestamp() RETURNING article_id",
+                *cdig, *cid, actor.uuid, actor.token_sha256, actor.generation);
             if (ch.empty()) throw BusinessError(Rejection::Unauthorized, "Comment delete challenge expired or invalid.");
             std::int32_t art_id = ch[0][0].as_i32();
 
@@ -610,15 +553,11 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             std::int16_t st = cur[0][1].as_i16();
             auto bdig = crypto::Sha256::hash(cur[0][2].as_str());
 
-            std::array<pg::PgParam, 3> up = {pg::PgParam::i32(art_id), pg::PgParam::i64(*cid), pg::PgParam::i64(next_ver)};
-            db.execute("UPDATE public.comment SET deleted = true, body = '', moderation_version = $3 WHERE article_id = $1 AND id = $2", up);
-            std::array<pg::PgParam, 6> dp = {
-                pg::PgParam::i32(art_id), pg::PgParam::i64(*cid), pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::i64(next_ver), pg::PgParam::i16(st), pg::PgParam::bytea(bdig),
-            };
-            db.execute(
-                "INSERT INTO public.comment_author_deleted (article_id, comment_id, user_id, comment_version, moderation_status, body_digest, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp())", dp);
+            db.execute_args("UPDATE public.comment SET deleted = true, body = '', moderation_version = $3 WHERE article_id = $1 AND id = $2",
+                art_id, *cid, next_ver);
+            db.execute_args("INSERT INTO public.comment_author_deleted (article_id, comment_id, user_id, comment_version, moderation_status, body_digest, happened_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp())",
+                art_id, *cid, actor.uuid, next_ver, static_cast<std::int16_t>(st), bdig);
             db.execute("INSERT INTO public.comment_author_delete_outbox (article_id, comment_id, event_type) VALUES ($1, $2, 'CommentDeleted')", qp);
         });
 
@@ -634,7 +573,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     }, {RatePolicy::Command});
 
     router.add(Method::Post, wire::routes::CommentAuthorAppeal, [&runtime](const http::Request& req) {
-        auto cid = parse_i64(req.route_param("id").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         auto pay = wire::Aeds::decode(req.require_aeds_body(8192), wire::FrameType::CommentAuthorAppealRequest);
         auto doc = json::parse(pay);
@@ -648,28 +587,20 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         std::int64_t next_ver = 0;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 5> cp = {
-                pg::PgParam::bytea(*cdig), pg::PgParam::i64(*cid), pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::bytea(actor.token_sha256), pg::PgParam::i64(actor.generation),
-            };
-            auto ch = db.query(
-                "DELETE FROM public.comment_appeal_challenge "
+            auto ch = db.query_args("DELETE FROM public.comment_appeal_challenge "
                 "WHERE digest = $1 AND comment_id = $2 AND user_id = $3 AND session_digest = $4 AND generation = $5 "
-                "  AND expires_at > pg_catalog.clock_timestamp() RETURNING article_id, adverse_id, comment_version", cp);
+                "  AND expires_at > pg_catalog.clock_timestamp() RETURNING article_id, adverse_id, comment_version",
+                *cdig, *cid, actor.uuid, actor.token_sha256, actor.generation);
             if (ch.empty()) throw BusinessError(Rejection::Unauthorized, "Appeal challenge expired or invalid.");
             std::int32_t art_id = ch[0][0].as_i32();
             std::int64_t adv_id = ch[0][1].as_i64();
             next_ver = ch[0][2].as_i64() + 1;
 
-            std::array<pg::PgParam, 6> ap = {
-                pg::PgParam::i32(art_id), pg::PgParam::i64(*cid), pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::i64(adv_id), pg::PgParam::i64(next_ver), pg::PgParam::text(reason),
-            };
-            auto aid = db.scalar(
-                "INSERT INTO public.comment_appeal (article_id, comment_id, user_id, adverse_id, comment_version, reason, submitted_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp()) RETURNING id", ap)->as_i64();
-            std::array<pg::PgParam, 1> evp = {pg::PgParam::i64(aid)};
-            db.execute("INSERT INTO public.comment_appeal_event (appeal_id, kind, previous_status, next_status, occurred_at) VALUES ($1, 1, 2, 2, pg_catalog.clock_timestamp())", evp);
+            auto aid = db.scalar_args("INSERT INTO public.comment_appeal (article_id, comment_id, user_id, adverse_id, comment_version, reason, submitted_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp()) RETURNING id",
+                art_id, *cid, actor.uuid, adv_id, next_ver, reason)->as_i64();
+            db.execute_args("INSERT INTO public.comment_appeal_event (appeal_id, kind, previous_status, next_status, occurred_at) VALUES ($1, 1, 2, 2, pg_catalog.clock_timestamp())",
+                aid);
         });
 
         json::Object out;
@@ -683,13 +614,11 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         return resp;
     }, {RatePolicy::Command});
 
-    router.add(Method::Get, wire::routes::CommentAuthorAppeals, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto actor = runtime.require_reader(conn.get(), req);
+    add_reader_route(router, runtime, Method::Get, wire::routes::CommentAuthorAppeals, [](pg::PgConnection& db, const AuthenticatedActor& actor, const http::Request& req) {
         auto before_q = req.query_bounded("before", 19);
         std::optional<std::int64_t> before_id;
         if (before_q && !before_q->empty()) {
-            before_id = parse_i64(*before_q);
+            before_id = parse_int<std::int64_t>(*before_q);
             if (!before_id || *before_id <= 0) throw BusinessError(Rejection::Invalid, "Invalid before cursor.");
         }
         auto q_str = req.query_bounded("q", 400).value_or("");
@@ -729,7 +658,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             sql += std::format(" AND c.body ILIKE ${}", params.size());
         }
         sql += " ORDER BY c.id DESC LIMIT 25";
-        auto rows = conn.get().query(sql, params);
+        auto rows = db.query(sql, params);
         const bool more = rows.row_count() > 24;
         const std::size_t cnt = std::min<std::size_t>(24, rows.row_count());
         wire::Writer w;
@@ -768,7 +697,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         resp.set_no_store();
         resp.set_header(wire::headers::CommentAuthorEditEnabled, "1");
         return resp;
-    }, {RatePolicy::Query});
+    });
 
     // =========================================================================
     // 3. Admin Moderation Claim Renew/Release/StepUp & Batch Moderation (7 routes)
@@ -785,23 +714,22 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         wire::AdminModerationClaim out = claim;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 7> p = {
-                pg::PgParam::i32(claim.article_id), pg::PgParam::i64(claim.comment_id), pg::PgParam::uuid(admin.uuid),
-                pg::PgParam::bytea(*cdig), pg::PgParam::i64(claim.claim_generation),
-                pg::PgParam::i64(claim.claim_version), pg::PgParam::timestamptz_ms(next_exp),
-            };
-            auto nv = db.scalar(
-                "UPDATE public.admin_comment_claim SET expires_at = $7, claim_version = claim_version + 1 "
+            auto nv = db.scalar_args("UPDATE public.admin_comment_claim SET expires_at = $7, claim_version = claim_version + 1 "
                 "WHERE article_id = $1 AND comment_id = $2 AND principal_id = $3 AND claim_digest = $4 "
                 "  AND claim_generation = $5 AND claim_version = $6 AND expires_at > pg_catalog.clock_timestamp() "
-                "RETURNING claim_version", p);
+                "RETURNING claim_version",
+                claim.article_id,
+                claim.comment_id,
+                admin.uuid,
+                *cdig,
+                claim.claim_generation,
+                claim.claim_version,
+                pg::PgTimestamptz{next_exp});
             if (!nv) throw BusinessError(Rejection::Conflict, "Moderation claim expired or superseded.");
             out.claim_version = nv->as_i64();
             out.expires_at = next_exp;
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminModerationRelease, [&runtime](const http::Request& req) {
@@ -813,15 +741,10 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 4> p = {
-                pg::PgParam::i32(claim.article_id), pg::PgParam::i64(claim.comment_id),
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::bytea(*cdig),
-            };
-            db.execute("DELETE FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2 AND principal_id = $3 AND claim_digest = $4", p);
+            db.execute_args("DELETE FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2 AND principal_id = $3 AND claim_digest = $4",
+                claim.article_id, claim.comment_id, admin.uuid, *cdig);
         });
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        return resp;
+        return aeds_empty_no_store();
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminModerationStepUpBegin, [&runtime](const http::Request& req) {
@@ -842,9 +765,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             frame = runtime.begin_admin_step_up(db, admin, AdminStepUpAction::ModerateComment, fp);
         });
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(std::move(frame));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminModerationBatchClaim, [&runtime](const http::Request& req) {
@@ -876,15 +797,9 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 if (!existing_claim.empty() && existing_claim[0][0].as_uuid() != admin.uuid) {
                     throw BusinessError(Rejection::Conflict, "Target comment is claimed by another moderator.");
                 }
-                auto [tok, dig] = gen_tok43();
+                auto [tok, dig] = crypto::generate_token_43();
                 std::int64_t cver = crows[0][1].as_i64();
-                std::array<pg::PgParam, 8> ip = {
-                    pg::PgParam::i32(aid), pg::PgParam::i64(cid), pg::PgParam::uuid(admin.uuid),
-                    pg::PgParam::bytea(admin.token_sha256), pg::PgParam::i64(admin.generation),
-                    pg::PgParam::bytea(dig), pg::PgParam::i64(cver), pg::PgParam::timestamptz_ms(exp_ms),
-                };
-                auto vr = db.query(
-                    "INSERT INTO public.admin_comment_claim "
+                auto vr = db.query_args("INSERT INTO public.admin_comment_claim "
                     "(article_id, comment_id, principal_id, session_digest, admin_generation, claim_digest, "
                     " claim_generation, claim_version, claimed_comment_version, expires_at, state) "
                     "VALUES ($1, $2, $3, $4, $5, $6, 1, 1, $7, $8, 1) "
@@ -894,7 +809,8 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                     "claim_generation = public.admin_comment_claim.claim_generation + 1, "
                     "claim_version = public.admin_comment_claim.claim_version + 1, "
                     "claimed_comment_version = EXCLUDED.claimed_comment_version, expires_at = EXCLUDED.expires_at, state = 1 "
-                    "RETURNING claim_generation, claim_version", ip);
+                    "RETURNING claim_generation, claim_version",
+                    aid, cid, admin.uuid, admin.token_sha256, admin.generation, dig, cver, pg::PgTimestamptz{exp_ms});
                 w.i32(aid).i64(cid).i64(cver).text(tok, wire::limits::AdminModerationClaimTokenBytes)
                  .i64(vr[0][0].as_i64()).i64(vr[0][1].as_i64()).i64(exp_ms);
             }
@@ -904,34 +820,12 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         return resp;
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Post, wire::routes::AdminModerationBatchStepUpBegin, [&runtime](const http::Request& req) {
-        auto raw = req.require_aeds_body(wire::limits::AdminModerationBatchDecisionFrameBytes);
-        (void)wire::Aeds::decode(raw, wire::FrameType::AdminModerationBatchDecision);
-        auto fp = crypto::Sha256::hash(raw);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::vector<std::uint8_t> frame;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            frame = runtime.begin_admin_step_up(db, admin, AdminStepUpAction::ModerateCommentBatch, fp);
-        });
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Command, true});
-
-    router.add(Method::Post, wire::routes::AdminModerationBatchStepUpComplete, [&runtime](const http::Request& req) {
-        auto assertion = contracts::decode_passkey_login_complete_frame(
-            req.require_aeds_body(wire::limits::MaxPasskeyFrameBytes), false);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::vector<std::uint8_t> frame;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            frame = runtime.complete_admin_step_up(db, admin, AdminStepUpAction::ModerateCommentBatch, assertion);
-        });
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Command, true});
+    add_admin_step_up_begin_frame<AdminStepUpAction::ModerateCommentBatch,
+                                  wire::FrameType::AdminModerationBatchDecision,
+                                  wire::limits::AdminModerationBatchDecisionFrameBytes>(
+        router, runtime, wire::routes::AdminModerationBatchStepUpBegin);
+    add_admin_step_up_complete<AdminStepUpAction::ModerateCommentBatch>(
+        router, runtime, wire::routes::AdminModerationBatchStepUpComplete);
 
     router.add(Method::Post, wire::routes::AdminModerationBatchDecision, [&runtime](const http::Request& req) {
         auto raw = req.require_aeds_body(wire::limits::AdminModerationBatchDecisionFrameBytes);
@@ -963,47 +857,31 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 need_proof = true;
                 return;
             }
-            std::array<pg::PgParam, 4> bp = {
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::bytea(admin.token_sha256),
-                pg::PgParam::i16(static_cast<std::int16_t>(decision)), pg::PgParam::i32(cnt),
-            };
-            batch_id = db.scalar(
-                "INSERT INTO public.admin_comment_batch (principal_id, session_reference, decision, item_count, decided_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp()) RETURNING id", bp)->as_i64();
+            batch_id = db.scalar_args("INSERT INTO public.admin_comment_batch (principal_id, session_reference, decision, item_count, decided_at) "
+                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp()) RETURNING id",
+                admin.uuid, admin.token_sha256, static_cast<std::int16_t>(decision), cnt)->as_i64();
 
             for (const auto& it : items) {
                 auto cdig = digest_tok43(it.tok);
                 if (!cdig) throw BusinessError(Rejection::Invalid, "Invalid batch claim token.");
-                std::array<pg::PgParam, 6> chk = {
-                    pg::PgParam::i32(it.aid), pg::PgParam::i64(it.cid), pg::PgParam::uuid(admin.uuid),
-                    pg::PgParam::bytea(*cdig), pg::PgParam::i64(it.cg), pg::PgParam::i64(it.cv),
-                };
-                if (!db.scalar("SELECT 1 FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2 "
+                if (!db.scalar_args("SELECT 1 FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2 "
                                "AND principal_id = $3 AND claim_digest = $4 AND claim_generation = $5 AND claim_version = $6 "
-                               "AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE", chk)) {
+                               "AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE",
+                    it.aid, it.cid, admin.uuid, *cdig, it.cg, it.cv)) {
                     throw BusinessError(Rejection::Conflict, "Batch claim expired or superseded.");
                 }
-                std::array<pg::PgParam, 4> up = {
-                    pg::PgParam::i16(static_cast<std::int16_t>(decision)), pg::PgParam::i32(it.aid),
-                    pg::PgParam::i64(it.cid), pg::PgParam::i64(it.cver),
-                };
-                if (db.execute("UPDATE public.comment SET moderation_status = $1, moderation_version = moderation_version + 1 "
-                               "WHERE article_id = $2 AND id = $3 AND moderation_status = 0 AND moderation_version = $4", up) == 0) {
+                if (db.execute_args("UPDATE public.comment SET moderation_status = $1, moderation_version = moderation_version + 1 "
+                               "WHERE article_id = $2 AND id = $3 AND moderation_status = 0 AND moderation_version = $4",
+                    static_cast<std::int16_t>(decision), it.aid, it.cid, it.cver) == 0) {
                     throw BusinessError(Rejection::Conflict, "Comment moderation state changed concurrently.");
                 }
-                std::array<pg::PgParam, 6> mp = {
-                    pg::PgParam::i32(it.aid), pg::PgParam::i64(it.cid), pg::PgParam::uuid(admin.uuid),
-                    pg::PgParam::i16(static_cast<std::int16_t>(decision)), pg::PgParam::text(reason),
-                    pg::PgParam::i64(it.cver + 1),
-                };
-                auto mid = db.scalar(
-                    "INSERT INTO public.admin_comment_moderation "
+                auto mid = db.scalar_args("INSERT INTO public.admin_comment_moderation "
                     "(article_id, comment_id, principal_id, previous_status, next_status, reason, happened_at, comment_version) "
-                    "VALUES ($1, $2, $3, 0, $4, $5, pg_catalog.clock_timestamp(), $6) RETURNING id", mp)->as_i64();
-                std::array<pg::PgParam, 2> bip = {pg::PgParam::i64(batch_id), pg::PgParam::i64(mid)};
-                db.execute("INSERT INTO public.admin_comment_batch_item (batch_id, moderation_id) VALUES ($1, $2)", bip);
-                std::array<pg::PgParam, 2> dp = {pg::PgParam::i32(it.aid), pg::PgParam::i64(it.cid)};
-                db.execute("DELETE FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2", dp);
+                    "VALUES ($1, $2, $3, 0, $4, $5, pg_catalog.clock_timestamp(), $6) RETURNING id",
+                    it.aid, it.cid, admin.uuid, static_cast<std::int16_t>(decision), reason, it.cver + 1)->as_i64();
+                db.execute_args("INSERT INTO public.admin_comment_batch_item (batch_id, moderation_id) VALUES ($1, $2)",
+                    batch_id, mid);
+                db.execute_args("DELETE FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2", it.aid, it.cid);
                 if (decision == 1) deliver_approved_reply_notice(runtime, db, it.aid, it.cid, it.cver + 1);
             }
         });
@@ -1019,13 +897,11 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     // =========================================================================
     // 4. Admin Appeals (Dual-Control Enforced!), Revisions & Timeline (6 routes)
     // =========================================================================
-    router.add(Method::Get, wire::routes::AdminCommentAppeals, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminCommentAppeals, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
         auto before_q = req.query_bounded("before", 19);
         std::optional<std::int64_t> before_id;
         if (before_q && !before_q->empty()) {
-            before_id = parse_i64(*before_q);
+            before_id = parse_int<std::int64_t>(*before_q);
             if (!before_id || *before_id <= 0) throw BusinessError(Rejection::Invalid, "Invalid before cursor.");
         }
         std::string sql =
@@ -1042,7 +918,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             sql += " AND a.id < $2";
         }
         sql += " ORDER BY a.id DESC LIMIT 25";
-        auto rows = conn.get().query(sql, params);
+        auto rows = db.query(sql, params);
         const bool more = rows.row_count() > 24;
         const std::size_t cnt = std::min<std::size_t>(24, rows.row_count());
         wire::Writer w;
@@ -1056,39 +932,16 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
-    router.add(Method::Post, wire::routes::AdminAppealStepUpBegin, [&runtime](const http::Request& req) {
-        auto raw = req.require_aeds_body(8192);
-        (void)wire::Aeds::decode(raw, wire::FrameType::CommentAppealDecisionRequest);
-        auto fp = crypto::Sha256::hash(raw);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::vector<std::uint8_t> frame;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            frame = runtime.begin_admin_step_up(db, admin, AdminStepUpAction::ReviewCommentAppeal, fp);
-        });
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Command, true});
-
-    router.add(Method::Post, wire::routes::AdminAppealStepUpComplete, [&runtime](const http::Request& req) {
-        auto assertion = contracts::decode_passkey_login_complete_frame(
-            req.require_aeds_body(wire::limits::MaxPasskeyFrameBytes), false);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::vector<std::uint8_t> frame;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            frame = runtime.complete_admin_step_up(db, admin, AdminStepUpAction::ReviewCommentAppeal, assertion);
-        });
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Command, true});
+    add_admin_step_up_begin_frame<AdminStepUpAction::ReviewCommentAppeal,
+                                  wire::FrameType::CommentAppealDecisionRequest, 8192>(
+        router, runtime, wire::routes::AdminAppealStepUpBegin);
+    add_admin_step_up_complete<AdminStepUpAction::ReviewCommentAppeal>(
+        router, runtime, wire::routes::AdminAppealStepUpComplete);
 
     router.add(Method::Post, wire::routes::AdminAppealDecision, [&runtime](const http::Request& req) {
-        auto appeal_id = parse_i64(req.route_param("id").value_or(""));
+        auto appeal_id = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (!appeal_id || *appeal_id <= 0) throw BusinessError(Rejection::NotFound, "Appeal not found.");
         auto raw = req.require_aeds_body(8192);
         auto pay = wire::Aeds::decode(raw, wire::FrameType::CommentAppealDecisionRequest);
@@ -1113,13 +966,12 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 need_proof = true;
                 return;
             }
-            std::array<pg::PgParam, 1> ap = {pg::PgParam::i64(*appeal_id)};
-            auto rows = db.query(
-                "SELECT a.article_id, a.comment_id, m.principal_id, (d.appeal_id IS NOT NULL) "
+            auto rows = db.query_args("SELECT a.article_id, a.comment_id, m.principal_id, (d.appeal_id IS NOT NULL) "
                 "FROM public.comment_appeal a "
                 "JOIN public.admin_comment_moderation m ON m.id = a.adverse_id "
                 "LEFT JOIN public.comment_appeal_decision d ON d.appeal_id = a.id "
-                "WHERE a.id = $1 FOR UPDATE OF a", ap);
+                "WHERE a.id = $1 FOR UPDATE OF a",
+                *appeal_id);
             if (rows.empty()) throw BusinessError(Rejection::NotFound, "Appeal not found.");
             if (rows[0][3].as_bool()) throw BusinessError(Rejection::Conflict, "Appeal already decided.");
             // STRICT V2 DUAL-CONTROL INVARIANT: original moderator cannot adjudicate the appeal!
@@ -1129,18 +981,14 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             std::int32_t art_id = rows[0][0].as_i32();
             std::int64_t cid = rows[0][1].as_i64();
 
-            std::array<pg::PgParam, 5> dp = {
-                pg::PgParam::i64(*appeal_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::bytea(admin.token_sha256),
-                pg::PgParam::boolean(granted), pg::PgParam::text(reason),
-            };
-            db.execute(
-                "INSERT INTO public.comment_appeal_decision (appeal_id, principal_id, session_reference, granted, reason, decided_at) "
-                "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())", dp);
-            std::array<pg::PgParam, 2> evp = {pg::PgParam::i64(*appeal_id), pg::PgParam::i16(granted ? 1 : 2)};
-            db.execute("INSERT INTO public.comment_appeal_event (appeal_id, kind, previous_status, next_status, occurred_at) VALUES ($1, 2, 2, $2, pg_catalog.clock_timestamp())", evp);
+            db.execute_args("INSERT INTO public.comment_appeal_decision (appeal_id, principal_id, session_reference, granted, reason, decided_at) "
+                "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
+                *appeal_id, admin.uuid, admin.token_sha256, granted, reason);
+            db.execute_args("INSERT INTO public.comment_appeal_event (appeal_id, kind, previous_status, next_status, occurred_at) VALUES ($1, 2, 2, $2, pg_catalog.clock_timestamp())",
+                *appeal_id, static_cast<std::int16_t>(granted ? 1 : 2));
             if (granted) {
-                std::array<pg::PgParam, 2> up = {pg::PgParam::i32(art_id), pg::PgParam::i64(cid)};
-                auto ver_c = db.scalar("UPDATE public.comment SET moderation_status = 1, moderation_version = moderation_version + 1 WHERE article_id = $1 AND id = $2 RETURNING moderation_version", up);
+                auto ver_c = db.scalar_args("UPDATE public.comment SET moderation_status = 1, moderation_version = moderation_version + 1 WHERE article_id = $1 AND id = $2 RETURNING moderation_version",
+                    art_id, cid);
                 if (ver_c) deliver_approved_reply_notice(runtime, db, art_id, cid, ver_c->as_i64());
             }
         });
@@ -1157,17 +1005,17 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     }, {RatePolicy::Command, true});
 
     router.add(Method::Get, wire::routes::AdminCommentRevisions, [&runtime](const http::Request& req) {
-        auto cid = parse_i64(req.route_param("id").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         std::optional<std::int32_t> art_filter;
         if (auto aq = req.query_bounded("articleId", 12); aq && !aq->empty()) {
-            auto av = parse_i64(*aq);
+            auto av = parse_int<std::int64_t>(*aq);
             if (!av || *av <= 0 || *av > 0x7fffffff) throw BusinessError(Rejection::Invalid, "Invalid articleId.");
             art_filter = static_cast<std::int32_t>(*av);
         }
         std::optional<std::int64_t> before_ver;
         if (auto bq = req.query_bounded("before", 19); bq && !bq->empty()) {
-            before_ver = parse_i64(*bq);
+            before_ver = parse_int<std::int64_t>(*bq);
             if (!before_ver || *before_ver <= 1) throw BusinessError(Rejection::Invalid, "Invalid before version.");
         }
 
@@ -1175,11 +1023,10 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto admin = runtime.require_admin(conn.get(), req, false);
         pg::PgResult cbase;
         if (art_filter) {
-            std::array<pg::PgParam, 2> cp = {pg::PgParam::i64(*cid), pg::PgParam::i32(*art_filter)};
-            cbase = conn.get().query("SELECT article_id, body, created_at, deleted FROM public.comment WHERE id = $1 AND article_id = $2", cp);
+            cbase = conn.get().query_args("SELECT article_id, body, created_at, deleted FROM public.comment WHERE id = $1 AND article_id = $2",
+                *cid, *art_filter);
         } else {
-            std::array<pg::PgParam, 1> cp = {pg::PgParam::i64(*cid)};
-            cbase = conn.get().query("SELECT article_id, body, created_at, deleted FROM public.comment WHERE id = $1", cp);
+            cbase = conn.get().query_args("SELECT article_id, body, created_at, deleted FROM public.comment WHERE id = $1", *cid);
         }
         if (cbase.empty()) throw BusinessError(Rejection::NotFound, "Comment not found.");
         const std::int32_t art_id = cbase[0][0].as_i32();
@@ -1224,14 +1071,13 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
 
         json::Array arr;
         for (const auto& it : page) {
-            json::Object o;
-            o.emplace_back("version", it.version);
-            o.emplace_back("content", it.content);
-            o.emplace_back("contentSha256", it.sha256);
-            o.emplace_back("operation", it.op);
-            o.emplace_back("createdAtUtc", format_iso8601_utc(it.ts_ms));
-            o.emplace_back("actorMode", "public");
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "version", it.version,
+                "content", it.content,
+                "contentSha256", it.sha256,
+                "operation", it.op,
+                "createdAtUtc", format_iso8601_utc(it.ts_ms),
+                "actorMode", "public"));
         }
         auto resp = http::Response::aeds_owned(encode_json_frame(wire::FrameType::CommentRevisionList, json::Value(std::move(arr))));
         resp.set_no_store();
@@ -1243,11 +1089,11 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     }, {RatePolicy::Query, true});
 
     router.add(Method::Get, wire::routes::AdminCommentTimeline, [&runtime](const http::Request& req) {
-        auto cid = parse_i64(req.route_param("id").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         std::optional<std::int32_t> art_filter;
         if (auto aq = req.query_bounded("articleId", 12); aq && !aq->empty()) {
-            auto av = parse_i64(*aq);
+            auto av = parse_int<std::int64_t>(*aq);
             if (!av || *av <= 0 || *av > 0x7fffffff) throw BusinessError(Rejection::Invalid, "Invalid articleId.");
             art_filter = static_cast<std::int32_t>(*av);
         }
@@ -1255,32 +1101,29 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto admin = runtime.require_admin(conn.get(), req, false);
         pg::PgResult crow;
         if (art_filter) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::i64(*cid), pg::PgParam::i32(*art_filter)};
-            crow = conn.get().query("SELECT article_id, moderation_status, deleted FROM public.comment WHERE id = $1 AND article_id = $2", p);
+            crow = conn.get().query_args("SELECT article_id, moderation_status, deleted FROM public.comment WHERE id = $1 AND article_id = $2",
+                *cid, *art_filter);
         } else {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::i64(*cid)};
-            crow = conn.get().query("SELECT article_id, moderation_status, deleted FROM public.comment WHERE id = $1", p);
+            crow = conn.get().query_args("SELECT article_id, moderation_status, deleted FROM public.comment WHERE id = $1", *cid);
         }
         if (crow.empty()) throw BusinessError(Rejection::NotFound, "Comment not found.");
-        std::array<pg::PgParam, 2> mp = {pg::PgParam::i32(crow[0][0].as_i32()), pg::PgParam::i64(*cid)};
-        auto mrows = conn.get().query(
-            "SELECT id, previous_status, next_status, principal_id, reason, happened_at, comment_version "
-            "FROM public.admin_comment_moderation WHERE article_id = $1 AND comment_id = $2 ORDER BY id ASC LIMIT 128", mp);
+        auto mrows = conn.get().query_args("SELECT id, previous_status, next_status, principal_id, reason, happened_at, comment_version "
+            "FROM public.admin_comment_moderation WHERE article_id = $1 AND comment_id = $2 ORDER BY id ASC LIMIT 128",
+            crow[0][0].as_i32(), *cid);
         json::Array evs;
         for (const auto& r : mrows.rows) {
-            json::Object o;
-            o.emplace_back("id", r[0].as_i64());
-            o.emplace_back("commentId", *cid);
-            o.emplace_back("eventType", "admin_moderation");
-            o.emplace_back("previousStatus", static_cast<std::int64_t>(r[1].as_i16()));
-            o.emplace_back("nextStatus", static_cast<std::int64_t>(r[2].as_i16()));
-            o.emplace_back("actorType", "admin");
-            o.emplace_back("reasonCode", r[4].as_str());
-            o.emplace_back("occurredAtUtc", format_iso8601_utc(r[5].as_unix_ms()));
-            o.emplace_back("transitionSource", "admin_comment_moderation");
-            o.emplace_back("commentVersion", r[6].as_i64());
-            o.emplace_back("adminPrincipal", r[3].as_uuid().to_string());
-            evs.emplace_back(std::move(o));
+            evs.emplace_back(json::obj(
+                "id", r[0].as_i64(),
+                "commentId", *cid,
+                "eventType", "admin_moderation",
+                "previousStatus", static_cast<std::int64_t>(r[1].as_i16()),
+                "nextStatus", static_cast<std::int64_t>(r[2].as_i16()),
+                "actorType", "admin",
+                "reasonCode", r[4].as_str(),
+                "occurredAtUtc", format_iso8601_utc(r[5].as_unix_ms()),
+                "transitionSource", "admin_comment_moderation",
+                "commentVersion", r[6].as_i64(),
+                "adminPrincipal", r[3].as_uuid().to_string()));
         }
         json::Object out;
         out.emplace_back("commentId", *cid);
@@ -1299,94 +1142,40 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     // =========================================================================
     // 5. Admin Root Comment PoW Policy (4 routes: Get, StepUp Begin/Complete, Apply)
     // =========================================================================
-    router.add(Method::Get, wire::routes::AdminRootCommentPowPolicy, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        auto row = conn.get().query("SELECT generation, proof_seconds FROM public.root_comment_pow_policy WHERE singleton");
-        std::int64_t gen = row.empty() ? 1 : row[0][0].as_i64();
-        std::int32_t secs = row.empty() ? 120 : row[0][1].as_i32();
-        auto prev_c = conn.get().scalar("SELECT previous_seconds FROM public.root_comment_pow_policy_audit ORDER BY generation DESC LIMIT 1");
-        wire::AdminRootCommentPowPolicy pol{gen, compute_pow_policy_digest(gen, secs), secs, prev_c ? prev_c->as_i32() : 0};
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(pol));
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
-    }, {RatePolicy::Query, true});
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminRootCommentPowPolicy,
+        [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+            auto row = db.query("SELECT generation, proof_seconds FROM public.root_comment_pow_policy WHERE singleton");
+            std::int64_t gen = row.empty() ? 1 : row[0][0].as_i64();
+            std::int32_t secs = row.empty() ? 120 : row[0][1].as_i32();
+            auto prev_c = db.scalar("SELECT previous_seconds FROM public.root_comment_pow_policy_audit ORDER BY generation DESC LIMIT 1");
+            return wire::AdminRootCommentPowPolicy{gen, compute_pow_policy_digest(gen, secs), secs, prev_c ? prev_c->as_i32() : 0};
+        }, RatePolicy::Query, false, true);
 
-    router.add(Method::Post, wire::routes::AdminRootCommentPowBegin, [&runtime](const http::Request& req) {
-        auto cmd = wire::Aeds::decode_record<wire::AdminRootCommentPowCommand>(
-            req.require_aeds_body(wire::limits::AdminRootCommentPowCommandFrameBytes),
-            wire::limits::AdminRootCommentPowCommandFrameBytes);
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::vector<std::uint8_t> frame;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            frame = runtime.begin_admin_step_up(db, admin, AdminStepUpAction::ActivateRootCommentPow, fp);
-        });
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Command, true});
+    add_admin_step_up_ceremony<AdminStepUpAction::ActivateRootCommentPow, wire::AdminRootCommentPowCommand,
+                               wire::limits::AdminRootCommentPowCommandFrameBytes>(
+        router, runtime, wire::routes::AdminRootCommentPowBegin, wire::routes::AdminRootCommentPowComplete);
 
-    router.add(Method::Post, wire::routes::AdminRootCommentPowComplete, [&runtime](const http::Request& req) {
-        auto assertion = contracts::decode_passkey_login_complete_frame(
-            req.require_aeds_body(wire::limits::MaxPasskeyFrameBytes), false);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::vector<std::uint8_t> frame;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            frame = runtime.complete_admin_step_up(db, admin, AdminStepUpAction::ActivateRootCommentPow, assertion);
-        });
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Command, true});
-
-    router.add(Method::Post, wire::routes::AdminRootCommentPowApply, [&runtime](const http::Request& req) {
-        auto cmd = wire::Aeds::decode_record<wire::AdminRootCommentPowCommand>(
-            req.require_aeds_body(wire::limits::AdminRootCommentPowCommandFrameBytes),
-            wire::limits::AdminRootCommentPowCommandFrameBytes);
-        if (cmd.proof_seconds < 60 || cmd.proof_seconds > 120) {
-            throw BusinessError(Rejection::Invalid, "Root comment PoW window must be 60..120 seconds.");
-        }
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto admin = runtime.require_admin(conn.get(), req, true);
-        wire::AdminRootCommentPowPolicy out{};
-        bool need_proof = false;
-
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            if (!runtime.consume_admin_step_up_proof(db, admin, AdminStepUpAction::ActivateRootCommentPow,
-                                                     req.header(wire::headers::MfaProof), fp)) {
-                need_proof = true;
-                return;
+    add_admin_step_up_execute<AdminStepUpAction::ActivateRootCommentPow, wire::AdminRootCommentPowCommand,
+                              wire::limits::AdminRootCommentPowCommandFrameBytes>(
+        router, runtime, wire::routes::AdminRootCommentPowApply,
+        [](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminRootCommentPowCommand& cmd, const std::array<std::uint8_t, 32>&) {
+            if (cmd.proof_seconds < 60 || cmd.proof_seconds > 120) {
+                throw BusinessError(Rejection::Invalid, "Root comment PoW window must be 60..120 seconds.");
             }
             auto cur = db.query("SELECT generation, proof_seconds FROM public.root_comment_pow_policy WHERE singleton FOR UPDATE");
-            std::int64_t cur_gen = cur[0][0].as_i64();
-            std::int32_t prev_sec = cur[0][1].as_i32();
+            auto [cur_gen, prev_sec] = cur[0].unpack<std::int64_t, std::int32_t>();
             if (cur_gen != cmd.expected_generation || compute_pow_policy_digest(cur_gen, prev_sec) != cmd.expected_digest) {
                 throw BusinessError(Rejection::Conflict, "Root comment PoW policy changed concurrently.");
             }
             if (prev_sec == cmd.proof_seconds) throw BusinessError(Rejection::Conflict, "No change in root comment PoW window.");
             std::int64_t next_gen = cur_gen + 1;
-            std::array<pg::PgParam, 2> up = {pg::PgParam::i64(next_gen), pg::PgParam::i32(cmd.proof_seconds)};
-            db.execute("UPDATE public.root_comment_pow_policy SET generation = $1, proof_seconds = $2 WHERE singleton", up);
-            std::array<pg::PgParam, 5> ap = {
-                pg::PgParam::i64(next_gen), pg::PgParam::uuid(admin.uuid),
-                pg::PgParam::i32(prev_sec), pg::PgParam::i32(cmd.proof_seconds), pg::PgParam::boolean(cmd.rollback),
-            };
-            db.execute(
+            db.execute_args("UPDATE public.root_comment_pow_policy SET generation = $1, proof_seconds = $2 WHERE singleton", next_gen, cmd.proof_seconds);
+            db.execute_args(
                 "INSERT INTO public.root_comment_pow_policy_audit (generation, principal_id, previous_seconds, proof_seconds, rollback, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())", ap);
-            out = wire::AdminRootCommentPowPolicy{next_gen, compute_pow_policy_digest(next_gen, cmd.proof_seconds), cmd.proof_seconds, prev_sec};
+                "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
+                next_gen, admin.uuid, prev_sec, cmd.proof_seconds, cmd.rollback);
+            return wire::AdminRootCommentPowPolicy{next_gen, compute_pow_policy_digest(next_gen, cmd.proof_seconds), cmd.proof_seconds, prev_sec};
         });
-        if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
-    }, {RatePolicy::Command, true});
 }
 
 } // namespace fsus::server

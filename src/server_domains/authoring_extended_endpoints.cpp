@@ -17,40 +17,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] Uuid make_uuid_v4() {
-    Uuid u{};
-    crypto::fill_random(u.bytes);
-    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x40u);
-    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
-    return u;
-}
-
-[[nodiscard]] std::optional<std::int64_t> parse_i64(std::string_view sv) noexcept {
-    if (sv.empty() || sv.size() > 19) return std::nullopt;
-    std::int64_t v = 0;
-    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
-    return v;
-}
-
-[[nodiscard]] std::optional<std::int32_t> parse_i32(std::string_view sv) noexcept {
-    if (sv.empty() || sv.size() > 10) return std::nullopt;
-    std::int32_t v = 0;
-    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
-    return v;
-}
-
-[[nodiscard]] std::string escape_like(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (char c : s) {
-        if (c == '\\' || c == '%' || c == '_') out.push_back('\\');
-        out.push_back(c);
-    }
-    return out;
-}
-
 [[nodiscard]] std::string normalize_key(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -66,43 +32,9 @@ namespace {
     return out;
 }
 
-[[nodiscard]] std::vector<std::uint8_t> str_bytes(std::string_view s) {
-    return std::vector<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()),
-                                     reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
-}
-
 [[nodiscard]] Uuid get_recovery_site_id(pg::PgConnection& db) {
     auto c = db.scalar("SELECT site_id FROM public.authoring_recovery_site WHERE singleton");
-    return c ? c->as_uuid() : make_uuid_v4();
-}
-
-void copy_rev_meta_ext(pg::PgConnection& db, std::int32_t article_id, std::int64_t from_rev, std::int64_t to_rev) {
-    std::array<pg::PgParam, 3> p = {
-        pg::PgParam::i32(article_id), pg::PgParam::i64(from_rev), pg::PgParam::i64(to_rev),
-    };
-    db.execute(
-        "UPDATE public.article_revision dst SET author_summary = src.author_summary "
-        "FROM public.article_revision src "
-        "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3", p);
-    db.execute(
-        "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
-        "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2", p);
-    db.execute(
-        "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
-        "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2", p);
-    db.execute(
-        "INSERT INTO public.article_revision_rights "
-        "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-        " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-        "SELECT $1, $3, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-        "       attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled "
-        "FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2", p);
-    db.execute(
-        "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
-        "SELECT $1, $3, asset_id FROM public.article_revision_media WHERE article_id = $1 AND revision = $2", p);
-    db.execute(
-        "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
-        "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2", p);
+    return c ? c->as_uuid() : crypto::make_uuid_v4();
 }
 
 void validate_workspace_pane(std::int32_t active, const std::vector<std::int32_t>& tabs, std::unordered_set<std::int32_t>& seen) {
@@ -307,38 +239,30 @@ void upsert_canvas_node(pg::PgConnection& db, Uuid canvas_id, const CanvasNodeMo
         n.text.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(n.text),
     };
     std::string mem_arr = format_uuid_array_sql(n.member_ids);
-    std::array<pg::PgParam, 12> fp = {
-        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], pg::PgParam::text(mem_arr)
-    };
-    db.execute(
-        "INSERT INTO public.canvas_node "
+    db.execute_args("INSERT INTO public.canvas_node "
         "(canvas_id, id, kind, x, y, width, height, article_id, anchor, pinned_revision, note, member_ids) "
         "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::uuid[]) "
         "ON CONFLICT (canvas_id, id) DO UPDATE SET "
         "kind = EXCLUDED.kind, x = EXCLUDED.x, y = EXCLUDED.y, width = EXCLUDED.width, height = EXCLUDED.height, "
         "article_id = EXCLUDED.article_id, anchor = EXCLUDED.anchor, pinned_revision = EXCLUDED.pinned_revision, "
         "note = EXCLUDED.note, member_ids = EXCLUDED.member_ids",
-        fp);
+        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], mem_arr);
 }
 
 void upsert_canvas_edge(pg::PgConnection& db, Uuid canvas_id, const CanvasEdgeModel& e) {
-    std::array<pg::PgParam, 7> p = {
-        pg::PgParam::uuid(canvas_id),
-        pg::PgParam::uuid(e.id),
-        pg::PgParam::uuid(e.source_node_id),
-        pg::PgParam::uuid(e.target_node_id),
-        pg::PgParam::boolean(e.kind == 1),
-        pg::PgParam::i32(std::max(0, e.sort_order)),
-        e.label ? pg::PgParam::text(*e.label) : pg::PgParam::null(pg::oid::Text),
-    };
-    db.execute(
-        "INSERT INTO public.canvas_edge "
+    db.execute_args("INSERT INTO public.canvas_edge "
         "(canvas_id, id, source_node_id, target_node_id, explicit_reference, sort_order, label) "
         "VALUES ($1, $2, $3, $4, $5, $6, $7) "
         "ON CONFLICT (canvas_id, id) DO UPDATE SET "
         "source_node_id = EXCLUDED.source_node_id, target_node_id = EXCLUDED.target_node_id, "
         "explicit_reference = EXCLUDED.explicit_reference, sort_order = EXCLUDED.sort_order, label = EXCLUDED.label",
-        p);
+        canvas_id,
+        e.id,
+        e.source_node_id,
+        e.target_node_id,
+        e.kind == 1,
+        std::max(0, e.sort_order),
+        e.label ? pg::PgParam::text(*e.label) : pg::PgParam::null(pg::oid::Text));
 }
 
 // Serialize full graph snapshot into binary patch payload for deterministic undo/redo
@@ -509,21 +433,15 @@ void index_article_author_text(
     auto b_dig = crypto::Sha256::hash(body);
     auto s_dig = crypto::Sha256::hash(summary);
 
-    std::array<pg::PgParam, 7> dp = {
-        pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id), pg::PgParam::i64(revision),
-        pg::PgParam::i32(3), pg::PgParam::bytea(t_dig), pg::PgParam::bytea(b_dig), pg::PgParam::bytea(s_dig),
-    };
-    db.execute(
-        "INSERT INTO public.author_text_document "
+    db.execute_args("INSERT INTO public.author_text_document "
         "(owner_id, article_id, revision, profile, title_digest, body_digest, summary_digest) "
         "VALUES ($1, $2, $3, $4, $5, $6, $7) "
         "ON CONFLICT (owner_id, article_id) DO UPDATE SET "
         "revision = EXCLUDED.revision, profile = EXCLUDED.profile, "
         "title_digest = EXCLUDED.title_digest, body_digest = EXCLUDED.body_digest, summary_digest = EXCLUDED.summary_digest",
-        dp);
+        owner_id, article_id, revision, 3, t_dig, b_dig, s_dig);
 
-    std::array<pg::PgParam, 2> delp = {pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id)};
-    db.execute("DELETE FROM public.author_text_posting WHERE owner_id = $1 AND article_id = $2", delp);
+    db.execute_args("DELETE FROM public.author_text_posting WHERE owner_id = $1 AND article_id = $2", owner_id, article_id);
 
     PostingPipeline<10> postings(db,
         "INSERT INTO public.author_text_posting "
@@ -532,7 +450,7 @@ void index_article_author_text(
     auto enqueue_posting = [&](std::int32_t field, std::int32_t ordinal, const AuthorTextToken& tk, std::int32_t seg) {
         postings.push({
             pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id), pg::PgParam::i32(field),
-            pg::PgParam::i32(ordinal), pg::PgParam::bytea(str_bytes(tk.term)),
+            pg::PgParam::i32(ordinal), pg::PgParam::bytea(as_bytes(tk.term)),
             pg::PgParam::i32(tk.start_u16), pg::PgParam::i32(tk.end_u16),
             pg::PgParam::i32(tk.start_u8), pg::PgParam::i32(tk.end_u8), pg::PgParam::i32(seg),
         });
@@ -563,14 +481,13 @@ void index_article_author_text(
 }
 
 void ensure_property_schema(pg::PgConnection& db, Uuid owner_id) {
-    std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(owner_id)};
-    db.execute("INSERT INTO public.property_schema (owner_id, revision) VALUES ($1, 0) ON CONFLICT DO NOTHING", p);
+    db.execute_args("INSERT INTO public.property_schema (owner_id, revision) VALUES ($1, 0) ON CONFLICT DO NOTHING", owner_id);
 }
 
 [[nodiscard]] std::int64_t bump_property_schema(pg::PgConnection& db, Uuid owner_id) {
     ensure_property_schema(db, owner_id);
-    std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(owner_id)};
-    auto c = db.scalar("UPDATE public.property_schema SET revision = revision + 1 WHERE owner_id = $1 RETURNING revision", p);
+    auto c = db.scalar_args("UPDATE public.property_schema SET revision = revision + 1 WHERE owner_id = $1 RETURNING revision",
+        owner_id);
     return c ? c->as_i64() : 1;
 }
 
@@ -606,13 +523,12 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                 std::int32_t prof = j[1].as_i32();
                 Uuid def_id = j[2].as_uuid();
                 if (prof == 4 && !def_id.is_empty()) {
-                    std::array<pg::PgParam, 2> vp = {pg::PgParam::uuid(owner), pg::PgParam::uuid(def_id)};
-                    auto vals = db.query(
-                        "SELECT pv.article_id, pd.revision, pa.revision, pv.data::text "
+                    auto vals = db.query_args("SELECT pv.article_id, pd.revision, pa.revision, pv.data::text "
                         "FROM public.property_value pv "
                         "JOIN public.property_definition pd ON pd.owner_id = pv.owner_id AND pd.id = pv.definition_id "
                         "JOIN public.property_article pa ON pa.article_id = pv.article_id AND pa.owner_id = pv.owner_id "
-                        "WHERE pv.owner_id = $1 AND pv.definition_id = $2", vp);
+                        "WHERE pv.owner_id = $1 AND pv.definition_id = $2",
+                        owner, def_id);
                     PostingPipeline<9> postings(db,
                         "INSERT INTO public.author_text_property_posting "
                         "(owner_id, definition_id, article_id, ordinal, term, start_u16, end_u16, start_u8, end_u8) "
@@ -621,26 +537,22 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                         std::int32_t aid = v[0].as_i32();
                         std::string raw_txt = v[3].as_str();
                         auto sdig = crypto::Sha256::hash(raw_txt);
-                        std::array<pg::PgParam, 6> docp = {
-                            pg::PgParam::uuid(owner), pg::PgParam::uuid(def_id), pg::PgParam::i32(aid),
-                            pg::PgParam::i64(v[1].as_i64()), pg::PgParam::i64(v[2].as_i64()), pg::PgParam::bytea(sdig),
-                        };
-                        db.execute(
-                            "INSERT INTO public.author_text_property_document "
+                        db.execute_args("INSERT INTO public.author_text_property_document "
                             "(owner_id, definition_id, article_id, definition_revision, value_revision, source_digest) "
                             "VALUES ($1, $2, $3, $4, $5, $6) "
                             "ON CONFLICT (owner_id, definition_id, article_id) DO UPDATE SET "
                             "definition_revision = EXCLUDED.definition_revision, value_revision = EXCLUDED.value_revision, "
-                            "source_digest = EXCLUDED.source_digest", docp);
-                        std::array<pg::PgParam, 3> dp = {pg::PgParam::uuid(owner), pg::PgParam::uuid(def_id), pg::PgParam::i32(aid)};
-                        db.execute("DELETE FROM public.author_text_property_posting WHERE owner_id = $1 AND definition_id = $2 AND article_id = $3", dp);
+                            "source_digest = EXCLUDED.source_digest",
+                            owner, def_id, aid, v[1].as_i64(), v[2].as_i64(), sdig);
+                        db.execute_args("DELETE FROM public.author_text_property_posting WHERE owner_id = $1 AND definition_id = $2 AND article_id = $3",
+                            owner, def_id, aid);
                         auto toks = tokenize_author_text(raw_txt, 512);
                         for (std::size_t ti = 0; ti < toks.size(); ++ti) {
                             const auto& tok = toks[ti];
                             if (tok.end_u16 > 16384 || tok.end_u8 > 65536) break;
                             postings.push({
                                 pg::PgParam::uuid(owner), pg::PgParam::uuid(def_id), pg::PgParam::i32(aid),
-                                pg::PgParam::i32(static_cast<std::int32_t>(ti)), pg::PgParam::bytea(str_bytes(tok.term)),
+                                pg::PgParam::i32(static_cast<std::int32_t>(ti)), pg::PgParam::bytea(as_bytes(tok.term)),
                                 pg::PgParam::i32(tok.start_u16), pg::PgParam::i32(tok.end_u16),
                                 pg::PgParam::i32(tok.start_u8), pg::PgParam::i32(tok.end_u8),
                             });
@@ -674,12 +586,11 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         wire::ArticleSchedule out{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> ep = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.idempotency_key)};
-            auto ex = db.query(
-                "SELECT c.fingerprint, c.article_id, c.revision, r.due_at, r.published_revision "
+            auto ex = db.query_args("SELECT c.fingerprint, c.article_id, c.revision, r.due_at, r.published_revision "
                 "FROM public.article_command c "
                 "JOIN public.article_schedule_receipt r ON r.actor_id = c.actor_id AND r.command_id = c.command_id "
-                "WHERE c.actor_id = $1 AND c.command_id = $2", ep);
+                "WHERE c.actor_id = $1 AND c.command_id = $2",
+                admin.uuid, cmd.idempotency_key);
             if (!ex.empty()) {
                 if (!crypto::fixed_time_equals(ex[0][0].as_bytes(), fp)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different schedule.");
@@ -691,65 +602,44 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 return;
             }
 
-            std::array<pg::PgParam, 2> lp = {pg::PgParam::i32(cmd.id), pg::PgParam::uuid(admin.uuid)};
-            auto arows = db.query(
-                "SELECT revision, title, body, COALESCE(published_revision, 0), deleted "
-                "FROM public.article WHERE id = $1 AND owner_id = $2 FOR UPDATE", lp);
+            auto arows = db.query_args("SELECT revision, title, body, COALESCE(published_revision, 0), deleted "
+                "FROM public.article WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                cmd.id, admin.uuid);
             if (arows.empty() || arows[0][4].as_bool()) throw BusinessError(Rejection::NotFound, "Draft not found.");
             std::int64_t cur_rev = arows[0][0].as_i64();
             if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
             std::int64_t pub_rev = arows[0][3].as_i64();
             std::int64_t next_rev = cur_rev + 1;
 
-            std::array<pg::PgParam, 4> rp = {
-                pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev),
-                pg::PgParam::text(arows[0][1].as_str()), pg::PgParam::text(arows[0][2].as_str()),
-            };
-            db.execute(
-                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())", rp);
-            copy_rev_meta_ext(db, cmd.id, cur_rev, next_rev);
-            std::array<pg::PgParam, 2> up = {pg::PgParam::i64(next_rev), pg::PgParam::i32(cmd.id)};
-            db.execute("UPDATE public.article SET revision = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2", up);
+            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                cmd.id, next_rev, arows[0][1].as_str(), arows[0][2].as_str());
+            copy_revision_metadata(db, cmd.id, cur_rev, next_rev);
+            db.execute_args("UPDATE public.article SET revision = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
+                next_rev, cmd.id);
 
-            std::array<pg::PgParam, 8> cp = {
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.idempotency_key), pg::PgParam::bytea(fp),
-                pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev),
-                pg::PgParam::text(arows[0][1].as_str()), pg::PgParam::text(arows[0][2].as_str()),
-                pg::PgParam::boolean(pub_rev > 0),
-            };
-            db.execute(
-                "INSERT INTO public.article_command "
+            db.execute_args("INSERT INTO public.article_command "
                 "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", cp);
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                admin.uuid, cmd.idempotency_key, fp, cmd.id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), pub_rev > 0);
 
-            std::array<pg::PgParam, 4> srp = {
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.idempotency_key),
+            db.execute_args("INSERT INTO public.article_schedule_receipt (actor_id, command_id, due_at, published_revision) "
+                "VALUES ($1, $2, $3, $4)",
+                admin.uuid,
+                cmd.idempotency_key,
                 cmd.due_unix_ms > 0 ? pg::PgParam::timestamptz_ms(cmd.due_unix_ms) : pg::PgParam::null(pg::oid::Timestamptz),
-                pg::PgParam::i64(pub_rev),
-            };
-            db.execute(
-                "INSERT INTO public.article_schedule_receipt (actor_id, command_id, due_at, published_revision) "
-                "VALUES ($1, $2, $3, $4)", srp);
+                pub_rev);
 
-            std::array<pg::PgParam, 1> dp = {pg::PgParam::i32(cmd.id)};
-            db.execute("DELETE FROM public.article_schedule WHERE article_id = $1", dp);
+            db.execute_args("DELETE FROM public.article_schedule WHERE article_id = $1", cmd.id);
             if (cmd.due_unix_ms > 0) {
-                std::array<pg::PgParam, 6> sp = {
-                    pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev), pg::PgParam::uuid(admin.uuid),
-                    pg::PgParam::i64(admin.generation), pg::PgParam::uuid(cmd.idempotency_key),
-                    pg::PgParam::timestamptz_ms(cmd.due_unix_ms),
-                };
-                db.execute(
-                    "INSERT INTO public.article_schedule (article_id, revision, actor_id, generation, command_id, due_at) "
-                    "VALUES ($1, $2, $3, $4, $5, $6)", sp);
+                db.execute_args("INSERT INTO public.article_schedule (article_id, revision, actor_id, generation, command_id, due_at) "
+                    "VALUES ($1, $2, $3, $4, $5, $6)",
+                    cmd.id, next_rev, admin.uuid, admin.generation, cmd.idempotency_key, pg::PgTimestamptz{cmd.due_unix_ms});
             }
             out = wire::ArticleSchedule{cmd.id, next_rev, cmd.due_unix_ms > 0 ? cmd.due_unix_ms : 0, pub_rev};
         });
 
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     // =========================================================================
@@ -765,41 +655,31 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         wire::CanvasCreated out{cmd.canvas_id, cmd.edge_id, 1};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> ap = {
-                pg::PgParam::i32(cmd.host_article_id), pg::PgParam::i32(cmd.target_article_id), pg::PgParam::uuid(admin.uuid)
-            };
-            auto aok = db.scalar(
-                "SELECT COUNT(*) FROM public.article WHERE id IN ($1, $2) AND owner_id = $3 AND NOT deleted", ap);
+            auto aok = db.scalar_args("SELECT COUNT(*) FROM public.article WHERE id IN ($1, $2) AND owner_id = $3 AND NOT deleted",
+                cmd.host_article_id, cmd.target_article_id, admin.uuid);
             if (!aok || aok->as_i64() < (cmd.host_article_id == cmd.target_article_id ? 1 : 2)) {
                 throw BusinessError(Rejection::NotFound, "Referenced canvas articles not found.");
             }
-            std::array<pg::PgParam, 2> cp = {pg::PgParam::uuid(cmd.canvas_id), pg::PgParam::uuid(admin.uuid)};
-            db.execute(
-                "INSERT INTO public.authoring_canvas "
+            db.execute_args("INSERT INTO public.authoring_canvas "
                 "(id, owner_id, revision, title, viewport_x, viewport_y, viewport_zoom, deleted, touched_at) "
-                "VALUES ($1, $2, 1, 'Canvas', 0, 0, 1000, false, pg_catalog.clock_timestamp())", cp);
+                "VALUES ($1, $2, 1, 'Canvas', 0, 0, 1000, false, pg_catalog.clock_timestamp())",
+                cmd.canvas_id, admin.uuid);
 
-            CanvasNodeModel n1{make_uuid_v4(), 0, 0, 0, 3200, 2400, cmd.host_article_id, "", std::nullopt, "", {}};
-            CanvasNodeModel n2{make_uuid_v4(), 0, 4000, 0, 3200, 2400, cmd.target_article_id, "", std::nullopt, "", {}};
+            CanvasNodeModel n1{crypto::make_uuid_v4(), 0, 0, 0, 3200, 2400, cmd.host_article_id, "", std::nullopt, "", {}};
+            CanvasNodeModel n2{crypto::make_uuid_v4(), 0, 4000, 0, 3200, 2400, cmd.target_article_id, "", std::nullopt, "", {}};
             upsert_canvas_node(db, cmd.canvas_id, n1);
             upsert_canvas_node(db, cmd.canvas_id, n2);
             CanvasEdgeModel e{cmd.edge_id, 1, n1.id, n2.id, 0, std::nullopt};
             upsert_canvas_edge(db, cmd.canvas_id, e);
 
             auto fp = crypto::Sha256::hash(std::format("canvas-create|{}", cmd.canvas_id.to_string()));
-            std::array<pg::PgParam, 5> evp = {
-                pg::PgParam::uuid(cmd.canvas_id), pg::PgParam::uuid(admin.uuid),
-                pg::PgParam::uuid(cmd.edge_id), pg::PgParam::bytea(fp), pg::PgParam::text("Canvas"),
-            };
-            db.execute(
-                "INSERT INTO public.canvas_document_event "
+            db.execute_args("INSERT INTO public.canvas_document_event "
                 "(canvas_id, revision, actor_id, command_id, command_kind, fingerprint, title, "
                 " viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at) "
-                "VALUES ($1, 1, $2, $3, 0, $4, $5, 0, 0, 1000, false, 2, 1, pg_catalog.clock_timestamp())", evp);
+                "VALUES ($1, 1, $2, $3, 0, $4, $5, 0, 0, 1000, false, 2, 1, pg_catalog.clock_timestamp())",
+                cmd.canvas_id, admin.uuid, cmd.edge_id, fp, "Canvas");
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::CanvasPreview, [&runtime](const http::Request& req) {
@@ -809,16 +689,13 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         wire::CanvasLinkPlan plan{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> p = {
-                pg::PgParam::uuid(cmd.canvas_id), pg::PgParam::uuid(cmd.edge_id), pg::PgParam::uuid(admin.uuid)
-            };
-            auto rows = db.query(
-                "SELECT c.revision, sn.article_id, tn.article_id "
+            auto rows = db.query_args("SELECT c.revision, sn.article_id, tn.article_id "
                 "FROM public.authoring_canvas c "
                 "JOIN public.canvas_edge e ON e.canvas_id = c.id AND e.id = $2 "
                 "JOIN public.canvas_node sn ON sn.canvas_id = c.id AND sn.id = e.source_node_id "
                 "JOIN public.canvas_node tn ON tn.canvas_id = c.id AND tn.id = e.target_node_id "
-                "WHERE c.id = $1 AND c.owner_id = $3 AND NOT c.deleted", p);
+                "WHERE c.id = $1 AND c.owner_id = $3 AND NOT c.deleted",
+                cmd.canvas_id, cmd.edge_id, admin.uuid);
             if (rows.empty() || rows[0][1].is_null || rows[0][2].is_null) {
                 throw BusinessError(Rejection::NotFound, "Canvas edge or linked articles not found.");
             }
@@ -828,10 +705,10 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::int32_t host_id = rows[0][1].as_i32();
             std::int32_t target_id = rows[0][2].as_i32();
 
-            std::array<pg::PgParam, 2> hp = {pg::PgParam::i32(host_id), pg::PgParam::uuid(admin.uuid)};
-            auto hrows = db.query("SELECT revision, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted", hp);
-            std::array<pg::PgParam, 2> tp = {pg::PgParam::i32(target_id), pg::PgParam::uuid(admin.uuid)};
-            auto trows = db.query("SELECT revision, title FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted", tp);
+            auto hrows = db.query_args("SELECT revision, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted",
+                host_id, admin.uuid);
+            auto trows = db.query_args("SELECT revision, title FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted",
+                target_id, admin.uuid);
             if (hrows.empty() || trows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
             if (hrows[0][0].as_i64() != cmd.host_revision || trows[0][0].as_i64() != cmd.target_revision) {
                 throw BusinessError(Rejection::Conflict, "Article revision changed.");
@@ -842,30 +719,31 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             }
             std::string inserted = std::format("[{}](/article/{})", trows[0][1].as_str(), target_id);
             auto ins_dig = crypto::Sha256::hash(inserted);
-            Uuid plan_id = make_uuid_v4();
+            Uuid plan_id = crypto::make_uuid_v4();
             const std::int64_t exp_ms = unix_ms_now() + 5 * 60 * 1000LL;
 
-            std::array<pg::PgParam, 11> ip = {
-                pg::PgParam::uuid(plan_id), pg::PgParam::uuid(cmd.canvas_id), pg::PgParam::uuid(cmd.edge_id),
-                pg::PgParam::i64(cmd.canvas_revision), pg::PgParam::i64(cmd.host_revision), pg::PgParam::i64(cmd.target_revision),
-                pg::PgParam::i32(cmd.source_offset), pg::PgParam::bytea(ins_dig),
-                pg::PgParam::bytea(admin.token_sha256), pg::PgParam::i64(admin.generation),
-                pg::PgParam::timestamptz_ms(exp_ms),
-            };
-            db.execute(
-                "INSERT INTO public.canvas_link_plan "
+            db.execute_args("INSERT INTO public.canvas_link_plan "
                 "(id, canvas_id, edge_id, canvas_revision, host_revision, target_revision, source_offset, "
                 " insert_digest, session_digest, session_generation, expires_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)", ip);
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                plan_id,
+                cmd.canvas_id,
+                cmd.edge_id,
+                cmd.canvas_revision,
+                cmd.host_revision,
+                cmd.target_revision,
+                cmd.source_offset,
+                ins_dig,
+                admin.token_sha256,
+                admin.generation,
+                pg::PgTimestamptz{exp_ms});
 
             plan = wire::CanvasLinkPlan{
                 plan_id, cmd.canvas_revision, host_id, cmd.host_revision, target_id, cmd.target_revision,
                 cmd.source_offset, std::move(inserted), exp_ms / 1000
             };
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(plan));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(plan);
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::CanvasConfirm, [&runtime](const http::Request& req) {
@@ -900,10 +778,9 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::int32_t host_id = rows[0][9].as_i32();
             std::int32_t target_id = rows[0][10].as_i32();
 
-            std::array<pg::PgParam, 2> hp = {pg::PgParam::i32(host_id), pg::PgParam::uuid(admin.uuid)};
-            auto hrows = db.query("SELECT revision, title, body FROM public.article WHERE id = $1 AND owner_id = $2 FOR UPDATE", hp);
-            std::array<pg::PgParam, 2> tp = {pg::PgParam::i32(target_id), pg::PgParam::uuid(admin.uuid)};
-            auto trows = db.query("SELECT title FROM public.article WHERE id = $1 AND owner_id = $2", tp);
+            auto hrows = db.query_args("SELECT revision, title, body FROM public.article WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                host_id, admin.uuid);
+            auto trows = db.query_args("SELECT title FROM public.article WHERE id = $1 AND owner_id = $2", target_id, admin.uuid);
             if (hrows.empty() || trows.empty() || hrows[0][0].as_i64() != hrev) {
                 throw BusinessError(Rejection::Conflict, "Host article changed before canvas link confirm.");
             }
@@ -917,24 +794,18 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 pg::PgParam::text(hrows[0][1].as_str()), pg::PgParam::text(body),
             };
             db.execute("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())", rp);
-            copy_rev_meta_ext(db, host_id, hrev, next_rev);
+            copy_revision_metadata(db, host_id, hrev, next_rev);
             db.execute("UPDATE public.article SET revision = $2, body = $4, updated_at = pg_catalog.clock_timestamp() WHERE id = $1", rp);
 
-            std::array<pg::PgParam, 1> cp2 = {pg::PgParam::uuid(cid)};
-            auto nc = db.scalar("UPDATE public.authoring_canvas SET revision = revision + 1, touched_at = pg_catalog.clock_timestamp() WHERE id = $1 RETURNING revision", cp2);
+            auto nc = db.scalar_args("UPDATE public.authoring_canvas SET revision = revision + 1, touched_at = pg_catalog.clock_timestamp() WHERE id = $1 RETURNING revision",
+                cid);
             std::int64_t next_crev = nc ? nc->as_i64() : (crev + 1);
 
-            std::array<pg::PgParam, 4> up = {
-                pg::PgParam::i32(host_id), pg::PgParam::i64(next_rev), pg::PgParam::i64(next_crev), pg::PgParam::uuid(cmd.plan_id)
-            };
-            db.execute(
-                "UPDATE public.canvas_link_plan SET applied_article_id = $1, applied_revision = $2, applied_canvas_revision = $3 WHERE id = $4",
-                up);
+            db.execute_args("UPDATE public.canvas_link_plan SET applied_article_id = $1, applied_revision = $2, applied_canvas_revision = $3 WHERE id = $4",
+                host_id, next_rev, next_crev, cmd.plan_id);
             out = wire::CanvasLinked{cmd.plan_id, host_id, next_rev, next_crev};
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::CanvasGraphWrite, [&runtime](const http::Request& req) {
@@ -978,10 +849,9 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         wire::Writer out_w;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> ep = {pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(command_id)};
-            auto ex = db.query(
-                "SELECT fingerprint, revision, title, viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at "
-                "FROM public.canvas_document_event WHERE canvas_id = $1 AND command_id = $2", ep);
+            auto ex = db.query_args("SELECT fingerprint, revision, title, viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at "
+                "FROM public.canvas_document_event WHERE canvas_id = $1 AND command_id = $2",
+                canvas_id, command_id);
             if (!ex.empty()) {
                 if (!crypto::fixed_time_equals(ex[0][0].as_bytes(), fp)) {
                     throw BusinessError(Rejection::Conflict, "Canvas command id reused with different payload.");
@@ -1004,23 +874,18 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
             if (action == 0) {
                 if (expected_rev != 0) throw BusinessError(Rejection::Invalid, "Create canvas requires expectedRevision=0.");
-                std::array<pg::PgParam, 6> cp = {
-                    pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::text(title),
-                    pg::PgParam::i32(vx), pg::PgParam::i32(vy), pg::PgParam::i32(vz),
-                };
-                db.execute(
-                    "INSERT INTO public.authoring_canvas "
+                db.execute_args("INSERT INTO public.authoring_canvas "
                     "(id, owner_id, revision, title, viewport_x, viewport_y, viewport_zoom, deleted, touched_at) "
-                    "VALUES ($1, $2, 1, $3, $4, $5, $6, false, pg_catalog.clock_timestamp())", cp);
+                    "VALUES ($1, $2, 1, $3, $4, $5, $6, false, pg_catalog.clock_timestamp())",
+                    canvas_id, admin.uuid, title, vx, vy, vz);
                 for (const auto& ch : changes) {
                     if (ch.kind == 0) upsert_canvas_node(db, canvas_id, ch.node);
                     else if (ch.kind == 2) upsert_canvas_edge(db, canvas_id, ch.edge);
                 }
             } else {
-                std::array<pg::PgParam, 2> lp = {pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(admin.uuid)};
-                auto cur = db.query(
-                    "SELECT revision, title, viewport_x, viewport_y, viewport_zoom, deleted "
-                    "FROM public.authoring_canvas WHERE id = $1 AND owner_id = $2 FOR UPDATE", lp);
+                auto cur = db.query_args("SELECT revision, title, viewport_x, viewport_y, viewport_zoom, deleted "
+                    "FROM public.authoring_canvas WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                    canvas_id, admin.uuid);
                 if (cur.empty()) throw BusinessError(Rejection::NotFound, "Canvas not found.");
                 std::int64_t cur_rev = cur[0][0].as_i64();
                 if (cur_rev != expected_rev) throw BusinessError(Rejection::Conflict, "Canvas revision changed.");
@@ -1045,8 +910,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                             db.execute("DELETE FROM public.canvas_node WHERE canvas_id = $1 AND id = $2", dp);
                         } else if (ch.kind == 2) upsert_canvas_edge(db, canvas_id, ch.edge);
                         else if (ch.kind == 3) {
-                            std::array<pg::PgParam, 2> dp = {pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(ch.drop_id)};
-                            db.execute("DELETE FROM public.canvas_edge WHERE canvas_id = $1 AND id = $2", dp);
+                            db.execute_args("DELETE FROM public.canvas_edge WHERE canvas_id = $1 AND id = $2",
+                                canvas_id, ch.drop_id);
                         }
                     }
                 } else if (action == 2) {
@@ -1056,36 +921,25 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     db.execute("DELETE FROM public.canvas_node WHERE canvas_id = $1", dcp);
                 } else if (action == 5 || action == 6 || action == 3 || action == 4) {
                     const bool want_undone = (action == 6 || action == 4);
-                    std::array<pg::PgParam, 2> hp = {pg::PgParam::uuid(canvas_id), pg::PgParam::boolean(want_undone)};
-                    auto prows = db.query(
-                        want_undone
+                    auto prows = db.query_args(want_undone
                             ? "SELECT edit_revision, payload FROM public.canvas_history_patch WHERE canvas_id = $1 AND undone = $2 ORDER BY moved_at_revision DESC LIMIT 1 FOR UPDATE"
                             : "SELECT edit_revision, payload FROM public.canvas_history_patch WHERE canvas_id = $1 AND undone = $2 ORDER BY edit_revision DESC LIMIT 1 FOR UPDATE",
-                        hp);
+                        canvas_id, want_undone);
                     if (prows.empty()) throw BusinessError(Rejection::Conflict, "No canvas history entry available.");
                     auto target_edit_rev = prows[0][0].as_i64();
                     auto snap_bytes = prows[0][1].as_bytes();
                     apply_canvas_snapshot(db, canvas_id, snap_bytes, title, vx, vy, vz, deleted, ncnt, ecnt);
                     auto bdig = crypto::Sha256::hash(before_snap);
-                    std::array<pg::PgParam, 6> upp = {
-                        pg::PgParam::uuid(canvas_id), pg::PgParam::i64(target_edit_rev),
-                        pg::PgParam::boolean(!want_undone), pg::PgParam::i64(next_rev),
-                        pg::PgParam::bytea(before_snap), pg::PgParam::bytea(bdig),
-                    };
-                    db.execute(
-                        "UPDATE public.canvas_history_patch SET undone = $3, moved_at_revision = $4, payload = $5, digest = $6 "
-                        "WHERE canvas_id = $1 AND edit_revision = $2", upp);
+                    db.execute_args("UPDATE public.canvas_history_patch SET undone = $3, moved_at_revision = $4, payload = $5, digest = $6 "
+                        "WHERE canvas_id = $1 AND edit_revision = $2",
+                        canvas_id, target_edit_rev, !want_undone, next_rev, before_snap, bdig);
                 } else {
                     throw BusinessError(Rejection::Invalid, "Unknown canvas action.");
                 }
 
-                std::array<pg::PgParam, 7> up = {
-                    pg::PgParam::uuid(canvas_id), pg::PgParam::i64(next_rev), pg::PgParam::text(title),
-                    pg::PgParam::i32(vx), pg::PgParam::i32(vy), pg::PgParam::i32(vz), pg::PgParam::boolean(deleted),
-                };
-                db.execute(
-                    "UPDATE public.authoring_canvas SET revision = $2, title = $3, viewport_x = $4, viewport_y = $5, "
-                    "viewport_zoom = $6, deleted = $7, touched_at = pg_catalog.clock_timestamp() WHERE id = $1", up);
+                db.execute_args("UPDATE public.authoring_canvas SET revision = $2, title = $3, viewport_x = $4, viewport_y = $5, "
+                    "viewport_zoom = $6, deleted = $7, touched_at = pg_catalog.clock_timestamp() WHERE id = $1",
+                    canvas_id, next_rev, title, vx, vy, vz, deleted);
             }
 
             std::array<pg::PgParam, 1> cntp = {pg::PgParam::uuid(canvas_id)};
@@ -1093,18 +947,11 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             ecnt = db.scalar("SELECT COUNT(*)::int FROM public.canvas_edge WHERE canvas_id = $1", cntp)->as_i32();
 
             std::int32_t db_action = (action == 5) ? 5 : ((action == 6) ? 6 : action);
-            std::array<pg::PgParam, 13> evp = {
-                pg::PgParam::uuid(canvas_id), pg::PgParam::i64(next_rev), pg::PgParam::uuid(admin.uuid),
-                pg::PgParam::uuid(command_id), pg::PgParam::i32(db_action), pg::PgParam::bytea(fp),
-                pg::PgParam::text(title), pg::PgParam::i32(vx), pg::PgParam::i32(vy), pg::PgParam::i32(vz),
-                pg::PgParam::boolean(deleted), pg::PgParam::i32(ncnt), pg::PgParam::i32(ecnt),
-            };
-            auto ts = db.scalar(
-                "INSERT INTO public.canvas_document_event "
+            auto ts = db.scalar_args("INSERT INTO public.canvas_document_event "
                 "(canvas_id, revision, actor_id, command_id, command_kind, fingerprint, title, "
                 " viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, pg_catalog.clock_timestamp()) RETURNING touched_at",
-                evp);
+                canvas_id, next_rev, admin.uuid, command_id, db_action, fp, title, vx, vy, vz, deleted, ncnt, ecnt);
 
             if (action == 1 && !before_snap.empty()) {
                 auto bdig = crypto::Sha256::hash(before_snap);
@@ -1127,16 +974,13 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         return resp;
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Get, wire::routes::CanvasGraphList, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
-        auto rows = conn.get().query(
-            "SELECT c.id, c.revision, c.title, c.viewport_x, c.viewport_y, c.viewport_zoom, c.deleted, c.touched_at, "
+    add_admin_route(router, runtime, Method::Get, wire::routes::CanvasGraphList, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request&) {
+        auto rows = db.query_args("SELECT c.id, c.revision, c.title, c.viewport_x, c.viewport_y, c.viewport_zoom, c.deleted, c.touched_at, "
             "       (SELECT COUNT(*)::int FROM public.canvas_node n WHERE n.canvas_id = c.id), "
             "       (SELECT COUNT(*)::int FROM public.canvas_edge e WHERE e.canvas_id = c.id) "
             "FROM public.authoring_canvas c WHERE c.owner_id = $1 AND NOT c.deleted "
-            "ORDER BY c.touched_at DESC, c.id DESC LIMIT 50", p);
+            "ORDER BY c.touched_at DESC, c.id DESC LIMIT 50",
+            admin.uuid);
         wire::Writer w;
         w.i32(static_cast<std::int32_t>(rows.row_count()));
         for (const auto& r : rows.rows) {
@@ -1147,22 +991,21 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphList, w.written()));
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Get, wire::routes::CanvasGraphPage, [&runtime](const http::Request& req) {
         auto id_sv = req.route_param("id");
         auto cid = id_sv ? Uuid::parse(*id_sv) : std::nullopt;
         if (!cid || cid->is_empty()) throw BusinessError(Rejection::NotFound, "Canvas not found.");
-        std::int64_t req_rev = parse_i64(req.query_bounded("revision", 19).value_or("")).value_or(0);
-        std::int32_t offset = parse_i32(req.query_bounded("offset", 10).value_or("")).value_or(0);
+        std::int64_t req_rev = parse_int<std::int64_t>(req.query_bounded("revision", 19).value_or("")).value_or(0);
+        std::int32_t offset = parse_int<std::int32_t>(req.query_bounded("offset", 10).value_or("")).value_or(0);
         if (offset < 0 || offset > 20000) throw BusinessError(Rejection::Invalid, "Invalid canvas offset.");
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*cid), pg::PgParam::uuid(admin.uuid)};
-        auto crow = conn.get().query(
-            "SELECT revision, title, viewport_x, viewport_y, viewport_zoom, deleted, touched_at "
-            "FROM public.authoring_canvas WHERE id = $1 AND owner_id = $2", p);
+        auto crow = conn.get().query_args("SELECT revision, title, viewport_x, viewport_y, viewport_zoom, deleted, touched_at "
+            "FROM public.authoring_canvas WHERE id = $1 AND owner_id = $2",
+            *cid, admin.uuid);
         if (crow.empty() || crow[0][5].as_bool()) throw BusinessError(Rejection::NotFound, "Canvas not found.");
         std::int64_t cur_rev = crow[0][0].as_i64();
         if (req_rev > 0 && req_rev != cur_rev) throw BusinessError(Rejection::Conflict, "Canvas revision changed.");
@@ -1210,8 +1053,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         if (!cid || cid->is_empty()) throw BusinessError(Rejection::NotFound, "Canvas not found.");
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*cid), pg::PgParam::uuid(admin.uuid)};
-        auto rev_c = conn.get().scalar("SELECT revision FROM public.authoring_canvas WHERE id = $1 AND owner_id = $2", p);
+        auto rev_c = conn.get().scalar_args("SELECT revision FROM public.authoring_canvas WHERE id = $1 AND owner_id = $2",
+            *cid, admin.uuid);
         if (!rev_c) throw BusinessError(Rejection::NotFound, "Canvas not found.");
         std::array<pg::PgParam, 1> cp = {pg::PgParam::uuid(*cid)};
         auto u_c = conn.get().scalar("SELECT edit_revision FROM public.canvas_history_patch WHERE canvas_id = $1 AND NOT undone ORDER BY edit_revision DESC LIMIT 1", cp);
@@ -1227,16 +1070,15 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto cid = Uuid::parse(req.route_param("id").value_or(""));
         auto nid = Uuid::parse(req.route_param("nodeId").value_or(""));
         if (!cid || !nid) throw BusinessError(Rejection::NotFound, "Canvas reference not found.");
-        std::int64_t req_rev = parse_i64(req.query_bounded("revision", 19).value_or("")).value_or(0);
+        std::int64_t req_rev = parse_int<std::int64_t>(req.query_bounded("revision", 19).value_or("")).value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 3> p = {pg::PgParam::uuid(*cid), pg::PgParam::uuid(*nid), pg::PgParam::uuid(admin.uuid)};
-        auto rows = conn.get().query(
-            "SELECT c.revision, n.article_id, COALESCE(n.anchor, ''), n.pinned_revision, a.revision, a.title, a.body "
+        auto rows = conn.get().query_args("SELECT c.revision, n.article_id, COALESCE(n.anchor, ''), n.pinned_revision, a.revision, a.title, a.body "
             "FROM public.canvas_node n "
             "JOIN public.authoring_canvas c ON c.id = n.canvas_id "
             "LEFT JOIN public.article a ON a.id = n.article_id AND a.owner_id = $3 AND NOT a.deleted "
-            "WHERE n.canvas_id = $1 AND n.id = $2 AND c.owner_id = $3 AND NOT c.deleted", p);
+            "WHERE n.canvas_id = $1 AND n.id = $2 AND c.owner_id = $3 AND NOT c.deleted",
+            *cid, *nid, admin.uuid);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Canvas reference node not found.");
         std::int64_t crev = rows[0][0].as_i64();
         if (req_rev > 0 && req_rev != crev) throw BusinessError(Rejection::Conflict, "Canvas revision changed.");
@@ -1255,8 +1097,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::string title = rows[0][5].as_str();
             std::string body = rows[0][6].as_str();
             if (is_pinned && arev != rows[0][4].as_i64()) {
-                std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(aid), pg::PgParam::i64(arev)};
-                auto rr = conn.get().query("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", rp);
+                auto rr = conn.get().query_args("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2",
+                    aid, arev);
                 if (rr.empty()) {
                     // state = 4 (stale-revision)
                     w.i32(4).i32(0).i64(0).boolean(false).text("", wire::limits::TitleBytes)
@@ -1302,13 +1144,12 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
     router.add(Method::Get, wire::routes::CanvasBundleExport, [&runtime](const http::Request& req) {
         auto cid = Uuid::parse(req.route_param("id").value_or(""));
         if (!cid) throw BusinessError(Rejection::NotFound, "Canvas not found.");
-        std::int64_t req_rev = parse_i64(req.query_bounded("revision", 19).value_or("")).value_or(0);
+        std::int64_t req_rev = parse_int<std::int64_t>(req.query_bounded("revision", 19).value_or("")).value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*cid), pg::PgParam::uuid(admin.uuid)};
-        auto crow = conn.get().query(
-            "SELECT revision, title, viewport_x, viewport_y, viewport_zoom FROM public.authoring_canvas "
-            "WHERE id = $1 AND owner_id = $2 AND NOT deleted", p);
+        auto crow = conn.get().query_args("SELECT revision, title, viewport_x, viewport_y, viewport_zoom FROM public.authoring_canvas "
+            "WHERE id = $1 AND owner_id = $2 AND NOT deleted",
+            *cid, admin.uuid);
         if (crow.empty()) throw BusinessError(Rejection::NotFound, "Canvas not found.");
         if (req_rev > 0 && crow[0][0].as_i64() != req_rev) throw BusinessError(Rejection::Conflict, "Canvas revision changed.");
         auto [nodes, edges] = load_canvas_graph(conn.get(), *cid);
@@ -1351,16 +1192,14 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         }
         manifest.emplace_back("edges", std::move(jedges));
         std::string mf_str = json::stringify(json::Value(std::move(manifest)));
-        auto resp = http::Response::bytes_owned(str_bytes(mf_str), "application/vnd.fsus.canvas+json", 200);
+        auto resp = http::Response::bytes_owned(to_bytes(mf_str), "application/vnd.fsus.canvas+json", 200);
         resp.set_no_store();
         resp.set_header("Content-Disposition", "attachment; filename=\"canvas.fsuscanvas\"");
         resp.set_header("X-Content-Type-Options", "nosniff");
         return resp;
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Post, wire::routes::CanvasBundlePlan, [&runtime, parse_canvas_bundle_json](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Post, wire::routes::CanvasBundlePlan, [parse_canvas_bundle_json](pg::PgConnection&, const AuthenticatedActor&, const http::Request& req) {
         auto bundle = wire::Aeds::decode(
             req.require_aeds_body(wire::limits::CanvasBundleBytes + wire::Aeds::HeaderSize),
             wire::FrameType::CanvasBundleIntake);
@@ -1378,7 +1217,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             node_count = static_cast<std::int32_t>(jn->as_array().size());
             std::int32_t slot = 1;
             for (const auto& item : jn->as_array()) {
-                std::int32_t k = static_cast<std::int32_t>(item.find("kind") ? item.find("kind")->as_i64(0) : 0);
+                std::int32_t k = static_cast<std::int32_t>(item.i64_or("kind", 0));
                 if (k <= 2) {
                     bool pin = item.find("pinnedRevision") != nullptr;
                     std::string anc = item.find("anchor") ? std::string(item.find("anchor")->as_str()) : std::string{};
@@ -1399,7 +1238,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasBundlePlan, w.written()));
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Command, true});
+    }, RatePolicy::Command);
 
     router.add(Method::Post, wire::routes::CanvasBundleExecute, [&runtime, parse_canvas_bundle_json](const http::Request& req) {
         wire::Reader r(wire::Aeds::decode(
@@ -1435,25 +1274,21 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::int32_t vy = static_cast<std::int32_t>(doc->find("viewportY") ? doc->find("viewportY")->as_i64(0) : 0);
             std::int32_t vz = std::clamp(static_cast<std::int32_t>(doc->find("viewportZoom") ? doc->find("viewportZoom")->as_i64(1000) : 1000), 100, 4000);
 
-            std::array<pg::PgParam, 6> cp = {
-                pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::text(title),
-                pg::PgParam::i32(vx), pg::PgParam::i32(vy), pg::PgParam::i32(vz),
-            };
-            db.execute(
-                "INSERT INTO public.authoring_canvas "
+            db.execute_args("INSERT INTO public.authoring_canvas "
                 "(id, owner_id, revision, title, viewport_x, viewport_y, viewport_zoom, deleted, touched_at) "
-                "VALUES ($1, $2, 1, $3, $4, $5, $6, false, pg_catalog.clock_timestamp())", cp);
+                "VALUES ($1, $2, 1, $3, $4, $5, $6, false, pg_catalog.clock_timestamp())",
+                canvas_id, admin.uuid, title, vx, vy, vz);
 
             std::int32_t ncnt = 0, ecnt = 0, slot = 1;
             if (auto* jn = doc->find("nodes"); jn && jn->is_array()) {
                 for (const auto& item : jn->as_array()) {
                     CanvasNodeModel n;
-                    n.id = Uuid::parse(item.find("id") ? item.find("id")->as_str() : "").value_or(make_uuid_v4());
-                    n.kind = static_cast<std::int32_t>(item.find("kind") ? item.find("kind")->as_i64(3) : 3);
-                    n.x = static_cast<std::int32_t>(item.find("x") ? item.find("x")->as_i64(0) : 0);
-                    n.y = static_cast<std::int32_t>(item.find("y") ? item.find("y")->as_i64(0) : 0);
-                    n.width = std::clamp(static_cast<std::int32_t>(item.find("width") ? item.find("width")->as_i64(3200) : 3200), 2400, 409600);
-                    n.height = std::clamp(static_cast<std::int32_t>(item.find("height") ? item.find("height")->as_i64(2400) : 2400), 2400, 409600);
+                    n.id = Uuid::parse(item.find("id") ? item.find("id")->as_str() : "").value_or(crypto::make_uuid_v4());
+                    n.kind = static_cast<std::int32_t>(item.i64_or("kind", 3));
+                    n.x = static_cast<std::int32_t>(item.i64_or("x", 0));
+                    n.y = static_cast<std::int32_t>(item.i64_or("y", 0));
+                    n.width = std::clamp(static_cast<std::int32_t>(item.i64_or("width", 3200)), 2400, 409600);
+                    n.height = std::clamp(static_cast<std::int32_t>(item.i64_or("height", 2400)), 2400, 409600);
                     if (n.kind <= 2) {
                         if (auto mit = mappings.find(slot); mit != mappings.end()) {
                             n.article_id = mit->second.first;
@@ -1474,29 +1309,22 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     auto dst = Uuid::parse(item.find("target") ? item.find("target")->as_str() : "");
                     if (!src || !dst) continue;
                     CanvasEdgeModel e;
-                    e.id = Uuid::parse(item.find("id") ? item.find("id")->as_str() : "").value_or(make_uuid_v4());
-                    e.kind = static_cast<std::int32_t>(item.find("kind") ? item.find("kind")->as_i64(0) : 0);
+                    e.id = Uuid::parse(item.find("id") ? item.find("id")->as_str() : "").value_or(crypto::make_uuid_v4());
+                    e.kind = static_cast<std::int32_t>(item.i64_or("kind", 0));
                     e.source_node_id = *src;
                     e.target_node_id = *dst;
-                    e.sort_order = static_cast<std::int32_t>(item.find("order") ? item.find("order")->as_i64(0) : 0);
+                    e.sort_order = static_cast<std::int32_t>(item.i64_or("order", 0));
                     if (item.find("label")) e.label = item.find("label")->as_str();
                     upsert_canvas_edge(db, canvas_id, e);
                     ++ecnt;
                 }
             }
             auto fp = crypto::Sha256::hash(bundle);
-            std::array<pg::PgParam, 10> evp = {
-                pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(command_id),
-                pg::PgParam::bytea(fp), pg::PgParam::text(title),
-                pg::PgParam::i32(vx), pg::PgParam::i32(vy), pg::PgParam::i32(vz),
-                pg::PgParam::i32(ncnt), pg::PgParam::i32(ecnt),
-            };
-            auto ts = db.scalar(
-                "INSERT INTO public.canvas_document_event "
+            auto ts = db.scalar_args("INSERT INTO public.canvas_document_event "
                 "(canvas_id, revision, actor_id, command_id, command_kind, fingerprint, title, "
                 " viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at) "
                 "VALUES ($1, 1, $2, $3, 0, $4, $5, $6, $7, $8, false, $9, $10, pg_catalog.clock_timestamp()) RETURNING touched_at",
-                evp);
+                canvas_id, admin.uuid, command_id, fp, title, vx, vy, vz, ncnt, ecnt);
             write_canvas_receipt(out_w, canvas_id, 1, title, vx, vy, vz, false, ncnt, ecnt, ts ? ts->as_unix_ms() : unix_ms_now());
         });
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphReceipt, out_w.written()));
@@ -1538,7 +1366,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         if (auto* opts = j->find("options"); opts && opts->is_array()) {
             for (const auto& o : opts->as_array()) {
                 auto oid = Uuid::parse(o.find("id") ? o.find("id")->as_str() : "");
-                std::string olbl = o.find("label") ? std::string(o.find("label")->as_str()) : "";
+                std::string olbl = std::string(o.str_or("label"));
                 if (oid && !oid->is_empty() && !olbl.empty()) out.options.emplace_back(*oid, std::move(olbl));
             }
         }
@@ -1643,8 +1471,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         const std::vector<std::pair<Uuid, std::string>>& opts) -> wire::PropertyCommandReceipt {
         (void)runtime;
         ensure_property_schema(db, owner_id);
-        std::array<pg::PgParam, 2> rcp = {pg::PgParam::uuid(owner_id), pg::PgParam::uuid(req_id)};
-        auto ex = db.scalar("SELECT receipt::text FROM public.property_schema_command WHERE owner_id = $1 AND request_id = $2", rcp);
+        auto ex = db.scalar_args("SELECT receipt::text FROM public.property_schema_command WHERE owner_id = $1 AND request_id = $2",
+            owner_id, req_id);
         if (ex) {
             if (auto j = json::parse(ex->as_str()); j && j->is_object()) {
                 return wire::PropertyCommandReceipt{
@@ -1654,11 +1482,10 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 };
             }
         }
-        std::array<pg::PgParam, 1> op_p = {pg::PgParam::uuid(owner_id)};
-        auto srev = db.scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1 FOR UPDATE", op_p)->as_i64();
+        auto srev = db.scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1 FOR UPDATE", owner_id)->as_i64();
         if (srev != expected_srev) throw BusinessError(Rejection::Conflict, "Property schema revision changed.");
 
-        Uuid id = def_id.is_empty() ? make_uuid_v4() : def_id;
+        Uuid id = def_id.is_empty() ? crypto::make_uuid_v4() : def_id;
         std::int64_t next_srev = bump_property_schema(db, owner_id);
         std::int64_t def_rev = 1;
 
@@ -1673,22 +1500,15 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             if (!opts.empty()) {
                 json::Array oa;
                 for (const auto& [oid, olbl] : opts) {
-                    json::Object oo;
-                    oo.emplace_back("id", oid.to_string());
-                    oo.emplace_back("label", olbl);
-                    oa.emplace_back(std::move(oo));
+                    oa.emplace_back(json::obj("id", oid.to_string(), "label", olbl));
                 }
                 shape.emplace_back("options", std::move(oa));
             }
             std::string shape_str = json::stringify(json::Value(std::move(shape)));
             std::string dig = to_lower_hex(crypto::Sha256::hash(shape_str));
-            std::array<pg::PgParam, 5> ip = {
-                pg::PgParam::uuid(owner_id), pg::PgParam::uuid(id),
-                pg::PgParam::text(mkey), pg::PgParam::text(dig), pg::PgParam::text(shape_str),
-            };
-            db.execute(
-                "INSERT INTO public.property_definition (owner_id, id, machine_key, revision, digest, shape) "
-                "VALUES ($1, $2, $3, 1, $4, $5::jsonb)", ip);
+            db.execute_args("INSERT INTO public.property_definition (owner_id, id, machine_key, revision, digest, shape) "
+                "VALUES ($1, $2, $3, 1, $4, $5::jsonb)",
+                owner_id, id, mkey, dig, shape_str);
         } else if (op == 2 || op == 3 || op == 4) { // 2=Rename, 3=Deprecate, 4=Restore
             json::Object patch;
             if (op == 2) patch.emplace_back("label", std::string(label));
@@ -1702,13 +1522,9 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             }
             std::string patch_str = json::stringify(json::Value(std::move(patch)));
             std::string dig = to_lower_hex(crypto::Sha256::hash(std::format("{}:{}:{}", id.to_string(), expected_drev + 1, patch_str)));
-            std::array<pg::PgParam, 5> up = {
-                pg::PgParam::uuid(owner_id), pg::PgParam::uuid(id),
-                pg::PgParam::i64(expected_drev), pg::PgParam::text(dig), pg::PgParam::text(patch_str),
-            };
-            auto dr = db.scalar(
-                "UPDATE public.property_definition SET revision = revision + 1, digest = $4, shape = shape || $5::jsonb "
-                "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision", up);
+            auto dr = db.scalar_args("UPDATE public.property_definition SET revision = revision + 1, digest = $4, shape = shape || $5::jsonb "
+                "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision",
+                owner_id, id, expected_drev, dig, patch_str);
             if (!dr) throw BusinessError(Rejection::Conflict, "Property definition not found or revision changed.");
             def_rev = dr->as_i64();
         } else {
@@ -1719,11 +1535,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         rec.emplace_back("definitionId", id.to_string());
         rec.emplace_back("schemaRevision", next_srev);
         rec.emplace_back("revision", def_rev);
-        std::array<pg::PgParam, 3> sp = {
-            pg::PgParam::uuid(owner_id), pg::PgParam::uuid(req_id),
-            pg::PgParam::text(json::stringify(json::Value(std::move(rec)))),
-        };
-        db.execute("INSERT INTO public.property_schema_command (owner_id, request_id, receipt) VALUES ($1, $2, $3::jsonb)", sp);
+        db.execute_args("INSERT INTO public.property_schema_command (owner_id, request_id, receipt) VALUES ($1, $2, $3::jsonb)",
+            owner_id, req_id, json::stringify(json::Value(std::move(rec))));
         return wire::PropertyCommandReceipt{id, next_srev, def_rev};
     };
 
@@ -1736,9 +1549,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             out = apply_property_schema_op(db, admin.uuid, cmd.operation, cmd.definition_id, cmd.request_id,
                 cmd.schema_revision, cmd.definition_revision, cmd.machine_key, cmd.label, 0, {});
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     router.add(Method::Get, wire::routes::PropertySchemaCommand, [&runtime, parse_prop_shape](const http::Request& req) {
@@ -1747,20 +1558,16 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         ensure_property_schema(conn.get(), admin.uuid);
-        std::array<pg::PgParam, 1> op = {pg::PgParam::uuid(admin.uuid)};
-        std::int64_t srev = conn.get().scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", op)->as_i64(0);
-        std::array<pg::PgParam, 2> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(*def_id)};
-        auto rows = conn.get().query(
-            "SELECT machine_key, revision, digest, shape::text FROM public.property_definition WHERE owner_id = $1 AND id = $2", dp);
+        std::int64_t srev = conn.get().scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64(0);
+        auto rows = conn.get().query_args("SELECT machine_key, revision, digest, shape::text FROM public.property_definition WHERE owner_id = $1 AND id = $2",
+            admin.uuid, *def_id);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Property definition not found.");
         auto sh = parse_prop_shape(rows[0][3].as_str(), rows[0][0].as_str());
         wire::PropertyDefinitionProjection proj{
             *def_id, srev, rows[0][1].as_i64(), sh.deprecated,
             sh.search_eligible, true, sh.sortable, rows[0][2].as_str()
         };
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(proj));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(proj);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, wire::routes::PropertySchemaCommand, [&runtime, apply_property_schema_op](const http::Request& req) {
@@ -1775,26 +1582,17 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             wire::PropertyDefinitionProjection out{};
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                 std::int64_t next_srev = bump_property_schema(db, admin.uuid);
-                json::Object patch;
-                patch.emplace_back("searchEligible", cmd.search_eligible);
-                patch.emplace_back("sortable", cmd.sortable);
-                std::string pstr = json::stringify(json::Value(std::move(patch)));
-                std::array<pg::PgParam, 4> up = {
-                    pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.definition_id),
-                    pg::PgParam::i64(cmd.definition_revision), pg::PgParam::text(pstr),
-                };
-                auto rows = db.query(
-                    "UPDATE public.property_definition SET revision = revision + 1, shape = shape || $4::jsonb "
-                    "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision, digest", up);
+                std::string pstr = json::stringify(json::obj("searchEligible", cmd.search_eligible, "sortable", cmd.sortable));
+                auto rows = db.query_args("UPDATE public.property_definition SET revision = revision + 1, shape = shape || $4::jsonb "
+                    "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision, digest",
+                    admin.uuid, cmd.definition_id, cmd.definition_revision, pstr);
                 if (rows.empty()) throw BusinessError(Rejection::Conflict, "Property definition changed.");
                 out = wire::PropertyDefinitionProjection{
                     cmd.definition_id, next_srev, rows[0][0].as_i64(), false,
                     cmd.search_eligible, true, cmd.sortable, rows[0][1].as_str()
                 };
             });
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-            resp.set_no_store();
-            return resp;
+            return aeds_no_store(out);
         }
 
         if (ftype != wire::FrameType::PropertySchemaCommand) throw ProtocolError("Unexpected frame on PropertySchemaCommand.");
@@ -1823,9 +1621,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             out = apply_property_schema_op(db, admin.uuid, op, def_id, req_id, expected_srev, expected_drev, mkey, label, kind_tag, opts);
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     auto handle_property_workspace = [&runtime, parse_prop_shape, write_tagged_prop_val_from_json](const http::Request& req, bool editor_mode) {
@@ -1849,15 +1645,14 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             (void)vrev;
             (void)drev;
 
-            std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(art_id), pg::PgParam::uuid(admin.uuid)};
-            auto vrev_c = conn.get().scalar("SELECT revision FROM public.property_article WHERE article_id = $1 AND owner_id = $2", ap);
+            auto vrev_c = conn.get().scalar_args("SELECT revision FROM public.property_article WHERE article_id = $1 AND owner_id = $2",
+                art_id, admin.uuid);
             std::int64_t cur_vrev = vrev_c ? vrev_c->as_i64() : 1;
-            std::array<pg::PgParam, 3> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(art_id), pg::PgParam::uuid(def_id)};
-            auto rows = conn.get().query(
-                "SELECT pd.id, pd.revision, pd.machine_key, pd.shape::text, COALESCE(pv.data::text, '') "
+            auto rows = conn.get().query_args("SELECT pd.id, pd.revision, pd.machine_key, pd.shape::text, COALESCE(pv.data::text, '') "
                 "FROM public.property_definition pd "
                 "LEFT JOIN public.property_value pv ON pv.owner_id = pd.owner_id AND pv.definition_id = pd.id AND pv.article_id = $2 "
-                "WHERE pd.owner_id = $1 AND pd.id = $3", dp);
+                "WHERE pd.owner_id = $1 AND pd.id = $3",
+                admin.uuid, art_id, def_id);
             if (rows.empty()) throw BusinessError(Rejection::NotFound, "Property text hit not found.");
             const auto& row = rows[0];
             auto sh = parse_prop_shape(row[3].as_str(), row[2].as_str());
@@ -1879,18 +1674,16 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(admin.uuid)};
         auto art = conn.get().query("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", ap);
         if (art.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
-        std::array<pg::PgParam, 1> op = {pg::PgParam::uuid(admin.uuid)};
-        std::int64_t srev = conn.get().scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", op)->as_i64();
+        std::int64_t srev = conn.get().scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64();
         auto vrev_c = conn.get().scalar("SELECT revision FROM public.property_article WHERE article_id = $1 AND owner_id = $2", ap);
         std::int64_t vrev = vrev_c ? vrev_c->as_i64() : 0;
 
-        std::array<pg::PgParam, 3> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(cmd.article_id), pg::PgParam::text(cmd.after_key)};
-        auto rows = conn.get().query(
-            "SELECT pd.id, pd.machine_key, pd.revision, pd.shape::text, COALESCE(pv.data::text, '') "
+        auto rows = conn.get().query_args("SELECT pd.id, pd.machine_key, pd.revision, pd.shape::text, COALESCE(pv.data::text, '') "
             "FROM public.property_definition pd "
             "LEFT JOIN public.property_value pv ON pv.owner_id = pd.owner_id AND pv.definition_id = pd.id AND pv.article_id = $2 "
             "WHERE pd.owner_id = $1 AND ($3 = '' OR pd.machine_key > $3) "
-            "ORDER BY pd.machine_key ASC LIMIT 26", dp);
+            "ORDER BY pd.machine_key ASC LIMIT 26",
+            admin.uuid, cmd.article_id, cmd.after_key);
 
         const bool has_more = rows.row_count() > wire::limits::PropertyPageSize;
         const std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.row_count());
@@ -1946,53 +1739,36 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             ensure_property_schema(db, admin.uuid);
-            std::array<pg::PgParam, 2> ep = {pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(cmd.request_id)};
-            auto ex = db.query("SELECT fingerprint, definition_id, revision FROM public.property_value_command WHERE article_id = $1 AND request_id = $2", ep);
+            auto ex = db.query_args("SELECT fingerprint, definition_id, revision FROM public.property_value_command WHERE article_id = $1 AND request_id = $2",
+                cmd.article_id, cmd.request_id);
             if (!ex.empty()) {
                 if (!crypto::fixed_time_equals(ex[0][0].as_bytes(), fp)) throw BusinessError(Rejection::Conflict, "Request id reused.");
-                std::array<pg::PgParam, 1> op = {pg::PgParam::uuid(admin.uuid)};
-                std::int64_t sr = db.scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", op)->as_i64();
+                std::int64_t sr = db.scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64();
                 out = wire::PropertyCommandReceipt{ex[0][1].as_uuid(), sr, ex[0][2].as_i64()};
                 return;
             }
 
-            std::array<pg::PgParam, 2> pa_p = {pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(admin.uuid)};
-            auto cur_vr = db.scalar(
-                "INSERT INTO public.property_article (article_id, owner_id, revision) VALUES ($1, $2, 1) "
+            auto cur_vr = db.scalar_args("INSERT INTO public.property_article (article_id, owner_id, revision) VALUES ($1, $2, 1) "
                 "ON CONFLICT (article_id) DO UPDATE SET revision = public.property_article.revision + 1 RETURNING revision",
-                pa_p)->as_i64();
+                cmd.article_id, admin.uuid)->as_i64();
 
             if (cmd.remove) {
-                std::array<pg::PgParam, 2> dp = {pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(cmd.definition_id)};
-                db.execute("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2", dp);
+                db.execute_args("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2",
+                    cmd.article_id, cmd.definition_id);
             } else {
-                json::Object o;
-                o.emplace_back("kind", "text");
-                o.emplace_back("value", cmd.value);
-                std::string jval = json::stringify(json::Value(std::move(o)));
-                std::array<pg::PgParam, 4> vp = {
-                    pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(admin.uuid),
-                    pg::PgParam::uuid(cmd.definition_id), pg::PgParam::text(jval),
-                };
-                db.execute(
-                    "INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
+                std::string jval = json::stringify(json::obj("kind", "text", "value", cmd.value));
+                db.execute_args("INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
                     "VALUES ($1, $2, $3, $4::jsonb, '{}'::int4[]) "
-                    "ON CONFLICT (article_id, definition_id) DO UPDATE SET data = EXCLUDED.data", vp);
+                    "ON CONFLICT (article_id, definition_id) DO UPDATE SET data = EXCLUDED.data",
+                    cmd.article_id, admin.uuid, cmd.definition_id, jval);
             }
-            std::array<pg::PgParam, 5> cmdp = {
-                pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(cmd.request_id),
-                pg::PgParam::bytea(fp), pg::PgParam::uuid(cmd.definition_id), pg::PgParam::i64(cur_vr),
-            };
-            db.execute(
-                "INSERT INTO public.property_value_command (article_id, request_id, fingerprint, definition_id, revision) "
-                "VALUES ($1, $2, $3, $4, $5)", cmdp);
-            std::array<pg::PgParam, 1> op = {pg::PgParam::uuid(admin.uuid)};
-            std::int64_t sr = db.scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", op)->as_i64();
+            db.execute_args("INSERT INTO public.property_value_command (article_id, request_id, fingerprint, definition_id, revision) "
+                "VALUES ($1, $2, $3, $4, $5)",
+                cmd.article_id, cmd.request_id, fp, cmd.definition_id, cur_vr);
+            std::int64_t sr = db.scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64();
             out = wire::PropertyCommandReceipt{cmd.definition_id, sr, cur_vr};
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::PropertyValueCommand, [&runtime, read_tagged_prop_val, prop_val_to_json](const http::Request& req) {
@@ -2018,33 +1794,23 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             wire::PropertyCommandReceipt out{};
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                 ensure_property_schema(db, admin.uuid);
-                std::array<pg::PgParam, 2> pa_p = {pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid)};
-                auto vrev = db.scalar(
-                    "INSERT INTO public.property_article (article_id, owner_id, revision) VALUES ($1, $2, 1) "
+                auto vrev = db.scalar_args("INSERT INTO public.property_article (article_id, owner_id, revision) VALUES ($1, $2, 1) "
                     "ON CONFLICT (article_id) DO UPDATE SET revision = public.property_article.revision + 1 RETURNING revision",
-                    pa_p)->as_i64();
+                    article_id, admin.uuid)->as_i64();
                 if (val.tag == -2) {
-                    std::array<pg::PgParam, 2> dp = {pg::PgParam::i32(article_id), pg::PgParam::uuid(def_id)};
-                    db.execute("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2", dp);
+                    db.execute_args("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2",
+                        article_id, def_id);
                 } else {
                     std::string jv = prop_val_to_json(val);
-                    std::array<pg::PgParam, 5> vp = {
-                        pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(def_id),
-                        pg::PgParam::text(jv), pg::PgParam::i32_array(val.int_list),
-                    };
-                    db.execute(
-                        "INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
+                    db.execute_args("INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
                         "VALUES ($1, $2, $3, $4::jsonb, $5) "
                         "ON CONFLICT (article_id, definition_id) DO UPDATE SET data = EXCLUDED.data, references_ids = EXCLUDED.references_ids",
-                        vp);
+                        article_id, admin.uuid, def_id, jv, val.int_list);
                 }
-                std::array<pg::PgParam, 1> op = {pg::PgParam::uuid(admin.uuid)};
-                std::int64_t sr = db.scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", op)->as_i64();
+                std::int64_t sr = db.scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64();
                 out = wire::PropertyCommandReceipt{def_id, sr, vrev};
             });
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-            resp.set_no_store();
-            return resp;
+            return aeds_no_store(out);
         }
 
         if (ftype != wire::FrameType::PropertyValueBatchCommand) throw ProtocolError("Unexpected property value frame.");
@@ -2070,53 +1836,39 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         wire::PropertyValueBatchReceipt out{};
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             ensure_property_schema(db, admin.uuid);
-            std::array<pg::PgParam, 2> pa_p = {pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid)};
-            auto vrev = db.scalar(
-                "INSERT INTO public.property_article (article_id, owner_id, revision) VALUES ($1, $2, 1) "
+            auto vrev = db.scalar_args("INSERT INTO public.property_article (article_id, owner_id, revision) VALUES ($1, $2, 1) "
                 "ON CONFLICT (article_id) DO UPDATE SET revision = public.property_article.revision + 1 RETURNING revision",
-                pa_p)->as_i64();
+                article_id, admin.uuid)->as_i64();
             for (const auto& it : items) {
                 if (it.val.tag == -2) {
-                    std::array<pg::PgParam, 2> dp = {pg::PgParam::i32(article_id), pg::PgParam::uuid(it.def_id)};
-                    db.execute("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2", dp);
+                    db.execute_args("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2",
+                        article_id, it.def_id);
                 } else {
                     std::string jv = prop_val_to_json(it.val);
-                    std::array<pg::PgParam, 5> vp = {
-                        pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(it.def_id),
-                        pg::PgParam::text(jv), pg::PgParam::i32_array(it.val.int_list),
-                    };
-                    db.execute(
-                        "INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
+                    db.execute_args("INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
                         "VALUES ($1, $2, $3, $4::jsonb, $5) "
                         "ON CONFLICT (article_id, definition_id) DO UPDATE SET data = EXCLUDED.data, references_ids = EXCLUDED.references_ids",
-                        vp);
+                        article_id, admin.uuid, it.def_id, jv, it.val.int_list);
                 }
             }
-            std::array<pg::PgParam, 1> op = {pg::PgParam::uuid(admin.uuid)};
-            std::int64_t sr = db.scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", op)->as_i64();
+            std::int64_t sr = db.scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64();
             out = wire::PropertyValueBatchReceipt{article_id, sr, vrev, req_id};
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Get, wire::routes::PropertyFilterCatalog, [&runtime, parse_prop_shape](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        ensure_property_schema(conn.get(), admin.uuid);
+    add_admin_route(router, runtime, Method::Get, wire::routes::PropertyFilterCatalog, [parse_prop_shape](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+        ensure_property_schema(db, admin.uuid);
         const bool projection = req.query_bounded("projection", 8).value_or("") == "1";
         std::string after_key = std::string(req.query_bounded("after", wire::limits::PropertyKeyBytes).value_or(""));
-        std::array<pg::PgParam, 1> p1 = {pg::PgParam::uuid(admin.uuid)};
-        std::int64_t srev = conn.get().scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", p1)->as_i64();
+        std::int64_t srev = db.scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64();
         if (auto sq = req.query_bounded("schema", 19); sq && !sq->empty()) {
-            auto sv = parse_i64(*sq);
+            auto sv = parse_int<std::int64_t>(*sq);
             if (!sv || *sv != srev) throw BusinessError(Rejection::Conflict, "Property schema revision changed.");
         }
-        std::array<pg::PgParam, 2> p2 = {pg::PgParam::uuid(admin.uuid), pg::PgParam::text(after_key)};
-        auto rows = conn.get().query(
-            "SELECT id, machine_key, revision, shape::text FROM public.property_definition "
-            "WHERE owner_id = $1 AND ($2 = '' OR machine_key > $2) ORDER BY machine_key ASC LIMIT 26", p2);
+        auto rows = db.query_args("SELECT id, machine_key, revision, shape::text FROM public.property_definition "
+            "WHERE owner_id = $1 AND ($2 = '' OR machine_key > $2) ORDER BY machine_key ASC LIMIT 26",
+            admin.uuid, after_key);
         const bool has_more = rows.row_count() > wire::limits::PropertyPageSize;
         const std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.row_count());
         const std::string next_key = (has_more && cnt > 0) ? rows[cnt - 1][1].as_str() : "";
@@ -2140,7 +1892,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             projection ? wire::FrameType::PropertyProjectionCatalog : wire::FrameType::PropertyFilterCatalog, w.written()));
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Post, wire::routes::PropertyFilterability, [&runtime](const http::Request& req) {
         auto raw = req.require_aeds_body(2048);
@@ -2154,39 +1906,25 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             wire::PropertyDefinitionProjection out{};
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                 std::int64_t next_srev = bump_property_schema(db, admin.uuid);
-                json::Object patch;
-                patch.emplace_back("searchEligible", cmd.search_eligible);
-                patch.emplace_back("sortable", cmd.sortable);
-                std::string pstr = json::stringify(json::Value(std::move(patch)));
-                std::array<pg::PgParam, 4> up = {
-                    pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.definition_id),
-                    pg::PgParam::i64(cmd.definition_revision), pg::PgParam::text(pstr),
-                };
-                auto rows = db.query(
-                    "UPDATE public.property_definition SET revision = revision + 1, shape = shape || $4::jsonb "
-                    "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision, digest, shape::text", up);
+                std::string pstr = json::stringify(json::obj("searchEligible", cmd.search_eligible, "sortable", cmd.sortable));
+                auto rows = db.query_args("UPDATE public.property_definition SET revision = revision + 1, shape = shape || $4::jsonb "
+                    "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision, digest, shape::text",
+                    admin.uuid, cmd.definition_id, cmd.definition_revision, pstr);
                 if (rows.empty()) throw BusinessError(Rejection::Conflict, "Property definition changed.");
                 if (cmd.search_eligible) {
-                    std::array<pg::PgParam, 5> jp = {
-                        pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.definition_id),
-                        pg::PgParam::i64(admin.generation), pg::PgParam::i64(next_srev), pg::PgParam::i64(rows[0][0].as_i64()),
-                    };
-                    db.execute(
-                        "INSERT INTO public.author_text_rebuild_job "
+                    db.execute_args("INSERT INTO public.author_text_rebuild_job "
                         "(owner_id, profile, definition_id, owner_generation, schema_revision, definition_revision, available_at) "
                         "VALUES ($1, 4, $2, $3, $4, $5, pg_catalog.clock_timestamp()) "
                         "ON CONFLICT (owner_id, profile, definition_id) DO UPDATE SET "
                         "schema_revision = EXCLUDED.schema_revision, definition_revision = EXCLUDED.definition_revision, available_at = EXCLUDED.available_at",
-                        jp);
+                        admin.uuid, cmd.definition_id, admin.generation, next_srev, rows[0][0].as_i64());
                 }
                 out = wire::PropertyDefinitionProjection{
                     cmd.definition_id, next_srev, rows[0][0].as_i64(), false,
                     cmd.search_eligible, true, cmd.sortable, rows[0][1].as_str()
                 };
             });
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-            resp.set_no_store();
-            return resp;
+            return aeds_no_store(out);
         }
 
         auto cmd = wire::Aeds::decode_record<wire::PropertyFilterabilityCommand>(raw, 2048);
@@ -2194,19 +1932,13 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::int64_t next_srev = bump_property_schema(db, admin.uuid);
             std::string pstr = cmd.enabled ? "{\"filterable\":true}" : "{\"filterable\":false}";
-            std::array<pg::PgParam, 4> up = {
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.definition_id),
-                pg::PgParam::i64(cmd.definition_revision), pg::PgParam::text(pstr),
-            };
-            auto dr = db.scalar(
-                "UPDATE public.property_definition SET revision = revision + 1, shape = shape || $4::jsonb "
-                "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision", up);
+            auto dr = db.scalar_args("UPDATE public.property_definition SET revision = revision + 1, shape = shape || $4::jsonb "
+                "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision",
+                admin.uuid, cmd.definition_id, cmd.definition_revision, pstr);
             if (!dr) throw BusinessError(Rejection::Conflict, "Property definition changed.");
             out = wire::PropertyCommandReceipt{cmd.definition_id, next_srev, dr->as_i64()};
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     auto encode_prop_cursor48 = [&runtime](std::int32_t last_id) {
@@ -2227,22 +1959,19 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             }
             return read_i32_le(raw->data());
         }
-        return parse_i32(cur).value_or(0);
+        return parse_int<std::int32_t>(cur).value_or(0);
     };
 
     auto execute_property_query_sql = [encode_prop_cursor48, decode_prop_cursor48](
         pg::PgConnection& db, Uuid owner_id, std::string_view keyword, std::string_view cursor) {
         std::int32_t after_id = decode_prop_cursor48(cursor);
-        std::string pat = keyword.empty() ? "" : ("%" + escape_like(keyword) + "%");
-        std::array<pg::PgParam, 4> p = {
-            pg::PgParam::uuid(owner_id), pg::PgParam::text(keyword), pg::PgParam::text(pat), pg::PgParam::i32(after_id)
-        };
-        auto rows = db.query(
-            "SELECT id, revision, title FROM public.article "
+        std::string pat = keyword.empty() ? "" : ("%" + escape_sql_like(keyword) + "%");
+        auto rows = db.query_args("SELECT id, revision, title FROM public.article "
             "WHERE owner_id = $1 AND NOT deleted "
             "  AND ($2 = '' OR title ILIKE $3 ESCAPE '\\' OR body ILIKE $3 ESCAPE '\\') "
             "  AND ($4 = 0 OR id < $4) "
-            "ORDER BY id DESC LIMIT 26", p);
+            "ORDER BY id DESC LIMIT 26",
+            owner_id, keyword, pat, after_id);
         bool has_more = rows.row_count() > wire::limits::PropertyPageSize;
         std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.row_count());
         std::string next_cur = (has_more && cnt > 0) ? encode_prop_cursor48(rows[cnt - 1][0].as_i32()) : "";
@@ -2291,10 +2020,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
     // =========================================================================
     // 4. Saved Views, Workspace Layout/Groups, Recent Opens & Author Full-Text
     // =========================================================================
-    router.add(Method::Get, wire::routes::SavedViews, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        Uuid site_id = get_recovery_site_id(conn.get());
+    add_admin_route(router, runtime, Method::Get, wire::routes::SavedViews, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+        Uuid site_id = get_recovery_site_id(db);
         auto after_q = req.query_bounded("after", 64);
         auto rev_q = req.query_bounded("revision", 19);
         std::optional<Uuid> after_id;
@@ -2304,23 +2031,22 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         }
 
         std::array<pg::PgParam, 2> sp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid)};
-        auto col_c = conn.get().scalar("SELECT revision FROM public.author_saved_view_collection WHERE site_id = $1 AND owner_id = $2", sp);
+        auto col_c = db.scalar("SELECT revision FROM public.author_saved_view_collection WHERE site_id = $1 AND owner_id = $2", sp);
         std::int64_t col_rev = col_c ? col_c->as_i64() : 0;
         if (rev_q && !rev_q->empty()) {
-            auto rv = parse_i64(*rev_q);
+            auto rv = parse_int<std::int64_t>(*rev_q);
             if (!rv || *rv != col_rev) throw BusinessError(Rejection::Conflict, "Saved views collection changed.");
         }
 
         pg::PgResult rows;
         if (after_id) {
-            std::array<pg::PgParam, 3> qp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(*after_id)};
-            rows = conn.get().query(
-                "SELECT v.id, v.revision, v.name "
+            rows = db.query_args("SELECT v.id, v.revision, v.name "
                 "FROM public.author_saved_view v "
                 "WHERE v.site_id = $1 AND v.owner_id = $2 AND NOT v.retired AND v.id > $3 "
-                "ORDER BY v.id ASC LIMIT 26", qp);
+                "ORDER BY v.id ASC LIMIT 26",
+                site_id, admin.uuid, *after_id);
         } else {
-            rows = conn.get().query(
+            rows = db.query(
                 "SELECT v.id, v.revision, v.name "
                 "FROM public.author_saved_view v "
                 "WHERE v.site_id = $1 AND v.owner_id = $2 AND NOT v.retired "
@@ -2337,7 +2063,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewCatalog, w.written()));
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Post, wire::routes::SavedViews, [&runtime](const http::Request& req) {
         auto raw = req.require_aeds_body(270000);
@@ -2359,72 +2085,52 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             Uuid site_id = get_recovery_site_id(db);
-            std::array<pg::PgParam, 3> ep = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(req_id)};
-            auto ex = db.query(
-                "SELECT c.fingerprint, c.view_id, c.revision, c.collection_revision, v.retired "
+            auto ex = db.query_args("SELECT c.fingerprint, c.view_id, c.revision, c.collection_revision, v.retired "
                 "FROM public.author_saved_view_command c "
                 "JOIN public.author_saved_view v ON v.site_id = c.site_id AND v.owner_id = c.owner_id AND v.id = c.view_id "
-                "WHERE c.site_id = $1 AND c.owner_id = $2 AND c.request_id = $3", ep);
+                "WHERE c.site_id = $1 AND c.owner_id = $2 AND c.request_id = $3",
+                site_id, admin.uuid, req_id);
             if (!ex.empty()) {
                 if (!crypto::fixed_time_equals(ex[0][0].as_bytes(), fp)) throw BusinessError(Rejection::Conflict, "Saved view request id reused.");
                 out_w.uuid(ex[0][1].as_uuid()).i64(ex[0][2].as_i64()).i64(ex[0][3].as_i64()).boolean(ex[0][4].as_bool());
                 return;
             }
 
-            std::array<pg::PgParam, 2> sp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid)};
-            auto col_rev = db.scalar(
-                "INSERT INTO public.author_saved_view_collection (site_id, owner_id, revision) VALUES ($1, $2, 1) "
+            auto col_rev = db.scalar_args("INSERT INTO public.author_saved_view_collection (site_id, owner_id, revision) VALUES ($1, $2, 1) "
                 "ON CONFLICT (site_id, owner_id) DO UPDATE SET revision = public.author_saved_view_collection.revision + 1 RETURNING revision",
-                sp)->as_i64();
+                site_id, admin.uuid)->as_i64();
             if (expected_col > 0 && col_rev - 1 != expected_col) {
                 throw BusinessError(Rejection::Conflict, "Saved views collection changed concurrently.");
             }
 
-            Uuid vid = view_id.is_empty() ? make_uuid_v4() : view_id;
+            Uuid vid = view_id.is_empty() ? crypto::make_uuid_v4() : view_id;
             std::string nkey = normalize_key(name);
-            auto nkey_bytes = str_bytes(nkey);
+            auto nkey_bytes = to_bytes(nkey);
             auto ddig = crypto::Sha256::hash(def_bytes);
             std::int64_t next_vrev = 1;
             bool retired = (action == 3);
 
             if (action == 1 && expected_rev == 0) {
-                std::array<pg::PgParam, 7> ip = {
-                    pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid),
-                    pg::PgParam::text(name), pg::PgParam::bytea(nkey_bytes), pg::PgParam::bytea(def_bytes), pg::PgParam::bytea(ddig),
-                };
-                db.execute(
-                    "INSERT INTO public.author_saved_view (site_id, owner_id, id, revision, name, name_key, definition, digest, retired) "
-                    "VALUES ($1, $2, $3, 1, $4, $5, $6, $7, false)", ip);
+                db.execute_args("INSERT INTO public.author_saved_view (site_id, owner_id, id, revision, name, name_key, definition, digest, retired) "
+                    "VALUES ($1, $2, $3, 1, $4, $5, $6, $7, false)",
+                    site_id, admin.uuid, vid, name, nkey_bytes, def_bytes, ddig);
             } else if (action == 1) {
-                std::array<pg::PgParam, 8> up = {
-                    pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid),
-                    pg::PgParam::i64(expected_rev), pg::PgParam::text(name), pg::PgParam::bytea(nkey_bytes),
-                    pg::PgParam::bytea(def_bytes), pg::PgParam::bytea(ddig),
-                };
-                auto vr = db.scalar(
-                    "UPDATE public.author_saved_view SET revision = revision + 1, name = $5, name_key = $6, "
+                auto vr = db.scalar_args("UPDATE public.author_saved_view SET revision = revision + 1, name = $5, name_key = $6, "
                     "definition = $7, digest = $8 "
-                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 AND NOT retired RETURNING revision", up);
+                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 AND NOT retired RETURNING revision",
+                    site_id, admin.uuid, vid, expected_rev, name, nkey_bytes, def_bytes, ddig);
                 if (!vr) throw BusinessError(Rejection::Conflict, "Saved view not found or revision changed.");
                 next_vrev = vr->as_i64();
             } else if (action == 2) {
-                std::array<pg::PgParam, 6> up = {
-                    pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid),
-                    pg::PgParam::i64(expected_rev), pg::PgParam::text(name), pg::PgParam::bytea(nkey_bytes),
-                };
-                auto vr = db.scalar(
-                    "UPDATE public.author_saved_view SET revision = revision + 1, name = $5, name_key = $6 "
-                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 AND NOT retired RETURNING revision", up);
+                auto vr = db.scalar_args("UPDATE public.author_saved_view SET revision = revision + 1, name = $5, name_key = $6 "
+                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 AND NOT retired RETURNING revision",
+                    site_id, admin.uuid, vid, expected_rev, name, nkey_bytes);
                 if (!vr) throw BusinessError(Rejection::Conflict, "Saved view not found or revision changed.");
                 next_vrev = vr->as_i64();
             } else { // action == 3 (Retire)
-                std::array<pg::PgParam, 4> up = {
-                    pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid),
-                    pg::PgParam::i64(expected_rev),
-                };
-                auto vr = db.scalar(
-                    "UPDATE public.author_saved_view SET revision = revision + 1, retired = true "
-                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 AND NOT retired RETURNING revision", up);
+                auto vr = db.scalar_args("UPDATE public.author_saved_view SET revision = revision + 1, retired = true "
+                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 AND NOT retired RETURNING revision",
+                    site_id, admin.uuid, vid, expected_rev);
                 if (!vr) throw BusinessError(Rejection::Conflict, "Saved view not found or revision changed.");
                 next_vrev = vr->as_i64();
                 std::array<pg::PgParam, 3> dp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid)};
@@ -2432,15 +2138,10 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 db.execute("DELETE FROM public.author_saved_view_default WHERE site_id = $1 AND owner_id = $2 AND view_id = $3", dp);
             }
 
-            std::array<pg::PgParam, 8> cp = {
-                pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(req_id),
-                pg::PgParam::uuid(vid), pg::PgParam::i64(next_vrev), pg::PgParam::i64(col_rev),
-                pg::PgParam::i32(action), pg::PgParam::bytea(fp),
-            };
-            db.execute(
-                "INSERT INTO public.author_saved_view_command "
+            db.execute_args("INSERT INTO public.author_saved_view_command "
                 "(site_id, owner_id, request_id, view_id, revision, collection_revision, action, fingerprint, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, pg_catalog.clock_timestamp())", cp);
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, pg_catalog.clock_timestamp())",
+                site_id, admin.uuid, req_id, vid, next_vrev, col_rev, action, fp);
             out_w.uuid(vid).i64(next_vrev).i64(col_rev).boolean(retired);
         });
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewReceipt, out_w.written()));
@@ -2458,9 +2159,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         Uuid site_id = get_recovery_site_id(conn.get());
-        std::array<pg::PgParam, 3> p = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid)};
-        auto vrows = conn.get().query(
-            "SELECT revision, definition FROM public.author_saved_view WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND NOT retired", p);
+        auto vrows = conn.get().query_args("SELECT revision, definition FROM public.author_saved_view WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND NOT retired",
+            site_id, admin.uuid, vid);
         if (vrows.empty()) throw BusinessError(Rejection::NotFound, "Saved view not found.");
         if (expected_rev > 0 && vrows[0][0].as_i64() != expected_rev) throw BusinessError(Rejection::Conflict, "Saved view changed.");
         auto resp = http::Response::aeds_owned(execute_property_query_sql(conn.get(), admin.uuid, "", cursor));
@@ -2468,20 +2168,18 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         return resp;
     }, {RatePolicy::Query, true});
 
-    router.add(Method::Get, wire::routes::SavedViewPlacement, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        Uuid site_id = get_recovery_site_id(conn.get());
+    add_admin_route(router, runtime, Method::Get, wire::routes::SavedViewPlacement, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+        Uuid site_id = get_recovery_site_id(db);
         std::array<pg::PgParam, 2> sp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid)};
-        auto col_c = conn.get().scalar("SELECT revision FROM public.author_saved_view_collection WHERE site_id = $1 AND owner_id = $2", sp);
+        auto col_c = db.scalar("SELECT revision FROM public.author_saved_view_collection WHERE site_id = $1 AND owner_id = $2", sp);
         std::int64_t col_rev = col_c ? col_c->as_i64() : 0;
 
-        std::int32_t offset = parse_i32(req.query_bounded("offset", 10).value_or("")).value_or(0);
+        std::int32_t offset = parse_int<std::int32_t>(req.query_bounded("offset", 10).value_or("")).value_or(0);
         if (offset < 0 || offset >= static_cast<std::int32_t>(wire::limits::SavedViewMaxCount)) {
             throw BusinessError(Rejection::Invalid, "Invalid saved view placement offset.");
         }
         if (auto rq = req.query_bounded("revision", 19); rq && !rq->empty()) {
-            auto rv = parse_i64(*rq);
+            auto rv = parse_int<std::int64_t>(*rq);
             if (!rv || *rv != col_rev) throw BusinessError(Rejection::Conflict, "Saved view placement revision changed.");
         }
         std::optional<Uuid> req_view_id;
@@ -2490,25 +2188,23 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             if (!req_view_id || req_view_id->is_empty()) throw BusinessError(Rejection::Invalid, "Invalid saved view ID.");
         }
 
-        auto def_row = conn.get().query(
+        auto def_row = db.query(
             "SELECT v.id, v.revision, v.name FROM public.author_saved_view_default d "
             "JOIN public.author_saved_view v ON v.site_id = d.site_id AND v.owner_id = d.owner_id AND v.id = d.view_id AND NOT v.retired "
             "WHERE d.site_id = $1 AND d.owner_id = $2 LIMIT 1", sp);
         pg::PgResult req_row;
         bool req_pinned = false;
         if (req_view_id) {
-            std::array<pg::PgParam, 3> qp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(*req_view_id)};
-            req_row = conn.get().query(
-                "SELECT v.id, v.revision, v.name, "
+            req_row = db.query_args("SELECT v.id, v.revision, v.name, "
                 "       EXISTS(SELECT 1 FROM public.author_saved_view_pin p WHERE p.site_id = v.site_id AND p.owner_id = v.owner_id AND p.view_id = v.id) "
-                "FROM public.author_saved_view v WHERE v.site_id = $1 AND v.owner_id = $2 AND v.id = $3 AND NOT v.retired", qp);
+                "FROM public.author_saved_view v WHERE v.site_id = $1 AND v.owner_id = $2 AND v.id = $3 AND NOT v.retired",
+                site_id, admin.uuid, *req_view_id);
             if (!req_row.empty()) req_pinned = req_row[0][3].as_bool();
         }
-        std::array<pg::PgParam, 3> pp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(offset)};
-        auto pin_rows = conn.get().query(
-            "SELECT v.id, v.revision, v.name FROM public.author_saved_view_pin p "
+        auto pin_rows = db.query_args("SELECT v.id, v.revision, v.name FROM public.author_saved_view_pin p "
             "JOIN public.author_saved_view v ON v.site_id = p.site_id AND v.owner_id = p.owner_id AND v.id = p.view_id AND NOT v.retired "
-            "WHERE p.site_id = $1 AND p.owner_id = $2 ORDER BY p.pin_order ASC, v.id ASC OFFSET $3 LIMIT 26", pp);
+            "WHERE p.site_id = $1 AND p.owner_id = $2 ORDER BY p.pin_order ASC, v.id ASC OFFSET $3 LIMIT 26",
+            site_id, admin.uuid, offset);
         const bool has_more = pin_rows.row_count() > wire::limits::SavedViewPageSize;
         const std::size_t cnt = std::min<std::size_t>(wire::limits::SavedViewPageSize, pin_rows.row_count());
         const std::int32_t next_off = has_more ? (offset + static_cast<std::int32_t>(cnt)) : 0;
@@ -2530,7 +2226,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewPlacement, w.written()));
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Post, wire::routes::SavedViewPlacement, [&runtime](const http::Request& req) {
         auto raw = req.require_aeds_body(2048);
@@ -2562,8 +2258,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::array<pg::PgParam, 3> vp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid)};
             if (action == 4) { // Pin
                 auto max_ord = db.scalar("SELECT COALESCE(MAX(pin_order), 0) + 1 FROM public.author_saved_view_pin WHERE site_id = $1 AND owner_id = $2", sp)->as_i32(1);
-                std::array<pg::PgParam, 4> pp = {vp[0], vp[1], vp[2], pg::PgParam::i32(max_ord)};
-                db.execute("INSERT INTO public.author_saved_view_pin (site_id, owner_id, view_id, pin_order) VALUES ($1, $2, $3, $4) ON CONFLICT (site_id, owner_id, view_id) DO NOTHING", pp);
+                db.execute_args("INSERT INTO public.author_saved_view_pin (site_id, owner_id, view_id, pin_order) VALUES ($1, $2, $3, $4) ON CONFLICT (site_id, owner_id, view_id) DO NOTHING",
+                    vp[0], vp[1], vp[2], max_ord);
             } else if (action == 5) { // Unpin
                 db.execute("DELETE FROM public.author_saved_view_pin WHERE site_id = $1 AND owner_id = $2 AND view_id = $3", vp);
             } else if (action == 6) { // SetDefault
@@ -2583,28 +2279,25 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 auto pos = std::find(order.begin(), order.end(), before_id);
                 order.insert(pos, vid);
                 for (std::size_t idx = 0; idx < order.size(); ++idx) {
-                    std::array<pg::PgParam, 4> up = {
-                        pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid),
-                        pg::PgParam::uuid(order[idx]), pg::PgParam::i32(static_cast<std::int32_t>(idx + 1))
-                    };
-                    db.execute(
-                        "INSERT INTO public.author_saved_view_pin (site_id, owner_id, view_id, pin_order) VALUES ($1, $2, $3, $4) "
-                        "ON CONFLICT (site_id, owner_id, view_id) DO UPDATE SET pin_order = EXCLUDED.pin_order", up);
+                    db.execute_args("INSERT INTO public.author_saved_view_pin (site_id, owner_id, view_id, pin_order) VALUES ($1, $2, $3, $4) "
+                        "ON CONFLICT (site_id, owner_id, view_id) DO UPDATE SET pin_order = EXCLUDED.pin_order",
+                        site_id, admin.uuid, order[idx], static_cast<std::int32_t>(idx + 1));
                 }
             }
 
             std::int64_t vrev = std::max<std::int64_t>(1, expected_rev);
-            std::array<pg::PgParam, 9> cp = {
-                pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(req_id),
-                pg::PgParam::uuid(vid), pg::PgParam::i64(vrev),
-                pg::PgParam::i64(crev), pg::PgParam::i32(action),
-                before_id.is_empty() ? pg::PgParam::null(pg::oid::Uuid) : pg::PgParam::uuid(before_id),
-                pg::PgParam::bytea(fp),
-            };
-            db.execute(
-                "INSERT INTO public.author_saved_view_placement_command "
+            db.execute_args("INSERT INTO public.author_saved_view_placement_command "
                 "(site_id, owner_id, request_id, view_id, revision, collection_revision, action, before_id, fingerprint, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, pg_catalog.clock_timestamp()) ON CONFLICT DO NOTHING", cp);
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, pg_catalog.clock_timestamp()) ON CONFLICT DO NOTHING",
+                site_id,
+                admin.uuid,
+                req_id,
+                vid,
+                vrev,
+                crev,
+                action,
+                before_id.is_empty() ? pg::PgParam::null(pg::oid::Uuid) : pg::PgParam::uuid(before_id),
+                fp);
             out_w.uuid(vid).i64(vrev).i64(crev).boolean(false);
         });
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewReceipt, out_w.written()));
@@ -2613,13 +2306,10 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
     }, {RatePolicy::Command, true});
 
     // AuthoringWorkspaceLayout (GET + POST)
-    router.add(Method::Get, wire::routes::AuthoringWorkspaceLayout, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
-        auto rows = conn.get().query(
-            "SELECT schema_version, revision, updated_at, active_article_id, tabs, inspector_open "
-            "FROM public.authoring_workspace WHERE user_id = $1", p);
+    add_admin_route(router, runtime, Method::Get, wire::routes::AuthoringWorkspaceLayout, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request&) {
+        auto rows = db.query_args("SELECT schema_version, revision, updated_at, active_article_id, tabs, inspector_open "
+            "FROM public.authoring_workspace WHERE user_id = $1",
+            admin.uuid);
         wire::AuthoringWorkspaceLayout out{2, 0, 0, 0, {}, 0, false};
         if (!rows.empty()) {
             out.schema_version = 2;
@@ -2629,10 +2319,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             out.tabs = rows[0][4].as_i32_array();
             out.inspector_open = rows[0][5].as_bool();
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Query, true});
+        return aeds_no_store(out);
+    });
 
     router.add(Method::Post, wire::routes::AuthoringWorkspaceLayout, [&runtime](const http::Request& req) {
         auto cmd = wire::Aeds::decode_record<wire::AuthoringWorkspaceLayoutCommand>(
@@ -2646,38 +2334,28 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         wire::AuthoringWorkspaceLayout out{2, 1, unix_ms_now(), cmd.active_article_id, cmd.tabs, 0, cmd.inspector_open};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
-            auto cur = db.scalar("SELECT revision FROM public.authoring_workspace WHERE user_id = $1 FOR UPDATE", p);
+            auto cur = db.scalar_args("SELECT revision FROM public.authoring_workspace WHERE user_id = $1 FOR UPDATE", admin.uuid);
             std::int64_t cur_rev = cur ? cur->as_i64() : 0;
             if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Workspace revision changed.");
             out.revision = cur_rev + 1;
-            std::array<pg::PgParam, 5> up = {
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::i64(out.revision),
-                pg::PgParam::i32(cmd.active_article_id), pg::PgParam::i32_array(cmd.tabs), pg::PgParam::boolean(cmd.inspector_open),
-            };
-            auto ts = db.scalar(
-                "INSERT INTO public.authoring_workspace "
+            auto ts = db.scalar_args("INSERT INTO public.authoring_workspace "
                 "(user_id, schema_version, revision, updated_at, active_article_id, tabs, inspector_open) "
                 "VALUES ($1, 1, $2, pg_catalog.clock_timestamp(), $3, $4, $5) "
                 "ON CONFLICT (user_id) DO UPDATE SET revision = EXCLUDED.revision, updated_at = EXCLUDED.updated_at, "
                 "active_article_id = EXCLUDED.active_article_id, tabs = EXCLUDED.tabs, inspector_open = EXCLUDED.inspector_open "
-                "RETURNING updated_at", up);
+                "RETURNING updated_at",
+                admin.uuid, out.revision, cmd.active_article_id, cmd.tabs, cmd.inspector_open);
             if (ts) out.updated_at_unix_ms = ts->as_unix_ms();
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     // AuthoringWorkspaceGroups (GET + POST)
-    router.add(Method::Get, wire::routes::AuthoringWorkspaceGroups, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
-        auto rows = conn.get().query(
-            "SELECT schema_version, revision, updated_at, active_article_id, tabs, inspector_open, "
+    add_admin_route(router, runtime, Method::Get, wire::routes::AuthoringWorkspaceGroups, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request&) {
+        auto rows = db.query_args("SELECT schema_version, revision, updated_at, active_article_id, tabs, inspector_open, "
             "       secondary_active_article_id, secondary_tabs, focused_group "
-            "FROM public.authoring_workspace WHERE user_id = $1", p);
+            "FROM public.authoring_workspace WHERE user_id = $1",
+            admin.uuid);
         wire::AuthoringWorkspaceGroups out{3, 0, 0, 0, {}, 0, false, 0, {}, 0};
         if (!rows.empty()) {
             out.schema_version = 3;
@@ -2690,10 +2368,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             out.secondary_tabs = rows[0][7].as_i32_array();
             out.focused_group = rows[0][8].as_i32();
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Query, true});
+        return aeds_no_store(out);
+    });
 
     router.add(Method::Post, wire::routes::AuthoringWorkspaceGroups, [&runtime](const http::Request& req) {
         auto cmd = wire::Aeds::decode_record<wire::AuthoringWorkspaceGroupsCommand>(
@@ -2716,38 +2392,34 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         };
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
-            auto cur = db.scalar("SELECT revision FROM public.authoring_workspace WHERE user_id = $1 FOR UPDATE", p);
+            auto cur = db.scalar_args("SELECT revision FROM public.authoring_workspace WHERE user_id = $1 FOR UPDATE", admin.uuid);
             std::int64_t cur_rev = cur ? cur->as_i64() : 0;
             if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Workspace revision changed.");
             out.revision = cur_rev + 1;
-            std::array<pg::PgParam, 8> up = {
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::i64(out.revision),
-                pg::PgParam::i32(cmd.active_article_id), pg::PgParam::i32_array(cmd.tabs),
-                pg::PgParam::boolean(cmd.inspector_open), pg::PgParam::i32(cmd.secondary_active_article_id),
-                pg::PgParam::i32_array(cmd.secondary_tabs), pg::PgParam::i32(cmd.focused_group),
-            };
-            auto ts = db.scalar(
-                "INSERT INTO public.authoring_workspace "
+            auto ts = db.scalar_args("INSERT INTO public.authoring_workspace "
                 "(user_id, schema_version, revision, updated_at, active_article_id, tabs, inspector_open, "
                 " secondary_active_article_id, secondary_tabs, focused_group) "
                 "VALUES ($1, 1, $2, pg_catalog.clock_timestamp(), $3, $4, $5, $6, $7, $8) "
                 "ON CONFLICT (user_id) DO UPDATE SET revision = EXCLUDED.revision, updated_at = EXCLUDED.updated_at, "
                 "active_article_id = EXCLUDED.active_article_id, tabs = EXCLUDED.tabs, inspector_open = EXCLUDED.inspector_open, "
                 "secondary_active_article_id = EXCLUDED.secondary_active_article_id, secondary_tabs = EXCLUDED.secondary_tabs, "
-                "focused_group = EXCLUDED.focused_group RETURNING updated_at", up);
+                "focused_group = EXCLUDED.focused_group RETURNING updated_at",
+                admin.uuid,
+                out.revision,
+                cmd.active_article_id,
+                cmd.tabs,
+                cmd.inspector_open,
+                cmd.secondary_active_article_id,
+                cmd.secondary_tabs,
+                cmd.focused_group);
             if (ts) out.updated_at_unix_ms = ts->as_unix_ms();
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     // AuthorRecentOpens (GET + POST)
-    router.add(Method::Get, wire::routes::AuthorRecentOpens, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        Uuid site_id = get_recovery_site_id(conn.get());
+    add_admin_route(router, runtime, Method::Get, wire::routes::AuthorRecentOpens, [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+        Uuid site_id = get_recovery_site_id(db);
         auto cur_q = req.query_bounded("cursor", wire::limits::AuthorRecentOpenCursorChars);
         std::int64_t before_seq = 0;
         if (cur_q && !cur_q->empty()) {
@@ -2760,15 +2432,15 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 }
                 before_seq = read_i64_le(raw->data());
             } else {
-                before_seq = parse_i64(*cur_q).value_or(0);
+                before_seq = parse_int<std::int64_t>(*cur_q).value_or(0);
             }
         }
 
         std::array<pg::PgParam, 3> p = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::i64(before_seq)};
-        auto col_c = conn.get().scalar("SELECT revision FROM public.author_recent_open_collection WHERE site_id = $1 AND owner_id = $2",
+        auto col_c = db.scalar("SELECT revision FROM public.author_recent_open_collection WHERE site_id = $1 AND owner_id = $2",
                                        std::span<const pg::PgParam>(p.data(), 2));
         std::int64_t col_rev = col_c ? col_c->as_i64() : 0;
-        auto rows = conn.get().query(
+        auto rows = db.query(
             "SELECT r.article_id, r.article_revision, r.sequence, r.opened_at, a.title "
             "FROM public.author_recent_open r "
             "JOIN public.article a ON a.id = r.article_id "
@@ -2797,7 +2469,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AuthorRecentOpenPage, w.written()));
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Post, wire::routes::AuthorRecentOpens, [&runtime](const http::Request& req) {
         auto cmd = wire::Aeds::decode_record<wire::AuthorRecentOpenCommand>(
@@ -2812,43 +2484,28 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             Uuid site_id = get_recovery_site_id(db);
-            std::array<pg::PgParam, 3> ep = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.request_id)};
-            auto ex = db.query(
-                "SELECT article_id, article_revision, sequence, opened_at "
-                "FROM public.author_recent_open_receipt WHERE site_id = $1 AND owner_id = $2 AND request_id = $3", ep);
+            auto ex = db.query_args("SELECT article_id, article_revision, sequence, opened_at "
+                "FROM public.author_recent_open_receipt WHERE site_id = $1 AND owner_id = $2 AND request_id = $3",
+                site_id, admin.uuid, cmd.request_id);
             if (!ex.empty()) {
                 out = wire::AuthorRecentOpenReceipt{1, ex[0][2].as_i64(), cmd.request_id, ex[0][0].as_i32(), ex[0][1].as_i64(), ex[0][3].as_unix_ms()};
                 return;
             }
-            std::array<pg::PgParam, 2> sp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid)};
-            auto seq = db.scalar(
-                "INSERT INTO public.author_recent_open_collection (site_id, owner_id, revision) VALUES ($1, $2, 1) "
+            auto seq = db.scalar_args("INSERT INTO public.author_recent_open_collection (site_id, owner_id, revision) VALUES ($1, $2, 1) "
                 "ON CONFLICT (site_id, owner_id) DO UPDATE SET revision = public.author_recent_open_collection.revision + 1 RETURNING revision",
-                sp)->as_i64();
-            std::array<pg::PgParam, 5> up = {
-                pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid),
-                pg::PgParam::i32(cmd.article_id), pg::PgParam::i64(cmd.article_revision), pg::PgParam::i64(seq),
-            };
-            auto ts = db.scalar(
-                "INSERT INTO public.author_recent_open (site_id, owner_id, article_id, article_revision, sequence, opened_at) "
+                site_id, admin.uuid)->as_i64();
+            auto ts = db.scalar_args("INSERT INTO public.author_recent_open (site_id, owner_id, article_id, article_revision, sequence, opened_at) "
                 "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp()) "
                 "ON CONFLICT (site_id, owner_id, article_id) DO UPDATE SET "
                 "article_revision = EXCLUDED.article_revision, sequence = EXCLUDED.sequence, opened_at = EXCLUDED.opened_at RETURNING opened_at",
-                up);
+                site_id, admin.uuid, cmd.article_id, cmd.article_revision, seq);
             std::int64_t opened_ms = ts ? ts->as_unix_ms() : unix_ms_now();
-            std::array<pg::PgParam, 7> rp = {
-                pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.request_id),
-                pg::PgParam::i32(cmd.article_id), pg::PgParam::i64(cmd.article_revision),
-                pg::PgParam::i64(seq), pg::PgParam::timestamptz_ms(opened_ms),
-            };
-            db.execute(
-                "INSERT INTO public.author_recent_open_receipt (site_id, owner_id, request_id, article_id, article_revision, sequence, opened_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7)", rp);
+            db.execute_args("INSERT INTO public.author_recent_open_receipt (site_id, owner_id, request_id, article_id, article_revision, sequence, opened_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                site_id, admin.uuid, cmd.request_id, cmd.article_id, cmd.article_revision, seq, pg::PgTimestamptz{opened_ms});
             out = wire::AuthorRecentOpenReceipt{1, seq, cmd.request_id, cmd.article_id, cmd.article_revision, opened_ms};
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(out);
     }, {RatePolicy::Command, true});
 
     // AuthorTextSearch (POST /api/v2/authoring/full-text/search.aeds) — all 11 V2 query->page FrameTypes
@@ -3014,7 +2671,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::array<std::uint8_t, 32> src_digest{};
         };
 
-        std::string pat = query.empty() ? "" : ("%" + escape_like(query) + "%");
+        std::string pat = query.empty() ? "" : ("%" + escape_sql_like(query) + "%");
         std::int32_t after_id = 0;
         if (!cursor.empty()) {
             if (auto b = base64url_decode(cursor); b && b->size() == 36) {
@@ -3023,7 +2680,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     after_id = read_i32_le(b->data());
                 }
             } else {
-                after_id = parse_i32(cursor).value_or(0);
+                after_id = parse_int<std::int32_t>(cursor).value_or(0);
             }
         }
 
@@ -3105,8 +2762,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
             std::optional<MatchedRow> hit;
             if (prop_text_id) {
-                std::array<pg::PgParam, 3> vp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(aid), pg::PgParam::uuid(*prop_text_id)};
-                auto vc = conn.get().scalar("SELECT data::text FROM public.property_value WHERE owner_id = $1 AND article_id = $2 AND definition_id = $3", vp);
+                auto vc = conn.get().scalar_args("SELECT data::text FROM public.property_value WHERE owner_id = $1 AND article_id = $2 AND definition_id = $3",
+                    admin.uuid, aid, *prop_text_id);
                 if (vc && !vc->is_null) {
                     std::string val_txt;
                     if (auto j = json::parse(vc->as_str())) {
@@ -3179,8 +2836,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 std::int32_t fkind = 2; // boolean default
                 std::int64_t frev = std::max<std::int64_t>(1, prop_facet_rev);
                 if (!fid.is_empty()) {
-                    std::array<pg::PgParam, 2> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(fid)};
-                    auto dr = conn.get().query("SELECT machine_key, revision, shape::text FROM public.property_definition WHERE owner_id = $1 AND id = $2", dp);
+                    auto dr = conn.get().query_args("SELECT machine_key, revision, shape::text FROM public.property_definition WHERE owner_id = $1 AND id = $2",
+                        admin.uuid, fid);
                     if (!dr.empty()) {
                         auto sh = parse_prop_shape(dr[0][2].as_str(), dr[0][0].as_str());
                         fkind = sh.kind_tag;

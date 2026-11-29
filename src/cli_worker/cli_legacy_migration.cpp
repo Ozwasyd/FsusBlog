@@ -597,28 +597,20 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
         for (const auto& c : ds.categories) {
             std::string nm = c.name.substr(0, 128);
             std::string desc = c.description.substr(0, 500);
-            std::array<pg::PgParam, 2> p = {
-                pg::PgParam::text(nm),
-                desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc),
-            };
-            auto nid = db.scalar(
-                "INSERT INTO public.category (name, description) VALUES ($1, $2) "
-                "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id", p)->as_i32();
+            auto nid = db.scalar_args("INSERT INTO public.category (name, description) VALUES ($1, $2) "
+                "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+                nm, desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc))->as_i32();
             cat_map[c.old_id] = nid;
             ++imp_cats;
         }
         for (const auto& t : ds.tags) {
             std::string nm = t.name.substr(0, 128);
             std::string desc = t.description.substr(0, 500);
-            std::array<pg::PgParam, 2> p = {
-                pg::PgParam::text(nm),
-                desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc),
-            };
-            auto nid = db.scalar(
-                "INSERT INTO public.tag (name, description) VALUES ($1, $2) "
-                "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id", p)->as_i32();
-            std::array<pg::PgParam, 2> up = {pg::PgParam::text(to_lower_ascii(nm)), pg::PgParam::i32(nid)};
-            db.execute("INSERT INTO public.tag_url_name (name_key, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", up);
+            auto nid = db.scalar_args("INSERT INTO public.tag (name, description) VALUES ($1, $2) "
+                "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+                nm, desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc))->as_i32();
+            db.execute_args("INSERT INTO public.tag_url_name (name_key, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                to_lower_ascii(nm), nid);
             ++imp_tags;
         }
 
@@ -628,31 +620,24 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
             std::string title = a.title.substr(0, 256);
             std::string body = a.body.empty() ? "\n" : a.body;
             std::string sum = a.summary.substr(0, 512);
-            std::array<pg::PgParam, 5> ap = {
-                pg::PgParam::uuid(owner_id), pg::PgParam::text(title), pg::PgParam::text(body),
-                a.published ? pg::PgParam::i64(1) : pg::PgParam::null(pg::oid::Int8),
-                pg::PgParam::i32(a.published ? 1 : 0),
-            };
-            auto aid = db.scalar(
-                "INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted) "
-                "VALUES ($1, 1, $2, $3, $4, $5, false) RETURNING id", ap)->as_i32();
-            std::array<pg::PgParam, 5> rp = {
-                pg::PgParam::i32(aid), pg::PgParam::text(title), pg::PgParam::text(body),
-                pg::PgParam::timestamptz_ms(now_ms),
-                sum.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(sum),
-            };
-            db.execute(
-                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
-                "VALUES ($1, 1, $2, $3, $4, $5)", rp);
+            auto aid = db.scalar_args("INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted) "
+                "VALUES ($1, 1, $2, $3, $4, $5, false) RETURNING id",
+                owner_id, title, body, a.published ? pg::PgParam::i64(1) : pg::PgParam::null(pg::oid::Int8), a.published ? 1 : 0)->as_i32();
+            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                "VALUES ($1, 1, $2, $3, $4, $5)",
+                aid,
+                title,
+                body,
+                pg::PgTimestamptz{now_ms},
+                sum.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(sum));
             if (auto it = cat_map.find(a.old_category_id); it != cat_map.end()) {
-                std::array<pg::PgParam, 2> cp = {pg::PgParam::i32(aid), pg::PgParam::i32(it->second)};
-                db.execute("INSERT INTO public.article_revision_category (article_id, revision, category_id) VALUES ($1, 1, $2) ON CONFLICT DO NOTHING", cp);
+                db.execute_args("INSERT INTO public.article_revision_category (article_id, revision, category_id) VALUES ($1, 1, $2) ON CONFLICT DO NOTHING",
+                    aid, it->second);
             }
             if (a.published) {
-                std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(aid), pg::PgParam::timestamptz_ms(now_ms)};
-                db.execute("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) VALUES ($1, 1, 1, $2)", pp);
-                std::array<pg::PgParam, 1> wp = {pg::PgParam::i32(aid)};
-                db.execute("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", wp);
+                db.execute_args("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) VALUES ($1, 1, 1, $2)",
+                    aid, pg::PgTimestamptz{now_ms});
+                db.execute_args("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", aid);
             }
             art_map[a.old_id] = aid;
             ++imp_arts;
@@ -663,35 +648,27 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
             if (it == art_map.end()) continue;
             std::string body = cm.body.substr(0, 12000);
             std::string dn = cm.display_name.empty() ? "LegacyReader" : cm.display_name.substr(0, 128);
-            std::array<pg::PgParam, 5> cp = {
-                pg::PgParam::i32(it->second),
-                pg::PgParam::i16(cm.approved ? 1 : 0),
-                pg::PgParam::text(body),
-                pg::PgParam::text(dn),
-                pg::PgParam::timestamptz_ms(now_ms),
-            };
-            db.execute(
-                "INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
+            db.execute_args("INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
                 "moderation_status, deleted, body, author_mode, display_name, display_language, created_at) "
                 "SELECT $1, cid, NULL, cid, NULL, NULL, 0, $2, false, $3, 4, $4, 'zh-CN', $5 "
-                "FROM (SELECT nextval(pg_get_serial_sequence('public.comment', 'id')) AS cid) s", cp);
+                "FROM (SELECT nextval(pg_get_serial_sequence('public.comment', 'id')) AS cid) s",
+                it->second, static_cast<std::int16_t>(cm.approved ? 1 : 0), body, dn, pg::PgTimestamptz{now_ms});
             ++imp_comms;
         }
         tx.commit();
     }
 
-    json::Object out;
-    out.emplace_back("sourceKind", std::string(kind));
-    out.emplace_back("dryRun", dry_run);
-    out.emplace_back("discoveredCategories", static_cast<std::int64_t>(ds.categories.size()));
-    out.emplace_back("discoveredTags", static_cast<std::int64_t>(ds.tags.size()));
-    out.emplace_back("discoveredArticles", static_cast<std::int64_t>(ds.articles.size()));
-    out.emplace_back("discoveredComments", static_cast<std::int64_t>(ds.comments.size()));
-    out.emplace_back("importedCategories", imp_cats);
-    out.emplace_back("importedTags", imp_tags);
-    out.emplace_back("importedArticles", imp_arts);
-    out.emplace_back("importedComments", imp_comms);
-    std::cout << json::stringify(json::Value(std::move(out))) << "\n";
+    std::cout << json::stringify(json::obj(
+        "sourceKind", std::string(kind),
+        "dryRun", dry_run,
+        "discoveredCategories", ds.categories.size(),
+        "discoveredTags", ds.tags.size(),
+        "discoveredArticles", ds.articles.size(),
+        "discoveredComments", ds.comments.size(),
+        "importedCategories", imp_cats,
+        "importedTags", imp_tags,
+        "importedArticles", imp_arts,
+        "importedComments", imp_comms)) << "\n";
     return 0;
 }
 

@@ -17,40 +17,15 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view sv) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size());
-}
-
-[[nodiscard]] std::optional<std::int64_t> parse_i64(std::string_view sv) noexcept {
-    if (sv.empty() || sv.size() > 19) return std::nullopt;
-    std::int64_t v = 0;
-    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
-    return v;
-}
-
-[[nodiscard]] bool is_lower_hex_64(std::string_view s) noexcept {
-    if (s.size() != 64) return false;
-    for (char c : s) {
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
-
 [[nodiscard]] http::Response json_ok(const json::Value& v, std::string_view cache_control = "public, max-age=60") {
-    std::string s = json::stringify(v);
-    std::vector<std::uint8_t> b(reinterpret_cast<const std::uint8_t*>(s.data()),
-                                reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
-    auto resp = http::Response::bytes_owned(std::move(b), "application/json; charset=utf-8", 200);
+    auto resp = http::Response::bytes_owned(to_bytes(json::stringify(v)), "application/json; charset=utf-8", 200);
     resp.set_header("Cache-Control", cache_control);
     return resp;
 }
 
 [[nodiscard]] bool is_css_safe_v2(std::string_view css) noexcept {
     if (css.size() > 256 * 1024 || css.contains('\0')) return false;
-    std::string lower;
-    lower.reserve(css.size());
-    for (char c : css) lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    std::string lower = to_ascii_lower(css);
     static constexpr std::array<std::string_view, 9> kForbidden = {
         "@import", "javascript:", "vbscript:", "expression(", "behavior:", "-moz-binding", "<script", "</style", "url(http"
     };
@@ -156,14 +131,6 @@ struct AppearancePackageInfo {
     return out;
 }
 
-[[nodiscard]] http::Response issue_app_pow(ServerRuntimeContext& runtime, const http::Request& req, std::string_view scope) {
-    return runtime.issue_scoped_pow(req, scope);
-}
-
-void consume_app_pow(ServerRuntimeContext& runtime, pg::PgConnection& db, const http::Request& req, std::string_view scope) {
-    runtime.verify_and_consume_scoped_pow(db, req, scope);
-}
-
 } // namespace
 
 // =============================================================================
@@ -194,11 +161,10 @@ void record_publication_proof_v2(
     std::string origin = runtime.capabilities.public_origin.value_or("https://localhost");
 
     // Ensure key row exists in publication_proof_key
-    std::array<pg::PgParam, 2> kkp = {pg::PgParam::text(key_id), pg::PgParam::bytea(spki_sha)};
-    db.execute(
-        "INSERT INTO public.publication_proof_key (key_id, version, spki_sha256, not_before, not_after) "
+    db.execute_args("INSERT INTO public.publication_proof_key (key_id, version, spki_sha256, not_before, not_after) "
         "VALUES ($1, 1, $2, pg_catalog.clock_timestamp() - interval '1 day', pg_catalog.clock_timestamp() + interval '10 years') "
-        "ON CONFLICT (key_id) DO NOTHING", kkp);
+        "ON CONFLICT (key_id) DO NOTHING",
+        key_id, spki_sha);
 
     std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(article_id), pg::PgParam::i64(revision)};
     auto rev = db.query("SELECT title, body, COALESCE(author_summary, '') FROM public.article_revision WHERE article_id = $1 AND revision = $2", rp);
@@ -213,16 +179,20 @@ void record_publication_proof_v2(
         cat ? cat->as_i32() : 0, tids);
     auto policy_sha = crypto::Sha256::hash(std::format("rights:{}:{}", rights_snapshot_id, publication_id));
 
-    std::array<pg::PgParam, 11> can_p = {
-        pg::PgParam::i64(publication_id), pg::PgParam::i32(article_id), pg::PgParam::i64(revision),
-        pg::PgParam::i32(publication_no), pg::PgParam::timestamptz_ms(published_at_ms),
-        pg::PgParam::text(transition), pg::PgParam::i64(rights_snapshot_id), pg::PgParam::i64(outbox_id),
-        pg::PgParam::i32(3), pg::PgParam::bytea(content_sha), pg::PgParam::bytea(policy_sha),
-    };
-    db.execute(
-        "INSERT INTO public.article_publication_canonical "
+    db.execute_args("INSERT INTO public.article_publication_canonical "
         "(publication_id, article_id, revision, publication_no, published_at, transition, rights_snapshot_id, outbox_id, outbox_kind, canonical_version, content_sha256, policy_sha256) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'publish', $9, $10, $11) ON CONFLICT DO NOTHING", can_p);
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'publish', $9, $10, $11) ON CONFLICT DO NOTHING",
+        publication_id,
+        article_id,
+        revision,
+        publication_no,
+        pg::PgTimestamptz{published_at_ms},
+        transition,
+        rights_snapshot_id,
+        outbox_id,
+        3,
+        content_sha,
+        policy_sha);
 
     std::string receipt_payload = std::format(
         "fsusblog:publication-proof:v2|{}|{}|{}|{}|{}|{}|{}",
@@ -245,37 +215,24 @@ void record_publication_proof_v2(
     eh.update(receipt_sha);
     auto entry_sha = eh.finalize();
 
-    std::array<pg::PgParam, 7> prf_p = {
-        pg::PgParam::i64(publication_id), pg::PgParam::text(origin), pg::PgParam::text(key_id),
-        pg::PgParam::bytea(spki_sha), pg::PgParam::bytea(sig), pg::PgParam::i64(next_seq),
-        pg::PgParam::timestamptz_ms(published_at_ms),
-    };
-    db.execute(
-        "INSERT INTO public.article_publication_proof "
+    db.execute_args("INSERT INTO public.article_publication_proof "
         "(publication_id, origin, key_id, key_version, key_sha256, issued_at, signature, transparency_seq) "
-        "VALUES ($1, $2, $3, 1, $4, $7, $5, $6) ON CONFLICT DO NOTHING", prf_p);
+        "VALUES ($1, $2, $3, 1, $4, $7, $5, $6) ON CONFLICT DO NOTHING",
+        publication_id, origin, key_id, spki_sha, sig, next_seq, pg::PgTimestamptz{published_at_ms});
 
-    std::array<pg::PgParam, 5> tr_p = {
-        pg::PgParam::i64(next_seq), pg::PgParam::i64(publication_id),
-        pg::PgParam::bytea(prev_sha), pg::PgParam::bytea(receipt_sha), pg::PgParam::bytea(entry_sha),
-    };
-    db.execute(
-        "INSERT INTO public.article_publication_transparency (seq, publication_id, prev_sha256, receipt_sha256, entry_sha256) "
-        "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", tr_p);
+    db.execute_args("INSERT INTO public.article_publication_transparency (seq, publication_id, prev_sha256, receipt_sha256, entry_sha256) "
+        "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+        next_seq, publication_id, prev_sha, receipt_sha, entry_sha);
 
     std::string head_msg = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
     auto head_sig = crypto::p256_sign_p1363(kp->private_scalar, as_bytes(head_msg));
-    std::array<pg::PgParam, 6> hd_p = {
-        pg::PgParam::i64(next_seq), pg::PgParam::bytea(entry_sha), pg::PgParam::text(origin),
-        pg::PgParam::text(key_id), pg::PgParam::bytea(spki_sha), pg::PgParam::bytea(head_sig),
-    };
-    db.execute(
-        "INSERT INTO public.publication_transparency_head "
+    db.execute_args("INSERT INTO public.publication_transparency_head "
         "(singleton, seq, entry_sha256, origin, key_id, key_version, key_sha256, attested_at, signature) "
         "VALUES (true, $1, $2, $3, $4, 1, $5, pg_catalog.clock_timestamp(), $6) "
         "ON CONFLICT (singleton) DO UPDATE SET seq = EXCLUDED.seq, entry_sha256 = EXCLUDED.entry_sha256, "
         "origin = EXCLUDED.origin, key_id = EXCLUDED.key_id, key_sha256 = EXCLUDED.key_sha256, "
-        "attested_at = EXCLUDED.attested_at, signature = EXCLUDED.signature", hd_p);
+        "attested_at = EXCLUDED.attested_at, signature = EXCLUDED.signature",
+        next_seq, entry_sha, origin, key_id, spki_sha, head_sig);
 }
 
 void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
@@ -330,12 +287,10 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
 
     router.add(Method::Get, "/integrity/v2/article/{id:int}/{pub:long}/rights.json", [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("id").value_or(0);
-        auto pub_id = parse_i64(req.route_param("pub").value_or(""));
+        auto pub_id = parse_int<std::int64_t>(req.route_param("pub").value_or(""));
         if (art_id <= 0 || !pub_id || *pub_id <= 0) return http::Response::text("Not found.", 404);
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(*pub_id)};
-        auto rows = conn.get().query(
-            "SELECT r.id, r.revision, rr.enabled, rr.license_type, rr.copyright_holder, rr.copyright_year, "
+        auto rows = conn.get().query_args("SELECT r.id, r.revision, rr.enabled, rr.license_type, rr.copyright_holder, rr.copyright_year, "
             "       rr.rights_statement, rr.attribution_template, rr.copy_policy, rr.max_excerpt_chars, "
             "       rr.allow_code_copy, rr.show_public_badge, rr.proof_binding_enabled, "
             "       encode(c.content_sha256, 'hex'), encode(c.policy_sha256, 'hex'), encode(pf.signature, 'hex') "
@@ -343,7 +298,8 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
             "JOIN public.article_revision_rights rr ON rr.article_id = r.article_id AND rr.revision = r.revision "
             "LEFT JOIN public.article_publication_canonical c ON c.publication_id = r.publication_id "
             "LEFT JOIN public.article_publication_proof pf ON pf.publication_id = r.publication_id "
-            "WHERE r.article_id = $1 AND r.publication_id = $2", p);
+            "WHERE r.article_id = $1 AND r.publication_id = $2",
+            art_id, *pub_id);
         if (rows.empty()) return http::Response::text("Not found.", 404);
         const auto& r = rows[0];
         json::Object o;
@@ -370,18 +326,17 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
 
     router.add(Method::Get, "/integrity/v2/article/{id:int}/{pub:long}/daily-proof.json", [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("id").value_or(0);
-        auto pub_id = parse_i64(req.route_param("pub").value_or(""));
+        auto pub_id = parse_int<std::int64_t>(req.route_param("pub").value_or(""));
         if (art_id <= 0 || !pub_id || *pub_id <= 0) return http::Response::text("Not found.", 404);
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(*pub_id)};
-        auto rows = conn.get().query(
-            "SELECT c.revision, c.publication_no, c.published_at, encode(c.content_sha256, 'hex'), "
+        auto rows = conn.get().query_args("SELECT c.revision, c.publication_no, c.published_at, encode(c.content_sha256, 'hex'), "
             "       encode(c.policy_sha256, 'hex'), pf.key_id, encode(pf.signature, 'hex'), "
             "       t.seq, encode(t.prev_sha256, 'hex'), encode(t.entry_sha256, 'hex') "
             "FROM public.article_publication_canonical c "
             "JOIN public.article_publication_proof pf ON pf.publication_id = c.publication_id "
             "LEFT JOIN public.article_publication_transparency t ON t.publication_id = c.publication_id "
-            "WHERE c.article_id = $1 AND c.publication_id = $2", p);
+            "WHERE c.article_id = $1 AND c.publication_id = $2",
+            art_id, *pub_id);
         if (rows.empty()) return http::Response::text("Not found.", 404);
         const auto& r = rows[0];
         json::Object o;
@@ -431,12 +386,11 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Get, "/integrity/article/{id:int}/responsibility.json", [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("id").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i32(art_id)};
-        auto rows = conn.get().query(
-            "SELECT r.id, r.revision, r.responsible_party, r.basis, r.reference, r.recorded_by, r.recorded_at "
+        auto rows = conn.get().query_args("SELECT r.id, r.revision, r.responsible_party, r.basis, r.reference, r.recorded_by, r.recorded_at "
             "FROM public.article_publication ap "
             "JOIN public.article_revision_responsibility r ON r.article_id = ap.article_id AND r.revision = ap.revision "
-            "WHERE ap.article_id = $1", p);
+            "WHERE ap.article_id = $1",
+            art_id);
         if (rows.empty()) return http::Response::text("Not found.", 404);
         json::Object o;
         o.emplace_back("snapshotId", rows[0][0].as_i64());
@@ -452,13 +406,12 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
 
     router.add(Method::Get, "/integrity/article/{id:int}/revisions/{rev:long}/responsibility.json", [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("id").value_or(0);
-        auto rev = parse_i64(req.route_param("rev").value_or(""));
+        auto rev = parse_int<std::int64_t>(req.route_param("rev").value_or(""));
         if (art_id <= 0 || !rev || *rev <= 0) return http::Response::text("Not found.", 404);
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(*rev)};
-        auto rows = conn.get().query(
-            "SELECT id, responsible_party, basis, reference, recorded_by, recorded_at "
-            "FROM public.article_revision_responsibility WHERE article_id = $1 AND revision = $2", p);
+        auto rows = conn.get().query_args("SELECT id, responsible_party, basis, reference, recorded_by, recorded_at "
+            "FROM public.article_revision_responsibility WHERE article_id = $1 AND revision = $2",
+            art_id, *rev);
         if (rows.empty()) return http::Response::text("Not found.", 404);
         json::Object o;
         o.emplace_back("snapshotId", rows[0][0].as_i64());
@@ -475,21 +428,19 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Get, "/integrity/article/{id:int}/responsibility/archive.json", [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("id").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i32(art_id)};
-        auto rows = conn.get().query(
-            "SELECT id, revision, responsible_party, basis, reference, recorded_by, recorded_at "
-            "FROM public.article_revision_responsibility WHERE article_id = $1 ORDER BY revision ASC", p);
+        auto rows = conn.get().query_args("SELECT id, revision, responsible_party, basis, reference, recorded_by, recorded_at "
+            "FROM public.article_revision_responsibility WHERE article_id = $1 ORDER BY revision ASC",
+            art_id);
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("snapshotId", r[0].as_i64());
-            o.emplace_back("revision", r[1].as_i64());
-            o.emplace_back("responsibleParty", r[2].as_str());
-            o.emplace_back("basis", r[3].as_str());
-            o.emplace_back("reference", r[4].as_str());
-            o.emplace_back("recordedBy", r[5].as_str());
-            o.emplace_back("recordedAtUtc", format_iso8601_utc(r[6].as_unix_ms()));
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "snapshotId", r[0].as_i64(),
+                "revision", r[1].as_i64(),
+                "responsibleParty", r[2].as_str(),
+                "basis", r[3].as_str(),
+                "reference", r[4].as_str(),
+                "recordedBy", r[5].as_str(),
+                "recordedAtUtc", format_iso8601_utc(r[6].as_unix_ms())));
         }
         return json_ok(json::Value(std::move(arr)));
     }, {RatePolicy::Query});
@@ -497,23 +448,21 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Get, "/integrity/article/{id:int}/rights/archive.json", [&runtime](const http::Request& req) {
         std::int32_t art_id = req.route_i32("id").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i32(art_id)};
-        auto rows = conn.get().query(
-            "SELECT r.id, r.publication_id, r.revision, rr.license_type, rr.copyright_holder, rr.copyright_year, rr.copy_policy "
+        auto rows = conn.get().query_args("SELECT r.id, r.publication_id, r.revision, rr.license_type, rr.copyright_holder, rr.copyright_year, rr.copy_policy "
             "FROM public.article_publication_rights r "
             "JOIN public.article_revision_rights rr ON rr.article_id = r.article_id AND rr.revision = r.revision "
-            "WHERE r.article_id = $1 ORDER BY r.publication_id ASC", p);
+            "WHERE r.article_id = $1 ORDER BY r.publication_id ASC",
+            art_id);
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("snapshotId", r[0].as_i64());
-            o.emplace_back("publicationId", r[1].as_i64());
-            o.emplace_back("revision", r[2].as_i64());
-            o.emplace_back("licenseType", r[3].as_str());
-            o.emplace_back("copyrightHolder", r[4].as_str());
-            o.emplace_back("copyrightYear", static_cast<std::int64_t>(r[5].as_i32()));
-            o.emplace_back("copyPolicy", r[6].as_str());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "snapshotId", r[0].as_i64(),
+                "publicationId", r[1].as_i64(),
+                "revision", r[2].as_i64(),
+                "licenseType", r[3].as_str(),
+                "copyrightHolder", r[4].as_str(),
+                "copyrightYear", static_cast<std::int64_t>(r[5].as_i32()),
+                "copyPolicy", r[6].as_str()));
         }
         return json_ok(json::Value(std::move(arr)));
     }, {RatePolicy::Query});
@@ -521,11 +470,9 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     // =========================================================================
     // 2. Signed Appearance System (8 admin wire routes + 5 public asset routes)
     // =========================================================================
-    router.add(Method::Get, wire::routes::AdminAppearanceState, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        auto cur = conn.get().query("SELECT revision, theme_digest, font_digest FROM public.appearance_activation WHERE singleton");
-        auto prev = conn.get().query("SELECT previous_theme_digest, previous_font_digest FROM public.appearance_activation_audit ORDER BY revision DESC LIMIT 1");
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminAppearanceState, [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request&) {
+        auto cur = db.query("SELECT revision, theme_digest, font_digest FROM public.appearance_activation WHERE singleton");
+        auto prev = db.query("SELECT previous_theme_digest, previous_font_digest FROM public.appearance_activation_audit ORDER BY revision DESC LIMIT 1");
         wire::AdminAppearanceState st{
             cur.empty() ? 0 : cur[0][0].as_i64(),
             cur.empty() ? "" : cur[0][1].as_str(),
@@ -535,15 +482,10 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
             prev.empty() ? "" : prev[0][0].as_str(),
             prev.empty() ? "" : prev[0][1].as_str(),
         };
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(st));
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
-    }, {RatePolicy::Query, true});
+        return aeds_no_store(st, admin.permission_session);
+    });
 
-    router.add(Method::Get, wire::routes::AdminAppearanceCatalog, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminAppearanceCatalog, [&runtime](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
         auto pkgs = scan_appearance_catalog(runtime);
         wire::Writer w;
         w.i32(static_cast<std::int32_t>(pkgs.size()));
@@ -557,25 +499,22 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
-    router.add(Method::Get, wire::routes::AdminAppearanceHistory, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::int64_t before = parse_i64(req.query_bounded("before", 19).value_or("")).value_or(0);
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminAppearanceHistory, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+        std::int64_t before = parse_int<std::int64_t>(req.query_bounded("before", 19).value_or("")).value_or(0);
         std::size_t page_limit = wire::limits::AdminAppearanceHistoryPageSize;
         if (auto lq = req.query_bounded("limit", 8); lq && !lq->empty()) {
-            auto lv = parse_i64(*lq);
+            auto lv = parse_int<std::int64_t>(*lq);
             if (!lv || *lv < 1 || *lv > static_cast<std::int64_t>(wire::limits::AdminAppearanceHistoryMaximumItems)) {
                 throw BusinessError(Rejection::Invalid, "Invalid appearance history limit.");
             }
             page_limit = static_cast<std::size_t>(*lv);
         }
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i64(before), pg::PgParam::i32(static_cast<std::int32_t>(page_limit + 1))};
-        auto rows = conn.get().query(
-            "SELECT a.revision, a.happened_at, ap.handle, a.rollback, a.previous_theme_digest, a.previous_font_digest, a.theme_digest, a.font_digest "
+        auto rows = db.query_args("SELECT a.revision, a.happened_at, ap.handle, a.rollback, a.previous_theme_digest, a.previous_font_digest, a.theme_digest, a.font_digest "
             "FROM public.appearance_activation_audit a JOIN public.admin_principal ap ON ap.id = a.principal_id "
-            "WHERE ($1 = 0 OR a.revision < $1) ORDER BY a.revision DESC LIMIT $2", p);
+            "WHERE ($1 = 0 OR a.revision < $1) ORDER BY a.revision DESC LIMIT $2",
+            before, static_cast<std::int32_t>(page_limit + 1));
         bool has_more = rows.row_count() > page_limit;
         std::size_t cnt = std::min<std::size_t>(page_limit, rows.row_count());
         std::int64_t next_before = (has_more && cnt > 0) ? rows[cnt - 1][0].as_i64() : 0;
@@ -591,7 +530,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Get, wire::routes::AdminAppearanceFontDetail, [&runtime](const http::Request& req) {
         auto dig = req.query_bounded("digest", 64).value_or("");
@@ -605,56 +544,22 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                     static_cast<std::int32_t>(p.woff2_bytes.size()), p.unicode_range,
                     p.source_kind, p.source_package, p.source_version, p.source_upstream
                 };
-                auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(det));
-                resp.set_no_store();
-                resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-                return resp;
+                return aeds_no_store(det, admin.permission_session);
             }
         }
         throw BusinessError(Rejection::NotFound, "Appearance font package not found.");
     }, {RatePolicy::Query, true});
 
-    router.add(Method::Post, wire::routes::AdminAppearancePow, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_app_pow(runtime, req, std::format("admin-appearance:{}", admin.uuid.to_string()));
-    }, {RatePolicy::Command, true});
-
-    router.add(Method::Post, wire::routes::AdminAppearanceStepUpBegin, [&runtime](const http::Request& req) {
-        auto cmd = wire::Aeds::decode_record<wire::AdminAppearanceCommand>(
-            req.require_aeds_body(wire::limits::AdminAppearanceCommandFrameBytes),
-            wire::limits::AdminAppearanceCommandFrameBytes);
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::vector<std::uint8_t> frame;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            frame = runtime.begin_admin_step_up(db, admin, AdminStepUpAction::ActivateAppearance, fp);
-        });
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Command, true});
-
-    router.add(Method::Post, wire::routes::AdminAppearanceStepUpComplete, [&runtime](const http::Request& req) {
-        auto assertion = contracts::decode_passkey_login_complete_frame(
-            req.require_aeds_body(wire::limits::MaxPasskeyFrameBytes), false);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::vector<std::uint8_t> frame;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            frame = runtime.complete_admin_step_up(db, admin, AdminStepUpAction::ActivateAppearance, assertion);
-        });
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Command, true});
+    add_admin_pow_route(router, runtime, wire::routes::AdminAppearancePow, "admin-appearance");
+    add_admin_step_up_ceremony<AdminStepUpAction::ActivateAppearance, wire::AdminAppearanceCommand,
+                               wire::limits::AdminAppearanceCommandFrameBytes>(
+        router, runtime, wire::routes::AdminAppearanceStepUpBegin, wire::routes::AdminAppearanceStepUpComplete);
 
     router.add(Method::Post, wire::routes::AdminAppearanceApply, [&runtime](const http::Request& req) {
         auto cmd = wire::Aeds::decode_record<wire::AdminAppearanceCommand>(
             req.require_aeds_body(wire::limits::AdminAppearanceCommandFrameBytes),
             wire::limits::AdminAppearanceCommandFrameBytes);
-        if ((!cmd.theme.empty() && !is_lower_hex_64(cmd.theme)) || (!cmd.font.empty() && !is_lower_hex_64(cmd.font))) {
+        if ((!cmd.theme.empty() && !is_lower_hex(cmd.theme, 64)) || (!cmd.font.empty() && !is_lower_hex(cmd.font, 64))) {
             throw BusinessError(Rejection::Invalid, "Invalid appearance package digest.");
         }
         auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
@@ -668,31 +573,23 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                 need_proof = true;
                 return;
             }
-            consume_app_pow(runtime, db, req, std::format("admin-appearance:{}", admin.uuid.to_string()));
+            runtime.verify_and_consume_scoped_pow(db, req, std::format("admin-appearance:{}", admin.uuid.to_string()));
             auto cur = db.query("SELECT revision, theme_digest, font_digest FROM public.appearance_activation WHERE singleton FOR UPDATE");
-            std::int64_t cur_rev = cur[0][0].as_i64();
-            std::string prev_t = cur[0][1].as_str();
-            std::string prev_f = cur[0][2].as_str();
+            auto [cur_rev, prev_t, prev_f] = cur[0].unpack<std::int64_t, std::string, std::string>();
             if (cur_rev != cmd.expected_revision || prev_t != cmd.current_theme || prev_f != cmd.current_font) {
                 throw BusinessError(Rejection::Conflict, "Appearance state changed concurrently.");
             }
             std::int64_t next_rev = cur_rev + 1;
-            std::array<pg::PgParam, 3> up = {pg::PgParam::i64(next_rev), pg::PgParam::text(cmd.theme), pg::PgParam::text(cmd.font)};
-            db.execute("UPDATE public.appearance_activation SET revision = $1, theme_digest = $2, font_digest = $3 WHERE singleton", up);
-            std::array<pg::PgParam, 7> ap = {
-                pg::PgParam::i64(next_rev), pg::PgParam::uuid(admin.uuid), pg::PgParam::boolean(cmd.rollback),
-                pg::PgParam::text(prev_t), pg::PgParam::text(prev_f), pg::PgParam::text(cmd.theme), pg::PgParam::text(cmd.font),
-            };
-            db.execute(
+            db.execute_args("UPDATE public.appearance_activation SET revision = $1, theme_digest = $2, font_digest = $3 WHERE singleton",
+                            next_rev, cmd.theme, cmd.font);
+            db.execute_args(
                 "INSERT INTO public.appearance_activation_audit "
                 "(revision, principal_id, rollback, previous_theme_digest, previous_font_digest, theme_digest, font_digest, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, pg_catalog.clock_timestamp())", ap);
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, pg_catalog.clock_timestamp())",
+                next_rev, admin.uuid, cmd.rollback, prev_t, prev_f, cmd.theme, cmd.font);
         });
         if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
+        return aeds_empty_no_store(admin.permission_session);
     }, {RatePolicy::Command, true});
 
     // Public Appearance Asset Serving (5 routes)
@@ -718,7 +615,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     };
 
     auto serve_appearance_font = [&runtime](std::string_view expected_digest) -> http::Response {
-        if (!is_lower_hex_64(expected_digest)) return http::Response::text("Not found.", 404);
+        if (!is_lower_hex(expected_digest, 64)) return http::Response::text("Not found.", 404);
         for (const auto& p : scan_appearance_catalog(runtime)) {
             if (p.is_font && (p.digest == expected_digest || (!p.woff2_bytes.empty() && to_lower_hex(crypto::Sha256::hash(p.woff2_bytes)) == expected_digest))) {
                 auto r = http::Response::bytes_owned(p.woff2_bytes, "font/woff2", 200);
@@ -772,24 +669,23 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto rev_q = req.query_bounded("revision", 19);
         std::optional<std::int64_t> req_rev;
         if (rev_q && !rev_q->empty()) {
-            req_rev = parse_i64(*rev_q);
+            req_rev = parse_int<std::int64_t>(*rev_q);
             if (!req_rev || *req_rev <= 0) throw BusinessError(Rejection::Invalid, "Invalid plugin preview revision.");
         }
 
         std::string markdown_body;
         std::int64_t effective_rev = 0;
         if (req_rev) {
-            std::array<pg::PgParam, 3> rp = {pg::PgParam::i32(art_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::i64(*req_rev)};
-            auto rrows = conn.get().query(
-                "SELECT r.revision, r.body FROM public.article a "
+            auto rrows = conn.get().query_args("SELECT r.revision, r.body FROM public.article a "
                 "JOIN public.article_revision r ON r.article_id = a.id AND r.revision = $3 "
-                "WHERE a.id = $1 AND a.owner_id = $2 AND NOT a.deleted", rp);
+                "WHERE a.id = $1 AND a.owner_id = $2 AND NOT a.deleted",
+                art_id, admin.uuid, *req_rev);
             if (rrows.empty()) throw BusinessError(Rejection::NotFound, "Draft revision not found.");
             effective_rev = rrows[0][0].as_i64();
             markdown_body = rrows[0][1].as_str();
         } else {
-            std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(art_id), pg::PgParam::uuid(admin.uuid)};
-            auto arows = conn.get().query("SELECT revision, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted", ap);
+            auto arows = conn.get().query_args("SELECT revision, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted",
+                art_id, admin.uuid);
             if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
             effective_rev = arows[0][0].as_i64();
             markdown_body = arows[0][1].as_str();
@@ -847,7 +743,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         }
         if (consent_q && *consent_q == "0") {
             auto tok_h = req.header("X-Fsus-Plugin-Consent");
-            if (!tok_h || !is_lower_hex_64(*tok_h)) throw BusinessError(Rejection::Invalid, "Invalid plugin consent token.");
+            if (!tok_h || !is_lower_hex(*tok_h, 64)) throw BusinessError(Rejection::Invalid, "Invalid plugin consent token.");
             {
                 std::lock_guard lk(consent_store->mu);
                 auto it = consent_store->entries.find(std::string(*tok_h));
@@ -865,7 +761,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         // Execute phase: validate & single-use consume X-Fsus-Plugin-Consent when ?revision= or header is supplied
         auto tok_h = req.header("X-Fsus-Plugin-Consent");
         if (req_rev.has_value() || tok_h.has_value()) {
-            if (!tok_h || !is_lower_hex_64(*tok_h)) throw BusinessError(Rejection::Forbidden, "Plugin preview consent is required.");
+            if (!tok_h || !is_lower_hex(*tok_h, 64)) throw BusinessError(Rejection::Forbidden, "Plugin preview consent is required.");
             const std::int64_t now_ms = unix_ms_now();
             bool valid = false;
             {
@@ -891,12 +787,11 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         if (script_src.empty()) {
             out_md.assign(markdown_body.begin(), markdown_body.end());
         } else {
-            json::Object jreq;
-            jreq.emplace_back("id", plugin_id);
-            jreq.emplace_back("source", script_src);
-            jreq.emplace_back("markdown", markdown_body);
-            jreq.emplace_back("timeoutMs", std::int64_t{200});
-            std::string req_str = json::stringify(json::Value(std::move(jreq)));
+            std::string req_str = json::stringify(json::obj(
+                "id", plugin_id,
+                "source", script_src,
+                "markdown", markdown_body,
+                "timeoutMs", std::int64_t{200}));
             std::vector<std::uint8_t> stdin_b(req_str.begin(), req_str.end());
 
             std::string worker_exe = "build/bin/fsusblog-plugin-worker";

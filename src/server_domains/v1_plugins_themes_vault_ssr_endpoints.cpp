@@ -18,41 +18,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view s) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
-}
-
-[[nodiscard]] http::Response aeds_json_resp(const json::Value& v, wire::FrameType ft = wire::FrameType::EmptySuccess) {
-    std::string s = json::stringify(v);
-    auto resp = http::Response::aeds_owned(wire::Aeds::encode(ft, as_bytes(s)));
-    resp.set_no_store();
-    return resp;
-}
-
-[[nodiscard]] json::Value decode_json_or_aeds_body(const http::Request& req, std::size_t max_bytes = 512 * 1024) {
-    if (req.body.empty()) return json::Value(json::Object{});
-    if (req.body.size() > max_bytes) throw BusinessError(413, "Request payload exceeds limit.");
-    if (req.body[0] == '{') {
-        std::string_view sv(reinterpret_cast<const char*>(req.body.data()), req.body.size());
-        auto parsed = json::parse(sv);
-        if (!parsed || !parsed->is_object()) throw BusinessError(Rejection::Invalid, "Invalid JSON object.");
-        return std::move(*parsed);
-    }
-    auto raw = req.require_aeds_body(max_bytes);
-    wire::FrameType ft{};
-    auto payload = wire::Aeds::decode_any(raw, ft);
-    if (payload.empty()) return json::Value(json::Object{});
-    auto parsed = json::parse(payload);
-    if (!parsed || !parsed->is_object()) throw BusinessError(Rejection::Invalid, "Expected JSON object inside AEDS frame.");
-    return std::move(*parsed);
-}
-
-[[nodiscard]] std::string to_ascii_lower(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return out;
-}
-
 [[nodiscard]] std::string pg_text_array_literal(const std::vector<std::string>& items) {
     std::string out = "{";
     for (std::size_t i = 0; i < items.size(); ++i) {
@@ -159,41 +124,25 @@ struct ParsedFrontmatter {
     std::string b(body.empty() ? "\n" : body);
     const std::int64_t now_ms = unix_ms_now();
 
-    std::array<pg::PgParam, 5> ap = {
-        pg::PgParam::uuid(owner_id),
-        pg::PgParam::text(t),
-        pg::PgParam::text(b),
-        auto_publish ? pg::PgParam::i64(1) : pg::PgParam::null(pg::oid::Int8),
-        pg::PgParam::i32(auto_publish ? 1 : 0),
-    };
-    auto aid = db.scalar(
-        "INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted) "
-        "VALUES ($1, 1, $2, $3, $4, $5, false) RETURNING id", ap)->as_i32();
+    auto aid = db.scalar_args("INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted) "
+        "VALUES ($1, 1, $2, $3, $4, $5, false) RETURNING id",
+        owner_id, t, b, auto_publish ? pg::PgParam::i64(1) : pg::PgParam::null(pg::oid::Int8), auto_publish ? 1 : 0)->as_i32();
 
     std::string sum(summary);
     if (sum.size() > 512) sum.resize(512);
-    std::array<pg::PgParam, 5> rp = {
-        pg::PgParam::i32(aid),
-        pg::PgParam::text(t),
-        pg::PgParam::text(b),
-        pg::PgParam::timestamptz_ms(now_ms),
-        sum.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(sum),
-    };
-    db.execute(
-        "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
-        "VALUES ($1, 1, $2, $3, $4, $5)", rp);
+    db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+        "VALUES ($1, 1, $2, $3, $4, $5)",
+        aid, t, b, pg::PgTimestamptz{now_ms}, sum.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(sum));
 
     if (category_id && *category_id > 0) {
-        std::array<pg::PgParam, 2> cp = {pg::PgParam::i32(aid), pg::PgParam::i32(*category_id)};
-        db.execute("INSERT INTO public.article_revision_category (article_id, revision, category_id) VALUES ($1, 1, $2) ON CONFLICT DO NOTHING", cp);
+        db.execute_args("INSERT INTO public.article_revision_category (article_id, revision, category_id) VALUES ($1, 1, $2) ON CONFLICT DO NOTHING",
+            aid, *category_id);
     }
     if (auto_publish) {
-        std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(aid), pg::PgParam::timestamptz_ms(now_ms)};
-        db.execute(
-            "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-            "VALUES ($1, 1, 1, $2) ON CONFLICT DO NOTHING", pp);
-        std::array<pg::PgParam, 1> wp = {pg::PgParam::i32(aid)};
-        db.execute("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", wp);
+        db.execute_args("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+            "VALUES ($1, 1, 1, $2) ON CONFLICT DO NOTHING",
+            aid, pg::PgTimestamptz{now_ms});
+        db.execute_args("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", aid);
     }
     return aid;
 }
@@ -278,10 +227,8 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     // =========================================================================
     // A. JS + Lua 5.4 Plugin Platform (29 V1 Hooks, 17 Capability Gates)
     // =========================================================================
-    router.add(Method::Get, "/api/binary/author/plugins", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query(
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/plugins", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query(
             "SELECT id, runtime, name, version, hooks::text, capabilities::text, config_json, status, quarantined, error_count, updated_at "
             "FROM public.v1_plugin ORDER BY id ASC");
         json::Array arr;
@@ -306,21 +253,19 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         for (auto sv : lua::v1_plugin_hooks()) sup_hooks.emplace_back(std::string(sv));
         json::Array sup_caps;
         for (auto sv : lua::v1_plugin_capabilities()) sup_caps.emplace_back(std::string(sv));
-        json::Object out;
-        out.emplace_back("plugins", std::move(arr));
-        out.emplace_back("supportedHooks", std::move(sup_hooks));
-        out.emplace_back("supportedCapabilities", std::move(sup_caps));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj(
+            "plugins", std::move(arr),
+            "supportedHooks", std::move(sup_hooks),
+            "supportedCapabilities", std::move(sup_caps));
+    });
 
     router.add(Method::Get, "/api/binary/author/plugins/{pluginId}", [&runtime](const http::Request& req) {
         std::string pid = std::string(req.route_param("pluginId").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::text(pid)};
-        auto r = conn.get().query(
-            "SELECT id, runtime, name, version, source_code, hooks::text, capabilities::text, config_json, status, quarantined, error_count "
-            "FROM public.v1_plugin WHERE id = $1", p);
+        auto r = conn.get().query_args("SELECT id, runtime, name, version, source_code, hooks::text, capabilities::text, config_json, status, quarantined, error_count "
+            "FROM public.v1_plugin WHERE id = $1",
+            pid);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Plugin not found.");
         json::Object o;
         o.emplace_back("id", r[0][0].as_str()); o.emplace_back("runtime", r[0][1].as_str());
@@ -336,11 +281,11 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
 
     router.add(Method::Post, "/api/binary/author/plugins/install", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req, 256 * 1024);
-        std::string id = doc.find("id") ? std::string(doc.find("id")->as_str()) : "";
+        std::string id = std::string(doc.str_or("id"));
         std::string rt = doc.find("runtime") ? to_ascii_lower(doc.find("runtime")->as_str()) : "js";
-        std::string name = doc.find("name") ? std::string(doc.find("name")->as_str()) : id;
-        std::string ver = doc.find("version") ? std::string(doc.find("version")->as_str()) : "1.0.0";
-        std::string src = doc.find("sourceCode") ? std::string(doc.find("sourceCode")->as_str()) : "";
+        std::string name = std::string(doc.str_or("name", id));
+        std::string ver = std::string(doc.str_or("version", "1.0.0"));
+        std::string src = std::string(doc.str_or("sourceCode"));
         std::string cfg = doc.find("config") ? json::stringify(*doc.find("config")) : "{}";
         if (id.empty() || src.empty()) throw BusinessError(Rejection::Invalid, "Plugin id and sourceCode are required.");
         if (rt != "js" && rt != "lua") throw BusinessError(Rejection::Invalid, "Plugin runtime must be 'js' or 'lua'.");
@@ -369,28 +314,21 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 8> p = {
-                pg::PgParam::text(id), pg::PgParam::text(rt), pg::PgParam::text(name), pg::PgParam::text(ver),
-                pg::PgParam::text(src), pg::PgParam::text(pg_text_array_literal(hooks)),
-                pg::PgParam::text(pg_text_array_literal(caps)), pg::PgParam::text(cfg),
-            };
-            db.execute(
-                "INSERT INTO public.v1_plugin (id, runtime, name, version, source_code, hooks, capabilities, config_json, status, quarantined, error_count, updated_at) "
+            db.execute_args("INSERT INTO public.v1_plugin (id, runtime, name, version, source_code, hooks, capabilities, config_json, status, quarantined, error_count, updated_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6::text[], $7::text[], $8, 'disabled', false, 0, pg_catalog.clock_timestamp()) "
                 "ON CONFLICT (id) DO UPDATE SET runtime = EXCLUDED.runtime, name = EXCLUDED.name, version = EXCLUDED.version, "
                 "source_code = EXCLUDED.source_code, hooks = EXCLUDED.hooks, capabilities = EXCLUDED.capabilities, "
-                "config_json = EXCLUDED.config_json, updated_at = EXCLUDED.updated_at", p);
+                "config_json = EXCLUDED.config_json, updated_at = EXCLUDED.updated_at",
+                id, rt, name, ver, src, pg_text_array_literal(hooks), pg_text_array_literal(caps), cfg);
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "plugin.install", "plugin", id, "ok");
         });
-        json::Object o;
-        o.emplace_back("installed", true); o.emplace_back("id", id); o.emplace_back("runtime", rt);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("installed", true, "id", id, "runtime", rt));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, "/api/binary/author/plugins/{pluginId}/actions", [&runtime](const http::Request& req) {
         std::string pid = std::string(req.route_param("pluginId").value_or(""));
         auto doc = decode_json_or_aeds_body(req);
-        std::string action = doc.find("action") ? std::string(doc.find("action")->as_str()) : "";
+        std::string action = std::string(doc.str_or("action"));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
@@ -406,7 +344,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             auto caps = parse_pg_text_array(rows[0][3].as_str());
             std::string cfg = rows[0][4].as_str();
             if (rows[0][6].as_bool()) throw BusinessError(Rejection::Forbidden, "Plugin is quarantined.");
-            std::string hook = doc.find("hook") ? std::string(doc.find("hook")->as_str()) : "markdown.render.before";
+            std::string hook = std::string(doc.str_or("hook", "markdown.render.before"));
             if (!lua::is_valid_plugin_hook(hook)) throw BusinessError(Rejection::Invalid, "Unknown hook.");
             std::string payload = doc.find("payload") ? json::stringify(*doc.find("payload")) : "{}";
 
@@ -439,14 +377,13 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                         "WHERE id = $1", qp);
                 });
             }
-            json::Object o;
-            o.emplace_back("ok", ok);
-            o.emplace_back("runtime", rt);
-            o.emplace_back("hook", hook);
-            o.emplace_back("resultJson", res_json);
-            o.emplace_back("error", err_msg);
-            o.emplace_back("instructionsUsed", static_cast<std::int64_t>(instrs));
-            return aeds_json_resp(json::Value(std::move(o)));
+            return aeds_json_resp(json::obj(
+                "ok", ok,
+                "runtime", rt,
+                "hook", hook,
+                "resultJson", res_json,
+                "error", err_msg,
+                "instructionsUsed", static_cast<std::int64_t>(instrs)));
         }
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -460,15 +397,14 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 db.execute("UPDATE public.v1_plugin SET status = 'disabled', quarantined = false, error_count = 0, updated_at = pg_catalog.clock_timestamp() WHERE id = $1", qp);
             } else if (action == "update-config") {
                 std::string cfg = doc.find("config") ? json::stringify(*doc.find("config")) : "{}";
-                std::array<pg::PgParam, 2> up = {pg::PgParam::text(cfg), pg::PgParam::text(pid)};
-                db.execute("UPDATE public.v1_plugin SET config_json = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2", up);
+                db.execute_args("UPDATE public.v1_plugin SET config_json = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
+                    cfg, pid);
             } else {
                 throw BusinessError(Rejection::Invalid, "Unknown plugin action.");
             }
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "plugin." + action, "plugin", pid, "ok");
         });
-        json::Object o; o.emplace_back("ok", true); o.emplace_back("id", pid); o.emplace_back("action", action);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("ok", true, "id", pid, "action", action));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Delete, "/api/binary/author/plugins/{pluginId}", [&runtime](const http::Request& req) {
@@ -476,38 +412,35 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::text(pid)};
-            db.execute("DELETE FROM public.v1_plugin WHERE id = $1", p);
+            db.execute_args("DELETE FROM public.v1_plugin WHERE id = $1", pid);
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "plugin.delete", "plugin", pid, "ok");
         });
-        json::Object o; o.emplace_back("deleted", true); o.emplace_back("id", pid);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("deleted", true, "id", pid));
     }, {RatePolicy::Command, true});
 
     // =========================================================================
     // B. Theme Registry, Font Registry & Versioned Customization Profiles
     // =========================================================================
-    router.add(Method::Get, "/api/binary/author/ops/themes/registry", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, version, sha256_hex, manifest_json, status, created_at FROM public.v1_theme_registry ORDER BY created_at DESC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/themes/registry", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT id, version, sha256_hex, manifest_json, status, created_at FROM public.v1_theme_registry ORDER BY created_at DESC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("id", r[0].as_str()); o.emplace_back("version", r[1].as_str());
-            o.emplace_back("sha256", r[2].as_str()); o.emplace_back("manifestJson", r[3].as_str());
-            o.emplace_back("status", r[4].as_str()); o.emplace_back("createdAtUtc", format_iso8601_utc(r[5].as_unix_ms()));
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "id", r[0].as_str(),
+                "version", r[1].as_str(),
+                "sha256", r[2].as_str(),
+                "manifestJson", r[3].as_str(),
+                "status", r[4].as_str(),
+                "createdAtUtc", format_iso8601_utc(r[5].as_unix_ms())));
         }
-        json::Object out; out.emplace_back("themes", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("themes", std::move(arr));
+    });
 
     router.add(Method::Post, "/api/binary/author/ops/themes/registry", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        std::string id = doc.find("id") ? std::string(doc.find("id")->as_str()) : "";
-        std::string ver = doc.find("version") ? std::string(doc.find("version")->as_str()) : "1.0.0";
-        std::string css = doc.find("css") ? std::string(doc.find("css")->as_str()) : "";
+        std::string id = std::string(doc.str_or("id"));
+        std::string ver = std::string(doc.str_or("version", "1.0.0"));
+        std::string css = std::string(doc.str_or("css"));
         std::string manifest = doc.find("manifest") ? json::stringify(*doc.find("manifest")) : "{}";
         if (id.empty()) throw BusinessError(Rejection::Invalid, "Theme id required.");
         if (!is_safe_theme_css(css)) throw BusinessError(Rejection::Invalid, "Theme CSS failed safety scan.");
@@ -515,33 +448,30 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 5> p = {
-                pg::PgParam::text(id), pg::PgParam::text(ver), pg::PgParam::text(sha),
-                pg::PgParam::text(manifest), pg::PgParam::text(css),
-            };
-            db.execute(
-                "INSERT INTO public.v1_theme_registry (id, version, sha256_hex, manifest_json, css_text, status) "
+            db.execute_args("INSERT INTO public.v1_theme_registry (id, version, sha256_hex, manifest_json, css_text, status) "
                 "VALUES ($1, $2, $3, $4, $5, 'installed') "
                 "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, sha256_hex = EXCLUDED.sha256_hex, "
-                "manifest_json = EXCLUDED.manifest_json, css_text = EXCLUDED.css_text", p);
+                "manifest_json = EXCLUDED.manifest_json, css_text = EXCLUDED.css_text",
+                id, ver, sha, manifest, css);
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "theme.register", "theme", id, "ok");
         });
-        json::Object o; o.emplace_back("registered", true); o.emplace_back("id", id); o.emplace_back("sha256", sha);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("registered", true, "id", id, "sha256", sha));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Get, "/api/binary/author/ops/themes/registry/{themeId}", [&runtime](const http::Request& req) {
         std::string tid = std::string(req.route_param("themeId").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::text(tid)};
-        auto r = conn.get().query("SELECT id, version, sha256_hex, manifest_json, css_text, status FROM public.v1_theme_registry WHERE id = $1", p);
+        auto r = conn.get().query_args("SELECT id, version, sha256_hex, manifest_json, css_text, status FROM public.v1_theme_registry WHERE id = $1",
+            tid);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Theme not found.");
-        json::Object o;
-        o.emplace_back("id", r[0][0].as_str()); o.emplace_back("version", r[0][1].as_str());
-        o.emplace_back("sha256", r[0][2].as_str()); o.emplace_back("manifestJson", r[0][3].as_str());
-        o.emplace_back("css", r[0][4].as_str()); o.emplace_back("status", r[0][5].as_str());
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "id", r[0][0].as_str(),
+            "version", r[0][1].as_str(),
+            "sha256", r[0][2].as_str(),
+            "manifestJson", r[0][3].as_str(),
+            "css", r[0][4].as_str(),
+            "status", r[0][5].as_str()));
     }, {RatePolicy::Query, true});
 
     auto get_theme_activations = [&runtime](const http::Request& req) {
@@ -550,141 +480,124 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto rows = conn.get().query("SELECT id, version, sha256_hex FROM public.v1_theme_registry WHERE status = 'active'");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o; o.emplace_back("id", r[0].as_str()); o.emplace_back("version", r[1].as_str()); o.emplace_back("sha256", r[2].as_str());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj("id", r[0].as_str(), "version", r[1].as_str(), "sha256", r[2].as_str()));
         }
-        json::Object out; out.emplace_back("activeThemes", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
+        return aeds_json_resp(json::obj("activeThemes", std::move(arr)));
     };
     router.add(Method::Get, "/api/binary/author/ops/themes/activations", get_theme_activations, {RatePolicy::Query, true});
     router.add(Method::Get, "/api/binary/author/ops/themes/activations/history", get_theme_activations, {RatePolicy::Query, true});
     router.add(Method::Get, "/api/binary/author/ops/themes/activations/{scope}", get_theme_activations, {RatePolicy::Query, true});
     router.add(Method::Post, "/api/binary/author/ops/themes/activations", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        std::string tid = doc.find("themeId") ? std::string(doc.find("themeId")->as_str()) : "";
+        std::string tid = std::string(doc.str_or("themeId"));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             db.execute("UPDATE public.v1_theme_registry SET status = 'installed' WHERE status = 'active'");
             if (!tid.empty()) {
-                std::array<pg::PgParam, 1> p = {pg::PgParam::text(tid)};
-                auto r = db.query("UPDATE public.v1_theme_registry SET status = 'active' WHERE id = $1 RETURNING id", p);
+                auto r = db.query_args("UPDATE public.v1_theme_registry SET status = 'active' WHERE id = $1 RETURNING id", tid);
                 if (r.empty()) throw BusinessError(Rejection::NotFound, "Theme not found.");
             }
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "theme.activate", "theme", tid, "ok");
         });
-        json::Object o; o.emplace_back("activatedThemeId", tid);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("activatedThemeId", tid));
     }, {RatePolicy::Command, true});
 
     // Font Registry
-    router.add(Method::Get, "/api/binary/author/ops/fonts/registry", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, version, family, sha256_hex, manifest_json, status FROM public.v1_font_registry ORDER BY created_at DESC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/fonts/registry", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT id, version, family, sha256_hex, manifest_json, status FROM public.v1_font_registry ORDER BY created_at DESC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("id", r[0].as_str()); o.emplace_back("version", r[1].as_str());
-            o.emplace_back("family", r[2].as_str()); o.emplace_back("sha256", r[3].as_str());
-            o.emplace_back("manifestJson", r[4].as_str()); o.emplace_back("status", r[5].as_str());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "id", r[0].as_str(),
+                "version", r[1].as_str(),
+                "family", r[2].as_str(),
+                "sha256", r[3].as_str(),
+                "manifestJson", r[4].as_str(),
+                "status", r[5].as_str()));
         }
-        json::Object out; out.emplace_back("fonts", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("fonts", std::move(arr));
+    });
     router.add(Method::Post, "/api/binary/author/ops/fonts/registry", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        std::string id = doc.find("id") ? std::string(doc.find("id")->as_str()) : "";
-        std::string ver = doc.find("version") ? std::string(doc.find("version")->as_str()) : "1.0.0";
-        std::string fam = doc.find("family") ? std::string(doc.find("family")->as_str()) : id;
+        std::string id = std::string(doc.str_or("id"));
+        std::string ver = std::string(doc.str_or("version", "1.0.0"));
+        std::string fam = std::string(doc.str_or("family", id));
         std::string manifest = doc.find("manifest") ? json::stringify(*doc.find("manifest")) : "{}";
         if (id.empty()) throw BusinessError(Rejection::Invalid, "Font id required.");
         std::string sha = to_lower_hex(crypto::Sha256::hash(manifest + ":" + fam));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 5> p = {
-                pg::PgParam::text(id), pg::PgParam::text(ver), pg::PgParam::text(fam),
-                pg::PgParam::text(sha), pg::PgParam::text(manifest),
-            };
-            db.execute(
-                "INSERT INTO public.v1_font_registry (id, version, family, sha256_hex, manifest_json, status) "
+            db.execute_args("INSERT INTO public.v1_font_registry (id, version, family, sha256_hex, manifest_json, status) "
                 "VALUES ($1, $2, $3, $4, $5, 'installed') "
                 "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, family = EXCLUDED.family, "
-                "sha256_hex = EXCLUDED.sha256_hex, manifest_json = EXCLUDED.manifest_json", p);
+                "sha256_hex = EXCLUDED.sha256_hex, manifest_json = EXCLUDED.manifest_json",
+                id, ver, fam, sha, manifest);
         });
-        json::Object o; o.emplace_back("registered", true); o.emplace_back("id", id); o.emplace_back("sha256", sha);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("registered", true, "id", id, "sha256", sha));
     }, {RatePolicy::Command, true});
     router.add(Method::Get, "/api/binary/author/ops/fonts/registry/{fontId}", [&runtime](const http::Request& req) {
         std::string fid = std::string(req.route_param("fontId").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::text(fid)};
-        auto r = conn.get().query("SELECT id, version, family, sha256_hex, manifest_json, status FROM public.v1_font_registry WHERE id = $1", p);
+        auto r = conn.get().query_args("SELECT id, version, family, sha256_hex, manifest_json, status FROM public.v1_font_registry WHERE id = $1",
+            fid);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Font not found.");
-        json::Object o;
-        o.emplace_back("id", r[0][0].as_str()); o.emplace_back("version", r[0][1].as_str());
-        o.emplace_back("family", r[0][2].as_str()); o.emplace_back("sha256", r[0][3].as_str());
-        o.emplace_back("manifestJson", r[0][4].as_str()); o.emplace_back("status", r[0][5].as_str());
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "id", r[0][0].as_str(),
+            "version", r[0][1].as_str(),
+            "family", r[0][2].as_str(),
+            "sha256", r[0][3].as_str(),
+            "manifestJson", r[0][4].as_str(),
+            "status", r[0][5].as_str()));
     }, {RatePolicy::Query, true});
-    router.add(Method::Get, "/api/binary/author/ops/fonts/activations", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, family FROM public.v1_font_registry WHERE status = 'active'");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/fonts/activations", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT id, family FROM public.v1_font_registry WHERE status = 'active'");
         json::Array arr;
         for (const auto& r : rows.rows) { json::Object o; o.emplace_back("id", r[0].as_str()); o.emplace_back("family", r[1].as_str()); arr.emplace_back(std::move(o)); }
-        json::Object out; out.emplace_back("activeFonts", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("activeFonts", std::move(arr));
+    });
     router.add(Method::Post, "/api/binary/author/ops/fonts/activations", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        std::string fid = doc.find("fontId") ? std::string(doc.find("fontId")->as_str()) : "";
-        bool enable = doc.find("active") ? doc.find("active")->as_bool(true) : true;
+        std::string fid = std::string(doc.str_or("fontId"));
+        bool enable = doc.bool_or("active", true);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::text(enable ? "active" : "installed"), pg::PgParam::text(fid)};
-            db.execute("UPDATE public.v1_font_registry SET status = $1 WHERE id = $2", p);
+            db.execute_args("UPDATE public.v1_font_registry SET status = $1 WHERE id = $2", enable ? "active" : "installed", fid);
         });
-        json::Object o; o.emplace_back("fontId", fid); o.emplace_back("active", enable);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("fontId", fid, "active", enable));
     }, {RatePolicy::Command, true});
 
     // Versioned Customization Profiles
-    router.add(Method::Get, "/api/binary/author/ops/customization/profiles", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, name, active_version, draft_json, updated_at FROM public.v1_customization_profile ORDER BY id ASC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/customization/profiles", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT id, name, active_version, draft_json, updated_at FROM public.v1_customization_profile ORDER BY id ASC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("id", r[0].as_str()); o.emplace_back("name", r[1].as_str());
-            o.emplace_back("activeVersion", static_cast<std::int64_t>(r[2].as_i32()));
-            o.emplace_back("draftJson", r[3].as_str()); o.emplace_back("updatedAtUtc", format_iso8601_utc(r[4].as_unix_ms()));
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "id", r[0].as_str(),
+                "name", r[1].as_str(),
+                "activeVersion", static_cast<std::int64_t>(r[2].as_i32()),
+                "draftJson", r[3].as_str(),
+                "updatedAtUtc", format_iso8601_utc(r[4].as_unix_ms())));
         }
-        json::Object out; out.emplace_back("profiles", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("profiles", std::move(arr));
+    });
     router.add(Method::Post, "/api/binary/author/ops/customization/profiles", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        std::string id = doc.find("id") ? std::string(doc.find("id")->as_str()) : "default";
-        std::string name = doc.find("name") ? std::string(doc.find("name")->as_str()) : id;
+        std::string id = std::string(doc.str_or("id", "default"));
+        std::string name = std::string(doc.str_or("name", id));
         std::string draft = doc.find("draft") ? json::stringify(*doc.find("draft")) : "{}";
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> p = {pg::PgParam::text(id), pg::PgParam::text(name), pg::PgParam::text(draft)};
-            db.execute(
-                "INSERT INTO public.v1_customization_profile (id, name, active_version, draft_json, updated_at) "
+            db.execute_args("INSERT INTO public.v1_customization_profile (id, name, active_version, draft_json, updated_at) "
                 "VALUES ($1, $2, 0, $3, pg_catalog.clock_timestamp()) "
-                "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, draft_json = EXCLUDED.draft_json, updated_at = EXCLUDED.updated_at", p);
+                "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, draft_json = EXCLUDED.draft_json, updated_at = EXCLUDED.updated_at",
+                id, name, draft);
         });
-        json::Object o; o.emplace_back("saved", true); o.emplace_back("id", id);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("saved", true, "id", id));
     }, {RatePolicy::Command, true});
     router.add(Method::Post, "/api/binary/author/ops/customization/profiles/{id}/publish", [&runtime](const http::Request& req) {
         std::string id = std::string(req.route_param("id").value_or(""));
@@ -695,36 +608,32 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         std::int32_t next_ver = 1;
         std::string sha;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> qp = {pg::PgParam::text(id)};
-            auto r = db.query("SELECT active_version, draft_json FROM public.v1_customization_profile WHERE id = $1 FOR UPDATE", qp);
+            auto r = db.query_args("SELECT active_version, draft_json FROM public.v1_customization_profile WHERE id = $1 FOR UPDATE",
+                id);
             if (r.empty()) throw BusinessError(Rejection::NotFound, "Customization profile not found.");
             next_ver = r[0][0].as_i32() + 1;
             std::string payload = r[0][1].as_str();
             sha = to_lower_hex(crypto::Sha256::hash(payload));
-            std::array<pg::PgParam, 5> ip = {
-                pg::PgParam::text(id), pg::PgParam::i32(next_ver), pg::PgParam::text(payload),
-                pg::PgParam::text(changeset), pg::PgParam::text(sha),
-            };
-            db.execute(
-                "INSERT INTO public.v1_customization_version (profile_id, version, payload_json, changeset_json, sha256_hex) "
-                "VALUES ($1, $2, $3, $4, $5)", ip);
-            std::array<pg::PgParam, 2> up = {pg::PgParam::i32(next_ver), pg::PgParam::text(id)};
-            db.execute("UPDATE public.v1_customization_profile SET active_version = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2", up);
+            db.execute_args("INSERT INTO public.v1_customization_version (profile_id, version, payload_json, changeset_json, sha256_hex) "
+                "VALUES ($1, $2, $3, $4, $5)",
+                id, next_ver, payload, changeset, sha);
+            db.execute_args("UPDATE public.v1_customization_profile SET active_version = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
+                next_ver, id);
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "customization.publish", "profile", id, "ok");
         });
-        json::Object o; o.emplace_back("published", true); o.emplace_back("id", id);
-        o.emplace_back("version", static_cast<std::int64_t>(next_ver)); o.emplace_back("sha256", sha);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "published", true,
+            "id", id,
+            "version", static_cast<std::int64_t>(next_ver),
+            "sha256", sha));
     }, {RatePolicy::Command, true});
 
     // =========================================================================
     // C. Bulk Content Export/Import, Templates, Pins, Prepublish, Preview & Locale
     //    (NOTE: V1 AI writing assist is intentionally excluded per specification)
     // =========================================================================
-    router.add(Method::Get, "/api/binary/author/content/export", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query(
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/content/export", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query(
             "SELECT a.id, a.title, a.body, a.published_revision IS NOT NULL, COALESCE(ar.author_summary, '') "
             "FROM public.article a "
             "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
@@ -741,34 +650,31 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 title, sum, pub ? "true" : "false", body);
             std::string path = std::format("articles/{}.md", aid);
             entries.push_back(zip::ZipEntry{path, std::vector<std::uint8_t>(md.begin(), md.end()), false});
-            json::Object mi;
-            mi.emplace_back("id", static_cast<std::int64_t>(aid));
-            mi.emplace_back("path", path);
-            mi.emplace_back("title", title);
-            mi.emplace_back("published", pub);
-            manifest_arr.emplace_back(std::move(mi));
+            manifest_arr.emplace_back(json::obj(
+                "id", static_cast<std::int64_t>(aid),
+                "path", path,
+                "title", title,
+                "published", pub));
         }
-        json::Object mroot;
-        mroot.emplace_back("exportedAtUtc", format_iso8601_utc(unix_ms_now()));
-        mroot.emplace_back("articles", std::move(manifest_arr));
-        std::string mjson = json::stringify(json::Value(std::move(mroot)));
+        std::string mjson = json::stringify(json::obj(
+            "exportedAtUtc", format_iso8601_utc(unix_ms_now()),
+            "articles", std::move(manifest_arr)));
         entries.push_back(zip::ZipEntry{"manifest.json", std::vector<std::uint8_t>(mjson.begin(), mjson.end()), false});
         auto zbytes = zip::build_zip_archive(entries, 1);
         auto resp = http::Response::bytes_owned(std::move(zbytes), "application/zip", 200);
         resp.set_header("Content-Disposition", "attachment; filename=\"fsusblog-export.zip\"");
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Get, "/api/binary/author/articles/{articleId:int}/export", [&runtime](const http::Request& req) {
         std::int32_t aid = req.route_i32("articleId").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i32(aid)};
-        auto r = conn.get().query(
-            "SELECT a.title, a.body, a.published_revision IS NOT NULL, COALESCE(ar.author_summary, '') "
+        auto r = conn.get().query_args("SELECT a.title, a.body, a.published_revision IS NOT NULL, COALESCE(ar.author_summary, '') "
             "FROM public.article a LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
-            "WHERE a.id = $1 AND NOT a.deleted", p);
+            "WHERE a.id = $1 AND NOT a.deleted",
+            aid);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
         std::string md = std::format("---\ntitle: \"{}\"\nsummary: \"{}\"\npublished: {}\n---\n\n{}",
             r[0][0].as_str(), r[0][3].as_str(), r[0][2].as_bool() ? "true" : "false", r[0][1].as_str());
@@ -797,10 +703,10 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             });
         } else {
             auto doc = decode_json_or_aeds_body(req, 4 * 1024 * 1024);
-            std::string title = doc.find("title") ? std::string(doc.find("title")->as_str()) : "";
-            std::string body = doc.find("body") ? std::string(doc.find("body")->as_str()) : "";
-            std::string summary = doc.find("summary") ? std::string(doc.find("summary")->as_str()) : "";
-            bool pub = doc.find("published") ? doc.find("published")->as_bool(false) : false;
+            std::string title = std::string(doc.str_or("title"));
+            std::string body = std::string(doc.str_or("body"));
+            std::string summary = std::string(doc.str_or("summary"));
+            bool pub = doc.bool_or("published", false);
             std::optional<std::int32_t> cat_id;
             if (auto* c = doc.find("categoryId"); c && c->as_i64(0) > 0) cat_id = static_cast<std::int32_t>(c->as_i64(0));
             if (doc.find("markdown")) {
@@ -820,17 +726,12 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         if (need_refresh) (void)runtime.publications.refresh_coalesced(runtime.pool);
         json::Array ids;
         for (auto id : created_ids) ids.emplace_back(static_cast<std::int64_t>(id));
-        json::Object o;
-        o.emplace_back("importedCount", static_cast<std::int64_t>(created_ids.size()));
-        o.emplace_back("articleIds", std::move(ids));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("importedCount", created_ids.size(), "articleIds", std::move(ids)));
     }, {RatePolicy::Command, true});
 
     // Article Templates CRUD
-    router.add(Method::Get, "/api/binary/author/templates", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, name, description, title_template, body_template, tags::text, updated_at FROM public.v1_article_template ORDER BY updated_at DESC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/templates", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT id, name, description, title_template, body_template, tags::text, updated_at FROM public.v1_article_template ORDER BY updated_at DESC");
         json::Array arr;
         for (const auto& r : rows.rows) {
             json::Object o;
@@ -842,16 +743,15 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             o.emplace_back("updatedAtUtc", format_iso8601_utc(r[6].as_unix_ms()));
             arr.emplace_back(std::move(o));
         }
-        json::Object out; out.emplace_back("templates", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("templates", std::move(arr));
+    });
     router.add(Method::Post, "/api/binary/author/templates", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
         std::string id = doc.find("id") ? std::string(doc.find("id")->as_str()) : to_lower_hex(crypto::random_bytes(8));
-        std::string name = doc.find("name") ? std::string(doc.find("name")->as_str()) : id;
-        std::string desc = doc.find("description") ? std::string(doc.find("description")->as_str()) : "";
-        std::string tt = doc.find("titleTemplate") ? std::string(doc.find("titleTemplate")->as_str()) : "";
-        std::string bt = doc.find("bodyTemplate") ? std::string(doc.find("bodyTemplate")->as_str()) : "";
+        std::string name = std::string(doc.str_or("name", id));
+        std::string desc = std::string(doc.str_or("description"));
+        std::string tt = std::string(doc.str_or("titleTemplate"));
+        std::string bt = std::string(doc.str_or("bodyTemplate"));
         std::vector<std::string> tags;
         if (auto* ta = doc.find("tags"); ta && ta->is_array()) {
             for (const auto& t : ta->as_array()) tags.emplace_back(t.as_str());
@@ -859,84 +759,70 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 6> p = {
-                pg::PgParam::text(id), pg::PgParam::text(name), pg::PgParam::text(desc),
-                pg::PgParam::text(tt), pg::PgParam::text(bt), pg::PgParam::text(pg_text_array_literal(tags)),
-            };
-            db.execute(
-                "INSERT INTO public.v1_article_template (id, name, description, title_template, body_template, tags, updated_at) "
+            db.execute_args("INSERT INTO public.v1_article_template (id, name, description, title_template, body_template, tags, updated_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6::text[], pg_catalog.clock_timestamp()) "
                 "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, "
-                "title_template = EXCLUDED.title_template, body_template = EXCLUDED.body_template, tags = EXCLUDED.tags, updated_at = EXCLUDED.updated_at", p);
+                "title_template = EXCLUDED.title_template, body_template = EXCLUDED.body_template, tags = EXCLUDED.tags, updated_at = EXCLUDED.updated_at",
+                id, name, desc, tt, bt, pg_text_array_literal(tags));
         });
-        json::Object o; o.emplace_back("saved", true); o.emplace_back("id", id);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("saved", true, "id", id));
     }, {RatePolicy::Command, true});
     router.add(Method::Delete, "/api/binary/author/templates/{id}", [&runtime](const http::Request& req) {
         std::string id = std::string(req.route_param("id").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::text(id)};
-            db.execute("DELETE FROM public.v1_article_template WHERE id = $1", p);
+            db.execute_args("DELETE FROM public.v1_article_template WHERE id = $1", id);
         });
-        json::Object o; o.emplace_back("deleted", true); o.emplace_back("id", id);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("deleted", true, "id", id));
     }, {RatePolicy::Command, true});
 
     // Article Pins CRUD
-    router.add(Method::Get, "/api/binary/author/pins", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT article_id, pin_order, pinned_at FROM public.v1_article_pin ORDER BY pin_order ASC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/pins", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT article_id, pin_order, pinned_at FROM public.v1_article_pin ORDER BY pin_order ASC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("articleId", static_cast<std::int64_t>(r[0].as_i32()));
-            o.emplace_back("pinOrder", static_cast<std::int64_t>(r[1].as_i32()));
-            o.emplace_back("pinnedAtUtc", format_iso8601_utc(r[2].as_unix_ms()));
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "articleId", static_cast<std::int64_t>(r[0].as_i32()),
+                "pinOrder", static_cast<std::int64_t>(r[1].as_i32()),
+                "pinnedAtUtc", format_iso8601_utc(r[2].as_unix_ms())));
         }
-        json::Object out; out.emplace_back("pins", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("pins", std::move(arr));
+    });
     router.add(Method::Get, "/api/binary/author/articles/{articleId:int}/pin", [&runtime](const http::Request& req) {
         std::int32_t aid = req.route_i32("articleId").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i32(aid)};
-        auto r = conn.get().query("SELECT pin_order, pinned_at FROM public.v1_article_pin WHERE article_id = $1", p);
-        json::Object o;
-        o.emplace_back("articleId", static_cast<std::int64_t>(aid));
-        o.emplace_back("pinned", !r.empty());
-        o.emplace_back("pinOrder", r.empty() ? std::int64_t{0} : static_cast<std::int64_t>(r[0][0].as_i32()));
-        return aeds_json_resp(json::Value(std::move(o)));
+        auto r = conn.get().query_args("SELECT pin_order, pinned_at FROM public.v1_article_pin WHERE article_id = $1", aid);
+        return aeds_json_resp(json::obj(
+            "articleId", static_cast<std::int64_t>(aid),
+            "pinned", !r.empty(),
+            "pinOrder", r.empty() ? std::int64_t{0} : static_cast<std::int64_t>(r[0][0].as_i32())));
     }, {RatePolicy::Query, true});
     router.add(Method::Post, "/api/binary/author/articles/{articleId:int}/pin", [&runtime](const http::Request& req) {
         std::int32_t aid = req.route_i32("articleId").value_or(0);
         auto doc = decode_json_or_aeds_body(req);
-        std::int32_t order = static_cast<std::int32_t>(std::max<std::int64_t>(1, doc.find("pinOrder") ? doc.find("pinOrder")->as_i64(1) : 1));
+        std::int32_t order = static_cast<std::int32_t>(std::max<std::int64_t>(1, doc.i64_or("pinOrder", 1)));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::i32(aid), pg::PgParam::i32(order)};
-            db.execute(
-                "INSERT INTO public.v1_article_pin (article_id, pin_order, pinned_at) VALUES ($1, $2, pg_catalog.clock_timestamp()) "
-                "ON CONFLICT (article_id) DO UPDATE SET pin_order = EXCLUDED.pin_order, pinned_at = EXCLUDED.pinned_at", p);
+            db.execute_args("INSERT INTO public.v1_article_pin (article_id, pin_order, pinned_at) VALUES ($1, $2, pg_catalog.clock_timestamp()) "
+                "ON CONFLICT (article_id) DO UPDATE SET pin_order = EXCLUDED.pin_order, pinned_at = EXCLUDED.pinned_at",
+                aid, order);
         });
-        json::Object o; o.emplace_back("pinned", true); o.emplace_back("articleId", static_cast<std::int64_t>(aid)); o.emplace_back("pinOrder", static_cast<std::int64_t>(order));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "pinned", true,
+            "articleId", static_cast<std::int64_t>(aid),
+            "pinOrder", static_cast<std::int64_t>(order)));
     }, {RatePolicy::Command, true});
     router.add(Method::Delete, "/api/binary/author/articles/{articleId:int}/pin", [&runtime](const http::Request& req) {
         std::int32_t aid = req.route_i32("articleId").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::i32(aid)};
-            db.execute("DELETE FROM public.v1_article_pin WHERE article_id = $1", p);
+            db.execute_args("DELETE FROM public.v1_article_pin WHERE article_id = $1", aid);
         });
-        json::Object o; o.emplace_back("pinned", false); o.emplace_back("articleId", static_cast<std::int64_t>(aid));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("pinned", false, "articleId", static_cast<std::int64_t>(aid)));
     }, {RatePolicy::Command, true});
 
     // Prepublish Check & Live Markdown Preview
@@ -944,9 +830,9 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto doc = decode_json_or_aeds_body(req);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::string title = doc.find("title") ? std::string(doc.find("title")->as_str()) : "";
-        std::string body = doc.find("body") ? std::string(doc.find("body")->as_str()) : "";
-        std::string summary = doc.find("summary") ? std::string(doc.find("summary")->as_str()) : "";
+        std::string title = std::string(doc.str_or("title"));
+        std::string body = std::string(doc.str_or("body"));
+        std::string summary = std::string(doc.str_or("summary"));
         json::Array issues;
         if (title.empty()) issues.emplace_back("Title is empty.");
         if (body.size() < 20) issues.emplace_back("Body is shorter than 20 bytes.");
@@ -955,14 +841,13 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         if (feats.headings.empty()) issues.emplace_back("No headings detected (recommended for ToC).");
         auto scr = screen_comment_content(runtime, conn.get(), 0, "GLOBAL", title + "\n" + body, false);
         if (scr.blocked) issues.emplace_back("Content matched sensitive/blocked dictionary terms.");
-        json::Object o;
-        o.emplace_back("passed", issues.empty());
-        o.emplace_back("headingCount", static_cast<std::int64_t>(feats.headings.size()));
-        o.emplace_back("hasMath", feats.has_math);
-        o.emplace_back("hasCodeFence", feats.has_code_fence);
-        o.emplace_back("sensitiveMatches", static_cast<std::int64_t>(scr.matched_sensitive.size()));
-        o.emplace_back("issues", std::move(issues));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "passed", issues.empty(),
+            "headingCount", feats.headings.size(),
+            "hasMath", feats.has_math,
+            "hasCodeFence", feats.has_code_fence,
+            "sensitiveMatches", scr.matched_sensitive.size(),
+            "issues", std::move(issues)));
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, "/api/binary/author/preview", [&runtime](const http::Request& req) {
@@ -970,35 +855,29 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
         std::string md = doc.find("markdown") ? std::string(doc.find("markdown")->as_str())
-            : (doc.find("body") ? std::string(doc.find("body")->as_str()) : "");
+            : (std::string(doc.str_or("body")));
         auto feats = markdown::analyze_markdown(md, true);
         std::string html = markdown::render_safe_html(md, {.allow_private_attachment_urls = true, .add_heading_ids = true});
         json::Array toc;
         for (const auto& h : feats.headings) {
-            json::Object ho;
-            ho.emplace_back("level", static_cast<std::int64_t>(h.level));
-            ho.emplace_back("text", h.text);
-            ho.emplace_back("slug", h.slug);
-            toc.emplace_back(std::move(ho));
+            toc.emplace_back(json::obj("level", static_cast<std::int64_t>(h.level), "text", h.text, "slug", h.slug));
         }
-        json::Object o;
-        o.emplace_back("html", std::move(html));
-        o.emplace_back("toc", std::move(toc));
-        o.emplace_back("hasMath", feats.has_math);
-        o.emplace_back("hasMermaid", feats.has_mermaid);
-        o.emplace_back("hasCodeFence", feats.has_code_fence);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "html", std::move(html),
+            "toc", std::move(toc),
+            "hasMath", feats.has_math,
+            "hasMermaid", feats.has_mermaid,
+            "hasCodeFence", feats.has_code_fence));
     }, {RatePolicy::Query, true});
 
     // Locale Preference
     router.add(Method::Get, "/api/binary/locale-preference", [](const http::Request& req) {
         std::string loc = std::string(req.cookie("fsus_locale").value_or(req.cookie("fsus-locale").value_or("zh-CN")));
-        json::Object o; o.emplace_back("locale", loc);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("locale", loc));
     }, {RatePolicy::Query});
     router.add(Method::Put, "/api/binary/locale-preference", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        std::string loc = doc.find("locale") ? std::string(doc.find("locale")->as_str()) : "zh-CN";
+        std::string loc = std::string(doc.str_or("locale", "zh-CN"));
         if (loc != "zh-CN" && loc != "zh-TW" && loc != "en-US" && loc != "en" && loc != "ja-JP") {
             throw BusinessError(Rejection::Invalid, "Unsupported locale.");
         }
@@ -1025,10 +904,9 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         std::string vdir = doc.find("vaultDir") ? std::string(doc.find("vaultDir")->as_str())
             : sys::getenv_opt("FSUSBLOG_VAULT_DIR").value_or("");
         std::int64_t synced = vdir.empty() ? 0 : sync_vault_directory(runtime, vdir, true);
-        json::Object o;
-        o.emplace_back("syncedNow", synced);
-        o.emplace_back("totalSynced", vault_state().synced_count.load(std::memory_order_relaxed));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "syncedNow", synced,
+            "totalSynced", vault_state().synced_count.load(std::memory_order_relaxed)));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Get, "/api/public/navigation-snapshot.aeds", [&runtime](const http::Request& /*req*/) {
@@ -1036,18 +914,15 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         json::Array cats, tags, recent;
         if (snap) {
             for (const auto& c : snap->categories) {
-                json::Object co; co.emplace_back("id", static_cast<std::int64_t>(c.id)); co.emplace_back("name", c.name);
-                cats.emplace_back(std::move(co));
+                cats.emplace_back(json::obj("id", static_cast<std::int64_t>(c.id), "name", c.name));
             }
             for (std::size_t i = 0; i < std::min<std::size_t>(snap->tags.size(), 30); ++i) {
-                json::Object to; to.emplace_back("id", static_cast<std::int64_t>(snap->tags[i].id)); to.emplace_back("name", snap->tags[i].name);
-                tags.emplace_back(std::move(to));
+                tags.emplace_back(json::obj("id", static_cast<std::int64_t>(snap->tags[i].id), "name", snap->tags[i].name));
             }
             for (std::size_t i = 0; i < std::min<std::size_t>(snap->articles.size(), 12); ++i) {
-                json::Object ao;
-                ao.emplace_back("id", static_cast<std::int64_t>(snap->articles[i].id));
-                ao.emplace_back("title", snap->articles[i].title);
-                recent.emplace_back(std::move(ao));
+                recent.emplace_back(json::obj(
+                    "id", static_cast<std::int64_t>(snap->articles[i].id),
+                    "title", snap->articles[i].title));
             }
         }
         json::Array pinned;
@@ -1058,13 +933,12 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             }();
             for (const auto& r : pins.rows) pinned.emplace_back(static_cast<std::int64_t>(r[0].as_i32()));
         } catch (...) {}
-        json::Object o;
-        o.emplace_back("generation", snap ? snap->generation : std::int64_t{0});
-        o.emplace_back("categories", std::move(cats));
-        o.emplace_back("tags", std::move(tags));
-        o.emplace_back("pinnedArticleIds", std::move(pinned));
-        o.emplace_back("recentArticles", std::move(recent));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "generation", snap ? snap->generation : std::int64_t{0},
+            "categories", std::move(cats),
+            "tags", std::move(tags),
+            "pinnedArticleIds", std::move(pinned),
+            "recentArticles", std::move(recent)));
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/internal/public-aot/manifest", [&runtime](const http::Request& /*req*/) {
@@ -1096,9 +970,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         return http::Response::text(json::stringify(json::Value(std::move(o))), 200, "application/json; charset=utf-8");
     }, {RatePolicy::Query});
 
-    router.add(Method::Post, "/internal/public-aot/render", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Post, "/internal/public-aot/render", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request& req) {
         auto script = sys::getenv_opt("FSUSBLOG_AOT_SSR_SCRIPT").value_or("");
         if (script.empty() || !sys::stat_path(script).exists) {
             throw BusinessError(503, "FSUSBLOG_AOT_SSR_SCRIPT is not configured.");
@@ -1115,7 +987,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             throw BusinessError(502, "Sandboxed Node.js AOT SSR subprocess failed.");
         }
         return http::Response::bytes_owned(std::move(res.stdout_bytes), "text/html; charset=utf-8", 200);
-    }, {RatePolicy::Command, true});
+    }, RatePolicy::Command);
 }
 
 } // namespace fsus::server

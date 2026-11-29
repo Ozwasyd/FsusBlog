@@ -173,12 +173,6 @@ private:
     std::int64_t day_ = -1;
     char text_[11] = "0000-00-00";
 };
-
-[[nodiscard]] std::vector<std::uint8_t> str_to_bytes(std::string_view s) {
-    return std::vector<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()),
-                                     reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
-}
-
 [[nodiscard]] std::vector<std::uint8_t> maybe_precompress_gzip(std::span<const std::uint8_t> raw) {
     if (raw.size() < 1024 || raw.size() > 4 * 1024 * 1024) return {};
     auto gz = zip::gzip_compress(raw, 1);
@@ -398,7 +392,7 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
         std::string page_html = render_v2_shell_html(
             web_template, appearance_active, {}, seo, base, inner_content, a.title, a.summary, "zh-CN", false, false,
             std::format("/article/{}", a.id));
-        art->page_html = str_to_bytes(page_html);
+        art->page_html = to_bytes(page_html);
         art->page_html_gzip = maybe_precompress_gzip(art->page_html);
     }
     return art;
@@ -588,13 +582,13 @@ SiteCapabilities SiteCapabilities::from_environment() {
         for (const auto& item : parsed->as_array()) {
             if (!item.is_object()) continue;
             IntegrityKeyConfig kc;
-            if (const auto* kid = item.find("keyId")) kc.key_id = std::string(kid->as_str());
-            if (const auto* pk = item.find("publicKey")) kc.public_key_b64url = std::string(pk->as_str());
-            if (const auto* alg = item.find("algorithm")) kc.algorithm = std::string(alg->as_str());
-            if (const auto* ver = item.find("version")) kc.version = static_cast<int>(ver->as_i64(1));
-            if (const auto* nb = item.find("notBeforeUtc"); nb && nb->is_string()) kc.not_before_utc = std::string(nb->as_str());
-            if (const auto* na = item.find("notAfterUtc"); na && na->is_string()) kc.not_after_utc = std::string(na->as_str());
-            if (const auto* rv = item.find("revokedAtUtc"); rv && rv->is_string()) kc.revoked_at_utc = std::string(rv->as_str());
+            item.assign_if("keyId", kc.key_id);
+            item.assign_if("publicKey", kc.public_key_b64url);
+            item.assign_if("algorithm", kc.algorithm);
+            item.assign_if("version", kc.version);
+            item.assign_if("notBeforeUtc", kc.not_before_utc);
+            item.assign_if("notAfterUtc", kc.not_after_utc);
+            item.assign_if("revokedAtUtc", kc.revoked_at_utc);
             if (!kc.key_id.empty() && !kc.public_key_b64url.empty()) {
                 caps.integrity_keys.push_back(std::move(kc));
             }
@@ -745,22 +739,17 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
 // RelatedReadingLru (Bounded 256-Entry LRU Cache with Wait-Free Reactor Probe)
 // =============================================================================
 std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int32_t article_id) {
-    std::lock_guard lk(mu_);
-    auto it = index_.find(article_id);
-    if (it == index_.end()) return nullptr;
-    lru_.splice(lru_.begin(), lru_, it->second);
-    return it->second->frame;
+    auto e = cache_.get(article_id);
+    return e ? std::move(e->frame) : nullptr;
 }
 
 std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::try_get_nonblocking(
     std::int32_t article_id,
     std::shared_ptr<const std::vector<std::uint8_t>>* out_gzip) noexcept {
-    std::unique_lock lk(mu_, std::try_to_lock);
-    if (!lk.owns_lock()) return nullptr;
-    auto it = index_.find(article_id);
-    if (it == index_.end()) return nullptr;
-    if (out_gzip) *out_gzip = it->second->gzip;
-    return it->second->frame;
+    auto e = cache_.try_get_nonblocking(article_id);
+    if (!e) return nullptr;
+    if (out_gzip) *out_gzip = std::move(e->gzip);
+    return std::move(e->frame);
 }
 
 void RelatedReadingLru::put(std::int32_t article_id, std::shared_ptr<const std::vector<std::uint8_t>> frame) {
@@ -772,19 +761,7 @@ void RelatedReadingLru::put_with_gzip(
     std::shared_ptr<const std::vector<std::uint8_t>> frame,
     std::shared_ptr<const std::vector<std::uint8_t>> gzip_frame) {
     if (!frame) return;
-    std::lock_guard lk(mu_);
-    if (auto it = index_.find(article_id); it != index_.end()) {
-        it->second->frame = std::move(frame);
-        it->second->gzip = std::move(gzip_frame);
-        lru_.splice(lru_.begin(), lru_, it->second);
-        return;
-    }
-    while (lru_.size() >= MaxEntries) {
-        index_.erase(lru_.back().id);
-        lru_.pop_back();
-    }
-    lru_.push_front(Entry{article_id, std::move(frame), std::move(gzip_frame)});
-    index_.emplace(article_id, lru_.begin());
+    cache_.put(article_id, Entry{std::move(frame), std::move(gzip_frame)});
 }
 
 std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::try_resolve_article_artifact_nonblocking(
@@ -969,14 +946,10 @@ Publications::SchemaTableFlags Publications::ensure_table_flags(pg::PgConnection
         "article_publication_media",
         "article_publication_cover",
     };
-    std::array<pg::PgParam, 1> p = {pg::PgParam::text_array(kProbeNames)};
-    (void)db.query_each(
-        "SELECT c.relname "
+    (void)db.query_each_args("SELECT c.relname "
         "FROM pg_catalog.pg_class c "
         "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])",
-        p,
-        [&f](const pg::PgRowView& rv) {
+        "WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])", [&f](const pg::PgRowView& rv) {
             auto name = rv.as_str_view(0);
             if (name == "taxonomy_epoch") f.taxonomy_epoch = true;
             else if (name == "site_config_override") f.site_config_override = true;
@@ -984,7 +957,8 @@ Publications::SchemaTableFlags Publications::ensure_table_flags(pg::PgConnection
             else if (name == "article_read_total") f.article_read_total = true;
             else if (name == "article_publication_media") f.article_publication_media = true;
             else if (name == "article_publication_cover") f.article_publication_cover = true;
-        });
+        },
+        kProbeNames);
     f.initialized = true;
     std::lock_guard lk(flags_mu_);
     table_flags_ = f;
@@ -1176,43 +1150,36 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                     snap->compliance.revision = crev;
                     if (!rv.is_null(1)) {
                         if (auto sj = json::parse(rv.as_str_view(1)); sj && sj->is_object()) {
-                            if (const auto* v = sj->find("title"); v && v->is_string() && !v->as_str().empty()) snap->seo.title = std::string(v->as_str());
-                            if (const auto* v = sj->find("description"); v && v->is_string()) snap->seo.description = std::string(v->as_str());
-                            if (const auto* v = sj->find("keywords"); v && v->is_string()) snap->seo.keywords = std::string(v->as_str());
-                            if (const auto* v = sj->find("author"); v && v->is_string()) snap->seo.author = std::string(v->as_str());
-                            if (const auto* v = sj->find("ogImage"); v && v->is_string()) snap->seo.og_image = std::string(v->as_str());
-                            if (const auto* v = sj->find("faviconSvgUrl"); v && v->is_string()) snap->seo.favicon_svg_url = std::string(v->as_str());
-                            if (const auto* v = sj->find("faviconIcoUrl"); v && v->is_string()) snap->seo.favicon_ico_url = std::string(v->as_str());
-                            if (const auto* v = sj->find("faviconPngUrl"); v && v->is_string()) snap->seo.favicon_png_url = std::string(v->as_str());
-                            if (const auto* v = sj->find("appleTouchIconUrl"); v && v->is_string()) snap->seo.apple_touch_icon_url = std::string(v->as_str());
-                            if (const auto* v = sj->find("manifestName"); v && v->is_string() && !v->as_str().empty()) snap->seo.manifest_name = std::string(v->as_str());
-                            if (const auto* v = sj->find("manifestShortName"); v && v->is_string() && !v->as_str().empty()) snap->seo.manifest_short_name = std::string(v->as_str());
-                            if (const auto* v = sj->find("pwaIcon192Url"); v && v->is_string()) snap->seo.pwa_icon_192_url = std::string(v->as_str());
-                            if (const auto* v = sj->find("pwaIcon512Url"); v && v->is_string()) snap->seo.pwa_icon_512_url = std::string(v->as_str());
-                            if (const auto* v = sj->find("pwaMaskableIconUrl"); v && v->is_string()) snap->seo.pwa_maskable_icon_url = std::string(v->as_str());
-                            if (const auto* v = sj->find("themeColor"); v && v->is_string() && !v->as_str().empty()) snap->seo.theme_color = std::string(v->as_str());
-                            if (const auto* v = sj->find("backgroundColor"); v && v->is_string() && !v->as_str().empty()) snap->seo.background_color = std::string(v->as_str());
-                            if (const auto* v = sj->find("siteLogoUrl"); v && v->is_string()) snap->seo.site_logo_url = std::string(v->as_str());
-                            if (const auto* v = sj->find("siteLogoDarkUrl"); v && v->is_string()) snap->seo.site_logo_dark_url = std::string(v->as_str());
-                            if (const auto* v = sj->find("siteWordmarkUrl"); v && v->is_string()) snap->seo.site_wordmark_url = std::string(v->as_str());
+                            auto& s = snap->seo;
+                            for (auto [k, dst, ne] : std::array<std::tuple<std::string_view, std::string*, bool>, 19>{{
+                                {"title", &s.title, true}, {"description", &s.description, false},
+                                {"keywords", &s.keywords, false}, {"author", &s.author, false},
+                                {"ogImage", &s.og_image, false}, {"faviconSvgUrl", &s.favicon_svg_url, false},
+                                {"faviconIcoUrl", &s.favicon_ico_url, false}, {"faviconPngUrl", &s.favicon_png_url, false},
+                                {"appleTouchIconUrl", &s.apple_touch_icon_url, false}, {"manifestName", &s.manifest_name, true},
+                                {"manifestShortName", &s.manifest_short_name, true}, {"pwaIcon192Url", &s.pwa_icon_192_url, false},
+                                {"pwaIcon512Url", &s.pwa_icon_512_url, false}, {"pwaMaskableIconUrl", &s.pwa_maskable_icon_url, false},
+                                {"themeColor", &s.theme_color, true}, {"backgroundColor", &s.background_color, true},
+                                {"siteLogoUrl", &s.site_logo_url, false}, {"siteLogoDarkUrl", &s.site_logo_dark_url, false},
+                                {"siteWordmarkUrl", &s.site_wordmark_url, false}}}) {
+                                sj->assign_if(k, *dst, ne);
+                            }
                         }
                     }
                     if (!rv.is_null(2)) {
                         if (auto cj = json::parse(rv.as_str_view(2)); cj && cj->is_object()) {
-                            if (const auto* v = cj->find("enabled"); v && v->is_bool()) snap->compliance.enabled = v->as_bool();
-                            if (const auto* v = cj->find("regionMode"); v && v->is_string() && !v->as_str().empty()) snap->compliance.region_mode = std::string(v->as_str());
-                            if (const auto* v = cj->find("copyrightStartYear"); v && v->is_number()) snap->compliance.copyright_start_year = static_cast<std::int32_t>(v->as_i64(2026));
-                            if (const auto* v = cj->find("copyrightOwner"); v && v->is_string()) snap->compliance.copyright_owner = std::string(v->as_str());
-                            if (const auto* v = cj->find("copyrightText"); v && v->is_string()) snap->compliance.copyright_text = std::string(v->as_str());
-                            if (const auto* v = cj->find("contentLicenseName"); v && v->is_string()) snap->compliance.content_license_name = std::string(v->as_str());
-                            if (const auto* v = cj->find("contentLicenseUrl"); v && v->is_string()) snap->compliance.content_license_url = std::string(v->as_str());
-                            if (const auto* v = cj->find("icpRecordNumber"); v && v->is_string()) snap->compliance.icp_record_number = std::string(v->as_str());
-                            if (const auto* v = cj->find("icpRecordUrl"); v && v->is_string()) snap->compliance.icp_record_url = std::string(v->as_str());
-                            if (const auto* v = cj->find("policeRecordNumber"); v && v->is_string()) snap->compliance.police_record_number = std::string(v->as_str());
-                            if (const auto* v = cj->find("policeRecordUrl"); v && v->is_string()) snap->compliance.police_record_url = std::string(v->as_str());
-                            if (const auto* v = cj->find("policeBadgeIconUrl"); v && v->is_string()) snap->compliance.police_badge_icon_url = std::string(v->as_str());
-                            if (const auto* v = cj->find("operatorName"); v && v->is_string()) snap->compliance.operator_name = std::string(v->as_str());
-                            if (const auto* v = cj->find("contactEmail"); v && v->is_string()) snap->compliance.contact_email = std::string(v->as_str());
+                            auto& c = snap->compliance;
+                            cj->assign_if("enabled", c.enabled);
+                            cj->assign_if("copyrightStartYear", c.copyright_start_year);
+                            for (auto [k, dst, ne] : std::array<std::tuple<std::string_view, std::string*, bool>, 12>{{
+                                {"regionMode", &c.region_mode, true}, {"copyrightOwner", &c.copyright_owner, false},
+                                {"copyrightText", &c.copyright_text, false}, {"contentLicenseName", &c.content_license_name, false},
+                                {"contentLicenseUrl", &c.content_license_url, false}, {"icpRecordNumber", &c.icp_record_number, false},
+                                {"icpRecordUrl", &c.icp_record_url, false}, {"policeRecordNumber", &c.police_record_number, false},
+                                {"policeRecordUrl", &c.police_record_url, false}, {"policeBadgeIconUrl", &c.police_badge_icon_url, false},
+                                {"operatorName", &c.operator_name, false}, {"contactEmail", &c.contact_email, false}}}) {
+                                cj->assign_if(k, *dst, ne);
+                            }
                         }
                     }
                 },
@@ -1589,7 +1556,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 "<header class=\"editorial-rule\"><h1>{}</h1></header>"
                 "<div class=\"blog-markdown\" data-site-page-body lang=\"zh-CN\">{}</div></article></main></div>",
                 slug, state_str, xml_escape(t), rendered_md);
-            return make_precompressed(str_to_bytes(render_v2_shell_html(
+            return make_precompressed(to_bytes(render_v2_shell_html(
                 snap->web_template_html, snap->appearance_active, {}, snap->seo, base, content, t, {},
                 english ? "en" : "zh-CN", false, !configured, pub_path)));
         };
@@ -1617,7 +1584,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 xml_escape(base), a.id, format_rfc2822(a.published_at_ms), xml_escape(a.summary.empty() ? a.title : a.summary));
         }
         rss += "</channel></rss>\n";
-        snap->preencoded_rss = make_precompressed(str_to_bytes(rss));
+        snap->preencoded_rss = make_precompressed(to_bytes(rss));
         snap->preencoded_rss_xml = snap->preencoded_rss.raw;
     }
 
@@ -1639,7 +1606,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 xml_escape(a.summary.empty() ? a.title : a.summary));
         }
         atom += "</feed>\n";
-        snap->preencoded_atom = make_precompressed(str_to_bytes(atom));
+        snap->preencoded_atom = make_precompressed(to_bytes(atom));
         snap->preencoded_atom_xml = snap->preencoded_atom.raw;
     }
 
@@ -1647,15 +1614,14 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         json::Array items;
         for (std::size_t i = 0; i < feed_limit; ++i) {
             const auto& a = snap->articles[i];
-            json::Object entry;
-            entry.emplace_back("id", std::to_string(a.id));
-            entry.emplace_back("url", std::format("{}/article/{}", base, a.id));
-            entry.emplace_back("title", a.title);
-            entry.emplace_back("summary", a.summary.empty() ? a.title : a.summary);
-            entry.emplace_back("content_text", a.summary.empty() ? a.title : a.summary);
-            entry.emplace_back("date_published", format_rfc3339(a.published_at_ms));
-            entry.emplace_back("date_modified", format_rfc3339(a.updated_at_ms));
-            items.emplace_back(std::move(entry));
+            items.emplace_back(json::obj(
+                "id", std::to_string(a.id),
+                "url", std::format("{}/article/{}", base, a.id),
+                "title", a.title,
+                "summary", a.summary.empty() ? a.title : a.summary,
+                "content_text", a.summary.empty() ? a.title : a.summary,
+                "date_published", format_rfc3339(a.published_at_ms),
+                "date_modified", format_rfc3339(a.updated_at_ms)));
         }
         json::Object feed;
         feed.emplace_back("version", std::format("{}://{}", "https", "jsonfeed.org/version/1.1"));
@@ -1664,7 +1630,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         feed.emplace_back("feed_url", base + "/feed/feed.json");
         feed.emplace_back("description", snap->seo.description);
         feed.emplace_back("items", std::move(items));
-        snap->preencoded_feed_json_blob = make_precompressed(str_to_bytes(json::stringify(json::Value(std::move(feed)))));
+        snap->preencoded_feed_json_blob = make_precompressed(to_bytes(json::stringify(json::Value(std::move(feed)))));
         snap->preencoded_feed_json = snap->preencoded_feed_json_blob.raw;
     }
 
@@ -1704,7 +1670,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 sm += "</url>";
             }
             sm += "</urlset>\n";
-            return make_precompressed(str_to_bytes(sm));
+            return make_precompressed(to_bytes(sm));
         };
 
         constexpr std::size_t kSitemapPageSize = 45000;
@@ -1719,12 +1685,12 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 idx_xml += std::format("<sitemap><loc>{}/sitemap/{}.xml</loc></sitemap>", esc_base, pno);
             }
             idx_xml += "</sitemapindex>\n";
-            snap->preencoded_sitemap = make_precompressed(str_to_bytes(idx_xml));
+            snap->preencoded_sitemap = make_precompressed(to_bytes(idx_xml));
             snap->preencoded_sitemap_xml = snap->preencoded_sitemap.raw;
         }
     }
 
-    snap->preencoded_robots_txt = str_to_bytes(std::format(
+    snap->preencoded_robots_txt = to_bytes(std::format(
         "User-agent: *\nAllow: /\nAllow: /feed/\nAllow: /sitemap.xml\nAllow: /robots.txt\n"
         "Disallow: /login\nDisallow: /register\nDisallow: /recover\nDisallow: /user\nDisallow: /admin\nDisallow: /api/\n"
         "Disallow: /search/index.bin\nDisallow: /search/patches/\nSitemap: {}/sitemap.xml\n", base));
@@ -1737,24 +1703,24 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         mf.emplace_back("display", "standalone");
         mf.emplace_back("theme_color", snap->seo.theme_color);
         mf.emplace_back("background_color", snap->seo.background_color);
-        snap->preencoded_manifest_json = str_to_bytes(json::stringify(json::Value(std::move(mf))));
+        snap->preencoded_manifest_json = to_bytes(json::stringify(json::Value(std::move(mf))));
     }
 
     {
-        auto zh_shell = make_precompressed(str_to_bytes(render_v2_shell_html(
+        auto zh_shell = make_precompressed(to_bytes(render_v2_shell_html(
             snap->web_template_html, snap->appearance_active, {}, snap->seo, base, {}, {}, {},
             "zh-CN", false, false, "/")));
         snap->preencoded_index_shell_html = std::move(zh_shell.raw);
         snap->preencoded_index_shell_gzip = std::move(zh_shell.gzip);
 
-        auto en_shell = make_precompressed(str_to_bytes(render_v2_shell_html(
+        auto en_shell = make_precompressed(to_bytes(render_v2_shell_html(
             snap->web_template_html, snap->appearance_active, {}, snap->seo, base, {}, {}, {},
             "en", false, false, "/")));
         snap->preencoded_index_shell_en_html = std::move(en_shell.raw);
         snap->preencoded_index_shell_en_gzip = std::move(en_shell.gzip);
 
         std::string_view pub_org = caps_.public_origin.has_value() ? std::string_view(*caps_.public_origin) : std::string_view(base);
-        auto adm_shell = make_precompressed(str_to_bytes(render_v2_shell_html(
+        auto adm_shell = make_precompressed(to_bytes(render_v2_shell_html(
             snap->web_template_html, false, pub_org, snap->seo, base, {}, {}, {},
             {}, true, true, {})));
         snap->preencoded_admin_shell_html = std::move(adm_shell.raw);
@@ -1860,84 +1826,31 @@ void InboxStreamHub::notify_admins(std::span<const std::uint8_t> wake_frame) {
 // SessionProjection (16-Shard Bounded LRU + Negative Cache + Explicit Revocation)
 // =============================================================================
 SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::uint8_t, 32>& digest, bool is_admin) const {
-    Key k{digest, is_admin};
-    auto& sh = shards_[KeyHash{}(k) & (NumShards - 1)];
     const std::int64_t now_ms = unix_ms_now();
-    std::lock_guard lk(sh.mu);
-    auto it = sh.index.find(k);
-    if (it == sh.index.end()) return LookupResult{false, std::nullopt};
-    if (now_ms >= it->second->cache_until_ms ||
-        (it->second->actor.has_value() && now_ms >= it->second->actor->expires_at_ms)) {
-        sh.lru.erase(it->second);
-        sh.index.erase(it);
-        return LookupResult{false, std::nullopt};
-    }
-    sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
-    return LookupResult{true, it->second->actor};
+    auto hit = cache_.get_if(Key{digest, is_admin}, [now_ms](const Entry& e) noexcept {
+        return now_ms < e.cache_until_ms && (!e.actor.has_value() || now_ms < e.actor->expires_at_ms);
+    });
+    return hit ? LookupResult{true, std::move(hit->actor)} : LookupResult{false, std::nullopt};
 }
 
 void SessionProjection::store_positive(const std::array<std::uint8_t, 32>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms) {
-    Key k{digest, actor.is_admin};
-    auto& sh = shards_[KeyHash{}(k) & (NumShards - 1)];
     const std::int64_t until = std::min(actor.expires_at_ms, unix_ms_now() + ttl_ms);
-    std::lock_guard lk(sh.mu);
-    if (auto it = sh.index.find(k); it != sh.index.end()) {
-        it->second->actor = actor;
-        it->second->cache_until_ms = until;
-        sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
-        return;
-    }
-    while (sh.lru.size() >= MaxEntriesPerShard) {
-        sh.index.erase(sh.lru.back().key);
-        sh.lru.pop_back();
-    }
-    sh.lru.push_front(Entry{k, actor, until});
-    sh.index.emplace(k, sh.lru.begin());
+    cache_.put(Key{digest, actor.is_admin}, Entry{actor, until});
 }
 
 void SessionProjection::store_negative(const std::array<std::uint8_t, 32>& digest, bool is_admin, std::int64_t ttl_ms) {
-    Key k{digest, is_admin};
-    auto& sh = shards_[KeyHash{}(k) & (NumShards - 1)];
-    const std::int64_t until = unix_ms_now() + ttl_ms;
-    std::lock_guard lk(sh.mu);
-    if (auto it = sh.index.find(k); it != sh.index.end()) {
-        it->second->actor.reset();
-        it->second->cache_until_ms = until;
-        sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
-        return;
-    }
-    while (sh.lru.size() >= MaxEntriesPerShard) {
-        sh.index.erase(sh.lru.back().key);
-        sh.lru.pop_back();
-    }
-    sh.lru.push_front(Entry{k, std::nullopt, until});
-    sh.index.emplace(k, sh.lru.begin());
+    cache_.put(Key{digest, is_admin}, Entry{std::nullopt, unix_ms_now() + ttl_ms});
 }
 
 void SessionProjection::invalidate_digest(const std::array<std::uint8_t, 32>& digest) {
-    for (bool adm : {false, true}) {
-        Key k{digest, adm};
-        auto& sh = shards_[KeyHash{}(k) & (NumShards - 1)];
-        std::lock_guard lk(sh.mu);
-        if (auto it = sh.index.find(k); it != sh.index.end()) {
-            sh.lru.erase(it->second);
-            sh.index.erase(it);
-        }
-    }
+    cache_.erase(Key{digest, false});
+    cache_.erase(Key{digest, true});
 }
 
 void SessionProjection::invalidate_actor(const Uuid& actor_uuid, bool is_admin) {
-    for (auto& sh : shards_) {
-        std::lock_guard lk(sh.mu);
-        for (auto it = sh.lru.begin(); it != sh.lru.end();) {
-            if (it->key.is_admin == is_admin && it->actor.has_value() && it->actor->uuid == actor_uuid) {
-                sh.index.erase(it->key);
-                it = sh.lru.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
+    cache_.erase_if([&](const Key& k, const Entry& e) noexcept {
+        return k.is_admin == is_admin && e.actor.has_value() && e.actor->uuid == actor_uuid;
+    });
 }
 
 // =============================================================================
@@ -1977,16 +1890,10 @@ std::size_t SiteTrafficAggregator::flush_to_db(pg::PgConnection& db) {
         counts.push_back(v);
     }
     if (days.empty()) return 0;
-    std::array<pg::PgParam, 3> p = {
-        pg::PgParam::date_array(days),
-        pg::PgParam::text_array(regions),
-        pg::PgParam::i64_array(counts),
-    };
-    db.execute(
-        "INSERT INTO public.site_traffic_daily (day, region, views) "
+    db.execute_args("INSERT INTO public.site_traffic_daily (day, region, views) "
         "SELECT d, r, v FROM unnest($1::date[], $2::text[], $3::bigint[]) AS t(d, r, v) "
         "ON CONFLICT (day, region) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
-        p);
+        pg::PgDateArray{days}, regions, counts);
     return days.size();
 }
 
@@ -1994,25 +1901,17 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     pg::PgConnection& db,
     const http::Request& req) const {
     auto tok = req.cookie(SiteCapabilities::reader_cookie_name());
-    if (!tok || tok->empty() || tok->size() > 256) return std::nullopt;
-
-    std::array<std::uint8_t, 32> digest{};
-    if (auto hex_bytes = from_hex(*tok, true); hex_bytes && hex_bytes->size() == 32) {
-        digest = crypto::Sha256::hash(*hex_bytes);
-    } else if (auto b64_bytes = base64url_decode(*tok); b64_bytes && b64_bytes->size() == 32) {
-        digest = crypto::Sha256::hash(*b64_bytes);
-    } else {
-        digest = crypto::Sha256::hash(*tok);
-    }
+    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    if (!dig_opt) return std::nullopt;
+    const auto digest = *dig_opt;
 
     if (session_cache) {
         auto cached = session_cache->lookup(digest, false);
         if (cached.hit) return cached.actor;
     }
 
-    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(digest)};
     std::optional<AuthenticatedActor> found;
-    (void)db.query_each(
+    (void)db.query_each_args(
         "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at, "
         "       sr.family_id, sr.idle_expires_at "
         "FROM public.user_session s "
@@ -2021,7 +1920,6 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
         "LEFT JOIN public.site_session_refresh sr ON sr.access_digest = s.digest AND sr.idle_expires_at > pg_catalog.clock_timestamp() "
         "WHERE s.digest = $1 AND u.enabled AND s.generation = u.generation "
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
-        p,
         [&](const pg::PgRowView& rv) {
             if (found.has_value() || rv.size() < 8) return;
             AuthenticatedActor actor;
@@ -2039,7 +1937,8 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
             actor.token_sha256 = digest;
             actor.session_id_hex = to_lower_hex(digest);
             found.emplace(std::move(actor));
-        });
+        },
+        digest);
     if (!found.has_value()) {
         if (session_cache) session_cache->store_negative(digest, false, 2000);
         return std::nullopt;
@@ -2092,8 +1991,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
     if (!capabilities.admin_rp_id || !capabilities.admin_origin) {
         throw BusinessError(Rejection::NotFound, "Administrator Passkey verification is not configured.");
     }
-    std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
-    auto crow = db.scalar("SELECT credential_id FROM public.admin_passkey_credential WHERE principal_id = $1", p);
+    auto crow = db.scalar_args("SELECT credential_id FROM public.admin_passkey_credential WHERE principal_id = $1", admin.uuid);
     if (!crow || crow->is_null) {
         throw BusinessError(Rejection::Unauthorized, "Administrator Passkey credential is required for step-up.");
     }
@@ -2103,10 +2001,9 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
     std::string state_tok = base64url_encode(tok_raw);
     auto tok_dig = crypto::Sha256::hash(tok_raw);
 
-    json::Object opts;
-    opts.emplace_back("challenge", base64url_encode(challenge));
-    opts.emplace_back("rpId", *capabilities.admin_rp_id);
-    std::string opts_json = json::stringify(json::Value(std::move(opts)));
+    std::string opts_json = json::stringify(json::obj(
+        "challenge", base64url_encode(challenge),
+        "rpId", *capabilities.admin_rp_id));
 
     std::string sql = std::format(
         "INSERT INTO {} (digest, principal_id, session_digest, generation, action, body_digest, options, expires_at, kind) "
@@ -2115,16 +2012,8 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
         "digest = EXCLUDED.digest, action = EXCLUDED.action, body_digest = EXCLUDED.body_digest, "
         "options = EXCLUDED.options, expires_at = EXCLUDED.expires_at",
         admin_step_up_table(action));
-    std::array<pg::PgParam, 7> ins = {
-        pg::PgParam::bytea(tok_dig),
-        pg::PgParam::uuid(admin.uuid),
-        pg::PgParam::bytea(admin.token_sha256),
-        pg::PgParam::i64(admin.generation),
-        pg::PgParam::i32(static_cast<std::int32_t>(action)),
-        pg::PgParam::bytea(body_digest),
-        pg::PgParam::text(opts_json),
-    };
-    db.execute(sql, ins);
+    db.execute_args(sql,
+        tok_dig, admin.uuid, admin.token_sha256, admin.generation, static_cast<std::int32_t>(action), body_digest, opts_json);
 
     std::array<std::vector<std::uint8_t>, 1> allowed = {std::move(cred_id)};
     return contracts::encode_passkey_login_begin_frame(state_tok, 60000, *capabilities.admin_rp_id, challenge, allowed);
@@ -2152,14 +2041,8 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
         "AND generation = $4 AND kind = 1 AND action = $5 AND expires_at > pg_catalog.clock_timestamp() "
         "RETURNING options, body_digest",
         admin_step_up_table(action));
-    std::array<pg::PgParam, 5> dp = {
-        pg::PgParam::bytea(state_dig),
-        pg::PgParam::uuid(admin.uuid),
-        pg::PgParam::bytea(admin.token_sha256),
-        pg::PgParam::i64(admin.generation),
-        pg::PgParam::i32(static_cast<std::int32_t>(action)),
-    };
-    auto ch_rows = db.query(del_sql, dp);
+    auto ch_rows = db.query_args(del_sql,
+        state_dig, admin.uuid, admin.token_sha256, admin.generation, static_cast<std::int32_t>(action));
     if (ch_rows.empty()) {
         throw BusinessError(Rejection::Unauthorized, "Administrator step-up challenge expired or mismatched.");
     }
@@ -2171,11 +2054,9 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
         throw BusinessError(Rejection::Unauthorized, "Corrupt administrator step-up challenge.");
     }
 
-    std::array<pg::PgParam, 2> cp = {pg::PgParam::bytea(assertion.raw_id), pg::PgParam::uuid(admin.uuid)};
-    auto cred_rows = db.query(
-        "SELECT public_key, sign_count FROM public.admin_passkey_credential "
+    auto cred_rows = db.query_args("SELECT public_key, sign_count FROM public.admin_passkey_credential "
         "WHERE credential_id = $1 AND principal_id = $2 FOR UPDATE",
-        cp);
+        assertion.raw_id, admin.uuid);
     if (cred_rows.empty()) {
         throw BusinessError(Rejection::Unauthorized, "Administrator Passkey credential mismatch.");
     }
@@ -2192,12 +2073,8 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     if (!ver) {
         throw BusinessError(Rejection::Unauthorized, "Administrator Passkey step-up assertion failed.");
     }
-    std::array<pg::PgParam, 3> up = {
-        pg::PgParam::i64(ver->sign_count),
-        pg::PgParam::boolean(ver->backup_state),
-        pg::PgParam::bytea(assertion.raw_id),
-    };
-    db.execute("UPDATE public.admin_passkey_credential SET sign_count = $1, backed_up = $2 WHERE credential_id = $3", up);
+    db.execute_args("UPDATE public.admin_passkey_credential SET sign_count = $1, backed_up = $2 WHERE credential_id = $3",
+        static_cast<std::int64_t>(ver->sign_count), ver->backup_state, assertion.raw_id);
 
     auto proof_raw = crypto::random_bytes(32);
     std::string proof_tok = base64url_encode(proof_raw);
@@ -2209,15 +2086,8 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
         "digest = EXCLUDED.digest, action = EXCLUDED.action, body_digest = EXCLUDED.body_digest, "
         "options = NULL, expires_at = EXCLUDED.expires_at",
         admin_step_up_table(action));
-    std::array<pg::PgParam, 6> ip = {
-        pg::PgParam::bytea(proof_dig),
-        pg::PgParam::uuid(admin.uuid),
-        pg::PgParam::bytea(admin.token_sha256),
-        pg::PgParam::i64(admin.generation),
-        pg::PgParam::i32(static_cast<std::int32_t>(action)),
-        pg::PgParam::bytea(body_digest),
-    };
-    db.execute(ins_sql, ip);
+    db.execute_args(ins_sql,
+        proof_dig, admin.uuid, admin.token_sha256, admin.generation, static_cast<std::int32_t>(action), body_digest);
     return contracts::encode_mfa_challenge_result_frame(true, "admin-sensitive", proof_tok);
 }
 
@@ -2236,15 +2106,8 @@ bool ServerRuntimeContext::consume_admin_step_up_proof(
         "AND generation = $4 AND kind = 2 AND action = $5 AND body_digest = $6 "
         "AND expires_at > pg_catalog.clock_timestamp()",
         admin_step_up_table(action));
-    std::array<pg::PgParam, 6> p = {
-        pg::PgParam::bytea(proof_dig),
-        pg::PgParam::uuid(admin.uuid),
-        pg::PgParam::bytea(admin.token_sha256),
-        pg::PgParam::i64(admin.generation),
-        pg::PgParam::i32(static_cast<std::int32_t>(action)),
-        pg::PgParam::bytea(body_digest),
-    };
-    return db.execute(sql, p) == 1;
+    return db.execute_args(sql,
+        proof_dig, admin.uuid, admin.token_sha256, admin.generation, static_cast<std::int32_t>(action), body_digest) == 1;
 }
 
 AuthenticatedActor ServerRuntimeContext::require_admin(
@@ -2257,27 +2120,17 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
 
     std::string cookie_name = capabilities.author_cookie_name();
     auto tok = req.cookie(cookie_name);
-    if (!tok || tok->empty() || tok->size() > 256) {
+    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    if (!dig_opt) {
         throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
     }
-
-    std::array<std::uint8_t, 32> digest{};
-    if (auto hex_bytes = from_hex(*tok, true); hex_bytes && hex_bytes->size() == 32) {
-        digest = crypto::Sha256::hash(*hex_bytes);
-    } else if (auto b64_bytes = base64url_decode(*tok); b64_bytes && b64_bytes->size() == 32) {
-        digest = crypto::Sha256::hash(*b64_bytes);
-    } else {
-        digest = crypto::Sha256::hash(*tok);
-    }
+    const auto digest = *dig_opt;
 
     const std::string expected_perm = admin_permission_binding(digest);
     // In V2, X-Fsus-Admin-Permission-Session is a server-to-client response header asserted by the client.
     // Validate fail-closed if a client explicitly sends it, without blocking V2 frontend requests that omit it.
     if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
-        if (perm->size() != expected_perm.size() ||
-            !crypto::fixed_time_equals(
-                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(perm->data()), perm->size()),
-                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(expected_perm.data()), expected_perm.size()))) {
+        if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
             throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
         }
     }
@@ -2294,15 +2147,13 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
         }
     }
 
-    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(digest)};
     std::optional<AuthenticatedActor> found;
-    (void)db.query_each(
+    (void)db.query_each_args(
         "SELECT ap.id, ap.handle, ap.generation, s.expires_at "
         "FROM public.admin_session s "
         "JOIN public.admin_principal ap ON ap.id = s.principal_id "
         "WHERE s.digest = $1 AND ap.enabled AND s.generation = ap.generation "
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
-        p,
         [&](const pg::PgRowView& rv) {
             if (found.has_value() || rv.size() < 4) return;
             AuthenticatedActor actor;
@@ -2316,7 +2167,8 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
             actor.session_id_hex = to_lower_hex(digest);
             actor.permission_session = expected_perm;
             found.emplace(std::move(actor));
-        });
+        },
+        digest);
     if (!found.has_value()) {
         if (session_cache) session_cache->store_negative(digest, true, 2000);
         throw BusinessError(Rejection::Unauthorized, "Administrator session invalid or expired.");
@@ -2406,11 +2258,10 @@ void ServerRuntimeContext::verify_and_consume_scoped_pow(
     }
 
     auto replay_digest = crypto::Sha256::hash(std::format("{}|{}", scope_key, proof.salt));
-    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(replay_digest)};
-    if (db.execute(
+    if (db.execute_args(
             "INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
             "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING",
-            p) == 0) {
+            replay_digest) == 0) {
         throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
     }
 }

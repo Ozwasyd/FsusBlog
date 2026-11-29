@@ -543,85 +543,25 @@ PgParam PgParam::timestamptz_ms(std::int64_t unix_ms) noexcept {
     write_i64_be(p.inline_buf.data(), pg_us);
     return p;
 }
-PgParam PgParam::i32_array(std::span<const std::int32_t> vals) {
+namespace {
+
+template <std::uint32_t ArrOid, std::uint32_t ElemOid, typename T, typename ElemSizeFn, typename WriteElemFn>
+[[nodiscard]] PgParam encode_pg_binary_array(
+    std::span<const T> vals,
+    ElemSizeFn&& elem_size_fn,
+    WriteElemFn&& write_elem_fn) {
     PgParam p;
     if (vals.empty()) {
-        write_pg_binary_empty_array(p, oid::Int4Array, oid::Int4);
+        write_pg_binary_empty_array(p, ArrOid, ElemOid);
         return p;
     }
-    p.type_oid = oid::Int4Array;
-    p.is_null = false;
-    p.is_binary = true;
-    const std::size_t total = 20 + vals.size() * 8;
-    std::uint8_t* dst = nullptr;
-    if (total <= InlineCap) {
-        p.use_heap = false;
-        p.inline_len = static_cast<std::uint8_t>(total);
-        dst = p.inline_buf.data();
-    } else {
-        p.use_heap = true;
-        p.raw.resize(total);
-        dst = p.raw.data();
-    }
-    write_i32_be(dst + 0, 1);
-    write_i32_be(dst + 4, 0);
-    write_u32_be(dst + 8, oid::Int4);
-    write_i32_be(dst + 12, static_cast<std::int32_t>(vals.size()));
-    write_i32_be(dst + 16, 1);
-    std::size_t off = 20;
-    for (std::int32_t v : vals) {
-        write_i32_be(dst + off, 4);
-        write_i32_be(dst + off + 4, v);
-        off += 8;
-    }
-    return p;
-}
-PgParam PgParam::i64_array(std::span<const std::int64_t> vals) {
-    PgParam p;
-    if (vals.empty()) {
-        write_pg_binary_empty_array(p, oid::Int8Array, oid::Int8);
-        return p;
-    }
-    p.type_oid = oid::Int8Array;
-    p.is_null = false;
-    p.is_binary = true;
-    const std::size_t total = 20 + vals.size() * 12;
-    std::uint8_t* dst = nullptr;
-    if (total <= InlineCap) {
-        p.use_heap = false;
-        p.inline_len = static_cast<std::uint8_t>(total);
-        dst = p.inline_buf.data();
-    } else {
-        p.use_heap = true;
-        p.raw.resize(total);
-        dst = p.raw.data();
-    }
-    write_i32_be(dst + 0, 1);
-    write_i32_be(dst + 4, 0);
-    write_u32_be(dst + 8, oid::Int8);
-    write_i32_be(dst + 12, static_cast<std::int32_t>(vals.size()));
-    write_i32_be(dst + 16, 1);
-    std::size_t off = 20;
-    for (std::int64_t v : vals) {
-        write_i32_be(dst + off, 8);
-        write_i64_be(dst + off + 4, v);
-        off += 12;
-    }
-    return p;
-}
-PgParam PgParam::text_array(std::span<const std::string> vals) {
-    PgParam p;
-    if (vals.empty()) {
-        write_pg_binary_empty_array(p, oid::TextArray, oid::Text);
-        return p;
-    }
-    p.type_oid = oid::TextArray;
+    p.type_oid = ArrOid;
     p.is_null = false;
     p.is_binary = true;
     std::size_t total = 20;
-    for (const auto& s : vals) total += 4 + s.size();
+    for (const auto& v : vals) total += 4 + elem_size_fn(v);
     std::uint8_t* dst = nullptr;
-    if (total <= InlineCap) {
+    if (total <= PgParam::InlineCap) {
         p.use_heap = false;
         p.inline_len = static_cast<std::uint8_t>(total);
         dst = p.inline_buf.data();
@@ -632,19 +572,187 @@ PgParam PgParam::text_array(std::span<const std::string> vals) {
     }
     write_i32_be(dst + 0, 1);
     write_i32_be(dst + 4, 0);
-    write_u32_be(dst + 8, oid::Text);
+    write_u32_be(dst + 8, ElemOid);
     write_i32_be(dst + 12, static_cast<std::int32_t>(vals.size()));
     write_i32_be(dst + 16, 1);
     std::size_t off = 20;
-    for (const auto& s : vals) {
-        write_i32_be(dst + off, static_cast<std::int32_t>(s.size()));
+    for (const auto& v : vals) {
+        const std::size_t esz = elem_size_fn(v);
+        write_i32_be(dst + off, static_cast<std::int32_t>(esz));
         off += 4;
-        if (!s.empty()) {
-            std::memcpy(dst + off, s.data(), s.size());
-            off += s.size();
+        if (esz > 0) {
+            write_elem_fn(dst + off, v);
+            off += esz;
         }
     }
     return p;
+}
+
+struct CellRef {
+    std::span<const std::uint8_t> bytes{};
+    std::uint32_t type_oid = 0;
+    bool is_null = true;
+    bool is_binary = false;
+
+    [[nodiscard]] std::string_view str_view() const noexcept {
+        if (is_null || bytes.empty()) return {};
+        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    }
+    [[nodiscard]] bool as_bool(bool def = false) const noexcept {
+        if (is_null || bytes.empty()) return def;
+        if (is_binary) return bytes[0] != 0;
+        char c = static_cast<char>(bytes[0]);
+        return c == 't' || c == 'T' || c == '1' || c == 'y' || c == 'Y';
+    }
+    template <std::signed_integral T>
+    [[nodiscard]] T as_signed(T def = 0) const noexcept {
+        if (is_null || bytes.empty()) return def;
+        if (is_binary) {
+            if constexpr (sizeof(T) >= 8) {
+                if (bytes.size() == 8) return static_cast<T>(read_i64_be(bytes.data()));
+            }
+            if constexpr (sizeof(T) >= 4) {
+                if (bytes.size() == 4) return static_cast<T>(read_i32_be(bytes.data()));
+            }
+            if (bytes.size() == 2) return static_cast<T>(read_i16_be(bytes.data()));
+        }
+        auto sv = str_view();
+        T v = def;
+        std::from_chars(sv.data(), sv.data() + sv.size(), v);
+        return v;
+    }
+    [[nodiscard]] double as_f64(double def = 0.0) const {
+        if (is_null || bytes.empty()) return def;
+        if (is_binary) {
+            if (bytes.size() == 8) return std::bit_cast<double>(read_u64_be(bytes.data()));
+            if (bytes.size() == 4) return static_cast<double>(std::bit_cast<float>(read_u32_be(bytes.data())));
+        }
+        std::string s(str_view());
+        char* endp = nullptr;
+        double v = std::strtod(s.c_str(), &endp);
+        return (endp == s.c_str()) ? def : v;
+    }
+    [[nodiscard]] Uuid as_uuid() const noexcept {
+        if (is_null) return Uuid{};
+        if (is_binary && bytes.size() == 16) {
+            Uuid u{};
+            std::memcpy(u.bytes.data(), bytes.data(), 16);
+            return u;
+        }
+        if (auto u = Uuid::parse(str_view())) return *u;
+        return Uuid{};
+    }
+    [[nodiscard]] std::int64_t as_unix_ms() const {
+        if (is_null || bytes.empty()) return 0;
+        if (is_binary && bytes.size() == 8) {
+            return kPgEpochUnixMs + (read_i64_be(bytes.data()) / 1000LL);
+        }
+        return parse_pg_timestamp_text_ms(str_view());
+    }
+    [[nodiscard]] std::vector<std::uint8_t> as_bytes() const {
+        if (is_null) return {};
+        if (is_binary) return {bytes.begin(), bytes.end()};
+        return decode_pg_bytea_text(str_view());
+    }
+    template <std::signed_integral T>
+    [[nodiscard]] std::vector<T> as_int_array() const {
+        std::vector<T> out;
+        if (is_null || bytes.empty()) return out;
+        if (is_binary) {
+            std::size_t count = 0, off = 0;
+            if (!parse_binary_array_header(bytes, count, off)) return out;
+            out.reserve(count);
+            for (std::size_t i = 0; i < count && off + 4 <= bytes.size(); ++i) {
+                std::int32_t elen = read_i32_be(bytes.data() + off);
+                off += 4;
+                if (elen < 0) continue;
+                if (off + static_cast<std::size_t>(elen) > bytes.size()) break;
+                if constexpr (sizeof(T) >= 8) {
+                    if (elen == 8) out.push_back(static_cast<T>(read_i64_be(bytes.data() + off)));
+                    else if (elen == 4) out.push_back(static_cast<T>(read_i32_be(bytes.data() + off)));
+                } else {
+                    if (elen == 4) out.push_back(static_cast<T>(read_i32_be(bytes.data() + off)));
+                }
+                off += static_cast<std::size_t>(elen);
+            }
+            return out;
+        }
+        for (const auto& el : parse_pg_text_array_elements(str_view())) {
+            T v = 0;
+            std::from_chars(el.data(), el.data() + el.size(), v);
+            out.push_back(v);
+        }
+        return out;
+    }
+    [[nodiscard]] std::vector<std::string> as_text_array() const {
+        if (is_null || bytes.empty()) return {};
+        if (is_binary) {
+            std::vector<std::string> out;
+            std::size_t count = 0, off = 0;
+            if (!parse_binary_array_header(bytes, count, off)) return out;
+            out.reserve(count);
+            for (std::size_t i = 0; i < count && off + 4 <= bytes.size(); ++i) {
+                std::int32_t elen = read_i32_be(bytes.data() + off);
+                off += 4;
+                if (elen < 0) continue;
+                if (off + static_cast<std::size_t>(elen) > bytes.size()) break;
+                out.emplace_back(reinterpret_cast<const char*>(bytes.data() + off), static_cast<std::size_t>(elen));
+                off += static_cast<std::size_t>(elen);
+            }
+            return out;
+        }
+        return parse_pg_text_array_elements(str_view());
+    }
+    [[nodiscard]] std::string as_str(bool format_arrays = true) const {
+        if (is_null) return {};
+        if (is_binary) {
+            if (type_oid == oid::Bool && bytes.size() == 1) return bytes[0] ? "t" : "f";
+            if (type_oid == oid::Int2 && bytes.size() == 2) return std::to_string(read_i16_be(bytes.data()));
+            if (type_oid == oid::Int4 && bytes.size() == 4) return std::to_string(read_i32_be(bytes.data()));
+            if (type_oid == oid::Int8 && bytes.size() == 8) return std::to_string(read_i64_be(bytes.data()));
+            if (type_oid == oid::Oid && bytes.size() == 4) return std::to_string(read_u32_be(bytes.data()));
+            if (type_oid == oid::Uuid && bytes.size() == 16) return as_uuid().to_string();
+            if ((type_oid == oid::Timestamptz || type_oid == oid::Timestamp) && bytes.size() == 8) {
+                return format_iso8601_utc(as_unix_ms());
+            }
+            if (type_oid == oid::Bytea) return "\\x" + to_lower_hex(bytes);
+            if (format_arrays && (type_oid == oid::Int4Array || type_oid == oid::Int8Array)) {
+                auto fmt_arr = [](const auto& arr) {
+                    std::string s = "{";
+                    for (std::size_t i = 0; i < arr.size(); ++i) {
+                        if (i > 0) s.push_back(',');
+                        s += std::to_string(arr[i]);
+                    }
+                    s.push_back('}');
+                    return s;
+                };
+                return type_oid == oid::Int4Array ? fmt_arr(as_int_array<std::int32_t>()) : fmt_arr(as_int_array<std::int64_t>());
+            }
+        }
+        return std::string(str_view());
+    }
+};
+
+inline CellRef ref_of(const PgCell& c) noexcept { return {c.raw_span(), c.type_oid, c.is_null, c.is_binary}; }
+inline CellRef ref_of(const PgRowView::CellSlice* cells, std::size_t count, std::size_t idx) noexcept {
+    if (idx >= count || cells[idx].is_null) return {};
+    return {{cells[idx].ptr, cells[idx].len}, cells[idx].type_oid, false, cells[idx].is_binary};
+}
+
+} // namespace
+
+PgParam PgParam::i32_array(std::span<const std::int32_t> vals) {
+    return encode_pg_binary_array<oid::Int4Array, oid::Int4>(
+        vals, [](std::int32_t) { return 4uz; }, [](std::uint8_t* dst, std::int32_t v) { write_i32_be(dst, v); });
+}
+PgParam PgParam::i64_array(std::span<const std::int64_t> vals) {
+    return encode_pg_binary_array<oid::Int8Array, oid::Int8>(
+        vals, [](std::int64_t) { return 8uz; }, [](std::uint8_t* dst, std::int64_t v) { write_i64_be(dst, v); });
+}
+PgParam PgParam::text_array(std::span<const std::string> vals) {
+    return encode_pg_binary_array<oid::TextArray, oid::Text>(
+        vals, [](const std::string& s) { return s.size(); },
+        [](std::uint8_t* dst, const std::string& s) { std::memcpy(dst, s.data(), s.size()); });
 }
 PgParam PgParam::date_array(std::span<const std::string> iso_dates) {
     std::string s = "{";
@@ -660,356 +768,39 @@ PgParam PgParam::date_array(std::span<const std::string> iso_dates) {
     return p;
 }
 PgParam PgParam::uuid_array(std::span<const Uuid> vals) {
-    PgParam p;
-    if (vals.empty()) {
-        write_pg_binary_empty_array(p, oid::UuidArray, oid::Uuid);
-        return p;
-    }
-    p.type_oid = oid::UuidArray;
-    p.is_null = false;
-    p.is_binary = true;
-    const std::size_t total = 20 + vals.size() * 20;
-    p.use_heap = true;
-    p.raw.resize(total);
-    std::uint8_t* dst = p.raw.data();
-    write_i32_be(dst + 0, 1);
-    write_i32_be(dst + 4, 0);
-    write_u32_be(dst + 8, oid::Uuid);
-    write_i32_be(dst + 12, static_cast<std::int32_t>(vals.size()));
-    write_i32_be(dst + 16, 1);
-    std::size_t off = 20;
-    for (const auto& u : vals) {
-        write_i32_be(dst + off, 16);
-        std::memcpy(dst + off + 4, u.bytes.data(), 16);
-        off += 20;
-    }
-    return p;
+    return encode_pg_binary_array<oid::UuidArray, oid::Uuid>(
+        vals, [](const Uuid&) { return 16uz; },
+        [](std::uint8_t* dst, const Uuid& u) { std::memcpy(dst, u.bytes.data(), 16); });
 }
 
-bool PgCell::as_bool(bool def) const {
-    auto b = raw_span();
-    if (is_null || b.empty()) return def;
-    if (is_binary) return b[0] != 0;
-    char c = static_cast<char>(b[0]);
-    return c == 't' || c == 'T' || c == '1' || c == 'y' || c == 'Y';
-}
-
-std::int16_t PgCell::as_i16(std::int16_t def) const {
-    auto b = raw_span();
-    if (is_null || b.empty()) return def;
-    if (is_binary && b.size() == 2) return read_i16_be(b.data());
-    auto sv = as_str_view();
-    std::int16_t v = def;
-    std::from_chars(sv.data(), sv.data() + sv.size(), v);
-    return v;
-}
-
-std::int32_t PgCell::as_i32(std::int32_t def) const {
-    auto b = raw_span();
-    if (is_null || b.empty()) return def;
-    if (is_binary) {
-        if (b.size() == 4) return read_i32_be(b.data());
-        if (b.size() == 2) return read_i16_be(b.data());
-    }
-    auto sv = as_str_view();
-    std::int32_t v = def;
-    std::from_chars(sv.data(), sv.data() + sv.size(), v);
-    return v;
-}
-
-std::int64_t PgCell::as_i64(std::int64_t def) const {
-    auto b = raw_span();
-    if (is_null || b.empty()) return def;
-    if (is_binary) {
-        if (b.size() == 8) return read_i64_be(b.data());
-        if (b.size() == 4) return read_i32_be(b.data());
-        if (b.size() == 2) return read_i16_be(b.data());
-    }
-    auto sv = as_str_view();
-    std::int64_t v = def;
-    std::from_chars(sv.data(), sv.data() + sv.size(), v);
-    return v;
-}
-
-double PgCell::as_f64(double def) const {
-    auto b = raw_span();
-    if (is_null || b.empty()) return def;
-    if (is_binary) {
-        if (b.size() == 8) return std::bit_cast<double>(read_u64_be(b.data()));
-        if (b.size() == 4) return static_cast<double>(std::bit_cast<float>(read_u32_be(b.data())));
-    }
-    std::string s = as_str();
-    char* endp = nullptr;
-    double v = std::strtod(s.c_str(), &endp);
-    return (endp == s.c_str()) ? def : v;
-}
-
-std::string PgCell::as_str() const {
-    if (is_null) return {};
-    if (is_binary) {
-        auto b = raw_span();
-        if (type_oid == oid::Bool && b.size() == 1) return b[0] ? "t" : "f";
-        if (type_oid == oid::Int2 && b.size() == 2) return std::to_string(read_i16_be(b.data()));
-        if (type_oid == oid::Int4 && b.size() == 4) return std::to_string(read_i32_be(b.data()));
-        if (type_oid == oid::Int8 && b.size() == 8) return std::to_string(read_i64_be(b.data()));
-        if (type_oid == oid::Oid && b.size() == 4) return std::to_string(read_u32_be(b.data()));
-        if (type_oid == oid::Uuid && b.size() == 16) return as_uuid().to_string();
-        if ((type_oid == oid::Timestamptz || type_oid == oid::Timestamp) && b.size() == 8) {
-            return format_iso8601_utc(as_unix_ms());
-        }
-        if (type_oid == oid::Bytea) return "\\x" + to_lower_hex(b);
-        if (type_oid == oid::Int4Array) {
-            auto arr = as_i32_array();
-            std::string s = "{";
-            for (std::size_t i = 0; i < arr.size(); ++i) {
-                if (i > 0) s.push_back(',');
-                s += std::to_string(arr[i]);
-            }
-            s.push_back('}');
-            return s;
-        }
-        if (type_oid == oid::Int8Array) {
-            auto arr = as_i64_array();
-            std::string s = "{";
-            for (std::size_t i = 0; i < arr.size(); ++i) {
-                if (i > 0) s.push_back(',');
-                s += std::to_string(arr[i]);
-            }
-            s.push_back('}');
-            return s;
-        }
-    }
-    return std::string(as_str_view());
-}
-
-std::string_view PgCell::as_str_view() const noexcept {
-    auto b = raw_span();
-    if (is_null || b.empty()) return {};
-    return std::string_view(reinterpret_cast<const char*>(b.data()), b.size());
-}
-
-std::vector<std::uint8_t> PgCell::as_bytes() const {
-    if (is_null) return {};
-    auto b = raw_span();
-    if (is_binary) return std::vector<std::uint8_t>(b.begin(), b.end());
-    return decode_pg_bytea_text(as_str_view());
-}
-
-Uuid PgCell::as_uuid() const {
-    if (is_null) return Uuid{};
-    auto b = raw_span();
-    if (is_binary && b.size() == 16) {
-        Uuid u{};
-        std::memcpy(u.bytes.data(), b.data(), 16);
-        return u;
-    }
-    if (auto u = Uuid::parse(as_str_view())) return *u;
-    return Uuid{};
-}
-
-std::int64_t PgCell::as_unix_ms() const {
-    auto b = raw_span();
-    if (is_null || b.empty()) return 0;
-    if (is_binary && b.size() == 8) {
-        std::int64_t pg_us = read_i64_be(b.data());
-        return kPgEpochUnixMs + (pg_us / 1000LL);
-    }
-    return parse_pg_timestamp_text_ms(as_str_view());
-}
-
-std::vector<std::int32_t> PgCell::as_i32_array() const {
-    std::vector<std::int32_t> out;
-    auto b = raw_span();
-    if (is_null || b.empty()) return out;
-    if (is_binary) {
-        std::size_t count = 0, off = 0;
-        if (!parse_binary_array_header(b, count, off)) return out;
-        out.reserve(count);
-        for (std::size_t i = 0; i < count && off + 4 <= b.size(); ++i) {
-            std::int32_t elen = read_i32_be(b.data() + off);
-            off += 4;
-            if (elen < 0) continue;
-            if (off + static_cast<std::size_t>(elen) > b.size()) break;
-            if (elen == 4) out.push_back(read_i32_be(b.data() + off));
-            off += static_cast<std::size_t>(elen);
-        }
-        return out;
-    }
-    for (const auto& el : parse_pg_text_array_elements(as_str_view())) {
-        std::int32_t v = 0;
-        std::from_chars(el.data(), el.data() + el.size(), v);
-        out.push_back(v);
-    }
-    return out;
-}
-
-std::vector<std::int64_t> PgCell::as_i64_array() const {
-    std::vector<std::int64_t> out;
-    auto b = raw_span();
-    if (is_null || b.empty()) return out;
-    if (is_binary) {
-        std::size_t count = 0, off = 0;
-        if (!parse_binary_array_header(b, count, off)) return out;
-        out.reserve(count);
-        for (std::size_t i = 0; i < count && off + 4 <= b.size(); ++i) {
-            std::int32_t elen = read_i32_be(b.data() + off);
-            off += 4;
-            if (elen < 0) continue;
-            if (off + static_cast<std::size_t>(elen) > b.size()) break;
-            if (elen == 8) out.push_back(read_i64_be(b.data() + off));
-            else if (elen == 4) out.push_back(read_i32_be(b.data() + off));
-            off += static_cast<std::size_t>(elen);
-        }
-        return out;
-    }
-    for (const auto& el : parse_pg_text_array_elements(as_str_view())) {
-        std::int64_t v = 0;
-        std::from_chars(el.data(), el.data() + el.size(), v);
-        out.push_back(v);
-    }
-    return out;
-}
-
-std::vector<std::string> PgCell::as_text_array() const {
-    auto b = raw_span();
-    if (is_null || b.empty()) return {};
-    if (is_binary) {
-        std::vector<std::string> out;
-        std::size_t count = 0, off = 0;
-        if (!parse_binary_array_header(b, count, off)) return out;
-        out.reserve(count);
-        for (std::size_t i = 0; i < count && off + 4 <= b.size(); ++i) {
-            std::int32_t elen = read_i32_be(b.data() + off);
-            off += 4;
-            if (elen < 0) continue;
-            if (off + static_cast<std::size_t>(elen) > b.size()) break;
-            out.emplace_back(reinterpret_cast<const char*>(b.data() + off), static_cast<std::size_t>(elen));
-            off += static_cast<std::size_t>(elen);
-        }
-        return out;
-    }
-    return parse_pg_text_array_elements(as_str_view());
-}
+bool PgCell::as_bool(bool def) const { return ref_of(*this).as_bool(def); }
+std::int16_t PgCell::as_i16(std::int16_t def) const { return ref_of(*this).as_signed<std::int16_t>(def); }
+std::int32_t PgCell::as_i32(std::int32_t def) const { return ref_of(*this).as_signed<std::int32_t>(def); }
+std::int64_t PgCell::as_i64(std::int64_t def) const { return ref_of(*this).as_signed<std::int64_t>(def); }
+double PgCell::as_f64(double def) const { return ref_of(*this).as_f64(def); }
+std::string PgCell::as_str() const { return ref_of(*this).as_str(true); }
+std::string_view PgCell::as_str_view() const noexcept { return ref_of(*this).str_view(); }
+std::vector<std::uint8_t> PgCell::as_bytes() const { return ref_of(*this).as_bytes(); }
+Uuid PgCell::as_uuid() const { return ref_of(*this).as_uuid(); }
+std::int64_t PgCell::as_unix_ms() const { return ref_of(*this).as_unix_ms(); }
+std::vector<std::int32_t> PgCell::as_i32_array() const { return ref_of(*this).as_int_array<std::int32_t>(); }
+std::vector<std::int64_t> PgCell::as_i64_array() const { return ref_of(*this).as_int_array<std::int64_t>(); }
+std::vector<std::string> PgCell::as_text_array() const { return ref_of(*this).as_text_array(); }
 
 // =============================================================================
 // Zero-Copy PgRowView Decoders (pointing directly into 64 KiB socket RX buffer)
 // =============================================================================
-bool PgRowView::as_bool(std::size_t idx, bool def) const noexcept {
-    if (idx >= count_ || cells_[idx].is_null || cells_[idx].len == 0) return def;
-    const auto& c = cells_[idx];
-    if (c.is_binary) return c.ptr[0] != 0;
-    char ch = static_cast<char>(c.ptr[0]);
-    return ch == 't' || ch == 'T' || ch == '1' || ch == 'y' || ch == 'Y';
-}
-
-std::int16_t PgRowView::as_i16(std::size_t idx, std::int16_t def) const noexcept {
-    if (idx >= count_ || cells_[idx].is_null || cells_[idx].len == 0) return def;
-    const auto& c = cells_[idx];
-    if (c.is_binary && c.len == 2) return read_i16_be(c.ptr);
-    std::int16_t v = def;
-    const char* p = reinterpret_cast<const char*>(c.ptr);
-    std::from_chars(p, p + c.len, v);
-    return v;
-}
-
-std::int32_t PgRowView::as_i32(std::size_t idx, std::int32_t def) const noexcept {
-    if (idx >= count_ || cells_[idx].is_null || cells_[idx].len == 0) return def;
-    const auto& c = cells_[idx];
-    if (c.is_binary) {
-        if (c.len == 4) return read_i32_be(c.ptr);
-        if (c.len == 2) return read_i16_be(c.ptr);
-    }
-    std::int32_t v = def;
-    const char* p = reinterpret_cast<const char*>(c.ptr);
-    std::from_chars(p, p + c.len, v);
-    return v;
-}
-
-std::int64_t PgRowView::as_i64(std::size_t idx, std::int64_t def) const noexcept {
-    if (idx >= count_ || cells_[idx].is_null || cells_[idx].len == 0) return def;
-    const auto& c = cells_[idx];
-    if (c.is_binary) {
-        if (c.len == 8) return read_i64_be(c.ptr);
-        if (c.len == 4) return read_i32_be(c.ptr);
-        if (c.len == 2) return read_i16_be(c.ptr);
-    }
-    std::int64_t v = def;
-    const char* p = reinterpret_cast<const char*>(c.ptr);
-    std::from_chars(p, p + c.len, v);
-    return v;
-}
-
-double PgRowView::as_f64(std::size_t idx, double def) const {
-    if (idx >= count_ || cells_[idx].is_null || cells_[idx].len == 0) return def;
-    const auto& c = cells_[idx];
-    if (c.is_binary) {
-        if (c.len == 8) return std::bit_cast<double>(read_u64_be(c.ptr));
-        if (c.len == 4) return static_cast<double>(std::bit_cast<float>(read_u32_be(c.ptr)));
-    }
-    std::string s(reinterpret_cast<const char*>(c.ptr), c.len);
-    char* endp = nullptr;
-    double v = std::strtod(s.c_str(), &endp);
-    return (endp == s.c_str()) ? def : v;
-}
-
-std::string_view PgRowView::as_str_view(std::size_t idx) const noexcept {
-    if (idx >= count_ || cells_[idx].is_null || cells_[idx].len == 0) return {};
-    return std::string_view(reinterpret_cast<const char*>(cells_[idx].ptr), cells_[idx].len);
-}
-
-std::string PgRowView::as_str(std::size_t idx) const {
-    if (idx >= count_ || cells_[idx].is_null) return {};
-    const auto& c = cells_[idx];
-    if (c.is_binary) {
-        if (c.type_oid == oid::Bool && c.len == 1) return c.ptr[0] ? "t" : "f";
-        if (c.type_oid == oid::Int2 && c.len == 2) return std::to_string(read_i16_be(c.ptr));
-        if (c.type_oid == oid::Int4 && c.len == 4) return std::to_string(read_i32_be(c.ptr));
-        if (c.type_oid == oid::Int8 && c.len == 8) return std::to_string(read_i64_be(c.ptr));
-        if (c.type_oid == oid::Oid && c.len == 4) return std::to_string(read_u32_be(c.ptr));
-        if (c.type_oid == oid::Uuid && c.len == 16) return as_uuid(idx).to_string();
-        if ((c.type_oid == oid::Timestamptz || c.type_oid == oid::Timestamp) && c.len == 8) {
-            return format_iso8601_utc(as_unix_ms(idx));
-        }
-        if (c.type_oid == oid::Bytea) {
-            return "\\x" + to_lower_hex(std::span<const std::uint8_t>(c.ptr, c.len));
-        }
-    }
-    return std::string(as_str_view(idx));
-}
-
-std::span<const std::uint8_t> PgRowView::as_bytes_view(std::size_t idx) const noexcept {
-    if (idx >= count_ || cells_[idx].is_null) return {};
-    return std::span<const std::uint8_t>(cells_[idx].ptr, cells_[idx].len);
-}
-
-std::vector<std::uint8_t> PgRowView::as_bytes(std::size_t idx) const {
-    if (idx >= count_ || cells_[idx].is_null) return {};
-    const auto& c = cells_[idx];
-    if (c.is_binary) return std::vector<std::uint8_t>(c.ptr, c.ptr + c.len);
-    return decode_pg_bytea_text(as_str_view(idx));
-}
-
-Uuid PgRowView::as_uuid(std::size_t idx) const noexcept {
-    if (idx >= count_ || cells_[idx].is_null) return Uuid{};
-    const auto& c = cells_[idx];
-    if (c.is_binary && c.len == 16) {
-        Uuid u{};
-        std::memcpy(u.bytes.data(), c.ptr, 16);
-        return u;
-    }
-    if (auto u = Uuid::parse(as_str_view(idx))) return *u;
-    return Uuid{};
-}
-
-std::int64_t PgRowView::as_unix_ms(std::size_t idx) const {
-    if (idx >= count_ || cells_[idx].is_null || cells_[idx].len == 0) return 0;
-    const auto& c = cells_[idx];
-    if (c.is_binary && c.len == 8) {
-        std::int64_t pg_us = read_i64_be(c.ptr);
-        return kPgEpochUnixMs + (pg_us / 1000LL);
-    }
-    return parse_pg_timestamp_text_ms(as_str_view(idx));
-}
+bool PgRowView::as_bool(std::size_t idx, bool def) const noexcept { return ref_of(cells_, count_, idx).as_bool(def); }
+std::int16_t PgRowView::as_i16(std::size_t idx, std::int16_t def) const noexcept { return ref_of(cells_, count_, idx).as_signed<std::int16_t>(def); }
+std::int32_t PgRowView::as_i32(std::size_t idx, std::int32_t def) const noexcept { return ref_of(cells_, count_, idx).as_signed<std::int32_t>(def); }
+std::int64_t PgRowView::as_i64(std::size_t idx, std::int64_t def) const noexcept { return ref_of(cells_, count_, idx).as_signed<std::int64_t>(def); }
+double PgRowView::as_f64(std::size_t idx, double def) const { return ref_of(cells_, count_, idx).as_f64(def); }
+std::string_view PgRowView::as_str_view(std::size_t idx) const noexcept { return ref_of(cells_, count_, idx).str_view(); }
+std::string PgRowView::as_str(std::size_t idx) const { return ref_of(cells_, count_, idx).as_str(false); }
+std::span<const std::uint8_t> PgRowView::as_bytes_view(std::size_t idx) const noexcept { return ref_of(cells_, count_, idx).bytes; }
+std::vector<std::uint8_t> PgRowView::as_bytes(std::size_t idx) const { return ref_of(cells_, count_, idx).as_bytes(); }
+Uuid PgRowView::as_uuid(std::size_t idx) const noexcept { return ref_of(cells_, count_, idx).as_uuid(); }
+std::int64_t PgRowView::as_unix_ms(std::size_t idx) const { return ref_of(cells_, count_, idx).as_unix_ms(); }
 
 namespace {
 

@@ -8,10 +8,6 @@ namespace fsus::redis {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view s) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
-}
-
 [[nodiscard]] std::optional<std::size_t> find_crlf(std::string_view sv, std::size_t from) noexcept {
     auto p = sv.find("\r\n", from);
     return p == std::string_view::npos ? std::nullopt : std::optional<std::size_t>(p);
@@ -337,27 +333,19 @@ void RedisClient::stop_subscriber() noexcept {
 }
 
 // =============================================================================
-// TieredL2Cache Implementation
+// TieredL2Cache Implementation (backed by ShardedLruCache)
 // =============================================================================
 TieredL2Cache::TieredL2Cache(std::size_t l1_max_entries, std::shared_ptr<RedisClient> redis, std::string key_prefix)
-    : max_entries_(std::max<std::size_t>(64, l1_max_entries)),
-      redis_(std::move(redis)),
-      prefix_(std::move(key_prefix)) {}
+    : redis_(std::move(redis)),
+      prefix_(std::move(key_prefix)),
+      l1_(std::max<std::size_t>(64, l1_max_entries)) {}
 
 std::optional<std::string> TieredL2Cache::get(std::string_view key) {
     const std::int64_t now = unix_ms_now();
     std::string k(key);
-    {
-        std::lock_guard lk(mu_);
-        if (auto it = idx_.find(k); it != idx_.end()) {
-            if (it->second->expires_ms > now) {
-                lru_.splice(lru_.begin(), lru_, it->second);
-                l1_hits_.fetch_add(1, std::memory_order_relaxed);
-                return it->second->value;
-            }
-            lru_.erase(it->second);
-            idx_.erase(it);
-        }
+    if (auto e = l1_.get_if(k, [now](const L1Entry& v) noexcept { return v.expires_ms > now; })) {
+        l1_hits_.fetch_add(1, std::memory_order_relaxed);
+        return std::move(e->value);
     }
     if (redis_ && redis_->enabled()) {
         if (auto v = redis_->get(prefix_ + k)) {
@@ -373,21 +361,7 @@ std::optional<std::string> TieredL2Cache::get(std::string_view key) {
 void TieredL2Cache::put(std::string_view key, std::string value, std::int64_t ttl_seconds) {
     const std::int64_t exp = unix_ms_now() + std::max<std::int64_t>(1, ttl_seconds) * 1000LL;
     std::string k(key);
-    {
-        std::lock_guard lk(mu_);
-        if (auto it = idx_.find(k); it != idx_.end()) {
-            it->second->value = value;
-            it->second->expires_ms = exp;
-            lru_.splice(lru_.begin(), lru_, it->second);
-        } else {
-            if (lru_.size() >= max_entries_) {
-                idx_.erase(lru_.back().key);
-                lru_.pop_back();
-            }
-            lru_.push_front(L1Entry{k, value, exp});
-            idx_.emplace(k, lru_.begin());
-        }
-    }
+    l1_.put(k, L1Entry{value, exp});
     if (redis_ && redis_->enabled()) {
         (void)redis_->set_ex(prefix_ + k, value, ttl_seconds);
     }
@@ -403,27 +377,20 @@ void TieredL2Cache::invalidate(std::string_view key, bool broadcast) {
 
 void TieredL2Cache::invalidate_local_only(std::string_view key) {
     invalidations_.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard lk(mu_);
-    if (auto it = idx_.find(std::string(key)); it != idx_.end()) {
-        lru_.erase(it->second);
-        idx_.erase(it);
-    }
+    l1_.erase(std::string(key));
 }
 
 void TieredL2Cache::clear_local() {
-    std::lock_guard lk(mu_);
-    lru_.clear();
-    idx_.clear();
+    l1_.clear();
 }
 
 TieredL2Cache::Stats TieredL2Cache::stats() const {
-    std::lock_guard lk(mu_);
     return Stats{
         l1_hits_.load(std::memory_order_relaxed),
         l2_hits_.load(std::memory_order_relaxed),
         misses_.load(std::memory_order_relaxed),
         invalidations_.load(std::memory_order_relaxed),
-        lru_.size(),
+        l1_.size(),
     };
 }
 

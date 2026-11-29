@@ -2885,9 +2885,28 @@ void test_pg_wire_sbo_binary_arrays_and_rowview() {
         {p_txt.data_span().data(), p_txt.data_span().size(), pg::oid::Text, false, false},
     }};
     pg::PgRowView rv(slices.data(), slices.size());
-    check(rv.as_bool(0) == true && rv.as_i32(1) == 424242 && rv.as_i64(2) == 9'000'000'000'123LL &&
-          rv.as_uuid(3) == u && rv.as_unix_ms(4) == 1'730'000'000'500LL && rv.as_str_view(5) == "hello-pg18-sbo",
-          "PgRowView zero-copy binary + text field decoding");
+    auto [ub, ui32, ui64, uu, uts, usv] = rv.unpack<bool, std::int32_t, std::int64_t, Uuid, pg::PgUnixMs, std::string_view>();
+    check(ub == true && ui32 == 424242 && ui64 == 9'000'000'000'123LL &&
+          uu == u && uts == 1'730'000'000'500LL && usv == "hello-pg18-sbo",
+          "PgRowView zero-copy unpack<> binary + text field decoding");
+
+    // 4. Verify C++23 generic helpers: parse_int, SignedCursor, json::obj/assign_if
+    check(parse_int<std::int32_t>("42", true) == 42 && !parse_int<std::int32_t>("042", true).has_value() &&
+          !parse_int<std::int32_t>("+1", true).has_value() && parse_int<std::int64_t>("-99", true) == -99,
+          "parse_int strict mode semantics");
+    std::array<std::uint8_t, 32> ckey{};
+    ckey[0] = 0x5A; ckey[31] = 0xA5;
+    using TestCur = crypto::SignedCursor<16, std::int64_t, std::int32_t>;
+    std::string ctok = TestCur::encode_scoped(ckey, "home|latest", std::int64_t{77}, 20);
+    auto cdec = TestCur::decode_scoped(ckey, ctok, "home|latest");
+    check(cdec.has_value() && std::get<0>(*cdec) == 77 && std::get<1>(*cdec) == 20 &&
+          !TestCur::decode_scoped(ckey, ctok, "wrong").has_value(),
+          "SignedCursor encode_scoped / decode_scoped tamper & scope check");
+    auto jobj = json::obj("name", "fsus", "n", 7, "ok", true);
+    std::string jname; std::int32_t jn = 0; bool jok = false;
+    jobj.assign_if("name", jname, true); jobj.assign_if("n", jn); jobj.assign_if("ok", jok);
+    check(jname == "fsus" && jn == 7 && jok && jobj.str_or("missing", "def") == "def",
+          "json::obj / assign_if / str_or verified");
 
     std::cout << "  [PASS] PostgreSQL v3 Wire 32B-SBO, Native Binary Arrays & Zero-Copy PgRowView\n";
 }

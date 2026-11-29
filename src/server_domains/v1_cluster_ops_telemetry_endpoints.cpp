@@ -15,36 +15,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view s) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
-}
-
-[[nodiscard]] http::Response aeds_json_resp(const json::Value& v, wire::FrameType ft = wire::FrameType::EmptySuccess) {
-    std::string s = json::stringify(v);
-    auto resp = http::Response::aeds_owned(wire::Aeds::encode(ft, as_bytes(s)));
-    resp.set_no_store();
-    return resp;
-}
-
-[[nodiscard]] json::Value decode_json_or_aeds_body(const http::Request& req, std::size_t max_bytes = 65536) {
-    if (req.body.empty()) return json::Value(json::Object{});
-    if (req.body.size() > max_bytes) throw BusinessError(413, "Request payload exceeds limit.");
-    // Accept raw JSON (e.g., navigator.sendBeacon RUM) OR AEDS v2 framed JSON
-    if (req.body[0] == '{') {
-        std::string_view sv(reinterpret_cast<const char*>(req.body.data()), req.body.size());
-        auto parsed = json::parse(sv);
-        if (!parsed || !parsed->is_object()) throw BusinessError(Rejection::Invalid, "Invalid JSON object.");
-        return std::move(*parsed);
-    }
-    auto raw = req.require_aeds_body(max_bytes);
-    wire::FrameType ft{};
-    auto payload = wire::Aeds::decode_any(raw, ft);
-    if (payload.empty()) return json::Value(json::Object{});
-    auto parsed = json::parse(payload);
-    if (!parsed || !parsed->is_object()) throw BusinessError(Rejection::Invalid, "Expected JSON object inside AEDS frame.");
-    return std::move(*parsed);
-}
-
 // =============================================================================
 // 1. Process-wide Redis L2 + TieredL2Cache + OTLP/HTTP JSON Exporter Singleton
 // =============================================================================
@@ -162,17 +132,11 @@ ClusterTelemetryState& ct_state() {
 
 void upsert_current_cluster_node(pg::PgConnection& db, ClusterTelemetryState& st) {
     std::string status = st.draining.load(std::memory_order_acquire) ? "draining" : "healthy";
-    std::array<pg::PgParam, 4> p = {
-        pg::PgParam::text(st.active_node_id),
-        pg::PgParam::text("primary"),
-        pg::PgParam::text(status),
-        pg::PgParam::text(st.active_release),
-    };
-    db.execute(
-        "INSERT INTO public.v1_cluster_node (node_id, role, hostname, status, active_release, load_score, last_heartbeat_at) "
+    db.execute_args("INSERT INTO public.v1_cluster_node (node_id, role, hostname, status, active_release, load_score, last_heartbeat_at) "
         "VALUES ($1, $2, $1, $3, $4, 0.1, pg_catalog.clock_timestamp()) "
         "ON CONFLICT (node_id) DO UPDATE SET status = EXCLUDED.status, active_release = EXCLUDED.active_release, "
-        "last_heartbeat_at = pg_catalog.clock_timestamp()", p);
+        "last_heartbeat_at = pg_catalog.clock_timestamp()",
+        st.active_node_id, "primary", status, st.active_release);
 }
 
 } // namespace
@@ -214,20 +178,16 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
             "FROM public.v1_cluster_node ORDER BY last_heartbeat_at DESC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("nodeId", r[0].as_str());
-            o.emplace_back("role", r[1].as_str());
-            o.emplace_back("hostname", r[2].as_str());
-            o.emplace_back("status", r[3].as_str());
-            o.emplace_back("activeRelease", r[4].as_str());
-            o.emplace_back("loadScore", r[5].as_f64(0.0));
-            o.emplace_back("lastHeartbeatUtc", format_iso8601_utc(r[6].as_unix_ms()));
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "nodeId", r[0].as_str(),
+                "role", r[1].as_str(),
+                "hostname", r[2].as_str(),
+                "status", r[3].as_str(),
+                "activeRelease", r[4].as_str(),
+                "loadScore", r[5].as_f64(0.0),
+                "lastHeartbeatUtc", format_iso8601_utc(r[6].as_unix_ms())));
         }
-        json::Object out;
-        out.emplace_back("selfNodeId", st.active_node_id);
-        out.emplace_back("nodes", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
+        return aeds_json_resp(json::obj("selfNodeId", st.active_node_id, "nodes", std::move(arr)));
     }, {RatePolicy::Query, true});
 
     router.add(Method::Get, "/api/binary/author/ops/cluster/status", [&runtime](const http::Request& req) {
@@ -236,36 +196,32 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         (void)runtime.require_admin(conn.get(), req, false);
         auto fence = conn.get().query("SELECT active_release_id, fence_epoch, read_only_mode FROM public.v1_deployment_fence WHERE singleton");
         auto ncnt = conn.get().scalar("SELECT COUNT(*) FROM public.v1_cluster_node")->as_i64(0);
-        json::Object o;
-        o.emplace_back("nodeId", st.active_node_id);
-        o.emplace_back("draining", st.draining.load(std::memory_order_acquire));
-        o.emplace_back("leaseCurrent", runtime.lease.is_current());
-        o.emplace_back("redisEnabled", st.redis_client && st.redis_client->enabled());
-        o.emplace_back("nodeCount", ncnt);
-        o.emplace_back("activeReleaseId", fence.empty() ? st.active_release : fence[0][0].as_str());
-        o.emplace_back("fenceEpoch", fence.empty() ? std::int64_t{1} : fence[0][1].as_i64());
-        o.emplace_back("readOnlyMode", fence.empty() ? false : fence[0][2].as_bool());
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "nodeId", st.active_node_id,
+            "draining", st.draining.load(std::memory_order_acquire),
+            "leaseCurrent", runtime.lease.is_current(),
+            "redisEnabled", st.redis_client && st.redis_client->enabled(),
+            "nodeCount", ncnt,
+            "activeReleaseId", fence.empty() ? st.active_release : fence[0][0].as_str(),
+            "fenceEpoch", fence.empty() ? std::int64_t{1} : fence[0][1].as_i64(),
+            "readOnlyMode", fence.empty() ? false : fence[0][2].as_bool()));
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, "/api/binary/author/ops/cluster/drain", [&runtime](const http::Request& req) {
         auto& st = ct_state();
         auto doc = decode_json_or_aeds_body(req);
-        std::string target = doc.find("nodeId") ? std::string(doc.find("nodeId")->as_str()) : st.active_node_id;
-        bool drain = doc.find("drain") ? doc.find("drain")->as_bool(true) : true;
+        std::string target = std::string(doc.str_or("nodeId", st.active_node_id));
+        bool drain = doc.bool_or("drain", true);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         if (target == st.active_node_id) st.draining.store(drain, std::memory_order_release);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             upsert_current_cluster_node(db, st);
-            std::array<pg::PgParam, 2> p = {pg::PgParam::text(drain ? "draining" : "healthy"), pg::PgParam::text(target)};
-            db.execute("UPDATE public.v1_cluster_node SET status = $1, last_heartbeat_at = pg_catalog.clock_timestamp() WHERE node_id = $2", p);
+            db.execute_args("UPDATE public.v1_cluster_node SET status = $1, last_heartbeat_at = pg_catalog.clock_timestamp() WHERE node_id = $2",
+                drain ? "draining" : "healthy", target);
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "cluster.drain", "cluster_node", target, "ok");
         });
-        json::Object o;
-        o.emplace_back("nodeId", target);
-        o.emplace_back("status", drain ? "draining" : "healthy");
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("nodeId", target, "status", drain ? "draining" : "healthy"));
     }, {RatePolicy::Command, true});
 
     auto deployment_status_handler = [&runtime](const http::Request& req) {
@@ -275,54 +231,46 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         auto rels = conn.get().query("SELECT release_id, version, git_sha, status, created_at FROM public.v1_deployment_release ORDER BY created_at DESC LIMIT 20");
         json::Array rarr;
         for (const auto& r : rels.rows) {
-            json::Object ro;
-            ro.emplace_back("releaseId", r[0].as_str());
-            ro.emplace_back("version", r[1].as_str());
-            ro.emplace_back("gitSha", r[2].as_str());
-            ro.emplace_back("status", r[3].as_str());
-            ro.emplace_back("createdAtUtc", format_iso8601_utc(r[4].as_unix_ms()));
-            rarr.emplace_back(std::move(ro));
+            rarr.emplace_back(json::obj(
+                "releaseId", r[0].as_str(),
+                "version", r[1].as_str(),
+                "gitSha", r[2].as_str(),
+                "status", r[3].as_str(),
+                "createdAtUtc", format_iso8601_utc(r[4].as_unix_ms())));
         }
-        json::Object o;
-        o.emplace_back("activeReleaseId", fence.empty() ? "v3-initial" : fence[0][0].as_str());
-        o.emplace_back("fenceEpoch", fence.empty() ? std::int64_t{1} : fence[0][1].as_i64());
-        o.emplace_back("readOnlyMode", fence.empty() ? false : fence[0][2].as_bool());
-        o.emplace_back("circuitBreakerActive", is_v1_read_only_circuit_breaker());
-        o.emplace_back("releases", std::move(rarr));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "activeReleaseId", fence.empty() ? "v3-initial" : fence[0][0].as_str(),
+            "fenceEpoch", fence.empty() ? std::int64_t{1} : fence[0][1].as_i64(),
+            "readOnlyMode", fence.empty() ? false : fence[0][2].as_bool(),
+            "circuitBreakerActive", is_v1_read_only_circuit_breaker(),
+            "releases", std::move(rarr)));
     };
     router.add(Method::Get, "/api/ops/deployment/status", deployment_status_handler, {RatePolicy::Query, true});
     router.add(Method::Get, "/api/ops/deployment/fence/status", deployment_status_handler, {RatePolicy::Query, true});
 
     router.add(Method::Post, "/api/ops/deployment/activate", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        std::string rel_id = doc.find("releaseId") ? std::string(doc.find("releaseId")->as_str()) : "";
-        std::string ver = doc.find("version") ? std::string(doc.find("version")->as_str()) : rel_id;
-        std::string sha = doc.find("gitSha") ? std::string(doc.find("gitSha")->as_str()) : "";
+        std::string rel_id = std::string(doc.str_or("releaseId"));
+        std::string ver = std::string(doc.str_or("version", rel_id));
+        std::string sha = std::string(doc.str_or("gitSha"));
         if (rel_id.empty()) throw BusinessError(Rejection::Invalid, "Missing releaseId.");
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::int64_t next_epoch = 1;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             db.execute("UPDATE public.v1_deployment_release SET status = 'retired' WHERE status = 'active'");
-            std::array<pg::PgParam, 3> rp = {pg::PgParam::text(rel_id), pg::PgParam::text(ver), pg::PgParam::text(sha)};
-            db.execute(
-                "INSERT INTO public.v1_deployment_release (release_id, version, git_sha, status, activated_at) "
+            db.execute_args("INSERT INTO public.v1_deployment_release (release_id, version, git_sha, status, activated_at) "
                 "VALUES ($1, $2, $3, 'active', pg_catalog.clock_timestamp()) "
                 "ON CONFLICT (release_id) DO UPDATE SET version = EXCLUDED.version, git_sha = EXCLUDED.git_sha, "
-                "status = 'active', activated_at = pg_catalog.clock_timestamp()", rp);
-            std::array<pg::PgParam, 1> fp = {pg::PgParam::text(rel_id)};
-            next_epoch = db.scalar(
-                "UPDATE public.v1_deployment_fence SET active_release_id = $1, fence_epoch = fence_epoch + 1, "
-                "updated_at = pg_catalog.clock_timestamp() WHERE singleton RETURNING fence_epoch", fp)->as_i64(1);
+                "status = 'active', activated_at = pg_catalog.clock_timestamp()",
+                rel_id, ver, sha);
+            next_epoch = db.scalar_args("UPDATE public.v1_deployment_fence SET active_release_id = $1, fence_epoch = fence_epoch + 1, "
+                "updated_at = pg_catalog.clock_timestamp() WHERE singleton RETURNING fence_epoch",
+                rel_id)->as_i64(1);
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "deployment.activate", "release", rel_id, "ok");
         });
         ct_state().active_release = rel_id;
-        json::Object o;
-        o.emplace_back("activated", true);
-        o.emplace_back("releaseId", rel_id);
-        o.emplace_back("fenceEpoch", next_epoch);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("activated", true, "releaseId", rel_id, "fenceEpoch", next_epoch));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, "/api/ops/deployment/drain", [&runtime](const http::Request& req) {
@@ -331,14 +279,11 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::text(rel_id)};
-            db.execute("UPDATE public.v1_deployment_release SET status = 'draining', drained_at = pg_catalog.clock_timestamp() WHERE release_id = $1", p);
+            db.execute_args("UPDATE public.v1_deployment_release SET status = 'draining', drained_at = pg_catalog.clock_timestamp() WHERE release_id = $1",
+                rel_id);
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "deployment.drain", "release", rel_id, "ok");
         });
-        json::Object o;
-        o.emplace_back("draining", true);
-        o.emplace_back("releaseId", rel_id);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("draining", true, "releaseId", rel_id));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, "/api/ops/deployment/fence/toggle-readonly", [&runtime](const http::Request& req) {
@@ -354,19 +299,17 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
                 auto cur = db.scalar("SELECT read_only_mode FROM public.v1_deployment_fence WHERE singleton");
                 next_ro = !(cur && cur->as_bool());
             }
-            std::array<pg::PgParam, 1> p = {pg::PgParam::boolean(next_ro)};
-            next_epoch = db.scalar(
-                "UPDATE public.v1_deployment_fence SET read_only_mode = $1, fence_epoch = fence_epoch + 1, "
-                "updated_at = pg_catalog.clock_timestamp() WHERE singleton RETURNING fence_epoch", p)->as_i64(1);
+            next_epoch = db.scalar_args("UPDATE public.v1_deployment_fence SET read_only_mode = $1, fence_epoch = fence_epoch + 1, "
+                "updated_at = pg_catalog.clock_timestamp() WHERE singleton RETURNING fence_epoch",
+                next_ro)->as_i64(1);
             record_v1_audit_event(runtime, &db, "security", admin.handle_or_name, "admin",
                 "deployment.fence.readonly", "fence", next_ro ? "enabled" : "disabled", "ok");
         });
         set_v1_read_only_circuit_breaker(next_ro);
-        json::Object o;
-        o.emplace_back("readOnlyMode", next_ro);
-        o.emplace_back("circuitBreakerActive", is_v1_read_only_circuit_breaker());
-        o.emplace_back("fenceEpoch", next_epoch);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "readOnlyMode", next_ro,
+            "circuitBreakerActive", is_v1_read_only_circuit_breaker(),
+            "fenceEpoch", next_epoch));
     }, {RatePolicy::Command, true});
 
     // =========================================================================
@@ -378,24 +321,23 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         (void)runtime.require_admin(conn.get(), req, false);
         auto snap = runtime.publications.current();
         auto cs = st.l2_cache ? st.l2_cache->stats() : redis::TieredL2Cache::Stats{};
-        json::Object o;
-        o.emplace_back("snapshotGeneration", snap ? snap->generation : std::int64_t{0});
-        o.emplace_back("publishedArticles", static_cast<std::int64_t>(snap ? snap->articles.size() : 0));
-        o.emplace_back("prewarmedArticles", static_cast<std::int64_t>(snap ? snap->prewarmed_articles.size() : 0));
-        o.emplace_back("l1Entries", static_cast<std::int64_t>(cs.l1_entries));
-        o.emplace_back("l1Hits", static_cast<std::int64_t>(cs.l1_hits));
-        o.emplace_back("l2Hits", static_cast<std::int64_t>(cs.l2_hits));
-        o.emplace_back("misses", static_cast<std::int64_t>(cs.misses));
-        o.emplace_back("invalidations", static_cast<std::int64_t>(cs.invalidations));
-        o.emplace_back("redisEnabled", st.redis_client && st.redis_client->enabled());
-        o.emplace_back("availableMemoryBytes", static_cast<std::int64_t>(sys::available_memory_bytes()));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "snapshotGeneration", snap ? snap->generation : std::int64_t{0},
+            "publishedArticles", static_cast<std::int64_t>(snap ? snap->articles.size() : 0),
+            "prewarmedArticles", static_cast<std::int64_t>(snap ? snap->prewarmed_articles.size() : 0),
+            "l1Entries", static_cast<std::int64_t>(cs.l1_entries),
+            "l1Hits", static_cast<std::int64_t>(cs.l1_hits),
+            "l2Hits", static_cast<std::int64_t>(cs.l2_hits),
+            "misses", static_cast<std::int64_t>(cs.misses),
+            "invalidations", static_cast<std::int64_t>(cs.invalidations),
+            "redisEnabled", st.redis_client && st.redis_client->enabled(),
+            "availableMemoryBytes", static_cast<std::int64_t>(sys::available_memory_bytes())));
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, "/api/binary/author/cache/actions", [&runtime](const http::Request& req) {
         auto& st = ct_state();
         auto doc = decode_json_or_aeds_body(req);
-        std::string action = doc.find("action") ? std::string(doc.find("action")->as_str()) : "warm";
+        std::string action = std::string(doc.str_or("action", "warm"));
         const auto admin = [&] {
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
             return runtime.require_admin(conn.get(), req, false);
@@ -421,11 +363,10 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
             record_v1_audit_event(runtime, &conn.get(), "admin", admin.handle_or_name, "admin", "cache.action", "cache", action, "ok");
         }
         auto snap = runtime.publications.current();
-        json::Object o;
-        o.emplace_back("ok", true);
-        o.emplace_back("action", action);
-        o.emplace_back("snapshotGeneration", snap ? snap->generation : std::int64_t{0});
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "ok", true,
+            "action", action,
+            "snapshotGeneration", snap ? snap->generation : std::int64_t{0}));
     }, {RatePolicy::Command, true});
 
     auto health_detail_handler = [&runtime](const http::Request& req) {
@@ -437,73 +378,61 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         const double db_ms = static_cast<double>(monotonic_ns() - t0) / 1e6;
         auto snap = runtime.publications.current();
         bool redis_ok = (st.redis_client && st.redis_client->enabled()) ? st.redis_client->ping() : false;
-        json::Object o;
-        o.emplace_back("ok", one.has_value() && runtime.lease.is_current());
-        o.emplace_back("nodeId", st.active_node_id);
-        o.emplace_back("leaseCurrent", runtime.lease.is_current());
-        o.emplace_back("dbLatencyMs", db_ms);
-        o.emplace_back("redisEnabled", st.redis_client && st.redis_client->enabled());
-        o.emplace_back("redisHealthy", redis_ok);
-        o.emplace_back("otlpEnabled", st.otlp.enabled);
-        o.emplace_back("otlpExportsOk", static_cast<std::int64_t>(st.otlp_exports_ok.load(std::memory_order_relaxed)));
-        o.emplace_back("readOnlyCircuitBreaker", is_v1_read_only_circuit_breaker());
-        o.emplace_back("uptimeMs", unix_ms_now() - runtime.started_at_ms);
-        o.emplace_back("snapshotGeneration", snap ? snap->generation : std::int64_t{0});
-        o.emplace_back("availableMemoryBytes", static_cast<std::int64_t>(sys::available_memory_bytes()));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "ok", one.has_value() && runtime.lease.is_current(),
+            "nodeId", st.active_node_id,
+            "leaseCurrent", runtime.lease.is_current(),
+            "dbLatencyMs", db_ms,
+            "redisEnabled", st.redis_client && st.redis_client->enabled(),
+            "redisHealthy", redis_ok,
+            "otlpEnabled", st.otlp.enabled,
+            "otlpExportsOk", static_cast<std::int64_t>(st.otlp_exports_ok.load(std::memory_order_relaxed)),
+            "readOnlyCircuitBreaker", is_v1_read_only_circuit_breaker(),
+            "uptimeMs", unix_ms_now() - runtime.started_at_ms,
+            "snapshotGeneration", snap ? snap->generation : std::int64_t{0},
+            "availableMemoryBytes", static_cast<std::int64_t>(sys::available_memory_bytes())));
     };
     router.add(Method::Get, "/api/ops/health/ready-detail", health_detail_handler, {RatePolicy::Query, true});
     router.add(Method::Get, "/api/binary/author/ops/health", health_detail_handler, {RatePolicy::Query, true});
 
-    router.add(Method::Get, "/api/binary/author/ops/backup", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto tcnt = conn.get().scalar("SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r'")->as_i64(0);
-        auto dbsz = conn.get().scalar("SELECT pg_database_size(current_database())")->as_i64(0);
-        auto cp = conn.get().query("SELECT id, seq_to, encode(tip_sha256, 'hex') FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1");
-        json::Object o;
-        o.emplace_back("tableCount", tcnt);
-        o.emplace_back("databaseSizeBytes", dbsz);
-        o.emplace_back("cliBackupCommand", "fsusblog-cli backup measure");
-        o.emplace_back("latestAuditCheckpointId", cp.empty() ? std::int64_t{0} : cp[0][0].as_i64());
-        o.emplace_back("latestAuditTipSha256", cp.empty() ? "" : cp[0][2].as_str());
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/backup", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto tcnt = db.scalar("SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r'")->as_i64(0);
+        auto dbsz = db.scalar("SELECT pg_database_size(current_database())")->as_i64(0);
+        auto cp = db.query("SELECT id, seq_to, encode(tip_sha256, 'hex') FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1");
+        return json::obj(
+            "tableCount", tcnt,
+            "databaseSizeBytes", dbsz,
+            "cliBackupCommand", "fsusblog-cli backup measure",
+            "latestAuditCheckpointId", cp.empty() ? std::int64_t{0} : cp[0][0].as_i64(),
+            "latestAuditTipSha256", cp.empty() ? "" : cp[0][2].as_str());
+    });
 
-    router.add(Method::Get, "/api/binary/author/ops/dangerous-operations/policy", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        json::Object o;
-        o.emplace_back("requirePasskeyStepUp", true);
-        o.emplace_back("requireDualControlModeration", true);
-        o.emplace_back("offlineBreakGlassCliOnly", true);
-        o.emplace_back("readOnlyCircuitBreaker", is_v1_read_only_circuit_breaker());
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/dangerous-operations/policy", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
+        return json::obj(
+            "requirePasskeyStepUp", true,
+            "requireDualControlModeration", true,
+            "offlineBreakGlassCliOnly", true,
+            "readOnlyCircuitBreaker", is_v1_read_only_circuit_breaker());
+    });
 
     auto build_integrity_report = [](pg::PgConnection& db) {
         auto exp_chal = db.scalar("SELECT COUNT(*) FROM public.v1_security_challenge WHERE expires_at < pg_catalog.clock_timestamp()")->as_i64(0);
         auto exp_pow = db.scalar("SELECT COUNT(*) FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp()")->as_i64(0);
         auto exp_sess = db.scalar("SELECT COUNT(*) FROM public.user_session WHERE expires_at < pg_catalog.clock_timestamp()")->as_i64(0);
         auto stale_nodes = db.scalar("SELECT COUNT(*) FROM public.v1_cluster_node WHERE last_heartbeat_at < pg_catalog.clock_timestamp() - INTERVAL '10 minutes'")->as_i64(0);
-        json::Object o;
-        o.emplace_back("healthy", true);
-        o.emplace_back("expiredSecurityChallenges", exp_chal);
-        o.emplace_back("expiredScopedPow", exp_pow);
-        o.emplace_back("expiredReaderSessions", exp_sess);
-        o.emplace_back("staleClusterNodes", stale_nodes);
-        return json::Value(std::move(o));
+        return json::obj(
+            "healthy", true,
+            "expiredSecurityChallenges", exp_chal,
+            "expiredScopedPow", exp_pow,
+            "expiredReaderSessions", exp_sess,
+            "staleClusterNodes", stale_nodes);
     };
-    router.add(Method::Get, "/api/binary/author/integrity", [&runtime, build_integrity_report](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        return aeds_json_resp(build_integrity_report(conn.get()));
-    }, {RatePolicy::Query, true});
-    router.add(Method::Get, "/api/binary/author/integrity/fix-preview", [&runtime, build_integrity_report](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        return aeds_json_resp(build_integrity_report(conn.get()));
-    }, {RatePolicy::Query, true});
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/integrity", [build_integrity_report](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        return build_integrity_report(db);
+    });
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/integrity/fix-preview", [build_integrity_report](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        return build_integrity_report(db);
+    });
     router.add(Method::Post, "/api/binary/author/integrity/fix", [&runtime, build_integrity_report](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
@@ -525,38 +454,32 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     // =========================================================================
     router.add(Method::Post, "/api/binary/telemetry/rum", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req, 16384);
-        std::string route = doc.find("route") ? std::string(doc.find("route")->as_str()) : "/";
+        std::string route = std::string(doc.str_or("route", "/"));
         if (route.size() > 256) route.resize(256);
-        double lcp = doc.find("lcpMs") ? doc.find("lcpMs")->as_f64(-1.0) : -1.0;
-        double inp = doc.find("inpMs") ? doc.find("inpMs")->as_f64(-1.0) : -1.0;
-        double cls = doc.find("cls") ? doc.find("cls")->as_f64(-1.0) : -1.0;
-        double ttfb = doc.find("ttfbMs") ? doc.find("ttfbMs")->as_f64(-1.0) : -1.0;
-        std::string ua = doc.find("uaFamily") ? std::string(doc.find("uaFamily")->as_str()) : "browser";
-        std::string region = doc.find("region") ? std::string(doc.find("region")->as_str()) : "unknown";
+        double lcp = doc.f64_or("lcpMs", -1.0);
+        double inp = doc.f64_or("inpMs", -1.0);
+        double cls = doc.f64_or("cls", -1.0);
+        double ttfb = doc.f64_or("ttfbMs", -1.0);
+        std::string ua = std::string(doc.str_or("uaFamily", "browser"));
+        std::string region = std::string(doc.str_or("region", "unknown"));
         if (ua.size() > 64) ua.resize(64);
         if (region.size() > 16) region.resize(16);
 
         auto conn = runtime.pool.acquire(pg::DbClass::Background);
         std::int64_t bid = 0;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 7> p = {
-                pg::PgParam::text(route),
+            bid = db.scalar_args("INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+                route,
                 (lcp >= 0.0) ? pg::PgParam::f64(lcp) : pg::PgParam::null(pg::oid::Float8),
                 (inp >= 0.0) ? pg::PgParam::f64(inp) : pg::PgParam::null(pg::oid::Float8),
                 (cls >= 0.0) ? pg::PgParam::i32(static_cast<std::int32_t>(std::lround(cls * 1000.0))) : pg::PgParam::null(pg::oid::Int4),
                 (ttfb >= 0.0) ? pg::PgParam::f64(ttfb) : pg::PgParam::null(pg::oid::Float8),
-                pg::PgParam::text(ua),
-                pg::PgParam::text(region),
-            };
-            bid = db.scalar(
-                "INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id", p)->as_i64(0);
+                ua,
+                region)->as_i64(0);
         });
         ct_state().rum_ingested.fetch_add(1, std::memory_order_relaxed);
-        json::Object o;
-        o.emplace_back("accepted", true);
-        o.emplace_back("beaconId", bid);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("accepted", true, "beaconId", bid));
     }, {RatePolicy::Command});
 
     router.add(Method::Get, "/api/binary/stats", [&runtime](const http::Request& /*req*/) {
@@ -568,14 +491,13 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
                 "       (SELECT COUNT(*) FROM public.comment WHERE moderation_status = 1 AND NOT deleted)");
             return std::pair{totals[0][0].as_i64(), totals[0][1].as_i64()};
         }();
-        json::Object o;
-        o.emplace_back("publishedArticles", static_cast<std::int64_t>(snap ? snap->articles.size() : 0));
-        o.emplace_back("categories", static_cast<std::int64_t>(snap ? snap->categories.size() : 0));
-        o.emplace_back("tags", static_cast<std::int64_t>(snap ? snap->tags.size() : 0));
-        o.emplace_back("totalReads", total_reads);
-        o.emplace_back("approvedComments", total_comments);
-        o.emplace_back("snapshotGeneration", snap ? snap->generation : std::int64_t{0});
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "publishedArticles", static_cast<std::int64_t>(snap ? snap->articles.size() : 0),
+            "categories", static_cast<std::int64_t>(snap ? snap->categories.size() : 0),
+            "tags", static_cast<std::int64_t>(snap ? snap->tags.size() : 0),
+            "totalReads", total_reads,
+            "approvedComments", total_comments,
+            "snapshotGeneration", snap ? snap->generation : std::int64_t{0}));
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/stats/recent-comments", [&runtime](const http::Request& /*req*/) {
@@ -592,17 +514,15 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         }();
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("articleId", static_cast<std::int64_t>(r[0].as_i32()));
-            o.emplace_back("commentId", r[1].as_i64());
-            o.emplace_back("displayName", r[2].as_str());
-            o.emplace_back("excerpt", r[3].as_str());
-            o.emplace_back("createdAtUtc", format_iso8601_utc(r[4].as_unix_ms()));
-            o.emplace_back("articleTitle", r[5].as_str());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "articleId", static_cast<std::int64_t>(r[0].as_i32()),
+                "commentId", r[1].as_i64(),
+                "displayName", r[2].as_str(),
+                "excerpt", r[3].as_str(),
+                "createdAtUtc", format_iso8601_utc(r[4].as_unix_ms()),
+                "articleTitle", r[5].as_str()));
         }
-        json::Object out; out.emplace_back("comments", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
+        return aeds_json_resp(json::obj("comments", std::move(arr)));
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/stats/regions", [&runtime](const http::Request& /*req*/) {
@@ -617,34 +537,27 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         }();
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("region", r[0].as_str());
-            o.emplace_back("hits", r[1].as_i64());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj("region", r[0].as_str(), "hits", r[1].as_i64()));
         }
-        json::Object out; out.emplace_back("regions", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
+        return aeds_json_resp(json::obj("regions", std::move(arr)));
     }, {RatePolicy::Query});
 
-    router.add(Method::Get, "/api/binary/author/analytics", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto total_reads = conn.get().scalar("SELECT COALESCE(SUM(views), 0)::bigint FROM public.article_read_total")->as_i64(0);
-        auto total_views = conn.get().scalar("SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_daily")->as_i64(0);
-        auto rum = conn.get().query(
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/analytics", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto total_reads = db.scalar("SELECT COALESCE(SUM(views), 0)::bigint FROM public.article_read_total")->as_i64(0);
+        auto total_views = db.scalar("SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_daily")->as_i64(0);
+        auto rum = db.query(
             "SELECT COUNT(*)::bigint, COALESCE(AVG(lcp_ms), 0.0), COALESCE(AVG(inp_ms), 0.0), "
             "       COALESCE(AVG(cls_x1000), 0.0), COALESCE(AVG(ttfb_ms), 0.0) FROM public.v1_rum_beacon");
-        auto top = conn.get().query(
+        auto top = db.query(
             "SELECT a.id, a.title, COALESCE(rt.views, 0)::bigint "
             "FROM public.article a LEFT JOIN public.article_read_total rt ON rt.article_id = a.id "
             "WHERE NOT a.deleted AND a.published_revision IS NOT NULL ORDER BY 3 DESC, a.id DESC LIMIT 10");
         json::Array top_arr;
         for (const auto& r : top.rows) {
-            json::Object t;
-            t.emplace_back("articleId", static_cast<std::int64_t>(r[0].as_i32()));
-            t.emplace_back("title", r[1].as_str());
-            t.emplace_back("reads", r[2].as_i64());
-            top_arr.emplace_back(std::move(t));
+            top_arr.emplace_back(json::obj(
+                "articleId", static_cast<std::int64_t>(r[0].as_i32()),
+                "title", r[1].as_str(),
+                "reads", r[2].as_i64()));
         }
         json::Object rum_obj;
         rum_obj.emplace_back("beacons", rum.empty() ? std::int64_t{0} : rum[0][0].as_i64());
@@ -653,13 +566,12 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         rum_obj.emplace_back("avgCls", rum.empty() ? 0.0 : (rum[0][3].as_f64(0.0) / 1000.0));
         rum_obj.emplace_back("avgTtfbMs", rum.empty() ? 0.0 : rum[0][4].as_f64(0.0));
 
-        json::Object o;
-        o.emplace_back("totalReads", total_reads);
-        o.emplace_back("siteTrafficViews", total_views);
-        o.emplace_back("rum", std::move(rum_obj));
-        o.emplace_back("topArticles", std::move(top_arr));
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+        return json::obj(
+            "totalReads", total_reads,
+            "siteTrafficViews", total_views,
+            "rum", std::move(rum_obj),
+            "topArticles", std::move(top_arr));
+    });
 }
 
 } // namespace fsus::server

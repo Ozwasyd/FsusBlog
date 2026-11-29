@@ -225,13 +225,10 @@ public:
 
 private:
     struct Entry {
-        std::int32_t id = 0;
         std::shared_ptr<const std::vector<std::uint8_t>> frame;
         std::shared_ptr<const std::vector<std::uint8_t>> gzip;
     };
-    std::mutex mu_;
-    std::list<Entry> lru_;
-    std::unordered_map<std::int32_t, std::list<Entry>::iterator> index_;
+    ShardedLruCache<std::int32_t, Entry, 1> cache_{MaxEntries};
 };
 
 struct PublicSnapshot {
@@ -433,11 +430,6 @@ public:
     void notify_admins(std::span<const std::uint8_t> wake_frame);
 
 private:
-    struct UuidHash {
-        std::size_t operator()(const Uuid& u) const noexcept {
-            return static_cast<std::size_t>(read_u64_le(u.bytes.data()) ^ read_u64_le(u.bytes.data() + 8));
-        }
-    };
     std::mutex mu_;
     std::unordered_map<Uuid, std::vector<std::weak_ptr<http::WebSocketConnection>>, UuidHash> reader_sockets_;
     std::unordered_map<Uuid, std::int64_t, UuidHash> reader_last_wake_ns_;
@@ -508,16 +500,10 @@ private:
         }
     };
     struct Entry {
-        Key key;
         std::optional<AuthenticatedActor> actor;
         std::int64_t cache_until_ms = 0;
     };
-    struct alignas(64) Shard {
-        mutable std::mutex mu;
-        std::list<Entry> lru;
-        std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> index;
-    };
-    mutable std::array<Shard, NumShards> shards_;
+    mutable ShardedLruCache<Key, Entry, NumShards, KeyHash> cache_{MaxEntriesPerShard};
 };
 
 // 10-Second In-Memory Site Traffic Aggregator flushed via single unnest() upsert (V2 SiteTraffic parity)

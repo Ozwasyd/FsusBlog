@@ -99,16 +99,12 @@ public:
 
 private:
     struct L1Entry {
-        std::string key;
         std::string value;
         std::int64_t expires_ms = 0;
     };
-    std::size_t max_entries_;
     std::shared_ptr<RedisClient> redis_;
     std::string prefix_;
-    mutable std::mutex mu_;
-    std::list<L1Entry> lru_;
-    std::unordered_map<std::string, std::list<L1Entry>::iterator> idx_;
+    ShardedLruCache<std::string, L1Entry, 1> l1_;
     std::atomic<std::uint64_t> l1_hits_{0};
     std::atomic<std::uint64_t> l2_hits_{0};
     std::atomic<std::uint64_t> misses_{0};

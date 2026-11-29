@@ -190,4 +190,114 @@ inline constexpr std::array<std::int32_t, 3> DefaultCoseAlgorithms = {-7, -8, -2
 // Scoped PoW SHA-256 leading zero bits verification
 [[nodiscard]] bool verify_leading_zero_bits(std::span<const std::uint8_t, 32> digest, std::uint32_t difficulty_bits) noexcept;
 
+// Shared UUIDv4, session token, and HMAC-authenticated binary cursor templates
+[[nodiscard]] inline Uuid make_uuid_v4() {
+    Uuid u{};
+    fill_random(u.bytes);
+    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x40u);
+    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
+    return u;
+}
+
+[[nodiscard]] inline std::pair<std::string, std::array<std::uint8_t, 32>> generate_token_43() {
+    auto raw = random_bytes(32);
+    std::string tok = base64url_encode(raw);
+    return {std::move(tok), Sha256::hash(raw)};
+}
+
+[[nodiscard]] inline std::pair<std::string, std::array<std::uint8_t, 32>> generate_token_hex() {
+    auto raw = random_bytes(32);
+    std::string tok = to_lower_hex(raw);
+    return {std::move(tok), Sha256::hash(raw)};
+}
+
+[[nodiscard]] inline std::optional<std::array<std::uint8_t, 32>> hash_session_token(std::string_view tok) {
+    if (tok.empty() || tok.size() > 256) return std::nullopt;
+    if (tok.size() == 64) {
+        if (auto b = from_hex(tok, true); b && b->size() == 32) return Sha256::hash(*b);
+    }
+    if (tok.size() == 43) {
+        if (auto b = base64url_decode(tok); b && b->size() == 32) return Sha256::hash(*b);
+    }
+    return Sha256::hash(tok);
+}
+
+namespace detail {
+template <typename T>
+struct CursorFieldCodec;
+
+template <std::integral T>
+struct CursorFieldCodec<T> {
+    static constexpr std::size_t Size = sizeof(T);
+    static void write(std::uint8_t* dst, T v) noexcept { write_int<T, std::endian::little>(dst, v); }
+    static T read(const std::uint8_t* src) noexcept { return read_int<T, std::endian::little>(src); }
+};
+
+template <std::size_t N>
+struct CursorFieldCodec<std::array<std::uint8_t, N>> {
+    static constexpr std::size_t Size = N;
+    static void write(std::uint8_t* dst, const std::array<std::uint8_t, N>& v) noexcept { std::memcpy(dst, v.data(), N); }
+    static std::array<std::uint8_t, N> read(const std::uint8_t* src) noexcept {
+        std::array<std::uint8_t, N> out{};
+        std::memcpy(out.data(), src, N);
+        return out;
+    }
+};
+} // namespace detail
+
+template <std::size_t MacBytes, typename... Fields>
+struct SignedCursor {
+    static_assert(MacBytes > 0 && MacBytes <= 32);
+    static constexpr std::size_t PayloadBytes = (0uz + ... + detail::CursorFieldCodec<Fields>::Size);
+
+    [[nodiscard]] static std::string encode_scoped(
+        std::span<const std::uint8_t> key,
+        std::string_view scope,
+        const Fields&... vals) {
+        std::vector<std::uint8_t> buf(PayloadBytes + scope.size() + MacBytes);
+        std::size_t off = 0;
+        ((detail::CursorFieldCodec<Fields>::write(buf.data() + off, vals), off += detail::CursorFieldCodec<Fields>::Size), ...);
+        if (!scope.empty()) std::memcpy(buf.data() + off, scope.data(), scope.size());
+        auto mac = hmac_sha256(key, std::span<const std::uint8_t>(buf.data(), PayloadBytes + scope.size()));
+        std::memcpy(buf.data() + PayloadBytes + scope.size(), mac.data(), MacBytes);
+        return base64url_encode(buf);
+    }
+
+    [[nodiscard]] static std::string encode(std::span<const std::uint8_t> key, const Fields&... vals) {
+        return encode_scoped(key, {}, vals...);
+    }
+
+    [[nodiscard]] static std::optional<std::tuple<Fields...>> decode_scoped(
+        std::span<const std::uint8_t> key,
+        std::string_view token,
+        std::string_view expected_scope) {
+        auto raw = base64url_decode(token);
+        if (!raw || raw->size() != PayloadBytes + expected_scope.size() + MacBytes) return std::nullopt;
+        const std::size_t signed_len = PayloadBytes + expected_scope.size();
+        auto mac = hmac_sha256(key, std::span<const std::uint8_t>(raw->data(), signed_len));
+        if (!fixed_time_equals(std::span<const std::uint8_t>(raw->data() + signed_len, MacBytes),
+                               std::span<const std::uint8_t>(mac.data(), MacBytes))) {
+            return std::nullopt;
+        }
+        if (!expected_scope.empty() &&
+            std::string_view(reinterpret_cast<const char*>(raw->data() + PayloadBytes), expected_scope.size()) != expected_scope) {
+            return std::nullopt;
+        }
+        std::size_t off = 0;
+        std::tuple<Fields...> out{};
+        auto read_one = [&]<typename F>(F& dst) {
+            dst = detail::CursorFieldCodec<F>::read(raw->data() + off);
+            off += detail::CursorFieldCodec<F>::Size;
+        };
+        std::apply([&](auto&... elem) { (read_one(elem), ...); }, out);
+        return out;
+    }
+
+    [[nodiscard]] static std::optional<std::tuple<Fields...>> decode(
+        std::span<const std::uint8_t> key,
+        std::string_view token) {
+        return decode_scoped(key, token, {});
+    }
+};
+
 } // namespace fsus::crypto

@@ -16,28 +16,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view s) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
-}
-
-[[nodiscard]] http::Response aeds_json_resp(const json::Value& v, wire::FrameType ft = wire::FrameType::EmptySuccess) {
-    std::string s = json::stringify(v);
-    auto resp = http::Response::aeds_owned(wire::Aeds::encode(ft, as_bytes(s)));
-    resp.set_no_store();
-    return resp;
-}
-
-[[nodiscard]] json::Value decode_aeds_json_body(const http::Request& req, std::size_t max_bytes = 262144) {
-    if (req.body.empty()) return json::Value(json::Object{});
-    auto raw = req.require_aeds_body(max_bytes);
-    wire::FrameType ft{};
-    auto payload = wire::Aeds::decode_any(raw, ft);
-    if (payload.empty()) return json::Value(json::Object{});
-    auto parsed = json::parse(payload);
-    if (!parsed || !parsed->is_object()) throw BusinessError(Rejection::Invalid, "Expected JSON object inside AEDS frame.");
-    return std::move(*parsed);
-}
-
 // =============================================================================
 // BMP Traditional->Simplified Chinese + ASCII Lowercase Folding Table
 // =============================================================================
@@ -296,8 +274,8 @@ ContentScreeningDecision screen_comment_content(
     }
 
     // Check per-article comment policy
-    std::array<pg::PgParam, 1> ap = {pg::PgParam::i32(article_id)};
-    auto arow = db.query("SELECT comment_mode, allow_anonymous, require_pre_moderation FROM public.v1_article_comment_policy WHERE article_id = $1", ap);
+    auto arow = db.query_args("SELECT comment_mode, allow_anonymous, require_pre_moderation FROM public.v1_article_comment_policy WHERE article_id = $1",
+        article_id);
     if (!arow.empty()) {
         std::string mode = arow[0][0].as_str();
         if (mode == "disabled" || mode == "readonly") {
@@ -316,8 +294,8 @@ ContentScreeningDecision screen_comment_content(
     // Check regional legal policy
     bool auto_block_kw = true;
     if (!region_code.empty()) {
-        std::array<pg::PgParam, 1> rp = {pg::PgParam::text(region_code)};
-        auto rrow = db.query("SELECT comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy WHERE region_code = $1", rp);
+        auto rrow = db.query_args("SELECT comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy WHERE region_code = $1",
+            region_code);
         if (!rrow.empty()) {
             std::string rmode = rrow[0][0].as_str();
             if (rmode == "disabled" || rmode == "readonly") {
@@ -387,8 +365,8 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         if (art_q && !art_q->empty()) {
             std::int32_t aid = 0;
             std::from_chars(art_q->data(), art_q->data() + art_q->size(), aid);
-            std::array<pg::PgParam, 1> p = {pg::PgParam::i32(aid)};
-            auto r = conn.get().query("SELECT comment_mode, allow_anonymous, require_pre_moderation, max_depth FROM public.v1_article_comment_policy WHERE article_id = $1", p);
+            auto r = conn.get().query_args("SELECT comment_mode, allow_anonymous, require_pre_moderation, max_depth FROM public.v1_article_comment_policy WHERE article_id = $1",
+                aid);
             if (!r.empty()) {
                 out.emplace_back("articleMode", r[0][0].as_str());
                 out.emplace_back("articleAllowAnonymous", r[0][1].as_bool());
@@ -400,38 +378,32 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
     }, {RatePolicy::Query});
 
     // 2. Moderation Overview & Runtime Status
-    router.add(Method::Get, "/api/binary/author/moderation/overview", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto pending = conn.get().scalar("SELECT COUNT(*) FROM public.comment WHERE moderation_status = 0 AND NOT deleted")->as_i64(0);
-        auto dicts = conn.get().scalar("SELECT COUNT(*) FROM public.v1_filter_dictionary WHERE enabled")->as_i64(0);
-        auto regions = conn.get().scalar("SELECT COUNT(*) FROM public.v1_region_legal_policy")->as_i64(0);
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/overview", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto pending = db.scalar("SELECT COUNT(*) FROM public.comment WHERE moderation_status = 0 AND NOT deleted")->as_i64(0);
+        auto dicts = db.scalar("SELECT COUNT(*) FROM public.v1_filter_dictionary WHERE enabled")->as_i64(0);
+        auto regions = db.scalar("SELECT COUNT(*) FROM public.v1_region_legal_policy")->as_i64(0);
         auto snap = filter_engine().snapshot();
-        json::Object o;
-        o.emplace_back("pendingComments", pending);
-        o.emplace_back("enabledDictionaries", dicts);
-        o.emplace_back("sensitiveWordCount", static_cast<std::int64_t>(snap->sensitive_words.size()));
-        o.emplace_back("adWordCount", static_cast<std::int64_t>(snap->ad_words.size()));
-        o.emplace_back("regionPolicyCount", regions);
-        o.emplace_back("modelId", snap->model_id);
-        o.emplace_back("modelThreshold", snap->threshold);
-        o.emplace_back("generation", snap->generation);
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+        return json::obj(
+            "pendingComments", pending,
+            "enabledDictionaries", dicts,
+            "sensitiveWordCount", snap->sensitive_words.size(),
+            "adWordCount", snap->ad_words.size(),
+            "regionPolicyCount", regions,
+            "modelId", snap->model_id,
+            "modelThreshold", snap->threshold,
+            "generation", snap->generation);
+    });
 
-    router.add(Method::Get, "/api/binary/author/moderation/runtime/status", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/runtime/status", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
         auto snap = filter_engine().snapshot();
-        json::Object o;
-        o.emplace_back("globalCommentsEnabled", snap->global_comments_enabled);
-        o.emplace_back("globalAnonymousEnabled", snap->global_anonymous_enabled);
-        o.emplace_back("globalPreModeration", snap->global_pre_moderation);
-        o.emplace_back("filterGeneration", snap->generation);
-        o.emplace_back("sensitiveTerms", static_cast<std::int64_t>(snap->sensitive_words.size()));
-        o.emplace_back("adTerms", static_cast<std::int64_t>(snap->ad_words.size()));
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+        return json::obj(
+            "globalCommentsEnabled", snap->global_comments_enabled,
+            "globalAnonymousEnabled", snap->global_anonymous_enabled,
+            "globalPreModeration", snap->global_pre_moderation,
+            "filterGeneration", snap->generation,
+            "sensitiveTerms", snap->sensitive_words.size(),
+            "adTerms", snap->ad_words.size());
+    });
 
     router.add(Method::Post, "/api/binary/author/moderation/runtime/global-state", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
@@ -445,69 +417,52 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         if (auto* v = doc.find("globalAnonymousEnabled")) next->global_anonymous_enabled = v->as_bool(true);
         if (auto* v = doc.find("globalPreModeration")) next->global_pre_moderation = v->as_bool(true);
         eng.current = next;
-        json::Object o;
-        o.emplace_back("updated", true);
-        o.emplace_back("generation", next->generation);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("updated", true, "generation", next->generation));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, "/api/binary/author/moderation/runtime/region-state", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string rcode = doc.find("regionCode") ? std::string(doc.find("regionCode")->as_str()) : "";
+        std::string rcode = std::string(doc.str_or("regionCode"));
         if (rcode.empty() || rcode.size() > 16) throw BusinessError(Rejection::Invalid, "Invalid regionCode.");
-        std::string mode = doc.find("commentMode") ? std::string(doc.find("commentMode")->as_str()) : "moderated";
-        bool pre_mod = doc.find("requirePreModeration") ? doc.find("requirePreModeration")->as_bool(true) : true;
-        bool allow_anon = doc.find("allowAnonymous") ? doc.find("allowAnonymous")->as_bool(true) : true;
-        bool auto_kw = doc.find("autoBlockKeywords") ? doc.find("autoBlockKeywords")->as_bool(true) : true;
+        std::string mode = std::string(doc.str_or("commentMode", "moderated"));
+        bool pre_mod = doc.bool_or("requirePreModeration", true);
+        bool allow_anon = doc.bool_or("allowAnonymous", true);
+        bool auto_kw = doc.bool_or("autoBlockKeywords", true);
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 6> p = {
-                pg::PgParam::text(rcode), pg::PgParam::text(mode), pg::PgParam::boolean(pre_mod),
-                pg::PgParam::boolean(allow_anon), pg::PgParam::boolean(auto_kw), pg::PgParam::text(json::stringify(doc)),
-            };
-            db.execute(
-                "INSERT INTO public.v1_region_legal_policy "
+            db.execute_args("INSERT INTO public.v1_region_legal_policy "
                 "(region_code, comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords, policy_json, updated_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp()) "
                 "ON CONFLICT (region_code) DO UPDATE SET comment_mode = EXCLUDED.comment_mode, "
                 "require_pre_moderation = EXCLUDED.require_pre_moderation, allow_anonymous = EXCLUDED.allow_anonymous, "
-                "auto_block_keywords = EXCLUDED.auto_block_keywords, policy_json = EXCLUDED.policy_json, updated_at = EXCLUDED.updated_at", p);
+                "auto_block_keywords = EXCLUDED.auto_block_keywords, policy_json = EXCLUDED.policy_json, updated_at = EXCLUDED.updated_at",
+                rcode, mode, pre_mod, allow_anon, auto_kw, json::stringify(doc));
         });
-        json::Object o;
-        o.emplace_back("regionCode", rcode);
-        o.emplace_back("commentMode", mode);
-        o.emplace_back("updated", true);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("regionCode", rcode, "commentMode", mode, "updated", true));
     }, {RatePolicy::Command, true});
 
     // 3. Content Filter Dictionaries (List, Upsert+Reload, Enable, Disable, Rollback)
-    router.add(Method::Get, "/api/binary/author/moderation/dictionaries", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query(
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/dictionaries", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query(
             "SELECT d.id, d.kind, d.name, d.enabled, d.current_version, COALESCE(v.word_count, 0), COALESCE(v.sha256_hex, '') "
             "FROM public.v1_filter_dictionary d "
             "LEFT JOIN public.v1_filter_dictionary_version v ON v.dict_id = d.id AND v.version = d.current_version "
             "ORDER BY d.id ASC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object d;
-            d.emplace_back("id", r[0].as_str());
-            d.emplace_back("kind", r[1].as_str());
-            d.emplace_back("name", r[2].as_str());
-            d.emplace_back("enabled", r[3].as_bool());
-            d.emplace_back("currentVersion", static_cast<std::int64_t>(r[4].as_i32()));
-            d.emplace_back("wordCount", static_cast<std::int64_t>(r[5].as_i32()));
-            d.emplace_back("sha256", r[6].as_str());
-            arr.emplace_back(std::move(d));
+            arr.emplace_back(json::obj(
+                "id", r[0].as_str(),
+                "kind", r[1].as_str(),
+                "name", r[2].as_str(),
+                "enabled", r[3].as_bool(),
+                "currentVersion", static_cast<std::int64_t>(r[4].as_i32()),
+                "wordCount", static_cast<std::int64_t>(r[5].as_i32()),
+                "sha256", r[6].as_str()));
         }
-        json::Object out;
-        out.emplace_back("dictionaries", std::move(arr));
-        out.emplace_back("generation", filter_engine().snapshot()->generation);
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("dictionaries", std::move(arr), "generation", filter_engine().snapshot()->generation);
+    });
 
     router.add(Method::Post, "/api/binary/author/moderation/dictionaries/reload", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req, 2 * 1024 * 1024);
@@ -518,10 +473,10 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
             // Optional inline dictionary upsert before hot-reloading FlatAcAutomaton
             if (doc.find("id") && doc.find("content")) {
                 std::string id = std::string(doc.find("id")->as_str());
-                std::string kind = doc.find("kind") ? std::string(doc.find("kind")->as_str()) : "sensitive";
-                std::string name = doc.find("name") ? std::string(doc.find("name")->as_str()) : id;
+                std::string kind = std::string(doc.str_or("kind", "sensitive"));
+                std::string name = std::string(doc.str_or("name", id));
                 std::string content = std::string(doc.find("content")->as_str());
-                std::string note = doc.find("note") ? std::string(doc.find("note")->as_str()) : "";
+                std::string note = std::string(doc.str_or("note"));
                 std::int32_t wcnt = 0;
                 for (std::size_t pos = 0; pos < content.size();) {
                     auto nl = content.find('\n', pos);
@@ -530,30 +485,23 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
                     pos = nl + 1;
                 }
                 std::string sha = to_lower_hex(crypto::Sha256::hash(content));
-                std::array<pg::PgParam, 1> qp = {pg::PgParam::text(id)};
-                auto cur = db.scalar("SELECT current_version FROM public.v1_filter_dictionary WHERE id = $1 FOR UPDATE", qp);
+                auto cur = db.scalar_args("SELECT current_version FROM public.v1_filter_dictionary WHERE id = $1 FOR UPDATE", id);
                 std::int32_t next_ver = cur ? (cur->as_i32() + 1) : 1;
-                std::array<pg::PgParam, 4> dp = {pg::PgParam::text(id), pg::PgParam::text(kind), pg::PgParam::text(name), pg::PgParam::i32(next_ver)};
-                db.execute(
-                    "INSERT INTO public.v1_filter_dictionary (id, kind, name, enabled, current_version, updated_at) "
+                db.execute_args("INSERT INTO public.v1_filter_dictionary (id, kind, name, enabled, current_version, updated_at) "
                     "VALUES ($1, $2, $3, true, $4, pg_catalog.clock_timestamp()) "
-                    "ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, name = EXCLUDED.name, current_version = EXCLUDED.current_version, updated_at = EXCLUDED.updated_at", dp);
-                std::array<pg::PgParam, 6> vp = {
-                    pg::PgParam::text(id), pg::PgParam::i32(next_ver), pg::PgParam::text(content),
-                    pg::PgParam::i32(wcnt), pg::PgParam::text(sha), pg::PgParam::text(note),
-                };
-                db.execute(
-                    "INSERT INTO public.v1_filter_dictionary_version (dict_id, version, content_text, word_count, sha256_hex, note) "
-                    "VALUES ($1, $2, $3, $4, $5, $6)", vp);
+                    "ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, name = EXCLUDED.name, current_version = EXCLUDED.current_version, updated_at = EXCLUDED.updated_at",
+                    id, kind, name, next_ver);
+                db.execute_args("INSERT INTO public.v1_filter_dictionary_version (dict_id, version, content_text, word_count, sha256_hex, note) "
+                    "VALUES ($1, $2, $3, $4, $5, $6)",
+                    id, next_ver, content, wcnt, sha, note);
             }
             compiled = filter_engine().reload_from_db(db);
         });
-        json::Object out;
-        out.emplace_back("reloaded", true);
-        out.emplace_back("generation", compiled->generation);
-        out.emplace_back("sensitiveTerms", static_cast<std::int64_t>(compiled->sensitive_words.size()));
-        out.emplace_back("adTerms", static_cast<std::int64_t>(compiled->ad_words.size()));
-        return aeds_json_resp(json::Value(std::move(out)));
+        return aeds_json_resp(json::obj(
+            "reloaded", true,
+            "generation", compiled->generation,
+            "sensitiveTerms", compiled->sensitive_words.size(),
+            "adTerms", compiled->ad_words.size()));
     }, {RatePolicy::Command, true});
 
     auto toggle_dict = [&runtime](const http::Request& req, bool enable) {
@@ -561,24 +509,21 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::boolean(enable), pg::PgParam::text(did)};
-            if (db.execute("UPDATE public.v1_filter_dictionary SET enabled = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2", p) == 0) {
+            if (db.execute_args("UPDATE public.v1_filter_dictionary SET enabled = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
+                enable, did) == 0) {
                 throw BusinessError(Rejection::NotFound, "Dictionary not found.");
             }
             (void)filter_engine().reload_from_db(db);
         });
-        json::Object o;
-        o.emplace_back("id", did);
-        o.emplace_back("enabled", enable);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("id", did, "enabled", enable));
     };
     router.add(Method::Post, "/api/binary/author/moderation/dictionaries/{dictionaryId}/enable", [toggle_dict](const http::Request& req) { return toggle_dict(req, true); }, {RatePolicy::Command, true});
     router.add(Method::Post, "/api/binary/author/moderation/dictionaries/{dictionaryId}/disable", [toggle_dict](const http::Request& req) { return toggle_dict(req, false); }, {RatePolicy::Command, true});
 
     router.add(Method::Post, "/api/binary/author/moderation/dictionaries/rollback", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string did = doc.find("id") ? std::string(doc.find("id")->as_str()) : "";
-        std::int32_t ver = doc.find("version") ? static_cast<std::int32_t>(doc.find("version")->as_i64(0)) : 0;
+        std::string did = std::string(doc.str_or("id"));
+        std::int32_t ver = doc.i32_or("version", 0);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -589,25 +534,19 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
             db.execute("UPDATE public.v1_filter_dictionary SET current_version = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1", vp);
             (void)filter_engine().reload_from_db(db);
         });
-        json::Object o;
-        o.emplace_back("id", did);
-        o.emplace_back("rolledBackTo", static_cast<std::int64_t>(ver));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("id", did, "rolledBackTo", static_cast<std::int64_t>(ver)));
     }, {RatePolicy::Command, true});
 
     // 4. Signed Token-Weight Anti-Spam Model (Status, Reload/Install, Rollback, Runtime Score, Replay Preview)
-    router.add(Method::Get, "/api/binary/author/moderation/model/status", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/model/status", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
         auto snap = filter_engine().snapshot();
-        json::Object o;
-        o.emplace_back("modelId", snap->model_id);
-        o.emplace_back("version", static_cast<std::int64_t>(snap->model_version));
-        o.emplace_back("threshold", snap->threshold);
-        o.emplace_back("bias", snap->bias);
-        o.emplace_back("tokenCount", static_cast<std::int64_t>(snap->token_weights.size()));
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+        return json::obj(
+            "modelId", snap->model_id,
+            "version", static_cast<std::int64_t>(snap->model_version),
+            "threshold", snap->threshold,
+            "bias", snap->bias,
+            "tokenCount", snap->token_weights.size());
+    });
 
     router.add(Method::Post, "/api/binary/author/moderation/model/reload", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
@@ -617,33 +556,25 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             if (doc.find("id") && doc.find("weights")) {
                 std::string mid = std::string(doc.find("id")->as_str());
-                std::int32_t ver = doc.find("version") ? static_cast<std::int32_t>(doc.find("version")->as_i64(1)) : 1;
-                double thr = doc.find("threshold") ? doc.find("threshold")->as_f64(0.75) : 0.75;
+                std::int32_t ver = doc.i32_or("version", 1);
+                double thr = doc.f64_or("threshold", 0.75);
                 std::string wjson = json::stringify(*doc.find("weights"));
                 std::string sig = doc.find("signatureHex") ? std::string(doc.find("signatureHex")->as_str()) : to_lower_hex(crypto::hmac_sha256(runtime.cursor_key, as_bytes(wjson)));
                 db.execute("UPDATE public.v1_antispam_model SET active = false WHERE active");
-                std::array<pg::PgParam, 5> mp = {
-                    pg::PgParam::text(mid), pg::PgParam::i32(ver), pg::PgParam::text(std::to_string(thr)),
-                    pg::PgParam::text(wjson), pg::PgParam::text(sig),
-                };
-                db.execute(
-                    "INSERT INTO public.v1_antispam_model (id, version, threshold, weights_json, signature_hex, active) "
+                db.execute_args("INSERT INTO public.v1_antispam_model (id, version, threshold, weights_json, signature_hex, active) "
                     "VALUES ($1, $2, $3::double precision, $4, $5, true) "
                     "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, threshold = EXCLUDED.threshold, "
-                    "weights_json = EXCLUDED.weights_json, signature_hex = EXCLUDED.signature_hex, active = true", mp);
+                    "weights_json = EXCLUDED.weights_json, signature_hex = EXCLUDED.signature_hex, active = true",
+                    mid, ver, std::to_string(thr), wjson, sig);
             }
             compiled = filter_engine().reload_from_db(db);
         });
-        json::Object o;
-        o.emplace_back("reloaded", true);
-        o.emplace_back("modelId", compiled->model_id);
-        o.emplace_back("threshold", compiled->threshold);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("reloaded", true, "modelId", compiled->model_id, "threshold", compiled->threshold));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, "/api/binary/author/moderation/model/rollback", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string mid = doc.find("id") ? std::string(doc.find("id")->as_str()) : "";
+        std::string mid = std::string(doc.str_or("id"));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -655,17 +586,15 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
             db.execute("UPDATE public.v1_antispam_model SET active = true WHERE id = $1", p);
             (void)filter_engine().reload_from_db(db);
         });
-        json::Object o;
-        o.emplace_back("rolledBackTo", mid);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("rolledBackTo", mid));
     }, {RatePolicy::Command, true});
 
     auto preview_score = [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string text = doc.find("text") ? std::string(doc.find("text")->as_str()) : "";
-        std::string region = doc.find("regionCode") ? std::string(doc.find("regionCode")->as_str()) : "";
-        std::int32_t aid = doc.find("articleId") ? static_cast<std::int32_t>(doc.find("articleId")->as_i64(0)) : 0;
-        bool is_anon = doc.find("anonymous") ? doc.find("anonymous")->as_bool(false) : false;
+        std::string text = std::string(doc.str_or("text"));
+        std::string region = std::string(doc.str_or("regionCode"));
+        std::int32_t aid = doc.i32_or("articleId", 0);
+        bool is_anon = doc.bool_or("anonymous", false);
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
@@ -674,87 +603,58 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         json::Array sens, ads;
         for (const auto& w : dec.matched_sensitive) sens.emplace_back(w);
         for (const auto& w : dec.matched_ad) ads.emplace_back(w);
-        json::Object o;
-        o.emplace_back("blocked", dec.blocked);
-        o.emplace_back("requiresModeration", dec.requires_moderation);
-        o.emplace_back("spamScore", dec.spam_score);
-        o.emplace_back("reason", dec.reason);
-        o.emplace_back("matchedSensitive", std::move(sens));
-        o.emplace_back("matchedAd", std::move(ads));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "blocked", dec.blocked,
+            "requiresModeration", dec.requires_moderation,
+            "spamScore", dec.spam_score,
+            "reason", dec.reason,
+            "matchedSensitive", std::move(sens),
+            "matchedAd", std::move(ads)));
     };
     router.add(Method::Post, "/api/binary/author/moderation/model/runtime", preview_score, {RatePolicy::Query, true});
     router.add(Method::Post, "/api/binary/author/moderation/replay/preview", preview_score, {RatePolicy::Query, true});
 
     // 5. Multi-Region Legal Policies, Groups, Templates, Effective Policy, Article/Thread/Anonymous Policies
-    router.add(Method::Get, "/api/binary/author/moderation/policies", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT region_code, comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy ORDER BY region_code ASC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/policies", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT region_code, comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy ORDER BY region_code ASC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("regionCode", r[0].as_str());
-            o.emplace_back("commentMode", r[1].as_str());
-            o.emplace_back("requirePreModeration", r[2].as_bool());
-            o.emplace_back("allowAnonymous", r[3].as_bool());
-            o.emplace_back("autoBlockKeywords", r[4].as_bool());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "regionCode", r[0].as_str(),
+                "commentMode", r[1].as_str(),
+                "requirePreModeration", r[2].as_bool(),
+                "allowAnonymous", r[3].as_bool(),
+                "autoBlockKeywords", r[4].as_bool()));
         }
-        json::Object out;
-        out.emplace_back("policies", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("policies", std::move(arr));
+    });
 
-    router.add(Method::Get, "/api/binary/author/moderation/regions", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT region_code, comment_mode FROM public.v1_region_legal_policy ORDER BY region_code ASC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/regions", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT region_code, comment_mode FROM public.v1_region_legal_policy ORDER BY region_code ASC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("regionCode", r[0].as_str());
-            o.emplace_back("commentMode", r[1].as_str());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj("regionCode", r[0].as_str(), "commentMode", r[1].as_str()));
         }
-        json::Object out;
-        out.emplace_back("regions", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("regions", std::move(arr));
+    });
 
-    router.add(Method::Get, "/api/binary/author/moderation/region-groups", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, name, description FROM public.v1_region_policy_group ORDER BY id ASC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/region-groups", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT id, name, description FROM public.v1_region_policy_group ORDER BY id ASC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("id", r[0].as_str());
-            o.emplace_back("name", r[1].as_str());
-            o.emplace_back("description", r[2].as_str());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj("id", r[0].as_str(), "name", r[1].as_str(), "description", r[2].as_str()));
         }
-        json::Object out;
-        out.emplace_back("groups", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("groups", std::move(arr));
+    });
 
-    router.add(Method::Get, "/api/binary/author/moderation/policy-templates", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, name, policy_json FROM public.v1_region_policy_template ORDER BY id ASC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/policy-templates", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT id, name, policy_json FROM public.v1_region_policy_template ORDER BY id ASC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("id", r[0].as_str());
-            o.emplace_back("name", r[1].as_str());
-            o.emplace_back("policyJson", r[2].as_str());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj("id", r[0].as_str(), "name", r[1].as_str(), "policyJson", r[2].as_str()));
         }
-        json::Object out;
-        out.emplace_back("templates", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("templates", std::move(arr));
+    });
 
     auto resolve_effective = [](pg::PgConnection& db, std::string_view rcode) {
         auto snap = filter_engine().snapshot();
@@ -764,8 +664,8 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         bool pre_mod = snap->global_pre_moderation;
         bool allow_anon = snap->global_anonymous_enabled;
         bool auto_kw = true;
-        std::array<pg::PgParam, 1> p = {pg::PgParam::text(rcode)};
-        auto r = db.query("SELECT comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy WHERE region_code = $1", p);
+        auto r = db.query_args("SELECT comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy WHERE region_code = $1",
+            rcode);
         if (!r.empty()) {
             mode = r[0][0].as_str();
             pre_mod = pre_mod || r[0][1].as_bool();
@@ -779,29 +679,24 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         return json::Value(std::move(o));
     };
 
-    router.add(Method::Get, "/api/binary/author/moderation/effective-policy/{regionCode}", [&runtime, resolve_effective](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        return aeds_json_resp(resolve_effective(conn.get(), req.route_param("regionCode").value_or("default")));
-    }, {RatePolicy::Query, true});
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/effective-policy/{regionCode}", [resolve_effective](pg::PgConnection& db, const AuthenticatedActor&, const http::Request& req) {
+        return resolve_effective(db, req.route_param("regionCode").value_or("default"));
+    });
 
     router.add(Method::Post, "/api/binary/author/moderation/effective-policy/preview", [&runtime, resolve_effective](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::string rcode = doc.find("regionCode") ? std::string(doc.find("regionCode")->as_str()) : "default";
+        std::string rcode = std::string(doc.str_or("regionCode", "default"));
         return aeds_json_resp(resolve_effective(conn.get(), rcode));
     }, {RatePolicy::Query, true});
 
-    router.add(Method::Get, "/api/binary/author/moderation/anonymous-comment-policy", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/anonymous-comment-policy", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
         auto snap = filter_engine().snapshot();
-        json::Object o;
-        o.emplace_back("enabled", snap->global_anonymous_enabled);
-        o.emplace_back("requirePreModeration", snap->global_pre_moderation);
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+        return json::obj(
+            "enabled", snap->global_anonymous_enabled,
+            "requirePreModeration", snap->global_pre_moderation);
+    });
 
     router.add(Method::Put, "/api/binary/author/moderation/anonymous-comment-policy", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
@@ -813,53 +708,43 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         if (auto* v = doc.find("enabled")) next->global_anonymous_enabled = v->as_bool(true);
         if (auto* v = doc.find("requirePreModeration")) next->global_pre_moderation = v->as_bool(true);
         eng.current = next;
-        json::Object o;
-        o.emplace_back("enabled", next->global_anonymous_enabled);
-        o.emplace_back("requirePreModeration", next->global_pre_moderation);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "enabled", next->global_anonymous_enabled,
+            "requirePreModeration", next->global_pre_moderation));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Get, "/api/binary/author/moderation/articles/{articleId:int}/comment-policy", [&runtime](const http::Request& req) {
         std::int32_t aid = req.route_i32("articleId").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i32(aid)};
-        auto r = conn.get().query("SELECT comment_mode, allow_anonymous, require_pre_moderation, max_depth FROM public.v1_article_comment_policy WHERE article_id = $1", p);
-        json::Object o;
-        o.emplace_back("articleId", static_cast<std::int64_t>(aid));
-        o.emplace_back("commentMode", r.empty() ? "open" : r[0][0].as_str());
-        o.emplace_back("allowAnonymous", r.empty() ? true : r[0][1].as_bool());
-        o.emplace_back("requirePreModeration", r.empty() ? true : r[0][2].as_bool());
-        o.emplace_back("maxDepth", static_cast<std::int64_t>(r.empty() ? 32 : r[0][3].as_i32()));
-        return aeds_json_resp(json::Value(std::move(o)));
+        auto r = conn.get().query_args("SELECT comment_mode, allow_anonymous, require_pre_moderation, max_depth FROM public.v1_article_comment_policy WHERE article_id = $1",
+            aid);
+        return aeds_json_resp(json::obj(
+            "articleId", static_cast<std::int64_t>(aid),
+            "commentMode", r.empty() ? "open" : r[0][0].as_str(),
+            "allowAnonymous", r.empty() ? true : r[0][1].as_bool(),
+            "requirePreModeration", r.empty() ? true : r[0][2].as_bool(),
+            "maxDepth", static_cast<std::int64_t>(r.empty() ? 32 : r[0][3].as_i32())));
     }, {RatePolicy::Query, true});
 
     router.add(Method::Put, "/api/binary/author/moderation/articles/{articleId:int}/comment-policy", [&runtime](const http::Request& req) {
         std::int32_t aid = req.route_i32("articleId").value_or(0);
         auto doc = decode_aeds_json_body(req);
-        std::string mode = doc.find("commentMode") ? std::string(doc.find("commentMode")->as_str()) : "open";
-        bool allow_anon = doc.find("allowAnonymous") ? doc.find("allowAnonymous")->as_bool(true) : true;
-        bool pre_mod = doc.find("requirePreModeration") ? doc.find("requirePreModeration")->as_bool(true) : true;
+        std::string mode = std::string(doc.str_or("commentMode", "open"));
+        bool allow_anon = doc.bool_or("allowAnonymous", true);
+        bool pre_mod = doc.bool_or("requirePreModeration", true);
         std::int32_t max_d = doc.find("maxDepth") ? static_cast<std::int32_t>(std::clamp<std::int64_t>(doc.find("maxDepth")->as_i64(32), 1, 64)) : 32;
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 5> p = {
-                pg::PgParam::i32(aid), pg::PgParam::text(mode), pg::PgParam::boolean(allow_anon),
-                pg::PgParam::boolean(pre_mod), pg::PgParam::i32(max_d),
-            };
-            db.execute(
-                "INSERT INTO public.v1_article_comment_policy (article_id, comment_mode, allow_anonymous, require_pre_moderation, max_depth, updated_at) "
+            db.execute_args("INSERT INTO public.v1_article_comment_policy (article_id, comment_mode, allow_anonymous, require_pre_moderation, max_depth, updated_at) "
                 "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp()) "
                 "ON CONFLICT (article_id) DO UPDATE SET comment_mode = EXCLUDED.comment_mode, "
                 "allow_anonymous = EXCLUDED.allow_anonymous, require_pre_moderation = EXCLUDED.require_pre_moderation, "
-                "max_depth = EXCLUDED.max_depth, updated_at = EXCLUDED.updated_at", p);
+                "max_depth = EXCLUDED.max_depth, updated_at = EXCLUDED.updated_at",
+                aid, mode, allow_anon, pre_mod, max_d);
         });
-        json::Object o;
-        o.emplace_back("articleId", static_cast<std::int64_t>(aid));
-        o.emplace_back("commentMode", mode);
-        o.emplace_back("updated", true);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("articleId", static_cast<std::int64_t>(aid), "commentMode", mode, "updated", true));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Put, "/api/binary/author/moderation/articles/{articleId:int}/comment-threads/{rootId:long}", [&runtime](const http::Request& req) {
@@ -867,26 +752,19 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         std::int64_t rid = 0;
         if (auto rsv = req.route_param("rootId")) std::from_chars(rsv->data(), rsv->data() + rsv->size(), rid);
         auto doc = decode_aeds_json_body(req);
-        bool locked = doc.find("locked") ? doc.find("locked")->as_bool(false) : false;
+        bool locked = doc.bool_or("locked", false);
         std::int32_t slow = doc.find("slowModeSeconds") ? static_cast<std::int32_t>(std::max<std::int64_t>(0, doc.find("slowModeSeconds")->as_i64(0))) : 0;
-        std::string reason = doc.find("reason") ? std::string(doc.find("reason")->as_str()) : "";
+        std::string reason = std::string(doc.str_or("reason"));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 5> p = {
-                pg::PgParam::i32(aid), pg::PgParam::i64(rid), pg::PgParam::boolean(locked), pg::PgParam::i32(slow), pg::PgParam::text(reason),
-            };
-            db.execute(
-                "INSERT INTO public.v1_thread_comment_policy (article_id, root_comment_id, locked, slow_mode_seconds, reason, updated_at) "
+            db.execute_args("INSERT INTO public.v1_thread_comment_policy (article_id, root_comment_id, locked, slow_mode_seconds, reason, updated_at) "
                 "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp()) "
                 "ON CONFLICT (article_id, root_comment_id) DO UPDATE SET locked = EXCLUDED.locked, "
-                "slow_mode_seconds = EXCLUDED.slow_mode_seconds, reason = EXCLUDED.reason, updated_at = EXCLUDED.updated_at", p);
+                "slow_mode_seconds = EXCLUDED.slow_mode_seconds, reason = EXCLUDED.reason, updated_at = EXCLUDED.updated_at",
+                aid, rid, locked, slow, reason);
         });
-        json::Object o;
-        o.emplace_back("articleId", static_cast<std::int64_t>(aid));
-        o.emplace_back("rootCommentId", rid);
-        o.emplace_back("locked", locked);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("articleId", static_cast<std::int64_t>(aid), "rootCommentId", rid, "locked", locked));
     }, {RatePolicy::Command, true});
 }
 

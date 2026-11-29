@@ -58,6 +58,15 @@ struct PgConnectionConfig {
     [[nodiscard]] static PgConnectionConfig parse(std::string_view conn_str);
 };
 
+// Strong-typed OID tags for variadic PgConnection::*_args binding and PgRow::unpack
+struct PgJsonb { std::string_view value; };
+struct PgTimestamptz { std::int64_t unix_ms = 0; };
+struct PgDateArray { std::span<const std::string> values; };
+struct PgUnixMs {
+    std::int64_t value = 0;
+    constexpr operator std::int64_t() const noexcept { return value; }
+};
+
 // Small-Buffer-Optimized (32-byte inline SBO) PostgreSQL parameter: zero heap allocs for bool/i16/i32/i64/f64/uuid/timestamptz/SHA-256 digests/short text
 struct PgParam {
     static constexpr std::size_t InlineCap = 32;
@@ -97,6 +106,46 @@ struct PgParam {
     static PgParam text_array(std::span<const std::string> vals);
     static PgParam date_array(std::span<const std::string> iso_dates);
     static PgParam uuid_array(std::span<const Uuid> vals);
+
+    // Unified type-safe conversion overloads for variadic *_args APIs
+    static PgParam from(const PgParam& v) { return v; }
+    static PgParam from(std::nullptr_t) noexcept { return null(); }
+    static PgParam from(bool v) noexcept { return boolean(v); }
+    static PgParam from(std::int16_t v) noexcept { return i16(v); }
+    static PgParam from(std::int32_t v) noexcept { return i32(v); }
+    static PgParam from(std::int64_t v) noexcept { return i64(v); }
+    static PgParam from(double v) noexcept { return f64(v); }
+    static PgParam from(std::string_view v) { return text(v); }
+    static PgParam from(const std::string& v) { return text(v); }
+    static PgParam from(const char* v) { return v ? text(v) : null(oid::Text); }
+    static PgParam from(const Uuid& v) noexcept { return uuid(v); }
+    static PgParam from(PgJsonb v) { return jsonb(v.value); }
+    static PgParam from(PgTimestamptz v) noexcept { return timestamptz_ms(v.unix_ms); }
+    static PgParam from(PgDateArray v) { return date_array(v.values); }
+    template <std::size_t E>
+    static PgParam from(std::span<const std::uint8_t, E> v) { return bytea(v); }
+    static PgParam from(const std::vector<std::uint8_t>& v) { return bytea(v); }
+    template <std::size_t N>
+    static PgParam from(const std::array<std::uint8_t, N>& v) { return bytea(v); }
+    static PgParam from(std::span<const std::int32_t> v) { return i32_array(v); }
+    static PgParam from(const std::vector<std::int32_t>& v) { return i32_array(v); }
+    static PgParam from(std::span<const std::int64_t> v) { return i64_array(v); }
+    static PgParam from(const std::vector<std::int64_t>& v) { return i64_array(v); }
+    static PgParam from(std::span<const std::string> v) { return text_array(v); }
+    static PgParam from(const std::vector<std::string>& v) { return text_array(v); }
+    template <std::size_t N>
+    static PgParam from(const std::array<std::string, N>& v) { return text_array(v); }
+    static PgParam from(std::span<const Uuid> v) { return uuid_array(v); }
+    static PgParam from(const std::vector<Uuid>& v) { return uuid_array(v); }
+    template <typename T>
+    static PgParam from(const std::optional<T>& v) {
+        return v.has_value() ? from(*v) : null();
+    }
+};
+
+template <typename T>
+concept PgBindable = requires(const T& v) {
+    { PgParam::from(v) } -> std::same_as<PgParam>;
 };
 
 // Small-Buffer-Optimized (32-byte inline SSO) PostgreSQL cell: zero heap allocs for scalars, UUIDs, and SHA-256 digests
@@ -144,6 +193,29 @@ struct PgCell {
     [[nodiscard]] std::vector<std::int32_t> as_i32_array() const;
     [[nodiscard]] std::vector<std::int64_t> as_i64_array() const;
     [[nodiscard]] std::vector<std::string> as_text_array() const;
+
+    template <typename T>
+    [[nodiscard]] T as() const {
+        if constexpr (std::same_as<T, bool>) return as_bool();
+        else if constexpr (std::same_as<T, std::int16_t>) return as_i16();
+        else if constexpr (std::same_as<T, std::int32_t>) return as_i32();
+        else if constexpr (std::same_as<T, std::int64_t>) return as_i64();
+        else if constexpr (std::same_as<T, double>) return as_f64();
+        else if constexpr (std::same_as<T, std::string>) return as_str();
+        else if constexpr (std::same_as<T, std::string_view>) return as_str_view();
+        else if constexpr (std::same_as<T, std::vector<std::uint8_t>>) return as_bytes();
+        else if constexpr (std::same_as<T, Uuid>) return as_uuid();
+        else if constexpr (std::same_as<T, PgUnixMs>) return PgUnixMs{as_unix_ms()};
+        else if constexpr (std::same_as<T, std::vector<std::int32_t>>) return as_i32_array();
+        else if constexpr (std::same_as<T, std::vector<std::int64_t>>) return as_i64_array();
+        else if constexpr (std::same_as<T, std::vector<std::string>>) return as_text_array();
+        else if constexpr (requires { typename T::value_type; } && std::same_as<T, std::optional<typename T::value_type>>) {
+            if (is_null) return std::nullopt;
+            return as<typename T::value_type>();
+        } else {
+            static_assert(!sizeof(T), "Unsupported PgCell::as<T>() target type");
+        }
+    }
 };
 
 struct PgNotification {
@@ -209,6 +281,12 @@ public:
         field_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
     }
 
+    template <typename... Args>
+    void write_row(const Args&... args) {
+        begin_row(static_cast<std::int16_t>(sizeof...(Args)));
+        (write_one_field(args), ...);
+    }
+
     [[nodiscard]] std::vector<std::uint8_t> finish() {
         const std::size_t off = buf_.size();
         buf_.resize(off + 2);
@@ -217,6 +295,24 @@ public:
     }
 
 private:
+    template <typename T>
+    void write_one_field(const T& v) {
+        using D = std::remove_cvref_t<T>;
+        if constexpr (std::same_as<D, std::nullptr_t>) field_null();
+        else if constexpr (std::same_as<D, bool>) field_bool(v);
+        else if constexpr (std::same_as<D, std::int32_t>) field_i32(v);
+        else if constexpr (std::same_as<D, std::int64_t>) field_i64(v);
+        else if constexpr (std::same_as<D, Uuid>) field_uuid(v);
+        else if constexpr (std::convertible_to<D, std::string_view>) field_text(v);
+        else if constexpr (std::convertible_to<D, std::span<const std::uint8_t>>) field_bytes(v);
+        else if constexpr (requires { typename D::value_type; } && std::same_as<D, std::optional<typename D::value_type>>) {
+            if (v.has_value()) write_one_field(*v);
+            else field_null();
+        } else {
+            static_assert(!sizeof(D), "Unsupported PgBinaryCopyWriter field type");
+        }
+    }
+
     std::vector<std::uint8_t> buf_;
 };
 
@@ -255,6 +351,34 @@ public:
     [[nodiscard]] Uuid as_uuid(std::size_t idx) const noexcept;
     [[nodiscard]] std::int64_t as_unix_ms(std::size_t idx) const;
 
+    template <typename T>
+    [[nodiscard]] T as(std::size_t idx) const {
+        if constexpr (std::same_as<T, bool>) return as_bool(idx);
+        else if constexpr (std::same_as<T, std::int16_t>) return as_i16(idx);
+        else if constexpr (std::same_as<T, std::int32_t>) return as_i32(idx);
+        else if constexpr (std::same_as<T, std::int64_t>) return as_i64(idx);
+        else if constexpr (std::same_as<T, double>) return as_f64(idx);
+        else if constexpr (std::same_as<T, std::string>) return as_str(idx);
+        else if constexpr (std::same_as<T, std::string_view>) return as_str_view(idx);
+        else if constexpr (std::same_as<T, std::span<const std::uint8_t>>) return as_bytes_view(idx);
+        else if constexpr (std::same_as<T, std::vector<std::uint8_t>>) return as_bytes(idx);
+        else if constexpr (std::same_as<T, Uuid>) return as_uuid(idx);
+        else if constexpr (std::same_as<T, PgUnixMs>) return PgUnixMs{as_unix_ms(idx)};
+        else if constexpr (requires { typename T::value_type; } && std::same_as<T, std::optional<typename T::value_type>>) {
+            if (is_null(idx)) return std::nullopt;
+            return as<typename T::value_type>(idx);
+        } else {
+            static_assert(!sizeof(T), "Unsupported PgRowView::as<T>() target type");
+        }
+    }
+
+    template <typename... Ts>
+    [[nodiscard]] std::tuple<Ts...> unpack() const {
+        return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+            return std::tuple<Ts...>{as<Ts>(Is)...};
+        }(std::index_sequence_for<Ts...>{});
+    }
+
 private:
     const CellSlice* cells_ = nullptr;
     std::size_t count_ = 0;
@@ -271,6 +395,13 @@ struct PgRow {
     std::vector<PgCell> cells;
     [[nodiscard]] const PgCell& operator[](std::size_t idx) const { return cells.at(idx); }
     [[nodiscard]] std::size_t size() const noexcept { return cells.size(); }
+
+    template <typename... Ts>
+    [[nodiscard]] std::tuple<Ts...> unpack() const {
+        return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+            return std::tuple<Ts...>{cells.at(Is).template as<Ts>()...};
+        }(std::index_sequence_for<Ts...>{});
+    }
 };
 
 struct PgResult {
@@ -311,6 +442,47 @@ public:
 
     std::int64_t execute(std::string_view sql, std::span<const PgParam> params = {});
     [[nodiscard]] std::optional<PgCell> scalar(std::string_view sql, std::span<const PgParam> params = {});
+
+    // Zero-heap-param variadic facades (pack PgBindable args into stack std::array<PgParam, N> -> non-template core)
+    template <PgBindable... Args>
+    [[nodiscard]] PgResult query_args(std::string_view sql, const Args&... args) {
+        if constexpr (sizeof...(Args) == 0) {
+            return query(sql);
+        } else {
+            std::array<PgParam, sizeof...(Args)> p = {PgParam::from(args)...};
+            return query(sql, p);
+        }
+    }
+
+    template <PgBindable... Args>
+    std::int64_t execute_args(std::string_view sql, const Args&... args) {
+        if constexpr (sizeof...(Args) == 0) {
+            return execute(sql);
+        } else {
+            std::array<PgParam, sizeof...(Args)> p = {PgParam::from(args)...};
+            return execute(sql, p);
+        }
+    }
+
+    template <PgBindable... Args>
+    [[nodiscard]] std::optional<PgCell> scalar_args(std::string_view sql, const Args&... args) {
+        if constexpr (sizeof...(Args) == 0) {
+            return scalar(sql);
+        } else {
+            std::array<PgParam, sizeof...(Args)> p = {PgParam::from(args)...};
+            return scalar(sql, p);
+        }
+    }
+
+    template <typename RowFn, PgBindable... Args>
+    std::int64_t query_each_args(std::string_view sql, RowFn&& on_row, const Args&... args) {
+        if constexpr (sizeof...(Args) == 0) {
+            return query_each(sql, {}, std::forward<RowFn>(on_row));
+        } else {
+            std::array<PgParam, sizeof...(Args)> p = {PgParam::from(args)...};
+            return query_each(sql, p, std::forward<RowFn>(on_row));
+        }
+    }
 
     // Native PG Wire v3 COPY ... FROM STDIN (FORMAT BINARY) bulk loader
     std::int64_t copy_in_binary(std::string_view copy_sql, std::span<const std::uint8_t> binary_stream);

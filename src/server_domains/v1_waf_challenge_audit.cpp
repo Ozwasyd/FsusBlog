@@ -15,34 +15,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view s) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
-}
-
-[[nodiscard]] http::Response aeds_json_resp(const json::Value& v, wire::FrameType ft = wire::FrameType::EmptySuccess) {
-    std::string s = json::stringify(v);
-    auto resp = http::Response::aeds_owned(wire::Aeds::encode(ft, as_bytes(s)));
-    resp.set_no_store();
-    return resp;
-}
-
-[[nodiscard]] json::Value decode_aeds_json_body(const http::Request& req, std::size_t max_bytes = 65536) {
-    if (req.body.empty()) return json::Value(json::Object{});
-    auto raw = req.require_aeds_body(max_bytes);
-    wire::FrameType ft{};
-    auto payload = wire::Aeds::decode_any(raw, ft);
-    if (payload.empty()) return json::Value(json::Object{});
-    auto parsed = json::parse(payload);
-    if (!parsed || !parsed->is_object()) throw BusinessError(Rejection::Invalid, "Expected JSON object inside AEDS frame.");
-    return std::move(*parsed);
-}
-
-[[nodiscard]] std::string to_ascii_lower(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return out;
-}
-
 [[nodiscard]] bool icase_contains(std::string_view haystack, std::string_view needle_lower) noexcept {
     if (needle_lower.empty()) return true;
     if (needle_lower.size() > haystack.size()) return false;
@@ -384,16 +356,10 @@ void record_v1_audit_event(
         auto entry_sha = h.finalize();
         auto hmac = crypto::hmac_sha256(runtime.cursor_key, entry_sha);
 
-        std::array<pg::PgParam, 11> p = {
-            pg::PgParam::text(stream), pg::PgParam::text(actor_id), pg::PgParam::text(actor_role),
-            pg::PgParam::text(action), pg::PgParam::text(target_type), pg::PgParam::text(target_id),
-            pg::PgParam::text(outcome), pg::PgParam::text(detail_json),
-            pg::PgParam::bytea(prev_sha), pg::PgParam::bytea(entry_sha), pg::PgParam::bytea(hmac),
-        };
-        db.execute(
-            "INSERT INTO public.v1_audit_log "
+        db.execute_args("INSERT INTO public.v1_audit_log "
             "(stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, prev_sha256, entry_sha256, hmac_sha256) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)", p);
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, prev_sha, entry_sha, hmac);
     };
 
     try {
@@ -414,14 +380,13 @@ void record_v1_audit_event(
             if (!runtime.capabilities.data_dir.empty()) {
                 std::ofstream ofs(runtime.capabilities.data_dir + "/audit-spill.jsonl", std::ios::app | std::ios::binary);
                 if (ofs) {
-                    json::Object o;
-                    o.emplace_back("stream", std::string(stream));
-                    o.emplace_back("actorId", std::string(actor_id));
-                    o.emplace_back("action", std::string(action));
-                    o.emplace_back("targetId", std::string(target_id));
-                    o.emplace_back("outcome", std::string(outcome));
-                    o.emplace_back("tsUtc", format_iso8601_utc(unix_ms_now()));
-                    ofs << json::stringify(json::Value(std::move(o))) << "\n";
+                    ofs << json::stringify(json::obj(
+                        "stream", std::string(stream),
+                        "actorId", std::string(actor_id),
+                        "action", std::string(action),
+                        "targetId", std::string(target_id),
+                        "outcome", std::string(outcome),
+                        "tsUtc", format_iso8601_utc(unix_ms_now()))) << "\n";
                 }
             }
         } catch (...) {}
@@ -437,8 +402,8 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     // =========================================================================
     router.add(Method::Post, "/api/binary/security/challenge", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string provider = doc.find("provider") ? std::string(doc.find("provider")->as_str()) : "pow_sha256";
-        std::string scope = doc.find("scope") ? std::string(doc.find("scope")->as_str()) : "default";
+        std::string provider = std::string(doc.str_or("provider", "pow_sha256"));
+        std::string scope = std::string(doc.str_or("scope", "default"));
         std::string cid = to_lower_hex(crypto::random_bytes(16));
         std::string salt = to_lower_hex(crypto::random_bytes(16));
         const std::int64_t exp_ms = unix_ms_now() + 5 * 60 * 1000LL;
@@ -507,15 +472,10 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         auto ip_h = crypto::Sha256::hash(req.remote_ip);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 8> p = {
-                pg::PgParam::text(cid), pg::PgParam::text(provider), pg::PgParam::text(scope),
-                pg::PgParam::text(stored_json), pg::PgParam::bytea(ans_hash), pg::PgParam::i32(diff),
-                pg::PgParam::bytea(ip_h), pg::PgParam::timestamptz_ms(exp_ms),
-            };
-            db.execute(
-                "INSERT INTO public.v1_security_challenge "
+            db.execute_args("INSERT INTO public.v1_security_challenge "
                 "(id, provider, scope, challenge_json, answer_hash, difficulty, status, ip_hash, expires_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)", p);
+                "VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)",
+                cid, provider, scope, stored_json, ans_hash, diff, ip_h, pg::PgTimestamptz{exp_ms});
         });
 
         // Strip private _targetX/_targetY before returning to client
@@ -528,7 +488,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
 
     router.add(Method::Post, "/api/binary/security/challenge/verify", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string cid = doc.find("challengeId") ? std::string(doc.find("challengeId")->as_str()) : "";
+        std::string cid = std::string(doc.str_or("challengeId"));
         if (cid.empty()) throw BusinessError(Rejection::Invalid, "Missing challengeId.");
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
@@ -552,35 +512,35 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
 
             bool ok = false;
             if (provider == "pow_sha256") {
-                std::string nonce = doc.find("nonce") ? std::string(doc.find("nonce")->as_str()) : "";
+                std::string nonce = std::string(doc.str_or("nonce"));
                 auto h = crypto::Sha256::hash(salt + ":" + nonce);
                 ok = crypto::verify_leading_zero_bits(h, static_cast<std::uint32_t>(diff));
             } else if (provider == "pospace_argon2id_v1") {
-                std::string nonce = doc.find("nonce") ? std::string(doc.find("nonce")->as_str()) : "";
+                std::string nonce = std::string(doc.str_or("nonce"));
                 v1_crypto::Argon2Params ap{.time_cost = 2, .memory_kib = 32, .parallelism = 1, .tag_len = 32};
                 auto tag = v1_crypto::argon2id_hash(as_bytes(salt + ":" + nonce), as_bytes(salt), ap);
                 std::array<std::uint8_t, 32> dig{};
                 std::memcpy(dig.data(), tag.data(), 32);
                 ok = crypto::verify_leading_zero_bits(dig, static_cast<std::uint32_t>(diff));
             } else if (provider == "human_read_proof_v1") {
-                std::int64_t dwell = doc.find("dwellMs") ? doc.find("dwellMs")->as_i64(0) : 0;
-                double scroll = doc.find("scrollRatio") ? doc.find("scrollRatio")->as_f64(0.0) : 0.0;
+                std::int64_t dwell = doc.i64_or("dwellMs", 0);
+                double scroll = doc.f64_or("scrollRatio", 0.0);
                 ok = (dwell >= 800 && scroll >= 0.25);
             } else if (provider == "passkey_step_up_v1") {
                 ok = runtime.optional_reader(db, req).has_value();
             } else if (provider == "admin_passkey_step_up_v1") {
                 try { (void)runtime.require_admin(db, req, false); ok = true; } catch (...) { ok = false; }
             } else if (provider == "perception_localization_v2" && cdoc) {
-                std::int64_t cx = doc.find("x") ? doc.find("x")->as_i64(-1000) : -1000;
-                std::int64_t cy = doc.find("y") ? doc.find("y")->as_i64(-1000) : -1000;
+                std::int64_t cx = doc.i64_or("x", -1000);
+                std::int64_t cy = doc.i64_or("y", -1000);
                 std::int64_t tx = cdoc->find("_targetX") ? cdoc->find("_targetX")->as_i64(0) : 0;
                 std::int64_t ty = cdoc->find("_targetY") ? cdoc->find("_targetY")->as_i64(0) : 0;
                 std::int64_t rad = cdoc->find("radius") ? cdoc->find("radius")->as_i64(22) : 22;
                 std::int64_t dx = cx - tx, dy = cy - ty;
                 ok = (dx * dx + dy * dy) <= (rad * rad);
             } else if (provider == "perception_micro_interaction_v2" && cdoc) {
-                std::int64_t off = doc.find("offsetPx") ? doc.find("offsetPx")->as_i64(-999) : -999;
-                std::int64_t dur = doc.find("durationMs") ? doc.find("durationMs")->as_i64(0) : 0;
+                std::int64_t off = doc.i64_or("offsetPx", -999);
+                std::int64_t dur = doc.i64_or("durationMs", 0);
                 std::int64_t tgt = cdoc->find("targetOffsetPx") ? cdoc->find("targetOffsetPx")->as_i64(0) : 0;
                 std::int64_t tol = cdoc->find("tolerancePx") ? cdoc->find("tolerancePx")->as_i64(12) : 12;
                 ok = (std::abs(off - tgt) <= tol && dur >= 120);
@@ -597,25 +557,18 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             pass_token = base64url_encode(as_bytes(tok_msg)) + "." + to_lower_hex(crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(tok_msg)));
         });
 
-        json::Object o;
-        o.emplace_back("verified", true);
-        o.emplace_back("provider", provider);
-        o.emplace_back("passToken", pass_token);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("verified", true, "provider", provider, "passToken", pass_token));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, "/api/binary/security/challenge/cancel", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string cid = doc.find("challengeId") ? std::string(doc.find("challengeId")->as_str()) : "";
+        std::string cid = std::string(doc.str_or("challengeId"));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::text(cid)};
-            db.execute("UPDATE public.v1_security_challenge SET status = 'cancelled' WHERE id = $1 AND status = 'pending'", p);
+            db.execute_args("UPDATE public.v1_security_challenge SET status = 'cancelled' WHERE id = $1 AND status = 'pending'",
+                cid);
         });
-        json::Object o;
-        o.emplace_back("cancelled", true);
-        o.emplace_back("challengeId", cid);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("cancelled", true, "challengeId", cid));
     }, {RatePolicy::Command});
 
     // CSP Violation Report Ingestion
@@ -624,8 +577,8 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         try {
             auto conn = runtime.pool.acquire(pg::DbClass::Background);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                std::array<pg::PgParam, 2> p = {pg::PgParam::text(req.remote_ip), pg::PgParam::text(detail)};
-                db.execute("INSERT INTO public.v1_waf_risk_event (ip_text, path, action, rule_id, score, detail_json) VALUES ($1, '/api/security/csp-report', 'log', 'csp_report', 5, $2)", p);
+                db.execute_args("INSERT INTO public.v1_waf_risk_event (ip_text, path, action, rule_id, score, detail_json) VALUES ($1, '/api/security/csp-report', 'log', 'csp_report', 5, $2)",
+                    req.remote_ip, detail);
             });
         } catch (...) {}
         http::Response r;
@@ -643,21 +596,20 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         auto rules_cnt = db.scalar("SELECT COUNT(*) FROM public.v1_waf_rule WHERE enabled")->as_i64(0);
         auto ip_cnt = db.scalar("SELECT COUNT(*) FROM public.v1_waf_ip_list")->as_i64(0);
         auto ev_cnt = db.scalar("SELECT COUNT(*) FROM public.v1_waf_risk_event")->as_i64(0);
-        json::Object o;
-        o.emplace_back("wafEnabled", s->enabled);
-        o.emplace_back("readOnlyCircuitBreaker", is_v1_read_only_circuit_breaker());
-        o.emplace_back("wafGeneration", s->generation);
-        o.emplace_back("activeRules", rules_cnt);
-        o.emplace_back("ipListEntries", ip_cnt);
-        o.emplace_back("riskEvents", ev_cnt);
-        o.emplace_back("requestsInspected", static_cast<std::int64_t>(eng.requests_inspected.sum()));
-        o.emplace_back("requestsBlocked", static_cast<std::int64_t>(eng.requests_blocked.sum()));
-        o.emplace_back("requestsChallenged", static_cast<std::int64_t>(eng.requests_challenged.sum()));
-        o.emplace_back("crawlerSpoofsBlocked", static_cast<std::int64_t>(eng.crawler_spoofs_blocked.sum()));
-        o.emplace_back("adaptivePowDifficulty", static_cast<std::int64_t>(eng.adaptive_pow_difficulty()));
-        o.emplace_back("basePowDifficulty", static_cast<std::int64_t>(s->base_pow_difficulty));
-        o.emplace_back("perceptionV2Enabled", s->perception_v2_enabled);
-        return json::Value(std::move(o));
+        return json::obj(
+            "wafEnabled", s->enabled,
+            "readOnlyCircuitBreaker", is_v1_read_only_circuit_breaker(),
+            "wafGeneration", s->generation,
+            "activeRules", rules_cnt,
+            "ipListEntries", ip_cnt,
+            "riskEvents", ev_cnt,
+            "requestsInspected", static_cast<std::int64_t>(eng.requests_inspected.sum()),
+            "requestsBlocked", static_cast<std::int64_t>(eng.requests_blocked.sum()),
+            "requestsChallenged", static_cast<std::int64_t>(eng.requests_challenged.sum()),
+            "crawlerSpoofsBlocked", static_cast<std::int64_t>(eng.crawler_spoofs_blocked.sum()),
+            "adaptivePowDifficulty", static_cast<std::int64_t>(eng.adaptive_pow_difficulty()),
+            "basePowDifficulty", static_cast<std::int64_t>(s->base_pow_difficulty),
+            "perceptionV2Enabled", s->perception_v2_enabled);
     };
 
     for (std::string_view p : {
@@ -669,27 +621,24 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
              "/api/binary/admin/security/risk-control/overview",
              "/api/binary/admin/security/perception-v2/overview",
              "/api/binary/admin/security/risk/snapshots"}) {
-        router.add(Method::Get, p, [&runtime, build_sec_overview](const http::Request& req) {
-            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-            (void)runtime.require_admin(conn.get(), req, false);
-            return aeds_json_resp(build_sec_overview(conn.get()));
-        }, {RatePolicy::Query, true});
+        add_admin_route(router, runtime, Method::Get, p, [build_sec_overview](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+            return build_sec_overview(db);
+        });
     }
 
     auto get_opts = [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
         auto s = waf_engine().current();
-        json::Object o;
-        o.emplace_back("enabled", s->enabled);
-        o.emplace_back("blockSpoofedCrawlers", s->block_spoofed_crawlers);
-        o.emplace_back("basePowDifficulty", static_cast<std::int64_t>(s->base_pow_difficulty));
-        o.emplace_back("maxPowDifficulty", static_cast<std::int64_t>(s->max_pow_difficulty));
-        o.emplace_back("riskBlockThreshold", static_cast<std::int64_t>(s->risk_block_threshold));
-        o.emplace_back("riskChallengeThreshold", static_cast<std::int64_t>(s->risk_challenge_threshold));
-        o.emplace_back("perceptionV2Enabled", s->perception_v2_enabled);
-        o.emplace_back("readOnlyCircuitBreaker", is_v1_read_only_circuit_breaker());
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "enabled", s->enabled,
+            "blockSpoofedCrawlers", s->block_spoofed_crawlers,
+            "basePowDifficulty", static_cast<std::int64_t>(s->base_pow_difficulty),
+            "maxPowDifficulty", static_cast<std::int64_t>(s->max_pow_difficulty),
+            "riskBlockThreshold", static_cast<std::int64_t>(s->risk_block_threshold),
+            "riskChallengeThreshold", static_cast<std::int64_t>(s->risk_challenge_threshold),
+            "perceptionV2Enabled", s->perception_v2_enabled,
+            "readOnlyCircuitBreaker", is_v1_read_only_circuit_breaker()));
     };
     auto put_opts = [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
@@ -712,10 +661,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             return next->generation;
         }();
         record_v1_audit_event(runtime, &conn.get(), "security", admin.handle_or_name, "admin", "waf.options.update", "waf", "global", "ok", json::stringify(doc));
-        json::Object o;
-        o.emplace_back("updated", true);
-        o.emplace_back("generation", generation);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("updated", true, "generation", generation));
     };
     for (std::string_view p : {
              "/api/binary/admin/security/anti-crawler/options",
@@ -730,67 +676,58 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
              "/api/binary/admin/security/pow/options/rollback",
              "/api/binary/admin/security/risk-control/options/rollback",
              "/api/binary/admin/security/perception-v2/options/rollback"}) {
-        router.add(Method::Post, p, [&runtime](const http::Request& req) {
-            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-            (void)runtime.require_admin(conn.get(), req, false);
+        add_admin_route(router, runtime, Method::Post, p, [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
             auto& eng = waf_engine();
             std::lock_guard lk(eng.writer_mu);
             auto next = std::make_shared<WafCompiledSnapshot>(*eng.canonical_snap);
             next->enabled = true; next->base_pow_difficulty = 16; next->max_pow_difficulty = 22; next->generation += 1;
             eng.publish_locked(next);
             set_v1_read_only_circuit_breaker(false);
-            json::Object o; o.emplace_back("rolledBack", true); o.emplace_back("generation", next->generation);
-            return aeds_json_resp(json::Value(std::move(o)));
-        }, {RatePolicy::Command, true});
+            return json::obj("rolledBack", true, "generation", next->generation);
+        }, RatePolicy::Command);
     }
 
     // WAF Custom Rules CRUD
-    router.add(Method::Get, "/api/binary/admin/security/anti-crawler/rules", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, name, priority, action, enabled, match_json, revision FROM public.v1_waf_rule ORDER BY priority ASC, id ASC");
+    add_admin_route(router, runtime, Method::Get, "/api/binary/admin/security/anti-crawler/rules", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT id, name, priority, action, enabled, match_json, revision FROM public.v1_waf_rule ORDER BY priority ASC, id ASC");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("id", r[0].as_str()); o.emplace_back("name", r[1].as_str());
-            o.emplace_back("priority", static_cast<std::int64_t>(r[2].as_i32())); o.emplace_back("action", r[3].as_str());
-            o.emplace_back("enabled", r[4].as_bool()); o.emplace_back("matchJson", r[5].as_str());
-            o.emplace_back("revision", static_cast<std::int64_t>(r[6].as_i32()));
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "id", r[0].as_str(),
+                "name", r[1].as_str(),
+                "priority", static_cast<std::int64_t>(r[2].as_i32()),
+                "action", r[3].as_str(),
+                "enabled", r[4].as_bool(),
+                "matchJson", r[5].as_str(),
+                "revision", static_cast<std::int64_t>(r[6].as_i32())));
         }
-        json::Object out; out.emplace_back("rules", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("rules", std::move(arr));
+    });
 
     auto upsert_rule = [&runtime](const http::Request& req, std::string forced_id) {
         auto doc = decode_aeds_json_body(req);
         std::string id = forced_id.empty() ? (doc.find("id") ? std::string(doc.find("id")->as_str()) : to_lower_hex(crypto::random_bytes(8))) : forced_id;
-        std::string name = doc.find("name") ? std::string(doc.find("name")->as_str()) : id;
-        std::int32_t prio = doc.find("priority") ? static_cast<std::int32_t>(doc.find("priority")->as_i64(100)) : 100;
-        std::string action = doc.find("action") ? std::string(doc.find("action")->as_str()) : "block";
-        bool enabled = doc.find("enabled") ? doc.find("enabled")->as_bool(true) : true;
+        std::string name = std::string(doc.str_or("name", id));
+        std::int32_t prio = doc.i32_or("priority", 100);
+        std::string action = std::string(doc.str_or("action", "block"));
+        bool enabled = doc.bool_or("enabled", true);
         std::string match_json = doc.find("match") ? json::stringify(*doc.find("match")) : json::stringify(doc);
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 6> p = {
-                pg::PgParam::text(id), pg::PgParam::text(name), pg::PgParam::i32(prio),
-                pg::PgParam::text(action), pg::PgParam::boolean(enabled), pg::PgParam::text(match_json),
-            };
-            auto rev = db.scalar(
-                "INSERT INTO public.v1_waf_rule (id, name, priority, action, enabled, match_json, revision, updated_at) "
+            auto rev = db.scalar_args("INSERT INTO public.v1_waf_rule (id, name, priority, action, enabled, match_json, revision, updated_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6, 1, pg_catalog.clock_timestamp()) "
                 "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, priority = EXCLUDED.priority, action = EXCLUDED.action, "
                 "enabled = EXCLUDED.enabled, match_json = EXCLUDED.match_json, revision = public.v1_waf_rule.revision + 1, updated_at = EXCLUDED.updated_at "
-                "RETURNING revision", p)->as_i32();
-            std::array<pg::PgParam, 4> rp = {pg::PgParam::text(id), pg::PgParam::i32(rev), pg::PgParam::text(match_json), pg::PgParam::text(action)};
-            db.execute("INSERT INTO public.v1_waf_rule_revision (rule_id, revision, match_json, action) VALUES ($1, $2, $3, $4)", rp);
+                "RETURNING revision",
+                id, name, prio, action, enabled, match_json)->as_i32();
+            db.execute_args("INSERT INTO public.v1_waf_rule_revision (rule_id, revision, match_json, action) VALUES ($1, $2, $3, $4)",
+                id, rev, match_json, action);
             (void)waf_engine().reload_from_db(db);
             record_v1_audit_event(runtime, &db, "security", admin.handle_or_name, "admin", "waf.rule.upsert", "waf_rule", id, "ok", match_json);
         });
-        json::Object o; o.emplace_back("id", id); o.emplace_back("action", action); o.emplace_back("saved", true);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("id", id, "action", action, "saved", true));
     };
     router.add(Method::Post, "/api/binary/admin/security/anti-crawler/rules", [upsert_rule](const http::Request& req) { return upsert_rule(req, ""); }, {RatePolicy::Command, true});
     router.add(Method::Put, "/api/binary/admin/security/anti-crawler/rules/{id}", [upsert_rule](const http::Request& req) { return upsert_rule(req, std::string(req.route_param("id").value_or(""))); }, {RatePolicy::Command, true});
@@ -799,56 +736,49 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::text(id)};
-            db.execute("DELETE FROM public.v1_waf_rule WHERE id = $1", p);
+            db.execute_args("DELETE FROM public.v1_waf_rule WHERE id = $1", id);
             (void)waf_engine().reload_from_db(db);
             record_v1_audit_event(runtime, &db, "security", admin.handle_or_name, "admin", "waf.rule.delete", "waf_rule", id, "ok");
         });
-        json::Object o; o.emplace_back("deleted", true); o.emplace_back("id", id);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("deleted", true, "id", id));
     }, {RatePolicy::Command, true});
 
     // IP Allowlist & Blocklist CRUD
     auto list_ip_kind = [&runtime](const http::Request& req, std::string_view kind) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::text(kind)};
-        auto rows = conn.get().query("SELECT cidr, reason FROM public.v1_waf_ip_list WHERE list_kind = $1 ORDER BY created_at DESC", p);
+        auto rows = conn.get().query_args("SELECT cidr, reason FROM public.v1_waf_ip_list WHERE list_kind = $1 ORDER BY created_at DESC",
+            kind);
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o; o.emplace_back("id", r[0].as_str()); o.emplace_back("cidr", r[0].as_str()); o.emplace_back("reason", r[1].as_str());
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj("id", r[0].as_str(), "cidr", r[0].as_str(), "reason", r[1].as_str()));
         }
-        json::Object out; out.emplace_back("entries", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
+        return aeds_json_resp(json::obj("entries", std::move(arr)));
     };
     auto add_ip_kind = [&runtime](const http::Request& req, std::string_view kind) {
         auto doc = decode_aeds_json_body(req);
-        std::string cidr = doc.find("cidr") ? std::string(doc.find("cidr")->as_str()) : "";
-        std::string reason = doc.find("reason") ? std::string(doc.find("reason")->as_str()) : "";
+        std::string cidr = std::string(doc.str_or("cidr"));
+        std::string reason = std::string(doc.str_or("reason"));
         if (cidr.empty()) throw BusinessError(Rejection::Invalid, "Missing cidr.");
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> p = {pg::PgParam::text(cidr), pg::PgParam::text(kind), pg::PgParam::text(reason)};
-            db.execute("INSERT INTO public.v1_waf_ip_list (cidr, list_kind, reason) VALUES ($1, $2, $3) ON CONFLICT (cidr) DO UPDATE SET list_kind = EXCLUDED.list_kind, reason = EXCLUDED.reason", p);
+            db.execute_args("INSERT INTO public.v1_waf_ip_list (cidr, list_kind, reason) VALUES ($1, $2, $3) ON CONFLICT (cidr) DO UPDATE SET list_kind = EXCLUDED.list_kind, reason = EXCLUDED.reason",
+                cidr, kind, reason);
             (void)waf_engine().reload_from_db(db);
             record_v1_audit_event(runtime, &db, "security", admin.handle_or_name, "admin", "waf.ip.upsert", "waf_ip", cidr, "ok");
         });
-        json::Object o; o.emplace_back("cidr", cidr); o.emplace_back("listKind", std::string(kind)); o.emplace_back("saved", true);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("cidr", cidr, "listKind", std::string(kind), "saved", true));
     };
     auto del_ip_kind = [&runtime](const http::Request& req) {
         std::string cidr = std::string(req.route_param("id").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::text(cidr)};
-            db.execute("DELETE FROM public.v1_waf_ip_list WHERE cidr = $1", p);
+            db.execute_args("DELETE FROM public.v1_waf_ip_list WHERE cidr = $1", cidr);
             (void)waf_engine().reload_from_db(db);
         });
-        json::Object o; o.emplace_back("deleted", true); o.emplace_back("cidr", cidr);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("deleted", true, "cidr", cidr));
     };
     router.add(Method::Get, "/api/binary/admin/security/anti-crawler/allowlist", [list_ip_kind](const http::Request& req) { return list_ip_kind(req, "allow"); }, {RatePolicy::Query, true});
     router.add(Method::Post, "/api/binary/admin/security/anti-crawler/allowlist", [add_ip_kind](const http::Request& req) { return add_ip_kind(req, "allow"); }, {RatePolicy::Command, true});
@@ -858,33 +788,27 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     router.add(Method::Delete, "/api/binary/admin/security/anti-crawler/blocklist/{id}", del_ip_kind, {RatePolicy::Command, true});
 
     // Verified Search-Crawler Ranges Sync & Status
-    router.add(Method::Get, "/api/binary/admin/security/anti-crawler/crawler-ranges/status", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto cnt = conn.get().scalar("SELECT COUNT(*) FROM public.v1_waf_crawler_cidr WHERE verified")->as_i64(0);
-        json::Object o; o.emplace_back("verifiedCidrCount", cnt);
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+    add_admin_route(router, runtime, Method::Get, "/api/binary/admin/security/anti-crawler/crawler-ranges/status", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto cnt = db.scalar("SELECT COUNT(*) FROM public.v1_waf_crawler_cidr WHERE verified")->as_i64(0);
+        return json::obj("verifiedCidrCount", cnt);
+    });
 
-    router.add(Method::Post, "/api/binary/admin/security/anti-crawler/crawler-ranges/sync", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        (void)runtime.require_admin(conn.get(), req, false);
+    add_admin_route<pg::DbClass::Mutation>(router, runtime, Method::Post, "/api/binary/admin/security/anti-crawler/crawler-ranges/sync", [&runtime](pg::PgConnection& conn_db, const AuthenticatedActor&, const http::Request&) {
         // Official published IPv4 ranges for Googlebot & Bingbot
         static constexpr std::array<std::pair<std::string_view, std::string_view>, 5> kDefaults = {{
             {"googlebot", "66.249.64.0/19"}, {"googlebot", "64.233.160.0/19"},
             {"bingbot", "40.77.167.0/24"}, {"bingbot", "157.55.39.0/24"},
             {"applebot", "17.58.96.0/19"},
         }};
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        runtime.lease.run_protected_on(conn_db, [&](pg::PgConnection& db) {
             for (const auto& [prov, cidr] : kDefaults) {
-                std::array<pg::PgParam, 2> p = {pg::PgParam::text(prov), pg::PgParam::text(cidr)};
-                db.execute("INSERT INTO public.v1_waf_crawler_cidr (provider, cidr, verified, synced_at) VALUES ($1, $2, true, pg_catalog.clock_timestamp()) ON CONFLICT (provider, cidr) DO UPDATE SET synced_at = EXCLUDED.synced_at", p);
+                db.execute_args("INSERT INTO public.v1_waf_crawler_cidr (provider, cidr, verified, synced_at) VALUES ($1, $2, true, pg_catalog.clock_timestamp()) ON CONFLICT (provider, cidr) DO UPDATE SET synced_at = EXCLUDED.synced_at",
+                    prov, cidr);
             }
             (void)waf_engine().reload_from_db(db);
         });
-        json::Object o; o.emplace_back("synced", true); o.emplace_back("count", std::int64_t{5});
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Command, true});
+        return json::obj("synced", true, "count", std::int64_t{5});
+    }, RatePolicy::Command);
 
     // Simulation & Risk Event Queries
     auto sim_handler = [&runtime](const http::Request& req) {
@@ -893,15 +817,14 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         (void)runtime.require_admin(conn.get(), req, false);
         http::Request fake;
         fake.method = http::Method::Get;
-        fake.path = doc.find("path") ? std::string(doc.find("path")->as_str()) : "/";
-        fake.remote_ip = doc.find("ip") ? std::string(doc.find("ip")->as_str()) : "203.0.113.10";
+        fake.path = std::string(doc.str_or("path", "/"));
+        fake.remote_ip = std::string(doc.str_or("ip", "203.0.113.10"));
         if (auto* ua = doc.find("userAgent")) fake.headers.push_back({"User-Agent", std::string(ua->as_str())});
         auto decision = evaluate_v1_waf_shield(fake);
-        json::Object o;
-        o.emplace_back("blocked", decision.has_value());
-        o.emplace_back("status", static_cast<std::int64_t>(decision ? decision->status : 200));
-        o.emplace_back("recommendedPowDifficulty", static_cast<std::int64_t>(waf_engine().adaptive_pow_difficulty()));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "blocked", decision.has_value(),
+            "status", static_cast<std::int64_t>(decision ? decision->status : 200),
+            "recommendedPowDifficulty", static_cast<std::int64_t>(waf_engine().adaptive_pow_difficulty())));
     };
     router.add(Method::Post, "/api/binary/admin/security/anti-crawler/simulate", sim_handler, {RatePolicy::Query, true});
     router.add(Method::Post, "/api/binary/admin/security/pow/simulate", sim_handler, {RatePolicy::Query, true});
@@ -913,96 +836,95 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         auto rows = conn.get().query("SELECT id, ip_text, path, action, COALESCE(rule_id, ''), score, occurred_at FROM public.v1_waf_risk_event ORDER BY id DESC LIMIT 100");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("id", r[0].as_i64()); o.emplace_back("ip", r[1].as_str()); o.emplace_back("path", r[2].as_str());
-            o.emplace_back("action", r[3].as_str()); o.emplace_back("ruleId", r[4].as_str());
-            o.emplace_back("score", static_cast<std::int64_t>(r[5].as_i32()));
-            o.emplace_back("occurredAtUtc", format_iso8601_utc(r[6].as_unix_ms()));
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "id", r[0].as_i64(),
+                "ip", r[1].as_str(),
+                "path", r[2].as_str(),
+                "action", r[3].as_str(),
+                "ruleId", r[4].as_str(),
+                "score", static_cast<std::int64_t>(r[5].as_i32()),
+                "occurredAtUtc", format_iso8601_utc(r[6].as_unix_ms())));
         }
-        json::Object out; out.emplace_back("events", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
+        return aeds_json_resp(json::obj("events", std::move(arr)));
     };
     router.add(Method::Get, "/api/binary/admin/security/anti-crawler/events", list_risk_events, {RatePolicy::Query, true});
     router.add(Method::Get, "/api/binary/admin/security/anti-crawler/risk-events", list_risk_events, {RatePolicy::Query, true});
     router.add(Method::Get, "/api/binary/admin/security/pow/events", list_risk_events, {RatePolicy::Query, true});
     router.add(Method::Get, "/api/binary/admin/security/risk/events", list_risk_events, {RatePolicy::Query, true});
 
-    router.add(Method::Post, "/api/binary/admin/security/risk/{dimension}/reset", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        (void)runtime.require_admin(conn.get(), req, false);
+    add_admin_route<pg::DbClass::Mutation>(router, runtime, Method::Post, "/api/binary/admin/security/risk/{dimension}/reset", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request& req) {
         waf_engine().window_requests.store(0, std::memory_order_relaxed);
-        json::Object o; o.emplace_back("reset", true); o.emplace_back("dimension", std::string(req.route_param("dimension").value_or("all")));
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Command, true});
+        return json::obj("reset", true, "dimension", std::string(req.route_param("dimension").value_or("all")));
+    }, RatePolicy::Command);
 
     // =========================================================================
     // C. Tamper-Evident Hash-Chained + HMAC Audit Log Endpoints (6 routes)
     // =========================================================================
-    router.add(Method::Get, "/api/binary/author/audit", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/audit", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request& req) {
         auto stream_q = req.query_bounded("stream", 32).value_or("");
         pg::PgResult rows;
         if (!stream_q.empty()) {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::text(stream_q)};
-            rows = conn.get().query(
-                "SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
-                "       encode(entry_sha256, 'hex'), occurred_at FROM public.v1_audit_log WHERE stream = $1 ORDER BY seq DESC LIMIT 100", p);
+            rows = db.query_args("SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
+                "       encode(entry_sha256, 'hex'), occurred_at FROM public.v1_audit_log WHERE stream = $1 ORDER BY seq DESC LIMIT 100",
+                stream_q);
         } else {
-            rows = conn.get().query(
+            rows = db.query(
                 "SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
                 "       encode(entry_sha256, 'hex'), occurred_at FROM public.v1_audit_log ORDER BY seq DESC LIMIT 100");
         }
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("seq", r[0].as_i64()); o.emplace_back("stream", r[1].as_str());
-            o.emplace_back("actorId", r[2].as_str()); o.emplace_back("actorRole", r[3].as_str());
-            o.emplace_back("action", r[4].as_str()); o.emplace_back("targetType", r[5].as_str());
-            o.emplace_back("targetId", r[6].as_str()); o.emplace_back("outcome", r[7].as_str());
-            o.emplace_back("detailJson", r[8].as_str()); o.emplace_back("entrySha256", r[9].as_str());
-            o.emplace_back("occurredAtUtc", format_iso8601_utc(r[10].as_unix_ms()));
-            arr.emplace_back(std::move(o));
+            arr.emplace_back(json::obj(
+                "seq", r[0].as_i64(),
+                "stream", r[1].as_str(),
+                "actorId", r[2].as_str(),
+                "actorRole", r[3].as_str(),
+                "action", r[4].as_str(),
+                "targetType", r[5].as_str(),
+                "targetId", r[6].as_str(),
+                "outcome", r[7].as_str(),
+                "detailJson", r[8].as_str(),
+                "entrySha256", r[9].as_str(),
+                "occurredAtUtc", format_iso8601_utc(r[10].as_unix_ms())));
         }
-        json::Object out; out.emplace_back("entries", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("entries", std::move(arr));
+    });
 
-    router.add(Method::Get, "/api/binary/author/audit/summary", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto total = conn.get().scalar("SELECT COUNT(*) FROM public.v1_audit_log")->as_i64(0);
-        auto tip = conn.get().query("SELECT seq, encode(entry_sha256, 'hex') FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
-        auto cp = conn.get().query("SELECT id, seq_to, encode(tip_sha256, 'hex') FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1");
-        json::Object o;
-        o.emplace_back("totalEntries", total);
-        o.emplace_back("latestSeq", tip.empty() ? std::int64_t{0} : tip[0][0].as_i64());
-        o.emplace_back("tipSha256", tip.empty() ? "" : tip[0][1].as_str());
-        o.emplace_back("latestCheckpointId", cp.empty() ? std::int64_t{0} : cp[0][0].as_i64());
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/audit/summary", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto total = db.scalar("SELECT COUNT(*) FROM public.v1_audit_log")->as_i64(0);
+        auto tip = db.query("SELECT seq, encode(entry_sha256, 'hex') FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
+        auto cp = db.query("SELECT id, seq_to, encode(tip_sha256, 'hex') FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1");
+        return json::obj(
+            "totalEntries", total,
+            "latestSeq", tip.empty() ? std::int64_t{0} : tip[0][0].as_i64(),
+            "tipSha256", tip.empty() ? "" : tip[0][1].as_str(),
+            "latestCheckpointId", cp.empty() ? std::int64_t{0} : cp[0][0].as_i64());
+    });
 
     router.add(Method::Get, "/api/binary/author/audit/{id:long}", [&runtime](const http::Request& req) {
         std::int64_t seq = 0;
         if (auto sv = req.route_param("id")) std::from_chars(sv->data(), sv->data() + sv->size(), seq);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i64(seq)};
-        auto r = conn.get().query(
-            "SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
+        auto r = conn.get().query_args("SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
             "       encode(prev_sha256, 'hex'), encode(entry_sha256, 'hex'), encode(hmac_sha256, 'hex'), occurred_at "
-            "FROM public.v1_audit_log WHERE seq = $1", p);
+            "FROM public.v1_audit_log WHERE seq = $1",
+            seq);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Audit log entry not found.");
-        json::Object o;
-        o.emplace_back("seq", r[0][0].as_i64()); o.emplace_back("stream", r[0][1].as_str());
-        o.emplace_back("actorId", r[0][2].as_str()); o.emplace_back("actorRole", r[0][3].as_str());
-        o.emplace_back("action", r[0][4].as_str()); o.emplace_back("targetType", r[0][5].as_str());
-        o.emplace_back("targetId", r[0][6].as_str()); o.emplace_back("outcome", r[0][7].as_str());
-        o.emplace_back("detailJson", r[0][8].as_str()); o.emplace_back("prevSha256", r[0][9].as_str());
-        o.emplace_back("entrySha256", r[0][10].as_str()); o.emplace_back("hmacSha256", r[0][11].as_str());
-        o.emplace_back("occurredAtUtc", format_iso8601_utc(r[0][12].as_unix_ms()));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "seq", r[0][0].as_i64(),
+            "stream", r[0][1].as_str(),
+            "actorId", r[0][2].as_str(),
+            "actorRole", r[0][3].as_str(),
+            "action", r[0][4].as_str(),
+            "targetType", r[0][5].as_str(),
+            "targetId", r[0][6].as_str(),
+            "outcome", r[0][7].as_str(),
+            "detailJson", r[0][8].as_str(),
+            "prevSha256", r[0][9].as_str(),
+            "entrySha256", r[0][10].as_str(),
+            "hmacSha256", r[0][11].as_str(),
+            "occurredAtUtc", format_iso8601_utc(r[0][12].as_unix_ms())));
     }, {RatePolicy::Query, true});
 
     router.add(Method::Get, "/api/binary/author/audit/{id:long}/verify", [&runtime](const http::Request& req) {
@@ -1010,10 +932,9 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         if (auto sv = req.route_param("id")) std::from_chars(sv->data(), sv->data() + sv->size(), target_seq);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i64(target_seq)};
-        auto rows = conn.get().query(
-            "SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
-            "       prev_sha256, entry_sha256, hmac_sha256 FROM public.v1_audit_log WHERE seq <= $1 ORDER BY seq ASC", p);
+        auto rows = conn.get().query_args("SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
+            "       prev_sha256, entry_sha256, hmac_sha256 FROM public.v1_audit_log WHERE seq <= $1 ORDER BY seq ASC",
+            target_seq);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Audit log entry not found.");
         std::array<std::uint8_t, 32> expected_prev{};
         bool chain_ok = true;
@@ -1036,22 +957,19 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             std::memcpy(expected_prev.data(), ent.data(), 32);
         }
 
-        json::Object o;
-        o.emplace_back("verified", chain_ok && hmac_ok);
-        o.emplace_back("chainValid", chain_ok);
-        o.emplace_back("hmacValid", hmac_ok);
-        o.emplace_back("checkedCount", static_cast<std::int64_t>(rows.row_count()));
-        o.emplace_back("brokenAtSeq", broken_at);
-        o.emplace_back("tipSha256", to_lower_hex(expected_prev));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "verified", chain_ok && hmac_ok,
+            "chainValid", chain_ok,
+            "hmacValid", hmac_ok,
+            "checkedCount", rows.row_count(),
+            "brokenAtSeq", broken_at,
+            "tipSha256", to_lower_hex(expected_prev)));
     }, {RatePolicy::Query, true});
 
-    router.add(Method::Post, "/api/binary/author/audit/checkpoint", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        (void)runtime.require_admin(conn.get(), req, false);
+    add_admin_route<pg::DbClass::Mutation>(router, runtime, Method::Post, "/api/binary/author/audit/checkpoint", [&runtime](pg::PgConnection& conn_db, const AuthenticatedActor&, const http::Request&) {
         std::int64_t cp_id = 0, seq_to = 0;
         std::string tip_hex;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        runtime.lease.run_protected_on(conn_db, [&](pg::PgConnection& db) {
             auto tip = db.query("SELECT seq, entry_sha256 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
             if (tip.empty()) throw BusinessError(Rejection::Conflict, "No audit entries to checkpoint.");
             seq_to = tip[0][0].as_i64();
@@ -1060,18 +978,12 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             auto prev_to = db.scalar("SELECT COALESCE(MAX(seq_to), 0) FROM public.v1_audit_checkpoint")->as_i64(0);
             std::string sig_hex = to_lower_hex(crypto::hmac_sha256(runtime.cursor_key, tip_b));
             std::string kid = runtime.capabilities.current_signing_key_id.empty() ? "hmac-v1" : runtime.capabilities.current_signing_key_id;
-            std::array<pg::PgParam, 5> ip = {
-                pg::PgParam::i64(prev_to), pg::PgParam::i64(seq_to), pg::PgParam::bytea(tip_b),
-                pg::PgParam::text(sig_hex), pg::PgParam::text(kid),
-            };
-            cp_id = db.scalar(
-                "INSERT INTO public.v1_audit_checkpoint (seq_from, seq_to, tip_sha256, signature_hex, key_id) "
-                "VALUES ($1, $2, $3, $4, $5) RETURNING id", ip)->as_i64();
+            cp_id = db.scalar_args("INSERT INTO public.v1_audit_checkpoint (seq_from, seq_to, tip_sha256, signature_hex, key_id) "
+                "VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                prev_to, seq_to, tip_b, sig_hex, kid)->as_i64();
         });
-        json::Object o;
-        o.emplace_back("checkpointId", cp_id); o.emplace_back("seqTo", seq_to); o.emplace_back("tipSha256", tip_hex);
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Command, true});
+        return json::obj("checkpointId", cp_id, "seqTo", seq_to, "tipSha256", tip_hex);
+    }, RatePolicy::Command);
 }
 
 } // namespace fsus::server

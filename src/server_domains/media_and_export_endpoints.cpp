@@ -18,19 +18,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] Uuid make_uuid_v4() {
-    Uuid u{};
-    crypto::fill_random(u.bytes);
-    u.bytes[6] = static_cast<std::uint8_t>((u.bytes[6] & 0x0Fu) | 0x40u);
-    u.bytes[8] = static_cast<std::uint8_t>((u.bytes[8] & 0x3Fu) | 0x80u);
-    return u;
-}
-
-[[nodiscard]] std::vector<std::uint8_t> str_bytes(std::string_view s) {
-    return std::vector<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()),
-                                     reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
-}
-
 [[nodiscard]] std::string uuid_no_hyphens(const Uuid& u) {
     return to_lower_hex(u.bytes);
 }
@@ -56,35 +43,6 @@ void write_private_media_bytes(const ServerRuntimeContext& runtime, const Uuid& 
     auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, true, true);
     // Write canonical V2 name ({uuid_no_hyphens}.media) and legacy alias so both V2 CLI & V3 readers succeed
     root.atomic_write_file(asset_id.to_string(), bytes);
-}
-
-void copy_rev_meta_media(pg::PgConnection& db, std::int32_t article_id, std::int64_t from_rev, std::int64_t to_rev) {
-    std::array<pg::PgParam, 3> p = {
-        pg::PgParam::i32(article_id), pg::PgParam::i64(from_rev), pg::PgParam::i64(to_rev),
-    };
-    db.execute(
-        "UPDATE public.article_revision dst SET author_summary = src.author_summary "
-        "FROM public.article_revision src "
-        "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3", p);
-    db.execute(
-        "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
-        "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2", p);
-    db.execute(
-        "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
-        "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2", p);
-    db.execute(
-        "INSERT INTO public.article_revision_rights "
-        "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-        " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-        "SELECT $1, $3, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-        "       attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled "
-        "FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2", p);
-    db.execute(
-        "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
-        "SELECT $1, $3, asset_id FROM public.article_revision_media WHERE article_id = $1 AND revision = $2", p);
-    db.execute(
-        "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
-        "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2", p);
 }
 
 // =============================================================================
@@ -123,7 +81,7 @@ struct EmbeddedExportImage {
             image::content_type_for(img.format), b64, http::html_escape(img.name), img.width, img.height);
     }
     html += "</article></body></html>";
-    return str_bytes(html);
+    return to_bytes(html);
 }
 
 [[nodiscard]] std::vector<std::uint8_t> build_rich_docx_export(
@@ -218,11 +176,11 @@ struct EmbeddedExportImage {
     }
     doc += "</w:body></w:document>";
 
-    entries.push_back(zip::ZipEntry{"[Content_Types].xml", str_bytes(content_types), false});
-    entries.push_back(zip::ZipEntry{"_rels/.rels", str_bytes(root_rels), false});
-    entries.push_back(zip::ZipEntry{"word/_rels/document.xml.rels", str_bytes(doc_rels), false});
-    entries.push_back(zip::ZipEntry{"word/styles.xml", str_bytes(styles), false});
-    entries.push_back(zip::ZipEntry{"word/document.xml", str_bytes(doc), false});
+    entries.push_back(zip::ZipEntry{"[Content_Types].xml", to_bytes(content_types), false});
+    entries.push_back(zip::ZipEntry{"_rels/.rels", to_bytes(root_rels), false});
+    entries.push_back(zip::ZipEntry{"word/_rels/document.xml.rels", to_bytes(doc_rels), false});
+    entries.push_back(zip::ZipEntry{"word/styles.xml", to_bytes(styles), false});
+    entries.push_back(zip::ZipEntry{"word/document.xml", to_bytes(doc), false});
     return zip::build_zip_archive(entries);
 }
 
@@ -247,7 +205,7 @@ struct EmbeddedExportImage {
         "<item id=\"chap1\" href=\"article.xhtml\" media-type=\"application/xhtml+xml\"/>";
 
     std::vector<zip::ZipEntry> entries;
-    entries.push_back(zip::ZipEntry{"mimetype", str_bytes("application/epub+zip"), true});
+    entries.push_back(zip::ZipEntry{"mimetype", to_bytes("application/epub+zip"), true});
 
     std::string img_html;
     for (std::size_t i = 0; i < images.size(); ++i) {
@@ -292,11 +250,11 @@ struct EmbeddedExportImage {
         "<body><h1>{}</h1>{}{}</body></html>",
         ns_xh, http::html_escape(title), http::html_escape(title), markdown::render_safe_html(body_md), img_html);
 
-    entries.push_back(zip::ZipEntry{"META-INF/container.xml", str_bytes(container_xml), false});
-    entries.push_back(zip::ZipEntry{"OEBPS/content.opf", str_bytes(opf), false});
-    entries.push_back(zip::ZipEntry{"OEBPS/nav.xhtml", str_bytes(nav), false});
-    entries.push_back(zip::ZipEntry{"OEBPS/style.css", str_bytes(css), false});
-    entries.push_back(zip::ZipEntry{"OEBPS/article.xhtml", str_bytes(xhtml), false});
+    entries.push_back(zip::ZipEntry{"META-INF/container.xml", to_bytes(container_xml), false});
+    entries.push_back(zip::ZipEntry{"OEBPS/content.opf", to_bytes(opf), false});
+    entries.push_back(zip::ZipEntry{"OEBPS/nav.xhtml", to_bytes(nav), false});
+    entries.push_back(zip::ZipEntry{"OEBPS/style.css", to_bytes(css), false});
+    entries.push_back(zip::ZipEntry{"OEBPS/article.xhtml", to_bytes(xhtml), false});
     return zip::build_zip_archive(entries);
 }
 
@@ -372,7 +330,7 @@ struct EmbeddedExportImage {
     pdf += std::format("xref\n0 {}\n0000000000 65535 f \n", objs.size() + 1);
     for (std::size_t off : offs) pdf += std::format("{:010} 00000 n \n", off);
     pdf += std::format("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", objs.size() + 1, xref);
-    return str_bytes(pdf);
+    return to_bytes(pdf);
 }
 
 [[nodiscard]] std::vector<std::uint8_t> render_pdf_sandboxed_or_fallback(
@@ -387,7 +345,7 @@ struct EmbeddedExportImage {
         std::string py_exe = runtime.capabilities.pdf_tool_root + "/bin/python3";
         std::string font_path = runtime.capabilities.pdf_tool_root + "/fonts/NotoSansCJKsc-Regular.otf";
         if (sys::stat_path(script).exists && sys::stat_path(py_exe).exists && sys::stat_path(font_path).exists) {
-            std::string scratch = std::format("{}/pdf_scratch_{}", runtime.capabilities.data_dir, make_uuid_v4().to_string());
+            std::string scratch = std::format("{}/pdf_scratch_{}", runtime.capabilities.data_dir, crypto::make_uuid_v4().to_string());
             (void)sys::DirFd::open_dir(scratch, true, false);
             sys::SandboxPolicy pol;
             pol.deny_network = true;
@@ -537,28 +495,28 @@ void materialize_publication_media(
             if (!pub_root.stat_no_follow(hex).exists) {
                 pub_root.atomic_write_file(hex, *raw);
             }
-            std::array<pg::PgParam, 10> ip = {
-                pg::PgParam::i32(article_id), pg::PgParam::i64(publication_id), pg::PgParam::i64(revision),
-                pg::PgParam::i32(ord++), pg::PgParam::uuid(aid), pg::PgParam::bytea(hash_bytes),
-                pg::PgParam::i16(r[2].as_i16()), pg::PgParam::i32(r[3].as_i32()),
-                pg::PgParam::i32(r[4].as_i32()), pg::PgParam::i32(r[5].as_i32()),
-            };
-            db.execute(
-                "INSERT INTO public.article_publication_media "
+            db.execute_args("INSERT INTO public.article_publication_media "
                 "(article_id, publication_id, revision, ordinal, asset_id, content_hash, format, length, width, height) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING", ip);
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
+                article_id,
+                publication_id,
+                revision,
+                ord++,
+                aid,
+                hash_bytes,
+                static_cast<std::int16_t>(r[2].as_i16()),
+                r[3].as_i32(),
+                r[4].as_i32(),
+                r[5].as_i32());
         }
     }
 
     auto cov = db.scalar("SELECT asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2", rp);
     if (cov && !cov->is_null) {
-        std::array<pg::PgParam, 3> cp = {
-            pg::PgParam::i32(article_id), pg::PgParam::i64(publication_id), pg::PgParam::uuid(cov->as_uuid())
-        };
-        db.execute(
-            "INSERT INTO public.article_publication_cover (article_id, publication_id, asset_id) "
+        db.execute_args("INSERT INTO public.article_publication_cover (article_id, publication_id, asset_id) "
             "SELECT $1, $2, $3 FROM public.article_publication_media "
-            "WHERE article_id = $1 AND publication_id = $2 AND asset_id = $3 ON CONFLICT DO NOTHING", cp);
+            "WHERE article_id = $1 AND publication_id = $2 AND asset_id = $3 ON CONFLICT DO NOTHING",
+            article_id, publication_id, cov->as_uuid());
     }
 }
 
@@ -581,8 +539,7 @@ void run_media_orphan_gc_tick(ServerRuntimeContext& runtime) {
                     Uuid aid = r[0].as_uuid();
                     (void)root.unlink_file(aid.to_string());
                     (void)root.unlink_file(uuid_no_hyphens(aid) + ".media");
-                    std::array<pg::PgParam, 1> up = {pg::PgParam::uuid(aid)};
-                    db.execute("UPDATE public.private_media SET phase = 3 WHERE id = $1 AND phase = 2", up);
+                    db.execute_args("UPDATE public.private_media SET phase = 3 WHERE id = $1 AND phase = 2", aid);
                 }
             }
         });
@@ -732,17 +689,16 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
 
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
             auto admin = runtime.require_admin(conn.get(), req, false);
-            Uuid upload_id = make_uuid_v4();
+            Uuid upload_id = crypto::make_uuid_v4();
             std::int64_t exp_ms = unix_ms_now() + 3600'000LL;
             bool complete = false;
             Uuid asset_id{};
             std::vector<std::int32_t> parts;
 
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                std::array<pg::PgParam, 2> ep = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(*mut_id)};
-                auto ex = db.query(
-                    "SELECT id, length, part_size, digest, expires_at, complete, asset_id "
-                    "FROM public.private_media_upload WHERE owner_id = $1 AND command_id = $2", ep);
+                auto ex = db.query_args("SELECT id, length, part_size, digest, expires_at, complete, asset_id "
+                    "FROM public.private_media_upload WHERE owner_id = $1 AND command_id = $2",
+                    admin.uuid, *mut_id);
                 if (!ex.empty()) {
                     if (ex[0][1].as_i32() != total_len || !crypto::fixed_time_equals(ex[0][3].as_bytes(), *dig_bytes)) {
                         throw BusinessError(Rejection::Conflict, "Resumable upload command id conflict.");
@@ -752,21 +708,23 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                     exp_ms = ex[0][4].as_unix_ms();
                     complete = ex[0][5].as_bool();
                     if (!ex[0][6].is_null) asset_id = ex[0][6].as_uuid();
-                    std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(upload_id)};
-                    auto pr = db.query("SELECT part FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC", qp);
+                    auto pr = db.query_args("SELECT part FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC",
+                        upload_id);
                     for (const auto& r : pr.rows) parts.push_back(r[0].as_i32());
                     return;
                 }
-                std::array<pg::PgParam, 9> ip = {
-                    pg::PgParam::uuid(upload_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(*mut_id),
-                    pg::PgParam::text(*name_q), pg::PgParam::i16(static_cast<std::int16_t>(fmt)),
-                    pg::PgParam::i32(total_len), pg::PgParam::i32(part_size),
-                    pg::PgParam::bytea(*dig_bytes), pg::PgParam::timestamptz_ms(exp_ms),
-                };
-                db.execute(
-                    "INSERT INTO public.private_media_upload "
+                db.execute_args("INSERT INTO public.private_media_upload "
                     "(id, owner_id, command_id, name, format, length, part_size, digest, expires_at) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)", ip);
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    upload_id,
+                    admin.uuid,
+                    *mut_id,
+                    *name_q,
+                    static_cast<std::int16_t>(fmt),
+                    total_len,
+                    part_size,
+                    *dig_bytes,
+                    pg::PgTimestamptz{exp_ms});
             });
             auto resp = http::Response::aeds_owned(
                 encode_upload_state(upload_id, total_len, part_size, exp_ms, complete, asset_id, parts));
@@ -779,13 +737,12 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             if (!uid) throw BusinessError(Rejection::NotFound, "Upload not found.");
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             auto admin = runtime.require_admin(conn.get(), req, false);
-            std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*uid), pg::PgParam::uuid(admin.uuid)};
-            auto rows = conn.get().query(
-                "SELECT length, part_size, expires_at, complete, asset_id "
-                "FROM public.private_media_upload WHERE id = $1 AND owner_id = $2", p);
+            auto rows = conn.get().query_args("SELECT length, part_size, expires_at, complete, asset_id "
+                "FROM public.private_media_upload WHERE id = $1 AND owner_id = $2",
+                *uid, admin.uuid);
             if (rows.empty()) throw BusinessError(Rejection::NotFound, "Upload not found.");
-            std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(*uid)};
-            auto pr = conn.get().query("SELECT part FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC", qp);
+            auto pr = conn.get().query_args("SELECT part FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC",
+                *uid);
             std::vector<std::int32_t> parts;
             for (const auto& r : pr.rows) parts.push_back(r[0].as_i32());
             auto resp = http::Response::aeds_owned(encode_upload_state(
@@ -817,10 +774,9 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             std::vector<std::int32_t> parts;
 
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                std::array<pg::PgParam, 2> lp = {pg::PgParam::uuid(*uid), pg::PgParam::uuid(admin.uuid)};
-                auto rows = db.query(
-                    "SELECT part_size, length, complete, expires_at FROM public.private_media_upload "
-                    "WHERE id = $1 AND owner_id = $2 AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE", lp);
+                auto rows = db.query_args("SELECT part_size, length, complete, expires_at FROM public.private_media_upload "
+                    "WHERE id = $1 AND owner_id = $2 AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE",
+                    *uid, admin.uuid);
                 if (rows.empty()) throw BusinessError(Rejection::NotFound, "Upload session not found or expired.");
                 if (rows[0][2].as_bool()) throw BusinessError(Rejection::Conflict, "Upload already finalized.");
                 part_size = rows[0][0].as_i32();
@@ -833,15 +789,11 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                         throw BusinessError(Rejection::Invalid, "Upload part offset mismatch.");
                     }
                 }
-                std::array<pg::PgParam, 4> ip = {
-                    pg::PgParam::uuid(*uid), pg::PgParam::i32(*part_no),
-                    pg::PgParam::bytea(part_dig), pg::PgParam::bytea(req.body),
-                };
-                db.execute(
-                    "INSERT INTO public.private_media_upload_part (upload_id, part, digest, bytes) VALUES ($1, $2, $3, $4) "
-                    "ON CONFLICT (upload_id, part) DO UPDATE SET digest = EXCLUDED.digest, bytes = EXCLUDED.bytes", ip);
-                std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(*uid)};
-                auto pr = db.query("SELECT part FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC", qp);
+                db.execute_args("INSERT INTO public.private_media_upload_part (upload_id, part, digest, bytes) VALUES ($1, $2, $3, $4) "
+                    "ON CONFLICT (upload_id, part) DO UPDATE SET digest = EXCLUDED.digest, bytes = EXCLUDED.bytes",
+                    *uid, *part_no, part_dig, req.body);
+                auto pr = db.query_args("SELECT part FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC",
+                    *uid);
                 for (const auto& r : pr.rows) parts.push_back(r[0].as_i32());
             });
             auto resp = http::Response::aeds_owned(
@@ -858,10 +810,9 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             Uuid asset_id{};
 
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                std::array<pg::PgParam, 2> lp = {pg::PgParam::uuid(*uid), pg::PgParam::uuid(admin.uuid)};
-                auto rows = db.query(
-                    "SELECT command_id, name, format, length, part_size, digest, complete, asset_id "
-                    "FROM public.private_media_upload WHERE id = $1 AND owner_id = $2 FOR UPDATE", lp);
+                auto rows = db.query_args("SELECT command_id, name, format, length, part_size, digest, complete, asset_id "
+                    "FROM public.private_media_upload WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                    *uid, admin.uuid);
                 if (rows.empty()) throw BusinessError(Rejection::NotFound, "Upload not found.");
                 if (rows[0][6].as_bool()) {
                     asset_id = rows[0][7].as_uuid();
@@ -887,29 +838,30 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                     throw BusinessError(Rejection::Invalid, "Reassembled upload size or SHA-256 mismatch.");
                 }
                 auto norm = image::normalize_media_image(name, fmt, assembled);
-                asset_id = make_uuid_v4();
+                asset_id = crypto::make_uuid_v4();
                 write_private_media_bytes(runtime, asset_id, norm.bytes);
 
-                std::array<pg::PgParam, 10> ip = {
-                    pg::PgParam::uuid(asset_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd_id),
-                    pg::PgParam::bytea(norm.request_hash), pg::PgParam::bytea(norm.content_hash),
-                    pg::PgParam::text(norm.name), pg::PgParam::i16(static_cast<std::int16_t>(norm.format)),
-                    pg::PgParam::i32(static_cast<std::int32_t>(norm.bytes.size())),
-                    pg::PgParam::i32(norm.width), pg::PgParam::i32(norm.height),
-                };
-                db.execute(
-                    "INSERT INTO public.private_media "
+                db.execute_args("INSERT INTO public.private_media "
                     "(id, owner_id, command_id, request_hash, content_hash, name, format, length, width, height, phase) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)", ip);
-                std::array<pg::PgParam, 2> up = {pg::PgParam::uuid(asset_id), pg::PgParam::uuid(*uid)};
-                db.execute("UPDATE public.private_media_upload SET complete = true, asset_id = $1 WHERE id = $2", up);
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)",
+                    asset_id,
+                    admin.uuid,
+                    cmd_id,
+                    norm.request_hash,
+                    norm.content_hash,
+                    norm.name,
+                    static_cast<std::int16_t>(norm.format),
+                    static_cast<std::int32_t>(norm.bytes.size()),
+                    norm.width,
+                    norm.height);
+                db.execute_args("UPDATE public.private_media_upload SET complete = true, asset_id = $1 WHERE id = $2",
+                    asset_id, *uid);
                 db.execute("DELETE FROM public.private_media_upload_part WHERE upload_id = $1", qp);
             });
 
             // Return PrivateMediaItems containing the newly finalized asset
-            std::array<pg::PgParam, 1> mp = {pg::PgParam::uuid(asset_id)};
-            auto mrows = conn.get().query(
-                "SELECT id, format, length, width, height, created_at, name FROM public.private_media WHERE id = $1", mp);
+            auto mrows = conn.get().query_args("SELECT id, format, length, width, height, created_at, name FROM public.private_media WHERE id = $1",
+                asset_id);
             wire::Writer w;
             w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion)).boolean(false)
              .i32(static_cast<std::int32_t>(mrows.row_count()));
@@ -929,17 +881,15 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
             auto admin = runtime.require_admin(conn.get(), req, false);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*uid), pg::PgParam::uuid(admin.uuid)};
-                auto own = db.scalar("SELECT complete FROM public.private_media_upload WHERE id = $1 AND owner_id = $2 FOR UPDATE", p);
+                auto own = db.scalar_args("SELECT complete FROM public.private_media_upload WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                    *uid, admin.uuid);
                 if (!own) throw BusinessError(Rejection::NotFound, "Upload not found.");
                 if (own->as_bool()) throw BusinessError(Rejection::Conflict, "Upload already finalized.");
                 std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(*uid)};
                 db.execute("DELETE FROM public.private_media_upload_part WHERE upload_id = $1", qp);
                 db.execute("DELETE FROM public.private_media_upload WHERE id = $1", qp);
             });
-            auto resp = http::Response::aeds_empty_success();
-            resp.set_no_store();
-            return resp;
+            return aeds_empty_no_store();
         }, {RatePolicy::Command, true});
     }
 
@@ -951,8 +901,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         if (id <= 0) throw BusinessError(Rejection::NotFound, "Draft not found.");
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(id), pg::PgParam::uuid(admin.uuid)};
-        auto rev_c = conn.get().scalar("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", ap);
+        auto rev_c = conn.get().scalar_args("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", id, admin.uuid);
         if (!rev_c) throw BusinessError(Rejection::NotFound, "Draft not found.");
         std::int64_t rev = rev_c->as_i64();
         if (auto rq = req.query_bounded("revision", 19); rq && !rq->empty()) {
@@ -963,13 +912,12 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             }
             if (qv != rev) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
         }
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i32(id), pg::PgParam::i64(rev)};
-        auto rows = conn.get().query(
-            "SELECT m.id, (c.asset_id IS NOT NULL) AS is_cover "
+        auto rows = conn.get().query_args("SELECT m.id, (c.asset_id IS NOT NULL) AS is_cover "
             "FROM public.article_revision_media arm "
             "JOIN public.private_media m ON m.id = arm.asset_id "
             "LEFT JOIN public.article_revision_cover c ON c.article_id = arm.article_id AND c.revision = arm.revision AND c.asset_id = arm.asset_id "
-            "WHERE arm.article_id = $1 AND arm.revision = $2 AND m.phase = 1 ORDER BY m.created_at ASC, m.id ASC LIMIT 32", p);
+            "WHERE arm.article_id = $1 AND arm.revision = $2 AND m.phase = 1 ORDER BY m.created_at ASC, m.id ASC LIMIT 32",
+            id, rev);
         const std::int64_t exp_sec = unix_ms_now() / 1000LL + 90;
         std::string cover_hdr = "none";
         wire::Writer w;
@@ -1002,10 +950,9 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         wire::Draft draft{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid)};
-            auto arows = db.query(
-                "SELECT revision, title, body, (published_revision IS NOT NULL) FROM public.article "
-                "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE", ap);
+            auto arows = db.query_args("SELECT revision, title, body, (published_revision IS NOT NULL) FROM public.article "
+                "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
+                article_id, admin.uuid);
             if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
             std::int64_t cur_rev = arows[0][0].as_i64();
             if (cur_rev != expected_rev) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
@@ -1017,12 +964,9 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 }
             }
             std::int64_t next_rev = cur_rev + 1;
-            std::array<pg::PgParam, 4> rp = {
-                pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev),
-                pg::PgParam::text(arows[0][1].as_str()), pg::PgParam::text(arows[0][2].as_str()),
-            };
-            db.execute("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())", rp);
-            copy_rev_meta_media(db, article_id, cur_rev, next_rev);
+            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str());
+            copy_revision_metadata(db, article_id, cur_rev, next_rev);
 
             std::array<pg::PgParam, 3> mp2 = {pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev), pg::PgParam::uuid(asset_id)};
             if (attach) {
@@ -1031,13 +975,11 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 db.execute("DELETE FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2 AND asset_id = $3", mp2);
                 db.execute("DELETE FROM public.article_revision_media WHERE article_id = $1 AND revision = $2 AND asset_id = $3", mp2);
             }
-            std::array<pg::PgParam, 2> up = {pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev)};
-            db.execute("UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1", up);
+            db.execute_args("UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1",
+                article_id, next_rev);
             draft = wire::Draft{article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), arows[0][3].as_bool()};
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(draft));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(draft);
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::ArticleCoverSave, [&runtime](const http::Request& req) {
@@ -1054,21 +996,17 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         wire::Draft draft{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid)};
-            auto arows = db.query(
-                "SELECT revision, title, body, (published_revision IS NOT NULL) FROM public.article "
-                "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE", ap);
+            auto arows = db.query_args("SELECT revision, title, body, (published_revision IS NOT NULL) FROM public.article "
+                "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
+                article_id, admin.uuid);
             if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
             std::int64_t cur_rev = arows[0][0].as_i64();
             if (cur_rev != expected_rev) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
             std::int64_t next_rev = cur_rev + 1;
 
-            std::array<pg::PgParam, 4> rp = {
-                pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev),
-                pg::PgParam::text(arows[0][1].as_str()), pg::PgParam::text(arows[0][2].as_str()),
-            };
-            db.execute("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())", rp);
-            copy_rev_meta_media(db, article_id, cur_rev, next_rev);
+            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str());
+            copy_revision_metadata(db, article_id, cur_rev, next_rev);
             std::array<pg::PgParam, 2> delp = {pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev)};
             db.execute("DELETE FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2", delp);
             if (!asset_id.is_empty()) {
@@ -1079,9 +1017,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             db.execute("UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1", delp);
             draft = wire::Draft{article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), arows[0][3].as_bool()};
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(draft));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(draft);
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::ArticlePublishImages, [&runtime](const http::Request& req) {
@@ -1102,10 +1038,9 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         wire::Draft draft{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> idemp_p = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(req_id)};
-            auto ex = db.query(
-                "SELECT fingerprint, article_id, revision, title, body, published "
-                "FROM public.article_command WHERE actor_id = $1 AND command_id = $2", idemp_p);
+            auto ex = db.query_args("SELECT fingerprint, article_id, revision, title, body, published "
+                "FROM public.article_command WHERE actor_id = $1 AND command_id = $2",
+                admin.uuid, req_id);
             if (!ex.empty()) {
                 if (!crypto::fixed_time_equals(ex[0][0].as_bytes(), fp)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different payload.");
@@ -1114,79 +1049,62 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 return;
             }
 
-            std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid)};
-            auto arows = db.query(
-                "SELECT revision, title, body, publication_count FROM public.article "
-                "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE", ap);
+            auto arows = db.query_args("SELECT revision, title, body, publication_count FROM public.article "
+                "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
+                article_id, admin.uuid);
             if (arows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
             std::int64_t cur_rev = arows[0][0].as_i64();
             if (cur_rev != expected_rev) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
             std::int64_t next_rev = cur_rev + 1;
             std::int32_t next_pub_no = arows[0][3].as_i32() + 1;
 
-            std::array<pg::PgParam, 4> rp = {
-                pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev),
-                pg::PgParam::text(arows[0][1].as_str()), pg::PgParam::text(arows[0][2].as_str()),
-            };
-            db.execute("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())", rp);
-            copy_rev_meta_media(db, article_id, cur_rev, next_rev);
+            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str());
+            copy_revision_metadata(db, article_id, cur_rev, next_rev);
             for (const auto& aid : assets) {
-                std::array<pg::PgParam, 3> mp = {pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev), pg::PgParam::uuid(aid)};
-                db.execute("INSERT INTO public.article_revision_media (article_id, revision, asset_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", mp);
+                db.execute_args("INSERT INTO public.article_revision_media (article_id, revision, asset_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    article_id, next_rev, aid);
             }
-            std::array<pg::PgParam, 3> up = {pg::PgParam::i64(next_rev), pg::PgParam::i32(next_pub_no), pg::PgParam::i32(article_id)};
-            db.execute("UPDATE public.article SET revision = $1, published_revision = $1, publication_count = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $3", up);
-            std::array<pg::PgParam, 8> cmd_p = {
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(req_id), pg::PgParam::bytea(fp),
-                pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev),
-                pg::PgParam::text(arows[0][1].as_str()), pg::PgParam::text(arows[0][2].as_str()),
-                pg::PgParam::boolean(true),
-            };
-            db.execute(
-                "INSERT INTO public.article_command "
+            db.execute_args("UPDATE public.article SET revision = $1, published_revision = $1, publication_count = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
+                next_rev, next_pub_no, article_id);
+            db.execute_args("INSERT INTO public.article_command "
                 "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", cmd_p);
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                admin.uuid, req_id, fp, article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), true);
             std::array<pg::PgParam, 1> prev_p = {pg::PgParam::i32(article_id)};
             auto prev_pub = db.scalar("SELECT publication_id FROM public.article_publication WHERE article_id = $1", prev_p);
             const std::int64_t pub_ts_ms = unix_ms_now();
-            std::array<pg::PgParam, 4> pp = {
-                pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev),
-                pg::PgParam::i32(next_pub_no), pg::PgParam::timestamptz_ms(pub_ts_ms),
-            };
-            std::int64_t pub_id = db.scalar(
-                "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+            std::int64_t pub_id = db.scalar_args("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
                 "VALUES ($1, $2, $3, $4) "
                 "ON CONFLICT (article_id) DO UPDATE SET publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
                 "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, published_at = EXCLUDED.published_at RETURNING publication_id",
-                pp)->as_i64();
+                article_id, next_rev, next_pub_no, pg::PgTimestamptz{pub_ts_ms})->as_i64();
             auto ev_no_cell = db.scalar(
                 "SELECT COALESCE(MAX(event_no), 0) + 1 FROM public.article_publication_history WHERE article_id = $1", prev_p);
             std::int32_t ev_no = ev_no_cell ? ev_no_cell->as_i32(1) : 1;
-            std::array<pg::PgParam, 10> hp_full = {
-                pg::PgParam::i32(article_id), pg::PgParam::i32(ev_no), pg::PgParam::i64(next_rev),
-                pg::PgParam::i32(next_pub_no), pg::PgParam::i64(pub_id),
-                prev_pub ? pg::PgParam::i64(prev_pub->as_i64()) : pg::PgParam::null(pg::oid::Int8),
-                pg::PgParam::text(prev_pub ? "replace" : "publish"),
-                pg::PgParam::timestamptz_ms(pub_ts_ms),
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(req_id),
-            };
-            db.execute(
-                "INSERT INTO public.article_publication_history "
+            db.execute_args("INSERT INTO public.article_publication_history "
                 "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'author-publish-images', $8, $9, $10)", hp_full);
-            std::array<pg::PgParam, 3> rgt_p = {pg::PgParam::i32(article_id), pg::PgParam::i64(pub_id), pg::PgParam::i64(next_rev)};
-            db.execute(
-                "INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'author-publish-images', $8, $9, $10)",
+                article_id,
+                ev_no,
+                next_rev,
+                next_pub_no,
+                pub_id,
+                prev_pub ? pg::PgParam::i64(prev_pub->as_i64()) : pg::PgParam::null(pg::oid::Int8),
+                prev_pub ? "replace" : "publish",
+                pg::PgTimestamptz{pub_ts_ms},
+                admin.uuid,
+                req_id);
+            db.execute_args("INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
                 "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
-                "ON CONFLICT DO NOTHING", rgt_p);
+                "ON CONFLICT DO NOTHING",
+                article_id, pub_id, next_rev);
             materialize_publication_media(runtime, db, article_id, pub_id, next_rev);
             draft = wire::Draft{article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), true};
         });
         { auto release = std::move(conn); }
         (void)runtime.publications.refresh_coalesced(runtime.pool);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(draft));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(draft);
     }, {RatePolicy::Command, true});
 
     static constexpr std::array<Method, 2> kPreviewMethods = {Method::Get, Method::Head};
@@ -1200,8 +1118,8 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             asset_id = Uuid::parse(*id_q);
         }
         if (!asset_id || asset_id->is_empty()) return http::Response::text("Not found.", 404);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*asset_id), pg::PgParam::uuid(admin.uuid)};
-        auto rows = conn.get().query("SELECT format FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1", p);
+        auto rows = conn.get().query_args("SELECT format FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1",
+            *asset_id, admin.uuid);
         if (rows.empty()) return http::Response::text("Not found.", 404);
         auto bytes = read_private_media_bytes(runtime, *asset_id);
         if (!bytes) return http::Response::text("Not found.", 404);
@@ -1262,11 +1180,10 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         wire::Writer out_w;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> ep = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(task_id)};
-            auto ex = db.query(
-                "SELECT article_id, expected_revision, source_revision, format, state, failure, provider, "
+            auto ex = db.query_args("SELECT article_id, expected_revision, source_revision, format, state, failure, provider, "
                 "       created_at, started_at, finished_at, expires_at, source_digest, output_digest, COALESCE(octet_length(output), 0) "
-                "FROM public.author_document_export WHERE owner_id = $1 AND id = $2", ep);
+                "FROM public.author_document_export WHERE owner_id = $1 AND id = $2",
+                admin.uuid, task_id);
             if (!ex.empty()) {
                 const auto& row = ex[0];
                 write_document_export_task(
@@ -1280,12 +1197,11 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 return;
             }
 
-            std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(art_id), pg::PgParam::uuid(admin.uuid)};
-            auto arows = db.query("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", ap);
+            auto arows = db.query_args("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", art_id, admin.uuid);
             if (arows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
             if (arows[0][0].as_i64() != expected_rev) throw BusinessError(Rejection::Conflict, "Article revision changed.");
-            std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(art_id), pg::PgParam::i64(source_rev)};
-            auto rev_row = db.query("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", rp);
+            auto rev_row = db.query_args("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2",
+                art_id, source_rev);
             if (rev_row.empty()) throw BusinessError(Rejection::NotFound, "Source revision not found.");
 
             auto sdig = crypto::Sha256::hash(rev_row[0][0].as_str() + "\n" + rev_row[0][1].as_str());
@@ -1298,16 +1214,20 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 if (att_cnt > 4) throw BusinessError(Rejection::Invalid, "Too many export attachments.");
                 provider = (att_cnt == 1) ? 3 : 4;
             }
-            std::array<pg::PgParam, 11> ip = {
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(task_id), pg::PgParam::i32(art_id),
-                pg::PgParam::i64(expected_rev), pg::PgParam::i64(source_rev), pg::PgParam::i64(admin.generation),
-                pg::PgParam::i16(static_cast<std::int16_t>(fmt)), pg::PgParam::i16(provider),
-                pg::PgParam::timestamptz_ms(now_ms), pg::PgParam::timestamptz_ms(exp_ms), pg::PgParam::bytea(sdig),
-            };
-            db.execute(
-                "INSERT INTO public.author_document_export "
+            db.execute_args("INSERT INTO public.author_document_export "
                 "(owner_id, id, article_id, expected_revision, source_revision, author_generation, format, state, failure, provider, created_at, expires_at, source_digest) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 0, $8, $9, $10, $11)", ip);
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 0, $8, $9, $10, $11)",
+                admin.uuid,
+                task_id,
+                art_id,
+                expected_rev,
+                source_rev,
+                admin.generation,
+                static_cast<std::int16_t>(fmt),
+                static_cast<std::int16_t>(provider),
+                pg::PgTimestamptz{now_ms},
+                pg::PgTimestamptz{exp_ms},
+                sdig);
             write_document_export_task(out_w, task_id, art_id, expected_rev, source_rev, fmt, 1, 0, static_cast<std::uint8_t>(provider), now_ms, 0, 0, exp_ms, sdig, {}, 0);
         });
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::DocumentExportTask, out_w.written()));
@@ -1326,15 +1246,13 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         wire::Writer out_w;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(task_id)};
-            auto rows = db.query(
-                "UPDATE public.author_document_export "
+            auto rows = db.query_args("UPDATE public.author_document_export "
                 "SET state = CASE WHEN state IN (1, 2) THEN 5 ELSE state END, "
                 "    finished_at = COALESCE(finished_at, pg_catalog.clock_timestamp()) "
                 "WHERE owner_id = $1 AND id = $2 "
                 "RETURNING article_id, expected_revision, source_revision, format, state, failure, provider, "
                 "          created_at, started_at, finished_at, expires_at, source_digest, output_digest, COALESCE(octet_length(output), 0)",
-                p);
+                admin.uuid, task_id);
             if (rows.empty()) throw BusinessError(Rejection::NotFound, "Document export task not found.");
             const auto& row = rows[0];
             write_document_export_task(
@@ -1359,12 +1277,11 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         r.finish();
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(task_id)};
-        auto rows = conn.get().query(
-            "SELECT article_id, expected_revision, source_revision, format, state, provider, "
+        auto rows = conn.get().query_args("SELECT article_id, expected_revision, source_revision, format, state, provider, "
             "       created_at, started_at, finished_at, expires_at, source_digest, output_digest, output "
             "FROM public.author_document_export "
-            "WHERE owner_id = $1 AND id = $2 AND expires_at > pg_catalog.clock_timestamp()", p);
+            "WHERE owner_id = $1 AND id = $2 AND expires_at > pg_catalog.clock_timestamp()",
+            admin.uuid, task_id);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Export task not found or expired.");
         if (rows[0][4].as_i16() != 3 || rows[0][12].is_null) {
             throw BusinessError(Rejection::Conflict, "Export output is not ready.");
@@ -1432,13 +1349,12 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         std::int32_t art_id = req.route_i32("id").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(art_id)};
-        auto rows = conn.get().query(
-            "SELECT id, expected_revision, source_revision, format, state, failure, provider, "
+        auto rows = conn.get().query_args("SELECT id, expected_revision, source_revision, format, state, failure, provider, "
             "       created_at, started_at, finished_at, expires_at, source_digest, output_digest, COALESCE(octet_length(output), 0) "
             "FROM public.author_document_export "
             "WHERE owner_id = $1 AND article_id = $2 AND expires_at > pg_catalog.clock_timestamp() "
-            "ORDER BY created_at DESC LIMIT 4", p);
+            "ORDER BY created_at DESC LIMIT 4",
+            admin.uuid, art_id);
         wire::Writer w;
         w.u8(static_cast<std::uint8_t>(rows.row_count()));
         for (const auto& row : rows.rows) {

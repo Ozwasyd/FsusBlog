@@ -15,82 +15,12 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::pair<std::string, std::array<std::uint8_t, 32>> generate_token_43() {
-    auto raw = crypto::random_bytes(32);
-    std::string tok = base64url_encode(raw);
-    auto dig = crypto::Sha256::hash(raw);
-    return {std::move(tok), dig};
-}
-
-[[nodiscard]] std::optional<std::array<std::uint8_t, 32>> hash_token_43(std::string_view tok) {
-    if (tok.size() == 43) {
-        auto raw = base64url_decode(tok);
-        if (raw && raw->size() == 32) return crypto::Sha256::hash(*raw);
-    }
-    if (tok.size() == 64) {
-        auto raw = from_hex(tok, false);
-        if (raw && raw->size() == 32) return crypto::Sha256::hash(*raw);
-    }
-    if (!tok.empty() && tok.size() <= 256) {
-        return crypto::Sha256::hash(tok);
-    }
-    return std::nullopt;
-}
-
 [[nodiscard]] std::string compute_site_config_digest(
     std::int64_t revision,
     std::string_view seo_json,
     std::string_view compliance_json) {
     auto h = crypto::Sha256::hash(std::format("{}|{}|{}", revision, seo_json, compliance_json));
     return to_lower_hex(h);
-}
-
-[[nodiscard]] http::Response issue_pow_challenge(
-    ServerRuntimeContext& runtime,
-    const http::Request& req,
-    std::string_view scope_key,
-    std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) {
-    return runtime.issue_scoped_pow(req, scope_key, ttl_seconds);
-}
-
-void verify_and_consume_pow(
-    ServerRuntimeContext& runtime,
-    pg::PgConnection& db,
-    const http::Request& req,
-    std::string_view scope_key,
-    std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) {
-    runtime.verify_and_consume_scoped_pow(db, req, scope_key, ttl_seconds);
-}
-
-void attach_reader_session_cookie(
-    const SiteCapabilities& caps,
-    const http::Request& req,
-    http::Response& resp,
-    std::string_view token,
-    std::int64_t expires_ms) {
-    http::CookieOptions opts;
-    opts.http_only = true;
-    opts.secure = req.is_https || (caps.public_scheme == "https");
-    opts.same_site = "Strict";
-    opts.path = "/";
-    opts.expires_unix_ms = expires_ms;
-    resp.add_set_cookie(SiteCapabilities::reader_cookie_name(), token, opts);
-    resp.set_header(wire::headers::AccessExpiresAtUtc, format_iso8601_utc(expires_ms));
-}
-
-void attach_admin_session_cookie(
-    const SiteCapabilities& caps,
-    const http::Request& req,
-    http::Response& resp,
-    std::string_view token,
-    std::int64_t expires_ms) {
-    http::CookieOptions opts;
-    opts.http_only = true;
-    opts.secure = req.is_https || (caps.admin_scheme == "https");
-    opts.same_site = "Strict";
-    opts.path = "/";
-    opts.expires_unix_ms = expires_ms;
-    resp.add_set_cookie(caps.author_cookie_name(), token, opts);
 }
 
 } // namespace
@@ -133,9 +63,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         throw BusinessError(Rejection::Unauthorized, "Authentication required.");
     }, {RatePolicy::Query});
 
-    router.add(Method::Get, wire::routes::AuthoringSession, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, wire::routes::AuthoringSession, [](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
         wire::Session s{admin.handle_or_name, admin.generation, true};
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(s));
         resp.set_no_store();
@@ -143,14 +71,13 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         resp.set_header(wire::headers::CurrentSession, admin.session_id_hex);
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Post, wire::routes::SignOut, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         if (auto reader = runtime.optional_reader(conn.get(), req)) {
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(reader->token_sha256)};
-                db.execute("DELETE FROM public.user_session WHERE digest = $1", p);
+                db.execute_args("DELETE FROM public.user_session WHERE digest = $1", reader->token_sha256);
             });
             if (runtime.session_cache) {
                 runtime.session_cache->invalidate_digest(reader->token_sha256);
@@ -174,22 +101,14 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         return resp;
     });
 
-    router.add(Method::Get, wire::routes::SiteSessions, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
-        auto actor = runtime.require_reader(conn.get(), req);
+    add_reader_route(router, runtime, Method::Get, wire::routes::SiteSessions, [](pg::PgConnection& db, const AuthenticatedActor& actor, const http::Request&) {
         const std::size_t max_rows = static_cast<std::size_t>(wire::limits::SiteSessionListSize);
-        std::array<pg::PgParam, 3> p = {
-            pg::PgParam::uuid(actor.uuid),
-            pg::PgParam::i64(actor.generation),
-            pg::PgParam::bytea(actor.token_sha256),
-        };
-        auto rows = conn.get().query(
-            std::format(
+        auto rows = db.query_args(std::format(
                 "SELECT encode(digest, 'hex'), expires_at, passkey_credential_id IS NOT NULL, totp_verified_at IS NOT NULL "
                 "FROM public.user_session WHERE user_id = $1 AND generation = $2 AND expires_at > pg_catalog.clock_timestamp() "
                 "ORDER BY (digest = $3) DESC, expires_at DESC, digest ASC LIMIT {}",
                 max_rows + 1),
-            p);
+            actor.uuid, actor.generation, actor.token_sha256);
         const bool has_more = rows.row_count() > max_rows;
         const std::size_t count = std::min(rows.row_count(), max_rows);
         wire::Writer w;
@@ -211,7 +130,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SiteSessionList, w.written()));
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query});
+    });
 
     router.add(Method::Post, wire::routes::SiteSessionRevoke, [&runtime](const http::Request& req) {
         auto id_sv = req.route_param("id");
@@ -222,8 +141,8 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::bytea(*target_dig), pg::PgParam::uuid(actor.uuid)};
-            auto del = db.execute("DELETE FROM public.user_session WHERE digest = $1 AND user_id = $2", p);
+            auto del = db.execute_args("DELETE FROM public.user_session WHERE digest = $1 AND user_id = $2",
+                *target_dig, actor.uuid);
             if (del == 0) throw BusinessError(Rejection::NotFound, "Session not found.");
         });
         if (runtime.session_cache && target_dig && target_dig->size() == 32) {
@@ -234,30 +153,22 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         return http::Response::aeds_empty_success();
     }, {RatePolicy::Command});
 
-    router.add(Method::Post, wire::routes::SiteSessionsRevokeOthers, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto actor = runtime.require_reader(conn.get(), req);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea(actor.token_sha256)};
-            db.execute("DELETE FROM public.user_session WHERE user_id = $1 AND digest <> $2", p);
+    add_reader_route(router, runtime, Method::Post, wire::routes::SiteSessionsRevokeOthers, [&runtime](pg::PgConnection& conn_db, const AuthenticatedActor& actor, const http::Request&) {
+        runtime.lease.run_protected_on(conn_db, [&](pg::PgConnection& db) {
+            db.execute_args("DELETE FROM public.user_session WHERE user_id = $1 AND digest <> $2", actor.uuid, actor.token_sha256);
         });
         if (runtime.session_cache) {
             runtime.session_cache->invalidate_actor(actor.uuid, false);
         }
         return http::Response::aeds_empty_success();
-    }, {RatePolicy::Command});
+    }, RatePolicy::Command);
 
-    router.add(Method::Get, wire::routes::SiteDisplayName, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
-        auto actor = runtime.require_reader(conn.get(), req);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(actor.uuid)};
-        auto cell = conn.get().scalar("SELECT display_name FROM public.comment_public_handle WHERE user_id = $1", p);
+    add_reader_route(router, runtime, Method::Get, wire::routes::SiteDisplayName, [](pg::PgConnection& db, const AuthenticatedActor& actor, const http::Request&) {
+        auto cell = db.scalar_args("SELECT display_name FROM public.comment_public_handle WHERE user_id = $1", actor.uuid);
         wire::SiteDisplayNameState st;
         st.display_name = cell ? cell->as_str() : actor.handle_or_name;
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(st));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Query});
+        return aeds_no_store(st);
+    });
 
     router.add(Method::Post, wire::routes::SiteDisplayName, [&runtime](const http::Request& req) {
         auto cmd = wire::Aeds::decode_record<wire::SiteDisplayNameCommand>(
@@ -266,16 +177,12 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(actor.uuid), pg::PgParam::text(cmd.display_name)};
-            db.execute(
-                "INSERT INTO public.comment_public_handle (user_id, display_name) VALUES ($1, $2) "
+            db.execute_args("INSERT INTO public.comment_public_handle (user_id, display_name) VALUES ($1, $2) "
                 "ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name",
-                p);
+                actor.uuid, cmd.display_name);
         });
         wire::SiteDisplayNameState st{cmd.display_name};
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(st));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(st);
     }, {RatePolicy::Command});
 
     // 3. Reader WebAuthn Passkeys & MFA (TOTP + Recovery Codes + Recovery Key)
@@ -292,28 +199,23 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         if (!runtime.capabilities.passkey_origin || !runtime.capabilities.passkey_rp_id) {
             throw BusinessError(Rejection::NotFound, "Passkey authentication is unavailable.");
         }
-        auto [state_tok, state_dig] = generate_token_43();
+        auto [state_tok, state_dig] = crypto::generate_token_43();
         auto challenge = crypto::random_bytes(32);
 
-        json::Object opts_json;
-        opts_json.emplace_back("challenge", base64url_encode(challenge));
-        opts_json.emplace_back("rpId", *runtime.capabilities.passkey_rp_id);
-        std::string opts_str = json::stringify(json::Value(std::move(opts_json)));
+        std::string opts_str = json::stringify(json::obj(
+            "challenge", base64url_encode(challenge),
+            "rpId", *runtime.capabilities.passkey_rp_id));
 
         auto conn = runtime.pool.acquire();
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::bytea(state_dig), pg::PgParam::text(opts_str)};
-            db.execute(
-                "INSERT INTO public.passkey_challenge (digest, options, expires_at) "
+            db.execute_args("INSERT INTO public.passkey_challenge (digest, options, expires_at) "
                 "VALUES ($1, $2, pg_catalog.clock_timestamp() + interval '5 minutes')",
-                p);
+                state_dig, opts_str);
         });
 
         auto frame = contracts::encode_passkey_login_begin_frame(
             state_tok, 60000, *runtime.capabilities.passkey_rp_id, challenge);
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(std::move(frame));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, wire::routes::PasskeyLoginComplete, [&runtime](const http::Request& req) {
@@ -322,7 +224,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         }
         auto input = contracts::decode_passkey_login_complete_frame(
             req.require_aeds_body(wire::limits::MaxPasskeyFrameBytes), true);
-        auto state_dig = hash_token_43(input.state_token);
+        auto state_dig = crypto::hash_session_token(input.state_token);
         if (!state_dig) throw BusinessError(Rejection::Unauthorized, "Invalid passkey state token.");
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
@@ -336,11 +238,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         const std::int64_t expires_ms = unix_ms_now() + 8LL * 3600 * 1000;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> cp = {pg::PgParam::bytea(*state_dig)};
-            auto crows = db.query(
-                "DELETE FROM public.passkey_challenge WHERE digest = $1 AND user_id IS NULL "
+            auto crows = db.query_args("DELETE FROM public.passkey_challenge WHERE digest = $1 AND user_id IS NULL "
                 "AND expires_at > pg_catalog.clock_timestamp() RETURNING options",
-                cp);
+                *state_dig);
             if (crows.empty()) {
                 throw BusinessError(Rejection::Unauthorized, "Passkey login challenge expired or invalid.");
             }
@@ -349,14 +249,12 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto expected_challenge = chall_b64 ? base64url_decode(chall_b64->as_str()) : std::nullopt;
             if (!expected_challenge) throw BusinessError(Rejection::Unauthorized, "Corrupt passkey challenge.");
 
-            std::array<pg::PgParam, 1> kp = {pg::PgParam::bytea(input.raw_id)};
-            auto krows = db.query(
-                "SELECT pc.user_id, pc.public_key, pc.sign_count, ps.account_id, ps.user_handle, u.enabled, u.generation "
+            auto krows = db.query_args("SELECT pc.user_id, pc.public_key, pc.sign_count, ps.account_id, ps.user_handle, u.enabled, u.generation "
                 "FROM public.passkey_credential pc "
                 "JOIN public.passkey_subject ps ON ps.user_id = pc.user_id "
                 "JOIN public.blog_user u ON u.id = pc.user_id "
                 "WHERE pc.credential_id = $1",
-                kp);
+                input.raw_id);
             if (krows.empty() || !krows[0][5].as_bool()) {
                 throw BusinessError(Rejection::Unauthorized, "Passkey credential is not recognized.");
             }
@@ -385,21 +283,14 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 throw BusinessError(Rejection::Unauthorized, "Passkey cryptographic assertion failed.");
             }
 
-            std::array<pg::PgParam, 3> upd_p = {
-                pg::PgParam::i64(verified->sign_count),
-                pg::PgParam::boolean(verified->backup_state),
-                pg::PgParam::bytea(input.raw_id),
-            };
-            db.execute(
-                "UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() "
+            db.execute_args("UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() "
                 "WHERE credential_id = $3",
-                upd_p);
+                static_cast<std::int64_t>(verified->sign_count), verified->backup_state, input.raw_id);
 
-            std::array<pg::PgParam, 1> mp = {pg::PgParam::uuid(user_id)};
-            auto has_mfa = db.scalar("SELECT EXISTS (SELECT 1 FROM public.mfa_totp WHERE user_id = $1)", mp);
+            auto has_mfa = db.scalar_args("SELECT EXISTS (SELECT 1 FROM public.mfa_totp WHERE user_id = $1)", user_id);
             if (has_mfa && has_mfa->as_bool() && runtime.capabilities.totp_key.has_value()) {
-                auto [mtok, _mdig_unused] = generate_token_43();
-                auto [btok, _bdig_unused] = generate_token_43();
+                auto [mtok, _mdig_unused] = crypto::generate_token_43();
+                auto [btok, _bdig_unused] = crypto::generate_token_43();
                 auto mdig = crypto::Sha256::hash(mtok);
                 auto bdig = crypto::Sha256::hash(btok);
                 std::vector<std::uint8_t> scope;
@@ -409,32 +300,16 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
 
                 mfa_pending_token = mtok;
                 mfa_binding_cookie = btok;
-                std::array<pg::PgParam, 5> fp = {
-                    pg::PgParam::bytea(mdig),
-                    pg::PgParam::uuid(user_id),
-                    pg::PgParam::i64(user_gen),
-                    pg::PgParam::bytea(scope),
-                    pg::PgParam::text(persistent ? "persistent" : ""),
-                };
-                db.execute(
-                    "INSERT INTO public.mfa_flow (digest, user_id, generation, kind, scope, options, expires_at) "
+                db.execute_args("INSERT INTO public.mfa_flow (digest, user_id, generation, kind, scope, options, expires_at) "
                     "VALUES ($1, $2, $3, 3, $4, $5, pg_catalog.clock_timestamp() + interval '5 minutes')",
-                    fp);
+                    mdig, user_id, user_gen, scope, persistent ? "persistent" : "");
             } else {
                 auto raw_s = crypto::random_bytes(32);
                 session_tok = to_lower_hex(raw_s);
                 auto sdig = crypto::Sha256::hash(raw_s);
-                std::array<pg::PgParam, 5> sp = {
-                    pg::PgParam::bytea(sdig),
-                    pg::PgParam::uuid(user_id),
-                    pg::PgParam::i64(user_gen),
-                    pg::PgParam::timestamptz_ms(expires_ms),
-                    pg::PgParam::bytea(input.raw_id),
-                };
-                db.execute(
-                    "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id) "
+                db.execute_args("INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id) "
                     "VALUES ($1, $2, $3, $4, $5)",
-                    sp);
+                    sdig, user_id, user_gen, pg::PgTimestamptz{expires_ms}, input.raw_id);
                 if (persistent) {
                     auto raw_r = crypto::random_bytes(32);
                     refresh_tok = to_lower_hex(raw_r);
@@ -443,18 +318,12 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                     crypto::fill_random(fam_id.bytes);
                     fam_id.bytes[6] = static_cast<std::uint8_t>((fam_id.bytes[6] & 0x0Fu) | 0x40u);
                     fam_id.bytes[8] = static_cast<std::uint8_t>((fam_id.bytes[8] & 0x3Fu) | 0x80u);
-                    std::array<pg::PgParam, 3> rp = {
-                        pg::PgParam::uuid(fam_id),
-                        pg::PgParam::bytea(sdig),
-                        pg::PgParam::bytea(rdig),
-                    };
-                    auto idle_c = db.scalar(
-                        "INSERT INTO public.site_session_refresh "
+                    auto idle_c = db.scalar_args("INSERT INTO public.site_session_refresh "
                         "(family_id, access_digest, refresh_digest, generation, idle_expires_at, absolute_expires_at, rotated_at) "
                         "VALUES ($1, $2, $3, 0, statement_timestamp() + interval '720 hours', "
                         "        statement_timestamp() + interval '2160 hours', statement_timestamp()) "
                         "RETURNING idle_expires_at",
-                        rp);
+                        fam_id, sdig, rdig);
                     refresh_expires_ms = idle_c ? idle_c->as_unix_ms() : (unix_ms_now() + 30LL * 24 * 3600 * 1000);
                 }
             }
@@ -500,26 +369,24 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto cmd = wire::Aeds::decode_record<wire::SignIn>(
             req.require_aeds_body(wire::limits::MaxSignInFrameBytes),
             wire::limits::MaxSignInFrameBytes);
-        auto ticket_dig = hash_token_43(cmd.ticket);
+        auto ticket_dig = crypto::hash_session_token(cmd.ticket);
         if (!ticket_dig) {
             throw BusinessError(Rejection::Unauthorized, "Invalid provisioning ticket.");
         }
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto [state_tok, state_dig] = generate_token_43();
-        auto [bind_tok, bind_dig] = generate_token_43();
+        auto [state_tok, state_dig] = crypto::generate_token_43();
+        auto [bind_tok, bind_dig] = crypto::generate_token_43();
         auto challenge = crypto::random_bytes(32);
         std::string user_name;
         std::vector<std::uint8_t> user_handle;
         std::vector<std::vector<std::uint8_t>> existing_creds;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> tp = {pg::PgParam::bytea(*ticket_dig)};
-            auto trows = db.query(
-                "SELECT lt.user_id, u.name, u.enabled, u.generation "
+            auto trows = db.query_args("SELECT lt.user_id, u.name, u.enabled, u.generation "
                 "FROM public.login_ticket lt JOIN public.blog_user u ON u.id = lt.user_id "
                 "WHERE lt.digest = $1 AND lt.expires_at > pg_catalog.clock_timestamp() FOR UPDATE OF lt, u",
-                tp);
+                *ticket_dig);
             if (trows.empty() || !trows[0][2].as_bool()) {
                 throw BusinessError(Rejection::Unauthorized, "Provisioning ticket is invalid or expired.");
             }
@@ -531,8 +398,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto srows = db.query("SELECT user_handle FROM public.passkey_subject WHERE user_id = $1", up);
             if (srows.empty()) {
                 user_handle = crypto::random_bytes(32);
-                std::array<pg::PgParam, 2> ip = {pg::PgParam::uuid(uid), pg::PgParam::bytea(user_handle)};
-                db.execute("INSERT INTO public.passkey_subject (user_id, user_handle) VALUES ($1, $2)", ip);
+                db.execute_args("INSERT INTO public.passkey_subject (user_id, user_handle) VALUES ($1, $2)", uid, user_handle);
             } else {
                 user_handle = srows[0][0].as_bytes();
             }
@@ -540,23 +406,14 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto crows = db.query("SELECT credential_id FROM public.passkey_credential WHERE user_id = $1", up);
             for (const auto& r : crows.rows) existing_creds.push_back(r[0].as_bytes());
 
-            json::Object opts;
-            opts.emplace_back("challenge", base64url_encode(challenge));
-            opts.emplace_back("rpId", *runtime.capabilities.passkey_rp_id);
-            opts.emplace_back("ticketDigestHex", to_lower_hex(*ticket_dig));
-            std::string opts_str = json::stringify(json::Value(std::move(opts)));
+            std::string opts_str = json::stringify(json::obj(
+                "challenge", base64url_encode(challenge),
+                "rpId", *runtime.capabilities.passkey_rp_id,
+                "ticketDigestHex", to_lower_hex(*ticket_dig)));
 
-            std::array<pg::PgParam, 5> cp = {
-                pg::PgParam::bytea(state_dig),
-                pg::PgParam::uuid(uid),
-                pg::PgParam::i64(ugen),
-                pg::PgParam::text(opts_str),
-                pg::PgParam::bytea(bind_dig),
-            };
-            db.execute(
-                "INSERT INTO public.passkey_challenge (digest, user_id, generation, options, expires_at, binding_digest) "
+            db.execute_args("INSERT INTO public.passkey_challenge (digest, user_id, generation, options, expires_at, binding_digest) "
                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp() + interval '5 minutes', $5)",
-                cp);
+                state_dig, uid, ugen, opts_str, bind_dig);
         });
 
         auto frame = contracts::encode_passkey_register_begin_frame(
@@ -581,25 +438,20 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         }
         auto input = contracts::decode_passkey_register_complete_frame(
             req.require_aeds_body(wire::limits::MaxPasskeyFrameBytes));
-        auto state_dig = hash_token_43(input.state_token);
+        auto state_dig = crypto::hash_session_token(input.state_token);
         auto ceremony_tok = req.cookie("fsus-v2-passkey-ceremony");
-        auto bind_dig = ceremony_tok ? hash_token_43(*ceremony_tok) : std::nullopt;
+        auto bind_dig = ceremony_tok ? crypto::hash_session_token(*ceremony_tok) : std::nullopt;
         if (!state_dig || !bind_dig) {
             throw BusinessError(Rejection::Unauthorized, "Passkey provisioning ceremony binding is required.");
         }
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> cp = {
-                pg::PgParam::bytea(*state_dig),
-                pg::PgParam::bytea(*bind_dig),
-            };
-            auto crows = db.query(
-                "DELETE FROM public.passkey_challenge "
+            auto crows = db.query_args("DELETE FROM public.passkey_challenge "
                 "WHERE digest = $1 AND binding_digest = $2 AND user_id IS NOT NULL "
                 "  AND expires_at > pg_catalog.clock_timestamp() "
                 "RETURNING user_id, generation, options",
-                cp);
+                *state_dig, *bind_dig);
             if (crows.empty()) {
                 throw BusinessError(Rejection::Unauthorized, "Passkey registration challenge expired or invalid.");
             }
@@ -612,19 +464,17 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
 
             if (auto td_hex = opts_val ? opts_val->find("ticketDigestHex") : nullptr; td_hex && td_hex->is_string()) {
                 if (auto td_bytes = from_hex(td_hex->as_str(), true); td_bytes && td_bytes->size() == 32) {
-                    std::array<pg::PgParam, 2> tp = {pg::PgParam::bytea(*td_bytes), pg::PgParam::uuid(uid)};
-                    auto del_t = db.execute(
-                        "DELETE FROM public.login_ticket WHERE digest = $1 AND user_id = $2 "
+                    auto del_t = db.execute_args("DELETE FROM public.login_ticket WHERE digest = $1 AND user_id = $2 "
                         "AND expires_at > pg_catalog.clock_timestamp()",
-                        tp);
+                        *td_bytes, uid);
                     if (del_t == 0) {
                         throw BusinessError(Rejection::Unauthorized, "Provisioning ticket was already consumed.");
                     }
                 }
             }
 
-            std::array<pg::PgParam, 2> up = {pg::PgParam::uuid(uid), pg::PgParam::i64(expected_gen)};
-            auto uok = db.scalar("SELECT 1 FROM public.blog_user WHERE id = $1 AND enabled AND generation = $2", up);
+            auto uok = db.scalar_args("SELECT 1 FROM public.blog_user WHERE id = $1 AND enabled AND generation = $2",
+                uid, expected_gen);
             if (!uok) throw BusinessError(Rejection::Unauthorized, "Account state changed.");
 
             auto att = crypto::verify_webauthn_registration(
@@ -639,19 +489,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 throw BusinessError(Rejection::Invalid, "Passkey attestation verification failed.");
             }
 
-            std::array<pg::PgParam, 6> ip = {
-                pg::PgParam::bytea(att->credential_id),
-                pg::PgParam::uuid(uid),
-                pg::PgParam::bytea(att->cose_public_key),
-                pg::PgParam::i64(att->sign_count),
-                pg::PgParam::boolean(att->backup_eligible),
-                pg::PgParam::boolean(att->backup_state),
-            };
-            db.execute(
-                "INSERT INTO public.passkey_credential "
+            db.execute_args("INSERT INTO public.passkey_credential "
                 "(credential_id, user_id, public_key, sign_count, backup_eligible, backed_up) "
                 "VALUES ($1, $2, $3, $4, $5, $6)",
-                ip);
+                att->credential_id, uid, att->cose_public_key, static_cast<std::int64_t>(att->sign_count), att->backup_eligible, att->backup_state);
         });
 
         auto resp = http::Response::aeds_empty_success();
@@ -669,17 +510,14 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     }, {RatePolicy::Command});
 
     // MFA Endpoints
-    router.add(Method::Get, wire::routes::MfaProfile, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
-        auto actor = runtime.require_reader(conn.get(), req);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(actor.uuid)};
-        auto cell = conn.get().scalar("SELECT verified_at FROM public.mfa_totp WHERE user_id = $1", p);
+    add_reader_route(router, runtime, Method::Get, wire::routes::MfaProfile, [](pg::PgConnection& db, const AuthenticatedActor& actor, const http::Request&) {
+        auto cell = db.scalar_args("SELECT verified_at FROM public.mfa_totp WHERE user_id = $1", actor.uuid);
         std::optional<std::int64_t> ver_ms;
         if (cell && !cell->is_null) ver_ms = cell->as_unix_ms();
         auto resp = http::Response::aeds_owned(contracts::encode_mfa_profile_frame(ver_ms));
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query});
+    });
 
     router.add(Method::Post, wire::routes::MfaSetupStart, [&runtime](const http::Request& req) {
         if (!runtime.capabilities.totp_key) {
@@ -707,39 +545,24 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             if (already && already->as_bool()) {
                 throw BusinessError(Rejection::Unauthorized, "MFA is already enabled.");
             }
-            std::array<pg::PgParam, 4> pp = {
-                pg::PgParam::bytea(proof_dig),
-                pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::i64(actor.generation),
-                pg::PgParam::bytea(actor.token_sha256),
-            };
-            auto del = db.execute(
-                "DELETE FROM public.mfa_flow "
+            auto del = db.execute_args("DELETE FROM public.mfa_flow "
                 "WHERE digest = $1 AND user_id = $2 AND generation = $3 AND kind = 2 AND scope = $4 "
                 "  AND expires_at > pg_catalog.clock_timestamp()",
-                pp);
+                proof_dig, actor.uuid, actor.generation, actor.token_sha256);
             if (del == 0) return;
             proof_ok = true;
 
             auto subj = db.scalar("SELECT EXISTS (SELECT 1 FROM public.passkey_subject WHERE user_id = $1)", up);
             if (!subj || !subj->as_bool()) {
                 auto uh = crypto::random_bytes(32);
-                std::array<pg::PgParam, 2> sp = {pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea(uh)};
-                db.execute("INSERT INTO public.passkey_subject (user_id, user_handle) VALUES ($1, $2)", sp);
+                db.execute_args("INSERT INTO public.passkey_subject (user_id, user_handle) VALUES ($1, $2)", actor.uuid, uh);
             }
-            std::array<pg::PgParam, 4> mp = {
-                pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::i64(actor.generation),
-                pg::PgParam::bytea(actor.token_sha256),
-                pg::PgParam::bytea(sealed),
-            };
-            db.execute(
-                "INSERT INTO public.mfa_setup (user_id, generation, session_digest, sealed_seed, expires_at, failed_count) "
+            db.execute_args("INSERT INTO public.mfa_setup (user_id, generation, session_digest, sealed_seed, expires_at, failed_count) "
                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp() + interval '5 minutes', 0) "
                 "ON CONFLICT (user_id) DO UPDATE SET generation = EXCLUDED.generation, "
                 "session_digest = EXCLUDED.session_digest, sealed_seed = EXCLUDED.sealed_seed, "
                 "expires_at = EXCLUDED.expires_at, failed_count = 0",
-                mp);
+                actor.uuid, actor.generation, actor.token_sha256, sealed);
         });
         if (!proof_ok) {
             return http::Response::aeds_error(428, "ANONYMOUS_MFA_STEP_UP_REQUIRED", {}, req.trace_id);
@@ -767,16 +590,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         bool invalid_code = false;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> sp = {
-                pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::i64(actor.generation),
-                pg::PgParam::bytea(actor.token_sha256),
-            };
-            auto rows = db.query(
-                "SELECT sealed_seed FROM public.mfa_setup "
+            auto rows = db.query_args("SELECT sealed_seed FROM public.mfa_setup "
                 "WHERE user_id = $1 AND generation = $2 AND session_digest = $3 "
                 "  AND expires_at > pg_catalog.clock_timestamp() AND failed_count < 5 FOR UPDATE",
-                sp);
+                actor.uuid, actor.generation, actor.token_sha256);
             if (rows.empty()) {
                 throw BusinessError(Rejection::Unauthorized, "MFA setup session expired or locked.");
             }
@@ -786,23 +603,16 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
 
             const std::int64_t now_sec = unix_ms_now() / 1000;
             if (!crypto::totp_verify(*seed, code, now_sec, 1)) {
-                std::array<pg::PgParam, 1> fp = {pg::PgParam::uuid(actor.uuid)};
-                db.execute("UPDATE public.mfa_setup SET failed_count = failed_count + 1 WHERE user_id = $1", fp);
+                db.execute_args("UPDATE public.mfa_setup SET failed_count = failed_count + 1 WHERE user_id = $1", actor.uuid);
                 invalid_code = true;
                 return;
             }
 
-            std::array<pg::PgParam, 3> tp = {
-                pg::PgParam::uuid(actor.uuid),
-                pg::PgParam::bytea(sealed),
-                pg::PgParam::i64(now_sec / 30),
-            };
-            db.execute(
-                "INSERT INTO public.mfa_totp (user_id, sealed_seed, last_step, verified_at, retry_after, failed_count) "
+            db.execute_args("INSERT INTO public.mfa_totp (user_id, sealed_seed, last_step, verified_at, retry_after, failed_count) "
                 "VALUES ($1, $2, $3, pg_catalog.clock_timestamp(), pg_catalog.clock_timestamp(), 0) "
                 "ON CONFLICT (user_id) DO UPDATE SET sealed_seed = EXCLUDED.sealed_seed, "
                 "last_step = EXCLUDED.last_step, verified_at = pg_catalog.clock_timestamp(), failed_count = 0",
-                tp);
+                actor.uuid, sealed, now_sec / 30);
 
             std::array<pg::PgParam, 1> up = {pg::PgParam::uuid(actor.uuid)};
             db.execute("DELETE FROM public.mfa_recovery_code WHERE user_id = $1", up);
@@ -820,8 +630,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 }
                 auto dig = crypto::Sha256::hash(rc_bytes);
                 recovery_codes.push_back(std::move(formatted));
-                std::array<pg::PgParam, 2> rcp = {pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea(dig)};
-                db.execute("INSERT INTO public.mfa_recovery_code (user_id, digest) VALUES ($1, $2)", rcp);
+                db.execute_args("INSERT INTO public.mfa_recovery_code (user_id, digest) VALUES ($1, $2)", actor.uuid, dig);
             }
 
             // Rotate session & bump user generation (V2 MfaStore.RotateSession parity)
@@ -829,16 +638,13 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto raw_tok = crypto::random_bytes(32);
             rotated_tok = to_lower_hex(raw_tok);
             auto next_dig = crypto::Sha256::hash(raw_tok);
-            std::array<pg::PgParam, 2> rot_p = {pg::PgParam::bytea(next_dig), pg::PgParam::bytea(actor.token_sha256)};
-            auto exp_c = db.scalar(
-                "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, totp_verified_at) "
+            auto exp_c = db.scalar_args("INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, totp_verified_at) "
                 "SELECT $1, s.user_id, u.generation, s.expires_at, s.passkey_credential_id, pg_catalog.clock_timestamp() "
                 "FROM public.user_session s JOIN public.blog_user u ON u.id = s.user_id "
                 "WHERE s.digest = $2 AND s.expires_at > pg_catalog.clock_timestamp() RETURNING expires_at",
-                rot_p);
+                next_dig, actor.token_sha256);
             if (exp_c) rotated_expires_ms = exp_c->as_unix_ms();
-            std::array<pg::PgParam, 2> del_p = {pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea(next_dig)};
-            db.execute("DELETE FROM public.user_session WHERE user_id = $1 AND digest <> $2", del_p);
+            db.execute_args("DELETE FROM public.user_session WHERE user_id = $1 AND digest <> $2", actor.uuid, next_dig);
             db.execute("DELETE FROM public.mfa_flow WHERE user_id = $1", up);
         });
         if (invalid_code) {
@@ -871,13 +677,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         }
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(actor.uuid)};
-        auto active = conn.get().scalar(
-            "SELECT EXISTS (SELECT 1 FROM public.site_recovery_key WHERE user_id = $1 AND used_at IS NULL)", p);
+        auto active = conn.get().scalar_args("SELECT EXISTS (SELECT 1 FROM public.site_recovery_key WHERE user_id = $1 AND used_at IS NULL)",
+            actor.uuid);
         wire::RecoveryKeyStatus st{active && active->as_bool()};
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(st));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(st);
     }, {RatePolicy::Query});
 
     // 4. Administrator Bootstrap, Passkey Login, Session, Operations, SiteConfig & SitePages
@@ -886,27 +689,25 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             throw BusinessError(Rejection::NotFound, "Administrator identity is not enabled.");
         }
         auto boot_tok = req.header(wire::headers::AdminBootstrapToken);
-        auto boot_dig = boot_tok ? hash_token_43(*boot_tok) : std::nullopt;
+        auto boot_dig = boot_tok ? crypto::hash_session_token(*boot_tok) : std::nullopt;
         if (!boot_dig) {
             throw BusinessError(Rejection::Unauthorized, "Administrator bootstrap token is required.");
         }
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto [state_tok, state_dig] = generate_token_43();
-        auto [cer_tok, cer_dig] = generate_token_43();
+        auto [state_tok, state_dig] = crypto::generate_token_43();
+        auto [cer_tok, cer_dig] = crypto::generate_token_43();
         auto challenge = crypto::random_bytes(32);
         std::string handle;
         std::vector<std::uint8_t> user_handle;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> bp = {pg::PgParam::bytea(*boot_dig)};
-            auto irows = db.query(
-                "SELECT ap.id, ap.handle, ap.user_handle, ap.generation "
+            auto irows = db.query_args("SELECT ap.id, ap.handle, ap.user_handle, ap.generation "
                 "FROM public.admin_invitation ai "
                 "JOIN public.admin_principal ap ON ap.id = ai.principal_id "
                 "WHERE ai.digest = $1 AND ai.generation = ap.generation AND ap.enabled "
                 "  AND ai.expires_at > pg_catalog.clock_timestamp()",
-                bp);
+                *boot_dig);
             if (irows.empty()) {
                 throw BusinessError(Rejection::Unauthorized, "Administrator invitation is invalid or expired.");
             }
@@ -915,22 +716,13 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             user_handle = irows[0][2].as_bytes();
             std::int64_t gen = irows[0][3].as_i64();
 
-            json::Object opts;
-            opts.emplace_back("challenge", base64url_encode(challenge));
-            opts.emplace_back("rpId", *runtime.capabilities.admin_rp_id);
-            std::string opts_str = json::stringify(json::Value(std::move(opts)));
+            std::string opts_str = json::stringify(json::obj(
+                "challenge", base64url_encode(challenge),
+                "rpId", *runtime.capabilities.admin_rp_id));
 
-            std::array<pg::PgParam, 5> cp = {
-                pg::PgParam::bytea(state_dig),
-                pg::PgParam::uuid(pid),
-                pg::PgParam::i64(gen),
-                pg::PgParam::bytea(cer_dig),
-                pg::PgParam::text(opts_str),
-            };
-            db.execute(
-                "INSERT INTO public.admin_challenge (digest, principal_id, generation, binding_digest, kind, options, expires_at) "
+            db.execute_args("INSERT INTO public.admin_challenge (digest, principal_id, generation, binding_digest, kind, options, expires_at) "
                 "VALUES ($1, $2, $3, $4, 2, $5, pg_catalog.clock_timestamp() + interval '2 minutes')",
-                cp);
+                state_dig, pid, gen, cer_dig, opts_str);
         });
 
         auto frame = contracts::encode_passkey_register_begin_frame(
@@ -954,20 +746,20 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             throw BusinessError(Rejection::NotFound, "Administrator identity is not enabled.");
         }
         auto boot_tok = req.header(wire::headers::AdminBootstrapToken);
-        auto boot_dig = boot_tok ? hash_token_43(*boot_tok) : std::nullopt;
+        auto boot_dig = boot_tok ? crypto::hash_session_token(*boot_tok) : std::nullopt;
         if (!boot_dig) {
             throw BusinessError(Rejection::Unauthorized, "Administrator bootstrap token is required.");
         }
         const bool sec = req.is_https || (runtime.capabilities.admin_scheme == "https");
         auto cer_name = sec ? "__Host-FsusAdminBootstrap" : "fsus-v2-admin-bootstrap";
         auto cer_tok = req.cookie(cer_name);
-        auto cer_dig = cer_tok ? hash_token_43(*cer_tok) : std::nullopt;
+        auto cer_dig = cer_tok ? crypto::hash_session_token(*cer_tok) : std::nullopt;
         if (!cer_dig) {
             throw BusinessError(Rejection::Unauthorized, "Administrator bootstrap browser binding is required.");
         }
         auto input = contracts::decode_passkey_register_complete_frame(
             req.require_aeds_body(wire::limits::MaxPasskeyFrameBytes));
-        auto state_dig = hash_token_43(input.state_token);
+        auto state_dig = crypto::hash_session_token(input.state_token);
         if (!state_dig) throw BusinessError(Rejection::Unauthorized, "Invalid state token.");
 
         std::string expected_origin = runtime.capabilities.admin_origin
@@ -977,16 +769,14 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         }
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto [sess_tok, sess_dig] = generate_token_43();
+        auto [sess_tok, sess_dig] = crypto::generate_token_43();
         const std::int64_t expires_ms = unix_ms_now() + 12LL * 3600 * 1000;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> cp = {pg::PgParam::bytea(*state_dig), pg::PgParam::bytea(*cer_dig)};
-            auto crows = db.query(
-                "DELETE FROM public.admin_challenge "
+            auto crows = db.query_args("DELETE FROM public.admin_challenge "
                 "WHERE digest = $1 AND binding_digest = $2 AND kind = 2 AND expires_at > pg_catalog.clock_timestamp() "
                 "RETURNING principal_id, generation, options",
-                cp);
+                *state_dig, *cer_dig);
             if (crows.empty()) {
                 throw BusinessError(Rejection::Unauthorized, "Administrator bootstrap challenge expired or invalid.");
             }
@@ -997,11 +787,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto expected_challenge = chall_b64 ? base64url_decode(chall_b64->as_str()) : std::nullopt;
             if (!expected_challenge) throw BusinessError(Rejection::Invalid, "Corrupt challenge.");
 
-            std::array<pg::PgParam, 2> ip = {pg::PgParam::bytea(*boot_dig), pg::PgParam::uuid(pid)};
-            auto inv = db.execute(
-                "DELETE FROM public.admin_invitation WHERE digest = $1 AND principal_id = $2 "
+            auto inv = db.execute_args("DELETE FROM public.admin_invitation WHERE digest = $1 AND principal_id = $2 "
                 "AND expires_at > pg_catalog.clock_timestamp()",
-                ip);
+                *boot_dig, pid);
             if (inv == 0) {
                 throw BusinessError(Rejection::Unauthorized, "Administrator invitation was already consumed.");
             }
@@ -1018,49 +806,28 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 throw BusinessError(Rejection::Unauthorized, "Administrator passkey attestation failed.");
             }
 
-            std::array<pg::PgParam, 6> kp = {
-                pg::PgParam::bytea(att->credential_id),
-                pg::PgParam::uuid(pid),
-                pg::PgParam::bytea(att->cose_public_key),
-                pg::PgParam::i64(att->sign_count),
-                pg::PgParam::boolean(att->backup_eligible),
-                pg::PgParam::boolean(att->backup_state),
-            };
-            db.execute(
-                "INSERT INTO public.admin_passkey_credential "
+            db.execute_args("INSERT INTO public.admin_passkey_credential "
                 "(credential_id, principal_id, public_key, sign_count, backup_eligible, backed_up) "
                 "VALUES ($1, $2, $3, $4, $5, $6) "
                 "ON CONFLICT (principal_id) DO UPDATE SET credential_id = EXCLUDED.credential_id, "
                 "public_key = EXCLUDED.public_key, sign_count = EXCLUDED.sign_count, "
                 "backup_eligible = EXCLUDED.backup_eligible, backed_up = EXCLUDED.backed_up",
-                kp);
+                att->credential_id, pid, att->cose_public_key, static_cast<std::int64_t>(att->sign_count), att->backup_eligible, att->backup_state);
 
-            std::array<pg::PgParam, 2> sip = {pg::PgParam::uuid(pid), pg::PgParam::timestamptz_ms(expires_ms)};
-            auto si_cell = db.scalar(
-                "INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at) "
+            auto si_cell = db.scalar_args("INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at) "
                 "VALUES ($1, pg_catalog.clock_timestamp(), $2) RETURNING id",
-                sip);
+                pid, pg::PgTimestamptz{expires_ms});
             std::int64_t sign_in_id = si_cell ? si_cell->as_i64() : 1;
 
-            std::array<pg::PgParam, 5> sp = {
-                pg::PgParam::bytea(sess_dig),
-                pg::PgParam::uuid(pid),
-                pg::PgParam::i64(gen),
-                pg::PgParam::timestamptz_ms(expires_ms),
-                pg::PgParam::i64(sign_in_id),
-            };
-            db.execute(
-                "INSERT INTO public.admin_session (digest, principal_id, generation, expires_at, sign_in_id) "
+            db.execute_args("INSERT INTO public.admin_session (digest, principal_id, generation, expires_at, sign_in_id) "
                 "VALUES ($1, $2, $3, $4, $5) "
                 "ON CONFLICT (principal_id) DO UPDATE SET digest = EXCLUDED.digest, "
                 "generation = EXCLUDED.generation, expires_at = EXCLUDED.expires_at, sign_in_id = EXCLUDED.sign_in_id",
-                sp);
+                sess_dig, pid, gen, pg::PgTimestamptz{expires_ms}, sign_in_id);
 
-            std::array<pg::PgParam, 1> aud_p = {pg::PgParam::uuid(pid)};
-            db.execute(
-                "INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
+            db.execute_args("INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
                 "VALUES ($1, 'bootstrap-passkey', pg_catalog.clock_timestamp(), 'admin-bootstrap')",
-                aud_p);
+                pid);
         });
 
         auto resp = http::Response::aeds_empty_success();
@@ -1080,26 +847,19 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         if (!runtime.capabilities.admin_enabled || !runtime.capabilities.admin_rp_id) {
             throw BusinessError(Rejection::NotFound, "Administrator identity is not enabled.");
         }
-        auto [state_tok, state_dig] = generate_token_43();
-        auto [cer_tok, cer_dig] = generate_token_43();
+        auto [state_tok, state_dig] = crypto::generate_token_43();
+        auto [cer_tok, cer_dig] = crypto::generate_token_43();
         auto challenge = crypto::random_bytes(32);
 
-        json::Object opts;
-        opts.emplace_back("challenge", base64url_encode(challenge));
-        opts.emplace_back("rpId", *runtime.capabilities.admin_rp_id);
-        std::string opts_str = json::stringify(json::Value(std::move(opts)));
+        std::string opts_str = json::stringify(json::obj(
+            "challenge", base64url_encode(challenge),
+            "rpId", *runtime.capabilities.admin_rp_id));
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> p = {
-                pg::PgParam::bytea(state_dig),
-                pg::PgParam::bytea(cer_dig),
-                pg::PgParam::text(opts_str),
-            };
-            db.execute(
-                "INSERT INTO public.admin_challenge (digest, binding_digest, kind, options, expires_at) "
+            db.execute_args("INSERT INTO public.admin_challenge (digest, binding_digest, kind, options, expires_at) "
                 "VALUES ($1, $2, 1, $3, pg_catalog.clock_timestamp() + interval '2 minutes')",
-                p);
+                state_dig, cer_dig, opts_str);
         });
 
         auto frame = contracts::encode_passkey_login_begin_frame(
@@ -1124,28 +884,26 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         const bool sec = req.is_https || (runtime.capabilities.admin_scheme == "https");
         auto cer_name = sec ? "__Host-FsusAdminAssertion" : "fsus-v2-admin-assertion";
         auto cer_tok = req.cookie(cer_name);
-        auto cer_dig = cer_tok ? hash_token_43(*cer_tok) : std::nullopt;
+        auto cer_dig = cer_tok ? crypto::hash_session_token(*cer_tok) : std::nullopt;
         if (!cer_dig) {
             throw BusinessError(Rejection::Unauthorized, "Administrator login browser binding is required.");
         }
         auto input = contracts::decode_passkey_login_complete_frame(
             req.require_aeds_body(wire::limits::MaxPasskeyFrameBytes), true);
-        auto state_dig = hash_token_43(input.state_token);
+        auto state_dig = crypto::hash_session_token(input.state_token);
         if (!state_dig) throw BusinessError(Rejection::Unauthorized, "Invalid state token.");
         std::string expected_origin = runtime.capabilities.admin_origin
             .value_or(runtime.capabilities.passkey_origin.value_or(""));
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto [sess_tok, sess_dig] = generate_token_43();
+        auto [sess_tok, sess_dig] = crypto::generate_token_43();
         const std::int64_t expires_ms = unix_ms_now() + 12LL * 3600 * 1000;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> cp = {pg::PgParam::bytea(*state_dig), pg::PgParam::bytea(*cer_dig)};
-            auto crows = db.query(
-                "DELETE FROM public.admin_challenge "
+            auto crows = db.query_args("DELETE FROM public.admin_challenge "
                 "WHERE digest = $1 AND binding_digest = $2 AND kind = 1 AND expires_at > pg_catalog.clock_timestamp() "
                 "RETURNING options",
-                cp);
+                *state_dig, *cer_dig);
             if (crows.empty()) {
                 throw BusinessError(Rejection::Unauthorized, "Administrator login challenge expired or invalid.");
             }
@@ -1154,13 +912,11 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto expected_challenge = chall_b64 ? base64url_decode(chall_b64->as_str()) : std::nullopt;
             if (!expected_challenge) throw BusinessError(Rejection::Unauthorized, "Corrupt challenge.");
 
-            std::array<pg::PgParam, 1> kp = {pg::PgParam::bytea(input.raw_id)};
-            auto krows = db.query(
-                "SELECT apc.principal_id, apc.public_key, apc.sign_count, ap.user_handle, ap.enabled, ap.generation "
+            auto krows = db.query_args("SELECT apc.principal_id, apc.public_key, apc.sign_count, ap.user_handle, ap.enabled, ap.generation "
                 "FROM public.admin_passkey_credential apc "
                 "JOIN public.admin_principal ap ON ap.id = apc.principal_id "
                 "WHERE apc.credential_id = $1",
-                kp);
+                input.raw_id);
             if (krows.empty() || !krows[0][4].as_bool()) {
                 throw BusinessError(Rejection::Unauthorized, "Administrator credential not recognized.");
             }
@@ -1188,35 +944,19 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 throw BusinessError(Rejection::Unauthorized, "Administrator passkey assertion failed.");
             }
 
-            std::array<pg::PgParam, 3> upd = {
-                pg::PgParam::i64(verified->sign_count),
-                pg::PgParam::boolean(verified->backup_state),
-                pg::PgParam::bytea(input.raw_id),
-            };
-            db.execute(
-                "UPDATE public.admin_passkey_credential SET sign_count = $1, backed_up = $2 WHERE credential_id = $3",
-                upd);
+            db.execute_args("UPDATE public.admin_passkey_credential SET sign_count = $1, backed_up = $2 WHERE credential_id = $3",
+                static_cast<std::int64_t>(verified->sign_count), verified->backup_state, input.raw_id);
 
-            std::array<pg::PgParam, 2> sip = {pg::PgParam::uuid(pid), pg::PgParam::timestamptz_ms(expires_ms)};
-            auto si_cell = db.scalar(
-                "INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at) "
+            auto si_cell = db.scalar_args("INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at) "
                 "VALUES ($1, pg_catalog.clock_timestamp(), $2) RETURNING id",
-                sip);
+                pid, pg::PgTimestamptz{expires_ms});
             std::int64_t sign_in_id = si_cell ? si_cell->as_i64() : 1;
 
-            std::array<pg::PgParam, 5> sp = {
-                pg::PgParam::bytea(sess_dig),
-                pg::PgParam::uuid(pid),
-                pg::PgParam::i64(gen),
-                pg::PgParam::timestamptz_ms(expires_ms),
-                pg::PgParam::i64(sign_in_id),
-            };
-            db.execute(
-                "INSERT INTO public.admin_session (digest, principal_id, generation, expires_at, sign_in_id) "
+            db.execute_args("INSERT INTO public.admin_session (digest, principal_id, generation, expires_at, sign_in_id) "
                 "VALUES ($1, $2, $3, $4, $5) "
                 "ON CONFLICT (principal_id) DO UPDATE SET digest = EXCLUDED.digest, "
                 "generation = EXCLUDED.generation, expires_at = EXCLUDED.expires_at, sign_in_id = EXCLUDED.sign_in_id",
-                sp);
+                sess_dig, pid, gen, pg::PgTimestamptz{expires_ms}, sign_in_id);
         });
 
         auto resp = http::Response::aeds_empty_success();
@@ -1232,9 +972,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         return resp;
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Get, wire::routes::AdminSession, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSession, [&runtime](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
         wire::AdminSessionSnapshot snap{admin.handle_or_name, admin.generation, admin.expires_at_ms};
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(snap));
         resp.set_no_store();
@@ -1244,25 +982,19 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         if (runtime.capabilities.appearance_activation) resp.set_header(wire::headers::AdminAppearanceEnabled, "1");
         if (runtime.lease.root_comment_pow_installed()) resp.set_header(wire::headers::AdminRootCommentPowPolicy, "1");
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Post, wire::routes::AdminSignOut, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         try {
             auto admin = runtime.require_admin(conn.get(), req, false);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(admin.token_sha256)};
-                auto rows = db.query(
-                    "DELETE FROM public.admin_session WHERE digest = $1 RETURNING principal_id, sign_in_id", p);
+                auto rows = db.query_args("DELETE FROM public.admin_session WHERE digest = $1 RETURNING principal_id, sign_in_id",
+                    admin.token_sha256);
                 if (!rows.empty() && !rows[0][1].is_null) {
-                    std::array<pg::PgParam, 2> sp = {
-                        pg::PgParam::uuid(rows[0][0].as_uuid()),
-                        pg::PgParam::i64(rows[0][1].as_i64()),
-                    };
-                    db.execute(
-                        "UPDATE public.admin_sign_in SET ended_at = LEAST(expires_at, pg_catalog.clock_timestamp()) "
+                    db.execute_args("UPDATE public.admin_sign_in SET ended_at = LEAST(expires_at, pg_catalog.clock_timestamp()) "
                         "WHERE principal_id = $1 AND id = $2 AND ended_at IS NULL",
-                        sp);
+                        rows[0][0].as_uuid(), rows[0][1].as_i64());
                 }
             });
             if (runtime.session_cache) {
@@ -1276,11 +1008,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     }, {RatePolicy::Command, true});
 
     // 5. Admin Operations, Risk Readiness, Cluster Status & Sign-In History
-    router.add(Method::Get, wire::routes::AdminOperationsStatus, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminOperationsStatus, [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request&) {
         auto snap = runtime.publications.current();
-        auto outbox_rows = conn.get().query(
+        auto outbox_rows = db.query(
             "SELECT COUNT(*), MIN(created_at) FROM public.blog_outbox WHERE processed_at IS NULL");
         wire::AdminOperationsStatus st;
         st.snapshot_ready = (snap != nullptr);
@@ -1288,15 +1018,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         st.pending_publication_events = outbox_rows.empty() ? 0 : outbox_rows[0][0].as_i64();
         st.oldest_pending_at = (!outbox_rows.empty() && !outbox_rows[0][1].is_null)
             ? outbox_rows[0][1].as_unix_ms() : 0;
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(st));
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
-    }, {RatePolicy::Query, true});
+        return aeds_no_store(st, admin.permission_session);
+    });
 
-    router.add(Method::Get, wire::routes::AdminRiskReadiness, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminRiskReadiness, [&runtime](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
         wire::AdminRiskReadiness rr{
             runtime.capabilities.public_comment_submissions ? 1 : 0,
             runtime.capabilities.signed_in_comment_replies ? 1 : 0,
@@ -1312,11 +1037,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             resp.set_header(wire::headers::AdminRootCommentPowPolicy, "1");
         }
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
-    router.add(Method::Get, wire::routes::AdminClusterStatus, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
-        auto admin = runtime.require_admin(conn.get(), req, false);
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminClusterStatus, [&runtime](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
         wire::AdminClusterStatus cs;
         cs.mode = 1;
         cs.node_id = runtime.capabilities.node_id;
@@ -1326,22 +1049,15 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         cs.observed_at = unix_ms_now();
         cs.lease_age_ms = std::max(0, runtime.lease.observe_age_ms());
         cs.snapshot_ready = (runtime.publications.current() != nullptr);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(cs));
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
-    }, {RatePolicy::Query, true});
+        return aeds_no_store(cs, admin.permission_session);
+    });
 
-    router.add(Method::Get, wire::routes::AdminSignInHistory, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
-        auto rows = conn.get().query(
-            "SELECT si.id, si.started_at, si.expires_at, si.ended_at, s.sign_in_id "
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSignInHistory, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request&) {
+        auto rows = db.query_args("SELECT si.id, si.started_at, si.expires_at, si.ended_at, s.sign_in_id "
             "FROM public.admin_sign_in si "
             "LEFT JOIN public.admin_session s ON s.principal_id = si.principal_id AND s.sign_in_id = si.id "
             "WHERE si.principal_id = $1 ORDER BY si.id DESC LIMIT 50",
-            p);
+            admin.uuid);
         const std::int64_t now_ms = unix_ms_now();
         wire::AdminSignInHistorySnapshot hist;
         hist.generation = admin.generation;
@@ -1359,17 +1075,12 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             }
             hist.sign_ins.push_back(item);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(hist));
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
-    }, {RatePolicy::Query, true});
+        return aeds_no_store(hist, admin.permission_session);
+    });
 
     // 6. Admin Site Config & Site Page Editor
-    router.add(Method::Get, wire::routes::AdminSiteConfig, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query(
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSiteConfig, [&runtime](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query(
             "SELECT revision, COALESCE(seo_json, ''), COALESCE(compliance_json, '') "
             "FROM public.site_config_override WHERE singleton");
         auto snap = runtime.publications.current();
@@ -1415,16 +1126,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         st.operator_name = comp.operator_name;
         st.contact_email = comp.contact_email;
 
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(st));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Query, true});
+        return aeds_no_store(st);
+    });
 
-    router.add(Method::Post, wire::routes::AdminSiteConfigPow, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_pow_challenge(runtime, req, std::format("admin-site-config:{}", admin.uuid.to_string()));
-    }, {RatePolicy::Command, true});
+    add_admin_pow_route(router, runtime, wire::routes::AdminSiteConfigPow, "admin-site-config");
 
     router.add(Method::Post, wire::routes::AdminSiteConfigSave, [&runtime](const http::Request& req) {
         auto cmd = wire::Aeds::decode_record<wire::AdminSiteConfigCommand>(
@@ -1434,43 +1139,41 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
 
-        json::Object sj;
-        sj.emplace_back("title", cmd.title);
-        sj.emplace_back("description", cmd.description);
-        sj.emplace_back("author", cmd.author);
-        sj.emplace_back("ogImage", cmd.og_image);
-        sj.emplace_back("faviconSvgUrl", cmd.favicon_svg_url);
-        sj.emplace_back("faviconIcoUrl", cmd.favicon_ico_url);
-        sj.emplace_back("faviconPngUrl", cmd.favicon_png_url);
-        sj.emplace_back("appleTouchIconUrl", cmd.apple_touch_icon_url);
-        sj.emplace_back("manifestName", cmd.manifest_name);
-        sj.emplace_back("manifestShortName", cmd.manifest_short_name);
-        sj.emplace_back("pwaIcon192Url", cmd.pwa_icon192_url);
-        sj.emplace_back("pwaIcon512Url", cmd.pwa_icon512_url);
-        sj.emplace_back("pwaMaskableIconUrl", cmd.pwa_maskable_icon_url);
-        sj.emplace_back("themeColor", cmd.theme_color);
-        sj.emplace_back("backgroundColor", cmd.background_color);
-        sj.emplace_back("siteLogoUrl", cmd.site_logo_url);
-        sj.emplace_back("siteLogoDarkUrl", cmd.site_logo_dark_url);
-        sj.emplace_back("siteWordmarkUrl", cmd.site_wordmark_url);
-        std::string next_seo_str = json::stringify(json::Value(std::move(sj)));
+        std::string next_seo_str = json::stringify(json::obj(
+            "title", cmd.title,
+            "description", cmd.description,
+            "author", cmd.author,
+            "ogImage", cmd.og_image,
+            "faviconSvgUrl", cmd.favicon_svg_url,
+            "faviconIcoUrl", cmd.favicon_ico_url,
+            "faviconPngUrl", cmd.favicon_png_url,
+            "appleTouchIconUrl", cmd.apple_touch_icon_url,
+            "manifestName", cmd.manifest_name,
+            "manifestShortName", cmd.manifest_short_name,
+            "pwaIcon192Url", cmd.pwa_icon192_url,
+            "pwaIcon512Url", cmd.pwa_icon512_url,
+            "pwaMaskableIconUrl", cmd.pwa_maskable_icon_url,
+            "themeColor", cmd.theme_color,
+            "backgroundColor", cmd.background_color,
+            "siteLogoUrl", cmd.site_logo_url,
+            "siteLogoDarkUrl", cmd.site_logo_dark_url,
+            "siteWordmarkUrl", cmd.site_wordmark_url));
 
-        json::Object cj;
-        cj.emplace_back("enabled", cmd.compliance_enabled);
-        cj.emplace_back("regionMode", cmd.region_mode);
-        cj.emplace_back("copyrightStartYear", static_cast<std::int64_t>(cmd.copyright_start_year));
-        cj.emplace_back("copyrightOwner", cmd.copyright_owner);
-        cj.emplace_back("copyrightText", cmd.copyright_text);
-        cj.emplace_back("contentLicenseName", cmd.content_license_name);
-        cj.emplace_back("contentLicenseUrl", cmd.content_license_url);
-        cj.emplace_back("icpRecordNumber", cmd.icp_record_number);
-        cj.emplace_back("icpRecordUrl", cmd.icp_record_url);
-        cj.emplace_back("policeRecordNumber", cmd.police_record_number);
-        cj.emplace_back("policeRecordUrl", cmd.police_record_url);
-        cj.emplace_back("policeBadgeIconUrl", cmd.police_badge_icon_url);
-        cj.emplace_back("operatorName", cmd.operator_name);
-        cj.emplace_back("contactEmail", cmd.contact_email);
-        std::string next_comp_str = json::stringify(json::Value(std::move(cj)));
+        std::string next_comp_str = json::stringify(json::obj(
+            "enabled", cmd.compliance_enabled,
+            "regionMode", cmd.region_mode,
+            "copyrightStartYear", static_cast<std::int64_t>(cmd.copyright_start_year),
+            "copyrightOwner", cmd.copyright_owner,
+            "copyrightText", cmd.copyright_text,
+            "contentLicenseName", cmd.content_license_name,
+            "contentLicenseUrl", cmd.content_license_url,
+            "icpRecordNumber", cmd.icp_record_number,
+            "icpRecordUrl", cmd.icp_record_url,
+            "policeRecordNumber", cmd.police_record_number,
+            "policeRecordUrl", cmd.police_record_url,
+            "policeBadgeIconUrl", cmd.police_badge_icon_url,
+            "operatorName", cmd.operator_name,
+            "contactEmail", cmd.contact_email));
 
         std::int64_t next_rev = 0;
         std::string next_dig;
@@ -1481,7 +1184,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                     req.header(wire::headers::MfaProof), cmd_digest)) {
                 throw BusinessError(428, "MFA_PROOF_REQUIRED", "admin_step_up_required");
             }
-            verify_and_consume_pow(runtime, db, req, std::format("admin-site-config:{}", admin.uuid.to_string()));
+            runtime.verify_and_consume_scoped_pow( db, req, std::format("admin-site-config:{}", admin.uuid.to_string()));
             auto rows = db.query(
                 "SELECT revision, COALESCE(seo_json, ''), COALESCE(compliance_json, '') "
                 "FROM public.site_config_override WHERE singleton FOR UPDATE");
@@ -1494,42 +1197,25 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             next_rev = cur_rev + 1;
             next_dig = compute_site_config_digest(next_rev, next_seo_str, next_comp_str);
 
-            std::array<pg::PgParam, 3> up = {
-                pg::PgParam::i64(next_rev),
-                pg::PgParam::text(next_seo_str),
-                pg::PgParam::text(next_comp_str),
-            };
-            db.execute(
-                "UPDATE public.site_config_override SET revision = $1, seo_json = $2, compliance_json = $3 WHERE singleton",
-                up);
+            db.execute_args("UPDATE public.site_config_override SET revision = $1, seo_json = $2, compliance_json = $3 WHERE singleton",
+                next_rev, next_seo_str, next_comp_str);
 
             auto prev_b = from_hex(cur_dig, true);
             auto next_b = from_hex(next_dig, true);
-            std::array<pg::PgParam, 4> ap = {
-                pg::PgParam::i64(next_rev),
-                pg::PgParam::uuid(admin.uuid),
-                pg::PgParam::bytea(*prev_b),
-                pg::PgParam::bytea(*next_b),
-            };
-            db.execute(
-                "INSERT INTO public.site_config_audit (revision, principal_id, previous_digest, next_digest, happened_at) "
+            db.execute_args("INSERT INTO public.site_config_audit (revision, principal_id, previous_digest, next_digest, happened_at) "
                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                ap);
+                next_rev, admin.uuid, *prev_b, *next_b);
         });
 
         {
             auto release_conn = std::move(conn);
         }
         (void)runtime.publications.refresh_coalesced(runtime.pool);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        return resp;
+        return aeds_empty_no_store();
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Get, wire::routes::AdminSitePages, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT slug, revision FROM public.site_page_content");
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSitePages, [&runtime](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query("SELECT slug, revision FROM public.site_page_content");
         std::int32_t mask = 0;
         for (const auto& r : rows.rows) {
             if (r[1].as_i64() <= 0) continue;
@@ -1546,24 +1232,21 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             resp.set_header(wire::headers::AdminSitePageEditor, "1");
         }
         return resp;
-    }, {RatePolicy::Query, true});
+    });
 
     router.add(Method::Get, wire::routes::AdminSitePageRevision, [&runtime](const http::Request& req) {
         auto slug = req.route_param("slug").value_or("");
         auto conn = runtime.pool.acquire();
         (void)runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::text(slug)};
-        auto rows = conn.get().query(
-            "SELECT revision, COALESCE(markdown, '') FROM public.site_page_content WHERE slug = $1", p);
+        auto rows = conn.get().query_args("SELECT revision, COALESCE(markdown, '') FROM public.site_page_content WHERE slug = $1",
+            slug);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Site page slug is unknown.");
         wire::AdminSitePageRevision rev;
         rev.slug = std::string(slug);
         rev.revision = rows[0][0].as_i64();
         rev.markdown = rows[0][1].as_str();
         rev.digest = to_lower_hex(crypto::Sha256::hash(rev.markdown));
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(rev));
-        resp.set_no_store();
-        return resp;
+        return aeds_no_store(rev);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, wire::routes::AdminSitePagePublish, [&runtime](const http::Request& req) {
@@ -1581,10 +1264,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                                                      req.header(wire::headers::MfaProof), cmd_dig)) {
                 throw BusinessError(428, "MFA_PROOF_REQUIRED", "admin_step_up_required");
             }
-            verify_and_consume_pow(runtime, db, req, std::format("admin-site-page:{}", admin.uuid.to_string()));
-            std::array<pg::PgParam, 1> sp = {pg::PgParam::text(cmd.slug)};
-            auto rows = db.query(
-                "SELECT revision, COALESCE(markdown, '') FROM public.site_page_content WHERE slug = $1 FOR UPDATE", sp);
+            runtime.verify_and_consume_scoped_pow( db, req, std::format("admin-site-page:{}", admin.uuid.to_string()));
+            auto rows = db.query_args("SELECT revision, COALESCE(markdown, '') FROM public.site_page_content WHERE slug = $1 FOR UPDATE",
+                cmd.slug);
             if (rows.empty()) throw BusinessError(Rejection::NotFound, "Site page slug is unknown.");
             std::int64_t cur_rev = rows[0][0].as_i64();
             auto prev_dig_arr = crypto::Sha256::hash(rows[0][1].as_str());
@@ -1592,33 +1274,19 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 throw BusinessError(Rejection::Conflict, "Site page changed concurrently.");
             }
             next_rev = cur_rev + 1;
-            std::array<pg::PgParam, 3> up = {
-                pg::PgParam::i64(next_rev),
-                pg::PgParam::text(cmd.markdown),
-                pg::PgParam::text(cmd.slug),
-            };
-            db.execute("UPDATE public.site_page_content SET revision = $1, markdown = $2 WHERE slug = $3", up);
+            db.execute_args("UPDATE public.site_page_content SET revision = $1, markdown = $2 WHERE slug = $3",
+                next_rev, cmd.markdown, cmd.slug);
 
-            std::array<pg::PgParam, 5> ap = {
-                pg::PgParam::text(cmd.slug),
-                pg::PgParam::i64(next_rev),
-                pg::PgParam::uuid(admin.uuid),
-                pg::PgParam::bytea(prev_dig_arr),
-                pg::PgParam::bytea(next_dig_arr),
-            };
-            db.execute(
-                "INSERT INTO public.site_page_publish_audit (slug, revision, principal_id, previous_digest, next_digest, happened_at) "
+            db.execute_args("INSERT INTO public.site_page_publish_audit (slug, revision, principal_id, previous_digest, next_digest, happened_at) "
                 "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
-                ap);
+                cmd.slug, next_rev, admin.uuid, prev_dig_arr, next_dig_arr);
         });
 
         {
             auto release_conn = std::move(conn);
         }
         (void)runtime.publications.refresh_coalesced(runtime.pool);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        return resp;
+        return aeds_empty_no_store();
     }, {RatePolicy::Command, true});
 
     // 7. Admin Taxonomy Create / Edit / List
@@ -1644,12 +1312,8 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             if (req.header(wire::headers::PowProof).has_value()) {
                 runtime.verify_and_consume_scoped_pow(db, req, std::format("admin-category-create:{}", admin.uuid.to_string()));
             }
-            std::array<pg::PgParam, 2> ip = {
-                pg::PgParam::text(name),
-                desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc),
-            };
-            auto c = db.scalar(
-                "INSERT INTO public.category (name, description) VALUES ($1, $2) RETURNING id", ip);
+            auto c = db.scalar_args("INSERT INTO public.category (name, description) VALUES ($1, $2) RETURNING id",
+                name, desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc));
             cat_id = c ? c->as_i32() : 1;
             auto rev_c = db.scalar(
                 "UPDATE public.taxonomy_epoch SET revision = revision + 1 WHERE singleton RETURNING revision");
@@ -1695,11 +1359,8 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             if (req.header(wire::headers::PowProof).has_value()) {
                 runtime.verify_and_consume_scoped_pow(db, req, std::format("admin-tag-create:{}", admin.uuid.to_string()));
             }
-            std::array<pg::PgParam, 2> ip = {
-                pg::PgParam::text(name),
-                desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc),
-            };
-            auto c = db.scalar("INSERT INTO public.tag (name, description) VALUES ($1, $2) RETURNING id", ip);
+            auto c = db.scalar_args("INSERT INTO public.tag (name, description) VALUES ($1, $2) RETURNING id",
+                name, desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc));
             tag_id = c ? c->as_i32() : 1;
             auto rev_c = db.scalar(
                 "UPDATE public.taxonomy_epoch SET revision = revision + 1 WHERE singleton RETURNING revision");

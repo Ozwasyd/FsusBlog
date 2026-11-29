@@ -377,62 +377,66 @@ std::vector<std::uint8_t> encode_related_reading_frame(
     return frame;
 }
 
+namespace {
+template <wire::FrameType Frame, typename GetId, typename GetCount, typename GetName>
+std::vector<std::uint8_t> encode_taxonomy_list_frame(
+    std::size_t n, GetId&& get_id, GetCount&& get_count, GetName&& get_name,
+    std::string_view bad_item_msg, std::string_view bad_name_msg) {
+    using namespace wire;
+    std::size_t blob_len = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        std::string_view name = get_name(i);
+        check_proto(get_id(i) > 0 && !name.empty() && get_count(i) >= 0, bad_item_msg);
+        check_utf8_no_nul(name, limits::TaxonomyNameBytes, bad_name_msg);
+        blob_len += name.size();
+    }
+    const std::size_t records_at = layouts::TaxonomyHeaderBytes + blob_len;
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + records_at + n * layouts::TaxonomyListRecordSize, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay + 0, static_cast<std::int32_t>(n));
+    write_i32_le(pay + 4, static_cast<std::int32_t>(blob_len));
+    std::uint8_t* blob_base = pay + layouts::TaxonomyHeaderBytes;
+    std::int32_t offset = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        std::uint8_t* rec = pay + records_at + i * layouts::TaxonomyListRecordSize;
+        write_i32_le(rec + 0, get_id(i));
+        write_i32_le(rec + 4, get_count(i));
+        write_slice(rec + 8, blob_base, get_name(i), offset);
+    }
+    Aeds::seal_in_place(frame, Frame);
+    return frame;
+}
+
+inline void put_fixed_pod_field(
+    std::vector<std::uint8_t>& payload, std::string_view text,
+    std::uint32_t start, std::uint32_t end, std::string_view err_msg) {
+    check_utf8_no_nul(text, end - start, err_msg);
+    if (!text.empty()) std::memcpy(payload.data() + start, text.data(), text.size());
+}
+} // namespace
+
 std::vector<std::uint8_t> encode_category_list_frame(
     std::int64_t /*generation*/,
     std::span<const CategoryItem> categories) {
-    using namespace wire;
-    std::size_t blob_len = 0;
-    for (const auto& c : categories) {
-        check_proto(c.id > 0 && !c.name.empty() && c.article_count >= 0, "Invalid category item");
-        check_utf8_no_nul(c.name, limits::TaxonomyNameBytes, "Category name exceeds limit");
-        blob_len += c.name.size();
-    }
-    const std::size_t records_at = layouts::TaxonomyHeaderBytes + blob_len;
-    std::vector<std::uint8_t> frame(Aeds::HeaderSize + records_at + categories.size() * layouts::TaxonomyListRecordSize, 0);
-    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
-    write_i32_le(pay + 0, static_cast<std::int32_t>(categories.size()));
-    write_i32_le(pay + 4, static_cast<std::int32_t>(blob_len));
-
-    std::uint8_t* blob_base = pay + layouts::TaxonomyHeaderBytes;
-    std::int32_t offset = 0;
-    for (std::size_t i = 0; i < categories.size(); ++i) {
-        std::uint8_t* rec = pay + records_at + i * layouts::TaxonomyListRecordSize;
-        write_i32_le(rec + 0, categories[i].id);
-        write_i32_le(rec + 4, categories[i].article_count);
-        write_slice(rec + 8, blob_base, categories[i].name, offset);
-    }
-    Aeds::seal_in_place(frame, FrameType::CategoryList);
-    return frame;
+    return encode_taxonomy_list_frame<wire::FrameType::CategoryList>(
+        categories.size(),
+        [&](std::size_t i) { return categories[i].id; },
+        [&](std::size_t i) { return categories[i].article_count; },
+        [&](std::size_t i) -> std::string_view { return categories[i].name; },
+        "Invalid category item", "Category name exceeds limit");
 }
 
 std::vector<std::uint8_t> encode_tag_list_frame(
     std::int64_t /*generation*/,
     std::span<const TagItem> tags,
     std::span<const std::int32_t> counts) {
-    using namespace wire;
     check_proto(tags.size() == counts.size(), "Tag list and counts length mismatch");
-    std::size_t blob_len = 0;
-    for (std::size_t i = 0; i < tags.size(); ++i) {
-        check_proto(tags[i].id > 0 && !tags[i].name.empty() && counts[i] >= 0, "Invalid tag item");
-        check_utf8_no_nul(tags[i].name, limits::TaxonomyNameBytes, "Tag name exceeds limit");
-        blob_len += tags[i].name.size();
-    }
-    const std::size_t records_at = layouts::TaxonomyHeaderBytes + blob_len;
-    std::vector<std::uint8_t> frame(Aeds::HeaderSize + records_at + tags.size() * layouts::TaxonomyListRecordSize, 0);
-    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
-    write_i32_le(pay + 0, static_cast<std::int32_t>(tags.size()));
-    write_i32_le(pay + 4, static_cast<std::int32_t>(blob_len));
-
-    std::uint8_t* blob_base = pay + layouts::TaxonomyHeaderBytes;
-    std::int32_t offset = 0;
-    for (std::size_t i = 0; i < tags.size(); ++i) {
-        std::uint8_t* rec = pay + records_at + i * layouts::TaxonomyListRecordSize;
-        write_i32_le(rec + 0, tags[i].id);
-        write_i32_le(rec + 4, counts[i]);
-        write_slice(rec + 8, blob_base, tags[i].name, offset);
-    }
-    Aeds::seal_in_place(frame, FrameType::TagList);
-    return frame;
+    return encode_taxonomy_list_frame<wire::FrameType::TagList>(
+        tags.size(),
+        [&](std::size_t i) { return tags[i].id; },
+        [&](std::size_t i) { return counts[i]; },
+        [&](std::size_t i) -> std::string_view { return tags[i].name; },
+        "Invalid tag item", "Tag name exceeds limit");
 }
 
 std::vector<std::uint8_t> encode_taxonomy_exact_metadata_frame(
@@ -471,35 +475,32 @@ std::vector<std::uint8_t> encode_seo_config_frame(const PublicSeoSettings& seo) 
         std::memcpy(payload.data() + layouts::SeoConfigBlobOffset, seo.description.data(), seo.description.size());
     }
 
-    auto put_fixed = [&](std::string_view text, std::uint32_t start, std::uint32_t end) {
-        std::size_t width = end - start;
-        check_utf8_no_nul(text, width, "SEO config field exceeds fixed width");
-        if (!text.empty()) std::memcpy(payload.data() + start, text.data(), text.size());
-    };
-
-    put_fixed(seo.title, layouts::SeoConfigTitleOffset, layouts::SeoConfigDescriptionOffset);
-    put_fixed(seo.keywords, layouts::SeoConfigKeywordsOffset, layouts::SeoConfigAuthorOffset);
-    put_fixed(seo.author, layouts::SeoConfigAuthorOffset, layouts::SeoConfigOgImageOffset);
-    put_fixed(seo.og_image, layouts::SeoConfigOgImageOffset, layouts::SeoConfigBaseUrlOffset);
-    put_fixed(seo.base_url, layouts::SeoConfigBaseUrlOffset, layouts::SeoConfigFaviconSvgUrlOffset);
-    put_fixed(seo.favicon_svg_url, layouts::SeoConfigFaviconSvgUrlOffset, layouts::SeoConfigFaviconIcoUrlOffset);
-    put_fixed(seo.favicon_ico_url, layouts::SeoConfigFaviconIcoUrlOffset, layouts::SeoConfigFaviconPngUrlOffset);
-    put_fixed(seo.favicon_png_url, layouts::SeoConfigFaviconPngUrlOffset, layouts::SeoConfigAppleTouchIconUrlOffset);
-    put_fixed(seo.apple_touch_icon_url, layouts::SeoConfigAppleTouchIconUrlOffset, layouts::SeoConfigManifestNameOffset);
-    put_fixed(seo.manifest_name, layouts::SeoConfigManifestNameOffset, layouts::SeoConfigManifestShortNameOffset);
-    put_fixed(seo.manifest_short_name, layouts::SeoConfigManifestShortNameOffset, layouts::SeoConfigPwaIcon192UrlOffset);
-    put_fixed(seo.pwa_icon_192_url, layouts::SeoConfigPwaIcon192UrlOffset, layouts::SeoConfigPwaIcon512UrlOffset);
-    put_fixed(seo.pwa_icon_512_url, layouts::SeoConfigPwaIcon512UrlOffset, layouts::SeoConfigPwaMaskableIconUrlOffset);
-    put_fixed(seo.pwa_maskable_icon_url, layouts::SeoConfigPwaMaskableIconUrlOffset, layouts::SeoConfigThemeColorOffset);
-    put_fixed(seo.theme_color, layouts::SeoConfigThemeColorOffset, layouts::SeoConfigBackgroundColorOffset);
-    put_fixed(seo.background_color, layouts::SeoConfigBackgroundColorOffset, layouts::SeoConfigSiteLogoUrlOffset);
-    put_fixed(seo.site_logo_url, layouts::SeoConfigSiteLogoUrlOffset, layouts::SeoConfigSiteLogoDarkUrlOffset);
-    put_fixed(seo.site_logo_dark_url, layouts::SeoConfigSiteLogoDarkUrlOffset, layouts::SeoConfigSiteWordmarkUrlOffset);
-    put_fixed(seo.site_wordmark_url, layouts::SeoConfigSiteWordmarkUrlOffset, layouts::SeoConfigAdminLogoUrlOffset);
-    put_fixed(seo.admin_logo_url, layouts::SeoConfigAdminLogoUrlOffset, layouts::SeoConfigAdminCollapsedIconUrlOffset);
-    put_fixed(seo.admin_collapsed_icon_url, layouts::SeoConfigAdminCollapsedIconUrlOffset, layouts::SeoConfigLoginLogoUrlOffset);
-    put_fixed(seo.login_logo_url, layouts::SeoConfigLoginLogoUrlOffset, layouts::SeoConfigLoginIconUrlOffset);
-    put_fixed(seo.login_icon_url, layouts::SeoConfigLoginIconUrlOffset, layouts::SeoConfigPodBytes);
+    for (auto [text, start, end] : std::array<std::tuple<std::string_view, std::uint32_t, std::uint32_t>, 23>{{
+        {seo.title, layouts::SeoConfigTitleOffset, layouts::SeoConfigDescriptionOffset},
+        {seo.keywords, layouts::SeoConfigKeywordsOffset, layouts::SeoConfigAuthorOffset},
+        {seo.author, layouts::SeoConfigAuthorOffset, layouts::SeoConfigOgImageOffset},
+        {seo.og_image, layouts::SeoConfigOgImageOffset, layouts::SeoConfigBaseUrlOffset},
+        {seo.base_url, layouts::SeoConfigBaseUrlOffset, layouts::SeoConfigFaviconSvgUrlOffset},
+        {seo.favicon_svg_url, layouts::SeoConfigFaviconSvgUrlOffset, layouts::SeoConfigFaviconIcoUrlOffset},
+        {seo.favicon_ico_url, layouts::SeoConfigFaviconIcoUrlOffset, layouts::SeoConfigFaviconPngUrlOffset},
+        {seo.favicon_png_url, layouts::SeoConfigFaviconPngUrlOffset, layouts::SeoConfigAppleTouchIconUrlOffset},
+        {seo.apple_touch_icon_url, layouts::SeoConfigAppleTouchIconUrlOffset, layouts::SeoConfigManifestNameOffset},
+        {seo.manifest_name, layouts::SeoConfigManifestNameOffset, layouts::SeoConfigManifestShortNameOffset},
+        {seo.manifest_short_name, layouts::SeoConfigManifestShortNameOffset, layouts::SeoConfigPwaIcon192UrlOffset},
+        {seo.pwa_icon_192_url, layouts::SeoConfigPwaIcon192UrlOffset, layouts::SeoConfigPwaIcon512UrlOffset},
+        {seo.pwa_icon_512_url, layouts::SeoConfigPwaIcon512UrlOffset, layouts::SeoConfigPwaMaskableIconUrlOffset},
+        {seo.pwa_maskable_icon_url, layouts::SeoConfigPwaMaskableIconUrlOffset, layouts::SeoConfigThemeColorOffset},
+        {seo.theme_color, layouts::SeoConfigThemeColorOffset, layouts::SeoConfigBackgroundColorOffset},
+        {seo.background_color, layouts::SeoConfigBackgroundColorOffset, layouts::SeoConfigSiteLogoUrlOffset},
+        {seo.site_logo_url, layouts::SeoConfigSiteLogoUrlOffset, layouts::SeoConfigSiteLogoDarkUrlOffset},
+        {seo.site_logo_dark_url, layouts::SeoConfigSiteLogoDarkUrlOffset, layouts::SeoConfigSiteWordmarkUrlOffset},
+        {seo.site_wordmark_url, layouts::SeoConfigSiteWordmarkUrlOffset, layouts::SeoConfigAdminLogoUrlOffset},
+        {seo.admin_logo_url, layouts::SeoConfigAdminLogoUrlOffset, layouts::SeoConfigAdminCollapsedIconUrlOffset},
+        {seo.admin_collapsed_icon_url, layouts::SeoConfigAdminCollapsedIconUrlOffset, layouts::SeoConfigLoginLogoUrlOffset},
+        {seo.login_logo_url, layouts::SeoConfigLoginLogoUrlOffset, layouts::SeoConfigLoginIconUrlOffset},
+        {seo.login_icon_url, layouts::SeoConfigLoginIconUrlOffset, layouts::SeoConfigPodBytes}}}) {
+        put_fixed_pod_field(payload, text, start, end, "SEO config field exceeds fixed width");
+    }
 
     return Aeds::encode(FrameType::SeoConfig, payload);
 }
@@ -519,23 +520,20 @@ std::vector<std::uint8_t> encode_compliance_config_frame(const PublicComplianceS
         std::memcpy(payload.data() + layouts::SiteComplianceBlobOffset, c.copyright_text.data(), c.copyright_text.size());
     }
 
-    auto put_fixed = [&](std::string_view text, std::uint32_t start, std::uint32_t end) {
-        std::size_t width = end - start;
-        check_utf8_no_nul(text, width, "Compliance field exceeds fixed width");
-        if (!text.empty()) std::memcpy(payload.data() + start, text.data(), text.size());
-    };
-
-    put_fixed(c.region_mode, layouts::SiteComplianceRegionModeOffset, layouts::SiteComplianceCopyrightStartYearOffset);
-    put_fixed(c.copyright_owner, layouts::SiteComplianceCopyrightOwnerOffset, layouts::SiteComplianceCopyrightTextOffset);
-    put_fixed(c.content_license_name, layouts::SiteComplianceContentLicenseNameOffset, layouts::SiteComplianceContentLicenseUrlOffset);
-    put_fixed(c.content_license_url, layouts::SiteComplianceContentLicenseUrlOffset, layouts::SiteComplianceIcpRecordNumberOffset);
-    put_fixed(c.icp_record_number, layouts::SiteComplianceIcpRecordNumberOffset, layouts::SiteComplianceIcpRecordUrlOffset);
-    put_fixed(c.icp_record_url, layouts::SiteComplianceIcpRecordUrlOffset, layouts::SiteCompliancePoliceRecordNumberOffset);
-    put_fixed(c.police_record_number, layouts::SiteCompliancePoliceRecordNumberOffset, layouts::SiteCompliancePoliceRecordUrlOffset);
-    put_fixed(c.police_record_url, layouts::SiteCompliancePoliceRecordUrlOffset, layouts::SiteCompliancePoliceBadgeIconUrlOffset);
-    put_fixed(c.police_badge_icon_url, layouts::SiteCompliancePoliceBadgeIconUrlOffset, layouts::SiteComplianceOperatorNameOffset);
-    put_fixed(c.operator_name, layouts::SiteComplianceOperatorNameOffset, layouts::SiteComplianceContactEmailOffset);
-    put_fixed(c.contact_email, layouts::SiteComplianceContactEmailOffset, layouts::SiteCompliancePodBytes);
+    for (auto [text, start, end] : std::array<std::tuple<std::string_view, std::uint32_t, std::uint32_t>, 11>{{
+        {c.region_mode, layouts::SiteComplianceRegionModeOffset, layouts::SiteComplianceCopyrightStartYearOffset},
+        {c.copyright_owner, layouts::SiteComplianceCopyrightOwnerOffset, layouts::SiteComplianceCopyrightTextOffset},
+        {c.content_license_name, layouts::SiteComplianceContentLicenseNameOffset, layouts::SiteComplianceContentLicenseUrlOffset},
+        {c.content_license_url, layouts::SiteComplianceContentLicenseUrlOffset, layouts::SiteComplianceIcpRecordNumberOffset},
+        {c.icp_record_number, layouts::SiteComplianceIcpRecordNumberOffset, layouts::SiteComplianceIcpRecordUrlOffset},
+        {c.icp_record_url, layouts::SiteComplianceIcpRecordUrlOffset, layouts::SiteCompliancePoliceRecordNumberOffset},
+        {c.police_record_number, layouts::SiteCompliancePoliceRecordNumberOffset, layouts::SiteCompliancePoliceRecordUrlOffset},
+        {c.police_record_url, layouts::SiteCompliancePoliceRecordUrlOffset, layouts::SiteCompliancePoliceBadgeIconUrlOffset},
+        {c.police_badge_icon_url, layouts::SiteCompliancePoliceBadgeIconUrlOffset, layouts::SiteComplianceOperatorNameOffset},
+        {c.operator_name, layouts::SiteComplianceOperatorNameOffset, layouts::SiteComplianceContactEmailOffset},
+        {c.contact_email, layouts::SiteComplianceContactEmailOffset, layouts::SiteCompliancePodBytes}}}) {
+        put_fixed_pod_field(payload, text, start, end, "Compliance field exceeds fixed width");
+    }
 
     return Aeds::encode(FrameType::SiteComplianceConfig, payload);
 }

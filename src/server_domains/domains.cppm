@@ -1,6 +1,11 @@
 export module fsus.server.domains;
 
 import std;
+import fsus.types;
+import fsus.crypto;
+import fsus.json;
+import fsus.aeds;
+import fsus.contracts;
 import fsus.pg;
 import fsus.http;
 import fsus.server.context;
@@ -22,6 +27,275 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
 void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_identity_authoring_community_admin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 http::Response handle_author_article_page_query(ServerRuntimeContext& runtime, const http::Request& req, bool owner_scoped);
+
+// Shared domain helpers (single canonical implementations reused across all server_domains TUs)
+void copy_revision_metadata(pg::PgConnection& db, std::int32_t article_id, std::int64_t from_rev, std::int64_t to_rev);
+[[nodiscard]] std::int64_t append_inbox_event(
+    pg::PgConnection& db, Uuid account_id, std::int16_t kind, std::int64_t conv_id, std::int64_t msg_id);
+[[nodiscard]] http::Response aeds_json_resp(const json::Value& v, wire::FrameType ft = wire::FrameType::EmptySuccess);
+[[nodiscard]] json::Value decode_aeds_json_body(const http::Request& req, std::size_t max_bytes = 262144);
+[[nodiscard]] json::Value decode_json_or_aeds_body(const http::Request& req, std::size_t max_bytes = 512 * 1024);
+[[nodiscard]] http::Response make_admin_availability_204(std::string_view permission_session);
+[[nodiscard]] std::string to_ascii_lower(std::string_view s);
+void attach_reader_session_cookie(
+    const SiteCapabilities& caps, const http::Request& req, http::Response& resp, std::string_view token, std::int64_t expires_ms);
+void attach_admin_session_cookie(
+    const SiteCapabilities& caps, const http::Request& req, http::Response& resp, std::string_view token, std::int64_t expires_ms);
+
+// =============================================================================
+// C++23 Thin-Facade Route Combinators & Admin Step-Up Workflow Templates
+// =============================================================================
+template <typename Ret>
+[[nodiscard]] inline http::Response into_route_response(Ret&& ret, std::string_view admin_perm = {}) {
+    using D = std::remove_cvref_t<Ret>;
+    if constexpr (std::same_as<D, http::Response>) {
+        return std::forward<Ret>(ret);
+    } else {
+        http::Response resp;
+        if constexpr (std::same_as<D, json::Value>) {
+            resp = aeds_json_resp(ret);
+        } else if constexpr (wire::DescribedWireRecord<D>) {
+            resp = http::Response::aeds_owned(wire::Aeds::encode_record(ret));
+            resp.set_no_store();
+        } else if constexpr (std::same_as<D, std::vector<std::uint8_t>>) {
+            resp = http::Response::aeds_owned(std::forward<Ret>(ret));
+            resp.set_no_store();
+        } else {
+            static_assert(!sizeof(D), "Unsupported route handler return type");
+        }
+        if (!admin_perm.empty()) resp.set_header(wire::headers::AdminPermissionSession, admin_perm);
+        return resp;
+    }
+}
+
+template <typename Ret>
+[[nodiscard]] inline http::Response aeds_no_store(Ret&& ret, std::string_view admin_perm = {}) {
+    return into_route_response(std::forward<Ret>(ret), admin_perm);
+}
+
+[[nodiscard]] inline http::Response aeds_empty_no_store(std::string_view admin_perm = {}) {
+    auto r = http::Response::aeds_empty_success();
+    r.set_no_store();
+    if (!admin_perm.empty()) r.set_header(wire::headers::AdminPermissionSession, admin_perm);
+    return r;
+}
+
+inline void add_admin_availability(http::Router& router, ServerRuntimeContext& runtime, std::string_view path) {
+    router.add(http::Method::Get, path, [&runtime](const http::Request& req) {
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        return make_admin_availability_204(admin.permission_session);
+    }, {http::RatePolicy::Query, true});
+}
+
+template <pg::DbClass Cls = pg::DbClass::AuthSession, typename Fn>
+inline void add_admin_route(
+    http::Router& router,
+    ServerRuntimeContext& runtime,
+    http::Method method,
+    std::string_view path,
+    Fn&& fn,
+    http::RatePolicy rate = http::RatePolicy::Query,
+    bool require_perm = false,
+    bool attach_perm_hdr = false) {
+    router.add(method, path, [&runtime, f = std::forward<Fn>(fn), require_perm, attach_perm_hdr](const http::Request& req) -> http::Response {
+        auto conn = runtime.pool.acquire(Cls);
+        auto admin = runtime.require_admin(conn.get(), req, require_perm);
+        std::string_view perm = attach_perm_hdr ? std::string_view(admin.permission_session) : std::string_view{};
+        using Ret = std::invoke_result_t<const decltype(f)&, pg::PgConnection&, const AuthenticatedActor&, const http::Request&>;
+        if constexpr (std::is_void_v<Ret>) {
+            f(conn.get(), admin, req);
+            auto r = http::Response::aeds_empty_success();
+            r.set_no_store();
+            if (!perm.empty()) r.set_header(wire::headers::AdminPermissionSession, perm);
+            return r;
+        } else {
+            return into_route_response(f(conn.get(), admin, req), perm);
+        }
+    }, {rate, true});
+}
+
+template <bool RefreshSnap = false, typename Fn>
+inline void add_admin_tx(
+    http::Router& router,
+    ServerRuntimeContext& runtime,
+    http::Method method,
+    std::string_view path,
+    Fn&& fn,
+    bool require_perm = false,
+    bool attach_perm_hdr = false) {
+    router.add(method, path, [&runtime, f = std::forward<Fn>(fn), require_perm, attach_perm_hdr](const http::Request& req) -> http::Response {
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+        auto admin = runtime.require_admin(conn.get(), req, require_perm);
+        std::string perm_copy = attach_perm_hdr ? admin.permission_session : std::string{};
+        using Ret = std::invoke_result_t<const decltype(f)&, pg::PgConnection&, const AuthenticatedActor&, const http::Request&>;
+        if constexpr (std::is_void_v<Ret>) {
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) { f(db, admin, req); });
+            if constexpr (RefreshSnap) {
+                { auto rel = std::move(conn); }
+                (void)runtime.publications.refresh_coalesced(runtime.pool);
+            }
+            auto r = http::Response::aeds_empty_success();
+            r.set_no_store();
+            if (!perm_copy.empty()) r.set_header(wire::headers::AdminPermissionSession, perm_copy);
+            return r;
+        } else {
+            std::optional<Ret> out;
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) { out.emplace(f(db, admin, req)); });
+            if constexpr (RefreshSnap) {
+                { auto rel = std::move(conn); }
+                (void)runtime.publications.refresh_coalesced(runtime.pool);
+            }
+            return into_route_response(std::move(*out), perm_copy);
+        }
+    }, {http::RatePolicy::Command, true});
+}
+
+template <pg::DbClass Cls = pg::DbClass::AuthSession, typename Fn>
+inline void add_reader_route(
+    http::Router& router,
+    ServerRuntimeContext& runtime,
+    http::Method method,
+    std::string_view path,
+    Fn&& fn,
+    http::RatePolicy rate = http::RatePolicy::Query) {
+    router.add(method, path, [&runtime, f = std::forward<Fn>(fn)](const http::Request& req) -> http::Response {
+        auto conn = runtime.pool.acquire(Cls);
+        auto actor = runtime.require_reader(conn.get(), req);
+        using Ret = std::invoke_result_t<const decltype(f)&, pg::PgConnection&, const AuthenticatedActor&, const http::Request&>;
+        if constexpr (std::is_void_v<Ret>) {
+            f(conn.get(), actor, req);
+            return aeds_empty_no_store();
+        } else {
+            return into_route_response(f(conn.get(), actor, req));
+        }
+    }, {rate});
+}
+
+// Reusable Admin Passkey Step-Up ceremony route factories (replaces 14x duplicated Availability/Begin/Complete/Execute routes)
+template <AdminStepUpAction Action>
+inline void add_admin_step_up_complete(http::Router& router, ServerRuntimeContext& runtime, std::string_view complete_path) {
+    router.add(http::Method::Post, complete_path, [&runtime](const http::Request& req) {
+        auto assertion = contracts::decode_passkey_login_complete_frame(
+            req.require_aeds_body(wire::limits::MaxPasskeyFrameBytes), false);
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        std::vector<std::uint8_t> frame;
+        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            frame = runtime.complete_admin_step_up(db, admin, Action, assertion);
+        });
+        auto resp = http::Response::aeds_owned(std::move(frame));
+        resp.set_no_store();
+        return resp;
+    }, {http::RatePolicy::Command, true});
+}
+
+template <AdminStepUpAction Action, wire::DescribedWireRecord IntentRec, std::uint32_t MaxBytes>
+inline void add_admin_step_up_begin(http::Router& router, ServerRuntimeContext& runtime, std::string_view begin_path) {
+    router.add(http::Method::Post, begin_path, [&runtime](const http::Request& req) {
+        auto cmd = wire::Aeds::decode_record<IntentRec>(req.require_aeds_body(MaxBytes), MaxBytes);
+        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        std::vector<std::uint8_t> frame;
+        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            frame = runtime.begin_admin_step_up(db, admin, Action, fp);
+        });
+        auto resp = http::Response::aeds_owned(std::move(frame));
+        resp.set_no_store();
+        return resp;
+    }, {http::RatePolicy::Command, true});
+}
+
+template <AdminStepUpAction Action, wire::FrameType ExpectedFrame, std::uint32_t MaxBytes>
+inline void add_admin_step_up_begin_frame(http::Router& router, ServerRuntimeContext& runtime, std::string_view begin_path) {
+    router.add(http::Method::Post, begin_path, [&runtime](const http::Request& req) {
+        auto raw = req.require_aeds_body(MaxBytes);
+        (void)wire::Aeds::decode(raw, ExpectedFrame);
+        auto fp = crypto::Sha256::hash(raw);
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        std::vector<std::uint8_t> frame;
+        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            frame = runtime.begin_admin_step_up(db, admin, Action, fp);
+        });
+        auto resp = http::Response::aeds_owned(std::move(frame));
+        resp.set_no_store();
+        return resp;
+    }, {http::RatePolicy::Command, true});
+}
+
+inline void add_admin_pow_route(http::Router& router, ServerRuntimeContext& runtime, std::string_view path, std::string_view scope_prefix) {
+    router.add(http::Method::Post, path, [&runtime, prefix = std::string(scope_prefix)](const http::Request& req) {
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        return runtime.issue_scoped_pow(req, std::format("{}:{}", prefix, admin.uuid.to_string()));
+    }, {http::RatePolicy::Command, true});
+}
+
+template <AdminStepUpAction Action, wire::DescribedWireRecord IntentRec, std::uint32_t MaxBytes>
+inline void add_admin_step_up_ceremony(
+    http::Router& router,
+    ServerRuntimeContext& runtime,
+    std::string_view begin_path,
+    std::string_view complete_path,
+    std::string_view avail_path = {}) {
+    if (!avail_path.empty()) add_admin_availability(router, runtime, avail_path);
+    add_admin_step_up_begin<Action, IntentRec, MaxBytes>(router, runtime, begin_path);
+    add_admin_step_up_complete<Action>(router, runtime, complete_path);
+}
+
+template <AdminStepUpAction Action, wire::DescribedWireRecord IntentRec, std::uint32_t MaxBytes, bool RefreshSnap = false, typename Fn>
+inline void add_admin_step_up_execute(
+    http::Router& router,
+    ServerRuntimeContext& runtime,
+    std::string_view exec_path,
+    Fn&& fn,
+    bool require_perm = true,
+    bool attach_perm_hdr = true) {
+    router.add(http::Method::Post, exec_path, [&runtime, f = std::forward<Fn>(fn), require_perm, attach_perm_hdr](const http::Request& req) -> http::Response {
+        auto cmd = wire::Aeds::decode_record<IntentRec>(req.require_aeds_body(MaxBytes), MaxBytes);
+        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+        auto admin = runtime.require_admin(conn.get(), req, require_perm);
+        std::string perm_copy = attach_perm_hdr ? admin.permission_session : std::string{};
+        bool need_proof = false;
+        using Ret = std::invoke_result_t<const decltype(f)&, pg::PgConnection&, const AuthenticatedActor&, const IntentRec&, const std::array<std::uint8_t, 32>&>;
+        if constexpr (std::is_void_v<Ret>) {
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                if (!runtime.consume_admin_step_up_proof(db, admin, Action, req.header(wire::headers::MfaProof), fp)) {
+                    need_proof = true;
+                    return;
+                }
+                f(db, admin, cmd, fp);
+            });
+            if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+            if constexpr (RefreshSnap) {
+                { auto rel = std::move(conn); }
+                (void)runtime.publications.refresh_coalesced(runtime.pool);
+            }
+            auto r = http::Response::aeds_empty_success();
+            r.set_no_store();
+            if (!perm_copy.empty()) r.set_header(wire::headers::AdminPermissionSession, perm_copy);
+            return r;
+        } else {
+            std::optional<Ret> out;
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                if (!runtime.consume_admin_step_up_proof(db, admin, Action, req.header(wire::headers::MfaProof), fp)) {
+                    need_proof = true;
+                    return;
+                }
+                out.emplace(f(db, admin, cmd, fp));
+            });
+            if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+            if constexpr (RefreshSnap) {
+                { auto rel = std::move(conn); }
+                (void)runtime.publications.refresh_coalesced(runtime.pool);
+            }
+            return into_route_response(std::move(*out), perm_copy);
+        }
+    }, {http::RatePolicy::Command, true});
+}
 
 // Pre-route WAF shield evaluation (O(log N) IpCidrTable + UA bot spoof check + custom rules + read-only circuit breaker)
 [[nodiscard]] std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req);

@@ -17,36 +17,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view s) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
-}
-
-[[nodiscard]] http::Response aeds_json_resp(const json::Value& v, wire::FrameType ft = wire::FrameType::EmptySuccess) {
-    std::string s = json::stringify(v);
-    auto resp = http::Response::aeds_owned(wire::Aeds::encode(ft, as_bytes(s)));
-    resp.set_no_store();
-    return resp;
-}
-
-[[nodiscard]] json::Value decode_aeds_json_body(const http::Request& req, std::size_t max_bytes = 65536) {
-    if (req.body.empty()) return json::Value(json::Object{});
-    auto raw = req.require_aeds_body(max_bytes);
-    wire::FrameType ft{};
-    auto payload = wire::Aeds::decode_any(raw, ft);
-    if (payload.empty()) return json::Value(json::Object{});
-    auto parsed = json::parse(payload);
-    if (!parsed || !parsed->is_object()) throw BusinessError(Rejection::Invalid, "Expected JSON object inside AEDS frame.");
-    return std::move(*parsed);
-}
-
-[[nodiscard]] std::optional<std::int64_t> parse_i64(std::string_view s) noexcept {
-    if (s.empty() || s.size() > 19) return std::nullopt;
-    std::int64_t v = 0;
-    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;
-    return v;
-}
-
 void reject_credentials_on_anonymous_surface(const http::Request& req) {
     if (req.header("Cookie").has_value() || req.header("Authorization").has_value()) {
         throw BusinessError(Rejection::Invalid, "Anonymous ZK endpoints strictly forbid session cookies or Authorization headers.");
@@ -82,31 +52,21 @@ BlindIssuerRecord ensure_blind_issuer(ServerRuntimeContext& runtime, pg::PgConne
     std::string salt_hex = to_lower_hex(crypto::random_bytes(32));
 
     runtime.lease.run_protected_on(db, [&](pg::PgConnection& txdb) {
-        std::array<pg::PgParam, 5> kp_p = {
-            pg::PgParam::text(kid), pg::PgParam::text(n_hex), pg::PgParam::text(e_hex),
-            pg::PgParam::text(d_hex), pg::PgParam::i32(1024),
-        };
-        txdb.execute(
-            "INSERT INTO public.v1_anon_blind_issuer_key (key_id, n_hex, e_hex, d_hex, bits, active) "
-            "VALUES ($1, $2, $3, $4, $5, true) ON CONFLICT (key_id) DO NOTHING", kp_p);
+        txdb.execute_args("INSERT INTO public.v1_anon_blind_issuer_key (key_id, n_hex, e_hex, d_hex, bits, active) "
+            "VALUES ($1, $2, $3, $4, $5, true) ON CONFLICT (key_id) DO NOTHING",
+            kid, n_hex, e_hex, d_hex, 1024);
 
-        std::array<pg::PgParam, 3> ep_p = {
-            pg::PgParam::text("fsus.anonymous.comment.v5"),
-            pg::PgParam::text(resources::zk_comment_v5_circuit_json()),
-            pg::PgParam::text(salt_hex),
-        };
-        txdb.execute(
-            "INSERT INTO public.v1_anon_credential_epoch (epoch, circuit_id, vk_json, salt_hex, expires_at, active) "
-            "VALUES (1, $1, $2, $3, pg_catalog.clock_timestamp() + interval '90 days', true) ON CONFLICT (epoch) DO NOTHING", ep_p);
+        txdb.execute_args("INSERT INTO public.v1_anon_credential_epoch (epoch, circuit_id, vk_json, salt_hex, expires_at, active) "
+            "VALUES (1, $1, $2, $3, pg_catalog.clock_timestamp() + interval '90 days', true) ON CONFLICT (epoch) DO NOTHING",
+            "fsus.anonymous.comment.v5", resources::zk_comment_v5_circuit_json(), salt_hex);
 
         std::array<pg::PgParam, 1> rp = {pg::PgParam::text(init_root)};
         if (!txdb.scalar("SELECT 1 FROM public.v1_anon_identity_root WHERE epoch = 1 LIMIT 1")) {
             txdb.execute("INSERT INTO public.v1_anon_identity_root (epoch, root_hex, member_count, status) VALUES (1, $1, 0, 'active')", rp);
         }
-        std::array<pg::PgParam, 2> rvp = {pg::PgParam::text(init_root), pg::PgParam::bytea(as_bytes("{}"))};
-        txdb.execute(
-            "INSERT INTO public.v1_anon_revocation_accumulator (epoch, version, root_hex, payload) "
-            "VALUES (1, 0, $1, $2) ON CONFLICT (epoch, version) DO NOTHING", rvp);
+        txdb.execute_args("INSERT INTO public.v1_anon_revocation_accumulator (epoch, version, root_hex, payload) "
+            "VALUES (1, 0, $1, $2) ON CONFLICT (epoch, version) DO NOTHING",
+            init_root, as_bytes("{}"));
     });
 
     BlindIssuerRecord rec{kid, std::move(kp), to_lower_hex(crypto::Sha256::hash(n_hex + ":" + e_hex))};
@@ -160,8 +120,7 @@ AnonMgmtStore& anon_mgmt_store() {
     std::string_view sig_hex,
     std::string_view extra_msg,
     std::int32_t& out_article_id) {
-    std::array<pg::PgParam, 1> p = {pg::PgParam::i64(cid)};
-    auto rows = db.query("SELECT article_id, mgmt_pubkey_hex FROM public.v1_anon_comment_meta WHERE comment_id = $1", p);
+    auto rows = db.query_args("SELECT article_id, mgmt_pubkey_hex FROM public.v1_anon_comment_meta WHERE comment_id = $1", cid);
     if (rows.empty()) return false;
     out_article_id = rows[0][0].as_i32();
     auto pk = from_hex(rows[0][1].as_str(), false);
@@ -188,41 +147,38 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         auto issuer = ensure_blind_issuer(runtime, conn.get());
         auto root_r = conn.get().query("SELECT epoch, root_hex, member_count FROM public.v1_anon_identity_root WHERE status = 'active' ORDER BY id DESC LIMIT 1");
         auto rev_r = conn.get().query("SELECT version, root_hex FROM public.v1_anon_revocation_accumulator ORDER BY epoch DESC, version DESC LIMIT 1");
-        json::Object o;
-        o.emplace_back("circuitId", "fsus.anonymous.comment.v5");
-        o.emplace_back("publicInputLayoutVersion", std::int64_t{6});
-        o.emplace_back("epoch", static_cast<std::int64_t>(root_r.empty() ? 1 : root_r[0][0].as_i32()));
-        o.emplace_back("credentialRoot", root_r.empty() ? "" : root_r[0][1].as_str());
-        o.emplace_back("memberCount", static_cast<std::int64_t>(root_r.empty() ? 0 : root_r[0][2].as_i32()));
-        o.emplace_back("revocationVersion", rev_r.empty() ? std::int64_t{0} : rev_r[0][0].as_i64());
-        o.emplace_back("revocationRoot", rev_r.empty() ? "" : rev_r[0][1].as_str());
-        o.emplace_back("issuerPublicKeyHash", issuer.pub_hash_hex);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "circuitId", "fsus.anonymous.comment.v5",
+            "publicInputLayoutVersion", std::int64_t{6},
+            "epoch", static_cast<std::int64_t>(root_r.empty() ? 1 : root_r[0][0].as_i32()),
+            "credentialRoot", root_r.empty() ? "" : root_r[0][1].as_str(),
+            "memberCount", static_cast<std::int64_t>(root_r.empty() ? 0 : root_r[0][2].as_i32()),
+            "revocationVersion", rev_r.empty() ? std::int64_t{0} : rev_r[0][0].as_i64(),
+            "revocationRoot", rev_r.empty() ? "" : rev_r[0][1].as_str(),
+            "issuerPublicKeyHash", issuer.pub_hash_hex));
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/anonymous-credential/circuit", [&runtime](const http::Request&) {
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         (void)ensure_blind_issuer(runtime, conn.get());
         auto ep = conn.get().query("SELECT epoch, circuit_id, vk_json FROM public.v1_anon_credential_epoch WHERE active ORDER BY epoch DESC LIMIT 1");
-        json::Object o;
-        o.emplace_back("epoch", static_cast<std::int64_t>(ep.empty() ? 1 : ep[0][0].as_i32()));
-        o.emplace_back("circuitId", ep.empty() ? "fsus.anonymous.comment.v5" : ep[0][1].as_str());
-        o.emplace_back("proofSystem", "Groth16");
-        o.emplace_back("curve", "bn254");
-        o.emplace_back("specJson", std::string(resources::zk_comment_v5_circuit_json()));
-        o.emplace_back("vkConfigured", !ep.empty() && v1_crypto::parse_groth16_vk_json(ep[0][2].as_str()).has_value());
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "epoch", static_cast<std::int64_t>(ep.empty() ? 1 : ep[0][0].as_i32()),
+            "circuitId", ep.empty() ? "fsus.anonymous.comment.v5" : ep[0][1].as_str(),
+            "proofSystem", "Groth16",
+            "curve", "bn254",
+            "specJson", std::string(resources::zk_comment_v5_circuit_json()),
+            "vkConfigured", !ep.empty() && v1_crypto::parse_groth16_vk_json(ep[0][2].as_str()).has_value()));
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/anonymous-credential/revocation/{epoch:long}/{version:long}/{revocationRoot}/full.aeds",
                [&runtime](const http::Request& req) {
-        auto ep = parse_i64(req.route_param("epoch").value_or("")).value_or(1);
-        auto ver = parse_i64(req.route_param("version").value_or("")).value_or(0);
+        auto ep = parse_int<std::int64_t>(req.route_param("epoch").value_or("")).value_or(1);
+        auto ver = parse_int<std::int64_t>(req.route_param("version").value_or("")).value_or(0);
         auto rroot = std::string(req.route_param("revocationRoot").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 3> p = {pg::PgParam::i32(static_cast<std::int32_t>(ep)), pg::PgParam::i64(ver), pg::PgParam::text(rroot)};
-        auto rows = conn.get().query(
-            "SELECT root_hex, payload FROM public.v1_anon_revocation_accumulator WHERE epoch = $1 AND version = $2 AND root_hex = $3", p);
+        auto rows = conn.get().query_args("SELECT root_hex, payload FROM public.v1_anon_revocation_accumulator WHERE epoch = $1 AND version = $2 AND root_hex = $3",
+            static_cast<std::int32_t>(ep), ver, rroot);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Revocation snapshot not found.");
         auto b = rows[0][1].as_bytes();
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::EmptySuccess, b));
@@ -232,26 +188,17 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
 
     router.add(Method::Get, "/api/binary/anonymous-credential/revocation/{epoch:long}/{version:long}/{revocationRoot}/delta/{baseVersion:long}.aeds",
                [&runtime](const http::Request& req) {
-        auto ep = parse_i64(req.route_param("epoch").value_or("")).value_or(1);
-        auto ver = parse_i64(req.route_param("version").value_or("")).value_or(0);
-        auto base_v = parse_i64(req.route_param("baseVersion").value_or("")).value_or(0);
+        auto ep = parse_int<std::int64_t>(req.route_param("epoch").value_or("")).value_or(1);
+        auto ver = parse_int<std::int64_t>(req.route_param("version").value_or("")).value_or(0);
+        auto base_v = parse_int<std::int64_t>(req.route_param("baseVersion").value_or("")).value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 3> p = {pg::PgParam::i32(static_cast<std::int32_t>(ep)), pg::PgParam::i64(base_v), pg::PgParam::i64(ver)};
-        auto rows = conn.get().query(
-            "SELECT version, root_hex FROM public.v1_anon_revocation_accumulator WHERE epoch = $1 AND version > $2 AND version <= $3 ORDER BY version ASC", p);
+        auto rows = conn.get().query_args("SELECT version, root_hex FROM public.v1_anon_revocation_accumulator WHERE epoch = $1 AND version > $2 AND version <= $3 ORDER BY version ASC",
+            static_cast<std::int32_t>(ep), base_v, ver);
         json::Array steps;
         for (const auto& r : rows.rows) {
-            json::Object s;
-            s.emplace_back("version", r[0].as_i64());
-            s.emplace_back("rootHex", r[1].as_str());
-            steps.emplace_back(std::move(s));
+            steps.emplace_back(json::obj("version", r[0].as_i64(), "rootHex", r[1].as_str()));
         }
-        json::Object out;
-        out.emplace_back("epoch", ep);
-        out.emplace_back("baseVersion", base_v);
-        out.emplace_back("targetVersion", ver);
-        out.emplace_back("steps", std::move(steps));
-        return aeds_json_resp(json::Value(std::move(out)));
+        return aeds_json_resp(json::obj("epoch", ep, "baseVersion", base_v, "targetVersion", ver, "steps", std::move(steps)));
     }, {RatePolicy::Query});
 
     // Fail-closed retired V1 revocation witness endpoint (410 Gone)
@@ -262,19 +209,18 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
     router.add(Method::Get, "/api/binary/anonymous-credential/blind-issuer", [&runtime](const http::Request&) {
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         auto issuer = ensure_blind_issuer(runtime, conn.get());
-        json::Object o;
-        o.emplace_back("keyId", issuer.key_id);
-        o.emplace_back("scheme", "rfc9474-rsabssa-sha256-pss");
-        o.emplace_back("nHex", issuer.kp.pub.n.to_hex());
-        o.emplace_back("eHex", issuer.kp.pub.e.to_hex());
-        o.emplace_back("modBytes", static_cast<std::int64_t>(issuer.kp.pub.mod_bytes));
-        o.emplace_back("issuerPublicKeyHash", issuer.pub_hash_hex);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "keyId", issuer.key_id,
+            "scheme", "rfc9474-rsabssa-sha256-pss",
+            "nHex", issuer.kp.pub.n.to_hex(),
+            "eHex", issuer.kp.pub.e.to_hex(),
+            "modBytes", static_cast<std::int64_t>(issuer.kp.pub.mod_bytes),
+            "issuerPublicKeyHash", issuer.pub_hash_hex));
     }, {RatePolicy::Query});
 
     router.add(Method::Post, "/api/binary/anonymous-credential/blind-issue", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string blinded_hex = doc.find("blindedMessageHex") ? std::string(doc.find("blindedMessageHex")->as_str()) : "";
+        std::string blinded_hex = std::string(doc.str_or("blindedMessageHex"));
         auto blinded_bytes = from_hex(blinded_hex, false);
         if (!blinded_bytes || blinded_bytes->empty()) {
             throw BusinessError(Rejection::Invalid, "Missing or invalid blindedMessageHex.");
@@ -289,18 +235,16 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         // Update anonymity set root & member count (never stores reader_id -> blinded_msg link!)
         std::string new_root = to_lower_hex(crypto::Sha256::hash(std::format("anon-root:{}:{}", issuer.pub_hash_hex, unix_ms_now())));
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> rp = {pg::PgParam::text(new_root)};
-            db.execute(
-                "UPDATE public.v1_anon_identity_root SET root_hex = $1, member_count = member_count + 1 "
-                "WHERE id = (SELECT id FROM public.v1_anon_identity_root WHERE status = 'active' ORDER BY id DESC LIMIT 1)", rp);
+            db.execute_args("UPDATE public.v1_anon_identity_root SET root_hex = $1, member_count = member_count + 1 "
+                "WHERE id = (SELECT id FROM public.v1_anon_identity_root WHERE status = 'active' ORDER BY id DESC LIMIT 1)",
+                new_root);
         });
 
-        json::Object o;
-        o.emplace_back("keyId", issuer.key_id);
-        o.emplace_back("epoch", std::int64_t{1});
-        o.emplace_back("blindSignatureHex", to_lower_hex(*bsig));
-        o.emplace_back("credentialRoot", new_root);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "keyId", issuer.key_id,
+            "epoch", std::int64_t{1},
+            "blindSignatureHex", to_lower_hex(*bsig),
+            "credentialRoot", new_root));
     }, {RatePolicy::Command});
 
     // =========================================================================
@@ -309,10 +253,10 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
     router.add(Method::Post, "/api/binary/comment/anonymous-ticket", [&runtime](const http::Request& req) {
         reject_credentials_on_anonymous_surface(req);
         auto doc = decode_aeds_json_body(req, 32768);
-        std::int32_t article_id = doc.find("articleId") ? static_cast<std::int32_t>(doc.find("articleId")->as_i64(0)) : 0;
-        std::string scope = doc.find("scope") ? std::string(doc.find("scope")->as_str()) : "";
-        std::string nullifier = doc.find("nullifierHash") ? std::string(doc.find("nullifierHash")->as_str()) : "";
-        std::int32_t epoch = doc.find("epoch") ? static_cast<std::int32_t>(doc.find("epoch")->as_i64(1)) : 1;
+        std::int32_t article_id = doc.i32_or("articleId", 0);
+        std::string scope = std::string(doc.str_or("scope"));
+        std::string nullifier = std::string(doc.str_or("nullifierHash"));
+        std::int32_t epoch = doc.i32_or("epoch", 1);
 
         std::string expected_top = std::format("comment:v1:article:{}:top", article_id);
         std::string expected_thread_prefix = std::format("comment:v1:article:{}:thread:", article_id);
@@ -325,8 +269,8 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         auto issuer = ensure_blind_issuer(runtime, conn.get());
 
         // Check nullifier not blocked or already consumed for this article
-        std::array<pg::PgParam, 3> np = {pg::PgParam::i32(epoch), pg::PgParam::text(nullifier), pg::PgParam::i32(article_id)};
-        auto ex_n = conn.get().query("SELECT blocked FROM public.v1_anon_nullifier WHERE epoch = $1 AND nullifier_hex = $2 AND article_id = $3", np);
+        auto ex_n = conn.get().query_args("SELECT blocked FROM public.v1_anon_nullifier WHERE epoch = $1 AND nullifier_hex = $2 AND article_id = $3",
+            epoch, nullifier, article_id);
         if (!ex_n.empty()) {
             if (ex_n[0][0].as_bool()) throw BusinessError(Rejection::Forbidden, "Anonymous credential nullifier is blocked.");
             throw BusinessError(Rejection::Conflict, "Anonymous credential nullifier already used for this article.");
@@ -365,22 +309,21 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         std::string mac = to_lower_hex(crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(payload)));
         std::string ticket = base64url_encode(as_bytes(payload)) + "." + mac;
 
-        json::Object o;
-        o.emplace_back("ticket", ticket);
-        o.emplace_back("epoch", static_cast<std::int64_t>(epoch));
-        o.emplace_back("scope", scope);
-        o.emplace_back("expiresAtUtc", format_iso8601_utc(exp_ms));
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "ticket", ticket,
+            "epoch", static_cast<std::int64_t>(epoch),
+            "scope", scope,
+            "expiresAtUtc", format_iso8601_utc(exp_ms)));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, "/api/binary/comment/anonymous", [&runtime](const http::Request& req) {
         reject_credentials_on_anonymous_surface(req);
         auto doc = decode_aeds_json_body(req, 32768);
-        std::string ticket = doc.find("ticket") ? std::string(doc.find("ticket")->as_str()) : "";
-        std::string body = doc.find("body") ? std::string(doc.find("body")->as_str()) : "";
-        std::string display_name = doc.find("displayName") ? std::string(doc.find("displayName")->as_str()) : "Anonymous";
-        std::string mgmt_pk = doc.find("managementPublicKeyHex") ? std::string(doc.find("managementPublicKeyHex")->as_str()) : "";
-        std::int64_t parent_id = doc.find("parentId") ? doc.find("parentId")->as_i64(0) : 0;
+        std::string ticket = std::string(doc.str_or("ticket"));
+        std::string body = std::string(doc.str_or("body"));
+        std::string display_name = std::string(doc.str_or("displayName", "Anonymous"));
+        std::string mgmt_pk = std::string(doc.str_or("managementPublicKeyHex"));
+        std::int64_t parent_id = doc.i64_or("parentId", 0);
 
         auto dot = ticket.find('.');
         if (dot == std::string::npos || body.empty() || body.size() > wire::limits::PublicCommentBodyBytes || mgmt_pk.size() != 64) {
@@ -402,11 +345,11 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
             pos = bar + 1;
         }
         if (parts.size() != 5) throw BusinessError(Rejection::Unauthorized, "Corrupt anonymous ticket.");
-        std::int32_t epoch = static_cast<std::int32_t>(parse_i64(parts[0]).value_or(0));
-        std::int32_t article_id = static_cast<std::int32_t>(parse_i64(parts[1]).value_or(0));
+        std::int32_t epoch = static_cast<std::int32_t>(parse_int<std::int64_t>(parts[0]).value_or(0));
+        std::int32_t article_id = static_cast<std::int32_t>(parse_int<std::int64_t>(parts[1]).value_or(0));
         std::string scope = parts[2];
         std::string nullifier = parts[3];
-        std::int64_t exp_ms = parse_i64(parts[4]).value_or(0);
+        std::int64_t exp_ms = parse_int<std::int64_t>(parts[4]).value_or(0);
         if (unix_ms_now() > exp_ms) throw BusinessError(Rejection::Unauthorized, "Anonymous comment ticket expired.");
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
@@ -419,101 +362,90 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         auto proof_sha = crypto::Sha256::hash(ticket);
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> np = {pg::PgParam::i32(epoch), pg::PgParam::text(nullifier), pg::PgParam::i32(article_id)};
-            if (db.execute(
-                    "INSERT INTO public.v1_anon_nullifier (epoch, nullifier_hex, article_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", np) == 0) {
+            if (db.execute_args("INSERT INTO public.v1_anon_nullifier (epoch, nullifier_hex, article_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                epoch, nullifier, article_id) == 0) {
                 throw BusinessError(Rejection::Conflict, "Anonymous nullifier already consumed.");
             }
             cid = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))")->as_i64();
             if (parent_id > 0) {
-                std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(article_id), pg::PgParam::i64(parent_id)};
-                auto pr = db.query("SELECT root_id, depth FROM public.comment WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted", pp);
+                auto pr = db.query_args("SELECT root_id, depth FROM public.comment WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted",
+                    article_id, parent_id);
                 if (pr.empty()) throw BusinessError(Rejection::NotFound, "Parent comment not available.");
                 std::int64_t root_id = pr[0][0].as_i64();
                 std::int32_t pd = pr[0][1].as_i32();
-                std::array<pg::PgParam, 10> ip = {
-                    pg::PgParam::i32(article_id), pg::PgParam::i64(cid), pg::PgParam::i64(parent_id),
-                    pg::PgParam::i64(root_id), pg::PgParam::i32(pd), pg::PgParam::i32(pd + 1),
-                    pg::PgParam::i16(init_status), pg::PgParam::text(body), pg::PgParam::text(display_name), pg::PgParam::text(scope),
-                };
-                db.execute(
-                    "INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
+                db.execute_args("INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
                     " moderation_status, deleted, body, author_mode, display_name, display_language, scope_label, created_at) "
-                    "VALUES ($1, $2, $3, $4, $5, $3, $6, $7, false, $8, 1, $9, 'zh-CN', $10, pg_catalog.clock_timestamp())", ip);
+                    "VALUES ($1, $2, $3, $4, $5, $3, $6, $7, false, $8, 1, $9, 'zh-CN', $10, pg_catalog.clock_timestamp())",
+                    article_id,
+                    cid,
+                    parent_id,
+                    root_id,
+                    pd,
+                    pd + 1,
+                    static_cast<std::int16_t>(init_status),
+                    body,
+                    display_name,
+                    scope);
             } else {
-                std::array<pg::PgParam, 6> ip = {
-                    pg::PgParam::i32(article_id), pg::PgParam::i64(cid), pg::PgParam::i16(init_status),
-                    pg::PgParam::text(body), pg::PgParam::text(display_name), pg::PgParam::text(scope),
-                };
-                db.execute(
-                    "INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
+                db.execute_args("INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
                     " moderation_status, deleted, body, author_mode, display_name, display_language, scope_label, created_at) "
-                    "VALUES ($1, $2, NULL, $2, NULL, NULL, 0, $3, false, $4, 1, $5, 'zh-CN', $6, pg_catalog.clock_timestamp())", ip);
+                    "VALUES ($1, $2, NULL, $2, NULL, NULL, 0, $3, false, $4, 1, $5, 'zh-CN', $6, pg_catalog.clock_timestamp())",
+                    article_id, cid, static_cast<std::int16_t>(init_status), body, display_name, scope);
             }
 
-            std::array<pg::PgParam, 4> un = {pg::PgParam::i64(cid), pg::PgParam::i32(epoch), pg::PgParam::text(nullifier), pg::PgParam::i32(article_id)};
-            db.execute("UPDATE public.v1_anon_nullifier SET comment_id = $1 WHERE epoch = $2 AND nullifier_hex = $3 AND article_id = $4", un);
+            db.execute_args("UPDATE public.v1_anon_nullifier SET comment_id = $1 WHERE epoch = $2 AND nullifier_hex = $3 AND article_id = $4",
+                cid, epoch, nullifier, article_id);
 
-            std::array<pg::PgParam, 6> mp = {
-                pg::PgParam::i32(article_id), pg::PgParam::i64(cid), pg::PgParam::i32(epoch),
-                pg::PgParam::text(nullifier), pg::PgParam::text(mgmt_pk), pg::PgParam::bytea(proof_sha),
-            };
-            db.execute(
-                "INSERT INTO public.v1_anon_comment_meta (article_id, comment_id, epoch, nullifier_hex, mgmt_pubkey_hex, proof_sha256) "
-                "VALUES ($1, $2, $3, $4, $5, $6)", mp);
+            db.execute_args("INSERT INTO public.v1_anon_comment_meta (article_id, comment_id, epoch, nullifier_hex, mgmt_pubkey_hex, proof_sha256) "
+                "VALUES ($1, $2, $3, $4, $5, $6)",
+                article_id, cid, epoch, nullifier, mgmt_pk, proof_sha);
         });
 
-        json::Object o;
-        o.emplace_back("articleId", static_cast<std::int64_t>(article_id));
-        o.emplace_back("commentId", cid);
-        o.emplace_back("moderationStatus", static_cast<std::int64_t>(init_status));
-        o.emplace_back("spamScore", screen.spam_score);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "articleId", static_cast<std::int64_t>(article_id),
+            "commentId", cid,
+            "moderationStatus", static_cast<std::int64_t>(init_status),
+            "spamScore", screen.spam_score));
     }, {RatePolicy::Command});
 
     // Anonymous Comment Self-Management (Ed25519 challenge-response, strictly credential-free!)
     router.add(Method::Post, "/api/binary/comment/{id:long}/management/challenge", [](const http::Request& req) {
         reject_credentials_on_anonymous_surface(req);
-        auto cid = parse_i64(req.route_param("id").value_or(""));
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or(""));
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Comment not found.");
         auto doc = decode_aeds_json_body(req);
-        std::string purpose = doc.find("purpose") ? std::string(doc.find("purpose")->as_str()) : "status";
+        std::string purpose = std::string(doc.str_or("purpose", "status"));
         std::string nonce = anon_mgmt_store().issue(*cid, purpose);
-        json::Object o;
-        o.emplace_back("commentId", *cid);
-        o.emplace_back("purpose", purpose);
-        o.emplace_back("nonce", nonce);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("commentId", *cid, "purpose", purpose, "nonce", nonce));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, "/api/binary/comment/{id:long}/management/status", [&runtime](const http::Request& req) {
         reject_credentials_on_anonymous_surface(req);
-        auto cid = parse_i64(req.route_param("id").value_or("")).value_or(0);
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or("")).value_or(0);
         auto doc = decode_aeds_json_body(req);
-        std::string nonce = doc.find("nonce") ? std::string(doc.find("nonce")->as_str()) : "";
-        std::string sig = doc.find("signatureHex") ? std::string(doc.find("signatureHex")->as_str()) : "";
+        std::string nonce = std::string(doc.str_or("nonce"));
+        std::string sig = std::string(doc.str_or("signatureHex"));
         if (!anon_mgmt_store().consume(nonce, cid, "status")) throw BusinessError(Rejection::Unauthorized, "Challenge expired.");
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         std::int32_t art_id = 0;
         if (!verify_anon_mgmt_sig(conn.get(), cid, nonce, sig, "status", art_id)) throw BusinessError(Rejection::Unauthorized, "Invalid Ed25519 management signature.");
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(cid)};
-        auto r = conn.get().query("SELECT moderation_status, deleted, moderation_version FROM public.comment WHERE article_id = $1 AND id = $2", p);
+        auto r = conn.get().query_args("SELECT moderation_status, deleted, moderation_version FROM public.comment WHERE article_id = $1 AND id = $2",
+            art_id, cid);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Comment not found.");
-        json::Object o;
-        o.emplace_back("commentId", cid);
-        o.emplace_back("moderationStatus", static_cast<std::int64_t>(r[0][0].as_i16()));
-        o.emplace_back("deleted", r[0][1].as_bool());
-        o.emplace_back("version", r[0][2].as_i64());
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "commentId", cid,
+            "moderationStatus", static_cast<std::int64_t>(r[0][0].as_i16()),
+            "deleted", r[0][1].as_bool(),
+            "version", r[0][2].as_i64()));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, "/api/binary/comment/{id:long}/management/edit", [&runtime](const http::Request& req) {
         reject_credentials_on_anonymous_surface(req);
-        auto cid = parse_i64(req.route_param("id").value_or("")).value_or(0);
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or("")).value_or(0);
         auto doc = decode_aeds_json_body(req);
-        std::string nonce = doc.find("nonce") ? std::string(doc.find("nonce")->as_str()) : "";
-        std::string sig = doc.find("signatureHex") ? std::string(doc.find("signatureHex")->as_str()) : "";
-        std::string content = doc.find("content") ? std::string(doc.find("content")->as_str()) : "";
+        std::string nonce = std::string(doc.str_or("nonce"));
+        std::string sig = std::string(doc.str_or("signatureHex"));
+        std::string content = std::string(doc.str_or("content"));
         if (content.empty() || !anon_mgmt_store().consume(nonce, cid, "edit")) throw BusinessError(Rejection::Unauthorized, "Invalid challenge or content.");
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         std::int32_t art_id = 0;
@@ -521,132 +453,105 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         auto screen = screen_comment_content(runtime, conn.get(), art_id, "", content, true);
         if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> p = {pg::PgParam::text(content), pg::PgParam::i32(art_id), pg::PgParam::i64(cid)};
-            db.execute("UPDATE public.comment SET body = $1, moderation_status = 0, moderation_version = moderation_version + 1, edited_at = pg_catalog.clock_timestamp() WHERE article_id = $2 AND id = $3 AND NOT deleted", p);
+            db.execute_args("UPDATE public.comment SET body = $1, moderation_status = 0, moderation_version = moderation_version + 1, edited_at = pg_catalog.clock_timestamp() WHERE article_id = $2 AND id = $3 AND NOT deleted",
+                content, art_id, cid);
         });
-        json::Object o;
-        o.emplace_back("commentId", cid);
-        o.emplace_back("edited", true);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("commentId", cid, "edited", true));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, "/api/binary/comment/{id:long}/management/delete", [&runtime](const http::Request& req) {
         reject_credentials_on_anonymous_surface(req);
-        auto cid = parse_i64(req.route_param("id").value_or("")).value_or(0);
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or("")).value_or(0);
         auto doc = decode_aeds_json_body(req);
-        std::string nonce = doc.find("nonce") ? std::string(doc.find("nonce")->as_str()) : "";
-        std::string sig = doc.find("signatureHex") ? std::string(doc.find("signatureHex")->as_str()) : "";
+        std::string nonce = std::string(doc.str_or("nonce"));
+        std::string sig = std::string(doc.str_or("signatureHex"));
         if (!anon_mgmt_store().consume(nonce, cid, "delete")) throw BusinessError(Rejection::Unauthorized, "Invalid challenge.");
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         std::int32_t art_id = 0;
         if (!verify_anon_mgmt_sig(conn.get(), cid, nonce, sig, "delete", art_id)) throw BusinessError(Rejection::Unauthorized, "Invalid Ed25519 management signature.");
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(cid)};
-            db.execute("UPDATE public.comment SET deleted = true, body = '', moderation_version = moderation_version + 1 WHERE article_id = $1 AND id = $2", p);
+            db.execute_args("UPDATE public.comment SET deleted = true, body = '', moderation_version = moderation_version + 1 WHERE article_id = $1 AND id = $2",
+                art_id, cid);
         });
-        json::Object o;
-        o.emplace_back("commentId", cid);
-        o.emplace_back("deleted", true);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("commentId", cid, "deleted", true));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, "/api/binary/comment/{id:long}/management/appeal", [&runtime](const http::Request& req) {
         reject_credentials_on_anonymous_surface(req);
-        auto cid = parse_i64(req.route_param("id").value_or("")).value_or(0);
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or("")).value_or(0);
         auto doc = decode_aeds_json_body(req);
-        std::string nonce = doc.find("nonce") ? std::string(doc.find("nonce")->as_str()) : "";
-        std::string sig = doc.find("signatureHex") ? std::string(doc.find("signatureHex")->as_str()) : "";
-        std::string reason = doc.find("reason") ? std::string(doc.find("reason")->as_str()) : "";
+        std::string nonce = std::string(doc.str_or("nonce"));
+        std::string sig = std::string(doc.str_or("signatureHex"));
+        std::string reason = std::string(doc.str_or("reason"));
         if (reason.size() < 10 || !anon_mgmt_store().consume(nonce, cid, "appeal")) throw BusinessError(Rejection::Invalid, "Invalid appeal challenge or reason.");
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         std::int32_t art_id = 0;
         if (!verify_anon_mgmt_sig(conn.get(), cid, nonce, sig, reason, art_id)) throw BusinessError(Rejection::Unauthorized, "Invalid Ed25519 management signature.");
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(cid)};
-            db.execute("UPDATE public.comment SET moderation_status = 0, moderation_version = moderation_version + 1 WHERE article_id = $1 AND id = $2 AND moderation_status = 2", p);
+            db.execute_args("UPDATE public.comment SET moderation_status = 0, moderation_version = moderation_version + 1 WHERE article_id = $1 AND id = $2 AND moderation_status = 2",
+                art_id, cid);
         });
-        json::Object o;
-        o.emplace_back("commentId", cid);
-        o.emplace_back("appealAccepted", true);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("commentId", cid, "appealAccepted", true));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, "/api/binary/comment/{id:long}/anonymous-report", [&runtime](const http::Request& req) {
         reject_credentials_on_anonymous_surface(req);
-        auto cid = parse_i64(req.route_param("id").value_or("")).value_or(0);
+        auto cid = parse_int<std::int64_t>(req.route_param("id").value_or("")).value_or(0);
         auto doc = decode_aeds_json_body(req);
-        std::string reason = doc.find("reasonCode") ? std::string(doc.find("reasonCode")->as_str()) : "other";
+        std::string reason = std::string(doc.str_or("reasonCode", "other"));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> p = {
-                pg::PgParam::text(req.remote_ip), pg::PgParam::text(std::format("/api/binary/comment/{}/anonymous-report", cid)),
-                pg::PgParam::text(json::stringify(doc)),
-            };
-            db.execute("INSERT INTO public.v1_waf_risk_event (ip_text, path, action, rule_id, score, detail_json) VALUES ($1, $2, 'log', 'anon_report', 10, $3)", p);
+            db.execute_args("INSERT INTO public.v1_waf_risk_event (ip_text, path, action, rule_id, score, detail_json) VALUES ($1, $2, 'log', 'anon_report', 10, $3)",
+                req.remote_ip, std::format("/api/binary/comment/{}/anonymous-report", cid), json::stringify(doc));
         });
-        json::Object o;
-        o.emplace_back("recorded", true);
-        o.emplace_back("commentId", cid);
-        o.emplace_back("reasonCode", reason);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("recorded", true, "commentId", cid, "reasonCode", reason));
     }, {RatePolicy::Command});
 
     // =========================================================================
     // 3. Admin Anonymous Governance (4 endpoints + 2 V1 moderation aliases)
     // =========================================================================
-    router.add(Method::Get, "/api/binary/admin/anonymous-governance/status", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto issuer = ensure_blind_issuer(runtime, conn.get());
-        auto n_total = conn.get().scalar("SELECT COUNT(*) FROM public.v1_anon_nullifier")->as_i64(0);
-        auto n_blocked = conn.get().scalar("SELECT COUNT(*) FROM public.v1_anon_nullifier WHERE blocked")->as_i64(0);
-        auto rev_ver = conn.get().scalar("SELECT COALESCE(MAX(version), 0) FROM public.v1_anon_revocation_accumulator")->as_i64(0);
-        json::Object o;
-        o.emplace_back("activeKeyId", issuer.key_id);
-        o.emplace_back("nullifierTotal", n_total);
-        o.emplace_back("nullifierBlocked", n_blocked);
-        o.emplace_back("revocationVersion", rev_ver);
-        return aeds_json_resp(json::Value(std::move(o)));
-    }, {RatePolicy::Query, true});
+    add_admin_route(router, runtime, Method::Get, "/api/binary/admin/anonymous-governance/status", [&runtime](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto issuer = ensure_blind_issuer(runtime, db);
+        auto n_total = db.scalar("SELECT COUNT(*) FROM public.v1_anon_nullifier")->as_i64(0);
+        auto n_blocked = db.scalar("SELECT COUNT(*) FROM public.v1_anon_nullifier WHERE blocked")->as_i64(0);
+        auto rev_ver = db.scalar("SELECT COALESCE(MAX(version), 0) FROM public.v1_anon_revocation_accumulator")->as_i64(0);
+        return json::obj(
+            "activeKeyId", issuer.key_id,
+            "nullifierTotal", n_total,
+            "nullifierBlocked", n_blocked,
+            "revocationVersion", rev_ver);
+    });
 
-    router.add(Method::Get, "/api/binary/admin/anonymous-governance/nullifiers", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query(
+    add_admin_route(router, runtime, Method::Get, "/api/binary/admin/anonymous-governance/nullifiers", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto rows = db.query(
             "SELECT epoch, nullifier_hex, article_id, COALESCE(comment_id, 0), blocked, COALESCE(block_reason, '') "
             "FROM public.v1_anon_nullifier ORDER BY created_at DESC LIMIT 100");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            json::Object item;
-            item.emplace_back("epoch", static_cast<std::int64_t>(r[0].as_i32()));
-            item.emplace_back("nullifierHash", r[1].as_str());
-            item.emplace_back("articleId", static_cast<std::int64_t>(r[2].as_i32()));
-            item.emplace_back("commentId", r[3].as_i64());
-            item.emplace_back("blocked", r[4].as_bool());
-            item.emplace_back("blockReason", r[5].as_str());
-            arr.emplace_back(std::move(item));
+            arr.emplace_back(json::obj(
+                "epoch", static_cast<std::int64_t>(r[0].as_i32()),
+                "nullifierHash", r[1].as_str(),
+                "articleId", static_cast<std::int64_t>(r[2].as_i32()),
+                "commentId", r[3].as_i64(),
+                "blocked", r[4].as_bool(),
+                "blockReason", r[5].as_str()));
         }
-        json::Object out;
-        out.emplace_back("nullifiers", std::move(arr));
-        return aeds_json_resp(json::Value(std::move(out)));
-    }, {RatePolicy::Query, true});
+        return json::obj("nullifiers", std::move(arr));
+    });
 
     auto block_nullifier = [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string nul = doc.find("nullifierHash") ? std::string(doc.find("nullifierHash")->as_str()) : "";
-        std::string reason = doc.find("reason") ? std::string(doc.find("reason")->as_str()) : "admin-block";
-        std::int32_t epoch = doc.find("epoch") ? static_cast<std::int32_t>(doc.find("epoch")->as_i64(1)) : 1;
+        std::string nul = std::string(doc.str_or("nullifierHash"));
+        std::string reason = std::string(doc.str_or("reason", "admin-block"));
+        std::int32_t epoch = doc.i32_or("epoch", 1);
         if (nul.size() < 32) throw BusinessError(Rejection::Invalid, "Invalid nullifierHash.");
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 3> p = {pg::PgParam::text(reason), pg::PgParam::i32(epoch), pg::PgParam::text(nul)};
-            db.execute("UPDATE public.v1_anon_nullifier SET blocked = true, block_reason = $1 WHERE epoch = $2 AND nullifier_hex = $3", p);
+            db.execute_args("UPDATE public.v1_anon_nullifier SET blocked = true, block_reason = $1 WHERE epoch = $2 AND nullifier_hex = $3",
+                reason, epoch, nul);
         });
-        json::Object o;
-        o.emplace_back("blocked", true);
-        o.emplace_back("nullifierHash", nul);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj("blocked", true, "nullifierHash", nul));
     };
     router.add(Method::Post, "/api/binary/admin/anonymous-governance/nullifiers/block", block_nullifier, {RatePolicy::Command, true});
     router.add(Method::Post, "/api/binary/author/comments/moderation/nullifiers/block", block_nullifier, {RatePolicy::Command, true});
@@ -655,38 +560,32 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         auto doc = decode_aeds_json_body(req);
         std::string cred_hash = doc.find("credentialHash") ? std::string(doc.find("credentialHash")->as_str())
             : std::string(req.route_param("credentialId").value_or("revoked"));
-        std::int32_t epoch = doc.find("epoch") ? static_cast<std::int32_t>(doc.find("epoch")->as_i64(1)) : 1;
+        std::int32_t epoch = doc.i32_or("epoch", 1);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         std::int64_t next_ver = 1;
         std::string new_root;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> ep = {pg::PgParam::i32(epoch)};
-            auto cur = db.query("SELECT version, root_hex FROM public.v1_anon_revocation_accumulator WHERE epoch = $1 ORDER BY version DESC LIMIT 1 FOR UPDATE", ep);
+            auto cur = db.query_args("SELECT version, root_hex FROM public.v1_anon_revocation_accumulator WHERE epoch = $1 ORDER BY version DESC LIMIT 1 FOR UPDATE",
+                epoch);
             std::int64_t prev_v = cur.empty() ? 0 : cur[0][0].as_i64();
             std::string prev_r = cur.empty() ? "" : cur[0][1].as_str();
             next_ver = prev_v + 1;
             new_root = to_lower_hex(crypto::Sha256::hash(std::format("rev:{}:{}:{}", prev_r, next_ver, cred_hash)));
-            json::Object snap_j;
-            snap_j.emplace_back("epoch", static_cast<std::int64_t>(epoch));
-            snap_j.emplace_back("version", next_ver);
-            snap_j.emplace_back("rootHex", new_root);
-            snap_j.emplace_back("revokedHash", cred_hash);
-            std::string pay = json::stringify(json::Value(std::move(snap_j)));
-            std::array<pg::PgParam, 5> ip = {
-                pg::PgParam::i32(epoch), pg::PgParam::i64(next_ver), pg::PgParam::text(new_root),
-                pg::PgParam::i64(prev_v), pg::PgParam::bytea(as_bytes(pay)),
-            };
-            db.execute(
-                "INSERT INTO public.v1_anon_revocation_accumulator (epoch, version, root_hex, delta_from_version, payload) "
-                "VALUES ($1, $2, $3, $4, $5)", ip);
+            std::string pay = json::stringify(json::obj(
+                "epoch", static_cast<std::int64_t>(epoch),
+                "version", next_ver,
+                "rootHex", new_root,
+                "revokedHash", cred_hash));
+            db.execute_args("INSERT INTO public.v1_anon_revocation_accumulator (epoch, version, root_hex, delta_from_version, payload) "
+                "VALUES ($1, $2, $3, $4, $5)",
+                epoch, next_ver, new_root, prev_v, as_bytes(pay));
         });
-        json::Object o;
-        o.emplace_back("revoked", true);
-        o.emplace_back("epoch", static_cast<std::int64_t>(epoch));
-        o.emplace_back("revocationVersion", next_ver);
-        o.emplace_back("revocationRoot", new_root);
-        return aeds_json_resp(json::Value(std::move(o)));
+        return aeds_json_resp(json::obj(
+            "revoked", true,
+            "epoch", static_cast<std::int64_t>(epoch),
+            "revocationVersion", next_ver,
+            "revocationRoot", new_root));
     };
     router.add(Method::Post, "/api/binary/admin/anonymous-governance/credentials/revoke", revoke_cred, {RatePolicy::Command, true});
     router.add(Method::Post, "/api/binary/author/comments/moderation/anonymous-credentials/{credentialId:long}/revoke", revoke_cred, {RatePolicy::Command, true});
