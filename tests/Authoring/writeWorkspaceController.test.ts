@@ -643,3 +643,55 @@ test('markdown import stays available during IME composition, dirty drafts, and 
   assert.ok(existing.events.some(event => event.startsWith('full:save:10:')))
   assert.equal(existing.snap().original?.revision, 4n)
 })
+
+test('publish chains save then publish for new and dirty drafts, halts on save conflict, and stays blocked on dirty metadata', async () => {
+  const fresh = await openHarness({ initialArticleId: 0 })
+  const freshPane = fresh.snap().sourcePanes[0]!
+  assert.equal(fresh.flags().canPublish, false)
+  assert.equal(fresh.controller.edit(freshPane, 'title', 'Direct Publish Title'), true)
+  assert.equal(fresh.flags().canPublish, false)
+  assert.equal(fresh.controller.edit(freshPane, 'body', 'Direct publish body.'), true)
+  assert.equal(fresh.flags().canPublish, true)
+
+  await fresh.controller.submit('publish')
+  const createdId = fresh.snap().original?.id ?? 0
+  assert.ok(createdId > 0)
+  assert.equal(fresh.snap().original?.published, true)
+  assert.equal(fresh.snap().original?.revision, 2n)
+  assert.equal(fresh.snap().tab?.risk, 'clean')
+  assert.equal(fresh.snap().notice, 'author.write.articlePublished')
+  assert.deepEqual(
+    fresh.events.filter(event => event.includes(':save:') || event.includes(':publish:')).map(event => event.split(':').slice(0, 3).join(':')),
+    ['full:save:0', `full:publish:${createdId}`],
+  )
+
+  const dirty = await openHarness({ initialArticleId: 10 })
+  const dirtyPane = dirty.snap().sourcePanes[0]!
+  dirty.controller.setSummaryDirty(true)
+  assert.equal(dirty.flags().canPublish, false)
+  dirty.controller.setSummaryDirty(false)
+  assert.equal(dirty.controller.edit(dirtyPane, 'title', 'Updated Before Publish'), true)
+  assert.equal(dirty.flags().canPublish, true)
+
+  await dirty.controller.submit('publish')
+  assert.equal(dirty.snap().original?.title, 'Updated Before Publish')
+  assert.equal(dirty.snap().original?.published, true)
+  assert.equal(dirty.snap().original?.revision, 5n)
+  assert.equal(dirty.snap().tab?.risk, 'clean')
+
+  const conflicting = await openHarness({
+    initialArticleId: 10,
+    transport: {
+      articleAction: async action => {
+        if (action === 'save') throw new ApiError('stale revision', 409)
+        throw new Error('publish must not run after save conflict')
+      },
+    },
+  })
+  const conflictPane = conflicting.snap().sourcePanes[0]!
+  assert.equal(conflicting.controller.edit(conflictPane, 'title', 'Conflicting Edit'), true)
+  await conflicting.controller.submit('publish')
+  assert.equal(conflicting.snap().tab?.risk, 'conflict')
+  assert.equal(conflicting.snap().original?.published, false)
+  assert.equal(conflicting.snap().failure, 'author.write.theServerHasANewerRevisionCopyYour')
+})

@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch,
 import { RouterLink, useRouter } from 'vue-router'
 import {
   FsusAlert, FsusButton, FsusDialog, FsusDropdown, FsusDropdownItem, FsusDropdownMenu,
-  FsusInput, FsusSettingsSection, FsusTag, FsusFormItem } from '@ozwasyd/fsusui'
+  FsusInput, FsusSettingsSection, FsusTag, FsusTooltip, FsusFormItem } from '@ozwasyd/fsusui'
 import { t } from '../siteLocale'
 import ArticleTaxonomy from './ArticleTaxonomy.vue'
 import ArticleProperties from './ArticleProperties.vue'
@@ -58,7 +58,7 @@ const {
   articleDirty, summaryDirty, metadataDirty, dirty, hasConflict, articlePending, pending, canSwitch,
   retry, validBody, editable, cannotWrite, credential, publishedPath, canImportDraft, canPreviewPlugin,
   canChangeSummary, canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs,
-  canPublishImages, revisionComparisonActive, taxonomyModalActive, sourceInspectorPending,
+  canPublish, canPublishImages, revisionComparisonActive, taxonomyModalActive, sourceInspectorPending,
   sourceSeek, historicalSeek, propertySeek, summarySeek, finishSourceSeek, finishHistoricalSeek,
   closeHistoricalSeek, finishPropertySeek, recheckComparison, focusSource, focusGroup, reopenRecent,
   activateQuickResult, focusQuickResult, quickResultHref, openArticle, openSavedWorkspace, navigateTo,
@@ -215,7 +215,7 @@ function onMoreCommand(command: unknown) {
           </span>
           <span v-if="!retry" class="studio-action-slot">
             <FsusButton native-type="button" size="sm" :variant="original?.published ? 'default' : 'primary'"
-              :disabled="cannotWrite || dirty || id === 0 || !original?.body.trim()" @click="submit('publish')">
+              :disabled="!canPublish" @click="submit('publish')">
               {{ original?.published ? t('author.write.publishRevision') : t('author.write.publishArticle') }}
             </FsusButton>
           </span>
@@ -262,6 +262,14 @@ function onMoreCommand(command: unknown) {
                 :active="inspectorReady && !revisionComparisonActive" :disabled="!canPreviewPlugin" />
             </FsusSettingsSection>
             </EditorInspector>
+          </span>
+          <span v-else-if="original" class="studio-action-slot">
+            <FsusTooltip :content="t('author.write.saveDraftForInspector')" placement="bottom">
+              <FsusButton class="inspector-launcher" size="sm" variant="ghost" native-type="button" disabled
+                v-bind="{ 'aria-description': t('author.write.saveDraftForInspector') }">
+                {{ t('author.editorInspector.inspector') }}
+              </FsusButton>
+            </FsusTooltip>
           </span>
         </template>
         <FsusDropdown v-if="authorizationReady && currentSession?.canAuthor" trigger="click" placement="bottom-end" @command="onMoreCommand">

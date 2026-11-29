@@ -257,7 +257,8 @@ defineExpose({
       <div class="workspace-source__meta">
         <div class="workspace-source__meta-left">
           <span class="workspace-source__bytes">{{ t('author.workspaceSourcePane.bytes', { p0: String(titleLength), p1: String(WireLimits.TitleBytes) }) }}</span>
-          <span v-if="focus && (pane.tab.articleId === 0 || pane.tab.risk === 'dirty' || pane.tab.risk === 'conflict')" class="workspace-source__hint">{{ t('author.workspaceSourcePane.save.the.draft.before.publishing') }}</span>
+          <span v-if="focus && pane.tab.articleId === 0" class="workspace-source__hint">{{ t('author.workspaceSourcePane.save.draft.for.inspector') }}</span>
+          <span v-else-if="focus && pane.tab.risk === 'dirty'" class="workspace-source__hint">{{ t('author.workspaceSourcePane.unsaved.changes.save.on.publish') }}</span>
         </div>
         <div class="workspace-source__meta-right">
           <label class="visually-hidden" :for="bodyId">{{ t('author.authorTextSearch.body') }}</label>

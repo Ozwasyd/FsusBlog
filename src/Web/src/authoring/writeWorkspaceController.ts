@@ -146,6 +146,7 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
   const activeGroupTabs = state.workspaceTabs.filter(candidate => candidate.group === tab?.group)
   const activeGroupIndex = activeGroupTabs.findIndex(candidate => candidate.active)
   const canCloseGroupTabs = editable && canSwitch && !state.opening && !state.revisionComparisonActive
+  const canPublish = editable && !cannotWrite && Boolean(original?.body.trim())
   const canPublishImages = !!credential && editable && tab?.risk === 'clean' && !cannotWrite && !dirty && !retry &&
     !!original?.body.trim()
   const inputArticle = parseArticleIdInput(state.openInput)
@@ -153,7 +154,7 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
   return {
     metadataDirty, recoveryBlocked, articleDirty, dirty, hasConflict, articlePending, pending, canSwitch, retry,
     validTitle, validBody, editable, cannotWrite, credential, canImportDraft, canPreviewPlugin, canChangeSummary,
-    canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs, canPublishImages, inputArticle,
+    canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs, canPublish, canPublishImages, inputArticle,
   }
 }
 
@@ -297,6 +298,12 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
     } catch { return false }
   }
 
+  function applySubmissionFailure(result: Awaited<ReturnType<typeof registry.retry>>): void {
+    if (result.kind === 'conflict') patch({ failure: format('author.write.theServerHasANewerRevisionCopyYour') })
+    else if (result.kind === 'blocked') patch({ failure: format(failureMessageKeyByReason[result.reason]) })
+    else if (result.kind === 'rejected') patch({ failure: format('author.write.theServerRejectedThisChangeCheckTheDraft') })
+  }
+
   async function finishSubmission(
     action: WriteAction, current: WorkspaceTab, document: Draft, identity: number, requested: ReturnType<typeof registry.retry>,
   ): Promise<void> {
@@ -306,9 +313,7 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
       if (result.recoverySettled === false) { patch({ failure: format('author.write.draftSavedRecoveryCleanupIsUnfinishedTryAgain') }); return }
       patch({ notice: format(savedMessageKeyByAction[action]) })
       if (!document.id) await router.replaceArticle(result.articleId, state.persistentWorkspace)
-    } else if (result.kind === 'conflict') patch({ failure: format('author.write.theServerHasANewerRevisionCopyYour') })
-    else if (result.kind === 'blocked') patch({ failure: format(failureMessageKeyByReason[result.reason]) })
-    else if (result.kind === 'rejected') patch({ failure: format('author.write.theServerRejectedThisChangeCheckTheDraft') })
+    } else applySubmissionFailure(result)
   }
 
   async function navigateTo(
@@ -673,7 +678,50 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
         const cleanWritable = current.risk === 'clean' && !currentFlags.cannotWrite
         switch (action) {
           case 'save': if (!currentFlags.cannotWrite) command = 'save'; break
-          case 'publish': if (!currentFlags.cannotWrite && document.body.trim()) command = commands.articleCommand(action); break
+          case 'publish': {
+            if (currentFlags.cannotWrite || !document.body.trim()) break
+            if (current.risk === 'dirty' || document.id === 0) {
+              const identity = session.identityEpoch()
+              patch({ failure: '', notice: '' })
+              const saveResult = await registry.save(current)
+              if (lifetime.signal.aborted || identity !== session.identityEpoch()) return
+              if (saveResult.kind !== 'saved') {
+                if (router.articleId() === current.articleId) applySubmissionFailure(saveResult)
+                return
+              }
+              if (saveResult.recoverySettled === false) {
+                if (router.articleId() === current.articleId) patch({ failure: format('author.write.draftSavedRecoveryCleanupIsUnfinishedTryAgain') })
+                return
+              }
+              const savedTab = state.tab, savedDocument = state.original
+              if (!savedTab || !savedDocument || savedTab.sessionId !== current.sessionId ||
+                  savedTab.articleId !== saveResult.articleId || router.articleId() !== current.articleId) {
+                if (!document.id) await router.replaceArticle(saveResult.articleId, state.persistentWorkspace)
+                return
+              }
+              if (savedTab.risk !== 'clean' || state.closingTabs || state.recoveryWorking || state.taxonomyDirty ||
+                  state.summaryDirty || state.taxonomyStale || !savedDocument.body.trim()) {
+                patch({ notice: format('author.write.draftSaved') })
+                if (!document.id) await router.replaceArticle(saveResult.articleId, state.persistentWorkspace)
+                return
+              }
+              const publishResult = await registry.commit(savedTab, 'publish', commands.articleCommand('publish'))
+              if (lifetime.signal.aborted || identity !== session.identityEpoch() || router.articleId() !== current.articleId) return
+              if (publishResult.kind === 'saved') {
+                if (publishResult.recoverySettled === false) {
+                  patch({ failure: format('author.write.draftSavedRecoveryCleanupIsUnfinishedTryAgain') })
+                } else {
+                  patch({ notice: format(savedMessageKeyByAction.publish) })
+                }
+              } else {
+                applySubmissionFailure(publishResult)
+              }
+              if (!document.id) await router.replaceArticle(saveResult.articleId, state.persistentWorkspace)
+              return
+            }
+            command = commands.articleCommand(action)
+            break
+          }
           case 'retract': if (!currentFlags.cannotWrite) command = commands.articleCommand(action); break
           case 'assign-taxonomy': if (selection && current.risk === 'clean' && !state.taxonomyStale && state.taxonomyDirty && !state.summaryDirty) command = commands.saveTaxonomy(selection); break
           case 'rollback-history': if (restore && cleanWritable) command = commands.restoreRevision(restore); break
