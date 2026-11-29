@@ -1,0 +1,352 @@
+module fsus.http2.hpack;
+
+import std;
+
+namespace fsus::http2::hpack {
+namespace {
+
+struct FieldView { std::string_view name, value; };
+struct HuffmanCode { std::uint32_t bits; std::uint8_t width; };
+
+// Data tables: RFC 7541, appendices A and B. Index zero is invalid.
+constexpr std::array<FieldView, 62> StaticTable{{
+    {},
+    {":authority", ""},
+    {":method", "GET"},
+    {":method", "POST"},
+    {":path", "/"},
+    {":path", "/index.html"},
+    {":scheme", "http"},
+    {":scheme", "https"},
+    {":status", "200"},
+    {":status", "204"},
+    {":status", "206"},
+    {":status", "304"},
+    {":status", "400"},
+    {":status", "404"},
+    {":status", "500"},
+    {"accept-charset", ""},
+    {"accept-encoding", "gzip, deflate"},
+    {"accept-language", ""},
+    {"accept-ranges", ""},
+    {"accept", ""},
+    {"access-control-allow-origin", ""},
+    {"age", ""},
+    {"allow", ""},
+    {"authorization", ""},
+    {"cache-control", ""},
+    {"content-disposition", ""},
+    {"content-encoding", ""},
+    {"content-language", ""},
+    {"content-length", ""},
+    {"content-location", ""},
+    {"content-range", ""},
+    {"content-type", ""},
+    {"cookie", ""},
+    {"date", ""},
+    {"etag", ""},
+    {"expect", ""},
+    {"expires", ""},
+    {"from", ""},
+    {"host", ""},
+    {"if-match", ""},
+    {"if-modified-since", ""},
+    {"if-none-match", ""},
+    {"if-range", ""},
+    {"if-unmodified-since", ""},
+    {"last-modified", ""},
+    {"link", ""},
+    {"location", ""},
+    {"max-forwards", ""},
+    {"proxy-authenticate", ""},
+    {"proxy-authorization", ""},
+    {"range", ""},
+    {"referer", ""},
+    {"refresh", ""},
+    {"retry-after", ""},
+    {"server", ""},
+    {"set-cookie", ""},
+    {"strict-transport-security", ""},
+    {"transfer-encoding", ""},
+    {"user-agent", ""},
+    {"vary", ""},
+    {"via", ""},
+    {"www-authenticate", ""},
+}};
+
+constexpr std::array<HuffmanCode, 257> HuffmanCodes{{
+    {0x1ff8u, 13}, {0x7fffd8u, 23}, {0xfffffe2u, 28}, {0xfffffe3u, 28},
+    {0xfffffe4u, 28}, {0xfffffe5u, 28}, {0xfffffe6u, 28}, {0xfffffe7u, 28},
+    {0xfffffe8u, 28}, {0xffffeau, 24}, {0x3ffffffcu, 30}, {0xfffffe9u, 28},
+    {0xfffffeau, 28}, {0x3ffffffdu, 30}, {0xfffffebu, 28}, {0xfffffecu, 28},
+    {0xfffffedu, 28}, {0xfffffeeu, 28}, {0xfffffefu, 28}, {0xffffff0u, 28},
+    {0xffffff1u, 28}, {0xffffff2u, 28}, {0x3ffffffeu, 30}, {0xffffff3u, 28},
+    {0xffffff4u, 28}, {0xffffff5u, 28}, {0xffffff6u, 28}, {0xffffff7u, 28},
+    {0xffffff8u, 28}, {0xffffff9u, 28}, {0xffffffau, 28}, {0xffffffbu, 28},
+    {0x14u, 6}, {0x3f8u, 10}, {0x3f9u, 10}, {0xffau, 12},
+    {0x1ff9u, 13}, {0x15u, 6}, {0xf8u, 8}, {0x7fau, 11},
+    {0x3fau, 10}, {0x3fbu, 10}, {0xf9u, 8}, {0x7fbu, 11},
+    {0xfau, 8}, {0x16u, 6}, {0x17u, 6}, {0x18u, 6},
+    {0x0u, 5}, {0x1u, 5}, {0x2u, 5}, {0x19u, 6},
+    {0x1au, 6}, {0x1bu, 6}, {0x1cu, 6}, {0x1du, 6},
+    {0x1eu, 6}, {0x1fu, 6}, {0x5cu, 7}, {0xfbu, 8},
+    {0x7ffcu, 15}, {0x20u, 6}, {0xffbu, 12}, {0x3fcu, 10},
+    {0x1ffau, 13}, {0x21u, 6}, {0x5du, 7}, {0x5eu, 7},
+    {0x5fu, 7}, {0x60u, 7}, {0x61u, 7}, {0x62u, 7},
+    {0x63u, 7}, {0x64u, 7}, {0x65u, 7}, {0x66u, 7},
+    {0x67u, 7}, {0x68u, 7}, {0x69u, 7}, {0x6au, 7},
+    {0x6bu, 7}, {0x6cu, 7}, {0x6du, 7}, {0x6eu, 7},
+    {0x6fu, 7}, {0x70u, 7}, {0x71u, 7}, {0x72u, 7},
+    {0xfcu, 8}, {0x73u, 7}, {0xfdu, 8}, {0x1ffbu, 13},
+    {0x7fff0u, 19}, {0x1ffcu, 13}, {0x3ffcu, 14}, {0x22u, 6},
+    {0x7ffdu, 15}, {0x3u, 5}, {0x23u, 6}, {0x4u, 5},
+    {0x24u, 6}, {0x5u, 5}, {0x25u, 6}, {0x26u, 6},
+    {0x27u, 6}, {0x6u, 5}, {0x74u, 7}, {0x75u, 7},
+    {0x28u, 6}, {0x29u, 6}, {0x2au, 6}, {0x7u, 5},
+    {0x2bu, 6}, {0x76u, 7}, {0x2cu, 6}, {0x8u, 5},
+    {0x9u, 5}, {0x2du, 6}, {0x77u, 7}, {0x78u, 7},
+    {0x79u, 7}, {0x7au, 7}, {0x7bu, 7}, {0x7ffeu, 15},
+    {0x7fcu, 11}, {0x3ffdu, 14}, {0x1ffdu, 13}, {0xffffffcu, 28},
+    {0xfffe6u, 20}, {0x3fffd2u, 22}, {0xfffe7u, 20}, {0xfffe8u, 20},
+    {0x3fffd3u, 22}, {0x3fffd4u, 22}, {0x3fffd5u, 22}, {0x7fffd9u, 23},
+    {0x3fffd6u, 22}, {0x7fffdau, 23}, {0x7fffdbu, 23}, {0x7fffdcu, 23},
+    {0x7fffddu, 23}, {0x7fffdeu, 23}, {0xffffebu, 24}, {0x7fffdfu, 23},
+    {0xffffecu, 24}, {0xffffedu, 24}, {0x3fffd7u, 22}, {0x7fffe0u, 23},
+    {0xffffeeu, 24}, {0x7fffe1u, 23}, {0x7fffe2u, 23}, {0x7fffe3u, 23},
+    {0x7fffe4u, 23}, {0x1fffdcu, 21}, {0x3fffd8u, 22}, {0x7fffe5u, 23},
+    {0x3fffd9u, 22}, {0x7fffe6u, 23}, {0x7fffe7u, 23}, {0xffffefu, 24},
+    {0x3fffdau, 22}, {0x1fffddu, 21}, {0xfffe9u, 20}, {0x3fffdbu, 22},
+    {0x3fffdcu, 22}, {0x7fffe8u, 23}, {0x7fffe9u, 23}, {0x1fffdeu, 21},
+    {0x7fffeau, 23}, {0x3fffddu, 22}, {0x3fffdeu, 22}, {0xfffff0u, 24},
+    {0x1fffdfu, 21}, {0x3fffdfu, 22}, {0x7fffebu, 23}, {0x7fffecu, 23},
+    {0x1fffe0u, 21}, {0x1fffe1u, 21}, {0x3fffe0u, 22}, {0x1fffe2u, 21},
+    {0x7fffedu, 23}, {0x3fffe1u, 22}, {0x7fffeeu, 23}, {0x7fffefu, 23},
+    {0xfffeau, 20}, {0x3fffe2u, 22}, {0x3fffe3u, 22}, {0x3fffe4u, 22},
+    {0x7ffff0u, 23}, {0x3fffe5u, 22}, {0x3fffe6u, 22}, {0x7ffff1u, 23},
+    {0x3ffffe0u, 26}, {0x3ffffe1u, 26}, {0xfffebu, 20}, {0x7fff1u, 19},
+    {0x3fffe7u, 22}, {0x7ffff2u, 23}, {0x3fffe8u, 22}, {0x1ffffecu, 25},
+    {0x3ffffe2u, 26}, {0x3ffffe3u, 26}, {0x3ffffe4u, 26}, {0x7ffffdeu, 27},
+    {0x7ffffdfu, 27}, {0x3ffffe5u, 26}, {0xfffff1u, 24}, {0x1ffffedu, 25},
+    {0x7fff2u, 19}, {0x1fffe3u, 21}, {0x3ffffe6u, 26}, {0x7ffffe0u, 27},
+    {0x7ffffe1u, 27}, {0x3ffffe7u, 26}, {0x7ffffe2u, 27}, {0xfffff2u, 24},
+    {0x1fffe4u, 21}, {0x1fffe5u, 21}, {0x3ffffe8u, 26}, {0x3ffffe9u, 26},
+    {0xffffffdu, 28}, {0x7ffffe3u, 27}, {0x7ffffe4u, 27}, {0x7ffffe5u, 27},
+    {0xfffecu, 20}, {0xfffff3u, 24}, {0xfffedu, 20}, {0x1fffe6u, 21},
+    {0x3fffe9u, 22}, {0x1fffe7u, 21}, {0x1fffe8u, 21}, {0x7ffff3u, 23},
+    {0x3fffeau, 22}, {0x3fffebu, 22}, {0x1ffffeeu, 25}, {0x1ffffefu, 25},
+    {0xfffff4u, 24}, {0xfffff5u, 24}, {0x3ffffeau, 26}, {0x7ffff4u, 23},
+    {0x3ffffebu, 26}, {0x7ffffe6u, 27}, {0x3ffffecu, 26}, {0x3ffffedu, 26},
+    {0x7ffffe7u, 27}, {0x7ffffe8u, 27}, {0x7ffffe9u, 27}, {0x7ffffeau, 27},
+    {0x7ffffebu, 27}, {0xffffffeu, 28}, {0x7ffffecu, 27}, {0x7ffffedu, 27},
+    {0x7ffffeeu, 27}, {0x7ffffefu, 27}, {0x7fffff0u, 27}, {0x3ffffeeu, 26},
+    {0x3fffffffu, 30},
+}};
+
+constexpr std::uint32_t Emit = 1u << 16;
+constexpr std::uint32_t Invalid = 1u << 17;
+
+struct HuffmanMachine {
+    std::array<std::uint32_t, 256 * 16> steps{};
+    std::array<bool, 256> terminal{};
+};
+
+consteval HuffmanMachine build_huffman_machine() {
+    struct Node {
+        std::array<int, 2> next{-1, -1};
+        int symbol = -1;
+    };
+    std::array<Node, 513> nodes{};
+    int used = 1;
+    for (int symbol = 0; symbol < 257; ++symbol) {
+        const auto [bits, width] = HuffmanCodes[symbol];
+        int n = 0;
+        for (int shift = width - 1; shift >= 0; --shift) {
+            const auto bit = (bits >> shift) & 1u;
+            if (nodes[n].next[bit] < 0) nodes[n].next[bit] = used++;
+            n = nodes[n].next[bit];
+        }
+        nodes[n].symbol = symbol;
+    }
+
+    std::array<int, 513> states{};
+    int count = 0;
+    for (int n = 0; n < used; ++n) {
+        if (nodes[n].symbol < 0) states[n] = count++;
+    }
+    if (count != 256 || used != 513) throw "Unexpected HPACK Huffman table shape";
+
+    HuffmanMachine out;
+    // The only legal partial code at the end of the string is 1–7 EOS prefix bits.
+    int eos_prefix = 0;
+    out.terminal[0] = true;
+    for (int width = 1; width <= 7; ++width) {
+        eos_prefix = nodes[eos_prefix].next[1];
+        out.terminal[states[eos_prefix]] = true;
+    }
+    for (int n = 0; n < used; ++n) {
+        if (nodes[n].symbol >= 0) continue;
+        for (int nibble = 0; nibble < 16; ++nibble) {
+            int pos = n;
+            std::uint32_t entry = 0;
+            for (int shift = 3; shift >= 0; --shift) {
+                pos = nodes[pos].next[(nibble >> shift) & 1];
+                if (pos < 0 || nodes[pos].symbol == 256) {
+                    entry = Invalid;
+                    break;
+                }
+                if (nodes[pos].symbol >= 0) {
+                    // Minimum code length is 5, so each nibble emits at most one byte.
+                    if (entry != 0) throw "More than one Huffman symbol per nibble";
+                    entry = Emit | (static_cast<std::uint32_t>(nodes[pos].symbol) << 8);
+                    pos = 0;
+                }
+            }
+            out.steps[states[n] * 16 + nibble] = entry == Invalid ? entry : entry | states[pos];
+        }
+    }
+    return out;
+}
+constexpr auto Huffman = build_huffman_machine();
+
+struct Cursor {
+    std::span<const std::uint8_t> bytes;
+    std::size_t pos = 0;
+
+    bool integer(unsigned prefix_bits, std::uint32_t& result) noexcept {
+        if (pos == bytes.size()) return false;
+        const std::uint32_t mask = (1u << prefix_bits) - 1;
+        result = bytes[pos++] & mask;
+        if (result != mask) return true;
+        for (unsigned shift = 0; shift <= 28 && pos < bytes.size(); shift += 7) {
+            const auto next = bytes[pos++];
+            const auto chunk = static_cast<std::uint32_t>(next & 0x7fu);
+            if (chunk > ((std::numeric_limits<std::uint32_t>::max() - result) >> shift)) return false;
+            result += chunk << shift;
+            if ((next & 0x80u) == 0) return true;
+        }
+        return false;
+    }
+
+    DecodeStatus string(std::string& dst, std::size_t limit) {
+        if (pos == bytes.size()) return DecodeStatus::CompressionError;
+        const bool huffman = (bytes[pos] & 0x80u) != 0;
+        std::uint32_t len;
+        if (!integer(7, len) || len > bytes.size() - pos) return DecodeStatus::CompressionError;
+        const auto encoded = bytes.subspan(pos, len);
+        pos += len;
+        if (!huffman) {
+            if (len > limit) return DecodeStatus::LimitExceeded;
+            dst.assign(reinterpret_cast<const char*>(encoded.data()), len);
+            return DecodeStatus::Ok;
+        }
+
+        dst.reserve(std::min<std::size_t>(limit, encoded.size() * 8 / 5));
+        std::uint8_t state = 0;
+        auto consume = [&](unsigned nibble) {
+            const auto step = Huffman.steps[static_cast<unsigned>(state) * 16 + nibble];
+            if (step & Invalid) return DecodeStatus::CompressionError;
+            state = static_cast<std::uint8_t>(step);
+            if (step & Emit) {
+                if (dst.size() == limit) return DecodeStatus::LimitExceeded;
+                dst.push_back(static_cast<char>(static_cast<std::uint8_t>(step >> 8)));
+            }
+            return DecodeStatus::Ok;
+        };
+        for (std::uint8_t byte : encoded) {
+            if (auto s = consume(byte >> 4); s != DecodeStatus::Ok) return s;
+            if (auto s = consume(byte & 15u); s != DecodeStatus::Ok) return s;
+        }
+        return Huffman.terminal[state] ? DecodeStatus::Ok : DecodeStatus::CompressionError;
+    }
+};
+
+std::size_t field_size(const Header& h) noexcept { return 32 + h.name.size() + h.value.size(); }
+
+} // namespace
+
+void Decoder::resize_table(std::size_t capacity) noexcept {
+    capacity_ = capacity;
+    while (bytes_ > capacity_) {
+        bytes_ -= field_size(dynamic_.back());
+        dynamic_.pop_back();
+    }
+}
+
+void Decoder::insert(const Header& header) {
+    const auto size = field_size(header);
+    if (size > capacity_) {
+        dynamic_.clear();
+        bytes_ = 0;
+        return;
+    }
+    while (bytes_ > capacity_ - size) {
+        bytes_ -= field_size(dynamic_.back());
+        dynamic_.pop_back();
+    }
+    dynamic_.push_front(header);
+    bytes_ += size;
+}
+
+DecodeStatus Decoder::decode(std::span<const std::uint8_t> block, std::vector<Header>& output) {
+    output.clear();
+    if (!usable_) return DecodeStatus::Unusable;
+    usable_ = false;
+    if (block.size() > MaxBlockBytes) return DecodeStatus::LimitExceeded;
+    auto fail = [&](DecodeStatus status) {
+        output.clear();
+        return status;
+    };
+    auto lookup = [&](std::uint32_t index) -> std::optional<FieldView> {
+        if (index == 0) return {};
+        if (index < StaticTable.size()) return StaticTable[index];
+        const auto pos = index - StaticTable.size();
+        if (pos >= dynamic_.size()) return {};
+        const auto& field = dynamic_[pos];
+        return FieldView{field.name, field.value};
+    };
+
+    Cursor in{block};
+    std::size_t remaining = MaxHeaderListBytes;
+    while (in.pos < in.bytes.size()) {
+        const auto first = in.bytes[in.pos];
+        if ((first & 0xe0u) == 0x20u) {
+            std::uint32_t capacity;
+            if (!output.empty() || !in.integer(5, capacity) || capacity > DynamicCapacity) {
+                return fail(DecodeStatus::CompressionError);
+            }
+            resize_table(capacity);
+            continue;
+        }
+        if (output.size() >= MaxFields || remaining < 32) return fail(DecodeStatus::LimitExceeded);
+        remaining -= 32;
+
+        const bool indexed = (first & 0x80u) != 0;
+        const bool insert_field = !indexed && (first & 0x40u) != 0;
+        std::uint32_t index;
+        if (!in.integer(indexed ? 7 : insert_field ? 6 : 4, index)) return fail(DecodeStatus::CompressionError);
+        Header header;
+        if (indexed || index != 0) {
+            const auto value = lookup(index);
+            if (!value) return fail(DecodeStatus::CompressionError);
+            if (value->name.size() + (indexed ? value->value.size() : 0) > remaining) {
+                return fail(DecodeStatus::LimitExceeded);
+            }
+            header.name = value->name;
+            if (indexed) header.value = value->value;
+        } else {
+            if (auto s = in.string(header.name, remaining); s != DecodeStatus::Ok) return fail(s);
+        }
+        remaining -= header.name.size();
+        if (!indexed) {
+            if (auto s = in.string(header.value, remaining); s != DecodeStatus::Ok) return fail(s);
+            header.never_index = (first & 0xf0u) == 0x10u;
+            if (insert_field) insert(header);
+        }
+        remaining -= header.value.size();
+        output.push_back(std::move(header));
+    }
+    usable_ = true;
+    return DecodeStatus::Ok;
+}
+
+} // namespace fsus::http2::hpack

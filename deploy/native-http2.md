@@ -29,3 +29,16 @@ the word-load implementation measured 9.00/8.77 ns per frame on the MacBook
 ARM64, and 16.59/12.34 ns on the Xeon x64 VPS. This includes advancing the
 receive span, not touching frame payload bytes, handling HPACK, dispatching
 requests, or writing network responses. It is not a QPS claim.
+
+The incoming HPACK decoder is implemented and tested against RFC 7541
+Appendix C request and response sequences, including dynamic-table eviction.
+Its budgets are 32 KiB compressed block, 32 KiB decoded header list (including
+the 32-octet per-field charge), 96 fields, and 4 KiB dynamic table per
+connection. A failed decoder cannot be reused; the eventual connection layer
+must handle that as terminal. It has no HTTP message validation or listener.
+
+The nibble Huffman state table avoids a branch and transition per bit. Against
+a bit-at-a-time reference, ARM64 took 55–328 ns instead of 100–583 ns for
+15/93/96-byte sample values; Xeon x64 took 122–1,012 ns instead of 922–4,845 ns.
+Both tests checked all byte values in 256 rotations. These are value-decode
+microbenchmarks, not complete compressed blocks or request throughput.

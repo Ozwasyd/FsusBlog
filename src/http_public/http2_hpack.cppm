@@ -1,0 +1,36 @@
+export module fsus.http2.hpack;
+
+import std;
+
+export namespace fsus::http2::hpack {
+
+inline constexpr std::size_t DynamicCapacity = 4096;
+inline constexpr std::size_t MaxBlockBytes = 32 * 1024;
+inline constexpr std::size_t MaxHeaderListBytes = 32 * 1024;
+inline constexpr std::size_t MaxFields = 96;
+
+struct Header {
+    std::string name;
+    std::string value;
+    bool never_index = false;
+};
+
+enum class DecodeStatus : std::uint8_t { Ok, CompressionError, LimitExceeded, Unusable };
+
+// One instance for incoming header blocks on one connection, in wire order.
+// A non-Ok result is terminal: it clears output and this instance may not be reused.
+class Decoder {
+public:
+    [[nodiscard]] DecodeStatus decode(std::span<const std::uint8_t> block, std::vector<Header>& output);
+
+private:
+    std::deque<Header> dynamic_;
+    std::size_t bytes_ = 0;
+    std::size_t capacity_ = DynamicCapacity;
+    bool usable_ = true;
+
+    void resize_table(std::size_t capacity) noexcept;
+    void insert(const Header& header);
+};
+
+} // namespace fsus::http2::hpack

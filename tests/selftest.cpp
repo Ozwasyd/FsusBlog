@@ -16,6 +16,7 @@ import fsus.contracts;
 import fsus.pg;
 import fsus.http;
 import fsus.http2.frames;
+import fsus.http2.hpack;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -529,6 +530,68 @@ void test_http2_frame_codec() {
           "HTTP/2 receiver ignores reserved stream-ID bit");
     check(!write_frame_header(hdr, MaxFramePayload + 1, 0, 0, 1) &&
           !write_frame_header(hdr, 0, 0, 0, MaxStreamId + 1), "HTTP/2 sender enforces wire field widths");
+}
+
+void test_http2_hpack() {
+    using namespace http2::hpack;
+    using Status = DecodeStatus;
+    std::vector<Header> fields;
+    auto decode = [&](Decoder& decoder, std::string_view hex) {
+        const auto bytes = from_hex(hex);
+        check(bytes.has_value(), "HPACK test vector hex");
+        return decoder.decode(*bytes, fields);
+    };
+    constexpr std::array<std::array<std::string_view, 3>, 2> requests{{
+        {"828684410f7777772e6578616d706c652e636f6d",
+         "828684be58086e6f2d6361636865",
+         "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"},
+        {"828684418cf1e3c2e5f23a6ba0ab90f4ff",
+         "828684be5886a8eb10649cbf",
+         "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"},
+    }};
+    for (const auto& group : requests) {
+        Decoder d;
+        for (std::size_t i = 0; i < group.size(); ++i) {
+            check(decode(d, group[i]) == Status::Ok && fields.size() == (i == 0 ? 4 : 5),
+                  "RFC 7541 request header blocks");
+            check(fields[0].name == ":method" && fields[0].value == "GET" &&
+                  fields[1].name == ":scheme" && fields[1].value == (i == 2 ? "https" : "http") &&
+                  fields[2].name == ":path" && fields[2].value == (i == 2 ? "/index.html" : "/") &&
+                  fields[3].name == ":authority" && fields[3].value == "www.example.com",
+                  "HPACK static and dynamic indexed fields");
+            if (i == 1) check(fields[4].name == "cache-control" && fields[4].value == "no-cache", "HPACK indexed literal");
+            if (i == 2) check(fields[4].name == "custom-key" && fields[4].value == "custom-value", "HPACK literal name and value");
+        }
+        check(decode(d, "1f0803616263") == Status::Ok && fields.size() == 1 &&
+              fields[0].name == "authorization" && fields[0].value == "abc" && fields[0].never_index,
+              "HPACK never-indexed header representation");
+    }
+
+    // Appendix C.6 exercises a constrained table and eviction across blocks.
+    Decoder response;
+    check(decode(response, "3fe101488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3") == Status::Ok &&
+          fields.size() == 4 && fields[0].value == "302" && fields[3].value == "https://www.example.com",
+          "HPACK constrained response table");
+    check(decode(response, "4883640effc1c0bf") == Status::Ok && fields.size() == 4 && fields[0].value == "307",
+          "HPACK eviction retains the correct newer indices");
+    check(decode(response, "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007") == Status::Ok &&
+          fields.size() == 6 && fields[2].value == "Mon, 21 Oct 2013 20:13:22 GMT" &&
+          fields[4].value == "gzip" && fields[5].name == "set-cookie" &&
+          fields[5].value == "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1",
+          "HPACK Huffman response after evictions");
+    check(decode(response, "20") == Status::Ok && fields.empty() &&
+          decode(response, "be") == Status::CompressionError && fields.empty(),
+          "HPACK resize to zero drops dynamic references");
+
+    for (std::string_view invalid : {"80", "ff", "ffffffffffffff", "8220", "3fe21f", "0181ff"}) {
+        Decoder d;
+        check(decode(d, invalid) == Status::CompressionError && fields.empty() &&
+              decode(d, "82") == Status::Unusable, "HPACK invalid block is terminal");
+    }
+    Decoder limits;
+    std::vector<std::uint8_t> many(MaxFields + 1, 0x82u);
+    check(limits.decode(many, fields) == Status::LimitExceeded && fields.empty(),
+          "HPACK field count is bounded");
 }
 
 void test_markdown_inline_run_boundaries() {
@@ -2575,6 +2638,7 @@ int main() {
     test_public_article_timestamp_rendering();
     test_public_article_shell_splice();
     test_http2_frame_codec();
+    test_http2_hpack();
     test_markdown_inline_run_boundaries();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();
