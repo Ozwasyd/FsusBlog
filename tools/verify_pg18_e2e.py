@@ -482,7 +482,7 @@ def benchmark_mixed_arrivals(http_port: int, origin: str, article_id: int, auth:
     print("Warm publication key: secure permissions rechecked; failed publish rolled back.", flush=True)
 
 
-def probe_publish_head_contention(http_port, auth, sql):
+def probe_publish_head_contention(http_port, auth, sql, admin_sql):
     import threading
 
     def head():
@@ -547,6 +547,27 @@ def probe_publish_head_contention(http_port, auth, sql):
         st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", payload, auth)
         assert st == 200, f"command replay failed: {st}"
     assert head() == after, "idempotent replay advanced the head"
+    # Break the last statement after the preceding proof and entry writes.
+    title, body = aeds_text("Head write rollback fixture"), aeds_text("rollback fixture")
+    draft = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + title + body
+    st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, draft), auth)
+    assert st == 200
+    article, rev = struct.unpack_from("<iq", decode_aeds(raw)[1])
+    command = struct.pack("<iq", article, rev) + uuid.uuid4().bytes + title + body
+    payload = encode_aeds(32771, command)
+    head_table = "public.publication_transparency_head"
+    constraint = "e2e_reject_transparency_head"
+    admin_sql(f"ALTER TABLE {head_table} ADD CONSTRAINT {constraint} CHECK (seq != {int(after['seq']) + 1})")
+    try:
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", payload, auth)
+        assert st == 500 and head() == after, f"head write did not fail atomically: HTTP {st}"
+        assert sql(f"SELECT count(*) FROM public.article_publication WHERE article_id={article}") == "0"
+        assert sql(f"SELECT count(*) FROM public.article_publication_transparency WHERE seq > {int(after['seq'])}") == "0"
+    finally:
+        admin_sql(f"ALTER TABLE {head_table} DROP CONSTRAINT {constraint}")
+    st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", payload, auth)
+    assert st == 200 and head()["seq"] == after["seq"] + 1, "retry after rolled-back head write failed"
+    print("Transparency head write failure: transaction rolled back, retry appended once.", flush=True)
     durations = sorted(round((e-s)*1000,2) for s,e in sample)
     print("Concurrent publication: " + json.dumps({"count": n,"durations_ms": durations,
           "wall_ms": round((max(e for s,e in sample)-min(s for s,e in sample))*1000,2)}), flush=True)
@@ -2086,7 +2107,13 @@ int main(void) {
             print("Single-slot PostgreSQL HTTP: cache warm, integrity fix, published import and options audit passed.")
 
         if os.environ.get("FSUSBLOG_E2E_PUBLISH_CONTENTION") == "1":
-            probe_publish_head_contention(http_port, auth_hdrs, export_sql)
+            def admin_sql(sql: str) -> None:
+                subprocess.run(
+                    [str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "postgres",
+                     "-d", "fsusblog_v3", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                    env=pg_env, check=True, capture_output=True, text=True,
+                )
+            probe_publish_head_contention(http_port, auth_hdrs, export_sql, admin_sql)
 
         if os.environ.get("FSUSBLOG_E2E_MIXED_ARRIVALS") == "1":
             benchmark_mixed_arrivals(http_port, origin, art_id, auth_hdrs, signing_key_path)

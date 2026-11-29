@@ -238,24 +238,47 @@ void record_publication_proof_v2(
     eh.update(receipt_sha);
     auto entry_sha = eh.finalize();
 
-    db.execute_args("INSERT INTO public.article_publication_proof "
-        "(publication_id, origin, key_id, key_version, key_sha256, issued_at, signature, transparency_seq) "
-        "VALUES ($1, $2, $3, 1, $4, $7, $5, $6) ON CONFLICT DO NOTHING",
-        publication_id, origin, key_id, spki_sha, sig, next_seq, pg::PgTimestamptz{published_at_ms});
-
-    db.execute_args("INSERT INTO public.article_publication_transparency (seq, publication_id, prev_sha256, receipt_sha256, entry_sha256) "
-        "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-        next_seq, publication_id, prev_sha, receipt_sha, entry_sha);
-
     std::string head_msg = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
     auto head_sig = crypto::p256_sign_p1363(*scalar, as_bytes(head_msg));
-    db.execute_args("INSERT INTO public.publication_transparency_head "
-        "(singleton, seq, entry_sha256, origin, key_id, key_version, key_sha256, attested_at, signature) "
-        "VALUES (true, $1, $2, $3, $4, 1, $5, pg_catalog.clock_timestamp(), $6) "
-        "ON CONFLICT (singleton) DO UPDATE SET seq = EXCLUDED.seq, entry_sha256 = EXCLUDED.entry_sha256, "
-        "origin = EXCLUDED.origin, key_id = EXCLUDED.key_id, key_sha256 = EXCLUDED.key_sha256, "
-        "attested_at = EXCLUDED.attested_at, signature = EXCLUDED.signature",
-        next_seq, entry_sha, origin, key_id, spki_sha, head_sig);
+
+    // A single ordered pipeline sync, not concurrent statements. The foreign
+    // keys require proof -> digest entry -> singleton head in this transaction.
+    using P = pg::PgParam;
+    const std::array proof = {
+        P::i64(publication_id), P::text(origin), P::text(key_id), P::bytea(spki_sha),
+        P::bytea(sig), P::i64(next_seq), P::timestamptz_ms(published_at_ms),
+    };
+    const std::array entry = {
+        P::i64(next_seq), P::i64(publication_id), P::bytea(prev_sha),
+        P::bytea(receipt_sha), P::bytea(entry_sha),
+    };
+    const std::array head = {
+        P::i64(next_seq), P::bytea(entry_sha), P::text(origin), P::text(key_id),
+        P::bytea(spki_sha), P::bytea(head_sig),
+    };
+    const std::array<pg::PgPipelineItem, 3> pipe = {{
+        {
+            "INSERT INTO public.article_publication_proof "
+            "(publication_id, origin, key_id, key_version, key_sha256, issued_at, signature, transparency_seq) "
+            "VALUES ($1, $2, $3, 1, $4, $7, $5, $6) ON CONFLICT DO NOTHING",
+            proof, {}, true,
+        },
+        {
+            "INSERT INTO public.article_publication_transparency (seq, publication_id, prev_sha256, receipt_sha256, entry_sha256) "
+            "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            entry, {}, true,
+        },
+        {
+            "INSERT INTO public.publication_transparency_head "
+            "(singleton, seq, entry_sha256, origin, key_id, key_version, key_sha256, attested_at, signature) "
+            "VALUES (true, $1, $2, $3, $4, 1, $5, pg_catalog.clock_timestamp(), $6) "
+            "ON CONFLICT (singleton) DO UPDATE SET seq = EXCLUDED.seq, entry_sha256 = EXCLUDED.entry_sha256, "
+            "origin = EXCLUDED.origin, key_id = EXCLUDED.key_id, key_version = EXCLUDED.key_version, key_sha256 = EXCLUDED.key_sha256, "
+            "attested_at = EXCLUDED.attested_at, signature = EXCLUDED.signature",
+            head, {}, true,
+        },
+    }};
+    (void)db.execute_pipeline(pipe);
 }
 
 void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeContext& runtime) {

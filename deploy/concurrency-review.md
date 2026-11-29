@@ -366,3 +366,10 @@ The reported wall time covers the whole burst. Receipt signing and
 head signing are separate, and the head signature is calculated while
 holding the shared row lock. A whole-request measurement alone cannot
 attribute the elapsed time to that lock.
+
+The proof, digest entry and singleton-head writes now use one ordered
+PostgreSQL pipeline while still holding the same row lock and transaction.
+This removes two protocol round trips, not database ordering or foreign
+key checks. The opt-in probe also rejects the final head write inside
+the test database and verifies that both earlier writes roll back,
+with an identical command succeeding once the fault is removed.
