@@ -60,3 +60,8 @@ Baseline: FsusBlog V3 `f0dd732`. The goal is to remove avoidable waiting, not to
 
 
 - Vault isolation: `FSUSBLOG_E2E_VAULT_ISOLATION=1 python3 tools/verify_pg18_e2e.py` temporarily pauses one automatic import inside the disposable database and verifies that a scheduled article reaches the public snapshot before the import is released. The released Vault import must reach the snapshot too.
+
+## Machine-code checks
+
+- UTF-8 validation retains scalar RFC 3629 rules for constant evaluation, other architectures and the first block containing non-ASCII. On ARM64 Clang, the ASCII scan consumes 32 bytes per iteration. Disassembly of the native module benchmark shows a paired vector load (`ldp q0, q1`), vector OR and `umaxv`; no handwritten assembly is used.
+- MacBook ARM64, Clang `-O3` with the standard ARMv8 build flags: seven alternating samples per input, comparing the native module's unchanged scalar validator and optimized entry point. Median ASCII costs for 32 B, 128 B, 1 KiB and 16 KiB were 4.17→1.94 ns, 8.01→3.98 ns, 52.48→15.15 ns and 675.26→181.90 ns. A mixed fixture (one Chinese character every eight bytes) was approximately even beyond 32 B. These are buffer-validation microbenchmarks, not site throughput. Native tests compare the output against scalar at unaligned boundaries with valid sequences, overlongs, surrogates and truncated input.

@@ -141,8 +141,10 @@ struct Uuid {
     }
 };
 
-// Strict RFC 3629 UTF-8 validation with SWAR 8-byte ASCII fast-path (rejects surrogates, overlongs, > U+10FFFF)
-[[nodiscard]] constexpr bool is_valid_utf8(std::span<const std::uint8_t> data) noexcept {
+namespace detail {
+
+// Strict scalar rules also serve constexpr and non-ARM builds.
+[[nodiscard]] constexpr bool validate_utf8_scalar(std::span<const std::uint8_t> data) noexcept {
     std::size_t i = 0;
     const std::size_t n = data.size();
     while (i < n) {
@@ -189,6 +191,39 @@ struct Uuid {
         }
     }
     return true;
+}
+
+#if defined(__aarch64__) && defined(__clang__)
+[[nodiscard, gnu::noinline]] inline bool validate_utf8_after_prefix(std::span<const std::uint8_t> data) noexcept {
+    return validate_utf8_scalar(data);
+}
+
+[[nodiscard]] inline bool validate_utf8_arm_prefix(std::span<const std::uint8_t> data) noexcept {
+    using ByteVec = std::uint8_t __attribute__((ext_vector_type(16)));
+    auto remaining = data.size();
+    const auto* ptr = data.data();
+    while (remaining >= 32) {
+        ByteVec a, b;
+        std::memcpy(&a, ptr, 16);
+        std::memcpy(&b, ptr + 16, 16);
+        if (__builtin_reduce_max(a | b) >= 0x80) break;
+        ptr += 32;
+        remaining -= 32;
+    }
+    // On the first non-ASCII block use the unchanged scalar validator from the block start.
+    return remaining == 0 || validate_utf8_after_prefix({ptr, remaining});
+}
+#endif
+
+} // namespace detail
+
+[[nodiscard]] constexpr bool is_valid_utf8(std::span<const std::uint8_t> data) noexcept {
+#if defined(__aarch64__) && defined(__clang__)
+    if !consteval {
+        if (data.size() >= 32) return detail::validate_utf8_arm_prefix(data);
+    }
+#endif
+    return detail::validate_utf8_scalar(data);
 }
 
 [[nodiscard]] inline bool is_valid_utf8(std::string_view sv) noexcept {

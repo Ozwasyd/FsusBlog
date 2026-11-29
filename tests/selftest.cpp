@@ -1301,6 +1301,30 @@ void probe_distinct_cold_render_isolation() {
     }
 }
 
+void test_utf8_ascii_prefix_boundaries() {
+    constexpr std::array<std::uint8_t, 2> valid{0xC2, 0xA2}, invalid{0xC0, 0x80};
+    static_assert(is_valid_utf8(valid) && !is_valid_utf8(invalid));
+    const std::array samples{
+        std::string_view("é"), std::string_view("中"), std::string_view("😀"),
+        std::string_view("\xE0\x80\xAF"), std::string_view("\xED\xA0\x80"),
+        std::string_view("\xF4\x90\x80\x80"), std::string_view("\x80"), std::string_view("\xF0\x9F"),
+    };
+    for (std::size_t alignment = 0; alignment < 16; ++alignment) {
+        for (std::size_t prefix = 24; prefix <= 70; ++prefix) {
+            for (const auto sample : samples) {
+                std::string input(alignment + prefix, 'A');
+                input += sample;
+                for (std::size_t tail : {0, 73}) {
+                    input.resize(alignment + prefix + sample.size() + tail, 'z');
+                    auto bytes = as_bytes(std::string_view(input).substr(alignment));
+                    check(is_valid_utf8(bytes) == detail::validate_utf8_scalar(bytes),
+                          "UTF-8 prefix preserves multibyte and invalid-sequence results at unaligned boundaries");
+                }
+            }
+        }
+    }
+}
+
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
 
@@ -2339,6 +2363,7 @@ int main() {
     std::cout << "Running FsusBlogV3 C++23 Module Self-Test Suite...\n";
     test_aeds_and_wire();
     test_low_level_primitives_and_crypto();
+    test_utf8_ascii_prefix_boundaries();
     test_pg_wire_sbo_binary_arrays_and_rowview();
     test_wait_free_striped_rcu();
     test_publication_reaper_lifetimes();
