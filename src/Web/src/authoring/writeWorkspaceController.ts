@@ -83,7 +83,7 @@ const initialWorkspaceState = (persistentWorkspace: boolean, authorizationReady:
   recentlyClosed: [] as readonly RecentlyClosed[], inspectorOpen: false,
   persistentWorkspace, authorizationReady, layoutRestoring: false, loading: false, opening: false,
   closingTabs: false, recoveryWorking: false, composing: undefined as number | undefined,
-  taxonomyDirty: false, summaryDirty: false, taxonomyStale: false, propertyPending: false,
+  taxonomyDirty: false, summaryDirty: false, summarySaving: false, taxonomyStale: false, propertyPending: false,
   revisionComparisonActive: false, taxonomyModalActive: false,
   notice: '', failure: '', navigationNotice: '', groupNotice: '', openInput: '',
 })
@@ -120,8 +120,8 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
   const dirty = articleDirty || metadataDirty
   const hasConflict = state.taxonomyStale || tab?.risk === 'conflict'
   const articlePending = tab?.risk === 'saving'
-  const pending = articlePending || state.propertyPending
-  const canSwitch = !state.layoutRestoring && !state.propertyPending && !metadataDirty && !state.recoveryWorking &&
+  const pending = articlePending || state.propertyPending || state.summarySaving
+  const canSwitch = !state.layoutRestoring && !state.propertyPending && !state.summarySaving && !metadataDirty && !state.recoveryWorking &&
     !state.closingTabs && !state.taxonomyModalActive && state.composing === undefined &&
     !(articlePending && tab?.articleId === 0)
   const retry = tab?.retry
@@ -138,8 +138,18 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
     !state.opening && !pending && !recoveryBlocked && !hasConflict && !retry &&
     (tab?.risk === 'clean' || tab?.risk === 'dirty')
   const canPreviewPlugin = cleanReady && original !== undefined && original.id > 0 && original.revision > 0n
-  const canChangeSummary = !!credential && editable && tab?.risk === 'clean' && !state.closingTabs && !pending &&
-    !recoveryBlocked && !hasConflict && !state.taxonomyDirty && validBody && validTitle
+  const summaryBlockReason: WriteMessageKey | undefined =
+    state.summarySaving || articlePending || state.closingTabs ? 'author.articleSummary.blocked.savingDraft'
+      : recoveryItemsCount > 0 ? 'author.articleSummary.blocked.recoveryPending'
+      : recoveryBlocked ? 'author.articleSummary.blocked.recoveryChecking'
+      : hasConflict ? 'author.articleSummary.blocked.conflict'
+      : retry ? 'author.articleSummary.blocked.retry'
+      : state.taxonomyDirty ? 'author.articleSummary.blocked.taxonomyDirty'
+      : state.propertyPending ? 'author.articleSummary.blocked.propertyPending'
+      : !validTitle || !validBody ? 'author.articleSummary.blocked.invalidDraft'
+      : !credential || !editable || (tab?.risk !== 'clean' && tab?.risk !== 'dirty') ? 'author.articleSummary.blocked.unavailable'
+      : undefined
+  const canChangeSummary = summaryBlockReason === undefined
   const canArrangeGroups = !!credential && editable && !state.opening && !state.layoutRestoring && !state.closingTabs &&
     state.composing === undefined && !state.revisionComparisonActive
   const otherGroup: WorkspaceGroup | undefined = tab && (tab.group === 'main' ? 'secondary' : 'main')
@@ -153,7 +163,7 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
 
   return {
     metadataDirty, recoveryBlocked, articleDirty, dirty, hasConflict, articlePending, pending, canSwitch, retry,
-    validTitle, validBody, editable, cannotWrite, credential, canImportDraft, canPreviewPlugin, canChangeSummary,
+    validTitle, validBody, editable, cannotWrite, credential, canImportDraft, canPreviewPlugin, canChangeSummary, summaryBlockReason,
     canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs, canPublish, canPublishImages, inputArticle,
   }
 }
@@ -171,7 +181,7 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
 
   let state: WriteWorkspaceState = initialWorkspaceState(ports.initialPersistentWorkspace, ports.initialAuthorizationReady)
   let layoutStarted = false, workspaceIdentity: number | undefined, persistedSession: string | undefined
-  let navigation = 0, explicitNavigation: NavigationIntent | undefined, disposed = false
+  let navigation = 0, explicitNavigation: NavigationIntent | undefined, summarySaveSequence = 0, disposed = false
 
   function emit(): void { for (const listener of listeners) listener() }
   function patch(partial: Partial<WriteWorkspaceState>): void { state = { ...state, ...partial }; emit() }
@@ -283,7 +293,7 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
 
   async function allowLeave(allTabs = false): Promise<boolean> {
     const currentFlags = flags()
-    if (state.propertyPending || state.closingTabs) return false
+    if (state.propertyPending || state.summarySaving || state.closingTabs) return false
     const candidates = (allTabs ? state.workspaceTabs : state.tab ? [state.tab] : [])
       .filter(item => item.risk !== 'clean' || (item.active && currentFlags.metadataDirty))
     if (!candidates.length) return true
@@ -388,7 +398,8 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
 
     onIdentityEpochChanged(): void {
       ++navigation
-      patch({ opening: false, composing: undefined, navigationNotice: '', groupNotice: '' })
+      ++summarySaveSequence
+      patch({ opening: false, summarySaving: false, composing: undefined, navigationNotice: '', groupNotice: '' })
     },
 
     mountSessionCheck(preloadedAuth: boolean): Promise<void> {
@@ -744,8 +755,50 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
       return commitForActiveDocument('publish-images', flags().canPublishImages, selection, commands.publishImages(selection.assets.slice()))
     },
 
-    saveSummary(edit: DraftSummaryEdit): Promise<void> {
-      return commitForActiveDocument('save-summary', flags().canChangeSummary && state.summaryDirty, edit, commands.updateSummary(edit.text))
+    async saveSummary(edit: DraftSummaryEdit): Promise<void> {
+      const currentFlags = flags(), current = state.tab, document = state.original
+      if (!current || !document || !currentFlags.canChangeSummary || !state.summaryDirty ||
+          edit.articleId !== document.id || edit.revision !== document.revision ||
+          edit.credential !== currentFlags.credential) return
+      const saveToken = ++summarySaveSequence
+      patch({ summarySaving: true })
+      try {
+        if (current.risk === 'clean') {
+          await commitForActiveDocument('save-summary', true, edit, commands.updateSummary(edit.text))
+          return
+        }
+        const identity = session.identityEpoch()
+        patch({ failure: '', notice: '' })
+        const saveResult = await registry.save(current)
+        if (lifetime.signal.aborted || identity !== session.identityEpoch()) return
+        if (saveResult.kind !== 'saved') {
+          if (router.articleId() === current.articleId) applySubmissionFailure(saveResult)
+          return
+        }
+        if (saveResult.recoverySettled === false) {
+          if (router.articleId() === current.articleId) {
+            patch({ failure: format('author.write.draftSavedRecoveryCleanupIsUnfinishedTryAgain') })
+          }
+          return
+        }
+        const savedTab = state.tab, savedDocument = state.original, savedFlags = flags()
+        if (!savedTab || !savedDocument || savedTab.sessionId !== current.sessionId ||
+            savedTab.articleId !== saveResult.articleId || router.articleId() !== current.articleId) {
+          return
+        }
+        if (savedTab.risk !== 'clean' || state.closingTabs || state.recoveryWorking || state.propertyPending ||
+            state.taxonomyDirty || state.summaryDirty || state.taxonomyStale ||
+            !savedFlags.credential || savedFlags.recoveryBlocked) {
+          patch({ notice: format('author.write.draftSaved') })
+          return
+        }
+        await finishSubmission(
+          'save-summary', savedTab, savedDocument, identity,
+          registry.commit(savedTab, 'save-summary', commands.updateSummary(edit.text)),
+        )
+      } finally {
+        if (!disposed && summarySaveSequence === saveToken && state.summarySaving) patch({ summarySaving: false })
+      }
     },
 
     async reloadDraft(): Promise<boolean> {

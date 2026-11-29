@@ -695,3 +695,73 @@ test('publish chains save then publish for new and dirty drafts, halts on save c
   assert.equal(conflicting.snap().original?.published, false)
   assert.equal(conflicting.snap().failure, 'author.write.theServerHasANewerRevisionCopyYour')
 })
+
+test('summary editing stays available on dirty drafts, chains save then summary, and reports exact block reasons', async () => {
+  const h = await openHarness({ initialArticleId: 10 })
+  expectFields(h.flags(), { canChangeSummary: true, summaryBlockReason: undefined })
+
+  h.controller.setTaxonomyDirty(true)
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.taxonomyDirty' })
+  h.controller.setTaxonomyDirty(false)
+
+  h.controller.setPropertyPending(true)
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.propertyPending' })
+  h.controller.setPropertyPending(false)
+
+  h.setRecoveryState([], true)
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.recoveryChecking' })
+  h.setRecoveryState([{
+    writer: 'w1', editSequence: 1, baseRevision: 3n,
+    title: 'Recovered', body: 'Recovered body', updatedAt: 500, expiresAt: 10_000, relationship: 'restore',
+  }], false)
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.recoveryPending' })
+  h.setRecoveryState([], false)
+
+  h.editCurrent('title', '   ')
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.invalidDraft' })
+
+  h.editCurrent('title', 'Updated Title With Summary')
+  h.editCurrent('body', 'Updated body with summary')
+  expectFields(h.flags(), { articleDirty: true, canChangeSummary: true, summaryBlockReason: undefined })
+
+  const summarySaved: Array<{ revision: bigint; text: string }> = []
+  const chained = await openHarness({
+    initialArticleId: 10,
+    transport: {
+      saveDraftSummary: async input => {
+        summarySaved.push({ revision: input.expectedRevision, text: input.text })
+        return makeDraft({
+          id: input.id, revision: input.expectedRevision + 1n,
+          title: 'Dirty Title', body: 'Dirty Body',
+        })
+      },
+    },
+  })
+  chained.editCurrent('title', 'Dirty Title')
+  chained.editCurrent('body', 'Dirty Body')
+  chained.controller.setSummaryDirty(true)
+  await chained.controller.saveSummary({
+    articleId: 10, revision: 3n, credential: chained.getSession()!.siteSessionId!, text: 'Chained summary',
+  })
+  assert.deepEqual(summarySaved, [{ revision: 4n, text: 'Chained summary' }])
+  expectFields(chained.snap(), { notice: 'author.write.summarySaved', summarySaving: false, summaryDirty: false })
+  expectFields(chained.snap().original, { revision: 5n, title: 'Dirty Title', body: 'Dirty Body' })
+  expectFields(chained.flags(), { articleDirty: false, canChangeSummary: true, summaryBlockReason: undefined })
+
+  const blockedDraft = await openHarness({
+    initialArticleId: 10,
+    transport: {
+      articleAction: async () => { throw new ApiError('CAS conflict', 409) },
+      saveDraftSummary: async () => { throw new Error('summary save must not run after draft save conflict') },
+    },
+  })
+  blockedDraft.editCurrent('title', 'Conflicting Dirty Title')
+  blockedDraft.controller.setSummaryDirty(true)
+  await blockedDraft.controller.saveSummary({
+    articleId: 10, revision: 3n, credential: blockedDraft.getSession()!.siteSessionId!, text: 'Unsaved summary',
+  })
+  expectFields(blockedDraft.snap(), { summarySaving: false, summaryDirty: true })
+  expectFields(blockedDraft.flags(), {
+    hasConflict: true, canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.conflict',
+  })
+})

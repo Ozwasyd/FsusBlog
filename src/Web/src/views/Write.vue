@@ -55,9 +55,9 @@ const {
   recovery, recoveryItems, recoveryFailure, recoveryChecking, recoveryWorking, recoveryBlocked,
   notice, failure, navigationNotice, groupNotice, layoutNotice, supportsSavedGroups,
   recentOpensVersion, recentOpensNotice, openInput, openAddress, inputArticle, selectedPanelTitle,
-  articleDirty, summaryDirty, metadataDirty, dirty, hasConflict, articlePending, pending, canSwitch,
+  articleDirty, summaryDirty, summarySaving, metadataDirty, dirty, hasConflict, articlePending, pending, canSwitch,
   retry, validBody, editable, cannotWrite, credential, publishedPath, canImportDraft, canPreviewPlugin,
-  canChangeSummary, canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs,
+  canChangeSummary, summaryBlockReason, canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs,
   canPublish, canPublishImages, revisionComparisonActive, taxonomyModalActive, sourceInspectorPending,
   sourceSeek, historicalSeek, propertySeek, summarySeek, finishSourceSeek, finishHistoricalSeek,
   closeHistoricalSeek, finishPropertySeek, recheckComparison, focusSource, focusGroup, reopenRecent,
@@ -239,8 +239,9 @@ function onMoreCommand(command: unknown) {
             <ArticleTaxonomy ref="taxonomyEditor" :article-id="original.id" :revision="original.revision" :identity="identityEpoch"
               :disabled="articleDirty || summaryDirty || pending || recoveryBlocked || !!retry || hasConflict"
               @change="setTaxonomyDirty" @save="submit('assign-taxonomy', $event)" @stale="markTaxonomyStale" @modal-change="setTaxonomyModalActive" />
-            <ArticleSummary ref="summaryEditor" :article-id="original.id" :revision="original.revision" :credential="credential"
-              :can-change="canChangeSummary" :saving="articlePending && summaryDirty" :source-target="summarySeek"
+            <ArticleSummary :key="`summary-${identityEpoch}`" ref="summaryEditor" :article-id="original.id" :revision="original.revision" :credential="credential"
+              :can-change="canChangeSummary" :saving="summarySaving || (articlePending && summaryDirty)" :draft-dirty="articleDirty"
+              :disabled-reason="summaryBlockReason ? t(summaryBlockReason) : ''" :source-target="summarySeek"
               :inspector-ready="inspectorReady" @source-revealed="finishSourceSeek" @change="setSummaryDirty" @save="saveSummary" />
             <ArticleProperties :article-id="original.id" :revision="original.revision" :identity="identityEpoch"
               :disabled="articleDirty || metadataDirty || articlePending || recoveryBlocked || !!retry || hasConflict"
