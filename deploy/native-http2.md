@@ -287,3 +287,11 @@ every two-byte Huffman input and header-list boundary cases. For 8-byte
 decoded fields, the isolated decoder measured 35.7→27.0 ns on arm64 and
 142→111 ns on x64; for 1,024-byte fields, 2.77→2.48 µs and 9.60→9.38 µs.
 These fixtures do not measure end-to-end request latency.
+
+HPACK Huffman decode fuses two nibble transitions for the 31 shallow
+states, with a 31 KiB read-only table. Deep states and the output-boundary
+path still use the nibble decoder. Differential checks covered all
+two-byte Huffman inputs, every decoded byte value, and the header budget.
+A 128-byte browser-style header value decoded in 450→370 ns on arm64 and
+871→573 ns on x64. On arm64, a 1 KiB full-byte-range fixture was about
+4% slower. These are decoder-only measurements.

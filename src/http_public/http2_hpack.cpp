@@ -160,6 +160,7 @@ consteval HuffmanMachine build_huffman_machine() {
     struct Node {
         std::array<int, 2> next{-1, -1};
         int symbol = -1;
+        int depth = 0;
     };
     std::array<Node, 513> nodes{};
     int used = 1;
@@ -168,7 +169,10 @@ consteval HuffmanMachine build_huffman_machine() {
         int n = 0;
         for (int shift = width - 1; shift >= 0; --shift) {
             const auto bit = (bits >> shift) & 1u;
-            if (nodes[n].next[bit] < 0) nodes[n].next[bit] = used++;
+            if (nodes[n].next[bit] < 0) {
+                nodes[used].depth = nodes[n].depth + 1;
+                nodes[n].next[bit] = used++;
+            }
             n = nodes[n].next[bit];
         }
         nodes[n].symbol = symbol;
@@ -176,8 +180,13 @@ consteval HuffmanMachine build_huffman_machine() {
 
     std::array<int, 513> states{};
     int count = 0;
+    // Keep the first five levels together for the byte-at-a-time table.
     for (int n = 0; n < used; ++n) {
-        if (nodes[n].symbol < 0) states[n] = count++;
+        if (nodes[n].symbol < 0 && nodes[n].depth <= 4) states[n] = count++;
+    }
+    if (count != 31) throw "Unexpected shallow Huffman table shape";
+    for (int n = 0; n < used; ++n) {
+        if (nodes[n].symbol < 0 && nodes[n].depth > 4) states[n] = count++;
     }
     if (count != 256 || used != 513) throw "Unexpected HPACK Huffman table shape";
 
@@ -213,6 +222,31 @@ consteval HuffmanMachine build_huffman_machine() {
     return out;
 }
 constexpr auto Huffman = build_huffman_machine();
+
+// For shallow states combine two nibble transitions: low byte is the next
+// state, the next two are decoded symbols, and bits 24–25 count symbols.
+constexpr std::size_t ByteStates = 31;
+constexpr std::uint32_t ByteInvalid = 1u << 26;
+constexpr auto HuffmanBytes = [] consteval {
+    std::array<std::uint32_t, ByteStates * 256> entries{};
+    for (std::size_t state = 0; state < ByteStates; ++state) {
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            const auto high = Huffman.steps[state * 16 + (byte >> 4)];
+            const auto low = Huffman.steps[(high & 255u) * 16 + (byte & 15u)];
+            std::uint32_t step = low & 255u;
+            if ((high | low) & Invalid) {
+                step = ByteInvalid;
+            } else if (high & Emit) {
+                step |= (high & 0xff00u) | (1u << 24);
+                if (low & Emit) step += ((low & 0xff00u) << 8) | (1u << 24);
+            } else if (low & Emit) {
+                step |= (low & 0xff00u) | (1u << 24);
+            }
+            entries[state * 256 + byte] = step;
+        }
+    }
+    return entries;
+}();
 
 struct Cursor {
     std::span<const std::uint8_t> bytes;
@@ -264,6 +298,17 @@ struct Cursor {
                 return DecodeStatus::Ok;
             };
             for (std::uint8_t byte : encoded) {
+                if (state < ByteStates && capacity - size >= 2) {
+                    const auto step = HuffmanBytes[static_cast<unsigned>(state) * 256 + byte];
+                    if (!(step & ByteInvalid)) {
+                        state = static_cast<std::uint8_t>(step);
+                        out[size] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
+                        out[size + 1] = static_cast<char>(static_cast<std::uint8_t>(step >> 16));
+                        size += step >> 24;
+                        continue;
+                    }
+                }
+                // Preserve nibble-order results at the output limit or on errors.
                 status = consume(byte >> 4);
                 if (status != DecodeStatus::Ok) return size;
                 status = consume(byte & 15u);
