@@ -1061,7 +1061,7 @@ struct Publications::SnapshotBuildInput {
     std::shared_ptr<PublicSnapshot> snapshot;
     std::vector<std::pair<std::size_t, std::size_t>> reused_bodies;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
-    std::unordered_map<std::int32_t, std::vector<contracts::TagItem>> tags_by_article;
+    std::unordered_map<std::int32_t, std::vector<std::int32_t>> tag_ids_by_article;
     std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
     std::vector<RawCatRow> raw_cats;
     std::vector<RawTagRow> raw_tags;
@@ -1098,7 +1098,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         std::int64_t cfg_rev = 0;
         std::int64_t pages_rev_sum = 0;
 
-        auto& tags_by_article = input.tags_by_article;
+        auto& tag_ids_by_article = input.tag_ids_by_article;
         auto& rights_by_article = input.rights_by_article;
 
         const bool use_manifest = previous && !previous->articles.empty();
@@ -1253,20 +1253,17 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             },
             false,
         });
+        // Resolve names and descriptions from the taxonomy rows already
+        // read by this transaction instead of repeating them on every edge.
         pipe.push_back({
-            "SELECT ap.article_id, t.id, t.name, COALESCE(t.description, '') "
+            "SELECT ap.article_id, artg.tag_id "
             "FROM public.article_publication ap "
             "JOIN public.article a ON a.id = ap.article_id "
             "JOIN public.article_revision_tag artg ON artg.article_id = ap.article_id AND artg.revision = ap.revision "
-            "JOIN public.tag t ON t.id = artg.tag_id "
-            "WHERE NOT a.deleted "
-            "ORDER BY ap.article_id ASC, t.id ASC",
+            "WHERE NOT a.deleted",
             {},
-            [&tags_by_article](const pg::PgRowView& rv) {
-                if (rv.size() < 4) return;
-                tags_by_article[rv.as_i32(0)].push_back(contracts::TagItem{
-                    rv.as_i32(1), rv.as_str(2), rv.as_str(3)
-                });
+            [&tag_ids_by_article](const pg::PgRowView& rv) {
+                if (rv.size() >= 2) tag_ids_by_article[rv.as_i32(0)].push_back(rv.as_i32(1));
             },
             false,
         });
@@ -1396,7 +1393,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     }
     snap->generation_header = std::to_string(snap->generation);
     {
-        auto tags_by_article = std::move(input.tags_by_article);
+        auto tag_ids_by_article = std::move(input.tag_ids_by_article);
         auto rights_by_article = std::move(input.rights_by_article);
         auto raw_cats = std::move(input.raw_cats);
         auto raw_tags = std::move(input.raw_tags);
@@ -1405,14 +1402,26 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         std::unordered_map<std::int32_t, std::int32_t> tag_counts_map;
         snap->article_index_by_id.reserve(snap->articles.size());
 
+        std::unordered_map<std::int32_t, const SnapshotBuildInput::RawTagRow*> tag_rows;
+        tag_rows.reserve(raw_tags.size());
+        for (const auto& t : raw_tags) tag_rows.emplace(t.id, &t);
+
         for (std::size_t row_i = 0; row_i < snap->articles.size(); ++row_i) {
             auto& rec = snap->articles[row_i];
             if (rec.summary.empty() && !snap->derived_summaries[row_i]) {
                 snap->derived_summaries[row_i] = true;
                 rec.summary = markdown::extract_summary(rec.body_markdown);
             }
-            if (auto tit = tags_by_article.find(rec.id); tit != tags_by_article.end()) {
-                rec.tags = std::move(tit->second);
+            if (auto tit = tag_ids_by_article.find(rec.id); tit != tag_ids_by_article.end()) {
+                auto& ids = tit->second;
+                std::ranges::sort(ids);
+                rec.tags.reserve(ids.size());
+                for (const auto id : ids) {
+                    if (auto row = tag_rows.find(id); row != tag_rows.end()) {
+                        const auto& t = *row->second;
+                        rec.tags.push_back({t.id, t.name, t.desc});
+                    }
+                }
             }
             if (auto rit = rights_by_article.find(rec.id); rit != rights_by_article.end()) {
                 rec.rights = std::move(rit->second);

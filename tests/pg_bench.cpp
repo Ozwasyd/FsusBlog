@@ -579,6 +579,51 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
                 "Clearing an authored summary must not reuse the authored text");
         std::cout << "  [snapshot-read] 5000 initial NULL author summaries, 5000 authored; explicit/cleared/empty fallback checks passed\n";
     }
+    // The taxonomy dictionary is refreshed independently of immutable
+    // bodies. Resolve current descriptions and names even when no body changes.
+    const auto before_tags = pubs.current();
+    const auto link_it = std::ranges::find_if(before_tags->articles, [](const auto& a) {
+        return a.tags.size() >= 2;
+    });
+    require(link_it != before_tags->articles.end(), "Tag fixture has at least two links");
+    const auto& linked = *link_it;
+    const auto renamed_id = linked.tags.front().id;
+    const auto unlink_id = linked.tags.back().id;
+    (void)db.execute_args("UPDATE public.tag SET description='Fixture tag description' WHERE id=$1", renamed_id);
+    const auto description_only = pubs.rebuild_from_db(pool, Class::PublicRead);
+    auto metadata_frame = [&](const auto& snap) {
+        const auto pos = snap->tag_index_by_id.at(renamed_id);
+        const auto& tag = snap->tags.at(pos);
+        return contracts::encode_taxonomy_exact_metadata_frame(
+            snap->generation, tag.id, true, tag.name, tag.description, snap->tag_counts.at(pos));
+    };
+    const auto& description_tags =
+        description_only->articles.at(description_only->article_index_by_id.at(linked.id)).tags;
+    require(description_only->body_rows_read == 0 && description_tags.front().description == "Fixture tag description" &&
+            metadata_frame(description_only) != metadata_frame(before_tags) &&
+            description_only->preencoded_tags_aeds == before_tags->preencoded_tags_aeds &&
+            description_only->search_engine.build_stats().analyzed_docs == 0,
+            "A tag description refresh changes exact metadata, not the tag list or analyzed documents");
+    (void)db.execute_args("UPDATE public.tag SET name='Fixture renamed tag' WHERE id=$1", renamed_id);
+    (void)db.execute_args("DELETE FROM public.article_revision_tag WHERE article_id=$1 AND revision=$2 AND tag_id=$3",
+                          linked.id, linked.revision, unlink_id);
+    const auto edited_tags = pubs.rebuild_from_db(pool, Class::PublicRead);
+    const auto& kept_tags = edited_tags->articles.at(edited_tags->article_index_by_id.at(linked.id)).tags;
+    require(edited_tags->body_rows_read == 0 && kept_tags.size() == linked.tags.size() - 1 &&
+            kept_tags.front().name == "Fixture renamed tag" &&
+            std::ranges::is_sorted(kept_tags, {}, &contracts::TagItem::id) &&
+            std::ranges::none_of(kept_tags, [&](const auto& tag) { return tag.id == unlink_id; }),
+            "Tag name, sorted order and unlink are reflected without rereading bodies");
+    require(edited_tags->tag_counts.at(edited_tags->tag_index_by_id.at(unlink_id)) + 1 ==
+            before_tags->tag_counts.at(before_tags->tag_index_by_id.at(unlink_id)),
+            "Removing one link decreases its taxonomy article count");
+    // Force an independent cold reference rather than relying on a previous snapshot.
+    server::Publications tag_reference(caps, lease);
+    const auto cold_tags = tag_reference.rebuild_from_db(pool, Class::PublicRead);
+    require(edited_tags->preencoded_tags_aeds == cold_tags->preencoded_tags_aeds &&
+            edited_tags->preencoded_home_10.raw == cold_tags->preencoded_home_10.raw &&
+            edited_tags->search_engine.local_fspk_etag() == cold_tags->search_engine.local_fspk_etag(),
+            "Warm and cold tag projection preserves taxonomy, home and local search bytes");
     std::cout << std::format(
         "  [snapshot-read] category, rights and deletion visible; full-read parity for home, RSS and {} articles; "
         "full body bytes={}\n", cold->prewarmed_articles.size(), cold->body_bytes_read);

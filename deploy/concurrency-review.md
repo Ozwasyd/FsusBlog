@@ -512,3 +512,16 @@ without edits and from 75.6 to 69.8 ms with one edit. Outside the database
 lease, the corresponding medians were 20.5 to 14.0 ms and 23.2 to 16.2 ms.
 Cold medians and fixture peak RSS stayed roughly flat. These are local
 snapshot timings, not production request latencies.
+
+### Compact tag edges in snapshot reads
+
+The repeatable-read transaction streams only article and tag IDs for
+each link. After returning the connection, the builder hydrates and
+sorts article tags using the dictionary read in that same transaction.
+Tag descriptions, link order, and taxonomy counts retain their semantics.
+
+Two interleaved runs per variant of the mixed-summary 10,000-article
+PostgreSQL 18 fixture on the MacBook measured median warm rebuild time
+at 61.5 to 55.7 ms without edits and 64.4 to 59.2 ms with one edited
+revision. The corresponding database lease medians were 48.9 to
+41.4 ms and 50.1 to 42.0 ms. These are local fixture measurements.
