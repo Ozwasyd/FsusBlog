@@ -15,13 +15,16 @@ class Connection {
 public:
     using Owner = std::shared_ptr<const http::Response>;
     using Sink = std::function<bool(std::span<const std::uint8_t>, std::span<const std::uint8_t>, const Owner&)>;
-    using Dispatch = std::function<http::Response(http::Request&)>;
+    // A null response transfers dispatch to an asynchronous owner. In that
+    // case the caller may move request storage and later call complete(id).
+    using Dispatch = std::function<std::optional<http::Response>(std::uint32_t, http::Request&)>;
     static constexpr std::size_t StreamCap = 16;
     static constexpr std::size_t BufferedBodyCap = 4 * 1024 * 1024;
 
     [[nodiscard]] bool begin(const Sink& sink);
     void reject_frame_size(const Sink& sink);
     [[nodiscard]] bool accept(const FrameView& frame, const Sink& sink, const Dispatch& dispatch);
+    [[nodiscard]] bool complete(std::uint32_t id, http::Response response, const Sink& sink);
     // One fair sweep. Return nullopt on a sink failure; zero means blocked/idle.
     [[nodiscard]] std::optional<std::size_t> pump(const Sink& sink);
 
@@ -32,7 +35,10 @@ private:
         Owner response;
         std::int64_t send_credit = 65'535;
         std::size_t sent = 0;
+        std::size_t received = 0;
         std::uint32_t id = 0;
+        http::Method method = http::Method::Get;
+        bool dispatched = false;
         bool replied = false;
     };
     std::array<Stream, StreamCap> streams_{};
@@ -55,6 +61,7 @@ private:
     [[nodiscard]] bool connection_error(const Sink& sink, std::uint32_t code);
     [[nodiscard]] bool stream_error(const Sink& sink, std::uint32_t id, std::uint32_t code);
     [[nodiscard]] bool finish(Stream& stream, const Sink& sink, const Dispatch& dispatch);
+    [[nodiscard]] bool respond(Stream& stream, http::Response response, const Sink& sink);
 };
 
 } // namespace fsus::http2

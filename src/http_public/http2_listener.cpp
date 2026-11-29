@@ -31,25 +31,77 @@ struct LoopbackListener::Impl {
         bool closing = false;
     };
 
+    struct Job {
+        std::uint64_t peer = 0;
+        std::uint32_t stream = 0;
+        http::Request request;
+        std::size_t bytes = 0;
+    };
+    struct Result {
+        std::uint64_t peer;
+        std::uint32_t stream;
+        http::Response response;
+    };
+    static constexpr std::size_t DispatchCap = 16;
+    static constexpr std::size_t DispatchBodyCap = 8 * 1024 * 1024;
+
     http::HttpServer& server;
     Fd listener;
     sys::EventPoller poller;
     std::uint16_t port_number = 0;
     std::unordered_map<std::uint64_t, std::unique_ptr<Peer>> clients;
     std::uint64_t serial = 0;
+    std::mutex jobs_mutex;
+    std::condition_variable jobs_ready;
+    std::deque<Job> jobs;
+    std::deque<Result> completed;
+    std::deque<Result> pending_results;
+    std::size_t dispatched = 0;
+    std::size_t dispatch_bytes = 0;
+    bool dispatch_stopping = false;
+    std::vector<std::jthread> dispatchers;
     std::jthread worker;
 
     Impl(http::HttpServer& shared, std::uint16_t port) : server(shared) {
         listener.fd = sys::create_nonblocking_listener("127.0.0.1", port, 32);
         port_number = sys::socket_local_port(listener.fd);
         poller.add_or_modify(listener.fd, 0, true, false);
-        worker = std::jthread([this](std::stop_token stop) {
-            try { run(stop); }
-            catch (const std::exception& e) {
-                std::cerr << "[fsusblog-h2c] experimental listener stopped: " << e.what() << '\n';
+        dispatchers.reserve(2);
+        try {
+            for (unsigned i = 0; i < 2; ++i) {
+                dispatchers.emplace_back([this] {
+                    try { dispatch_loop(); }
+                    catch (...) {
+                        {
+                            std::lock_guard lock(jobs_mutex);
+                            dispatch_stopping = true;
+                        }
+                        jobs_ready.notify_all();
+                        poller.wake();
+                    }
+                });
             }
-            clients.clear();
-        });
+            worker = std::jthread([this](std::stop_token stop) {
+                try { run(stop); }
+                catch (const std::exception& e) {
+                    std::cerr << "[fsusblog-h2c] experimental listener stopped: " << e.what() << '\n';
+                }
+                clients.clear();
+            });
+        } catch (...) {
+            stop_dispatchers();
+            throw;
+        }
+    }
+
+    void stop_dispatchers() noexcept {
+        {
+            std::lock_guard lock(jobs_mutex);
+            dispatch_stopping = true;
+            jobs.clear();
+        }
+        jobs_ready.notify_all();
+        dispatchers.clear();
     }
 
     void stop() noexcept {
@@ -57,8 +109,96 @@ struct LoopbackListener::Impl {
         worker.request_stop();
         poller.wake();
         worker.join();
+        stop_dispatchers();
         sys::close_fd(listener.fd);
         listener.fd = -1;
+    }
+
+    bool enqueue(std::uint64_t peer, std::uint32_t stream, http::Request& request) {
+        const auto bytes = request.body.capacity();
+        {
+            std::lock_guard lock(jobs_mutex);
+            if (dispatch_stopping || dispatched >= DispatchCap || bytes > DispatchBodyCap - dispatch_bytes) {
+                return false;
+            }
+            jobs.push_back(Job{peer, stream, std::move(request), bytes});
+            ++dispatched;
+            dispatch_bytes += bytes;
+        }
+        jobs_ready.notify_one();
+        return true;
+    }
+
+    void dispatch_loop() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock lock(jobs_mutex);
+                jobs_ready.wait(lock, [&] { return dispatch_stopping || !jobs.empty(); });
+                if (dispatch_stopping) return;
+                job = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            http::Response response;
+            try {
+                response = server.dispatch_through_pipeline(job.request);
+                if (response.sendfile_fd >= 0) {
+                    sys::close_fd(response.sendfile_fd);
+                    response.sendfile_fd = -1;
+                    response = http::Response::text("File delivery is unavailable on the experimental HTTP/2 listener.", 501);
+                } else if (std::max(response.shared_body.size(), response.owned_body.capacity()) > Connection::BufferedBodyCap) {
+                    response = http::Response::text("Experimental HTTP/2 response budget exceeded.", 503);
+                }
+            } catch (...) {
+                response = http::Response::text("HTTP/2 request dispatch failed.", 500);
+            }
+            job.request = {};
+            {
+                std::lock_guard lock(jobs_mutex);
+                dispatch_bytes -= job.bytes;
+                if (dispatch_stopping) return;
+                completed.push_back(Result{job.peer, job.stream, std::move(response)});
+            }
+            poller.wake();
+        }
+    }
+
+    void arm(std::uint64_t id, const Peer& peer) {
+        poller.add_or_modify(peer.socket.fd, id, !peer.closing && peer.output.can_accept(),
+                             !peer.output.empty());
+    }
+
+    void apply_completions() {
+        {
+            std::lock_guard lock(jobs_mutex);
+            while (!completed.empty()) {
+                pending_results.push_back(std::move(completed.front()));
+                completed.pop_front();
+            }
+        }
+        for (auto it = pending_results.begin(); it != pending_results.end();) {
+            const auto id = it->peer;
+            if (auto peer_it = clients.find(id); peer_it != clients.end() && !peer_it->second->closing) {
+                auto& peer = *peer_it->second;
+                if (!peer.output.can_accept()) { ++it; continue; }
+                const Connection::Sink sink = [&](auto header, auto payload, const Connection::Owner& owner) {
+                    return peer.output.push(header, payload, owner);
+                };
+                try {
+                    if (!peer.connection.complete(it->stream, std::move(it->response), sink) ||
+                        !drive(id, peer, false, false)) {
+                        remove(id);
+                    } else {
+                        arm(id, peer);
+                    }
+                } catch (const std::exception&) {
+                    remove(id);
+                }
+            }
+            it = pending_results.erase(it);
+            std::lock_guard lock(jobs_mutex);
+            --dispatched;
+        }
     }
 
     void remove(std::uint64_t id) {
@@ -85,15 +225,16 @@ struct LoopbackListener::Impl {
         }
     }
 
-    bool drive(Peer& p, bool readable, bool writable) {
+    bool drive(std::uint64_t peer_id, Peer& p, bool readable, bool writable) {
         const int fd = p.socket.fd;
         const Connection::Sink sink = [&](auto header, auto payload, const Connection::Owner& owner) {
             return p.output.push(header, payload, owner);
         };
-        const Connection::Dispatch dispatch = [&](http::Request& request) {
+        const Connection::Dispatch dispatch = [&](std::uint32_t stream, http::Request& request) -> std::optional<http::Response> {
             request.remote_ip = p.remote_ip;
             request.peer_is_loopback = true;
-            return server.dispatch_through_pipeline(request);
+            if (enqueue(peer_id, stream, request)) return std::nullopt;
+            return http::Response::text("HTTP/2 dispatch queue is full.", 503);
         };
         const OutputQueue::Write writer = [&](auto spans, bool& blocked) {
             return sys::writev_nonblocking(fd, spans, blocked);
@@ -175,16 +316,16 @@ struct LoopbackListener::Impl {
                 try {
                     auto& peer = *it->second;
                     if ((event.hangup_or_error && !event.readable && !event.writable) ||
-                        !drive(peer, event.readable, event.writable)) {
+                        !drive(id, peer, event.readable, event.writable)) {
                         remove(id);
                     } else {
-                        poller.add_or_modify(peer.socket.fd, id, !peer.closing && peer.output.can_accept(),
-                                             !peer.output.empty());
+                        arm(id, peer);
                     }
                 } catch (const std::exception&) {
                     remove(id);
                 }
             }
+            apply_completions();
             const auto now = Clock::now();
             for (auto it = clients.begin(); it != clients.end();) {
                 const auto id = it->first;

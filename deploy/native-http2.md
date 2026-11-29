@@ -109,6 +109,14 @@ cannot accept a complete frame batch. The test mode now drives this same
 listener; `FSUSBLOG_E2E_H2=1` additionally exercises the actual V3 executable
 with PostgreSQL and compares ordinary RSS and article AEDS against HTTP/1.1.
 
-This remains experimental: routing is shared, but the local loop dispatches
-synchronously, does not handle sendfile/deferred replies, and has not been
-through a fair production 1.1/2 benchmark. It doesn't expose HTTPS or HTTP/3.
+The local listener now moves application requests to two bounded dispatch
+workers. At most 16 dispatches can be queued, running, or waiting for I/O
+completion, and queued/running request bodies are capped at 8 MiB total.
+Completions are handed back to the reactor by peer identity and HTTP/2 stream
+ID. Cancellation or disconnect cannot revive the stream, although it does not
+cancel application code that already started. A gated test verifies that one
+blocked route does not prevent another curl client from completing.
+
+This remains experimental: the workers are not the common server worker
+lanes, sendfile/deferred replies are not supported, and no fair production
+1.1/2 benchmark has been established. It does not expose HTTPS or HTTP/3.

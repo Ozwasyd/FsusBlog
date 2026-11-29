@@ -739,7 +739,7 @@ void test_http2_data_windows() {
         sent.push_back({hdr[3], hdr[4], id, payload.size()});
         return true;
     };
-    const Connection::Dispatch dispatch = [](http::Request& r) {
+    const Connection::Dispatch dispatch = [](std::uint32_t, http::Request& r) {
         if (r.method == http::Method::Head) return http::Response::text("hello");
         return http::Response::text(std::string(70'000, 'x'));
     };
@@ -772,6 +772,34 @@ void test_http2_data_windows() {
     check(total == 140'000 &&
           std::ranges::count_if(sent,[](const Output& f){return f.type == 0 && (f.flags & 1);}) == 2,
           "HTTP/2 stream DATA ends after both full bodies");
+}
+
+void test_http2_late_completion() {
+    using namespace http2;
+    Connection connection;
+    std::size_t frames = 0;
+    const Connection::Sink sink = [&](auto, auto, const Connection::Owner&) {
+        ++frames;
+        return true;
+    };
+    std::vector<http::Request> jobs;
+    const Connection::Dispatch deferred = [&](std::uint32_t, http::Request& request) -> std::optional<http::Response> {
+        jobs.push_back(std::move(request));
+        return std::nullopt;
+    };
+    check(connection.begin(sink) && connection.accept({{},0,4,0}, sink, deferred),
+          "Start HTTP/2 asynchronous dispatch fixture");
+    const auto headers = from_hex("828684410f7777772e6578616d706c652e636f6d").value();
+    constexpr std::array<std::uint8_t, 4> cancellation{0,0,0,8};
+    check(connection.accept({headers,1,1,5},sink,deferred) &&
+          connection.accept({headers,3,1,5},sink,deferred) && jobs.size() == 2 &&
+          connection.pump(sink) == 0, "HTTP/2 dispatch can await multiple results without sending DATA");
+    check(connection.accept({cancellation,1,3,0},sink,deferred), "Client cancels one pending stream");
+    const auto before = frames;
+    check(connection.complete(1,http::Response::text("stale"),sink) && frames == before &&
+          connection.complete(3,http::Response::text("fresh"),sink) && frames == before + 1 &&
+          connection.pump(sink) == 5 && frames == before + 2,
+          "Late HTTP/2 completion cannot emit data on a cancelled stream");
 }
 
 void test_http2_short_write_queue() {
@@ -834,6 +862,15 @@ void probe_http2_loopback() {
     router.add(http::Method::Post, "/echo", [](const http::Request& req) {
         return http::Response::bytes_owned(req.body, "application/octet-stream");
     });
+    std::promise<void> started;
+    auto started_ack = started.get_future();
+    std::promise<void> unblock;
+    auto gate = unblock.get_future().share();
+    router.add(http::Method::Get, "/paused", [&](const http::Request&) {
+        started.set_value();
+        gate.wait();
+        return http::Response::text("resumed");
+    });
     http::HttpServer server(router,{});
     LoopbackListener listener(server, 0);
     const auto port = listener.port();
@@ -859,6 +896,19 @@ void probe_http2_loopback() {
     const std::array<std::string,2> post{"--data-binary","@-"};
     const std::string upload(70'000,'B');
     check(request("/echo",post,as_bytes(upload)).ends_with(upload), "HTTP/2 POST DATA crosses the initial window");
+    auto paused = std::async(std::launch::async, [&] { return request("/paused"); });
+    try {
+        check(started_ack.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+              "HTTP/2 worker enters gated route");
+        check(request("/hello?name=V3").ends_with("\r\n\r\nhello V3"),
+              "A paused HTTP/2 handler does not block unrelated socket I/O");
+    } catch (...) {
+        unblock.set_value();
+        paused.wait();
+        throw;
+    }
+    unblock.set_value();
+    check(paused.get().ends_with("\r\n\r\nresumed"), "HTTP/2 gated route completes after release");
     listener.stop();
     std::cout << "  [PASS] curl HTTP/2 prior knowledge GET, HEAD, 110 KB download, 70 KB POST\n";
 }
@@ -2931,6 +2981,7 @@ int main() {
     test_http2_request_and_response_fields();
     test_http2_data_windows();
     test_http2_short_write_queue();
+    test_http2_late_completion();
     if (sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PROBE") == "1") probe_http2_loopback();
     test_markdown_inline_run_boundaries();
     test_zip_and_image_and_js();

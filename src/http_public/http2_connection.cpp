@@ -63,7 +63,7 @@ Connection::Stream* Connection::find(std::uint32_t id) noexcept {
 }
 
 void Connection::release(Stream& stream) noexcept {
-    buffered_ -= stream.request.body.size();
+    buffered_ -= stream.received;
     if (stream.response) owned_response_bytes_ -= response_cost(*stream.response);
     // Release allocations rather than retaining up to a body cap per idle slot.
     stream = {};
@@ -93,7 +93,23 @@ bool Connection::finish(Stream& stream, const Sink& sink, const Dispatch& dispat
     if (stream.length && *stream.length != stream.request.body.size()) {
         return stream_error(sink, stream.id, Protocol);
     }
-    auto response = dispatch(stream.request);
+    stream.method = stream.request.method;
+    stream.dispatched = true;
+    auto response = dispatch(stream.id, stream.request);
+    return !response || respond(stream, std::move(*response), sink);
+}
+
+bool Connection::complete(std::uint32_t id, http::Response response, const Sink& sink) {
+    auto* stream = find(id);
+    if (!stream || !stream->dispatched || stream->replied || stopped_) {
+        if (response.sendfile_fd >= 0) sys::close_fd(response.sendfile_fd);
+        // A late completion cannot reopen a cancelled stream.
+        return true;
+    }
+    return respond(*stream, std::move(response), sink);
+}
+
+bool Connection::respond(Stream& stream, http::Response response, const Sink& sink) {
     // This synchronous harness cannot own a paced descriptor or deferred work.
     if (response.sendfile_fd >= 0) {
         sys::close_fd(response.sendfile_fd);
@@ -105,7 +121,7 @@ bool Connection::finish(Stream& stream, const Sink& sink, const Dispatch& dispat
 
     const auto size = body(response).size();
     const bool no_content = response.status == 204 || response.status == 304;
-    const bool end = no_content || stream.request.method == http::Method::Head || size == 0;
+    const bool end = no_content || stream.method == http::Method::Head || size == 0;
     if (!end && response_cost(response) > BufferedBodyCap - owned_response_bytes_) return stream_error(sink, stream.id, Calm);
 
     hpack::ResponseEncoder encoder(encoded_);
@@ -139,7 +155,8 @@ bool Connection::finish(Stream& stream, const Sink& sink, const Dispatch& dispat
         release(stream);
     } else {
         owned_response_bytes_ += response_cost(response);
-        buffered_ -= stream.request.body.size();
+        buffered_ -= stream.received;
+        stream.received = 0;
         stream.request = {};
         stream.response = std::make_shared<http::Response>(std::move(response));
         stream.replied = true;
@@ -235,11 +252,12 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
     if (charge > DefaultMaxFramePayload) return connection_error(sink, FrameSize);
     if (charge != 0 && !emit(sink, Window, 0, 0, be32(charge))) return false;
     auto* stream = find(id);
-    if (!stream || stream->replied) return stream_error(sink, id, Closed);
+    if (!stream || stream->dispatched) return stream_error(sink, id, Closed);
     if (payload.size() > BufferedBodyCap - buffered_) return stream_error(sink, id, Calm);
     if (!payload.empty()) {
         stream->request.body.insert(stream->request.body.end(), payload.begin(), payload.end());
         buffered_ += payload.size();
+        stream->received += payload.size();
     }
     if (stream->length && stream->request.body.size() > *stream->length) return stream_error(sink, id, Protocol);
     if (frame.flags & End) return finish(*stream, sink, dispatch);
