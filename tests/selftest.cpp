@@ -972,8 +972,12 @@ void probe_http2_loopback() {
     check(headers.ends_with("\r\n\r\n") && headers.contains("content-length: 5\r\n"), "HTTP/2 HEAD sends no DATA");
     check(request("/large").ends_with(std::string(110'000,'Z')), "HTTP/2 GET crosses the initial window");
     const std::array<std::string,2> post{"--data-binary","@-"};
-    const std::string upload(70'000,'B');
-    check(request("/echo",post,as_bytes(upload)).ends_with(upload), "HTTP/2 POST DATA crosses the initial window");
+    std::string upload(190'001, '\0');
+    for (std::size_t i = 0; i < upload.size(); ++i) {
+        upload[i] = static_cast<char>((i * 131 + i / 251) & 255);
+    }
+    check(request("/echo",post,as_bytes(upload)).ends_with(upload),
+          "HTTP/2 binary POST crosses receive-buffer and flow-control boundaries byte-for-byte");
     auto paused = std::async(std::launch::async, [&] { return request("/paused"); });
     try {
         check(started_ack.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
@@ -992,7 +996,7 @@ void probe_http2_loopback() {
           shield_visits == 1 && inline_visits == 1 && worker_visits == 1,
           "HTTP/2 cold fallback retains its admission without a second shield check");
     listener.stop();
-    std::cout << "  [PASS] curl HTTP/2 prior knowledge GET, HEAD, 110 KB download, 70 KB POST, and inline/cold admission\n";
+    std::cout << "  [PASS] curl HTTP/2 prior knowledge GET, HEAD, 110 KB download, 190 KB binary POST, and inline/cold admission\n";
 }
 
 void test_markdown_inline_run_boundaries() {

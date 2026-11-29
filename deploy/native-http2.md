@@ -195,3 +195,14 @@ while preserving on-wire order and response ownership. The native tests
 exercise EAGAIN and a short write crossing frame boundaries. A fixture
 with 32 one-byte DATA frames uses four gather calls instead of 32.
 The shared syscall wrapper initializes only the iovec prefix it submits.
+
+After protocol selection, the HTTP/2 reactor receives directly into its
+bounded per-peer buffer. The ordinary path has no stack-to-heap copy.
+Incomplete frame bytes are moved only when the remaining tail cannot fit
+the next read. The shared-port handoff still copies its already-read
+prefix once; the read quantum and receive-buffer cap are unchanged.
+On MacBook arm64, a local stream socket-pair microbenchmark (median of
+nine alternating runs) measured send, receive and buffer handling at
+821→801 ns for 512 B and 1,834→1,525 ns for 16 KiB. It does not measure
+routing or end-to-end request latency. A 190,001-byte patterned binary
+POST also round-trips through the native HTTP/2 listener.

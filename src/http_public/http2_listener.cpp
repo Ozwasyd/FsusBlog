@@ -18,10 +18,15 @@ struct LoopbackListener::Impl {
         Fd& operator=(const Fd&) = delete;
     };
     using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t InputCap = 2 * (DefaultMaxFramePayload + FrameHeaderSize);
     struct Peer {
+        // Leave receive storage uninitialized: only bytes written by recv
+        // or copied in during the protocol handoff are exposed to the parser.
+        Peer() {}
         Fd socket;
         std::string remote_ip;
-        std::vector<std::uint8_t> input;
+        std::array<std::uint8_t, InputCap> input;
+        std::size_t input_end = 0;
         std::size_t consumed = 0;
         Clock::time_point accepted = Clock::now();
         Clock::time_point progress = accepted;
@@ -234,11 +239,12 @@ struct LoopbackListener::Impl {
         try {
             {
                 std::lock_guard lock(incoming_mutex);
-                if (!accepting_handoffs || incoming.size() >= 16) return;
+                if (!accepting_handoffs || incoming.size() >= 16 || initial.size() > InputCap) return;
                 auto peer = std::make_unique<Peer>();
                 peer->socket.fd = std::exchange(guard.fd, -1);
                 peer->remote_ip = std::move(remote);
-                peer->input = std::move(initial);
+                std::ranges::copy(initial, peer->input.begin());
+                peer->input_end = initial.size();
                 incoming.push_back(std::move(peer));
             }
             poller.wake();
@@ -277,7 +283,6 @@ struct LoopbackListener::Impl {
             auto peer = std::make_unique<Peer>();
             peer->socket.fd = std::exchange(accepted.fd, -1);
             peer->remote_ip = std::move(client->remote_ip);
-            peer->input.reserve(2 * DefaultMaxFramePayload + 2 * FrameHeaderSize);
             const auto id = ++serial;
             poller.add_or_modify(peer->socket.fd, id, true, false);
             clients.emplace(id, std::move(peer));
@@ -304,26 +309,28 @@ struct LoopbackListener::Impl {
             return sys::writev_nonblocking(fd, spans, blocked);
         };
 
-        const auto cap = 2 * DefaultMaxFramePayload + 2 * FrameHeaderSize;
-        const auto buffered = p.input.size() - p.consumed;
-        if (readable && !p.closing && p.output.can_accept() && buffered < cap) {
-            std::array<std::uint8_t, DefaultMaxFramePayload> input;
+        const auto buffered = p.input_end - p.consumed;
+        if (readable && !p.closing && p.output.can_accept() && buffered < InputCap) {
+            const auto limit = std::min<std::size_t>(DefaultMaxFramePayload, InputCap - buffered);
+            if (buffered == 0) {
+                p.input_end = p.consumed = 0;
+            } else if (limit > InputCap - p.input_end) {
+                std::memmove(p.input.data(), p.input.data() + p.consumed, buffered);
+                p.input_end = buffered;
+                p.consumed = 0;
+            }
             bool blocked = false;
-            const auto n = sys::recv_nonblocking(fd, std::span(input).first(std::min<std::size_t>(input.size(), cap - buffered)), blocked);
+            const auto n = sys::recv_nonblocking(fd, std::span(p.input).subspan(p.input_end, limit), blocked);
             if (n < 0 && !blocked) return false;
             if (n == 0 && !blocked) p.closing = true;
             if (n > 0) {
-                if (p.consumed != 0) {
-                    p.input.erase(p.input.begin(), p.input.begin() + static_cast<std::ptrdiff_t>(p.consumed));
-                    p.consumed = 0;
-                }
-                p.input.insert(p.input.end(), input.begin(), input.begin() + n);
+                p.input_end += static_cast<std::size_t>(n);
                 p.progress = Clock::now();
             }
         }
 
         if (!p.prefaced && !p.closing) {
-            const auto state = probe_preface(p.input);
+            const auto state = probe_preface(std::span(p.input).first(p.input_end));
             if (state == PrefaceState::NotHttp2) return false;
             if (state == PrefaceState::Match) {
                 if (!p.connection.begin(sink)) return false;
@@ -343,9 +350,10 @@ struct LoopbackListener::Impl {
             }
         }
         if (p.prefaced && !p.closing) {
-            while (p.consumed < p.input.size() && p.output.can_accept()) {
+            while (p.consumed < p.input_end && p.output.can_accept()) {
                 FrameView frame;
-                const auto state = read_frame(std::span(p.input).subspan(p.consumed), DefaultMaxFramePayload, frame);
+                const auto state = read_frame(std::span(p.input).subspan(p.consumed, p.input_end - p.consumed),
+                                              DefaultMaxFramePayload, frame);
                 if (state == FrameState::Incomplete) break;
                 if (state == FrameState::TooLarge) {
                     // Report a frame-size violation without waiting for its body.
