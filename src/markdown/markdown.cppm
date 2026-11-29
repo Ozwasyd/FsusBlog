@@ -40,5 +40,6 @@ struct ExtractedSearchDocument {
 };
 
 [[nodiscard]] ExtractedSearchDocument extract_for_search(std::string_view markdown);
+[[nodiscard]] std::string extract_summary(std::string_view markdown);
 
 } // namespace fsus::markdown

@@ -543,7 +543,10 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
             kept.body_markdown == with_category.body_markdown,
             "A category rename and deletion are visible without refetching retained bodies");
     server::Publications full(caps, lease);
+    const auto cold_start = monotonic_ns();
     const auto cold = full.rebuild_from_db(pool, Class::PublicRead);
+    const auto cold_us = (monotonic_ns() - cold_start) / 1000;
+    std::cout << std::format("  [snapshot-cold] total_us={} articles={}\n", cold_us, cold->articles.size());
     require(cold->body_rows_read == changed_scope->articles.size() && cold->generation == changed_scope->generation &&
             cold->preencoded_home_10.raw == changed_scope->preencoded_home_10.raw &&
             cold->preencoded_rss.raw == changed_scope->preencoded_rss.raw,

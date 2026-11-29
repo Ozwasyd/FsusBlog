@@ -651,9 +651,22 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
     return html;
 }
 
-ExtractedSearchDocument extract_for_search(std::string_view markdown) {
+namespace {
+constexpr std::size_t kSummaryBytes = 240;
+constexpr std::size_t kSummaryLookahead = kSummaryBytes + 1;
+
+template <bool summary_only>
+ExtractedSearchDocument extract_text(std::string_view markdown) {
     ExtractedSearchDocument doc{};
-    doc.body_text.reserve(markdown.size());
+    if constexpr (summary_only) doc.body_text.reserve(std::min(markdown.size(), kSummaryLookahead));
+    else doc.body_text.reserve(markdown.size());
+    const auto append = [](std::string& dest, std::string_view text) {
+        if constexpr (summary_only) {
+            dest.append(text.substr(0, kSummaryLookahead - dest.size()));
+        } else {
+            dest.append(text);
+        }
+    };
 
     bool in_fence = false;
     char fence_char = 0;
@@ -677,18 +690,20 @@ ExtractedSearchDocument extract_for_search(std::string_view markdown) {
                 if (k >= fence_len) {
                     in_fence = false;
                     if (!cur_code.empty()) {
-                        doc.body_text += cur_code;
-                        doc.body_text.push_back('\n');
-                        doc.code_blocks.push_back(std::move(cur_code));
+                        append(doc.body_text, cur_code);
+                        append(doc.body_text, "\n");
+                        if constexpr (!summary_only) doc.code_blocks.push_back(std::move(cur_code));
                         cur_code.clear();
                     }
+                    if (summary_only && doc.body_text.size() == kSummaryLookahead) break;
                     if (nl == std::string_view::npos) break;
                     pos = nl + 1;
                     continue;
                 }
             }
-            cur_code.append(line);
-            cur_code.push_back('\n');
+            // Don't publish any of the fenced text until a closing fence.
+            append(cur_code, line);
+            append(cur_code, "\n");
         } else if (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
             in_fence = true;
             fence_char = trimmed[0];
@@ -699,24 +714,40 @@ ExtractedSearchDocument extract_for_search(std::string_view markdown) {
             while (static_cast<std::size_t>(lvl) < trimmed.size() && lvl < 7 && trimmed[static_cast<std::size_t>(lvl)] == '#') ++lvl;
             std::string clean = strip_inline_markdown_to_text(trimmed.substr(static_cast<std::size_t>(lvl)));
             if (!clean.empty()) {
-                doc.headings.push_back(clean);
-                doc.body_text += clean;
-                doc.body_text.push_back('\n');
+                if constexpr (!summary_only) doc.headings.push_back(clean);
+                append(doc.body_text, clean);
+                append(doc.body_text, "\n");
             }
         } else if (!trimmed.empty()) {
             if (trimmed.front() == '>') trimmed.remove_prefix(1);
             else if (trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ")) trimmed.remove_prefix(2);
             std::string clean = strip_inline_markdown_to_text(trimmed);
             if (!clean.empty()) {
-                doc.body_text += clean;
-                doc.body_text.push_back('\n');
+                append(doc.body_text, clean);
+                append(doc.body_text, "\n");
             }
         }
 
+        if (summary_only && doc.body_text.size() == kSummaryLookahead) break;
         if (nl == std::string_view::npos) break;
         pos = nl + 1;
     }
     return doc;
+}
+} // namespace
+
+ExtractedSearchDocument extract_for_search(std::string_view markdown) {
+    return extract_text<false>(markdown);
+}
+
+std::string extract_summary(std::string_view markdown) {
+    auto text = extract_text<true>(markdown).body_text;
+    if (text.size() == kSummaryLookahead) {
+        auto cut = kSummaryBytes;
+        while (cut > 0 && (static_cast<std::uint8_t>(text[cut]) & 0xC0u) == 0x80u) --cut;
+        text.resize(cut);
+    }
+    return text;
 }
 
 } // namespace fsus::markdown

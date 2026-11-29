@@ -1409,15 +1409,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             auto& rec = snap->articles[row_i];
             if (rec.summary.empty() && !snap->derived_summaries[row_i]) {
                 snap->derived_summaries[row_i] = true;
-                auto ext = markdown::extract_for_search(rec.body_markdown);
-                if (!ext.body_text.empty()) {
-                    std::size_t cut = std::min<std::size_t>(240, ext.body_text.size());
-                    while (cut > 0 && cut < ext.body_text.size() &&
-                           (static_cast<std::uint8_t>(ext.body_text[cut]) & 0xC0u) == 0x80u) {
-                        --cut;
-                    }
-                    rec.summary = ext.body_text.substr(0, cut);
-                }
+                rec.summary = markdown::extract_summary(rec.body_markdown);
             }
             if (auto tit = tags_by_article.find(rec.id); tit != tags_by_article.end()) {
                 rec.tags = std::move(tit->second);

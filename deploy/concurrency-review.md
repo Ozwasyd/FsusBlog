@@ -452,3 +452,19 @@ variant (three one-edit refreshes per run) gave median one-edit refresh
 The unchanged-refresh median was 123.4 → 80.5 ms. These are isolated
 snapshot rebuilds on the stated cohort, not request latency or a claim
 for sites with only authored summaries.
+
+For new bodies, the automatic summary uses the same Markdown block
+parser but collects only the first 241 output bytes (including one byte
+of UTF-8 boundary lookahead). It can stop once that prefix is known.
+A code fence contributes only when closed; a long open fence may still
+have to be scanned, but it does not allocate a full extracted code
+block on the summary path. Search still extracts the complete text,
+headings and code blocks.
+
+In the same half-authored fixture, two control/candidate cold rebuilds
+in ABBA order (9,999 articles after the deletion check) measured
+302.5 and 302.2 ms without the bounded extractor, versus 275.4 and
+267.6 ms with it. The median was 302.4 → 271.5 ms. These times include
+the local database and assembly, are not a latency gate, and do not
+measure HTTP performance. Native tests cover the UTF-8 boundary,
+long lines, CRLF, fences and complete search extraction.

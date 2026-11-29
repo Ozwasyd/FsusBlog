@@ -1157,6 +1157,45 @@ void probe_http2_loopback() {
     std::cout << "  [PASS] curl HTTP/2 prior knowledge GET, HEAD, 110 KB download, 190 KB binary POST, and inline/cold admission\n";
 }
 
+void test_markdown_summary_prefix() {
+    const auto indexed = markdown::extract_for_search(
+        "# Title\r\n> Plain \r\n~~~cpp\r\nint x = 1;\r\n~~~\r\n## Tail\n~~~\nignored");
+    check(indexed.body_text == "Title\nPlain\nint x = 1;\n\nTail\n" &&
+          indexed.headings == std::vector<std::string>{"Title", "Tail"} &&
+          indexed.code_blocks == std::vector<std::string>{"int x = 1;\n"},
+          "Search extraction still emits complete headings, body and closed code blocks");
+    const auto parity = [](std::string_view input) {
+        const auto full = markdown::extract_for_search(input);
+        auto cut = std::min<std::size_t>(240, full.body_text.size());
+        while (cut > 0 && cut < full.body_text.size() &&
+               (static_cast<std::uint8_t>(full.body_text[cut]) & 0xC0u) == 0x80u) --cut;
+        check(markdown::extract_summary(input) == full.body_text.substr(0, cut),
+              "Bounded Markdown summary equals the full extraction's UTF-8 prefix");
+    };
+    for (const auto size : {0, 1, 236, 237, 238, 239, 240, 241, 4096}) {
+        const std::string pad(static_cast<std::size_t>(size), 'a');
+        const std::string body = pad + "长🙂 [link](path)\r\n";
+        parity(body);
+        parity("  ### " + body + "> quote\n");
+        parity("~~~~cpp\r\n" + body + "~~~\r\n  ~~~~\r\n" + body);
+        parity("prefix\n~~~cpp\n" + body + "unclosed");
+        parity("  ```lang\n\n```\n" + body + body);
+    }
+    std::uint32_t seed = 0x6d4a12c3u;
+    constexpr std::string_view pieces[] = {
+        "普通🙂 line *em* [text](https://localhost/)\n", "  ### heading\r\n", "~~~~\r\n",
+        "```cpp\n", "   ~~~~~ tail\r\n", "> quote\n", "- list entry\r\n", "\n", "  \t\r\n",
+    };
+    for (int trial = 0; trial < 1024; ++trial) {
+        std::string text;
+        for (unsigned j = 0; j < static_cast<unsigned>(trial % 48); ++j) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            text.append(pieces[seed % std::size(pieces)]);
+        }
+        parity(text);
+    }
+}
+
 void test_markdown_inline_run_boundaries() {
     using Pair = std::pair<std::string_view, std::string_view>;
     constexpr std::array cases{
@@ -3293,6 +3332,7 @@ int main() {
     test_http2_late_completion();
     if (sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PROBE") == "1") probe_http2_loopback();
     test_markdown_inline_run_boundaries();
+    test_markdown_summary_prefix();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();
     test_wand_lsm_fspt_and_disk_spooled_wide_search();
