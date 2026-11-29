@@ -259,7 +259,7 @@ defineExpose({
       v-bind="{ 'aria-expanded': expanded, 'aria-controls': expanded ? contentId : undefined, onKeydown: escapePane }"
       @click="toggle">{{ t('author.canvas.outline') }}</FsusButton>
   </Teleport>
-  <OutlineShell :surface="surface" :dock-target="dockTarget" :foreground="foreground" :expanded="expanded"
+  <OutlineShell :surface="surface" :compact="compact" :dock-target="dockTarget" :foreground="foreground" :expanded="expanded"
     :heading-id="headingId" :panel-name="panelName" @keydown="escapePane" @dismiss="close(surface)">
     <div :id="contentId" ref="content" class="outline-body" tabindex="-1">
       <p v-if="state === 'loading'" role="status">{{ t('author.articleOutlineRail.loading.the.outline') }}</p>
@@ -288,12 +288,14 @@ defineExpose({
 </template>
 
 <style scoped>
-.outline-pane .outline-body { min-block-size: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: var(--fsus-space-2) var(--fsus-space-3); }
-.outline-headings { margin: 0; padding: 0; list-style: none; }
-.outline-heading { display: block; inline-size: 100%; min-block-size: var(--fsus-control-height-action); border: 0; border-radius: var(--fsus-radius-control-small); padding: var(--fsus-space-1) var(--fsus-space-2); padding-inline-start: calc(var(--fsus-space-2) + var(--outline-indent) * var(--fsus-space-2)); background: transparent; color: var(--fsus-ink); font: inherit; font-size: .875rem; text-align: start; overflow-wrap: anywhere; cursor: pointer; }
-.outline-heading:hover, .outline-heading[aria-current] { background: var(--fsus-state-selected-bg); }
-.outline-heading[aria-current] { font-weight: 600; color: var(--fsus-color-action-primary); }
+.outline-body { min-block-size: 0; }
+.outline-body > p[role="status"] { margin: 0; padding: var(--fsus-space-2); font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.outline-pane .outline-body { overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: var(--fsus-space-2) var(--fsus-space-3) var(--fsus-space-4); }
+.outline-headings { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.outline-heading { display: block; inline-size: 100%; min-block-size: 2rem; border: 0; border-radius: var(--fsus-radius-control-small); padding: .375rem var(--fsus-space-2); padding-inline-start: calc(var(--fsus-space-2) + var(--outline-indent) * var(--fsus-space-3)); background: transparent; color: var(--fsus-color-text-primary); font: inherit; font-size: var(--fsus-typography-body-md-size); line-height: 1.4; text-align: start; overflow-wrap: anywhere; cursor: pointer; transition: background-color var(--fsus-motion-control-fast) var(--fsus-motion-standard), color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+.outline-heading:hover { background: var(--fsus-color-fill-light); }
+.outline-heading[aria-current] { background: var(--fsus-state-selected-bg); font-weight: 600; color: var(--fsus-color-action-primary); }
 .outline-body:focus-visible, .outline-heading:focus-visible { outline: 2px solid var(--fsus-color-focus-ring, var(--fsus-color-action-primary)); outline-offset: -2px; }
-.outline-diagnostic { margin: 0 var(--fsus-space-2) var(--fsus-space-2); color: var(--fsus-color-text-muted); font-size: .8125rem; }
-.outline-pages { display: flex; flex-wrap: wrap; justify-content: space-between; margin-block-start: var(--fsus-space-2); }
+.outline-diagnostic { margin: 2px var(--fsus-space-2) var(--fsus-space-1); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); line-height: 1.4; }
+.outline-pages { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--fsus-space-2); margin-block-start: var(--fsus-space-3); padding-block-start: var(--fsus-space-2); border-block-start: 1px solid var(--fsus-color-border-lighter); }
 </style>

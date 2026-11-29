@@ -66,13 +66,15 @@ function save() {
   <details @toggle="toggle">
     <summary>{{ t('author.articleRights.publication.rights') }}</summary>
     <FsusAlert :show-icon="false" v-if="error" :title="error" :closable="false" tone="danger" />
-    <p v-else-if="open && !policy" role="status">{{ t('author.articleRights.loading.rights') }}</p>
+    <p v-else-if="open && !policy" class="rights-status" role="status">{{ t('author.articleRights.loading.rights') }}</p>
     <div v-if="policy" class="rights-fields">
-      <p v-if="!present">{{ t('author.articleRights.this.revision.has.no.stored.rights.policy.save') }}</p>
+      <p v-if="!present" class="rights-note">{{ t('author.articleRights.this.revision.has.no.stored.rights.policy.save') }}</p>
       <FsusCheckbox :model-value="policy.enabled" :disabled="!canChange" @update:model-value="policy.enabled = $event === true">{{ t('author.articleRights.enable.rights.notice') }}</FsusCheckbox>
-      <label for="draft-rights-license">{{ t('author.articleRights.license') }}</label>
-      <FsusSelect v-model="policy.licenseType" :disabled="!canChange" :options="licenses.map(value => ({ value, label: value }))"
-        v-bind="{ id: 'draft-rights-license', 'aria-label': t('author.articleRights.license') }" />
+      <div class="rights-field">
+        <label for="draft-rights-license">{{ t('author.articleRights.license') }}</label>
+        <FsusSelect v-model="policy.licenseType" :disabled="!canChange" :options="licenses.map(value => ({ value, label: value }))"
+          v-bind="{ id: 'draft-rights-license', 'aria-label': t('author.articleRights.license') }" />
+      </div>
       <FsusFormItem :label="t('author.articleRights.copyright.holder')">
         <FsusInput :model-value="policy.copyrightHolder" @update:model-value="policy.copyrightHolder = String($event)" :disabled="!canChange" />
       </FsusFormItem>
@@ -85,18 +87,22 @@ function save() {
       <FsusFormItem :label="t('author.articleRights.attribution.template')">
         <FsusInput :model-value="policy.attributionTemplate" @update:model-value="policy.attributionTemplate = String($event)" type="textarea" :disabled="!canChange" />
       </FsusFormItem>
-      <label for="draft-rights-copy">{{ t('author.articleRights.copy.policy') }}</label>
-      <FsusSelect v-model="policy.copyPolicy" :disabled="!canChange" :options="policies.map(value => ({ value, label: value }))"
-        v-bind="{ id: 'draft-rights-copy', 'aria-label': t('author.articleRights.copy.policy') }" />
+      <div class="rights-field">
+        <label for="draft-rights-copy">{{ t('author.articleRights.copy.policy') }}</label>
+        <FsusSelect v-model="policy.copyPolicy" :disabled="!canChange" :options="policies.map(value => ({ value, label: value }))"
+          v-bind="{ id: 'draft-rights-copy', 'aria-label': t('author.articleRights.copy.policy') }" />
+      </div>
       <FsusFormItem :label="t('author.articleRights.maximum.excerpt.characters')">
         <FsusInput :model-value="excerpt" @update:model-value="excerpt = String($event)" :disabled="!canChange" />
       </FsusFormItem>
-      <FsusCheckbox :model-value="policy.allowCodeCopy" :disabled="!canChange"
-        @update:model-value="policy.allowCodeCopy = $event === true">{{ t('author.articleRights.allow.code.copy.controls') }}</FsusCheckbox>
-      <FsusCheckbox :model-value="policy.showPublicBadge" :disabled="!canChange"
-        @update:model-value="policy.showPublicBadge = $event === true">{{ t('author.articleRights.show.the.public.rights.notice') }}</FsusCheckbox>
-      <FsusCheckbox :model-value="policy.proofBindingEnabled" :disabled="!canChange"
-        @update:model-value="policy.proofBindingEnabled = $event === true">{{ t('author.articleRights.request.proof.binding') }}</FsusCheckbox>
+      <div class="rights-toggles">
+        <FsusCheckbox :model-value="policy.allowCodeCopy" :disabled="!canChange"
+          @update:model-value="policy.allowCodeCopy = $event === true">{{ t('author.articleRights.allow.code.copy.controls') }}</FsusCheckbox>
+        <FsusCheckbox :model-value="policy.showPublicBadge" :disabled="!canChange"
+          @update:model-value="policy.showPublicBadge = $event === true">{{ t('author.articleRights.show.the.public.rights.notice') }}</FsusCheckbox>
+        <FsusCheckbox :model-value="policy.proofBindingEnabled" :disabled="!canChange"
+          @update:model-value="policy.proofBindingEnabled = $event === true">{{ t('author.articleRights.request.proof.binding') }}</FsusCheckbox>
+      </div>
       <div class="rights-actions">
         <FsusButton size="sm" :disabled="!canChange || !valid" @click="save">{{ t('author.articleRights.save.publication.rights') }}</FsusButton>
       </div>
@@ -106,7 +112,10 @@ function save() {
 
 <style scoped>
 summary { cursor: pointer; }
-.rights-fields { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); }
-.rights-fields p { margin: 0; font-size: var(--fsus-typography-body-md-size); color: var(--fsus-color-text-muted); }
+.rights-status, .rights-note { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.rights-status { padding-block-start: var(--fsus-space-2); }
+.rights-fields { display: grid; gap: var(--fsus-space-3); padding-block-start: var(--fsus-space-2); }
+.rights-field { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
+.rights-toggles { display: grid; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-1); }
 .rights-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-1); }
 </style>

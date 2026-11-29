@@ -358,24 +358,30 @@ onScopeDispose(() => {
 <template>
   <details class="revision-history" @toggle="toggle">
     <summary>{{ t('author.revisionHistory.revision.history') }}</summary>
-    <p v-if="loading" role="status">{{ t('author.revisionHistory.loading.revisions') }}</p>
+    <p v-if="loading" class="revision-status" role="status">{{ t('author.revisionHistory.loading.revisions') }}</p>
     <FsusAlert v-if="error" :title="error" tone="danger" :closable="false" :show-icon="false" />
-    <FsusButton v-if="error && !items.length" variant="ghost" @click="load()">{{ t('author.revisionHistory.reload.revisions') }}</FsusButton>
-    <ul class="revision-items">
-      <li v-for="item in items" :key="item.revision.toString()">
-        <div>{{ t('author.revisionHistory.revision', { p0: String(item.title), p1: String(item.revision) }) }}</div>
-        <small>
-          {{ date.format(item.savedAt) }}
-          <span v-if="item.revision === props.revision"> {{ t('author.revisionHistory.current.draft') }}</span>
-          <span v-if="item.revision === published"> {{ t('author.revisionHistory.published') }}</span>
-        </small>
-        <p v-if="item.sourceRevision">{{ t('author.revisionHistory.restored.from.revision', { p0: String(item.sourceRevision), p1: String(item.reason) }) }}</p>
-        <FsusButton v-if="item.revision < props.revision" variant="ghost" v-bind="{ 'aria-haspopup': 'dialog' }" @click="compare(item.revision, $event)">
-          {{ t('author.revisionHistory.compare.revision', { p0: String(item.revision) }) }}
-        </FsusButton>
+    <div v-if="error && !items.length" class="revision-actions">
+      <FsusButton variant="ghost" size="sm" @click="load()">{{ t('author.revisionHistory.reload.revisions') }}</FsusButton>
+    </div>
+    <ul v-if="items.length" class="revision-items">
+      <li v-for="item in items" :key="item.revision.toString()" class="revision-item">
+        <div class="revision-item__title">{{ t('author.revisionHistory.revision', { p0: String(item.title), p1: String(item.revision) }) }}</div>
+        <div class="revision-item__meta">
+          <small>{{ date.format(item.savedAt) }}</small>
+          <span v-if="item.revision === props.revision" class="revision-item__badge">{{ t('author.revisionHistory.current.draft') }}</span>
+          <span v-if="item.revision === published" class="revision-item__badge revision-item__badge--published">{{ t('author.revisionHistory.published') }}</span>
+        </div>
+        <p v-if="item.sourceRevision" class="revision-item__note">{{ t('author.revisionHistory.restored.from.revision', { p0: String(item.sourceRevision), p1: String(item.reason) }) }}</p>
+        <div v-if="item.revision < props.revision" class="revision-actions">
+          <FsusButton variant="ghost" size="sm" v-bind="{ 'aria-haspopup': 'dialog' }" @click="compare(item.revision, $event)">
+            {{ t('author.revisionHistory.compare.revision', { p0: String(item.revision) }) }}
+          </FsusButton>
+        </div>
       </li>
     </ul>
-    <FsusButton v-if="cursor" :disabled="loading" variant="ghost" @click="load(true)">{{ t('admin.moderation.m43') }}</FsusButton>
+    <div v-if="cursor" class="revision-actions">
+      <FsusButton :disabled="loading" variant="ghost" size="sm" @click="load(true)">{{ t('admin.moderation.m43') }}</FsusButton>
+    </div>
     <FsusDialog
       :open="comparisonOpen" :title="historical ? t('author.revisionHistory.historical.search.position') : t('author.revisionHistory.revision.comparison')" destroy-on-close
       width="min(72rem, calc(100vw - 2rem))"
@@ -429,16 +435,20 @@ onScopeDispose(() => {
               :label="t('author.revisionHistory.current.saved.properties')" />
           </div>
         </details>
-        <MarkdownExportControl v-for="format in exportFormats" :key="format ?? 'md'"
-          :article="props.articleId" :revision="props.revision" :selected="pair.sourceRevision" v-bind="format ? { format } : {}" />
+        <div class="revision-export-row">
+          <MarkdownExportControl v-for="format in exportFormats" :key="format ?? 'md'" size="sm"
+            :article="props.articleId" :revision="props.revision" :selected="pair.sourceRevision" v-bind="format ? { format } : {}" />
+        </div>
         <DocumentExportTasks :article="props.articleId" :revision="props.revision" :selected="pair.sourceRevision"
           :active="comparisonOpen" />
         <FsusFormItem :label="t('author.revisionHistory.reason.for.restoring.this.draft')">
           <FsusInput :model-value="reason" @update:model-value="reason = String($event)" />
         </FsusFormItem>
-        <p>{{ t('author.revisionHistory.use.8.to.500.characters.restoring.copies.the') }}</p>
-        <p v-if="!props.canRollback">{{ t('author.revisionHistory.save.pending.changes.before.restoring.a.revision') }}</p>
-        <FsusButton :disabled="!allowed" @click="restore">{{ t('author.revisionHistory.restore.as.new.draft') }}</FsusButton>
+        <p class="revision-item__note">{{ t('author.revisionHistory.use.8.to.500.characters.restoring.copies.the') }}</p>
+        <p v-if="!props.canRollback" class="revision-item__note">{{ t('author.revisionHistory.save.pending.changes.before.restoring.a.revision') }}</p>
+        <div class="revision-actions">
+          <FsusButton size="sm" variant="primary" :disabled="!allowed" @click="restore">{{ t('author.revisionHistory.restore.as.new.draft') }}</FsusButton>
+        </div>
       </div>
     </FsusDialog>
   </details>
@@ -446,15 +456,23 @@ onScopeDispose(() => {
 
 <style scoped>
 .revision-history summary { cursor: pointer; }
-.revision-items { list-style: none; margin: .75rem 0 0; padding: 0; }
-.revision-items > li { padding: .5rem 0; overflow-wrap: anywhere; }
-.revision-comparison { display: grid; gap: .6rem; }
-.historical-source { box-sizing: border-box; inline-size: 100%; max-block-size: min(55dvh, 24rem); padding: .65rem; color: var(--fsus-color-text-primary); background: var(--fsus-color-surface-base); border: 1px solid var(--fsus-color-border-subtle); font: inherit; }
+.revision-status, .revision-item__note { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.revision-status { padding-block-start: var(--fsus-space-2); }
+.revision-items { display: grid; list-style: none; margin: var(--fsus-space-2) 0 0; padding: 0; }
+.revision-item { display: grid; gap: var(--fsus-space-1); padding: var(--fsus-space-2) 0; border-block-start: 1px solid var(--fsus-color-border-lighter); overflow-wrap: anywhere; }
+.revision-item:first-child { border-block-start: 0; padding-block-start: 0; }
+.revision-item__title { font-size: var(--fsus-typography-body-md-size); font-weight: 500; line-height: 1.4; color: var(--fsus-color-text-primary); }
+.revision-item__meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-1); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; }
+.revision-item__badge { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); line-height: 1.3; }
+.revision-item__badge--published { color: var(--fsus-color-action-primary); font-weight: 500; }
+.revision-actions, .revision-export-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-1); }
+.revision-comparison { display: grid; gap: var(--fsus-space-3); }
+.historical-source { box-sizing: border-box; inline-size: 100%; max-block-size: min(55dvh, 24rem); padding: .65rem; color: var(--fsus-color-text-primary); background: var(--fsus-color-surface-base); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); font: inherit; }
 .revision-comparison p, .revision-source h3 { margin: 0; }
 .revision-sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--fsus-space-4); }
-.revision-source { min-inline-size: 0; padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); overflow-wrap: anywhere; }
-.revision-source h3 { font-size: 1rem; }
+.revision-source { min-inline-size: 0; padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-page); overflow-wrap: anywhere; }
+.revision-source h3 { font-size: var(--fsus-typography-body-md-size); font-weight: 600; }
 .revision-metadata dd { margin-inline-start: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.revision-source pre { white-space: pre-wrap; max-block-size: min(40dvh, 24rem); overflow: auto; overscroll-behavior: contain; margin-block: var(--fsus-space-2) 0; }
+.revision-source pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .8125rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: min(40dvh, 24rem); overflow: auto; overscroll-behavior: contain; margin-block: var(--fsus-space-2) 0; padding: var(--fsus-space-2); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control-small); background: var(--fsus-paper); }
 @media (max-width: 740px) { .revision-sources { grid-template-columns: minmax(0, 1fr); } }
 </style>

@@ -72,7 +72,7 @@ function toggle(event: Event) {
 
 <style scoped>
 .article-schedule summary { cursor: pointer; }
-.schedule-fields { display: grid; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-1); }
-.schedule-status, .schedule-note { margin: 0; font-size: var(--fsus-typography-body-md-size); color: var(--fsus-color-text-muted); }
+.schedule-fields { display: grid; gap: var(--fsus-space-3); padding-block-start: var(--fsus-space-2); }
+.schedule-status, .schedule-note { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
 .schedule-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); }
 </style>

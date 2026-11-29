@@ -137,22 +137,31 @@ function stateLabel(item: AuthorArticleRow) {
     <FsusFormItem :label="t('author.articleLibraryResults.search.article.titles')">
       <FsusInput ref="search" :model-value="keyword" @update:model-value="keyword = String($event)" v-bind="{ maxlength: WireLimits.AuthorArticleKeywordChars }" />
     </FsusFormItem>
-    <label for="article-library-state">{{ t('author.articleLibraryResults.status') }}</label>
-    <select id="article-library-state" v-model="scope">
-      <option value="">{{ t('author.articleLibraryRail.all.articles') }}</option>
-      <option v-for="[value, label] in filters" :key="value" :value="value">{{ label }}</option>
-    </select>
+    <div class="library-field">
+      <label for="article-library-state">{{ t('author.articleLibraryResults.status') }}</label>
+      <select id="article-library-state" v-model="scope" class="library-select">
+        <option value="">{{ t('author.articleLibraryRail.all.articles') }}</option>
+        <option v-for="[value, label] in filters" :key="value" :value="value">{{ label }}</option>
+      </select>
+    </div>
     <template v-for="[kind, label] in taxonomyFilters" :key="kind">
-      <FsusSelect v-if="taxonomy[kind].length" v-model="selectedTaxonomy[kind]" filterable
-        :options="[{ value: 0, label: kind === 'category' ? t('author.articleLibraryResults.all.categories') : t('author.articleLibraryResults.all.tags') },
-          ...taxonomy[kind].map(item => ({ value: item.id, label: item.name }))]" v-bind="{ 'aria-label': label }" />
+      <div v-if="taxonomy[kind].length" class="library-field">
+        <span class="library-field__label">{{ label }}</span>
+        <FsusSelect v-model="selectedTaxonomy[kind]" filterable
+          :options="[{ value: 0, label: kind === 'category' ? t('author.articleLibraryResults.all.categories') : t('author.articleLibraryResults.all.tags') },
+            ...taxonomy[kind].map(item => ({ value: item.id, label: item.name }))]" v-bind="{ 'aria-label': label }" />
+      </div>
     </template>
-    <FsusButton native-type="submit">{{ t('author.articleLibraryResults.filter.articles') }}</FsusButton>
+    <div class="library-filter__actions">
+      <FsusButton native-type="submit" size="sm">{{ t('author.articleLibraryResults.filter.articles') }}</FsusButton>
+    </div>
   </form>
-  <p v-if="loading || currentLoading" role="status">{{ t('page.loadingArticles') }}</p>
-  <p v-if="failed" role="alert">{{ t('author.articleLibraryResults.could.not.load.articles') }}</p>
-  <FsusButton variant="ghost" v-if="failed" @click="retry++">{{ t('author.articleLibraryResults.retry.articles') }}</FsusButton>
-  <p v-if="!loading && !failed && page?.items.length === 0" role="status">{{ t('author.savedViewPanel.no.matching.articles') }}</p>
+  <p v-if="loading || currentLoading" class="library-status" role="status">{{ t('page.loadingArticles') }}</p>
+  <p v-if="failed" class="library-error" role="alert">{{ t('author.articleLibraryResults.could.not.load.articles') }}</p>
+  <div v-if="failed" class="library-retry">
+    <FsusButton variant="ghost" size="sm" @click="retry++">{{ t('author.articleLibraryResults.retry.articles') }}</FsusButton>
+  </div>
+  <p v-if="!loading && !failed && page?.items.length === 0" class="library-status" role="status">{{ t('author.savedViewPanel.no.matching.articles') }}</p>
   <ul v-if="rows.length" ref="results" class="library-results" :aria-label="t('author.articleLibraryResults.article.results')" @keydown="moveLibraryFocus($event, results)">
     <li v-for="row in rows" :key="row.id">
       <button type="button" :disabled="disabled" :aria-current="row.id === current ? 'true' : undefined"
@@ -162,20 +171,28 @@ function stateLabel(item: AuthorArticleRow) {
     </li>
   </ul>
   <div v-if="query.cursors.length > 1 || page?.nextId" class="library-pages">
-    <FsusButton variant="ghost" :disabled="loading || query.cursors.length === 1" @click="movePage(false)">{{ t('author.articleLibraryResults.previous.articles') }}</FsusButton>
-    <FsusButton variant="ghost" :disabled="loading || !page?.nextId" @click="movePage(true)">{{ t('author.articleLibraryResults.next.articles') }}</FsusButton>
+    <FsusButton variant="ghost" size="sm" :disabled="loading || query.cursors.length === 1" @click="movePage(false)">{{ t('author.articleLibraryResults.previous.articles') }}</FsusButton>
+    <FsusButton variant="ghost" size="sm" :disabled="loading || !page?.nextId" @click="movePage(true)">{{ t('author.articleLibraryResults.next.articles') }}</FsusButton>
   </div>
 </template>
 
 <style scoped>
-.library-filter { display: grid; gap: var(--fsus-space-2); }
-.library-filter label { font-size: .8125rem; color: var(--fsus-color-text-muted); }
-.library-filter select { min-height: var(--fsus-control-height-action); padding-inline: var(--fsus-space-2); border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control); background: var(--fsus-paper); color: var(--fsus-ink); font: inherit; font-size: .875rem; }
-.library-results { display: grid; gap: .2rem; list-style: none; padding: 0; margin: var(--fsus-space-3) 0 0; }
-.library-results button { display: grid; gap: .15rem; width: 100%; padding: var(--fsus-space-2); border: 1px solid transparent; border-radius: var(--fsus-radius-control); color: var(--fsus-ink); background: transparent; font: inherit; font-size: .875rem; text-align: start; cursor: pointer; }
-.library-results button:hover { background: var(--fsus-color-fill-light); }
+.library-filter { display: grid; gap: var(--fsus-space-3); padding-block-end: var(--fsus-space-3); border-block-end: 1px solid var(--fsus-color-border-lighter); }
+.library-field { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
+.library-field label, .library-field__label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-muted); }
+.library-select { appearance: none; inline-size: 100%; min-block-size: var(--fsus-control-height, 2.25rem); padding-inline: var(--fsus-space-3) 2rem; border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background-color: var(--fsus-color-surface-base); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2371717A' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right .625rem center; background-size: .875rem; color: var(--fsus-color-text-primary); font: inherit; font-size: var(--fsus-typography-body-md-size); cursor: pointer; transition: border-color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+.library-select:hover { border-color: var(--fsus-color-text-decorative); }
+.library-select:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: -1px; }
+.library-filter__actions { display: flex; justify-content: flex-end; }
+.library-status, .library-error { margin: var(--fsus-space-3) 0 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.library-error { color: var(--fsus-color-status-danger); }
+.library-retry { margin-block-start: var(--fsus-space-2); }
+.library-results { display: grid; gap: 2px; list-style: none; padding: 0; margin: var(--fsus-space-3) 0 0; }
+.library-results button { display: grid; gap: 2px; inline-size: 100%; padding: var(--fsus-space-2) var(--fsus-space-2); border: 1px solid transparent; border-radius: var(--fsus-radius-control); color: var(--fsus-color-text-primary); background: transparent; font: inherit; font-size: var(--fsus-typography-body-md-size); line-height: 1.4; text-align: start; cursor: pointer; transition: background-color var(--fsus-motion-control-fast) var(--fsus-motion-standard), border-color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+.library-results button:hover:not(:disabled) { background: var(--fsus-color-fill-light); }
 .library-results button[aria-current="true"] { border-color: var(--fsus-color-action-primary); background: var(--fsus-state-selected-bg); }
+.library-results button:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: -2px; }
 .library-results span { overflow-wrap: anywhere; font-weight: 500; }
-.library-results small { color: var(--fsus-color-text-muted); font-size: .75rem; }
-.library-pages { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--fsus-space-2); margin-block-start: var(--fsus-space-2); }
+.library-results small { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); }
+.library-pages { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--fsus-space-2); margin-block-start: var(--fsus-space-3); padding-block-start: var(--fsus-space-2); border-block-start: 1px solid var(--fsus-color-border-lighter); }
 </style>

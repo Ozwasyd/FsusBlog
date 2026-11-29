@@ -232,10 +232,10 @@ defineExpose({ show, close })
       v-bind="{ role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': rows.length > 0, 'aria-controls': listId,
         'aria-activedescendant': selected ? optionId(selected.id) : undefined, maxlength: WireLimits.AuthorArticleKeywordChars }"
       @keydown="onKeys" />
-    <p v-if="loading" role="status">{{ t('page.loadingArticles') }}</p>
-    <p v-else-if="busy" role="status">{{ t('author.articleQuickSwitcher.confirming.article') }}</p>
-    <p v-else-if="message" role="status">{{ message }}</p>
-    <p v-if="failure" role="alert">{{ failure }}</p>
+    <p v-if="loading" class="quick-status" role="status">{{ t('page.loadingArticles') }}</p>
+    <p v-else-if="busy" class="quick-status" role="status">{{ t('author.articleQuickSwitcher.confirming.article') }}</p>
+    <p v-else-if="message" class="quick-status" role="status">{{ message }}</p>
+    <p v-if="failure" class="quick-error" role="alert">{{ failure }}</p>
     <ul :id="listId" v-show="rows.length" class="quick-results" role="listbox" :aria-label="t('admin.articles.articles')" :aria-busy="busy">
       <li v-for="(row, at) in rows" :id="optionId(row.id)" :key="row.id" role="option" :aria-selected="at === index"
         @mousedown.prevent @click="index = at; void choose(row, 'workspace')">
@@ -244,19 +244,23 @@ defineExpose({ show, close })
       </li>
     </ul>
     <template #footer>
-      <FsusButton v-if="otherGroup" native-type="button" :disabled="!selected || busy || disabled"
+      <FsusButton v-if="otherGroup" size="sm" native-type="button" :disabled="!selected || busy || disabled"
         @click="selected && choose(selected, 'other-group')">{{ t('author.articleQuickSwitcher.open.in.other.group') }}</FsusButton>
-      <FsusButton v-if="failure" native-type="button" variant="ghost" @click="retry++; nextTick(() => search?.focus())">{{ t('author.articleQuickSwitcher.refresh.results') }}</FsusButton>
-      <FsusButton native-type="button" @click="close">{{ t('nav.cancel') }}</FsusButton>
+      <FsusButton v-if="failure" size="sm" native-type="button" variant="ghost" @click="retry++; nextTick(() => search?.focus())">{{ t('author.articleQuickSwitcher.refresh.results') }}</FsusButton>
+      <FsusButton size="sm" native-type="button" @click="close">{{ t('nav.cancel') }}</FsusButton>
     </template>
   </FsusDialog>
 </template>
 
 <style scoped>
-.quick-search { box-sizing: border-box; inline-size: 100%; min-block-size: var(--fsus-control-height); padding: var(--fsus-space-2) var(--fsus-space-3); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-base); color: var(--fsus-color-text-primary); font: inherit; }
-.quick-search:focus-visible { outline: var(--fsus-focus-ring-width) solid var(--fsus-color-focus-ring); outline-offset: 2px; }
-.quick-results { display: grid; gap: var(--fsus-space-1); overflow: auto; max-block-size: min(46vh, 20rem); margin: var(--fsus-space-2) 0 0; padding: 0; list-style: none; }
-.quick-results [role="option"] { display: grid; gap: var(--fsus-space-1); padding: var(--fsus-space-2); border: 1px solid transparent; border-radius: var(--fsus-radius-control); cursor: pointer; overflow-wrap: anywhere; }
-.quick-results [aria-selected="true"] { border-color: var(--fsus-color-action-primary); }
-.quick-results small { color: var(--fsus-color-text-muted); }
+.quick-search { box-sizing: border-box; inline-size: 100%; min-block-size: var(--fsus-control-height, 2.25rem); padding: var(--fsus-space-2) var(--fsus-space-3); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-base); color: var(--fsus-color-text-primary); font: inherit; font-size: var(--fsus-typography-body-md-size); }
+.quick-search:focus-visible { outline: var(--fsus-focus-ring-width) solid var(--fsus-color-focus-ring); outline-offset: -1px; }
+.quick-status, .quick-error { margin: var(--fsus-space-2) 0 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.quick-error { color: var(--fsus-color-status-danger); }
+.quick-results { display: grid; gap: 2px; overflow: auto; overscroll-behavior: contain; max-block-size: min(46vh, 20rem); margin: var(--fsus-space-3) 0 0; padding: 0; list-style: none; }
+.quick-results [role="option"] { display: grid; gap: 2px; padding: var(--fsus-space-2); border: 1px solid transparent; border-radius: var(--fsus-radius-control); cursor: pointer; overflow-wrap: anywhere; transition: background-color var(--fsus-motion-control-fast) var(--fsus-motion-standard), border-color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+.quick-results [role="option"]:hover { background: var(--fsus-color-fill-light); }
+.quick-results [aria-selected="true"] { border-color: var(--fsus-color-action-primary); background: var(--fsus-state-selected-bg); }
+.quick-results span { font-size: var(--fsus-typography-body-md-size); font-weight: 500; line-height: 1.4; color: var(--fsus-color-text-primary); }
+.quick-results small { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-muted); font-variant-numeric: tabular-nums; }
 </style>

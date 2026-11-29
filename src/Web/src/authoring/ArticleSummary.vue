@@ -138,19 +138,21 @@ function save() {
 <template>
   <details ref="disclosure" class="article-summary" :open="expanded" @toggle="toggle">
     <summary>{{ t('author.articleSummary.article.summary') }}</summary>
-    <p v-if="loading" role="status">{{ t('author.articleSummary.loading.summary') }}</p>
-    <template v-else-if="error">
+    <p v-if="loading" class="summary-status" role="status">{{ t('author.articleSummary.loading.summary') }}</p>
+    <div v-else-if="error" class="summary-fields">
       <FsusAlert :show-icon="false" :title="error" tone="danger" :closable="false" />
-      <FsusButton variant="ghost" native-type="button" @click="retry++">{{ t('author.articleSummary.retry.summary') }}</FsusButton>
-    </template>
+      <div class="summary-actions">
+        <FsusButton variant="ghost" size="sm" native-type="button" @click="retry++">{{ t('author.articleSummary.retry.summary') }}</FsusButton>
+      </div>
+    </div>
     <div v-else-if="loaded" class="summary-fields">
-      <p :id="descriptionId">{{ t('author.articleSummary.leave.empty.to.use.the.generated.summary') }}</p>
+      <p :id="descriptionId" class="summary-note">{{ t('author.articleSummary.leave.empty.to.use.the.generated.summary') }}</p>
       <FsusFormItem :label="t('author.articleSummary.summary.text')">
         <FsusInput ref="input" :model-value="text" @update:model-value="text = String($event)" type="textarea" :disabled="!canChange"
           :maxlength="WireLimits.ArticleSummaryEditChars" v-bind="{ 'aria-describedby': descriptionId }" />
       </FsusFormItem>
-      <p v-if="dirty && !valid" role="status">{{ t('author.articleSummary.use.plain.text.up.to.characters', { p0: String(WireLimits.ArticleSummaryEditChars) }) }}</p>
-      <p v-else-if="saving" role="status">{{ t('author.articleSummary.saving.summary') }}</p>
+      <p v-if="dirty && !valid" class="summary-status" role="status">{{ t('author.articleSummary.use.plain.text.up.to.characters', { p0: String(WireLimits.ArticleSummaryEditChars) }) }}</p>
+      <p v-else-if="saving" class="summary-status" role="status">{{ t('author.articleSummary.saving.summary') }}</p>
       <div class="summary-actions">
         <FsusButton native-type="button" size="sm" :disabled="!canChange || !dirty || !valid" @click="save">{{ t('author.articleSummary.save.summary') }}</FsusButton>
         <FsusButton variant="ghost" v-if="text" native-type="button" size="sm" :disabled="!canChange" @click="setText('')">{{ t('author.articleSummary.clear.summary') }}</FsusButton>
@@ -162,7 +164,8 @@ function save() {
 
 <style scoped>
 summary { cursor: pointer; }
-.summary-fields { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); }
-.summary-fields p { margin-block: 0; }
+.summary-fields { display: grid; gap: var(--fsus-space-3); padding-block: var(--fsus-space-2) 0; }
+.summary-status, .summary-note { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.summary-status { padding-block-start: var(--fsus-space-1); }
 .summary-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); }
 </style>

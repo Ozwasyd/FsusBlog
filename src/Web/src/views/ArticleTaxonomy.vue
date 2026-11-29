@@ -129,16 +129,16 @@ function selectTags(value: unknown) {
 
 <template>
   <FsusSettingsSection title="" v-bind="{ 'aria-labelledby': 'editor-taxonomy-title' }">
-    <h3 id="editor-taxonomy-title">{{ t('author.taxonomy.classification') }}</h3>
+    <h3 id="editor-taxonomy-title" class="inspector-section-title">{{ t('author.taxonomy.classification') }}</h3>
     <p v-if="loading" class="taxonomy-status" role="status">{{ t('author.taxonomy.loadingClassification') }}</p>
     <template v-else-if="error">
       <FsusAlert :title="error" tone="danger" :closable="false" />
-      <FsusButton :disabled="props.disabled" @click="retry++">{{ t('author.taxonomy.retryClassification') }}</FsusButton>
+      <FsusButton size="sm" :disabled="props.disabled" @click="retry++">{{ t('author.taxonomy.retryClassification') }}</FsusButton>
     </template>
     <div v-else-if="original" class="taxonomy-fields">
       <div class="taxonomy-field">
         <div class="editor-taxonomy-label-row">
-          <span>{{ t('page.category') }}</span>
+          <span class="taxonomy-field__label">{{ t('page.category') }}</span>
           <FsusButton v-if="canCreateCategory" native-type="button" variant="ghost" size="sm" :disabled="props.disabled || !!creatingKind" @click="openCreate('category', $event)">{{ t('admin.taxonomy.m41', { kind: t('admin.taxonomy.kindCategory') }) }}</FsusButton>
         </div>
         <FsusSelect v-bind="{ id: 'edit-category', 'aria-label': t('page.category') }"
@@ -146,7 +146,7 @@ function selectTags(value: unknown) {
       </div>
       <div class="taxonomy-field">
         <div class="editor-taxonomy-label-row">
-          <span>{{ t('admin.taxonomy.m6') }}</span>
+          <span class="taxonomy-field__label">{{ t('admin.taxonomy.m6') }}</span>
           <FsusButton v-if="canCreateTag" native-type="button" variant="ghost" size="sm" :disabled="props.disabled || !!creatingKind" @click="openCreate('tag', $event)">{{ t('admin.taxonomy.m41', { kind: t('admin.taxonomy.kindTag') }) }}</FsusButton>
         </div>
         <FsusSelect v-bind="{ id: 'edit-tags', 'aria-label': t('admin.taxonomy.m6') }" :model-value="tags" :options="tagSelectOptions"
@@ -164,8 +164,9 @@ function selectTags(value: unknown) {
 </template>
 
 <style scoped>
-.taxonomy-status { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-body-md-size); }
+.taxonomy-status { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; }
 .taxonomy-fields { display: grid; gap: var(--fsus-space-3); min-inline-size: 0; }
 .taxonomy-field { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
-.editor-taxonomy-label-row { display: flex; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); }
+.taxonomy-field__label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-muted); }
+.editor-taxonomy-label-row { display: flex; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); min-block-size: 1.75rem; }
 </style>

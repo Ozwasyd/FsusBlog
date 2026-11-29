@@ -115,7 +115,11 @@ monitor(visitor, 'visitor')
 const visible = locator => locator.waitFor({ state: 'visible' })
 const hidden = locator => locator.waitFor({ state: 'hidden' })
 const screen = (page, name) => isolated.saveShot(page, config.evidence, `${name}.png`, {})
-const closeInspector = () => loc.exactButton(publisher.getByRole('complementary', { name: 'Article inspector' }), 'Close').click()
+const closeInspector = async () => {
+  const inspector = publisher.getByRole('complementary', { name: 'Article inspector' })
+  await loc.exactButton(inspector, 'Close').click()
+  await hidden(inspector)
+}
 
 async function waitForHotRanking(generation) {
   if (!serverHome.includes('<meta name="fsus-public-hot-articles" content="1">')) return

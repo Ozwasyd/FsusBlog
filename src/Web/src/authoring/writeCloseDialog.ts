@@ -36,6 +36,7 @@ function decide<T>(input: Readonly<{
         open: open.value,
         title: input.title,
         width: 'min(34rem, calc(100vw - 2rem))',
+        teleported: false,
         destroyOnClose: true,
         closeOnClickBackdrop: false,
         'onUpdate:open': (value: boolean) => { if (!value) finish() },
