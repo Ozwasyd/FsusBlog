@@ -6,7 +6,7 @@
 
 ## 1. 离线恢复、类型检查与构建
 
-前端依赖锁定于 `src/Web/pnpm-lock.yaml`（Node 24 / pnpm 10 / Playwright / `@ozwasyd/fsusui@2.0.0-preview.6`），直接消费 GitHub Packages 发布的 npm 包及其内置原生 Wasm。公开入口和上游标签见 [FsusUI 接入与原生组件契约](fsusui.md)。
+前端依赖锁定于 `src/Web/pnpm-lock.yaml`（Node 24 / pnpm 10 / Playwright / `@ozwasyd/fsusui@2.0.0-preview.7`），直接消费 GitHub Packages 发布的 npm 包及其内置原生 Wasm。公开入口和上游标签见 [FsusUI 接入与原生组件契约](fsusui.md)。
 
 ```sh
 cd src/Web
