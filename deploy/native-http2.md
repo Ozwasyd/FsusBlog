@@ -71,3 +71,24 @@ table. Cookies and authentication fields are marked never indexed; forbidden
 connection-specific fields are rejected. The encoder is not yet the
 Response-to-frame writer. That writer must preserve content length, HEAD and
 status-specific body rules, trace/security headers, and response ownership.
+
+The experimental connection driver now emits SETTINGS/PING acknowledgments,
+tracks stream and connection send credit independently, ingests bounded
+request DATA, and rotates across response streams. The DATA sink consumes
+two borrowed spans (a nine-byte header and a view into the response owner).
+Request and pending response bytes are each capped at 4 MiB per connection;
+the driver admits at most 16 streams.
+
+Opt-in test: `FSUSBLOG_H2_LOOPBACK_PROBE=1 ./build/bin/fsusblog-selftest`.
+The harness listens only on 127.0.0.1 and uses the system curl in prior-knowledge
+mode. It verifies a GET with a query string through the V3 router, HEAD without
+DATA, a 110,000-byte download, and a 70,000-byte POST echo. The default
+in-memory suite separately verifies actual two-stream fairness and independent
+stream/connection window exhaustion and resumption.
+
+This is a synchronous test harness, not a production listener or a throughput
+measurement. The default server and HTTP/1.1/WebSocket paths are unchanged.
+Before production use, the main reactor needs per-stream worker completions,
+write-ready scheduling with partial writes, receive-credit batching, bounded
+idle/shutdown handling, and support for paced files/deferred responses. The
+prototype does not support HTTP trailers, CONNECT, TLS, or HTTP/3.

@@ -1,0 +1,265 @@
+module fsus.http2.connection;
+
+import std;
+import fsus.http;
+import fsus.http2.frames;
+import fsus.http2.hpack;
+import fsus.http2.ingress;
+import fsus.sys;
+
+namespace fsus::http2 {
+namespace {
+constexpr std::uint8_t Data = 0, Headers = 1, Reset = 3, Settings = 4, Push = 5;
+constexpr std::uint8_t Ping = 6, Goaway = 7, Window = 8, Continuation = 9;
+constexpr std::uint8_t End = 1, EndHeaders = 4, Padded = 8;
+constexpr std::uint32_t Protocol = 1, Internal = 2, Flow = 3, Closed = 5;
+constexpr std::uint32_t FrameSize = 6, Refused = 7, Compression = 9, Calm = 11;
+
+std::array<std::uint8_t, 4> be32(std::uint32_t n) noexcept {
+    return {static_cast<std::uint8_t>(n >> 24), static_cast<std::uint8_t>(n >> 16),
+            static_cast<std::uint8_t>(n >> 8), static_cast<std::uint8_t>(n)};
+}
+std::uint32_t read32(std::span<const std::uint8_t> p) noexcept {
+    return (std::uint32_t{p[0]} << 24) | (std::uint32_t{p[1]} << 16) |
+           (std::uint32_t{p[2]} << 8) | p[3];
+}
+bool emit(const Connection::Sink& sink, std::uint8_t type, std::uint8_t flags, std::uint32_t stream,
+          std::span<const std::uint8_t> payload = {}) {
+    std::array<std::uint8_t, FrameHeaderSize> header{};
+    return payload.size() <= MaxFramePayload &&
+           write_frame_header(header, static_cast<std::uint32_t>(payload.size()), type, flags, stream) &&
+           sink(header, payload);
+}
+std::span<const std::uint8_t> body(const http::Response& response) noexcept {
+    return response.shared_body.empty() ? std::span<const std::uint8_t>(response.owned_body) : response.shared_body;
+}
+bool equals_lower(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        auto c = a[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != b[i]) return false;
+    }
+    return true;
+}
+} // namespace
+
+bool Connection::begin(const Sink& sink) {
+    if (begun_ || stopped_) return false;
+    constexpr std::array<std::uint8_t, 6> entries{0,3,0,0,0,static_cast<std::uint8_t>(StreamCap)};
+    begun_ = emit(sink, Settings, 0, 0, entries);
+    stopped_ = !begun_;
+    return begun_;
+}
+
+Connection::Stream* Connection::find(std::uint32_t id) noexcept {
+    for (auto& stream : streams_) {
+        if (stream.id == id) return &stream;
+    }
+    return nullptr;
+}
+
+void Connection::release(Stream& stream) noexcept {
+    buffered_ -= stream.request.body.size();
+    if (stream.replied) pending_output_ -= body(stream.response).size() - stream.sent;
+    // Release allocations rather than retaining up to a body cap per idle slot.
+    stream = {};
+}
+
+bool Connection::connection_error(const Sink& sink, std::uint32_t code) {
+    const auto last = be32(last_stream_);
+    const auto reason = be32(code);
+    std::array<std::uint8_t, 8> payload{};
+    std::copy(last.begin(), last.end(), payload.begin());
+    std::copy(reason.begin(), reason.end(), payload.begin() + 4);
+    (void)emit(sink, Goaway, 0, 0, payload);
+    stopped_ = true;
+    return false;
+}
+
+bool Connection::stream_error(const Sink& sink, std::uint32_t id, std::uint32_t code) {
+    if (auto* stream = find(id)) release(*stream);
+    return emit(sink, Reset, 0, id, be32(code));
+}
+
+bool Connection::finish(Stream& stream, const Sink& sink, const Dispatch& dispatch) {
+    if (stream.length && *stream.length != stream.request.body.size()) {
+        return stream_error(sink, stream.id, Protocol);
+    }
+    auto response = dispatch(stream.request);
+    // This synchronous harness cannot own a paced descriptor or deferred work.
+    if (response.sendfile_fd >= 0) {
+        sys::close_fd(response.sendfile_fd);
+        response.sendfile_fd = -1;
+        return stream_error(sink, stream.id, Internal);
+    }
+    if (response.worker_lane != http::WorkerLane::None || response.deferred_registration ||
+        response.status < 200) return stream_error(sink, stream.id, Internal);
+
+    const auto size = body(response).size();
+    const bool no_content = response.status == 204 || response.status == 304;
+    const bool end = no_content || stream.request.method == http::Method::Head || size == 0;
+    if (!end && size > BufferedBodyCap - pending_output_) return stream_error(sink, stream.id, Calm);
+
+    hpack::ResponseEncoder encoder(encoded_);
+    if (!encoder.begin(response.status)) return stream_error(sink, stream.id, Internal);
+    if (!no_content) {
+        if (!response.content_type.empty() && !encoder.append("content-type", response.content_type)) {
+            return stream_error(sink, stream.id, Internal);
+        }
+        char digits[32];
+        const auto [last, ec] = std::to_chars(digits, digits + sizeof(digits), size);
+        if (ec != std::errc{} || !encoder.append("content-length", std::string_view(digits, last))) {
+            return stream_error(sink, stream.id, Internal);
+        }
+    }
+    for (const auto& h : response.headers) {
+        if (equals_lower(h.name, "content-type") || equals_lower(h.name, "content-length") ||
+            equals_lower(h.name, "connection")) continue;
+        if (!encoder.append(h.name, h.value)) return stream_error(sink, stream.id, Internal);
+    }
+    const auto cap = ingress_.peer_settings().max_frame_payload;
+    std::size_t pos = 0;
+    while (pos < encoded_.size()) {
+        const auto length = std::min<std::size_t>(cap, encoded_.size() - pos);
+        const bool last = pos + length == encoded_.size();
+        const std::uint8_t flags = (last ? EndHeaders : 0) | (pos == 0 && end ? End : 0);
+        if (!emit(sink, pos == 0 ? Headers : Continuation, flags, stream.id,
+                  std::span(encoded_).subspan(pos, length))) return false;
+        pos += length;
+    }
+    if (end) {
+        release(stream);
+    } else {
+        pending_output_ += size;
+        buffered_ -= stream.request.body.size();
+        stream.request = {};
+        stream.response = std::move(response);
+        stream.replied = true;
+    }
+    return true;
+}
+
+bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch& dispatch) {
+    if (!begun_ || stopped_) return false;
+    HeaderBlockView header;
+    const auto event = ingress_.accept(frame, header);
+    switch (event) {
+        case IngressEvent::ProtocolError: return connection_error(sink, Protocol);
+        case IngressEvent::FrameSizeError: return connection_error(sink, FrameSize);
+        case IngressEvent::FlowControlError: return connection_error(sink, Flow);
+        case IngressEvent::LimitExceeded: return connection_error(sink, Calm);
+        case IngressEvent::Unusable: return false;
+        case IngressEvent::Pending:
+        case IngressEvent::SettingsAck:
+        case IngressEvent::PingAck: return true;
+        case IngressEvent::Ping: return emit(sink, Ping, End, 0, frame.payload);
+        case IngressEvent::PeerSettings: {
+            const auto next = ingress_.peer_settings().initial_window_size;
+            const auto change = static_cast<std::int64_t>(next) - initial_credit_;
+            for (auto& stream : streams_) {
+                if (stream.id == 0) continue;
+                if (stream.send_credit + change > MaxStreamId) return connection_error(sink, Flow);
+                stream.send_credit += change;
+            }
+            initial_credit_ = next;
+            return emit(sink, Settings, End, 0);
+        }
+        case IngressEvent::HeaderBlock: {
+            if ((header.stream_id & 1u) == 0) return connection_error(sink, Protocol);
+            if (decoder_.decode(header.compressed, headers_) != hpack::DecodeStatus::Ok) {
+                return connection_error(sink, Compression);
+            }
+            if (header.stream_id <= last_stream_) return stream_error(sink, header.stream_id, Closed);
+            last_stream_ = header.stream_id;
+            auto* stream = find(0);
+            if (!stream || peer_going_away_) return stream_error(sink, last_stream_, Refused);
+            const auto status = http::prepare_h2c_request(headers_, header.end_stream, stream->request, stream->length);
+            if (status != http::H2RequestStatus::Ok) return stream_error(sink, last_stream_, Protocol);
+            stream->id = last_stream_;
+            stream->send_credit = initial_credit_;
+            return !header.end_stream || finish(*stream, sink, dispatch);
+        }
+        case IngressEvent::Other: break;
+    }
+
+    const auto id = frame.stream_id;
+    if (frame.type == Window) {
+        if (frame.payload.size() != 4) return connection_error(sink, FrameSize);
+        const auto increment = read32(frame.payload) & MaxStreamId;
+        if (id == 0) {
+            if (increment == 0) return connection_error(sink, Protocol);
+            if (send_credit_ + increment > MaxStreamId) return connection_error(sink, Flow);
+            send_credit_ += increment;
+            return true;
+        }
+        if (id > last_stream_ || (id & 1u) == 0) return connection_error(sink, Protocol);
+        if (increment == 0) return stream_error(sink, id, Protocol);
+        if (auto* stream = find(id)) {
+            if (stream->send_credit + increment > MaxStreamId) return stream_error(sink, id, Flow);
+            stream->send_credit += increment;
+        }
+        return true;
+    }
+    if (frame.type == Reset) {
+        if (frame.payload.size() != 4) return connection_error(sink, FrameSize);
+        if (id == 0 || id > last_stream_ || (id & 1u) == 0) return connection_error(sink, Protocol);
+        if (auto* stream = find(id)) release(*stream);
+        return true;
+    }
+    if (frame.type == Goaway) {
+        if (id != 0) return connection_error(sink, Protocol);
+        if (frame.payload.size() < 8) return connection_error(sink, FrameSize);
+        peer_going_away_ = true;
+        return true;
+    }
+    if (frame.type == Push) return connection_error(sink, Protocol);
+    if (frame.type != Data) return true;
+    if (id == 0 || id > last_stream_ || (id & 1u) == 0) return connection_error(sink, Protocol);
+
+    auto payload = frame.payload;
+    if (frame.flags & Padded) {
+        if (payload.empty() || payload.front() >= payload.size()) return connection_error(sink, Protocol);
+        const auto padding = payload.front();
+        payload = payload.subspan(1, payload.size() - 1 - padding);
+    }
+    // At most one frame is consumed before returning this receive credit.
+    const auto charge = static_cast<std::uint32_t>(frame.payload.size());
+    if (charge > DefaultMaxFramePayload) return connection_error(sink, FrameSize);
+    if (charge != 0 && !emit(sink, Window, 0, 0, be32(charge))) return false;
+    auto* stream = find(id);
+    if (!stream || stream->replied) return stream_error(sink, id, Closed);
+    if (payload.size() > BufferedBodyCap - buffered_) return stream_error(sink, id, Calm);
+    if (!payload.empty()) {
+        stream->request.body.insert(stream->request.body.end(), payload.begin(), payload.end());
+        buffered_ += payload.size();
+    }
+    if (stream->length && stream->request.body.size() > *stream->length) return stream_error(sink, id, Protocol);
+    if (frame.flags & End) return finish(*stream, sink, dispatch);
+    return charge == 0 || emit(sink, Window, 0, id, be32(charge));
+}
+
+std::optional<std::size_t> Connection::pump(const Sink& sink) {
+    if (!begun_ || stopped_) return std::nullopt;
+    std::size_t advanced = 0;
+    for (std::size_t scanned = 0; scanned < StreamCap && send_credit_ > 0; ++scanned) {
+        auto& stream = streams_[cursor_];
+        cursor_ = (cursor_ + 1) % StreamCap;
+        if (!stream.replied || stream.send_credit <= 0) continue;
+        const auto remaining = body(stream.response).subspan(stream.sent);
+        const auto cap = ingress_.peer_settings().max_frame_payload;
+        const auto n = std::min({remaining.size(), static_cast<std::size_t>(cap),
+                                 static_cast<std::size_t>(send_credit_), static_cast<std::size_t>(stream.send_credit)});
+        const bool last = n == remaining.size();
+        if (!emit(sink, Data, last ? End : 0, stream.id, remaining.first(n))) return std::nullopt;
+        stream.sent += n;
+        send_credit_ -= static_cast<std::int64_t>(n);
+        stream.send_credit -= static_cast<std::int64_t>(n);
+        pending_output_ -= n;
+        advanced += n;
+        if (last) release(stream);
+    }
+    return advanced;
+}
+
+} // namespace fsus::http2

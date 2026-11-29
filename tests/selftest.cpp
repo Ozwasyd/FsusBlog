@@ -18,6 +18,7 @@ import fsus.http;
 import fsus.http2.frames;
 import fsus.http2.hpack;
 import fsus.http2.ingress;
+import fsus.http2.connection;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -723,6 +724,161 @@ void test_http2_request_and_response_fields() {
     fields = ordinary(); fields.emplace_back(Header{"X-UPPER", "ok"}); bad(fields);
     fields = ordinary(); fields.back().value = "1"; bad(fields);
     fields = ordinary(); fields.back().value = "25165825"; bad(fields, Status::BodyTooLarge);
+}
+
+void test_http2_data_windows() {
+    using namespace http2;
+    Connection connection;
+    struct Output { std::uint8_t type, flags; std::uint32_t id; std::size_t size; };
+    std::vector<Output> sent;
+    const Connection::Sink sink = [&](auto hdr, auto payload) {
+        std::uint32_t id = 0;
+        for (auto v : hdr.subspan(5, 4)) id = (id << 8) | v;
+        sent.push_back({hdr[3], hdr[4], id, payload.size()});
+        return true;
+    };
+    const Connection::Dispatch dispatch = [](http::Request& r) {
+        if (r.method == http::Method::Head) return http::Response::text("hello");
+        return http::Response::text(std::string(70'000, 'x'));
+    };
+    check(connection.begin(sink), "Emit server HTTP/2 SETTINGS");
+    constexpr std::array<std::uint8_t, 6> small_window{0,4,0,0,0,4};
+    check(connection.accept({small_window,0,4,0}, sink, dispatch), "Set peer HTTP/2 stream window to four");
+    const auto request = from_hex("828684410f7777772e6578616d706c652e636f6d").value();
+    check(connection.accept({request,1,1,5}, sink, dispatch) &&
+          connection.accept({request,3,1,5}, sink, dispatch), "Two active HTTP/2 response streams");
+    check(connection.pump(sink) == 8 && connection.pump(sink) == 0 &&
+          sent[sent.size()-2].id == 1 && sent.back().id == 3,
+          "HTTP/2 fair sweep uses per-stream credit and stalls at zero");
+
+    constexpr std::array<std::uint8_t, 4> more{0,2,0,0};
+    check(connection.accept({more,1,8,0},sink,dispatch) &&
+          connection.accept({more,3,8,0},sink,dispatch), "Stream WINDOW_UPDATE");
+    std::size_t total = 8;
+    for (;;) {
+        const auto n = connection.pump(sink).value();
+        if (!n) break;
+        total += n;
+    }
+    check(total == 65'535, "HTTP/2 connection window independently stalls both streams");
+    check(connection.accept({more,0,8,0},sink,dispatch), "Connection WINDOW_UPDATE");
+    for (;;) {
+        const auto n = connection.pump(sink).value();
+        if (!n) break;
+        total += n;
+    }
+    check(total == 140'000 &&
+          std::ranges::count_if(sent,[](const Output& f){return f.type == 0 && (f.flags & 1);}) == 2,
+          "HTTP/2 stream DATA ends after both full bodies");
+}
+
+void probe_http2_loopback() {
+    using namespace http2;
+    http::Router router;
+    router.add(http::Method::Get, "/hello", [](const http::Request& req) {
+        return http::Response::text(req.query_bounded("name",32) == "V3" ? "hello V3" : "hello");
+    });
+    router.add(http::Method::Get, "/large", [](const http::Request&) {
+        return http::Response::text(std::string(110'000, 'Z'));
+    });
+    router.add(http::Method::Post, "/echo", [](const http::Request& req) {
+        return http::Response::bytes_owned(req.body, "application/octet-stream");
+    });
+    http::HttpServer server(router,{});
+    const int fd = sys::create_nonblocking_listener("127.0.0.1", 0, 4);
+    struct Fd { int value; ~Fd() { sys::close_fd(value); } } listener{fd};
+    const auto port = sys::socket_local_port(fd);
+    std::exception_ptr problem;
+    std::jthread worker([&](std::stop_token stop) {
+        try {
+            auto pause = [] { std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+            for (int run = 0; run < 4 && !stop.stop_requested(); ++run) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+                std::optional<sys::AcceptedClient> peer;
+                while (!(peer = sys::accept_nonblocking(fd)) && !stop.stop_requested() &&
+                       std::chrono::steady_clock::now() < deadline) pause();
+                if (stop.stop_requested()) return;
+                check(peer && peer->is_loopback, "Accept local HTTP/2 test client");
+                Fd accepted{peer->fd};
+                const Connection::Sink sink = [&](auto hdr, auto payload) {
+                    for (auto span : {hdr, payload}) {
+                        while (!span.empty()) {
+                            const std::array<sys::IoSpan,1> vec{{{span.data(),span.size()}}};
+                            bool blocked = false;
+                            const auto n = sys::writev_nonblocking(peer->fd, vec, blocked);
+                            if (n > 0) span = span.subspan(static_cast<std::size_t>(n));
+                            else if (blocked && !stop.stop_requested() &&
+                                     std::chrono::steady_clock::now() < deadline) pause();
+                            else return false;
+                        }
+                    }
+                    return true;
+                };
+                const Connection::Dispatch dispatch = [&](http::Request& req) {
+                    req.remote_ip = peer->remote_ip;
+                    req.peer_is_loopback = peer->is_loopback;
+                    return server.dispatch_through_pipeline(req);
+                };
+                Connection connection;
+                std::vector<std::uint8_t> input;
+                input.reserve(32 * 1024);
+                std::array<std::uint8_t, 16 * 1024> scratch{};
+                bool prefaced = false;
+                bool closed = false;
+                while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
+                    bool blocked = false;
+                    const auto n = sys::recv_nonblocking(peer->fd, scratch, blocked);
+                    if (n <= 0 && !blocked) { closed = true; break; }
+                    if (n > 0) input.insert(input.end(), scratch.begin(), scratch.begin() + n);
+                    std::size_t consumed = 0;
+                    if (!prefaced) {
+                        const auto status = probe_preface(input);
+                        if (status == PrefaceState::Incomplete) { if (blocked) pause(); continue; }
+                        check(status == PrefaceState::Match && connection.begin(sink), "Negotiate HTTP/2 prior knowledge");
+                        consumed = ClientPreface.size();
+                        prefaced = true;
+                    }
+                    while (consumed < input.size()) {
+                        FrameView frame;
+                        const auto state = read_frame(std::span(input).subspan(consumed), DefaultMaxFramePayload, frame);
+                        if (state == FrameState::Incomplete) break;
+                        check(state == FrameState::Ready && connection.accept(frame, sink, dispatch), "Handle standard client HTTP/2 frame");
+                        consumed += frame.wire_size();
+                    }
+                    if (consumed) input.erase(input.begin(), input.begin() + static_cast<std::ptrdiff_t>(consumed));
+                    const auto advanced = connection.pump(sink);
+                    check(advanced.has_value(), "Write standard client HTTP/2 response");
+                    if (blocked && *advanced == 0) pause();
+                }
+                if (!stop.stop_requested()) check(closed, "HTTP/2 test client closed within deadline");
+            }
+        } catch (...) { problem = std::current_exception(); }
+    });
+
+    const std::vector<std::string> common{"--silent","--show-error","--fail","--noproxy","*",
+        "--http2-prior-knowledge","--max-time","6","--dump-header","-"};
+    auto request = [&](std::string_view path, std::span<const std::string> options = {},
+                       std::span<const std::uint8_t> stdin_bytes = {}) {
+        auto args = common;
+        args.insert(args.end(), options.begin(), options.end());
+        args.push_back(std::format("http://127.0.0.1:{}{}", port, path));
+        auto result = sys::run_subprocess("/usr/bin/curl", args, {}, stdin_bytes, 7000, 256 * 1024);
+        const std::string text(result.stdout_bytes.begin(),result.stdout_bytes.end());
+        check(result.exit_code == 0 && !result.timed_out && text.starts_with("HTTP/2 200"),
+              "Standard curl completes HTTP/2 request");
+        return text;
+    };
+    check(request("/hello?name=V3").ends_with("\r\n\r\nhello V3"), "HTTP/2 GET reaches the router");
+    const std::array<std::string,1> head{"--head"};
+    const auto headers = request("/hello",head);
+    check(headers.ends_with("\r\n\r\n") && headers.contains("content-length: 5\r\n"), "HTTP/2 HEAD sends no DATA");
+    check(request("/large").ends_with(std::string(110'000,'Z')), "HTTP/2 GET crosses the initial window");
+    const std::array<std::string,2> post{"--data-binary","@-"};
+    const std::string upload(70'000,'B');
+    check(request("/echo",post,as_bytes(upload)).ends_with(upload), "HTTP/2 POST DATA crosses the initial window");
+    worker.join();
+    if (problem) std::rethrow_exception(problem);
+    std::cout << "  [PASS] curl HTTP/2 prior knowledge GET, HEAD, 110 KB download, 70 KB POST\n";
 }
 
 void test_markdown_inline_run_boundaries() {
@@ -2772,6 +2928,8 @@ int main() {
     test_http2_hpack();
     test_http2_connection_ingress();
     test_http2_request_and_response_fields();
+    test_http2_data_windows();
+    if (sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PROBE") == "1") probe_http2_loopback();
     test_markdown_inline_run_boundaries();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();
