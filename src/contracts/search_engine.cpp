@@ -1492,13 +1492,15 @@ void PublicSearchEngine::build_incremental(
             pages_to_encode.push_back(i);
         }
 
-        // Wide-only unchanged rebuilds can use immutable disk pages in place.
-        // Keep the regular encoder when local bytes are needed, the budget
-        // now permits RAM, or any ordered slice key differs.
-        if (!build_local_corpus && build_wide_corpus && prev_impl && prev_impl->wide_spool_fd &&
+        // Only reuse disk pages when neither corpus needs resident bytes.
+        if (build_wide_corpus && prev_impl && prev_impl->wide_spool_fd &&
             !built_pages.empty() && prev_impl->wide_pages.size() == built_pages.size()) {
             const auto& last = prev_impl->wide_pages.back();
-            if (last.spool_offset + last.byte_length > wide_ram_cap_bytes &&
+            const auto size = last.spool_offset + last.byte_length;
+            const bool local_would_fit = build_local_corpus &&
+                built_pages.size() <= wire::limits::SearchCorpusMaxPages &&
+                size <= wire::limits::SearchCorpusTotalBytes;
+            if (!local_would_fit && size > wide_ram_cap_bytes &&
                 std::ranges::equal(built_pages, prev_impl->wide_pages, {}, &SharedPageRecord::key,
                                    &SharedPageRecord::key)) {
                 built_pages = prev_impl->wide_pages;

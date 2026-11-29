@@ -1676,6 +1676,50 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         }
     }
 
+    // Opt-in: exercise the real 64 MiB local and 32 MiB wide budgets.
+    if (sys::getenv_opt("FSUSBLOG_SEARCH_OVER_CAP_SELFTEST") == "1") {
+        constexpr std::size_t wide_cap = 32uz * 1024 * 1024;
+        std::vector<contracts::PublishedArticleRecord> corpus(9000, docs.front());
+        std::string body;
+        for (int i = 0; i < 2400; ++i) body += std::format("token{} ", i % 96);
+        for (std::size_t i = 0; i < corpus.size(); ++i) {
+            corpus[i].id = static_cast<std::int32_t>(i + 1);
+            corpus[i].body_markdown = body;
+        }
+        contracts::PublicSearchEngine base, unchanged;
+        base.build_incremental(21, corpus, nullptr, true, true, wide_cap, 4);
+        unchanged.build_incremental(22, corpus, &base, true, true, wide_cap, 4);
+        check(base.local_fspk_page_count() == 0 && unchanged.local_fspk_page_count() == 0 &&
+              unchanged.wide_shard_page_count() == base.wide_shard_page_count() &&
+              unchanged.build_stats().reused_fspk_pages == unchanged.wide_shard_page_count() &&
+              unchanged.wide_manifest_digest() == base.wide_manifest_digest() &&
+              !std::ranges::equal(unchanged.wide_manifest_frame(), base.wide_manifest_frame()),
+              "Default over-capacity rebuild skips all shard encoding but renews its manifest");
+        std::size_t bytes = 0;
+        for (std::size_t j = 0; j < base.wide_shard_page_count(); ++j) {
+            const auto a = base.wide_shard_spool_slice(j);
+            const auto b = unchanged.wide_shard_spool_slice(j);
+            check(a && b && a->fd == b->fd && a->offset == b->offset && a->length == b->length &&
+                  unchanged.read_wide_shard_page_bytes(j) == base.read_wide_shard_page_bytes(j),
+                  "Default over-capacity rebuild keeps each file slice unchanged");
+            bytes += a->length;
+        }
+        check(bytes > wire::limits::SearchCorpusTotalBytes, "Fixture exceeds local artifact byte cap");
+        base = contracts::PublicSearchEngine{};
+
+        auto stays_under_cap = std::span(corpus).first(8000);
+        contracts::PublicSearchEngine smaller;
+        smaller.build_incremental(23, stays_under_cap, &unchanged, true, true, wide_cap, 4);
+        check(smaller.local_fspk_page_count() > 0 && smaller.wide_shard_spool_slice(0) &&
+              smaller.wide_manifest_digest() != unchanged.wide_manifest_digest(),
+              "Deleting enough docs restores local artifacts without dropping wide disk backing");
+        for (std::size_t j = 0; j < smaller.local_fspk_page_count(); ++j) {
+            auto from_disk = smaller.read_wide_shard_page_bytes(j);
+            check(from_disk && std::ranges::equal(smaller.local_fspk_page(j), *from_disk),
+                  "Restored local pages agree byte-for-byte with wide pages");
+        }
+    }
+
     // Every indexed input invalidates independently, even when revision is
     // unchanged. Same-length body edits must compare contents, not size.
     std::array fields{docs[0], docs[1]};

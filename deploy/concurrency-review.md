@@ -571,3 +571,13 @@ median of ten unchanged rebuilds per version fell from 114.9 to 9.8 ms.
 Both versions reused the spool file; the new path also avoided shard
 encoding, compression and hashing. This measures the native search
 rebuild, not overall publishing or online latency.
+
+The same shortcut now applies with both corpora enabled when the
+unchanged artifact still cannot fit the existing local page or byte
+limit. A smaller corpus still builds the local artifact normally.
+In two interleaved MacBook runs per variant with both enabled, a
+9,000-article corpus of 71,764,448 bytes exceeded the 64 MiB local cap.
+The pooled median of ten unchanged rebuilds per variant was 130.0 to
+13.1 ms; this is native index rebuild time, not publishing latency.
+Set `FSUSBLOG_SEARCH_OVER_CAP_SELFTEST=1` when running the native
+self-test to verify actual-size spool reuse and the return below the cap.
