@@ -392,30 +392,38 @@ consteval std::array<std::uint8_t, 512> build_dist_code_lut() noexcept {
 inline constexpr auto FixedLitCodes = build_fixed_lit_rev_codes();
 inline constexpr auto FixedLitLens = build_fixed_lit_lens();
 inline constexpr auto FixedDistRev5 = build_fixed_dist_rev5();
-inline constexpr auto LenCodeLut = build_len_code_lut();
+
+consteval std::array<std::uint32_t, 259> build_packed_lengths() noexcept {
+    const auto codes = build_len_code_lut();
+    std::array<std::uint32_t, 259> packed{};
+    for (std::size_t len = 3; len <= 258; ++len) {
+        const auto code = codes[len];
+        const auto sym = 257 + code;
+        const auto bits = FixedLitLens[sym];
+        packed[len] = FixedLitCodes[sym] | ((len - LenBase[code]) << bits)
+                    | (static_cast<std::uint32_t>(bits + LenExtra[code]) << 16);
+    }
+    return packed;
+}
+inline constexpr auto PackedLength = build_packed_lengths();
+
 inline constexpr auto DistCodeLut = build_dist_code_lut();
 
 inline void emit_fixed_lit(BitWriter& bw, std::uint16_t sym) {
     bw.write_bits(FixedLitCodes[sym], FixedLitLens[sym]);
 }
 
-// O(1) table-driven Fixed-Huffman LZ77 match emission (zero loops, 2 packed bit-writes)
+// A Fixed-Huffman length/distance pair needs at most 31 bits, so append it in one write.
 inline void emit_fixed_match(BitWriter& bw, int length, int distance) {
-    const std::size_t lcode = LenCodeLut[static_cast<std::size_t>(length)];
-    const std::size_t lsym = 257 + lcode;
-    const int lbits = FixedLitLens[lsym];
-    const int lex = LenExtra[lcode];
-    const std::uint64_t lword = static_cast<std::uint64_t>(FixedLitCodes[lsym]) |
-                                (static_cast<std::uint64_t>(length - LenBase[lcode]) << lbits);
-    bw.write_bits(lword, lbits + lex);
-
+    const auto token = PackedLength[static_cast<std::size_t>(length)];
     const std::size_t dcode = (distance <= 256)
         ? DistCodeLut[static_cast<std::size_t>(distance - 1)]
         : DistCodeLut[static_cast<std::size_t>(256 + ((distance - 1) >> 7))];
     const int dex = DistExtra[dcode];
     const std::uint64_t dword = static_cast<std::uint64_t>(FixedDistRev5[dcode]) |
                                 (static_cast<std::uint64_t>(distance - DistBase[dcode]) << 5);
-    bw.write_bits(dword, 5 + dex);
+    const int prefix_bits = static_cast<int>(token >> 16);
+    bw.write_bits((token & 0xffffu) | (dword << prefix_bits), prefix_bits + 5 + dex);
 }
 
 } // namespace

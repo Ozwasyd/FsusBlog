@@ -1325,6 +1325,18 @@ void probe_distinct_cold_render_isolation() {
     }
 }
 
+void test_fixed_huffman_packing_parity() {
+    std::string input;
+    for (int i = 0; i < 18; ++i) input += "abc abc abc 技术 1234567890 -- ";
+    const std::array<std::string_view, 2> expected{
+        "1f8b08000000000000034b4c4a5680e1675d0dcfe6ac5730343236313533b7b03450d0d5854b8e2a180d07a2d20300edb6476d52020000",
+        "1f8b08000000000000034b4c4a5680e1675d0dcfe6ac5730343236313533b7b03450d0d5854b8e2a185540940200edb6476d52020000",
+    };
+    check(to_lower_hex(zip::gzip_compress(as_bytes(input), 1)) == expected[0] &&
+          to_lower_hex(zip::gzip_compress(as_bytes(input), 6)) == expected[1],
+          "Packed DEFLATE matches preserve the previous byte stream at both compression levels");
+}
+
 void test_aeds_crc16_fold_boundaries() {
     check(wire::Aeds::crc16(as_bytes("123456789")) == 0x4b37u, "AEDS CRC16 standard vector");
     auto reference = [](std::span<const std::uint8_t> bytes) {
@@ -2418,6 +2430,7 @@ int main() {
     std::cout << "Running FsusBlogV3 C++23 Module Self-Test Suite...\n";
     test_aeds_and_wire();
     test_aeds_crc16_fold_boundaries();
+    test_fixed_huffman_packing_parity();
     test_low_level_primitives_and_crypto();
     test_utf8_ascii_prefix_boundaries();
     test_pg_wire_sbo_binary_arrays_and_rowview();
