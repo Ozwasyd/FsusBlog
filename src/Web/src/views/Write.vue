@@ -398,8 +398,9 @@ function onMoreCommand(command: unknown) {
                   <p v-if="recoveryChecking" role="status">{{ t('author.write.checkingLocalDraftRecovery') }}</p>
                 </template>
               </template>
-              <template #import>
+              <template #import="{ launcherTarget }">
                 <DraftMarkdownImport v-if="paneFocused(pane) && canImportDraft" :key="credentialEpoch"
+                  :launcher-target="launcherTarget"
                   :has-existing-content="Boolean(pane.draft.title || pane.draft.body)"
                   :apply="draft => loadImportedDraft(pane, draft)" />
               </template>

@@ -40,6 +40,7 @@ const markdown = ref<InstanceType<typeof FsusMarkdownEditor>>()
 const titleInput = ref<HTMLInputElement>()
 const outlineRail = ref<InstanceType<typeof ArticleOutlineRail>>()
 const splitOutlineSlot = ref<HTMLElement>()
+const importLauncherSlot = ref<HTMLElement>()
 // The clipboard confirmation is teleported outside its editor and has no public closing hook.
 const comparisonCommands = defaultMarkdownEditorCommands.filter(command => command.key !== 'paste-as-markdown')
 const titleId = computed(() => props.focus ? 'article-title' : `article-title-${props.pane.tab.sessionId}`)
@@ -264,12 +265,13 @@ defineExpose({
             :headings="outlineSnapshot?.model.items ?? []" :active="outlineActive" :state="outlineState" :disabled="outlineDisabled"
             :reveal="revealOutline" :launcher-target="split ? splitOutlineSlot : outlineLauncherTarget"
             :dock-target="outlineDockTarget" :fallback-opener="outlineFallbackOpener" @visibility="onOutlineVisibility" />
-          <FsusButton variant="ghost" v-if="nativeMarkdown && focus && !concealed" size="sm" native-type="button" :disabled="blocked"
+          <span ref="importLauncherSlot" class="workspace-source__meta-slot" />
+          <FsusButton variant="ghost" v-if="nativeMarkdown && focus && !concealed" class="workspace-source__meta-action" size="sm" native-type="button" :disabled="blocked"
             @click="foreground && markdown?.openSearch()">{{ t('author.workspaceSourcePane.find.in.body') }}</FsusButton>
         </div>
       </div>
     </div>
-    <div v-if="$slots.import" class="workspace-source__import"><slot name="import" /></div>
+    <div v-if="$slots.import" class="workspace-source__import"><slot name="import" :launcher-target="importLauncherSlot" /></div>
     <div class="workspace-source__body"
       @compositionstart.capture="emit('compose', true)" @compositionend.capture="emit('compose', false)">
       <FsusMarkdownEditor v-if="nativeMarkdown" ref="markdown" class="workspace-source__markdown" :textarea-id="bodyId"
@@ -303,6 +305,11 @@ defineExpose({
 .workspace-source__title:disabled { opacity: 0.65; }
 .workspace-source__meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); min-block-size: 2rem; }
 .workspace-source__meta-left, .workspace-source__meta-right { position: relative; display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); }
+.workspace-source__meta-right { gap: var(--fsus-space-1); }
+.workspace-source__meta-slot { display: contents; }
+.workspace-source__meta-right :deep(.workspace-source__meta-action) { color: var(--fsus-color-text-muted); padding-inline: var(--fsus-space-2); }
+.workspace-source__meta-right :deep(.workspace-source__meta-action:not(:disabled):hover),
+.workspace-source__meta-right :deep(.workspace-source__meta-action[aria-expanded="true"]) { color: var(--fsus-ink); background: var(--fsus-color-fill-light); }
 .workspace-source__bytes, .workspace-source__hint { color: var(--fsus-color-text-muted); font-size: .8125rem; line-height: 1.4; }
 .workspace-source__bytes { font-variant-numeric: tabular-nums; }
 .workspace-source__fallback { inline-size: 100%; resize: vertical; min-block-size: 20rem; padding: var(--fsus-space-3); border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control); background: var(--fsus-paper); color: var(--fsus-ink); font: inherit; }

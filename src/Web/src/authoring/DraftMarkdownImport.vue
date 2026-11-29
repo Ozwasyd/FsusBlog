@@ -10,6 +10,7 @@ import {
 
 const props = defineProps<{
   hasExistingContent?: boolean
+  launcherTarget?: HTMLElement
   apply: (draft: DraftMarkdown) => boolean | Promise<boolean>
 }>()
 const open = ref(false)
@@ -162,36 +163,83 @@ onScopeDispose(() => { ++readTicket })
 </script>
 
 <template>
-  <FsusButton variant="ghost" v-if="!open" ref="launcher" size="sm" native-type="button" @click="begin">{{ t('author.draftMarkdownImport.import.markdown') }}</FsusButton>
-  <section v-else :aria-labelledby="`${id}-heading`" class="markdown-import">
-    <h3 :id="`${id}-heading`">{{ t('author.draftMarkdownImport.import.markdown') }}</h3>
-    <p v-if="hasExistingContent" class="markdown-import__hint">{{ t('author.draftMarkdownImport.replace.hint') }}</p>
-    <label :for="`${id}-file`">{{ t('author.draftMarkdownImport.markdown.file') }}</label>
-    <input :id="`${id}-file`" ref="fileInput" type="file" accept=".md,.markdown,text/markdown,text/plain" @click="prepareFilePick" @change="chooseFile" />
-    <p v-if="selectedFileName" class="markdown-import__hint" role="status">{{ t('author.draftMarkdownImport.file.loaded', { name: selectedFileName }) }}</p>
-    <FsusFormItem :label="t('author.draftMarkdownImport.markdown.to.import')">
-      <FsusInput ref="input" :model-value="source" type="textarea"
-        v-bind="sourceAttributes" @update:model-value="paste" />
-    </FsusFormItem>
-    <FsusFormItem :label="t('author.draftMarkdownImport.title.for.plain.markdown')">
-      <FsusInput ref="titleInput" :model-value="title"
-        v-bind="titleAttributes" @update:model-value="editTitle" />
-    </FsusFormItem>
-    <div v-if="error" :id="`${id}-error`">
-      <FsusAlert :show-icon="false" :title="error" tone="danger" :closable="false" />
+  <Teleport :to="launcherTarget ?? 'body'" :disabled="!launcherTarget">
+    <FsusButton
+      ref="launcher"
+      variant="ghost"
+      size="sm"
+      class="workspace-source__meta-action"
+      native-type="button"
+      v-bind="{ 'aria-expanded': open, 'aria-controls': `${id}-panel` }"
+      @click="open ? cancel() : begin()"
+    >{{ t('author.draftMarkdownImport.import.markdown') }}</FsusButton>
+  </Teleport>
+  <Transition name="markdown-import-disclosure">
+    <div v-if="open" :id="`${id}-panel`" class="markdown-import-disclosure">
+      <div class="markdown-import-disclosure__inner">
+        <section :aria-labelledby="`${id}-heading`" class="markdown-import">
+          <h3 :id="`${id}-heading`">{{ t('author.draftMarkdownImport.import.markdown') }}</h3>
+          <p v-if="hasExistingContent" class="markdown-import__hint">{{ t('author.draftMarkdownImport.replace.hint') }}</p>
+          <label :for="`${id}-file`">{{ t('author.draftMarkdownImport.markdown.file') }}</label>
+          <input :id="`${id}-file`" ref="fileInput" type="file" accept=".md,.markdown,text/markdown,text/plain" @click="prepareFilePick" @change="chooseFile" />
+          <p v-if="selectedFileName" class="markdown-import__hint" role="status">{{ t('author.draftMarkdownImport.file.loaded', { name: selectedFileName }) }}</p>
+          <FsusFormItem :label="t('author.draftMarkdownImport.markdown.to.import')">
+            <FsusInput ref="input" :model-value="source" type="textarea"
+              v-bind="sourceAttributes" @update:model-value="paste" />
+          </FsusFormItem>
+          <FsusFormItem :label="t('author.draftMarkdownImport.title.for.plain.markdown')">
+            <FsusInput ref="titleInput" :model-value="title"
+              v-bind="titleAttributes" @update:model-value="editTitle" />
+          </FsusFormItem>
+          <div v-if="error" :id="`${id}-error`">
+            <FsusAlert :show-icon="false" :title="error" tone="danger" :closable="false" />
+          </div>
+          <div class="markdown-import__actions">
+            <FsusButton variant="primary" size="sm" native-type="button" :loading="reading || applying" @click="load">{{ t('author.draftMarkdownImport.load.into.draft') }}</FsusButton>
+            <FsusButton size="sm" native-type="button" :disabled="applying" @click="cancel">{{ t('author.draftMarkdownImport.cancel.import') }}</FsusButton>
+          </div>
+        </section>
+      </div>
     </div>
-    <div class="markdown-import__actions">
-      <FsusButton variant="primary" size="sm" native-type="button" :loading="reading || applying" @click="load">{{ t('author.draftMarkdownImport.load.into.draft') }}</FsusButton>
-      <FsusButton size="sm" native-type="button" :disabled="applying" @click="cancel">{{ t('author.draftMarkdownImport.cancel.import') }}</FsusButton>
-    </div>
-  </section>
+  </Transition>
 </template>
 
 <style scoped>
+.markdown-import-disclosure { display: grid; grid-template-rows: 1fr; }
+.markdown-import-disclosure__inner { min-block-size: 0; }
+.markdown-import-disclosure-enter-active, .markdown-import-disclosure-leave-active {
+  transition:
+    grid-template-rows var(--fsus-motion-control) var(--fsus-motion-emphasized),
+    opacity var(--fsus-motion-control) var(--fsus-motion-standard);
+}
+.markdown-import-disclosure-enter-active .markdown-import-disclosure__inner,
+.markdown-import-disclosure-leave-active .markdown-import-disclosure__inner {
+  overflow: hidden;
+  transition: translate var(--fsus-motion-control) var(--fsus-motion-emphasized);
+}
+.markdown-import-disclosure-enter-from, .markdown-import-disclosure-leave-to { grid-template-rows: 0fr; opacity: 0; }
+.markdown-import-disclosure-enter-from .markdown-import-disclosure__inner,
+.markdown-import-disclosure-leave-to .markdown-import-disclosure__inner { translate: 0 -6px; }
+@media (prefers-reduced-motion: reduce) {
+  .markdown-import-disclosure-enter-active, .markdown-import-disclosure-leave-active,
+  .markdown-import-disclosure-enter-active .markdown-import-disclosure__inner,
+  .markdown-import-disclosure-leave-active .markdown-import-disclosure__inner { transition: none !important; }
+  .markdown-import-disclosure-enter-from .markdown-import-disclosure__inner,
+  .markdown-import-disclosure-leave-to .markdown-import-disclosure__inner { translate: none; }
+}
+:global(:root[data-fsus-motion='reduced']) .markdown-import-disclosure-enter-active,
+:global(:root[data-fsus-motion='reduced']) .markdown-import-disclosure-leave-active,
+:global(:root[data-fsus-motion='reduced']) .markdown-import-disclosure-enter-active .markdown-import-disclosure__inner,
+:global(:root[data-fsus-motion='reduced']) .markdown-import-disclosure-leave-active .markdown-import-disclosure__inner,
+:global(:root[data-fsus-motion='disabled']) .markdown-import-disclosure-enter-active,
+:global(:root[data-fsus-motion='disabled']) .markdown-import-disclosure-leave-active,
+:global(:root[data-fsus-motion='disabled']) .markdown-import-disclosure-enter-active .markdown-import-disclosure__inner,
+:global(:root[data-fsus-motion='disabled']) .markdown-import-disclosure-leave-active .markdown-import-disclosure__inner {
+  transition: none !important;
+}
 .markdown-import {
   display: grid;
   gap: var(--fsus-space-2);
-  margin-block: var(--fsus-space-2);
   padding: var(--fsus-space-4);
   border: 1px solid var(--fsus-border);
   border-radius: var(--fsus-radius-panel);
