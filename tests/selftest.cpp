@@ -882,6 +882,32 @@ void test_http2_short_write_queue() {
           "Queue preserves exact bytes and releases borrowed DATA after short writes and EAGAIN");
 }
 
+void test_http2_inline_control_frames() {
+    using namespace http2;
+    OutputQueue queue;
+    std::array<std::uint8_t, FrameHeaderSize> header{};
+    std::array<std::uint8_t, 8> payload{};
+    std::vector<std::uint8_t> expected;
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto length = i % 2 == 0 ? 8u : 4u;
+        payload.fill(static_cast<std::uint8_t>(i + 1));
+        const auto bytes = std::span(payload).first(length);
+        check(write_frame_header(header, length, i % 2 == 0 ? 6 : 8, 0, 0) &&
+              queue.push(header, bytes, {}), "Queue small HTTP/2 control frame");
+        expected.insert(expected.end(), header.begin(), header.end());
+        expected.insert(expected.end(), bytes.begin(), bytes.end());
+    }
+    payload.fill(0);
+    const OutputQueue::Write writer = [&](auto spans, bool&) -> std::ptrdiff_t {
+        check(spans.size() == 16, "Sixteen small control frames fit in one gather call");
+        std::vector<std::uint8_t> actual;
+        for (const auto& s : spans) actual.insert(actual.end(), s.data, s.data + s.size);
+        check(actual == expected, "Inline control bytes stay ordered and independent of source buffers");
+        return static_cast<std::ptrdiff_t>(actual.size());
+    };
+    check(queue.flush(writer) == WriteResult::Progress && queue.empty(), "Drain all small control frames");
+}
+
 void test_http2_output_gather_batch() {
     using namespace http2;
     OutputQueue queue;
@@ -3151,6 +3177,7 @@ int main() {
     test_http2_request_and_response_fields();
     test_http2_data_windows();
     test_http2_short_write_queue();
+    test_http2_inline_control_frames();
     test_http2_output_gather_batch();
     test_http2_interleaved_output_owners();
     test_http1_fragmented_body_pipeline();

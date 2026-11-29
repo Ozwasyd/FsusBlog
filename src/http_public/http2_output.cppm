@@ -37,9 +37,12 @@ private:
         std::size_t frames = 0;
         std::size_t bytes = 0;
     };
+    static constexpr std::size_t InlinePayload = 8;
     struct Frame {
-        std::array<std::uint8_t, FrameHeaderSize> header{};
-        std::vector<std::uint8_t> copied;
+        // Keep a small control payload adjacent to its header for writev.
+        std::array<std::uint8_t, FrameHeaderSize + InlinePayload> prefix;
+        std::uint8_t prefix_size = FrameHeaderSize;
+        std::unique_ptr<std::uint8_t[]> copied;
         std::span<const std::uint8_t> data;
         Charge* charge = nullptr;
         std::size_t sent = 0;

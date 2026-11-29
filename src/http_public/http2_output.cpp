@@ -24,7 +24,7 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
     if (header.size() != FrameHeaderSize || frames_.size() == FrameCap ||
         WireCap - wire_ < header.size() || payload.size() > WireCap - wire_ - header.size()) return false;
     Frame frame;
-    std::ranges::copy(header, frame.header.begin());
+    std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
     auto added = owners_.end();
     if (owner) {
         frame.data = payload;
@@ -40,7 +40,14 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
             frame.charge = &added->second;
         }
     } else if (!payload.empty()) {
-        frame.copied.assign(payload.begin(), payload.end());
+        if (payload.size() <= InlinePayload) {
+            std::memcpy(frame.prefix.data() + FrameHeaderSize, payload.data(), payload.size());
+            frame.prefix_size = static_cast<std::uint8_t>(FrameHeaderSize + payload.size());
+        } else {
+            frame.copied = std::make_unique_for_overwrite<std::uint8_t[]>(payload.size());
+            std::memcpy(frame.copied.get(), payload.data(), payload.size());
+            frame.data = {frame.copied.get(), payload.size()};
+        }
     }
     try {
         frames_.push_back(std::move(frame));
@@ -62,18 +69,15 @@ WriteResult OutputQueue::flush(const Write& writer) {
     std::array<sys::IoSpan, 16> spans;
     std::size_t offered = 0;
     std::size_t count = 0;
-    const auto payload = [](const Frame& frame) {
-        return frame.charge ? frame.data : std::span<const std::uint8_t>(frame.copied);
-    };
     for (const auto& frame : frames_) {
-        const auto header_skip = std::min(frame.sent, FrameHeaderSize);
-        const auto header = std::span(frame.header).subspan(header_skip);
-        const auto rest = payload(frame).subspan(frame.sent - header_skip);
-        const auto needed = static_cast<std::size_t>(!header.empty()) + static_cast<std::size_t>(!rest.empty());
+        const auto prefix_skip = std::min<std::size_t>(frame.sent, frame.prefix_size);
+        const auto prefix = std::span(frame.prefix).first(frame.prefix_size).subspan(prefix_skip);
+        const auto rest = frame.data.subspan(frame.sent - prefix_skip);
+        const auto needed = static_cast<std::size_t>(!prefix.empty()) + static_cast<std::size_t>(!rest.empty());
         if (needed > spans.size() - count) break;
-        if (!header.empty()) spans[count++] = {header.data(), header.size()};
+        if (!prefix.empty()) spans[count++] = {prefix.data(), prefix.size()};
         if (!rest.empty()) spans[count++] = {rest.data(), rest.size()};
-        offered += header.size() + rest.size();
+        offered += prefix.size() + rest.size();
     }
     bool blocked = false;
     const auto n = writer(std::span(spans).first(count), blocked);
@@ -82,7 +86,7 @@ WriteResult OutputQueue::flush(const Write& writer) {
     if (written > offered) return WriteResult::Failed;
     while (written != 0) {
         auto& frame = frames_.front();
-        const auto size = FrameHeaderSize + payload(frame).size();
+        const auto size = frame.prefix_size + frame.data.size();
         const auto advance = std::min(written, size - frame.sent);
         frame.sent += advance;
         written -= advance;

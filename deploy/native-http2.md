@@ -252,3 +252,12 @@ first free slot still wins, and clearing an ID releases exactly that slot.
 A lookup-only fixture spanning all 16 slots took 4.46→2.87 ns on arm64
 and 9.95→5.46 ns on the x64 VPS; slot-zero-heavy arm64 stayed near 2 ns.
 These numbers do not include frame processing or network latency.
+
+Unowned control payloads of up to eight bytes are stored inline next to
+the nine-byte frame header. Each such frame now consumes one gather span
+and no separate payload allocation. An isolated queue test verified that
+16 PING/WINDOW_UPDATE frames fit in one gather call with exact bytes.
+The queue-only fixture with 16 eight-byte frames measured 36.2→11.2
+ns/frame on arm64 and 191.7→48.1 ns/frame on x64. The 32-byte copied and
+512-byte borrowed cases did not slow down in the same fixture. It uses
+a simulated writer, not a real socket.
