@@ -283,13 +283,28 @@ namespace {
     pg::PgConnection& db,
     Uuid owner_id,
     bool single_only = false,
-    std::optional<Uuid> single_id = std::nullopt) {
+    std::optional<Uuid> single_id = std::nullopt,
+    std::optional<std::int64_t> before_ticks = std::nullopt,
+    std::optional<Uuid> before_id = std::nullopt) {
     pg::PgResult rows;
     if (single_only && single_id.has_value()) {
         std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(owner_id), pg::PgParam::uuid(*single_id)};
         rows = db.query(
             "SELECT id, name, format, length, width, height, created_at "
             "FROM public.private_media WHERE owner_id = $1 AND id = $2 AND phase = 1",
+            p);
+    } else if (before_ticks.has_value() && before_id.has_value()) {
+        std::int64_t before_ms = (*before_ticks - 621355968000000000LL) / 10000LL;
+        std::array<pg::PgParam, 3> p = {
+            pg::PgParam::uuid(owner_id),
+            pg::PgParam::i64(before_ms),
+            pg::PgParam::uuid(*before_id),
+        };
+        rows = db.query(
+            "SELECT id, name, format, length, width, height, created_at "
+            "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
+            "  AND (FLOOR(EXTRACT(EPOCH FROM created_at) * 1000)::bigint, id) < ($2, $3) "
+            "ORDER BY created_at DESC, id DESC LIMIT 51",
             p);
     } else {
         std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(owner_id)};
@@ -388,7 +403,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                        it != snap->preencoded_article_detail_aeds.end()) {
                 runtime.publications.require_same(snap);
                 if (auto idx_it = snap->article_index_by_id.find(*id_opt); idx_it != snap->article_index_by_id.end()) {
-                    has_cover = !snap->articles[idx_it->second].cover_url.empty();
+                    has_cover = !snap->articles[idx_it->second].cover_url.empty() ||
+                                snap->articles_with_published_media.contains(*id_opt);
                 }
                 std::span<const std::uint8_t> raw = it->second;
                 resp = http::Response::aeds_shared(std::move(snap), raw);
@@ -411,7 +427,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                        it != snap->preencoded_article_detail_aeds.end()) {
                 runtime.publications.require_same(snap);
                 if (auto idx_it = snap->article_index_by_id.find(*id_opt); idx_it != snap->article_index_by_id.end()) {
-                    has_cover = !snap->articles[idx_it->second].cover_url.empty();
+                    has_cover = !snap->articles[idx_it->second].cover_url.empty() ||
+                                snap->articles_with_published_media.contains(*id_opt);
                 }
                 std::span<const std::uint8_t> raw = it->second;
                 resp = http::Response::aeds_shared(std::move(snap), raw);
@@ -866,15 +883,25 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             }
             page = *p;
         }
-        const std::size_t total_pages = snap->search_engine.local_fspk_page_count();
-        if (total_pages == 0 || static_cast<std::size_t>(page) > total_pages) {
+        constexpr std::size_t kPageSize = wire::limits::SearchIndexPageSize;
+        const std::size_t total_articles = snap->articles.size();
+        const std::size_t total_pages = std::max<std::size_t>(1, (total_articles + kPageSize - 1) / kPageSize);
+        if (static_cast<std::size_t>(page) > total_pages || total_pages > wire::limits::SearchIndexMaxPages) {
             return http::Response::aeds_error(404, "Index page not found.", {}, req.trace_id);
         }
-        const std::size_t pidx = static_cast<std::size_t>(page - 1);
-        auto bytes = snap->search_engine.local_fspk_page(pidx);
-        auto gz_bytes = snap->search_engine.local_fspk_page_gzip(pidx);
+        const std::size_t start = static_cast<std::size_t>(page - 1) * kPageSize;
+        const std::size_t end = std::min(total_articles, start + kPageSize);
+        std::vector<contracts::SearchHit> hits;
+        hits.reserve(end - start);
+        for (std::size_t i = start; i < end; ++i) {
+            contracts::SearchHit h;
+            h.article_id = snap->articles[i].id;
+            hits.push_back(h);
+        }
+        auto frame = snap->search_engine.encode_legacy_fas4_frame(snap->generation, hits, snap->articles);
         runtime.publications.require_same(snap);
-        auto resp = http::Response::aeds_shared_gz(snap, bytes, gz_bytes);
+        auto resp = http::Response::aeds_owned(std::move(frame));
+        resp.set_no_store();
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         resp.set_header(wire::headers::SearchIndexPages, std::to_string(total_pages));
         return resp;
@@ -933,7 +960,31 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 return not_mod;
             }
 
-            // Optional FSPT v4 incremental binary delta patch when client sends prior ETag!
+            // V2 SearchCorpusPatch (application/vnd.fsus.search-patch) on continuation pages (page >= 2)
+            if (page > 1) {
+                auto base_gen_q = req.query_bounded("baseGeneration", 20);
+                auto accept_hdr = req.header("Accept");
+                auto inm_hdr = req.header("If-None-Match");
+                if (base_gen_q && accept_hdr && inm_hdr &&
+                    accept_hdr->find("application/vnd.fsus.search-patch") != std::string_view::npos) {
+                    if (auto base_gen = parse_strict_i64(*base_gen_q)) {
+                        if (auto v2p = snap->search_engine.local_fspk_v2_patch_for(pidx, *base_gen, *inm_hdr)) {
+                            http::Response resp;
+                            resp.status = 200;
+                            resp.content_type = "application/vnd.fsus.search-patch";
+                            resp.lifetime_guard = snap;
+                            resp.shared_body = v2p->bytes;
+                            resp.set_no_store();
+                            resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+                            resp.set_header(wire::headers::SearchIndexPages, std::to_string(page_count));
+                            resp.set_header(wire::headers::SearchCorpusTargetDigest, v2p->target_digest_hex);
+                            return resp;
+                        }
+                    }
+                }
+            }
+
+            // Optional V3 FSPT v4 binary delta patch when client sends X-Fsus-Search-Corpus-Delta-From
             if (page == 1) {
                 if (auto delta_base = req.header("X-Fsus-Search-Corpus-Delta-From")) {
                     if (auto patch = snap->search_engine.local_fspk_delta_for(*delta_base)) {
@@ -1237,7 +1288,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             }
         }
         if (auto idx_it = snap->article_index_by_id.find(id);
-            idx_it != snap->article_index_by_id.end() && !snap->articles[idx_it->second].cover_url.empty()) {
+            idx_it != snap->article_index_by_id.end() &&
+            (!snap->articles[idx_it->second].cover_url.empty() || snap->articles_with_published_media.contains(id))) {
             resp.set_header(wire::headers::PublicArticleMediaPresent, "1");
         }
         return resp;
@@ -1245,33 +1297,66 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
     router.add(Method::Get, "/article/{id:int}", serve_article_html, kFastQuery);
     router.add(Method::Get, "/articles/{id:int}", serve_article_html, kFastQuery);
 
-    auto serve_shell = [&runtime](const http::Request&) {
+    auto is_en_locale = [](const http::Request& req) noexcept -> bool {
+        auto loc = req.cookie("fsus_locale");
+        if (!loc) loc = req.cookie("fsus-locale");
+        return loc && (*loc == "en" || *loc == "en-US");
+    };
+    auto serve_shell = [&runtime, is_en_locale](const http::Request& req) {
         auto snap = require_snapshot(runtime.publications);
         runtime.publications.require_same(snap);
-        auto r = http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
+        const bool en = is_en_locale(req) && !snap->preencoded_index_shell_en_html.empty();
+        auto r = en
+            ? http::Response::html_shared_gz(snap, snap->preencoded_index_shell_en_html, snap->preencoded_index_shell_en_gzip)
+            : http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
         r.set_no_store();
         return r;
     };
-    router.add(Method::Get, "/", [&runtime](const http::Request&) {
+    router.add(Method::Get, "/", [&runtime, is_en_locale](const http::Request& req) {
         auto snap = require_snapshot(runtime.publications);
         runtime.publications.require_same(snap);
-        return http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
+        const bool en = is_en_locale(req) && !snap->preencoded_index_shell_en_html.empty();
+        return en
+            ? http::Response::html_shared_gz(snap, snap->preencoded_index_shell_en_html, snap->preencoded_index_shell_en_gzip)
+            : http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
     }, kFastOpen);
+    for (std::string_view slug : {"about", "privacy", "guidelines", "copyright"}) {
+        std::string route = "/" + std::string(slug);
+        router.add_methods(kReadMethods, route, [&runtime, is_en_locale, s_slug = std::string(slug)](const http::Request& req) {
+            auto snap = require_snapshot(runtime.publications);
+            runtime.publications.require_same(snap);
+            const bool en = is_en_locale(req);
+            const auto& tbl = en ? snap->preencoded_site_pages_en_html : snap->preencoded_site_pages_html;
+            auto it = tbl.find(s_slug);
+            http::Response r = (it != tbl.end() && !it->second.raw.empty())
+                ? http::Response::html_shared_gz(snap, it->second.raw, it->second.gzip)
+                : http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
+            r.set_no_store();
+            r.set_header("Content-Language", "zh-CN");
+            auto cfg_it = snap->site_page_configured.find(s_slug);
+            if (cfg_it == snap->site_page_configured.end() || !cfg_it->second) {
+                r.set_header("X-Robots-Tag", "noindex, follow");
+            }
+            return r;
+        }, kFastOpen);
+    }
     for (std::string_view p : {
              "/archive", "/search", "/login", "/register", "/recover",
              "/user/identity/mfa", "/user/messagebox",
-             "/about", "/privacy", "/guidelines", "/copyright",
              "/category/{id:int}", "/tag/{id:int}", "/tag/{name}"}) {
         router.add(Method::Get, p, serve_shell, kFastOpen);
     }
     if (runtime.capabilities.subscription_hmac_key.has_value()) {
-        router.add(Method::Get, "/subscribe", [&runtime](const http::Request& req) {
+        router.add(Method::Get, "/subscribe", [&runtime, is_en_locale](const http::Request& req) {
             if (runtime.capabilities.public_scheme == "https" && !req.is_https) {
                 return http::Response::text("Not found.", 404);
             }
             auto snap = require_snapshot(runtime.publications);
             runtime.publications.require_same(snap);
-            auto r = http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
+            const bool en = is_en_locale(req) && !snap->preencoded_index_shell_en_html.empty();
+            auto r = en
+                ? http::Response::html_shared_gz(snap, snap->preencoded_index_shell_en_html, snap->preencoded_index_shell_en_gzip)
+                : http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
             r.set_no_store();
             r.set_header("X-Robots-Tag", "noindex, nofollow");
             r.set_header("Referrer-Policy", "no-referrer");
@@ -1282,7 +1367,13 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto serve_admin_shell = [&runtime](const http::Request&) {
             auto snap = require_snapshot(runtime.publications);
             runtime.publications.require_same(snap);
-            auto r = http::Response::html_shared_gz(snap, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
+            const auto& raw = snap->preencoded_admin_shell_html.empty()
+                ? snap->preencoded_index_shell_html
+                : snap->preencoded_admin_shell_html;
+            const auto& gz = snap->preencoded_admin_shell_html.empty()
+                ? snap->preencoded_index_shell_gzip
+                : snap->preencoded_admin_shell_gzip;
+            auto r = http::Response::html_shared_gz(snap, raw, gz);
             r.set_no_store();
             r.set_header("X-Robots-Tag", "noindex");
             return r;
@@ -1422,9 +1513,23 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
     }, kFastMedia);
 
     router.add(Method::Get, wire::routes::PrivateMediaList, [&runtime](const http::Request& req) {
+        auto before_q = req.query_bounded("before", 24);
+        auto before_id_q = req.query_bounded("beforeId", 64);
+        std::optional<std::int64_t> before_ticks;
+        std::optional<Uuid> before_id;
+        if (before_q.has_value() || before_id_q.has_value()) {
+            if (!before_q || !before_id_q) {
+                throw BusinessError(Rejection::Invalid, "Invalid private media cursor.");
+            }
+            before_ticks = parse_strict_i64(*before_q);
+            before_id = Uuid::parse(*before_id_q);
+            if (!before_ticks || *before_ticks < 621355968000000000LL || !before_id || before_id->is_empty()) {
+                throw BusinessError(Rejection::Invalid, "Invalid private media cursor.");
+            }
+        }
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_admin(conn.get(), req, false);
-        auto frame = build_private_media_items_frame(conn.get(), actor.uuid);
+        auto frame = build_private_media_items_frame(conn.get(), actor.uuid, false, std::nullopt, before_ticks, before_id);
         auto resp = http::Response::aeds_owned(std::move(frame));
         resp.set_no_store();
         if (runtime.capabilities.private_media_resumable) {
@@ -1613,10 +1718,11 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             std::memcpy(ticket.data(), ticket_body.data(), 24);
             std::memcpy(ticket.data() + 24, mac.data(), 32);
 
-            wire::Writer w;
-            w.bytes(ticket);
-            w.i32(static_cast<std::int32_t>(wire::layouts::ArticleReadDwellMs));
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleReadChallenge, w.written()));
+            // V2 article-read.ts exact raw layout: [i32 minDwellMs (4B)][raw ticket (56B)] = 60B
+            std::array<std::uint8_t, 4 + wire::layouts::ArticleReadTicketSize> chall_pay{};
+            write_i32_le(chall_pay.data(), static_cast<std::int32_t>(wire::layouts::ArticleReadDwellMs));
+            std::memcpy(chall_pay.data() + 4, ticket.data(), ticket.size());
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleReadChallenge, chall_pay));
             resp.set_no_store();
             return resp;
         }, {RatePolicy::Command});
@@ -1628,14 +1734,16 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             if (art_id <= 0 || !pub_id || *pub_id <= 0) {
                 throw BusinessError(Rejection::NotFound, "Article publication not found.");
             }
-            wire::Reader r(wire::Aeds::decode(req.require_aeds_body(256), wire::FrameType::ArticleReadSubmit));
-            auto ticket = r.bytes(wire::layouts::ArticleReadTicketSize);
-            std::int32_t dwell_ms = r.i32();
-            r.finish();
-
-            if (ticket.size() != wire::layouts::ArticleReadTicketSize) {
-                throw BusinessError(Rejection::Invalid, "Invalid article read ticket.");
+            // V2 article-read.ts exact raw layout: [i32 dwellMs (4B)][raw ticket (56B)] = 60B
+            auto pay = wire::Aeds::decode(req.require_aeds_body(256), wire::FrameType::ArticleReadSubmit);
+            if (pay.size() != 4 + wire::layouts::ArticleReadTicketSize) {
+                throw BusinessError(Rejection::Invalid, "Invalid article read submit payload.");
             }
+            const std::int32_t dwell_ms = read_i32_le(pay.data());
+            if (dwell_ms < 0) {
+                throw BusinessError(Rejection::Invalid, "Invalid article read dwell.");
+            }
+            auto ticket = pay.subspan(4, wire::layouts::ArticleReadTicketSize);
             std::span<const std::uint8_t> tb(ticket.data(), 24);
             std::span<const std::uint8_t> sig(ticket.data() + 24, 32);
             auto expected_mac = crypto::hmac_sha256(runtime.read_ticket_key, tb);
@@ -1684,16 +1792,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             static ReadTicketDedup ticket_dedup;
 
             auto ticket_digest = crypto::Sha256::hash(ticket);
-            std::int32_t new_views = 1;
-            if (ticket_dedup.try_mark_seen(ticket_digest)) {
-                auto snap = runtime.publications.current();
-                if (snap) {
-                    auto it = snap->article_index_by_id.find(art_id);
-                    if (it != snap->article_index_by_id.end()) {
-                        new_views = std::max<std::int32_t>(1, snap->articles[it->second].views);
-                    }
-                }
-            } else {
+            bool counted = false;
+            if (!ticket_dedup.try_mark_seen(ticket_digest)) {
                 auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
                 runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                     std::array<pg::PgParam, 3> cte_p = {
@@ -1720,17 +1820,15 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                         "  SELECT $2, (pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date, $3, 1 FROM ins_ticket "
                         "  ON CONFLICT (article_id, day_utc, bucket) DO UPDATE SET count = public.article_read_dwell.count + 1"
                         ") "
-                        "SELECT COALESCE((SELECT views FROM ins_total), "
-                        "(SELECT views FROM public.article_read_total WHERE article_id = $2), 1)",
+                        "SELECT EXISTS(SELECT 1 FROM ins_ticket)",
                         cte_p);
-                    if (v_cell) new_views = v_cell->as_i32(1);
+                    counted = v_cell && v_cell->as_bool();
                 });
             }
 
-            wire::Writer w = wire::Writer::for_aeds_frame(8);
-            w.i32(art_id);
-            w.i32(new_views);
-            auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::ArticleReadReceipt));
+            // V2 article-read.ts exact 1-byte receipt: 0=already counted, 1=counted
+            std::array<std::uint8_t, 1> rcpt = {static_cast<std::uint8_t>(counted ? 1 : 0)};
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleReadReceipt, rcpt));
             resp.set_no_store();
             return resp;
         }, {RatePolicy::Command});

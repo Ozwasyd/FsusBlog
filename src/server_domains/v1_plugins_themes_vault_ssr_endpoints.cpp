@@ -986,7 +986,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
 
     // Locale Preference
     router.add(Method::Get, "/api/binary/locale-preference", [](const http::Request& req) {
-        std::string loc = std::string(req.cookie("fsus-locale").value_or("zh-CN"));
+        std::string loc = std::string(req.cookie("fsus_locale").value_or(req.cookie("fsus-locale").value_or("zh-CN")));
         json::Object o; o.emplace_back("locale", loc);
         return aeds_json_resp(json::Value(std::move(o)));
     }, {RatePolicy::Query});
@@ -1000,9 +1000,10 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto resp = aeds_json_resp(json::Value(std::move(o)));
         http::CookieOptions co;
         co.http_only = false;
+        co.same_site = "Lax";
         co.secure = (runtime.capabilities.public_scheme == "https");
         co.max_age_seconds = 365 * 24 * 3600;
-        resp.add_set_cookie("fsus-locale", loc, co);
+        resp.add_set_cookie("fsus_locale", loc, co);
         return resp;
     }, {RatePolicy::Command});
 

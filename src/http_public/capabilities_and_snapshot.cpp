@@ -145,31 +145,162 @@ struct ParsedOrigin {
     return h.finalize();
 }
 
+[[nodiscard]] std::string replace_first_substr(std::string_view src, std::string_view needle, std::string_view repl) {
+    auto pos = src.find(needle);
+    if (pos == std::string_view::npos) return std::string(src);
+    std::string out;
+    out.reserve(src.size() - needle.size() + repl.size());
+    out.append(src.substr(0, pos));
+    out.append(repl);
+    out.append(src.substr(pos + needle.size()));
+    return out;
+}
+
+[[nodiscard]] std::string load_web_template_html(const SiteCapabilities& caps) {
+    static constexpr std::string_view kFallbackTemplate =
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
+        "<title>Fsu's Blog</title></head><body><div id=\"app\"><!--fsus-public-content--></div></body></html>";
+    std::string raw(kFallbackTemplate);
+    if (!caps.web_dist_dir.empty()) {
+        try {
+            auto dir = sys::DirFd::open_dir(caps.web_dist_dir, false, false);
+            auto f = dir.open_readonly_no_follow("index.html");
+            auto st = f.fstat_info();
+            if (st.is_regular && st.size > 0 && st.size <= 512 * 1024) {
+                auto bytes = f.read_all(512 * 1024);
+                std::string candidate(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                if (candidate.find("</head>") != std::string::npos &&
+                    candidate.find("<!--fsus-public-content-->") != std::string::npos) {
+                    raw = std::move(candidate);
+                }
+            }
+        } catch (...) {}
+    }
+
+    // Inject static capability markers before </head> (V2 WebPages.PrepareTemplate parity)
+    std::string markers;
+    if (caps.public_search_mode == PublicSearchMode::Auto) {
+        markers += "<meta name=\"fsus-public-search-mode\" content=\"auto\">";
+    } else if (caps.public_search_mode == PublicSearchMode::Local) {
+        markers += "<meta name=\"fsus-public-search-mode\" content=\"local\">";
+    }
+    if (!caps.author_plugin_preview_id.empty() || !caps.platform_plugin_root.empty()) {
+        markers += "<meta name=\"fsus-author-plugin-preview\" content=\"1\">";
+    }
+    if (caps.document_export_tasks) {
+        markers += "<meta name=\"fsus-document-export-tasks\" content=\"1\">";
+    }
+    if (!caps.pdf_tool_root.empty()) {
+        markers += "<meta name=\"fsus-pdf-export\" content=\"1\">";
+    }
+    if (caps.public_hot_articles) {
+        markers += "<meta name=\"fsus-public-hot-articles\" content=\"1\">";
+    }
+    if (caps.article_read_proof) {
+        markers += "<meta name=\"fsus-article-read-proof\" content=\"enabled\">";
+    }
+    if (!markers.empty()) {
+        if (auto pos = raw.find("</head>"); pos != std::string::npos) {
+            raw.insert(pos, markers);
+        }
+    }
+    return raw;
+}
+
+[[nodiscard]] std::string render_v2_shell_html(
+    std::string_view prepared_template,
+    bool appearance_active,
+    std::string_view public_origin,
+    const contracts::PublicSeoSettings& seo,
+    std::string_view base_url,
+    std::string_view content_html,
+    std::string_view page_title,
+    std::string_view description,
+    std::string_view locale,
+    bool is_admin,
+    bool no_index,
+    std::string_view public_path) {
+    std::string doc(prepared_template);
+    const std::string& site_title = seo.title.empty() ? std::string("Fsu's Blog") : seo.title;
+    std::string full_title = page_title.empty()
+        ? site_title
+        : std::format("{} \xc2\xb7 {}", page_title, site_title);
+    doc = replace_first_substr(doc, "<title>Fsu's Blog</title>", std::format("<title>{}</title>", xml_escape(full_title)));
+    if (!locale.empty()) {
+        doc = replace_first_substr(doc, "<html lang=\"en\">", std::format("<html lang=\"{}\">", xml_escape(locale)));
+    }
+
+    std::string head;
+    if (!is_admin && appearance_active) {
+        head += "<link rel=\"stylesheet\" href=\"/site-appearance/current.css\">";
+    }
+    if (!locale.empty()) {
+        head += std::format("<meta name=\"fsus-locale\" content=\"{}\">", xml_escape(locale));
+    }
+    head += std::format("<meta name=\"fsus-site-title\" content=\"{}\">", xml_escape(site_title));
+    if (is_admin && !public_origin.empty()) {
+        head += std::format("<meta name=\"fsus-public-origin\" content=\"{}\">", xml_escape(public_origin));
+    }
+    std::string_view desc = description.empty() && !is_admin && !no_index ? std::string_view(seo.description) : description;
+    if (!desc.empty()) {
+        head += std::format("<meta name=\"description\" content=\"{}\">", xml_escape(desc));
+    }
+    if (no_index) {
+        head += "<meta name=\"robots\" content=\"noindex, follow\">";
+    }
+    if (!is_admin && !public_path.empty() && !no_index && !base_url.empty()) {
+        head += std::format(
+            "<link rel=\"canonical\" href=\"{}{}\">"
+            "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS\" href=\"/feed/rss.xml\">"
+            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom\" href=\"/feed/atom.xml\">"
+            "<link rel=\"alternate\" type=\"application/feed+json\" title=\"JSON Feed\" href=\"/feed/feed.json\">",
+            xml_escape(base_url), xml_escape(public_path));
+    }
+    if (!is_admin && !no_index) {
+        head += "<link rel=\"manifest\" href=\"/manifest.webmanifest\">";
+        if (!seo.author.empty()) head += std::format("<meta name=\"author\" content=\"{}\">", xml_escape(seo.author));
+        if (!seo.theme_color.empty()) head += std::format("<meta name=\"theme-color\" content=\"{}\">", xml_escape(seo.theme_color));
+        if (!seo.og_image.empty()) head += std::format("<meta property=\"og:image\" content=\"{}\">", xml_escape(seo.og_image));
+        if (!seo.favicon_svg_url.empty()) head += std::format("<link rel=\"icon\" type=\"image/svg+xml\" href=\"{}\">", xml_escape(seo.favicon_svg_url));
+        if (!seo.favicon_ico_url.empty()) head += std::format("<link rel=\"icon\" type=\"image/x-icon\" href=\"{}\">", xml_escape(seo.favicon_ico_url));
+        if (!seo.favicon_png_url.empty()) head += std::format("<link rel=\"icon\" type=\"image/png\" href=\"{}\">", xml_escape(seo.favicon_png_url));
+        if (!seo.apple_touch_icon_url.empty()) head += std::format("<link rel=\"apple-touch-icon\" href=\"{}\">", xml_escape(seo.apple_touch_icon_url));
+    }
+
+    if (!head.empty()) {
+        if (auto pos = doc.find("</head>"); pos != std::string::npos) {
+            doc.insert(pos, head);
+        }
+    }
+    doc = replace_first_substr(doc, "<!--fsus-public-content-->", content_html);
+    return doc;
+}
+
 [[nodiscard]] std::shared_ptr<PublishedArticleArtifact> render_article_artifact(
     std::int64_t generation,
     const contracts::PublishedArticleRecord& a,
+    bool has_published_media,
+    bool appearance_active,
     const contracts::PublicSeoSettings& seo,
     std::string_view base,
+    std::string_view web_template,
     const std::array<std::uint8_t, 32>& fp) {
     auto art = std::make_shared<PublishedArticleArtifact>();
     art->fingerprint = fp;
-    art->has_cover = !a.cover_url.empty();
+    art->has_cover = has_published_media || !a.cover_url.empty();
     art->detail_aeds = contracts::encode_article_detail_frame(generation, a);
     art->detail_aeds_gzip = maybe_precompress_gzip(art->detail_aeds);
 
     std::string body_html = a.body_html.empty() ? markdown::render_safe_html(a.body_markdown) : a.body_html;
-    std::string page_html = std::format(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>{} - {}</title>"
-        "<meta name=\"description\" content=\"{}\">"
-        "<link rel=\"canonical\" href=\"{}/articles/{}\">"
-        "</head><body><main><article><h1>{}</h1><time datetime=\"{}\">{}</time>"
-        "<div class=\"article-body\">{}</div></article></main></body></html>",
-        xml_escape(a.title), xml_escape(seo.title),
-        xml_escape(a.summary), base, a.id,
-        xml_escape(a.title), format_rfc3339(a.published_at_ms), format_rfc3339(a.published_at_ms),
-        body_html);
+    std::string inner_content = std::format(
+        "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content>"
+        "<article class=\"reading-column editorial-page article-body\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
+        "<div class=\"blog-markdown\">{}</div></article></main></div>",
+        xml_escape(a.title), format_rfc3339(a.published_at_ms), format_rfc3339(a.published_at_ms), body_html);
+    std::string page_html = render_v2_shell_html(
+        web_template, appearance_active, {}, seo, base, inner_content, a.title, a.summary, "zh-CN", false, false,
+        std::format("/article/{}", a.id));
     art->page_html = str_to_bytes(page_html);
     art->page_html_gzip = maybe_precompress_gzip(art->page_html);
     return art;
@@ -267,7 +398,8 @@ SiteCapabilities SiteCapabilities::from_environment() {
         .value_or(sys::getenv_opt("FSUSBLOG_SITE_PAGES_DIR").value_or(""));
     caps.appearance_root = sys::getenv_opt("FSUSBLOG_APPEARANCE_ROOT").value_or("");
     caps.traffic_regions_path = sys::getenv_opt("FSUSBLOG_SITE_TRAFFIC_REGIONS").value_or("");
-    caps.web_dist_dir = sys::getenv_opt("FSUSBLOG_WEB_DIST_DIR").value_or("");
+    caps.web_dist_dir = sys::getenv_opt("FSUSBLOG_WEB_DIST_DIR")
+        .value_or(sys::getenv_opt("FSUSBLOG_WEB_DIST").value_or(""));
     caps.node_id = sys::getenv_opt("FSUSBLOG_NODE_ID").value_or("primary-0");
 
     caps.trust_loopback_proxy = parse_env_bool("FSUSBLOG_TRUST_LOOPBACK_PROXY", false);
@@ -527,7 +659,9 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
         const std::string default_base = std::format("{}://{}", "http", "localhost");
         std::string_view base = base_url.empty() ? std::string_view(default_base) : std::string_view(base_url);
         auto fp = compute_article_artifact_fingerprint(art_rec, seo.title, base);
-        return render_article_artifact(generation, art_rec, seo, base, fp);
+        return render_article_artifact(
+            generation, art_rec, articles_with_published_media.contains(article_id),
+            appearance_active, seo, base, web_template_html, fp);
     };
 
     if (cold_article_cache) {
@@ -973,6 +1107,7 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
                     key.article_id = rv.as_i32(0);
                     key.publication_id = rv.as_i64(1);
                     snap->published_media.emplace(key, PublishedMediaMeta{rv.as_i16(3), static_cast<std::size_t>(rv.as_i32(4))});
+                    snap->articles_with_published_media.insert(key.article_id);
                 },
                 false,
             });
@@ -1061,6 +1196,8 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
     const std::string default_base = std::format("{}://{}", "http", "localhost");
     const std::string base = snap->seo.base_url.empty() ? default_base : snap->seo.base_url;
     snap->base_url = base;
+    snap->web_template_html = load_web_template_html(caps_);
+    snap->appearance_active = caps_.appearance_activation;
 
     // Cgroup-adaptive ColdArticleCache byte cap (min 8 MiB, max 96 MiB, <= 12.5% container RAM)
     std::uint64_t avail_mem = sys::available_memory_bytes();
@@ -1073,15 +1210,19 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
     snap->prewarmed_articles.reserve(prewarm_n);
     for (std::size_t i = 0; i < prewarm_n; ++i) {
         const auto& a = snap->articles[i];
+        const bool has_pm = snap->articles_with_published_media.contains(a.id);
         auto fp = compute_article_artifact_fingerprint(a, snap->seo.title, base);
-        if (prev_snap) {
+        if (prev_snap && prev_snap->web_template_html == snap->web_template_html &&
+            prev_snap->appearance_active == snap->appearance_active) {
             if (auto pit = prev_snap->prewarmed_articles.find(a.id);
-                pit != prev_snap->prewarmed_articles.end() && pit->second && pit->second->fingerprint == fp) {
+                pit != prev_snap->prewarmed_articles.end() && pit->second &&
+                pit->second->fingerprint == fp && pit->second->has_cover == (has_pm || !a.cover_url.empty())) {
                 snap->prewarmed_articles.emplace(a.id, pit->second);
                 continue;
             }
         }
-        snap->prewarmed_articles.emplace(a.id, render_article_artifact(snap->generation, a, snap->seo, base, fp));
+        snap->prewarmed_articles.emplace(
+            a.id, render_article_artifact(snap->generation, a, has_pm, snap->appearance_active, snap->seo, base, snap->web_template_html, fp));
     }
 
     // Pre-sort popular article index order (zero PublishedArticleRecord copies!)
@@ -1133,10 +1274,21 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
     }
 
     static constexpr std::array<std::string_view, 4> kKnownSlugs = {"about", "privacy", "guidelines", "copyright"};
+    static constexpr std::string_view kUnconfiguredSitePageMd = "\xe9\xa1\xb5\xe9\x9d\xa2\xe5\x86\x85\xe5\xae\xb9\xe6\xad\xa3\xe5\x9c\xa8\xe5\x87\x86\xe5\xa4\x87\xe4\xb8\xad\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x90\x8e\xe5\x86\x8d\xe8\xaf\x95\xe3\x80\x82";
+    auto site_page_title = [](std::string_view slug, bool english) -> std::string_view {
+        if (slug == "about") return english ? "About" : "\xe5\x85\xb3\xe4\xba\x8e";
+        if (slug == "privacy") return english ? "Privacy" : "\xe9\x9a\x90\xe7\xa7\x81";
+        if (slug == "guidelines") return english ? "Guidelines" : "\xe7\xa4\xbe\xe5\x8c\xba\xe8\xa7\x84\xe8\x8c\x83";
+        return english ? "Copyright" : "\xe7\x89\x88\xe6\x9d\x83";
+    };
     for (auto slug : kKnownSlugs) {
         std::string s_slug(slug);
+        std::string md_content;
+        bool configured = false;
         if (auto it = db_pages.find(s_slug); it != db_pages.end()) {
-            auto raw = contracts::encode_page_content_frame(slug, it->second.first, 0, it->second.second);
+            md_content = it->second.second;
+            configured = true;
+            auto raw = contracts::encode_page_content_frame(slug, it->second.first, 0, md_content);
             snap->preencoded_site_pages_aeds[s_slug] = raw;
             snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
         } else if (!caps_.site_pages_dir.empty()) {
@@ -1144,12 +1296,37 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
                 auto dir = sys::DirFd::open_dir(caps_.site_pages_dir, false, false);
                 auto f = dir.open_readonly_no_follow(s_slug + ".md");
                 auto bytes = f.read_all(wire::limits::PageContentBytes);
-                std::string_view md(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                auto raw = contracts::encode_page_content_frame(slug, 1, 0, md);
+                md_content.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                configured = true;
+                auto raw = contracts::encode_page_content_frame(slug, 1, 0, md_content);
                 snap->preencoded_site_pages_aeds[s_slug] = raw;
                 snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
             } catch (...) {}
         }
+        if (!configured) {
+            md_content = std::string(kUnconfiguredSitePageMd);
+            auto raw = contracts::encode_page_content_frame(slug, 0, 0, md_content);
+            snap->preencoded_site_pages_aeds[s_slug] = raw;
+            snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
+        }
+        snap->site_page_configured[s_slug] = configured;
+        const std::string rendered_md = markdown::render_safe_html(md_content);
+        const std::string_view state_str = configured ? "published" : "unconfigured";
+        const std::string pub_path = "/" + s_slug;
+        auto build_site_page_html = [&](bool english) {
+            std::string_view t = site_page_title(slug, english);
+            std::string content = std::format(
+                "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
+                "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\" data-site-page=\"{}\" data-state=\"{}\">"
+                "<header class=\"editorial-rule\"><h1>{}</h1></header>"
+                "<div class=\"blog-markdown\" data-site-page-body lang=\"zh-CN\">{}</div></article></main></div>",
+                slug, state_str, xml_escape(t), rendered_md);
+            return make_precompressed(str_to_bytes(render_v2_shell_html(
+                snap->web_template_html, snap->appearance_active, {}, snap->seo, base, content, t, {},
+                english ? "en" : "zh-CN", false, !configured, pub_path)));
+        };
+        snap->preencoded_site_pages_html[s_slug] = build_site_page_html(false);
+        snap->preencoded_site_pages_en_html[s_slug] = build_site_page_html(true);
     }
 
     const std::size_t feed_limit = std::min<std::size_t>(50, snap->articles.size());
@@ -1292,16 +1469,26 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgConnec
         snap->preencoded_manifest_json = str_to_bytes(json::stringify(json::Value(std::move(mf))));
     }
 
-    snap->preencoded_index_shell_html = str_to_bytes(std::format(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>{}</title><meta name=\"description\" content=\"{}\">"
-        "<link rel=\"manifest\" href=\"/manifest.webmanifest\">"
-        "<link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\">"
-        "<link rel=\"alternate\" type=\"application/atom+xml\" href=\"/atom.xml\">"
-        "</head><body><div id=\"app\"><h1>{}</h1></div></body></html>",
-        xml_escape(snap->seo.title), xml_escape(snap->seo.description), xml_escape(snap->seo.title)));
-    snap->preencoded_index_shell_gzip = maybe_precompress_gzip(snap->preencoded_index_shell_html);
+    {
+        auto zh_shell = make_precompressed(str_to_bytes(render_v2_shell_html(
+            snap->web_template_html, snap->appearance_active, {}, snap->seo, base, {}, {}, {},
+            "zh-CN", false, false, "/")));
+        snap->preencoded_index_shell_html = std::move(zh_shell.raw);
+        snap->preencoded_index_shell_gzip = std::move(zh_shell.gzip);
+
+        auto en_shell = make_precompressed(str_to_bytes(render_v2_shell_html(
+            snap->web_template_html, snap->appearance_active, {}, snap->seo, base, {}, {}, {},
+            "en", false, false, "/")));
+        snap->preencoded_index_shell_en_html = std::move(en_shell.raw);
+        snap->preencoded_index_shell_en_gzip = std::move(en_shell.gzip);
+
+        std::string_view pub_org = caps_.public_origin.has_value() ? std::string_view(*caps_.public_origin) : std::string_view(base);
+        auto adm_shell = make_precompressed(str_to_bytes(render_v2_shell_html(
+            snap->web_template_html, false, pub_org, snap->seo, base, {}, {}, {},
+            {}, true, true, {})));
+        snap->preencoded_admin_shell_html = std::move(adm_shell.raw);
+        snap->preencoded_admin_shell_gzip = std::move(adm_shell.gzip);
+    }
 
     // LSM Incremental Search Build (reuses unchanged docs/segments/FSPK shards + generates FSPT delta + 32 MiB disk spool)
     snap->search_engine.build_incremental(
@@ -1812,9 +1999,10 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     }
 
     const std::string expected_perm = admin_permission_binding(digest);
-    if (require_permission_header) {
-        auto perm = req.header(wire::headers::AdminPermissionSession);
-        if (!perm || perm->size() != expected_perm.size() ||
+    // In V2, X-Fsus-Admin-Permission-Session is a server-to-client response header asserted by the client.
+    // Validate fail-closed if a client explicitly sends it, without blocking V2 frontend requests that omit it.
+    if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
+        if (perm->size() != expected_perm.size() ||
             !crypto::fixed_time_equals(
                 std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(perm->data()), perm->size()),
                 std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(expected_perm.data()), expected_perm.size()))) {
@@ -1863,6 +2051,96 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     }
     if (session_cache) session_cache->store_positive(digest, *found, 5000);
     return std::move(*found);
+}
+
+http::Response ServerRuntimeContext::issue_scoped_pow(
+    const http::Request& req,
+    std::string_view scope_key,
+    std::int32_t ttl_seconds) const {
+    auto salt_raw = crypto::random_bytes(16); // V2 pow.ts strictly requires 32 hex chars (/^[A-Fa-f0-9]{32}$/)
+    std::string salt_hex = to_lower_hex(salt_raw);
+    const std::int32_t diff = static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty);
+    const std::int64_t ts_ms = unix_ms_now();
+    std::string client_nonce;
+    if (auto cn = req.header(wire::headers::PowClientNonce); cn && !cn->empty()) {
+        if (cn->size() != 32) {
+            throw BusinessError(Rejection::Invalid, "Invalid proof-of-work client nonce.");
+        }
+        for (char c : *cn) {
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) throw BusinessError(Rejection::Invalid, "Invalid proof-of-work client nonce.");
+        }
+        client_nonce = std::string(*cn);
+    }
+    std::string msg = std::format("{}|{}|{}|{}|{}|{}", scope_key, salt_hex, diff, ts_ms, ttl_seconds, client_nonce);
+    auto sig = crypto::hmac_sha256(pow_hmac_key, std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size()));
+    std::string sig_b64url = base64url_encode(sig); // V2 pow.ts strictly requires 43-char base64url
+    auto frame = contracts::encode_pow_challenge_frame(salt_hex, diff, ts_ms, sig_b64url);
+    auto resp = http::Response::aeds_owned(std::move(frame));
+    resp.set_no_store();
+    return resp;
+}
+
+void ServerRuntimeContext::verify_and_consume_scoped_pow(
+    pg::PgConnection& db,
+    const http::Request& req,
+    std::string_view scope_key,
+    std::int32_t ttl_seconds) const {
+    auto hdr = req.header(wire::headers::PowProof);
+    if (!hdr || hdr->empty()) {
+        throw BusinessError(428, "Proof of work is required.", "pow_required");
+    }
+    auto proof = contracts::decode_pow_proof_header(*hdr);
+    if (proof.difficulty < static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty)) {
+        throw BusinessError(Rejection::Invalid, "Proof-of-work difficulty is insufficient.");
+    }
+    const std::int64_t now_ms = unix_ms_now();
+    if (now_ms < proof.timestamp_ms - 5000 ||
+        now_ms - proof.timestamp_ms > static_cast<std::int64_t>(ttl_seconds) * 1000LL) {
+        throw BusinessError(Rejection::Invalid, "Proof-of-work challenge expired.");
+    }
+    std::optional<std::vector<std::uint8_t>> actual_sig = base64url_decode(proof.signature);
+    if (!actual_sig || actual_sig->size() != 32) {
+        actual_sig = from_hex(proof.signature, true);
+    }
+    if (!actual_sig || actual_sig->size() != 32) {
+        throw BusinessError(Rejection::Invalid, "Invalid proof-of-work signature.");
+    }
+    std::string bound_msg = std::format("{}|{}|{}|{}|{}|{}",
+        scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl_seconds, proof.client_nonce);
+    auto bound_sig = crypto::hmac_sha256(pow_hmac_key, std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(bound_msg.data()), bound_msg.size()));
+    bool sig_ok = crypto::fixed_time_equals(*actual_sig, bound_sig);
+    if (!sig_ok) {
+        std::string unbound_msg = std::format("{}|{}|{}|{}|{}|",
+            scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl_seconds);
+        auto unbound_sig = crypto::hmac_sha256(pow_hmac_key, std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(unbound_msg.data()), unbound_msg.size()));
+        sig_ok = crypto::fixed_time_equals(*actual_sig, unbound_sig);
+    }
+    if (!sig_ok) {
+        throw BusinessError(Rejection::Invalid, "Invalid proof-of-work signature.");
+    }
+
+    std::string work_input = proof.salt + ":" + proof.nonce;
+    if (!proof.client_nonce.empty()) work_input += ":" + proof.client_nonce;
+    auto work_hash = crypto::Sha256::hash(work_input);
+    if (!crypto::verify_leading_zero_bits(work_hash, static_cast<std::uint32_t>(proof.difficulty))) {
+        auto alt_hash = crypto::Sha256::hash(proof.salt + proof.nonce);
+        if (!crypto::verify_leading_zero_bits(alt_hash, static_cast<std::uint32_t>(proof.difficulty))) {
+            throw BusinessError(Rejection::Invalid, "Proof-of-work solution is invalid.");
+        }
+    }
+
+    auto replay_digest = crypto::Sha256::hash(std::format("{}|{}", scope_key, proof.salt));
+    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(replay_digest)};
+    if (db.execute(
+            "INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
+            "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING",
+            p) == 0) {
+        throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
+    }
 }
 
 } // namespace fsus::server

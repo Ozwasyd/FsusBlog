@@ -320,7 +320,7 @@ alignas(64) constexpr auto AsciiWordFoldLut = build_ascii_word_fold_lut();
             if (wlen > 0) {
                 std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
                 tokens.push_back(TokenSpan{
-                    h, io_pos++, static_cast<int>(wlen), start, i, tables.stopword_hashes.contains(h)
+                    h, io_pos++, 1, start, i, tables.stopword_hashes.contains(h)
                 });
             }
         }
@@ -373,7 +373,7 @@ alignas(64) constexpr auto AsciiWordFoldLut = build_ascii_word_fold_lut();
             if (!scratch.empty()) {
                 std::uint32_t h = hash_term(scratch);
                 tokens.push_back(TokenSpan{
-                    h, io_pos++, static_cast<int>(i - run_start),
+                    h, io_pos++, 1,
                     chars[run_start].byte_start, chars[i - 1].byte_end,
                     tables.stopword_hashes.contains(h)
                 });
@@ -1205,6 +1205,13 @@ struct PublicSearchEngine::Impl {
     std::string local_etag;
     std::string prev_local_etag;
     std::vector<std::uint8_t> local_delta_patch;
+    struct V2PagePatchEntry {
+        std::int64_t base_generation = 0;
+        std::string base_etag;
+        std::string target_digest_hex;
+        std::vector<std::uint8_t> patch_bytes;
+    };
+    std::vector<std::optional<V2PagePatchEntry>> v2_page_patches;
 
     // Wide FSPK v4 Corpus (either shared RAM buffers OR unlinked 0600 disk-spool file when > 32 MiB!)
     std::vector<SharedPageRecord> wide_pages;
@@ -1490,7 +1497,7 @@ void PublicSearchEngine::build_incremental(
             next->local_etag = std::format("\"{}\"", to_lower_hex(all_sha.finalize()));
             next->local_pages = built_pages; // copies only shared_ptr handles!
 
-            // Compute FSPT v4 binary delta patch against previous generation's local page 0
+            // Compute FSPT v4 binary delta patch against previous generation's local page 0 (V3 header)
             if (prev_impl && !prev_impl->local_pages.empty() && !next->local_pages.empty() &&
                 prev_impl->local_pages[0].ram_bytes && next->local_pages[0].ram_bytes &&
                 prev_impl->local_etag != next->local_etag) {
@@ -1499,6 +1506,50 @@ void PublicSearchEngine::build_incremental(
                     next->prev_local_etag = prev_impl->local_etag;
                     next->local_delta_patch = std::move(*patch);
                     next->stats.has_local_delta_patch = true;
+                }
+            }
+            // Compute V2 SearchCorpusPatch (108B FSPT v4 header) for continuation pages (page >= 2)
+            next->v2_page_patches.resize(next->local_pages.size());
+            if (prev_impl && prev_impl->generation != next->generation) {
+                const std::size_t shared_pages = std::min(prev_impl->local_pages.size(), next->local_pages.size());
+                for (std::size_t pi = 1; pi < shared_pages; ++pi) {
+                    const auto& prev_pg = prev_impl->local_pages[pi];
+                    const auto& cur_pg = next->local_pages[pi];
+                    if (!prev_pg.ram_bytes || !cur_pg.ram_bytes || prev_pg.sha256 == cur_pg.sha256) continue;
+                    const auto& basis = *prev_pg.ram_bytes;
+                    const auto& target = *cur_pg.ram_bytes;
+                    if (basis.empty() || target.empty() ||
+                        basis.size() > wire::limits::SearchCorpusPatchPageBytes ||
+                        target.size() > wire::limits::SearchCorpusPatchPageBytes) continue;
+                    const std::size_t common = std::min(basis.size(), target.size());
+                    std::size_t prefix = 0;
+                    while (prefix < common && basis[prefix] == target[prefix]) ++prefix;
+                    std::size_t suffix = 0;
+                    while (suffix < common - prefix &&
+                           basis[basis.size() - 1 - suffix] == target[target.size() - 1 - suffix]) ++suffix;
+                    const std::size_t lit_len = target.size() - prefix - suffix;
+                    const std::size_t patch_len = wire::layouts::SearchCorpusPatchHeaderSize + lit_len;
+                    const std::size_t budget = std::min<std::size_t>(wire::limits::SearchCorpusPatchBytes, target.size() / 2);
+                    if (patch_len > budget) continue;
+                    std::vector<std::uint8_t> patch(patch_len);
+                    write_u32_le(patch.data() + 0, wire::layouts::SearchCorpusPatchMagic);
+                    write_u32_le(patch.data() + 4, wire::layouts::SearchCorpusPatchVersion);
+                    write_i64_le(patch.data() + 8, prev_impl->generation);
+                    write_i64_le(patch.data() + 16, next->generation);
+                    write_i32_le(patch.data() + 24, static_cast<std::int32_t>(pi + 1));
+                    write_i32_le(patch.data() + 28, static_cast<std::int32_t>(basis.size()));
+                    write_i32_le(patch.data() + 32, static_cast<std::int32_t>(target.size()));
+                    write_i32_le(patch.data() + 36, static_cast<std::int32_t>(prefix));
+                    write_i32_le(patch.data() + 40, static_cast<std::int32_t>(suffix));
+                    std::memcpy(patch.data() + 44, prev_pg.sha256.data(), 32);
+                    std::memcpy(patch.data() + 76, cur_pg.sha256.data(), 32);
+                    if (lit_len > 0) std::memcpy(patch.data() + wire::layouts::SearchCorpusPatchHeaderSize, target.data() + prefix, lit_len);
+                    next->v2_page_patches[pi] = Impl::V2PagePatchEntry{
+                        prev_impl->generation,
+                        prev_pg.quoted_etag,
+                        cur_pg.sha256_hex,
+                        std::move(patch),
+                    };
                 }
             }
         }
@@ -2237,7 +2288,6 @@ std::span<const std::uint8_t> PublicSearchEngine::local_fspk_page_gzip(std::size
 
 std::string_view PublicSearchEngine::local_fspk_page_etag(std::size_t page_index) const noexcept {
     if (!impl_ || page_index >= impl_->local_pages.size()) return {};
-    if (page_index == 0 && !impl_->local_etag.empty()) return impl_->local_etag;
     return impl_->local_pages[page_index].quoted_etag;
 }
 
@@ -2247,6 +2297,20 @@ std::optional<std::span<const std::uint8_t>> PublicSearchEngine::local_fspk_delt
         return std::span<const std::uint8_t>(impl_->local_delta_patch);
     }
     return std::nullopt;
+}
+
+std::optional<PublicSearchEngine::V2CorpusPatchView> PublicSearchEngine::local_fspk_v2_patch_for(
+    std::size_t page_index,
+    std::int64_t base_generation,
+    std::string_view if_none_match_etag) const noexcept {
+    if (!impl_ || page_index >= impl_->v2_page_patches.size() || !impl_->v2_page_patches[page_index].has_value()) {
+        return std::nullopt;
+    }
+    const auto& entry = *impl_->v2_page_patches[page_index];
+    if (entry.base_generation != base_generation || entry.base_etag != if_none_match_etag) {
+        return std::nullopt;
+    }
+    return V2CorpusPatchView{entry.patch_bytes, entry.target_digest_hex};
 }
 
 std::span<const std::uint8_t> PublicSearchEngine::wide_manifest_frame() const noexcept {

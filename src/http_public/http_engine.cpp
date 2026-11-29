@@ -2133,6 +2133,12 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
     if (!impl_->cfg.web_dist_dir.empty()) {
         std::string dist_root = impl_->cfg.web_dist_dir;
         router.set_fallback([dist_root](const Request& req) -> Response {
+            if (req.path == "/api" || req.path.starts_with("/api/")) {
+                return Response::aeds_error(404, "Unknown API route.", {}, req.trace_id);
+            }
+            if (req.method != Method::Get && req.method != Method::Head) {
+                return Response::text("Not found.", 404, "text/plain; charset=utf-8");
+            }
             std::string rel = (req.path == "/" || req.path.empty()) ? "index.html" : std::string(req.path.substr(1));
             if (rel.contains("..") || rel.contains('\\')) return Response::text("Not found.", 404);
             try {
@@ -2525,13 +2531,30 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         auto sha1_dig = crypto::sha1(std::span<const std::uint8_t>(
                             reinterpret_cast<const std::uint8_t*>(accept_in.data()), accept_in.size()));
                         std::string accept_b64 = base64_encode(sha1_dig);
+                        std::string selected_proto;
+                        if (auto proto_hdr = req.header("Sec-WebSocket-Protocol"); proto_hdr && !proto_hdr->empty()) {
+                            std::string_view rem = *proto_hdr;
+                            while (!rem.empty()) {
+                                auto comma = rem.find(',');
+                                std::string_view tok = trim_ows(comma == std::string_view::npos ? rem : rem.substr(0, comma));
+                                if (tok == "fsus-inbox-wake.v2") {
+                                    selected_proto = "fsus-inbox-wake.v2";
+                                    break;
+                                }
+                                if (comma == std::string_view::npos) break;
+                                rem.remove_prefix(comma + 1);
+                            }
+                        }
                         std::string hs = std::format(
                             "HTTP/1.1 101 Switching Protocols\r\n"
                             "Upgrade: websocket\r\n"
                             "Connection: Upgrade\r\n"
                             "Sec-WebSocket-Accept: {}\r\n"
+                            "{}"
                             "X-Fsus-Trace-Id: {}\r\n\r\n",
-                            accept_b64, req.trace_id);
+                            accept_b64,
+                            selected_proto.empty() ? std::string{} : std::format("Sec-WebSocket-Protocol: {}\r\n", selected_proto),
+                            req.trace_id);
 
                         cs.is_websocket = true;
                         cs.ws_handler = wsh;

@@ -15,11 +15,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view sv) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size());
-}
-
-
 [[nodiscard]] std::pair<std::string, std::array<std::uint8_t, 32>> generate_token_43() {
     auto raw = crypto::random_bytes(32);
     std::string tok = base64url_encode(raw);
@@ -52,18 +47,10 @@ namespace {
 
 [[nodiscard]] http::Response issue_pow_challenge(
     ServerRuntimeContext& runtime,
+    const http::Request& req,
     std::string_view scope_key,
     std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) {
-    auto salt_raw = crypto::random_bytes(32);
-    std::string salt_hex = to_lower_hex(salt_raw);
-    const std::int32_t diff = static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty);
-    const std::int64_t ts_ms = unix_ms_now();
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope_key, salt_hex, diff, ts_ms, ttl_seconds);
-    auto sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto frame = contracts::encode_pow_challenge_frame(salt_hex, diff, ts_ms, to_lower_hex(sig));
-    auto resp = http::Response::aeds_owned(std::move(frame));
-    resp.set_no_store();
-    return resp;
+    return runtime.issue_scoped_pow(req, scope_key, ttl_seconds);
 }
 
 void verify_and_consume_pow(
@@ -72,44 +59,7 @@ void verify_and_consume_pow(
     const http::Request& req,
     std::string_view scope_key,
     std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) {
-    auto hdr = req.header(wire::headers::PowProof);
-    if (!hdr || hdr->empty()) {
-        throw BusinessError(428, "Proof of work is required.", "pow_required");
-    }
-    auto proof = contracts::decode_pow_proof_header(*hdr);
-    if (proof.difficulty < static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty)) {
-        throw BusinessError(Rejection::Invalid, "Proof-of-work difficulty is insufficient.");
-    }
-    const std::int64_t now_ms = unix_ms_now();
-    if (now_ms < proof.timestamp_ms - 5000 || now_ms - proof.timestamp_ms > static_cast<std::int64_t>(ttl_seconds) * 1000LL) {
-        throw BusinessError(Rejection::Invalid, "Proof-of-work challenge expired.");
-    }
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl_seconds);
-    auto expected_sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto actual_sig = from_hex(proof.signature, true);
-    if (!actual_sig || !crypto::fixed_time_equals(*actual_sig, expected_sig)) {
-        throw BusinessError(Rejection::Invalid, "Invalid proof-of-work signature.");
-    }
-
-    std::string work_input = proof.salt + ":" + proof.nonce;
-    if (!proof.client_nonce.empty()) work_input += ":" + proof.client_nonce;
-    auto work_hash = crypto::Sha256::hash(work_input);
-    if (!crypto::verify_leading_zero_bits(work_hash, static_cast<std::uint32_t>(proof.difficulty))) {
-        auto alt_hash = crypto::Sha256::hash(proof.salt + proof.nonce);
-        if (!crypto::verify_leading_zero_bits(alt_hash, static_cast<std::uint32_t>(proof.difficulty))) {
-            throw BusinessError(Rejection::Invalid, "Proof-of-work solution is invalid.");
-        }
-    }
-
-    auto replay_digest = crypto::Sha256::hash(std::format("{}|{}", scope_key, proof.salt));
-    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(replay_digest)};
-    auto inserted = db.execute(
-        "INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
-        "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING",
-        p);
-    if (inserted == 0) {
-        throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
-    }
+    runtime.verify_and_consume_scoped_pow(db, req, scope_key, ttl_seconds);
 }
 
 void attach_reader_session_cookie(
@@ -227,21 +177,36 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     router.add(Method::Get, wire::routes::SiteSessions, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(actor.uuid), pg::PgParam::i64(actor.generation)};
+        const std::size_t max_rows = static_cast<std::size_t>(wire::limits::SiteSessionListSize);
+        std::array<pg::PgParam, 3> p = {
+            pg::PgParam::uuid(actor.uuid),
+            pg::PgParam::i64(actor.generation),
+            pg::PgParam::bytea(actor.token_sha256),
+        };
         auto rows = conn.get().query(
-            "SELECT encode(digest, 'hex'), expires_at, passkey_credential_id IS NOT NULL, totp_verified_at IS NOT NULL "
-            "FROM public.user_session WHERE user_id = $1 AND generation = $2 AND expires_at > pg_catalog.clock_timestamp() "
-            "ORDER BY expires_at DESC LIMIT 100",
+            std::format(
+                "SELECT encode(digest, 'hex'), expires_at, passkey_credential_id IS NOT NULL, totp_verified_at IS NOT NULL "
+                "FROM public.user_session WHERE user_id = $1 AND generation = $2 AND expires_at > pg_catalog.clock_timestamp() "
+                "ORDER BY (digest = $3) DESC, expires_at DESC, digest ASC LIMIT {}",
+                max_rows + 1),
             p);
+        const bool has_more = rows.row_count() > max_rows;
+        const std::size_t count = std::min(rows.row_count(), max_rows);
         wire::Writer w;
-        w.i32(static_cast<std::int32_t>(rows.row_count()));
-        for (const auto& r : rows.rows) {
+        w.boolean(has_more);
+        w.i32(static_cast<std::int32_t>(count));
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& r = rows.rows[i];
             std::string sid = r[0].as_str();
+            const bool is_cur = (sid == actor.session_id_hex);
+            const bool is_passkey = r[2].as_bool();
+            const std::int32_t method = is_passkey ? 2 : 1; // 1=ticket, 2=passkey (V2 site-sessions.ts parity)
+            const bool mfa = is_passkey && r[3].as_bool();
             w.text(sid, wire::limits::SiteSessionIdBytes);
-            w.boolean(sid == actor.session_id_hex);
             w.i64(r[1].as_unix_ms());
-            w.boolean(r[2].as_bool());
-            w.boolean(r[3].as_bool());
+            w.boolean(is_cur);
+            w.i32(method);
+            w.boolean(mfa);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SiteSessionList, w.written()));
         resp.set_no_store();
@@ -1098,7 +1063,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 aud_p);
         });
 
-        auto resp = http::Response::aeds_owned(contracts::encode_auth_authenticated_admin_frame());
+        auto resp = http::Response::aeds_empty_success();
         resp.set_no_store();
         http::CookieOptions del_cer;
         del_cer.http_only = true;
@@ -1254,7 +1219,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 sp);
         });
 
-        auto resp = http::Response::aeds_owned(contracts::encode_auth_authenticated_admin_frame());
+        auto resp = http::Response::aeds_empty_success();
         resp.set_no_store();
         http::CookieOptions del_cer;
         del_cer.http_only = true;
@@ -1343,12 +1308,15 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(rr));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
+        if (runtime.lease.root_comment_pow_installed()) {
+            resp.set_header(wire::headers::AdminRootCommentPowPolicy, "1");
+        }
         return resp;
     }, {RatePolicy::Query, true});
 
     router.add(Method::Get, wire::routes::AdminClusterStatus, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire();
-        (void)runtime.require_admin(conn.get(), req, false);
+        auto admin = runtime.require_admin(conn.get(), req, false);
         wire::AdminClusterStatus cs;
         cs.mode = 1;
         cs.node_id = runtime.capabilities.node_id;
@@ -1360,6 +1328,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         cs.snapshot_ready = (runtime.publications.current() != nullptr);
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(cs));
         resp.set_no_store();
+        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
     }, {RatePolicy::Query, true});
 
@@ -1454,7 +1423,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     router.add(Method::Post, wire::routes::AdminSiteConfigPow, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_pow_challenge(runtime, std::format("admin-site-config:{}", admin.uuid.to_string()));
+        return issue_pow_challenge(runtime, req, std::format("admin-site-config:{}", admin.uuid.to_string()));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminSiteConfigSave, [&runtime](const http::Request& req) {
@@ -1552,43 +1521,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto release_conn = std::move(conn);
         }
         (void)runtime.publications.refresh_coalesced(runtime.pool);
-        wire::AdminSiteConfigState out;
-        out.revision = next_rev;
-        out.digest = next_dig;
-        out.origin = runtime.capabilities.public_origin.value_or("");
-        out.title = cmd.title;
-        out.description = cmd.description;
-        out.author = cmd.author;
-        out.og_image = cmd.og_image;
-        out.favicon_svg_url = cmd.favicon_svg_url;
-        out.favicon_ico_url = cmd.favicon_ico_url;
-        out.favicon_png_url = cmd.favicon_png_url;
-        out.apple_touch_icon_url = cmd.apple_touch_icon_url;
-        out.manifest_name = cmd.manifest_name;
-        out.manifest_short_name = cmd.manifest_short_name;
-        out.pwa_icon192_url = cmd.pwa_icon192_url;
-        out.pwa_icon512_url = cmd.pwa_icon512_url;
-        out.pwa_maskable_icon_url = cmd.pwa_maskable_icon_url;
-        out.theme_color = cmd.theme_color;
-        out.background_color = cmd.background_color;
-        out.site_logo_url = cmd.site_logo_url;
-        out.site_logo_dark_url = cmd.site_logo_dark_url;
-        out.site_wordmark_url = cmd.site_wordmark_url;
-        out.compliance_enabled = cmd.compliance_enabled;
-        out.region_mode = cmd.region_mode;
-        out.copyright_start_year = cmd.copyright_start_year;
-        out.copyright_owner = cmd.copyright_owner;
-        out.copyright_text = cmd.copyright_text;
-        out.content_license_name = cmd.content_license_name;
-        out.content_license_url = cmd.content_license_url;
-        out.icp_record_number = cmd.icp_record_number;
-        out.icp_record_url = cmd.icp_record_url;
-        out.police_record_number = cmd.police_record_number;
-        out.police_record_url = cmd.police_record_url;
-        out.police_badge_icon_url = cmd.police_badge_icon_url;
-        out.operator_name = cmd.operator_name;
-        out.contact_email = cmd.contact_email;
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
+        auto resp = http::Response::aeds_empty_success();
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
@@ -1609,6 +1542,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         wire::AdminSitePages sp{mask};
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(sp));
         resp.set_no_store();
+        if (runtime.capabilities.site_page_editor) {
+            resp.set_header(wire::headers::AdminSitePageEditor, "1");
+        }
         return resp;
     }, {RatePolicy::Query, true});
 
@@ -1680,26 +1616,34 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto release_conn = std::move(conn);
         }
         (void)runtime.publications.refresh_coalesced(runtime.pool);
-        wire::AdminSitePageRevision rev{cmd.slug, next_rev, to_lower_hex(next_dig_arr), cmd.markdown};
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(rev));
+        auto resp = http::Response::aeds_empty_success();
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
 
     // 7. Admin Taxonomy Create / Edit / List
     router.add(Method::Post, wire::routes::AdminCategoryCreate, [&runtime](const http::Request& req) {
-        wire::Reader r(wire::Aeds::decode(req.require_aeds_body(4096), wire::FrameType::AdminCategoryMetadataCommand));
+        auto raw = req.require_aeds_body(4096);
+        wire::Reader r(wire::Aeds::decode(raw, wire::FrameType::AdminCategoryMetadataCommand));
+        std::int32_t id = r.i32();
+        std::int64_t expected_rev = r.i64();
         Uuid req_id = r.uuid();
         std::string name = r.text(wire::limits::AdminCategoryNameBytes);
         std::string desc = r.text(wire::limits::TaxonomyDescriptionBytes);
         r.finish();
+        if (id != 0 || expected_rev != 0 || name.empty()) {
+            throw BusinessError(Rejection::Invalid, "Invalid category create command.");
+        }
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::int32_t cat_id = 0;
         std::int64_t tax_rev = 0;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            if (req.header(wire::headers::PowProof).has_value()) {
+                runtime.verify_and_consume_scoped_pow(db, req, std::format("admin-category-create:{}", admin.uuid.to_string()));
+            }
             std::array<pg::PgParam, 2> ip = {
                 pg::PgParam::text(name),
                 desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc),
@@ -1711,7 +1655,6 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 "UPDATE public.taxonomy_epoch SET revision = revision + 1 WHERE singleton RETURNING revision");
             tax_rev = rev_c ? rev_c->as_i64() : 1;
             (void)req_id;
-            (void)admin;
         });
 
         {
@@ -1721,26 +1664,37 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         wire::Writer w;
         w.i32(cat_id);
         w.i64(tax_rev);
-        w.text(name, wire::limits::AdminCategoryNameBytes);
+        w.text(name, wire::limits::TaxonomyNameBytes);
         w.text(desc, wire::limits::TaxonomyDescriptionBytes);
+        w.boolean(true);
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminCategoryMetadata, w.written()));
         resp.set_no_store();
+        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminTagCreate, [&runtime](const http::Request& req) {
-        wire::Reader r(wire::Aeds::decode(req.require_aeds_body(4096), wire::FrameType::AdminTagCreateCommand));
+        auto raw = req.require_aeds_body(4096);
+        wire::Reader r(wire::Aeds::decode(raw, wire::FrameType::AdminTagCreateCommand));
+        std::int32_t id = r.i32();
+        std::int64_t expected_rev = r.i64();
         Uuid req_id = r.uuid();
         std::string name = r.text(wire::limits::AdminTagNameBytes);
         std::string desc = r.text(wire::limits::TaxonomyDescriptionBytes);
         r.finish();
+        if (id != 0 || expected_rev != 0 || name.empty()) {
+            throw BusinessError(Rejection::Invalid, "Invalid tag create command.");
+        }
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::int32_t tag_id = 0;
         std::int64_t tax_rev = 0;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            if (req.header(wire::headers::PowProof).has_value()) {
+                runtime.verify_and_consume_scoped_pow(db, req, std::format("admin-tag-create:{}", admin.uuid.to_string()));
+            }
             std::array<pg::PgParam, 2> ip = {
                 pg::PgParam::text(name),
                 desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc),
@@ -1751,7 +1705,6 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 "UPDATE public.taxonomy_epoch SET revision = revision + 1 WHERE singleton RETURNING revision");
             tax_rev = rev_c ? rev_c->as_i64() : 1;
             (void)req_id;
-            (void)admin;
         });
 
         {
@@ -1761,10 +1714,12 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         wire::Writer w;
         w.i32(tag_id);
         w.i64(tax_rev);
-        w.text(name, wire::limits::AdminTagNameBytes);
+        w.text(name, wire::limits::TaxonomyNameBytes);
         w.text(desc, wire::limits::TaxonomyDescriptionBytes);
+        w.boolean(true);
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminTagMetadata, w.written()));
         resp.set_no_store();
+        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
     }, {RatePolicy::Command, true});
 

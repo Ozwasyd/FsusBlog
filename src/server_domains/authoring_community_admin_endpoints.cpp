@@ -17,10 +17,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view sv) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size());
-}
-
 [[nodiscard]] std::vector<std::uint8_t> str_vec(std::string_view sv) {
     return std::vector<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()),
                                      reinterpret_cast<const std::uint8_t*>(sv.data()) + sv.size());
@@ -45,18 +41,10 @@ namespace {
 
 [[nodiscard]] http::Response make_pow_challenge(
     ServerRuntimeContext& runtime,
+    const http::Request& req,
     std::string_view scope_key,
     std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) {
-    auto salt_raw = crypto::random_bytes(32);
-    std::string salt_hex = to_lower_hex(salt_raw);
-    const std::int32_t diff = static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty);
-    const std::int64_t ts_ms = unix_ms_now();
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope_key, salt_hex, diff, ts_ms, ttl_seconds);
-    auto sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto frame = contracts::encode_pow_challenge_frame(salt_hex, diff, ts_ms, to_lower_hex(sig));
-    auto resp = http::Response::aeds_owned(std::move(frame));
-    resp.set_no_store();
-    return resp;
+    return runtime.issue_scoped_pow(req, scope_key, ttl_seconds);
 }
 
 void require_scoped_pow(
@@ -65,43 +53,7 @@ void require_scoped_pow(
     const http::Request& req,
     std::string_view scope_key,
     std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) {
-    auto hdr = req.header(wire::headers::PowProof);
-    if (!hdr || hdr->empty()) {
-        throw BusinessError(428, "Proof of work is required.", "pow_required");
-    }
-    auto proof = contracts::decode_pow_proof_header(*hdr);
-    if (proof.difficulty < static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty)) {
-        throw BusinessError(Rejection::Invalid, "Proof-of-work difficulty is insufficient.");
-    }
-    const std::int64_t now_ms = unix_ms_now();
-    if (now_ms < proof.timestamp_ms - 5000 || now_ms - proof.timestamp_ms > static_cast<std::int64_t>(ttl_seconds) * 1000LL) {
-        throw BusinessError(Rejection::Invalid, "Proof-of-work challenge expired.");
-    }
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl_seconds);
-    auto expected_sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto actual_sig = from_hex(proof.signature, true);
-    if (!actual_sig || !crypto::fixed_time_equals(*actual_sig, expected_sig)) {
-        throw BusinessError(Rejection::Invalid, "Invalid proof-of-work signature.");
-    }
-
-    std::string work_input = proof.salt + ":" + proof.nonce;
-    if (!proof.client_nonce.empty()) work_input += ":" + proof.client_nonce;
-    auto h1 = crypto::Sha256::hash(work_input);
-    if (!crypto::verify_leading_zero_bits(h1, static_cast<std::uint32_t>(proof.difficulty))) {
-        auto h2 = crypto::Sha256::hash(proof.salt + proof.nonce);
-        if (!crypto::verify_leading_zero_bits(h2, static_cast<std::uint32_t>(proof.difficulty))) {
-            throw BusinessError(Rejection::Invalid, "Invalid proof-of-work nonce.");
-        }
-    }
-
-    auto replay_dig = crypto::Sha256::hash(std::format("{}|{}", scope_key, proof.salt));
-    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(replay_dig)};
-    if (db.execute(
-            "INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
-            "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING",
-            p) == 0) {
-        throw BusinessError(Rejection::Conflict, "Proof-of-work challenge already consumed.");
-    }
+    runtime.verify_and_consume_scoped_pow(db, req, scope_key, ttl_seconds);
 }
 
 void copy_revision_metadata(pg::PgConnection& db, std::int32_t article_id, std::int64_t from_rev, std::int64_t to_rev) {
@@ -316,12 +268,12 @@ void copy_revision_metadata(pg::PgConnection& db, std::int32_t article_id, std::
     if (!cr[4].is_null) read_through = cr[4].as_i64();
     detail.previous_read = read_through;
     detail.last_message_at_ms = cr[5].as_unix_ms();
-    detail.can_reply = !detail.is_system && detail.status != 2;
+    detail.can_reply = (detail.status != 2);
     std::string reader_name = cr[6].as_str();
 
     std::string msql = include_internal
-        ? "SELECT id, sender, body, sent_at FROM public.inbox_message WHERE conversation_id = $1 ORDER BY id ASC"
-        : "SELECT id, sender, body, sent_at FROM public.inbox_message WHERE conversation_id = $1 AND NOT is_internal ORDER BY id ASC";
+        ? "SELECT id, sender, body, sent_at FROM public.inbox_message WHERE conversation_id = $1 ORDER BY id ASC LIMIT 50"
+        : "SELECT id, sender, body, sent_at FROM public.inbox_message WHERE conversation_id = $1 AND NOT is_internal ORDER BY id ASC LIMIT 50";
     auto mrows = db.query(msql, p);
     std::int32_t unread = 0;
     for (const auto& mr : mrows.rows) {
@@ -359,10 +311,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         std::array<pg::PgParam, 2> p = {pg::PgParam::i32(id), pg::PgParam::uuid(admin.uuid)};
         auto rows = conn.get().query(
             "SELECT a.id, a.revision, a.title, a.body, a.published_revision IS NOT NULL, "
-            "       encode(apm.content_hash, 'hex') "
+            "       arc.asset_id::text "
             "FROM public.article a "
             "LEFT JOIN public.article_revision_cover arc ON arc.article_id = a.id AND arc.revision = a.revision "
-            "LEFT JOIN public.private_media apm ON apm.id = arc.asset_id "
             "WHERE a.id = $1 AND a.owner_id = $2 AND NOT a.deleted",
             p);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
@@ -376,16 +327,78 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         resp.set_no_store();
         resp.set_header(wire::headers::ArticlePublishImagesEnabled, "1");
         resp.set_header(wire::headers::ArticlePublishCoverEnabled, "1");
-        if (!rows[0][5].is_null) {
-            resp.set_header(wire::headers::ArticleCover, rows[0][5].as_str());
-        }
+        resp.set_header(wire::headers::ArticleCover, rows[0][5].is_null ? "none" : rows[0][5].as_str());
         return resp;
     }, {RatePolicy::Query});
 
     router.add(Method::Post, wire::routes::Save, [&runtime](const http::Request& req) {
-        auto cmd = wire::Aeds::decode_record<wire::ArticleCommand>(
-            req.require_aeds_body(wire::limits::MaxCommandFrameBytes),
-            wire::limits::MaxCommandFrameBytes);
+        const std::size_t max_save_bytes = std::max<std::size_t>({
+            wire::limits::MaxCommandFrameBytes,
+            wire::limits::MaxArticleBodyInsertionCommandFrameBytes,
+            wire::limits::MaxArticleBodyInsertionsCommandFrameBytes,
+            wire::limits::MaxArticleBodyEditsCommandFrameBytes,
+        });
+        auto raw_body = req.require_aeds_body(max_save_bytes);
+        wire::FrameType req_ft{};
+        auto payload = wire::Aeds::decode_any(raw_body, req_ft);
+
+        wire::ArticleCommand cmd{};
+        struct BodyDeltaOp { std::int32_t offset = 0; std::int32_t length_or_removed = 0; std::string insert; };
+        std::vector<BodyDeltaOp> body_ops;
+        bool has_single_ins = false;
+        bool has_multi_ins = false;
+        bool has_edits = false;
+
+        if (req_ft == wire::FrameType::ArticleCommand) {
+            cmd = wire::Aeds::decode_record<wire::ArticleCommand>(raw_body, wire::limits::MaxCommandFrameBytes);
+        } else if (req_ft == wire::FrameType::ArticleBodyInsertionCommand) {
+            auto ins = wire::Aeds::decode_record<wire::ArticleBodyInsertionCommand>(
+                raw_body, wire::limits::MaxArticleBodyInsertionCommandFrameBytes);
+            cmd = wire::ArticleCommand{ins.id, ins.expected_revision, ins.idempotency_key, ins.title, ins.body};
+            body_ops.push_back(BodyDeltaOp{ins.offset, ins.length, {}});
+            has_single_ins = true;
+        } else if (req_ft == wire::FrameType::ArticleBodyInsertionsCommand) {
+            wire::Reader r(payload);
+            cmd.id = r.i32();
+            cmd.expected_revision = r.i64();
+            cmd.idempotency_key = r.uuid();
+            cmd.title = r.text(wire::limits::TitleBytes);
+            cmd.body = r.text(wire::limits::BodyBytes);
+            std::int32_t cnt = r.i32();
+            if (cnt < 1 || cnt > static_cast<std::int32_t>(wire::limits::ArticleBodyInsertionOperations)) {
+                throw ProtocolError("Invalid body insertions count.");
+            }
+            for (std::int32_t i = 0; i < cnt; ++i) {
+                std::int32_t off = r.i32();
+                std::int32_t len = r.i32();
+                if (off < 0 || len <= 0) throw ProtocolError("Invalid body insertion operation.");
+                body_ops.push_back(BodyDeltaOp{off, len, {}});
+            }
+            r.finish();
+            has_multi_ins = true;
+        } else if (req_ft == wire::FrameType::ArticleBodyEditsCommand) {
+            wire::Reader r(payload);
+            cmd.id = r.i32();
+            cmd.expected_revision = r.i64();
+            cmd.idempotency_key = r.uuid();
+            cmd.title = r.text(wire::limits::TitleBytes);
+            cmd.body = r.text(wire::limits::BodyBytes);
+            std::int32_t cnt = r.i32();
+            if (cnt < 1 || cnt > static_cast<std::int32_t>(wire::limits::ArticleBodyInsertionOperations)) {
+                throw ProtocolError("Invalid body edits count.");
+            }
+            for (std::int32_t i = 0; i < cnt; ++i) {
+                std::int32_t off = r.i32();
+                std::int32_t rem = r.i32();
+                std::string ins = r.text(wire::limits::BodyBytes);
+                if (off < 0 || rem < 0 || (rem == 0 && ins.empty())) throw ProtocolError("Invalid body edit operation.");
+                body_ops.push_back(BodyDeltaOp{off, rem, std::move(ins)});
+            }
+            r.finish();
+            has_edits = true;
+        } else {
+            throw ProtocolError("Unexpected AEDS frame type on Save.");
+        }
         (void)markdown::analyze_markdown(cmd.body, true); // enforces AuthorHeadingBudgetError -> 422
 
         auto fp = crypto::Sha256::hash(std::format("save|{}|{}|{}|{}",
@@ -448,7 +461,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             } else {
                 std::array<pg::PgParam, 2> lp = {pg::PgParam::i32(cmd.id), pg::PgParam::uuid(admin.uuid)};
                 auto arows = db.query(
-                    "SELECT revision, published_revision, deleted FROM public.article "
+                    "SELECT revision, published_revision, deleted, body FROM public.article "
                     "WHERE id = $1 AND owner_id = $2 FOR UPDATE",
                     lp);
                 if (arows.empty() || arows[0][2].as_bool()) {
@@ -458,6 +471,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 if (cur_rev != cmd.expected_revision) {
                     throw BusinessError(Rejection::Conflict, "Draft revision changed concurrently.");
                 }
+                std::string prev_body = arows[0][3].as_str();
                 std::int64_t next_rev = cur_rev + 1;
                 std::array<pg::PgParam, 4> rp = {
                     pg::PgParam::i32(cmd.id),
@@ -470,6 +484,50 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
                     rp);
                 copy_revision_metadata(db, cmd.id, cur_rev, next_rev);
+
+                if (has_single_ins || has_multi_ins || has_edits) {
+                    auto src_dig = crypto::Sha256::hash(prev_body);
+                    auto dst_dig = crypto::Sha256::hash(cmd.body);
+                    if (has_single_ins && body_ops.size() == 1) {
+                        std::array<pg::PgParam, 7> bp = {
+                            pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev), pg::PgParam::i64(cur_rev),
+                            pg::PgParam::i32(body_ops[0].offset), pg::PgParam::i32(body_ops[0].length_or_removed),
+                            pg::PgParam::bytea(src_dig), pg::PgParam::bytea(dst_dig),
+                        };
+                        db.execute(
+                            "INSERT INTO public.article_body_insertion "
+                            "(article_id, revision, source_revision, offset_utf16, length_utf16, source_digest, body_digest) "
+                            "VALUES ($1, $2, $3, $4, $5, $6, $7)", bp);
+                    } else if (has_multi_ins && !body_ops.empty()) {
+                        std::vector<std::int32_t> flat;
+                        for (const auto& op : body_ops) { flat.push_back(op.offset); flat.push_back(op.length_or_removed); }
+                        std::array<pg::PgParam, 6> bp = {
+                            pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev), pg::PgParam::i64(cur_rev),
+                            pg::PgParam::bytea(src_dig), pg::PgParam::bytea(dst_dig), pg::PgParam::i32_array(flat),
+                        };
+                        db.execute(
+                            "INSERT INTO public.article_body_insertion "
+                            "(article_id, revision, source_revision, source_digest, body_digest, operations) "
+                            "VALUES ($1, $2, $3, $4, $5, $6)", bp);
+                    } else if (has_edits && !body_ops.empty()) {
+                        std::vector<std::int32_t> flat;
+                        std::vector<std::string> txts;
+                        for (const auto& op : body_ops) {
+                            flat.push_back(op.offset);
+                            flat.push_back(op.length_or_removed);
+                            txts.push_back(op.insert);
+                        }
+                        std::array<pg::PgParam, 7> bp = {
+                            pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev), pg::PgParam::i64(cur_rev),
+                            pg::PgParam::bytea(src_dig), pg::PgParam::bytea(dst_dig),
+                            pg::PgParam::i32_array(flat), pg::PgParam::text_array(txts),
+                        };
+                        db.execute(
+                            "INSERT INTO public.article_body_insertion "
+                            "(article_id, revision, source_revision, source_digest, body_digest, operations, edit_texts) "
+                            "VALUES ($1, $2, $3, $4, $5, $6, $7)", bp);
+                    }
+                }
 
                 std::array<pg::PgParam, 4> up = {
                     pg::PgParam::i64(next_rev),
@@ -1063,20 +1121,34 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
     router.add(Method::Get, wire::routes::ArticleSummary, [&runtime](const http::Request& req) {
         std::int32_t id = req.route_i32("id").value_or(0);
+        if (id <= 0) throw BusinessError(Rejection::NotFound, "Article not found.");
+        auto rev_q = req.query_bounded("revision", 19);
+        auto src_q = req.query_bounded("sourceRevision", 19);
+        std::optional<std::int64_t> req_rev = rev_q ? parse_i64_strict(*rev_q) : std::nullopt;
+        std::optional<std::int64_t> src_rev = src_q ? parse_i64_strict(*src_q) : std::nullopt;
+        if ((rev_q && (!req_rev || *req_rev <= 0)) || (src_q && (!src_rev || *src_rev <= 0))) {
+            throw BusinessError(Rejection::Invalid, "Invalid article summary revision.");
+        }
+
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i32(id), pg::PgParam::uuid(admin.uuid)};
+        std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(id), pg::PgParam::uuid(admin.uuid)};
+        auto arows = conn.get().query("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", ap);
+        if (arows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
+        std::int64_t cur_rev = arows[0][0].as_i64();
+        if (req_rev && *req_rev != cur_rev) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
+        std::int64_t target_rev = src_rev.value_or(req_rev.value_or(cur_rev));
+        if (src_rev && *src_rev >= req_rev.value_or(cur_rev)) {
+            throw BusinessError(Rejection::Invalid, "Invalid source revision.");
+        }
+        std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(id), pg::PgParam::i64(target_rev)};
         auto rows = conn.get().query(
-            "SELECT a.revision, COALESCE(ar.author_summary, '') "
-            "FROM public.article a "
-            "JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
-            "WHERE a.id = $1 AND a.owner_id = $2",
-            p);
-        if (rows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
+            "SELECT COALESCE(author_summary, '') FROM public.article_revision WHERE article_id = $1 AND revision = $2", rp);
+        if (rows.empty()) throw BusinessError(Rejection::NotFound, "Revision not found.");
         wire::Writer w;
         w.i32(id);
-        w.i64(rows[0][0].as_i64());
-        w.text(rows[0][1].as_str(), wire::limits::ArticleSummaryReadBytes);
+        w.i64(target_rev);
+        w.text(rows[0][0].as_str(), wire::limits::ArticleSummaryReadBytes);
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleSummary, w.written()));
         resp.set_no_store();
         return resp;
@@ -1095,17 +1167,18 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::int64_t next_rev = 0;
+        wire::Draft draft{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 2> lp = {pg::PgParam::i32(id), pg::PgParam::uuid(admin.uuid)};
             auto arows = db.query(
-                "SELECT revision, title, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
+                "SELECT revision, title, body, (published_revision IS NOT NULL) FROM public.article "
+                "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
                 lp);
             if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
             std::int64_t cur_rev = arows[0][0].as_i64();
             if (cur_rev != expected_rev) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
-            next_rev = cur_rev + 1;
+            std::int64_t next_rev = cur_rev + 1;
 
             std::array<pg::PgParam, 5> rp = {
                 pg::PgParam::i32(id),
@@ -1128,13 +1201,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
             std::array<pg::PgParam, 2> up = {pg::PgParam::i32(id), pg::PgParam::i64(next_rev)};
             db.execute("UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1", up);
+            draft = wire::Draft{id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), arows[0][3].as_bool()};
         });
 
-        wire::Writer w;
-        w.i32(id);
-        w.i64(next_rev);
-        w.text(summary, wire::limits::ArticleSummaryReadBytes);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleSummary, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(draft));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command});
@@ -1162,55 +1232,93 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     }, {RatePolicy::Query});
 
     router.add(Method::Get, wire::routes::AuthorArticles, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
-        auto rows = conn.get().query(
-            "SELECT id, revision, COALESCE(published_revision, 0), deleted, title, created_at, updated_at "
-            "FROM public.article WHERE owner_id = $1 ORDER BY updated_at DESC, id DESC LIMIT 20",
-            p);
-        wire::Writer w;
-        w.boolean(false); // has_more
-        w.text("", 64);   // next_cursor
-        w.i32(static_cast<std::int32_t>(rows.row_count()));
-        for (const auto& r : rows.rows) {
-            w.i32(r[0].as_i32());
-            w.i64(r[1].as_i64());
-            w.i64(r[2].as_i64());
-            w.boolean(r[3].as_bool());
-            w.text(r[4].as_str(), wire::limits::TitleBytes);
-            w.i64(r[5].as_unix_ms());
-            w.i64(r[6].as_unix_ms());
-        }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AuthorArticlePage, w.written()));
-        resp.set_no_store();
-        return resp;
+        return handle_author_article_page_query(runtime, req, true);
     }, {RatePolicy::Query});
 
     router.add(Method::Get, wire::routes::DraftRevisionHistory, [&runtime](const http::Request& req) {
         std::int32_t id = req.route_i32("id").value_or(0);
+        if (id <= 0) throw BusinessError(Rejection::NotFound, "Article not found.");
+        auto rev_q = req.query_bounded("revision", 19);
+        auto cur_q = req.query_bounded("cursor", 64);
+
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::array<pg::PgParam, 2> p = {pg::PgParam::i32(id), pg::PgParam::uuid(admin.uuid)};
         auto arows = conn.get().query(
             "SELECT revision, COALESCE(published_revision, 0) FROM public.article WHERE id = $1 AND owner_id = $2", p);
         if (arows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
-        std::array<pg::PgParam, 1> rp = {pg::PgParam::i32(id)};
+        const std::int64_t cur_rev = arows[0][0].as_i64();
+        const std::int64_t pub_rev = arows[0][1].as_i64();
+        std::int64_t base_rev = cur_rev;
+        if (rev_q && !rev_q->empty()) {
+            auto parsed = parse_i64_strict(*rev_q);
+            if (!parsed || *parsed <= 0 || *parsed > cur_rev) throw BusinessError(Rejection::Conflict, "Draft revision mismatch.");
+            base_rev = *parsed;
+        }
+        std::int64_t upper_rev = base_rev + 1;
+        if (cur_q && !cur_q->empty()) {
+            if (cur_q->size() == wire::limits::RevisionHistoryCursorChars) {
+                auto raw = base64url_decode(*cur_q);
+                if (!raw || raw->size() != 40) throw BusinessError(Rejection::Invalid, "Invalid revision history cursor.");
+                std::int64_t before_v = read_i64_le(raw->data());
+                std::array<std::uint8_t, 20> mac_in{};
+                write_i32_le(mac_in.data(), id);
+                write_i64_le(mac_in.data() + 4, base_rev);
+                write_i64_le(mac_in.data() + 12, before_v);
+                auto exp = crypto::hmac_sha256(runtime.cursor_key, mac_in);
+                if (before_v <= 0 || !crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 8, 32), exp)) {
+                    throw BusinessError(Rejection::Invalid, "Invalid revision history cursor.");
+                }
+                upper_rev = before_v;
+            } else {
+                auto parsed = parse_i64_strict(*cur_q);
+                if (!parsed || *parsed <= 0) throw BusinessError(Rejection::Invalid, "Invalid revision history cursor.");
+                upper_rev = *parsed;
+            }
+        }
+        std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(id), pg::PgParam::i64(upper_rev)};
         auto rrows = conn.get().query(
-            "SELECT revision, title, happened_at FROM public.article_revision WHERE article_id = $1 "
-            "ORDER BY revision DESC LIMIT 20",
+            "SELECT r.revision, r.title, r.happened_at, COALESCE(rb.source_revision, 0), COALESCE(rb.reason, '') "
+            "FROM public.article_revision r "
+            "LEFT JOIN public.article_rollback rb ON rb.article_id = r.article_id AND rb.revision = r.revision "
+            "WHERE r.article_id = $1 AND r.revision < $2 "
+            "ORDER BY r.revision DESC LIMIT 21",
             rp);
+        const bool has_more = rrows.row_count() > wire::limits::RevisionHistoryPageSize;
+        const std::size_t cnt = std::min<std::size_t>(wire::limits::RevisionHistoryPageSize, rrows.row_count());
+        std::string next_cursor;
+        if (has_more && cnt > 0) {
+            std::int64_t last_rev = rrows[cnt - 1][0].as_i64();
+            std::array<std::uint8_t, 40> raw{};
+            write_i64_le(raw.data(), last_rev);
+            std::array<std::uint8_t, 20> mac_in{};
+            write_i32_le(mac_in.data(), id);
+            write_i64_le(mac_in.data() + 4, base_rev);
+            write_i64_le(mac_in.data() + 12, last_rev);
+            auto mac = crypto::hmac_sha256(runtime.cursor_key, mac_in);
+            std::memcpy(raw.data() + 8, mac.data(), 32);
+            next_cursor = base64url_encode(raw); // 40B -> exact 54 base64url chars
+        }
         wire::Writer w;
         w.i32(id);
-        w.i64(arows[0][0].as_i64());
-        w.i64(arows[0][1].as_i64());
-        w.boolean(false);
-        w.text("", 54);
-        w.i32(static_cast<std::int32_t>(rrows.row_count()));
-        for (const auto& r : rrows.rows) {
-            w.i64(r[0].as_i64());
+        w.i64(base_rev);
+        w.i64(std::min(pub_rev, base_rev));
+        w.text(next_cursor, wire::limits::RevisionHistoryCursorChars);
+        w.i32(static_cast<std::int32_t>(cnt));
+        for (std::size_t i = 0; i < cnt; ++i) {
+            const auto& r = rrows[i];
+            std::int64_t rnum = r[0].as_i64();
+            std::int64_t srev = r[3].as_i64();
+            std::string reason = r[4].as_str();
+            if (srev > 0 && (srev >= rnum - 1 || reason.size() < 8)) {
+                srev = 0;
+                reason.clear();
+            }
+            w.i64(rnum);
             w.text(r[1].as_str(), wire::limits::TitleBytes);
             w.i64(r[2].as_unix_ms());
+            w.i64(srev);
+            w.text(reason, wire::limits::RollbackReasonBytes);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::RevisionHistory, w.written()));
         resp.set_no_store();
@@ -1222,6 +1330,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto src_sv = req.route_param("sourceRevision");
         auto src_rev = src_sv ? parse_i64_strict(*src_sv) : std::nullopt;
         if (id <= 0 || !src_rev || *src_rev <= 0) throw BusinessError(Rejection::Invalid, "Invalid revision coordinate.");
+        auto rev_q = req.query_bounded("revision", 19);
+        auto map_q = req.query_bounded("map", 32).value_or("");
 
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
@@ -1229,15 +1339,166 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto arows = conn.get().query(
             "SELECT revision, title, body FROM public.article WHERE id = $1 AND owner_id = $2", ap);
         if (arows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
+        std::int64_t cur_rev = arows[0][0].as_i64();
+        if (rev_q && !rev_q->empty()) {
+            auto rv = parse_i64_strict(*rev_q);
+            if (!rv || *rv != cur_rev) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
+        }
+        if (*src_rev >= cur_rev) throw BusinessError(Rejection::Invalid, "Source revision must be older than current revision.");
 
         std::array<pg::PgParam, 2> sp = {pg::PgParam::i32(id), pg::PgParam::i64(*src_rev)};
         auto srows = conn.get().query(
-            "SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", sp);
+            "SELECT title, body, COALESCE(author_summary, '') FROM public.article_revision WHERE article_id = $1 AND revision = $2", sp);
         if (srows.empty()) throw BusinessError(Rejection::NotFound, "Source revision not found.");
+
+        if (map_q == "metadata") {
+            auto write_rev_meta = [&](wire::Writer& w, std::int64_t rnum) -> std::string {
+                std::array<pg::PgParam, 2> mp = {pg::PgParam::i32(id), pg::PgParam::i64(rnum)};
+                auto sum_c = conn.get().scalar("SELECT COALESCE(author_summary, '') FROM public.article_revision WHERE article_id = $1 AND revision = $2", mp);
+                w.text(sum_c ? sum_c->as_str() : "", wire::limits::ArticleSummaryReadBytes);
+                auto crow = conn.get().query(
+                    "SELECT c.id, c.name FROM public.article_revision_category arc "
+                    "JOIN public.category c ON c.id = arc.category_id WHERE arc.article_id = $1 AND arc.revision = $2", mp);
+                if (!crow.empty()) {
+                    w.i32(crow[0][0].as_i32()).text(crow[0][1].as_str(), wire::limits::TaxonomyNameBytes);
+                } else {
+                    w.i32(0);
+                }
+                auto trows = conn.get().query(
+                    "SELECT t.id, t.name FROM public.article_revision_tag art "
+                    "JOIN public.tag t ON t.id = art.tag_id WHERE art.article_id = $1 AND art.revision = $2 ORDER BY t.id ASC LIMIT 32", mp);
+                w.i32(static_cast<std::int32_t>(trows.row_count()));
+                for (const auto& tr : trows.rows) {
+                    w.i32(tr[0].as_i32()).text(tr[1].as_str(), wire::limits::TaxonomyNameBytes);
+                }
+                auto cov = conn.get().scalar("SELECT asset_id::text FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2", mp);
+                return (cov && !cov->is_null) ? cov->as_str() : "none";
+            };
+            wire::Writer w;
+            w.i32(id).i64(cur_rev).i64(*src_rev);
+            std::string cur_cov = write_rev_meta(w, cur_rev);
+            std::string src_cov = write_rev_meta(w, *src_rev);
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::RevisionMetadataComparison, w.written()));
+            resp.set_no_store();
+            resp.set_header(wire::headers::ArticleCover, cur_cov);
+            resp.set_header(wire::headers::SourceArticleCover, src_cov);
+            return resp;
+        }
+        if (map_q == "body-insertion") {
+            wire::DraftRevisionBodyInsertion out{};
+            out.id = id;
+            out.revision = cur_rev;
+            out.source_revision = *src_rev;
+            if (cur_rev == *src_rev + 1) {
+                std::array<pg::PgParam, 2> bp = {pg::PgParam::i32(id), pg::PgParam::i64(cur_rev)};
+                auto brows = conn.get().query(
+                    "SELECT offset_utf16, length_utf16, encode(source_digest, 'hex'), encode(body_digest, 'hex') "
+                    "FROM public.article_body_insertion WHERE article_id = $1 AND revision = $2 "
+                    "  AND offset_utf16 IS NOT NULL AND length_utf16 IS NOT NULL", bp);
+                if (!brows.empty()) {
+                    out.available = true;
+                    out.offset = brows[0][0].as_i32();
+                    out.length = brows[0][1].as_i32();
+                    out.source_digest = brows[0][2].as_str();
+                    out.digest = brows[0][3].as_str();
+                    out.source_body = srows[0][1].as_str();
+                    out.body = arows[0][2].as_str();
+                }
+            }
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
+            resp.set_no_store();
+            return resp;
+        }
+        if (map_q == "body-chain" || map_q == "body-edit") {
+            const bool is_edit_chain = (map_q == "body-edit");
+            const std::int64_t expected_edges = cur_rev - *src_rev;
+            bool ok_chain = expected_edges >= 1 &&
+                            expected_edges <= static_cast<std::int64_t>(wire::limits::ArticleBodyInsertionChainEdges);
+            struct ChainEdge {
+                std::string src_dig;
+                std::string dst_dig;
+                std::vector<std::int32_t> ops;
+                std::vector<std::string> texts;
+            };
+            std::vector<ChainEdge> edges;
+            if (ok_chain) {
+                std::array<pg::PgParam, 3> bp = {
+                    pg::PgParam::i32(id), pg::PgParam::i64(*src_rev + 1), pg::PgParam::i64(cur_rev),
+                };
+                auto brows = conn.get().query(
+                    "SELECT revision, offset_utf16, length_utf16, encode(source_digest, 'hex'), "
+                    "       encode(body_digest, 'hex'), operations, edit_texts "
+                    "FROM public.article_body_insertion "
+                    "WHERE article_id = $1 AND revision BETWEEN $2 AND $3 "
+                    "ORDER BY revision ASC", bp);
+                if (static_cast<std::int64_t>(brows.row_count()) != expected_edges) {
+                    ok_chain = false;
+                } else {
+                    std::int64_t want_rev = *src_rev + 1;
+                    std::string prev_dig;
+                    for (const auto& br : brows.rows) {
+                        if (br[0].as_i64() != want_rev++) { ok_chain = false; break; }
+                        ChainEdge e;
+                        e.src_dig = br[3].as_str();
+                        e.dst_dig = br[4].as_str();
+                        if (!prev_dig.empty() && e.src_dig != prev_dig) { ok_chain = false; break; }
+                        prev_dig = e.dst_dig;
+                        if (is_edit_chain) {
+                            if (br[5].is_null || br[6].is_null) { ok_chain = false; break; }
+                            e.ops = br[5].as_i32_array();
+                            e.texts = br[6].as_text_array();
+                            if (e.ops.size() != e.texts.size() * 2) { ok_chain = false; break; }
+                        } else {
+                            if (!br[6].is_null) { ok_chain = false; break; }
+                            if (!br[1].is_null && !br[2].is_null) {
+                                e.ops = {br[1].as_i32(), br[2].as_i32()};
+                            } else if (!br[5].is_null) {
+                                e.ops = br[5].as_i32_array();
+                                if (e.ops.size() % 2 != 0) { ok_chain = false; break; }
+                            } else {
+                                ok_chain = false; break;
+                            }
+                        }
+                        edges.push_back(std::move(e));
+                    }
+                }
+            }
+            wire::Writer w;
+            w.i32(id).i64(cur_rev).i64(*src_rev).boolean(ok_chain);
+            if (!ok_chain) {
+                w.text("", wire::limits::BodyBytes).text("", wire::limits::BodyBytes).i32(0);
+            } else {
+                w.text(srows[0][1].as_str(), wire::limits::BodyBytes)
+                 .text(arows[0][2].as_str(), wire::limits::BodyBytes)
+                 .i32(static_cast<std::int32_t>(edges.size()));
+                for (const auto& e : edges) {
+                    w.text(e.src_dig, wire::limits::ArticleBodyInsertionDigestBytes)
+                     .text(e.dst_dig, wire::limits::ArticleBodyInsertionDigestBytes);
+                    const std::size_t nops = e.ops.size() / 2;
+                    w.i32(static_cast<std::int32_t>(nops));
+                    for (std::size_t k = 0; k < nops; ++k) {
+                        w.i32(e.ops[k * 2]).i32(e.ops[k * 2 + 1]);
+                        if (is_edit_chain) w.text(e.texts[k], wire::limits::BodyBytes);
+                    }
+                }
+            }
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(
+                is_edit_chain ? wire::FrameType::DraftRevisionBodyEditChain : wire::FrameType::DraftRevisionBodyInsertionChain,
+                w.written()));
+            resp.set_no_store();
+            return resp;
+        }
+        if (map_q == "properties") {
+            wire::Writer w;
+            w.i32(id).i64(*src_rev).i64(0).i64(0).text("", wire::limits::PropertyKeyBytes).i32(0);
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PropertyEditor, w.written()));
+            resp.set_no_store();
+            return resp;
+        }
 
         wire::RevisionComparison cmp{
             id,
-            arows[0][0].as_i64(),
+            cur_rev,
             *src_rev,
             arows[0][1].as_str(),
             arows[0][2].as_str(),
@@ -1631,6 +1892,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         };
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(elig));
         resp.set_no_store();
+        if (runtime.capabilities.signed_in_comment_replies) {
+            resp.set_header(wire::headers::CommentReplyEnabled, "1");
+        }
         return resp;
     }, {RatePolicy::Query});
 
@@ -1639,13 +1903,13 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto actor = runtime.require_reader(conn.get(), req);
         auto sec_cell = conn.get().scalar("SELECT proof_seconds FROM public.root_comment_pow_policy WHERE singleton");
         std::int32_t ttl = sec_cell ? sec_cell->as_i32(120) : 120;
-        return make_pow_challenge(runtime, std::format("root-comment:{}", actor.uuid.to_string()), ttl);
+        return make_pow_challenge(runtime, req, std::format("root-comment:{}", actor.uuid.to_string()), ttl);
     }, {RatePolicy::Command});
 
     router.add(Method::Post, wire::routes::PublicCommentReplyPow, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
-        return make_pow_challenge(runtime, std::format("reply-comment:{}", actor.uuid.to_string()));
+        return make_pow_challenge(runtime, req, std::format("reply-comment:{}", actor.uuid.to_string()));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, wire::routes::SubmitPublicComment, [&runtime](const http::Request& req) {
@@ -1877,7 +2141,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     router.add(Method::Post, wire::routes::InboxCreatePowChallenge, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
-        return make_pow_challenge(runtime, std::format("inbox-create:{}", actor.uuid.to_string()));
+        return make_pow_challenge(runtime, req, std::format("inbox-create:{}", actor.uuid.to_string()));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, wire::routes::InboxReplyPowChallenge, [&runtime](const http::Request& req) {
@@ -1886,10 +2150,39 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (!conv_id || *conv_id <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
-        return make_pow_challenge(runtime, std::format("inbox-reply:{}:{}", actor.uuid.to_string(), *conv_id));
+        return make_pow_challenge(runtime, req, std::format("inbox-reply:{}:{}", actor.uuid.to_string(), *conv_id));
     }, {RatePolicy::Command});
 
-    router.add(Method::Get, wire::routes::InboxList, [&runtime](const http::Request& req) {
+    auto make_inbox_replay_cursor = [&runtime](const Uuid& account_id, std::int64_t seq) {
+        std::array<std::uint8_t, 40> raw{};
+        write_i64_le(raw.data(), seq);
+        std::array<std::uint8_t, 24> mac_in{};
+        std::memcpy(mac_in.data(), account_id.bytes.data(), 16);
+        write_i64_le(mac_in.data() + 16, seq);
+        auto mac = crypto::hmac_sha256(runtime.cursor_key, mac_in);
+        std::memcpy(raw.data() + 8, mac.data(), 32);
+        return base64url_encode(raw);
+    };
+
+    auto parse_inbox_replay_cursor = [&runtime](const Uuid& account_id, std::string_view sv) -> std::optional<std::int64_t> {
+        if (sv.size() == wire::limits::InboxReplayCursorChars) {
+            auto raw = base64url_decode(sv);
+            if (!raw || raw->size() != 40) return std::nullopt;
+            std::int64_t seq = read_i64_le(raw->data());
+            if (seq < 0) return std::nullopt;
+            std::array<std::uint8_t, 24> mac_in{};
+            std::memcpy(mac_in.data(), account_id.bytes.data(), 16);
+            write_i64_le(mac_in.data() + 16, seq);
+            auto expected = crypto::hmac_sha256(runtime.cursor_key, mac_in);
+            if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 8, 32), expected)) {
+                return std::nullopt;
+            }
+            return seq;
+        }
+        return parse_i64_strict(sv);
+    };
+
+    router.add(Method::Get, wire::routes::InboxList, [&runtime, make_inbox_replay_cursor](const http::Request& req) {
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
         std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(actor.uuid)};
@@ -1900,6 +2193,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             "LEFT JOIN public.inbox_message m ON m.conversation_id = c.id AND m.id = c.last_message_id AND NOT m.is_internal "
             "WHERE c.account_id = $1 ORDER BY c.last_message_id DESC NULLS LAST, c.id DESC LIMIT 50",
             p);
+        auto seq_cell = conn.get().scalar("SELECT last_sequence FROM public.inbox_delivery WHERE account_id = $1", p);
+        std::int64_t latest_seq = seq_cell ? seq_cell->as_i64() : 0;
         std::vector<contracts::InboxListWireItem> items;
         for (const auto& r : rows.rows) {
             contracts::InboxListWireItem it;
@@ -1907,7 +2202,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             it.subject = r[1].as_str();
             it.status = r[2].as_i32();
             it.is_system = r[3].as_bool();
-            it.can_reply = !it.is_system && it.status != 2;
+            it.can_reply = (it.status != 2);
             it.last_message_at_ms = r[5].as_unix_ms();
             it.updated_at_ms = it.last_message_at_ms;
             if (!r[6].is_null) {
@@ -1923,6 +2218,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto resp = http::Response::aeds_owned(
             contracts::encode_inbox_list_frame(items, static_cast<std::int32_t>(items.size())));
         resp.set_no_store();
+        resp.set_header(wire::headers::InboxReplayCursor, make_inbox_replay_cursor(actor.uuid, latest_seq));
         if (runtime.capabilities.private_inbox_writes) {
             resp.set_header(wire::headers::InboxWriteEnabled, "1");
         }
@@ -2136,12 +2432,17 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         return http::Response::aeds_empty_success();
     }, {RatePolicy::Command});
 
-    router.add(Method::Get, wire::routes::InboxReplay, [&runtime](const http::Request& req) {
-        auto after_q = req.query_bounded("after", 19);
-        std::int64_t after_seq = after_q ? parse_i64_strict(*after_q).value_or(0) : 0;
+    router.add(Method::Get, wire::routes::InboxReplay, [&runtime, make_inbox_replay_cursor, parse_inbox_replay_cursor](const http::Request& req) {
+        auto after_q = req.query_bounded("after", 64);
 
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
+        std::int64_t after_seq = 0;
+        if (after_q && !after_q->empty()) {
+            auto parsed = parse_inbox_replay_cursor(actor.uuid, *after_q);
+            if (!parsed) throw BusinessError(Rejection::Invalid, "Invalid inbox replay cursor.");
+            after_seq = *parsed;
+        }
         std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(actor.uuid), pg::PgParam::i64(after_seq)};
         auto rows = conn.get().query(
             "SELECT sequence, kind, conversation_id, message_id, occurred_at "
@@ -2163,9 +2464,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto resp = http::Response::aeds_owned(
             contracts::encode_inbox_replay_frame(next_seq, has_more, false, events));
         resp.set_no_store();
-        std::string cur_raw = std::format("{}:{}", actor.uuid.to_string(), next_seq);
-        auto cur_mac = to_lower_hex(crypto::hmac_sha256(runtime.cursor_key, as_bytes(cur_raw)));
-        resp.set_header(wire::headers::InboxReplayCursor, std::format("{}.{}", next_seq, cur_mac.substr(0, 32)));
+        resp.set_header(wire::headers::InboxReplayCursor, make_inbox_replay_cursor(actor.uuid, next_seq));
         return resp;
     }, {RatePolicy::Query});
 
@@ -2222,31 +2521,51 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     // =========================================================================
     router.add(Method::Get, wire::routes::AdminCommentQueue, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire();
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query(
-            "SELECT c.article_id, c.id, COALESCE(c.parent_id, 0), c.root_id, c.moderation_status, "
-            "       c.display_name, c.body, c.created_at, c.moderation_version, a.title "
-            "FROM public.comment c "
-            "JOIN public.article a ON a.id = c.article_id "
-            "WHERE c.moderation_status = 0 AND NOT c.deleted "
-            "ORDER BY c.created_at ASC, c.id ASC LIMIT 24");
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        auto ac_q = req.query_bounded("afterComment", 19);
+        auto aa_q = req.query_bounded("afterArticle", 12);
+        std::optional<std::int64_t> after_comment;
+        std::optional<std::int32_t> after_article;
+        if (ac_q.has_value() || aa_q.has_value()) {
+            if (!ac_q || !aa_q) throw BusinessError(Rejection::Invalid, "Incomplete moderation queue cursor.");
+            after_comment = parse_i64_strict(*ac_q);
+            auto aa_v = parse_i64_strict(*aa_q);
+            if (!after_comment || *after_comment <= 0 || !aa_v || *aa_v <= 0 || *aa_v > 0x7fffffff) {
+                throw BusinessError(Rejection::Invalid, "Invalid moderation queue cursor.");
+            }
+            after_article = static_cast<std::int32_t>(*aa_v);
+        }
+        pg::PgResult rows;
+        if (after_comment && after_article) {
+            std::array<pg::PgParam, 2> p = {pg::PgParam::i64(*after_comment), pg::PgParam::i32(*after_article)};
+            rows = conn.get().query(
+                "SELECT c.article_id, c.id, c.created_at, c.display_name, c.body "
+                "FROM public.comment c "
+                "WHERE c.moderation_status = 0 AND NOT c.deleted AND (c.id, c.article_id) > ($1, $2) "
+                "ORDER BY c.id ASC, c.article_id ASC LIMIT 25", p);
+        } else {
+            rows = conn.get().query(
+                "SELECT c.article_id, c.id, c.created_at, c.display_name, c.body "
+                "FROM public.comment c "
+                "WHERE c.moderation_status = 0 AND NOT c.deleted "
+                "ORDER BY c.id ASC, c.article_id ASC LIMIT 25");
+        }
+        const bool has_more = rows.row_count() > 24;
+        const std::size_t cnt = std::min<std::size_t>(24, rows.row_count());
         wire::Writer w;
-        w.boolean(false);
-        w.i32(static_cast<std::int32_t>(rows.row_count()));
-        for (const auto& r : rows.rows) {
+        w.boolean(has_more);
+        w.i32(static_cast<std::int32_t>(cnt));
+        for (std::size_t i = 0; i < cnt; ++i) {
+            const auto& r = rows[i];
             w.i32(r[0].as_i32());
             w.i64(r[1].as_i64());
-            w.i64(r[2].as_i64());
-            w.i64(r[3].as_i64());
-            w.i32(r[4].as_i32());
-            w.text(r[5].as_str(), wire::limits::PublicCommentHandleBytes);
-            w.text(r[6].as_str(), wire::limits::AdminCommentQueueBodyBytes);
-            w.i64(r[7].as_unix_ms());
-            w.i64(r[8].as_i64());
-            w.text(r[9].as_str(), wire::limits::TitleBytes);
+            w.i64(r[2].as_unix_ms());
+            w.text(r[3].as_str(), wire::limits::PublicCommentHandleBytes);
+            w.text(r[4].as_str(), wire::limits::AdminCommentQueueBodyBytes);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminCommentQueue, w.written()));
         resp.set_no_store();
+        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         if (runtime.capabilities.admin_comment_batch) {
             resp.set_header(wire::headers::AdminModerationBatchEnabled, "1");
         }
@@ -2424,6 +2743,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         Uuid reader_uuid{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            if (req.header(wire::headers::PowProof).has_value()) {
+                require_scoped_pow(runtime, db, req, std::format("admin-inbox-reply:{}:{}", admin.uuid.to_string(), *conv_id));
+            }
             std::array<pg::PgParam, 1> lp = {pg::PgParam::i64(*conv_id)};
             auto crows = db.query("SELECT account_id FROM public.inbox_conversation WHERE id = $1 FOR UPDATE", lp);
             if (crows.empty()) throw BusinessError(Rejection::NotFound, "Conversation not found.");
@@ -2483,9 +2805,15 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         std::int32_t prev_status = 0;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            if (req.header(wire::headers::PowProof).has_value()) {
+                require_scoped_pow(runtime, db, req, std::format("admin-inbox-status:{}:{}", admin.uuid.to_string(), *conv_id));
+            }
             std::array<pg::PgParam, 1> lp = {pg::PgParam::i64(*conv_id)};
-            auto crows = db.query("SELECT status FROM public.inbox_conversation WHERE id = $1 FOR UPDATE", lp);
+            auto crows = db.query("SELECT status, xmin::text FROM public.inbox_conversation WHERE id = $1 FOR UPDATE", lp);
             if (crows.empty()) throw BusinessError(Rejection::NotFound, "Conversation not found.");
+            if (auto exp_ver = req.header(wire::headers::AdminInboxVersion); exp_ver && !exp_ver->empty() && crows[0][1].as_str() != *exp_ver) {
+                throw BusinessError(Rejection::Conflict, "Conversation state changed concurrently.");
+            }
             prev_status = crows[0][0].as_i32();
             if (prev_status == next_status) return;
 

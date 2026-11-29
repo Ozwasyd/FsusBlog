@@ -130,8 +130,8 @@ struct CanvasNodeModel {
     std::int32_t kind = 0; // 0=Article, 1=Heading, 2=Block, 3=Note, 4=Group
     std::int32_t x = 0;
     std::int32_t y = 0;
-    std::int32_t width = 240;
-    std::int32_t height = 140;
+    std::int32_t width = 3200;
+    std::int32_t height = 2400;
     std::optional<std::int32_t> article_id;
     std::string anchor;
     std::optional<std::int64_t> pinned_revision;
@@ -182,7 +182,7 @@ CanvasNodeModel read_canvas_node(wire::Reader& r) {
     } else {
         n.text = r.text(wire::limits::CanvasGraphLabelBytes);
         std::int32_t mc = r.i32();
-        if (mc < 0 || mc > 1000) throw ProtocolError("Invalid canvas group member count.");
+        if (mc < 0 || mc > 10000) throw ProtocolError("Invalid canvas group member count.");
         n.member_ids.reserve(static_cast<std::size_t>(mc));
         for (std::int32_t i = 0; i < mc; ++i) n.member_ids.push_back(r.uuid());
     }
@@ -762,8 +762,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 "(id, owner_id, revision, title, viewport_x, viewport_y, viewport_zoom, deleted, touched_at) "
                 "VALUES ($1, $2, 1, 'Canvas', 0, 0, 1000, false, pg_catalog.clock_timestamp())", cp);
 
-            CanvasNodeModel n1{make_uuid_v4(), 0, 0, 0, 260, 160, cmd.host_article_id, "", std::nullopt, "", {}};
-            CanvasNodeModel n2{make_uuid_v4(), 0, 340, 0, 260, 160, cmd.target_article_id, "", std::nullopt, "", {}};
+            CanvasNodeModel n1{make_uuid_v4(), 0, 0, 0, 3200, 2400, cmd.host_article_id, "", std::nullopt, "", {}};
+            CanvasNodeModel n2{make_uuid_v4(), 0, 4000, 0, 3200, 2400, cmd.target_article_id, "", std::nullopt, "", {}};
             upsert_canvas_node(db, cmd.canvas_id, n1);
             upsert_canvas_node(db, cmd.canvas_id, n2);
             CanvasEdgeModel e{cmd.edge_id, 1, n1.id, n2.id, 0, std::nullopt};
@@ -926,32 +926,32 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         Uuid canvas_id = r.uuid();
         Uuid command_id = r.uuid();
         std::int64_t expected_rev = r.i64();
-        std::int32_t action = r.i32(); // 0=Create, 1=Edit, 2=Delete, 3=Undo, 4=Redo
+        std::int32_t action = r.i32(); // 0=Create, 1=Edit, 2=Delete, 5=Undo, 6=Redo
 
-        std::optional<std::string> new_title;
+        std::string raw_title = r.text(wire::limits::TitleBytes);
+        std::optional<std::string> new_title = raw_title.empty() ? std::nullopt : std::optional<std::string>(raw_title);
         std::optional<std::array<std::int32_t, 3>> new_vp;
+        if (r.boolean()) new_vp = std::array<std::int32_t, 3>{r.i32(), r.i32(), r.i32()};
         struct Change {
             std::int32_t kind = 0; // 0=PutNode, 1=DropNode, 2=PutEdge, 3=DropEdge
             CanvasNodeModel node{};
             Uuid drop_id{};
             CanvasEdgeModel edge{};
         };
+        std::int32_t cc = r.i32();
+        if (cc < 0 || cc > static_cast<std::int32_t>(wire::limits::CanvasGraphMaxChanges)) {
+            throw ProtocolError("Invalid canvas change count.");
+        }
         std::vector<Change> changes;
-        if (action == 0 || action == 1) {
-            if (r.boolean()) new_title = r.text(wire::limits::TitleBytes);
-            if (r.boolean()) new_vp = std::array<std::int32_t, 3>{r.i32(), r.i32(), r.i32()};
-            std::int32_t cc = r.i32();
-            if (cc < 0 || cc > 4096) throw ProtocolError("Invalid canvas change count.");
-            changes.reserve(static_cast<std::size_t>(cc));
-            for (std::int32_t i = 0; i < cc; ++i) {
-                Change ch;
-                ch.kind = r.i32();
-                if (ch.kind == 0) ch.node = read_canvas_node(r);
-                else if (ch.kind == 1 || ch.kind == 3) ch.drop_id = r.uuid();
-                else if (ch.kind == 2) ch.edge = read_canvas_edge(r);
-                else throw ProtocolError("Unknown canvas change kind.");
-                changes.push_back(std::move(ch));
-            }
+        changes.reserve(static_cast<std::size_t>(cc));
+        for (std::int32_t i = 0; i < cc; ++i) {
+            Change ch;
+            ch.kind = r.i32();
+            if (ch.kind == 0) ch.node = read_canvas_node(r);
+            else if (ch.kind == 1 || ch.kind == 3) ch.drop_id = r.uuid();
+            else if (ch.kind == 2) ch.edge = read_canvas_edge(r);
+            else throw ProtocolError("Unknown canvas change kind.");
+            changes.push_back(std::move(ch));
         }
         r.finish();
 
@@ -1034,8 +1034,11 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     }
                 } else if (action == 2) {
                     deleted = true;
-                } else if (action == 3 || action == 4) {
-                    const bool want_undone = (action == 4);
+                    std::array<pg::PgParam, 1> dcp = {pg::PgParam::uuid(canvas_id)};
+                    db.execute("DELETE FROM public.canvas_edge WHERE canvas_id = $1", dcp);
+                    db.execute("DELETE FROM public.canvas_node WHERE canvas_id = $1", dcp);
+                } else if (action == 5 || action == 6 || action == 3 || action == 4) {
+                    const bool want_undone = (action == 6 || action == 4);
                     std::array<pg::PgParam, 2> hp = {pg::PgParam::uuid(canvas_id), pg::PgParam::boolean(want_undone)};
                     auto prows = db.query(
                         want_undone
@@ -1046,15 +1049,17 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     auto target_edit_rev = prows[0][0].as_i64();
                     auto snap_bytes = prows[0][1].as_bytes();
                     apply_canvas_snapshot(db, canvas_id, snap_bytes, title, vx, vy, vz, deleted, ncnt, ecnt);
-                    // Swap patch payload with previous state so redo/undo toggles cleanly
                     auto bdig = crypto::Sha256::hash(before_snap);
-                    std::array<pg::PgParam, 5> upp = {
+                    std::array<pg::PgParam, 6> upp = {
                         pg::PgParam::uuid(canvas_id), pg::PgParam::i64(target_edit_rev),
-                        pg::PgParam::boolean(!want_undone), pg::PgParam::bytea(before_snap), pg::PgParam::bytea(bdig),
+                        pg::PgParam::boolean(!want_undone), pg::PgParam::i64(next_rev),
+                        pg::PgParam::bytea(before_snap), pg::PgParam::bytea(bdig),
                     };
                     db.execute(
-                        "UPDATE public.canvas_history_patch SET undone = $3, payload = $4, digest = $5 "
+                        "UPDATE public.canvas_history_patch SET undone = $3, moved_at_revision = $4, payload = $5, digest = $6 "
                         "WHERE canvas_id = $1 AND edit_revision = $2", upp);
+                } else {
+                    throw BusinessError(Rejection::Invalid, "Unknown canvas action.");
                 }
 
                 std::array<pg::PgParam, 7> up = {
@@ -1070,9 +1075,10 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             ncnt = db.scalar("SELECT COUNT(*)::int FROM public.canvas_node WHERE canvas_id = $1", cntp)->as_i32();
             ecnt = db.scalar("SELECT COUNT(*)::int FROM public.canvas_edge WHERE canvas_id = $1", cntp)->as_i32();
 
+            std::int32_t db_action = (action == 5) ? 5 : ((action == 6) ? 6 : action);
             std::array<pg::PgParam, 13> evp = {
                 pg::PgParam::uuid(canvas_id), pg::PgParam::i64(next_rev), pg::PgParam::uuid(admin.uuid),
-                pg::PgParam::uuid(command_id), pg::PgParam::i32(action), pg::PgParam::bytea(fp),
+                pg::PgParam::uuid(command_id), pg::PgParam::i32(db_action), pg::PgParam::bytea(fp),
                 pg::PgParam::text(title), pg::PgParam::i32(vx), pg::PgParam::i32(vy), pg::PgParam::i32(vz),
                 pg::PgParam::boolean(deleted), pg::PgParam::i32(ncnt), pg::PgParam::i32(ecnt),
             };
@@ -1130,18 +1136,52 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto id_sv = req.route_param("id");
         auto cid = id_sv ? Uuid::parse(*id_sv) : std::nullopt;
         if (!cid || cid->is_empty()) throw BusinessError(Rejection::NotFound, "Canvas not found.");
+        std::int64_t req_rev = parse_i64(req.query_bounded("revision", 19).value_or("")).value_or(0);
+        std::int32_t offset = parse_i32(req.query_bounded("offset", 10).value_or("")).value_or(0);
+        if (offset < 0 || offset > 20000) throw BusinessError(Rejection::Invalid, "Invalid canvas offset.");
+
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*cid), pg::PgParam::uuid(admin.uuid)};
-        auto own = conn.get().scalar("SELECT 1 FROM public.authoring_canvas WHERE id = $1 AND owner_id = $2", p);
-        if (!own) throw BusinessError(Rejection::NotFound, "Canvas not found.");
+        auto crow = conn.get().query(
+            "SELECT revision, title, viewport_x, viewport_y, viewport_zoom, deleted, touched_at "
+            "FROM public.authoring_canvas WHERE id = $1 AND owner_id = $2", p);
+        if (crow.empty() || crow[0][5].as_bool()) throw BusinessError(Rejection::NotFound, "Canvas not found.");
+        std::int64_t cur_rev = crow[0][0].as_i64();
+        if (req_rev > 0 && req_rev != cur_rev) throw BusinessError(Rejection::Conflict, "Canvas revision changed.");
+
         auto [nodes, edges] = load_canvas_graph(conn.get(), *cid);
+        const std::size_t total = nodes.size() + edges.size();
+        const std::size_t uoff = static_cast<std::size_t>(offset);
+        if (uoff > 0 && uoff >= total) throw BusinessError(Rejection::Invalid, "Canvas offset out of range.");
+
+        std::vector<CanvasNodeModel> page_nodes;
+        std::vector<CanvasEdgeModel> page_edges;
+        if (uoff < nodes.size()) {
+            std::size_t take = std::min<std::size_t>(wire::limits::CanvasGraphMaxPageNodes, nodes.size() - uoff);
+            page_nodes.assign(nodes.begin() + static_cast<std::ptrdiff_t>(uoff),
+                              nodes.begin() + static_cast<std::ptrdiff_t>(uoff + take));
+        } else {
+            std::size_t eoff = uoff - nodes.size();
+            if (eoff < edges.size()) {
+                std::size_t take = std::min<std::size_t>(wire::limits::CanvasGraphMaxPageEdges, edges.size() - eoff);
+                page_edges.assign(edges.begin() + static_cast<std::ptrdiff_t>(eoff),
+                                  edges.begin() + static_cast<std::ptrdiff_t>(eoff + take));
+            }
+        }
+        const std::size_t consumed = uoff + page_nodes.size() + page_edges.size();
+        const std::int32_t next_offset = (consumed < total) ? static_cast<std::int32_t>(consumed) : -1;
+
         wire::Writer w;
-        w.i32(0); // next_offset
-        w.i32(static_cast<std::int32_t>(nodes.size()));
-        for (const auto& n : nodes) write_canvas_node(w, n);
-        w.i32(static_cast<std::int32_t>(edges.size()));
-        for (const auto& e : edges) write_canvas_edge(w, e);
+        write_canvas_receipt(w, *cid, cur_rev, crow[0][1].as_str(),
+            crow[0][2].as_i32(), crow[0][3].as_i32(), crow[0][4].as_i32(), false,
+            static_cast<std::int32_t>(nodes.size()), static_cast<std::int32_t>(edges.size()),
+            crow[0][6].as_unix_ms());
+        w.i32(next_offset);
+        w.i32(static_cast<std::int32_t>(page_nodes.size()));
+        for (const auto& n : page_nodes) write_canvas_node(w, n);
+        w.i32(static_cast<std::int32_t>(page_edges.size()));
+        for (const auto& e : page_edges) write_canvas_edge(w, e);
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphPage, w.written()));
         resp.set_no_store();
         return resp;
@@ -1170,31 +1210,82 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto cid = Uuid::parse(req.route_param("id").value_or(""));
         auto nid = Uuid::parse(req.route_param("nodeId").value_or(""));
         if (!cid || !nid) throw BusinessError(Rejection::NotFound, "Canvas reference not found.");
+        std::int64_t req_rev = parse_i64(req.query_bounded("revision", 19).value_or("")).value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::array<pg::PgParam, 3> p = {pg::PgParam::uuid(*cid), pg::PgParam::uuid(*nid), pg::PgParam::uuid(admin.uuid)};
         auto rows = conn.get().query(
-            "SELECT n.article_id, COALESCE(n.anchor, ''), COALESCE(n.pinned_revision, a.revision), a.title, a.body "
+            "SELECT c.revision, n.article_id, COALESCE(n.anchor, ''), n.pinned_revision, a.revision, a.title, a.body "
             "FROM public.canvas_node n "
             "JOIN public.authoring_canvas c ON c.id = n.canvas_id "
             "LEFT JOIN public.article a ON a.id = n.article_id AND a.owner_id = $3 AND NOT a.deleted "
-            "WHERE n.canvas_id = $1 AND n.id = $2 AND c.owner_id = $3", p);
+            "WHERE n.canvas_id = $1 AND n.id = $2 AND c.owner_id = $3 AND NOT c.deleted", p);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Canvas reference node not found.");
-        bool resolved = !rows[0][3].is_null;
+        std::int64_t crev = rows[0][0].as_i64();
+        if (req_rev > 0 && req_rev != crev) throw BusinessError(Rejection::Conflict, "Canvas revision changed.");
+
         wire::Writer w;
-        w.uuid(*cid).uuid(*nid).boolean(resolved)
-         .i32(rows[0][0].is_null ? 0 : rows[0][0].as_i32())
-         .i64(rows[0][2].is_null ? 0 : rows[0][2].as_i64())
-         .text(rows[0][1].as_str(), wire::limits::CanvasGraphAnchorBytes)
-         .text(resolved ? rows[0][3].as_str() : "", wire::limits::TitleBytes);
+        w.uuid(*cid).uuid(*nid).i64(crev);
+        const bool has_art = !rows[0][4].is_null && !rows[0][5].is_null;
+        if (!has_art) {
+            // state = 0 (unavailable)
+            w.i32(0).i32(0).i64(0).boolean(false).text("", wire::limits::TitleBytes)
+             .text("", wire::limits::CanvasReferenceExcerptBytes).i32(-1);
+        } else {
+            std::int32_t aid = rows[0][1].as_i32();
+            bool is_pinned = !rows[0][3].is_null;
+            std::int64_t arev = is_pinned ? rows[0][3].as_i64() : rows[0][4].as_i64();
+            std::string title = rows[0][5].as_str();
+            std::string body = rows[0][6].as_str();
+            if (is_pinned && arev != rows[0][4].as_i64()) {
+                std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(aid), pg::PgParam::i64(arev)};
+                auto rr = conn.get().query("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", rp);
+                if (rr.empty()) {
+                    // state = 4 (stale-revision)
+                    w.i32(4).i32(0).i64(0).boolean(false).text("", wire::limits::TitleBytes)
+                     .text("", wire::limits::CanvasReferenceExcerptBytes).i32(-1);
+                    auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasReferenceResolution, w.written()));
+                    resp.set_no_store();
+                    return resp;
+                }
+                title = rr[0][0].as_str();
+                body = rr[0][1].as_str();
+            }
+            std::string excerpt;
+            std::int32_t src_off = -1;
+            if (!body.empty()) {
+                std::size_t cap = std::min<std::size_t>(body.size(), 240);
+                while (cap > 0 && cap < body.size() && (static_cast<std::uint8_t>(body[cap]) & 0xC0u) == 0x80u) --cap;
+                excerpt = body.substr(0, cap);
+                for (char& c : excerpt) if (static_cast<unsigned char>(c) < 0x20 && c != '\n' && c != '\r' && c != '\t') c = ' ';
+                src_off = 0;
+            }
+            w.i32(1).i32(aid).i64(arev).boolean(is_pinned)
+             .text(title, wire::limits::TitleBytes)
+             .text(excerpt, wire::limits::CanvasReferenceExcerptBytes)
+             .i32(src_off);
+        }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasReferenceResolution, w.written()));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query, true});
 
+    auto parse_canvas_bundle_json = [](std::span<const std::uint8_t> raw) -> std::optional<json::Value> {
+        if (raw.size() >= 2 && raw[0] == 'P' && raw[1] == 'K') {
+            auto entries = zip::read_zip_archive(raw);
+            if (!entries) return std::nullopt;
+            for (const auto& e : *entries) {
+                if (e.path == "canvas.json") return json::parse(e.data);
+            }
+            return std::nullopt;
+        }
+        return json::parse(raw);
+    };
+
     router.add(Method::Get, wire::routes::CanvasBundleExport, [&runtime](const http::Request& req) {
         auto cid = Uuid::parse(req.route_param("id").value_or(""));
         if (!cid) throw BusinessError(Rejection::NotFound, "Canvas not found.");
+        std::int64_t req_rev = parse_i64(req.query_bounded("revision", 19).value_or("")).value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*cid), pg::PgParam::uuid(admin.uuid)};
@@ -1202,10 +1293,12 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             "SELECT revision, title, viewport_x, viewport_y, viewport_zoom FROM public.authoring_canvas "
             "WHERE id = $1 AND owner_id = $2 AND NOT deleted", p);
         if (crow.empty()) throw BusinessError(Rejection::NotFound, "Canvas not found.");
+        if (req_rev > 0 && crow[0][0].as_i64() != req_rev) throw BusinessError(Rejection::Conflict, "Canvas revision changed.");
         auto [nodes, edges] = load_canvas_graph(conn.get(), *cid);
 
         json::Object manifest;
         manifest.emplace_back("format", "fsusblog-canvas-bundle-v1");
+        manifest.emplace_back("version", std::int64_t{1});
         manifest.emplace_back("canvasId", cid->to_string());
         manifest.emplace_back("sourceRevision", crow[0][0].as_i64());
         manifest.emplace_back("title", crow[0][1].as_str());
@@ -1241,35 +1334,31 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         }
         manifest.emplace_back("edges", std::move(jedges));
         std::string mf_str = json::stringify(json::Value(std::move(manifest)));
-        std::array<zip::ZipEntry, 1> ents = {{{"canvas.json", str_bytes(mf_str), false}}};
-        auto zbytes = zip::build_zip_archive(ents);
-
-        auto resp = http::Response::bytes_owned(std::move(zbytes), "application/zip", 200);
+        auto resp = http::Response::bytes_owned(str_bytes(mf_str), "application/vnd.fsus.canvas+json", 200);
         resp.set_no_store();
-        resp.set_header("Content-Disposition", std::format("attachment; filename=\"canvas-{}.zip\"", cid->to_string()));
+        resp.set_header("Content-Disposition", "attachment; filename=\"canvas.fsuscanvas\"");
+        resp.set_header("X-Content-Type-Options", "nosniff");
         return resp;
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Post, wire::routes::CanvasBundlePlan, [&runtime](const http::Request& req) {
+    router.add(Method::Post, wire::routes::CanvasBundlePlan, [&runtime, parse_canvas_bundle_json](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        auto bundle = wire::Aeds::decode(req.require_aeds_body(wire::limits::MaxPayloadBytes), wire::FrameType::CanvasBundleIntake);
+        auto bundle = wire::Aeds::decode(
+            req.require_aeds_body(wire::limits::CanvasBundleBytes + wire::Aeds::HeaderSize),
+            wire::FrameType::CanvasBundleIntake);
         std::string dig = to_lower_hex(crypto::Sha256::hash(bundle));
-        auto parsed_entries = zip::read_zip_archive(bundle);
-        if (!parsed_entries) throw BusinessError(Rejection::Invalid, "Corrupt canvas bundle archive.");
-        const std::vector<std::uint8_t>* mf_bytes = nullptr;
-        for (const auto& e : *parsed_entries) {
-            if (e.path == "canvas.json") { mf_bytes = &e.data; break; }
-        }
-        if (!mf_bytes) throw BusinessError(Rejection::Invalid, "Canvas bundle missing canvas.json.");
-        auto doc = json::parse(*mf_bytes);
+        auto doc = parse_canvas_bundle_json(bundle);
         if (!doc || !doc->is_object()) throw BusinessError(Rejection::Invalid, "Corrupt canvas bundle manifest.");
-        std::int64_t srev = doc->find("sourceRevision") ? doc->find("sourceRevision")->as_i64(1) : 1;
+        std::int64_t srev = doc->find("sourceRevision") ? std::max<std::int64_t>(1, doc->find("sourceRevision")->as_i64(1)) : 1;
         std::string title = doc->find("title") ? std::string(doc->find("title")->as_str()) : std::string("Imported Canvas");
 
         struct RefSlot { std::int32_t slot; std::int32_t kind; bool pinned; std::string anchor; };
         std::vector<RefSlot> refs;
+        std::int32_t node_count = 0;
+        std::int32_t edge_count = 0;
         if (auto* jn = doc->find("nodes"); jn && jn->is_array()) {
+            node_count = static_cast<std::int32_t>(jn->as_array().size());
             std::int32_t slot = 1;
             for (const auto& item : jn->as_array()) {
                 std::int32_t k = static_cast<std::int32_t>(item.find("kind") ? item.find("kind")->as_i64(0) : 0);
@@ -1280,9 +1369,13 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 }
             }
         }
+        if (auto* je = doc->find("edges"); je && je->is_array()) {
+            edge_count = static_cast<std::int32_t>(je->as_array().size());
+        }
         wire::Writer w;
-        w.text(dig, 64).i64(srev).text(title, wire::limits::TitleBytes);
-        w.i32(static_cast<std::int32_t>(refs.size()));
+        w.text(dig, 64).i64(srev).text(title, wire::limits::TitleBytes)
+         .i32(node_count).i32(edge_count)
+         .i32(static_cast<std::int32_t>(refs.size()));
         for (const auto& rf : refs) {
             w.i32(rf.slot).i32(rf.kind).boolean(rf.pinned).text(rf.anchor, wire::limits::CanvasGraphAnchorBytes);
         }
@@ -1291,8 +1384,10 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         return resp;
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Post, wire::routes::CanvasBundleExecute, [&runtime](const http::Request& req) {
-        wire::Reader r(wire::Aeds::decode(req.require_aeds_body(wire::limits::MaxPayloadBytes), wire::FrameType::CanvasBundleExecute));
+    router.add(Method::Post, wire::routes::CanvasBundleExecute, [&runtime, parse_canvas_bundle_json](const http::Request& req) {
+        wire::Reader r(wire::Aeds::decode(
+            req.require_aeds_body(wire::limits::CanvasBundleExecuteFrameBytes),
+            wire::FrameType::CanvasBundleExecute));
         Uuid canvas_id = r.uuid();
         Uuid command_id = r.uuid();
         std::string expected_dig = r.text(64);
@@ -1304,18 +1399,13 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::int64_t pin = r.i64();
             mappings[slot] = {aid, pin};
         }
-        auto bundle = r.bytes(wire::limits::MaxPayloadBytes);
+        auto bundle = r.bytes(wire::limits::CanvasBundleBytes);
         r.finish();
 
         if (to_lower_hex(crypto::Sha256::hash(bundle)) != expected_dig) {
             throw BusinessError(Rejection::Invalid, "Canvas bundle digest mismatch.");
         }
-        auto entries = zip::read_zip_archive(bundle);
-        if (!entries) throw BusinessError(Rejection::Invalid, "Corrupt canvas bundle archive.");
-        const std::vector<std::uint8_t>* mf_bytes = nullptr;
-        for (const auto& e : *entries) if (e.path == "canvas.json") { mf_bytes = &e.data; break; }
-        if (!mf_bytes) throw BusinessError(Rejection::Invalid, "Canvas bundle missing manifest.");
-        auto doc = json::parse(*mf_bytes);
+        auto doc = parse_canvas_bundle_json(bundle);
         if (!doc || !doc->is_object()) throw BusinessError(Rejection::Invalid, "Invalid bundle JSON.");
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
@@ -1345,8 +1435,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     n.kind = static_cast<std::int32_t>(item.find("kind") ? item.find("kind")->as_i64(3) : 3);
                     n.x = static_cast<std::int32_t>(item.find("x") ? item.find("x")->as_i64(0) : 0);
                     n.y = static_cast<std::int32_t>(item.find("y") ? item.find("y")->as_i64(0) : 0);
-                    n.width = static_cast<std::int32_t>(item.find("width") ? item.find("width")->as_i64(240) : 240);
-                    n.height = static_cast<std::int32_t>(item.find("height") ? item.find("height")->as_i64(140) : 140);
+                    n.width = std::clamp(static_cast<std::int32_t>(item.find("width") ? item.find("width")->as_i64(3200) : 3200), 2400, 409600);
+                    n.height = std::clamp(static_cast<std::int32_t>(item.find("height") ? item.find("height")->as_i64(2400) : 2400), 2400, 409600);
                     if (n.kind <= 2) {
                         if (auto mit = mappings.find(slot); mit != mappings.end()) {
                             n.article_id = mit->second.first;
@@ -1398,136 +1488,377 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
     }, {RatePolicy::Command, true});
 
     // =========================================================================
-    // 3. Structured Properties & Queries (9 routes)
+    // 3. Structured Properties & Queries (10 routes, exact V2 binary codecs)
     // =========================================================================
-    router.add(Method::Post, wire::routes::PropertyDefinitionCommand, [&runtime](const http::Request& req) {
+    static constexpr std::array<std::string_view, 8> kPropKinds = {
+        "text", "number", "boolean", "date", "single-select", "multi-select", "article-reference", "url"
+    };
+    auto kind_to_tag = [](std::string_view k) noexcept -> std::int32_t {
+        for (std::int32_t i = 0; i < 8; ++i) if (kPropKinds[static_cast<std::size_t>(i)] == k) return i;
+        return 0;
+    };
+    struct ParsedPropShape {
+        std::string label;
+        std::int32_t kind_tag = 0;
+        bool deprecated = false;
+        bool filterable = false;
+        bool search_eligible = false;
+        bool sortable = false;
+        std::vector<std::pair<Uuid, std::string>> options;
+    };
+    auto parse_prop_shape = [kind_to_tag](std::string_view shape_json, std::string_view fallback_key) -> ParsedPropShape {
+        ParsedPropShape out;
+        out.label = std::string(fallback_key);
+        auto j = json::parse(shape_json);
+        if (!j || !j->is_object()) return out;
+        if (auto* v = j->find("label"); v && !v->as_str().empty()) out.label = std::string(v->as_str());
+        if (auto* v = j->find("type")) out.kind_tag = kind_to_tag(v->as_str());
+        else if (auto* v2 = j->find("kind")) out.kind_tag = kind_to_tag(v2->as_str());
+        if (auto* v = j->find("deprecated")) out.deprecated = v->as_bool();
+        if (auto* v = j->find("filterable")) out.filterable = v->as_bool();
+        if (auto* v = j->find("searchEligible")) out.search_eligible = v->as_bool();
+        if (auto* v = j->find("sortable")) out.sortable = v->as_bool();
+        if (auto* opts = j->find("options"); opts && opts->is_array()) {
+            for (const auto& o : opts->as_array()) {
+                auto oid = Uuid::parse(o.find("id") ? o.find("id")->as_str() : "");
+                std::string olbl = o.find("label") ? std::string(o.find("label")->as_str()) : "";
+                if (oid && !oid->is_empty() && !olbl.empty()) out.options.emplace_back(*oid, std::move(olbl));
+            }
+        }
+        return out;
+    };
+    struct DecodedPropVal {
+        std::int32_t tag = -2; // -2=missing, -1=null, 0..7=typed
+        std::string str_val;
+        bool bool_val = false;
+        Uuid uuid_val{};
+        std::vector<Uuid> uuid_list;
+        std::vector<std::int32_t> int_list;
+    };
+    auto read_tagged_prop_val = [](wire::Reader& r) -> DecodedPropVal {
+        DecodedPropVal v;
+        v.tag = r.i32();
+        if (v.tag == -2 || v.tag == -1) return v;
+        if (v.tag == 0) v.str_val = r.text(wire::limits::PropertyValueBytes);
+        else if (v.tag == 1) v.str_val = r.text(wire::limits::PropertyDecimalBytes);
+        else if (v.tag == 2) v.bool_val = r.boolean();
+        else if (v.tag == 3) v.str_val = r.text(wire::limits::PropertyDateBytes);
+        else if (v.tag == 4) v.uuid_val = r.uuid();
+        else if (v.tag == 5) {
+            std::int32_t c = r.i32();
+            if (c < 0 || c > static_cast<std::int32_t>(wire::limits::PropertyOptionCount)) throw ProtocolError("Invalid multi-select count.");
+            for (std::int32_t i = 0; i < c; ++i) v.uuid_list.push_back(r.uuid());
+        } else if (v.tag == 6) {
+            std::int32_t c = r.i32();
+            if (c < 0 || c > static_cast<std::int32_t>(wire::limits::PropertyOptionCount)) throw ProtocolError("Invalid article-reference count.");
+            for (std::int32_t i = 0; i < c; ++i) v.int_list.push_back(r.i32());
+        } else if (v.tag == 7) v.str_val = r.text(wire::limits::PropertyUrlBytes);
+        else throw ProtocolError("Invalid property value tag.");
+        return v;
+    };
+    auto prop_val_to_json = [](const DecodedPropVal& v) -> std::string {
+        if (v.tag == -1) return "{\"kind\":\"null\"}";
+        json::Object o;
+        o.emplace_back("kind", std::string(kPropKinds[static_cast<std::size_t>(std::clamp(v.tag, 0, 7))]));
+        if (v.tag == 0 || v.tag == 1 || v.tag == 3 || v.tag == 7) o.emplace_back("value", v.str_val);
+        else if (v.tag == 2) o.emplace_back("value", v.bool_val);
+        else if (v.tag == 4) o.emplace_back("value", v.uuid_val.to_string());
+        else if (v.tag == 5) {
+            json::Array a;
+            for (const auto& u : v.uuid_list) a.emplace_back(u.to_string());
+            o.emplace_back("value", std::move(a));
+        } else if (v.tag == 6) {
+            json::Array a;
+            for (std::int32_t id : v.int_list) a.emplace_back(static_cast<std::int64_t>(id));
+            o.emplace_back("value", std::move(a));
+        }
+        return json::stringify(json::Value(std::move(o)));
+    };
+    auto write_tagged_prop_val_from_json = [](wire::Writer& w, std::int32_t expected_kind, std::string_view data_json) {
+        if (data_json.empty()) { w.i32(-2); return; }
+        auto j = json::parse(data_json);
+        if (!j) { w.i32(-2); return; }
+        if (j->is_null()) { w.i32(-1); return; }
+        if (j->is_string() && expected_kind == 0) {
+            w.i32(0).text(j->as_str(), wire::limits::PropertyValueBytes);
+            return;
+        }
+        if (!j->is_object()) { w.i32(-2); return; }
+        std::string_view k = j->find("kind") ? j->find("kind")->as_str() : "";
+        if (k == "missing") { w.i32(-2); return; }
+        if (k == "null") { w.i32(-1); return; }
+        auto* val = j->find("value");
+        if (!val) { w.i32(-2); return; }
+        if (expected_kind == 0 && val->is_string()) { w.i32(0).text(val->as_str(), wire::limits::PropertyValueBytes); return; }
+        if (expected_kind == 1 && val->is_string()) { w.i32(1).text(val->as_str(), wire::limits::PropertyDecimalBytes); return; }
+        if (expected_kind == 2 && val->is_bool()) { w.i32(2).boolean(val->as_bool()); return; }
+        if (expected_kind == 3 && val->is_string()) { w.i32(3).text(val->as_str(), wire::limits::PropertyDateBytes); return; }
+        if (expected_kind == 4 && val->is_string()) {
+            if (auto u = Uuid::parse(val->as_str()); u && !u->is_empty()) { w.i32(4).uuid(*u); return; }
+        }
+        if (expected_kind == 5 && val->is_array()) {
+            std::vector<Uuid> ids;
+            for (const auto& el : val->as_array()) {
+                if (auto u = Uuid::parse(el.as_str()); u && !u->is_empty()) ids.push_back(*u);
+            }
+            w.i32(5).i32(static_cast<std::int32_t>(ids.size()));
+            for (const auto& u : ids) w.uuid(u);
+            return;
+        }
+        if (expected_kind == 6 && val->is_array()) {
+            std::vector<std::int32_t> ids;
+            for (const auto& el : val->as_array()) {
+                std::int32_t aid = static_cast<std::int32_t>(el.as_i64(0));
+                if (aid > 0) ids.push_back(aid);
+            }
+            w.i32(6).i32(static_cast<std::int32_t>(ids.size()));
+            for (std::int32_t aid : ids) w.i32(aid);
+            return;
+        }
+        if (expected_kind == 7 && val->is_string()) { w.i32(7).text(val->as_str(), wire::limits::PropertyUrlBytes); return; }
+        w.i32(-2);
+    };
+
+    auto apply_property_schema_op = [&runtime](
+        pg::PgConnection& db, Uuid owner_id, std::int32_t op, Uuid def_id, Uuid req_id,
+        std::int64_t expected_srev, std::int64_t expected_drev, std::string_view mkey,
+        std::string_view label, std::int32_t kind_tag,
+        const std::vector<std::pair<Uuid, std::string>>& opts) -> wire::PropertyCommandReceipt {
+        (void)runtime;
+        ensure_property_schema(db, owner_id);
+        std::array<pg::PgParam, 2> rcp = {pg::PgParam::uuid(owner_id), pg::PgParam::uuid(req_id)};
+        auto ex = db.scalar("SELECT receipt::text FROM public.property_schema_command WHERE owner_id = $1 AND request_id = $2", rcp);
+        if (ex) {
+            if (auto j = json::parse(ex->as_str()); j && j->is_object()) {
+                return wire::PropertyCommandReceipt{
+                    Uuid::parse(j->find("definitionId")->as_str()).value_or(def_id),
+                    j->find("schemaRevision")->as_i64(),
+                    j->find("revision")->as_i64(),
+                };
+            }
+        }
+        std::array<pg::PgParam, 1> op_p = {pg::PgParam::uuid(owner_id)};
+        auto srev = db.scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1 FOR UPDATE", op_p)->as_i64();
+        if (srev != expected_srev) throw BusinessError(Rejection::Conflict, "Property schema revision changed.");
+
+        Uuid id = def_id.is_empty() ? make_uuid_v4() : def_id;
+        std::int64_t next_srev = bump_property_schema(db, owner_id);
+        std::int64_t def_rev = 1;
+
+        if (op == 1) { // Create
+            json::Object shape;
+            shape.emplace_back("label", std::string(label));
+            shape.emplace_back("type", std::string(kPropKinds[static_cast<std::size_t>(std::clamp(kind_tag, 0, 7))]));
+            shape.emplace_back("filterable", false);
+            shape.emplace_back("searchEligible", false);
+            shape.emplace_back("sortable", false);
+            shape.emplace_back("deprecated", false);
+            if (!opts.empty()) {
+                json::Array oa;
+                for (const auto& [oid, olbl] : opts) {
+                    json::Object oo;
+                    oo.emplace_back("id", oid.to_string());
+                    oo.emplace_back("label", olbl);
+                    oa.emplace_back(std::move(oo));
+                }
+                shape.emplace_back("options", std::move(oa));
+            }
+            std::string shape_str = json::stringify(json::Value(std::move(shape)));
+            std::string dig = to_lower_hex(crypto::Sha256::hash(shape_str));
+            std::array<pg::PgParam, 5> ip = {
+                pg::PgParam::uuid(owner_id), pg::PgParam::uuid(id),
+                pg::PgParam::text(mkey), pg::PgParam::text(dig), pg::PgParam::text(shape_str),
+            };
+            db.execute(
+                "INSERT INTO public.property_definition (owner_id, id, machine_key, revision, digest, shape) "
+                "VALUES ($1, $2, $3, 1, $4, $5::jsonb)", ip);
+        } else if (op == 2 || op == 3 || op == 4) { // 2=Rename, 3=Deprecate, 4=Restore
+            json::Object patch;
+            if (op == 2) patch.emplace_back("label", std::string(label));
+            else if (op == 3) {
+                patch.emplace_back("deprecated", true);
+                patch.emplace_back("filterable", false);
+                patch.emplace_back("searchEligible", false);
+                patch.emplace_back("sortable", false);
+            } else if (op == 4) {
+                patch.emplace_back("deprecated", false);
+            }
+            std::string patch_str = json::stringify(json::Value(std::move(patch)));
+            std::string dig = to_lower_hex(crypto::Sha256::hash(std::format("{}:{}:{}", id.to_string(), expected_drev + 1, patch_str)));
+            std::array<pg::PgParam, 5> up = {
+                pg::PgParam::uuid(owner_id), pg::PgParam::uuid(id),
+                pg::PgParam::i64(expected_drev), pg::PgParam::text(dig), pg::PgParam::text(patch_str),
+            };
+            auto dr = db.scalar(
+                "UPDATE public.property_definition SET revision = revision + 1, digest = $4, shape = shape || $5::jsonb "
+                "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision", up);
+            if (!dr) throw BusinessError(Rejection::Conflict, "Property definition not found or revision changed.");
+            def_rev = dr->as_i64();
+        } else {
+            throw BusinessError(Rejection::Invalid, "Invalid property definition operation.");
+        }
+
+        json::Object rec;
+        rec.emplace_back("definitionId", id.to_string());
+        rec.emplace_back("schemaRevision", next_srev);
+        rec.emplace_back("revision", def_rev);
+        std::array<pg::PgParam, 3> sp = {
+            pg::PgParam::uuid(owner_id), pg::PgParam::uuid(req_id),
+            pg::PgParam::text(json::stringify(json::Value(std::move(rec)))),
+        };
+        db.execute("INSERT INTO public.property_schema_command (owner_id, request_id, receipt) VALUES ($1, $2, $3::jsonb)", sp);
+        return wire::PropertyCommandReceipt{id, next_srev, def_rev};
+    };
+
+    router.add(Method::Post, wire::routes::PropertyDefinitionCommand, [&runtime, apply_property_schema_op](const http::Request& req) {
         auto cmd = wire::Aeds::decode_record<wire::PropertyDefinitionCommand>(req.require_aeds_body(4096), 4096);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::PropertyCommandReceipt out{};
-
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            ensure_property_schema(db, admin.uuid);
-            std::array<pg::PgParam, 2> rcp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.request_id)};
-            auto ex = db.scalar("SELECT receipt::text FROM public.property_schema_command WHERE owner_id = $1 AND request_id = $2", rcp);
-            if (ex) {
-                auto j = json::parse(ex->as_str());
-                if (j) {
-                    out = wire::PropertyCommandReceipt{
-                        Uuid::parse(j->find("definitionId")->as_str()).value_or(cmd.definition_id),
-                        j->find("schemaRevision")->as_i64(),
-                        j->find("revision")->as_i64(),
-                    };
-                    return;
-                }
-            }
-            std::array<pg::PgParam, 1> op = {pg::PgParam::uuid(admin.uuid)};
-            auto srev = db.scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1 FOR UPDATE", op)->as_i64();
-            if (srev != cmd.schema_revision) throw BusinessError(Rejection::Conflict, "Property schema revision changed.");
-
-            Uuid def_id = cmd.definition_id.is_empty() ? make_uuid_v4() : cmd.definition_id;
-            std::int64_t next_srev = bump_property_schema(db, admin.uuid);
-            std::int64_t def_rev = 1;
-            json::Object shape;
-            shape.emplace_back("label", cmd.label);
-            shape.emplace_back("type", "text");
-            shape.emplace_back("filterable", false);
-            shape.emplace_back("searchEligible", false);
-            shape.emplace_back("sortable", false);
-            shape.emplace_back("deprecated", cmd.operation == 2);
-            std::string shape_str = json::stringify(json::Value(std::move(shape)));
-            std::string dig = to_lower_hex(crypto::Sha256::hash(shape_str));
-
-            if (cmd.operation == 0) {
-                std::array<pg::PgParam, 5> ip = {
-                    pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(def_id),
-                    pg::PgParam::text(cmd.machine_key), pg::PgParam::text(dig), pg::PgParam::text(shape_str),
-                };
-                db.execute(
-                    "INSERT INTO public.property_definition (owner_id, id, machine_key, revision, digest, shape) "
-                    "VALUES ($1, $2, $3, 1, $4, $5::jsonb)", ip);
-            } else {
-                std::array<pg::PgParam, 5> up = {
-                    pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(def_id),
-                    pg::PgParam::i64(cmd.definition_revision), pg::PgParam::text(dig), pg::PgParam::text(shape_str),
-                };
-                auto dr = db.scalar(
-                    "UPDATE public.property_definition SET revision = revision + 1, digest = $4, shape = shape || $5::jsonb "
-                    "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision", up);
-                if (!dr) throw BusinessError(Rejection::Conflict, "Property definition not found or revision changed.");
-                def_rev = dr->as_i64();
-            }
-
-            json::Object rec;
-            rec.emplace_back("definitionId", def_id.to_string());
-            rec.emplace_back("schemaRevision", next_srev);
-            rec.emplace_back("revision", def_rev);
-            std::array<pg::PgParam, 3> sp = {
-                pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.request_id),
-                pg::PgParam::text(json::stringify(json::Value(std::move(rec)))),
-            };
-            db.execute("INSERT INTO public.property_schema_command (owner_id, request_id, receipt) VALUES ($1, $2, $3::jsonb)", sp);
-            out = wire::PropertyCommandReceipt{def_id, next_srev, def_rev};
+            out = apply_property_schema_op(db, admin.uuid, cmd.operation, cmd.definition_id, cmd.request_id,
+                cmd.schema_revision, cmd.definition_revision, cmd.machine_key, cmd.label, 0, {});
         });
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Post, wire::routes::PropertySchemaCommand, [&runtime](const http::Request& req) {
-        auto raw = wire::Aeds::decode(req.require_aeds_body(65536), wire::FrameType::PropertySchemaCommand);
+    router.add(Method::Get, wire::routes::PropertySchemaCommand, [&runtime, parse_prop_shape](const http::Request& req) {
+        auto def_id = Uuid::parse(req.query_bounded("definition", 64).value_or(""));
+        if (!def_id || def_id->is_empty()) throw BusinessError(Rejection::Invalid, "Invalid property definition ID.");
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        ensure_property_schema(conn.get(), admin.uuid);
+        std::array<pg::PgParam, 1> op = {pg::PgParam::uuid(admin.uuid)};
+        std::int64_t srev = conn.get().scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", op)->as_i64(0);
+        std::array<pg::PgParam, 2> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(*def_id)};
+        auto rows = conn.get().query(
+            "SELECT machine_key, revision, digest, shape::text FROM public.property_definition WHERE owner_id = $1 AND id = $2", dp);
+        if (rows.empty()) throw BusinessError(Rejection::NotFound, "Property definition not found.");
+        auto sh = parse_prop_shape(rows[0][3].as_str(), rows[0][0].as_str());
+        wire::PropertyDefinitionProjection proj{
+            *def_id, srev, rows[0][1].as_i64(), sh.deprecated,
+            sh.search_eligible, true, sh.sortable, rows[0][2].as_str()
+        };
+        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(proj));
+        resp.set_no_store();
+        return resp;
+    }, {RatePolicy::Query, true});
+
+    router.add(Method::Post, wire::routes::PropertySchemaCommand, [&runtime, apply_property_schema_op](const http::Request& req) {
+        auto raw_body = req.require_aeds_body(65536);
+        wire::FrameType ftype{};
+        auto raw = wire::Aeds::decode_any(raw_body, ftype);
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+
+        if (ftype == wire::FrameType::PropertyDefinitionProjectionCommand) {
+            auto cmd = wire::Aeds::decode_record<wire::PropertyDefinitionProjectionCommand>(raw_body, 2048);
+            wire::PropertyDefinitionProjection out{};
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                std::int64_t next_srev = bump_property_schema(db, admin.uuid);
+                json::Object patch;
+                patch.emplace_back("searchEligible", cmd.search_eligible);
+                patch.emplace_back("sortable", cmd.sortable);
+                std::string pstr = json::stringify(json::Value(std::move(patch)));
+                std::array<pg::PgParam, 4> up = {
+                    pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.definition_id),
+                    pg::PgParam::i64(cmd.definition_revision), pg::PgParam::text(pstr),
+                };
+                auto rows = db.query(
+                    "UPDATE public.property_definition SET revision = revision + 1, shape = shape || $4::jsonb "
+                    "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision, digest", up);
+                if (rows.empty()) throw BusinessError(Rejection::Conflict, "Property definition changed.");
+                out = wire::PropertyDefinitionProjection{
+                    cmd.definition_id, next_srev, rows[0][0].as_i64(), false,
+                    cmd.search_eligible, true, cmd.sortable, rows[0][1].as_str()
+                };
+            });
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
+            resp.set_no_store();
+            return resp;
+        }
+
+        if (ftype != wire::FrameType::PropertySchemaCommand) throw ProtocolError("Unexpected frame on PropertySchemaCommand.");
         wire::Reader r(raw);
         std::int32_t op = r.i32();
         Uuid def_id = r.uuid();
         Uuid req_id = r.uuid();
         std::int64_t expected_srev = r.i64();
         std::int64_t expected_drev = r.i64();
-        std::string mkey = r.text(128);
-        std::string shape_json = r.text(16384);
+        std::string mkey = r.text(wire::limits::PropertyKeyBytes);
+        std::string label = r.text(wire::limits::PropertyLabelBytes);
+        std::int32_t kind_tag = r.i32();
+        std::int32_t opt_cnt = r.i32();
+        if (opt_cnt < 0 || opt_cnt > static_cast<std::int32_t>(wire::limits::PropertyOptionCount)) {
+            throw ProtocolError("Invalid property options count.");
+        }
+        std::vector<std::pair<Uuid, std::string>> opts;
+        for (std::int32_t i = 0; i < opt_cnt; ++i) {
+            Uuid oid = r.uuid();
+            std::string olbl = r.text(wire::limits::PropertyLabelBytes);
+            opts.emplace_back(oid, std::move(olbl));
+        }
         r.finish();
 
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto admin = runtime.require_admin(conn.get(), req, false);
         wire::PropertyCommandReceipt out{};
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            ensure_property_schema(db, admin.uuid);
-            std::array<pg::PgParam, 1> p1 = {pg::PgParam::uuid(admin.uuid)};
-            auto srev = db.scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1 FOR UPDATE", p1)->as_i64();
-            if (srev != expected_srev) throw BusinessError(Rejection::Conflict, "Property schema revision changed.");
-            Uuid id = def_id.is_empty() ? make_uuid_v4() : def_id;
-            std::int64_t next_srev = bump_property_schema(db, admin.uuid);
-            std::string valid_json = json::parse(shape_json) ? shape_json : "{}";
-            std::string dig = to_lower_hex(crypto::Sha256::hash(valid_json));
-            std::int64_t drev = 1;
-            if (op == 0) {
-                std::array<pg::PgParam, 5> ip = {
-                    pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(id),
-                    pg::PgParam::text(mkey), pg::PgParam::text(dig), pg::PgParam::text(valid_json),
-                };
-                db.execute("INSERT INTO public.property_definition (owner_id, id, machine_key, revision, digest, shape) VALUES ($1, $2, $3, 1, $4, $5::jsonb)", ip);
-            } else {
-                std::array<pg::PgParam, 5> up = {
-                    pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(id), pg::PgParam::i64(expected_drev),
-                    pg::PgParam::text(dig), pg::PgParam::text(valid_json),
-                };
-                auto dr = db.scalar("UPDATE public.property_definition SET revision = revision + 1, digest = $4, shape = $5::jsonb WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision", up);
-                if (!dr) throw BusinessError(Rejection::Conflict, "Property definition revision changed.");
-                drev = dr->as_i64();
-            }
-            (void)req_id;
-            out = wire::PropertyCommandReceipt{id, next_srev, drev};
+            out = apply_property_schema_op(db, admin.uuid, op, def_id, req_id, expected_srev, expected_drev, mkey, label, kind_tag, opts);
         });
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
 
-    auto handle_property_workspace = [&runtime](const http::Request& req, bool editor_mode) {
-        auto cmd = wire::Aeds::decode_record<wire::PropertyWorkspaceRequest>(req.require_aeds_body(1024), 1024);
+    auto handle_property_workspace = [&runtime, parse_prop_shape, write_tagged_prop_val_from_json](const http::Request& req, bool editor_mode) {
+        auto raw_body = req.require_aeds_body(1024);
+        wire::FrameType ftype{};
+        auto raw = wire::Aeds::decode_any(raw_body, ftype);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         ensure_property_schema(conn.get(), admin.uuid);
 
+        if (editor_mode && ftype == wire::FrameType::PropertyTextHitRequest) {
+            wire::Reader r(raw);
+            std::int32_t art_id = r.i32();
+            std::int64_t art_rev = r.i64();
+            std::int64_t srev = r.i64();
+            std::int64_t vrev = r.i64();
+            Uuid def_id = r.uuid();
+            std::int64_t drev = r.i64();
+            (void)r.fixed_bytes(wire::limits::AuthorTextSearchSourceDigestBytes);
+            r.finish();
+            (void)vrev;
+            (void)drev;
+
+            std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(art_id), pg::PgParam::uuid(admin.uuid)};
+            auto vrev_c = conn.get().scalar("SELECT revision FROM public.property_article WHERE article_id = $1 AND owner_id = $2", ap);
+            std::int64_t cur_vrev = vrev_c ? vrev_c->as_i64() : 1;
+            std::array<pg::PgParam, 3> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(art_id), pg::PgParam::uuid(def_id)};
+            auto rows = conn.get().query(
+                "SELECT pd.id, pd.revision, pd.machine_key, pd.shape::text, COALESCE(pv.data::text, '') "
+                "FROM public.property_definition pd "
+                "LEFT JOIN public.property_value pv ON pv.owner_id = pd.owner_id AND pv.definition_id = pd.id AND pv.article_id = $2 "
+                "WHERE pd.owner_id = $1 AND pd.id = $3", dp);
+            if (rows.empty()) throw BusinessError(Rejection::NotFound, "Property text hit not found.");
+            const auto& row = rows[0];
+            auto sh = parse_prop_shape(row[3].as_str(), row[2].as_str());
+            wire::Writer w;
+            w.i32(art_id).i64(art_rev).i64(srev).i64(cur_vrev).text("", wire::limits::PropertyKeyBytes).i32(1);
+            w.uuid(row[0].as_uuid()).i64(row[1].as_i64())
+             .text(row[2].as_str(), wire::limits::PropertyKeyBytes)
+             .text(sh.label, wire::limits::PropertyLabelBytes)
+             .boolean(sh.deprecated).i32(sh.kind_tag)
+             .i32(static_cast<std::int32_t>(sh.options.size()));
+            for (const auto& [oid, olbl] : sh.options) w.uuid(oid).text(olbl, wire::limits::PropertyLabelBytes);
+            write_tagged_prop_val_from_json(w, sh.kind_tag, row[4].as_str());
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PropertyEditor, w.written()));
+            resp.set_no_store();
+            return resp;
+        }
+
+        auto cmd = wire::Aeds::decode_record<wire::PropertyWorkspaceRequest>(raw_body, 1024);
         std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(admin.uuid)};
         auto art = conn.get().query("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", ap);
         if (art.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
@@ -1538,18 +1869,42 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         std::array<pg::PgParam, 3> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(cmd.article_id), pg::PgParam::text(cmd.after_key)};
         auto rows = conn.get().query(
-            "SELECT pd.id, pd.machine_key, pd.revision, pd.digest, pd.shape::text, COALESCE(pv.data::text, '') "
+            "SELECT pd.id, pd.machine_key, pd.revision, pd.shape::text, COALESCE(pv.data::text, '') "
             "FROM public.property_definition pd "
             "LEFT JOIN public.property_value pv ON pv.owner_id = pd.owner_id AND pv.definition_id = pd.id AND pv.article_id = $2 "
             "WHERE pd.owner_id = $1 AND ($3 = '' OR pd.machine_key > $3) "
-            "ORDER BY pd.machine_key ASC LIMIT 50", dp);
+            "ORDER BY pd.machine_key ASC LIMIT 26", dp);
+
+        const bool has_more = rows.row_count() > wire::limits::PropertyPageSize;
+        const std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.row_count());
+        const std::string next_key = (has_more && cnt > 0) ? rows[cnt - 1][1].as_str() : "";
 
         wire::Writer w;
-        w.i32(cmd.article_id).i64(art[0][0].as_i64()).i64(srev).i64(vrev);
-        w.i32(static_cast<std::int32_t>(rows.row_count()));
-        for (const auto& r : rows.rows) {
-            w.uuid(r[0].as_uuid()).text(r[1].as_str(), 128).i64(r[2].as_i64())
-             .text(r[3].as_str(), 64).text(r[4].as_str(), 8192).text(r[5].as_str(), 16384);
+        w.i32(cmd.article_id).i64(art[0][0].as_i64()).i64(srev).i64(vrev)
+         .text(next_key, wire::limits::PropertyKeyBytes)
+         .i32(static_cast<std::int32_t>(cnt));
+        for (std::size_t i = 0; i < cnt; ++i) {
+            const auto& r = rows[i];
+            auto sh = parse_prop_shape(r[3].as_str(), r[1].as_str());
+            w.uuid(r[0].as_uuid()).i64(r[2].as_i64())
+             .text(r[1].as_str(), wire::limits::PropertyKeyBytes)
+             .text(sh.label, wire::limits::PropertyLabelBytes)
+             .boolean(sh.deprecated);
+            if (editor_mode) {
+                w.i32(sh.kind_tag).i32(static_cast<std::int32_t>(sh.options.size()));
+                for (const auto& [oid, olbl] : sh.options) w.uuid(oid).text(olbl, wire::limits::PropertyLabelBytes);
+                write_tagged_prop_val_from_json(w, sh.kind_tag, r[4].as_str());
+            } else {
+                std::optional<std::string> txt;
+                if (!r[4].as_str().empty()) {
+                    if (auto j = json::parse(r[4].as_str())) {
+                        if (j->is_string()) txt = std::string(j->as_str());
+                        else if (j->is_object() && j->find("value") && j->find("value")->is_string()) txt = std::string(j->find("value")->as_str());
+                    }
+                }
+                w.boolean(txt.has_value());
+                if (txt) w.text(*txt, wire::limits::PropertyValueBytes);
+            }
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(
             editor_mode ? wire::FrameType::PropertyEditor : wire::FrameType::PropertyWorkspace, w.written()));
@@ -1594,7 +1949,10 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 std::array<pg::PgParam, 2> dp = {pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(cmd.definition_id)};
                 db.execute("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2", dp);
             } else {
-                std::string jval = json::stringify(json::Value(cmd.value));
+                json::Object o;
+                o.emplace_back("kind", "text");
+                o.emplace_back("value", cmd.value);
+                std::string jval = json::stringify(json::Value(std::move(o)));
                 std::array<pg::PgParam, 4> vp = {
                     pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(admin.uuid),
                     pg::PgParam::uuid(cmd.definition_id), pg::PgParam::text(jval),
@@ -1620,37 +1978,79 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         return resp;
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Post, wire::routes::PropertyValueCommand, [&runtime](const http::Request& req) {
+    router.add(Method::Post, wire::routes::PropertyValueCommand, [&runtime, read_tagged_prop_val, prop_val_to_json](const http::Request& req) {
         auto body = req.require_aeds_body(131072);
-        auto pay = wire::Aeds::decode(body, wire::FrameType::PropertyValueCommand);
+        wire::FrameType ftype{};
+        auto pay = wire::Aeds::decode_any(body, ftype);
         wire::Reader r(pay);
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+
+        if (ftype == wire::FrameType::PropertyValueCommand) {
+            std::int32_t article_id = r.i32();
+            std::int64_t expected_art_rev = r.i64();
+            std::int64_t expected_srev = r.i64();
+            std::int64_t expected_vrev = r.i64();
+            Uuid def_id = r.uuid();
+            std::int64_t def_rev = r.i64();
+            Uuid req_id = r.uuid();
+            auto val = read_tagged_prop_val(r);
+            r.finish();
+            (void)expected_art_rev; (void)expected_srev; (void)expected_vrev; (void)def_rev; (void)req_id;
+
+            wire::PropertyCommandReceipt out{};
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                ensure_property_schema(db, admin.uuid);
+                std::array<pg::PgParam, 2> pa_p = {pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid)};
+                auto vrev = db.scalar(
+                    "INSERT INTO public.property_article (article_id, owner_id, revision) VALUES ($1, $2, 1) "
+                    "ON CONFLICT (article_id) DO UPDATE SET revision = public.property_article.revision + 1 RETURNING revision",
+                    pa_p)->as_i64();
+                if (val.tag == -2) {
+                    std::array<pg::PgParam, 2> dp = {pg::PgParam::i32(article_id), pg::PgParam::uuid(def_id)};
+                    db.execute("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2", dp);
+                } else {
+                    std::string jv = prop_val_to_json(val);
+                    std::array<pg::PgParam, 5> vp = {
+                        pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(def_id),
+                        pg::PgParam::text(jv), pg::PgParam::i32_array(val.int_list),
+                    };
+                    db.execute(
+                        "INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
+                        "VALUES ($1, $2, $3, $4::jsonb, $5) "
+                        "ON CONFLICT (article_id, definition_id) DO UPDATE SET data = EXCLUDED.data, references_ids = EXCLUDED.references_ids",
+                        vp);
+                }
+                std::array<pg::PgParam, 1> op = {pg::PgParam::uuid(admin.uuid)};
+                std::int64_t sr = db.scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", op)->as_i64();
+                out = wire::PropertyCommandReceipt{def_id, sr, vrev};
+            });
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
+            resp.set_no_store();
+            return resp;
+        }
+
+        if (ftype != wire::FrameType::PropertyValueBatchCommand) throw ProtocolError("Unexpected property value frame.");
         std::int32_t article_id = r.i32();
         std::int64_t expected_art_rev = r.i64();
         std::int64_t expected_srev = r.i64();
         std::int64_t expected_vrev = r.i64();
         Uuid req_id = r.uuid();
         std::int32_t item_count = r.i32();
-        struct ValItem { Uuid def_id; bool remove; std::string json_data; std::vector<std::int32_t> refs; };
-        std::vector<ValItem> items;
-        for (std::int32_t i = 0; i < item_count && i < 64; ++i) {
-            ValItem it;
-            it.def_id = r.uuid();
+        if (item_count < 1 || item_count > static_cast<std::int32_t>(wire::limits::PropertyBatchMaxChanges)) {
+            throw ProtocolError("Invalid property batch size.");
+        }
+        struct BatchItem { Uuid def_id; DecodedPropVal val; };
+        std::vector<BatchItem> items;
+        for (std::int32_t i = 0; i < item_count; ++i) {
+            Uuid did = r.uuid();
             (void)r.i64(); // def_rev
-            it.remove = r.boolean();
-            it.json_data = r.text(16384);
-            std::int32_t rcnt = r.i32();
-            for (std::int32_t j = 0; j < rcnt && j < 32; ++j) it.refs.push_back(r.i32());
-            items.push_back(std::move(it));
+            items.push_back(BatchItem{did, read_tagged_prop_val(r)});
         }
         r.finish();
-        (void)expected_art_rev;
-        (void)expected_srev;
-        (void)expected_vrev;
+        (void)expected_art_rev; (void)expected_srev; (void)expected_vrev;
 
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto admin = runtime.require_admin(conn.get(), req, false);
         wire::PropertyValueBatchReceipt out{};
-
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             ensure_property_schema(db, admin.uuid);
             std::array<pg::PgParam, 2> pa_p = {pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid)};
@@ -1659,14 +2059,14 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 "ON CONFLICT (article_id) DO UPDATE SET revision = public.property_article.revision + 1 RETURNING revision",
                 pa_p)->as_i64();
             for (const auto& it : items) {
-                if (it.remove) {
+                if (it.val.tag == -2) {
                     std::array<pg::PgParam, 2> dp = {pg::PgParam::i32(article_id), pg::PgParam::uuid(it.def_id)};
                     db.execute("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2", dp);
                 } else {
-                    std::string jv = json::parse(it.json_data) ? it.json_data : json::stringify(json::Value(it.json_data));
+                    std::string jv = prop_val_to_json(it.val);
                     std::array<pg::PgParam, 5> vp = {
                         pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(it.def_id),
-                        pg::PgParam::text(jv), pg::PgParam::i32_array(it.refs),
+                        pg::PgParam::text(jv), pg::PgParam::i32_array(it.val.int_list),
                     };
                     db.execute(
                         "INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
@@ -1684,22 +2084,43 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         return resp;
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Get, wire::routes::PropertyFilterCatalog, [&runtime](const http::Request& req) {
+    router.add(Method::Get, wire::routes::PropertyFilterCatalog, [&runtime, parse_prop_shape](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         ensure_property_schema(conn.get(), admin.uuid);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
-        std::int64_t srev = conn.get().scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", p)->as_i64();
-        auto rows = conn.get().query(
-            "SELECT id, machine_key, revision, digest, shape::text FROM public.property_definition "
-            "WHERE owner_id = $1 ORDER BY machine_key ASC LIMIT 200", p);
-        wire::Writer w;
-        w.i64(srev).i32(static_cast<std::int32_t>(rows.row_count()));
-        for (const auto& r : rows.rows) {
-            w.uuid(r[0].as_uuid()).text(r[1].as_str(), 128).i64(r[2].as_i64())
-             .text(r[3].as_str(), 64).text(r[4].as_str(), 8192);
+        const bool projection = req.query_bounded("projection", 8).value_or("") == "1";
+        std::string after_key = std::string(req.query_bounded("after", wire::limits::PropertyKeyBytes).value_or(""));
+        std::array<pg::PgParam, 1> p1 = {pg::PgParam::uuid(admin.uuid)};
+        std::int64_t srev = conn.get().scalar("SELECT revision FROM public.property_schema WHERE owner_id = $1", p1)->as_i64();
+        if (auto sq = req.query_bounded("schema", 19); sq && !sq->empty()) {
+            auto sv = parse_i64(*sq);
+            if (!sv || *sv != srev) throw BusinessError(Rejection::Conflict, "Property schema revision changed.");
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PropertyFilterCatalog, w.written()));
+        std::array<pg::PgParam, 2> p2 = {pg::PgParam::uuid(admin.uuid), pg::PgParam::text(after_key)};
+        auto rows = conn.get().query(
+            "SELECT id, machine_key, revision, shape::text FROM public.property_definition "
+            "WHERE owner_id = $1 AND ($2 = '' OR machine_key > $2) ORDER BY machine_key ASC LIMIT 26", p2);
+        const bool has_more = rows.row_count() > wire::limits::PropertyPageSize;
+        const std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.row_count());
+        const std::string next_key = (has_more && cnt > 0) ? rows[cnt - 1][1].as_str() : "";
+        wire::Writer w;
+        w.i64(srev).text(next_key, wire::limits::PropertyKeyBytes).i32(static_cast<std::int32_t>(cnt));
+        for (std::size_t i = 0; i < cnt; ++i) {
+            const auto& r = rows[i];
+            auto sh = parse_prop_shape(r[3].as_str(), r[1].as_str());
+            w.uuid(r[0].as_uuid()).i64(r[2].as_i64())
+             .text(r[1].as_str(), wire::limits::PropertyKeyBytes)
+             .text(sh.label, wire::limits::PropertyLabelBytes)
+             .i32(sh.kind_tag).boolean(sh.filterable && !sh.deprecated).boolean(sh.deprecated)
+             .i32(static_cast<std::int32_t>(sh.options.size()));
+            for (const auto& [oid, olbl] : sh.options) w.uuid(oid).text(olbl, wire::limits::PropertyLabelBytes);
+            if (projection) {
+                w.boolean(sh.search_eligible && !sh.deprecated && sh.kind_tag == 0)
+                 .boolean(sh.sortable && !sh.deprecated && sh.kind_tag != 6 && sh.kind_tag != 7);
+            }
+        }
+        auto resp = http::Response::aeds_owned(wire::Aeds::encode(
+            projection ? wire::FrameType::PropertyProjectionCatalog : wire::FrameType::PropertyFilterCatalog, w.written()));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query, true});
@@ -1771,8 +2192,30 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         return resp;
     }, {RatePolicy::Command, true});
 
-    auto execute_property_query_sql = [](pg::PgConnection& db, Uuid owner_id, std::string_view keyword, std::string_view cursor) {
-        std::int32_t after_id = parse_i32(cursor).value_or(0);
+    auto encode_prop_cursor48 = [&runtime](std::int32_t last_id) {
+        std::array<std::uint8_t, 36> raw{};
+        write_i32_le(raw.data(), last_id);
+        auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(raw.data(), 4));
+        std::memcpy(raw.data() + 4, mac.data(), 32);
+        return base64url_encode(raw); // 36B -> exact 48 chars
+    };
+    auto decode_prop_cursor48 = [&runtime](std::string_view cur) -> std::int32_t {
+        if (cur.empty()) return 0;
+        if (cur.size() == wire::limits::PropertyQueryCursorChars) {
+            auto raw = base64url_decode(cur);
+            if (!raw || raw->size() != 36) throw BusinessError(Rejection::Invalid, "Invalid property query cursor.");
+            auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(raw->data(), 4));
+            if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 4, 32), mac)) {
+                throw BusinessError(Rejection::Invalid, "Invalid property query cursor.");
+            }
+            return read_i32_le(raw->data());
+        }
+        return parse_i32(cur).value_or(0);
+    };
+
+    auto execute_property_query_sql = [encode_prop_cursor48, decode_prop_cursor48](
+        pg::PgConnection& db, Uuid owner_id, std::string_view keyword, std::string_view cursor) {
+        std::int32_t after_id = decode_prop_cursor48(cursor);
         std::string pat = keyword.empty() ? "" : ("%" + escape_like(keyword) + "%");
         std::array<pg::PgParam, 4> p = {
             pg::PgParam::uuid(owner_id), pg::PgParam::text(keyword), pg::PgParam::text(pat), pg::PgParam::i32(after_id)
@@ -1782,33 +2225,44 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             "WHERE owner_id = $1 AND NOT deleted "
             "  AND ($2 = '' OR title ILIKE $3 ESCAPE '\\' OR body ILIKE $3 ESCAPE '\\') "
             "  AND ($4 = 0 OR id < $4) "
-            "ORDER BY id DESC LIMIT 21", p);
-        bool has_more = rows.row_count() > 20;
-        std::size_t cnt = std::min<std::size_t>(20, rows.row_count());
-        std::string next_cur = (has_more && cnt > 0) ? std::to_string(rows[cnt - 1][0].as_i32()) : "";
+            "ORDER BY id DESC LIMIT 26", p);
+        bool has_more = rows.row_count() > wire::limits::PropertyPageSize;
+        std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.row_count());
+        std::string next_cur = (has_more && cnt > 0) ? encode_prop_cursor48(rows[cnt - 1][0].as_i32()) : "";
         wire::Writer w;
-        w.text(next_cur, 64).i32(static_cast<std::int32_t>(cnt));
+        w.text(next_cur, wire::limits::PropertyQueryCursorChars).i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             w.i32(rows[i][0].as_i32()).i64(rows[i][1].as_i64()).text(rows[i][2].as_str(), wire::limits::TitleBytes);
         }
         return wire::Aeds::encode(wire::FrameType::PropertyArticlePage, w.written());
     };
 
-    router.add(Method::Post, wire::routes::PropertyArticleQuery, [&runtime, execute_property_query_sql](const http::Request& req) {
+    router.add(Method::Post, wire::routes::PropertyArticleQuery, [&runtime, read_tagged_prop_val, execute_property_query_sql](const http::Request& req) {
         auto raw = req.require_aeds_body(262288);
         wire::FrameType ftype{};
         auto pay = wire::Aeds::decode_any(raw, ftype);
         std::string keyword;
         std::string cursor;
-        if (ftype == wire::FrameType::PropertyKeywordQuery || ftype == wire::FrameType::PropertyArticleQueryGroup) {
+        if (ftype == wire::FrameType::PropertyKeywordQuery || ftype == wire::FrameType::PropertyArticleQueryGroup ||
+            ftype == wire::FrameType::PropertyArticleQuery) {
             wire::Reader r(pay);
             (void)r.i64(); // schema_revision
-            if (ftype == wire::FrameType::PropertyKeywordQuery) keyword = r.text(wire::limits::AuthorArticleKeywordChars * 4);
-            // Skip encoded conditions if present or read tail cursor gracefully
-            if (r.remaining().size() >= 4) {
-                std::int32_t ccnt = r.i32();
-                (void)ccnt;
+            if (ftype == wire::FrameType::PropertyKeywordQuery) {
+                keyword = r.text(wire::limits::AuthorArticleKeywordChars * 4);
             }
+            if (ftype == wire::FrameType::PropertyArticleQuery) {
+                (void)r.uuid(); (void)r.i64(); (void)r.i32(); (void)read_tagged_prop_val(r);
+            } else {
+                std::int32_t ccnt = r.i32();
+                if (ccnt < 0 || ccnt > static_cast<std::int32_t>(wire::limits::PropertyQueryConditionCount)) {
+                    throw ProtocolError("Invalid property condition count.");
+                }
+                for (std::int32_t i = 0; i < ccnt; ++i) {
+                    (void)r.uuid(); (void)r.i64(); (void)r.i32(); (void)read_tagged_prop_val(r);
+                }
+            }
+            cursor = r.text(wire::limits::PropertyQueryCursorChars);
+            r.finish();
         }
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
@@ -1824,22 +2278,44 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         Uuid site_id = get_recovery_site_id(conn.get());
+        auto after_q = req.query_bounded("after", 64);
+        auto rev_q = req.query_bounded("revision", 19);
+        std::optional<Uuid> after_id;
+        if (after_q && !after_q->empty()) {
+            after_id = Uuid::parse(*after_q);
+            if (!after_id || after_id->is_empty()) throw BusinessError(Rejection::Invalid, "Invalid saved view cursor.");
+        }
+
         std::array<pg::PgParam, 2> sp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid)};
         auto col_c = conn.get().scalar("SELECT revision FROM public.author_saved_view_collection WHERE site_id = $1 AND owner_id = $2", sp);
         std::int64_t col_rev = col_c ? col_c->as_i64() : 0;
-        auto rows = conn.get().query(
-            "SELECT v.id, v.revision, v.name, v.definition, "
-            "       (d.view_id IS NOT NULL) AS is_def, COALESCE(p.pin_order, 0) AS pin_order "
-            "FROM public.author_saved_view v "
-            "LEFT JOIN public.author_saved_view_default d ON d.site_id = v.site_id AND d.owner_id = v.owner_id AND d.view_id = v.id "
-            "LEFT JOIN public.author_saved_view_pin p ON p.site_id = v.site_id AND p.owner_id = v.owner_id AND p.view_id = v.id "
-            "WHERE v.site_id = $1 AND v.owner_id = $2 AND NOT v.retired "
-            "ORDER BY (p.pin_order IS NULL), p.pin_order ASC, v.name ASC LIMIT 50", sp);
+        if (rev_q && !rev_q->empty()) {
+            auto rv = parse_i64(*rev_q);
+            if (!rv || *rv != col_rev) throw BusinessError(Rejection::Conflict, "Saved views collection changed.");
+        }
+
+        pg::PgResult rows;
+        if (after_id) {
+            std::array<pg::PgParam, 3> qp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(*after_id)};
+            rows = conn.get().query(
+                "SELECT v.id, v.revision, v.name "
+                "FROM public.author_saved_view v "
+                "WHERE v.site_id = $1 AND v.owner_id = $2 AND NOT v.retired AND v.id > $3 "
+                "ORDER BY v.id ASC LIMIT 26", qp);
+        } else {
+            rows = conn.get().query(
+                "SELECT v.id, v.revision, v.name "
+                "FROM public.author_saved_view v "
+                "WHERE v.site_id = $1 AND v.owner_id = $2 AND NOT v.retired "
+                "ORDER BY v.id ASC LIMIT 26", sp);
+        }
+        const bool has_more = rows.row_count() > wire::limits::SavedViewPageSize;
+        const std::size_t cnt = std::min<std::size_t>(wire::limits::SavedViewPageSize, rows.row_count());
+        const Uuid next_id = (has_more && cnt > 0) ? rows[cnt - 1][0].as_uuid() : Uuid{};
         wire::Writer w;
-        w.i64(col_rev).uuid(Uuid{}).i32(static_cast<std::int32_t>(rows.row_count()));
-        for (const auto& r : rows.rows) {
-            w.uuid(r[0].as_uuid()).i64(r[1].as_i64()).text(r[2].as_str(), 512)
-             .bytes(r[3].as_bytes()).boolean(r[4].as_bool()).i32(r[5].as_i32());
+        w.i64(col_rev).uuid(next_id).i32(static_cast<std::int32_t>(cnt));
+        for (std::size_t i = 0; i < cnt; ++i) {
+            w.uuid(rows[i][0].as_uuid()).i64(rows[i][1].as_i64()).text(rows[i][2].as_str(), wire::limits::SavedViewNameBytes);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewCatalog, w.written()));
         resp.set_no_store();
@@ -1849,13 +2325,13 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
     router.add(Method::Post, wire::routes::SavedViews, [&runtime](const http::Request& req) {
         auto raw = req.require_aeds_body(270000);
         wire::Reader r(wire::Aeds::decode(raw, wire::FrameType::SavedViewCommand));
-        std::int32_t action = r.i32(); // 1=Create, 2=Update, 3=Retire
+        std::int32_t action = r.i32(); // 1=Save, 2=Rename, 3=Retire
         Uuid view_id = r.uuid();
         std::int64_t expected_rev = r.i64();
         std::int64_t expected_col = r.i64();
         Uuid req_id = r.uuid();
-        std::string name = r.text(512);
-        auto def_bytes = r.bytes(262288);
+        std::string name = r.text(wire::limits::SavedViewNameBytes);
+        auto def_bytes = r.bytes(262884);
         r.finish();
 
         if (action < 1 || action > 3 || req_id.is_empty()) throw BusinessError(Rejection::Invalid, "Invalid saved view command.");
@@ -1894,7 +2370,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::int64_t next_vrev = 1;
             bool retired = (action == 3);
 
-            if (action == 1) {
+            if (action == 1 && expected_rev == 0) {
                 std::array<pg::PgParam, 7> ip = {
                     pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid),
                     pg::PgParam::text(name), pg::PgParam::bytea(nkey_bytes), pg::PgParam::bytea(def_bytes), pg::PgParam::bytea(ddig),
@@ -1902,18 +2378,41 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 db.execute(
                     "INSERT INTO public.author_saved_view (site_id, owner_id, id, revision, name, name_key, definition, digest, retired) "
                     "VALUES ($1, $2, $3, 1, $4, $5, $6, $7, false)", ip);
-            } else {
-                std::array<pg::PgParam, 9> up = {
+            } else if (action == 1) {
+                std::array<pg::PgParam, 8> up = {
                     pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid),
                     pg::PgParam::i64(expected_rev), pg::PgParam::text(name), pg::PgParam::bytea(nkey_bytes),
-                    pg::PgParam::bytea(def_bytes), pg::PgParam::bytea(ddig), pg::PgParam::boolean(retired),
+                    pg::PgParam::bytea(def_bytes), pg::PgParam::bytea(ddig),
                 };
                 auto vr = db.scalar(
                     "UPDATE public.author_saved_view SET revision = revision + 1, name = $5, name_key = $6, "
-                    "definition = $7, digest = $8, retired = $9 "
-                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 RETURNING revision", up);
+                    "definition = $7, digest = $8 "
+                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 AND NOT retired RETURNING revision", up);
                 if (!vr) throw BusinessError(Rejection::Conflict, "Saved view not found or revision changed.");
                 next_vrev = vr->as_i64();
+            } else if (action == 2) {
+                std::array<pg::PgParam, 6> up = {
+                    pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid),
+                    pg::PgParam::i64(expected_rev), pg::PgParam::text(name), pg::PgParam::bytea(nkey_bytes),
+                };
+                auto vr = db.scalar(
+                    "UPDATE public.author_saved_view SET revision = revision + 1, name = $5, name_key = $6 "
+                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 AND NOT retired RETURNING revision", up);
+                if (!vr) throw BusinessError(Rejection::Conflict, "Saved view not found or revision changed.");
+                next_vrev = vr->as_i64();
+            } else { // action == 3 (Retire)
+                std::array<pg::PgParam, 4> up = {
+                    pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid),
+                    pg::PgParam::i64(expected_rev),
+                };
+                auto vr = db.scalar(
+                    "UPDATE public.author_saved_view SET revision = revision + 1, retired = true "
+                    "WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND revision = $4 AND NOT retired RETURNING revision", up);
+                if (!vr) throw BusinessError(Rejection::Conflict, "Saved view not found or revision changed.");
+                next_vrev = vr->as_i64();
+                std::array<pg::PgParam, 3> dp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid)};
+                db.execute("DELETE FROM public.author_saved_view_pin WHERE site_id = $1 AND owner_id = $2 AND view_id = $3", dp);
+                db.execute("DELETE FROM public.author_saved_view_default WHERE site_id = $1 AND owner_id = $2 AND view_id = $3", dp);
             }
 
             std::array<pg::PgParam, 8> cp = {
@@ -1936,7 +2435,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         wire::Reader r(wire::Aeds::decode(req.require_aeds_body(1024), wire::FrameType::SavedViewExecute));
         Uuid vid = r.uuid();
         std::int64_t expected_rev = r.i64();
-        std::string cursor = r.text(64);
+        std::string cursor = r.text(wire::limits::PropertyQueryCursorChars);
         r.finish();
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
@@ -1952,10 +2451,74 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         return resp;
     }, {RatePolicy::Query, true});
 
+    router.add(Method::Get, wire::routes::SavedViewPlacement, [&runtime](const http::Request& req) {
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        Uuid site_id = get_recovery_site_id(conn.get());
+        std::array<pg::PgParam, 2> sp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid)};
+        auto col_c = conn.get().scalar("SELECT revision FROM public.author_saved_view_collection WHERE site_id = $1 AND owner_id = $2", sp);
+        std::int64_t col_rev = col_c ? col_c->as_i64() : 0;
+
+        std::int32_t offset = parse_i32(req.query_bounded("offset", 10).value_or("")).value_or(0);
+        if (offset < 0 || offset >= static_cast<std::int32_t>(wire::limits::SavedViewMaxCount)) {
+            throw BusinessError(Rejection::Invalid, "Invalid saved view placement offset.");
+        }
+        if (auto rq = req.query_bounded("revision", 19); rq && !rq->empty()) {
+            auto rv = parse_i64(*rq);
+            if (!rv || *rv != col_rev) throw BusinessError(Rejection::Conflict, "Saved view placement revision changed.");
+        }
+        std::optional<Uuid> req_view_id;
+        if (auto vq = req.query_bounded("view", 64); vq && !vq->empty()) {
+            req_view_id = Uuid::parse(*vq);
+            if (!req_view_id || req_view_id->is_empty()) throw BusinessError(Rejection::Invalid, "Invalid saved view ID.");
+        }
+
+        auto def_row = conn.get().query(
+            "SELECT v.id, v.revision, v.name FROM public.author_saved_view_default d "
+            "JOIN public.author_saved_view v ON v.site_id = d.site_id AND v.owner_id = d.owner_id AND v.id = d.view_id AND NOT v.retired "
+            "WHERE d.site_id = $1 AND d.owner_id = $2 LIMIT 1", sp);
+        pg::PgResult req_row;
+        bool req_pinned = false;
+        if (req_view_id) {
+            std::array<pg::PgParam, 3> qp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(*req_view_id)};
+            req_row = conn.get().query(
+                "SELECT v.id, v.revision, v.name, "
+                "       EXISTS(SELECT 1 FROM public.author_saved_view_pin p WHERE p.site_id = v.site_id AND p.owner_id = v.owner_id AND p.view_id = v.id) "
+                "FROM public.author_saved_view v WHERE v.site_id = $1 AND v.owner_id = $2 AND v.id = $3 AND NOT v.retired", qp);
+            if (!req_row.empty()) req_pinned = req_row[0][3].as_bool();
+        }
+        std::array<pg::PgParam, 3> pp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(offset)};
+        auto pin_rows = conn.get().query(
+            "SELECT v.id, v.revision, v.name FROM public.author_saved_view_pin p "
+            "JOIN public.author_saved_view v ON v.site_id = p.site_id AND v.owner_id = p.owner_id AND v.id = p.view_id AND NOT v.retired "
+            "WHERE p.site_id = $1 AND p.owner_id = $2 ORDER BY p.pin_order ASC, v.id ASC OFFSET $3 LIMIT 26", pp);
+        const bool has_more = pin_rows.row_count() > wire::limits::SavedViewPageSize;
+        const std::size_t cnt = std::min<std::size_t>(wire::limits::SavedViewPageSize, pin_rows.row_count());
+        const std::int32_t next_off = has_more ? (offset + static_cast<std::int32_t>(cnt)) : 0;
+
+        wire::Writer w;
+        w.i64(col_rev);
+        w.boolean(!def_row.empty());
+        if (!def_row.empty()) {
+            w.uuid(def_row[0][0].as_uuid()).i64(def_row[0][1].as_i64()).text(def_row[0][2].as_str(), wire::limits::SavedViewNameBytes);
+        }
+        w.boolean(!req_row.empty());
+        if (!req_row.empty()) {
+            w.uuid(req_row[0][0].as_uuid()).i64(req_row[0][1].as_i64()).text(req_row[0][2].as_str(), wire::limits::SavedViewNameBytes);
+        }
+        w.boolean(req_pinned).i32(next_off).i32(static_cast<std::int32_t>(cnt));
+        for (std::size_t i = 0; i < cnt; ++i) {
+            w.uuid(pin_rows[i][0].as_uuid()).i64(pin_rows[i][1].as_i64()).text(pin_rows[i][2].as_str(), wire::limits::SavedViewNameBytes);
+        }
+        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewPlacement, w.written()));
+        resp.set_no_store();
+        return resp;
+    }, {RatePolicy::Query, true});
+
     router.add(Method::Post, wire::routes::SavedViewPlacement, [&runtime](const http::Request& req) {
         auto raw = req.require_aeds_body(2048);
         wire::Reader r(wire::Aeds::decode(raw, wire::FrameType::SavedViewPlacementCommand));
-        std::int32_t action = r.i32(); // 4=Pin, 5=Unpin, 6=Reorder, 7=SetDefault, 8=ClearDefault
+        std::int32_t action = r.i32(); // 4=Pin, 5=Unpin, 6=SetDefault, 7=ClearDefault, 8=MoveBefore
         Uuid vid = r.uuid();
         std::int64_t expected_rev = r.i64();
         std::int64_t expected_col = r.i64();
@@ -1980,23 +2543,43 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             if (expected_col > 0 && crev - 1 != expected_col) throw BusinessError(Rejection::Conflict, "Collection revision changed.");
 
             std::array<pg::PgParam, 3> vp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(vid)};
-            if (action == 4) {
+            if (action == 4) { // Pin
                 auto max_ord = db.scalar("SELECT COALESCE(MAX(pin_order), 0) + 1 FROM public.author_saved_view_pin WHERE site_id = $1 AND owner_id = $2", sp)->as_i32(1);
                 std::array<pg::PgParam, 4> pp = {vp[0], vp[1], vp[2], pg::PgParam::i32(max_ord)};
-                db.execute("INSERT INTO public.author_saved_view_pin (site_id, owner_id, view_id, pin_order) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", pp);
-            } else if (action == 5) {
+                db.execute("INSERT INTO public.author_saved_view_pin (site_id, owner_id, view_id, pin_order) VALUES ($1, $2, $3, $4) ON CONFLICT (site_id, owner_id, view_id) DO NOTHING", pp);
+            } else if (action == 5) { // Unpin
                 db.execute("DELETE FROM public.author_saved_view_pin WHERE site_id = $1 AND owner_id = $2 AND view_id = $3", vp);
-            } else if (action == 7) {
+            } else if (action == 6) { // SetDefault
                 db.execute(
                     "INSERT INTO public.author_saved_view_default (site_id, owner_id, view_id) VALUES ($1, $2, $3) "
                     "ON CONFLICT (site_id, owner_id) DO UPDATE SET view_id = EXCLUDED.view_id", vp);
-            } else if (action == 8) {
+            } else if (action == 7) { // ClearDefault
                 db.execute("DELETE FROM public.author_saved_view_default WHERE site_id = $1 AND owner_id = $2", sp);
+            } else if (action == 8 && !before_id.is_empty()) { // MoveBefore
+                auto pins = db.query(
+                    "SELECT view_id FROM public.author_saved_view_pin WHERE site_id = $1 AND owner_id = $2 ORDER BY pin_order ASC, view_id ASC", sp);
+                std::vector<Uuid> order;
+                for (const auto& pr : pins.rows) {
+                    Uuid u = pr[0].as_uuid();
+                    if (u != vid) order.push_back(u);
+                }
+                auto pos = std::find(order.begin(), order.end(), before_id);
+                order.insert(pos, vid);
+                for (std::size_t idx = 0; idx < order.size(); ++idx) {
+                    std::array<pg::PgParam, 4> up = {
+                        pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid),
+                        pg::PgParam::uuid(order[idx]), pg::PgParam::i32(static_cast<std::int32_t>(idx + 1))
+                    };
+                    db.execute(
+                        "INSERT INTO public.author_saved_view_pin (site_id, owner_id, view_id, pin_order) VALUES ($1, $2, $3, $4) "
+                        "ON CONFLICT (site_id, owner_id, view_id) DO UPDATE SET pin_order = EXCLUDED.pin_order", up);
+                }
             }
 
+            std::int64_t vrev = std::max<std::int64_t>(1, expected_rev);
             std::array<pg::PgParam, 9> cp = {
                 pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(req_id),
-                pg::PgParam::uuid(vid), pg::PgParam::i64(std::max<std::int64_t>(1, expected_rev)),
+                pg::PgParam::uuid(vid), pg::PgParam::i64(vrev),
                 pg::PgParam::i64(crev), pg::PgParam::i32(action),
                 before_id.is_empty() ? pg::PgParam::null(pg::oid::Uuid) : pg::PgParam::uuid(before_id),
                 pg::PgParam::bytea(fp),
@@ -2005,9 +2588,9 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 "INSERT INTO public.author_saved_view_placement_command "
                 "(site_id, owner_id, request_id, view_id, revision, collection_revision, action, before_id, fingerprint, happened_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, pg_catalog.clock_timestamp()) ON CONFLICT DO NOTHING", cp);
-            out_w.uuid(vid).i64(crev);
+            out_w.uuid(vid).i64(vrev).i64(crev).boolean(false);
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewPlacement, out_w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewReceipt, out_w.written()));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
@@ -2020,9 +2603,9 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto rows = conn.get().query(
             "SELECT schema_version, revision, updated_at, active_article_id, tabs, inspector_open "
             "FROM public.authoring_workspace WHERE user_id = $1", p);
-        wire::AuthoringWorkspaceLayout out{1, 0, 0, 0, {}, 0, false};
+        wire::AuthoringWorkspaceLayout out{2, 0, 0, 0, {}, 0, false};
         if (!rows.empty()) {
-            out.schema_version = rows[0][0].as_i32(1);
+            out.schema_version = 2;
             out.revision = rows[0][1].as_i64();
             out.updated_at_unix_ms = rows[0][2].as_unix_ms();
             out.active_article_id = rows[0][3].as_i32();
@@ -2043,7 +2626,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        wire::AuthoringWorkspaceLayout out{1, 1, unix_ms_now(), cmd.active_article_id, cmd.tabs, 0, cmd.inspector_open};
+        wire::AuthoringWorkspaceLayout out{2, 1, unix_ms_now(), cmd.active_article_id, cmd.tabs, 0, cmd.inspector_open};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(admin.uuid)};
@@ -2078,9 +2661,9 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             "SELECT schema_version, revision, updated_at, active_article_id, tabs, inspector_open, "
             "       secondary_active_article_id, secondary_tabs, focused_group "
             "FROM public.authoring_workspace WHERE user_id = $1", p);
-        wire::AuthoringWorkspaceGroups out{1, 0, 0, 0, {}, 0, false, 0, {}, 0};
+        wire::AuthoringWorkspaceGroups out{3, 0, 0, 0, {}, 0, false, 0, {}, 0};
         if (!rows.empty()) {
-            out.schema_version = rows[0][0].as_i32(1);
+            out.schema_version = 3;
             out.revision = rows[0][1].as_i64();
             out.updated_at_unix_ms = rows[0][2].as_unix_ms();
             out.active_article_id = rows[0][3].as_i32();
@@ -2111,7 +2694,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::AuthoringWorkspaceGroups out{
-            1, 1, unix_ms_now(), cmd.active_article_id, cmd.tabs, 0, cmd.inspector_open,
+            3, 1, unix_ms_now(), cmd.active_article_id, cmd.tabs, 0, cmd.inspector_open,
             cmd.secondary_active_article_id, cmd.secondary_tabs, cmd.focused_group
         };
 
@@ -2149,13 +2732,27 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto admin = runtime.require_admin(conn.get(), req, false);
         Uuid site_id = get_recovery_site_id(conn.get());
         auto cur_q = req.query_bounded("cursor", wire::limits::AuthorRecentOpenCursorChars);
-        std::int64_t before_seq = cur_q ? parse_i64(*cur_q).value_or(0) : 0;
+        std::int64_t before_seq = 0;
+        if (cur_q && !cur_q->empty()) {
+            if (cur_q->size() == wire::limits::AuthorRecentOpenCursorChars) {
+                auto raw = base64url_decode(*cur_q);
+                if (!raw || raw->size() != 48) throw BusinessError(Rejection::Invalid, "Invalid recent opens cursor.");
+                auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(raw->data(), 16));
+                if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 16, 32), mac)) {
+                    throw BusinessError(Rejection::Invalid, "Invalid recent opens cursor.");
+                }
+                before_seq = read_i64_le(raw->data());
+            } else {
+                before_seq = parse_i64(*cur_q).value_or(0);
+            }
+        }
 
         std::array<pg::PgParam, 3> p = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::i64(before_seq)};
         auto col_c = conn.get().scalar("SELECT revision FROM public.author_recent_open_collection WHERE site_id = $1 AND owner_id = $2",
                                        std::span<const pg::PgParam>(p.data(), 2));
+        std::int64_t col_rev = col_c ? col_c->as_i64() : 0;
         auto rows = conn.get().query(
-            "SELECT r.article_id, r.article_revision, r.sequence, r.opened_at, a.title, a.published_revision IS NOT NULL "
+            "SELECT r.article_id, r.article_revision, r.sequence, r.opened_at, a.title "
             "FROM public.author_recent_open r "
             "JOIN public.article a ON a.id = r.article_id "
             "WHERE r.site_id = $1 AND r.owner_id = $2 AND NOT a.deleted AND ($3 = 0 OR r.sequence < $3) "
@@ -2163,14 +2760,22 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         bool has_more = rows.row_count() > wire::limits::AuthorRecentOpenPageSize;
         std::size_t cnt = std::min<std::size_t>(wire::limits::AuthorRecentOpenPageSize, rows.row_count());
-        std::string next_cur = (has_more && cnt > 0) ? std::to_string(rows[cnt - 1][2].as_i64()) : "";
+        std::string next_cur;
+        if (has_more && cnt > 0) {
+            std::array<std::uint8_t, 48> raw{};
+            write_i64_le(raw.data() + 0, rows[cnt - 1][2].as_i64());
+            write_i64_le(raw.data() + 8, col_rev);
+            auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(raw.data(), 16));
+            std::memcpy(raw.data() + 16, mac.data(), 32);
+            next_cur = base64url_encode(raw); // 48B -> exact 64 base64url chars
+        }
 
         wire::Writer w;
-        w.i32(1).i64(col_c ? col_c->as_i64() : 0).text(next_cur, wire::limits::AuthorRecentOpenCursorChars);
+        w.i32(1).i64(col_rev).text(next_cur, wire::limits::AuthorRecentOpenCursorChars);
         w.i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
-            w.i32(rows[i][0].as_i32()).i64(rows[i][1].as_i64()).i64(rows[i][3].as_unix_ms())
-             .text(rows[i][4].as_str(), wire::limits::TitleBytes).boolean(rows[i][5].as_bool());
+            w.i32(rows[i][0].as_i32()).i64(rows[i][1].as_i64()).i64(rows[i][2].as_i64())
+             .i64(rows[i][3].as_unix_ms()).text(rows[i][4].as_str(), wire::limits::TitleBytes);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AuthorRecentOpenPage, w.written()));
         resp.set_no_store();
@@ -2229,52 +2834,359 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         return resp;
     }, {RatePolicy::Command, true});
 
-    // AuthorTextSearch (POST /api/v2/authoring/full-text/search.aeds)
-    router.add(Method::Post, wire::routes::AuthorTextSearch, [&runtime](const http::Request& req) {
+    // AuthorTextSearch (POST /api/v2/authoring/full-text/search.aeds) — all 11 V2 query->page FrameTypes
+    router.add(Method::Post, wire::routes::AuthorTextSearch, [&runtime, parse_prop_shape, read_tagged_prop_val](const http::Request& req) {
         auto raw = req.require_aeds_body(wire::limits::MaxAuthorTextPropertyTextMixedQueryFrameBytes);
         wire::FrameType ftype{};
         auto pay = wire::Aeds::decode_any(raw, ftype);
         wire::Reader r(pay);
+
         std::string query = r.text(wire::limits::AuthorTextSearchQueryBytes);
-        std::string cursor = (r.remaining().size() >= 4) ? r.text(wire::limits::AuthorTextRankedCursorChars) : "";
+        std::string cursor;
+        std::optional<std::int64_t> from_ms, until_ms;
+        std::optional<Uuid> prop_facet_id;
+        std::int64_t prop_facet_rev = 0;
+        std::optional<Uuid> prop_text_id;
+        bool include_heading = true;
+
+        auto skip_qualified = [&]() {
+            cursor = r.text(wire::limits::AuthorTextRankedCursorChars);
+            if (r.boolean()) from_ms = r.i64();
+            if (r.boolean()) until_ms = r.i64();
+            (void)r.i64(); // schema
+            std::int32_t ccnt = r.i32();
+            if (ccnt < 0 || ccnt > static_cast<std::int32_t>(wire::limits::PropertyQueryConditionCount)) {
+                throw ProtocolError("Invalid author text search condition count.");
+            }
+            for (std::int32_t i = 0; i < ccnt; ++i) {
+                (void)r.uuid(); (void)r.i64(); (void)r.i32(); (void)read_tagged_prop_val(r);
+            }
+        };
+
+        wire::FrameType resp_ft = wire::FrameType::AuthorTextSearchPage;
+        std::int32_t max_field = 2; // 1=title, 2=body, 3=summary, 4=heading, 5=property-text
+        bool prop_text_only = false;
+        bool is_ranked = false;
+        bool is_faceted = false;
+        bool emit_required_prop_facet = false;
+        bool emit_optional_prop_facet = false;
+
+        switch (ftype) {
+            case wire::FrameType::AuthorTextSearchQuery:
+                resp_ft = wire::FrameType::AuthorTextSearchPage;
+                max_field = 2;
+                break;
+            case wire::FrameType::AuthorTextRankedQuery:
+                cursor = r.text(wire::limits::AuthorTextRankedCursorChars);
+                resp_ft = wire::FrameType::AuthorTextRankedPage;
+                is_ranked = true;
+                max_field = 2;
+                break;
+            case wire::FrameType::AuthorTextFacetedQuery:
+                cursor = r.text(wire::limits::AuthorTextRankedCursorChars);
+                resp_ft = wire::FrameType::AuthorTextFacetedPage;
+                is_faceted = true;
+                max_field = 2;
+                break;
+            case wire::FrameType::AuthorTextQualifiedQuery:
+                skip_qualified();
+                resp_ft = wire::FrameType::AuthorTextFacetedPage;
+                is_faceted = true;
+                max_field = 2;
+                break;
+            case wire::FrameType::AuthorTextSummaryQuery:
+                skip_qualified();
+                resp_ft = wire::FrameType::AuthorTextSummaryPage;
+                is_faceted = true;
+                max_field = 3;
+                break;
+            case wire::FrameType::AuthorTextHeadingQuery:
+                skip_qualified();
+                resp_ft = wire::FrameType::AuthorTextHeadingPage;
+                is_faceted = true;
+                max_field = 4;
+                break;
+            case wire::FrameType::AuthorTextPropertyFacetQuery:
+                skip_qualified();
+                include_heading = r.boolean();
+                prop_facet_id = r.uuid();
+                prop_facet_rev = r.i64();
+                resp_ft = wire::FrameType::AuthorTextPropertyFacetPage;
+                is_faceted = true;
+                emit_required_prop_facet = true;
+                max_field = include_heading ? 4 : 3;
+                break;
+            case wire::FrameType::AuthorTextPropertySortQuery:
+                skip_qualified();
+                include_heading = r.boolean();
+                (void)r.uuid(); (void)r.i64(); (void)r.boolean(); // sort selector + desc
+                if (r.boolean()) { prop_facet_id = r.uuid(); prop_facet_rev = r.i64(); }
+                resp_ft = wire::FrameType::AuthorTextPropertySortPage;
+                is_faceted = true;
+                emit_optional_prop_facet = true;
+                max_field = include_heading ? 4 : 3;
+                break;
+            case wire::FrameType::AuthorTextPropertyTextQuery:
+                skip_qualified();
+                prop_text_id = r.uuid(); (void)r.i64();
+                resp_ft = wire::FrameType::AuthorTextPropertyTextPage;
+                is_faceted = true;
+                prop_text_only = true;
+                max_field = 5;
+                break;
+            case wire::FrameType::AuthorTextPropertyTextQualifiedQuery:
+                skip_qualified();
+                prop_text_id = r.uuid(); (void)r.i64();
+                if (r.boolean()) { prop_facet_id = r.uuid(); prop_facet_rev = r.i64(); }
+                if (r.boolean()) { (void)r.uuid(); (void)r.i64(); (void)r.boolean(); }
+                resp_ft = wire::FrameType::AuthorTextPropertyTextQualifiedPage;
+                is_faceted = true;
+                emit_optional_prop_facet = true;
+                prop_text_only = true;
+                max_field = 5;
+                break;
+            case wire::FrameType::AuthorTextPropertyTextMixedQuery:
+                skip_qualified();
+                prop_text_id = r.uuid(); (void)r.i64();
+                include_heading = r.boolean();
+                if (r.boolean()) { prop_facet_id = r.uuid(); prop_facet_rev = r.i64(); }
+                if (r.boolean()) { (void)r.uuid(); (void)r.i64(); (void)r.boolean(); }
+                resp_ft = wire::FrameType::AuthorTextPropertyTextMixedPage;
+                is_faceted = true;
+                emit_optional_prop_facet = true;
+                max_field = 5;
+                break;
+            default:
+                throw ProtocolError("Unsupported author text search frame type.");
+        }
+        r.finish();
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
-        // Opportunistically ensure caller's drafts are indexed for instant search consistency
-        auto qtoks = tokenize_author_text(query, 16);
-        std::string pat = query.empty() ? "" : ("%" + escape_like(query) + "%");
-        std::int32_t after_id = parse_i32(cursor).value_or(0);
-
-        std::array<pg::PgParam, 4> p = {
-            pg::PgParam::uuid(admin.uuid), pg::PgParam::text(query), pg::PgParam::text(pat), pg::PgParam::i32(after_id),
+        auto utf16_len_of = [](std::string_view sv) noexcept -> std::int32_t {
+            std::int32_t units = 0;
+            for (std::size_t i = 0; i < sv.size(); ) {
+                unsigned char c = static_cast<unsigned char>(sv[i]);
+                if (c < 0x80) { ++i; ++units; }
+                else if ((c & 0xE0) == 0xC0) { i += 2; ++units; }
+                else if ((c & 0xF0) == 0xE0) { i += 3; ++units; }
+                else if ((c & 0xF8) == 0xF0) { i += 4; units += 2; }
+                else { ++i; ++units; }
+            }
+            return units;
         };
-        auto rows = conn.get().query(
-            "SELECT a.id, a.revision, a.title, a.body, a.published_revision IS NOT NULL, a.updated_at "
+
+        auto lower_ascii = [](std::string_view sv) {
+            std::string out(sv);
+            for (char& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            return out;
+        };
+        std::string needle = lower_ascii(query);
+
+        struct MatchedRow {
+            std::int32_t id = 0;
+            std::int64_t rev = 0;
+            std::string title;
+            std::int32_t state_idx = 0; // 0=draft,1=sched,2=pub,3=retracted
+            std::int32_t field = 1;     // 1..5
+            std::string snippet;
+            std::int32_t hl_start = 0, hl_end = 0;
+            std::int32_t src_start = 0, src_end = 0;
+            std::int32_t src_bstart = 0, src_bend = 0;
+            std::array<std::uint8_t, 32> src_digest{};
+        };
+
+        std::string pat = query.empty() ? "" : ("%" + escape_like(query) + "%");
+        std::int32_t after_id = 0;
+        if (!cursor.empty()) {
+            if (auto b = base64url_decode(cursor); b && b->size() == 36) {
+                auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(b->data(), 4));
+                if (crypto::fixed_time_equals(std::span<const std::uint8_t>(b->data() + 4, 32), mac)) {
+                    after_id = read_i32_le(b->data());
+                }
+            } else {
+                after_id = parse_i32(cursor).value_or(0);
+            }
+        }
+
+        std::vector<pg::PgParam> qp;
+        qp.push_back(pg::PgParam::uuid(admin.uuid));
+        std::string sql =
+            "SELECT a.id, a.revision, a.title, a.body, COALESCE(ar.author_summary, ''), "
+            "       (a.published_revision IS NOT NULL), (s.article_id IS NOT NULL), a.publication_count "
             "FROM public.article a "
             "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
-            "WHERE a.owner_id = $1 AND NOT a.deleted "
-            "  AND ($2 = '' OR a.title ILIKE $3 ESCAPE '\\' OR a.body ILIKE $3 ESCAPE '\\' OR COALESCE(ar.author_summary, '') ILIKE $3 ESCAPE '\\') "
-            "  AND ($4 = 0 OR a.id < $4) "
-            "ORDER BY a.id DESC LIMIT 21", p);
-
-        bool has_more = rows.row_count() > wire::limits::AuthorTextSearchRows;
-        std::size_t cnt = std::min<std::size_t>(wire::limits::AuthorTextSearchRows, rows.row_count());
-        wire::Writer w;
-        w.boolean(true).boolean(has_more); // ready, has_more
-        w.i32(static_cast<std::int32_t>(cnt));
-        for (std::size_t i = 0; i < cnt; ++i) {
-            std::string body_txt = rows[i][3].as_str();
-            std::string snip = body_txt.size() > 240 ? body_txt.substr(0, 240) : body_txt;
-            w.i32(rows[i][0].as_i32()).i64(rows[i][1].as_i64())
-             .text(rows[i][2].as_str(), wire::limits::TitleBytes)
-             .text(snip, wire::limits::AuthorTextSearchSnippetBytes)
-             .boolean(rows[i][4].as_bool())
-             .i64(rows[i][5].as_unix_ms());
+            "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision "
+            "WHERE a.owner_id = $1 AND NOT a.deleted";
+        if (from_ms) {
+            qp.push_back(pg::PgParam::timestamptz_ms(*from_ms));
+            sql += std::format(" AND a.updated_at >= ${}", qp.size());
         }
-        (void)ftype;
-        (void)qtoks;
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AuthorTextSearchPage, w.written()));
+        if (until_ms) {
+            qp.push_back(pg::PgParam::timestamptz_ms(*until_ms));
+            sql += std::format(" AND a.updated_at < ${}", qp.size());
+        }
+        sql += " ORDER BY a.id DESC LIMIT 200";
+        auto arows = conn.get().query(sql, qp);
+
+        auto build_match = [&](std::int32_t field_code, std::string_view src) -> std::optional<MatchedRow> {
+            if (src.empty()) return std::nullopt;
+            std::size_t byte_pos = 0;
+            std::size_t match_bytes = 0;
+            if (!needle.empty()) {
+                std::string low = lower_ascii(src);
+                auto f = low.find(needle);
+                if (f == std::string::npos) return std::nullopt;
+                byte_pos = f;
+                match_bytes = needle.size();
+            } else {
+                // Take first UTF-8 codepoint as highlight
+                unsigned char c0 = static_cast<unsigned char>(src[0]);
+                match_bytes = (c0 < 0x80) ? 1 : ((c0 & 0xE0) == 0xC0 ? 2 : ((c0 & 0xF0) == 0xE0 ? 3 : 4));
+                match_bytes = std::min(match_bytes, src.size());
+            }
+            if (match_bytes == 0) return std::nullopt;
+            std::size_t win_start = (byte_pos > 40) ? (byte_pos - 40) : 0;
+            while (win_start > 0 && win_start < src.size() && (static_cast<std::uint8_t>(src[win_start]) & 0xC0u) == 0x80u) ++win_start;
+            if (win_start > byte_pos) win_start = byte_pos;
+            std::size_t win_end = std::min(src.size(), win_start + wire::limits::AuthorTextSearchSnippetBytes);
+            while (win_end > byte_pos + match_bytes && win_end < src.size() && (static_cast<std::uint8_t>(src[win_end]) & 0xC0u) == 0x80u) --win_end;
+            if (win_end < byte_pos + match_bytes) {
+                win_start = byte_pos;
+                win_end = std::min(src.size(), byte_pos + std::min<std::size_t>(match_bytes, wire::limits::AuthorTextSearchSnippetBytes));
+                while (win_end > byte_pos && win_end < src.size() && (static_cast<std::uint8_t>(src[win_end]) & 0xC0u) == 0x80u) --win_end;
+                match_bytes = win_end - byte_pos;
+            }
+            if (match_bytes == 0) return std::nullopt;
+            MatchedRow m;
+            m.field = field_code;
+            m.snippet = std::string(src.substr(win_start, win_end - win_start));
+            m.src_bstart = static_cast<std::int32_t>(byte_pos);
+            m.src_bend = static_cast<std::int32_t>(byte_pos + match_bytes);
+            m.src_start = utf16_len_of(src.substr(0, byte_pos));
+            std::int32_t match_u16 = utf16_len_of(src.substr(byte_pos, match_bytes));
+            m.src_end = m.src_start + match_u16;
+            m.hl_start = utf16_len_of(src.substr(win_start, byte_pos - win_start));
+            m.hl_end = m.hl_start + match_u16;
+            m.src_digest = crypto::Sha256::hash(src);
+            return m;
+        };
+
+        std::vector<MatchedRow> all_matches;
+        std::array<std::int32_t, 4> state_counts{0, 0, 0, 0};
+        for (const auto& ar : arows.rows) {
+            std::int32_t aid = ar[0].as_i32();
+            std::int64_t rev = ar[1].as_i64();
+            std::string title = ar[2].as_str();
+            std::string body = ar[3].as_str();
+            std::string summary = ar[4].as_str();
+            bool is_pub = ar[5].as_bool();
+            bool is_sched = ar[6].as_bool();
+            std::int32_t pcnt = ar[7].as_i32();
+            std::int32_t st_idx = is_pub ? 2 : (is_sched ? 1 : (pcnt > 0 ? 3 : 0));
+
+            std::optional<MatchedRow> hit;
+            if (prop_text_id) {
+                std::array<pg::PgParam, 3> vp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(aid), pg::PgParam::uuid(*prop_text_id)};
+                auto vc = conn.get().scalar("SELECT data::text FROM public.property_value WHERE owner_id = $1 AND article_id = $2 AND definition_id = $3", vp);
+                if (vc && !vc->is_null) {
+                    std::string val_txt;
+                    if (auto j = json::parse(vc->as_str())) {
+                        if (j->is_string()) val_txt = std::string(j->as_str());
+                        else if (j->is_object() && j->find("value") && j->find("value")->is_string()) val_txt = std::string(j->find("value")->as_str());
+                    }
+                    if (!val_txt.empty()) hit = build_match(5, val_txt);
+                }
+            }
+            if (!hit && !prop_text_only) {
+                hit = build_match(1, title);
+                if (!hit && max_field >= 2) hit = build_match(2, body);
+                if (!hit && max_field >= 3) hit = build_match(3, summary);
+            }
+            if (!hit) continue;
+            hit->id = aid;
+            hit->rev = rev;
+            hit->title = title;
+            hit->state_idx = st_idx;
+            state_counts[static_cast<std::size_t>(st_idx)]++;
+            all_matches.push_back(std::move(*hit));
+        }
+
+        const std::int32_t total_matches = static_cast<std::int32_t>(all_matches.size());
+        std::vector<MatchedRow> page_rows;
+        bool has_more = false;
+        for (const auto& m : all_matches) {
+            if (after_id > 0 && m.id >= after_id) continue;
+            if (page_rows.size() == wire::limits::AuthorTextSearchRows) {
+                has_more = true;
+                break;
+            }
+            page_rows.push_back(m);
+        }
+        std::string next_cursor;
+        if (has_more && !page_rows.empty()) {
+            std::array<std::uint8_t, 36> cur_raw{};
+            write_i32_le(cur_raw.data(), page_rows.back().id);
+            auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(cur_raw.data(), 4));
+            std::memcpy(cur_raw.data() + 4, mac.data(), 32);
+            next_cursor = base64url_encode(cur_raw);
+        }
+
+        auto write_row = [](wire::Writer& w, const MatchedRow& m) {
+            w.i32(m.id).i64(m.rev).text(m.title, wire::limits::TitleBytes).i32(m.field)
+             .text(m.snippet, wire::limits::AuthorTextSearchSnippetBytes)
+             .i32(m.hl_start).i32(m.hl_end).i32(m.src_start).i32(m.src_end)
+             .i32(m.src_bstart).i32(m.src_bend).fixed_bytes(m.src_digest);
+        };
+
+        wire::Writer w;
+        if (resp_ft == wire::FrameType::AuthorTextSearchPage) {
+            w.boolean(true).boolean(has_more).i32(static_cast<std::int32_t>(page_rows.size()));
+            for (const auto& m : page_rows) write_row(w, m);
+        } else if (is_ranked) {
+            w.boolean(true).text(next_cursor, wire::limits::AuthorTextRankedCursorChars)
+             .i32(static_cast<std::int32_t>(page_rows.size()));
+            for (const auto& m : page_rows) write_row(w, m);
+        } else if (is_faceted) {
+            w.boolean(true).text(next_cursor, wire::limits::AuthorTextRankedCursorChars)
+             .i32(total_matches)
+             .i32(state_counts[0]).i32(state_counts[1]).i32(state_counts[2]).i32(state_counts[3])
+             .boolean(false).i32(0)  // categories facets
+             .boolean(false).i32(0)  // tags facets
+             .i32(static_cast<std::int32_t>(page_rows.size()));
+            for (const auto& m : page_rows) write_row(w, m);
+
+            auto write_prop_facet = [&]() {
+                Uuid fid = prop_facet_id.value_or(Uuid{});
+                std::int32_t fkind = 2; // boolean default
+                std::int64_t frev = std::max<std::int64_t>(1, prop_facet_rev);
+                if (!fid.is_empty()) {
+                    std::array<pg::PgParam, 2> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(fid)};
+                    auto dr = conn.get().query("SELECT machine_key, revision, shape::text FROM public.property_definition WHERE owner_id = $1 AND id = $2", dp);
+                    if (!dr.empty()) {
+                        auto sh = parse_prop_shape(dr[0][2].as_str(), dr[0][0].as_str());
+                        fkind = sh.kind_tag;
+                        frev = dr[0][1].as_i64();
+                    }
+                }
+                if (fkind != 2 && fkind != 4 && fkind != 5) fkind = 2;
+                w.uuid(fid).i64(frev).i32(fkind)
+                 .i32(total_matches).i32(0).i32(0); // missing=total, null=0, empty=0 => remaining=0
+                if (fkind == 2) {
+                    w.i32(2).boolean(false).i32(0).boolean(true).i32(0);
+                } else {
+                    w.i32(0);
+                }
+            };
+            if (emit_required_prop_facet) {
+                write_prop_facet();
+            } else if (emit_optional_prop_facet) {
+                w.boolean(prop_facet_id.has_value());
+                if (prop_facet_id.has_value()) write_prop_facet();
+            }
+        }
+        auto resp = http::Response::aeds_owned(wire::Aeds::encode(resp_ft, w.written()));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query, true});

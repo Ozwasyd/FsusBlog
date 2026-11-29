@@ -510,6 +510,14 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> local_fspk_page_gzip(std::size_t page_index) const noexcept;
     [[nodiscard]] std::string_view local_fspk_page_etag(std::size_t page_index) const noexcept;
     [[nodiscard]] std::optional<std::span<const std::uint8_t>> local_fspk_delta_for(std::string_view previous_etag) const noexcept;
+    struct V2CorpusPatchView {
+        std::span<const std::uint8_t> bytes;
+        std::string_view target_digest_hex;
+    };
+    [[nodiscard]] std::optional<V2CorpusPatchView> local_fspk_v2_patch_for(
+        std::size_t page_index,
+        std::int64_t base_generation,
+        std::string_view if_none_match_etag) const noexcept;
 
     [[nodiscard]] std::span<const std::uint8_t> wide_manifest_frame() const noexcept;
     [[nodiscard]] std::span<const std::uint8_t> wide_manifest_frame_gzip() const noexcept;

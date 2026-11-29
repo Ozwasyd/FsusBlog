@@ -205,52 +205,12 @@ void clear_refresh_cookie(const SiteCapabilities& caps, const http::Request& req
     return to_lower_hex(crypto::hmac_sha256(session_digest, msg));
 }
 
-[[nodiscard]] http::Response issue_ext_pow(ServerRuntimeContext& runtime, std::string_view scope_key) {
-    auto salt_raw = crypto::random_bytes(32);
-    std::string salt_hex = to_lower_hex(salt_raw);
-    const std::int32_t diff = static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty);
-    const std::int32_t ttl = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds);
-    const std::int64_t ts_ms = unix_ms_now();
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope_key, salt_hex, diff, ts_ms, ttl);
-    auto sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto resp = http::Response::aeds_owned(
-        contracts::encode_pow_challenge_frame(salt_hex, diff, ts_ms, to_lower_hex(sig)));
-    resp.set_no_store();
-    return resp;
+[[nodiscard]] http::Response issue_ext_pow(ServerRuntimeContext& runtime, const http::Request& req, std::string_view scope_key) {
+    return runtime.issue_scoped_pow(req, scope_key);
 }
 
 void consume_ext_pow(ServerRuntimeContext& runtime, pg::PgConnection& db, const http::Request& req, std::string_view scope_key) {
-    auto hdr = req.header(wire::headers::PowProof);
-    if (!hdr || hdr->empty()) {
-        throw BusinessError(428, "Proof of work is required.", "pow_required");
-    }
-    auto proof = contracts::decode_pow_proof_header(*hdr);
-    const std::int32_t ttl = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds);
-    if (proof.difficulty < static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty)) {
-        throw BusinessError(Rejection::Invalid, "Proof-of-work difficulty is insufficient.");
-    }
-    const std::int64_t now_ms = unix_ms_now();
-    if (now_ms < proof.timestamp_ms - 5000 || now_ms - proof.timestamp_ms > static_cast<std::int64_t>(ttl) * 1000LL) {
-        throw BusinessError(Rejection::Invalid, "Proof-of-work challenge expired.");
-    }
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl);
-    auto expected_sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto actual_sig = from_hex(proof.signature, true);
-    if (!actual_sig || !crypto::fixed_time_equals(*actual_sig, expected_sig)) {
-        throw BusinessError(Rejection::Invalid, "Invalid proof-of-work signature.");
-    }
-    std::string work_input = proof.salt + ":" + proof.nonce;
-    if (!proof.client_nonce.empty()) work_input += ":" + proof.client_nonce;
-    if (!crypto::verify_leading_zero_bits(crypto::Sha256::hash(work_input), static_cast<std::uint32_t>(proof.difficulty)) &&
-        !crypto::verify_leading_zero_bits(crypto::Sha256::hash(proof.salt + proof.nonce), static_cast<std::uint32_t>(proof.difficulty))) {
-        throw BusinessError(Rejection::Invalid, "Proof-of-work solution is invalid.");
-    }
-    auto replay_dig = crypto::Sha256::hash(std::format("{}|{}", scope_key, proof.salt));
-    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(replay_dig)};
-    if (db.execute("INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
-                   "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING", p) == 0) {
-        throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
-    }
+    runtime.verify_and_consume_scoped_pow(db, req, scope_key);
 }
 
 [[nodiscard]] bool valid_admin_handle(std::string_view h) noexcept {
@@ -906,7 +866,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 throw BusinessError(Rejection::Invalid, "Explicit reader registration acceptance is required.");
             }
             auto [bind_tok, _bdig] = gen_b64_token();
-            auto resp = issue_ext_pow(runtime, std::format("reader-registration:{}", bind_tok));
+            auto resp = issue_ext_pow(runtime, req, std::format("reader-registration:{}", bind_tok));
             resp.set_header("Cache-Control", "private, no-store");
             http::CookieOptions opts;
             opts.http_only = true;
@@ -1611,7 +1571,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto rk = wire::Aeds::decode_record<wire::RecoveryKeyVerify>(
                 req.require_aeds_body(wire::limits::RecoveryKeyVerifyFrameBytes),
                 wire::limits::RecoveryKeyVerifyFrameBytes);
-            return issue_ext_pow(runtime, std::format("site-recovery:{}", to_lower_hex(recovery_lookup(rk.key))));
+            return issue_ext_pow(runtime, req, std::format("site-recovery:{}", to_lower_hex(recovery_lookup(rk.key))));
         }, {RatePolicy::Command});
 
         router.add(Method::Post, wire::routes::RecoveryKeyVerify, [&runtime, recovery_lookup](const http::Request& req) {

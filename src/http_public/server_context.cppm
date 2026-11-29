@@ -252,6 +252,7 @@ struct PublicSnapshot {
 
     // Zero-DB Public Media Projection (V2 PublishedMediaProjection parity)
     std::unordered_map<PublishedMediaKey, PublishedMediaMeta, PublishedMediaKeyHash> published_media;
+    std::unordered_set<std::int32_t> articles_with_published_media;
 
     contracts::PublicSeoSettings seo;
     contracts::PublicComplianceSettings compliance;
@@ -286,10 +287,19 @@ struct PublicSnapshot {
     std::vector<PrecompressedBlob> preencoded_sitemap_pages;
     std::vector<std::uint8_t> preencoded_robots_txt;
     std::vector<std::uint8_t> preencoded_manifest_json;
+    std::string web_template_html;
+    bool appearance_active = false;
     std::vector<std::uint8_t> preencoded_index_shell_html;
     std::vector<std::uint8_t> preencoded_index_shell_gzip;
+    std::vector<std::uint8_t> preencoded_index_shell_en_html;
+    std::vector<std::uint8_t> preencoded_index_shell_en_gzip;
+    std::vector<std::uint8_t> preencoded_admin_shell_html;
+    std::vector<std::uint8_t> preencoded_admin_shell_gzip;
     std::unordered_map<std::string, std::vector<std::uint8_t>> preencoded_site_pages_aeds;
     std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_blobs;
+    std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_html;
+    std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_en_html;
+    std::unordered_map<std::string, bool> site_page_configured;
 
     contracts::PublicSearchEngine search_engine;
 
@@ -540,6 +550,17 @@ struct ServerRuntimeContext {
         AdminStepUpAction action,
         std::optional<std::string_view> proof_header,
         std::span<const std::uint8_t, 32> body_digest) const;
+
+    // Unified V2-compatible Scoped PoW (32-hex salt + 43-char base64url HMAC + X-Fsus-Pow-Client-Nonce binding)
+    [[nodiscard]] http::Response issue_scoped_pow(
+        const http::Request& req,
+        std::string_view scope_key,
+        std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) const;
+    void verify_and_consume_scoped_pow(
+        pg::PgConnection& db,
+        const http::Request& req,
+        std::string_view scope_key,
+        std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) const;
 };
 
 void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& runtime);

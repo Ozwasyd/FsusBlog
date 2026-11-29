@@ -21,6 +21,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
 void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_identity_authoring_community_admin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+http::Response handle_author_article_page_query(ServerRuntimeContext& runtime, const http::Request& req, bool owner_scoped);
 
 // Pre-route WAF shield evaluation (O(log N) IpCidrTable + UA bot spoof check + custom rules + read-only circuit breaker)
 [[nodiscard]] std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req);

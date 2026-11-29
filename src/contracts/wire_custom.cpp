@@ -1096,6 +1096,10 @@ public:
         for (std::size_t i = 0; i < n; ++i) head_.u8(0);
         return *this;
     }
+    InboxPodWriter& fixed_bytes(std::string_view s) {
+        head_.fixed_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
+        return *this;
+    }
     InboxPodWriter& text(std::string_view s, std::size_t limit) {
         check_proto(s.size() <= limit && is_valid_utf8(s), "Invalid inbox text");
         head_.i32(static_cast<std::int32_t>(arena_.size()));
@@ -1192,7 +1196,8 @@ std::vector<std::uint8_t> encode_inbox_list_frame(
     check_proto(items.size() <= 50 && total >= static_cast<std::int32_t>(items.size()), "Invalid inbox list counts");
     InboxPodWriter w;
     if (!next_cursor.empty()) {
-        w.i32(0x4D534743).i32(1).boolean(true).text(next_cursor, 32);
+        check_proto(next_cursor.size() == 32, "Invalid inbox list cursor");
+        w.i32(0x4D534743).i32(1).boolean(true).i32(32).fixed_bytes(next_cursor);
     }
     w.i32(total).i32(static_cast<std::int32_t>(items.size()));
     for (const auto& item : items) {
@@ -1356,7 +1361,7 @@ void write_site_passkey_row(wire::Writer& w, const SitePasskeyRow& row, bool exp
         throw ProtocolError("Invalid site Passkey row.");
     }
     w.i64(row.created_at_ms);
-    w.optional(row.last_used_at_ms, [](wire::Writer& iw, std::int64_t ts) { iw.i64(ts); });
+    w.i64(row.last_used_at_ms.value_or(0));
     w.boolean(row.backup_eligible).boolean(row.backed_up).boolean(row.current);
 }
 } // namespace

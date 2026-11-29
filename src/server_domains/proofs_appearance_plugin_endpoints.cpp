@@ -156,40 +156,12 @@ struct AppearancePackageInfo {
     return out;
 }
 
-[[nodiscard]] http::Response issue_app_pow(ServerRuntimeContext& runtime, std::string_view scope) {
-    auto salt = crypto::random_bytes(32);
-    std::string salt_hex = to_lower_hex(salt);
-    const std::int32_t diff = static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty);
-    const std::int32_t ttl = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds);
-    const std::int64_t ts_ms = unix_ms_now();
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope, salt_hex, diff, ts_ms, ttl);
-    auto sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto resp = http::Response::aeds_owned(
-        contracts::encode_pow_challenge_frame(salt_hex, diff, ts_ms, to_lower_hex(sig)));
-    resp.set_no_store();
-    return resp;
+[[nodiscard]] http::Response issue_app_pow(ServerRuntimeContext& runtime, const http::Request& req, std::string_view scope) {
+    return runtime.issue_scoped_pow(req, scope);
 }
 
 void consume_app_pow(ServerRuntimeContext& runtime, pg::PgConnection& db, const http::Request& req, std::string_view scope) {
-    auto hdr = req.header(wire::headers::PowProof);
-    if (!hdr || hdr->empty()) throw BusinessError(428, "Proof of work is required.", "pow_required");
-    auto proof = contracts::decode_pow_proof_header(*hdr);
-    const std::int32_t ttl = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds);
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope, proof.salt, proof.difficulty, proof.timestamp_ms, ttl);
-    auto exp_sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto act_sig = from_hex(proof.signature, true);
-    if (!act_sig || !crypto::fixed_time_equals(*act_sig, exp_sig)) throw BusinessError(Rejection::Invalid, "Invalid PoW signature.");
-    std::string work = proof.salt + ":" + proof.nonce;
-    if (!proof.client_nonce.empty()) work += ":" + proof.client_nonce;
-    if (!crypto::verify_leading_zero_bits(crypto::Sha256::hash(work), static_cast<std::uint32_t>(proof.difficulty)) &&
-        !crypto::verify_leading_zero_bits(crypto::Sha256::hash(proof.salt + proof.nonce), static_cast<std::uint32_t>(proof.difficulty))) {
-        throw BusinessError(Rejection::Invalid, "Invalid PoW nonce.");
-    }
-    auto rdig = crypto::Sha256::hash(std::format("{}|{}", scope, proof.salt));
-    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(rdig)};
-    if (db.execute("INSERT INTO public.scoped_pow_consumed (digest, expires_at) VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING", p) == 0) {
-        throw BusinessError(Rejection::Conflict, "PoW challenge already consumed.");
-    }
+    runtime.verify_and_consume_scoped_pow(db, req, scope);
 }
 
 } // namespace
@@ -591,13 +563,21 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::int64_t before = parse_i64(req.query_bounded("before", 19).value_or("")).value_or(0);
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i64(before)};
+        std::size_t page_limit = wire::limits::AdminAppearanceHistoryPageSize;
+        if (auto lq = req.query_bounded("limit", 8); lq && !lq->empty()) {
+            auto lv = parse_i64(*lq);
+            if (!lv || *lv < 1 || *lv > static_cast<std::int64_t>(wire::limits::AdminAppearanceHistoryMaximumItems)) {
+                throw BusinessError(Rejection::Invalid, "Invalid appearance history limit.");
+            }
+            page_limit = static_cast<std::size_t>(*lv);
+        }
+        std::array<pg::PgParam, 2> p = {pg::PgParam::i64(before), pg::PgParam::i32(static_cast<std::int32_t>(page_limit + 1))};
         auto rows = conn.get().query(
             "SELECT a.revision, a.happened_at, ap.handle, a.rollback, a.previous_theme_digest, a.previous_font_digest, a.theme_digest, a.font_digest "
             "FROM public.appearance_activation_audit a JOIN public.admin_principal ap ON ap.id = a.principal_id "
-            "WHERE ($1 = 0 OR a.revision < $1) ORDER BY a.revision DESC LIMIT 21", p);
-        bool has_more = rows.row_count() > wire::limits::AdminAppearanceHistoryPageSize;
-        std::size_t cnt = std::min<std::size_t>(wire::limits::AdminAppearanceHistoryPageSize, rows.row_count());
+            "WHERE ($1 = 0 OR a.revision < $1) ORDER BY a.revision DESC LIMIT $2", p);
+        bool has_more = rows.row_count() > page_limit;
+        std::size_t cnt = std::min<std::size_t>(page_limit, rows.row_count());
         std::int64_t next_before = (has_more && cnt > 0) ? rows[cnt - 1][0].as_i64() : 0;
         wire::Writer w;
         w.i64(next_before).i32(static_cast<std::int32_t>(cnt));
@@ -637,7 +617,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Post, wire::routes::AdminAppearancePow, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_app_pow(runtime, std::format("admin-appearance:{}", admin.uuid.to_string()));
+        return issue_app_pow(runtime, req, std::format("admin-appearance:{}", admin.uuid.to_string()));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminAppearanceStepUpBegin, [&runtime](const http::Request& req) {
@@ -680,7 +660,6 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
-        wire::AdminAppearanceState out{};
         bool need_proof = false;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -708,10 +687,9 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                 "INSERT INTO public.appearance_activation_audit "
                 "(revision, principal_id, rollback, previous_theme_digest, previous_font_digest, theme_digest, font_digest, happened_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, pg_catalog.clock_timestamp())", ap);
-            out = wire::AdminAppearanceState{next_rev, cmd.theme, cmd.font, !runtime.capabilities.appearance_root.empty(), true, prev_t, prev_f};
         });
         if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(out));
+        auto resp = http::Response::aeds_empty_success();
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
@@ -771,19 +749,57 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     // =========================================================================
     // 3. Author Sandboxed Plugin Preview Endpoint (POST /api/v2/authoring/draft/{id:int}/plugin-preview.md)
     // =========================================================================
-    router.add(Method::Post, "/api/v2/authoring/draft/{id:int}/plugin-preview.md", [&runtime](const http::Request& req) {
+    struct PluginConsentEntry {
+        Uuid admin_id;
+        std::int64_t generation = 0;
+        std::array<std::uint8_t, 32> session_sha256{};
+        std::int32_t article_id = 0;
+        std::int64_t revision = 0;
+        std::int64_t expires_ms = 0;
+    };
+    struct PluginConsentStore {
+        std::mutex mu;
+        std::unordered_map<std::string, PluginConsentEntry> entries;
+    };
+    auto consent_store = std::make_shared<PluginConsentStore>();
+
+    router.add(Method::Post, "/api/v2/authoring/draft/{id:int}/plugin-preview.md", [&runtime, consent_store](const http::Request& req) {
         std::int32_t art_id = req.route_i32("id").value_or(0);
         if (art_id <= 0) throw BusinessError(Rejection::NotFound, "Draft not found.");
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
-        std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(art_id), pg::PgParam::uuid(admin.uuid)};
-        auto arows = conn.get().query("SELECT revision, title, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted", ap);
-        if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
+        auto rev_q = req.query_bounded("revision", 19);
+        std::optional<std::int64_t> req_rev;
+        if (rev_q && !rev_q->empty()) {
+            req_rev = parse_i64(*rev_q);
+            if (!req_rev || *req_rev <= 0) throw BusinessError(Rejection::Invalid, "Invalid plugin preview revision.");
+        }
+
+        std::string markdown_body;
+        std::int64_t effective_rev = 0;
+        if (req_rev) {
+            std::array<pg::PgParam, 3> rp = {pg::PgParam::i32(art_id), pg::PgParam::uuid(admin.uuid), pg::PgParam::i64(*req_rev)};
+            auto rrows = conn.get().query(
+                "SELECT r.revision, r.body FROM public.article a "
+                "JOIN public.article_revision r ON r.article_id = a.id AND r.revision = $3 "
+                "WHERE a.id = $1 AND a.owner_id = $2 AND NOT a.deleted", rp);
+            if (rrows.empty()) throw BusinessError(Rejection::NotFound, "Draft revision not found.");
+            effective_rev = rrows[0][0].as_i64();
+            markdown_body = rrows[0][1].as_str();
+        } else {
+            std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(art_id), pg::PgParam::uuid(admin.uuid)};
+            auto arows = conn.get().query("SELECT revision, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted", ap);
+            if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
+            effective_rev = arows[0][0].as_i64();
+            markdown_body = arows[0][1].as_str();
+        }
 
         std::string plugin_id = std::string(req.query_bounded("pluginId", 128).value_or(runtime.capabilities.author_plugin_preview_id));
+        if (plugin_id.empty()) plugin_id = "fsus.markdown-preview";
+        std::string plugin_version = "1.0.0";
         std::string script_src;
-        if (!plugin_id.empty() && !runtime.capabilities.platform_plugin_root.empty()) {
+        if (!runtime.capabilities.platform_plugin_root.empty()) {
             try {
                 auto pdir = sys::DirFd::open_dir(runtime.capabilities.platform_plugin_root, false, false);
                 std::string rel = plugin_id + ".mjs";
@@ -793,47 +809,122 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                 }
             } catch (...) {}
         }
-        if (script_src.empty() && !req.body.empty() && req.body.size() <= 256 * 1024) {
-            script_src.assign(reinterpret_cast<const char*>(req.body.data()), req.body.size());
+        std::string plugin_digest = to_lower_hex(crypto::Sha256::hash(
+            script_src.empty() ? std::string_view("fsus-builtin-preview-v1") : std::string_view(script_src)));
+
+        auto add_security_headers = [](http::Response& resp) {
+            resp.set_header("Cache-Control", "private, no-store");
+            resp.set_header("X-Content-Type-Options", "nosniff");
+            resp.set_header("Cross-Origin-Resource-Policy", "same-origin");
+            resp.set_header("Referrer-Policy", "no-referrer");
+        };
+
+        auto consent_q = req.query_bounded("consent", 8);
+        if (consent_q && *consent_q == "1") {
+            std::array<std::uint8_t, 32> rnd{};
+            crypto::fill_random(rnd);
+            std::string tok = to_lower_hex(rnd);
+            const std::int64_t now_ms = unix_ms_now();
+            {
+                std::lock_guard lk(consent_store->mu);
+                for (auto it = consent_store->entries.begin(); it != consent_store->entries.end(); ) {
+                    if (it->second.expires_ms <= now_ms) it = consent_store->entries.erase(it);
+                    else ++it;
+                }
+                if (consent_store->entries.size() >= 1024) consent_store->entries.clear();
+                consent_store->entries.emplace(tok, PluginConsentEntry{
+                    admin.uuid, admin.generation, admin.token_sha256, art_id, effective_rev, now_ms + 90'000LL
+                });
+            }
+            http::Response resp;
+            resp.status = 204;
+            add_security_headers(resp);
+            resp.set_header("X-Fsus-Plugin-Consent", tok);
+            resp.set_header("X-Fsus-Plugin-Id", plugin_id);
+            resp.set_header("X-Fsus-Plugin-Version", plugin_version);
+            resp.set_header("X-Fsus-Plugin-Digest", plugin_digest);
+            return resp;
         }
-        if (script_src.empty()) {
-            // Identity transform fallback when no plugin script installed
-            std::string body = arows[0][2].as_str();
-            auto resp = http::Response::bytes_owned(
-                std::vector<std::uint8_t>(body.begin(), body.end()), "text/markdown; charset=utf-8", 200);
-            resp.set_no_store();
+        if (consent_q && *consent_q == "0") {
+            auto tok_h = req.header("X-Fsus-Plugin-Consent");
+            if (!tok_h || !is_lower_hex_64(*tok_h)) throw BusinessError(Rejection::Invalid, "Invalid plugin consent token.");
+            {
+                std::lock_guard lk(consent_store->mu);
+                auto it = consent_store->entries.find(std::string(*tok_h));
+                if (it != consent_store->entries.end() && it->second.admin_id == admin.uuid &&
+                    it->second.article_id == art_id && it->second.revision == effective_rev) {
+                    consent_store->entries.erase(it);
+                }
+            }
+            http::Response resp;
+            resp.status = 204;
+            add_security_headers(resp);
             return resp;
         }
 
-        json::Object jreq;
-        jreq.emplace_back("id", plugin_id.empty() ? "preview" : plugin_id);
-        jreq.emplace_back("source", script_src);
-        jreq.emplace_back("markdown", arows[0][2].as_str());
-        jreq.emplace_back("timeoutMs", std::int64_t{200});
-        std::string req_str = json::stringify(json::Value(std::move(jreq)));
-        std::vector<std::uint8_t> stdin_b(req_str.begin(), req_str.end());
+        // Execute phase: validate & single-use consume X-Fsus-Plugin-Consent when ?revision= or header is supplied
+        auto tok_h = req.header("X-Fsus-Plugin-Consent");
+        if (req_rev.has_value() || tok_h.has_value()) {
+            if (!tok_h || !is_lower_hex_64(*tok_h)) throw BusinessError(Rejection::Forbidden, "Plugin preview consent is required.");
+            const std::int64_t now_ms = unix_ms_now();
+            bool valid = false;
+            {
+                std::lock_guard lk(consent_store->mu);
+                auto it = consent_store->entries.find(std::string(*tok_h));
+                if (it != consent_store->entries.end()) {
+                    const auto& e = it->second;
+                    if (e.expires_ms > now_ms && e.admin_id == admin.uuid && e.generation == admin.generation &&
+                        crypto::fixed_time_equals(e.session_sha256, admin.token_sha256) &&
+                        e.article_id == art_id && e.revision == effective_rev) {
+                        valid = true;
+                    }
+                    consent_store->entries.erase(it);
+                }
+            }
+            if (!valid) throw BusinessError(Rejection::Forbidden, "Plugin preview consent expired or invalid.");
+        }
 
+        if (script_src.empty() && !req.body.empty() && req.body.size() <= 256 * 1024) {
+            script_src.assign(reinterpret_cast<const char*>(req.body.data()), req.body.size());
+        }
         std::vector<std::uint8_t> out_md;
-        std::string worker_exe = "build/bin/fsusblog-plugin-worker";
-        if (sys::stat_path(worker_exe).exists) {
-            sys::SandboxPolicy pol;
-            pol.deny_network = true;
-            pol.deny_host_files = true;
-            pol.cpu_seconds = 3;
-            pol.memory_bytes = 128ULL * 1024 * 1024;
-            std::vector<std::string> args;
-            std::vector<std::pair<std::string, std::string>> env;
-            auto res = sys::run_sandboxed_subprocess(worker_exe, args, env, stdin_b, 4000, pol, 2 * 1024 * 1024);
-            if (!res.timed_out && res.exit_code == 0 && !res.stdout_bytes.empty()) {
-                out_md = std::move(res.stdout_bytes);
+        if (script_src.empty()) {
+            out_md.assign(markdown_body.begin(), markdown_body.end());
+        } else {
+            json::Object jreq;
+            jreq.emplace_back("id", plugin_id);
+            jreq.emplace_back("source", script_src);
+            jreq.emplace_back("markdown", markdown_body);
+            jreq.emplace_back("timeoutMs", std::int64_t{200});
+            std::string req_str = json::stringify(json::Value(std::move(jreq)));
+            std::vector<std::uint8_t> stdin_b(req_str.begin(), req_str.end());
+
+            std::string worker_exe = "build/bin/fsusblog-plugin-worker";
+            if (sys::stat_path(worker_exe).exists) {
+                sys::SandboxPolicy pol;
+                pol.deny_network = true;
+                pol.deny_host_files = true;
+                pol.cpu_seconds = 3;
+                pol.memory_bytes = 128ULL * 1024 * 1024;
+                std::vector<std::string> args;
+                std::vector<std::pair<std::string, std::string>> env;
+                auto res = sys::run_sandboxed_subprocess(worker_exe, args, env, stdin_b, 4000, pol, 2 * 1024 * 1024);
+                if (!res.timed_out && res.exit_code == 0 && !res.stdout_bytes.empty()) {
+                    out_md = std::move(res.stdout_bytes);
+                }
+            }
+            if (out_md.empty()) {
+                int rc = js::execute_pure_plugin_stdio(stdin_b, out_md);
+                if (rc != 0) throw BusinessError(Rejection::Invalid, "Plugin preview execution rejected.");
             }
         }
-        if (out_md.empty()) {
-            int rc = js::execute_pure_plugin_stdio(stdin_b, out_md);
-            if (rc != 0) throw BusinessError(Rejection::Invalid, "Plugin preview execution rejected.");
+        if (out_md.size() > 16384) {
+            std::size_t cap = 16384;
+            while (cap > 0 && (out_md[cap] & 0xC0u) == 0x80u) --cap;
+            out_md.resize(cap);
         }
-        auto resp = http::Response::bytes_owned(std::move(out_md), "text/markdown; charset=utf-8", 200);
-        resp.set_no_store();
+        auto resp = http::Response::bytes_owned(std::move(out_md), "text/plain; charset=utf-8", 200);
+        add_security_headers(resp);
         return resp;
     }, {RatePolicy::Command, true});
 }

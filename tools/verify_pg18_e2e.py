@@ -303,7 +303,7 @@ def solve_pow_challenge(raw: bytes) -> str:
     diff = struct.unpack_from("<i", pay, 64)[0]
     ts_ms = struct.unpack_from("<q", pay, 68)[0]
     sig = pay[76:204].split(b"\x00", 1)[0].decode("ascii")
-    client_nonce = "e2e-cnonce-1"
+    client_nonce = "0123456789abcdef0123456789abcdef"
     full_bytes, rem_bits = divmod(diff, 8)
     mask = (0xFF << (8 - rem_bits)) & 0xFF
     nonce_i = 0
@@ -540,7 +540,7 @@ def main() -> int:
             reg_frame,
             {**base_mut, "X-Fsus-Admin-Bootstrap-Token": boot_out["bootstrapToken"], "Cookie": cookie_header(admin_jar)},
         )
-        assert st == 200 and decode_aeds(raw)[0] == 18, f"AdminBootstrapComplete failed: {st}"
+        assert st == 200 and decode_aeds(raw)[0] == 240, f"AdminBootstrapComplete failed: {st}"
         parse_cookie_jar(admin_jar, sc)
 
         # Verify AdminSession emits X-Fsus-Admin-Permission-Session & CSP includes wasm-unsafe-eval
@@ -568,7 +568,7 @@ def main() -> int:
             assert_frame,
             {**base_mut, "Cookie": cookie_header(admin_jar)},
         )
-        assert st == 200 and decode_aeds(raw)[0] == 18, f"AdminPasskeyComplete failed: {st}"
+        assert st == 200 and decode_aeds(raw)[0] == 240, f"AdminPasskeyComplete failed: {st}"
         parse_cookie_jar(admin_jar, sc)
         st, hdrs, _, _ = http_req(http_port, "GET", "/api/v2/admin/identity/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 200
@@ -599,7 +599,10 @@ def main() -> int:
         empty_ok = encode_aeds(240, struct.pack("<I", 1))
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/identity/reader-registration/status.aeds")
         assert st == 200
-        st, _, sc, raw = http_req(http_port, "POST", "/api/v2/identity/reader-registration/pow.aeds", empty_ok, base_mut)
+        st, _, sc, raw = http_req(
+            http_port, "POST", "/api/v2/identity/reader-registration/pow.aeds", empty_ok,
+            {**base_mut, "X-Fsus-Pow-Client-Nonce": "0123456789abcdef0123456789abcdef"},
+        )
         assert st == 200
         parse_cookie_jar(reader_jar, sc)
         pow_hdr = solve_pow_challenge(raw)
@@ -665,14 +668,14 @@ def main() -> int:
         assert still_en == "1", f"Forged proof must NOT cancel active subscription (got enabled count={still_en})"
 
         # 7. Create Category + 3 Tags (exercises coalesced snapshot rebuild + binary PG decode)
-        cat_pay = uuid.uuid4().bytes + aeds_text("系统内核") + aeds_text("底层性能优化")
+        cat_pay = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text("系统内核") + aeds_text("底层性能优化")
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/taxonomy/categories/create.aeds", encode_aeds(33058, cat_pay), auth_hdrs)
         assert st == 200 and decode_aeds(raw)[0] == 33059
         cat_id = struct.unpack_from("<i", decode_aeds(raw)[1], 0)[0]
 
         tag_ids = []
         for tname in ("C++23", "WAND", "PostgreSQL18"):
-            tag_pay = uuid.uuid4().bytes + aeds_text(tname) + aeds_text("desc")
+            tag_pay = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text(tname) + aeds_text("desc")
             st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/taxonomy/tags/create.aeds", encode_aeds(33060, tag_pay), auth_hdrs)
             assert st == 200 and decode_aeds(raw)[0] == 32945
             tag_ids.append(struct.unpack_from("<i", decode_aeds(raw)[1], 0)[0])
@@ -793,11 +796,11 @@ def main() -> int:
         # Attach media to Article #1 -> EnsureUnreferenced blocks PrivateMediaRemove with 409!
         att_pay = struct.pack("<iq", art_id, cur_rev + 1) + uuid.uuid4().bytes + media_uuid_bytes + b"\x01"
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/draft/media.aeds", encode_aeds(32871, att_pay), auth_hdrs)
-        assert st == 200 and decode_aeds(raw)[0] == 32870
+        assert st == 200 and decode_aeds(raw)[0] == 32770
         st, _, _, _ = http_req(http_port, "POST", f"/api/v2/media/{media_uuid}/remove.aeds", b"", auth_hdrs)
         assert st == 409, f"Referenced private media must return 409 on remove, got {st}"
 
-        # Canvas Create + List + Portable ZIP Bundle Export
+        # Canvas Create + List + Portable .fsuscanvas Bundle Export
         canvas_uuid = uuid.uuid4()
         edge_uuid = uuid.uuid4()
         c_create = encode_aeds(32773, canvas_uuid.bytes + edge_uuid.bytes + struct.pack("<ii", art_id, art2_id))
@@ -805,8 +808,8 @@ def main() -> int:
         assert st == 200 and decode_aeds(raw)[0] == 32774
         st, _, _, raw = http_req(http_port, "GET", "/api/v2/authoring/canvas/documents.aeds", headers=auth_hdrs)
         assert st == 200 and decode_aeds(raw)[0] == 32812
-        st, _, _, zip_raw = http_req(http_port, "GET", f"/api/v2/authoring/canvas/documents/{canvas_uuid}/bundle", headers=auth_hdrs)
-        assert st == 200 and zip_raw[:2] == b"PK", f"Canvas bundle export must return ZIP, got {st}"
+        st, bundle_hdrs, _, bundle_raw = http_req(http_port, "GET", f"/api/v2/authoring/canvas/documents/{canvas_uuid}/bundle", headers=auth_hdrs)
+        assert st == 200 and "application/vnd.fsus.canvas+json" in bundle_hdrs.get("content-type", "") and "nodes" in json.loads(bundle_raw), f"Canvas bundle export must return .fsuscanvas JSON, got {st}"
 
         # Workspace Layout + Recent Opens + Author Full-Text Search
         lay_pay = struct.pack("<iqii", 1, 0, art_id, 1) + struct.pack("<i", art_id) + b"\x01"
@@ -821,7 +824,7 @@ def main() -> int:
         # Async DocumentExportWorker (DOCX + PDF) -> poll until state=3 -> Download!
         import time
         exp_tid = uuid.uuid4()
-        exp_create = encode_aeds(33044, exp_tid.bytes + struct.pack("<iqqB", art_id, cur_rev + 2, 1, 2)) # fmt=2 DOCX
+        exp_create = encode_aeds(33044, exp_tid.bytes + struct.pack("<iqqB", art_id, cur_rev + 2, 1, 3)) # fmt=3 DOCX (V2 enum: 1=HTML,2=PDF,3=DOCX,4=EPUB)
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/document-exports/create.aeds", exp_create, auth_hdrs)
         assert st == 200
         dl_bytes = b""
@@ -832,13 +835,15 @@ def main() -> int:
             time.sleep(0.25)
         assert st == 200 and dl_bytes[:2] == b"PK", f"Async DOCX export download failed: status={st}"
 
-        # Admin Governance: Inventory, Taxonomy List & Delete Dependency Guard (409), SiteTraffic, AdminInboxQueue
+        # Admin Governance: Inventory, Taxonomy List & Dependency Query & Delete Guard (409), SiteTraffic, AdminInboxQueue
         st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/articles.aeds", headers=auth_hdrs)
         assert st == 200 and decode_aeds(raw)[0] == 32840
         st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/taxonomy/categories.aeds", headers=auth_hdrs)
         assert st == 200 and decode_aeds(raw)[0] == 32864
+        st, _, _, raw = http_req(http_port, "GET", f"/api/v2/admin/identity/taxonomy/categories.aeds?dependency={cat_id}", headers=auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 33070
         st, _, _, raw = http_req(http_port, "POST", f"/api/v2/admin/identity/taxonomy/categories/{cat_id}/delete.aeds", b"", auth_hdrs)
-        assert st == 409 and decode_aeds(raw)[0] == 33070, f"Deleting referenced category must return 409 dependencies, got {st}"
+        assert st == 409 and decode_aeds(raw)[0] == 251, f"Deleting referenced category must return 409 ApiError, got {st}"
         st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/site-traffic.aeds", headers=auth_hdrs)
         assert st == 200 and decode_aeds(raw)[0] == 33071
         st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/inbox.aeds", headers=auth_hdrs)
@@ -879,7 +884,7 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/appearance/catalog.aeds", headers=auth_hdrs)
         assert st == 200 and decode_aeds(raw)[0] == 32937 and theme_digest.encode() in raw
         app_cmd = encode_aeds(32938, struct.pack("<q", 0) + aeds_text("") + aeds_text("") + aeds_text(theme_digest) + aeds_text("") + b"\x00")
-        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/appearance/pow.aeds", b"", auth_hdrs)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/appearance/pow.aeds", b"", {**auth_hdrs, "X-Fsus-Pow-Client-Nonce": "0123456789abcdef0123456789abcdef"})
         assert st == 200
         app_pow = solve_pow_challenge(raw)
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/appearance/step-up/begin.aeds", app_cmd, auth_hdrs)
@@ -889,18 +894,22 @@ def main() -> int:
         assert st == 200
         app_mfa = decode_mfa_challenge_result_proof(raw)
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/appearance/apply.aeds", app_cmd, {**auth_hdrs, "X-Fsus-Pow-Proof": app_pow, "X-Fsus-Mfa-Proof": app_mfa})
-        assert st == 200 and decode_aeds(raw)[0] == 32936
+        assert st == 200 and decode_aeds(raw)[0] == 240
         st, _, _, css_body = http_req(http_port, "GET", "/site-appearance/current.css")
         assert st == 200 and b"--fsus-accent: #1a56db" in css_body
 
-        # 13c) Sandboxed Plugin Preview Endpoint
+        # 13c) Sandboxed Plugin Preview Endpoint (ad-hoc + V2 3-phase consent)
         plugin_src = b'export default { id: "preview", hooks: { "markdown.render.before": (ctx) => ctx.payload + "\\n\\n<!-- plugin-ok -->" } };'
         st, _, _, preview_md = http_req(http_port, "POST", f"/api/v2/authoring/draft/{art_id}/plugin-preview.md?pluginId=preview", plugin_src, {**auth_hdrs, "Content-Type": "text/javascript"})
         assert st == 200 and b"<!-- plugin-ok -->" in preview_md, f"Plugin preview failed: {st} {preview_md[:120]!r}"
+        st, chdrs, _, _ = http_req(http_port, "POST", f"/api/v2/authoring/draft/{art_id}/plugin-preview.md?revision={cur_rev + 2}&consent=1", b"", auth_hdrs)
+        assert st == 204 and len(chdrs.get("x-fsus-plugin-consent", "")) == 64
+        st, phdrs, _, pbody = http_req(http_port, "POST", f"/api/v2/authoring/draft/{art_id}/plugin-preview.md?revision={cur_rev + 2}", b"", {**auth_hdrs, "X-Fsus-Plugin-Consent": chdrs["x-fsus-plugin-consent"]})
+        assert st == 200 and "text/plain" in phdrs.get("content-type", "") and len(pbody) > 0
 
         # 13d) Full Reader Comment Submit (PoW) -> Admin Claim -> Admin Moderation Step-Up -> Decision -> Context/Thread/Report/AuthorEdit/Delete + Root PoW Policy
         reader_mut = {**base_mut, "Cookie": cookie_header(reader_jar)}
-        st, _, _, raw = http_req(http_port, "POST", "/api/v2/comments/pow-challenge.aeds", b"", reader_mut)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/comments/pow-challenge.aeds", b"", {**reader_mut, "X-Fsus-Pow-Client-Nonce": "0123456789abcdef0123456789abcdef"})
         assert st == 200
         c_pow = solve_pow_challenge(raw)
         c_sub = encode_aeds(32792, struct.pack("<iq", art_id, pub_id) + uuid.uuid4().bytes + b"\x01" + aeds_text("ReaderOne") + aeds_text("Phase 3 comment body!"))
@@ -935,6 +944,8 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art_id}/context/{new_cid}")
         assert st == 200 and decode_aeds(raw)[0] == 210
         st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art_id}/thread/{new_cid}")
+        assert st == 200 and decode_aeds(raw)[0] == 8
+        st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art_id}/children/{new_cid}")
         assert st == 200 and decode_aeds(raw)[0] == 209
         rep_req = encode_aeds(223, json.dumps({"reasonCode": "spam", "detail": "test report"}).encode())
         st, _, _, raw = http_req(http_port, "POST", f"/api/v2/comments/{art_id}/{new_cid}/report.aeds", rep_req, reader_mut)
@@ -947,12 +958,12 @@ def main() -> int:
         assert st == 200
         edit_ch = json.loads(decode_aeds(raw)[1])["challenge"]
         st, _, _, raw = http_req(http_port, "POST", f"/api/binary/comment/{new_cid}/author/edit", encode_aeds(217, json.dumps({"challenge": edit_ch, "content": "Edited Phase 3 comment!"}).encode()), reader_mut)
-        assert st == 200 and json.loads(decode_aeds(raw)[1])["code"] == "edited"
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["code"] == "ok"
         st, _, _, raw = http_req(http_port, "POST", f"/api/binary/comment/{new_cid}/author/challenge", encode_aeds(215, b'{"purpose":"delete"}'), reader_mut)
         assert st == 200
         del_ch = json.loads(decode_aeds(raw)[1])["challenge"]
         st, _, _, raw = http_req(http_port, "POST", f"/api/binary/comment/{new_cid}/author/delete", encode_aeds(219, json.dumps({"challenge": del_ch}).encode()), reader_mut)
-        assert st == 200 and json.loads(decode_aeds(raw)[1])["code"] == "deleted"
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["code"] == "ok"
 
         # Root Comment PoW Policy (Get -> StepUp Begin/Complete -> Apply)
         st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/operations/risk-readiness/root-comment-proof.aeds", headers=auth_hdrs)
@@ -1309,7 +1320,7 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/preview", encode_aeds(240, json.dumps({"markdown": "# Title\nHello **V3**!"}).encode()), auth_hdrs)
         assert st == 200 and "<strong>V3</strong>" in json.loads(decode_aeds(raw)[1])["html"]
         st, _, sc_loc, raw = http_req(http_port, "PUT", "/api/binary/locale-preference", encode_aeds(240, json.dumps({"locale": "en-US"}).encode()), base_mut)
-        assert st == 200 and any("fsus-locale=en-US" in c for c in sc_loc)
+        assert st == 200 and any("fsus_locale=en-US" in c for c in sc_loc)
 
         vault_dir = tmpdir / "vault"
         vault_dir.mkdir(exist_ok=True)

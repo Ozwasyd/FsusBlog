@@ -15,10 +15,6 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::span<const std::uint8_t> as_bytes(std::string_view sv) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size());
-}
-
 [[nodiscard]] std::optional<std::int64_t> parse_i64(std::string_view sv) noexcept {
     if (sv.empty() || sv.size() > 19) return std::nullopt;
     std::int64_t v = 0;
@@ -45,50 +41,12 @@ namespace {
     return out;
 }
 
-[[nodiscard]] http::Response issue_gov_pow(ServerRuntimeContext& runtime, std::string_view scope) {
-    auto salt = crypto::random_bytes(32);
-    std::string salt_hex = to_lower_hex(salt);
-    const std::int32_t diff = static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty);
-    const std::int32_t ttl = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds);
-    const std::int64_t ts_ms = unix_ms_now();
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope, salt_hex, diff, ts_ms, ttl);
-    auto sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto resp = http::Response::aeds_owned(
-        contracts::encode_pow_challenge_frame(salt_hex, diff, ts_ms, to_lower_hex(sig)));
-    resp.set_no_store();
-    return resp;
+[[nodiscard]] http::Response issue_gov_pow(ServerRuntimeContext& runtime, const http::Request& req, std::string_view scope) {
+    return runtime.issue_scoped_pow(req, scope);
 }
 
 void consume_gov_pow(ServerRuntimeContext& runtime, pg::PgConnection& db, const http::Request& req, std::string_view scope) {
-    auto hdr = req.header(wire::headers::PowProof);
-    if (!hdr || hdr->empty()) throw BusinessError(428, "Proof of work is required.", "pow_required");
-    auto proof = contracts::decode_pow_proof_header(*hdr);
-    const std::int32_t ttl = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds);
-    if (proof.difficulty < static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty)) {
-        throw BusinessError(Rejection::Invalid, "Proof-of-work difficulty is insufficient.");
-    }
-    const std::int64_t now_ms = unix_ms_now();
-    if (now_ms < proof.timestamp_ms - 5000 || now_ms - proof.timestamp_ms > static_cast<std::int64_t>(ttl) * 1000LL) {
-        throw BusinessError(Rejection::Invalid, "Proof-of-work challenge expired.");
-    }
-    std::string msg = std::format("{}|{}|{}|{}|{}", scope, proof.salt, proof.difficulty, proof.timestamp_ms, ttl);
-    auto exp_sig = crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(msg));
-    auto act_sig = from_hex(proof.signature, true);
-    if (!act_sig || !crypto::fixed_time_equals(*act_sig, exp_sig)) {
-        throw BusinessError(Rejection::Invalid, "Invalid proof-of-work signature.");
-    }
-    std::string work = proof.salt + ":" + proof.nonce;
-    if (!proof.client_nonce.empty()) work += ":" + proof.client_nonce;
-    if (!crypto::verify_leading_zero_bits(crypto::Sha256::hash(work), static_cast<std::uint32_t>(proof.difficulty)) &&
-        !crypto::verify_leading_zero_bits(crypto::Sha256::hash(proof.salt + proof.nonce), static_cast<std::uint32_t>(proof.difficulty))) {
-        throw BusinessError(Rejection::Invalid, "Invalid proof-of-work solution.");
-    }
-    auto rdig = crypto::Sha256::hash(std::format("{}|{}", scope, proof.salt));
-    std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(rdig)};
-    if (db.execute("INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
-                   "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING", p) == 0) {
-        throw BusinessError(Rejection::Conflict, "Proof-of-work challenge already consumed.");
-    }
+    runtime.verify_and_consume_scoped_pow(db, req, scope);
 }
 
 void copy_rev_meta_gov(pg::PgConnection& db, std::int32_t article_id, std::int64_t from_rev, std::int64_t to_rev) {
@@ -177,26 +135,224 @@ void write_admin_inbox_row(
     std::int32_t status,
     bool is_system,
     std::int64_t updated_ms,
-    std::int64_t last_msg_id,
-    std::int32_t last_sender,
-    bool last_internal,
-    std::string_view preview,
     std::int32_t unread_count,
-    std::int64_t admin_read_through,
     bool shared) {
-    w.i64(id).uuid(account).text(subject, 640).i32(status).boolean(is_system)
-     .i64(updated_ms).i64(last_msg_id).i32(last_sender).boolean(last_internal)
-     .text(preview, 256);
+    w.i64(id).uuid(account).text(subject, 640).i32(status).boolean(is_system).i64(updated_ms);
     if (shared) {
-        w.i32(unread_count).i64(admin_read_through);
+        w.i32(unread_count);
     }
 }
 
-[[nodiscard]] std::string compute_inbox_thread_version(std::int64_t conv_id, std::int32_t status, std::int64_t last_msg_id) {
-    return std::format("{}:{}:{}", conv_id, status, last_msg_id);
+[[nodiscard]] std::string encode_admin_inbox_cursor64(
+    std::span<const std::uint8_t> key, std::int64_t primary_id, std::int64_t aux = 0) {
+    std::array<std::uint8_t, 48> raw{};
+    write_i64_le(raw.data() + 0, primary_id);
+    write_i64_le(raw.data() + 8, aux);
+    auto mac = crypto::hmac_sha256(key, std::span<const std::uint8_t>(raw.data(), 16));
+    std::memcpy(raw.data() + 16, mac.data(), 32);
+    return base64url_encode(raw); // 48B -> exact 64 base64url chars
+}
+
+[[nodiscard]] std::optional<std::pair<std::int64_t, std::int64_t>> decode_admin_inbox_cursor64(
+    std::span<const std::uint8_t> key, std::string_view token) {
+    if (token.size() == 64) {
+        auto raw = base64url_decode(token);
+        if (!raw || raw->size() != 48) return std::nullopt;
+        auto mac = crypto::hmac_sha256(key, std::span<const std::uint8_t>(raw->data(), 16));
+        if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 16, 32), mac)) return std::nullopt;
+        return std::pair<std::int64_t, std::int64_t>{read_i64_le(raw->data()), read_i64_le(raw->data() + 8)};
+    }
+    if (auto num = parse_i64(token); num && *num > 0) return std::pair<std::int64_t, std::int64_t>{*num, 0};
+    return std::nullopt;
+}
+
+[[nodiscard]] std::string encode_admin_inbox_activity_cursor75(
+    std::span<const std::uint8_t> key, std::int64_t updated_ms, std::int64_t conv_id) {
+    std::array<std::uint8_t, 56> raw{};
+    write_i64_le(raw.data() + 0, updated_ms);
+    write_i64_le(raw.data() + 8, conv_id);
+    write_i64_le(raw.data() + 16, 1);
+    auto mac = crypto::hmac_sha256(key, std::span<const std::uint8_t>(raw.data(), 24));
+    std::memcpy(raw.data() + 24, mac.data(), 32);
+    return base64url_encode(raw); // 56B -> exact 75 base64url chars
+}
+
+[[nodiscard]] std::optional<std::pair<std::int64_t, std::int64_t>> decode_admin_inbox_activity_cursor75(
+    std::span<const std::uint8_t> key, std::string_view token) {
+    if (token.size() != 75) return std::nullopt;
+    auto raw = base64url_decode(token);
+    if (!raw || raw->size() != 56) return std::nullopt;
+    auto mac = crypto::hmac_sha256(key, std::span<const std::uint8_t>(raw->data(), 24));
+    if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 24, 32), mac)) return std::nullopt;
+    return std::pair<std::int64_t, std::int64_t>{read_i64_le(raw->data()), read_i64_le(raw->data() + 8)};
+}
+
+[[nodiscard]] http::Response make_admin_availability_204(const std::string& permission_session) {
+    http::Response resp;
+    resp.status = 204;
+    resp.set_no_store();
+    if (!permission_session.empty()) {
+        resp.set_header(wire::headers::AdminPermissionSession, permission_session);
+    }
+    return resp;
 }
 
 } // namespace
+
+http::Response handle_author_article_page_query(
+    ServerRuntimeContext& runtime,
+    const http::Request& req,
+    bool owner_scoped) {
+    auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+    auto admin = runtime.require_admin(conn.get(), req, false);
+
+    auto scope_q = req.query_bounded("scope", 16).value_or("active");
+    if (scope_q != "active" && scope_q != "trash") {
+        throw BusinessError(Rejection::Invalid, "Invalid article scope.");
+    }
+    const bool trash = (scope_q == "trash");
+
+    auto state_q = req.query_bounded("state", 16).value_or("");
+    if (!state_q.empty() && state_q != "draft" && state_q != "scheduled" && state_q != "published" && state_q != "retracted") {
+        throw BusinessError(Rejection::Invalid, "Invalid article state.");
+    }
+    auto kw = std::string(req.query_bounded("keyword", wire::limits::AuthorArticleKeywordChars).value_or(""));
+    auto match_q = req.query_bounded("match", 32).value_or("title");
+    const bool match_summary = (match_q == "title-summary");
+
+    std::optional<std::int32_t> cat_id;
+    if (auto cq = req.query_bounded("category", 12); cq && !cq->empty()) {
+        cat_id = parse_i32(*cq);
+        if (!cat_id || *cat_id <= 0) throw BusinessError(Rejection::Invalid, "Invalid category filter.");
+    }
+    std::optional<std::int32_t> tag_id;
+    if (auto tq = req.query_bounded("tag", 12); tq && !tq->empty()) {
+        tag_id = parse_i32(*tq);
+        if (!tag_id || *tag_id <= 0) throw BusinessError(Rejection::Invalid, "Invalid tag filter.");
+    }
+    std::optional<std::int32_t> before_id;
+    if (auto bq = req.query_bounded("before", 12); bq && !bq->empty()) {
+        before_id = parse_i32(*bq);
+        if (!before_id || *before_id <= 0) throw BusinessError(Rejection::Invalid, "Invalid before cursor.");
+    } else if (auto aq = req.query_bounded("afterId", 12); aq && !aq->empty()) {
+        before_id = parse_i32(*aq);
+    }
+    std::optional<std::int32_t> article_id;
+    if (auto iq = req.query_bounded("article", 12); iq && !iq->empty()) {
+        article_id = parse_i32(*iq);
+        if (!article_id || *article_id <= 0) throw BusinessError(Rejection::Invalid, "Invalid article filter.");
+    }
+
+    std::string where = trash ? "WHERE a.deleted" : "WHERE NOT a.deleted";
+    std::vector<pg::PgParam> params;
+    if (owner_scoped) {
+        params.push_back(pg::PgParam::uuid(admin.uuid));
+        where += std::format(" AND a.owner_id = ${}", params.size());
+    }
+    if (!trash && !state_q.empty()) {
+        if (state_q == "published") {
+            where += " AND a.published_revision IS NOT NULL";
+        } else if (state_q == "scheduled") {
+            where += " AND a.published_revision IS NULL AND s.article_id IS NOT NULL";
+        } else if (state_q == "retracted") {
+            where += " AND a.published_revision IS NULL AND s.article_id IS NULL AND a.publication_count > 0";
+        } else if (state_q == "draft") {
+            where += " AND a.published_revision IS NULL AND s.article_id IS NULL AND a.publication_count = 0";
+        }
+    }
+    if (!kw.empty()) {
+        params.push_back(pg::PgParam::text("%" + escape_like(kw) + "%"));
+        std::size_t idx = params.size();
+        if (match_summary) {
+            where += std::format(" AND (a.title ILIKE ${0} ESCAPE '\\' OR COALESCE(ar.author_summary, '') ILIKE ${0} ESCAPE '\\')", idx);
+        } else {
+            where += std::format(" AND a.title ILIKE ${} ESCAPE '\\'", idx);
+        }
+    }
+    if (cat_id) {
+        params.push_back(pg::PgParam::i32(*cat_id));
+        where += std::format(" AND arc.category_id = ${}", params.size());
+    }
+    if (tag_id) {
+        params.push_back(pg::PgParam::i32(*tag_id));
+        where += std::format(" AND EXISTS (SELECT 1 FROM public.article_revision_tag rt WHERE rt.article_id = a.id AND rt.revision = a.revision AND rt.tag_id = ${})", params.size());
+    }
+    if (article_id) {
+        params.push_back(pg::PgParam::i32(*article_id));
+        where += std::format(" AND a.id = ${}", params.size());
+    }
+
+    const std::string from_clause =
+        "FROM public.article a "
+        "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
+        "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision AND s.due_at IS NOT NULL "
+        "LEFT JOIN public.article_revision_category arc ON arc.article_id = a.id AND arc.revision = a.revision "
+        "LEFT JOIN public.category c ON c.id = arc.category_id ";
+
+    std::int32_t total = conn.get().scalar("SELECT COUNT(*)::int " + from_clause + where, params)->as_i32(0);
+
+    std::string page_where = where;
+    std::vector<pg::PgParam> page_params = params;
+    if (before_id) {
+        page_params.push_back(pg::PgParam::i32(*before_id));
+        page_where += std::format(" AND a.id < ${}", page_params.size());
+    }
+    auto rows = conn.get().query(
+        "SELECT a.id, a.revision, a.title, a.deleted, (a.published_revision IS NOT NULL) AS is_pub, "
+        "       a.publication_count, a.updated_at, s.due_at, COALESCE(c.id, 0), COALESCE(c.name, '') " +
+        from_clause + page_where + " ORDER BY a.id DESC LIMIT 21",
+        page_params);
+
+    const bool has_more = rows.row_count() > wire::limits::AuthorArticlePageSize;
+    const std::size_t cnt = std::min<std::size_t>(wire::limits::AuthorArticlePageSize, rows.row_count());
+    const std::int32_t next_id = (has_more && cnt > 0) ? rows[cnt - 1][0].as_i32() : 0;
+
+    wire::Writer w;
+    w.i32(std::max(total, static_cast<std::int32_t>(cnt)));
+    w.i32(next_id);
+    w.i32(static_cast<std::int32_t>(cnt));
+    for (std::size_t i = 0; i < cnt; ++i) {
+        const auto& r = rows[i];
+        std::int32_t aid = r[0].as_i32();
+        std::int64_t rev = r[1].as_i64();
+        std::string title = r[2].as_str();
+        bool del = r[3].as_bool();
+        bool is_pub = r[4].as_bool();
+        std::int32_t pub_cnt = r[5].as_i32();
+        std::int64_t mod_ms = r[6].as_unix_ms();
+        bool has_sched = !r[7].is_null;
+        std::int64_t sched_ms = has_sched ? std::max<std::int64_t>(1, r[7].as_unix_ms()) : 0;
+        std::int32_t state_code = 1; // 1=draft, 2=scheduled, 3=published, 4=retracted, 5=deleted
+        if (del) { state_code = 5; sched_ms = 0; }
+        else if (is_pub) { state_code = 3; sched_ms = 0; }
+        else if (has_sched) { state_code = 2; }
+        else if (pub_cnt > 0) { state_code = 4; sched_ms = 0; }
+        else { state_code = 1; sched_ms = 0; }
+
+        w.i32(aid).i64(rev).text(title.empty() ? "Untitled" : title, wire::limits::TitleBytes)
+         .i32(state_code).i64(mod_ms).i64(sched_ms);
+        std::int32_t cid = r[8].as_i32();
+        std::string cname = r[9].as_str();
+        if (cid > 0 && !cname.empty()) {
+            w.i32(cid).text(cname, wire::limits::TaxonomyNameBytes);
+        } else {
+            w.i32(0);
+        }
+        std::array<pg::PgParam, 2> tp = {pg::PgParam::i32(aid), pg::PgParam::i64(rev)};
+        auto trows = conn.get().query(
+            "SELECT t.id, t.name FROM public.article_revision_tag rt "
+            "JOIN public.tag t ON t.id = rt.tag_id "
+            "WHERE rt.article_id = $1 AND rt.revision = $2 ORDER BY t.id ASC LIMIT 32", tp);
+        w.i32(static_cast<std::int32_t>(trows.row_count()));
+        for (const auto& tr : trows.rows) {
+            w.i32(tr[0].as_i32()).text(tr[1].as_str(), wire::limits::TaxonomyNameBytes);
+        }
+    }
+    auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AuthorArticlePage, w.written()));
+    resp.set_no_store();
+    resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
+    return resp;
+}
 
 void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
     using http::Method;
@@ -206,42 +362,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     // 1. Admin Article Inventory & Delete (2 routes)
     // =========================================================================
     router.add(Method::Get, wire::routes::AdminArticleInventory, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        auto kw = std::string(req.query_bounded("keyword", wire::limits::AuthorArticleKeywordChars).value_or(""));
-        std::string pat = kw.empty() ? "" : ("%" + escape_like(kw) + "%");
-        auto status_q = req.query_bounded("status", 16).value_or("all");
-        auto after_q = req.query_bounded("afterId", 10);
-        std::int32_t after_id = after_q ? parse_i32(*after_q).value_or(0) : 0;
-
-        std::array<pg::PgParam, 4> p = {
-            pg::PgParam::text(kw), pg::PgParam::text(pat), pg::PgParam::text(status_q), pg::PgParam::i32(after_id)
-        };
-        auto rows = conn.get().query(
-            "SELECT id, revision, COALESCE(published_revision, 0), deleted, title, created_at, updated_at "
-            "FROM public.article "
-            "WHERE ($1 = '' OR title ILIKE $2 ESCAPE '\\') "
-            "  AND ($3 = 'all' "
-            "       OR ($3 = 'published' AND published_revision IS NOT NULL AND NOT deleted) "
-            "       OR ($3 = 'draft' AND published_revision IS NULL AND NOT deleted) "
-            "       OR ($3 = 'deleted' AND deleted)) "
-            "  AND ($4 = 0 OR id < $4) "
-            "ORDER BY id DESC LIMIT 21", p);
-        bool has_more = rows.row_count() > 20;
-        std::size_t cnt = std::min<std::size_t>(20, rows.row_count());
-        std::string next_cur = (has_more && cnt > 0) ? std::to_string(rows[cnt - 1][0].as_i32()) : "";
-
-        wire::Writer w;
-        w.boolean(has_more).text(next_cur, 64).i32(static_cast<std::int32_t>(cnt));
-        for (std::size_t i = 0; i < cnt; ++i) {
-            w.i32(rows[i][0].as_i32()).i64(rows[i][1].as_i64()).i64(rows[i][2].as_i64())
-             .boolean(rows[i][3].as_bool()).text(rows[i][4].as_str(), wire::limits::TitleBytes)
-             .i64(rows[i][5].as_unix_ms()).i64(rows[i][6].as_unix_ms());
-        }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AuthorArticlePage, w.written()));
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
+        return handle_author_article_page_query(runtime, req, false);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, wire::routes::AdminArticleDelete, [&runtime](const http::Request& req) {
@@ -283,10 +404,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     router.add(Method::Get, wire::routes::AdminArticleRollbackAvailability, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
+        return make_admin_availability_204(admin.permission_session);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Get, wire::routes::AdminArticleRollbackPreview, [&runtime](const http::Request& req) {
@@ -471,10 +589,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     router.add(Method::Get, wire::routes::AdminArticleDraftRollbackAvailability, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
+        return make_admin_availability_204(admin.permission_session);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, wire::routes::AdminArticleDraftRollbackStepUpBegin, [&runtime](const http::Request& req) {
@@ -585,10 +700,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     router.add(Method::Get, wire::routes::AdminArticleTrashRestoreAvailability, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
+        return make_admin_availability_204(admin.permission_session);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, wire::routes::AdminArticleTrashRestoreBegin, [&runtime](const http::Request& req) {
@@ -677,10 +789,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     router.add(Method::Get, wire::routes::AdminArticleTrashPublicationAvailability, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
+        return make_admin_availability_204(admin.permission_session);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Get, wire::routes::AdminArticleTrashPublicationPreview, [&runtime](const http::Request& req) {
@@ -810,16 +919,15 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     router.add(Method::Get, wire::routes::AdminArticleArchiveAvailability, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        return resp;
+        return make_admin_availability_204(admin.permission_session);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Get, wire::routes::AdminArticleArchivePage, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        std::int32_t before_id = parse_i32(req.query_bounded("beforeId", 10).value_or("")).value_or(0);
+        auto before_q = req.query_bounded("before", 10);
+        if (!before_q) before_q = req.query_bounded("beforeId", 10);
+        std::int32_t before_id = before_q ? parse_i32(*before_q).value_or(0) : 0;
         std::array<pg::PgParam, 1> p = {pg::PgParam::i32(before_id)};
         auto rows = conn.get().query(
             "SELECT r.article_id, r.revision, r.publication_id, r.publication_no, r.published_at, a.title "
@@ -979,25 +1087,72 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         router.add(Method::Get, route, [&runtime, is_tag](const http::Request& req) {
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             auto admin = runtime.require_admin(conn.get(), req, false);
-            std::int32_t after_id = parse_i32(req.query_bounded("afterId", 10).value_or("")).value_or(0);
+
+            // V2 ?dependency=<id> query returns AdminTaxonomyDependencies (33070)
+            if (auto dep_q = req.query_bounded("dependency", 12); dep_q && !dep_q->empty()) {
+                auto dep_id = parse_i32(*dep_q);
+                if (!dep_id || *dep_id <= 0) throw BusinessError(Rejection::Invalid, "Invalid taxonomy dependency ID.");
+                std::array<pg::PgParam, 1> dp = {pg::PgParam::i32(*dep_id)};
+                std::int32_t active_refs = 0, retained_only = 0, aliases = 0;
+                if (is_tag) {
+                    if (!conn.get().scalar("SELECT 1 FROM public.tag WHERE id = $1", dp)) {
+                        throw BusinessError(Rejection::NotFound, "Tag not found.");
+                    }
+                    active_refs = conn.get().scalar(
+                        "SELECT COUNT(DISTINCT a.id)::int FROM public.article_revision_tag art "
+                        "JOIN public.article a ON a.id = art.article_id AND a.revision = art.revision WHERE art.tag_id = $1", dp)->as_i32(0);
+                    std::int32_t total_refs = conn.get().scalar(
+                        "SELECT COUNT(DISTINCT article_id)::int FROM public.article_revision_tag WHERE tag_id = $1", dp)->as_i32(0);
+                    retained_only = std::max(0, total_refs - active_refs);
+                    aliases = conn.get().scalar("SELECT COUNT(*)::int FROM public.tag_url_name WHERE tag_id = $1", dp)->as_i32(0);
+                } else {
+                    if (!conn.get().scalar("SELECT 1 FROM public.category WHERE id = $1", dp)) {
+                        throw BusinessError(Rejection::NotFound, "Category not found.");
+                    }
+                    active_refs = conn.get().scalar(
+                        "SELECT COUNT(DISTINCT a.id)::int FROM public.article_revision_category arc "
+                        "JOIN public.article a ON a.id = arc.article_id AND a.revision = arc.revision WHERE arc.category_id = $1", dp)->as_i32(0);
+                    std::int32_t total_refs = conn.get().scalar(
+                        "SELECT COUNT(DISTINCT article_id)::int FROM public.article_revision_category WHERE category_id = $1", dp)->as_i32(0);
+                    retained_only = std::max(0, total_refs - active_refs);
+                }
+                wire::Writer dw;
+                dw.i32(*dep_id).i32(active_refs).i32(retained_only).i32(aliases);
+                auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminTaxonomyDependencies, dw.written()));
+                resp.set_no_store();
+                resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
+                return resp;
+            }
+
+            auto after_q = req.query_bounded("after", 10);
+            if (!after_q) after_q = req.query_bounded("afterId", 10);
+            std::int32_t after_id = after_q ? parse_i32(*after_q).value_or(0) : 0;
             std::array<pg::PgParam, 1> p = {pg::PgParam::i32(after_id)};
             std::string sql = is_tag
-                ? "SELECT t.id, t.name, COALESCE(t.description, ''), "
+                ? "SELECT t.id, t.name, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NOT NULL AND NOT a.deleted)::int, "
-                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted)::int, "
-                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted)::int "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count = 0)::int, "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NOT NULL)::int, "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count > 0)::int, "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted)::int, "
+                  "       COUNT(DISTINCT art.article_id)::int "
                   "FROM public.tag t "
                   "LEFT JOIN public.article_revision_tag art ON art.tag_id = t.id "
                   "LEFT JOIN public.article a ON a.id = art.article_id AND a.revision = art.revision "
-                  "WHERE ($1 = 0 OR t.id > $1) GROUP BY t.id, t.name, t.description ORDER BY t.id ASC LIMIT 25"
-                : "SELECT c.id, c.name, COALESCE(c.description, ''), "
+                  "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision AND s.due_at IS NOT NULL "
+                  "WHERE ($1 = 0 OR t.id > $1) GROUP BY t.id, t.name ORDER BY t.id ASC LIMIT 25"
+                : "SELECT c.id, c.name, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NOT NULL AND NOT a.deleted)::int, "
-                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted)::int, "
-                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted)::int "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count = 0)::int, "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NOT NULL)::int, "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count > 0)::int, "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted)::int, "
+                  "       COUNT(DISTINCT arc.article_id)::int "
                   "FROM public.category c "
                   "LEFT JOIN public.article_revision_category arc ON arc.category_id = c.id "
                   "LEFT JOIN public.article a ON a.id = arc.article_id AND a.revision = arc.revision "
-                  "WHERE ($1 = 0 OR c.id > $1) GROUP BY c.id, c.name, c.description ORDER BY c.id ASC LIMIT 25";
+                  "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision AND s.due_at IS NOT NULL "
+                  "WHERE ($1 = 0 OR c.id > $1) GROUP BY c.id, c.name ORDER BY c.id ASC LIMIT 25";
             auto rows = conn.get().query(sql, p);
             bool has_more = rows.row_count() > wire::limits::AdminTaxonomyPageSize;
             std::size_t cnt = std::min<std::size_t>(wire::limits::AdminTaxonomyPageSize, rows.row_count());
@@ -1005,10 +1160,15 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             wire::Writer w;
             w.i32(next_id).i32(static_cast<std::int32_t>(cnt));
             for (std::size_t i = 0; i < cnt; ++i) {
+                std::int32_t pub = rows[i][2].as_i32();
+                std::int32_t drf = rows[i][3].as_i32();
+                std::int32_t sch = rows[i][4].as_i32();
+                std::int32_t ret = rows[i][5].as_i32();
+                std::int32_t del = rows[i][6].as_i32();
+                std::int32_t retained = std::max(rows[i][7].as_i32(), std::max(pub, drf + sch + ret + del));
                 w.i32(rows[i][0].as_i32())
                  .text(rows[i][1].as_str(), wire::limits::TaxonomyNameBytes)
-                 .i32(rows[i][3].as_i32()).i32(rows[i][4].as_i32()).i32(0).i32(0).i32(rows[i][5].as_i32())
-                 .text(rows[i][2].as_str(), wire::limits::TaxonomyDescriptionBytes);
+                 .i32(pub).i32(drf).i32(sch).i32(ret).i32(del).i32(retained);
             }
             auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminTaxonomyPage, w.written()));
             resp.set_no_store();
@@ -1021,48 +1181,65 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
 
     router.add(Method::Get, wire::routes::AdminCategoryMetadataAvailability, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        return resp;
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        return make_admin_availability_204(admin.permission_session);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Get, wire::routes::AdminTagMetadataAvailability, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
-        auto resp = http::Response::aeds_empty_success();
-        resp.set_no_store();
-        return resp;
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        return make_admin_availability_204(admin.permission_session);
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, wire::routes::AdminCategoryCreatePow, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_gov_pow(runtime, std::format("admin-category-create:{}", admin.uuid.to_string()));
+        return issue_gov_pow(runtime, req, std::format("admin-category-create:{}", admin.uuid.to_string()));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminTagCreatePow, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_gov_pow(runtime, std::format("admin-tag-create:{}", admin.uuid.to_string()));
+        return issue_gov_pow(runtime, req, std::format("admin-tag-create:{}", admin.uuid.to_string()));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminCategoryMetadataPow, [&runtime](const http::Request& req) {
         std::int32_t id = req.route_i32("id").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_gov_pow(runtime, std::format("admin-category-meta:{}:{}", admin.uuid.to_string(), id));
+        return issue_gov_pow(runtime, req, std::format("admin-category-meta:{}:{}", admin.uuid.to_string(), id));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminTagMetadataPow, [&runtime](const http::Request& req) {
         std::int32_t id = req.route_i32("id").value_or(0);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_gov_pow(runtime, std::format("admin-tag-meta:{}:{}", admin.uuid.to_string(), id));
+        return issue_gov_pow(runtime, req, std::format("admin-tag-meta:{}:{}", admin.uuid.to_string(), id));
     }, {RatePolicy::Command, true});
 
     auto map_taxonomy_meta_edit = [&router, &runtime](std::string_view route, bool is_tag) {
-        router.add(Method::Post, route, [&runtime, is_tag](const http::Request& req) {
+        router.add(Method::Get, route, [&runtime, is_tag](const http::Request& req) {
+            std::int32_t id = req.route_i32("id").value_or(0);
+            if (id <= 0) throw BusinessError(Rejection::NotFound, "Taxonomy entry not found.");
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            auto admin = runtime.require_admin(conn.get(), req, false);
+            std::string tbl = is_tag ? "public.tag" : "public.category";
+            std::array<pg::PgParam, 1> qp = {pg::PgParam::i32(id)};
+            auto cur = conn.get().query("SELECT name, COALESCE(description, '') FROM " + tbl + " WHERE id = $1", qp);
+            if (cur.empty()) throw BusinessError(Rejection::NotFound, "Taxonomy entry not found.");
+            std::int64_t rev = conn.get().scalar("SELECT revision FROM public.taxonomy_epoch WHERE singleton")->as_i64(0);
+            wire::Writer w;
+            w.i32(id).i64(rev).text(cur[0][0].as_str(), wire::limits::TaxonomyNameBytes)
+             .text(cur[0][1].as_str(), wire::limits::TaxonomyDescriptionBytes).boolean(false);
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(
+                is_tag ? wire::FrameType::AdminTagMetadata : wire::FrameType::AdminCategoryMetadata, w.written()));
+            resp.set_no_store();
+            resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
+            return resp;
+        }, {RatePolicy::Query, true});
+
+        static constexpr std::array<Method, 2> kMetaWriteMethods = {Method::Put, Method::Post};
+        router.add_methods(kMetaWriteMethods, route, [&runtime, is_tag](const http::Request& req) {
             std::int32_t path_id = req.route_i32("id").value_or(0);
             auto raw = req.require_aeds_body(4096);
             auto pay = wire::Aeds::decode(raw, is_tag ? wire::FrameType::AdminTagMetadataCommand : wire::FrameType::AdminCategoryMetadataCommand);
@@ -1158,16 +1335,21 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                     retained_refs = db.scalar(
                         "SELECT COUNT(DISTINCT article_id)::int FROM public.article_revision_category WHERE category_id = $1", p)->as_i32() - active_refs;
                 }
-                if (active_refs > 0 || retained_refs > 0 || alias_refs > 0) return;
+                if (active_refs > 0 || retained_refs > 0) return;
+                if (is_tag) {
+                    db.execute("DELETE FROM public.tag_url_name WHERE tag_id = $1", p);
+                }
                 auto del = db.execute(is_tag ? "DELETE FROM public.tag WHERE id = $1" : "DELETE FROM public.category WHERE id = $1", p);
                 if (del == 0) throw BusinessError(Rejection::NotFound, "Taxonomy entry not found.");
                 db.execute("UPDATE public.taxonomy_epoch SET revision = revision + 1 WHERE singleton");
             });
 
-            if (active_refs > 0 || retained_refs > 0 || alias_refs > 0) {
-                wire::Writer w;
-                w.i32(id).i32(active_refs).i32(std::max(0, retained_refs)).i32(alias_refs);
-                auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminTaxonomyDependencies, w.written()), 409);
+            if (active_refs > 0 || retained_refs > 0) {
+                auto resp = http::Response::aeds_error(
+                    409,
+                    is_tag ? "Tag is still referenced by articles." : "Category is still referenced by articles.",
+                    std::format("active={},retained={}", active_refs, std::max(0, retained_refs)),
+                    req.trace_id);
                 resp.set_no_store();
                 return resp;
             }
@@ -1202,7 +1384,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     router.add(Method::Post, wire::routes::AdminSitePagePow, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_gov_pow(runtime, std::format("admin-site-page:{}", admin.uuid.to_string()));
+        return issue_gov_pow(runtime, req, std::format("admin-site-page:{}", admin.uuid.to_string()));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminSitePageStepUpBegin, [&runtime](const http::Request& req) {
@@ -1268,43 +1450,81 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         const bool shared = req.query_bounded("shared", 8).value_or("") == "1";
-        auto cur_q = req.query_bounded("cursor", 64);
-        std::int64_t before_id = cur_q ? parse_i64(*cur_q).value_or(0) : 0;
+        auto filter_q = std::string(req.query_bounded("status", 16).value_or(""));
+        auto order_q = std::string(req.query_bounded("order", 16).value_or("created"));
+        const bool activity_order = (order_q == "activity");
+        auto cur_q = req.query_bounded("cursor", 100);
+        const bool has_cursor = cur_q.has_value() && !cur_q->empty();
 
-        std::array<pg::PgParam, 1> p = {pg::PgParam::i64(before_id)};
+        std::string where = "WHERE 1=1";
+        std::vector<pg::PgParam> params;
+        if (filter_q == "open") {
+            where += " AND NOT c.is_system AND c.status = 0";
+        } else if (filter_q == "pending") {
+            where += " AND NOT c.is_system AND c.status = 1";
+        } else if (filter_q == "closed") {
+            where += " AND NOT c.is_system AND c.status = 2";
+        } else if (filter_q == "system") {
+            where += " AND c.is_system";
+        } else if (filter_q == "unread") {
+            where += " AND EXISTS (SELECT 1 FROM public.inbox_message um WHERE um.conversation_id = c.id AND um.sender = 0 AND NOT um.is_internal AND um.id > COALESCE(ar.read_through, 0))";
+        } else if (!filter_q.empty()) {
+            throw BusinessError(Rejection::Invalid, "Invalid admin inbox status filter.");
+        }
+
+        if (has_cursor) {
+            if (activity_order) {
+                auto dec = decode_admin_inbox_activity_cursor75(runtime.cursor_key, *cur_q);
+                if (!dec) throw BusinessError(Rejection::Invalid, "Invalid admin inbox activity cursor.");
+                params.push_back(pg::PgParam::i64(dec->first));
+                params.push_back(pg::PgParam::i64(dec->second));
+                where += std::format(" AND (FLOOR(EXTRACT(EPOCH FROM c.last_message_at) * 1000)::bigint, c.id) < (${}, ${})", params.size() - 1, params.size());
+            } else {
+                auto dec = decode_admin_inbox_cursor64(runtime.cursor_key, *cur_q);
+                if (!dec) throw BusinessError(Rejection::Invalid, "Invalid admin inbox cursor.");
+                params.push_back(pg::PgParam::i64(dec->first));
+                where += std::format(" AND c.id < ${}", params.size());
+            }
+        }
+
+        std::string order_sql = activity_order
+            ? " ORDER BY c.last_message_at DESC, c.id DESC LIMIT 25"
+            : " ORDER BY c.id DESC LIMIT 25";
         auto rows = conn.get().query(
             "SELECT c.id, c.account_id, c.subject, c.status, c.is_system, c.last_message_at, "
-            "       COALESCE(c.last_message_id, 0), COALESCE(m.sender, 0), COALESCE(m.is_internal, false), "
-            "       COALESCE(LEFT(m.body, 250), ''), "
             "       (SELECT COUNT(*)::int FROM public.inbox_message um WHERE um.conversation_id = c.id AND um.sender = 0 AND NOT um.is_internal "
-            "         AND um.id > COALESCE(ar.read_through, 0)), "
-            "       COALESCE(ar.read_through, 0) "
+            "         AND um.id > COALESCE(ar.read_through, 0)) "
             "FROM public.inbox_conversation c "
-            "LEFT JOIN public.inbox_message m ON m.conversation_id = c.id AND m.id = c.last_message_id "
-            "LEFT JOIN public.inbox_admin_read ar ON ar.conversation_id = c.id "
-            "WHERE ($1 = 0 OR c.id < $1) "
-            "ORDER BY c.last_message_at DESC, c.id DESC LIMIT 25", p);
+            "LEFT JOIN public.inbox_admin_read ar ON ar.conversation_id = c.id " + where + order_sql,
+            params);
 
         bool has_more = rows.row_count() > 24;
         std::size_t cnt = std::min<std::size_t>(24, rows.row_count());
-        std::string next_cur = (has_more && cnt > 0) ? std::to_string(rows[cnt - 1][0].as_i64()) : "";
+        std::string next_cur;
+        if (has_more && cnt > 0) {
+            const auto& last = rows[cnt - 1];
+            next_cur = activity_order
+                ? encode_admin_inbox_activity_cursor75(runtime.cursor_key, last[5].as_unix_ms(), last[0].as_i64())
+                : encode_admin_inbox_cursor64(runtime.cursor_key, last[0].as_i64());
+        }
 
         wire::Writer w;
         w.text(next_cur, 100).i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             const auto& r = rows[i];
             write_admin_inbox_row(w, r[0].as_i64(), r[1].as_uuid(), r[2].as_str(), r[3].as_i16(),
-                r[4].as_bool(), r[5].as_unix_ms(), r[6].as_i64(), r[7].as_i16(), r[8].as_bool(),
-                r[9].as_str(), r[10].as_i32(), r[11].as_i64(), shared);
+                r[4].as_bool(), r[5].as_unix_ms(), r[6].as_i32(), shared);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(
             shared ? wire::FrameType::AdminInboxSharedPage : wire::FrameType::AdminInboxPage, w.written()));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        resp.set_header(wire::headers::AdminInboxReplyEnabled, "1");
-        resp.set_header(wire::headers::AdminInboxLive, "1");
         resp.set_header(wire::headers::AdminInboxNoticeEnabled, "1");
         resp.set_header(wire::headers::AdminInboxSharedRead, "1");
+        resp.set_header(wire::headers::AdminInboxActivityOrder, "1");
+        if (filter_q != "unread" && !(filter_q == "system" && !shared) && !has_cursor && !activity_order) {
+            resp.set_header(wire::headers::AdminInboxLive, "1");
+        }
         return resp;
     }, {RatePolicy::Query, true});
 
@@ -1312,42 +1532,75 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         auto conv_id = parse_i64(req.route_param("id").value_or(""));
         if (!conv_id || *conv_id <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
         const bool shared = req.query_bounded("shared", 8).value_or("") == "1";
+        auto before_q = req.query_bounded("before", 100);
+        const bool has_before = before_q.has_value() && !before_q->empty();
+        std::optional<std::int64_t> before_msg_id;
+        if (has_before) {
+            auto dec = decode_admin_inbox_cursor64(runtime.cursor_key, *before_q);
+            if (!dec || dec->first <= 0) throw BusinessError(Rejection::Invalid, "Invalid admin inbox before cursor.");
+            before_msg_id = dec->first;
+        }
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::array<pg::PgParam, 1> p = {pg::PgParam::i64(*conv_id)};
         auto crow = conn.get().query(
             "SELECT c.id, c.account_id, c.subject, c.status, c.is_system, c.last_message_at, "
-            "       COALESCE(c.last_message_id, 0), COALESCE(m.sender, 0), COALESCE(m.is_internal, false), "
-            "       COALESCE(LEFT(m.body, 250), ''), "
             "       (SELECT COUNT(*)::int FROM public.inbox_message um WHERE um.conversation_id = c.id AND um.sender = 0 AND NOT um.is_internal "
             "         AND um.id > COALESCE(ar.read_through, 0)), "
-            "       COALESCE(ar.read_through, 0) "
+            "       c.xmin::text "
             "FROM public.inbox_conversation c "
-            "LEFT JOIN public.inbox_message m ON m.conversation_id = c.id AND m.id = c.last_message_id "
             "LEFT JOIN public.inbox_admin_read ar ON ar.conversation_id = c.id WHERE c.id = $1", p);
         if (crow.empty()) throw BusinessError(Rejection::NotFound, "Conversation not found.");
-        auto mrows = conn.get().query(
-            "SELECT id, sender, is_internal, sent_at, body FROM public.inbox_message "
-            "WHERE conversation_id = $1 ORDER BY id ASC LIMIT 100", p);
-
-        wire::Writer w;
         const auto& r = crow[0];
+
+        pg::PgResult mrows;
+        if (before_msg_id) {
+            std::array<pg::PgParam, 2> mp = {pg::PgParam::i64(*conv_id), pg::PgParam::i64(*before_msg_id)};
+            mrows = conn.get().query(
+                "SELECT id, sender, is_internal, sent_at, body FROM public.inbox_message "
+                "WHERE conversation_id = $1 AND id < $2 ORDER BY id DESC LIMIT 25", mp);
+        } else {
+            mrows = conn.get().query(
+                "SELECT id, sender, is_internal, sent_at, body FROM public.inbox_message "
+                "WHERE conversation_id = $1 ORDER BY id DESC LIMIT 25", p);
+        }
+        const bool has_prev = mrows.row_count() > 24;
+        const std::size_t mcnt = std::min<std::size_t>(24, mrows.row_count());
+        // Reverse into ascending message id order
+        std::vector<std::size_t> idxs;
+        idxs.reserve(mcnt);
+        for (std::size_t i = mcnt; i > 0; --i) idxs.push_back(i - 1);
+        std::string prev_cur = (has_prev && !idxs.empty())
+            ? encode_admin_inbox_cursor64(runtime.cursor_key, mrows[idxs.front()][0].as_i64(), *conv_id)
+            : "";
+
+        std::int64_t last_non_internal_id = 0;
+        wire::Writer w;
         write_admin_inbox_row(w, r[0].as_i64(), r[1].as_uuid(), r[2].as_str(), r[3].as_i16(),
-            r[4].as_bool(), r[5].as_unix_ms(), r[6].as_i64(), r[7].as_i16(), r[8].as_bool(),
-            r[9].as_str(), r[10].as_i32(), r[11].as_i64(), shared);
-        w.text("", 100).i32(static_cast<std::int32_t>(mrows.row_count()));
-        for (const auto& mr : mrows.rows) {
-            w.i64(mr[0].as_i64()).i32(mr[1].as_i16()).boolean(mr[2].as_bool())
+            r[4].as_bool(), r[5].as_unix_ms(), r[6].as_i32(), shared);
+        w.text(prev_cur, 100).i32(static_cast<std::int32_t>(idxs.size()));
+        for (std::size_t idx : idxs) {
+            const auto& mr = mrows[idx];
+            std::int64_t mid = mr[0].as_i64();
+            bool is_int = mr[2].as_bool();
+            if (!is_int) last_non_internal_id = mid;
+            w.i64(mid).i32(mr[1].as_i16()).boolean(is_int)
              .i64(mr[3].as_unix_ms()).text(mr[4].as_str(), 16000);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(
             shared ? wire::FrameType::AdminInboxSharedThread : wire::FrameType::AdminInboxThread, w.written()));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
-        resp.set_header(wire::headers::AdminInboxVersion, compute_inbox_thread_version(*conv_id, r[3].as_i16(), r[6].as_i64()));
-        resp.set_header(wire::headers::AdminInboxReadSnapshot, std::to_string(r[11].as_i64()));
-        resp.set_header(wire::headers::AdminInboxUnread, std::to_string(r[10].as_i32()));
+        resp.set_header(wire::headers::AdminInboxReplyEnabled, "1");
+        if (!r[4].as_bool()) {
+            resp.set_header(wire::headers::AdminInboxLive, "1");
+        }
+        resp.set_header(wire::headers::AdminInboxVersion, r[7].as_str());
+        if (shared && !has_before && last_non_internal_id > 0) {
+            resp.set_header(wire::headers::AdminInboxReadSnapshot,
+                encode_admin_inbox_cursor64(runtime.cursor_key, *conv_id, last_non_internal_id));
+        }
         return resp;
     }, {RatePolicy::Query, true});
 
@@ -1376,7 +1629,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_gov_pow(runtime, std::format("admin-inbox-reply:{}:{}", admin.uuid.to_string(), *cid));
+        return issue_gov_pow(runtime, req, std::format("admin-inbox-reply:{}:{}", admin.uuid.to_string(), *cid));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminInboxStatusPow, [&runtime](const http::Request& req) {
@@ -1384,13 +1637,13 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         if (!cid || *cid <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_gov_pow(runtime, std::format("admin-inbox-status:{}:{}", admin.uuid.to_string(), *cid));
+        return issue_gov_pow(runtime, req, std::format("admin-inbox-status:{}:{}", admin.uuid.to_string(), *cid));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminInboxSendNoticePow, [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        return issue_gov_pow(runtime, std::format("admin-inbox-notice:{}", admin.uuid.to_string()));
+        return issue_gov_pow(runtime, req, std::format("admin-inbox-notice:{}", admin.uuid.to_string()));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, wire::routes::AdminInboxSendNotice, [&runtime](const http::Request& req) {
@@ -1410,25 +1663,31 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
         std::int64_t conv_id = 0, msg_id = 0;
+        std::int64_t sent_ms = unix_ms_now();
+        bool replayed = false;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 1> ep = {pg::PgParam::i64(src_ev)};
-            auto ex = db.query("SELECT fingerprint, conversation_id, message_id FROM public.inbox_admin_notice WHERE source_event_id = $1", ep);
+            auto ex = db.query("SELECT fingerprint, conversation_id, message_id, sent_at FROM public.inbox_admin_notice WHERE source_event_id = $1", ep);
             if (!ex.empty()) {
                 if (!crypto::fixed_time_equals(ex[0][0].as_bytes(), fp)) throw BusinessError(Rejection::Conflict, "Source event id conflict.");
                 conv_id = ex[0][1].as_i64();
                 msg_id = ex[0][2].as_i64();
+                sent_ms = ex[0][3].as_unix_ms();
+                replayed = true;
                 return;
             }
             consume_gov_pow(runtime, db, req, std::format("admin-inbox-notice:{}", admin.uuid.to_string()));
             std::array<pg::PgParam, 2> cp = {pg::PgParam::uuid(target_acct), pg::PgParam::text(subject)};
             conv_id = db.scalar(
                 "INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
-                "VALUES ($1, $2, 0, true, pg_catalog.clock_timestamp()) RETURNING id", cp)->as_i64();
+                "VALUES ($1, $2, 2, true, pg_catalog.clock_timestamp()) RETURNING id", cp)->as_i64();
             std::array<pg::PgParam, 2> mp = {pg::PgParam::i64(conv_id), pg::PgParam::text(body)};
-            msg_id = db.scalar(
+            auto mr = db.query(
                 "INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
-                "VALUES ($1, 2, false, $2, pg_catalog.clock_timestamp()) RETURNING id", mp)->as_i64();
+                "VALUES ($1, 2, false, $2, pg_catalog.clock_timestamp()) RETURNING id, sent_at", mp);
+            msg_id = mr[0][0].as_i64();
+            sent_ms = mr[0][1].as_unix_ms();
             std::array<pg::PgParam, 2> up = {pg::PgParam::i64(msg_id), pg::PgParam::i64(conv_id)};
             db.execute("UPDATE public.inbox_conversation SET last_message_id = $1, last_message_at = pg_catalog.clock_timestamp() WHERE id = $2", up);
             std::array<pg::PgParam, 7> np = {
@@ -1445,7 +1704,20 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         });
 
         runtime.inbox_hub.notify_reader(target_acct, wire::Aeds::empty_success_frame_view());
-        auto resp = http::Response::aeds_empty_success();
+        contracts::InboxDetailWireItem detail{};
+        detail.id = conv_id;
+        detail.status = 2;
+        detail.unread_count = 1;
+        detail.last_message_at_ms = sent_ms;
+        detail.read_snapshot = msg_id;
+        detail.is_system = true;
+        detail.can_reply = false;
+        detail.replayed = replayed;
+        detail.subject = subject;
+        detail.messages.push_back(contracts::InboxMessageWireItem{
+            msg_id, conv_id, 2, sent_ms, body, "FsusBlog", replayed
+        });
+        auto resp = http::Response::aeds_owned(contracts::encode_inbox_detail_frame(detail, true));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
@@ -1455,8 +1727,15 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         auto conv_id = parse_i64(req.route_param("id").value_or(""));
         if (!conv_id || *conv_id <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
         std::int64_t read_to = contracts::decode_inbox_read_frame(req.require_aeds_body(128));
+        if (auto snap_h = req.header(wire::headers::AdminInboxReadSnapshot)) {
+            auto dec = decode_admin_inbox_cursor64(runtime.cursor_key, *snap_h);
+            if (!dec || dec->first != *conv_id || dec->second < read_to) {
+                throw BusinessError(Rejection::Conflict, "Stale or invalid admin inbox read snapshot.");
+            }
+        }
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
+        std::int32_t remaining_unread = 0;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 4> p = {
@@ -1470,10 +1749,17 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 "read_through = GREATEST(public.inbox_admin_read.read_through, EXCLUDED.read_through), "
                 "read_at = EXCLUDED.read_at, principal_id = EXCLUDED.principal_id, session_reference = EXCLUDED.session_reference",
                 p);
+            std::array<pg::PgParam, 1> qp = {pg::PgParam::i64(*conv_id)};
+            remaining_unread = db.scalar(
+                "SELECT COUNT(*)::int FROM public.inbox_message m "
+                "LEFT JOIN public.inbox_admin_read ar ON ar.conversation_id = m.conversation_id "
+                "WHERE m.conversation_id = $1 AND m.sender = 0 AND NOT m.is_internal "
+                "  AND m.id > COALESCE(ar.read_through, 0)", qp)->as_i32(0);
         });
         auto resp = http::Response::aeds_empty_success();
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
+        resp.set_header(wire::headers::AdminInboxUnread, std::to_string(remaining_unread));
         return resp;
     }, {RatePolicy::Command, true});
 
@@ -1505,7 +1791,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                     "SELECT region, SUM(views)::bigint "
                     "FROM public.site_traffic_daily "
                     "WHERE day >= (CURRENT_DATE - INTERVAL '29 days') "
-                    "GROUP BY region ORDER BY SUM(views) DESC, region ASC LIMIT 30");
+                    "GROUP BY region HAVING SUM(views) > 0 ORDER BY SUM(views) DESC, region ASC LIMIT 30");
                 w.i32(static_cast<std::int32_t>(reg_rows.row_count()));
                 for (const auto& r : reg_rows.rows) {
                     w.text(r[0].as_str(), 7).i64(r[1].as_i64());
