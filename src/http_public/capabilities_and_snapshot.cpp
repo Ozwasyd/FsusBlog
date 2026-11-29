@@ -111,9 +111,34 @@ struct ParsedOrigin {
 }
 
 [[nodiscard]] std::string format_rfc2822(std::int64_t unix_ms) {
-    auto sec = std::chrono::floor<std::chrono::seconds>(std::chrono::milliseconds{unix_ms});
-    std::chrono::sys_seconds tp{sec};
-    return std::format("{:%a, %d %b %Y %H:%M:%S +0000}", tp);
+    using namespace std::chrono;
+    const sys_seconds time{floor<seconds>(milliseconds{unix_ms})};
+    constexpr sys_days first = year{0}/January/1;
+    constexpr sys_days limit = year{10000}/January/1;
+    if (time < first || time >= limit) {
+        return std::format("{:%a, %d %b %Y %H:%M:%S +0000}", time);
+    }
+
+    const auto day_point = floor<days>(time);
+    const year_month_day date{day_point};
+    const hh_mm_ss clock{time - day_point};
+    constexpr std::string_view weekdays = "SunMonTueWedThuFriSat";
+    constexpr std::string_view months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const auto y = static_cast<unsigned>(static_cast<int>(date.year()));
+    char result[] = "Sun, 00 Jan 0000 00:00:00 +0000";
+    std::memcpy(result, weekdays.data() + 3 * weekday{day_point}.c_encoding(), 3);
+    std::memcpy(result + 8, months.data() + 3 * (static_cast<unsigned>(date.month()) - 1), 3);
+    auto put2 = [&result](int i, unsigned n) {
+        result[i] = static_cast<char>('0' + n / 10);
+        result[i + 1] = static_cast<char>('0' + n % 10);
+    };
+    put2(5, static_cast<unsigned>(date.day()));
+    put2(12, y / 100);
+    put2(14, y % 100);
+    put2(17, static_cast<unsigned>(clock.hours().count()));
+    put2(20, static_cast<unsigned>(clock.minutes().count()));
+    put2(23, static_cast<unsigned>(clock.seconds().count()));
+    return std::string(result, sizeof(result) - 1);
 }
 
 [[nodiscard]] std::vector<std::uint8_t> str_to_bytes(std::string_view s) {

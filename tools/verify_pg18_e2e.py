@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import datetime
+import email.utils
 import gzip
 import hashlib
 import http.client
@@ -21,6 +23,7 @@ import sys
 import tempfile
 import urllib.parse
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
@@ -745,7 +748,25 @@ int main(void) {
             st, _, _, body = http_req(http_port, "GET", p)
             assert st == 200 and len(body) > 0, f"Public/Feed route {p} failed: {st}"
             if p == "/feed/rss.xml":
-                assert f"/article/{art_id}".encode() in body
+                rss = ET.fromstring(body)
+            elif p == "/feed/atom.xml":
+                atom = ET.fromstring(body)
+
+        atom_ns = {"a": "http://www.w3.org/2005/Atom"}
+        article_path = f"/article/{art_id}"
+        rss_item = next(item for item in rss.findall("./channel/item") if item.findtext("link", "").endswith(article_path))
+        atom_entry = next(
+            entry for entry in atom.findall("a:entry", atom_ns)
+            if entry.findtext("a:id", "", atom_ns).endswith(article_path)
+        )
+
+        def rss_time(iso: str) -> str:
+            assert iso.endswith("Z"), iso
+            stamp = datetime.datetime.fromisoformat(iso[:-1] + "+00:00")
+            return email.utils.format_datetime(stamp.replace(microsecond=0))
+
+        assert rss_item.findtext("pubDate") == rss_time(atom_entry.findtext("a:published", "", atom_ns))
+        assert rss.findtext("channel/lastBuildDate") == rss_time(atom.findtext("a:updated", "", atom_ns))
 
         st, _, _, raw_det = http_req(http_port, "GET", f"/api/binary/article/{art_id}.aeds")
         assert st == 200 and decode_aeds(raw_det)[0] == 2
