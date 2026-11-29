@@ -935,6 +935,41 @@ int main(void) {
                 env=pg_env, check=True, capture_output=True, text=True,
             ).stdout.strip()
 
+        if os.environ.get("FSUSBLOG_E2E_AUTHOR_TEXT_BATCH") == "1":
+            tokens = [f"BatchWord{i:03d}" for i in range(150)]
+            batch_body = "## Batch Heading\n\n汉😀 " + " ".join(tokens)
+            batch_draft = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text("Posting batch fixture") + aeds_text(batch_body)
+            st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, batch_draft), auth_hdrs)
+            assert st == 200
+            batch_id, batch_rev = struct.unpack_from("<iq", decode_aeds(raw)[1])
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if export_sql(f"SELECT revision FROM public.author_text_document WHERE article_id={batch_id}") == str(batch_rev):
+                    break
+                time.sleep(0.2)
+            else:
+                raise AssertionError("Background author-text worker did not commit the posting batch")
+            rows = export_sql(
+                "SELECT ordinal, convert_from(term,'UTF8'), start_u16, end_u16, start_u8, end_u8 "
+                f"FROM public.author_text_posting WHERE article_id={batch_id} AND field=2 ORDER BY ordinal"
+            ).splitlines()
+            expected_rows = []
+            for ordinal, term in enumerate(["Batch", "Heading", "汉", *tokens]):
+                start = batch_body.index(term)
+                end = start + len(term)
+                expected_rows.append("|".join(map(str, (
+                    ordinal, term.lower(), len(batch_body[:start].encode("utf-16-le")) // 2,
+                    len(batch_body[:end].encode("utf-16-le")) // 2,
+                    len(batch_body[:start].encode("utf-8")), len(batch_body[:end].encode("utf-8")),
+                ))))
+            assert rows == expected_rows, "Posting rows across batch boundaries differ in terms, order or offsets"
+            headings = export_sql(
+                "SELECT ordinal, convert_from(term,'UTF8'), segment FROM public.author_text_posting "
+                f"WHERE article_id={batch_id} AND field=4 ORDER BY ordinal"
+            ).splitlines()
+            assert headings == ["0|batch|1", "1|heading|1"]
+            print("[author-text-batch] background worker committed 153 body postings and heading segments with exact offsets")
+
         for task_id, state, created_age, expires_in in (
             (abandoned_id, 2, "2 minutes", "10 minutes"),
             (expired_id, 1, "4 minutes", "-2 minutes"),

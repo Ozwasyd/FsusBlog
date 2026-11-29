@@ -498,52 +498,55 @@ void index_article_author_text(
     std::array<pg::PgParam, 2> delp = {pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id)};
     db.execute("DELETE FROM public.author_text_posting WHERE owner_id = $1 AND article_id = $2", delp);
 
-    auto insert_field = [&](std::int32_t field, std::string_view content, std::int32_t seg = 0) {
+    // Keep the same rows and transaction, but send up to 64 postings per wire round trip.
+    constexpr std::size_t batch_size = 64;
+    constexpr std::string_view posting_sql =
+        "INSERT INTO public.author_text_posting "
+        "(owner_id, article_id, field, ordinal, term, start_u16, end_u16, start_u8, end_u8, segment) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING";
+    std::vector<std::array<pg::PgParam, 10>> pending;
+    pending.reserve(batch_size);
+    auto flush = [&] {
+        if (pending.empty()) return;
+        std::array<pg::PgPipelineItem, batch_size> items{};
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            items[i] = {posting_sql, pending[i], {}, true};
+        }
+        (void)db.execute_pipeline(std::span(items).first(pending.size()));
+        pending.clear();
+    };
+    auto enqueue_posting = [&](std::int32_t field, std::int32_t ordinal, const AuthorTextToken& tk, std::int32_t seg) {
+        pending.push_back({
+            pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id), pg::PgParam::i32(field),
+            pg::PgParam::i32(ordinal), pg::PgParam::bytea(str_bytes(tk.term)),
+            pg::PgParam::i32(tk.start_u16), pg::PgParam::i32(tk.end_u16),
+            pg::PgParam::i32(tk.start_u8), pg::PgParam::i32(tk.end_u8), pg::PgParam::i32(seg),
+        });
+        if (pending.size() == batch_size) flush();
+    };
+    auto insert_field = [&](std::int32_t field, std::string_view content) {
         auto toks = tokenize_author_text(content, 2000);
         for (std::size_t idx = 0; idx < toks.size(); ++idx) {
             const auto& tk = toks[idx];
             if (tk.term.empty() || tk.term.size() > 512) continue;
-            auto tb = str_bytes(tk.term);
-            std::array<pg::PgParam, 10> pp = {
-                pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id), pg::PgParam::i32(field),
-                pg::PgParam::i32(static_cast<std::int32_t>(idx)), pg::PgParam::bytea(tb),
-                pg::PgParam::i32(tk.start_u16), pg::PgParam::i32(tk.end_u16),
-                pg::PgParam::i32(tk.start_u8), pg::PgParam::i32(tk.end_u8), pg::PgParam::i32(seg),
-            };
-            db.execute(
-                "INSERT INTO public.author_text_posting "
-                "(owner_id, article_id, field, ordinal, term, start_u16, end_u16, start_u8, end_u8, segment) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
-                pp);
+            enqueue_posting(field, static_cast<std::int32_t>(idx), tk, 0);
         }
     };
 
-    insert_field(1, title, 0);
-    insert_field(2, body, 0);
-    if (!summary.empty()) insert_field(3, summary, 0);
+    insert_field(1, title);
+    insert_field(2, body);
+    if (!summary.empty()) insert_field(3, summary);
 
-    // Extract markdown headings into field=4
     auto analyzed = markdown::analyze_markdown(body, false);
     std::int32_t ord4 = 0;
     for (std::size_t hi = 0; hi < analyzed.headings.size() && ord4 < 2000; ++hi) {
         auto htoks = tokenize_author_text(analyzed.headings[hi].text, 64);
         for (const auto& tk : htoks) {
             if (tk.term.empty() || tk.term.size() > 512) continue;
-            auto tb = str_bytes(tk.term);
-            std::array<pg::PgParam, 10> pp = {
-                pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id), pg::PgParam::i32(4),
-                pg::PgParam::i32(ord4++), pg::PgParam::bytea(tb),
-                pg::PgParam::i32(tk.start_u16), pg::PgParam::i32(tk.end_u16),
-                pg::PgParam::i32(tk.start_u8), pg::PgParam::i32(tk.end_u8),
-                pg::PgParam::i32(static_cast<std::int32_t>(hi + 1)),
-            };
-            db.execute(
-                "INSERT INTO public.author_text_posting "
-                "(owner_id, article_id, field, ordinal, term, start_u16, end_u16, start_u8, end_u8, segment) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
-                pp);
+            enqueue_posting(4, ord4++, tk, static_cast<std::int32_t>(hi + 1));
         }
     }
+    flush();
 }
 
 void ensure_property_schema(pg::PgConnection& db, Uuid owner_id) {
