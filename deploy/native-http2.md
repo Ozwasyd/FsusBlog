@@ -217,3 +217,11 @@ for 32 consecutive frames of one response, and 39.5→30.9 ns/frame with
 eight interleaved owners. This excludes system calls and routing.
 The same fixture on a pinned x64 VPS core measured 250→238, 176→68,
 and 214→180 ns/frame, respectively. Compare each host only to itself.
+
+The shared request-target parser scans plain ASCII paths eight bytes at a
+time. Query markers, percent escapes, dots, and non-ASCII bytes retain the
+original decoding and validation path. On MacBook arm64, seven alternating
+runs of the native parser reduced a contiguous 35-byte request from
+88.2 to 82.6 ns and a 140-byte request from 223.4 to 208.0 ns. A fragmented
+request and a query-bearing request stayed within about 1%. These are
+parser timings, not network or handler timings.

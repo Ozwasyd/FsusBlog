@@ -1913,7 +1913,38 @@ inline void assign_request_method(std::string_view m_str, Request& out_req) {
     }
 }
 
+// Ordinary ASCII paths need neither URL decoding nor traversal checks.
+[[nodiscard]] inline bool plain_request_path(std::string_view target) noexcept {
+    const auto plain_word = [](const char* p) {
+        constexpr auto ones = 0x0101010101010101ULL;
+        constexpr auto high = ones * 128;
+        const auto has_zero = [](std::uint64_t word) {
+            return ((word - ones) & ~word & high) != 0;
+        };
+        std::uint64_t word;
+        std::memcpy(&word, p, sizeof word);
+        return !(word & high) && !has_zero(word ^ (ones * '?')) &&
+               !has_zero(word ^ (ones * '%')) && !has_zero(word ^ (ones * '.'));
+    };
+    if (target.size() < 8) {
+        for (char c : target) {
+            if (static_cast<unsigned char>(c) >= 128 || c == '?' || c == '%' || c == '.') return false;
+        }
+        return true;
+    }
+    const auto* p = target.data();
+    const auto* last = p + target.size() - 8;
+    for (; p < last; p += 8) {
+        if (!plain_word(p)) return false;
+    }
+    return plain_word(last);
+}
+
 [[nodiscard]] inline bool assign_request_target(std::string_view target, Request& out_req) {
+    if (plain_request_path(target)) [[likely]] {
+        out_req.path.assign(target);
+        return true;
+    }
     if (auto qpos = target.find('?'); qpos != std::string_view::npos) {
         std::string_view raw_p = target.substr(0, qpos);
         if (std::memchr(raw_p.data(), '%', raw_p.size()) == nullptr) [[likely]] {

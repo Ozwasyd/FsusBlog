@@ -926,6 +926,9 @@ void test_http1_fragmented_body_pipeline() {
         return http::Response::bytes_owned(req.body, "application/octet-stream");
     });
     router.add(http::Method::Get, "/after", [](const http::Request&) { return http::Response::text("next"); });
+    router.add(http::Method::Get, "/path/{value}", [](const http::Request& req) {
+        return http::Response::text(std::format("{}|{}", req.path, req.query_bounded("q", 32).value_or("")));
+    });
     http::HttpServer server(router,{});
     server.bind_and_start("127.0.0.1",0,1);
     auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1",server.bound_port(),3000);
@@ -941,6 +944,21 @@ void test_http1_fragmented_body_pipeline() {
     check(one.status == 200 && std::ranges::equal(one.body, as_bytes("abcdefghi")) &&
           two.status == 200 && std::ranges::equal(two.body, as_bytes("next")),
           "HTTP/1.1 resumes body offsets and resets its scan for the pipelined request");
+    for (const auto& [target, expected] : std::array{
+        std::pair{"/path/a", "/path/a|"},
+        std::pair{"/path/ab", "/path/ab|"},
+        std::pair{"/path/abc", "/path/abc|"},
+        std::pair{"/path/abcdefghijk", "/path/abcdefghijk|"},
+        std::pair{"/path/file.aeds?q=a+b", "/path/file.aeds|a b"},
+        std::pair{"/path/中文", "/path/中文|"},
+        std::pair{"/path/%E4%B8%AD%E6%96%87", "/path/中文|"},
+    }) {
+        auto client = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+        client.write_all(as_bytes(std::format("GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", target)));
+        const auto result = read_loopback_response(client, "GET");
+        check(result.status == 200 && std::ranges::equal(result.body, as_bytes(expected)),
+              "HTTP/1.1 target fast path retains decoded UTF-8, dotted paths and queries");
+    }
     server.stop();
 }
 
