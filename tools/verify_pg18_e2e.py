@@ -1571,7 +1571,13 @@ int main(void) {
             st, _, _, raw = http_req(http_port, "GET", f"/api/binary/article/{import_id}.aeds")
             assert st == 200 and unique_title.encode() in decode_aeds(raw)[1], "Publication must be visible on the next read"
             assert int(export_sql(audit_query)) == audit_before + 2, "Cache warm and integrity repair remain audited"
-            print("Single-slot PostgreSQL HTTP: cache warm, integrity fix and published import passed.")
+            waf_audits = int(export_sql("SELECT count(*) FROM public.v1_audit_log WHERE action='waf.options.update'"))
+            st, _, _, raw = http_req(
+                http_port, "PUT", "/api/binary/admin/security/anti-crawler/options", encode_aeds(240, b"{}"), auth_hdrs,
+            )
+            assert st == 200 and json.loads(decode_aeds(raw)[1])["updated"] is True, f"Single-slot options audit: {st}"
+            assert int(export_sql("SELECT count(*) FROM public.v1_audit_log WHERE action='waf.options.update'")) == waf_audits + 1
+            print("Single-slot PostgreSQL HTTP: cache warm, integrity fix, published import and options audit passed.")
 
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 200

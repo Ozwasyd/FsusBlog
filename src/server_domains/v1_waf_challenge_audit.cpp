@@ -256,7 +256,7 @@ WafEngineState& waf_engine() {
     return base64_encode(wav);
 }
 
-std::mutex g_audit_chain_mu;
+std::mutex g_audit_spill_mu;
 
 } // namespace
 
@@ -363,8 +363,13 @@ void record_v1_audit_event(
     std::string_view target_id,
     std::string_view outcome,
     std::string_view detail_json) {
-    std::lock_guard lk(g_audit_chain_mu);
     auto write_to = [&](pg::PgConnection& db) {
+        // PostgreSQL holds this ordering fence until commit/rollback, including
+        // when an append belongs to the caller's existing protected transaction.
+        constexpr std::int32_t audit_lock_domain = 0x46535553;
+        constexpr std::int32_t audit_lock_key = 0x41554454;
+        const std::array lock_params = {pg::PgParam::i32(audit_lock_domain), pg::PgParam::i32(audit_lock_key)};
+        (void)db.execute("SELECT pg_catalog.pg_advisory_xact_lock($1, $2)", lock_params);
         auto prev_r = db.scalar("SELECT entry_sha256 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
         std::array<std::uint8_t, 32> prev_sha{};
         if (prev_r) {
@@ -393,14 +398,19 @@ void record_v1_audit_event(
 
     try {
         if (db_opt) {
-            write_to(*db_opt);
+            if (db_opt->in_transaction()) {
+                write_to(*db_opt);
+            } else {
+                runtime.lease.run_protected_on(*db_opt, write_to);
+            }
         } else {
             auto conn = runtime.pool.acquire(pg::DbClass::Background);
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) { write_to(db); });
+            runtime.lease.run_protected_on(conn.get(), write_to);
         }
     } catch (...) {
-        // Fallback disk spill when DB unavailable (V1 AuditLog spill guarantee)
+        // Serialize only the file append, never database acquisition or a transaction.
         try {
+            std::lock_guard lk(g_audit_spill_mu);
             if (!runtime.capabilities.data_dir.empty()) {
                 std::ofstream ofs(runtime.capabilities.data_dir + "/audit-spill.jsonl", std::ios::app | std::ios::binary);
                 if (ofs) {
@@ -686,22 +696,25 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         auto& eng = waf_engine();
-        std::lock_guard lk(eng.writer_mu);
-        auto next = std::make_shared<WafCompiledSnapshot>(*eng.canonical_snap);
-        next->generation += 1;
-        if (auto* v = doc.find("enabled")) next->enabled = v->as_bool(true);
-        if (auto* v = doc.find("blockSpoofedCrawlers")) next->block_spoofed_crawlers = v->as_bool(true);
-        if (auto* v = doc.find("basePowDifficulty")) next->base_pow_difficulty = static_cast<int>(std::clamp<std::int64_t>(v->as_i64(16), 8, 22));
-        if (auto* v = doc.find("maxPowDifficulty")) next->max_pow_difficulty = static_cast<int>(std::clamp<std::int64_t>(v->as_i64(22), 12, 24));
-        if (auto* v = doc.find("riskBlockThreshold")) next->risk_block_threshold = static_cast<int>(v->as_i64(90));
-        if (auto* v = doc.find("riskChallengeThreshold")) next->risk_challenge_threshold = static_cast<int>(v->as_i64(60));
-        if (auto* v = doc.find("perceptionV2Enabled")) next->perception_v2_enabled = v->as_bool(true);
-        if (auto* v = doc.find("readOnlyCircuitBreaker")) set_v1_read_only_circuit_breaker(v->as_bool(false));
-        eng.publish_locked(next);
-        record_v1_audit_event(runtime, nullptr, "security", admin.handle_or_name, "admin", "waf.options.update", "waf", "global", "ok", json::stringify(doc));
+        const auto generation = [&] {
+            std::lock_guard lk(eng.writer_mu);
+            auto next = std::make_shared<WafCompiledSnapshot>(*eng.canonical_snap);
+            next->generation += 1;
+            if (auto* v = doc.find("enabled")) next->enabled = v->as_bool(true);
+            if (auto* v = doc.find("blockSpoofedCrawlers")) next->block_spoofed_crawlers = v->as_bool(true);
+            if (auto* v = doc.find("basePowDifficulty")) next->base_pow_difficulty = static_cast<int>(std::clamp<std::int64_t>(v->as_i64(16), 8, 22));
+            if (auto* v = doc.find("maxPowDifficulty")) next->max_pow_difficulty = static_cast<int>(std::clamp<std::int64_t>(v->as_i64(22), 12, 24));
+            if (auto* v = doc.find("riskBlockThreshold")) next->risk_block_threshold = static_cast<int>(v->as_i64(90));
+            if (auto* v = doc.find("riskChallengeThreshold")) next->risk_challenge_threshold = static_cast<int>(v->as_i64(60));
+            if (auto* v = doc.find("perceptionV2Enabled")) next->perception_v2_enabled = v->as_bool(true);
+            if (auto* v = doc.find("readOnlyCircuitBreaker")) set_v1_read_only_circuit_breaker(v->as_bool(false));
+            eng.publish_locked(next);
+            return next->generation;
+        }();
+        record_v1_audit_event(runtime, &conn.get(), "security", admin.handle_or_name, "admin", "waf.options.update", "waf", "global", "ok", json::stringify(doc));
         json::Object o;
         o.emplace_back("updated", true);
-        o.emplace_back("generation", next->generation);
+        o.emplace_back("generation", generation);
         return aeds_json_resp(json::Value(std::move(o)));
     };
     for (std::string_view p : {
