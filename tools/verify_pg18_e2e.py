@@ -1399,15 +1399,23 @@ int main(void) {
         assert st == 200 and stats["publishedArticles"] >= 1 and "no-store" in hdrs["cache-control"]
         assert stats["totalReads"] == int(export_sql("SELECT COALESCE(SUM(views), 0) FROM public.article_read_total"))
         assert stats["approvedComments"] == int(export_sql("SELECT COUNT(*) FROM public.comment WHERE moderation_status=1 AND NOT deleted"))
+        # Keep hidden fixtures newer than the feed cutoff so the test exercises filtering, not just LIMIT 20.
+        export_sql(
+            f"UPDATE public.comment SET created_at=clock_timestamp() WHERE article_id={art_id} AND id IN (102,103,200)"
+        )
         st, hdrs, _, raw = http_req(http_port, "GET", "/api/binary/stats/recent-comments")
         recent = json.loads(decode_aeds(raw)[1])["comments"]
         assert st == 200 and "no-store" in hdrs["cache-control"] and recent
         expected_ids = export_sql(
-            "SELECT c.id FROM public.comment c JOIN public.article a ON a.id=c.article_id "
+            "SELECT c.article_id, c.id FROM public.comment c JOIN public.article a ON a.id=c.article_id "
             "WHERE c.moderation_status=1 AND NOT c.deleted AND NOT a.deleted AND a.published_revision IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id=c.article_id AND br.comment_id=c.id) "
             "ORDER BY c.created_at DESC, c.id DESC LIMIT 20"
         )
-        assert [entry["commentId"] for entry in recent] == [int(value) for value in expected_ids.splitlines()]
+        recent_keys = [(entry["articleId"], entry["commentId"]) for entry in recent]
+        assert recent_keys == [tuple(map(int, row.split("|"))) for row in expected_ids.splitlines()]
+        assert set(recent_keys).isdisjoint({(art_id, 102), (art_id, 103), (art_id, 200)})
+
         st, hdrs, _, raw = http_req(http_port, "GET", "/api/binary/stats/regions")
         regions = json.loads(decode_aeds(raw)[1])["regions"]
         assert st == 200 and "no-store" in hdrs["cache-control"] and any(r["region"] == "CN" and r["hits"] >= 1 for r in regions)

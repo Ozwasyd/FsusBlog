@@ -586,6 +586,8 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
                 "FROM public.comment c "
                 "JOIN public.article a ON a.id = c.article_id "
                 "WHERE c.moderation_status = 1 AND NOT c.deleted AND NOT a.deleted AND a.published_revision IS NOT NULL "
+                "  AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br "
+                "                  WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
                 "ORDER BY c.created_at DESC, c.id DESC LIMIT 20");
         }();
         json::Array arr;
