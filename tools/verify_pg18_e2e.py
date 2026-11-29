@@ -476,6 +476,39 @@ def main() -> int:
         env["FSUSBLOG_APPEARANCE_ROOT"] = str(appearance_dir)
         env["FSUSBLOG_CHECKPOINT_ARCHIVE_PATH"] = str(checkpoints_dir)
 
+        pause_export = os.environ.get("FSUSBLOG_E2E_PAUSE_EXPORT") == "1"
+        if pause_export:
+            # Exercise the existing renderer subprocess interface with a controlled, isolated fixture.
+            tool_root = tmpdir.resolve() / "test-pdf-tool"
+            (tool_root / "bin").mkdir(parents=True)
+            (tool_root / "fonts").mkdir()
+            (tool_root / "fonts" / "NotoSansCJKsc-Regular.otf").touch()
+            renderer = tool_root / "render.c"
+            renderer.write_text(r"""
+#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    char b[4096];
+    while (read(STDIN_FILENO, b, sizeof b) > 0) {}
+    FILE *mark = fopen("entered", "w");
+    if (!mark) return 2;
+    fclose(mark);
+    for (int i = 0; i < 350; ++i) {
+        if (access("resume", F_OK) == 0) {
+            puts("FSUS-PDF-1");
+            puts("controlled-export-test-output");
+            return 0;
+        }
+        usleep(20000);
+    }
+    return 3;
+}
+""", encoding="utf-8")
+            subprocess.run(["cc", str(renderer), "-o", str(tool_root / "bin" / "python3")], check=True)
+            env["FSUSBLOG_DATA_DIR"] = str(data_dir.resolve())
+            env["FSUSBLOG_PDF_TOOL_ROOT"] = str(tool_root)
+            env["FSUSBLOG_PDF_TOOL_SHA256"] = "1" * 64
+
         srv_proc = subprocess.Popen(
             [str(BIN_DIR / "fsusblog-server"), "--host", "127.0.0.1", "--port", str(http_port)],
             env=env,
@@ -821,7 +854,7 @@ def main() -> int:
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/full-text/search.aeds", encode_aeds(33006, aeds_text("引擎")), auth_hdrs)
         assert st == 200
 
-        # Async DocumentExportWorker (DOCX + PDF) -> poll until state=3 -> Download!
+        # Async DocumentExportWorker (DOCX) -> poll until state=3 -> Download!
         import time
         exp_tid = uuid.uuid4()
         exp_create = encode_aeds(33044, exp_tid.bytes + struct.pack("<iqqB", art_id, cur_rev + 2, 1, 3)) # fmt=3 DOCX (V2 enum: 1=HTML,2=PDF,3=DOCX,4=EPUB)
@@ -834,6 +867,98 @@ def main() -> int:
                 break
             time.sleep(0.25)
         assert st == 200 and dl_bytes[:2] == b"PK", f"Async DOCX export download failed: status={st}"
+
+        # Seed a durable claim left by a previous process and a queued task past its deadline.
+        # No shared application state or external renderer is involved.
+        abandoned_id, expired_id = uuid.uuid4(), uuid.uuid4()
+        def export_sql(sql: str) -> str:
+            return subprocess.run(
+                [str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "fsus_app",
+                 "-d", "fsusblog_v3", "-v", "ON_ERROR_STOP=1", "-tAc", sql],
+                env=pg_env, check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        for task_id, state, created_age, expires_in in (
+            (abandoned_id, 2, "2 minutes", "10 minutes"),
+            (expired_id, 1, "4 minutes", "-2 minutes"),
+        ):
+            start_sql = "clock_timestamp() - interval '1 minute'" if state == 2 else "NULL"
+            inserted = export_sql(
+                "INSERT INTO public.author_document_export "
+                "(owner_id,id,article_id,expected_revision,source_revision,author_generation,format,state,created_at,started_at,expires_at,source_digest) "
+                f"SELECT owner_id,'{task_id}',article_id,expected_revision,source_revision,author_generation,1,{state},"
+                f"clock_timestamp() - interval '{created_age}',"
+                f"{start_sql},"
+                f"clock_timestamp() + interval '{expires_in}',source_digest "
+                f"FROM public.author_document_export WHERE id = '{exp_tid}' RETURNING id"
+            )
+            assert str(task_id) in inserted, "Document export recovery fixture must be inserted"
+
+        for _ in range(25):
+            st, _, _, exported = http_req(
+                http_port, "POST", "/api/v2/authoring/document-exports/download.aeds",
+                encode_aeds(33045, abandoned_id.bytes), auth_hdrs,
+            )
+            if st == 200:
+                break
+            time.sleep(0.25)
+        assert st == 200 and art_title.encode() in exported, "An abandoned running export must be reclaimed and rendered"
+        for _ in range(25):
+            if export_sql(f"SELECT count(*) FROM public.author_document_export WHERE id = '{expired_id}'") == "0":
+                break
+            time.sleep(0.25)
+        else:
+            raise AssertionError("Expired export must be pruned, not rendered")
+
+        if pause_export:
+            pause_tid = uuid.uuid4()
+            payload = encode_aeds(33044, pause_tid.bytes + struct.pack("<iqqB", art_id, cur_rev + 2, 1, 2))
+            st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/document-exports/create.aeds", payload, auth_hdrs)
+            assert st == 200, f"Controlled PDF export creation failed: {st}"
+            for _ in range(150):
+                entered = next(data_dir.glob("pdf_scratch_*/entered"), None)
+                if entered is not None:
+                    break
+                time.sleep(0.04)
+            assert entered is not None, "Configured renderer did not enter the pause fixture"
+            try:
+                assert export_sql(f"SELECT state FROM public.author_document_export WHERE id = '{pause_tid}'") == "2"
+                expired_proof = secrets.token_hex(32)
+                export_sql(
+                    "INSERT INTO public.scoped_pow_consumed VALUES "
+                    f"(decode('{expired_proof}', 'hex'), clock_timestamp() - interval '1 minute')"
+                )
+                for _ in range(80):
+                    if export_sql(
+                        f"SELECT count(*) FROM public.scoped_pow_consumed WHERE digest=decode('{expired_proof}', 'hex')"
+                    ) == "0":
+                        break
+                    time.sleep(0.04)
+                else:
+                    raise AssertionError("Maintenance must run while export rendering is paused")
+                assert not (entered.parent / "resume").exists()
+                request = encode_aeds(33045, pause_tid.bytes)
+                st, _, _, cancelled = http_req(
+                    http_port, "POST", "/api/v2/authoring/document-exports/cancel.aeds", request, auth_hdrs,
+                )
+                assert st == 200 and decode_aeds(cancelled)[1][37] == 5, "Running export must cancel while renderer is paused"
+            finally:
+                (entered.parent / "resume").touch()
+            # Queue another job and wait for it: this forces the prior render attempt to finish before checking its state.
+            follow_tid = uuid.uuid4()
+            payload = encode_aeds(33044, follow_tid.bytes + struct.pack("<iqqB", art_id, cur_rev + 2, 1, 1))
+            st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/document-exports/create.aeds", payload, auth_hdrs)
+            assert st == 200
+            for _ in range(25):
+                if export_sql(f"SELECT state FROM public.author_document_export WHERE id = '{follow_tid}'") == "3":
+                    break
+                time.sleep(0.25)
+            else:
+                raise AssertionError("Following export did not finish after releasing the renderer")
+            assert export_sql(
+                f"SELECT state, output IS NULL FROM public.author_document_export WHERE id = '{pause_tid}'"
+            ) == "5|t", "Late PDF output must not overwrite cancellation"
+            print("Paused PDF maintenance progress, cancellation and stale output rejection passed.")
 
         # Admin Governance: Inventory, Taxonomy List & Dependency Query & Delete Guard (409), SiteTraffic, AdminInboxQueue
         st, _, _, raw = http_req(http_port, "GET", "/api/v2/admin/identity/articles.aeds", headers=auth_hdrs)

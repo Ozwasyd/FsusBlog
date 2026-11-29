@@ -589,90 +589,108 @@ void run_media_orphan_gc_tick(ServerRuntimeContext& runtime) {
     } catch (...) {}
 }
 
-void run_document_export_worker_tick(ServerRuntimeContext& runtime) {
+void run_document_export_worker_tick(ServerRuntimeContext& runtime, std::stop_token stop) {
+    struct ExportInput {
+        Uuid owner;
+        Uuid id;
+        // Text round trip preserves PostgreSQL microseconds for the attempt fence.
+        std::string started_at;
+        std::int16_t format = 0;
+        std::optional<std::pair<std::string, std::string>> revision;
+        std::vector<EmbeddedExportImage> images;
+    };
+
     try {
-        auto conn = runtime.pool.acquire(pg::DbClass::Background);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            // Prune expired export tasks
-            db.execute("DELETE FROM public.author_document_export WHERE expires_at < pg_catalog.clock_timestamp()");
-
-            // Claim up to 2 pending tasks (state=1 -> state=2 running)
-            auto tasks = db.query(
-                "UPDATE public.author_document_export e "
-                "SET state = 2, started_at = pg_catalog.clock_timestamp() "
-                "WHERE (e.owner_id, e.id) IN ("
-                "  SELECT owner_id, id FROM public.author_document_export "
-                "  WHERE state = 1 AND expires_at > pg_catalog.clock_timestamp() "
-                "  ORDER BY created_at ASC LIMIT 2 FOR UPDATE SKIP LOCKED"
-                ") "
-                "RETURNING e.owner_id, e.id, e.article_id, e.source_revision, e.format, e.attachment_id, e.attachment_ids::text");
-
-            for (const auto& t : tasks.rows) {
-                Uuid owner = t[0].as_uuid();
-                Uuid tid = t[1].as_uuid();
-                std::int32_t aid = t[2].as_i32();
-                std::int64_t srev = t[3].as_i64();
-                std::int16_t fmt = t[4].as_i16(); // 1=MD, 2=HTML, 3=DOCX, 4=EPUB/PDF
-
-                std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(aid), pg::PgParam::i64(srev)};
-                auto rrows = db.query("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", rp);
-                if (rrows.empty()) {
-                    std::array<pg::PgParam, 2> fp = {pg::PgParam::uuid(owner), pg::PgParam::uuid(tid)};
-                    db.execute("UPDATE public.author_document_export SET state = 4, failure = 1, finished_at = pg_catalog.clock_timestamp() WHERE owner_id = $1 AND id = $2", fp);
-                    continue;
-                }
-
-                // Load attached media images for rich HTML/DOCX/EPUB/PDF embedding
-                std::vector<EmbeddedExportImage> imgs;
-                auto mrows = db.query(
-                    "SELECT m.id, m.name, m.format, m.width, m.height FROM public.article_revision_media arm "
-                    "JOIN public.private_media m ON m.id = arm.asset_id "
-                    "WHERE arm.article_id = $1 AND arm.revision = $2 AND m.phase = 1 LIMIT 4", rp);
-                for (const auto& mr : mrows.rows) {
-                    Uuid mid = mr[0].as_uuid();
-                    if (auto bytes = read_private_media_bytes(runtime, mid, 512 * 1024)) {
-                        imgs.push_back(EmbeddedExportImage{
-                            mid, mr[1].as_str(), static_cast<image::MediaFormat>(mr[2].as_i16()),
-                            mr[3].as_i32(), mr[4].as_i32(), std::move(*bytes)
+        for (int i = 0; i < 2 && !stop.stop_requested(); ++i) {
+            std::optional<ExportInput> job;
+            {
+                auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                job = runtime.lease.run_protected_on(conn.get(), [i](pg::PgConnection& db) -> std::optional<ExportInput> {
+                    if (i == 0) {
+                        // Exactly one export loop per leased instance. A running row between ticks
+                        // survived a failed finish or belonged to the previous lease owner.
+                        db.execute("DELETE FROM public.author_document_export WHERE expires_at <= pg_catalog.clock_timestamp()");
+                        db.execute("UPDATE public.author_document_export SET state = 1 WHERE state = 2");
+                    }
+                    auto claimed = db.query(
+                        "UPDATE public.author_document_export e SET state = 2, started_at = "
+                        "GREATEST(pg_catalog.clock_timestamp(), e.created_at, e.started_at + INTERVAL '1 microsecond') "
+                        "WHERE (e.owner_id, e.id) = (SELECT owner_id, id FROM public.author_document_export "
+                        "WHERE state = 1 AND expires_at > pg_catalog.clock_timestamp() "
+                        "ORDER BY created_at ASC, owner_id ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED) "
+                        "RETURNING e.owner_id, e.id, e.article_id, e.source_revision, e.format, e.started_at::text");
+                    if (claimed.empty()) return std::nullopt;
+                    const auto& t = claimed[0];
+                    ExportInput input{t[0].as_uuid(), t[1].as_uuid(), t[5].as_str(), t[4].as_i16(), {}, {}};
+                    std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(t[2].as_i32()), pg::PgParam::i64(t[3].as_i64())};
+                    auto rrows = db.query("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", rp);
+                    if (rrows.empty()) return input;
+                    input.revision.emplace(rrows[0][0].as_str(), rrows[0][1].as_str());
+                    auto mrows = db.query(
+                        "SELECT m.id, m.name, m.format, m.width, m.height FROM public.article_revision_media arm "
+                        "JOIN public.private_media m ON m.id = arm.asset_id "
+                        "WHERE arm.article_id = $1 AND arm.revision = $2 AND m.phase = 1 LIMIT 4", rp);
+                    for (const auto& mr : mrows.rows) {
+                        input.images.push_back(EmbeddedExportImage{
+                            mr[0].as_uuid(), mr[1].as_str(), static_cast<image::MediaFormat>(mr[2].as_i16()),
+                            mr[3].as_i32(), mr[4].as_i32(), {}
                         });
                     }
-                }
+                    return input;
+                });
+            } // No pooled connection, transaction or handoff lock during file I/O and rendering.
+            if (!job || stop.stop_requested() || !runtime.lease.is_current()) return;
 
-                std::string title = rrows[0][0].as_str();
-                std::string body = rrows[0][1].as_str();
-                std::vector<std::uint8_t> output;
-                try {
-                    if (fmt == 1) { // 1 = HTML
-                        output = build_rich_html_export(title, body, imgs);
-                    } else if (fmt == 2) { // 2 = PDF
-                        output = render_pdf_sandboxed_or_fallback(runtime, title, body, imgs);
-                    } else if (fmt == 3) { // 3 = DOCX
-                        output = build_rich_docx_export(title, body, imgs);
-                    } else { // 4 = EPUB 3
-                        output = build_rich_epub_export(title, body, imgs);
+            std::vector<std::uint8_t> output;
+            if (job->revision) {
+                std::vector<EmbeddedExportImage> images;
+                images.reserve(job->images.size());
+                for (auto& img : job->images) {
+                    if (auto bytes = read_private_media_bytes(runtime, img.asset_id, 512 * 1024)) {
+                        img.bytes = std::move(*bytes);
+                        images.push_back(std::move(img));
                     }
+                }
+                const auto& [title, body] = *job->revision;
+                try {
+                    if (job->format == 1) output = build_rich_html_export(title, body, images);
+                    else if (job->format == 2) output = render_pdf_sandboxed_or_fallback(runtime, title, body, images);
+                    else if (job->format == 3) output = build_rich_docx_export(title, body, images);
+                    else if (job->format == 4) output = build_rich_epub_export(title, body, images);
                 } catch (...) {
                     output.clear();
                 }
-
-                if (output.empty() || output.size() > 4 * 1024 * 1024) {
-                    std::array<pg::PgParam, 2> fp = {pg::PgParam::uuid(owner), pg::PgParam::uuid(tid)};
-                    db.execute(
-                        "UPDATE public.author_document_export SET state = 4, failure = 2, finished_at = pg_catalog.clock_timestamp() "
-                        "WHERE owner_id = $1 AND id = $2", fp);
-                } else {
-                    auto odig = crypto::Sha256::hash(output);
-                    std::array<pg::PgParam, 4> sp = {
-                        pg::PgParam::uuid(owner), pg::PgParam::uuid(tid),
-                        pg::PgParam::bytea(odig), pg::PgParam::bytea(output),
-                    };
-                    db.execute(
-                        "UPDATE public.author_document_export "
-                        "SET state = 3, failure = 0, finished_at = pg_catalog.clock_timestamp(), output_digest = $3, output = $4 "
-                        "WHERE owner_id = $1 AND id = $2", sp);
-                }
             }
-        });
+
+            if (stop.stop_requested() || !runtime.lease.is_current()) return;
+            const bool ok = !output.empty() && output.size() <= 4 * 1024 * 1024;
+            const auto digest = ok ? crypto::Sha256::hash(output) : std::array<std::uint8_t, 32>{};
+            auto conn = runtime.pool.acquire(pg::DbClass::Background);
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                // Cancel, expiry and superseding attempts all win over stale output.
+                constexpr std::string_view predicate =
+                    "WHERE owner_id = $1 AND id = $2 AND started_at = $3::timestamptz "
+                    "AND state = 2 AND expires_at > pg_catalog.clock_timestamp()";
+                if (!ok) {
+                    std::array<pg::PgParam, 4> fp = {
+                        pg::PgParam::uuid(job->owner), pg::PgParam::uuid(job->id), pg::PgParam::text(job->started_at),
+                        pg::PgParam::i16(job->revision ? 2 : 1)
+                    };
+                    db.execute(std::format(
+                        "UPDATE public.author_document_export SET state = 4, failure = $4, "
+                        "finished_at = GREATEST(pg_catalog.clock_timestamp(), started_at) {}", predicate), fp);
+                } else {
+                    std::array<pg::PgParam, 5> sp = {
+                        pg::PgParam::uuid(job->owner), pg::PgParam::uuid(job->id), pg::PgParam::text(job->started_at),
+                        pg::PgParam::bytea(digest), pg::PgParam::bytea(output),
+                    };
+                    db.execute(std::format(
+                        "UPDATE public.author_document_export SET state = 3, failure = 0, "
+                        "finished_at = GREATEST(pg_catalog.clock_timestamp(), started_at), output_digest = $4, output = $5 {}",
+                        predicate), sp);
+                }
+            });
+        }
     } catch (...) {}
 }
 

@@ -61,7 +61,7 @@ struct ContentScreeningDecision {
 
 // Background worker ticks & publication hooks
 void run_author_text_rebuild_tick(ServerRuntimeContext& runtime);
-void run_document_export_worker_tick(ServerRuntimeContext& runtime);
+void run_document_export_worker_tick(ServerRuntimeContext& runtime, std::stop_token stop);
 void run_media_orphan_gc_tick(ServerRuntimeContext& runtime);
 void run_v1_cluster_and_telemetry_tick(ServerRuntimeContext& runtime);
 void run_v1_vault_sync_tick(ServerRuntimeContext& runtime);

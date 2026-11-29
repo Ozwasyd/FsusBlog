@@ -2865,6 +2865,7 @@ struct BackgroundWorkers::Impl {
     std::atomic<bool> stop_flag{false};
     std::jthread worker;
     std::jthread listen_worker;
+    std::jthread export_worker;
 
     explicit Impl(ServerRuntimeContext& rt) : runtime(rt) {}
 
@@ -2971,12 +2972,7 @@ struct BackgroundWorkers::Impl {
                 }
             } catch (...) {}
 
-            // 1b. Every 2s: Async DocumentExportWorker (HTML/DOCX/EPUB3/Sandboxed PDF)
-            if (runtime.capabilities.document_export_tasks) {
-                run_document_export_worker_tick(runtime);
-            }
-
-            // 1c. Every 4s (2 ticks): AuthorTextRebuildWorker (dirty drafts + property text jobs)
+            // 1b. Every 4s (2 ticks): AuthorTextRebuildWorker (dirty drafts + property text jobs)
             if ((tick % 2) == 0) {
                 run_author_text_rebuild_tick(runtime);
             }
@@ -3016,6 +3012,21 @@ struct BackgroundWorkers::Impl {
         }
     }
 
+    void export_loop(std::stop_token stop) {
+        sys::set_thread_worker_priority();
+        std::condition_variable_any wake;
+        std::mutex wait_mu;
+        while (!stop.stop_requested()) {
+            {
+                std::unique_lock lk(wait_mu);
+                wake.wait_for(lk, stop, std::chrono::seconds(2), [] { return false; });
+            }
+            if (!stop.stop_requested() && runtime.lease.is_current()) {
+                run_document_export_worker_tick(runtime, stop);
+            }
+        }
+    }
+
     void listen_loop() {
         while (!stop_flag.load(std::memory_order_acquire)) {
             try {
@@ -3051,16 +3062,24 @@ void BackgroundWorkers::start() {
     impl_->stop_flag.store(false, std::memory_order_release);
     impl_->worker = std::jthread([this]() { impl_->loop(); });
     impl_->listen_worker = std::jthread([this]() { impl_->listen_loop(); });
+    if (impl_->runtime.capabilities.document_export_tasks) {
+        impl_->export_worker = std::jthread([this](std::stop_token stop) { impl_->export_loop(stop); });
+    }
+
 }
 
 void BackgroundWorkers::stop() noexcept {
     if (!impl_) return;
     impl_->stop_flag.store(true, std::memory_order_release);
+    impl_->export_worker.request_stop();
     if (impl_->worker.joinable()) {
         impl_->worker.join();
     }
     if (impl_->listen_worker.joinable()) {
         impl_->listen_worker.join();
+    }
+    if (impl_->export_worker.joinable()) {
+        impl_->export_worker.join();
     }
 }
 
