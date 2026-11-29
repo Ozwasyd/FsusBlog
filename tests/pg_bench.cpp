@@ -3,6 +3,7 @@ import fsus.types;
 import fsus.sys;
 import fsus.crypto;
 import fsus.pg;
+import fsus.http;
 import fsus.contracts;
 import fsus.server.context;
 import fsus.server.domains;
@@ -77,6 +78,82 @@ void write_pg_timestamptz_field(pg::PgBinaryCopyWriter& w, std::int64_t unix_ms)
     w.field_i64((unix_ms - kPgEpochUnixMs) * 1000LL);
 }
 
+void probe_pool_wait_worker_contention(const pg::PgConnectionConfig& cfg) {
+    using namespace std::chrono_literals;
+    using Class = pg::DbClass;
+    for (const std::size_t workers : {2, 3}) {
+        pg::PgPool pool(cfg, 1);
+        pool.prewarm(1);
+        std::optional<pg::PgPool::Lease> held(pool.acquire(Class::Background));
+        http::Router router;
+        std::promise<void> independent_started;
+        auto independent = independent_started.get_future();
+        std::binary_semaphore independent_seen(0);
+        const http::RouteMetadata reactor_route{http::RatePolicy::None, false, false, true};
+        auto query = [&](Class cls) {
+            return [&, cls](const http::Request&) {
+                auto conn = pool.acquire(cls);
+                const auto one = conn->scalar("SELECT 1::int4");
+                return http::Response::text("queried", one && one->as_i32() == 1 ? 200 : 500);
+            };
+        };
+        router.add(http::Method::Get, "/read", query(Class::PublicRead));
+        router.add(http::Method::Get, "/auth", query(Class::AuthSession));
+        router.add(http::Method::Get, "/independent", [&](const http::Request& req) {
+            if (req.on_reactor_thread) {
+                independent_seen.release();
+                return http::Response::defer_to_work_pool();
+            }
+            independent_started.set_value();
+            return http::Response::text("worker", 200);
+        }, reactor_route);
+        router.add(http::Method::Get, "/inline", [](const http::Request&) {
+            return http::Response::text("inline", 200);
+        }, reactor_route);
+        http::RequestPipelineConfig config;
+        config.work_threads = workers;
+        http::HttpServer srv(router, config);
+        srv.bind_and_start("127.0.0.1", 0, 1);
+        auto ok = [port = srv.bound_port()](std::string_view path) {
+            auto client = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+            const auto request = std::format("GET {} HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n", path, port);
+            client.write_all(std::span(reinterpret_cast<const std::uint8_t*>(request.data()), request.size()));
+            std::array<std::uint8_t, 12> status{};
+            client.read_exact(status);
+            return std::string_view(reinterpret_cast<const char*>(status.data()), status.size()) == "HTTP/1.1 200";
+        };
+        auto read = std::async(std::launch::async, ok, "/read");
+        auto auth = std::async(std::launch::async, ok, "/auth");
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while ((pool.waiting_for_slot(Class::PublicRead) != 1 || pool.waiting_for_slot(Class::AuthSession) != 1) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(100us);
+        }
+        require(pool.waiting_for_slot(Class::PublicRead) == 1 && pool.waiting_for_slot(Class::AuthSession) == 1,
+                "Two HTTP handlers are confirmed waiting in the one-slot PostgreSQL pool");
+        require(pool.p99_lease_us(Class::PublicRead) == 0 && pool.p99_lease_us(Class::AuthSession) == 0,
+                "Lease-hold samples cannot describe requests that have not acquired the connection");
+        auto free_work = std::async(std::launch::async, ok, "/independent");
+        require(independent_seen.try_acquire_for(2s) && ok("/inline"), "Reactor processes requests while PostgreSQL is pinned");
+        const bool independent_before_release = independent.wait_for(workers == 2 ? 150ms : 2s) == std::future_status::ready;
+        held.reset();
+        require(read.get() && auth.get() && free_work.get(), "Both real DB queries and independent work return 200");
+        const auto read_wait = pool.p99_slot_wait_us(Class::PublicRead);
+        const auto auth_wait = pool.p99_slot_wait_us(Class::AuthSession);
+        const auto read_lease = pool.p99_lease_us(Class::PublicRead);
+        const auto auth_lease = pool.p99_lease_us(Class::AuthSession);
+        require(read_wait > 0 && auth_wait > 0 && read_lease > 0 && auth_lease > 0 &&
+                pool.p99_slot_wait_us(Class::Background) == 0 &&
+                pool.waiting_for_slot(Class::PublicRead) == 0 && pool.waiting_for_slot(Class::AuthSession) == 0,
+                "Wait and lease samples are independent and both waiter counts return to zero");
+        require(independent_before_release == (workers == 3), "Independent worker route needs one unoccupied worker");
+        std::cout << std::format("  [pool-wait] workers={} independent={} release | read wait/hold={}/{}us | auth wait/hold={}/{}us\n",
+                                workers, independent_before_release ? "before" : "after",
+                                read_wait, read_lease, auth_wait, auth_lease);
+        srv.stop();
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -89,6 +166,9 @@ int main(int argc, char** argv) {
         const std::string conn_str = argv[1];
         auto cfg = pg::PgConnectionConfig::parse(conn_str);
         pg::PgConnection db(cfg);
+        if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_POOL_WAIT") == "1") {
+            probe_pool_wait_worker_contention(cfg);
+        }
 
         // =====================================================================
         // 1. Verify 100% Vanilla Stock PostgreSQL 18 (ZERO Extensions) & GUCs

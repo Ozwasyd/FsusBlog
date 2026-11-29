@@ -392,6 +392,9 @@ public:
     // Dedicated non-pooled connection for LISTEN/NOTIFY, pg_temp dedup sessions, or long-lived locks
     [[nodiscard]] std::unique_ptr<PgConnection> open_dedicated() const;
     [[nodiscard]] std::uint64_t p99_lease_us(DbClass cls) const noexcept;
+    // Only requests that waited for class/global capacity contribute; excludes connect and lease hold.
+    [[nodiscard]] std::uint64_t p99_slot_wait_us(DbClass cls) const noexcept;
+    [[nodiscard]] std::size_t waiting_for_slot(DbClass cls) const noexcept;
     [[nodiscard]] const PgConnectionConfig& config() const noexcept { return cfg_; }
 
 private:
@@ -406,12 +409,16 @@ private:
     std::condition_variable cv_;
     std::vector<std::unique_ptr<PgConnection>> idle_;
 
-    // Lock-free 64-slot ring buffer per DbClass for zero-overhead p99 lease telemetry
+    // Recent, approximate per-class telemetry, sampled separately for queue wait and lease hold.
     struct alignas(64) LatencyRing {
         std::array<std::atomic<std::uint32_t>, 64> samples_us{};
         std::atomic<std::uint32_t> write_idx{0};
+        void record(std::int64_t elapsed_ns) noexcept;
+        [[nodiscard]] std::uint64_t p99_us() const noexcept;
     };
     std::array<LatencyRing, 4> latency_rings_{};
+    std::array<LatencyRing, 4> slot_wait_rings_{};
+    std::array<std::atomic<std::size_t>, 4> slot_waiters_{};
 };
 
 namespace locks {

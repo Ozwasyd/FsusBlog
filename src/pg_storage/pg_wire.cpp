@@ -2180,10 +2180,17 @@ PgPool::Lease PgPool::acquire(DbClass cls) {
     std::unique_ptr<PgConnection> conn;
     {
         std::unique_lock lk(mu_);
-        while (class_active_[ci] >= class_caps_[ci] || (idle_.empty() && active_total_ >= max_size_)) {
+        auto slot_available = [&] {
+            return class_active_[ci] < class_caps_[ci] && (!idle_.empty() || active_total_ < max_size_);
+        };
+        if (!slot_available()) {
+            const auto queued_ns = monotonic_ns();
             ++waiters_;
-            cv_.wait(lk);
+            slot_waiters_[ci].fetch_add(1, std::memory_order_relaxed);
+            cv_.wait(lk, slot_available);
+            slot_waiters_[ci].fetch_sub(1, std::memory_order_relaxed);
             --waiters_;
+            slot_wait_rings_[ci].record(monotonic_ns() - queued_ns);
         }
         while (!idle_.empty()) {
             conn = std::move(idle_.back());
@@ -2215,12 +2222,18 @@ std::unique_ptr<PgConnection> PgPool::open_dedicated() const {
     return std::make_unique<PgConnection>(cfg_);
 }
 
-std::uint64_t PgPool::p99_lease_us(DbClass cls) const noexcept {
-    const std::size_t ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
+void PgPool::LatencyRing::record(std::int64_t elapsed_ns) noexcept {
+    if (elapsed_ns <= 0) return;
+    const auto us = static_cast<std::uint32_t>(std::clamp<std::int64_t>(elapsed_ns / 1000, 1, 0xFFFFFFFFLL));
+    const auto slot = write_idx.fetch_add(1, std::memory_order_relaxed) & 63u;
+    samples_us[slot].store(us, std::memory_order_relaxed);
+}
+
+std::uint64_t PgPool::LatencyRing::p99_us() const noexcept {
     std::array<std::uint32_t, 64> copy{};
     std::size_t cnt = 0;
     for (std::size_t i = 0; i < 64; ++i) {
-        std::uint32_t v = latency_rings_[ci].samples_us[i].load(std::memory_order_relaxed);
+        std::uint32_t v = samples_us[i].load(std::memory_order_relaxed);
         if (v > 0) copy[cnt++] = v;
     }
     if (cnt == 0) return 0;
@@ -2230,13 +2243,21 @@ std::uint64_t PgPool::p99_lease_us(DbClass cls) const noexcept {
     return copy[idx];
 }
 
+std::uint64_t PgPool::p99_lease_us(DbClass cls) const noexcept {
+    return latency_rings_[std::min<std::size_t>(static_cast<std::size_t>(cls), 3)].p99_us();
+}
+
+std::uint64_t PgPool::p99_slot_wait_us(DbClass cls) const noexcept {
+    return slot_wait_rings_[std::min<std::size_t>(static_cast<std::size_t>(cls), 3)].p99_us();
+}
+
+std::size_t PgPool::waiting_for_slot(DbClass cls) const noexcept {
+    return slot_waiters_[std::min<std::size_t>(static_cast<std::size_t>(cls), 3)].load(std::memory_order_relaxed);
+}
+
 void PgPool::release(std::unique_ptr<PgConnection> conn, DbClass cls, std::int64_t held_ns) noexcept {
     const std::size_t ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
-    if (held_ns > 0) {
-        auto us = static_cast<std::uint32_t>(std::min<std::int64_t>(held_ns / 1000LL, 0xFFFFFFFFLL));
-        std::uint32_t slot = latency_rings_[ci].write_idx.fetch_add(1, std::memory_order_relaxed) & 63u;
-        latency_rings_[ci].samples_us[slot].store(std::max<std::uint32_t>(1, us), std::memory_order_relaxed);
-    }
+    latency_rings_[ci].record(held_ns);
     bool healthy = conn && conn->is_healthy();
     std::lock_guard lk(mu_);
     if (class_active_[ci] > 0) --class_active_[ci];
