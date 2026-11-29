@@ -373,3 +373,18 @@ This removes two protocol round trips, not database ordering or foreign
 key checks. The opt-in probe also rejects the final head write inside
 the test database and verifies that both earlier writes roll back,
 with an identical command succeeding once the fault is removed.
+
+### Scheduled publication batch probe
+
+```sh
+FSUSBLOG_E2E_SCHEDULED_HEAD_BATCH=1 python3 tools/verify_pg18_e2e.py
+```
+
+On a disposable PostgreSQL 18 database this makes five ordinary scheduled
+drafts ready atomically, lets the real worker claim them, and records head
+updates and transaction identities with a fixture-only trigger. It checks
+that receipts and the final head verify independently, all five entries
+continue the digest chain, intermediate heads aren't externally visible,
+the articles reach the public snapshot and replay doesn't advance the head.
+Its reported ready-to-observed time includes the worker's polling interval
+and does not isolate signing or lock duration.

@@ -573,6 +573,110 @@ def probe_publish_head_contention(http_port, auth, sql, admin_sql):
           "wall_ms": round((max(e for s,e in sample)-min(s for s,e in sample))*1000,2)}), flush=True)
 
 
+def probe_scheduled_head_batch(port, auth, sql, admin_sql, signing_key_path):
+    def head():
+        st, _, _, data = http_req(port, "GET", "/integrity/v2/log/head.json")
+        assert st == 200
+        return json.loads(data)
+
+    prior = head()
+    admin_sql("""
+        CREATE TABLE public.e2e_head_writes (tx bigint NOT NULL, seq bigint NOT NULL);
+        CREATE FUNCTION public.e2e_track_head() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+        SET search_path = pg_catalog, public AS $$
+        BEGIN
+            INSERT INTO public.e2e_head_writes VALUES (txid_current(), NEW.seq);
+            RETURN NEW;
+        END
+        $$;
+        CREATE TRIGGER e2e_track_head AFTER UPDATE ON public.publication_transparency_head
+        FOR EACH ROW EXECUTE FUNCTION public.e2e_track_head()
+    """)
+    ids = []
+    plans = []
+    for i in range(5):
+        title, body = aeds_text(f"Scheduled batch fixture {i}"), aeds_text("Batch transparency fixture")
+        draft = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + title + body
+        st, _, _, raw = http_req(port, "POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, draft), auth)
+        assert st == 200
+        aid, rev = struct.unpack_from("<iq", decode_aeds(raw)[1])
+        due = int(time.time() * 1000) + 90_000
+        plan = encode_aeds(32826, struct.pack("<iq", aid, rev) + uuid.uuid4().bytes + struct.pack("<q", due))
+        st, _, _, raw = http_req(port, "POST", "/api/v2/authoring/schedule.aeds", plan, auth)
+        assert st == 200 and decode_aeds(raw)[0] == 32825
+        ids.append(aid)
+        plans.append(plan)
+    selection = ",".join(map(str,ids))
+    assert head() == prior
+    assert sql(f"SELECT count(*) FROM public.article_schedule WHERE article_id IN ({selection})") == "5"
+    start = time.monotonic()
+    admin_sql(f"UPDATE public.article_schedule SET due_at=pg_catalog.clock_timestamp() WHERE article_id IN ({selection})")
+    while time.monotonic()-start < 10:
+        end_head = head()
+        if end_head["seq"] == prior["seq"] + 5:
+            break
+        assert end_head==prior,"intermediate head visible before commit"
+        time.sleep(0.06)
+    else:
+        raise AssertionError("scheduled batch did not append five entries")
+    observed_ms = (time.monotonic()-start)*1000
+
+    audits = admin_sql("SELECT concat_ws('|', tx, seq) FROM public.e2e_head_writes ORDER BY seq").splitlines()
+    writes = [tuple(map(int,v.split("|"))) for v in audits]
+    assert len({tx for tx,seq in writes})==1
+    assert writes[-1][1] == end_head["seq"]
+
+    key = signing_key_path.read_bytes()
+    if len(key)!=32:
+        pos=key.index(b"\x02\x01\x01\x04\x20")+5
+        key=key[pos:pos+32]
+    public=_p256_mul(int.from_bytes(key,"big"))
+    del key
+    def check_sig(msg, hex_sig):
+        assert isinstance(hex_sig,str) and len(hex_sig)==128
+        r,s=int(hex_sig[:64],16),int(hex_sig[64:],16)
+        assert 0<r<P256_N and 0<s<=P256_N//2
+        w=pow(s,-1,P256_N)
+        z=int.from_bytes(hashlib.sha256(msg.encode()).digest(),"big")
+        xy=_p256_add(_p256_mul(z*w%P256_N),_p256_mul(r*w%P256_N,public))
+        assert xy is not None and xy[0]%P256_N==r
+
+    rows=sql(
+        "SELECT concat_ws('|', t.seq, c.article_id, t.publication_id, c.revision, c.publication_no, f.origin, "
+        "encode(c.content_sha256,'hex'), encode(c.policy_sha256,'hex'), encode(f.signature,'hex'), "
+        "encode(t.prev_sha256,'hex'), encode(t.receipt_sha256,'hex'), encode(t.entry_sha256,'hex')) "
+        "FROM public.article_publication_transparency t JOIN public.article_publication_proof f USING(publication_id) "
+        "JOIN public.article_publication_canonical c USING(publication_id) "
+        f"WHERE t.seq > {int(prior['seq'])} ORDER BY t.seq"
+    ).splitlines()
+    assert len(rows)==5
+    previous=prior["entrySha256"]
+    found=set()
+    for i,line in enumerate(rows,1):
+        seq,aid,pid,rev,count,origin,content,policy,sig,prev,receipt,entry=line.split("|")
+        assert int(seq)==prior["seq"]+i and prev==previous
+        payload=f"fsusblog:publication-proof:v2|{origin}|{aid}|{pid}|{rev}|{count}|{content}|{policy}"
+        assert hashlib.sha256(payload.encode()).hexdigest()==receipt
+        check_sig(payload,sig)
+        assert hashlib.sha256(b"fsusblog:transparency-entry:v2"+bytes.fromhex(prev+receipt)).hexdigest()==entry
+        previous=entry
+        found.add(int(aid))
+    assert found==set(ids) and previous==end_head["entrySha256"]
+    check_sig(f"fsusblog:transparency-head:v2|{end_head['origin']}|{end_head['seq']}|{previous}",end_head["signatureHex"])
+    for aid, plan in zip(ids,plans):
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            st,_,_,_=http_req(port,"GET",f"/api/binary/article/{aid}.aeds")
+            if st==200: break
+            time.sleep(0.06)
+        else: raise AssertionError("scheduled article not publicly visible")
+        st,_,_,_=http_req(port,"POST","/api/v2/authoring/schedule.aeds",plan,auth)
+        assert st==200 and head()==end_head
+    assert sql(f"SELECT count(*) FROM public.article_schedule WHERE article_id IN ({selection})")=="0"
+    print("Scheduled publication batch: "+json.dumps({"articles":5,"head_writes":len(writes),
+          "committed_transactions":len({tx for tx,seq in writes}),"ready_to_observed_ms":round(observed_ms,1)}),flush=True)
+
+
 def main() -> int:
     tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="fsusv3_", dir="/tmp"))
     pgdata = tmpdir / "pg"
@@ -2114,6 +2218,15 @@ int main(void) {
                     env=pg_env, check=True, capture_output=True, text=True,
                 )
             probe_publish_head_contention(http_port, auth_hdrs, export_sql, admin_sql)
+
+        if os.environ.get("FSUSBLOG_E2E_SCHEDULED_HEAD_BATCH") == "1":
+            def schedule_admin_sql(sql: str) -> str:
+                return subprocess.run(
+                    [str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "postgres",
+                     "-d", "fsusblog_v3", "-v", "ON_ERROR_STOP=1", "-tAc", sql],
+                    env=pg_env, check=True, capture_output=True, text=True,
+                ).stdout.strip()
+            probe_scheduled_head_batch(http_port, auth_hdrs, export_sql, schedule_admin_sql, signing_key_path)
 
         if os.environ.get("FSUSBLOG_E2E_MIXED_ARRIVALS") == "1":
             benchmark_mixed_arrivals(http_port, origin, art_id, auth_hdrs, signing_key_path)
