@@ -2851,6 +2851,7 @@ struct BackgroundWorkers::Impl {
     std::jthread worker;
     std::jthread listen_worker;
     std::jthread export_worker;
+    std::jthread vault_worker;
     std::jthread snapshot_worker;
 
     explicit Impl(ServerRuntimeContext& rt) : runtime(rt) {}
@@ -2961,7 +2962,7 @@ struct BackgroundWorkers::Impl {
                 run_author_text_rebuild_tick(runtime);
             }
 
-            // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator, Cluster Heartbeat/Fence/OTLP & Vault Sync
+            // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator and Cluster Heartbeat/Fence/OTLP
             if ((tick % 5) == 0) {
                 if (runtime.traffic_agg && (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic)) {
                     try {
@@ -2972,7 +2973,6 @@ struct BackgroundWorkers::Impl {
                     } catch (...) {}
                 }
                 run_v1_cluster_and_telemetry_tick(runtime);
-                run_v1_vault_sync_tick(runtime);
             }
 
             // 3. Every 30s (15 ticks): Refresh HotArticlesProjection, Media Orphan GC & 29-day Traffic Prune
@@ -2993,17 +2993,18 @@ struct BackgroundWorkers::Impl {
         }
     }
 
-    void export_loop(std::stop_token stop) {
+    template<class Task>
+    void periodic_loop(std::stop_token stop, std::chrono::seconds interval, Task task) {
         sys::set_thread_worker_priority();
         std::condition_variable_any wake;
         std::mutex wait_mu;
         while (!stop.stop_requested()) {
             {
                 std::unique_lock lk(wait_mu);
-                wake.wait_for(lk, stop, std::chrono::seconds(2), [] { return false; });
+                wake.wait_for(lk, stop, interval, [] { return false; });
             }
             if (!stop.stop_requested() && runtime.lease.is_current()) {
-                run_document_export_worker_tick(runtime, stop);
+                task();
             }
         }
     }
@@ -3048,15 +3049,26 @@ void BackgroundWorkers::start() {
         rt.publications.run_background_refresh(rt.pool, stop);
     });
     if (impl_->runtime.capabilities.document_export_tasks) {
-        impl_->export_worker = std::jthread([this](std::stop_token stop) { impl_->export_loop(stop); });
+        impl_->export_worker = std::jthread([this](std::stop_token stop) {
+            impl_->periodic_loop(stop, std::chrono::seconds(2), [&] {
+                run_document_export_worker_tick(impl_->runtime, stop);
+            });
+        });
     }
-
+    if (auto dir = sys::getenv_opt("FSUSBLOG_VAULT_DIR"); dir && !dir->empty()) {
+        impl_->vault_worker = std::jthread([this](std::stop_token stop) {
+            impl_->periodic_loop(stop, std::chrono::seconds(10), [&] {
+                run_v1_vault_sync_tick(impl_->runtime);
+            });
+        });
+    }
 }
 
 void BackgroundWorkers::stop() noexcept {
     if (!impl_) return;
     impl_->stop_flag.store(true, std::memory_order_release);
     impl_->export_worker.request_stop();
+    impl_->vault_worker.request_stop();
     impl_->snapshot_worker.request_stop();
     if (impl_->worker.joinable()) {
         impl_->worker.join();
@@ -3066,6 +3078,9 @@ void BackgroundWorkers::stop() noexcept {
     }
     if (impl_->export_worker.joinable()) {
         impl_->export_worker.join();
+    }
+    if (impl_->vault_worker.joinable()) {
+        impl_->vault_worker.join();
     }
     if (impl_->snapshot_worker.joinable()) {
         impl_->snapshot_worker.join();

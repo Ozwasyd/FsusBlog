@@ -217,7 +217,7 @@ std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_vie
 
     auto dir = sys::DirFd::open_dir(vault_dir, false, false);
     auto entries = dir.list_entries();
-    std::vector<std::pair<std::string, std::string>> changed;
+    std::vector<ParsedFrontmatter> changed;
 
     {
         std::lock_guard lk(vault_state().mu);
@@ -231,9 +231,9 @@ std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_vie
             }
             auto fd = dir.open_readonly_no_follow(name);
             auto bytes = fd.read_all(4 * 1024 * 1024);
-            std::string content(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            const std::string_view content(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            changed.push_back(parse_markdown_frontmatter(content, std::string_view(name).substr(0, name.size() - 3)));
             vault_state().seen_files[name] = {fi.mtime_unix_ms, fi.size};
-            changed.emplace_back(name, std::move(content));
         }
     }
     if (changed.empty()) return 0;
@@ -245,9 +245,7 @@ std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_vie
         auto adm = db.scalar("SELECT id FROM public.admin_principal WHERE enabled ORDER BY generation_changed_at ASC LIMIT 1");
         if (!adm) return;
         Uuid owner = adm->as_uuid();
-        for (const auto& [fname, md] : changed) {
-            std::string stem = fname.substr(0, fname.size() - 3);
-            auto pm = parse_markdown_frontmatter(md, stem);
+        for (const auto& pm : changed) {
             (void)insert_imported_article(db, owner, pm.title, pm.body, pm.summary, std::nullopt, pm.publish);
             ++imported;
             if (pm.publish) need_refresh = true;

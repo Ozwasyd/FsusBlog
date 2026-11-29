@@ -476,7 +476,8 @@ def main() -> int:
         env["FSUSBLOG_APPEARANCE_ROOT"] = str(appearance_dir)
         env["FSUSBLOG_CHECKPOINT_ARCHIVE_PATH"] = str(checkpoints_dir)
 
-        probe_background = os.environ.get("FSUSBLOG_E2E_BACKGROUND_REFRESH") == "1"
+        probe_vault_isolation = os.environ.get("FSUSBLOG_E2E_VAULT_ISOLATION") == "1"
+        probe_background = probe_vault_isolation or os.environ.get("FSUSBLOG_E2E_BACKGROUND_REFRESH") == "1"
         background_vault_dir = tmpdir / "asynchronous-vault"
         if probe_background:
             background_vault_dir.mkdir()
@@ -1679,30 +1680,81 @@ int main(void) {
             list(ex.map(burst_worker, range(32)))
 
         if probe_background:
-            current_revision = int(export_sql(f"SELECT revision FROM public.article WHERE id = {art_id}"))
-            due = int(time.time() * 1000)
-            payload = struct.pack("<iq", art_id, current_revision) + uuid.uuid4().bytes + struct.pack("<q", due)
-            st, _, _, schedule = http_req(
-                http_port, "POST", "/api/v2/authoring/schedule.aeds", encode_aeds(32826, payload), auth_hdrs,
-            )
-            assert st == 200 and decode_aeds(schedule)[0] == 32825, f"Could not schedule article: {st}"
-            _, scheduled_revision = struct.unpack_from("<iq", decode_aeds(schedule)[1])
-            for _ in range(48):
-                st, _, _, raw = http_req(http_port, "GET", f"/api/binary/article/{art_id}.aeds")
-                if st == 200:
-                    detail = decode_aeds(raw)[1]
-                    record_offset = struct.unpack_from("<i", detail, 12)[0]
-                    published_revision = struct.unpack_from("<q", detail, record_offset + 48)[0]
-                    if published_revision == scheduled_revision:
-                        break
-                time.sleep(0.125)
-            else:
-                raise AssertionError("Scheduled publication did not reach the public snapshot in the background")
+            gate = None
+            if probe_vault_isolation:
+                # Stall only the disposable fixture's INSERT, not any scheduled publication.
+                export_sql("""
+                    CREATE FUNCTION public.e2e_vault_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF NEW.title = 'Background Vault Refresh' THEN
+                            PERFORM pg_advisory_xact_lock(741950, 1);
+                        END IF;
+                        RETURN NEW;
+                    END;
+                    $$;
+                    CREATE TRIGGER e2e_vault_pause BEFORE INSERT ON public.article
+                    FOR EACH ROW EXECUTE FUNCTION public.e2e_vault_pause();
+                """)
+                gate = subprocess.Popen(
+                    [str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "fsus_app",
+                     "-d", "fsusblog_v3", "-v", "ON_ERROR_STOP=1", "-q"],
+                    env=pg_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
+                )
 
-            (background_vault_dir / "refresh.md").write_text(
-                "---\ntitle: Background Vault Refresh\npublished: true\n---\nVerified from automatic vault sync.\n",
-                encoding="utf-8",
-            )
+            def wait_vault_lock(granted, timeout):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if export_sql(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' "
+                        f"AND classid=741950 AND objid=1 AND granted={'true' if granted else 'false'})"
+                    ) == "t":
+                        return
+                    time.sleep(0.1)
+                raise AssertionError(f"Vault test advisory lock not observed (granted={granted})")
+
+            def write_vault_note():
+                (background_vault_dir / "refresh.md").write_text(
+                    "---\ntitle: Background Vault Refresh\npublished: true\n---\nVerified from automatic vault sync.\n",
+                    encoding="utf-8",
+                )
+
+            try:
+                if gate:
+                    gate.stdin.write("SELECT pg_advisory_lock(741950, 1);\n")
+                    gate.stdin.flush()
+                    wait_vault_lock(True, 3)
+                    write_vault_note()
+                    wait_vault_lock(False, 13)
+                current_revision = int(export_sql(f"SELECT revision FROM public.article WHERE id = {art_id}"))
+                due = int(time.time() * 1000)
+                payload = struct.pack("<iq", art_id, current_revision) + uuid.uuid4().bytes + struct.pack("<q", due)
+                st, _, _, schedule = http_req(
+                    http_port, "POST", "/api/v2/authoring/schedule.aeds", encode_aeds(32826, payload), auth_hdrs,
+                )
+                assert st == 200 and decode_aeds(schedule)[0] == 32825, f"Could not schedule article: {st}"
+                _, scheduled_revision = struct.unpack_from("<iq", decode_aeds(schedule)[1])
+                for _ in range(48):
+                    st, _, _, raw = http_req(http_port, "GET", f"/api/binary/article/{art_id}.aeds")
+                    if st == 200:
+                        detail = decode_aeds(raw)[1]
+                        record_offset = struct.unpack_from("<i", detail, 12)[0]
+                        published_revision = struct.unpack_from("<q", detail, record_offset + 48)[0]
+                        if published_revision == scheduled_revision:
+                            break
+                    time.sleep(0.125)
+                else:
+                    raise AssertionError("Scheduled publication did not reach the public snapshot in the background")
+
+                if gate:
+                    wait_vault_lock(False, 1)
+                    assert export_sql("SELECT COUNT(*) FROM public.article WHERE title='Background Vault Refresh'") == "0"
+                    print("[vault-isolation] scheduled article visible while automatic Vault insert still paused")
+            finally:
+                if gate:
+                    gate.stdin.close()
+                    gate.wait(timeout=5)
+            if not gate:
+                write_vault_note()
             for _ in range(100):
                 st, _, _, raw = http_req(http_port, "GET", "/api/binary/article/list/home/1/10.aeds")
                 if st == 200 and b"Background Vault Refresh" in decode_aeds(raw)[1]:
@@ -1710,6 +1762,8 @@ int main(void) {
                 time.sleep(0.15)
             else:
                 raise AssertionError("Periodic vault import did not reach the public snapshot in the background")
+            if gate:
+                export_sql("DROP TRIGGER e2e_vault_pause ON public.article; DROP FUNCTION public.e2e_vault_pause();")
             print("Scheduled publish and automatic vault import reached the public snapshot.")
 
         if os.environ.get("FSUSBLOG_E2E_SINGLE_PG_SLOT") == "1":
