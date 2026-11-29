@@ -206,3 +206,14 @@ nine alternating runs) measured send, receive and buffer handling at
 821→801 ns for 512 B and 1,834→1,525 ns for 16 KiB. It does not measure
 routing or end-to-end request latency. A 190,001-byte patterned binary
 POST also round-trips through the native HTTP/2 listener.
+
+Queued DATA frames for one response now share one reference and one
+memory charge. Adjacent frames reuse the same charge without a hash
+lookup; completion releases it only after the last frame, even when
+streams' frames are interleaved. A MacBook arm64 queue-only microbenchmark
+(measuring enqueue and drain with a simulated writer, seven alternating
+runs) measured 61.0→55.7 ns/frame for single frames, 34.2→15.9 ns/frame
+for 32 consecutive frames of one response, and 39.5→30.9 ns/frame with
+eight interleaved owners. This excludes system calls and routing.
+The same fixture on a pinned x64 VPS core measured 250→238, 176→68,
+and 214→180 ns/frame, respectively. Compare each host only to itself.

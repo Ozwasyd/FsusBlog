@@ -23,28 +23,33 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
                        std::span<const std::uint8_t> payload, const Connection::Owner& owner) {
     if (header.size() != FrameHeaderSize || frames_.size() == FrameCap ||
         WireCap - wire_ < header.size() || payload.size() > WireCap - wire_ - header.size()) return false;
-    const auto charge = owner ? std::max(owner->shared_body.size(), owner->owned_body.capacity()) : 0;
-    const auto id = owner.get();
-    if (id && !owners_.contains(id) && charge > OwnerCap - owned_) return false;
-
     Frame frame;
     std::ranges::copy(header, frame.header.begin());
+    auto added = owners_.end();
     if (owner) {
-        frame.owner = owner;
         frame.data = payload;
+        const auto id = owner.get();
+        if (!frames_.empty() && frames_.back().charge && frames_.back().charge->owner.get() == id) {
+            frame.charge = frames_.back().charge;
+        } else if (auto it = owners_.find(id); it != owners_.end()) {
+            frame.charge = &it->second;
+        } else {
+            const auto charge = std::max(owner->shared_body.size(), owner->owned_body.capacity());
+            if (charge > OwnerCap - owned_) return false;
+            added = owners_.try_emplace(id, Charge{owner, 0, charge}).first;
+            frame.charge = &added->second;
+        }
     } else if (!payload.empty()) {
         frame.copied.assign(payload.begin(), payload.end());
     }
-    frames_.push_back(std::move(frame));
-    if (id) {
-        try {
-            auto [it, added] = owners_.try_emplace(id, Charge{0, charge});
-            if (added) owned_ += charge;
-            ++it->second.frames;
-        } catch (...) {
-            frames_.pop_back();
-            throw;
-        }
+    try {
+        frames_.push_back(std::move(frame));
+    } catch (...) {
+        if (added != owners_.end()) owners_.erase(added);
+        throw;
+    }
+    if (auto* charge = frames_.back().charge) {
+        if (charge->frames++ == 0) owned_ += charge->bytes;
     }
     wire_ += header.size() + payload.size();
     return true;
@@ -58,7 +63,7 @@ WriteResult OutputQueue::flush(const Write& writer) {
     std::size_t offered = 0;
     std::size_t count = 0;
     const auto payload = [](const Frame& frame) {
-        return frame.owner ? frame.data : std::span<const std::uint8_t>(frame.copied);
+        return frame.charge ? frame.data : std::span<const std::uint8_t>(frame.copied);
     };
     for (const auto& frame : frames_) {
         const auto header_skip = std::min(frame.sent, FrameHeaderSize);
@@ -85,12 +90,9 @@ WriteResult OutputQueue::flush(const Write& writer) {
 
         // Charge complete queued frames until their buffers are released.
         wire_ -= size;
-        if (frame.owner) {
-            auto it = owners_.find(frame.owner.get());
-            if (--it->second.frames == 0) {
-                owned_ -= it->second.bytes;
-                owners_.erase(it);
-            }
+        if (auto* charge = frame.charge; charge && --charge->frames == 0) {
+            owned_ -= charge->bytes;
+            owners_.erase(charge->owner.get());
         }
         frames_.pop_front();
     }

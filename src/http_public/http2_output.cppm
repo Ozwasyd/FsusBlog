@@ -17,6 +17,10 @@ public:
     static constexpr std::size_t WireCap = 512 * 1024;
     static constexpr std::size_t OwnerCap = 2 * Connection::BufferedBodyCap;
 
+    OutputQueue() = default;
+    OutputQueue(const OutputQueue&) = delete;
+    OutputQueue& operator=(const OutputQueue&) = delete;
+
     // A reactor checks these before accepting a complete input frame or
     // running a full Connection::pump sweep. Pressure pauses production.
     [[nodiscard]] bool can_accept() const noexcept;
@@ -28,16 +32,22 @@ public:
     [[nodiscard]] bool empty() const noexcept { return frames_.empty(); }
 
 private:
+    struct Charge {
+        Connection::Owner owner;
+        std::size_t frames = 0;
+        std::size_t bytes = 0;
+    };
     struct Frame {
         std::array<std::uint8_t, FrameHeaderSize> header{};
         std::vector<std::uint8_t> copied;
         std::span<const std::uint8_t> data;
-        Connection::Owner owner;
+        Charge* charge = nullptr;
         std::size_t sent = 0;
     };
-    struct Charge { std::size_t frames = 0, bytes = 0; };
-    std::deque<Frame> frames_;
+    // Map nodes keep stable addresses across rehash; a node stays live
+    // until its last queued frame has been written.
     std::unordered_map<const http::Response*, Charge> owners_;
+    std::deque<Frame> frames_;
     std::size_t wire_ = 0;
     std::size_t owned_ = 0;
 };

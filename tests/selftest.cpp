@@ -864,6 +864,7 @@ void test_http2_output_gather_batch() {
         expected.insert(expected.end(), header.begin(), header.end());
         expected.push_back(value.front());
     }
+    check(owner.use_count() == 2, "32 queued DATA frames share one owner reference");
     owner.reset();
     std::size_t calls = 0;
     std::vector<std::uint8_t> actual;
@@ -882,6 +883,39 @@ void test_http2_output_gather_batch() {
         check(lifetime.expired() == (round == 3), "Shared DATA owner stays alive until the last frame");
     }
     check(queue.empty() && calls == 4 && actual == expected, "32 frames use four gather writes in order");
+}
+
+void test_http2_interleaved_output_owners() {
+    using namespace http2;
+    OutputQueue queue;
+    std::vector<Connection::Owner> owners;
+    std::vector<std::weak_ptr<const http::Response>> lifetimes;
+    std::array<std::uint8_t, FrameHeaderSize> header{};
+    for (std::uint32_t i = 0; i < 40; ++i) {
+        owners.push_back(std::make_shared<http::Response>(http::Response::text("x")));
+        lifetimes.emplace_back(owners.back());
+        check(write_frame_header(header, 1, 0, 0, 2 * i + 1) &&
+              queue.push(header, owners.back()->owned_body, owners.back()), "Queue owner through map growth");
+    }
+    for (std::uint32_t i = 0; i < 40; ++i) {
+        check(write_frame_header(header, 1, 0, 1, 2 * i + 1) &&
+              queue.push(header, owners[i]->owned_body, owners[i]) &&
+              owners[i].use_count() == 2, "Interleaved frames charge each owner once");
+    }
+    owners.clear();
+    const OutputQueue::Write writer = [](auto spans, bool&) -> std::ptrdiff_t {
+        std::ptrdiff_t bytes = 0;
+        for (const auto& span : spans) bytes += static_cast<std::ptrdiff_t>(span.size);
+        return bytes;
+    };
+    for (unsigned i = 0; i < 10; ++i) {
+        check(queue.flush(writer) == WriteResult::Progress, "Drain interleaved borrowed DATA");
+        for (unsigned j = 0; j < 40; ++j) {
+            check(lifetimes[j].expired() == ((i + 1) * 8 > 40 + j),
+                  "Each response owner lives until its final interleaved frame");
+        }
+    }
+    check(queue.empty(), "All interleaved DATA drained");
 }
 
 void test_http1_fragmented_body_pipeline() {
@@ -3068,6 +3102,7 @@ int main() {
     test_http2_data_windows();
     test_http2_short_write_queue();
     test_http2_output_gather_batch();
+    test_http2_interleaved_output_owners();
     test_http1_fragmented_body_pipeline();
     test_http2_late_completion();
     if (sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PROBE") == "1") probe_http2_loopback();
