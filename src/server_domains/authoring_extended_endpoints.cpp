@@ -470,6 +470,33 @@ struct AuthorTextToken {
     return out;
 }
 
+// Parameters stay owned until the native wire pipeline has consumed the batch.
+template<std::size_t Columns>
+class PostingPipeline {
+public:
+    PostingPipeline(pg::PgConnection& db, std::string_view sql) : db_(db), sql_(sql) {
+        pending_.reserve(kBatchSize);
+    }
+    void push(std::array<pg::PgParam, Columns> row) {
+        pending_.push_back(std::move(row));
+        if (pending_.size() == kBatchSize) flush();
+    }
+    void flush() {
+        if (pending_.empty()) return;
+        std::array<pg::PgPipelineItem, kBatchSize> items{};
+        for (std::size_t i = 0; i < pending_.size(); ++i) {
+            items[i] = {sql_, pending_[i], {}, true};
+        }
+        (void)db_.execute_pipeline(std::span(items).first(pending_.size()));
+        pending_.clear();
+    }
+private:
+    static constexpr std::size_t kBatchSize = 64;
+    pg::PgConnection& db_;
+    std::string_view sql_;
+    std::vector<std::array<pg::PgParam, Columns>> pending_;
+};
+
 void index_article_author_text(
     pg::PgConnection& db,
     Uuid owner_id,
@@ -498,31 +525,17 @@ void index_article_author_text(
     std::array<pg::PgParam, 2> delp = {pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id)};
     db.execute("DELETE FROM public.author_text_posting WHERE owner_id = $1 AND article_id = $2", delp);
 
-    // Keep the same rows and transaction, but send up to 64 postings per wire round trip.
-    constexpr std::size_t batch_size = 64;
-    constexpr std::string_view posting_sql =
+    PostingPipeline<10> postings(db,
         "INSERT INTO public.author_text_posting "
         "(owner_id, article_id, field, ordinal, term, start_u16, end_u16, start_u8, end_u8, segment) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING";
-    std::vector<std::array<pg::PgParam, 10>> pending;
-    pending.reserve(batch_size);
-    auto flush = [&] {
-        if (pending.empty()) return;
-        std::array<pg::PgPipelineItem, batch_size> items{};
-        for (std::size_t i = 0; i < pending.size(); ++i) {
-            items[i] = {posting_sql, pending[i], {}, true};
-        }
-        (void)db.execute_pipeline(std::span(items).first(pending.size()));
-        pending.clear();
-    };
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING");
     auto enqueue_posting = [&](std::int32_t field, std::int32_t ordinal, const AuthorTextToken& tk, std::int32_t seg) {
-        pending.push_back({
+        postings.push({
             pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id), pg::PgParam::i32(field),
             pg::PgParam::i32(ordinal), pg::PgParam::bytea(str_bytes(tk.term)),
             pg::PgParam::i32(tk.start_u16), pg::PgParam::i32(tk.end_u16),
             pg::PgParam::i32(tk.start_u8), pg::PgParam::i32(tk.end_u8), pg::PgParam::i32(seg),
         });
-        if (pending.size() == batch_size) flush();
     };
     auto insert_field = [&](std::int32_t field, std::string_view content) {
         auto toks = tokenize_author_text(content, 2000);
@@ -546,7 +559,7 @@ void index_article_author_text(
             enqueue_posting(4, ord4++, tk, static_cast<std::int32_t>(hi + 1));
         }
     }
-    flush();
+    postings.flush();
 }
 
 void ensure_property_schema(pg::PgConnection& db, Uuid owner_id) {
@@ -600,6 +613,10 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                         "JOIN public.property_definition pd ON pd.owner_id = pv.owner_id AND pd.id = pv.definition_id "
                         "JOIN public.property_article pa ON pa.article_id = pv.article_id AND pa.owner_id = pv.owner_id "
                         "WHERE pv.owner_id = $1 AND pv.definition_id = $2", vp);
+                    PostingPipeline<9> postings(db,
+                        "INSERT INTO public.author_text_property_posting "
+                        "(owner_id, definition_id, article_id, ordinal, term, start_u16, end_u16, start_u8, end_u8) "
+                        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING");
                     for (const auto& v : vals.rows) {
                         std::int32_t aid = v[0].as_i32();
                         std::string raw_txt = v[3].as_str();
@@ -619,19 +636,16 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                         db.execute("DELETE FROM public.author_text_property_posting WHERE owner_id = $1 AND definition_id = $2 AND article_id = $3", dp);
                         auto toks = tokenize_author_text(raw_txt, 512);
                         for (std::size_t ti = 0; ti < toks.size(); ++ti) {
-                            auto tb = str_bytes(toks[ti].term);
-                            if (toks[ti].end_u16 > 16384 || toks[ti].end_u8 > 65536) break;
-                            std::array<pg::PgParam, 9> pp = {
+                            const auto& tok = toks[ti];
+                            if (tok.end_u16 > 16384 || tok.end_u8 > 65536) break;
+                            postings.push({
                                 pg::PgParam::uuid(owner), pg::PgParam::uuid(def_id), pg::PgParam::i32(aid),
-                                pg::PgParam::i32(static_cast<std::int32_t>(ti)), pg::PgParam::bytea(tb),
-                                pg::PgParam::i32(toks[ti].start_u16), pg::PgParam::i32(toks[ti].end_u16),
-                                pg::PgParam::i32(toks[ti].start_u8), pg::PgParam::i32(toks[ti].end_u8),
-                            };
-                            db.execute(
-                                "INSERT INTO public.author_text_property_posting "
-                                "(owner_id, definition_id, article_id, ordinal, term, start_u16, end_u16, start_u8, end_u8) "
-                                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING", pp);
+                                pg::PgParam::i32(static_cast<std::int32_t>(ti)), pg::PgParam::bytea(str_bytes(tok.term)),
+                                pg::PgParam::i32(tok.start_u16), pg::PgParam::i32(tok.end_u16),
+                                pg::PgParam::i32(tok.start_u8), pg::PgParam::i32(tok.end_u8),
+                            });
                         }
+                        postings.flush();
                     }
                 }
             }

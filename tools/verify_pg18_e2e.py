@@ -970,6 +970,70 @@ int main(void) {
             assert headings == ["0|batch|1", "1|heading|1"]
             print("[author-text-batch] background worker committed 153 body postings and heading segments with exact offsets")
 
+        if os.environ.get("FSUSBLOG_E2E_PROPERTY_TEXT_BATCH") == "1":
+            draft = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text("Property batch fixture") + aeds_text("Fixture")
+            st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, draft), auth_hdrs)
+            assert st == 200
+            property_article_id = struct.unpack_from("<i", decode_aeds(raw)[1])[0]
+            definition = uuid.uuid4()
+            owner = uuid.UUID(export_sql(f"SELECT owner_id FROM public.article WHERE id={property_article_id}"))
+            big_terms = ["汉", *(f"PropTok{i:03d}" for i in range(150))]
+            first_value = "汉😀 " + " ".join(big_terms[1:])
+            export_sql(
+                "BEGIN; "
+                f"INSERT INTO public.property_schema VALUES ('{owner}',1) ON CONFLICT DO NOTHING; "
+                f"INSERT INTO public.property_definition VALUES ('{owner}','{definition}','batch_fixture',1,repeat('0',64),'{{}}'); "
+                f"INSERT INTO public.property_article VALUES ({property_article_id},'{owner}',1) ON CONFLICT DO NOTHING; "
+                f"INSERT INTO public.property_value VALUES ({property_article_id},'{owner}','{definition}',"
+                f"to_jsonb('{first_value}'::text),'{{}}'::integer[]); "
+                "COMMIT;"
+            )
+
+            def verify_property_batch(terms):
+                expected_revision = int(export_sql(f"SELECT revision FROM public.property_article WHERE article_id={property_article_id}"))
+                doc = f"article_id={property_article_id} AND definition_id='{definition}'"
+                raw_value = export_sql(f"SELECT data::text FROM public.property_value WHERE {doc}")
+                export_sql(
+                    "INSERT INTO public.author_text_rebuild_job "
+                    "(owner_id,profile,definition_id,owner_generation,schema_revision,definition_revision,available_at) "
+                    f"SELECT id,4,'{definition}',generation,1,1,clock_timestamp() FROM public.admin_principal WHERE id='{owner}'"
+                )
+                expected_digest = hashlib.sha256(raw_value.encode()).hexdigest()
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    result = export_sql(
+                        "SELECT definition_revision,value_revision,encode(source_digest,'hex') "
+                        f"FROM public.author_text_property_document WHERE {doc}"
+                    )
+                    if result == f"1|{expected_revision}|{expected_digest}":
+                        break
+                    time.sleep(0.2)
+                else:
+                    raise AssertionError("Background worker did not commit the expected property revision and digest")
+                rows = export_sql(
+                    "SELECT ordinal, convert_from(term,'UTF8'), start_u16, end_u16, start_u8, end_u8 "
+                    f"FROM public.author_text_property_posting WHERE {doc} ORDER BY ordinal"
+                ).splitlines()
+                expected = []
+                for ordinal, term in enumerate(terms):
+                    start = raw_value.index(term)
+                    end = start + len(term)
+                    expected.append("|".join(map(str, (
+                        ordinal, term.lower(), len(raw_value[:start].encode("utf-16-le")) // 2,
+                        len(raw_value[:end].encode("utf-16-le")) // 2,
+                        len(raw_value[:start].encode("utf-8")), len(raw_value[:end].encode("utf-8")),
+                    ))))
+                assert rows == expected, "Property posting order, term bytes, offsets or replacement differ"
+
+            verify_property_batch(big_terms)
+            export_sql(
+                "BEGIN; "
+                f"UPDATE public.property_value SET data=to_jsonb('CleanOnly'::text) WHERE article_id={property_article_id} AND definition_id='{definition}'; "
+                f"UPDATE public.property_article SET revision=revision+1 WHERE article_id={property_article_id}; COMMIT;"
+            )
+            verify_property_batch(["CleanOnly"])
+            print("[property-text-batch] checked 151 exact postings, digest and revision; rebuild removed all obsolete terms")
+
         for task_id, state, created_age, expires_in in (
             (abandoned_id, 2, "2 minutes", "10 minutes"),
             (expired_id, 1, "4 minutes", "-2 minutes"),
