@@ -251,3 +251,24 @@ blocking and duplex drivers both use this framer; a future readiness
 driver can use the same parser without blocking for the rest of a message.
 Native tests cover split headers and bodies, coalesced messages, zero-copy
 views, and payloads at and above 64 KiB.
+
+### Stepped SQL transport
+
+An already authenticated, idle PostgreSQL connection can now start one
+ordinary parameterized query and advance it with nonblocking per-call
+sends/receives. The owner waits for the returned socket interests or
+reschedules a bounded work slice, and wakes at the query deadline. A
+connection with an unfinished exchange is not reusable; cancellation
+or transport failure closes it. SQL and callback errors are reported
+after draining to ReadyForQuery. This first path uses unnamed statements
+and does not yet support COPY, integration with HTTP scheduling, or
+nonblocking connection establishment.
+
+```sh
+FSUSBLOG_PGBENCH_PROBE_STEPPED_QUERY=1 python3 tools/bench_pg18.py --tcp
+```
+
+The probe holds one SQL statement behind a transaction lock, completes a
+separate 150 KiB query on the same driving thread before releasing it,
+then resumes the first query. It checks overlap rejection, callback
+recovery, deadline and cancellation as well.

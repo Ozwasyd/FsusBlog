@@ -768,6 +768,29 @@ std::size_t BlockingSocket::read_some(std::span<std::uint8_t> dst) {
     }
 }
 
+std::ptrdiff_t BlockingSocket::try_read(std::span<std::uint8_t> dst, bool& blocked) noexcept {
+    for (;;) {
+        const auto n = ::recv(fd_, dst.data(), dst.size(), MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) continue;
+        blocked = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+        return blocked ? 0 : n;
+    }
+}
+
+std::ptrdiff_t BlockingSocket::try_write(std::span<const std::uint8_t> src, bool& blocked) noexcept {
+    constexpr int flags = MSG_DONTWAIT
+#if !defined(__APPLE__)
+        | MSG_NOSIGNAL
+#endif
+        ;
+    for (;;) {
+        const auto n = ::send(fd_, src.data(), src.size(), flags);
+        if (n < 0 && errno == EINTR) continue;
+        blocked = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+        return blocked ? 0 : n;
+    }
+}
+
 std::size_t BlockingSocket::read_with_pending_write(
     std::span<std::uint8_t> dst, std::span<const std::uint8_t>& pending, int timeout_ms) {
     if (dst.empty()) return 0;

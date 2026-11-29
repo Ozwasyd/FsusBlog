@@ -464,6 +464,18 @@ public:
 
     void execute_batch_sql(std::string_view multi_sql);
 
+    enum class QueryStep { NeedRead, NeedReadWrite, Yield, Complete };
+    // One ordinary extended query on an idle connection. Connect and authenticate
+    // first; bind parameters are copied, and row callbacks must not re-enter the
+    // connection. Call advance only on the owning thread. Yield means reschedule
+    // promptly, not wait for a socket event. Owners must also wake at the deadline.
+    void start_query(std::string_view sql, std::span<const PgParam> params,
+                     std::function<void(const PgRowView&)> on_row,
+                     std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] QueryStep advance_query();
+    [[nodiscard]] int query_socket() const noexcept;
+    void cancel_query() noexcept; // An unsynchronized exchange is never returned to the pool.
+
     [[nodiscard]] PgResult query(std::string_view sql, std::span<const PgParam> params = {});
     // Zero-copy streaming query directly over the 64 KiB socket RX buffer (zero PgRow/PgCell allocations!)
     std::int64_t query_each(std::string_view sql, std::span<const PgParam> params,

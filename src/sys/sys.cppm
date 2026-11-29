@@ -191,6 +191,9 @@ public:
     void writev_all(std::span<const std::span<const std::uint8_t>> buffers);
     void read_exact(std::span<std::uint8_t> dst);
     [[nodiscard]] std::size_t read_some(std::span<std::uint8_t> dst);
+    // Per-call nonblocking I/O without changing the socket descriptor mode.
+    [[nodiscard]] std::ptrdiff_t try_read(std::span<std::uint8_t> dst, bool& blocked) noexcept;
+    [[nodiscard]] std::ptrdiff_t try_write(std::span<const std::uint8_t> src, bool& blocked) noexcept;
     // Full-duplex exchanges can drain reads while the peer is still
     // consuming the remaining output. Does not alter the descriptor mode.
     [[nodiscard]] std::size_t read_with_pending_write(std::span<std::uint8_t> dst,

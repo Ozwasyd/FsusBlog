@@ -926,6 +926,17 @@ struct PgConnection::Impl {
     };
     using MsgView = wire_detail::MessageView;
 
+    struct InFlightQuery {
+        std::function<void(const PgRowView&)> on_row;
+        std::chrono::steady_clock::time_point deadline;
+        std::size_t written = 0;
+        std::vector<ColDesc> columns;
+        std::optional<PgError> error;
+        std::exception_ptr callback_error;
+    };
+    std::unique_ptr<InFlightQuery> inflight;
+    bool advancing_query = false;
+
     PgConnectionConfig cfg;
     sys::BlockingSocket sock;
     std::int32_t backend_pid = 0;
@@ -1387,6 +1398,7 @@ struct PgConnection::Impl {
         bool skip_describe,
         RowFn&& on_row,
         std::string* out_command_tag = nullptr) {
+        if (inflight) [[unlikely]] throw PgError("PostgreSQL connection has an active stepped query.");
         if (!sock.valid()) [[unlikely]] throw PgError("PostgreSQL connection is closed.");
 
         std::string_view key_sv = fill_cache_key(sql, params);
@@ -1521,7 +1533,7 @@ PgConnection& PgConnection::operator=(PgConnection&&) noexcept = default;
 std::int32_t PgConnection::backend_pid() const noexcept { return impl_ ? impl_->backend_pid : 0; }
 std::int32_t PgConnection::secret_key() const noexcept { return impl_ ? impl_->secret_key : 0; }
 bool PgConnection::is_healthy() const noexcept {
-    return impl_ && impl_->healthy && impl_->sock.valid() && impl_->tx_status != 'E';
+    return impl_ && impl_->healthy && !impl_->inflight && impl_->sock.valid() && impl_->tx_status != 'E';
 }
 bool PgConnection::in_transaction() const noexcept {
     return impl_ && (impl_->tx_status == 'T' || impl_->tx_status == 'E');
@@ -1538,7 +1550,7 @@ void PgConnection::set_command_timeout_ms(int timeout_ms) {
 
 void PgConnection::close() noexcept {
     if (!impl_ || !impl_->sock.valid()) return;
-    if (impl_->healthy) {
+    if (impl_->healthy && !impl_->inflight) {
         try {
             static constexpr std::uint8_t kTerm[5] = {'X', 0, 0, 0, 4};
             impl_->sock.write_all(kTerm);
@@ -1547,10 +1559,12 @@ void PgConnection::close() noexcept {
     impl_->healthy = false;
     impl_->rx.reset();
     impl_->sock.close();
+    if (!impl_->advancing_query) impl_->inflight.reset();
 }
 
 void PgConnection::execute_batch_sql(std::string_view multi_sql) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
+    if (impl_->inflight) throw PgError("PostgreSQL connection has an active stepped query.");
     auto& pkt = impl_->reusable_pkt;
     pkt.clear();
     pkt.reserve(multi_sql.size() + 8);
@@ -1574,6 +1588,102 @@ void PgConnection::execute_batch_sql(std::string_view multi_sql) {
         }
     }
     if (pending_err) throw *pending_err;
+}
+
+void PgConnection::start_query(std::string_view sql, std::span<const PgParam> params,
+                               std::function<void(const PgRowView&)> on_row,
+                               std::chrono::steady_clock::time_point deadline) {
+    if (!is_healthy() || in_transaction() || impl_->advancing_query) {
+        throw PgError("Stepped query requires an idle PostgreSQL connection.");
+    }
+    auto state = std::make_unique<Impl::InFlightQuery>();
+    state->on_row = std::move(on_row);
+    state->deadline = deadline;
+    auto& packet = impl_->reusable_pkt;
+    packet.clear();
+    Impl::append_parse_bind_desc_exec(packet, {}, sql, params, true, true, false, nullptr);
+    {
+        MsgBuilder sync('S', packet);
+        sync.finish();
+    }
+    impl_->inflight = std::move(state);
+}
+
+int PgConnection::query_socket() const noexcept {
+    return impl_ && impl_->inflight ? impl_->sock.native() : -1;
+}
+
+void PgConnection::cancel_query() noexcept {
+    if (impl_ && impl_->inflight) close();
+}
+
+PgConnection::QueryStep PgConnection::advance_query() {
+    if (!impl_ || !impl_->inflight || impl_->advancing_query) {
+        throw PgError("No ready PostgreSQL stepped query to advance.");
+    }
+    auto& conn = *impl_;
+    auto& state = *conn.inflight;
+    conn.advancing_query = true;
+    struct ClearAdvance {
+        bool& flag;
+        ~ClearAdvance() { flag = false; }
+    } clear{conn.advancing_query};
+    std::unique_ptr<Impl::InFlightQuery> finished;
+    try {
+        constexpr std::size_t io_chunk = 64 * 1024;
+        for (unsigned budget = 0; budget < 32; ++budget) {
+            if (std::chrono::steady_clock::now() >= state.deadline) throw PgError("PostgreSQL stepped query timed out.");
+            if (!conn.sock.valid()) throw PgError("PostgreSQL stepped query was cancelled.");
+            if (state.written < conn.reusable_pkt.size()) {
+                const auto pending = std::span(conn.reusable_pkt).subspan(state.written);
+                bool blocked = false;
+                const auto sent = conn.sock.try_write(pending.first(std::min(pending.size(), io_chunk)), blocked);
+                if (sent <= 0 && !blocked) throw PgError("PostgreSQL stepped query write failed.");
+                state.written += static_cast<std::size_t>(sent);
+            }
+            Impl::MsgView msg;
+            if (!conn.rx.take(msg)) {
+                const auto room = conn.rx.writable();
+                bool blocked = false;
+                const auto n = conn.sock.try_read(room.first(std::min(room.size(), io_chunk)), blocked);
+                if (blocked) return state.written == conn.reusable_pkt.size() ? QueryStep::NeedRead : QueryStep::NeedReadWrite;
+                if (n <= 0) throw PgError("PostgreSQL stepped query read failed.");
+                conn.rx.commit(static_cast<std::size_t>(n));
+                continue;
+            }
+            switch (msg.type) {
+                case 'D':
+                    if (!state.error && state.on_row && !state.callback_error) {
+                        try { Impl::dispatch_data_row_view(msg.body, state.columns, state.on_row); }
+                        catch (...) { state.callback_error = std::current_exception(); }
+                    }
+                    break;
+                case 'T': state.columns = Impl::parse_row_description(msg.body); break;
+                case 'n': state.columns.clear(); break;
+                case 'A': conn.pending_notifications.push_back(Impl::parse_notification(msg.body)); break;
+                case 'E':
+                    if (!state.error) state.error.emplace(Impl::decode_error_response(msg.body));
+                    break;
+                case 'Z':
+                    if (state.written != conn.reusable_pkt.size() || msg.body.size() != 1)
+                        throw PgError("Invalid ReadyForQuery in PostgreSQL stepped query.");
+                    conn.tx_status = static_cast<char>(msg.body[0]);
+                    finished = std::move(conn.inflight);
+                    break;
+                case 'G': case 'H': case 'W': throw PgError("COPY requires its dedicated PostgreSQL protocol path.");
+                default: break;
+            }
+            if (finished) break;
+        }
+    } catch (...) {
+        close();
+        conn.inflight.reset();
+        throw;
+    }
+    if (!finished) return QueryStep::Yield;
+    if (finished->error) throw *finished->error;
+    if (finished->callback_error) std::rethrow_exception(finished->callback_error);
+    return QueryStep::Complete;
 }
 
 PgResult PgConnection::query(std::string_view sql, std::span<const PgParam> params) {
@@ -1614,6 +1724,7 @@ std::int64_t PgConnection::query_each(
 
 std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipelineItem> items) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
+    if (impl_->inflight) throw PgError("PostgreSQL connection has an active stepped query.");
     const std::size_t n = items.size();
     std::vector<std::int64_t> affected(n, 0);
     if (n == 0) return affected;
@@ -1815,6 +1926,7 @@ std::optional<PgCell> PgConnection::scalar(std::string_view sql, std::span<const
 
 std::int64_t PgConnection::copy_in_binary(std::string_view copy_sql, std::span<const std::uint8_t> binary_stream) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
+    if (impl_->inflight) throw PgError("PostgreSQL connection has an active stepped query.");
     auto& pkt = impl_->reusable_pkt;
     pkt.clear();
     {
@@ -1890,6 +2002,7 @@ void PgConnection::listen(std::string_view channel) {
 
 std::optional<PgNotification> PgConnection::poll_notification(int timeout_ms) {
     if (!impl_ || !impl_->sock.valid()) return std::nullopt;
+    if (impl_->inflight) throw PgError("PostgreSQL connection has an active stepped query.");
     if (!impl_->pending_notifications.empty()) {
         auto n = std::move(impl_->pending_notifications.front());
         impl_->pending_notifications.pop_front();

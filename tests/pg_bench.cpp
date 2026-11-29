@@ -79,6 +79,78 @@ void write_pg_timestamptz_field(pg::PgBinaryCopyWriter& w, std::int64_t unix_ms)
     w.field_i64((unix_ms - kPgEpochUnixMs) * 1000LL);
 }
 
+void probe_stepped_query(const pg::PgConnectionConfig& cfg) {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    using Step = pg::PgConnection::QueryStep;
+    pg::PgConnection blocker(cfg), slow(cfg), fast(cfg);
+    const auto deadline = [] { return Clock::now() + 4s; };
+    auto finish = [&](pg::PgConnection& db, Step step) {
+        sys::EventPoller poller;
+        const int fd = db.query_socket();
+        const auto until = deadline();
+        std::array<sys::EventPoller::Event, 1> ready{};
+        for (;;) {
+            if (step == Step::Complete) return;
+            require(Clock::now() < until, "Stepped driver finishes within the fixture deadline");
+            if (step != Step::Yield) {
+                poller.add_or_modify(fd, static_cast<std::uint64_t>(fd), true, step == Step::NeedReadWrite);
+                (void)poller.wait(ready, 50);
+            }
+            step = db.advance_query();
+        }
+    };
+
+    (void)blocker.scalar("SELECT pg_advisory_lock(881942)");
+    int slow_rows = 0;
+    slow.start_query("SELECT 7::int4 FROM pg_advisory_xact_lock(881942)", {},
+                     [&](const pg::PgRowView& row) { slow_rows += row.as_i32(0); }, deadline());
+    const auto slow_step = slow.advance_query();
+    require(slow_step != Step::Complete && slow_rows == 0 && slow.query_socket() >= 0 && !slow.is_healthy(),
+            "Waiting SQL returns control without making its connection reusable");
+    bool rejected = false;
+    try { (void)slow.scalar("SELECT 1"); } catch (const pg::PgError&) { rejected = true; }
+    require(rejected, "Synchronous SQL cannot interleave on an active stepped connection");
+
+    constexpr std::size_t bytes = 150 * 1024;
+    const std::array params{pg::PgParam::text(std::string(bytes, 'q'))};
+    bool saw_large = false;
+    fast.start_query("SELECT $1::text", params, [&](const pg::PgRowView& row) {
+        const auto result = row.as_str_view(0);
+        saw_large = result.size() == bytes && result.find_first_not_of('q') == std::string_view::npos;
+    }, deadline());
+    finish(fast, fast.advance_query());
+    require(saw_large && fast.is_healthy() && slow_rows == 0, "Independent query finishes while first SQL is locked");
+    (void)blocker.scalar("SELECT pg_advisory_unlock(881942)");
+    finish(slow, slow_step);
+    require(slow_rows == 7 && slow.is_healthy(), "The parked query resumes and completes on the same socket");
+
+    fast.start_query("SELECT 5::int4", {}, [](const pg::PgRowView&) {
+        throw std::runtime_error("stepped callback error");
+    }, deadline());
+    try {
+        finish(fast, fast.advance_query());
+        require(false, "A stepped callback exception must be returned");
+    } catch (const std::runtime_error& e) {
+        require(std::string_view(e.what()) == "stepped callback error", "Callback error survives draining");
+    }
+    const auto recovered = fast.scalar("SELECT 1::int4");
+    require(recovered && recovered->as_i32() == 1 && fast.is_healthy(),
+            "Connection is reusable after a stepped callback error");
+    fast.start_query("SELECT 1::int4", {}, {}, Clock::now());
+    try {
+        (void)fast.advance_query();
+        require(false, "Expired query cannot advance");
+    } catch (const pg::PgError&) {
+        require(!fast.is_healthy() && fast.query_socket() == -1, "Deadline discards unsynchronized connection");
+    }
+    slow.start_query("SELECT 1::int4", {}, {}, deadline());
+    slow.cancel_query();
+    require(!slow.is_healthy() && slow.query_socket() == -1, "Cancelled query is not returned to the pool");
+    std::cout << "  [stepped-query] locked SQL yielded, independent 150 KiB query finished, then first resumed;"
+                 " callback recovery, deadline and cancel passed\n";
+}
+
 void probe_pipeline_duplex(pg::PgConnectionConfig cfg) {
     cfg.command_timeout_ms = 4'000;
     pg::PgConnection db(cfg);
@@ -507,6 +579,7 @@ int main(int argc, char** argv) {
         const std::string conn_str = argv[1];
         auto cfg = pg::PgConnectionConfig::parse(conn_str);
         pg::PgConnection db(cfg);
+        if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_STEPPED_QUERY") == "1") probe_stepped_query(cfg);
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_PIPELINE_DUPLEX") == "1") probe_pipeline_duplex(cfg);
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_POOL_WAIT") == "1") {
             probe_pool_wait_worker_contention(cfg);
