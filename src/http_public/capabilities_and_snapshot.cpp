@@ -1052,6 +1052,7 @@ struct Publications::SnapshotBuildInput {
     std::unordered_map<std::int32_t, std::vector<RawMediaRow>> media_by_article;
 
     std::shared_ptr<PublicSnapshot> snapshot;
+    std::vector<std::pair<std::size_t, std::size_t>> reused_bodies;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
     std::unordered_map<std::int32_t, std::vector<contracts::TagItem>> tags_by_article;
     std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
@@ -1065,12 +1066,12 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgPool& 
     auto previous = current();
     auto input = [&] {
         auto conn = pool.acquire(db_class);
-        return load_snapshot_inputs(conn.get());
+        return load_snapshot_inputs(conn.get(), previous.get());
     }(); // Return the committed read connection before candidate assembly.
     return assemble_snapshot(std::move(input), std::move(previous));
 }
 
-Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnection& db) {
+Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnection& db, const PublicSnapshot* previous) {
     SnapshotBuildInput input;
     auto& snap = input.snapshot;
     snap = std::make_shared<PublicSnapshot>();
@@ -1093,9 +1094,12 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         auto& tags_by_article = input.tags_by_article;
         auto& rights_by_article = input.rights_by_article;
 
+        const bool use_manifest = previous && !previous->articles.empty();
+        std::vector<std::int32_t> missing_ids;
+        std::vector<std::size_t> missing_slots;
         std::string art_sql = std::format(
             "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
-            "       ar.title, ar.body, COALESCE(ar.author_summary, ''), "
+            "       ar.title, {}, COALESCE(ar.author_summary, ''), "
             "       a.created_at, a.updated_at, ap.published_at, "
             "       COALESCE(arc.category_id, 0), COALESCE(cat.name, ''), "
             "       {}, "
@@ -1109,6 +1113,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             "{} "
             "WHERE NOT a.deleted "
             "ORDER BY a.created_at DESC, a.id DESC",
+            use_manifest ? "NULL::text" : "ar.body",
             has_views_tbl ? "COALESCE(art.views, 0)::int4" : "0::int4",
             has_pub_cover ? "COALESCE(encode(apm.content_hash, 'hex'), '')" : "''::text",
             has_views_tbl ? "LEFT JOIN public.article_read_total art ON art.article_id = a.id" : "",
@@ -1211,7 +1216,21 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 rec.published_generation = rv.as_i64(2);
                 rec.publication_no = rv.as_i32(3, 1);
                 rec.title = rv.as_str(4);
-                rec.body_markdown = rv.as_str(5);
+                if (!use_manifest) {
+                    rec.body_markdown = rv.as_str(5);
+                    ++snap->body_rows_read;
+                    snap->body_bytes_read += rec.body_markdown.size();
+                } else {
+                    const auto old = previous->article_index_by_id.find(rec.id);
+                    if (old != previous->article_index_by_id.end() &&
+                        previous->articles[old->second].revision == rec.revision &&
+                        previous->articles[old->second].published_generation == rec.published_generation) {
+                        input.reused_bodies.emplace_back(snap->articles.size(), old->second);
+                    } else {
+                        missing_ids.push_back(rec.id);
+                        missing_slots.push_back(snap->articles.size());
+                    }
+                }
                 rec.summary = rv.as_str(6);
                 rec.created_at_ms = rv.as_unix_ms(7);
                 rec.updated_at_ms = rv.as_unix_ms(8);
@@ -1222,17 +1241,6 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 auto cover_hex = rv.as_str_view(13);
                 if (!cover_hex.empty()) {
                     rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
-                }
-                if (rec.summary.empty()) {
-                    auto ext = markdown::extract_for_search(rec.body_markdown);
-                    if (!ext.body_text.empty()) {
-                        std::size_t cut = std::min<std::size_t>(240, ext.body_text.size());
-                        while (cut > 0 && cut < ext.body_text.size() &&
-                               (static_cast<std::uint8_t>(ext.body_text[cut]) & 0xC0u) == 0x80u) {
-                            --cut;
-                        }
-                        rec.summary = ext.body_text.substr(0, cut);
-                    }
                 }
                 snap->articles.push_back(std::move(rec));
             },
@@ -1331,6 +1339,30 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         });
 
         (void)db.execute_pipeline(pipe);
+        // Keep the manifest and body fetch in the same repeatable-read snapshot.
+        // Ordinality maps each returned body back to its already-decoded row.
+        constexpr std::size_t kBodyBatch = 1024;
+        for (std::size_t offset = 0; offset < missing_ids.size();) {
+            const auto batch = std::span(missing_ids).subspan(offset).first(
+                std::min(kBodyBatch, missing_ids.size() - offset));
+            const std::array params{pg::PgParam::i32_array(batch)};
+            (void)db.query_each(
+                "SELECT wanted.ord, ar.body FROM unnest($1::int4[]) WITH ORDINALITY AS wanted(id, ord) "
+                "JOIN public.article_publication ap ON ap.article_id = wanted.id "
+                "JOIN public.article_revision ar ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision)",
+                params, [&](const pg::PgRowView& rv) {
+                    const auto ord = rv.as_i64(0);
+                    if (ord < 1 || static_cast<std::size_t>(ord) > batch.size() || rv.is_null(1)) {
+                        throw ProtocolError("Invalid snapshot body result");
+                    }
+                    auto& body = snap->articles[missing_slots[offset + static_cast<std::size_t>(ord) - 1]].body_markdown;
+                    body = rv.as_str(1);
+                    ++snap->body_rows_read;
+                    snap->body_bytes_read += body.size();
+                });
+            offset += batch.size();
+            if (snap->body_rows_read != offset) throw ProtocolError("Incomplete snapshot body result");
+        }
         tx.commit();
 
         std::int64_t gen = 1 + max_pub_id + tax_ep_rev + cfg_rev + pages_rev_sum;
@@ -1343,6 +1375,10 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     SnapshotBuildInput input, std::shared_ptr<const PublicSnapshot> prev_snap) {
     auto& snap = input.snapshot;
     auto& db_pages = input.db_pages;
+    // Copy immutable source bytes only after returning the database lease.
+    for (const auto& [slot, previous_slot] : input.reused_bodies) {
+        snap->articles[slot].body_markdown = prev_snap->articles[previous_slot].body_markdown;
+    }
     snap->generation_header = std::to_string(snap->generation);
     {
         auto tags_by_article = std::move(input.tags_by_article);
@@ -1356,6 +1392,17 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
 
         for (std::size_t row_i = 0; row_i < snap->articles.size(); ++row_i) {
             auto& rec = snap->articles[row_i];
+            if (rec.summary.empty()) {
+                auto ext = markdown::extract_for_search(rec.body_markdown);
+                if (!ext.body_text.empty()) {
+                    std::size_t cut = std::min<std::size_t>(240, ext.body_text.size());
+                    while (cut > 0 && cut < ext.body_text.size() &&
+                           (static_cast<std::uint8_t>(ext.body_text[cut]) & 0xC0u) == 0x80u) {
+                        --cut;
+                    }
+                    rec.summary = ext.body_text.substr(0, cut);
+                }
+            }
             if (auto tit = tags_by_article.find(rec.id); tit != tags_by_article.end()) {
                 rec.tags = std::move(tit->second);
             }

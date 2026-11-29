@@ -239,6 +239,9 @@ struct PublicSnapshot {
     std::string generation_header = "1";
     std::string base_url;
 
+    // Logical article-body columns received from PostgreSQL for this build.
+    std::size_t body_rows_read = 0;
+    std::size_t body_bytes_read = 0;
     std::vector<contracts::PublishedArticleRecord> articles;
     std::unordered_map<std::int32_t, std::size_t> article_index_by_id;
 
@@ -399,7 +402,7 @@ private:
     std::shared_ptr<const PublicSnapshot> build_requested_snapshot(pg::PgPool& pool,
                                                                   std::unique_lock<std::mutex>& lk);
     struct SnapshotBuildInput;
-    SnapshotBuildInput load_snapshot_inputs(pg::PgConnection& db);
+    SnapshotBuildInput load_snapshot_inputs(pg::PgConnection& db, const PublicSnapshot* previous);
     std::shared_ptr<const PublicSnapshot> assemble_snapshot(SnapshotBuildInput input,
                                                             std::shared_ptr<const PublicSnapshot> previous);
 

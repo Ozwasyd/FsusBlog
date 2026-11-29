@@ -119,3 +119,31 @@ asynchronous pool admission change. The larger 10,000-article fixture,
 fixed-arrival mixed workload (hot and distinct cold reads, publishing, and
 export), and production-like network and storage measurements remain separate
 acceptance work.
+
+### Incremental body reads
+
+A cold build still fetches the full projection in its original pipeline.
+A warm build omits bodies from the first projection, then fetches only
+missing or changed publication bodies in batches within that same
+repeatable-read transaction. Body reuse requires the article ID, revision
+and publication ID to match an entry of the immediately previous
+snapshot. Revision bodies are immutable on application write paths;
+in-place maintenance rewrites of published bodies must restart the
+process or use a new revision. Titles, summaries, taxonomy, rights and
+media are read afresh, and articles not in the projection are removed.
+
+Reused body bytes are copied into the candidate only after returning the
+database lease. This does not yet share body storage across snapshots.
+The probe now reports actual article body columns returned by PostgreSQL
+(`body_rows_read`, `body_bytes_read`); metadata and wire overhead are
+not included. A changed batch adds a query round trip, so fewer body
+bytes do not imply lower latency on every data set or network.
+
+On the 2,000-article local fixture, unchanged rebuilds returned zero
+article bodies, and one changed revision returned one body (128–158 B
+rather than about 225 KB). The changed-revision median was 22.05 ms total
+and 17.31 ms with a lease in this run, versus 19.41 and 15.09 ms in the
+earlier full-read run. These were separate runs, so they establish read
+reduction, not a latency win. Category rename and deletion remained
+visible with zero retained bodies refetched. The public media projection
+probe and PostgreSQL E2E with HTTP/1.1 and HTTP/2 on one port passed.

@@ -185,11 +185,13 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
             changed_bytes += article.body_markdown.size();
             ++changed_bodies;
         }
-        require(changed_bodies == static_cast<std::size_t>(changed), "Expected count of changed article bodies");
+        require(changed_bodies == static_cast<std::size_t>(changed) &&
+                next->body_rows_read == changed_bodies && next->body_bytes_read == changed_bytes,
+                "Warm snapshot reads only the changed body from PostgreSQL");
         std::cout << std::format(
-            "  [snapshot-read] case={} articles={} full_body_payload_bytes={} changed_bodies={} "
-            "changed_body_bytes={} total_us={} db_lease_us={} outside_lease_us={}\n",
-            label, next->articles.size(), body_bytes, changed_bodies, changed_bytes,
+            "  [snapshot-read] case={} articles={} full_body_payload_bytes={} body_rows_read={} "
+            "body_bytes_read={} total_us={} db_lease_us={} outside_lease_us={}\n",
+            label, next->articles.size(), body_bytes, next->body_rows_read, next->body_bytes_read,
             total_us, lease_us, total_us - static_cast<std::int64_t>(lease_us));
     };
 
@@ -215,6 +217,24 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
         }
         rebuild("one-new-revision", true);
     }
+    const auto previous = pubs.current();
+    const auto& with_category = previous->articles[1];
+    const auto category_id = with_category.category_id;
+    const auto keep_id = with_category.id;
+    const auto remove_id = previous->articles.back().id;
+    (void)db.execute_args("UPDATE public.category SET name='Snapshot baseline renamed category' WHERE id=$1", category_id);
+    (void)db.execute_args("UPDATE public.article SET deleted=true WHERE id=$1", remove_id);
+    pg::PgPool pool(cfg, 1);
+    pool.prewarm(1);
+    const auto changed_scope = pubs.rebuild_from_db(pool, Class::PublicRead);
+    const auto& kept = changed_scope->articles[changed_scope->article_index_by_id.at(keep_id)];
+    require(changed_scope->body_rows_read == 0 && changed_scope->body_bytes_read == 0 &&
+            changed_scope->articles.size() + 1 == previous->articles.size() &&
+            !changed_scope->article_index_by_id.contains(remove_id) &&
+            kept.category_name == "Snapshot baseline renamed category" &&
+            kept.body_markdown == with_category.body_markdown,
+            "A category rename and deletion are visible without refetching retained bodies");
+    std::cout << "  [snapshot-read] category rename and deletion visible; no retained body refetched\n";
 }
 
 void seed_public_media_projection(pg::PgConnection& db) {
@@ -1006,7 +1026,9 @@ int main(int argc, char** argv) {
             const std::int64_t r0 = monotonic_ns();
             auto snap1 = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
             const double cold_rebuild_ms = static_cast<double>(monotonic_ns() - r0) / 1e6;
-            require(snap1 && snap1->articles.size() == kNumArticles, "Cold rebuild_from_db must load all 2,000 articles");
+            require(snap1 && snap1->articles.size() == kNumArticles &&
+                    snap1->body_rows_read == kNumArticles && snap1->body_bytes_read > 0,
+                    "Cold rebuild_from_db loads every article body");
 
             const std::int64_t r1 = monotonic_ns();
             auto snap2 = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
