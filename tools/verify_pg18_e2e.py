@@ -1538,6 +1538,41 @@ int main(void) {
                 raise AssertionError("Periodic vault import did not reach the public snapshot in the background")
             print("Scheduled publish and automatic vault import reached the public snapshot.")
 
+        if os.environ.get("FSUSBLOG_E2E_SINGLE_PG_SLOT") == "1":
+            # Reuse the same DB, authenticator and origin after a clean server stop.
+            # Only these targeted mutations are exercised with the restricted pool.
+            srv_proc.terminate()
+            assert srv_proc.wait(timeout=5) == 0
+            single_env = {**env, "FSUSBLOG_DB_POOL_SIZE": "1"}
+            single_env.pop("FSUSBLOG_VAULT_DIR", None)
+            srv_proc = subprocess.Popen(
+                [str(BIN_DIR / "fsusblog-server"), "--host", "127.0.0.1", "--port", str(http_port)],
+                env=single_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            assert "Listening on" in srv_proc.stdout.readline()
+            warm = encode_aeds(240, b'{"action":"warm"}')
+            st, _, _, _ = http_req(http_port, "POST", "/api/binary/author/cache/actions", warm, base_mut)
+            assert st in (401, 403), "Single-slot cache administration must still reject anonymous users"
+            audit_query = "SELECT count(*) FROM public.v1_audit_log WHERE action IN ('cache.action', 'integrity.fix')"
+            audit_before = int(export_sql(audit_query))
+            st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/cache/actions", warm, auth_hdrs)
+            assert st == 200 and json.loads(decode_aeds(raw)[1])["ok"] is True, f"Single-slot cache warm: {st}"
+            st, _, _, raw = http_req(
+                http_port, "POST", "/api/binary/author/integrity/fix", encode_aeds(240, b"{}"), auth_hdrs,
+            )
+            assert st == 200 and json.loads(decode_aeds(raw)[1])["healthy"] is True, f"Single-slot integrity: {st}"
+            unique_title = "Single Connection Public Import"
+            imported = encode_aeds(240, json.dumps({"title": unique_title, "body": "# Valid import", "published": True}).encode())
+            st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/articles/import", imported, auth_hdrs)
+            assert st == 200, f"Single-slot public import: {st}"
+            receipt = json.loads(decode_aeds(raw)[1])
+            assert receipt["importedCount"] == 1
+            import_id = receipt["articleIds"][0]
+            st, _, _, raw = http_req(http_port, "GET", f"/api/binary/article/{import_id}.aeds")
+            assert st == 200 and unique_title.encode() in decode_aeds(raw)[1], "Publication must be visible on the next read"
+            assert int(export_sql(audit_query)) == audit_before + 2, "Cache warm and integrity repair remain audited"
+            print("Single-slot PostgreSQL HTTP: cache warm, integrity fix and published import passed.")
+
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 200
         st, _, _, _ = http_req(http_port, "POST", "/api/v2/admin/identity/sign-out.aeds", b"", {**base_mut, "Cookie": cookie_header(admin_jar)})
@@ -1550,7 +1585,11 @@ int main(void) {
     finally:
         if srv_proc is not None and srv_proc.poll() is None:
             srv_proc.terminate()
-            srv_proc.wait(timeout=5)
+            try:
+                srv_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                srv_proc.kill()
+                srv_proc.wait(timeout=5)
         if pg_started:
             subprocess.run([str(PG_BIN / "pg_ctl"), "-D", str(pgdata), "-m", "immediate", "stop"], env=pg_env, capture_output=True)
         shutil.rmtree(tmpdir, ignore_errors=True)

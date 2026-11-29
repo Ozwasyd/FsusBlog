@@ -396,8 +396,11 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         auto& st = ct_state();
         auto doc = decode_json_or_aeds_body(req);
         std::string action = doc.find("action") ? std::string(doc.find("action")->as_str()) : "warm";
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+        const auto admin = [&] {
+            auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+            return runtime.require_admin(conn.get(), req, false);
+        }();
+        const bool refresh = action == "warm" || action == "refresh";
         if (action == "clear" || action == "invalidate-all") {
             if (st.l2_cache) st.l2_cache->clear_local();
             if (st.redis_client && st.redis_client->enabled()) {
@@ -407,13 +410,16 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
             if (auto* k = doc.find("key"); k && st.l2_cache) {
                 st.l2_cache->invalidate(k->as_str(), true);
             }
-        } else if (action == "warm" || action == "refresh") {
+        } else if (refresh) {
             (void)runtime.publications.refresh_coalesced(runtime.pool);
-            runtime.publications.refresh_hot_articles_from_db(conn.get());
         } else {
             throw BusinessError(Rejection::Invalid, "Unknown cache action.");
         }
-        record_v1_audit_event(runtime, &conn.get(), "admin", admin.handle_or_name, "admin", "cache.action", "cache", action, "ok");
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+            if (refresh) runtime.publications.refresh_hot_articles_from_db(conn.get());
+            record_v1_audit_event(runtime, &conn.get(), "admin", admin.handle_or_name, "admin", "cache.action", "cache", action, "ok");
+        }
         auto snap = runtime.publications.current();
         json::Object o;
         o.emplace_back("ok", true);
@@ -508,8 +514,10 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
             db.execute("UPDATE public.v1_cluster_node SET status = 'offline' WHERE last_heartbeat_at < pg_catalog.clock_timestamp() - INTERVAL '10 minutes'");
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "integrity.fix", "system", "all", "ok");
         });
+        { auto release_conn = std::move(conn); }
         (void)runtime.publications.refresh_coalesced(runtime.pool);
-        return aeds_json_resp(build_integrity_report(conn.get()));
+        auto report_conn = runtime.pool.acquire(pg::DbClass::Mutation);
+        return aeds_json_resp(build_integrity_report(report_conn.get()));
     }, {RatePolicy::Command, true});
 
     // =========================================================================

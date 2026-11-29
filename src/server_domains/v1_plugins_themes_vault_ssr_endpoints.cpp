@@ -818,6 +818,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 if (pub) need_refresh = true;
             });
         }
+        { auto release_conn = std::move(conn); }
         if (need_refresh) (void)runtime.publications.refresh_coalesced(runtime.pool);
         json::Array ids;
         for (auto id : created_ids) ids.emplace_back(static_cast<std::int64_t>(id));

@@ -47,6 +47,10 @@ export FSUSBLOG_PUBLIC_ORIGIN="https://blog.example.com"
 
 `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` uses the same range for analysis of changed search documents. Fingerprinting, reuse decisions, and final assembly remain ordered. Search and article prewarming use the CPU budget in separate phases rather than stacking worker pools.
 
+## PostgreSQL connection budget
+
+`FSUSBLOG_DB_POOL_SIZE` sets the application connection pool size (default `32`, allowed `1`–`128`). This does not include dedicated connections, such as the instance lease and inbox listener. Choose a budget that leaves space for operational connections in PostgreSQL.
+
 ## Operations Scripts (`tools/`)
 
 - `tools/ops-backup.sh <OUT_DIR>`: Takes a deterministic `fsusblog-cli backup measure` manifest alongside a `pg_dump` custom-format archive and SHA-256 checksums.

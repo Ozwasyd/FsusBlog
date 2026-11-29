@@ -37,6 +37,14 @@ int main(int argc, char** argv) {
 
         auto caps = server::SiteCapabilities::from_environment();
         auto pg_cfg = pg::PgConnectionConfig::parse(caps.db_connection_string);
+        std::size_t pool_size = 32;
+        if (auto value = sys::getenv_opt("FSUSBLOG_DB_POOL_SIZE")) {
+            auto [end, err] = std::from_chars(value->data(), value->data() + value->size(), pool_size);
+            if (err != std::errc{} || end != value->data() + value->size() || pool_size == 0 || pool_size > 128) {
+                throw std::runtime_error("FSUSBLOG_DB_POOL_SIZE must be an integer from 1 to 128.");
+            }
+        }
+
 
         pg::InstanceLease lease(pg_cfg);
         pg::SchemaAdmission admission{
@@ -52,7 +60,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        pg::PgPool pool(pg_cfg, 32);
+        pg::PgPool pool(pg_cfg, pool_size);
         pool.prewarm(4);
         server::Publications publications(caps, lease);
         server::InboxStreamHub inbox_hub;
