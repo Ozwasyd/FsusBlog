@@ -1301,6 +1301,37 @@ void probe_distinct_cold_render_isolation() {
     }
 }
 
+void test_aeds_crc16_fold_boundaries() {
+    check(wire::Aeds::crc16(as_bytes("123456789")) == 0x4b37u, "AEDS CRC16 standard vector");
+    auto reference = [](std::span<const std::uint8_t> bytes) {
+        std::uint32_t crc = wire::header::CrcInitial;
+        for (const auto byte : bytes) {
+            crc ^= byte;
+            for (int bit = 0; bit < 8; ++bit) {
+                crc = (crc >> 1) ^ ((crc & 1) != 0 ? wire::header::CrcPolynomial : 0);
+            }
+        }
+        return crc;
+    };
+    std::vector<std::uint8_t> input(65536 + 16);
+    std::uint32_t random = 0x7654321u;
+    for (auto& byte : input) {
+        random = random * 1664525u + 1013904223u;
+        byte = static_cast<std::uint8_t>(random >> 24);
+    }
+    for (std::size_t offset = 0; offset < 16; ++offset) {
+        auto tail = std::span<const std::uint8_t>(input).subspan(offset);
+        for (std::size_t len = 0; len <= 260; ++len) {
+            check(wire::Aeds::crc16(tail.first(len)) == reference(tail.first(len)),
+                  "AEDS CRC16 matches bitwise reference at vector and lane boundaries");
+        }
+        for (const std::size_t len : {511, 512, 513, 4093, 4096, 4099, 65536}) {
+            check(wire::Aeds::crc16(tail.first(len)) == reference(tail.first(len)),
+                  "AEDS CRC16 matches bitwise reference on large unaligned frames");
+        }
+    }
+}
+
 void test_utf8_ascii_prefix_boundaries() {
     constexpr std::array<std::uint8_t, 2> valid{0xC2, 0xA2}, invalid{0xC0, 0x80};
     static_assert(is_valid_utf8(valid) && !is_valid_utf8(invalid));
@@ -2362,6 +2393,7 @@ void test_pg_wire_sbo_binary_arrays_and_rowview() {
 int main() {
     std::cout << "Running FsusBlogV3 C++23 Module Self-Test Suite...\n";
     test_aeds_and_wire();
+    test_aeds_crc16_fold_boundaries();
     test_low_level_primitives_and_crypto();
     test_utf8_ascii_prefix_boundaries();
     test_pg_wire_sbo_binary_arrays_and_rowview();

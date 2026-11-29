@@ -26,6 +26,44 @@ consteval std::array<std::uint16_t, 8 * 256> build_crc16_slice8_table() noexcept
 
 alignas(64) inline constexpr std::array<std::uint16_t, 8 * 256> Crc16Table = build_crc16_slice8_table();
 
+[[nodiscard]] inline std::uint16_t crc16_scalar(std::span<const std::uint8_t> payload, std::uint32_t crc) noexcept {
+    const std::uint8_t* ptr = payload.data();
+    std::size_t len = payload.size();
+    const auto& tbl = Crc16Table;
+
+    while (len >= 8) {
+        std::uint64_t block = read_u64_le(ptr) ^ static_cast<std::uint64_t>(crc);
+        crc = std::uint32_t{tbl[7 * 256 + (block & 0xFFu)]}
+            ^ std::uint32_t{tbl[6 * 256 + ((block >> 8) & 0xFFu)]}
+            ^ std::uint32_t{tbl[5 * 256 + ((block >> 16) & 0xFFu)]}
+            ^ std::uint32_t{tbl[4 * 256 + ((block >> 24) & 0xFFu)]}
+            ^ std::uint32_t{tbl[3 * 256 + ((block >> 32) & 0xFFu)]}
+            ^ std::uint32_t{tbl[2 * 256 + ((block >> 40) & 0xFFu)]}
+            ^ std::uint32_t{tbl[1 * 256 + ((block >> 48) & 0xFFu)]}
+            ^ std::uint32_t{tbl[0 * 256 + ((block >> 56) & 0xFFu)]};
+        ptr += 8;
+        len -= 8;
+    }
+    while (len >= 4) {
+        std::uint32_t block = read_u32_le(ptr) ^ crc;
+        crc = std::uint32_t{tbl[3 * 256 + (block & 0xFFu)]}
+            ^ std::uint32_t{tbl[2 * 256 + ((block >> 8) & 0xFFu)]}
+            ^ std::uint32_t{tbl[1 * 256 + ((block >> 16) & 0xFFu)]}
+            ^ std::uint32_t{tbl[0 * 256 + ((block >> 24) & 0xFFu)]};
+        ptr += 4;
+        len -= 4;
+    }
+    for (std::size_t i = 0; i < len; ++i) {
+        crc = (crc >> 8) ^ tbl[(crc ^ ptr[i]) & 0xFFu];
+    }
+    return static_cast<std::uint16_t>(crc);
+}
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO) && defined(__AARCH64EL__) && defined(__clang__)
+// The caller guarantees at least four 16-byte vectors.
+[[nodiscard]] std::uint16_t crc16_fold_arm64(std::span<const std::uint8_t> payload) noexcept;
+#endif
+
 } // namespace detail
 
 class Aeds {
@@ -34,37 +72,10 @@ public:
     static constexpr std::size_t HeaderSize = header::HeaderSize;
 
     [[nodiscard]] static std::uint16_t crc16(std::span<const std::uint8_t> payload) noexcept {
-        std::uint32_t crc = header::CrcInitial;
-        const std::uint8_t* ptr = payload.data();
-        std::size_t len = payload.size();
-        const auto& tbl = detail::Crc16Table;
-
-        while (len >= 8) {
-            std::uint64_t block = read_u64_le(ptr) ^ static_cast<std::uint64_t>(crc);
-            crc = std::uint32_t{tbl[7 * 256 + (block & 0xFFu)]}
-                ^ std::uint32_t{tbl[6 * 256 + ((block >> 8) & 0xFFu)]}
-                ^ std::uint32_t{tbl[5 * 256 + ((block >> 16) & 0xFFu)]}
-                ^ std::uint32_t{tbl[4 * 256 + ((block >> 24) & 0xFFu)]}
-                ^ std::uint32_t{tbl[3 * 256 + ((block >> 32) & 0xFFu)]}
-                ^ std::uint32_t{tbl[2 * 256 + ((block >> 40) & 0xFFu)]}
-                ^ std::uint32_t{tbl[1 * 256 + ((block >> 48) & 0xFFu)]}
-                ^ std::uint32_t{tbl[0 * 256 + ((block >> 56) & 0xFFu)]};
-            ptr += 8;
-            len -= 8;
-        }
-        while (len >= 4) {
-            std::uint32_t block = read_u32_le(ptr) ^ crc;
-            crc = std::uint32_t{tbl[3 * 256 + (block & 0xFFu)]}
-                ^ std::uint32_t{tbl[2 * 256 + ((block >> 8) & 0xFFu)]}
-                ^ std::uint32_t{tbl[1 * 256 + ((block >> 16) & 0xFFu)]}
-                ^ std::uint32_t{tbl[0 * 256 + ((block >> 24) & 0xFFu)]};
-            ptr += 4;
-            len -= 4;
-        }
-        for (std::size_t i = 0; i < len; ++i) {
-            crc = (crc >> 8) ^ tbl[(crc ^ ptr[i]) & 0xFFu];
-        }
-        return static_cast<std::uint16_t>(crc);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO) && defined(__AARCH64EL__) && defined(__clang__)
+        if (payload.size() >= 64) return detail::crc16_fold_arm64(payload);
+#endif
+        return detail::crc16_scalar(payload, header::CrcInitial);
     }
 
     // Packed constant prefix [Magic(4B) | Version(1B) | HeaderSize(1B) | Flags=0(2B)] for 1-instruction write & verify
