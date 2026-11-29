@@ -429,6 +429,36 @@ def verify_media_pool_contention(
     print("Private media contention: retryable timeout, RSS available, exact AEDS recovery.")
 
 
+def benchmark_mixed_arrivals(http_port: int, origin: str, article_id: int, auth: dict[str, str]) -> None:
+    from bench_http_arrivals import Request, run
+
+    # Real, isolated service operations. Pre-create drafts; publish each exactly once.
+    reads = [
+        Request("rss", "/feed/rss.xml"),
+        Request("article", f"/api/binary/article/{article_id}.aeds"),
+        Request("private-media", "/api/v2/media/list.aeds", headers=auth),
+    ]
+    export = Request("export", "/api/binary/author/content/export", headers=auth)
+    workload = []
+    for index in range(5):
+        title = aeds_text(f"Mixed arrival draft {index}")
+        body = aeds_text("# Fixture\n\n" + "Isolated mixed-load test.\n" * 24)
+        draft = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + title + body
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, draft), auth)
+        assert st == 200, f"Mixed arrival draft creation failed: {st}"
+        new_id, revision = struct.unpack_from("<iq", decode_aeds(raw)[1])
+        publish = struct.pack("<iq", new_id, revision) + uuid.uuid4().bytes + title + body
+        workload.extend(reads * 9)
+        workload.extend((Request("publish", "/api/v2/authoring/publish.aeds", method="POST",
+                                 body=encode_aeds(32771, publish), headers=auth), export, reads[0]))
+
+    # A fixed arrival schedule, not throughput chasing. No timing assertions in CI.
+    result = run(origin, workload, rps=50, seconds=len(workload) / 50, workers=16, backlog=32)
+    print("Mixed fixed arrivals: " + json.dumps(result, sort_keys=True), flush=True)
+    assert result["total"]["scheduled"] == len(workload)
+    assert result["total"]["ok"] == len(workload), "Unexpected responses in fixed-arrival smoke run"
+
+
 def main() -> int:
     tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="fsusv3_", dir="/tmp"))
     pgdata = tmpdir / "pg"
@@ -1961,6 +1991,9 @@ int main(void) {
             assert st == 200 and json.loads(decode_aeds(raw)[1])["updated"] is True, f"Single-slot options audit: {st}"
             assert int(export_sql("SELECT count(*) FROM public.v1_audit_log WHERE action='waf.options.update'")) == waf_audits + 1
             print("Single-slot PostgreSQL HTTP: cache warm, integrity fix, published import and options audit passed.")
+
+        if os.environ.get("FSUSBLOG_E2E_MIXED_ARRIVALS") == "1":
+            benchmark_mixed_arrivals(http_port, origin, art_id, auth_hdrs)
 
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 200

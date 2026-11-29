@@ -309,3 +309,21 @@ inside PostgreSQL and checks that RSS can respond and a competing
 authenticated media request receives the configured admission timeout.
 The populated list is also compared byte-for-byte with the synchronous
 upload result, including the timestamp, and its pagination is checked.
+
+### Fixed-arrival mixed-load smoke
+
+Run locally (not as a CI latency or throughput gate):
+
+```sh
+FSUSBLOG_E2E_MIXED_ARRIVALS=1 python3 tools/verify_pg18_e2e.py
+```
+
+The E2E fixture starts a fresh PostgreSQL cluster and a loopback server,
+then schedules 150 requests at 50 requests per second, covering RSS,
+article reads, authenticated private media reads, five real publishes
+and five ZIP exports. It only asserts successful responses, not latency.
+The benchmark reports latency by request type, separating scheduled-to-send
+delay (client pacing and queueing) from request/response duration; HTTP
+errors, timeouts, I/O errors and load-generator drops are separate counters.
+The article workload is hot and the sample is intentionally small:
+this is a wiring check, not a cold-cache or production performance claim.
