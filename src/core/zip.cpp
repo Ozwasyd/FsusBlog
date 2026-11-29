@@ -42,6 +42,56 @@ consteval std::uint32_t crc32_xpow_refl(std::size_t exp) noexcept {
     return res;
 }
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+inline std::uint32_t crc32_arm_serial(std::uint32_t c, const std::uint8_t* p, std::size_t len) noexcept {
+    while (len >= 8) {
+        c = __crc32d(c, read_u64_le(p));
+        p += 8;
+        len -= 8;
+    }
+    if (len >= 4) {
+        c = __crc32w(c, read_u32_le(p));
+        p += 4;
+        len -= 4;
+    }
+    if (len >= 2) {
+        c = __crc32h(c, read_u16_le(p));
+        p += 2;
+        len -= 2;
+    }
+    if (len >= 1) {
+        c = __crc32b(c, *p);
+    }
+    return c;
+}
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && defined(__ARM_FEATURE_CRYPTO)
+template<std::size_t Stripe>
+inline std::uint32_t crc32_fold_four(std::uint32_t c0, std::uint32_t c1, std::uint32_t c2, std::uint32_t c3) noexcept {
+    constexpr poly64_t k3 = crc32_xpow_refl(8 * 3 * Stripe - 33);
+    constexpr poly64_t k2 = crc32_xpow_refl(8 * 2 * Stripe - 33);
+    constexpr poly64_t k1 = crc32_xpow_refl(8 * Stripe - 33);
+    // The zero-seeded hardware CRC is linear: XOR the polynomial products before reducing once.
+    const auto a = vreinterpretq_u64_p128(vmull_p64(c0, k3));
+    const auto b = vreinterpretq_u64_p128(vmull_p64(c1, k2));
+    const auto d = vreinterpretq_u64_p128(vmull_p64(c2, k1));
+    return __crc32d(0, vgetq_lane_u64(veorq_u64(veorq_u64(a, b), d), 0)) ^ c3;
+}
+
+template<std::size_t Stripe>
+inline std::uint32_t crc32_short_four(std::uint32_t c, const std::uint8_t* p) noexcept {
+    std::uint32_t c0 = c, c1 = 0, c2 = 0, c3 = 0;
+    for (std::size_t off = 0; off < Stripe; off += 8) {
+        c0 = __crc32d(c0, read_u64_le(p + off));
+        c1 = __crc32d(c1, read_u64_le(p + Stripe + off));
+        c2 = __crc32d(c2, read_u64_le(p + 2 * Stripe + off));
+        c3 = __crc32d(c3, read_u64_le(p + 3 * Stripe + off));
+    }
+    return crc32_fold_four<Stripe>(c0, c1, c2, c3);
+}
+#endif
+
 #if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRC32))
 consteval std::array<std::uint32_t, 8 * 256> build_crc32_slice8_table() noexcept {
     std::array<std::uint32_t, 8 * 256> tbl{};
@@ -370,18 +420,83 @@ inline void emit_fixed_match(BitWriter& bw, int length, int distance) {
 
 } // namespace
 
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
+template<bool ParallelMerge>
+inline std::uint32_t crc32_x64_fold(std::uint32_t c, const std::uint8_t* p, std::size_t len) noexcept {
+    constexpr std::uint64_t kFold512Lo = static_cast<std::uint64_t>(crc32_xpow_refl(512 + 32)) << 1;
+    constexpr std::uint64_t kFold512Hi = static_cast<std::uint64_t>(crc32_xpow_refl(448 + 32)) << 1;
+    constexpr std::uint64_t kFold128Lo = static_cast<std::uint64_t>(crc32_xpow_refl(128 + 32)) << 1;
+    constexpr std::uint64_t kFold128Hi = static_cast<std::uint64_t>(crc32_xpow_refl(64 + 32)) << 1;
+
+    const __m128i rk512 = _mm_set_epi64x(static_cast<long long>(kFold512Hi), static_cast<long long>(kFold512Lo));
+    const __m128i rk128 = _mm_set_epi64x(static_cast<long long>(kFold128Hi), static_cast<long long>(kFold128Lo));
+
+    __m128i x0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)), _mm_cvtsi32_si128(static_cast<int>(c)));
+    __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+    __m128i x2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32));
+    __m128i x3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48));
+    p += 64;
+    len -= 64;
+
+    auto fold = [](__m128i acc, __m128i next_blk, __m128i rk) noexcept -> __m128i {
+        __m128i lo = _mm_clmulepi64_si128(acc, rk, 0x00);
+        __m128i hi = _mm_clmulepi64_si128(acc, rk, 0x11);
+        return _mm_xor_si128(next_blk, _mm_xor_si128(lo, hi));
+    };
+
+    while (len >= 64) {
+        x0 = fold(x0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)),  rk512);
+        x1 = fold(x1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)), rk512);
+        x2 = fold(x2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)), rk512);
+        x3 = fold(x3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48)), rk512);
+        p += 64;
+        len -= 64;
+    }
+
+    __m128i x;
+    if constexpr (ParallelMerge) {
+        // Merge three shifted lanes independently instead of chaining three folds.
+        constexpr __m128i rk384 = {
+            static_cast<long long>(crc32_xpow_refl(384 + 32)) << 1,
+            static_cast<long long>(crc32_xpow_refl(320 + 32)) << 1,
+        };
+        constexpr __m128i rk256 = {
+            static_cast<long long>(crc32_xpow_refl(256 + 32)) << 1,
+            static_cast<long long>(crc32_xpow_refl(192 + 32)) << 1,
+        };
+        const auto zero = _mm_setzero_si128();
+        x = _mm_xor_si128(
+            _mm_xor_si128(fold(x0, zero, rk384), fold(x1, zero, rk256)),
+            fold(x2, x3, rk128));
+    } else {
+        x1 = fold(x0, x1, rk128);
+        x2 = fold(x1, x2, rk128);
+        x = fold(x2, x3, rk128);
+    }
+
+    while (len >= 16) {
+        x = fold(x, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), rk128);
+        p += 16;
+        len -= 16;
+    }
+
+    alignas(16) std::uint8_t rem16[16];
+    _mm_store_si128(reinterpret_cast<__m128i*>(rem16), x);
+    c = crc32_slice8_raw(0u, rem16, 16);
+    return ~crc32_slice8_raw(c, p, len);
+}
+#endif
+
 std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noexcept {
     std::uint32_t c = ~seed;
     const std::uint8_t* p = data.data();
     std::size_t len = data.size();
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    if (len < 64) return ~crc32_arm_serial(c, p, len);
 #if defined(__ARM_FEATURE_CRYPTO)
     // 4-way 2x-unrolled parallel hardware __crc32d streams (64B/iter with ldp dual loads)
     // + exact GF(2) PMULL recombination to saturate all ARM64 CRC & load pipelines!
     constexpr std::size_t kBigStripe = 1024; // 4 x 1024 = 4096 B/chunk
-    constexpr poly64_t kBig3 = static_cast<poly64_t>(crc32_xpow_refl(8 * 3 * kBigStripe - 33));
-    constexpr poly64_t kBig2 = static_cast<poly64_t>(crc32_xpow_refl(8 * 2 * kBigStripe - 33));
-    constexpr poly64_t kBig1 = static_cast<poly64_t>(crc32_xpow_refl(8 * 1 * kBigStripe - 33));
 
     while (len >= 4 * kBigStripe) {
         std::uint32_t c0 = c, c1 = 0, c2 = 0, c3 = 0;
@@ -403,18 +518,12 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
             c2 = __crc32d(c2, b2);
             c3 = __crc32d(c3, b3);
         }
-        c = __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c0), kBig3)))
-          ^ __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c1), kBig2)))
-          ^ __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c2), kBig1)))
-          ^ c3;
+        c = crc32_fold_four<kBigStripe>(c0, c1, c2, c3);
         p += 4 * kBigStripe;
         len -= 4 * kBigStripe;
     }
 
     constexpr std::size_t kMedStripe = 128; // 4 x 128 = 512 B/chunk
-    constexpr poly64_t kMed3 = static_cast<poly64_t>(crc32_xpow_refl(8 * 3 * kMedStripe - 33));
-    constexpr poly64_t kMed2 = static_cast<poly64_t>(crc32_xpow_refl(8 * 2 * kMedStripe - 33));
-    constexpr poly64_t kMed1 = static_cast<poly64_t>(crc32_xpow_refl(8 * 1 * kMedStripe - 33));
 
     while (len >= 4 * kMedStripe) {
         std::uint32_t c0 = c, c1 = 0, c2 = 0, c3 = 0;
@@ -428,81 +537,35 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
             c2 = __crc32d(c2, read_u64_le(p2 + i));
             c3 = __crc32d(c3, read_u64_le(p3 + i));
         }
-        c = __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c0), kMed3)))
-          ^ __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c1), kMed2)))
-          ^ __crc32d(0, static_cast<std::uint64_t>(vmull_p64(static_cast<poly64_t>(c2), kMed1)))
-          ^ c3;
+        c = crc32_fold_four<kMedStripe>(c0, c1, c2, c3);
         p += 4 * kMedStripe;
         len -= 4 * kMedStripe;
     }
-#endif
-    while (len >= 8) {
-        c = __crc32d(c, read_u64_le(p));
-        p += 8;
-        len -= 8;
-    }
-    if (len >= 4) {
-        c = __crc32w(c, read_u32_le(p));
-        p += 4;
-        len -= 4;
-    }
-    if (len >= 2) {
-        c = __crc32h(c, read_u16_le(p));
-        p += 2;
-        len -= 2;
-    }
-    if (len >= 1) {
-        c = __crc32b(c, *p);
-    }
-    return ~c;
-#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
+    // After the large stripes, process up to three power-of-two blocks, then the scalar tail.
     if (len >= 64) {
-        constexpr std::uint64_t kFold512Lo = static_cast<std::uint64_t>(crc32_xpow_refl(512 + 32)) << 1;
-        constexpr std::uint64_t kFold512Hi = static_cast<std::uint64_t>(crc32_xpow_refl(448 + 32)) << 1;
-        constexpr std::uint64_t kFold128Lo = static_cast<std::uint64_t>(crc32_xpow_refl(128 + 32)) << 1;
-        constexpr std::uint64_t kFold128Hi = static_cast<std::uint64_t>(crc32_xpow_refl(64 + 32)) << 1;
-
-        const __m128i rk512 = _mm_set_epi64x(static_cast<long long>(kFold512Hi), static_cast<long long>(kFold512Lo));
-        const __m128i rk128 = _mm_set_epi64x(static_cast<long long>(kFold128Hi), static_cast<long long>(kFold128Lo));
-
-        __m128i x0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)), _mm_cvtsi32_si128(static_cast<int>(c)));
-        __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
-        __m128i x2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32));
-        __m128i x3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48));
-        p += 64;
-        len -= 64;
-
-        auto fold = [](__m128i acc, __m128i next_blk, __m128i rk) noexcept -> __m128i {
-            __m128i lo = _mm_clmulepi64_si128(acc, rk, 0x00);
-            __m128i hi = _mm_clmulepi64_si128(acc, rk, 0x11);
-            return _mm_xor_si128(next_blk, _mm_xor_si128(lo, hi));
-        };
-
-        while (len >= 64) {
-            x0 = fold(x0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)),  rk512);
-            x1 = fold(x1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)), rk512);
-            x2 = fold(x2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)), rk512);
-            x3 = fold(x3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48)), rk512);
+        if (len >= 256) {
+            c = crc32_short_four<64>(c, p);
+            p += 256;
+            len -= 256;
+        }
+        if (len >= 128) {
+            c = crc32_short_four<32>(c, p);
+            p += 128;
+            len -= 128;
+        }
+        if (len >= 64) {
+            c = crc32_short_four<16>(c, p);
             p += 64;
             len -= 64;
         }
-
-        x1 = fold(x0, x1, rk128);
-        x2 = fold(x1, x2, rk128);
-        __m128i x = fold(x2, x3, rk128);
-
-        while (len >= 16) {
-            x = fold(x, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), rk128);
-            p += 16;
-            len -= 16;
-        }
-
-        alignas(16) std::uint8_t rem16[16];
-        _mm_store_si128(reinterpret_cast<__m128i*>(rem16), x);
-        c = crc32_slice8_raw(0u, rem16, 16);
-        return ~crc32_slice8_raw(c, p, len);
     }
-    return ~crc32_slice8_raw(c, p, len);
+#endif
+    return ~crc32_arm_serial(c, p, len);
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
+    if (len < 64) return ~crc32_slice8_raw(c, p, len);
+    // Keep the original large-buffer folding path separate from the medium-size optimization.
+    if (len < 512) return crc32_x64_fold<true>(c, p, len);
+    return crc32_x64_fold<false>(c, p, len);
 #else
     return ~crc32_slice8_raw(c, p, len);
 #endif

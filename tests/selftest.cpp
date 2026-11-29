@@ -301,6 +301,18 @@ void test_low_level_primitives_and_crypto() {
         check(zip::crc32(sub, 0x13579BDFu) == ref_crc32(sub, 0x13579BDFu), "Parallel CRC-32 exact bitwise parity (seed!=0)");
         check(zip::adler32(sub) == ref_adler32(sub), "SIMD Adler-32 exact scalar parity");
     }
+    for (std::size_t offset = 0; offset < 16; ++offset) {
+        auto tail = std::span<const std::uint8_t>(big).subspan(offset);
+        for (std::size_t len = 0; len <= 520; ++len) {
+            const auto bytes = tail.first(len);
+            check(zip::crc32(bytes, 0x13579BDFu) == ref_crc32(bytes, 0x13579BDFu),
+                  "CRC32 exact parity across short stripes, seeds and pointer alignments");
+        }
+        for (const std::size_t len : {4093, 4096, 4099, 4351, 4352, 4607, 4608, 8179}) {
+            const auto bytes = tail.first(len);
+            check(zip::crc32(bytes, 0) == ref_crc32(bytes, 0), "CRC32 large stripe with residual parity");
+        }
+    }
     std::uint32_t c_full = zip::crc32(big);
     std::uint32_t c_part = zip::crc32(std::span<const std::uint8_t>(big.data(), 1003));
     c_part = zip::crc32(std::span<const std::uint8_t>(big.data() + 1003, big.size() - 1003), c_part);
