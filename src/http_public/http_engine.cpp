@@ -7,6 +7,7 @@ import fsus.crypto;
 import fsus.zip;
 import fsus.aeds;
 import fsus.pg;
+import fsus.http2.hpack;
 
 namespace fsus::http {
 
@@ -1881,6 +1882,59 @@ struct ConnState {
 constexpr std::size_t kMaxHttpHeaderBytes = 32 * 1024;
 constexpr std::size_t kMaxHttpBodyBytes = 24 * 1024 * 1024;
 
+inline void assign_request_method(std::string_view m_str, Request& out_req) {
+    out_req.raw_method.assign(m_str);
+    switch (m_str.size()) {
+        case 3:
+            if (m_str == "GET") out_req.method = Method::Get;
+            else if (m_str == "PUT") out_req.method = Method::Put;
+            else out_req.method = Method::Other;
+            break;
+        case 4:
+            if (m_str == "POST") out_req.method = Method::Post;
+            else if (m_str == "HEAD") out_req.method = Method::Head;
+            else out_req.method = Method::Other;
+            break;
+        case 6:
+            out_req.method = (m_str == "DELETE") ? Method::Delete : Method::Other;
+            break;
+        case 7:
+            out_req.method = (m_str == "OPTIONS") ? Method::Options : Method::Other;
+            break;
+        default:
+            out_req.method = Method::Other;
+            break;
+    }
+}
+
+[[nodiscard]] inline bool assign_request_target(std::string_view target, Request& out_req) {
+    if (auto qpos = target.find('?'); qpos != std::string_view::npos) {
+        std::string_view raw_p = target.substr(0, qpos);
+        if (std::memchr(raw_p.data(), '%', raw_p.size()) == nullptr) [[likely]] {
+            if (!is_valid_utf8(raw_p)) [[unlikely]] return false;
+            out_req.path.assign(raw_p.data(), raw_p.size());
+        } else {
+            auto dec_path = url_decode(raw_p, false);
+            if (!dec_path) return false;
+            out_req.path = std::move(*dec_path);
+        }
+        out_req.raw_query.assign(target.substr(qpos + 1));
+        parse_query_string(out_req.raw_query, out_req.query_params);
+    } else {
+        if (std::memchr(target.data(), '%', target.size()) == nullptr) [[likely]] {
+            if (!is_valid_utf8(target)) [[unlikely]] return false;
+            out_req.path.assign(target.data(), target.size());
+        } else {
+            auto dec_path = url_decode(target, false);
+            if (!dec_path) return false;
+            out_req.path = std::move(*dec_path);
+        }
+    }
+
+    if (out_req.path.contains("/../") || out_req.path.ends_with("/..")) [[unlikely]] return false;
+    return true;
+}
+
 enum class ParseStep { Incomplete, Ready, BadRequest, PayloadTooLarge };
 
 ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
@@ -1913,53 +1967,8 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     out_req.reset_for_reuse();
     out_req.remote_ip.assign(cs.remote_ip);
     out_req.peer_is_loopback = cs.is_loopback;
-    out_req.raw_method.assign(m_str);
-    switch (m_str.size()) {
-        case 3:
-            if (m_str == "GET") out_req.method = Method::Get;
-            else if (m_str == "PUT") out_req.method = Method::Put;
-            else out_req.method = Method::Other;
-            break;
-        case 4:
-            if (m_str == "POST") out_req.method = Method::Post;
-            else if (m_str == "HEAD") out_req.method = Method::Head;
-            else out_req.method = Method::Other;
-            break;
-        case 6:
-            out_req.method = (m_str == "DELETE") ? Method::Delete : Method::Other;
-            break;
-        case 7:
-            out_req.method = (m_str == "OPTIONS") ? Method::Options : Method::Other;
-            break;
-        default:
-            out_req.method = Method::Other;
-            break;
-    }
-
-    if (auto qpos = target.find('?'); qpos != std::string_view::npos) {
-        std::string_view raw_p = target.substr(0, qpos);
-        if (std::memchr(raw_p.data(), '%', raw_p.size()) == nullptr) [[likely]] {
-            if (!is_valid_utf8(raw_p)) [[unlikely]] return ParseStep::BadRequest;
-            out_req.path.assign(raw_p.data(), raw_p.size());
-        } else {
-            auto dec_path = url_decode(raw_p, false);
-            if (!dec_path) return ParseStep::BadRequest;
-            out_req.path = std::move(*dec_path);
-        }
-        out_req.raw_query.assign(target.substr(qpos + 1));
-        parse_query_string(out_req.raw_query, out_req.query_params);
-    } else {
-        if (std::memchr(target.data(), '%', target.size()) == nullptr) [[likely]] {
-            if (!is_valid_utf8(target)) [[unlikely]] return ParseStep::BadRequest;
-            out_req.path.assign(target.data(), target.size());
-        } else {
-            auto dec_path = url_decode(target, false);
-            if (!dec_path) return ParseStep::BadRequest;
-            out_req.path = std::move(*dec_path);
-        }
-    }
-
-    if (out_req.path.contains("/../") || out_req.path.ends_with("/..")) [[unlikely]] return ParseStep::BadRequest;
+    assign_request_method(m_str, out_req);
+    if (!assign_request_target(target, out_req)) return ParseStep::BadRequest;
 
     bool has_content_len = false;
     std::size_t content_len = 0;
@@ -2161,6 +2170,112 @@ void strip_head_body(Response& resp) noexcept {
 }
 
 } // namespace
+
+H2RequestStatus prepare_h2c_request(
+    std::span<http2::hpack::Header> fields, bool end_stream,
+    Request& request, std::optional<std::size_t>& content_length) {
+    request.reset_for_reuse();
+    content_length.reset();
+
+    std::optional<std::string_view> method, scheme, target, authority, host;
+    std::optional<std::size_t> declared;
+    std::size_t regular = 0;
+    const auto token = [](std::string_view value, bool lowercase_only) noexcept {
+        if (value.empty()) return false;
+        for (unsigned char c : value) {
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                (!lowercase_only && c >= 'A' && c <= 'Z')) continue;
+            if (std::string_view("!#$%&'*+-.^`_|~").find(static_cast<char>(c)) == std::string_view::npos) return false;
+        }
+        return true;
+    };
+    const auto valid_authority = [](std::string_view value) noexcept {
+        if (value.empty()) return false;
+        for (unsigned char c : value) {
+            if (c <= 0x20u || c >= 0x7fu ||
+                std::string_view("/?#@\\,").find(static_cast<char>(c)) != std::string_view::npos) return false;
+        }
+        return true;
+    };
+    for (const auto& f : fields) {
+        const std::string_view name = f.name, value = f.value;
+        if (name.empty() || trim_ows(value) != value) return H2RequestStatus::Malformed;
+        for (unsigned char c : value) {
+            if ((c < 0x20u && c != '\t') || c == 0x7fu) return H2RequestStatus::Malformed;
+        }
+        if (name.front() == ':') {
+            if (regular != 0) return H2RequestStatus::Malformed;
+            std::optional<std::string_view>* slot;
+            if (name == ":method") slot = &method;
+            else if (name == ":scheme") slot = &scheme;
+            else if (name == ":path") slot = &target;
+            else if (name == ":authority") slot = &authority;
+            else return H2RequestStatus::Malformed;
+            if (slot->has_value()) return H2RequestStatus::Malformed;
+            *slot = value;
+            continue;
+        }
+        ++regular;
+        if (!token(name, true)) return H2RequestStatus::Malformed;
+        if (name == "connection" || name == "proxy-connection" || name == "keep-alive" ||
+            name == "transfer-encoding" || name == "upgrade" ||
+            (name == "te" && !ascii_iequals(value, "trailers"))) return H2RequestStatus::Malformed;
+        if (name == "host") {
+            if (host) return H2RequestStatus::Malformed;
+            host = value;
+        } else if (name == "content-length") {
+            if (declared || value.empty()) return H2RequestStatus::Malformed;
+            std::size_t length = 0;
+            const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), length);
+            if (ec != std::errc{} || end != value.data() + value.size()) return H2RequestStatus::Malformed;
+            if (length > kMaxHttpBodyBytes) return H2RequestStatus::BodyTooLarge;
+            declared = length;
+        }
+    }
+    if (!method || !token(*method, false)) return H2RequestStatus::Malformed;
+    if (*method == "CONNECT" || (target && *target == "*")) return H2RequestStatus::Unsupported;
+    if (!scheme || !target || target->empty() || target->front() != '/' || (!authority && !host)) {
+        return H2RequestStatus::Malformed;
+    }
+    // This adapter is for the cleartext origin. The trusted proxy pipeline,
+    // not a request pseudo-field, is responsible for changing transport security.
+    if (*scheme != "http") return H2RequestStatus::Unsupported;
+    const auto canonical_host = authority ? *authority : *host;
+    if (!valid_authority(canonical_host) ||
+        (host && (!valid_authority(*host) || !ascii_iequals(canonical_host, *host)))) {
+        return H2RequestStatus::Malformed;
+    }
+    for (unsigned char c : *target) {
+        if (c <= 0x20u || c == 0x7fu || c == '#') return H2RequestStatus::Malformed;
+    }
+    if (end_stream && declared.value_or(0) != 0) return H2RequestStatus::Malformed;
+    if (!assign_request_target(*target, request)) {
+        request.reset_for_reuse();
+        return H2RequestStatus::Malformed;
+    }
+
+    assign_request_method(*method, request);
+    request.host.assign(canonical_host);
+    request.headers.reserve(regular);
+    std::size_t cookie_idx = std::numeric_limits<std::size_t>::max();
+    for (auto& f : fields) {
+        if (f.name.front() == ':') continue;
+        if (f.name == "cookie") {
+            if (cookie_idx != std::numeric_limits<std::size_t>::max()) {
+                request.headers[cookie_idx].value += "; ";
+                request.headers[cookie_idx].value += f.value;
+                continue;
+            }
+            cookie_idx = request.headers.size();
+        }
+        request.headers.emplace_back(std::move(f.name), std::move(f.value));
+    }
+    if (cookie_idx != std::numeric_limits<std::size_t>::max()) {
+        parse_cookies(request.headers[cookie_idx].value, request.cookies);
+    }
+    content_length = declared;
+    return H2RequestStatus::Ok;
+}
 
 HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
     : impl_(std::make_unique<Impl>(router, std::move(pipeline_cfg))) {

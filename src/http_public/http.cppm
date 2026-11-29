@@ -3,6 +3,7 @@ export module fsus.http;
 import std;
 import fsus.types;
 import fsus.aeds;
+import fsus.http2.hpack;
 
 export namespace fsus::http {
 
@@ -82,6 +83,15 @@ public:
         body.clear();
     }
 };
+
+enum class H2RequestStatus : std::uint8_t { Ok, Malformed, Unsupported, BodyTooLarge };
+
+// Converts decoded HTTP/2 fields for a cleartext origin. Moves regular fields
+// on success. The caller sets peer metadata and verifies the body length before
+// dispatching an open stream; this function does not dispatch or trust a scheme.
+[[nodiscard]] H2RequestStatus prepare_h2c_request(
+    std::span<http2::hpack::Header> fields, bool end_stream, Request& request,
+    std::optional<std::size_t>& content_length);
 
 enum class WorkerLane : std::uint8_t { None, General, ColdArticle };
 

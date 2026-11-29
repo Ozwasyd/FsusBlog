@@ -56,3 +56,18 @@ apply peer window changes to streams, validate HTTP request semantics, or
 schedule DATA. It is not attached to a socket. Remaining work before a
 standard-client route test is the transport adapter, response encoding, and
 reactor-owned stream lifecycle and output flow control.
+
+The cleartext request adapter now builds the existing Request object directly
+from decoded fields. It shares method, path, query, and cookie handling with
+HTTP/1.1, enforces pseudo-field ordering and authority consistency, and joins
+split cookies before routing. Only the transport can provide peer identity;
+the adapter does not accept an HTTPS claim on cleartext. It returns declared
+Content-Length for the DATA layer and does not dispatch an incomplete body.
+CONNECT and asterisk-form OPTIONS are not implemented in this adapter.
+
+The response HPACK encoder uses indexed common statuses, a compile-time
+static-name lookup, and stateless literals. It does not grow a dynamic encoder
+table. Cookies and authentication fields are marked never indexed; forbidden
+connection-specific fields are rejected. The encoder is not yet the
+Response-to-frame writer. That writer must preserve content length, HEAD and
+status-specific body rules, trace/security headers, and response ownership.

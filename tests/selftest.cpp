@@ -656,6 +656,75 @@ void test_http2_connection_ingress() {
     check(bounded.accept({{}, 1, 9, 4}, header) == Event::LimitExceeded, "Header fragment count is bounded");
 }
 
+void test_http2_request_and_response_fields() {
+    using namespace http2::hpack;
+    using Status = http::H2RequestStatus;
+    std::vector<std::uint8_t> block;
+    ResponseEncoder encoder(block);
+    check(encoder.begin(200) && block.size() == 1 && block.front() == 0x88 &&
+          encoder.append("Content-Type", "text/plain") &&
+          encoder.append("X-Custom", "ok") && encoder.append("Set-Cookie", "test=value"),
+          "HTTP/2 response encoder emits indexed status, indexed names and literal names");
+    const auto old_size = block.size();
+    check(!encoder.append("Connection", "close") && !encoder.append("Upgrade", "websocket") &&
+          !encoder.append("x-field", " leading") && block.size() == old_size,
+          "HTTP/2 encoder rejects forbidden response fields without changing output");
+    Decoder decoder;
+    std::vector<Header> decoded;
+    check(decoder.decode(block, decoded) == DecodeStatus::Ok && decoded.size() == 4 &&
+          decoded[0].name == ":status" && decoded[0].value == "200" &&
+          decoded[1].name == "content-type" && decoded[1].value == "text/plain" &&
+          decoded[2].name == "x-custom" && decoded[2].value == "ok" &&
+          decoded[3].name == "set-cookie" && decoded[3].never_index,
+          "HTTP/2 static and literal response fields round-trip");
+    check(encoder.begin(418) && decoder.decode(block, decoded) == DecodeStatus::Ok &&
+          decoded.size() == 1 && decoded[0].value == "418" &&
+          !encoder.begin(101) && block.empty(), "HTTP/2 status literals and no protocol upgrade");
+
+    http::Request req;
+    std::optional<std::size_t> length;
+    auto ordinary = [] {
+        return std::vector<Header>{{":method", "HEAD"}, {":scheme", "http"}, {":authority", "LOCALHOST"},
+            {":path", "/a%72ticle/7?name=A+B"}, {"host", "localhost"},
+            {"cookie", "a=one"}, {"cookie", "b=two"}, {"te", "trailers"}, {"content-length", "0"}};
+    };
+    auto fields = ordinary();
+    check(http::prepare_h2c_request(fields, true, req, length) == Status::Ok &&
+          req.method == http::Method::Head && req.path == "/article/7" && req.host == "LOCALHOST" &&
+          !req.is_https && !req.peer_is_loopback && length == 0 &&
+          req.query_bounded("name", 64) == "A B" && req.header_count("cookie") == 1 &&
+          req.header("cookie") == "a=one; b=two" && req.cookie("b") == "two",
+          "HTTP/2 request uses shared path/query/cookie semantics without trusting transport metadata");
+    http::Router router;
+    router.add(http::Method::Get, "/article/{id:int}", [](const http::Request& r) {
+        return http::Response::text(r.route_i32("id") == 7 && r.cookie("a") == "one" ? "yes" : "no", 200);
+    });
+    http::HttpServer srv(router, {});
+    auto response = srv.dispatch_through_pipeline(req);
+    check(response.status == 200 && std::ranges::equal(response.owned_body, as_bytes("yes")),
+          "HTTP/2 HEAD reaches the existing GET fallback route");
+
+    fields = ordinary();
+    fields[0].value = "POST";
+    fields.back().value = "12";
+    check(http::prepare_h2c_request(fields, false, req, length) == Status::Ok &&
+          req.method == http::Method::Post && length == 12 && req.body.empty(),
+          "HTTP/2 open request carries declared length for the DATA layer");
+
+    auto bad = [&](std::vector<Header> f, Status expected = Status::Malformed) {
+        check(http::prepare_h2c_request(f, true, req, length) == expected &&
+              req.headers.empty() && !length, "HTTP/2 rejected request has no dispatchable fields");
+    };
+    fields = ordinary(); fields[1].value = "https"; bad(fields, Status::Unsupported);
+    fields = ordinary(); fields[4].value = "other.local"; bad(fields);
+    fields = ordinary(); fields[3].value = "/x/%2e%2e/private"; bad(fields);
+    fields = ordinary(); fields.emplace_back(Header{":path", "/"}); bad(fields);
+    fields = ordinary(); fields.emplace_back(Header{"connection", "close"}); bad(fields);
+    fields = ordinary(); fields.emplace_back(Header{"X-UPPER", "ok"}); bad(fields);
+    fields = ordinary(); fields.back().value = "1"; bad(fields);
+    fields = ordinary(); fields.back().value = "25165825"; bad(fields, Status::BodyTooLarge);
+}
+
 void test_markdown_inline_run_boundaries() {
     using Pair = std::pair<std::string_view, std::string_view>;
     constexpr std::array cases{
@@ -2702,6 +2771,7 @@ int main() {
     test_http2_frame_codec();
     test_http2_hpack();
     test_http2_connection_ingress();
+    test_http2_request_and_response_fields();
     test_markdown_inline_run_boundaries();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();

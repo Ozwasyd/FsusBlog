@@ -349,4 +349,126 @@ DecodeStatus Decoder::decode(std::span<const std::uint8_t> block, std::vector<He
     return DecodeStatus::Ok;
 }
 
+namespace {
+
+constexpr unsigned char lower(unsigned char c) noexcept {
+    return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+}
+
+constexpr std::uint32_t static_name_hash(std::string_view name) noexcept {
+    std::uint32_t hash = 2166136261u;
+    for (unsigned char c : name) hash = (hash ^ lower(c)) * 16777619u;
+    return hash;
+}
+
+constexpr auto StaticNames = [] consteval {
+    std::array<std::uint8_t, 128> slots{};
+    for (std::size_t index = 1; index < StaticTable.size(); ++index) {
+        const auto name = StaticTable[index].name;
+        auto slot = static_name_hash(name) & (slots.size() - 1);
+        while (slots[slot] != 0 && StaticTable[slots[slot]].name != name) {
+            slot = (slot + 1) & (slots.size() - 1);
+        }
+        if (slots[slot] == 0) slots[slot] = static_cast<std::uint8_t>(index);
+    }
+    return slots;
+}();
+
+bool same_lower_name(std::string_view candidate, std::string_view ascii_lower_name) noexcept {
+    if (candidate.size() != ascii_lower_name.size()) return false;
+    for (std::size_t i = 0; i < candidate.size(); ++i) {
+        if (lower(static_cast<unsigned char>(candidate[i])) != static_cast<unsigned char>(ascii_lower_name[i])) return false;
+    }
+    return true;
+}
+
+std::uint8_t find_static_name(std::string_view name) noexcept {
+    auto slot = static_name_hash(name) & (StaticNames.size() - 1);
+    while (auto index = StaticNames[slot]) {
+        if (same_lower_name(name, StaticTable[index].name)) return index;
+        slot = (slot + 1) & (StaticNames.size() - 1);
+    }
+    return 0;
+}
+
+void emit_int(std::vector<std::uint8_t>& out, unsigned prefix, unsigned flags, std::size_t n) {
+    const auto max = (1u << prefix) - 1;
+    if (n < max) {
+        out.push_back(static_cast<std::uint8_t>(flags | n));
+        return;
+    }
+    out.push_back(static_cast<std::uint8_t>(flags | max));
+    n -= max;
+    while (n >= 128) {
+        out.push_back(static_cast<std::uint8_t>(0x80u | (n & 127u)));
+        n >>= 7;
+    }
+    out.push_back(static_cast<std::uint8_t>(n));
+}
+
+void emit_value(std::vector<std::uint8_t>& out, std::string_view value) {
+    emit_int(out, 7, 0, value.size());
+    if (!value.empty()) {
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(value.data());
+        out.insert(out.end(), bytes, bytes + value.size());
+    }
+}
+
+} // namespace
+
+bool ResponseEncoder::begin(int status) {
+    out_.clear();
+    started_ = status >= 100 && status <= 599 && status != 101;
+    if (!started_) return false;
+    fields_ = 1;
+    remaining_ = MaxHeaderListBytes - 42; // 32 + ":status" + three digits.
+    switch (status) {
+        case 200: out_.push_back(0x88); return true;
+        case 204: out_.push_back(0x89); return true;
+        case 206: out_.push_back(0x8a); return true;
+        case 304: out_.push_back(0x8b); return true;
+        case 400: out_.push_back(0x8c); return true;
+        case 404: out_.push_back(0x8d); return true;
+        case 500: out_.push_back(0x8e); return true;
+        default: break;
+    }
+    emit_int(out_, 4, 0, 8); // Literal without indexing, static ":status" name.
+    out_.push_back(3);
+    out_.push_back(static_cast<std::uint8_t>('0' + status / 100));
+    out_.push_back(static_cast<std::uint8_t>('0' + status / 10 % 10));
+    out_.push_back(static_cast<std::uint8_t>('0' + status % 10));
+    return true;
+}
+
+bool ResponseEncoder::append(std::string_view name, std::string_view value, bool never_index) {
+    if (!started_ || fields_ >= MaxFields || name.empty() || remaining_ < 32 || name.size() > remaining_ - 32 ||
+        value.size() > remaining_ - 32 - name.size()) return false;
+    for (unsigned char c : name) {
+        if ((lower(c) >= 'a' && lower(c) <= 'z') || (c >= '0' && c <= '9')) continue;
+        if (std::string_view("!#$%&'*+-.^`_|~").find(static_cast<char>(c)) == std::string_view::npos) return false;
+    }
+    for (unsigned char c : value) {
+        if ((c < 0x20u && c != '\t') || c == 0x7fu) return false;
+    }
+    if (!value.empty() && (value.front() == ' ' || value.front() == '\t' ||
+                          value.back() == ' ' || value.back() == '\t')) return false;
+    const auto index = find_static_name(name);
+    if (index == 57 || same_lower_name(name, "connection") ||
+        same_lower_name(name, "keep-alive") || same_lower_name(name, "proxy-connection") ||
+        same_lower_name(name, "upgrade") || same_lower_name(name, "te")) return false;
+    if (index == 23 || index == 32 || index == 49 || index == 55) never_index = true;
+
+    // With our list budget the total encoded bytes always fit: the 32-byte
+    // per-field charge exceeds the length-prefix and index overhead.
+    emit_int(out_, 4, never_index ? 0x10 : 0, index);
+    if (index == 0) {
+        emit_int(out_, 7, 0, name.size());
+        for (unsigned char c : name) out_.push_back(lower(c));
+    }
+    emit_value(out_, value);
+    remaining_ -= 32 + name.size() + value.size();
+    ++fields_;
+    return true;
+}
+
 } // namespace fsus::http2::hpack

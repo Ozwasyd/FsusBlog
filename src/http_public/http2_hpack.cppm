@@ -33,4 +33,19 @@ private:
     void insert(const Header& header);
 };
 
+// Stateless response encoder: static indices and literals without indexing.
+// The caller supplies the reusable output buffer and performs HTTP semantics.
+class ResponseEncoder {
+public:
+    explicit ResponseEncoder(std::vector<std::uint8_t>& output) noexcept : out_(output) {}
+    [[nodiscard]] bool begin(int status);
+    [[nodiscard]] bool append(std::string_view name, std::string_view value, bool never_index = false);
+
+private:
+    std::vector<std::uint8_t>& out_;
+    std::size_t remaining_ = 0;
+    std::size_t fields_ = 0;
+    bool started_ = false;
+};
+
 } // namespace fsus::http2::hpack
