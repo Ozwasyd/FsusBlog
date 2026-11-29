@@ -1,3 +1,9 @@
+module;
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 module fsus.http2.hpack;
 
 import std;
@@ -394,6 +400,35 @@ std::uint8_t find_static_name(std::string_view name) noexcept {
     return 0;
 }
 
+bool valid_response_value(std::string_view value) noexcept {
+    if (value.empty()) return true;
+    const auto ows = [](char c) { return c == ' ' || c == '\t'; };
+    if (ows(value.front()) || ows(value.back())) return false;
+
+    while (value.size() >= 16) {
+#if defined(__aarch64__) && defined(__clang__)
+        using Bytes = std::uint8_t __attribute__((ext_vector_type(16)));
+        Bytes bytes;
+        std::memcpy(&bytes, value.data(), sizeof bytes);
+        if (__builtin_reduce_or(((bytes < 0x20) & (bytes != '\t')) | (bytes == 0x7f)) != 0) return false;
+#elif defined(__x86_64__) || defined(_M_X64)
+        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(value.data()));
+        const auto threshold = _mm_set1_epi8(0x1f);
+        const auto control = _mm_cmpeq_epi8(_mm_max_epu8(bytes, threshold), threshold);
+        const auto tab = _mm_cmpeq_epi8(bytes, _mm_set1_epi8('\t'));
+        const auto del = _mm_cmpeq_epi8(bytes, _mm_set1_epi8(0x7f));
+        if (_mm_movemask_epi8(_mm_or_si128(_mm_andnot_si128(tab, control), del))) return false;
+#else
+        break;
+#endif
+        value.remove_prefix(16);
+    }
+    for (unsigned char c : value) {
+        if ((c < 0x20u && c != '\t') || c == 0x7fu) return false;
+    }
+    return true;
+}
+
 void emit_int(std::vector<std::uint8_t>& out, unsigned prefix, unsigned flags, std::size_t n) {
     const auto max = (1u << prefix) - 1;
     if (n < max) {
@@ -456,11 +491,7 @@ bool ResponseEncoder::append(std::string_view name, std::string_view value, bool
             if (std::string_view("!#$%&'*+-.^`_|~").find(static_cast<char>(c)) == std::string_view::npos) return false;
         }
     }
-    for (unsigned char c : value) {
-        if ((c < 0x20u && c != '\t') || c == 0x7fu) return false;
-    }
-    if (!value.empty() && (value.front() == ' ' || value.front() == '\t' ||
-                          value.back() == ' ' || value.back() == '\t')) return false;
+    if (!valid_response_value(value)) return false;
     if (index == 57 || same_lower_name(name, "connection") ||
         same_lower_name(name, "keep-alive") || same_lower_name(name, "proxy-connection") ||
         same_lower_name(name, "upgrade") || same_lower_name(name, "te")) return false;

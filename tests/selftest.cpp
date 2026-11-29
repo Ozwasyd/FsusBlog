@@ -686,6 +686,18 @@ void test_http2_request_and_response_fields() {
           decoded.size() == 1 && decoded[0].value == "418" &&
           !encoder.begin(101) && block.empty(), "HTTP/2 status literals and no protocol upgrade");
 
+    std::string long_value(65, 'v');
+    long_value[15] = '\t';
+    long_value[32] = static_cast<char>(0xc2);
+    long_value[33] = static_cast<char>(0xa0);
+    check(encoder.begin(200) && encoder.append("x-value", long_value) &&
+          decoder.decode(block, decoded) == DecodeStatus::Ok && decoded[1].value == long_value,
+          "HPACK validates complete SIMD blocks and preserves tabs and high bytes");
+    long_value[48] = '\x7f';
+    const auto accepted_size = block.size();
+    check(!encoder.append("x-value", long_value) && block.size() == accepted_size,
+          "HPACK rejects DEL in a complete validation block");
+
     http::Request req;
     std::optional<std::size_t> length;
     auto ordinary = [] {

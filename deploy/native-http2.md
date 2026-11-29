@@ -270,3 +270,12 @@ fixtures, a static-name-heavy response took 233→148 ns on arm64 and
 A before/after comparison checked emitted bytes and acceptance for every
 static name and all single-byte substitutions in it. This is encoder
 CPU time, not request latency.
+
+HPACK response value validation checks 16 bytes at a time with NEON or
+SSE2, then checks the scalar tail. It still rejects the same C0 controls
+and DEL, allows interior tabs and high bytes, and rejects edge whitespace.
+Differential fixtures compared acceptance and encoded bytes for every
+byte value at every offset in strings up to 80 bytes. A five-field block
+with a 1 KiB value encoded in 1,249→481 ns on arm64 and 5,877→1,804 ns
+on x64; the short-field fixture did not regress. This is encoder CPU
+time, not network latency.
