@@ -188,7 +188,7 @@ function changeSecuritySession<T>(epoch: number, change: (signal: AbortSignal) =
 
 <template>
   <main class="account-security">
-    <FsusPageHeader :title="t('nav.security')" :subtitle="t('account.securitySummary')" />
+    <FsusPageHeader class="account-page-header" :title="t('nav.security')" :subtitle="t('account.securitySummary')" />
 
     <div v-if="!currentSession" class="security-empty-surface">
       <FsusEmptyState variant="compact" :title="t('account.message113')">
@@ -291,9 +291,10 @@ function changeSecuritySession<T>(epoch: number, change: (signal: AbortSignal) =
 <style scoped lang="scss">
 @use '../security-panels' as panels;
 @use '../shared-fields' as fields;
-.account-security { display: grid; align-content: start; gap: var(--fsus-space-4); min-inline-size: 0; }
+.account-security { display: grid; align-content: start; gap: var(--fsus-space-5); min-inline-size: 0; }
+.account-page-header { margin-block-end: 0; }
 .account-security-sections { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
-.security-empty-surface { border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); padding: var(--fsus-space-5); }
+.security-empty-surface { max-inline-size: 38rem; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); padding: var(--fsus-space-5); }
 .security-signed-out, .security-hint, .security-muted { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.6; color: var(--fsus-color-text-muted); }
 .security-login-link { color: var(--fsus-scholarly-blue); font-weight: 500; text-decoration: none; }
 .security-login-link:hover { text-decoration: underline; text-underline-offset: 4px; }

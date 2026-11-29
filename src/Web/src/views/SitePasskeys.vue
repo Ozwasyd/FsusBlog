@@ -277,7 +277,7 @@ async function run(change?: Change | 'enroll') {
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
-.passkey-flush-banner { padding: var(--fsus-space-3) 14px 0; }
+.passkey-flush-banner { padding: 0; }
 .passkey-notice { margin: 0; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--fsus-component-link-success-color) 26%, var(--fsus-color-border-lighter)); border-radius: var(--fsus-radius-control, 6px); background: color-mix(in srgb, var(--fsus-component-link-success-color) 7%, var(--fsus-color-surface-base)); font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-component-link-success-color); }
 .passkey-inline-form { display: grid; gap: var(--fsus-space-3); margin-block-start: var(--fsus-space-3); padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control, 8px); background: var(--fsus-color-surface-page); max-inline-size: 28rem; }
 .passkey-field { @include fields.account-field; }

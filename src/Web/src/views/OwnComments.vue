@@ -3,8 +3,8 @@ import { t } from '../siteLocale'
 import { computed, onBeforeUnmount, ref, shallowRef, watch, type InputHTMLAttributes } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
-  FsusAlert, FsusButton, FsusCollectionToolbar, FsusDialog, FsusEmptyState, FsusInlineActions, FsusInput,
-  FsusOption, FsusResourceList, FsusResourceListItem, FsusSelect, FsusSkeleton, FsusTag,
+  FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions, FsusInput,
+  FsusPageHeader, FsusResourceList, FsusResourceListItem, FsusSelect, FsusSkeleton, FsusTag,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import {
@@ -58,7 +58,7 @@ const editReady = computed(() => Boolean(editDetail.value && !editPending.value 
 
 const statuses = computed(() => [t('account.message155'), t('account.message156'), t('account.message157'), t('account.message158')] as const)
 const appeals = computed(() => ['', t('account.message159'), t('account.message160'), t('account.message161'), t('account.message162'), t('account.message163')] as const)
-const statusFilterOptions = computed<ReadonlyArray<{ value: AuthorCommentStatusFilter; label: string }>>(() => [
+const statusFilterOptions = computed<Array<{ value: AuthorCommentStatusFilter; label: string }>>(() => [
   { value: 'all', label: t('account.commentsFilterAll') },
   { value: 'pending', label: t('account.message155') },
   { value: 'approved', label: t('account.message156') },
@@ -364,51 +364,50 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="own-comments-page" aria-labelledby="own-comments-title">
-    <header class="own-comments-header">
-      <div>
-        <h1 id="own-comments-title">{{ t('page.own-comments') }}</h1>
-        <p v-if="currentSession">{{ t('account.commentsSummary') }}</p>
-      </div>
-      <FsusButton v-if="currentSession" native-type="button" variant="ghost" :loading="refreshLoading" :disabled="locked" @click="load(false, 'refresh')">{{ t('account.message141') }}</FsusButton>
-    </header>
-
-    <div v-if="currentSession" role="toolbar" :aria-label="t('account.commentsToolbarLabel')">
-      <FsusCollectionToolbar class="own-comments-toolbar">
-        <form class="own-comments-search-form" @submit.prevent="submitSearch">
-          <div class="own-comments-query">
-            <label for="own-comments-search" class="visually-hidden">{{ t('account.commentsSearchLabel') }}</label>
-            <FsusInput v-bind="searchInputAttrs" :model-value="keywordInput" :placeholder="t('account.commentsSearchPlaceholder')"
-              :disabled="locked" :maxlength="authorCommentSearchLimit" clearable
-              @update:model-value="value => { keywordInput = String(value) }" @clear="clearSearch" />
-          </div>
-          <FsusButton native-type="submit" :loading="searchLoading" :disabled="locked">{{ t('page.search') }}</FsusButton>
-        </form>
-        <FsusSelect v-model="statusFilter" class="own-comments-status-filter" v-bind="{ 'aria-label': t('account.commentsStatusFilter') }"
-          :disabled="locked" @change="onStatusFilterChange">
-          <FsusOption v-for="option in statusFilterOptions" :key="option.value" :label="option.label" :value="option.value" />
-        </FsusSelect>
-      <template v-if="hasActiveFilter" #end>
-        <FsusButton native-type="button" variant="ghost" :disabled="locked" @click="resetFilters">{{ t('admin.readers.resetFilters') }}</FsusButton>
+    <FsusPageHeader class="own-comments-page-header" :subtitle="currentSession ? t('account.commentsSummary') : undefined">
+      <template #title><span id="own-comments-title">{{ t('page.own-comments') }}</span></template>
+      <template v-if="currentSession" #actions>
+        <FsusButton native-type="button" variant="ghost" :loading="refreshLoading" :disabled="locked" @click="load(false, 'refresh')">{{ t('account.message141') }}</FsusButton>
       </template>
-      </FsusCollectionToolbar>
+    </FsusPageHeader>
+
+    <div v-if="currentSession" class="own-comments-toolbar" role="toolbar" :aria-label="t('account.commentsToolbarLabel')">
+      <form class="own-comments-search-form" @submit.prevent="submitSearch">
+        <div class="own-comments-query">
+          <label for="own-comments-search" class="visually-hidden">{{ t('account.commentsSearchLabel') }}</label>
+          <FsusInput v-bind="searchInputAttrs" :model-value="keywordInput" :placeholder="t('account.commentsSearchPlaceholder')"
+            :disabled="locked" :maxlength="authorCommentSearchLimit" clearable
+            @update:model-value="value => { keywordInput = String(value) }" @clear="clearSearch" />
+        </div>
+        <FsusButton native-type="submit" :loading="searchLoading" :disabled="locked">{{ t('page.search') }}</FsusButton>
+      </form>
+      <div class="own-comments-status-wrap">
+        <FsusSelect v-model="statusFilter" :options="statusFilterOptions" v-bind="{ 'aria-label': t('account.commentsStatusFilter') }"
+          :disabled="locked" @change="onStatusFilterChange" />
+      </div>
+      <FsusButton v-if="hasActiveFilter" class="own-comments-reset" native-type="button" variant="ghost" :disabled="locked" @click="resetFilters">{{ t('admin.readers.resetFilters') }}</FsusButton>
     </div>
 
     <FsusAlert v-if="failure" :title="failure" tone="danger" :closable="false" show-icon />
     <FsusAlert v-if="notice" :title="notice" tone="success" closable show-icon @close="notice = ''" />
 
-    <FsusEmptyState v-if="!currentSession" :title="t('account.message113')">
-      <template #actions><RouterLink class="own-comments-login-link" to="/login">{{ t('account.message140') }}</RouterLink></template>
-    </FsusEmptyState>
+    <div v-if="!currentSession" class="own-comments-empty-surface is-signed-out">
+      <FsusEmptyState variant="compact" :title="t('account.message113')">
+        <template #actions><RouterLink class="own-comments-login-link" to="/login">{{ t('account.message140') }}</RouterLink></template>
+      </FsusEmptyState>
+    </div>
 
     <FsusSkeleton v-else-if="busy && rows === null" :rows="4" animated />
 
-    <FsusEmptyState v-else-if="rows?.length === 0" :key="hasActiveFilter ? 'empty-filtered' : 'empty-all'" variant="inline"
-      :title="hasActiveFilter ? t('account.commentsEmptyFiltered') : t('account.message142')"
-      :description="hasActiveFilter ? t('account.commentsEmptyFilteredHint') : t('account.commentsEmptyDescription')">
-      <template v-if="hasActiveFilter" #actions>
-        <FsusButton native-type="button" variant="ghost" @click="resetFilters">{{ t('admin.readers.resetFilters') }}</FsusButton>
-      </template>
-    </FsusEmptyState>
+    <div v-else-if="rows?.length === 0" class="own-comments-empty-surface">
+      <FsusEmptyState :key="hasActiveFilter ? 'empty-filtered' : 'empty-all'" variant="compact"
+        :title="hasActiveFilter ? t('account.commentsEmptyFiltered') : t('account.message142')"
+        :description="hasActiveFilter ? t('account.commentsEmptyFilteredHint') : t('account.commentsEmptyDescription')">
+        <template v-if="hasActiveFilter" #actions>
+          <FsusButton native-type="button" variant="ghost" @click="resetFilters">{{ t('admin.readers.resetFilters') }}</FsusButton>
+        </template>
+      </FsusEmptyState>
+    </div>
 
     <template v-else-if="rows">
       <FsusResourceList class="own-comments-surface">
@@ -502,17 +501,23 @@ onBeforeUnmount(() => {
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
-.own-comments-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); }
-.own-comments-header h1 { margin: 0; }
-.own-comments-header p { margin: var(--fsus-space-2) 0 0; color: var(--fsus-color-text-muted); }
-.own-comments-query { flex: 1; min-inline-size: 0; }
+.own-comments-page { display: grid; align-content: start; gap: var(--fsus-space-5); min-inline-size: 0; }
+.own-comments-page-header { margin-block-end: 0; }
+.own-comments-toolbar { display: flex; flex-wrap: wrap; align-items: safe center; gap: var(--fsus-space-2); inline-size: 100%; min-inline-size: 0; }
+.own-comments-search-form { display: flex; flex: 1 1 20rem; max-inline-size: 32rem; gap: var(--fsus-space-2); align-items: safe center; min-inline-size: 0; }
+.own-comments-query { flex: 1 1 auto; min-inline-size: 0; }
+.own-comments-status-wrap { flex: 0 0 10.5rem; min-inline-size: 0; }
+.own-comments-reset { margin-inline-start: auto; }
+@media (max-width: 639px) {
+  .own-comments-search-form { flex: 1 1 100%; max-inline-size: none; }
+  .own-comments-status-wrap { flex: 1 1 100%; }
+  .own-comments-reset { margin-inline-start: 0; }
+}
+.own-comments-empty-surface { border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); padding: var(--fsus-space-4); }
+.own-comments-empty-surface.is-signed-out { max-inline-size: 38rem; }
 .own-comment-heading { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); align-items: center; margin-block-end: var(--fsus-space-2); }
-.own-comments-page { display: grid; align-content: start; gap: var(--fsus-space-4); min-inline-size: 0; }
-.own-comments-search-form { display: flex; flex-wrap: nowrap; gap: var(--fsus-space-2); align-items: safe center; min-inline-size: 0; inline-size: 100%; }
-.own-comments-status-filter { inline-size: 10rem; }
-@media (max-width: 639px) { .own-comments-status-filter { inline-size: 100%; } }
 .own-comments-login-link { display: inline-flex; align-items: center; min-block-size: 44px; color: var(--fsus-scholarly-blue); font-weight: 500; }
-.own-comments-surface { border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); overflow: hidden; }
+.own-comments-surface { overflow: clip; }
 .own-comments-row { min-inline-size: 0; }
 .own-comment-article { color: var(--fsus-scholarly-blue); text-decoration: none; font-weight: 700; }
 .own-comment-article:hover { text-decoration: underline; text-underline-offset: 4px; }

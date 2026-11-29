@@ -34,7 +34,7 @@ const showBody = computed(() => props.hasBody && Boolean(slots.default))
 .security-card-description { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); line-height: 1.6; max-inline-size: 52rem; overflow-wrap: anywhere; }
 .security-card-actions { display: inline-flex; flex-wrap: wrap; align-items: safe center; justify-content: flex-end; gap: var(--fsus-space-2); min-inline-size: 0; }
 .security-card-body { display: grid; gap: var(--fsus-space-3); padding: var(--fsus-space-4); border-block-start: 1px solid var(--fsus-color-border-lighter); min-inline-size: 0; }
-.security-card-body.is-flush { padding-block: 0; padding-inline: 2px; gap: 0; }
+.security-card-body.is-flush { padding: var(--fsus-space-3) var(--fsus-space-4); background: var(--fsus-color-surface-raised); gap: var(--fsus-space-3); }
 @media (max-width: 639px) {
   .security-card-head { grid-template-columns: minmax(0, 1fr); gap: var(--fsus-space-3); }
   .security-card-actions { justify-content: flex-start; }

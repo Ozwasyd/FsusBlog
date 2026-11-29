@@ -4,7 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch,
 import { RouterLink } from 'vue-router'
 import {
   FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions, FsusInput,
-  FsusOption, FsusSelect, FsusSkeleton, FsusTag,
+  FsusPageHeader, FsusSelect, FsusSkeleton, FsusTag,
 } from '@ozwasyd/fsusui'
 import { api, ApiError, ProtocolError, type InboxFilter, type InboxListItem, type InboxThread } from '../../../Contracts/client'
 import { createInboxConversation, inboxComposeEnabled, replyInboxConversation } from '../../../Contracts/inbox-write'
@@ -16,7 +16,7 @@ import { credentialEpoch, currentSession, identityEpoch, recheckCredential, refr
 
 const ticketSubjectInputAttrs = { id: 'ticket-subject' } satisfies InputHTMLAttributes
 
-const filters = computed<ReadonlyArray<{ value: InboxFilter; label: string }>>(() => [
+const filters = computed<Array<{ value: InboxFilter; label: string }>>(() => [
   { value: 'all', label: t('account.message129') },
   { value: 'unread', label: t('account.message130') },
   { value: 'system', label: t('admin.inbox.m32') },
@@ -432,16 +432,14 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="inbox-page">
-    <header class="inbox-header">
-      <div>
-        <h1>{{ t('account.message110') }}</h1>
-        <p v-if="currentSession">{{ t('account.inboxSummary') }}</p>
-      </div>
-      <FsusInlineActions v-if="currentSession" class="inbox-header-actions">
+    <FsusPageHeader class="inbox-page-header" :title="t('account.message110')" :subtitle="currentSession ? t('account.inboxSummary') : undefined">
+      <template v-if="currentSession" #actions>
+        <FsusInlineActions class="inbox-header-actions">
           <FsusButton native-type="button" variant="ghost" :loading="refreshLoading" :disabled="sending" @click="reloadInbox(cursor, 'refresh')">{{ t('account.inboxRefresh') }}</FsusButton>
           <FsusButton v-if="writable" native-type="button" variant="primary" :disabled="sending" @click="openCompose">{{ t('account.message115') }}</FsusButton>
-      </FsusInlineActions>
-    </header>
+        </FsusInlineActions>
+      </template>
+    </FsusPageHeader>
 
     <FsusAlert v-if="notice" :title="notice" tone="success" closable show-icon @close="notice = ''" />
 
@@ -453,11 +451,13 @@ onBeforeUnmount(() => {
 
     <FsusSkeleton v-if="checking && !currentSession" :rows="5" animated />
 
-    <FsusEmptyState v-else-if="!currentSession" :title="t('account.message113')">
-      <template #actions>
-        <RouterLink class="inbox-login-link" to="/login">{{ t('page.login') }}</RouterLink>
-      </template>
-    </FsusEmptyState>
+    <div v-else-if="!currentSession" class="inbox-empty-surface">
+      <FsusEmptyState variant="compact" :title="t('account.message113')">
+        <template #actions>
+          <RouterLink class="inbox-login-link" to="/login">{{ t('page.login') }}</RouterLink>
+        </template>
+      </FsusEmptyState>
+    </div>
 
     <InboxSplitWorkspace v-else ref="workspace"
       :has-selection="hasSelection" :has-thread="Boolean(thread)" :list-label="t('account.message114')" :detail-label="t('account.message123')"
@@ -478,9 +478,9 @@ onBeforeUnmount(() => {
       <template #list-toolbar>
         <header class="inbox-list-toolbar-row">
           <h2 id="inbox-list" ref="listHeading" class="inbox-list-heading" tabindex="-1">{{ t('account.message114') }}</h2>
-          <FsusSelect v-model="filter" v-bind="{ 'aria-label': t('account.message116') }" class="inbox-filter">
-            <FsusOption v-for="item in filters" :key="item.value" :label="item.label" :value="item.value" />
-          </FsusSelect>
+          <div class="inbox-filter-wrap">
+            <FsusSelect v-model="filter" :options="filters" v-bind="{ 'aria-label': t('account.message116') }" />
+          </div>
         </header>
       </template>
 
@@ -491,20 +491,20 @@ onBeforeUnmount(() => {
 
       <template #list-items>
         <div v-for="row in rows" :key="String(row.id)" role="listitem" class="inbox-conversation-row">
-          <FsusButton class="inbox-conversation-action" variant="ghost" block :disabled="sending"
-            v-bind="{ 'aria-current': row.id === selected ? 'true' : undefined }" @click="selectConversation(row.id, $event)">
+          <button type="button" class="inbox-conversation-action" :disabled="sending"
+            :aria-current="row.id === selected ? 'true' : undefined" @click="selectConversation(row.id, $event)">
             <span class="inbox-conversation-content">
               <span class="inbox-conversation-title">{{ row.subject }}</span>
               <span class="inbox-conversation-meta">{{ rowMeta(row) }}</span>
               <span v-if="row.preview" class="inbox-conversation-preview">{{ row.preview }}</span>
               <span class="inbox-conversation-badges">
-            <FsusTag v-if="row.unreadCount" size="sm">{{ t('account.unreadCount', { count: row.unreadCount }) }}</FsusTag>
-            <FsusTag v-else size="sm" :tone="row.isSystem ? 'info' : inboxStatusTagType(row.status)">
-              {{ row.isSystem ? t('admin.inbox.m32') : statuses[row.status] }}
-            </FsusTag>
+                <FsusTag v-if="row.unreadCount" size="sm">{{ t('account.unreadCount', { count: row.unreadCount }) }}</FsusTag>
+                <FsusTag v-else size="sm" :tone="row.isSystem ? 'info' : inboxStatusTagType(row.status)">
+                  {{ row.isSystem ? t('admin.inbox.m32') : statuses[row.status] }}
+                </FsusTag>
               </span>
             </span>
-          </FsusButton>
+          </button>
         </div>
       </template>
 
@@ -549,23 +549,28 @@ onBeforeUnmount(() => {
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
-.inbox-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); }
-.inbox-header h1 { margin: 0; }
-.inbox-header p { margin: var(--fsus-space-2) 0 0; color: var(--fsus-color-text-muted); }
-.inbox-conversation-action { justify-content: flex-start; block-size: auto; text-align: start; white-space: normal; border-radius: 0; }
-.inbox-conversation-action[aria-current] { background: var(--fsus-state-selected-bg); }
-.inbox-conversation-content { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
-.inbox-conversation-title { font-weight: 700; overflow-wrap: anywhere; }
-.inbox-conversation-meta, .inbox-conversation-preview { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); overflow-wrap: anywhere; }
-.inbox-conversation-badges { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); }
-.inbox-page { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
+.inbox-page { display: grid; align-content: start; gap: var(--fsus-space-5); min-inline-size: 0; }
+.inbox-page-header { margin-block-end: 0; }
 .inbox-header-actions { align-items: safe center; }
+.inbox-empty-surface { max-inline-size: 38rem; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); padding: var(--fsus-space-5); }
+.inbox-conversation-row + .inbox-conversation-row { border-block-start: 1px solid var(--fsus-border-light); }
+.inbox-conversation-action { display: block; inline-size: 100%; padding: var(--fsus-space-3) var(--fsus-space-4); border: 0; background: transparent; color: var(--fsus-ink); font: inherit; font-size: var(--fsus-typography-body-md-size); line-height: 1.45; text-align: start; cursor: pointer; transition: background-color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+.inbox-conversation-action:hover:not(:disabled) { background: var(--fsus-state-hover-bg); }
+.inbox-conversation-action[aria-current] { box-shadow: inset 3px 0 0 var(--fsus-scholarly-blue); background: var(--fsus-state-selected-bg); }
+.inbox-conversation-action:focus-visible { outline: 2px solid var(--fsus-scholarly-blue); outline-offset: -2px; }
+.inbox-conversation-action:disabled { opacity: .6; cursor: not-allowed; }
+.inbox-conversation-content { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
+.inbox-conversation-title { font-weight: 600; color: var(--fsus-ink); overflow-wrap: break-word; }
+.inbox-conversation-meta, .inbox-conversation-preview { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); line-height: 1.45; overflow-wrap: break-word; }
+.inbox-conversation-preview { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-clamp: 2; overflow: clip; }
+.inbox-conversation-badges { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); margin-block-start: 2px; }
 .inbox-login-link { display: inline-flex; align-items: center; min-block-size: 44px; color: var(--fsus-scholarly-blue); font-weight: 500; }
 .inbox-list-toolbar-row { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); align-items: safe center; justify-content: space-between; }
-.inbox-list-heading { margin: 0; font-size: var(--fsus-typography-body-md-size); font-weight: 700; line-height: 1.4; color: var(--fsus-color-text-primary); }
-.inbox-filter { inline-size: min(9.5rem, 100%); }
+.inbox-list-heading { margin: 0; font-size: var(--fsus-typography-body-md-size); font-weight: 600; line-height: 1.4; color: var(--fsus-color-text-primary); }
+.inbox-filter-wrap { flex: 0 1 9.5rem; min-inline-size: 8.5rem; }
 .inbox-context-time { margin-inline-start: auto; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; }
 .inbox-dialog-form { display: grid; gap: var(--fsus-space-4); }
 .inbox-dialog-field { @include fields.account-field; }
 .inbox-dialog-field label { @include fields.account-label; }
+@media (prefers-reduced-motion: reduce) { .inbox-conversation-action { transition-duration: 1ms; } }
 </style>

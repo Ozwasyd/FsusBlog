@@ -33,7 +33,7 @@ watch(() => route.fullPath, () => { open.value = false })
       <nav v-if="links.length" class="account-workspace-nav" :aria-label="label">
         <RouterLink v-for="link in links" :key="link.to" :to="link.to">{{ link.label }}</RouterLink>
       </nav>
-      <div class="account-workspace-content" tabindex="-1"><slot /></div>
+      <div class="account-workspace-content" v-bind="({ 'data-fsus-density': surface === 'task' ? 'compact' : undefined }) as HTMLAttributes" tabindex="-1"><slot /></div>
     </div>
     <FsusDrawer v-model:open="open" :title="label" placement="right" size="clamp(min(18.5rem, calc(100vw - 24px)), 80vw, 20rem)">
       <div class="account-workspace-drawer">
@@ -55,7 +55,7 @@ watch(() => route.fullPath, () => { open.value = false })
 .workspace-brand { display: block; overflow: hidden; text-overflow: ellipsis; }
 .account-workspace-header-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }
 .account-workspace-menu { display: none; min-block-size: 44px; }
-.account-workspace-frame { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: clamp(1.25rem, 4vw, 3.25rem); width: min(76rem, 100%); margin-inline: auto; padding-inline: var(--fsusblog-page-gutter); }
+.account-workspace-frame { display: grid; grid-template-columns: 10.5rem minmax(0, 1fr); gap: clamp(1.25rem, 3vw, 2.5rem); inline-size: min(75rem, 100%); margin-inline: auto; padding-inline: var(--fsus-space-5); }
 .account-workspace-frame.is-single-column { grid-template-columns: minmax(0, 1fr); }
 .account-workspace-nav, .account-workspace-drawer-nav { display: grid; align-content: start; gap: .25rem; }
 .account-workspace-drawer { display: grid; align-content: start; gap: 1rem; }
@@ -65,17 +65,20 @@ watch(() => route.fullPath, () => { open.value = false })
 .account-workspace-drawer-actions :slotted(*) { inline-size: 100%; margin: 0; }
 .account-workspace-nav { padding-block: clamp(2.75rem, 8vw, 5rem); }
 .account-workspace.is-task-surface .account-workspace-nav { padding-block: var(--fsus-space-6); }
-.account-workspace-content { min-width: 0; }
+.account-workspace-content { min-inline-size: 0; }
 .account-workspace.is-task-surface .account-workspace-content { padding-block: var(--fsus-space-6) var(--fsus-space-8); }
-.account-workspace-nav a, .account-workspace-drawer-nav a { position: relative; display: flex; align-items: center; min-block-size: 44px; padding-inline: .75rem; border-radius: var(--fsus-radius-control); color: var(--fsus-color-text-muted); text-decoration: none; transition: color var(--fsus-motion-control) var(--fsus-motion-standard), background-color var(--fsus-motion-control) var(--fsus-motion-standard); }
+.account-workspace-nav a, .account-workspace-drawer-nav a { position: relative; display: flex; align-items: center; min-block-size: 40px; padding-inline: .75rem; border-radius: var(--fsus-radius-control); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-body-md-size); line-height: 1.4; text-decoration: none; transition: color var(--fsus-motion-control) var(--fsus-motion-standard), background-color var(--fsus-motion-control) var(--fsus-motion-standard); }
 .account-workspace-nav a:hover, .account-workspace-drawer-nav a:hover, .account-workspace-nav [aria-current="page"], .account-workspace-drawer-nav [aria-current="page"] { color: var(--fsus-color-text-primary); background: var(--fsus-color-fill-light); }
 .account-workspace-nav [aria-current="page"], .account-workspace-drawer-nav [aria-current="page"] { font-weight: 500; }
 .account-workspace-nav [aria-current="page"]::before, .account-workspace-drawer-nav [aria-current="page"]::before { content: ""; position: absolute; inset-block: .5rem; inset-inline-start: 0; inline-size: 2px; border-radius: 999px; background: var(--fsus-scholarly-blue); }
+@media (max-width: 767px), (pointer: coarse) {
+  .account-workspace-nav a, .account-workspace-drawer-nav a { min-block-size: 44px; }
+}
 @media (max-width: 767px) {
   .account-workspace-header-actions { display: none; }
   .account-workspace-menu { display: inline-flex; }
   .account-workspace-frame { display: block; padding-inline: 0; }
   .account-workspace-nav { display: none; }
-  .account-workspace.is-task-surface .account-workspace-content { padding-inline: var(--fsusblog-page-gutter); padding-block: var(--fsus-space-5) var(--fsus-space-6); }
+  .account-workspace.is-task-surface .account-workspace-content { padding-inline: var(--fsus-space-5); padding-block: var(--fsus-space-5) var(--fsus-space-6); }
 }
 </style>
