@@ -15,6 +15,7 @@ import fsus.aeds;
 import fsus.contracts;
 import fsus.pg;
 import fsus.http;
+import fsus.http2.frames;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -486,6 +487,48 @@ void test_public_article_shell_splice() {
           html.ends_with("<aside><!--fsus-public-content--></aside></body></html>") &&
           !html.contains("Not selected"),
           "Article shell preserves escaping, SEO metadata, cached HTML and first-marker semantics");
+}
+
+void test_http2_frame_codec() {
+    using namespace http2;
+    const auto preface = as_bytes(ClientPreface);
+    for (std::size_t n = 0; n < preface.size(); ++n) {
+        check(probe_preface(preface.first(n)) == PrefaceState::Incomplete, "Fragmented HTTP/2 preface");
+    }
+    check(probe_preface(preface) == PrefaceState::Match &&
+          probe_preface(as_bytes("GET / HTTP/1.1\r\n")) == PrefaceState::NotHttp2,
+          "HTTP/2 prior knowledge differs from HTTP/1.1");
+
+    // Captures a legal PING followed by SETTINGS ACK. A caller advances by wire_size,
+    // making frame and stream boundaries independent of socket read boundaries.
+    constexpr std::array<std::uint8_t, 26> wire{
+        0,0,8, 6,0, 0,0,0,0, 1,2,3,4,5,6,7,8,
+        0,0,0, 4,1, 0,0,0,0
+    };
+    FrameView frame;
+    for (std::size_t n = 0; n < 17; ++n) {
+        check(read_frame(std::span(wire).first(n), DefaultMaxFramePayload, frame) == FrameState::Incomplete,
+              "Partial HTTP/2 frame leaves the caller waiting for bytes");
+    }
+    check(read_frame(wire, 7, frame) == FrameState::TooLarge &&
+          read_frame(wire, DefaultMaxFramePayload, frame) == FrameState::Ready &&
+          frame.stream_id == 0 && frame.type == 6 && frame.flags == 0 && frame.payload.data() == wire.data() + 9 &&
+          frame.payload.size() == 8,
+          "HTTP/2 receive limit and zero-copy payload view");
+    const auto rest = std::span(wire).subspan(frame.wire_size());
+    check(read_frame(rest, DefaultMaxFramePayload, frame) == FrameState::Ready &&
+          frame.type == 4 && frame.flags == 1 && frame.payload.empty() && frame.wire_size() == rest.size(),
+          "HTTP/2 frame parsing leaves the next frame at its wire offset");
+
+    std::array<std::uint8_t, FrameHeaderSize> hdr{};
+    constexpr std::array<std::uint8_t, FrameHeaderSize> expected{0,0,0, 1,5, 1,2,3,4};
+    check(write_frame_header(hdr, 0, 1, 5, 0x0102'0304) && hdr == expected,
+          "HTTP/2 header fields are encoded in network order");
+    hdr[5] |= 0x80u;
+    check(read_frame(hdr, DefaultMaxFramePayload, frame) == FrameState::Ready && frame.stream_id == 0x0102'0304,
+          "HTTP/2 receiver ignores reserved stream-ID bit");
+    check(!write_frame_header(hdr, MaxFramePayload + 1, 0, 0, 1) &&
+          !write_frame_header(hdr, 0, 0, 0, MaxStreamId + 1), "HTTP/2 sender enforces wire field widths");
 }
 
 void test_markdown_inline_run_boundaries() {
@@ -2531,6 +2574,7 @@ int main() {
     test_publication_reaper_lifetimes();
     test_public_article_timestamp_rendering();
     test_public_article_shell_splice();
+    test_http2_frame_codec();
     test_markdown_inline_run_boundaries();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();

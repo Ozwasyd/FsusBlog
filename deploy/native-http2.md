@@ -1,0 +1,31 @@
+# Native HTTP/2 transport for FsusBlog V3
+
+The initial frame codec is not a listener. The default server still speaks
+HTTP/1.1 and keeps its existing WebSocket path. No protocol or library is
+enabled by linking the frame codec.
+
+- Frame input is a borrowed span into the receive buffer. The codec reads two
+  unaligned, endian-correct 32-bit words and does not touch the payload; callers
+  cannot retain the view after the buffer moves or is reused. Output writes
+  the nine-byte header into caller-owned storage, suitable for a gather write.
+- The next layers need bounded HPACK and a reactor-owned connection/stream
+  state machine. Reuse the current request validation, router, execution
+  lanes, and response owners; do not serialize requests to HTTP/1.1 internally.
+- Keep separate per-stream flow control and fair output scheduling. Worker
+  completions for HTTP/2 must be fenced by both connection identity and
+  stream identity. The existing HTTP/1.1 single-request state is not an
+  HTTP/2 stream model.
+- First interoperability target: cleartext HTTP/2 prior knowledge between
+  a standard client and an explicitly enabled local test listener. Require
+  real routes, concurrent streams, bounded memory under backpressure, and
+  graceful shutdown before considering enabling it. Preserve the HTTP/1.1
+  path and measure both transports before changing defaults.
+- No TLS, QUIC, HTTP/3, or HTTP/2 WebSocket extension comes with the frame
+  codec. Public HTTPS continues to require the current edge configuration.
+
+In the isolated native frame-header benchmark (4,096 mixed-length frames,
+seven alternating CPU-time samples), the scalar byte-assembly reference and
+the word-load implementation measured 9.00/8.77 ns per frame on the MacBook
+ARM64, and 16.59/12.34 ns on the Xeon x64 VPS. This includes advancing the
+receive span, not touching frame payload bytes, handling HPACK, dispatching
+requests, or writing network responses. It is not a QPS claim.
