@@ -102,6 +102,22 @@ void deliver_approved_reply_notice(
     runtime.inbox_hub.notify_reader(recipient, wire::Aeds::empty_success_frame_view());
 }
 
+static std::string sibling_side_sql(bool has_parent, bool before) {
+    return std::format(R"SQL(
+        SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted,
+               c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''),
+               c.created_at, c.edited_at IS NOT NULL, false,
+               (SELECT COUNT(*)::int FROM public.comment ch
+                 WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted)
+        FROM public.comment c
+        WHERE c.article_id = $1 AND {} AND {} AND c.moderation_status = 1 AND NOT c.deleted
+          AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
+                          WHERE br.article_id = c.article_id AND br.comment_id = c.id)
+        ORDER BY c.id {} LIMIT {}
+    )SQL", has_parent ? "c.parent_id = $5" : "c.parent_id IS NULL",
+           before ? "c.id < $2" : "c.id > $2", before ? "DESC" : "ASC", before ? "$3" : "$4");
+}
+
 void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
     using http::Method;
     using http::RatePolicy;
@@ -130,29 +146,54 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             return make_ctx_resp(contracts::encode_comment_context_frame(std::nullopt, {}, {}, false, false));
         }
 
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(*cid)};
-        auto rows = conn.get().query(
-            "WITH RECURSIVE chain AS ("
-            "  SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted, "
-            "         c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, '') AS scope_label, "
-            "         c.created_at, (c.edited_at IS NOT NULL) AS is_edited, "
-            "         EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) AS blocked, "
-            "         (SELECT COUNT(*)::int FROM public.comment ch WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted) AS child_count "
-            "  FROM public.comment c WHERE c.article_id = $1 AND c.id = $2 "
-            "  UNION ALL "
-            "  SELECT p.id, p.parent_id, p.root_id, p.reply_to_id, p.depth, p.moderation_status, p.deleted, "
-            "         p.body, p.author_mode, p.display_name, p.display_language, COALESCE(p.scope_label, ''), "
-            "         p.created_at, (p.edited_at IS NOT NULL), "
-            "         EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = p.article_id AND br.comment_id = p.id), "
-            "         (SELECT COUNT(*)::int FROM public.comment ch WHERE ch.article_id = p.article_id AND ch.parent_id = p.id AND ch.moderation_status = 1 AND NOT ch.deleted) "
-            "  FROM public.comment p JOIN chain ch ON p.article_id = $1 AND p.id = ch.parent_id"
-            ") SELECT * FROM chain ORDER BY depth ASC", p);
-        if (rows.empty()) {
-            return make_ctx_resp(contracts::encode_comment_context_frame(std::nullopt, {}, {}, false, false));
-        }
-        const auto& target_r = rows[rows.row_count() - 1];
-        if (target_r[5].as_i16() != 1 || target_r[6].as_bool() || target_r[14].as_bool()) {
+        struct ContextRows { pg::PgResult chain, siblings; };
+        const std::int32_t half = window / 2;
+        auto rows = [&]() -> ContextRows {
+            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+            std::array<pg::PgParam, 2> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(*cid)};
+            auto chain = conn.get().query(
+                "WITH RECURSIVE chain AS ("
+                "  SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted, "
+                "         c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, '') AS scope_label, "
+                "         c.created_at, (c.edited_at IS NOT NULL) AS is_edited, "
+                "         EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) AS blocked, "
+                "         (SELECT COUNT(*)::int FROM public.comment ch WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted) AS child_count "
+                "  FROM public.comment c WHERE c.article_id = $1 AND c.id = $2 "
+                "  UNION ALL "
+                "  SELECT p.id, p.parent_id, p.root_id, p.reply_to_id, p.depth, p.moderation_status, p.deleted, "
+                "         p.body, p.author_mode, p.display_name, p.display_language, COALESCE(p.scope_label, ''), "
+                "         p.created_at, (p.edited_at IS NOT NULL), "
+                "         EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = p.article_id AND br.comment_id = p.id), "
+                "         (SELECT COUNT(*)::int FROM public.comment ch WHERE ch.article_id = p.article_id AND ch.parent_id = p.id AND ch.moderation_status = 1 AND NOT ch.deleted) "
+                "  FROM public.comment p JOIN chain ch ON p.article_id = $1 AND p.id = ch.parent_id"
+                ") SELECT * FROM chain ORDER BY depth ASC", p);
+            if (chain.empty()) return {};
+            const auto& target = chain[chain.row_count() - 1];
+            if (target[5].as_i16() != 1 || target[6].as_bool() || target[14].as_bool()) return {};
+
+            // Fetch both sides in one statement. Keep the parent predicate indexable for root and reply targets.
+            const bool has_parent = !target[1].is_null;
+            const auto sql = std::format(R"SQL(
+                WITH {} AS ({}),
+                     {} AS ({})
+                SELECT * FROM (
+                    SELECT nodes.*, true AS before_target FROM prev_side nodes
+                    UNION ALL
+                    SELECT nodes.*, false AS before_target FROM next_side nodes
+                ) siblings
+                ORDER BY before_target DESC,
+                         CASE WHEN before_target THEN id END DESC,
+                         CASE WHEN NOT before_target THEN id END ASC
+            )SQL", "prev_side", sibling_side_sql(has_parent, true), "next_side", sibling_side_sql(has_parent, false));
+            const std::array sp{
+                pg::PgParam::i32(art_id), pg::PgParam::i64(*cid),
+                pg::PgParam::i32(half + 1), pg::PgParam::i32(window - half + 1),
+                has_parent ? pg::PgParam::i64(target[1].as_i64()) : pg::PgParam::null(pg::oid::Int8),
+            };
+            auto siblings = conn.get().query(sql, std::span(sp).first(has_parent ? 5 : 4));
+            return {std::move(chain), std::move(siblings)};
+        }(); // Both results own their bytes; return the lease before decoding or encoding.
+        if (rows.chain.empty()) {
             return make_ctx_resp(contracts::encode_comment_context_frame(std::nullopt, {}, {}, false, false));
         }
 
@@ -180,44 +221,19 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         };
 
         std::vector<contracts::CommentNodeWireView> ancestors;
-        for (std::size_t i = 0; i + 1 < rows.row_count(); ++i) ancestors.push_back(make_node(rows[i]));
-        auto target_node = make_node(target_r);
+        for (std::size_t i = 0; i + 1 < rows.chain.row_count(); ++i) ancestors.push_back(make_node(rows.chain[i]));
+        auto target_node = make_node(rows.chain[rows.chain.row_count() - 1]);
 
-        // Fetch surrounding siblings (same parent_id and depth)
+        auto next = std::ranges::find_if(rows.siblings.rows, [](const auto& row) { return !row[16].as_bool(); });
+        const auto prev_count = static_cast<std::size_t>(next - rows.siblings.rows.begin());
+        const auto next_count = rows.siblings.row_count() - prev_count;
+        const auto before_limit = static_cast<std::size_t>(half);
+        const auto after_limit = static_cast<std::size_t>(window - half);
+        const bool has_previous = prev_count > before_limit;
+        const bool has_next = next_count > after_limit;
         std::vector<contracts::CommentNodeWireView> siblings;
-        bool has_previous = false;
-        bool has_next = false;
-        const std::int32_t half = window / 2;
-        auto query_sibs = [&](bool before_target, std::int32_t lim) {
-            std::string cond = target_node.parent_id.has_value()
-                ? "c.parent_id = $3"
-                : "c.parent_id IS NULL";
-            std::string cmp = before_target ? "c.id < $2" : "c.id > $2";
-            std::string ord = before_target ? "ORDER BY c.id DESC" : "ORDER BY c.id ASC";
-            std::string sql = std::format(
-                "SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted, "
-                "       c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''), "
-                "       c.created_at, (c.edited_at IS NOT NULL), false, "
-                "       (SELECT COUNT(*)::int FROM public.comment ch WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted) "
-                "FROM public.comment c "
-                "WHERE c.article_id = $1 AND {} AND {} AND c.moderation_status = 1 AND NOT c.deleted "
-                "  AND NOT EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
-                "{} LIMIT {}",
-                cond, cmp, ord, lim + 1);
-            if (target_node.parent_id.has_value()) {
-                std::array<pg::PgParam, 3> sp = {pg::PgParam::i32(art_id), pg::PgParam::i64(target_node.id), pg::PgParam::i64(*target_node.parent_id)};
-                return conn.get().query(sql, sp);
-            }
-            return conn.get().query(sql, p);
-        };
-        auto prev_rows = query_sibs(true, half);
-        auto next_rows = query_sibs(false, window - half);
-        has_previous = prev_rows.row_count() > static_cast<std::size_t>(half);
-        has_next = next_rows.row_count() > static_cast<std::size_t>(window - half);
-        std::size_t pcnt = std::min<std::size_t>(static_cast<std::size_t>(half), prev_rows.row_count());
-        std::size_t ncnt = std::min<std::size_t>(static_cast<std::size_t>(window - half), next_rows.row_count());
-        for (std::size_t i = pcnt; i > 0; --i) siblings.push_back(make_node(prev_rows[i - 1]));
-        for (std::size_t i = 0; i < ncnt; ++i) siblings.push_back(make_node(next_rows[i]));
+        for (auto i = std::min(before_limit, prev_count); i > 0; --i) siblings.push_back(make_node(rows.siblings[i - 1]));
+        for (std::size_t i = 0; i < std::min(after_limit, next_count); ++i) siblings.push_back(make_node(next[i]));
 
         return make_ctx_resp(contracts::encode_comment_context_frame(target_node, ancestors, siblings, has_previous, has_next));
     }, {RatePolicy::Query});
@@ -230,15 +246,17 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         if (!snap || !snap->article_index_by_id.contains(art_id)) throw BusinessError(Rejection::NotFound, "Article not found.");
         std::int64_t after_id = parse_i64(req.query_bounded("cursor", 19).value_or("")).value_or(0);
 
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 3> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(*root_id), pg::PgParam::i64(after_id)};
-        auto rows = conn.get().query(
-            "SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode, "
-            "       c.display_name, c.display_language, COALESCE(c.scope_label, ''), c.created_at, (c.edited_at IS NOT NULL) "
-            "FROM public.comment c "
-            "WHERE c.article_id = $1 AND c.root_id = $2 AND c.id <> $2 AND c.moderation_status = 1 AND c.id > $3 "
-            "  AND NOT EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
-            "ORDER BY c.id ASC LIMIT 51", p);
+        auto rows = [&] {
+            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+            std::array<pg::PgParam, 3> p = {pg::PgParam::i32(art_id), pg::PgParam::i64(*root_id), pg::PgParam::i64(after_id)};
+            return conn.get().query(
+                "SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode, "
+                "       c.display_name, c.display_language, COALESCE(c.scope_label, ''), c.created_at, (c.edited_at IS NOT NULL) "
+                "FROM public.comment c "
+                "WHERE c.article_id = $1 AND c.root_id = $2 AND c.id <> $2 AND c.moderation_status = 1 AND c.id > $3 "
+                "  AND NOT EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
+                "ORDER BY c.id ASC LIMIT 51", p);
+        }();
         bool has_more = rows.row_count() > 50;
         std::size_t cnt = std::min<std::size_t>(50, rows.row_count());
         std::vector<contracts::CommentNodeWireView> nodes;

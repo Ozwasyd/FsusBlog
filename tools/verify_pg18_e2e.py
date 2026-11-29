@@ -843,6 +843,31 @@ int main(void) {
             assert hidden not in cpay and (visible is None or visible in cpay)
 
 
+        # Public context, child lists and thread pagination use the same live visibility rules.
+        for target, article, expected, included, excluded in (
+            (202, art_id, (202, 101, 1, 2, False, True, False, True),
+             (b"Reply 1", b"Reply 2", b"Reply 3"), (b"Reply 4", b"Blocked reply")),
+            (302, art2_id, (302, 302, 0, 2, False, True, True, True),
+             (b"Cursor root 301.", b"Cursor root 302.", b"Cursor root 303."), (b"Cursor root 300.", b"Cursor root 304.")),
+            (200, art_id, (0, 0, 0, 0, True, False, False, False), (), (b"Blocked reply",)),
+            (102, art_id, (0, 0, 0, 0, True, False, False, False), (), (b"Root comment 2",)),
+        ):
+            st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{article}/context/{target}?window=2")
+            ctype, body = decode_aeds(raw)
+            assert st == 200 and ctype == 210 and struct.unpack_from("<qqii????", body) == expected
+            assert all(item in body for item in included) and all(item not in body for item in excluded)
+        for parent, count in ((101, 4), (201, 0)):
+            st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art_id}/children/{parent}")
+            ctype, body = decode_aeds(raw)
+            assert st == 200 and ctype == 209 and struct.unpack_from("<qqqii", body) == (parent, 101, 0, count, 0)
+            assert b"Blocked reply" not in body
+        st, _, _, _ = http_req(http_port, "GET", f"/api/binary/comment/{art_id}/children/999999")
+        assert st == 404
+        st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art_id}/thread/101?cursor=202")
+        ctype, body = decode_aeds(raw)
+        assert st == 200 and ctype == 8 and struct.unpack_from("<qq?i", body) == (101, 0, False, 2)
+        assert b"Reply 3" in body and b"Reply 4" in body and b"Reply 2" not in body
+
         # 12. Private Media Upload + ArticleMedia Attach/Detach + EnsureUnreferenced 409 + Phase 2 E2E
         png_bytes = make_tiny_png()
         st, _, _, raw = http_req(

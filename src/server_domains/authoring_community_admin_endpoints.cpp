@@ -1812,35 +1812,43 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (!snap || !snap->article_index_by_id.contains(article_id)) {
             throw BusinessError(Rejection::NotFound, "Article not found.");
         }
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        std::array<pg::PgParam, 2> p = {pg::PgParam::i32(article_id), pg::PgParam::i64(*parent_id)};
-        auto prows = conn.get().query("SELECT root_id FROM public.comment WHERE article_id = $1 AND id = $2", p);
-        if (prows.empty()) throw BusinessError(Rejection::NotFound, "Parent comment not found.");
-        std::int64_t root_id = prows[0][0].as_i64();
-
-        auto crows = conn.get().query(
-            "SELECT c.id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode, c.display_name, "
-            "c.display_language, COALESCE(c.scope_label, ''), c.created_at, c.edited_at IS NOT NULL "
-            "FROM public.comment c WHERE c.article_id = $1 AND c.parent_id = $2 AND c.moderation_status = 1 "
-            "  AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
-            "ORDER BY c.id ASC LIMIT 50",
-            p);
+        auto crows = [&] {
+            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+            const std::array p{pg::PgParam::i32(article_id), pg::PgParam::i64(*parent_id)};
+            return conn->query(R"SQL(
+                SELECT p.root_id, c.id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode, c.display_name,
+                       c.display_language, COALESCE(c.scope_label, ''), c.created_at, c.edited_at IS NOT NULL
+                FROM public.comment p
+                LEFT JOIN LATERAL (
+                    SELECT c.* FROM public.comment c
+                    WHERE c.article_id = $1 AND c.parent_id = $2 AND c.moderation_status = 1
+                      AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
+                                      WHERE br.article_id = c.article_id AND br.comment_id = c.id)
+                    ORDER BY c.id ASC LIMIT 50
+                ) c ON true
+                WHERE p.article_id = $1 AND p.id = $2
+                ORDER BY c.id ASC
+            )SQL", p);
+        }();
+        if (crows.empty()) throw BusinessError(Rejection::NotFound, "Parent comment not found.");
+        const auto root_id = crows[0][0].as_i64();
         std::vector<contracts::CommentNodeWireView> children;
         for (const auto& cr : crows.rows) {
+            if (cr[1].is_null) continue; // Existing parent without replies.
             contracts::CommentNodeWireView cn;
-            cn.id = cr[0].as_i64();
+            cn.id = cr[1].as_i64();
             cn.parent_id = *parent_id;
             cn.root_id = root_id;
-            if (!cr[1].is_null) cn.reply_to_id = cr[1].as_i64();
-            cn.depth = cr[2].as_i32();
-            cn.is_deleted = cr[3].as_bool();
-            cn.content = cn.is_deleted ? "" : cr[4].as_str();
-            cn.author.mode = static_cast<std::uint8_t>(cr[5].as_i16());
-            cn.author.display_name = cr[6].as_str();
-            cn.author.display_language = cr[7].as_str();
-            cn.author.scope_label = cr[8].as_str();
-            cn.created_at_ms = cr[9].as_unix_ms();
-            cn.is_edited = cr[10].as_bool();
+            if (!cr[2].is_null) cn.reply_to_id = cr[2].as_i64();
+            cn.depth = cr[3].as_i32();
+            cn.is_deleted = cr[4].as_bool();
+            cn.content = cn.is_deleted ? "" : cr[5].as_str();
+            cn.author.mode = static_cast<std::uint8_t>(cr[6].as_i16());
+            cn.author.display_name = cr[7].as_str();
+            cn.author.display_language = cr[8].as_str();
+            cn.author.scope_label = cr[9].as_str();
+            cn.created_at_ms = cr[10].as_unix_ms();
+            cn.is_edited = cr[11].as_bool();
             children.push_back(std::move(cn));
         }
         auto resp = http::Response::aeds_owned(
