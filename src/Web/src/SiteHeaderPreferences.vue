@@ -19,7 +19,7 @@ function selectTheme(mode: string | number | boolean | undefined) {
   <div v-if="mobile" class="site-mobile-preferences">
     <SiteLocaleSelect />
     <FsusRadioGroup class="public-menu-segment-group"
-      size="sm" v-bind="{ 'aria-label': t('theme.label') }" :model-value="themeMode ?? 'system'" @update:model-value="selectTheme">
+      v-bind="{ 'aria-label': t('theme.label') }" :model-value="themeMode ?? 'system'" @update:model-value="selectTheme">
       <FsusRadioButton v-for="item in themes" :key="item.value" class="public-menu-segment" :value="item.value">
         {{ item.label }}
       </FsusRadioButton>

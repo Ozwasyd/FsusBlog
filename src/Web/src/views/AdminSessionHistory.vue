@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
-import { onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { onMounted, onUnmounted, ref, shallowRef, type HTMLAttributes } from 'vue'
 import { FsusAlert, FsusButton, FsusEmptyState, FsusMetadataItem, FsusMetadataRow, FsusResourceList, FsusResourceListItem, FsusSettingsSection, FsusSkeleton, FsusTag } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import type { AdminSession } from '../../../Contracts/admin-identity'
@@ -54,7 +54,7 @@ async function loadHistory() {
     <FsusAlert v-if="failure" :title="t('admin.sessionHistoryFailed')" tone="danger" :closable="false" show-icon />
     <FsusSkeleton v-else-if="loading && !history" :rows="2" animated />
     <FsusEmptyState v-else-if="history?.length === 0" :title="t('admin.noSessionHistory')" role="status" />
-    <FsusResourceList v-else-if="history" v-bind="{ 'data-fsus-density': 'compact' }">
+    <FsusResourceList v-else-if="history" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <FsusResourceListItem
         v-for="(row, index) in history"
         :key="index"

@@ -17,7 +17,7 @@ function chooseLocale(value: string | number | boolean | undefined) {
   <SiteHeaderDropdown v-if="desktop" class="site-locale-menu"
     :label="t('nav.language')" :selected="siteLocale" :items="options" @select="selectSiteLocale" />
   <FsusRadioGroup v-else class="public-menu-segment-group public-menu-locale-group"
-    size="sm" v-bind="{ 'aria-label': t('nav.language') }" :model-value="siteLocale" @update:model-value="chooseLocale">
+    v-bind="{ 'aria-label': t('nav.language') }" :model-value="siteLocale" @update:model-value="chooseLocale">
     <FsusRadioButton v-for="option in options" :key="option.value" class="public-menu-segment" :value="option.value">
       <span :lang="option.value">{{ option.label }}</span>
     </FsusRadioButton>
