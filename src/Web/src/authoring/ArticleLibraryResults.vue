@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
-import { ElButton, ElInput, ElOption, ElSelect } from '@ozwasyd/element-plus'
+import { FsusButton, FsusInput, FsusSelect, FsusFormItem } from '@ozwasyd/fsusui'
 import { listAuthorArticles, type AuthorArticlePage, type AuthorArticleRow, type AuthorArticleState } from '../../../Contracts/author-articles'
 import { taxonomyList } from '../../../Contracts/taxonomy-client'
 import type { TaxonomyKind, TaxonomyListItem } from '../../../Contracts/taxonomy'
@@ -32,7 +32,7 @@ const currentLoading = ref(false)
 const failed = ref(false)
 const moveFocus = ref(false)
 const retry = ref(0)
-const search = ref<InstanceType<typeof ElInput>>()
+const search = ref<InstanceType<typeof FsusInput>>()
 const results = ref<HTMLElement>()
 const current = computed(() => props.articleId && props.articleId > 0 ? props.articleId : undefined)
 const rows = computed(() => {
@@ -134,23 +134,24 @@ function stateLabel(item: AuthorArticleRow) {
 
 <template>
   <form class="library-filter" @submit.prevent="applyFilters">
-    <ElInput ref="search" v-model="keyword" :label="t('author.articleLibraryResults.search.article.titles')" v-bind="{ maxlength: WireLimits.AuthorArticleKeywordChars }" />
+    <FsusFormItem :label="t('author.articleLibraryResults.search.article.titles')">
+      <FsusInput ref="search" :model-value="keyword" @update:model-value="keyword = String($event)" v-bind="{ maxlength: WireLimits.AuthorArticleKeywordChars }" />
+    </FsusFormItem>
     <label for="article-library-state">{{ t('author.articleLibraryResults.status') }}</label>
     <select id="article-library-state" v-model="scope">
       <option value="">{{ t('author.articleLibraryRail.all.articles') }}</option>
       <option v-for="[value, label] in filters" :key="value" :value="value">{{ label }}</option>
     </select>
     <template v-for="[kind, label] in taxonomyFilters" :key="kind">
-      <ElSelect v-if="taxonomy[kind].length" v-model="selectedTaxonomy[kind]" :ariaLabel="label" filterable>
-        <ElOption :value="0" :label="kind === 'category' ? t('author.articleLibraryResults.all.categories') : t('author.articleLibraryResults.all.tags')" />
-        <ElOption v-for="item in taxonomy[kind]" :key="item.id" :value="item.id" :label="item.name" />
-      </ElSelect>
+      <FsusSelect v-if="taxonomy[kind].length" v-model="selectedTaxonomy[kind]" filterable
+        :options="[{ value: 0, label: kind === 'category' ? t('author.articleLibraryResults.all.categories') : t('author.articleLibraryResults.all.tags') },
+          ...taxonomy[kind].map(item => ({ value: item.id, label: item.name }))]" v-bind="{ 'aria-label': label }" />
     </template>
-    <ElButton native-type="submit">{{ t('author.articleLibraryResults.filter.articles') }}</ElButton>
+    <FsusButton native-type="submit">{{ t('author.articleLibraryResults.filter.articles') }}</FsusButton>
   </form>
   <p v-if="loading || currentLoading" role="status">{{ t('page.loadingArticles') }}</p>
   <p v-if="failed" role="alert">{{ t('author.articleLibraryResults.could.not.load.articles') }}</p>
-  <ElButton v-if="failed" text @click="retry++">{{ t('author.articleLibraryResults.retry.articles') }}</ElButton>
+  <FsusButton variant="ghost" v-if="failed" @click="retry++">{{ t('author.articleLibraryResults.retry.articles') }}</FsusButton>
   <p v-if="!loading && !failed && page?.items.length === 0" role="status">{{ t('author.savedViewPanel.no.matching.articles') }}</p>
   <ul v-if="rows.length" ref="results" class="library-results" :aria-label="t('author.articleLibraryResults.article.results')" @keydown="moveLibraryFocus($event, results)">
     <li v-for="row in rows" :key="row.id">
@@ -161,8 +162,8 @@ function stateLabel(item: AuthorArticleRow) {
     </li>
   </ul>
   <div v-if="query.cursors.length > 1 || page?.nextId" class="library-pages">
-    <ElButton text :disabled="loading || query.cursors.length === 1" @click="movePage(false)">{{ t('author.articleLibraryResults.previous.articles') }}</ElButton>
-    <ElButton text :disabled="loading || !page?.nextId" @click="movePage(true)">{{ t('author.articleLibraryResults.next.articles') }}</ElButton>
+    <FsusButton variant="ghost" :disabled="loading || query.cursors.length === 1" @click="movePage(false)">{{ t('author.articleLibraryResults.previous.articles') }}</FsusButton>
+    <FsusButton variant="ghost" :disabled="loading || !page?.nextId" @click="movePage(true)">{{ t('author.articleLibraryResults.next.articles') }}</FsusButton>
   </div>
 </template>
 
@@ -172,7 +173,7 @@ function stateLabel(item: AuthorArticleRow) {
 .library-filter select { min-height: var(--fsus-control-height-action); padding-inline: var(--fsus-space-2); border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control); background: var(--fsus-paper); color: var(--fsus-ink); font: inherit; font-size: .875rem; }
 .library-results { display: grid; gap: .2rem; list-style: none; padding: 0; margin: var(--fsus-space-3) 0 0; }
 .library-results button { display: grid; gap: .15rem; width: 100%; padding: var(--fsus-space-2); border: 1px solid transparent; border-radius: var(--fsus-radius-control); color: var(--fsus-ink); background: transparent; font: inherit; font-size: .875rem; text-align: start; cursor: pointer; }
-.library-results button:hover { background: var(--el-fill-color-light); }
+.library-results button:hover { background: var(--fsus-color-fill-light); }
 .library-results button[aria-current="true"] { border-color: var(--fsus-color-action-primary); background: var(--fsus-state-selected-bg); }
 .library-results span { overflow-wrap: anywhere; font-weight: 500; }
 .library-results small { color: var(--fsus-color-text-muted); font-size: .75rem; }

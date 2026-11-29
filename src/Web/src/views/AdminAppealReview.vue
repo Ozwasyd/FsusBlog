@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import type { InputHTMLAttributes } from 'vue'
+import type { HTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  ElAlert, ElButton, ElEmptyState, ElInlineActions, ElInput,
-  ElResourceList, ElResourceListItem, ElSkeleton,
-} from '@ozwasyd/element-plus'
+  FsusFormItem, FsusInput, FsusAlert, FsusButton, FsusEmptyState, FsusInlineActions, FsusResourceList, FsusResourceListItem, FsusSkeleton,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { appealReason, decideAdminAppeal, readAdminAppeals, type PendingAppeal } from '../../../Contracts/comment-appeals'
 import { useDelayedBusy } from '../delayedBusy'
@@ -82,48 +83,49 @@ function decide(id: string, decision: 'granted' | 'denied') {
     notice.value = decision === 'granted' ? 'admin.appeals.m11' : 'admin.appeals.m12'
   })
 }
+const appealReasonInputAttrs = (id: string) => ({ id: `appeal-review-${id}` } satisfies InputHTMLAttributes)
 </script>
 
 <template>
   <section class="appeal-review" aria-labelledby="admin-appeal-heading">
     <h2 id="admin-appeal-heading" class="appeal-sr-title">{{ t('admin.appeals.m1') }}</h2>
     <div class="appeal-panel-actions">
-      <ElButton text :loading="refreshLoading" @click="load()">{{ t('account.inboxRefresh') }}</ElButton>
+      <FsusButton variant="ghost" :loading="refreshLoading" @click="load()">{{ t('account.inboxRefresh') }}</FsusButton>
     </div>
-    <ElAlert v-if="failure" :title="t(failure)" type="error" :closable="false" />
+    <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" />
     <p v-if="notice" class="appeal-status" role="status">{{ t(notice) }}</p>
-    <ElSkeleton v-if="busy && list === null" :rows="2" animated />
-    <ElEmptyState v-else-if="list?.length === 0" :title="t('admin.appeals.m3')" role="status" />
-    <ElResourceList v-else-if="list" class="appeal-review-list" density="compact">
-      <ElResourceListItem
+    <FsusSkeleton v-if="busy && list === null" :rows="2" animated />
+    <FsusEmptyState v-else-if="list?.length === 0" :title="t('admin.appeals.m3')" role="status" />
+    <FsusResourceList v-else-if="list" class="appeal-review-list" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+      <FsusResourceListItem
         v-for="item in list"
         :key="item.id"
         :title="t('admin.appeals.m13', { article: item.article, comment: item.comment })"
-      >
+>
         <p class="appeal-text">{{ item.body }}</p>
         <p class="appeal-text appeal-reason">{{ item.reason }}</p>
         <template v-if="selected !== item.id" #actions>
-          <ElButton :disabled="busy"
-            @click="selected = item.id; reason = ''">{{ t('admin.appeals.m4') }}</ElButton>
+          <FsusButton :disabled="busy"
+            @click="selected = item.id; reason = ''">{{ t('admin.appeals.m4') }}</FsusButton>
         </template>
         <div v-if="selected === item.id" class="appeal-form">
-          <div class="appeal-field">
-            <label :for="`appeal-review-${item.id}`">{{ t('admin.appeals.m5') }}</label>
-            <ElInput :id="`appeal-review-${item.id}`" v-model="reason" type="textarea" :disabled="busy" />
-          </div>
-          <ElInlineActions>
-            <ElButton type="primary" :disabled="busy || !appealReason(reason)"
-              @click="decide(item.id, 'granted')">{{ t('admin.appeals.m6') }}</ElButton>
-            <ElButton :disabled="busy || !appealReason(reason)"
-              @click="decide(item.id, 'denied')">{{ t('admin.appeals.m7') }}</ElButton>
-            <ElButton text :disabled="busy"
-              @click="selected = undefined; reason = ''">{{ t('nav.cancel') }}</ElButton>
-          </ElInlineActions>
+          <FsusFormItem class="appeal-field">
+          <label :for="`appeal-review-${item.id}`">{{ t('admin.appeals.m5') }}</label>
+          <FsusInput type="textarea" v-bind="appealReasonInputAttrs(item.id)" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="busy" />
+          </FsusFormItem>
+          <FsusInlineActions>
+            <FsusButton variant="primary" :disabled="busy || !appealReason(reason)"
+              @click="decide(item.id, 'granted')">{{ t('admin.appeals.m6') }}</FsusButton>
+            <FsusButton :disabled="busy || !appealReason(reason)"
+              @click="decide(item.id, 'denied')">{{ t('admin.appeals.m7') }}</FsusButton>
+            <FsusButton variant="ghost" :disabled="busy"
+              @click="selected = undefined; reason = ''">{{ t('nav.cancel') }}</FsusButton>
+          </FsusInlineActions>
         </div>
-      </ElResourceListItem>
-    </ElResourceList>
+      </FsusResourceListItem>
+    </FsusResourceList>
     <div v-if="more" class="appeal-more">
-      <ElButton :loading="moreLoading" text @click="load(true)">{{ t('admin.appeals.m8') }}</ElButton>
+      <FsusButton :loading="moreLoading" variant="ghost" @click="load(true)">{{ t('admin.appeals.m8') }}</FsusButton>
     </div>
   </section>
 </template>
@@ -132,9 +134,9 @@ function decide(id: string, decision: 'granted' | 'denied') {
 @use '../review-panel' as layout;
 @use '../shared-fields' as fields;
 @include layout.review-panel('.appeal-review', '.appeal-sr-title', '.appeal-panel-actions', '.appeal-review-list');
-.appeal-status { margin: 0; font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); }
-.appeal-text { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; font-size: var(--el-font-size-base); line-height: 1.5; color: var(--el-text-color-primary); }
-.appeal-reason { color: var(--el-text-color-secondary); font-size: var(--el-font-size-small); }
+.appeal-status { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.appeal-text { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; font-size: var(--fsus-typography-body-md-size); line-height: 1.5; color: var(--fsus-color-text-primary); }
+.appeal-reason { color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
 .appeal-form, .appeal-field { display: grid; gap: 8px; }
 .appeal-field label { @include fields.admin-label; }
 .appeal-more { display: flex; justify-content: flex-start; }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { siteLocale, t } from '../siteLocale'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElAlert, ElButton, ElDialog, ElInlineActions, ElInput, ElOption, ElSelect, ElTag } from '@ozwasyd/element-plus'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type InputHTMLAttributes } from 'vue'
+import { FsusAlert, FsusButton, FsusDialog, FsusInlineActions, FsusInput, FsusSelect, FsusTag } from '@ozwasyd/fsusui'
 import { isNoticeRecipient } from '../../../Contracts/admin-inbox-notice'
 import InboxSplitWorkspace from '../components/InboxSplitWorkspace.vue'
 import { AdminInboxController, adminInboxStatusTransitions as transitions } from '../admin/adminInboxController'
@@ -11,6 +11,9 @@ import { createInboxTimeFormatter, inboxBubbleVariant, inboxStatusTagType, type 
 
 const props = defineProps<{ sessionSignal: AbortSignal }>()
 const emit = defineEmits<{ sessionLost: [error: unknown] }>()
+const statusReasonAttrs = { id: 'admin-inbox-status-reason' } satisfies InputHTMLAttributes
+const noticeAccountAttrs = { id: 'admin-notice-account' } satisfies InputHTMLAttributes
+const noticeSubjectAttrs = { id: 'admin-notice-subject' } satisfies InputHTMLAttributes
 
 const workspace = ref<InstanceType<typeof InboxSplitWorkspace>>()
 const statuses = ['admin.inbox.m6', 'admin.inbox.m7', 'admin.inbox.m8'] as const
@@ -85,6 +88,22 @@ const composeNotice = bind('composeNotice', value => controller.setComposeNotice
 const recipient = bind('recipient', value => controller.setRecipient(value))
 const noticeSubject = bind('noticeSubject', value => controller.setNoticeSubject(value))
 const noticeBody = bind('noticeBody', value => controller.setNoticeBody(value))
+const filterOptions = computed(() => [
+  { value: '', label: t('admin.inbox.m5') },
+  { value: 'open', label: t('admin.inbox.m6') },
+  { value: 'pending', label: t('admin.inbox.m7') },
+  { value: 'closed', label: t('admin.inbox.m8') },
+  ...(state.sharedRead ? [
+    { value: 'unread', label: t('admin.inbox.m9') },
+    { value: 'system', label: t('admin.inbox.m10') },
+  ] : []),
+])
+const orderOptions = computed(() => [
+  { value: 'created', label: t('admin.inbox.m12') },
+  { value: 'activity', label: t('admin.inbox.m13') },
+])
+const destinationOptions = computed(() => state.thread
+  ? transitions[state.thread.conversation.status].map(value => ({ value, label: t(statuses[value]) })) : [])
 
 const renderedMessages = computed<readonly InboxRenderedMessage[]>(() => {
   const current = state.thread
@@ -128,8 +147,8 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
 <template>
   <section class="inbox-admin" aria-labelledby="admin-inbox-title">
     <h2 id="admin-inbox-title" class="inbox-admin-sr-title">{{ t('admin.inbox.m1') }}</h2>
-    <ElAlert v-if="state.failed && !composeNotice" :title="t(state.failed)" type="error" :closable="false" show-icon />
-    <ElAlert v-if="state.notice" :title="t(state.notice)" type="success" :closable="false" show-icon />
+    <FsusAlert v-if="state.failed && !composeNotice" :title="t(state.failed)" tone="danger" :closable="false" show-icon />
+    <FsusAlert v-if="state.notice" :title="t(state.notice)" tone="success" :closable="false" show-icon />
 
     <InboxSplitWorkspace ref="workspace"
       :has-selection="Boolean(state.thread)" :has-thread="Boolean(state.thread)" :list-label="t('admin.inbox.m1')" :detail-label="t('admin.inbox.m1')"
@@ -148,22 +167,12 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
       @submit-reply="controller.sendReply()">
       <template #list-toolbar>
         <div class="inbox-admin-filters">
-          <ElSelect v-model="filter" :ariaLabel="t('admin.inbox.m4')">
-            <ElOption :label="t('admin.inbox.m5')" value="" />
-            <ElOption :label="t('admin.inbox.m6')" value="open" />
-            <ElOption :label="t('admin.inbox.m7')" value="pending" />
-            <ElOption :label="t('admin.inbox.m8')" value="closed" />
-            <ElOption v-if="state.sharedRead" :label="t('admin.inbox.m9')" value="unread" />
-            <ElOption v-if="state.sharedRead" :label="t('admin.inbox.m10')" value="system" />
-          </ElSelect>
-          <ElSelect v-if="state.activityAvailable" v-model="order" :ariaLabel="t('admin.inbox.m11')">
-            <ElOption :label="t('admin.inbox.m12')" value="created" />
-            <ElOption :label="t('admin.inbox.m13')" value="activity" />
-          </ElSelect>
+          <FsusSelect v-model="filter" :options="filterOptions" v-bind="{ 'aria-label': t('admin.inbox.m4') }" />
+          <FsusSelect v-if="state.activityAvailable" v-model="order" :options="orderOptions" v-bind="{ 'aria-label': t('admin.inbox.m11') }" />
         </div>
         <div class="inbox-admin-toolbar-actions">
-          <ElButton text :loading="queueRefreshLoading" @click="loadQueue()">{{ t('admin.inbox.m14') }}</ElButton>
-          <ElButton v-if="state.noticesEnabled" type="primary" :disabled="state.noticePending" @click="composeNotice = true">{{ t('admin.inbox.m15') }}</ElButton>
+          <FsusButton variant="ghost" :loading="queueRefreshLoading" @click="loadQueue()">{{ t('admin.inbox.m14') }}</FsusButton>
+          <FsusButton v-if="state.noticesEnabled" variant="primary" :disabled="state.noticePending" @click="composeNotice = true">{{ t('admin.inbox.m15') }}</FsusButton>
         </div>
       </template>
 
@@ -172,7 +181,7 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
           :class="{ 'is-selected': state.thread?.conversation.id === item.id }" role="listitem">
           <button type="button" class="inbox-admin-subject" @click="openThread(item.id, null, $event)">{{ item.subject }}</button>
           <div class="inbox-admin-item-meta">
-            <ElTag size="small" :type="inboxStatusTagType(item.status)" disable-transitions>{{ t(statuses[item.status]) }}</ElTag>
+            <FsusTag size="sm" :tone="inboxStatusTagType(item.status)">{{ t(statuses[item.status]) }}</FsusTag>
             <small>{{ t(item.system ? 'admin.inbox.m22' : 'admin.inbox.m23') }}</small>
             <small v-if="item.unread" class="inbox-admin-unread">{{ t('admin.inbox.m47', { count: item.unread }) }}</small>
             <small class="inbox-admin-time">{{ timeFormat.compact(item.updated) }}</small>
@@ -181,21 +190,21 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
       </template>
 
       <template #thread-actions>
-        <ElButton v-if="state.thread && (state.thread.version || state.thread.liveEnabled || state.needsRefresh)" text
-          :loading="threadReloadLoading" @click="reloadThread">{{ t('admin.inbox.m26') }}</ElButton>
+        <FsusButton v-if="state.thread && (state.thread.version || state.thread.liveEnabled || state.needsRefresh)" variant="ghost"
+          :loading="threadReloadLoading" @click="reloadThread">{{ t('admin.inbox.m26') }}</FsusButton>
       </template>
 
       <template v-if="state.thread" #thread-context>
-        <ElTag size="small" :type="inboxStatusTagType(state.thread.conversation.status)" disable-transitions>{{ t(statuses[state.thread.conversation.status]) }}</ElTag>
+        <FsusTag size="sm" :tone="inboxStatusTagType(state.thread.conversation.status)">{{ t(statuses[state.thread.conversation.status]) }}</FsusTag>
         <span>{{ t(state.thread.conversation.system ? 'admin.inbox.m22' : 'admin.inbox.m23') }}</span>
         <span class="inbox-admin-account">{{ t('admin.inbox.m48', { account: state.thread.conversation.account }) }}</span>
-        <ElTag v-if="state.thread.conversation.unread" size="small" disable-transitions>{{ t('admin.inbox.m47', { count: state.thread.conversation.unread }) }}</ElTag>
+        <FsusTag v-if="state.thread.conversation.unread" size="sm">{{ t('admin.inbox.m47', { count: state.thread.conversation.unread }) }}</FsusTag>
       </template>
 
       <template v-if="state.unreadAckFailed" #thread-context-extra>
         <div class="inbox-admin-alert-row">
-          <ElAlert :title="t('admin.inbox.m27')" type="warning" :closable="false" show-icon />
-          <ElButton :loading="state.readPending" @click="controller.retryRead()">{{ t('admin.inbox.m28') }}</ElButton>
+          <FsusAlert :title="t('admin.inbox.m27')" tone="warning" :closable="false" show-icon />
+          <FsusButton :loading="state.readPending" @click="controller.retryRead()">{{ t('admin.inbox.m28') }}</FsusButton>
         </div>
       </template>
 
@@ -203,48 +212,46 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
         <form class="inbox-admin-status-form" @submit.prevent="controller.saveStatus()">
           <div class="inbox-admin-field inbox-admin-status-select">
             <span class="inbox-admin-field-label" aria-hidden="true">{{ t('admin.inbox.m35') }}</span>
-            <ElSelect v-model="destination" :ariaLabel="t('admin.inbox.m35')" :placeholder="t('admin.inbox.m36')" :disabled="state.statusPending">
-              <ElOption v-for="option in transitions[state.thread.conversation.status]" :key="option" :label="t(statuses[option])" :value="option" />
-            </ElSelect>
+            <FsusSelect v-model="destination" :options="destinationOptions" :placeholder="t('admin.inbox.m36')" :disabled="state.statusPending" v-bind="{ 'aria-label': t('admin.inbox.m35') }" />
           </div>
           <div class="inbox-admin-field inbox-admin-status-reason">
             <label for="admin-inbox-status-reason">{{ t('admin.inbox.m37') }}</label>
-            <ElInput id="admin-inbox-status-reason" v-model="reason" :disabled="state.statusPending" />
+            <FsusInput v-bind="statusReasonAttrs" :model-value="reason" :disabled="state.statusPending" @update:model-value="value => reason = String(value)" />
           </div>
           <div class="inbox-admin-status-actions">
-            <ElButton native-type="submit" :loading="state.statusPending"
-              :disabled="state.replyPending || destination === undefined || !reason.trim() || reason.trim().length > 256">{{ t('admin.inbox.m38') }}</ElButton>
+            <FsusButton native-type="submit" :loading="state.statusPending"
+              :disabled="state.replyPending || destination === undefined || !reason.trim() || reason.trim().length > 256">{{ t('admin.inbox.m38') }}</FsusButton>
           </div>
         </form>
       </template>
     </InboxSplitWorkspace>
 
-    <ElDialog v-if="state.noticesEnabled" :model-value="composeNotice" :title="t('admin.inbox.m15')" :append-to-body="false"
-      width="min(32rem, calc(100vw - 2rem))" :close-on-press-escape="!state.noticePending" :close-on-click-modal="!state.noticePending"
-      :show-close="!state.noticePending" @update:model-value="open => { if (!open) clearNotice() }">
+    <FsusDialog v-if="state.noticesEnabled" :open="composeNotice" :title="t('admin.inbox.m15')" :teleported="false"
+      width="min(32rem, calc(100vw - 2rem))" :close-on-escape="!state.noticePending" :close-on-click-backdrop="!state.noticePending"
+      :show-close="!state.noticePending" @update:open="open => { if (!open) clearNotice() }">
       <form id="admin-inbox-notice-form" class="inbox-admin-notice-form" @submit.prevent="controller.sendNotice()">
-        <ElAlert v-if="state.failed" :title="t(state.failed)" type="error" :closable="false" show-icon />
+        <FsusAlert v-if="state.failed" :title="t(state.failed)" tone="danger" :closable="false" show-icon />
         <div class="inbox-admin-field">
           <label for="admin-notice-account">{{ t('admin.inbox.m16') }}</label>
-          <ElInput id="admin-notice-account" v-model="recipient" :disabled="state.noticePending" />
+          <FsusInput v-bind="noticeAccountAttrs" :model-value="recipient" :disabled="state.noticePending" @update:model-value="value => recipient = String(value)" />
         </div>
         <div class="inbox-admin-field">
           <label for="admin-notice-subject">{{ t('admin.inbox.m17') }}</label>
-          <ElInput id="admin-notice-subject" v-model="noticeSubject" :disabled="state.noticePending" />
+          <FsusInput v-bind="noticeSubjectAttrs" :model-value="noticeSubject" :disabled="state.noticePending" @update:model-value="value => noticeSubject = String(value)" />
         </div>
         <div class="inbox-admin-field">
           <label for="admin-notice-body">{{ t('admin.inbox.m18') }}</label>
-          <ElInput id="admin-notice-body" v-model="noticeBody" type="textarea" :autosize="{ minRows: 3, maxRows: 8 }" :disabled="state.noticePending" />
+          <textarea id="admin-notice-body" v-model="noticeBody" class="auth-native-textarea inbox-admin-notice-body" :rows="3" :disabled="state.noticePending"></textarea>
         </div>
       </form>
       <template #footer>
-        <ElInlineActions density="compact">
-          <ElButton :disabled="state.noticePending" @click="clearNotice">{{ t('admin.inbox.m20') }}</ElButton>
-          <ElButton native-type="submit" type="primary" v-bind="{ form: 'admin-inbox-notice-form' }" :loading="state.noticePending"
-            :disabled="!isNoticeRecipient(recipient.trim()) || !noticeBody.trim()">{{ t('admin.inbox.m19') }}</ElButton>
-        </ElInlineActions>
+        <FsusInlineActions>
+          <FsusButton :disabled="state.noticePending" @click="clearNotice">{{ t('admin.inbox.m20') }}</FsusButton>
+          <FsusButton native-type="submit" variant="primary" v-bind="{ form: 'admin-inbox-notice-form' }" :loading="state.noticePending"
+            :disabled="!isNoticeRecipient(recipient.trim()) || !noticeBody.trim()">{{ t('admin.inbox.m19') }}</FsusButton>
+        </FsusInlineActions>
       </template>
-    </ElDialog>
+    </FsusDialog>
   </section>
 </template>
 
@@ -257,16 +264,17 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
 .inbox-admin-toolbar-actions, .inbox-admin-status-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); align-items: safe center; }
 .inbox-admin-toolbar-actions { justify-content: space-between; }
 .inbox-admin-notice-form { display: grid; gap: var(--fsus-space-4); }
-.inbox-admin-status-form { display: grid; gap: 10px; padding: 10px 12px; border-block-start: 1px solid var(--el-border-color-lighter); background: var(--el-bg-color); }
+.inbox-admin-notice-body { field-sizing: content; min-block-size: calc(3 * 1.5em + 1.5rem); max-block-size: calc(8 * 1.5em + 1.5rem); line-height: 1.5; overflow: auto; }
+.inbox-admin-status-form { display: grid; gap: 10px; padding: 10px 12px; border-block-start: 1px solid var(--fsus-color-border-lighter); background: var(--fsus-color-surface-base); }
 .inbox-admin-field { @include fields.account-field; }
 .inbox-admin-field label, .inbox-admin-field-label { @include fields.account-label; }
 .inbox-admin-item { display: grid; gap: 6px; padding: 10px 12px; background: transparent; transition: background-color 140ms ease, box-shadow 140ms ease; }
-.inbox-admin-item + .inbox-admin-item { border-block-start: 1px solid var(--el-border-color-lighter); }
-.inbox-admin-item:hover { background: var(--el-fill-color-light); }
-.inbox-admin-item.is-selected { box-shadow: inset 3px 0 0 var(--fsus-scholarly-blue, #2a599c); background: var(--fsus-state-selected-bg, var(--el-fill-color-light)); }
-.inbox-admin-subject { display: block; inline-size: 100%; min-block-size: 44px; padding-block: 6px; padding-inline: 0; border: 0; background: transparent; color: var(--el-text-color-primary); font: inherit; font-size: var(--el-font-size-base); font-weight: 700; line-height: 1.35; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
+.inbox-admin-item + .inbox-admin-item { border-block-start: 1px solid var(--fsus-color-border-lighter); }
+.inbox-admin-item:hover { background: var(--fsus-color-fill-light); }
+.inbox-admin-item.is-selected { box-shadow: inset 3px 0 0 var(--fsus-scholarly-blue, #2a599c); background: var(--fsus-state-selected-bg, var(--fsus-color-fill-light)); }
+.inbox-admin-subject { display: block; inline-size: 100%; min-block-size: 44px; padding-block: 6px; padding-inline: 0; border: 0; background: transparent; color: var(--fsus-color-text-primary); font: inherit; font-size: var(--fsus-typography-body-md-size); font-weight: 700; line-height: 1.35; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
 .inbox-admin-subject:focus-visible { outline: 2px solid var(--fsus-scholarly-blue, #2a599c); outline-offset: 2px; border-radius: var(--fsus-radius-control-small, 4px); }
-.inbox-admin-item-meta { display: flex; flex-wrap: wrap; align-items: safe center; gap: var(--fsus-space-2); color: var(--el-text-color-secondary); font-size: var(--el-font-size-extra-small); }
+.inbox-admin-item-meta { display: flex; flex-wrap: wrap; align-items: safe center; gap: var(--fsus-space-2); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); }
 .inbox-admin-unread { color: var(--fsus-scholarly-blue, #2a599c); font-weight: 600; }
 .inbox-admin-time { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .inbox-admin-alert-row { display: grid; gap: var(--fsus-space-2); padding: 8px 16px 12px; }

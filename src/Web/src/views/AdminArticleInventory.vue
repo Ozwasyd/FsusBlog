@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
-import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, shallowRef, watch, type InputHTMLAttributes } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
-  ElAlert, ElButton, ElDialog, ElEmptyState, ElInlineActions,
-  ElInput, ElSkeleton, ElTable, ElTableColumn, ElTag,
-} from '@ozwasyd/element-plus'
+  FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions, FsusInput,
+  FsusSkeleton, FsusTable, FsusTag, type FsusTableColumnDef,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { adminDeleteArticle } from '../../../Contracts/admin-identity'
 import { isValidAdminArticleRollbackReason } from '../../../Contracts/admin-article-rollback'
@@ -64,7 +64,14 @@ const searchLoading = useDelayedBusy(() => reading.value && readSource.value ===
 let readRequest: AbortController | undefined
 const headingId = `admin-article-inventory-${props.trash ? 'trash' : 'active'}`
 const keywordId = `${headingId}-keyword`
+const keywordAttrs = { id: keywordId } satisfies InputHTMLAttributes
+const publicationReasonAttrs = { id: 'admin-trash-publication-reason' } satisfies InputHTMLAttributes
 const rows = computed(() => [...page.value?.items ?? []])
+const columns = computed<FsusTableColumnDef[]>(() => [
+  { key: 'title', prop: 'title', label: t('admin.articles.title'), minWidth: 240 },
+  ...(!query.value.trash || restoreAvailable.value || publicationAvailable.value
+    ? [{ key: 'actions', label: t('admin.articles.actions'), minWidth: 180 }] : []),
+])
 watch(() => busy.value || !!selected.value || !!deleteTarget.value, value => emit('busy', value), { immediate: true, flush: 'sync' })
 watch(() => props.active, active => { if (active) void search(query.value.trash, 'initial') })
 watch(() => props.taxonomyFilter, () => { if (props.active) void search(query.value.trash, 'initial') })
@@ -217,113 +224,109 @@ async function confirmDelete() {
     <div class="inventory-toolbar">
       <form class="inventory-search" @submit.prevent="search()">
         <label :for="keywordId">{{ t('admin.inventory.keyword') }}</label>
-        <ElInput :id="keywordId" v-model="keyword" :disabled="mutating" clearable />
-        <ElButton native-type="submit" :disabled="mutating" :loading="searchLoading">{{ t('reading.searchLabel') }}</ElButton>
+        <FsusInput v-bind="keywordAttrs" :model-value="keyword" :disabled="mutating" clearable @update:model-value="value => keyword = String(value)" />
+        <FsusButton native-type="submit" :disabled="mutating" :loading="searchLoading">{{ t('reading.searchLabel') }}</FsusButton>
       </form>
       <RouterLink v-if="!trash" :to="{ name: 'write' }" custom v-slot="{ href, navigate }">
-        <ElButton tag="a" type="primary" class="inventory-write-link" v-bind="{ href }" @click="navigate">
+        <FsusButton tag="a" variant="primary" class="inventory-write-link" v-bind="{ href }" @click="navigate">
           {{ t('admin.inventory.writeNew') }}
-        </ElButton>
+        </FsusButton>
       </RouterLink>
     </div>
     <div v-if="taxonomyFilter && !trash" class="inventory-filter-bar" role="status">
-      <ElTag size="small" type="info">
+      <FsusTag size="sm" tone="info">
         {{ t('admin.inventory.taxonomyFilter', { kind: t(taxonomyFilter.kind === 'category' ? 'admin.taxonomy.kindCategory' : 'admin.taxonomy.kindTag'), name: taxonomyFilter.name }) }}
-      </ElTag>
-      <ElButton native-type="button" text size="small" :disabled="mutating" @click="emit('clear-taxonomy-filter')">
+      </FsusTag>
+      <FsusButton native-type="button" variant="ghost" size="sm" :disabled="mutating" @click="emit('clear-taxonomy-filter')">
         {{ t('admin.inventory.clearFilter') }}
-      </ElButton>
+      </FsusButton>
     </div>
-    <ElSkeleton v-if="reading && !page" :rows="4" />
-    <ElAlert v-if="failed" :title="t('admin.inventory.loadFailed')" type="error" :closable="false" />
-    <ElAlert v-if="restoreFailure" :title="t(restoreFailure)" type="warning" :closable="false" />
+    <FsusSkeleton v-if="reading && !page" :rows="4" />
+    <FsusAlert v-if="failed" :title="t('admin.inventory.loadFailed')" tone="danger" :closable="false" />
+    <FsusAlert v-if="restoreFailure" :title="t(restoreFailure)" tone="warning" :closable="false" />
     <p v-if="notice" class="inventory-status" role="status">{{ t(notice, noticeParams) }}</p>
-    <ElInlineActions v-if="retry">
-      <ElButton native-type="button" :loading="restoring" @click="restore()">{{ t('admin.inventory.check') }}</ElButton>
-    </ElInlineActions>
+    <FsusInlineActions v-if="retry">
+      <FsusButton native-type="button" :loading="restoring" @click="restore()">{{ t('admin.inventory.check') }}</FsusButton>
+    </FsusInlineActions>
     <template v-if="page">
       <p class="inventory-count" role="status">{{ t(query.trash ? (page.total === 1 ? 'admin.inventory.deletedOne' : 'admin.inventory.deletedMany') : (page.total === 1 ? 'admin.inventory.activeOne' : 'admin.inventory.activeMany'), { count: page.total }) }}</p>
-      <ElEmptyState v-if="!rows.length" :title="t(query.trash ? 'admin.articles.emptyTrash' : 'admin.articles.emptyArticles')" size="compact" />
-      <ElTable v-else :data="rows" row-key="id" :responsive="!query.trash || restoreAvailable || publicationAvailable ? 'auto' : 'scroll'" class="inventory-table">
-        <ElTableColumn prop="title" :label="t('admin.articles.title')" min-width="240">
-          <template #default="{ row }">
-            <div class="inventory-record">
-              <div class="inventory-record-head">
-                <strong>{{ row.title }}</strong>
-                <ElTag size="small" :type="stateTagTypes[row.state as AuthorArticleRow['state']]">
-                  {{ t(stateLabels[row.state as AuthorArticleRow['state']]) }}
-                </ElTag>
-              </div>
-              <div class="inventory-meta">{{ t('admin.inventory.row', { article: row.id, revision: String(row.revision), state: t(stateLabels[row.state as AuthorArticleRow['state']]) }) }}</div>
-              <div v-if="row.category || row.tags.length" class="inventory-meta">{{ [row.category, ...row.tags].filter(Boolean).map((entry: { name: string }) => entry.name).join(' · ') }}</div>
+      <FsusEmptyState v-if="!rows.length" :title="t(query.trash ? 'admin.articles.emptyTrash' : 'admin.articles.emptyArticles')" variant="compact" />
+      <FsusTable v-else :data="rows" :columns="columns" row-key="id" class="inventory-table">
+        <template #cell-title="{ row }">
+          <div class="inventory-record">
+            <div class="inventory-record-head">
+              <strong>{{ row.title }}</strong>
+              <FsusTag size="sm" :tone="stateTagTypes[row.state as AuthorArticleRow['state']]">
+                {{ t(stateLabels[row.state as AuthorArticleRow['state']]) }}
+              </FsusTag>
             </div>
-          </template>
-        </ElTableColumn>
-        <ElTableColumn v-if="!query.trash || restoreAvailable || publicationAvailable" :label="t('admin.articles.actions')" min-width="180">
-          <template #default="{ row }">
-            <ElButton v-if="query.trash" native-type="button" :disabled="busy" @click="selected = row">
-              {{ restoreAvailable ? t('admin.inventory.restoreDraft') : t('admin.inventory.review') }}
-            </ElButton>
-            <ElInlineActions v-else>
-              <ElButton v-if="row.state === 'published'" tag="a" text size="small" class="inventory-action-link" v-bind="{ href: `${publicBase}/article/${row.id}`, target: '_blank', rel: 'noopener' }">
-                {{ t('account.message93') }}
-              </ElButton>
-              <RouterLink :to="{ name: 'edit', params: { id: row.id } }" custom v-slot="{ href, navigate }">
-                <ElButton tag="a" text size="small" class="inventory-action-link" v-bind="{ href }" @click="navigate">
-                  {{ t('admin.inventory.edit') }}
-                </ElButton>
-              </RouterLink>
-              <ElButton native-type="button" text size="small" type="danger" :disabled="busy" @click="deleteFailure = ''; deleteTarget = row">
-                {{ t('account.message94') }}
-              </ElButton>
-            </ElInlineActions>
-          </template>
-        </ElTableColumn>
-      </ElTable>
-      <ElInlineActions v-if="query.beforeId || page.nextId" class="inventory-actions">
-        <ElButton v-if="query.beforeId" native-type="button" :disabled="busy" @click="load({ ...query, beforeId: undefined })">{{ t('admin.inventory.first') }}</ElButton>
-        <ElButton v-if="page.nextId" native-type="button" :disabled="busy" @click="nextPage">{{ t('admin.taxonomy.m32') }}</ElButton>
-      </ElInlineActions>
+            <div class="inventory-meta">{{ t('admin.inventory.row', { article: row.id, revision: String(row.revision), state: t(stateLabels[row.state as AuthorArticleRow['state']]) }) }}</div>
+            <div v-if="row.category || row.tags.length" class="inventory-meta">{{ [row.category, ...row.tags].filter(Boolean).map((entry: { name: string }) => entry.name).join(' · ') }}</div>
+          </div>
+        </template>
+        <template #cell-actions="{ row }">
+          <FsusButton v-if="query.trash" native-type="button" :disabled="busy" @click="selected = row">
+            {{ restoreAvailable ? t('admin.inventory.restoreDraft') : t('admin.inventory.review') }}
+          </FsusButton>
+          <FsusInlineActions v-else>
+            <FsusButton v-if="row.state === 'published'" tag="a" variant="ghost" size="sm" class="inventory-action-link" v-bind="{ href: `${publicBase}/article/${row.id}`, target: '_blank', rel: 'noopener' }">
+              {{ t('account.message93') }}
+            </FsusButton>
+            <RouterLink :to="{ name: 'edit', params: { id: row.id } }" custom v-slot="{ href, navigate }">
+              <FsusButton tag="a" variant="ghost" size="sm" class="inventory-action-link" v-bind="{ href }" @click="navigate">
+                {{ t('admin.inventory.edit') }}
+              </FsusButton>
+            </RouterLink>
+            <FsusButton native-type="button" size="sm" variant="danger" :disabled="busy" @click="deleteFailure = ''; deleteTarget = row">
+              {{ t('account.message94') }}
+            </FsusButton>
+          </FsusInlineActions>
+        </template>
+      </FsusTable>
+      <FsusInlineActions v-if="query.beforeId || page.nextId" class="inventory-actions">
+        <FsusButton v-if="query.beforeId" native-type="button" :disabled="busy" @click="load({ ...query, beforeId: undefined })">{{ t('admin.inventory.first') }}</FsusButton>
+        <FsusButton v-if="page.nextId" native-type="button" :disabled="busy" @click="nextPage">{{ t('admin.taxonomy.m32') }}</FsusButton>
+      </FsusInlineActions>
     </template>
-    <ElDialog :model-value="!!selected" :title="t('admin.inventory.restoreTitle')" width="min(30rem, 90vw)"
-      :close-on-press-escape="!restoring" :close-on-click-modal="!restoring" :show-close="!restoring"
-      @update:model-value="visible => { if (!visible && !restoring) selected = undefined }">
+    <FsusDialog :open="!!selected" :title="t('admin.inventory.restoreTitle')" width="min(30rem, 90vw)"
+      :close-on-escape="!restoring" :close-on-click-backdrop="!restoring" :show-close="!restoring"
+      @update:open="visible => { if (!visible && !restoring) selected = undefined }">
       <div class="inventory-dialog-body">
         <p v-if="selected">{{ t('admin.inventory.confirmDraft', { revision: String(selected.revision), title: selected.title }) }}</p>
         <div v-if="publication" class="inventory-publication">
           <p>{{ t('admin.inventory.confirmPublic', { revision: String(publication.sourceRevision), title: publication.title }) }}</p>
           <div class="inventory-field">
             <label for="admin-trash-publication-reason">{{ t('admin.inventory.reason') }}</label>
-            <ElInput id="admin-trash-publication-reason" v-model="reason" :disabled="restoring" />
+            <FsusInput v-bind="publicationReasonAttrs" :model-value="reason" :disabled="restoring" @update:model-value="value => reason = String(value)" />
           </div>
-          <ElInlineActions>
-            <ElButton native-type="button" :disabled="!isValidAdminArticleRollbackReason(reason.trim())" :loading="restoring" @click="restore(true)">
+          <FsusInlineActions>
+            <FsusButton native-type="button" :disabled="!isValidAdminArticleRollbackReason(reason.trim())" :loading="restoring" @click="restore(true)">
               {{ t('admin.inventory.restorePublic') }}
-            </ElButton>
-          </ElInlineActions>
+            </FsusButton>
+          </FsusInlineActions>
         </div>
       </div>
       <template #footer>
-        <ElInlineActions>
-          <ElButton native-type="button" :disabled="restoring" @click="selected = undefined">{{ t('nav.cancel') }}</ElButton>
-          <ElButton v-if="restoreAvailable" native-type="button" type="primary" :loading="restoring" @click="restore()">{{ t('admin.inventory.restorePrivate') }}</ElButton>
-        </ElInlineActions>
+        <FsusInlineActions>
+          <FsusButton native-type="button" :disabled="restoring" @click="selected = undefined">{{ t('nav.cancel') }}</FsusButton>
+          <FsusButton v-if="restoreAvailable" native-type="button" variant="primary" :loading="restoring" @click="restore()">{{ t('admin.inventory.restorePrivate') }}</FsusButton>
+        </FsusInlineActions>
       </template>
-    </ElDialog>
-    <ElDialog :model-value="!!deleteTarget" :title="t('admin.inventory.deleteTitle')" width="min(28rem, 90vw)"
-      :close-on-press-escape="!deleting" :close-on-click-modal="!deleting" :show-close="!deleting"
-      @update:model-value="visible => { if (!visible && !deleting) deleteTarget = undefined }">
+    </FsusDialog>
+    <FsusDialog :open="!!deleteTarget" :title="t('admin.inventory.deleteTitle')" width="min(28rem, 90vw)"
+      :close-on-escape="!deleting" :close-on-click-backdrop="!deleting" :show-close="!deleting"
+      @update:open="visible => { if (!visible && !deleting) deleteTarget = undefined }">
       <div v-if="deleteTarget" class="inventory-dialog-body">
-        <ElAlert v-if="deleteFailure" :title="t(deleteFailure)" type="error" :closable="false" />
+        <FsusAlert v-if="deleteFailure" :title="t(deleteFailure)" tone="danger" :closable="false" />
         <p>{{ t('admin.inventory.deleteConfirm', { title: deleteTarget.title }) }}</p>
       </div>
       <template #footer>
-        <ElInlineActions>
-          <ElButton native-type="button" :disabled="deleting" @click="deleteTarget = undefined">{{ t('nav.cancel') }}</ElButton>
-          <ElButton native-type="button" type="danger" :loading="deleting" @click="confirmDelete">{{ t('admin.inventory.deleteAction') }}</ElButton>
-        </ElInlineActions>
+        <FsusInlineActions>
+          <FsusButton native-type="button" :disabled="deleting" @click="deleteTarget = undefined">{{ t('nav.cancel') }}</FsusButton>
+          <FsusButton native-type="button" variant="danger" :loading="deleting" @click="confirmDelete">{{ t('admin.inventory.deleteAction') }}</FsusButton>
+        </FsusInlineActions>
       </template>
-    </ElDialog>
+    </FsusDialog>
   </section>
 </template>
 
@@ -344,8 +347,8 @@ async function confirmDelete() {
 }
 .inventory-record { display: grid; gap: 4px; min-width: 0; white-space: normal; }
 .inventory-record-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.inventory-record-head > strong { color: var(--el-text-color-primary); font-weight: 600; overflow-wrap: anywhere; }
-.inventory-meta, .inventory-count, .inventory-status { color: var(--el-text-color-secondary); font-size: var(--el-font-size-small); overflow-wrap: anywhere; }
+.inventory-record-head > strong { color: var(--fsus-color-text-primary); font-weight: 600; overflow-wrap: anywhere; }
+.inventory-meta, .inventory-count, .inventory-status { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); overflow-wrap: anywhere; }
 .inventory-count, .inventory-status { margin: 4px 0; }
 .inventory-table { min-width: 0; }
 .inventory-dialog-body, .inventory-publication, .inventory-field { display: grid; gap: 10px; }

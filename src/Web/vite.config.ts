@@ -11,7 +11,7 @@ import { defineConfig, type Plugin } from 'vite'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const requireFromWeb = createRequire(import.meta.url)
-const fsusUiPackageRoot = dirname(dirname(requireFromWeb.resolve('@ozwasyd/element-plus')))
+const fsusUiPackageRoot = dirname(requireFromWeb.resolve('@ozwasyd/fsusui/package.json'))
 const nativeFiles = [
   'ep_wasm.mjs',
   'ep_wasm.wasm',
@@ -19,11 +19,12 @@ const nativeFiles = [
   'markdown_basic.wasm',
   'markdown_simd.js',
   'markdown_simd.wasm',
+  'markdown-heavy-feature-frame.mjs',
 ]
-const wasmDir = join(fsusUiPackageRoot, 'es/wasm/dist')
+const wasmDir = join(fsusUiPackageRoot, 'dist/wasm')
 const nativeMarkdown = nativeFiles.every(name => existsSync(join(wasmDir, name)))
 if (!nativeMarkdown) {
-  throw new Error('Installed @ozwasyd/element-plus package is missing its bundled native Wasm assets.')
+  throw new Error('Installed @ozwasyd/fsusui package is missing its bundled native Wasm assets.')
 }
 
 const serverUrl = process.env.FSUS_SERVER_URL ?? 'http://127.0.0.1:5080'
@@ -171,21 +172,8 @@ export default defineConfig({
     dedupe: ['vue'],
   },
   optimizeDeps: {
-    exclude: ['@ozwasyd/element-plus', '@ozwasyd/element-plus/theme', '@ozwasyd/element-plus/markdown-runtime'],
-    include: [
-      '@ozwasyd/element-plus > dayjs',
-      '@ozwasyd/element-plus > dayjs/plugin/advancedFormat.js',
-      '@ozwasyd/element-plus > dayjs/plugin/customParseFormat.js',
-      '@ozwasyd/element-plus > dayjs/plugin/dayOfYear.js',
-      '@ozwasyd/element-plus > dayjs/plugin/isSameOrAfter.js',
-      '@ozwasyd/element-plus > dayjs/plugin/isSameOrBefore.js',
-      '@ozwasyd/element-plus > dayjs/plugin/localeData.js',
-      '@ozwasyd/element-plus > dayjs/plugin/weekOfYear.js',
-      '@ozwasyd/element-plus > dayjs/plugin/weekYear.js',
-      '@ozwasyd/element-plus > escape-html',
-      '@ozwasyd/element-plus > lodash-unified',
-      '@ozwasyd/element-plus > mermaid',
-    ],
+    exclude: ['@ozwasyd/fsusui', '@ozwasyd/fsusui/markdown', '@ozwasyd/fsusui/wasm'],
+    include: ['mermaid'],
   },
   define: { 'import.meta.env.FSUS_MARKDOWN_NATIVE': JSON.stringify(nativeMarkdown) },
   server: {

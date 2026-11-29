@@ -67,7 +67,7 @@ await withBrowserEvidence(browser, evidence, 'result.json', failure => ({
   // Search by keyword and filter by status.
   await exactLabel(page, 'Account name, comment handle, or ID').fill(readerName)
   await exactButton(page, 'Search').click()
-  await expect(page.locator('.readers-list .el-resource-list-item')).toHaveCount(1)
+  await expect(page.locator('.readers-list').getByRole('listitem', { includeHidden: true })).toHaveCount(1)
   await expect(exactText(page, readerDisplay)).toBeVisible()
   checks.keywordSearchWorks = true
 
@@ -81,8 +81,8 @@ await withBrowserEvidence(browser, evidence, 'result.json', failure => ({
   await expect(dialog.locator('.readers-validation')).toBeVisible()
   await reasonBox.fill('Repeated automated spam in comments')
   await page.waitForFunction(() => {
-    const dlg = document.querySelector('body > .el-overlay .el-dialog')
-    return !!dlg && Number.parseFloat(getComputedStyle(dlg).opacity) >= 0.99
+    const panel = document.getElementById('admin-reader-governance-form')?.closest('[role="dialog"][aria-modal="true"]')
+    return !!panel && !document.getElementById('app').contains(panel) && Number.parseFloat(getComputedStyle(panel).opacity) >= 0.99
   })
   await page.waitForTimeout(250)
   await saveShot(page, evidence, 'desktop-1280-en-ban-dialog.png', {})
@@ -111,7 +111,7 @@ await withBrowserEvidence(browser, evidence, 'result.json', failure => ({
   // Filter Disabled in zh-CN, then unban with real Passkey Step-Up.
   await page.locator('.readers-status-group').getByText(/已封禁/).click()
   await expect(page.locator('.readers-list')).toBeVisible()
-  const targetCard = page.locator('.readers-list .el-resource-list-item', { hasText: readerDisplay })
+  const targetCard = page.locator('.readers-list').getByRole('listitem', { includeHidden: true }).filter({ hasText: readerDisplay })
   await expect(targetCard).toBeVisible()
   await exactButton(targetCard, '解封账号').click()
   const unbanDialog = exactDialog(page, '解封读者账号')

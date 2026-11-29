@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import type { HTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  ElAlert, ElButton, ElDialog, ElEmptyState, ElInlineActions,
-  ElInput, ElSettingsSection, ElSkeleton,
-} from '@ozwasyd/element-plus'
+  FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions,
+  FsusFormItem, FsusInput, FsusSettingsSection, FsusSkeleton,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { readAdminTaxonomy, type AdminTaxonomyItem, type AdminTaxonomyPage } from '../../../Contracts/admin-taxonomy'
 import { deleteTaxonomy, taxonomyMetadataAvailable } from '../../../Contracts/admin-tag-metadata'
@@ -133,7 +134,7 @@ async function closeDelete() {
 
 async function confirmDelete() {
   const item = deleteTarget.value
-  if (!item || deleting.value || item.retainedArticles > 0) return
+  if (!item || deleting.value || item.retainedArticles> 0) return
   deleting.value = true
   deleteError.value = ''
   deleteController?.abort()
@@ -143,7 +144,7 @@ async function confirmDelete() {
     await deleteTaxonomy(metadataKind.value, item.id, controller.signal)
     if (controller.signal.aborted) return
     const deletedName = item.name
-    const targetPage = page.value && page.value.items.length <= 1 && pageNumber.value > 0
+    const targetPage = page.value && page.value.items.length <= 1 && pageNumber.value> 0
       ? pageNumber.value - 1
       : pageNumber.value
     if (targetPage < pageNumber.value) cursors.value = cursors.value.slice(0, targetPage + 1)
@@ -211,33 +212,31 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <ElSettingsSection class="admin-taxonomy" :ariaLabelledby="`admin-taxonomy-heading-${kind}`" v-bind="{ 'aria-busy': pending }" density="compact">
-    <template #title><span :id="`admin-taxonomy-heading-${kind}`" ref="heading" tabindex="-1">{{ t('admin.taxonomy.m3') }}</span></template>
-    <template #actions>
-      <ElButton class="taxonomy-refresh" text :disabled="pending || edited !== undefined" @click="load(pageNumber)">{{ t('admin.articles.refresh') }}</ElButton>
-    </template>
+  <FsusSettingsSection class="admin-taxonomy" v-bind="({ ...({ 'aria-busy': pending }), 'data-fsus-density': 'compact', 'aria-labelledby': `admin-taxonomy-heading-${kind}` }) as HTMLAttributes">
+    <header class="admin-section-header"><div><h2><span :id="`admin-taxonomy-heading-${kind}`" ref="heading" tabindex="-1">{{ t('admin.taxonomy.m3') }}</span></h2></div><div class="admin-section-actions"><FsusButton class="taxonomy-refresh" variant="ghost" :disabled="pending || edited !== undefined" @click="load(pageNumber)">{{ t('admin.articles.refresh') }}</FsusButton></div></header>
 
     <p v-if="notice" class="taxonomy-status" role="status">
       {{ notice.name
         ? t(notice.key, { kind: t(notice.kind === 'categories' ? 'page.category' : 'page.tag'), name: notice.name })
         : t(notice.key, { label: t(notice.kind === 'categories' ? 'page.category' : 'page.tag') }) }}
     </p>
-    <ElSkeleton v-if="pending" animated />
-    <ElAlert v-else-if="failure === 'request'" :title="t('admin.taxonomy.m8')" type="error" :closable="false" show-icon>
-      <ElButton text @click="load(pageNumber)">{{ t('nav.retry') }}</ElButton>
-    </ElAlert>
+    <FsusSkeleton v-if="pending" animated />
+    <FsusAlert v-else-if="failure === 'request'" :title="t('admin.taxonomy.m8')" tone="danger" :closable="false" show-icon>
+      <FsusButton variant="ghost" @click="load(pageNumber)">{{ t('nav.retry') }}</FsusButton>
+    </FsusAlert>
     <template v-else-if="page">
       <div class="taxonomy-toolbar">
-        <ElInput v-model="searchQuery" class="taxonomy-search-input"
-          :placeholder="t('admin.taxonomy.searchPlaceholder', { kind: kindLabel })"
-          :label="t('admin.taxonomy.searchPlaceholder', { kind: kindLabel })" clearable />
-        <ElButton v-if="canEditMetadata" type="primary" :disabled="edited !== undefined" @click="openEditor(0, $event)">
+        <FsusFormItem class="taxonomy-search-field" :label="t('admin.taxonomy.searchPlaceholder', { kind: kindLabel })">
+          <FsusInput :model-value="searchQuery" @update:model-value="value => searchQuery = String(value)" class="taxonomy-search-input"
+            :placeholder="t('admin.taxonomy.searchPlaceholder', { kind: kindLabel })" clearable />
+        </FsusFormItem>
+        <FsusButton v-if="canEditMetadata" variant="primary" :disabled="edited !== undefined" @click="openEditor(0, $event)">
           {{ t('admin.taxonomy.m41', { kind: kindLabel }) }}
-        </ElButton>
+        </FsusButton>
       </div>
 
-      <ElEmptyState v-if="page.items.length === 0" :title="kind === 'categories' ? t('admin.taxonomy.m10') : t('admin.taxonomy.m11')" />
-      <ElEmptyState v-else-if="filteredItems.length === 0" :title="t('admin.taxonomy.noSearchMatch', { kind: kindLabel })" />
+      <FsusEmptyState v-if="page.items.length === 0" :title="kind === 'categories' ? t('admin.taxonomy.m10') : t('admin.taxonomy.m11')" />
+      <FsusEmptyState v-else-if="filteredItems.length === 0" :title="t('admin.taxonomy.noSearchMatch', { kind: kindLabel })" />
       <div v-else class="taxonomy-table-scroll" tabindex="0" role="region" :aria-label="t('admin.taxonomy.m12')" :aria-describedby="`taxonomy-count-notes-${kind}`">
         <table>
           <thead>
@@ -252,16 +251,16 @@ onBeforeUnmount(() => {
             <tr v-for="item in filteredItems" :key="item.id">
               <th scope="row">{{ item.name }}</th>
               <td>
-                <ElButton v-if="item.published > 0" text size="small" class="taxonomy-count-link" @click="viewLinkedArticles(item)">{{ item.published }}</ElButton>
+                <FsusButton v-if="item.published> 0" variant="ghost" size="sm" class="taxonomy-count-link" @click="viewLinkedArticles(item)">{{ item.published }}</FsusButton>
                 <span v-else>0</span>
               </td>
               <td class="taxonomy-other-states">{{ formatOtherStates(item) }}</td>
               <td class="taxonomy-row-actions">
-                <ElInlineActions>
-                  <ElButton text size="small" @click="viewLinkedArticles(item)">{{ t('admin.taxonomy.viewArticles') }}</ElButton>
-                  <ElButton v-if="canEditMetadata" text size="small" :disabled="edited !== undefined" @click="openEditor(item.id, $event)">{{ t('admin.inventory.edit') }}</ElButton>
-                  <ElButton v-if="canEditMetadata" text size="small" type="danger" :disabled="deleting" @click="openDelete(item, $event)">{{ t('account.message94') }}</ElButton>
-                </ElInlineActions>
+                <FsusInlineActions class="taxonomy-actions">
+                  <FsusButton variant="ghost" size="sm" @click="viewLinkedArticles(item)">{{ t('admin.taxonomy.viewArticles') }}</FsusButton>
+                  <FsusButton v-if="canEditMetadata" variant="ghost" size="sm" :disabled="edited !== undefined" @click="openEditor(item.id, $event)">{{ t('admin.inventory.edit') }}</FsusButton>
+                  <FsusButton v-if="canEditMetadata" size="sm" variant="danger" :disabled="deleting" @click="openDelete(item, $event)">{{ t('account.message94') }}</FsusButton>
+                </FsusInlineActions>
               </td>
             </tr>
           </tbody>
@@ -273,61 +272,66 @@ onBeforeUnmount(() => {
         {{ t('admin.taxonomy.m51', { kind: kindLabel }) }}
       </p>
 
-      <nav v-if="pageNumber > 0 || page.nextId !== null" class="taxonomy-actions" :aria-label="t('admin.taxonomy.m30')">
-        <ElInlineActions>
-          <ElButton :disabled="pageNumber === 0" @click="load(pageNumber - 1)">{{ t('admin.taxonomy.m31') }}</ElButton>
+      <nav v-if="pageNumber> 0 || page.nextId !== null" class="taxonomy-actions" :aria-label="t('admin.taxonomy.m30')">
+        <FsusInlineActions>
+          <FsusButton :disabled="pageNumber === 0" @click="load(pageNumber - 1)">{{ t('admin.taxonomy.m31') }}</FsusButton>
           <span class="taxonomy-page-status" role="status">{{ t('reading.pageNumber', { page: pageNumber + 1 }) }}</span>
-          <ElButton :disabled="page.nextId === null" @click="next">{{ t('admin.taxonomy.m32') }}</ElButton>
-        </ElInlineActions>
+          <FsusButton :disabled="page.nextId === null" @click="next">{{ t('admin.taxonomy.m32') }}</FsusButton>
+        </FsusInlineActions>
       </nav>
     </template>
 
-    <ElDialog :model-value="edited !== undefined" :title="editorTitle" width="min(30rem, 92vw)" append-to-body
-      @update:model-value="visible => { if (!visible) closeEditor(false) }">
+    <FsusDialog :open="edited !== undefined" :title="editorTitle" width="min(30rem, 92vw)"
+      @update:open="visible => { if (!visible) closeEditor(false) }">
       <AdminTagMetadata v-if="edited !== undefined" :key="`${kind}:${edited}`" :kind="metadataKind" :id="edited"
         @close="closeEditor(false)" @saved="closeEditor(true)" @session-lost="emit('session-lost', $event)" />
-    </ElDialog>
+    </FsusDialog>
 
-    <ElDialog :model-value="!!deleteTarget" :title="t('admin.taxonomy.deleteTitle', { kind: kindLabel })" width="min(28rem, 92vw)"
-      append-to-body :close-on-press-escape="!deleting" :close-on-click-modal="!deleting" :show-close="!deleting"
-      @update:model-value="visible => { if (!visible) void closeDelete() }">
+    <FsusDialog :open="!!deleteTarget" :title="t('admin.taxonomy.deleteTitle', { kind: kindLabel })" width="min(28rem, 92vw)"
+      :close-on-escape="!deleting" :close-on-click-backdrop="!deleting" :show-close="!deleting"
+      @update:open="visible => { if (!visible) void closeDelete() }">
       <div v-if="deleteTarget" class="taxonomy-delete-body">
-        <ElAlert v-if="deleteError" :title="deleteError" type="error" :closable="false" />
-        <p v-if="deleteTarget.retainedArticles > 0">{{ t('admin.taxonomy.deleteBlocked', { kind: kindLabel, name: deleteTarget.name, count: deleteTarget.retainedArticles }) }}</p>
+        <FsusAlert v-if="deleteError" :title="deleteError" tone="danger" :closable="false" />
+        <p v-if="deleteTarget.retainedArticles> 0">{{ t('admin.taxonomy.deleteBlocked', { kind: kindLabel, name: deleteTarget.name, count: deleteTarget.retainedArticles }) }}</p>
         <p v-else>{{ t('admin.taxonomy.deleteConfirm', { kind: kindLabel, name: deleteTarget.name }) }}</p>
       </div>
       <template #footer>
-        <ElInlineActions>
-          <ElButton :disabled="deleting" @click="closeDelete">{{ t('nav.cancel') }}</ElButton>
-          <ElButton v-if="deleteTarget && deleteTarget.retainedArticles > 0" type="primary" @click="viewLinkedArticles(deleteTarget)">{{ t('admin.taxonomy.goViewArticles') }}</ElButton>
-          <ElButton v-else-if="deleteTarget" type="danger" :loading="deleting" @click="confirmDelete">{{ t('admin.taxonomy.deleteAction') }}</ElButton>
-        </ElInlineActions>
+        <FsusInlineActions>
+          <FsusButton :disabled="deleting" @click="closeDelete">{{ t('nav.cancel') }}</FsusButton>
+          <FsusButton v-if="deleteTarget && deleteTarget.retainedArticles> 0" variant="primary" @click="viewLinkedArticles(deleteTarget)">{{ t('admin.taxonomy.goViewArticles') }}</FsusButton>
+          <FsusButton v-else-if="deleteTarget" variant="danger" :loading="deleting" @click="confirmDelete">{{ t('admin.taxonomy.deleteAction') }}</FsusButton>
+        </FsusInlineActions>
       </template>
-    </ElDialog>
-  </ElSettingsSection>
+    </FsusDialog>
+  </FsusSettingsSection>
 </template>
 
 <style scoped lang="scss">
 @use '../admin-collection' as collection;
-.admin-taxonomy h2 { font-size: var(--el-font-size-large); margin: 0; }
+.admin-taxonomy h2 { font-size: var(--fsus-typography-heading-sm-size); margin: 0; }
 .taxonomy-toolbar { @include collection.toolbar; }
 .taxonomy-search-input { flex: 1 1 14rem; max-width: 22rem; }
-.taxonomy-status, .taxonomy-notes { margin: 0; font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); }
+.taxonomy-status, .taxonomy-notes { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .taxonomy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.taxonomy-table-scroll { overflow-x: auto; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--el-bg-color); }
-.taxonomy-table-scroll:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
-.taxonomy-page-status { font-size: var(--el-font-size-small); font-variant-numeric: tabular-nums; color: var(--el-text-color-secondary); }
+.taxonomy-table-scroll { overflow-x: auto; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); }
+.taxonomy-table-scroll:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 2px; }
+.taxonomy-page-status { font-size: var(--fsus-typography-caption-md-size); font-variant-numeric: tabular-nums; color: var(--fsus-color-text-quiet); }
 .taxonomy-scroll-note { display: none; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { padding: 10px 14px; text-align: start; border-block-start: 1px solid var(--el-border-color-lighter); white-space: nowrap; font-size: var(--el-font-size-small); }
-thead th { border-block-start: none; background: var(--fsus-color-surface-raised, var(--el-fill-color-light)); color: var(--el-text-color-secondary); font-weight: 600; }
-tbody tr:hover { background: var(--el-fill-color-light); }
-th:first-child { min-width: 8rem; max-width: 18rem; white-space: normal; overflow-wrap: anywhere; color: var(--el-text-color-primary); }
+th, td { padding: 10px 14px; text-align: start; border-block-start: 1px solid var(--fsus-color-border-lighter); white-space: nowrap; font-size: var(--fsus-typography-caption-md-size); }
+thead th { border-block-start: none; background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); color: var(--fsus-color-text-quiet); font-weight: 600; }
+tbody tr:hover { background: var(--fsus-color-fill-light); }
+th:first-child { min-width: 8rem; max-width: 18rem; white-space: normal; overflow-wrap: anywhere; color: var(--fsus-color-text-primary); }
 .taxonomy-count-link { padding: 0 4px; min-height: auto; font-variant-numeric: tabular-nums; }
-.taxonomy-other-states { color: var(--el-text-color-secondary); white-space: nowrap; }
+.taxonomy-other-states { color: var(--fsus-color-text-quiet); white-space: nowrap; }
 .taxonomy-row-actions { white-space: nowrap; }
-.taxonomy-row-actions :deep(.el-inline-actions) { flex-wrap: nowrap; }
+.taxonomy-row-actions> .taxonomy-actions { flex-wrap: nowrap; }
 .taxonomy-delete-body { display: grid; gap: 10px; }
-.taxonomy-delete-body p { margin: 0; color: var(--el-text-color-regular); line-height: 1.5; }
+.taxonomy-delete-body p { margin: 0; color: var(--fsus-color-text-primary); line-height: 1.5; }
 @media (max-width: 46rem) { .taxonomy-scroll-note { display: inline; } }
+
+.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); }
+.admin-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.admin-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
+.admin-section-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }
 </style>

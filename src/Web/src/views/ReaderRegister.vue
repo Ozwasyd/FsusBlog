@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { ElAlert, ElButton, ElCheckbox } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusCheckbox } from '@ozwasyd/fsusui'
 import { readerRegistrationAvailable, registerReaderPasskey } from '../../../Contracts/reader-registration'
 import { t, type MessageKey } from '../siteLocale'
 import { readInitialRegisterState } from '../workspacePreload'
@@ -58,32 +58,32 @@ onMounted(() => {
     <p v-if="!registered && available" class="register-scope-note">{{ t('readerRegistration.readerOnly') }}</p>
   </div>
   <div v-if="registered" class="auth-form register-state" role="status">
-    <ElAlert :title="t('readerRegistration.created')" type="success" :closable="false" show-icon />
+    <FsusAlert :title="t('readerRegistration.created')" tone="success" :closable="false" show-icon />
     <RouterLink class="register-next-link" to="/login">{{ t('readerRegistration.login') }}</RouterLink>
   </div>
   <div v-else-if="checking" class="auth-form register-state" role="status">
     <p class="auth-secondary-hint">{{ t('readerRegistration.checking') }}</p>
   </div>
   <div v-else-if="!available" class="auth-form register-state">
-    <ElAlert v-if="failure" :title="t(failure)" type="error" :closable="false" show-icon />
+    <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
     <p v-else class="auth-secondary-hint" role="status">{{ t('readerRegistration.unavailable') }}</p>
     <div class="auth-secondary-actions">
-      <ElButton native-type="button" @click="checkAvailability">{{ t('readerRegistration.checkAgain') }}</ElButton>
+      <FsusButton native-type="button" @click="checkAvailability">{{ t('readerRegistration.checkAgain') }}</FsusButton>
     </div>
   </div>
   <form v-else class="auth-form register-form" @submit.prevent="register">
     <div class="register-consent-block">
-      <ElCheckbox :model-value="agreed" :disabled="busy" @update:model-value="agreed = $event === true">
+      <FsusCheckbox :model-value="agreed" :disabled="busy" @update:model-value="agreed = $event === true">
         {{ t('readerRegistration.consent') }}
-      </ElCheckbox>
+      </FsusCheckbox>
       <RouterLink class="register-guidelines-link" to="/guidelines" target="_blank" rel="noopener noreferrer">
         {{ t('readerRegistration.guidelines') }}
       </RouterLink>
     </div>
-    <ElAlert v-if="failure" :title="t(failure)" type="error" :closable="false" show-icon />
-    <ElButton native-type="submit" type="primary" size="large" :loading="busy" :disabled="!agreed || busy">
+    <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
+    <FsusButton variant="primary" native-type="submit" size="lg" :loading="busy" :disabled="!agreed || busy">
       {{ t('readerRegistration.create') }}
-    </ElButton>
+    </FsusButton>
   </form>
   <div v-if="!registered" class="auth-footer register-footer">
     <RouterLink to="/login">{{ t('readerRegistration.existingAccount') }}</RouterLink>
@@ -91,14 +91,14 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.register-scope-note { font-size: var(--el-font-size-small); }
+.register-scope-note { font-size: var(--fsus-typography-caption-md-size); }
 .register-form { gap: 1.25rem; }
 .register-consent-block { display: grid; gap: .25rem; }
-.register-guidelines-link { justify-self: start; margin-inline-start: 1.5rem; display: inline-flex; align-items: center; min-block-size: 32px; font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); text-decoration: underline; text-decoration-color: var(--el-border-color); text-underline-offset: 4px; }
-.register-guidelines-link:hover, .register-guidelines-link:focus-visible { color: var(--el-text-color-primary); text-decoration-color: currentColor; }
-.register-next-link { justify-self: start; display: inline-flex; align-items: center; min-block-size: 44px; font-weight: 500; color: var(--el-color-primary); text-decoration: none; }
+.register-guidelines-link { justify-self: start; margin-inline-start: 1.5rem; display: inline-flex; align-items: center; min-block-size: 32px; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-muted); text-decoration: underline; text-decoration-color: var(--fsus-color-border-subtle); text-underline-offset: 4px; }
+.register-guidelines-link:hover, .register-guidelines-link:focus-visible { color: var(--fsus-color-text-primary); text-decoration-color: currentColor; }
+.register-next-link { justify-self: start; display: inline-flex; align-items: center; min-block-size: 44px; font-weight: 500; color: var(--fsus-color-action-primary); text-decoration: none; }
 .register-next-link:hover, .register-next-link:focus-visible { text-decoration: underline; text-underline-offset: 4px; }
 .register-footer { display: flex; flex-wrap: wrap; align-items: center; }
-.register-footer a { display: inline-flex; align-items: center; min-block-size: 44px; font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); text-decoration: none; }
-.register-footer a:hover, .register-footer a:focus-visible { color: var(--el-text-color-primary); text-decoration: underline; text-underline-offset: 4px; }
+.register-footer a { display: inline-flex; align-items: center; min-block-size: 44px; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-muted); text-decoration: none; }
+.register-footer a:hover, .register-footer a:focus-visible { color: var(--fsus-color-text-primary); text-decoration: underline; text-underline-offset: 4px; }
 </style>

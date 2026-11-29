@@ -26,14 +26,14 @@ const showBody = computed(() => props.hasBody && Boolean(slots.default))
 </template>
 
 <style scoped>
-.security-card { display: grid; min-inline-size: 0; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--el-bg-color); overflow: clip; }
+.security-card { display: grid; min-inline-size: 0; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); overflow: clip; }
 .security-card-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--fsus-space-3); align-items: start; padding: var(--fsus-space-4); min-inline-size: 0; }
 .security-card-heading { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
 .security-card-title-row { display: flex; flex-wrap: wrap; align-items: safe center; gap: var(--fsus-space-2); min-inline-size: 0; }
-.security-card-title { margin: 0; color: var(--el-text-color-primary); font-size: 16px; font-weight: 700; line-height: 1.35; letter-spacing: 0; }
-.security-card-description { margin: 0; color: var(--el-text-color-secondary); font-size: var(--el-font-size-small); line-height: 1.6; max-inline-size: 52rem; overflow-wrap: anywhere; }
+.security-card-title { margin: 0; color: var(--fsus-color-text-primary); font-size: 16px; font-weight: 700; line-height: 1.35; letter-spacing: 0; }
+.security-card-description { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); line-height: 1.6; max-inline-size: 52rem; overflow-wrap: anywhere; }
 .security-card-actions { display: inline-flex; flex-wrap: wrap; align-items: safe center; justify-content: flex-end; gap: var(--fsus-space-2); min-inline-size: 0; }
-.security-card-body { display: grid; gap: var(--fsus-space-3); padding: var(--fsus-space-4); border-block-start: 1px solid var(--el-border-color-lighter); min-inline-size: 0; }
+.security-card-body { display: grid; gap: var(--fsus-space-3); padding: var(--fsus-space-4); border-block-start: 1px solid var(--fsus-color-border-lighter); min-inline-size: 0; }
 .security-card-body.is-flush { padding-block: 0; padding-inline: 2px; gap: 0; }
 @media (max-width: 639px) {
   .security-card-head { grid-template-columns: minmax(0, 1fr); gap: var(--fsus-space-3); }

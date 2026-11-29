@@ -1,6 +1,6 @@
 import { nextTick } from 'vue'
 import type { RouteLocationNormalized, Router } from 'vue-router'
-import { resolveMotionPreference } from '@ozwasyd/element-plus'
+import { resolveMotionPreference } from '@ozwasyd/fsusui'
 import { preloadPublicRoute } from './publicEntry'
 import { runSiteViewTransition } from './viewTransition'
 

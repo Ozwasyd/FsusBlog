@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch, type ComponentPublicInstance } from 'vue'
-import { ElButton, type MarkdownEditorOutlineItem } from '@ozwasyd/element-plus'
+import { FsusButton } from '@ozwasyd/fsusui'
+import type { MarkdownEditorOutlineItem } from '@ozwasyd/fsusui/markdown'
 import OutlineShell from './OutlineShell.vue'
 import { focusInspectorOpener } from './inspectorFocus'
 
@@ -253,10 +254,10 @@ defineExpose({
 
 <template>
   <Teleport :to="launcherTarget ?? 'body'" :disabled="!launcherTarget">
-    <ElButton v-if="!compact && foreground" ref="launcherBtn" class="outline-launcher" text size="small"
-      :bg="expanded" :type="expanded ? 'primary' : 'default'" native-type="button" :disabled="disabled"
+    <FsusButton v-if="!compact && foreground" ref="launcherBtn" class="outline-launcher" size="sm"
+      :variant="expanded ? 'primary' : 'default'" native-type="button" :disabled="disabled"
       v-bind="{ 'aria-expanded': expanded, 'aria-controls': expanded ? contentId : undefined, onKeydown: escapePane }"
-      @click="toggle">{{ t('author.canvas.outline') }}</ElButton>
+      @click="toggle">{{ t('author.canvas.outline') }}</FsusButton>
   </Teleport>
   <OutlineShell :surface="surface" :dock-target="dockTarget" :foreground="foreground" :expanded="expanded"
     :heading-id="headingId" :panel-name="panelName" @keydown="escapePane" @dismiss="close(surface)">
@@ -278,8 +279,8 @@ defineExpose({
           </li>
         </ol>
         <div v-if="lastPage > 0" class="outline-pages">
-          <ElButton text size="small" native-type="button" :disabled="page === 0" @click="goTo((page - 1) * pageSize)">{{ t('author.articleOutlineRail.previous.headings') }}</ElButton>
-          <ElButton text size="small" native-type="button" :disabled="page === lastPage" @click="goTo((page + 1) * pageSize)">{{ t('author.articleOutlineRail.next.headings') }}</ElButton>
+          <FsusButton variant="ghost" size="sm" native-type="button" :disabled="page === 0" @click="goTo((page - 1) * pageSize)">{{ t('author.articleOutlineRail.previous.headings') }}</FsusButton>
+          <FsusButton variant="ghost" size="sm" native-type="button" :disabled="page === lastPage" @click="goTo((page + 1) * pageSize)">{{ t('author.articleOutlineRail.next.headings') }}</FsusButton>
         </div>
       </nav>
     </div>

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, type InputHTMLAttributes } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import { ElAlert, ElButton, ElCheckbox, ElCollapseTransition, ElInput } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusCheckbox, FsusTransition, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { WireLimits } from '../../../Contracts/wire.generated'
 import { readAdminAuthority } from '../../../Contracts/admin-identity'
 import { passkeyAvailable } from '../../../Contracts/passkey'
@@ -13,6 +13,11 @@ import { markAdminSessionHint } from '../authorSession'
 import { cancelMfaLogin, currentSession, registerFirstPasskey, signInWithMfa, signInWithPasskey } from '../session'
 import { readInitialLoginState } from '../workspacePreload'
 import SiteRecoveryLogin from './SiteRecoveryLogin.vue'
+
+const factorInputAttrs = { id: 'login-factor' } satisfies InputHTMLAttributes
+const setupTicketInputAttrs = {
+  id: 'passkey-setup-ticket', autocorrect: 'off', autocapitalize: 'none', spellcheck: false,
+} satisfies InputHTMLAttributes
 
 function safeRedirect(raw: unknown, role: 'admin' | 'reader'): string | null {
   const value = typeof raw === 'string' ? raw : Array.isArray(raw) && typeof raw[0] === 'string' ? raw[0] : ''
@@ -168,71 +173,75 @@ function cancelFactor() {
     <RouterLink v-if="currentSession" :to="readerRedirect ?? '/user/identity/mfa'">{{ t('login.security') }}</RouterLink>
   </div>
   <form v-else-if="pending" class="auth-form" @submit.prevent="verifyFactor">
-    <label for="login-factor">{{ t('login.factor') }}</label>
-    <ElInput id="login-factor" v-model="factor" autocomplete="one-time-code" :disabled="busy" />
-    <ElAlert v-if="failure" :title="t(failure)" type="error" :closable="false" show-icon />
-    <ElButton type="primary" native-type="submit" :loading="busy" :disabled="!validMfaFactor(factor)">{{ t('login.verify') }}</ElButton>
-    <ElButton native-type="button" :disabled="busy" @click="cancelFactor">{{ t('login.restart') }}</ElButton>
+    <FsusFormItem>
+      <label for="login-factor">{{ t('login.factor') }}</label>
+      <FsusInput v-bind="factorInputAttrs" :model-value="factor" @update:model-value="value => factor = String(value)" autocomplete="one-time-code" :disabled="busy" />
+    </FsusFormItem>
+    <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
+    <FsusButton variant="primary" native-type="submit" :loading="busy" :disabled="!validMfaFactor(factor)">{{ t('login.verify') }}</FsusButton>
+    <FsusButton native-type="button" :disabled="busy" @click="cancelFactor">{{ t('login.restart') }}</FsusButton>
   </form>
   <template v-else>
     <div class="auth-form">
       <p v-if="checkingPasskeys" role="status">{{ t('login.checkingPasskeys') }}</p>
       <template v-else>
-        <ElButton native-type="button" size="large" type="primary" :loading="busy && !setupOpen"
+        <FsusButton variant="primary" native-type="button" size="lg" :loading="busy && !setupOpen"
           :disabled="!hasPasskeys || busy || recoveryBusy" @click="usePasskey(false)">
           {{ t('login.passkey') }}
-        </ElButton>
+        </FsusButton>
         <p v-if="!hasPasskeys" class="muted" role="status">{{ t('login.passkeyUnavailable') }}</p>
-        <ElCheckbox v-if="hasPersistentPasskeys" :model-value="rememberMe" :disabled="busy || recoveryBusy"
+        <FsusCheckbox v-if="hasPersistentPasskeys" :model-value="rememberMe" :disabled="busy || recoveryBusy"
           @update:model-value="rememberMe = $event === true">
           {{ t('login.remember') }}
-        </ElCheckbox>
-        <ElAlert v-if="registered" :title="t('login.created')" type="success" :closable="false" show-icon />
-        <ElAlert v-if="failure && failure !== 'login.createFailed'" :title="t(failure)" type="error" :closable="false" show-icon />
+        </FsusCheckbox>
+        <FsusAlert v-if="registered" :title="t('login.created')" tone="success" :closable="false" show-icon />
+        <FsusAlert v-if="failure && failure !== 'login.createFailed'" :title="t(failure)" tone="danger" :closable="false" show-icon />
       </template>
     </div>
     <div v-if="hasPasskeys && (recoveryAvailable || !registered)" class="login-secondary-actions">
-      <ElButton v-if="recoveryAvailable" text native-type="button" class="login-secondary-trigger"
+      <FsusButton variant="ghost" v-if="recoveryAvailable" native-type="button" class="login-secondary-trigger"
         :disabled="busy || recoveryBusy" v-bind="{ 'aria-expanded': recoveryOpen }" @click="toggleRecovery">
         {{ t('login.recovery.open') }}
-      </ElButton>
-      <ElButton v-if="!registered" text native-type="button" class="login-secondary-trigger"
+      </FsusButton>
+      <FsusButton variant="ghost" v-if="!registered" native-type="button" class="login-secondary-trigger"
         :disabled="busy || recoveryBusy" v-bind="{ 'aria-expanded': setupOpen }" @click="toggleSetup">
         {{ t('login.openSetup') }}
-      </ElButton>
+      </FsusButton>
     </div>
     <SiteRecoveryLogin v-if="hasPasskeys" ref="recoveryRef" hide-trigger :disabled="busy"
       :initial-available="initialLogin?.recoveryAvailable"
       @busy="recoveryBusy = $event" @available="recoveryAvailable = $event" @open="recoveryOpen = $event" />
-    <ElCollapseTransition>
+    <FsusTransition preset="list-settle">
       <div v-if="hasPasskeys && !registered && setupOpen" class="passkey-setup auth-disclosure">
         <div class="auth-disclosure__inner">
           <form class="passkey-setup-form auth-secondary-panel" @submit.prevent="usePasskey(true)">
             <p class="auth-secondary-hint">{{ t('login.setupHelp') }}</p>
             <div class="auth-secondary-field">
-              <label for="passkey-setup-ticket">{{ t('login.setupTicket') }}</label>
-              <ElInput
-                id="passkey-setup-ticket"
-                v-model="ticket"
-                type="password"
-                autocomplete="off"
-                v-bind="{ autocorrect: 'off', autocapitalize: 'none', spellcheck: false }"
-                :disabled="busy || recoveryBusy"
-              />
+              <FsusFormItem>
+                <label for="passkey-setup-ticket">{{ t('login.setupTicket') }}</label>
+                <FsusInput
+                  v-bind="setupTicketInputAttrs"
+                  :model-value="ticket"
+                  @update:model-value="value => ticket = String(value)"
+                  type="password"
+                  autocomplete="off"
+                  :disabled="busy || recoveryBusy"
+                />
+              </FsusFormItem>
             </div>
-            <ElAlert v-if="failure === 'login.createFailed'" :title="t(failure)" type="error" :closable="false" show-icon />
+            <FsusAlert v-if="failure === 'login.createFailed'" :title="t(failure)" tone="danger" :closable="false" show-icon />
             <div class="auth-secondary-actions">
-              <ElButton native-type="submit" type="primary" :loading="busy" :disabled="!validTicket || recoveryBusy">
+              <FsusButton variant="primary" native-type="submit" :loading="busy" :disabled="!validTicket || recoveryBusy">
                 {{ t('login.createPasskey') }}
-              </ElButton>
-              <ElButton native-type="button" :disabled="busy || recoveryBusy" @click="toggleSetup">
+              </FsusButton>
+              <FsusButton native-type="button" :disabled="busy || recoveryBusy" @click="toggleSetup">
                 {{ t('comment.close') }}
-              </ElButton>
+              </FsusButton>
             </div>
           </form>
         </div>
       </div>
-    </ElCollapseTransition>
+    </FsusTransition>
   </template>
   <div class="auth-footer login-footer">
     <RouterLink to="/">{{ t('login.cancel') }}</RouterLink>
@@ -244,11 +253,10 @@ function cancelFactor() {
 .signed-in-links { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; margin-block: 1rem; }
 .signed-in-links a { display: inline-flex; align-items: center; min-block-size: 44px; font-weight: 500; }
 .login-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem 1rem; }
-.login-footer a { display: inline-flex; align-items: center; min-block-size: 44px; color: var(--el-text-color-secondary); }
-.login-footer a:hover { color: var(--el-text-color-primary); }
+.login-footer a { display: inline-flex; align-items: center; min-block-size: 44px; color: var(--fsus-color-text-muted); }
+.login-footer a:hover { color: var(--fsus-color-text-primary); }
 .login-secondary-actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .25rem 1rem; margin-block: .5rem 1rem; }
-.login-secondary-actions :deep(.el-button + .el-button) { margin-inline-start: 0; }
-.login-secondary-trigger { min-block-size: 44px; padding-inline: .5rem; margin-inline: -.5rem; color: var(--el-text-color-secondary); text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 6px; text-decoration-thickness: 1.5px; transition: color var(--fsus-motion-control-fast, 140ms) var(--fsus-motion-standard, cubic-bezier(0.4, 0, 0.2, 1)), text-decoration-color var(--fsus-motion-control-fast, 140ms) var(--fsus-motion-standard, cubic-bezier(0.4, 0, 0.2, 1)); }
-.login-secondary-trigger[aria-expanded='true'] { color: var(--el-text-color-primary); font-weight: 600; text-decoration-color: currentColor; }
+.login-secondary-trigger { min-block-size: 44px; padding-inline: .5rem; margin-inline: -.5rem; color: var(--fsus-color-text-muted); text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 6px; text-decoration-thickness: 1.5px; transition: color var(--fsus-motion-control-fast, 140ms) var(--fsus-motion-standard, cubic-bezier(0.4, 0, 0.2, 1)), text-decoration-color var(--fsus-motion-control-fast, 140ms) var(--fsus-motion-standard, cubic-bezier(0.4, 0, 0.2, 1)); }
+.login-secondary-trigger[aria-expanded='true'] { color: var(--fsus-color-text-primary); font-weight: 600; text-decoration-color: currentColor; }
 @media (prefers-reduced-motion: reduce) { .login-secondary-trigger { transition-duration: 1ms; } }
 </style>

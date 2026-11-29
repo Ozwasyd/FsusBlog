@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ElButton } from '@ozwasyd/element-plus'
+import { FsusButton } from '@ozwasyd/fsusui'
 import type { WorkspaceTab } from './workspaceRegistry'
 
 const props = defineProps<{
@@ -278,16 +278,16 @@ async function advancePage(index: number) {
           :aria-pressed="tab.mode === 'pinned'" :disabled="cannotPin(tab)" @click="pin(tab)">
           {{ tab.mode === 'pinned' ? t('author.workspaceTabs.unpin') : t('author.workspaceTabs.pin') }}
         </button>
-        <ElButton v-if="canMoveBackground?.(tab)" text native-type="button"
+        <FsusButton variant="ghost" v-if="canMoveBackground?.(tab)" native-type="button"
           v-bind="{ 'aria-label': t('author.workspaceTabs.move.article.group', { title: title(tab), group: tab.group === 'main' ? t('author.workspaceTabs.secondary') : t('author.workspaceTabs.primary') }) }"
-          @click="moveBackground(tab)">{{ t('author.workspaceTabs.move') }}</ElButton>
+          @click="moveBackground(tab)">{{ t('author.workspaceTabs.move') }}</FsusButton>
         <button type="button" class="workspace-tabs__action" :aria-label="t('author.workspaceTabs.close.article', { title: title(tab) })"
           :disabled="disabled" @click="close(tab)">{{ t('comment.close') }}</button>
       </div>
       <div v-if="pageCount > 1" class="workspace-tabs__pages">
-        <ElButton text :disabled="page === 0" @click="advancePage(page - 1)">{{ t('author.workspaceTabs.previous.tabs') }}</ElButton>
+        <FsusButton variant="ghost" :disabled="page === 0" @click="advancePage(page - 1)">{{ t('author.workspaceTabs.previous.tabs') }}</FsusButton>
         <span aria-live="polite">{{ page + 1 }} / {{ pageCount }}</span>
-        <ElButton text :disabled="page + 1 === pageCount" @click="advancePage(page + 1)">{{ t('author.workspaceTabs.next.tabs') }}</ElButton>
+        <FsusButton variant="ghost" :disabled="page + 1 === pageCount" @click="advancePage(page + 1)">{{ t('author.workspaceTabs.next.tabs') }}</FsusButton>
       </div>
     </section>
   </nav>
@@ -310,7 +310,7 @@ async function advancePage(index: number) {
 .workspace-tabs__trigger--compact { inline-size: 100%; justify-content: space-between; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-navigation, .5rem); }
 .workspace-tabs__action:disabled, .workspace-tabs__tab[aria-disabled='true'] { opacity: .65; cursor: default; }
 .workspace-tabs button:focus-visible { outline: 2px solid var(--fsus-color-focus-ring, var(--fsus-color-action-primary)); outline-offset: -2px; }
-.workspace-tabs__overflow { position: absolute; inset-block-start: calc(100% + .25rem); inset-inline-end: 0; z-index: 2; inline-size: min(26rem, 100%); max-block-size: min(60dvh, 24rem); overflow: auto; overscroll-behavior: contain; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-popover, .5rem); background: var(--fsus-page); box-shadow: var(--fsus-shadow-popover, none); }
+.workspace-tabs__overflow { position: absolute; inset-block-start: calc(100% + .25rem); inset-inline-end: 0; z-index: 2; inline-size: min(26rem, 100%); max-block-size: min(60dvh, 24rem); overflow: auto; overscroll-behavior: contain; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-popover, .5rem); background: var(--fsus-page); box-shadow: var(--fsus-shadow-overlay-md); }
 .workspace-tabs__row + .workspace-tabs__row { border-block-start: 1px solid var(--fsus-border); }
 .workspace-tabs__row .workspace-tabs__tab { justify-content: space-between; }
 .workspace-tabs__pages { display: flex; justify-content: space-between; align-items: center; padding-inline: .25rem; }

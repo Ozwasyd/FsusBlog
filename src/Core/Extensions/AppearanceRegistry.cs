@@ -180,8 +180,7 @@ public sealed partial class AppearanceRegistry
 
     private static string FontCss(Font? font, string? versionPrefix = null) => font is null ? "" : $$"""
         @font-face{font-family:FsusBlogSiteFont;src:url('/site-appearance/font/{{versionPrefix}}{{font.Hash}}.woff2') format('woff2');font-style:normal;font-weight:400;font-display:swap{{(font.UnicodeRange is null ? "" : ";unicode-range:" + font.UnicodeRange)}}}
-        html:root{--el-font-family:FsusBlogSiteFont,'Google Sans',ui-sans-serif,system-ui,sans-serif}
-        html:root .fsus-prose{font-family:var(--el-font-family)}
+        html:root{--fsus-typography-family-body:FsusBlogSiteFont,'Google Sans',ui-sans-serif,system-ui,sans-serif}
         """;
 
     private static byte[] ReadEntry(Dictionary<string, ZipArchiveEntry> entries, string name, int limit)

@@ -104,7 +104,7 @@ export async function exerciseArticleOutline({ page, origin, createDraft, screen
   try {
     await editor.setViewportSize(desktopViewport)
     await editor.goto(editPath(first.id))
-    await expect(editor.locator('.el-markdown-editor')).toBeVisible()
+    await expect(editor.locator('.workspace-source__markdown')).toBeVisible()
     await expect(body()).toBeEditable()
     await expect(body()).toHaveValue(renderedSource)
     const editorA = await body().elementHandle()
@@ -162,7 +162,7 @@ export async function exerciseArticleOutline({ page, origin, createDraft, screen
     await expect(body()).toBeEditable()
     await expect(body()).toHaveValue(renderedSource)
     assert.notEqual(await body().evaluate(element => element.selectionStart), secondRepeat)
-    await expect(editor.locator('.el-markdown-editor')).toHaveCount(2)
+    await expect(editor.locator('.workspace-source__markdown')).toHaveCount(2)
     const editorB = await body().elementHandle()
     assert(editorB)
     editorHandles.push(editorB)

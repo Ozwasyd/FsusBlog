@@ -2,7 +2,7 @@
 import { t, siteLocale, type MessageKey } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
-import { ElAlert, ElButton, ElEmptyState, ElMessageBox, ElProgress, ElSettingsSection, ElSkeleton, ElTaskPageHeader } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusEmptyState, FsusDialog, FsusProgress, FsusSettingsSection, FsusSkeleton, FsusPageHeader } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { cancelMediaUpload, finalizeMediaUpload, listMedia, mediaDate, mediaDigest, privateMediaHref, removeMedia,
   sendMediaPart, startMediaUpload, uploadMedia, type MediaUploadState, type PrivateMediaItem } from '../../../Contracts/private-media'
@@ -15,6 +15,7 @@ const entries = shallowRef<readonly PrivateMediaItem[]>([])
 const selected = shallowRef<{ file: File; key: string; digest?: string; coordinate?: string }>()
 const uploadState = shallowRef<MediaUploadState>()
 const preview = shallowRef<PrivateMediaItem>()
+const pendingRemoval = shallowRef<{ item: PrivateMediaItem; signal: AbortSignal }>()
 const error = ref('')
 const feedback = ref('')
 const available = ref(true)
@@ -147,15 +148,26 @@ async function cancelUpload() {
   finally { if (current(signal)) working.value = false }
 }
 
-async function remove(item: PrivateMediaItem) {
+function remove(item: PrivateMediaItem) {
   const signal = scope.signal
   if (!current(signal) || working.value || loading.value) return
   working.value = true
+  pendingRemoval.value = { item, signal }
+}
+
+function cancelRemoval() {
+  const pending = pendingRemoval.value
+  if (!pending) return
+  pendingRemoval.value = undefined
+  if (current(pending.signal)) working.value = false
+}
+
+async function confirmRemoval() {
+  const pending = pendingRemoval.value
+  if (!pending || !current(pending.signal)) return
+  const { item, signal } = pending
+  pendingRemoval.value = undefined
   try {
-    const confirmed = await ElMessageBox.confirm(t('account.deleteImageConfirm', { name: item.name }), t('account.message104'), {
-      type: 'warning', confirmButtonText: t('account.message105'), cancelButtonText: t('nav.cancel'), closeOnClickModal: false,
-    })
-    if (!confirmed.ok || !current(signal)) return
     await removeMedia(item.id, signal)
     if (!current(signal)) return
     entries.value = entries.value.filter(value => value.id !== item.id)
@@ -185,6 +197,7 @@ watch(identityEpoch, () => {
   scope.abort()
   scope = new AbortController()
   preview.value = undefined
+  pendingRemoval.value = undefined
   clearSelection()
   working.value = false
   loading.value = false
@@ -214,41 +227,41 @@ onBeforeUnmount(() => scope.abort())
 
 <template>
   <main class="media-page" tabindex="-1">
-    <ElTaskPageHeader :title="t('nav.assets')" />
-    <ElEmptyState v-if="!currentSession?.canAuthor" :title="t('account.message79')">
+    <FsusPageHeader :title="t('nav.assets')" />
+    <FsusEmptyState v-if="!currentSession?.canAuthor" :title="t('account.message79')">
       <RouterLink v-if="!currentSession" :to="{ name: 'login', query: { redirect: route.fullPath } }">{{ t('page.login') }}</RouterLink>
-    </ElEmptyState>
+    </FsusEmptyState>
     <template v-else>
-      <ElAlert v-if="!available" type="info" :title="t('account.message81')" :closable="false" />
+      <FsusAlert v-if="!available" tone="info" :title="t('account.message81')" :closable="false" />
       <template v-else>
-        <ElSettingsSection :title="t('account.message82')" :description="webp
+        <FsusSettingsSection :title="t('account.message82')" :description="webp
           ? t('account.message83')
           : t('account.message84')">
           <form class="media-upload" @submit.prevent="upload">
             <label for="private-media-file">{{ t('account.message85') }}</label>
             <input id="private-media-file" ref="fileInput" type="file" :accept="webp ? 'image/png,image/jpeg,image/webp' : 'image/png,image/jpeg'"
               :disabled="working" @change="choose" />
-            <ElButton native-type="submit" type="primary" :disabled="!selected || loading" :loading="working">{{ t('account.message86') }}</ElButton>
-            <ElButton v-if="uploadState && !uploadState.asset && !working" native-type="button" @click="cancelUpload">{{ t('account.message87') }}</ElButton>
+            <FsusButton native-type="submit" variant="primary" :disabled="!selected || loading" :loading="working">{{ t('account.message86') }}</FsusButton>
+            <FsusButton v-if="uploadState && !uploadState.asset && !working" native-type="button" @click="cancelUpload">{{ t('account.message87') }}</FsusButton>
           </form>
           <p v-if="resumable" class="media-help">{{ t('account.message88') }}</p>
           <div v-if="uploadState" class="media-progress">
             <span v-if="uploadState.reserved">{{ t('account.message89') }}</span>
             <template v-else>
               <span>{{ t('account.uploadParts', { received: uploadState.received.length, total: Math.ceil(uploadState.length / uploadState.partSize) }) }}</span>
-              <ElProgress :percentage="Math.floor(uploadState.received.length * 100 / Math.ceil(uploadState.length / uploadState.partSize))" :show-text="false" />
+              <FsusProgress :percentage="Math.floor(uploadState.received.length * 100 / Math.ceil(uploadState.length / uploadState.partSize))" :show-text="false" />
             </template>
           </div>
-        </ElSettingsSection>
-        <ElAlert v-if="error" type="error" :title="error" :closable="false" show-icon />
+        </FsusSettingsSection>
+        <FsusAlert v-if="error" tone="danger" :title="error" :closable="false" show-icon />
         <p v-if="feedback" role="status">{{ feedback }}</p>
         <section aria-labelledby="media-list" :aria-busy="loading">
           <header class="media-head">
             <h2 id="media-list" ref="heading" tabindex="-1">{{ t('account.message90') }}</h2>
-            <ElButton text :disabled="working" :loading="loading" @click="load()">{{ t('account.inboxRefresh') }}</ElButton>
+            <FsusButton variant="ghost" :disabled="working" :loading="loading" @click="load()">{{ t('account.inboxRefresh') }}</FsusButton>
           </header>
-          <ElSkeleton v-if="loading && !entries.length" :rows="4" animated />
-          <ElEmptyState v-else-if="!entries.length && !error" :title="t('account.message92')" />
+          <FsusSkeleton v-if="loading && !entries.length" :rows="4" animated />
+          <FsusEmptyState v-else-if="!entries.length && !error" :title="t('account.message92')" />
           <ul v-else-if="entries.length" class="media-items">
             <li v-for="item in entries" :key="item.id" class="media-row">
               <div class="media-name">
@@ -256,20 +269,28 @@ onBeforeUnmount(() => scope.abort())
                 <p>{{ item.width }} × {{ item.height }} · {{ Math.ceil(item.length / 1024) }} KiB · {{ date.format(mediaDate(item.ticks)) }}</p>
               </div>
               <div class="media-actions">
-                <ElButton text @click="openPreview(item)">{{ t('account.message93') }}<span class="media-label"> {{ item.name }}</span></ElButton>
-                <ElButton text type="danger" :disabled="working || loading" @click="remove(item)">{{ t('account.message94') }}<span class="media-label"> {{ item.name }}</span></ElButton>
+                <FsusButton variant="ghost" @click="openPreview(item)">{{ t('account.message93') }}<span class="media-label"> {{ item.name }}</span></FsusButton>
+                <FsusButton variant="danger" :disabled="working || loading" @click="remove(item)">{{ t('account.message94') }}<span class="media-label"> {{ item.name }}</span></FsusButton>
               </div>
             </li>
           </ul>
-          <ElButton v-if="hasMore" text :loading="loading" :disabled="working" @click="load(true)">{{ t('account.message95') }}</ElButton>
+          <FsusButton v-if="hasMore" variant="ghost" :loading="loading" :disabled="working" @click="load(true)">{{ t('account.message95') }}</FsusButton>
         </section>
         <section v-if="preview" class="media-preview" aria-labelledby="media-preview">
           <header class="media-head">
             <h2 id="media-preview" ref="previewHeading" tabindex="-1">{{ preview.name }}</h2>
-            <ElButton text @click="closePreview">{{ t('account.message96') }}</ElButton>
+            <FsusButton variant="ghost" @click="closePreview">{{ t('account.message96') }}</FsusButton>
           </header>
           <img :src="privateMediaHref(preview.id)" :alt="preview.name" @error="error = t('account.message97')" />
         </section>
+        <FsusDialog :open="!!pendingRemoval" :title="t('account.message104')" :close-on-click-backdrop="false"
+          @update:open="open => { if (!open) cancelRemoval() }">
+          <FsusAlert v-if="pendingRemoval" tone="warning" :title="t('account.deleteImageConfirm', { name: pendingRemoval.item.name })" :closable="false" />
+          <template #footer>
+            <FsusButton variant="ghost" @click="cancelRemoval">{{ t('nav.cancel') }}</FsusButton>
+            <FsusButton variant="danger" @click="confirmRemoval">{{ t('account.message105') }}</FsusButton>
+          </template>
+        </FsusDialog>
       </template>
     </template>
   </main>
@@ -280,14 +301,14 @@ onBeforeUnmount(() => scope.abort())
 .media-page > * + * { margin-block-start: var(--fsus-space-5); }
 .media-upload, .media-head, .media-row, .media-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-3); }
 .media-upload input { max-width: 100%; }
-.media-help, .media-progress { margin-block: var(--fsus-space-3) 0; color: var(--el-text-color-secondary); }
+.media-help, .media-progress { margin-block: var(--fsus-space-3) 0; color: var(--fsus-color-text-quiet); }
 .media-progress { display: grid; gap: var(--fsus-space-2); }
 .media-head, .media-row { justify-content: space-between; }
-.media-head h2 { font-size: var(--el-font-size-large); overflow-wrap: anywhere; }
+.media-head h2 { font-size: var(--fsus-typography-heading-sm-size); overflow-wrap: anywhere; }
 .media-items { margin: 0; padding: 0; list-style: none; }
-.media-row { padding-block: var(--fsus-space-3); border-bottom: 1px solid var(--el-border-color-lighter); }
+.media-row { padding-block: var(--fsus-space-3); border-bottom: 1px solid var(--fsus-color-border-lighter); }
 .media-name { min-width: 0; overflow-wrap: anywhere; }
-.media-name p { margin-block: var(--fsus-space-1) 0; color: var(--el-text-color-secondary); }
+.media-name p { margin-block: var(--fsus-space-1) 0; color: var(--fsus-color-text-quiet); }
 .media-preview img { max-width: 100%; max-height: 50vh; object-fit: contain; }
 .media-label { position: absolute; inline-size: 1px; block-size: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
 </style>

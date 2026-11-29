@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { t, siteLocale } from '../siteLocale'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type InputHTMLAttributes } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
-  ElAlert, ElButton, ElConversationListItem, ElDialog, ElEmptyState, ElInlineActions, ElInput,
-  ElOption, ElSelect, ElSkeleton, ElTag, ElTaskPageHeader,
-} from '@ozwasyd/element-plus'
+  FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusFormItem, FsusInlineActions, FsusInput,
+  FsusOption, FsusSelect, FsusSkeleton, FsusTag,
+} from '@ozwasyd/fsusui'
 import { api, ApiError, ProtocolError, type InboxFilter, type InboxListItem, type InboxThread } from '../../../Contracts/client'
 import { createInboxConversation, inboxComposeEnabled, replyInboxConversation } from '../../../Contracts/inbox-write'
 import { watchInboxWake } from '../../../Contracts/inbox-wake'
@@ -13,6 +13,8 @@ import InboxSplitWorkspace from '../components/InboxSplitWorkspace.vue'
 import { useDelayedBusy, useMediaQuery } from '../delayedBusy'
 import { createInboxTimeFormatter, inboxBubbleVariant, inboxStatusTagType, type InboxRenderedMessage } from '../inboxPresentation'
 import { credentialEpoch, currentSession, identityEpoch, recheckCredential, refreshSession } from '../session'
+
+const ticketSubjectInputAttrs = { id: 'ticket-subject' } satisfies InputHTMLAttributes
 
 const filters = computed<ReadonlyArray<{ value: InboxFilter; label: string }>>(() => [
   { value: 'all', label: t('account.message129') },
@@ -430,31 +432,32 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="inbox-page">
-    <ElTaskPageHeader :key="currentSession ? 'signed-in' : 'signed-out'" :title="t('account.message110')"
-      :description="currentSession ? t('account.inboxSummary') : undefined" density="compact">
-      <template v-if="currentSession" #actions>
-        <ElInlineActions class="inbox-header-actions" density="compact">
-          <ElButton native-type="button" text :loading="refreshLoading" :disabled="sending" @click="reloadInbox(cursor, 'refresh')">{{ t('account.inboxRefresh') }}</ElButton>
-          <ElButton v-if="writable" native-type="button" type="primary" :disabled="sending" @click="openCompose">{{ t('account.message115') }}</ElButton>
-        </ElInlineActions>
-      </template>
-    </ElTaskPageHeader>
+    <header class="inbox-header">
+      <div>
+        <h1>{{ t('account.message110') }}</h1>
+        <p v-if="currentSession">{{ t('account.inboxSummary') }}</p>
+      </div>
+      <FsusInlineActions v-if="currentSession" class="inbox-header-actions">
+          <FsusButton native-type="button" variant="ghost" :loading="refreshLoading" :disabled="sending" @click="reloadInbox(cursor, 'refresh')">{{ t('account.inboxRefresh') }}</FsusButton>
+          <FsusButton v-if="writable" native-type="button" variant="primary" :disabled="sending" @click="openCompose">{{ t('account.message115') }}</FsusButton>
+      </FsusInlineActions>
+    </header>
 
-    <ElAlert v-if="notice" :title="notice" type="success" show-icon @close="notice = ''" />
+    <FsusAlert v-if="notice" :title="notice" tone="success" closable show-icon @close="notice = ''" />
 
-    <ElAlert v-if="error && !composing" :title="error" type="error" :closable="false" show-icon>
+    <FsusAlert v-if="error && !composing" :title="error" tone="danger" :closable="false" show-icon>
       <template v-if="currentSession" #default>
-        <ElButton native-type="button" text @click="reloadInbox(cursor, 'refresh')">{{ t('reading.retry') }}</ElButton>
+        <FsusButton native-type="button" variant="ghost" @click="reloadInbox(cursor, 'refresh')">{{ t('reading.retry') }}</FsusButton>
       </template>
-    </ElAlert>
+    </FsusAlert>
 
-    <ElSkeleton v-if="checking && !currentSession" :rows="5" animated />
+    <FsusSkeleton v-if="checking && !currentSession" :rows="5" animated />
 
-    <ElEmptyState v-else-if="!currentSession" :title="t('account.message113')">
+    <FsusEmptyState v-else-if="!currentSession" :title="t('account.message113')">
       <template #actions>
         <RouterLink class="inbox-login-link" to="/login">{{ t('page.login') }}</RouterLink>
       </template>
-    </ElEmptyState>
+    </FsusEmptyState>
 
     <InboxSplitWorkspace v-else ref="workspace"
       :has-selection="hasSelection" :has-thread="Boolean(thread)" :list-label="t('account.message114')" :detail-label="t('account.message123')"
@@ -475,77 +478,95 @@ onBeforeUnmount(() => {
       <template #list-toolbar>
         <header class="inbox-list-toolbar-row">
           <h2 id="inbox-list" ref="listHeading" class="inbox-list-heading" tabindex="-1">{{ t('account.message114') }}</h2>
-          <ElSelect v-model="filter" :ariaLabel="t('account.message116')" class="inbox-filter">
-            <ElOption v-for="item in filters" :key="item.value" :label="item.label" :value="item.value" />
-          </ElSelect>
+          <FsusSelect v-model="filter" v-bind="{ 'aria-label': t('account.message116') }" class="inbox-filter">
+            <FsusOption v-for="item in filters" :key="item.value" :label="item.label" :value="item.value" />
+          </FsusSelect>
         </header>
       </template>
 
       <template #empty-list-actions>
-        <ElButton v-if="filter !== 'all'" native-type="button" text @click="filter = 'all'">{{ t('account.inboxResetFilter') }}</ElButton>
-        <ElButton v-else-if="writable" native-type="button" type="primary" :disabled="sending" @click="openCompose">{{ t('account.message115') }}</ElButton>
+        <FsusButton v-if="filter !== 'all'" native-type="button" variant="ghost" @click="filter = 'all'">{{ t('account.inboxResetFilter') }}</FsusButton>
+        <FsusButton v-else-if="writable" native-type="button" variant="primary" :disabled="sending" @click="openCompose">{{ t('account.message115') }}</FsusButton>
       </template>
 
       <template #list-items>
-        <ElConversationListItem v-for="row in rows" :key="String(row.id)" :title="row.subject" :preview="row.preview || undefined"
-          :meta="rowMeta(row)" :selected="row.id === selected" :disabled="sending" density="compact" @select="selectConversation(row.id, $event)">
-          <template #badges>
-            <ElTag v-if="row.unreadCount" size="small" disable-transitions>{{ t('account.unreadCount', { count: row.unreadCount }) }}</ElTag>
-            <ElTag v-else size="small" :type="row.isSystem ? 'info' : inboxStatusTagType(row.status)" disable-transitions>
+        <div v-for="row in rows" :key="String(row.id)" role="listitem" class="inbox-conversation-row">
+          <FsusButton class="inbox-conversation-action" variant="ghost" block :disabled="sending"
+            v-bind="{ 'aria-current': row.id === selected ? 'true' : undefined }" @click="selectConversation(row.id, $event)">
+            <span class="inbox-conversation-content">
+              <span class="inbox-conversation-title">{{ row.subject }}</span>
+              <span class="inbox-conversation-meta">{{ rowMeta(row) }}</span>
+              <span v-if="row.preview" class="inbox-conversation-preview">{{ row.preview }}</span>
+              <span class="inbox-conversation-badges">
+            <FsusTag v-if="row.unreadCount" size="sm">{{ t('account.unreadCount', { count: row.unreadCount }) }}</FsusTag>
+            <FsusTag v-else size="sm" :tone="row.isSystem ? 'info' : inboxStatusTagType(row.status)">
               {{ row.isSystem ? t('admin.inbox.m32') : statuses[row.status] }}
-            </ElTag>
-          </template>
-        </ElConversationListItem>
+            </FsusTag>
+              </span>
+            </span>
+          </FsusButton>
+        </div>
       </template>
 
       <template #thread-actions>
-        <ElButton v-if="thread?.unreadCount" native-type="button" text type="primary" :loading="markLoading"
-          :disabled="markPending || sending" @click="markRead">{{ t('account.message124') }}</ElButton>
+        <FsusButton v-if="thread?.unreadCount" native-type="button" variant="link" :loading="markLoading"
+          :disabled="markPending || sending" @click="markRead">{{ t('account.message124') }}</FsusButton>
       </template>
 
       <template v-if="thread" #thread-context>
-        <ElTag size="small" :type="inboxStatusTagType(thread.status)" disable-transitions>{{ statuses[thread.status] }}</ElTag>
-        <ElTag v-if="thread.isSystem" size="small" type="info" disable-transitions>{{ t('admin.inbox.m32') }}</ElTag>
-        <ElTag v-if="thread.unreadCount" size="small" disable-transitions>{{ t('account.unreadCount', { count: thread.unreadCount }) }}</ElTag>
+        <FsusTag size="sm" :tone="inboxStatusTagType(thread.status)">{{ statuses[thread.status] }}</FsusTag>
+        <FsusTag v-if="thread.isSystem" size="sm" tone="info">{{ t('admin.inbox.m32') }}</FsusTag>
+        <FsusTag v-if="thread.unreadCount" size="sm">{{ t('account.unreadCount', { count: thread.unreadCount }) }}</FsusTag>
         <span v-if="thread.messages.length" class="inbox-context-time">{{ timeFormat.full(thread.messages[thread.messages.length - 1].createdAt) }}</span>
       </template>
     </InboxSplitWorkspace>
 
-    <ElDialog v-if="currentSession && writable" :model-value="composing" :title="t('account.message115')" append-to-body
-      width="min(32rem, calc(100vw - 2rem))" :close-on-press-escape="!sending" :close-on-click-modal="!sending" :show-close="!sending"
-      @update:model-value="open => { if (!open) closeCompose() }">
+    <FsusDialog v-if="currentSession && writable" :open="composing" :title="t('account.message115')" teleported
+      width="min(32rem, calc(100vw - 2rem))" :close-on-escape="!sending" :close-on-click-backdrop="!sending" :show-close="!sending"
+      @update:open="open => { if (!open) closeCompose() }">
       <form id="inbox-ticket-form" class="inbox-dialog-form" @submit.prevent="sendTicket">
-        <ElAlert v-if="error" :title="error" type="error" :closable="false" show-icon />
-        <div class="inbox-dialog-field">
+        <FsusAlert v-if="error" :title="error" tone="danger" :closable="false" show-icon />
+        <FsusFormItem class="inbox-dialog-field">
           <label for="ticket-subject">{{ t('account.message117') }}</label>
-          <ElInput id="ticket-subject" v-model="subject" :placeholder="t('account.inboxSubjectPlaceholder')" :disabled="sending" />
-        </div>
-        <div class="inbox-dialog-field">
+          <FsusInput v-bind="ticketSubjectInputAttrs" :model-value="subject" :placeholder="t('account.inboxSubjectPlaceholder')" :disabled="sending"
+            @update:model-value="value => { subject = String(value) }" />
+        </FsusFormItem>
+        <FsusFormItem class="inbox-dialog-field">
           <label for="ticket-body">{{ t('account.message118') }}</label>
-          <ElInput id="ticket-body" v-model="ticket" type="textarea" :placeholder="t('account.inboxBodyPlaceholder')"
-            :autosize="{ minRows: 4, maxRows: 8 }" :disabled="sending" />
-        </div>
+          <textarea id="ticket-body" v-model="ticket" class="auth-native-textarea inbox-ticket-body" :placeholder="t('account.inboxBodyPlaceholder')"
+            :rows="4" :disabled="sending" />
+        </FsusFormItem>
       </form>
       <template #footer>
-        <ElInlineActions density="compact">
-          <ElButton native-type="button" :disabled="sending" @click="closeCompose">{{ t('nav.cancel') }}</ElButton>
-          <ElButton type="primary" native-type="submit" v-bind="{ form: 'inbox-ticket-form' }" :disabled="!ticket.trim()" :loading="sending">{{ t('account.message119') }}</ElButton>
-        </ElInlineActions>
+        <FsusInlineActions>
+          <FsusButton native-type="button" :disabled="sending" @click="closeCompose">{{ t('nav.cancel') }}</FsusButton>
+          <FsusButton variant="primary" native-type="submit" v-bind="{ form: 'inbox-ticket-form' }" :disabled="!ticket.trim()" :loading="sending">{{ t('account.message119') }}</FsusButton>
+        </FsusInlineActions>
       </template>
-    </ElDialog>
+    </FsusDialog>
   </main>
 </template>
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
+.inbox-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); }
+.inbox-header h1 { margin: 0; }
+.inbox-header p { margin: var(--fsus-space-2) 0 0; color: var(--fsus-color-text-muted); }
+.inbox-conversation-action { justify-content: flex-start; block-size: auto; text-align: start; white-space: normal; border-radius: 0; }
+.inbox-conversation-action[aria-current] { background: var(--fsus-state-selected-bg); }
+.inbox-conversation-content { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
+.inbox-conversation-title { font-weight: 700; overflow-wrap: anywhere; }
+.inbox-conversation-meta, .inbox-conversation-preview { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); overflow-wrap: anywhere; }
+.inbox-conversation-badges { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); }
 .inbox-page { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
 .inbox-header-actions { align-items: safe center; }
 .inbox-login-link { display: inline-flex; align-items: center; min-block-size: 44px; color: var(--fsus-scholarly-blue); font-weight: 500; }
 .inbox-list-toolbar-row { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); align-items: safe center; justify-content: space-between; }
-.inbox-list-heading { margin: 0; font-size: var(--el-font-size-base); font-weight: 700; line-height: 1.4; color: var(--el-text-color-primary); }
+.inbox-list-heading { margin: 0; font-size: var(--fsus-typography-body-md-size); font-weight: 700; line-height: 1.4; color: var(--fsus-color-text-primary); }
 .inbox-filter { inline-size: min(9.5rem, 100%); }
-.inbox-context-time { margin-inline-start: auto; color: var(--el-text-color-secondary); font-size: var(--el-font-size-extra-small); font-variant-numeric: tabular-nums; }
+.inbox-context-time { margin-inline-start: auto; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; }
 .inbox-dialog-form { display: grid; gap: var(--fsus-space-4); }
 .inbox-dialog-field { @include fields.account-field; }
 .inbox-dialog-field label { @include fields.account-label; }
+.inbox-ticket-body { field-sizing: content; min-block-size: calc(4lh + var(--fsus-space-4)); max-block-size: calc(8lh + var(--fsus-space-4)); }
 </style>

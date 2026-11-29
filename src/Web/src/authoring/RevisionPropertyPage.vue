@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { nextTick, onScopeDispose, ref, shallowRef, useId, watch } from 'vue'
-import { ElButton } from '@ozwasyd/element-plus'
+import { FsusButton } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { propertyApi, type PropertyWorkspace } from '../../../Contracts/property-values'
 import { WireLimits } from '../../../Contracts/wire.generated'
@@ -75,7 +75,7 @@ onScopeDispose(() => request?.abort())
     <p v-else-if="state === 'stale'" role="alert">{{ t('author.revisionPropertyPage.the.saved.draft.changed.reopen.the.comparison.for') }}</p>
     <template v-else-if="state === 'failed'">
       <p role="alert">{{ t('author.revisionPropertyPage.could.not.load.saved.properties') }}</p>
-      <ElButton text native-type="button" @click="load(0)">{{ t('author.revisionPropertyPage.reload.saved.properties') }}</ElButton>
+      <FsusButton variant="ghost" native-type="button" @click="load(0)">{{ t('author.revisionPropertyPage.reload.saved.properties') }}</FsusButton>
     </template>
     <template v-if="state === 'ready' && data">
       <p v-if="!data.fields.length">{{ t('author.revisionPropertyPage.no.saved.property.values') }}</p>
@@ -86,9 +86,9 @@ onScopeDispose(() => request?.abort())
         </template>
       </dl>
       <nav v-if="offset > 0 || data.nextKey" class="revision-property-pages" :aria-label="`${label} pages`">
-        <ElButton text native-type="button" :disabled="offset === 0" @click="turn(false)">{{ t('reading.previous') }}</ElButton>
+        <FsusButton variant="ghost" native-type="button" :disabled="offset === 0" @click="turn(false)">{{ t('reading.previous') }}</FsusButton>
         <span role="status">{{ t('author.revisionPropertyPage.page', { p0: String(1 + offset / WireLimits.PropertyPageSize) }) }}</span>
-        <ElButton text native-type="button" :disabled="!data.nextKey" @click="turn(true)">{{ t('reading.next') }}</ElButton>
+        <FsusButton variant="ghost" native-type="button" :disabled="!data.nextKey" @click="turn(true)">{{ t('reading.next') }}</FsusButton>
       </nav>
     </template>
   </section>

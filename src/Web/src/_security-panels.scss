@@ -3,9 +3,9 @@
     display: grid;
     gap: var(--fsus-space-3);
     padding: var(--fsus-space-3) var(--fsus-space-4);
-    border: 1px solid var(--el-border-color-lighter);
+    border: 1px solid var(--fsus-color-border-lighter);
     border-radius: var(--fsus-radius-control, 8px);
-    background: var(--el-bg-color-page);
+    background: var(--fsus-color-surface-page);
     min-inline-size: 0;
   }
 
@@ -25,16 +25,16 @@
 
   #{$panel}-title {
     margin: 0;
-    font-size: var(--el-font-size-base);
+    font-size: var(--fsus-typography-body-md-size);
     font-weight: 600;
     line-height: 1.4;
-    color: var(--el-text-color-primary);
+    color: var(--fsus-color-text-primary);
   }
 
   #{$panel}-copy {
     margin: 0;
-    font-size: var(--el-font-size-small);
+    font-size: var(--fsus-typography-caption-md-size);
     line-height: 1.55;
-    color: var(--el-text-color-secondary);
+    color: var(--fsus-color-text-quiet);
   }
 }

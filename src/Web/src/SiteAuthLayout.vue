@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useTemplateRef } from 'vue'
 import { RouterLink } from 'vue-router'
-import type { ThemeMode } from '@ozwasyd/element-plus/theme'
+import type { ThemeMode } from '@ozwasyd/fsusui/theme'
 import SiteHeaderPreferences from './SiteHeaderPreferences.vue'
 import { siteTitle } from './siteBrand'
 

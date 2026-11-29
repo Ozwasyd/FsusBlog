@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
-import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { ElAlert, ElButton, ElCheckbox, ElCheckboxGroup, ElInput, ElOption, ElRadio, ElRadioGroup, ElSelect, ElSettingsSection } from '@ozwasyd/element-plus'
+import { computed, nextTick, onScopeDispose, ref, shallowRef, watch, type HTMLAttributes } from 'vue'
+import { FsusAlert, FsusButton, FsusCheckbox, FsusCheckboxGroup, FsusInput, FsusRadio, FsusRadioGroup, FsusSelect, FsusSettingsSection } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import {
   normalizePropertyDecimal, propertyApi, propertyKinds,
@@ -36,7 +36,7 @@ const options = ref<PropertyOption[]>([])
 const editing = shallowRef<EditableProperty>()
 const value = ref('')
 const valueForm = ref<HTMLFormElement>()
-const valueInput = ref<InstanceType<typeof ElInput>>()
+const valueInput = ref<InstanceType<typeof FsusInput>>()
 const boolean = ref<boolean | ''>('')
 const selected = ref<string[]>([])
 const retryCount = ref(0)
@@ -62,6 +62,7 @@ const kindLabels: Record<PropertyKind, MessageKey> = {
   text: 'author.properties.text', number: 'author.properties.number', boolean: 'author.properties.boolean', date: 'admin.traffic.date', 'single-select': 'author.properties.singleSelect',
   'multi-select': 'author.properties.multipleSelect', 'article-reference': 'author.properties.articleReference', url: 'author.properties.url',
 }
+const definitionKindOptions = computed(() => propertyKinds.map(kind => ({ value: kind, label: t(kindLabels[kind]) })))
 const isSelection = (kind: PropertyKind) => kind === 'single-select' || kind === 'multi-select'
 const inputHelp = computed(() => {
   switch (editing.value?.kind) {
@@ -129,7 +130,7 @@ function selectOne(answer: unknown) {
   formTouched.value = true
 }
 
-function selectMany(answers: readonly (string | number)[]) {
+function selectMany(answers: readonly (string | number | boolean)[]) {
   selected.value = answers.filter((item): item is string => typeof item === 'string')
   formTouched.value = true
 }
@@ -442,7 +443,7 @@ function openValueForm(field: EditableProperty) {
   const lifetime = scope
   void nextTick(() => {
     if (lifetime.signal.aborted || editing.value !== field) return
-    if (valueInput.value?.input && !valueInput.value.input.disabled) valueInput.value.focus()
+    if (valueInput.value?.ref && !valueInput.value.ref.disabled) valueInput.value.focus()
     else valueForm.value?.querySelector<HTMLElement>('input:enabled, button:enabled')?.focus()
   })
 }
@@ -482,8 +483,8 @@ watch([() => props.sourceTarget, () => props.inspectorReady, () => props.disable
       if (!await verifySourceMatch(raw, target) || !current() || editing.value || document.activeElement !== previousFocus) return
       beginValue(field)
       await nextTick()
-      const control = valueInput.value?.input
-      const ownsInput = () => current() && editing.value === field && value.value === raw && valueInput.value?.input === control &&
+      const control = valueInput.value?.ref
+      const ownsInput = () => current() && editing.value === field && value.value === raw && valueInput.value?.ref === control &&
         control instanceof HTMLInputElement && control.value === raw && control.isConnected && !control.disabled && !control.readOnly &&
         !control.closest('[inert]') && control.getClientRects().length > 0
       if (!(control instanceof HTMLInputElement) || !ownsInput() || document.activeElement !== previousFocus) return
@@ -503,16 +504,14 @@ watch([() => props.sourceTarget, () => props.inspectorReady, () => props.disable
 </script>
 
 <template>
-  <ElSettingsSection density="compact" title-tag="h3" ariaLabelledby="article-properties-title">
-    <template #title>
-      <span id="article-properties-title" ref="heading" tabindex="-1">{{ t('author.properties.properties') }}</span>
-    </template>
+  <FsusSettingsSection title="" v-bind="{ 'aria-labelledby': 'article-properties-title' }">
+    <h3 id="article-properties-title" ref="heading" tabindex="-1">{{ t('author.properties.properties') }}</h3>
     <p v-if="mutating" class="property-status" role="status">{{ t('author.properties.savingArticleProperties') }}</p>
     <p v-else-if="busy" class="property-status" role="status">{{ t('author.properties.loadingArticleProperties') }}</p>
     <p v-if="message" class="property-status" role="status">{{ message }}</p>
-    <ElAlert v-if="failure" :title="failure" type="error" :closable="false" />
-    <ElButton v-if="shouldReload && !staged.size" :disabled="busy || disabled" @click="retryCount++">{{ t('author.properties.reloadProperties') }}</ElButton>
-    <ElButton v-if="canRetry && retained" :disabled="busy || disabled" @click="perform(retained)">{{ t('author.properties.retryLastPropertyChange') }}</ElButton>
+    <FsusAlert v-if="failure" :title="failure" tone="danger" :closable="false" />
+    <FsusButton v-if="shouldReload && !staged.size" :disabled="busy || disabled" @click="retryCount++">{{ t('author.properties.reloadProperties') }}</FsusButton>
+    <FsusButton v-if="canRetry && retained" :disabled="busy || disabled" @click="perform(retained)">{{ t('author.properties.retryLastPropertyChange') }}</FsusButton>
     <div v-if="batchMode" class="property-batch">
       <p v-if="staged.size" role="status">{{ t(staged.size === 1 ? 'author.properties.stagedOne' : 'author.properties.stagedMany', { count: staged.size }) }}</p>
       <p v-else>{{ t('author.properties.choosePropertiesToEditAndStageThemBefore') }}</p>
@@ -521,18 +520,18 @@ watch([() => props.sourceTarget, () => props.inspectorReady, () => props.disable
       <ul v-if="staged.size" class="staged-properties" :aria-label="t('author.properties.stagedPropertyChanges')">
         <li v-for="entry in staged.values()" :key="entry.field.definitionId">
           <span>{{ entry.field.label }} · {{ showValue(entry.field, entry.value) }}</span>
-          <ElButton text native-type="button" :disabled="busy || canRetry || !!editing" @click="unstage(entry.field.definitionId)">
+          <FsusButton variant="ghost" native-type="button" :disabled="busy || canRetry || !!editing" @click="unstage(entry.field.definitionId)">
             {{ t('author.properties.unstageLabel', { label: entry.field.label }) }}
-          </ElButton>
+          </FsusButton>
         </li>
       </ul>
       <div class="editor-taxonomy-actions">
-        <ElButton type="primary" native-type="button" :disabled="disabledInput || !staged.size || !!editing" @click="saveBatch">
+        <FsusButton variant="primary" native-type="button" :disabled="disabledInput || !staged.size || !!editing" @click="saveBatch">
           {{ t('author.properties.savePropertyChanges') }}
-        </ElButton>
-        <ElButton native-type="button" :disabled="busy || canRetry" @click="discardBatch">
+        </FsusButton>
+        <FsusButton native-type="button" :disabled="busy || canRetry" @click="discardBatch">
           {{ staged.size ? t('author.properties.discardStagedChanges') : t('author.properties.cancelBatch') }}
-        </ElButton>
+        </FsusButton>
       </div>
     </div>
     <template v-if="workspace && !shouldReload">
@@ -542,101 +541,107 @@ watch([() => props.sourceTarget, () => props.inspectorReady, () => props.disable
           <dt>{{ field.label }}</dt>
           <dd>
             <span>{{ showValue(field) }}</span>
-            <ElButton
+            <FsusButton
               v-if="!field.deprecated || field.value.kind !== 'missing'"
               v-bind="{ id: fieldActionId(field) }"
-              text
-              size="small"
+              variant="ghost"
+              size="sm"
               :disabled="disabledInput || creating || !!editing || (batchMode && batchFull && !staged.has(field.definitionId))"
               @click="openValueForm(field)"
             >
               {{ field.deprecated ? t('author.properties.manage') : t('admin.inventory.edit') }} {{ field.label }}
-            </ElButton>
+            </FsusButton>
           </dd>
         </div>
       </dl>
       <nav v-if="pageKeys.length > 1 || workspace.nextKey" class="editor-taxonomy-actions" :aria-label="t('author.properties.propertyPages')">
-        <ElButton text size="small" native-type="button" :disabled="disabledInput || !!editing || creating || pageKeys.length === 1"
-          @click="changePage(false)">{{ t('author.properties.previousProperties') }}</ElButton>
+        <FsusButton variant="ghost" size="sm" native-type="button" :disabled="disabledInput || !!editing || creating || pageKeys.length === 1"
+          @click="changePage(false)">{{ t('author.properties.previousProperties') }}</FsusButton>
         <span role="status">{{ t('author.properties.pageNumber', { page: pageKeys.length }) }}</span>
-        <ElButton text size="small" native-type="button" :disabled="disabledInput || !!editing || creating || !workspace.nextKey"
-          @click="changePage(true)">{{ t('author.properties.moreProperties') }}</ElButton>
+        <FsusButton variant="ghost" size="sm" native-type="button" :disabled="disabledInput || !!editing || creating || !workspace.nextKey"
+          @click="changePage(true)">{{ t('author.properties.moreProperties') }}</FsusButton>
       </nav>
       <div v-if="!creating && !editing && !batchMode" class="editor-taxonomy-actions">
-        <ElButton size="small" :disabled="disabledInput" native-type="button" @click="startDefinition">{{ t('author.properties.addProperty') }}</ElButton>
-        <ElButton v-if="workspace.fields.length" size="small" :disabled="disabledInput" native-type="button" @click="startBatch">{{ t('author.properties.editMultipleProperties') }}</ElButton>
+        <FsusButton size="sm" :disabled="disabledInput" native-type="button" @click="startDefinition">{{ t('author.properties.addProperty') }}</FsusButton>
+        <FsusButton v-if="workspace.fields.length" size="sm" :disabled="disabledInput" native-type="button" @click="startBatch">{{ t('author.properties.editMultipleProperties') }}</FsusButton>
       </div>
       <form v-if="creating" class="property-form" @submit.prevent="createDefinition">
         <label for="new-property-label">{{ t('author.properties.propertyLabel') }}</label>
-        <ElInput id="new-property-label" v-model="definitionName" :disabled="disabledInput" @input="formTouched = true" />
+        <FsusInput v-bind="{ id: 'new-property-label' } as Pick<HTMLAttributes, 'id' | 'class'>" :model-value="definitionName" :disabled="disabledInput"
+          @update:model-value="definitionName = String($event)" @input="formTouched = true" />
         <label for="new-property-key">{{ t('author.properties.propertyKey') }}</label>
-        <ElInput id="new-property-key" v-model="definitionKey" :disabled="disabledInput" @input="formTouched = true" />
-        <label for="new-property-type">{{ t('author.properties.propertyType') }}</label>
-        <ElSelect
-          id="new-property-type" :model-value="definitionKind" :ariaLabel="t('author.properties.propertyType')" :disabled="disabledInput"
+        <FsusInput v-bind="{ id: 'new-property-key' } as Pick<HTMLAttributes, 'id' | 'class'>" :model-value="definitionKey" :disabled="disabledInput"
+          @update:model-value="definitionKey = String($event)" @input="formTouched = true" />
+        <span>{{ t('author.properties.propertyType') }}</span>
+        <FsusSelect
+          v-bind="{ id: 'new-property-type', 'aria-label': t('author.properties.propertyType') }"
+          :model-value="definitionKind" :options="definitionKindOptions" :disabled="disabledInput"
           @update:model-value="setKind"
-        >
-          <ElOption v-for="kind in propertyKinds" :key="kind" :label="t(kindLabels[kind])" :value="kind" />
-        </ElSelect>
+        />
         <template v-if="isSelection(definitionKind)">
           <div v-for="(option, index) in options" :key="option.id" class="property-form">
             <label :for="`option-${option.id}`">{{ t('author.properties.optionNumber', { index: index + 1 }) }}</label>
-            <ElInput :id="`option-${option.id}`" v-model="option.label" :disabled="disabledInput" @input="formTouched = true" />
-            <ElButton text :disabled="disabledInput" @click="removeOption(option.id)">{{ t('author.properties.removeOption', { index: index + 1 }) }}</ElButton>
+            <FsusInput v-bind="{ id: `option-${option.id}` } as Pick<HTMLAttributes, 'id' | 'class'>" :model-value="option.label" :disabled="disabledInput"
+              @update:model-value="option.label = String($event)" @input="formTouched = true" />
+            <FsusButton variant="ghost" :disabled="disabledInput" @click="removeOption(option.id)">{{ t('author.properties.removeOption', { index: index + 1 }) }}</FsusButton>
           </div>
-          <ElButton text :disabled="disabledInput || options.length >= 32" @click="addOption">{{ t('author.properties.addOption') }}</ElButton>
+          <FsusButton variant="ghost" :disabled="disabledInput || options.length >= 32" @click="addOption">{{ t('author.properties.addOption') }}</FsusButton>
         </template>
         <div class="editor-taxonomy-actions">
-          <ElButton native-type="submit" type="primary" :disabled="disabledInput">{{ t('author.properties.createProperty') }}</ElButton>
-          <ElButton :disabled="busy || canRetry" @click="clearEdits">{{ t('nav.cancel') }}</ElButton>
+          <FsusButton native-type="submit" variant="primary" :disabled="disabledInput">{{ t('author.properties.createProperty') }}</FsusButton>
+          <FsusButton :disabled="busy || canRetry" @click="clearEdits">{{ t('nav.cancel') }}</FsusButton>
         </div>
       </form>
       <form v-if="editing" ref="valueForm" class="property-form" @submit.prevent="writeValue()">
         <p v-if="editing.deprecated" class="metadata">{{ t('author.properties.thisPropertyIsDeprecatedYouCanRemoveIts') }}</p>
-        <ElRadioGroup
-          v-if="editing.kind === 'boolean'" :model-value="boolean" :label="t('author.properties.labelValue', { label: editing.label })"
+        <FsusRadioGroup
+          v-if="editing.kind === 'boolean'" :model-value="boolean"
+          v-bind="{ 'aria-label': t('author.properties.labelValue', { label: editing.label }) }"
           :disabled="editingDisabled" @update:model-value="setBoolean"
         >
-          <ElRadio :value="true">{{ t('author.helper.true') }}</ElRadio>
-          <ElRadio :value="false">{{ t('author.helper.false') }}</ElRadio>
-        </ElRadioGroup>
-        <ElRadioGroup
-          v-else-if="editing.kind === 'single-select'" :model-value="selected[0] ?? ''" :label="t('author.properties.labelValue', { label: editing.label })"
+          <FsusRadio :value="true">{{ t('author.helper.true') }}</FsusRadio>
+          <FsusRadio :value="false">{{ t('author.helper.false') }}</FsusRadio>
+        </FsusRadioGroup>
+        <FsusRadioGroup
+          v-else-if="editing.kind === 'single-select'" :model-value="selected[0] ?? ''"
+          v-bind="{ 'aria-label': t('author.properties.labelValue', { label: editing.label }) }"
           :disabled="editingDisabled" @update:model-value="selectOne"
         >
-          <ElRadio v-for="option in editing.options" :key="option.id" :value="option.id">{{ option.label }}</ElRadio>
-        </ElRadioGroup>
-        <ElCheckboxGroup
-          v-else-if="editing.kind === 'multi-select'" :model-value="selected" :label="t('author.properties.labelValue', { label: editing.label })"
+          <FsusRadio v-for="option in editing.options" :key="option.id" :value="option.id">{{ option.label }}</FsusRadio>
+        </FsusRadioGroup>
+        <FsusCheckboxGroup
+          v-else-if="editing.kind === 'multi-select'" :model-value="selected"
+          v-bind="{ 'aria-label': t('author.properties.labelValue', { label: editing.label }) }"
           :disabled="editingDisabled" @update:model-value="selectMany"
         >
-          <ElCheckbox v-for="option in editing.options" :key="option.id" :label="option.id">{{ option.label }}</ElCheckbox>
-        </ElCheckboxGroup>
+          <FsusCheckbox v-for="option in editing.options" :key="option.id" :value="option.id">{{ option.label }}</FsusCheckbox>
+        </FsusCheckboxGroup>
         <template v-else>
           <label for="property-value">{{ t('author.properties.labelValue', { label: editing.label }) }}</label>
-          <ElInput id="property-value" ref="valueInput" v-model="value" :disabled="editingDisabled" @input="formTouched = true" />
+          <FsusInput v-bind="{ id: 'property-value' } as Pick<HTMLAttributes, 'id' | 'class'>" ref="valueInput" :model-value="value" :disabled="editingDisabled"
+            @update:model-value="value = String($event)" @input="formTouched = true" />
         </template>
         <p v-if="inputHelp" class="metadata">{{ inputHelp }}</p>
         <div class="editor-taxonomy-actions">
-          <ElButton v-if="!editing.deprecated" native-type="submit" type="primary" :disabled="disabledInput">
+          <FsusButton v-if="!editing.deprecated" native-type="submit" variant="primary" :disabled="disabledInput">
             {{ batchMode ? t('author.properties.stageProperty') : t('author.properties.saveProperty') }}
-          </ElButton>
-          <ElButton v-if="editing.value.kind !== 'missing'" :disabled="disabledInput" native-type="button" @click="writeValue('remove')">
+          </FsusButton>
+          <FsusButton v-if="editing.value.kind !== 'missing'" :disabled="disabledInput" native-type="button" @click="writeValue('remove')">
             {{ batchMode ? t('author.properties.stageRemoval') : t('author.properties.removeValue') }}
-          </ElButton>
-          <ElButton :disabled="busy || canRetry" @click="cancelValueForm">{{ t('nav.cancel') }}</ElButton>
+          </FsusButton>
+          <FsusButton :disabled="busy || canRetry" @click="cancelValueForm">{{ t('nav.cancel') }}</FsusButton>
         </div>
       </form>
     </template>
-  </ElSettingsSection>
+  </FsusSettingsSection>
 </template>
 
 <style scoped>
-.property-status, .property-empty { margin: 0; color: var(--fsus-muted); font-size: var(--fsus-font-size-sm, 0.875rem); }
+.property-status, .property-empty { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-body-md-size); }
 .property-list { display: grid; gap: var(--fsus-space-2); margin: 0; }
 .property-row { display: grid; gap: 2px; padding-block-end: var(--fsus-space-2); border-block-end: 1px solid var(--fsus-border); }
 .property-row:last-child { padding-block-end: 0; border-block-end: 0; }
-.property-row dt { font-size: var(--fsus-font-size-xs, 0.8125rem); font-weight: 500; color: var(--fsus-muted); }
+.property-row dt { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-muted); }
 .property-row dd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); margin: 0; overflow-wrap: anywhere; }
 .property-form, .property-batch { display: grid; gap: var(--fsus-space-2); min-width: 0; }
 .property-batch p, .staged-properties { margin-block: 0; }

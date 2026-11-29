@@ -408,7 +408,7 @@ await isolated.withBrowserEvidence(
     await loc.exactLabel(publisher, 'Title').fill(title)
     await loc.exactLabel(publisher, 'Body').fill(body)
     if (config.requireNative) {
-      await visible(publisher.locator('.el-markdown-editor'))
+      await visible(publisher.locator('.workspace-source__markdown'))
       await hidden(publisher.getByText('Rich editing unavailable.', { exact: false }))
     }
 
@@ -605,9 +605,9 @@ await isolated.withBrowserEvidence(
     await loc.exactButton(visitor, 'Menu').click()
     const theme = loc.roleWithExactName(visitor, 'radiogroup', 'Theme mode').filter({ visible: true })
     await loc.exactText(theme, 'Dark').click()
+    await visitor.waitForFunction(() => document.documentElement.classList.contains('dark'))
     assert.equal(await loc.exactRadio(theme, 'Dark').isChecked(), true)
     await loc.exactButton(visitor, 'Menu').click()
-    await visitor.waitForFunction(() => document.documentElement.classList.contains('dark'))
     await isolated.assertScrollWidth(visitor, 375)
     await screen(visitor, 'home-mobile-dark')
     await loc.exactLink(visitor, title).click()

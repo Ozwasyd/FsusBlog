@@ -20,7 +20,7 @@ const group = (page, name) => loc.exactRegion(page.getByRole('main'), `${name} a
 const tabList = page => page.getByRole('tablist', { name: 'Open articles' })
 const openTabs = page => tabList(page).getByRole('tab')
 const tab = (page, draft, state) => loc.exactTab(tabList(page), `${draft.title} · ${state}`)
-const editors = page => page.locator('.el-markdown-editor')
+const editors = page => page.locator('.workspace-source__markdown')
 const selection = locator => locator.evaluate(element => [element.selectionStart, element.selectionEnd])
 const isConnected = handle => handle.evaluate(element => element.isConnected)
 const separator = page => loc.roleWithExactName(page, 'separator', 'Resize article groups')

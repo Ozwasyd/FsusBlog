@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
 import { onScopeDispose, ref, watch } from 'vue'
-import { ElButton } from '@ozwasyd/element-plus'
+import { FsusButton } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { exportArticleRevision, type ArticleExportFormat } from '../../../Contracts/markdown-export'
 import { credentialEpoch, currentSession, identityEpoch, recheckCredential } from '../authorSession'
@@ -14,11 +14,11 @@ const props = withDefaults(defineProps<{
   disabled?: boolean
   format?: ArticleExportFormat
   attachment?: string
-  size?: 'default' | 'small'
+  size?: 'md' | 'sm'
   block?: boolean
 }>(), {
   format: 'md',
-  size: 'default',
+  size: 'md',
   block: false,
 })
 const failure = ref('')
@@ -85,7 +85,7 @@ onScopeDispose(reset)
 
 <template>
   <span v-if="format !== 'pdf' || pdfAvailable" class="markdown-export" :class="{ 'markdown-export--block': block }">
-    <ElButton class="markdown-export-button" native-type="button" :size="size" :loading="loading" :disabled="disabled || loading" @click="download">
+    <FsusButton class="markdown-export-button" native-type="button" :size="size" :loading="loading" :disabled="disabled || loading" @click="download">
       {{ t('author.markdownExportControl.download', {
         p0: t(selected === revision ? 'author.markdownExportControl.scopeSaved' : 'author.markdownExportControl.scopeRevision'),
         p1: exportFormatLabels[format],
@@ -95,7 +95,7 @@ onScopeDispose(reset)
             ? t('author.markdownExportControl.withImage')
             : '',
       }) }}
-    </ElButton>
+    </FsusButton>
     <span v-if="failure" class="markdown-export-error" role="alert">{{ failure }}</span>
   </span>
 </template>
@@ -104,5 +104,5 @@ onScopeDispose(reset)
 .markdown-export { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
 .markdown-export--block { display: grid; min-inline-size: 0; }
 .markdown-export--block .markdown-export-button { inline-size: 100%; margin: 0; }
-.markdown-export-error { font-size: .875rem; color: var(--el-color-danger); }
+.markdown-export-error { font-size: .875rem; color: var(--fsus-color-status-danger); }
 </style>

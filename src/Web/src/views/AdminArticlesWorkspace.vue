@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ElAlert, ElTabs, ElTabPane } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusTabs, FsusTabPane } from '@ozwasyd/fsusui'
 import { t } from '../siteLocale'
 import { currentSession, refreshSession } from '../authorSession'
 import { savedViewLink } from '../authoring/savedViewLink'
@@ -22,11 +22,15 @@ const route = useRoute()
 const showSavedView = computed(() => savedViewLink(route.query) !== undefined)
 const savedViewAuthorized = ref<boolean>()
 const selected = ref<string | number>('articles')
+const visited = reactive(new Set<string | number>(['articles']))
+watch(selected, value => visited.add(value), { flush: 'sync' })
 const keyword = ref('')
 const taxonomyFilter = shallowRef<AdminArticleTaxonomyFilter>()
 const working = reactive({ articles: false, trash: false, recovery: false })
 const locked = computed(() => Object.values(working).some(Boolean))
-const mayLeave = () => !locked.value
+function selectTab(next: string | number) {
+  if (!locked.value) selected.value = next
+}
 
 watch(showSavedView, async (show, _, cleanup) => {
   savedViewAuthorized.value = undefined
@@ -46,12 +50,18 @@ function openArticlesByTaxonomy(filter: AdminArticleTaxonomyFilter) {
 </script>
 
 <template>
-  <ElTabs v-model="selected" class="admin-article-tabs" :before-leave="mayLeave">
-    <ElTabPane name="articles" :label="t('admin.articles.articles')" lazy>
+  <FsusTabs :model-value="selected" @update:model-value="selectTab" class="admin-article-tabs">
+    <FsusTabPane name="articles" :label="t('admin.articles.articles')" :disabled="locked && selected !== 'articles'" />
+    <FsusTabPane name="trash" :label="t('admin.articles.trash')" :disabled="locked && selected !== 'trash'" />
+    <FsusTabPane name="categories" :label="t('admin.taxonomy.m5')" :disabled="locked && selected !== 'categories'" />
+    <FsusTabPane name="tags" :label="t('admin.taxonomy.m6')" :disabled="locked && selected !== 'tags'" />
+    <FsusTabPane v-if="canRollback !== false" name="recovery" :label="t('admin.articles.recovery')" :disabled="locked && selected !== 'recovery'" />
+  </FsusTabs>
+  <section v-if="visited.has('articles')" v-show="selected === 'articles'" role="region" :aria-label="t('admin.articles.articles')" class="admin-article-panel">
       <template v-if="showSavedView">
         <p v-if="savedViewAuthorized === undefined" role="status">{{ t('author.savedViewPanel.loading.saved.views') }}</p>
         <SavedViewPanel v-else-if="savedViewAuthorized" />
-        <ElAlert v-else type="error" :closable="false" :title="t('author.savedViewPanel.saved.views.are.temporarily.unavailable')" />
+        <FsusAlert v-else tone="danger" :closable="false" :title="t('author.savedViewPanel.saved.views.are.temporarily.unavailable')" />
       </template>
       <AdminArticleInventory
         v-else
@@ -63,36 +73,33 @@ function openArticlesByTaxonomy(filter: AdminArticleTaxonomyFilter) {
         @busy="working.articles = $event"
         @session-lost="emit('session-lost', $event)"
       />
-    </ElTabPane>
-    <ElTabPane name="trash" :label="t('admin.articles.trash')" lazy>
+      </section>
+  <section v-if="visited.has('trash')" v-show="selected === 'trash'" role="region" :aria-label="t('admin.articles.trash')" class="admin-article-panel">
       <AdminArticleInventory v-model:keyword="keyword" trash :session-signal="sessionSignal" :active="selected === 'trash'"
         @busy="working.trash = $event" @session-lost="emit('session-lost', $event)" />
-    </ElTabPane>
-    <ElTabPane name="categories" :label="t('admin.taxonomy.m5')" lazy>
+      </section>
+  <section v-if="visited.has('categories')" v-show="selected === 'categories'" role="region" :aria-label="t('admin.taxonomy.m5')" class="admin-article-panel">
       <AdminTaxonomy
         initial-kind="categories"
         :active="selected === 'categories'"
         @view-articles="openArticlesByTaxonomy"
         @session-lost="emit('session-lost', $event)"
       />
-    </ElTabPane>
-    <ElTabPane name="tags" :label="t('admin.taxonomy.m6')" lazy>
+      </section>
+  <section v-if="visited.has('tags')" v-show="selected === 'tags'" role="region" :aria-label="t('admin.taxonomy.m6')" class="admin-article-panel">
       <AdminTaxonomy
         initial-kind="tags"
         :active="selected === 'tags'"
         @view-articles="openArticlesByTaxonomy"
         @session-lost="emit('session-lost', $event)"
       />
-    </ElTabPane>
-    <ElTabPane v-if="canRollback !== false" name="recovery" :label="t('admin.articles.recovery')" lazy>
+      </section>
+  <section v-if="visited.has('recovery') && canRollback !== false" v-show="selected === 'recovery'" role="region" :aria-label="t('admin.articles.recovery')" class="admin-article-panel">
       <AdminArticleRollback :session-signal="sessionSignal" @busy="working.recovery = $event"
         @session-lost="emit('session-lost', $event)" />
-    </ElTabPane>
-  </ElTabs>
+      </section>
 </template>
 
 <style scoped>
 .admin-article-tabs { min-width: 0; }
-.admin-article-tabs :deep(.el-tabs__content) { min-width: 0; overflow: visible; }
-.admin-article-tabs :deep(.el-tab-pane) { min-width: 0; }
 </style>

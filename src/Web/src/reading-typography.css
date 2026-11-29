@@ -42,10 +42,10 @@
 .blog-markdown hr { border: 0; border-block-start: 1px solid var(--fsus-border); margin: 3.5rem 20%; }
 .blog-markdown a { text-underline-offset: 4px; }
 .blog-markdown img { display: block; margin: 2rem auto; max-inline-size: 100%; max-block-size: 75vh; object-fit: contain; border-radius: var(--fsus-radius-control-small, 4px); }
-.blog-markdown :is(pre, code) { font-family: var(--fsus-typography-code-family, var(--fsus-font-code, ui-monospace, monospace)); font-size: .875rem; text-indent: 0; }
-.blog-markdown pre, .blog-markdown .markdown-renderer pre:is(.shiki, [data-code-highlighted]) { max-inline-size: 100%; margin: 2rem 0; padding: 1.5rem; line-height: 1.6; overflow: auto; background: var(--el-fill-color-light); border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control, 6px); }
+.blog-markdown :is(pre, code) { font-family: var(--fsus-typography-family-monospace); font-size: .875rem; text-indent: 0; }
+.blog-markdown pre, .blog-markdown pre:is(.shiki, [data-code-highlighted]) { max-inline-size: 100%; margin: 2rem 0; padding: 1.5rem; line-height: 1.6; overflow: auto; background: var(--fsus-color-fill-light); border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control, 6px); }
 .blog-markdown pre code { font-family: inherit; font-size: inherit; }
-.blog-markdown :not(pre) > code { padding: .15em .4em; margin-inline: .15em; border: 1px solid var(--fsus-border); border-radius: 4px; background: var(--el-fill-color-light); font-weight: 500; }
+.blog-markdown :not(pre) > code { padding: .15em .4em; margin-inline: .15em; border: 1px solid var(--fsus-border); border-radius: 4px; background: var(--fsus-color-fill-light); font-weight: 500; }
 .blog-markdown table { display: block; inline-size: max-content; max-inline-size: 100%; overflow-x: auto; margin: 3.5rem auto; border-collapse: collapse; font-size: .875rem; line-height: 1.6; }
 .blog-markdown :is(th, td) { padding: .65em .85em; border: 1px solid var(--fsus-border); text-align: start; }
-.blog-markdown th { background: var(--el-fill-color-light); }
+.blog-markdown th { background: var(--fsus-color-fill-light); }

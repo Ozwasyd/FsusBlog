@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
-import { readThemeMode, subscribeThemeMode, syncThemeMode, writeThemeMode, type ThemeMode } from '@ozwasyd/element-plus/theme'
-import { ElConfigProvider, ElPublicShell, ElButton } from '@ozwasyd/element-plus'
+import { readThemeMode, subscribeThemeMode, syncThemeMode, writeThemeMode, type ThemeMode } from '@ozwasyd/fsusui/theme'
+import { FsusConfigProvider, FsusPublicShell, FsusButton, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { runSiteViewTransition } from './viewTransition'
-import en from '@ozwasyd/element-plus/es/locale/lang/en'
-import zhCn from '@ozwasyd/element-plus/es/locale/lang/zh-cn'
+import { en, zhCN } from '@ozwasyd/fsusui/locale'
 import SiteHeaderPreferences from './SiteHeaderPreferences.vue'
 import { siteLocale, t } from './siteLocale'
 import SiteAuthLayout from './SiteAuthLayout.vue'
@@ -24,6 +23,33 @@ const router = useRouter()
 const siteAuthPage = computed(() => route.name === 'login' || route.name === 'register')
 const searchPage = computed(() => route.name === 'search')
 const searchQuery = ref('')
+const publicMenuOpen = ref(false)
+const publicSearchOpen = ref(false)
+const publicMenuButton = ref<InstanceType<typeof FsusButton>>()
+const publicSearchButton = ref<InstanceType<typeof FsusButton>>()
+const publicSearchField = ref<InstanceType<typeof FsusInput>>()
+function closePublicDisclosures(event: KeyboardEvent) {
+  if (!publicMenuOpen.value && !publicSearchOpen.value) return
+  event.preventDefault()
+  const searchWasOpen = publicSearchOpen.value
+  publicMenuOpen.value = false
+  publicSearchOpen.value = false
+  const control = searchWasOpen ? publicSearchButton.value : publicMenuButton.value
+  control?.ref?.focus()
+}
+async function togglePublicSearch() {
+  publicSearchOpen.value = !publicSearchOpen.value
+  publicMenuOpen.value = false
+  if (publicSearchOpen.value) {
+    await nextTick()
+    publicSearchField.value?.focus()
+  }
+}
+function togglePublicMenu() {
+  publicMenuOpen.value = !publicMenuOpen.value
+  publicSearchOpen.value = false
+}
+
 function parseThemeMode(value: string | undefined): ThemeMode | undefined {
   return value === 'light' || value === 'dark' || value === 'system' ? value : undefined
 }
@@ -63,6 +89,7 @@ function reconcileTheme() {
     themeMode.value === next
     && root.dataset.themeMode === next
     && root.dataset.themeResolved === nextResolved
+    && root.dataset.fsusTheme === nextResolved
     && root.style.colorScheme === nextResolved
   ) return
   themeMode.value = next
@@ -107,6 +134,8 @@ const authHref = computed(() => (currentSession.value || currentAuthorSession.va
 const authLabel = computed(() => t('nav.login'))
 watch(() => route.path, () => {
   searchQuery.value = ''
+  publicMenuOpen.value = false
+  publicSearchOpen.value = false
 })
 
 const publicContent = ref<HTMLElement>()
@@ -280,7 +309,7 @@ async function leave() {
 </script>
 
 <template>
-  <ElConfigProvider :locale="siteLocale === 'zh-CN' ? zhCn : en">
+  <FsusConfigProvider :locale="siteLocale === 'zh-CN' ? zhCN : en">
   <SiteAuthLayout v-if="siteAuthPage" ref="authLayout" :theme-mode="themeMode" @theme="useTheme">
     <RouterView />
   </SiteAuthLayout>
@@ -291,44 +320,69 @@ async function leave() {
   <AccountWorkspace v-else-if="accountArea" home="/" :label="t('nav.accountMenu')" :links="accountLinks"
     :surface="route.name === 'security' || route.name === 'messages' || route.name === 'own-comments' ? 'task' : 'account'" :theme-mode="themeMode" @theme="useTheme">
     <template #actions="{ drawer }">
-      <ElButton v-if="currentSession || logoutFailure" :text="!drawer" @click="leave">{{ t('nav.logout') }}</ElButton>
+      <FsusButton v-if="currentSession || logoutFailure" :variant="drawer ? 'default' : 'ghost'" @click="leave">{{ t('nav.logout') }}</FsusButton>
       <RouterLink v-else class="site-header-text-action" to="/login">{{ t('nav.login') }}</RouterLink>
     </template>
     <RouterView />
   </AccountWorkspace>
   <div v-else @click="navigatePublic">
     <a class="skip-link" href="#page-content">{{ t('nav.skip') }}</a>
-    <ElPublicShell class="blog-public-shell" :brand="siteTitle" :nav-items="publicNavigation" :active-nav="String(route.name ?? '')"
-      active-nav-motion="indicator" :show-search="!searchPage" :desktop-search-mode="searchPage ? 'none' : 'trigger'"
-      :search-aria-label="t('nav.search')" :search-placeholder="t('nav.search')" :mobile-nav-label="t('nav.primary')"
-      :mobile-nav-menu-label="t('nav.menu')" :mobile-search-trigger-label="t('nav.search')" :mobile-search-cancel-label="t('nav.cancel')"
-      :mobile-search-mode="searchPage ? 'none' : 'trigger'" :auth-href="authHref" :auth-label="authLabel"
-      v-model:search-query="searchQuery" max-width="64rem"
-      :content-flow="route.name === 'article' || isSitePageSlug(route.name) ? 'content-driven' : 'viewport-stable'"
-      sticky csp-safe spa-search @search="search">
-      <template v-if="activeBrandLogoUrl || activeBrandWordmarkUrl" #brand>
-        <span class="site-brand-mark">
-          <img v-if="activeBrandLogoUrl" class="site-brand-logo" :src="activeBrandLogoUrl" alt="" aria-hidden="true"
-            decoding="async" referrerpolicy="no-referrer" @error="markBrandUrlFailed(activeBrandLogoUrl)">
-          <img v-if="activeBrandWordmarkUrl" class="site-brand-wordmark" :src="activeBrandWordmarkUrl" :alt="siteTitle"
-            decoding="async" referrerpolicy="no-referrer" @error="markBrandUrlFailed(activeBrandWordmarkUrl)">
-          <span v-else>{{ siteTitle }}</span>
-        </span>
-      </template>
-      <template #desktop-actions>
-        <SiteHeaderPreferences :theme-mode="themeMode" @theme="useTheme" />
-        <RouterLink v-if="currentAuthorSession" class="site-header-text-action" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
-        <RouterLink v-if="currentSession" class="site-header-text-action" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
-      </template>
-      <template #mobile-primary-actions>
-        <RouterLink v-if="currentAuthorSession" class="site-header-text-action" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
-        <RouterLink v-if="currentSession" class="site-header-text-action" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
-        <div class="public-menu-preferences"><SiteHeaderPreferences mobile :theme-mode="themeMode" @theme="useTheme" /></div>
+    <FsusPublicShell class="blog-public-shell"
+      v-bind="{ 'data-content-flow': route.name === 'article' || isSitePageSlug(route.name) ? 'content-driven' : 'viewport-stable' }" max-width="64rem">
+      <template #header>
+        <header class="public-initial-header public-header" @keydown.esc="closePublicDisclosures">
+          <div class="public-initial-bar">
+            <div class="public-initial-brand-nav">
+              <a class="public-initial-brand" href="/">
+                <span class="site-brand-mark">
+                  <img v-if="activeBrandLogoUrl" class="site-brand-logo" :src="activeBrandLogoUrl" alt="" aria-hidden="true"
+                    decoding="async" referrerpolicy="no-referrer" @error="markBrandUrlFailed(activeBrandLogoUrl)">
+                  <img v-if="activeBrandWordmarkUrl" class="site-brand-wordmark" :src="activeBrandWordmarkUrl" :alt="siteTitle"
+                    decoding="async" referrerpolicy="no-referrer" @error="markBrandUrlFailed(activeBrandWordmarkUrl)">
+                  <span v-else class="site-brand-title">{{ siteTitle }}</span>
+                </span>
+              </a>
+              <nav class="public-header-nav" :aria-label="t('nav.primary')">
+                <RouterLink v-for="item in publicNavigation" :key="item.key" :to="item.href">{{ item.label }}</RouterLink>
+              </nav>
+            </div>
+            <div class="public-initial-actions">
+              <FsusButton v-if="!searchPage" ref="publicSearchButton" variant="ghost" class="site-header-text-action"
+                :ariaLabel="t('nav.search')" v-bind="{ 'aria-expanded': publicSearchOpen, 'aria-controls': 'public-header-search' }"
+                @click="togglePublicSearch">{{ t('nav.search') }}</FsusButton>
+              <div class="public-header-desktop-actions">
+                <SiteHeaderPreferences :theme-mode="themeMode" @theme="useTheme" />
+                <RouterLink v-if="currentAuthorSession" class="site-header-text-action" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
+                <RouterLink v-if="currentSession" class="site-header-text-action" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
+                <RouterLink v-if="authHref" class="site-header-text-action" :to="authHref">{{ authLabel }}</RouterLink>
+              </div>
+              <FsusButton ref="publicMenuButton" class="public-header-menu-trigger" variant="ghost"
+                :ariaLabel="t('nav.menu')" v-bind="{ 'aria-expanded': publicMenuOpen, 'aria-controls': 'public-header-menu' }"
+                @click="togglePublicMenu">{{ t('nav.menu') }}</FsusButton>
+            </div>
+          </div>
+          <form v-if="publicSearchOpen && !searchPage" id="public-header-search" class="public-header-search"
+            role="search" action="/search" method="GET" @submit.prevent="search(searchQuery)">
+            <FsusFormItem class="public-header-search-field">
+              <template #label><span class="visually-hidden">{{ t('nav.search') }}</span></template>
+              <FsusInput ref="publicSearchField" :model-value="searchQuery" @update:model-value="value => searchQuery = String(value)" type="search" name="q" :placeholder="t('nav.search')" />
+            </FsusFormItem>
+            <FsusButton variant="primary" native-type="submit">{{ t('nav.search') }}</FsusButton>
+            <FsusButton variant="ghost" @click="togglePublicSearch">{{ t('nav.cancel') }}</FsusButton>
+          </form>
+          <nav v-if="publicMenuOpen" id="public-header-menu" class="public-header-menu" :aria-label="t('nav.primary')">
+            <RouterLink v-for="item in publicNavigation" :key="item.key" :to="item.href">{{ item.label }}</RouterLink>
+            <RouterLink v-if="authHref" class="site-header-text-action" :to="authHref">{{ authLabel }}</RouterLink>
+            <RouterLink v-if="currentAuthorSession" class="site-header-text-action" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
+            <RouterLink v-if="currentSession" class="site-header-text-action" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
+            <div class="public-menu-preferences"><SiteHeaderPreferences mobile :theme-mode="themeMode" @theme="useTheme" /></div>
+          </nav>
+        </header>
       </template>
       <div id="page-content" ref="publicContent" tabindex="-1">
         <div v-if="logoutFailure" class="reading-column editor-shell-error" role="alert">
           {{ t('nav.logoutFailed') }}
-          <ElButton text @click="leave">{{ t('nav.retry') }}</ElButton>
+          <FsusButton variant="ghost" @click="leave">{{ t('nav.retry') }}</FsusButton>
         </div>
         <RouterView />
       </div>
@@ -360,9 +414,9 @@ async function leave() {
           </div>
         </div>
       </template>
-    </ElPublicShell>
+    </FsusPublicShell>
   </div>
-  </ElConfigProvider>
+  </FsusConfigProvider>
 </template>
 
 <style scoped>
