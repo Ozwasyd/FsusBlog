@@ -349,7 +349,7 @@ const colorInputAttrs = (field: 'themeColor' | 'backgroundColor') => ({ id: `sit
 
 <template>
   <FsusSettingsSection class="admin-site-config" v-bind="({ ...({ 'aria-busy': loading || saving }), 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-site-config-heading' }) as HTMLAttributes">
-    <header class="admin-section-header"><div><h2><span id="admin-site-config-heading">{{ t('admin.siteConfig.title') }}</span></h2><p>{{ sectionDescription || undefined }}</p></div><div class="admin-section-actions"><FsusButton native-type="button" :loading="refreshLoading" :disabled="saving" @click="load">{{ t('admin.siteConfig.refresh') }}</FsusButton></div></header>
+    <header class="admin-section-header"><div><h2><span id="admin-site-config-heading">{{ t('admin.siteConfig.title') }}</span></h2><p v-if="sectionDescription">{{ sectionDescription }}</p></div><div class="admin-section-actions"><FsusButton native-type="button" :loading="refreshLoading" :disabled="saving" @click="load">{{ t('admin.siteConfig.refresh') }}</FsusButton></div></header>
 
     <div class="visually-hidden" aria-live="polite">{{ liveAnnouncement }}</div>
 
@@ -622,7 +622,8 @@ const colorInputAttrs = (field: 'themeColor' | 'backgroundColor') => ({ id: `sit
 @media (max-width: 900px) { .site-config-split { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 640px) { .config-grid-2 { grid-template-columns: minmax(0, 1fr); } }
 
-.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); }
+.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.admin-section-header > div:first-child { flex: 1 1 16rem; min-width: 0; }
 .admin-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
 .admin-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
 .admin-section-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }

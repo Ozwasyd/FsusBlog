@@ -255,7 +255,7 @@ defineExpose({
 <template>
   <Teleport :to="launcherTarget ?? 'body'" :disabled="!launcherTarget">
     <FsusButton v-if="!compact && foreground" ref="launcherBtn" class="outline-launcher" size="sm"
-      :variant="expanded ? 'primary' : 'default'" native-type="button" :disabled="disabled"
+      :variant="expanded ? 'secondary' : 'ghost'" native-type="button" :disabled="disabled"
       v-bind="{ 'aria-expanded': expanded, 'aria-controls': expanded ? contentId : undefined, onKeydown: escapePane }"
       @click="toggle">{{ t('author.canvas.outline') }}</FsusButton>
   </Teleport>

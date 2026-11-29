@@ -238,8 +238,8 @@ const requests = useAdminRequests(() => props.sessionSignal, () => {
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
 .appearance-status, .appearance-active { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-primary); }
-.appearance-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
-.appearance-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-md-size); }
+.appearance-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.appearance-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
 .appearance-history-meta { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); }
 .appearance-summary { display: grid; gap: 8px; }
 .appearance-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }

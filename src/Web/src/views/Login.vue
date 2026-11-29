@@ -2,7 +2,7 @@
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onUnmounted, ref, type InputHTMLAttributes } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import { FsusAlert, FsusButton, FsusCheckbox, FsusTransition, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
+import { FsusAlert, FsusButton, FsusCheckbox, FsusTransition, FsusInput } from '@ozwasyd/fsusui'
 import { WireLimits } from '../../../Contracts/wire.generated'
 import { readAdminAuthority } from '../../../Contracts/admin-identity'
 import { passkeyAvailable } from '../../../Contracts/passkey'
@@ -173,10 +173,8 @@ function cancelFactor() {
     <RouterLink v-if="currentSession" :to="readerRedirect ?? '/user/identity/mfa'">{{ t('login.security') }}</RouterLink>
   </div>
   <form v-else-if="pending" class="auth-form" @submit.prevent="verifyFactor">
-    <FsusFormItem>
-      <label for="login-factor">{{ t('login.factor') }}</label>
-      <FsusInput v-bind="factorInputAttrs" :model-value="factor" @update:model-value="value => factor = String(value)" autocomplete="one-time-code" :disabled="busy" />
-    </FsusFormItem>
+    <label for="login-factor">{{ t('login.factor') }}</label>
+    <FsusInput v-bind="factorInputAttrs" :model-value="factor" @update:model-value="value => factor = String(value)" autocomplete="one-time-code" :disabled="busy" />
     <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
     <FsusButton variant="primary" native-type="submit" :loading="busy" :disabled="!validMfaFactor(factor)">{{ t('login.verify') }}</FsusButton>
     <FsusButton native-type="button" :disabled="busy" @click="cancelFactor">{{ t('login.restart') }}</FsusButton>
@@ -217,17 +215,15 @@ function cancelFactor() {
           <form class="passkey-setup-form auth-secondary-panel" @submit.prevent="usePasskey(true)">
             <p class="auth-secondary-hint">{{ t('login.setupHelp') }}</p>
             <div class="auth-secondary-field">
-              <FsusFormItem>
-                <label for="passkey-setup-ticket">{{ t('login.setupTicket') }}</label>
-                <FsusInput
-                  v-bind="setupTicketInputAttrs"
-                  :model-value="ticket"
-                  @update:model-value="value => ticket = String(value)"
-                  type="password"
-                  autocomplete="off"
-                  :disabled="busy || recoveryBusy"
-                />
-              </FsusFormItem>
+              <label for="passkey-setup-ticket">{{ t('login.setupTicket') }}</label>
+              <FsusInput
+                v-bind="setupTicketInputAttrs"
+                :model-value="ticket"
+                @update:model-value="value => ticket = String(value)"
+                type="password"
+                autocomplete="off"
+                :disabled="busy || recoveryBusy"
+              />
             </div>
             <FsusAlert v-if="failure === 'login.createFailed'" :title="t(failure)" tone="danger" :closable="false" show-icon />
             <div class="auth-secondary-actions">

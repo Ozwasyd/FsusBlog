@@ -119,18 +119,16 @@ onMounted(() => { void readOverview(false) })
 
     <FsusResourceList v-else-if="pages" class="site-pages-list" v-bind="{ 'data-fsus-density': 'compact' }">
       <FsusResourceListItem v-for="page in pages.pages" :key="page.slug" :title="pageTitle(page.slug)">
-
+        <div class="site-page-row-meta">
           <FsusTag size="sm" :tone="page.configured ? 'success' : 'info'">{{ page.configured ? t('admin.configured') : t('admin.unconfigured') }}</FsusTag>
-
-
           <span class="site-page-meta">
             <code>/{{ page.slug }}</code>
             <a v-if="page.configured" class="site-page-public-link" :href="publicHref(page.slug)" target="_blank" rel="noopener noreferrer">{{ t('admin.sitePages.openPublic') }} ↗</a>
           </span>
-
+        </div>
         <template #actions>
           <FsusInlineActions>
-            <FsusButton v-if="pages.editor" :variant="!page.configured && editor !== page.slug ? 'primary' : undefined" :disabled="busy"
+            <FsusButton v-if="pages.editor" :variant="!page.configured && editor !== page.slug ? 'link' : 'ghost'" :disabled="busy"
              v-bind="{ 'aria-label': editor === page.slug ? t('admin.closeEditor') : t('admin.editPageContent', { slug: page.slug }), 'aria-expanded': editor === page.slug }"
               @click="toggleEditor(page.slug)">
               {{ editor === page.slug ? t('admin.sitePages.close') : page.configured ? t('admin.inventory.edit') : t('admin.sitePages.create') }}
@@ -174,11 +172,13 @@ onMounted(() => { void readOverview(false) })
 </template>
 
 <style scoped>
-.site-pages-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
-.site-pages-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-md-size); }
-.site-pages-heading p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-muted); }
+.site-pages-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.site-pages-heading > div { flex: 1 1 16rem; min-width: 0; }
+.site-pages-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.site-pages-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .site-pages-loading { display: grid; gap: 10px; }
 .site-pages-loading p { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.site-page-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-block-start: var(--fsus-space-1); }
 .site-page-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .site-page-public-link { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-quiet); text-decoration: none; }
 .site-page-public-link:hover, .site-page-public-link:focus-visible { color: var(--fsus-color-action-primary); text-decoration: underline; }

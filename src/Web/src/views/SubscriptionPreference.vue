@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, onBeforeUnmount, ref, type InputHTMLAttributes } from 'vue'
-import { FsusAlert, FsusButton, FsusFormItem, FsusInput, FsusRadio, FsusRadioGroup } from '@ozwasyd/fsusui'
+import { FsusAlert, FsusButton, FsusInput, FsusRadio, FsusRadioGroup } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { cancelSubscription, enrollSubscription, type SubscriptionChannel } from '../../../Contracts/subscription-preference'
 import { WireLimits } from '../../../Contracts/wire.generated'
@@ -95,11 +95,11 @@ onBeforeUnmount(() => request?.abort())
           v-bind="{ 'aria-pressed': removing }" @click="selectMode(true)">{{ t('account.message180') }}</FsusButton>
       </div>
       <form class="subscription-form" :aria-label="action" :aria-busy="pending" novalidate @submit.prevent="submit">
-        <FsusFormItem>
+        <div class="subscription-field">
           <label for="subscription-email">{{ t('account.message181') }}</label>
           <FsusInput v-bind="emailInputAttrs" :model-value="email" type="email" autocomplete="off" :disabled="pending"
             @update:model-value="value => { email = String(value) }" />
-        </FsusFormItem>
+        </div>
         <fieldset class="subscription-channels">
           <legend>{{ t('account.message182') }}</legend>
           <FsusRadioGroup :model-value="channel" :disabled="pending" @update:model-value="selectChannel">
@@ -107,12 +107,12 @@ onBeforeUnmount(() => request?.abort())
             <FsusRadio value="email">{{ t('account.message184') }}</FsusRadio>
           </FsusRadioGroup>
         </fieldset>
-        <FsusFormItem v-if="removing">
+        <div v-if="removing" class="subscription-field">
           <label for="subscription-proof">{{ t('account.message185') }}</label>
           <FsusInput v-bind="proofInputAttrs" :model-value="proof" type="password" autocomplete="off" :disabled="pending"
             @update:model-value="value => { proof = String(value) }" />
           <p id="subscription-proof-description" class="subscription-note">{{ t('account.message186') }}</p>
-        </FsusFormItem>
+        </div>
         <FsusButton class="subscription-submit" native-type="submit" variant="primary" :loading="pending">{{ action }}</FsusButton>
       </form>
       <FsusAlert v-if="feedback" :title="feedback.text" :tone="feedback.type === 'error' ? 'danger' : 'success'" :closable="false" show-icon />
@@ -128,6 +128,7 @@ h1, h2, p, .subscription-feeds { margin: 0; }
 .subscription-feeds { padding: 0; list-style: none; }
 .subscription-feeds a { display: inline-flex; align-items: center; min-height: 2.75rem; }
 .subscription-form { display: grid; gap: var(--fsus-space-2); max-width: 26rem; }
+.subscription-field { display: grid; gap: var(--fsus-space-1); }
 .subscription-submit { justify-self: start; margin-block-start: var(--fsus-space-2); }
 .subscription-channels { border: 0; padding: 0; margin: var(--fsus-space-2) 0; }
 .subscription-channels legend { padding: 0; }

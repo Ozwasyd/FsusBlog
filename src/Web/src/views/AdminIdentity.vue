@@ -9,7 +9,7 @@ import AccountWorkspace from '../AccountWorkspace.vue'
 import SiteAuthLayout from '../SiteAuthLayout.vue'
 import { adminWorkspacePages } from '../adminWorkspaceRoutes'
 import {
-  FsusFormItem, FsusInput, FsusAlert, FsusButton, FsusDialog, FsusInlineActions, FsusKeyValueGrid, FsusKeyValueItem,
+  FsusInput, FsusAlert, FsusButton, FsusDialog, FsusInlineActions, FsusKeyValueGrid, FsusKeyValueItem,
   FsusSettingsSection, FsusSkeleton, FsusTag, FsusPageHeader,
 } from '@ozwasyd/fsusui'
 import AdminInteractionWorkspace from './AdminInteractionWorkspace.vue'
@@ -401,15 +401,15 @@ const nativeInputAttrs = {
           <form id="admin-handle-rename-form" class="admin-handle-dialog-body" @submit.prevent="submitHandleRename">
             <FsusAlert v-if="handleFailure" :title="t(handleFailure)" tone="danger" :closable="false" show-icon />
             <p class="admin-handle-desc">{{ t('admin.renameHandlePasskeyNote') }}</p>
-            <FsusFormItem class="admin-handle-field">
-          <label for="admin-handle-rename-input">{{ t('admin.renameHandleLabel') }}</label>
-          <FsusInput :model-value="nextHandle" @update:model-value="value => nextHandle = String(value)" :disabled="handleSubmitting" :placeholder="authority.session.handle"
+            <div class="admin-handle-field">
+              <label for="admin-handle-rename-input">{{ t('admin.renameHandleLabel') }}</label>
+              <FsusInput :model-value="nextHandle" @update:model-value="value => nextHandle = String(value)" :disabled="handleSubmitting" :placeholder="authority.session.handle"
                 v-bind="{ ...nativeInputAttrs.handle, ...({ maxlength: WireLimits.AdminHandleBytes, autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-describedby': 'admin-handle-rename-hint', 'aria-invalid': nextHandleInvalid ? 'true' : undefined }) }"
                 @input="onHandleInput" @blur="nextHandleTouched = true" />
               <p id="admin-handle-rename-hint" :class="nextHandleInvalid ? 'admin-handle-validation' : 'admin-handle-hint'">
                 {{ t(nextHandleInvalid && !nextHandleValid ? 'admin.renameHandleInvalid' : 'admin.renameHandleHint') }}
               </p>
-            </FsusFormItem>
+            </div>
           </form>
           <template #footer>
             <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
@@ -492,7 +492,8 @@ const nativeInputAttrs = {
 .admin-handle-hint { color: var(--fsus-color-text-quiet); }
 .admin-handle-validation { color: var(--fsus-color-status-danger); }
 
-.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); }
+.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.admin-section-header > div:first-child { flex: 1 1 16rem; min-width: 0; }
 .admin-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
 .admin-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
 .admin-section-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }

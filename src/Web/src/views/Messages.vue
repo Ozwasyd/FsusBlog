@@ -3,7 +3,7 @@ import { t, siteLocale } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type InputHTMLAttributes } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
-  FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusFormItem, FsusInlineActions, FsusInput,
+  FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions, FsusInput,
   FsusOption, FsusSelect, FsusSkeleton, FsusTag,
 } from '@ozwasyd/fsusui'
 import { api, ApiError, ProtocolError, type InboxFilter, type InboxListItem, type InboxThread } from '../../../Contracts/client'
@@ -526,16 +526,16 @@ onBeforeUnmount(() => {
       @update:open="open => { if (!open) closeCompose() }">
       <form id="inbox-ticket-form" class="inbox-dialog-form" @submit.prevent="sendTicket">
         <FsusAlert v-if="error" :title="error" tone="danger" :closable="false" show-icon />
-        <FsusFormItem class="inbox-dialog-field">
+        <div class="inbox-dialog-field">
           <label for="ticket-subject">{{ t('account.message117') }}</label>
           <FsusInput v-bind="ticketSubjectInputAttrs" :model-value="subject" :placeholder="t('account.inboxSubjectPlaceholder')" :disabled="sending"
             @update:model-value="value => { subject = String(value) }" />
-        </FsusFormItem>
-        <FsusFormItem class="inbox-dialog-field">
+        </div>
+        <div class="inbox-dialog-field">
           <label for="ticket-body">{{ t('account.message118') }}</label>
-          <textarea id="ticket-body" v-model="ticket" class="auth-native-textarea inbox-ticket-body" :placeholder="t('account.inboxBodyPlaceholder')"
-            :rows="4" :disabled="sending" />
-        </FsusFormItem>
+          <FsusInput id="ticket-body" type="textarea" :rows="4" :model-value="ticket" :placeholder="t('account.inboxBodyPlaceholder')"
+            :disabled="sending" @update:model-value="value => { ticket = String(value) }" />
+        </div>
       </form>
       <template #footer>
         <FsusInlineActions>
@@ -568,5 +568,4 @@ onBeforeUnmount(() => {
 .inbox-dialog-form { display: grid; gap: var(--fsus-space-4); }
 .inbox-dialog-field { @include fields.account-field; }
 .inbox-dialog-field label { @include fields.account-label; }
-.inbox-ticket-body { field-sizing: content; min-block-size: calc(4lh + var(--fsus-space-4)); max-block-size: calc(8lh + var(--fsus-space-4)); }
 </style>

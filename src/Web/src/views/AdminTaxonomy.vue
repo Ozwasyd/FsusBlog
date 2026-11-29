@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import type { HTMLAttributes } from 'vue'
+import type { HTMLAttributes, InputHTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions,
-  FsusFormItem, FsusInput, FsusSettingsSection, FsusSkeleton,
+  FsusInput, FsusSettingsSection, FsusSkeleton,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { readAdminTaxonomy, type AdminTaxonomyItem, type AdminTaxonomyPage } from '../../../Contracts/admin-taxonomy'
@@ -53,6 +53,9 @@ const editorTitle = computed(() => {
     ? t('admin.taxonomy.m41', { kind: kindLabel.value })
     : t('admin.tagMetadata.m8', { kind: kindLabel.value })
 })
+const searchInputAttrs = computed(() => ({
+  'aria-label': t('admin.taxonomy.searchPlaceholder', { kind: kindLabel.value }),
+}) satisfies InputHTMLAttributes)
 
 async function load(index: number) {
   viewGeneration++
@@ -226,10 +229,9 @@ onBeforeUnmount(() => {
     </FsusAlert>
     <template v-else-if="page">
       <div class="taxonomy-toolbar">
-        <FsusFormItem class="taxonomy-search-field" :label="t('admin.taxonomy.searchPlaceholder', { kind: kindLabel })">
-          <FsusInput :model-value="searchQuery" @update:model-value="value => searchQuery = String(value)" class="taxonomy-search-input"
-            :placeholder="t('admin.taxonomy.searchPlaceholder', { kind: kindLabel })" clearable />
-        </FsusFormItem>
+        <FsusInput :model-value="searchQuery" @update:model-value="value => searchQuery = String(value)" class="taxonomy-search-input"
+          :placeholder="t('admin.taxonomy.searchPlaceholder', { kind: kindLabel })"
+          v-bind="searchInputAttrs" clearable />
         <FsusButton v-if="canEditMetadata" variant="primary" :disabled="edited !== undefined" @click="openEditor(0, $event)">
           {{ t('admin.taxonomy.m41', { kind: kindLabel }) }}
         </FsusButton>
@@ -309,9 +311,11 @@ onBeforeUnmount(() => {
 <style scoped lang="scss">
 @use '../admin-collection' as collection;
 .admin-taxonomy h2 { font-size: var(--fsus-typography-heading-sm-size); margin: 0; }
-.taxonomy-toolbar { @include collection.toolbar; }
+.taxonomy-toolbar { @include collection.toolbar; margin-block-end: var(--fsus-space-3); }
 .taxonomy-search-input { flex: 1 1 14rem; max-width: 22rem; }
 .taxonomy-status, .taxonomy-notes { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.taxonomy-status { margin-block-end: var(--fsus-space-3); }
+.taxonomy-notes { margin-block-start: var(--fsus-space-3); }
 .taxonomy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .taxonomy-table-scroll { overflow-x: auto; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); }
 .taxonomy-table-scroll:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 2px; }
@@ -330,7 +334,8 @@ th:first-child { min-width: 8rem; max-width: 18rem; white-space: normal; overflo
 .taxonomy-delete-body p { margin: 0; color: var(--fsus-color-text-primary); line-height: 1.5; }
 @media (max-width: 46rem) { .taxonomy-scroll-note { display: inline; } }
 
-.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); }
+.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.admin-section-header > div:first-child { flex: 1 1 16rem; min-width: 0; }
 .admin-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
 .admin-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
 .admin-section-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }

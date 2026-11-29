@@ -3,7 +3,7 @@ import type { InputHTMLAttributes } from 'vue'
 import type { HTMLAttributes } from 'vue'
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  FsusFormItem, FsusInput, FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions, FsusRadioButton, FsusRadioGroup, FsusResourceList, FsusResourceListItem, FsusSkeleton, FsusTag,
+  FsusInput, FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions, FsusRadioButton, FsusRadioGroup, FsusResourceList, FsusResourceListItem, FsusSkeleton, FsusTag,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import type { AdminSession } from '../../../Contracts/admin-identity'
@@ -239,7 +239,7 @@ const nativeInputAttrs = {
         </form>
       </div>
       <div class="readers-filter-row">
-        <FsusRadioGroup class="readers-status-group fsus-radio-group--touch" size="sm"
+        <FsusRadioGroup class="readers-status-group" size="sm"
           :model-value="statusFilter" :disabled="submitting" @update:model-value="selectStatus" v-bind="({ 'aria-label': t('admin.readers.statusFilter') }) as HTMLAttributes">
           <FsusRadioButton value="all">{{ page ? t('admin.readers.filterAllCount', { count: page.enabledTotal + page.disabledTotal }) : t('account.message129') }}</FsusRadioButton>
           <FsusRadioButton value="enabled">{{ page ? t('admin.readers.filterEnabledCount', { count: page.enabledTotal }) : t('admin.readers.filterEnabled') }}</FsusRadioButton>
@@ -306,13 +306,13 @@ const nativeInputAttrs = {
           <span v-if="target.accountId> 0" class="readers-mono"> #{{ target.accountId }}</span>
         </p>
         <p class="readers-dialog-desc">{{ t(targetEnabled ? 'admin.readers.enableConsequence' : 'admin.readers.disableConsequence', { sessions: target.activeSessionCount }) }}</p>
-        <FsusFormItem class="readers-field">
+        <div class="readers-field">
           <label for="admin-reader-governance-reason">{{ t('admin.readers.reasonLabel') }}</label>
           <FsusInput type="textarea" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="submitting" :placeholder="t('admin.readers.reasonPlaceholder')"
             v-bind="{ ...nativeInputAttrs.reason, ...({ maxlength: WireLimits.AdminReaderReasonChars, 'aria-describedby': 'admin-reader-governance-reason-hint', 'aria-invalid': reasonInvalid ? 'true' : undefined }) }"
             @input="onReasonInput" @blur="reasonTouched = true" />
           <p id="admin-reader-governance-reason-hint" :class="reasonInvalid ? 'readers-validation' : 'readers-hint'">{{ t('admin.readers.reasonHint') }}</p>
-        </FsusFormItem>
+        </div>
       </form>
       <template #footer>
         <FsusInlineActions>

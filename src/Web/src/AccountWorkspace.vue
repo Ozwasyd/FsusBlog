@@ -53,7 +53,6 @@ watch(() => route.fullPath, () => { open.value = false })
 
 <style scoped>
 .workspace-brand { display: block; overflow: hidden; text-overflow: ellipsis; }
-.account-workspace-header { max-inline-size: 76rem; margin-inline: auto; }
 .account-workspace-header-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }
 .account-workspace-menu { display: none; min-block-size: 44px; }
 .account-workspace-frame { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: clamp(1.25rem, 4vw, 3.25rem); width: min(76rem, 100%); margin-inline: auto; padding-inline: var(--fsusblog-page-gutter); }

@@ -128,9 +128,10 @@ const nativeInputAttrs = {
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
-.risk-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
-.risk-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-md-size); }
-.risk-heading p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-muted); }
+.risk-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.risk-heading > div { flex: 1 1 16rem; min-width: 0; }
+.risk-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.risk-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .risk-policy-field { display: grid; gap: 6px; max-width: 280px; }
 .risk-policy-field label { @include fields.admin-label; }
 .policy-digest { overflow-wrap: anywhere; }

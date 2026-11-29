@@ -1,12 +1,15 @@
-:root { --fsusblog-reading-width: 47.5rem; --fsusblog-page-gutter: clamp(1rem, 3vw, 2rem); font-family: var(--fsus-typography-family-body); color: var(--fsus-ink); background: var(--fsus-page); }
-*, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; }
-a { color: inherit; text-underline-offset: .2em; }
-a:hover { color: var(--fsus-color-action-primary); }
-a:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 3px; }
-h1, h2, h3 { color: var(--fsus-ink); line-height: 1.25; }
-h1 { margin: 0 0 .75rem; font-size: clamp(1.6rem, 5vw, 2rem); font-weight: 700; overflow-wrap: anywhere; }
-p { line-height: 1.65; }
+@layer fsus.tokens, fsus.base, fsus.components, fsus.overrides;
+@layer fsus.base {
+  :root { --fsusblog-reading-width: 47.5rem; --fsusblog-page-gutter: clamp(1rem, 3vw, 2rem); font-family: var(--fsus-typography-family-body); color: var(--fsus-ink); background: var(--fsus-page); }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; }
+  a { color: inherit; text-underline-offset: .2em; }
+  a:hover { color: var(--fsus-color-action-primary); }
+  a:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 3px; }
+  h1, h2, h3 { color: var(--fsus-ink); line-height: 1.25; }
+  h1 { margin: 0 0 .75rem; font-size: clamp(1.6rem, 5vw, 2rem); font-weight: 700; overflow-wrap: anywhere; }
+  p { line-height: 1.65; }
+}
 .editorial-page { padding-block: 2.5rem 4.5rem; }
 .reading-column { width: min(var(--fsusblog-reading-width), calc(100% - 2 * var(--fsusblog-page-gutter))); margin-inline: auto; }
 .skip-link { position: fixed; inset-block-start: .5rem; inset-inline-start: .5rem; z-index: 100; padding: .5rem 1rem; color: var(--fsus-ink); background: var(--fsus-paper); transform: translateY(-200%); }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { onMounted, onUnmounted, ref, watch, type InputHTMLAttributes } from 'vue'
-import { FsusAlert, FsusButton, FsusCopyableDetail, FsusInlineActions, FsusFormItem, FsusInput, FsusTag } from '@ozwasyd/fsusui'
+import { FsusAlert, FsusButton, FsusCopyableDetail, FsusInlineActions, FsusInput, FsusTag } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { issueSiteRecoveryKey, removeCurrentSitePasskey, siteRecoveryAvailable, siteRecoveryStatus, validSiteRecoveryKey } from '../../../Contracts/recovery-key'
 import SecuritySectionCard from '../components/SecuritySectionCard.vue'
@@ -170,10 +170,8 @@ function issue() {
       </div>
       <form v-if="removing" class="recovery-remove-form" aria-labelledby="recovery-remove-heading" @submit.prevent="removeCurrent">
         <div class="recovery-field">
-          <FsusFormItem>
-            <label for="site-passkey-removal-key">{{ t('account.message59') }}</label>
-            <FsusInput v-bind="removalKeyInputAttrs" :model-value="removalKey" @update:model-value="value => removalKey = String(value)" type="password" autocomplete="off" :disabled="busy" />
-          </FsusFormItem>
+          <label for="site-passkey-removal-key">{{ t('account.message59') }}</label>
+          <FsusInput v-bind="removalKeyInputAttrs" :model-value="removalKey" @update:model-value="value => removalKey = String(value)" type="password" autocomplete="off" :disabled="busy" />
         </div>
         <FsusInlineActions class="recovery-inline-start">
           <FsusButton variant="danger" native-type="submit" :loading="busy" :disabled="busy || !validSiteRecoveryKey(removalKey.trim())">{{ t('account.message41') }}</FsusButton>

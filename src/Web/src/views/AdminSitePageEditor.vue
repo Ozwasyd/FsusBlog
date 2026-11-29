@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import type { HTMLAttributes } from 'vue'
+import type { HTMLAttributes, InputHTMLAttributes } from 'vue'
 import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue'
 import {
-  FsusAlert, FsusButton, FsusCheckbox, FsusFormSection, FsusInlineActions, FsusRadioButton, FsusRadioGroup, FsusSkeleton, FsusTag,
+  FsusAlert, FsusButton, FsusCheckbox, FsusFormSection, FsusInlineActions, FsusInput, FsusRadioButton, FsusRadioGroup, FsusSkeleton, FsusTag,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { publishAdminSitePage, readSitePageRevision, validPageMarkdown } from '../../../Contracts/admin-site-pages'
@@ -71,6 +71,10 @@ const byteBudgetLabel = computed(() =>
     used: formatBytes(byteLength.value),
     limit: `${Math.round(WireLimits.PageContentBytes / 1024)} KB`,
   }))
+const editorInputAttrs = computed(() => ({
+  'aria-invalid': valid.value ? 'false' : 'true',
+  'aria-describedby': !valid.value ? `site-page-size-error-${props.slug}` : undefined,
+}) satisfies InputHTMLAttributes)
 
 const starterTemplates: Record<'zh-CN' | 'en', Record<SitePageSlug, string>> = {
   'zh-CN': {
@@ -192,10 +196,10 @@ onScopeDispose(() => lifetime.abort())
         <div class="site-page-workspace" :class="{ 'site-page-workspace--split': effectiveMode === 'split' }">
           <div v-show="effectiveMode !== 'preview'" class="site-page-pane">
             <label :for="`site-page-editor-${slug}`" class="site-page-pane-label">{{ t('admin.pageMarkdownEditor', { slug }) }}</label>
-            <textarea :id="`site-page-editor-${slug}`" v-model="markdown" class="site-page-textarea auth-native-textarea"
-              :rows="12" style="field-sizing: content; max-block-size: calc(24 * 1lh + var(--fsus-space-4)); overflow: auto" :placeholder="t('admin.sitePages.placeholder')"
-              v-bind="({ maxlength: WireLimits.PageContentChars, 'aria-invalid': valid ? 'false' : 'true', 'aria-describedby': !valid ? `site-page-size-error-${slug}` : undefined }) as HTMLAttributes"
-              :disabled="busy" @input="confirmed = false; updated = false"></textarea>
+            <FsusInput :id="`site-page-editor-${slug}`" :model-value="markdown" class="site-page-textarea"
+              type="textarea" :rows="12" :placeholder="t('admin.sitePages.placeholder')" :maxlength="WireLimits.PageContentChars"
+              :invalid="!valid" :disabled="busy" v-bind="editorInputAttrs"
+              @update:model-value="value => { markdown = String(value); confirmed = false; updated = false }" />
           </div>
 
           <div v-if="effectiveMode !== 'edit'" class="site-page-pane">

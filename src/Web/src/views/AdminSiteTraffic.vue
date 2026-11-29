@@ -145,9 +145,11 @@ onMounted(() => { void load() })
 </template>
 
 <style scoped>
-.traffic-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
-.traffic-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-md-size); }
-.traffic-heading p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-muted); }
+.traffic-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.traffic-heading > div { flex: 1 1 16rem; min-width: 0; }
+.traffic-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.traffic-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.traffic-grid { margin-block-start: var(--fsus-space-4); }
 .traffic-region { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); }
 .traffic-region-meta { display: flex; justify-content: space-between; gap: var(--fsus-space-3); font-variant-numeric: tabular-nums; }
 .traffic-loading { display: grid; gap: 8px; }

@@ -4,7 +4,7 @@ import type { HTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  FsusFormItem, FsusInput, FsusAlert, FsusButton, FsusEmptyState, FsusInlineActions, FsusResourceList, FsusResourceListItem, FsusSkeleton,
+  FsusInput, FsusAlert, FsusButton, FsusEmptyState, FsusInlineActions, FsusResourceList, FsusResourceListItem, FsusSkeleton,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { appealReason, decideAdminAppeal, readAdminAppeals, type PendingAppeal } from '../../../Contracts/comment-appeals'
@@ -109,10 +109,10 @@ const appealReasonInputAttrs = (id: string) => ({ id: `appeal-review-${id}` } sa
             @click="selected = item.id; reason = ''">{{ t('admin.appeals.m4') }}</FsusButton>
         </template>
         <div v-if="selected === item.id" class="appeal-form">
-          <FsusFormItem class="appeal-field">
-          <label :for="`appeal-review-${item.id}`">{{ t('admin.appeals.m5') }}</label>
-          <FsusInput type="textarea" v-bind="appealReasonInputAttrs(item.id)" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="busy" />
-          </FsusFormItem>
+          <div class="appeal-field">
+            <label :for="`appeal-review-${item.id}`">{{ t('admin.appeals.m5') }}</label>
+            <FsusInput type="textarea" v-bind="appealReasonInputAttrs(item.id)" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="busy" />
+          </div>
           <FsusInlineActions>
             <FsusButton variant="primary" :disabled="busy || !appealReason(reason)"
               @click="decide(item.id, 'granted')">{{ t('admin.appeals.m6') }}</FsusButton>

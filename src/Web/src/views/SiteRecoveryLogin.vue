@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onUnmounted, ref, watch, type InputHTMLAttributes } from 'vue'
-import { FsusAlert, FsusButton, FsusTransition, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
+import { FsusAlert, FsusButton, FsusTransition, FsusInput } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import {
   beginSitePasskeyReplacement,
@@ -155,17 +155,15 @@ async function replacePasskey() {
           <form v-else class="recovery-login-form auth-secondary-panel" @submit.prevent="replacePasskey">
             <p class="auth-secondary-hint">{{ t('login.recovery.explanation') }}</p>
             <div v-if="stage === 'key'" class="auth-secondary-field">
-              <FsusFormItem>
-                <label for="site-recovery-login-key">{{ t('login.recovery.key') }}</label>
-                <FsusInput
-                  v-bind="recoveryLoginInputAttrs"
-                  :model-value="key"
-                  @update:model-value="value => key = String(value)"
-                  type="password"
-                  autocomplete="off"
-                  :disabled="busy || disabled"
-                />
-              </FsusFormItem>
+              <label for="site-recovery-login-key">{{ t('login.recovery.key') }}</label>
+              <FsusInput
+                v-bind="recoveryLoginInputAttrs"
+                :model-value="key"
+                @update:model-value="value => key = String(value)"
+                type="password"
+                autocomplete="off"
+                :disabled="busy || disabled"
+              />
             </div>
             <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
             <div class="auth-secondary-actions">

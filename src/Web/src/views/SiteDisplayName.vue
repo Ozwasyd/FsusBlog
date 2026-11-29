@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch, type InputHTMLAttributes } from 'vue'
-import { FsusAlert, FsusButton, FsusFormItem, FsusInput, FsusSkeleton } from '@ozwasyd/fsusui'
+import { FsusAlert, FsusButton, FsusInput, FsusSkeleton } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { readSiteDisplayName, updateSiteDisplayName, validSiteDisplayName } from '../../../Contracts/site-display-name'
 import { WireLimits } from '../../../Contracts/wire.generated'
@@ -118,7 +118,7 @@ watch(identityEpoch, () => {
     <p v-if="notice" class="display-name-notice" role="status">{{ t(notice) }}</p>
     <FsusSkeleton v-if="showSkeleton" :rows="1" animated />
     <form v-else-if="savedName !== null" class="display-name-form" @submit.prevent="save">
-      <FsusFormItem class="display-name-field">
+      <div class="display-name-field">
         <label for="site-display-name-input">{{ t('account.displayNameLabel') }}</label>
         <div class="display-name-row">
           <FsusInput v-bind="displayNameInputAttrs" :model-value="draft" @update:model-value="value => draft = String(value)" :placeholder="t('account.displayNamePlaceholder')" :disabled="saving"
@@ -128,7 +128,7 @@ watch(identityEpoch, () => {
         <p id="site-display-name-hint" :class="showValidation ? 'display-name-validation' : 'display-name-hint'">
           {{ t(showValidation ? 'account.displayNameInvalid' : 'account.displayNameHint') }}
         </p>
-      </FsusFormItem>
+      </div>
     </form>
   </SecuritySectionCard>
 </template>

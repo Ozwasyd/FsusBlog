@@ -4,7 +4,7 @@ import type { HTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import {
-  FsusFormItem, FsusInput, FsusAlert, FsusButton, FsusCheckbox, FsusDangerZone, FsusEmptyState, FsusFormSection,
+  FsusInput, FsusAlert, FsusButton, FsusCheckbox, FsusDangerZone, FsusEmptyState, FsusFormSection,
   FsusKeyValueGrid, FsusKeyValueItem, FsusSettingsSection, FsusSkeleton,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
@@ -209,14 +209,14 @@ const nativeInputAttrs = {
     <FsusFormSection v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <form class="rollback-lookup-form" @submit.prevent="readPreview">
         <div class="rollback-lookup-fields">
-          <FsusFormItem class="rollback-field">
-          <label for="admin-rollback-article">{{ t('admin.moderation.m35') }}</label>
-          <FsusInput :model-value="articleId" @update:model-value="value => articleId = String(value)" v-bind="{ ...nativeInputAttrs.article, ...({ inputmode: 'numeric' }) }" :disabled="editingLocked" @input="resetPreview" />
-          </FsusFormItem>
-          <FsusFormItem class="rollback-field">
-          <label for="admin-rollback-source">{{ t('admin.rollback.historicalRevision') }}</label>
-          <FsusInput :model-value="sourceRevision" @update:model-value="value => sourceRevision = String(value)" v-bind="{ ...nativeInputAttrs.source, ...({ inputmode: 'numeric' }) }" :disabled="editingLocked" @input="resetPreview" />
-          </FsusFormItem>
+          <div class="rollback-field">
+            <label for="admin-rollback-article">{{ t('admin.moderation.m35') }}</label>
+            <FsusInput :model-value="articleId" @update:model-value="value => articleId = String(value)" v-bind="{ ...nativeInputAttrs.article, ...({ inputmode: 'numeric' }) }" :disabled="editingLocked" @input="resetPreview" />
+          </div>
+          <div class="rollback-field">
+            <label for="admin-rollback-source">{{ t('admin.rollback.historicalRevision') }}</label>
+            <FsusInput :model-value="sourceRevision" @update:model-value="value => sourceRevision = String(value)" v-bind="{ ...nativeInputAttrs.source, ...({ inputmode: 'numeric' }) }" :disabled="editingLocked" @input="resetPreview" />
+          </div>
         </div>
         <div>
           <FsusButton native-type="submit" :disabled="!sourceCoordinates || editingLocked">{{ t('admin.rollback.preview') }}</FsusButton>
@@ -245,10 +245,10 @@ const nativeInputAttrs = {
       <FsusAlert v-if="!preview.packageComplete" :title="blockers[preview.blockingReason]" tone="warning" :closable="false" />
       <template v-else>
         <FsusFormSection v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-          <FsusFormItem class="rollback-field">
-          <label for="admin-rollback-reason">{{ t('admin.rollback.reason') }}</label>
-          <FsusInput v-bind="nativeInputAttrs.reason" type="textarea" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="editingLocked" @input="confirmed = false" />
-          </FsusFormItem>
+          <div class="rollback-field">
+            <label for="admin-rollback-reason">{{ t('admin.rollback.reason') }}</label>
+            <FsusInput v-bind="nativeInputAttrs.reason" type="textarea" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="editingLocked" @input="confirmed = false" />
+          </div>
           <FsusCheckbox :model-value="confirmed" :disabled="editingLocked" @update:model-value="confirmed = $event === true">
             {{ t('admin.rollback.confirmPublic') }}
           </FsusCheckbox>
@@ -260,10 +260,10 @@ const nativeInputAttrs = {
         </FsusFormSection>
 
         <FsusDangerZone :title="t('admin.rollback.restoreDraft')" v-if="draftAvailable" class="draft-rollback" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-          <FsusFormItem class="rollback-field">
-          <label for="admin-rollback-draft-reason">{{ t('admin.rollback.draftReason') }}</label>
-          <FsusInput v-bind="nativeInputAttrs.draftReason" type="textarea" :model-value="draftReason" @update:model-value="value => draftReason = String(value)" :disabled="editingLocked" @input="draftConfirmed = false" />
-          </FsusFormItem>
+          <div class="rollback-field">
+            <label for="admin-rollback-draft-reason">{{ t('admin.rollback.draftReason') }}</label>
+            <FsusInput v-bind="nativeInputAttrs.draftReason" type="textarea" :model-value="draftReason" @update:model-value="value => draftReason = String(value)" :disabled="editingLocked" @input="draftConfirmed = false" />
+          </div>
           <FsusCheckbox :model-value="draftConfirmed" :disabled="editingLocked" @update:model-value="draftConfirmed = $event === true">
             {{ t('admin.rollback.confirmDraft') }}
           </FsusCheckbox>
@@ -289,7 +289,8 @@ const nativeInputAttrs = {
 .rollback-field label { @include fields.admin-label; }
 .rollback-preview h3 { @include layout.review-item-heading; }
 
-.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); }
+.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.admin-section-header > div:first-child { flex: 1 1 16rem; min-width: 0; }
 .admin-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
 .admin-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
 .admin-section-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }

@@ -2,7 +2,7 @@
 import type { InputHTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue'
-import { FsusFormItem, FsusInput, FsusAlert, FsusButton, FsusInlineActions, } from '@ozwasyd/fsusui'
+import { FsusInput, FsusAlert, FsusButton, FsusInlineActions } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { changeTaxonomyMetadata, currentTaxonomyMetadata, normalizeTaxonomyMetadata, type AdminMetadataKind,
   type AdminTaxonomyMetadata, type AdminTaxonomyMetadataEdit } from '../../../Contracts/admin-tag-metadata'
@@ -88,14 +88,14 @@ const metadataInputAttrs = (field: 'name' | 'description') => ({ id: `admin-${pr
   <div class="tag-metadata-editor" :aria-label="heading" :aria-busy="busy">
     <FsusAlert v-if="error" :title="typeof error === 'string' ? error : t(error.key, { kind: t(error.kind === 'tag' ? 'admin.taxonomy.kindTag' : 'admin.taxonomy.kindCategory') })" tone="danger" :closable="false" />
     <form v-if="creating || current" class="tag-metadata-form" @submit.prevent="save">
-      <FsusFormItem class="tag-metadata-field">
-          <label :for="`admin-${kind}-name`">{{ t('admin.tagMetadata.m16', { label }) }}</label>
-          <FsusInput v-bind="metadataInputAttrs('name')" :model-value="name" @update:model-value="value => name = String(value)" :disabled="busy || !!outstanding || stale" />
-      </FsusFormItem>
-      <FsusFormItem class="tag-metadata-field">
-          <label :for="`admin-${kind}-description`">{{ t('admin.tagMetadata.m17', { label }) }}</label>
-          <FsusInput type="textarea" v-bind="metadataInputAttrs('description')" :model-value="description" @update:model-value="value => description = String(value)" :disabled="busy || !!outstanding || stale" />
-      </FsusFormItem>
+      <div class="tag-metadata-field">
+        <label :for="`admin-${kind}-name`">{{ t('admin.tagMetadata.m16', { label }) }}</label>
+        <FsusInput v-bind="metadataInputAttrs('name')" :model-value="name" @update:model-value="value => name = String(value)" :disabled="busy || !!outstanding || stale" />
+      </div>
+      <div class="tag-metadata-field">
+        <label :for="`admin-${kind}-description`">{{ t('admin.tagMetadata.m17', { label }) }}</label>
+        <FsusInput type="textarea" v-bind="metadataInputAttrs('description')" :model-value="description" @update:model-value="value => description = String(value)" :disabled="busy || !!outstanding || stale" />
+      </div>
       <FsusAlert v-if="!normalized" :title="warning" tone="warning" :closable="false" />
       <FsusInlineActions>
         <FsusButton :disabled="busy" @click="emit('close')">{{ t('nav.cancel') }}</FsusButton>

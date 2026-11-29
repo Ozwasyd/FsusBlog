@@ -3,7 +3,7 @@ import { t } from '../siteLocale'
 import { computed, onBeforeUnmount, ref, shallowRef, watch, type InputHTMLAttributes } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
-  FsusAlert, FsusButton, FsusCollectionToolbar, FsusDialog, FsusEmptyState, FsusFormItem, FsusInlineActions, FsusInput,
+  FsusAlert, FsusButton, FsusCollectionToolbar, FsusDialog, FsusEmptyState, FsusInlineActions, FsusInput,
   FsusOption, FsusResourceList, FsusResourceListItem, FsusSelect, FsusSkeleton, FsusTag,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
@@ -375,12 +375,12 @@ onBeforeUnmount(() => {
     <div v-if="currentSession" role="toolbar" :aria-label="t('account.commentsToolbarLabel')">
       <FsusCollectionToolbar class="own-comments-toolbar">
         <form class="own-comments-search-form" @submit.prevent="submitSearch">
-          <FsusFormItem class="own-comments-query">
+          <div class="own-comments-query">
             <label for="own-comments-search" class="visually-hidden">{{ t('account.commentsSearchLabel') }}</label>
             <FsusInput v-bind="searchInputAttrs" :model-value="keywordInput" :placeholder="t('account.commentsSearchPlaceholder')"
               :disabled="locked" :maxlength="authorCommentSearchLimit" clearable
               @update:model-value="value => { keywordInput = String(value) }" @clear="clearSearch" />
-          </FsusFormItem>
+          </div>
           <FsusButton native-type="submit" :loading="searchLoading" :disabled="locked">{{ t('page.search') }}</FsusButton>
         </form>
         <FsusSelect v-model="statusFilter" class="own-comments-status-filter" v-bind="{ 'aria-label': t('account.commentsStatusFilter') }"
@@ -440,14 +440,15 @@ onBeforeUnmount(() => {
           </div>
 
           <form v-if="selected === row.comment" class="own-comment-inline-form" @submit.prevent="submit(row.comment)">
-            <FsusFormItem class="own-comment-field">
+            <div class="own-comment-field">
               <div class="own-comment-field-head">
                 <label :for="`appeal-reason-${row.comment}`">{{ t('account.message144') }}</label>
                 <span class="own-comment-counter">{{ t('account.commentsCharCount', { count: reason.trim().length, max: 1000 }) }}</span>
               </div>
-              <textarea :id="`appeal-reason-${row.comment}`" v-model="reason" class="auth-native-textarea own-comment-appeal-input"
-                :placeholder="t('account.commentsAppealPlaceholder')" :rows="3" :disabled="submittingAppeal" />
-            </FsusFormItem>
+              <FsusInput :id="`appeal-reason-${row.comment}`" type="textarea" :rows="3" :model-value="reason"
+                :placeholder="t('account.commentsAppealPlaceholder')" :disabled="submittingAppeal"
+                @update:model-value="value => { reason = String(value) }" />
+            </div>
             <FsusInlineActions>
               <FsusButton native-type="submit" variant="primary" :loading="submittingAppeal" :disabled="!appealReason(reason)">{{ t('account.message145') }}</FsusButton>
               <FsusButton native-type="button" :disabled="submittingAppeal" @click="clearForm">{{ t('nav.cancel') }}</FsusButton>
@@ -457,14 +458,15 @@ onBeforeUnmount(() => {
           <form v-if="editTarget?.comment === row.comment" class="own-comment-inline-form" :aria-label="t('account.message147')" @submit.prevent="saveEdit">
             <p v-if="editPending" class="own-comment-status" role="status">{{ editPending === 'detail' ? t('account.message148') : t('account.message149') }}</p>
             <FsusSkeleton v-if="editPending === 'detail' && !editDetail" :rows="2" animated />
-            <FsusFormItem v-if="editDetail" class="own-comment-field">
+            <div v-if="editDetail" class="own-comment-field">
               <div class="own-comment-field-head">
                 <label :for="`edit-comment-${row.comment}`">{{ t('account.message150') }}</label>
                 <span class="own-comment-counter">{{ t('account.commentsCharCount', { count: editContent.length, max: 1000 }) }}</span>
               </div>
-              <textarea :id="`edit-comment-${row.comment}`" v-model="editBody" class="auth-native-textarea own-comment-edit-input"
-                :placeholder="t('account.commentsEditPlaceholder')" :rows="4" :maxlength="1000" :disabled="editPending === 'save'" :readonly="!!editProblem" />
-            </FsusFormItem>
+              <FsusInput :id="`edit-comment-${row.comment}`" type="textarea" :rows="4" :model-value="editBody"
+                :placeholder="t('account.commentsEditPlaceholder')" :maxlength="1000" :disabled="editPending === 'save'" :readonly="!!editProblem"
+                @update:model-value="value => { editBody = String(value) }" />
+            </div>
             <FsusAlert v-if="editProblem" :title="editProblem" tone="danger" :closable="false" show-icon />
             <FsusInlineActions>
               <FsusButton v-if="editDetail && !editProblem" native-type="submit" variant="primary" :disabled="!editReady" :loading="editPending === 'save'">{{ t('account.message151') }}</FsusButton>
@@ -524,8 +526,6 @@ onBeforeUnmount(() => {
 .own-comment-field { @include fields.account-field; }
 .own-comment-field-head { display: flex; flex-wrap: wrap; align-items: safe center; justify-content: space-between; gap: var(--fsus-space-2); }
 .own-comment-field-head label { @include fields.account-label; }
-.own-comment-appeal-input { field-sizing: content; min-block-size: calc(3lh + var(--fsus-space-4)); max-block-size: calc(7lh + var(--fsus-space-4)); }
-.own-comment-edit-input { field-sizing: content; min-block-size: calc(4lh + var(--fsus-space-4)); max-block-size: calc(8lh + var(--fsus-space-4)); }
 .own-comment-counter { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; }
 .own-comment-status { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); }
 .own-comments-more { display: flex; justify-content: center; }

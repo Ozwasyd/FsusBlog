@@ -241,7 +241,8 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
         </div>
         <div class="inbox-admin-field">
           <label for="admin-notice-body">{{ t('admin.inbox.m18') }}</label>
-          <textarea id="admin-notice-body" v-model="noticeBody" class="auth-native-textarea inbox-admin-notice-body" :rows="3" :disabled="state.noticePending"></textarea>
+          <FsusInput id="admin-notice-body" type="textarea" :rows="3" :model-value="noticeBody" :disabled="state.noticePending"
+            @update:model-value="value => noticeBody = String(value)" />
         </div>
       </form>
       <template #footer>
@@ -264,7 +265,6 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
 .inbox-admin-toolbar-actions, .inbox-admin-status-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); align-items: safe center; }
 .inbox-admin-toolbar-actions { justify-content: space-between; }
 .inbox-admin-notice-form { display: grid; gap: var(--fsus-space-4); }
-.inbox-admin-notice-body { field-sizing: content; min-block-size: calc(3 * 1.5em + 1.5rem); max-block-size: calc(8 * 1.5em + 1.5rem); line-height: 1.5; overflow: auto; }
 .inbox-admin-status-form { display: grid; gap: 10px; padding: 10px 12px; border-block-start: 1px solid var(--fsus-color-border-lighter); background: var(--fsus-color-surface-base); }
 .inbox-admin-field { @include fields.account-field; }
 .inbox-admin-field label, .inbox-admin-field-label { @include fields.account-label; }

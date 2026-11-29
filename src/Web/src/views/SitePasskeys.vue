@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { siteLocale, t } from '../siteLocale'
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch, type InputHTMLAttributes } from 'vue'
-import { FsusAlert, FsusButton, FsusInlineActions, FsusFormItem, FsusInput, FsusMetadataItem, FsusMetadataRow, FsusResourceList, FsusResourceListItem, FsusTag } from '@ozwasyd/fsusui'
+import { FsusAlert, FsusButton, FsusInlineActions, FsusInput, FsusMetadataItem, FsusMetadataRow, FsusResourceList, FsusResourceListItem, FsusTag } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { enrollSitePasskey } from '../../../Contracts/passkey'
 import { removeSitePasskey, renameSitePasskey, sitePasskeyManagement } from '../../../Contracts/site-passkey-names'
@@ -251,10 +251,8 @@ async function run(change?: Change | 'enroll') {
 
         <form v-if="edit?.action === 'rename' && edit.reference === item.reference" class="passkey-inline-form" @submit.prevent="saveName">
           <div class="passkey-field">
-            <FsusFormItem>
-              <label for="site-passkey-name">{{ t('account.message37') }}</label>
-              <FsusInput v-bind="passkeyNameInputAttrs" :model-value="name" @update:model-value="value => name = String(value)" autocomplete="off" autofocus :disabled="busy" />
-            </FsusFormItem>
+            <label for="site-passkey-name">{{ t('account.message37') }}</label>
+            <FsusInput v-bind="passkeyNameInputAttrs" :model-value="name" @update:model-value="value => name = String(value)" autocomplete="off" autofocus :disabled="busy" />
           </div>
           <FsusInlineActions class="passkey-inline-start">
             <FsusButton variant="primary" native-type="submit" :loading="busy" :disabled="busy || !name.trim()">{{ t('account.message38') }}</FsusButton>

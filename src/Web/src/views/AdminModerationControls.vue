@@ -4,7 +4,7 @@ import type { HTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
-  FsusFormItem, FsusInput, FsusAlert, FsusButton, FsusCheckbox, FsusCopyableDetail, FsusDialog, FsusEmptyState,
+  FsusInput, FsusAlert, FsusButton, FsusCheckbox, FsusCopyableDetail, FsusDialog, FsusEmptyState,
   FsusInlineActions, FsusResourceList, FsusResourceListItem,
   FsusSkeleton, FsusTag, FsusTimeline, FsusTimelineItem,
 } from '@ozwasyd/fsusui'
@@ -105,10 +105,10 @@ const nativeInputAttrs = {
             {{ t('admin.moderation.m45') }}
             <time :datetime="new Date(batchExpiry).toISOString()">{{ new Date(batchExpiry).toLocaleTimeString() }}</time>
           </p>
-          <FsusFormItem class="moderation-field">
-          <label for="admin-moderation-batch-reason">{{ t('admin.moderation.m46') }}</label>
-          <FsusInput v-bind="nativeInputAttrs.batchReason" type="textarea" :model-value="batchReason" @update:model-value="value => batchReason = String(value)" :disabled="state.busy" />
-          </FsusFormItem>
+          <div class="moderation-field">
+            <label for="admin-moderation-batch-reason">{{ t('admin.moderation.m46') }}</label>
+            <FsusInput v-bind="nativeInputAttrs.batchReason" type="textarea" :model-value="batchReason" @update:model-value="value => batchReason = String(value)" :disabled="state.busy" />
+          </div>
           <p v-if="trimmedBatchReason && !batchReasonValid" class="moderation-validation">{{ t('admin.moderation.m47') }}</p>
           <FsusInlineActions>
             <FsusButton variant="primary" :disabled="state.busy || !batchReasonValid" @click="controller.decideBatch(1)">{{ t('admin.moderation.m48') }}</FsusButton>
@@ -148,10 +148,10 @@ const nativeInputAttrs = {
                   {{ t('admin.moderation.m54') }}
                   <time :datetime="new Date(Number(state.claim.expiresAt)).toISOString()">{{ new Date(Number(state.claim.expiresAt)).toLocaleTimeString() }}</time>
                 </p>
-                <FsusFormItem class="moderation-field">
-          <label for="admin-moderation-reason">{{ t('admin.moderation.m55') }}</label>
-          <FsusInput v-bind="nativeInputAttrs.reason" type="textarea" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="state.busy" />
-                </FsusFormItem>
+                <div class="moderation-field">
+                  <label for="admin-moderation-reason">{{ t('admin.moderation.m55') }}</label>
+                  <FsusInput v-bind="nativeInputAttrs.reason" type="textarea" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="state.busy" />
+                </div>
                 <p v-if="trimmedReason && !reasonValid" class="moderation-validation">{{ t('admin.moderation.m47') }}</p>
                 <FsusInlineActions>
                   <FsusButton variant="primary" :disabled="state.busy || !reasonValid" @click="controller.decide(1)">{{ t('admin.moderation.m56') }}</FsusButton>
@@ -178,14 +178,14 @@ const nativeInputAttrs = {
       <summary>{{ t('admin.moderation.lookupById') }}</summary>
       <form id="admin-comment-history-form" class="moderation-lookup-form" @submit.prevent="controller.loadHistory()">
         <div class="moderation-lookup-fields">
-          <FsusFormItem class="moderation-field">
-          <label for="admin-comment-history-article">{{ t('admin.moderation.m35') }}</label>
-          <FsusInput :model-value="historyArticle" @update:model-value="value => historyArticle = String(value)" v-bind="{ ...nativeInputAttrs.historyArticle, ...({ inputmode: 'numeric', maxlength: 10 }) }" :disabled="state.busy" />
-          </FsusFormItem>
-          <FsusFormItem class="moderation-field">
-          <label for="admin-comment-history-comment">{{ t('admin.moderation.m36') }}</label>
-          <FsusInput :model-value="historyComment" @update:model-value="value => historyComment = String(value)" v-bind="{ ...nativeInputAttrs.historyComment, ...({ inputmode: 'numeric', maxlength: 19 }) }" :disabled="state.busy" />
-          </FsusFormItem>
+          <div class="moderation-field">
+            <label for="admin-comment-history-article">{{ t('admin.moderation.m35') }}</label>
+            <FsusInput :model-value="historyArticle" @update:model-value="value => historyArticle = String(value)" v-bind="{ ...nativeInputAttrs.historyArticle, ...({ inputmode: 'numeric', maxlength: 10 }) }" :disabled="state.busy" />
+          </div>
+          <div class="moderation-field">
+            <label for="admin-comment-history-comment">{{ t('admin.moderation.m36') }}</label>
+            <FsusInput :model-value="historyComment" @update:model-value="value => historyComment = String(value)" v-bind="{ ...nativeInputAttrs.historyComment, ...({ inputmode: 'numeric', maxlength: 19 }) }" :disabled="state.busy" />
+          </div>
         </div>
         <FsusInlineActions>
           <FsusButton native-type="submit" :disabled="!canReadHistory">{{ t('admin.moderation.m37') }}</FsusButton>

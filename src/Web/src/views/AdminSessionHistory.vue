@@ -81,7 +81,8 @@ async function loadHistory() {
 
 <style scoped>
 .admin-session-history { min-width: 0; }
-.session-history-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
-.session-history-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-md-size); }
-.session-history-heading p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-muted); }
+.session-history-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.session-history-heading > div { flex: 1 1 16rem; min-width: 0; }
+.session-history-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.session-history-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 </style>

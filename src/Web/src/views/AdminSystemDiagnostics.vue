@@ -151,9 +151,10 @@ onMounted(() => { void check(false) })
 
 <style scoped>
 .admin-runtime { min-width: 0; }
-.runtime-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
-.runtime-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-md-size); }
-.runtime-heading p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-muted); }
+.runtime-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.runtime-heading > div { flex: 1 1 16rem; min-width: 0; }
+.runtime-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.runtime-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .runtime-checked { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); }
 .runtime-detail-item { list-style: none; }
 .runtime-detail-item summary { cursor: pointer; }

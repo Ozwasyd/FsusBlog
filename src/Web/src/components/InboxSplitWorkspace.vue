@@ -2,7 +2,7 @@
 import { computed, ref, useId, type ComponentPublicInstance, type HTMLAttributes } from 'vue'
 import {
   FsusButton, FsusConversationContextBar, FsusConversationList, FsusEmptySelectionState, FsusInboxEmptyState,
-  FsusFormItem, FsusInboxLayout, FsusMessageBubble, FsusMessageTimeline, FsusReplyComposerShell, FsusSkeleton, FsusThreadPanel,
+  FsusInboxLayout, FsusInput, FsusMessageBubble, FsusMessageTimeline, FsusReplyComposerShell, FsusSkeleton, FsusThreadPanel,
 } from '@ozwasyd/fsusui'
 import { focusInboxHeading, resolveElementRoot, type InboxRenderedMessage } from '../inboxPresentation'
 
@@ -86,11 +86,11 @@ defineExpose({
         <div v-if="showComposerSlot" class="inbox-ws-composer-stack">
           <form v-if="replyEnabled" @submit.prevent="emit('submit-reply')">
             <FsusReplyComposerShell>
-              <FsusFormItem>
+              <div class="inbox-ws-reply-field">
                 <label :for="replyInputId">{{ replyLabel }}</label>
-                <textarea :id="replyInputId" class="auth-native-textarea inbox-ws-reply-input" :value="replyModel" :placeholder="replyPlaceholder"
-                  :rows="2" :disabled="replyDisabled" @input="emit('update:replyModel', ($event.target as HTMLTextAreaElement).value)" />
-              </FsusFormItem>
+                <FsusInput :id="replyInputId" type="textarea" :rows="2" :model-value="replyModel" :placeholder="replyPlaceholder"
+                  :disabled="replyDisabled" @update:model-value="value => emit('update:replyModel', String(value))" />
+              </div>
               <div class="inbox-ws-composer-actions">
                 <FsusButton variant="primary" native-type="submit" :disabled="replyDisabled || !replyModel.trim()" :loading="replyPending">{{ replySubmitLabel }}</FsusButton>
               </div>
@@ -135,7 +135,8 @@ defineExpose({
 .inbox-ws-message-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .inbox-ws-composer-stack { display: grid; container: inbox-composer / inline-size; padding: var(--fsus-space-3); border-block-start: 1px solid var(--fsus-border-light); }
 .inbox-ws-composer-actions { display: flex; justify-content: flex-end; margin-block-start: var(--fsus-space-2); }
-.inbox-ws-reply-input { field-sizing: content; min-block-size: calc(2lh + var(--fsus-space-4)); max-block-size: calc(6lh + var(--fsus-space-4)); }
+.inbox-ws-reply-field { display: grid; gap: var(--fsus-space-2); }
+.inbox-ws-reply-field label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-form-readable-text); line-height: 1.4; }
 .inbox-ws-closed-note { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; }
 .inbox-ws-detail-loading-header { display: flex; align-items: safe center; gap: var(--fsus-space-2); padding: var(--fsus-space-3); border-block-end: 1px solid var(--fsus-border-light); }
 .inbox-ws-detail-loading-title { color: var(--fsus-color-text-primary); font-size: var(--fsus-typography-heading-sm-size); font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
