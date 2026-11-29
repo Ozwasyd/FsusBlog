@@ -460,6 +460,34 @@ void test_public_article_timestamp_rendering() {
     }
 }
 
+void test_public_article_shell_splice() {
+    server::PublicSnapshot snap;
+    snap.base_url = "https://example.test/?q=one&n=2";
+    snap.appearance_active = true;
+    snap.seo.title = "Example & \"site\"";
+    snap.seo.description = "<summary>";
+    snap.seo.author = "Editor's note";
+    snap.web_template_html = "<html lang=\"en\"><head><title>Fsu's Blog</title></head><body>"
+                             "<!--fsus-public-content--><aside><!--fsus-public-content--></aside></body></html>";
+    auto& a = snap.articles.emplace_back();
+    a.id = 7;
+    a.title = "An <article>";
+    a.body_html = "<p>Stored body</p>";
+    a.body_markdown = "Not selected";
+    snap.article_index_by_id[a.id] = 0;
+    const auto artifact = snap.resolve_article_artifact(a.id, server::ArticleArtifactFormat::Html);
+    const std::string_view html{reinterpret_cast<const char*>(artifact->page_html.data()), artifact->page_html.size()};
+    check(html.starts_with("<html lang=\"zh-CN\"><head><title>An &lt;article&gt; · Example &amp; &quot;site&quot;</title>") &&
+          html.contains("<meta name=\"description\" content=\"&lt;summary&gt;\">") &&
+          html.contains("<meta name=\"author\" content=\"Editor&#39;s note\">") &&
+          html.contains("<link rel=\"canonical\" href=\"https://example.test/?q=one&amp;n=2/article/7\">") &&
+          html.contains("<link rel=\"stylesheet\" href=\"/site-appearance/current.css\">") &&
+          html.contains("<div class=\"blog-markdown\"><p>Stored body</p></div>") &&
+          html.ends_with("<aside><!--fsus-public-content--></aside></body></html>") &&
+          !html.contains("Not selected"),
+          "Article shell preserves escaping, SEO metadata, cached HTML and first-marker semantics");
+}
+
 void test_markdown_inline_run_boundaries() {
     using Pair = std::pair<std::string_view, std::string_view>;
     constexpr std::array cases{
@@ -2502,6 +2530,7 @@ int main() {
     test_wait_free_striped_rcu();
     test_publication_reaper_lifetimes();
     test_public_article_timestamp_rendering();
+    test_public_article_shell_splice();
     test_markdown_inline_run_boundaries();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();

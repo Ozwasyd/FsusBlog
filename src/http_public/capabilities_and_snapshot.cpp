@@ -172,15 +172,10 @@ struct ParsedOrigin {
     return h.finalize();
 }
 
-[[nodiscard]] std::string replace_first_substr(std::string_view src, std::string_view needle, std::string_view repl) {
-    auto pos = src.find(needle);
-    if (pos == std::string_view::npos) return std::string(src);
-    std::string out;
-    out.reserve(src.size() - needle.size() + repl.size());
-    out.append(src.substr(0, pos));
-    out.append(repl);
-    out.append(src.substr(pos + needle.size()));
-    return out;
+void replace_first_substr(std::string& doc, std::string_view needle, std::string_view replacement) {
+    if (const auto pos = doc.find(needle); pos != std::string::npos) {
+        doc.replace(pos, needle.size(), replacement);
+    }
 }
 
 [[nodiscard]] std::string load_web_template_html(const SiteCapabilities& caps) {
@@ -249,50 +244,57 @@ struct ParsedOrigin {
     bool no_index,
     std::string_view public_path) {
     std::string doc(prepared_template);
-    const std::string& site_title = seo.title.empty() ? std::string("Fsu's Blog") : seo.title;
+    const std::string_view site_title = seo.title.empty() ? "Fsu's Blog" : std::string_view(seo.title);
     std::string full_title = page_title.empty()
-        ? site_title
+        ? std::string(site_title)
         : std::format("{} \xc2\xb7 {}", page_title, site_title);
-    doc = replace_first_substr(doc, "<title>Fsu's Blog</title>", std::format("<title>{}</title>", xml_escape(full_title)));
+    replace_first_substr(doc, "<title>Fsu's Blog</title>", std::format("<title>{}</title>", xml_escape(full_title)));
     if (!locale.empty()) {
-        doc = replace_first_substr(doc, "<html lang=\"en\">", std::format("<html lang=\"{}\">", xml_escape(locale)));
+        replace_first_substr(doc, "<html lang=\"en\">", std::format("<html lang=\"{}\">", xml_escape(locale)));
     }
 
     std::string head;
+    head.reserve(768);
+    auto append_attr = [&head](std::string_view prefix, std::string_view value) {
+        head.append(prefix);
+        head += xml_escape(value);
+        head += "\">";
+    };
     if (!is_admin && appearance_active) {
         head += "<link rel=\"stylesheet\" href=\"/site-appearance/current.css\">";
     }
     if (!locale.empty()) {
-        head += std::format("<meta name=\"fsus-locale\" content=\"{}\">", xml_escape(locale));
+        append_attr("<meta name=\"fsus-locale\" content=\"", locale);
     }
-    head += std::format("<meta name=\"fsus-site-title\" content=\"{}\">", xml_escape(site_title));
+    append_attr("<meta name=\"fsus-site-title\" content=\"", site_title);
     if (is_admin && !public_origin.empty()) {
-        head += std::format("<meta name=\"fsus-public-origin\" content=\"{}\">", xml_escape(public_origin));
+        append_attr("<meta name=\"fsus-public-origin\" content=\"", public_origin);
     }
     std::string_view desc = description.empty() && !is_admin && !no_index ? std::string_view(seo.description) : description;
     if (!desc.empty()) {
-        head += std::format("<meta name=\"description\" content=\"{}\">", xml_escape(desc));
+        append_attr("<meta name=\"description\" content=\"", desc);
     }
     if (no_index) {
         head += "<meta name=\"robots\" content=\"noindex, follow\">";
     }
     if (!is_admin && !public_path.empty() && !no_index && !base_url.empty()) {
-        head += std::format(
-            "<link rel=\"canonical\" href=\"{}{}\">"
-            "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS\" href=\"/feed/rss.xml\">"
-            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom\" href=\"/feed/atom.xml\">"
-            "<link rel=\"alternate\" type=\"application/feed+json\" title=\"JSON Feed\" href=\"/feed/feed.json\">",
-            xml_escape(base_url), xml_escape(public_path));
+        head += "<link rel=\"canonical\" href=\"";
+        head += xml_escape(base_url);
+        head += xml_escape(public_path);
+        head += "\">"
+                "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS\" href=\"/feed/rss.xml\">"
+                "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom\" href=\"/feed/atom.xml\">"
+                "<link rel=\"alternate\" type=\"application/feed+json\" title=\"JSON Feed\" href=\"/feed/feed.json\">";
     }
     if (!is_admin && !no_index) {
         head += "<link rel=\"manifest\" href=\"/manifest.webmanifest\">";
-        if (!seo.author.empty()) head += std::format("<meta name=\"author\" content=\"{}\">", xml_escape(seo.author));
-        if (!seo.theme_color.empty()) head += std::format("<meta name=\"theme-color\" content=\"{}\">", xml_escape(seo.theme_color));
-        if (!seo.og_image.empty()) head += std::format("<meta property=\"og:image\" content=\"{}\">", xml_escape(seo.og_image));
-        if (!seo.favicon_svg_url.empty()) head += std::format("<link rel=\"icon\" type=\"image/svg+xml\" href=\"{}\">", xml_escape(seo.favicon_svg_url));
-        if (!seo.favicon_ico_url.empty()) head += std::format("<link rel=\"icon\" type=\"image/x-icon\" href=\"{}\">", xml_escape(seo.favicon_ico_url));
-        if (!seo.favicon_png_url.empty()) head += std::format("<link rel=\"icon\" type=\"image/png\" href=\"{}\">", xml_escape(seo.favicon_png_url));
-        if (!seo.apple_touch_icon_url.empty()) head += std::format("<link rel=\"apple-touch-icon\" href=\"{}\">", xml_escape(seo.apple_touch_icon_url));
+        if (!seo.author.empty()) append_attr("<meta name=\"author\" content=\"", seo.author);
+        if (!seo.theme_color.empty()) append_attr("<meta name=\"theme-color\" content=\"", seo.theme_color);
+        if (!seo.og_image.empty()) append_attr("<meta property=\"og:image\" content=\"", seo.og_image);
+        if (!seo.favicon_svg_url.empty()) append_attr("<link rel=\"icon\" type=\"image/svg+xml\" href=\"", seo.favicon_svg_url);
+        if (!seo.favicon_ico_url.empty()) append_attr("<link rel=\"icon\" type=\"image/x-icon\" href=\"", seo.favicon_ico_url);
+        if (!seo.favicon_png_url.empty()) append_attr("<link rel=\"icon\" type=\"image/png\" href=\"", seo.favicon_png_url);
+        if (!seo.apple_touch_icon_url.empty()) append_attr("<link rel=\"apple-touch-icon\" href=\"", seo.apple_touch_icon_url);
     }
 
     if (!head.empty()) {
@@ -300,7 +302,7 @@ struct ParsedOrigin {
             doc.insert(pos, head);
         }
     }
-    doc = replace_first_substr(doc, "<!--fsus-public-content-->", content_html);
+    replace_first_substr(doc, "<!--fsus-public-content-->", content_html);
     return doc;
 }
 
@@ -323,7 +325,12 @@ struct ParsedOrigin {
     }
 
     if (!format || *format == ArticleArtifactFormat::Html) {
-        std::string body_html = a.body_html.empty() ? markdown::render_safe_html(a.body_markdown) : a.body_html;
+        std::string generated_body;
+        std::string_view body_html = a.body_html;
+        if (body_html.empty()) {
+            generated_body = markdown::render_safe_html(a.body_markdown);
+            body_html = generated_body;
+        }
         const auto published_at = format_rfc3339(a.published_at_ms);
         std::string inner_content = std::format(
             "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content>"
