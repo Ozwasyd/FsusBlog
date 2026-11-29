@@ -730,6 +730,42 @@ void test_tiered_caches_and_projections() {
           "Cold HTML can finish while same-article AEDS is in flight; both are cached independently");
 
 
+    // A render failure is not cached, and a subsequent attempt can publish normally.
+    bool saw_render_failure = false;
+    try {
+        (void)cold.get_or_render(44, Format::Html, []() -> std::shared_ptr<const server::PublishedArticleArtifact> {
+            throw std::runtime_error("cold fixture render failed");
+        });
+    } catch (const std::runtime_error& err) {
+        saw_render_failure = std::string_view(err.what()) == "cold fixture render failed";
+    }
+    check(saw_render_failure && !cold.try_get_nonblocking(44, Format::Html),
+          "Cold render failure reaches its caller without caching a result");
+
+    server::ColdArticleCache tiny(1024 * 1024); // 64 KiB per shard
+    auto render_sized = [](std::size_t bytes) {
+        auto result = std::make_shared<server::PublishedArticleArtifact>();
+        result->page_html.resize(bytes);
+        return result;
+    };
+    auto first = tiny.get_or_render(44, Format::Html, [&] { return render_sized(20 * 1024); });
+    (void)tiny.get_or_render(60, Format::Html, [&] { return render_sized(20 * 1024); });
+    auto pinned = tiny.get_or_render(76, Format::Html, [&] { return render_sized(20 * 1024); });
+    auto uncached = tiny.get_or_render(92, Format::Html, [&] { return render_sized(64 * 1024); });
+    check(uncached && !tiny.try_get_nonblocking(92, Format::Html) &&
+          tiny.try_get_nonblocking(44, Format::Html) == first,
+          "Oversized cold render is served without clearing the shard");
+    auto newest = tiny.get_or_render(108, Format::Html, [&] { return render_sized(40 * 1024); });
+    check(newest && tiny.try_get_nonblocking(108, Format::Html) == newest &&
+          !tiny.try_get_nonblocking(44, Format::Html) && !tiny.try_get_nonblocking(60, Format::Html) &&
+          tiny.try_get_nonblocking(76, Format::Html) == pinned && first->page_html.size() == 20 * 1024,
+          "Cold eviction honors the shard byte cap while existing response owners retain their buffers");
+
+    const auto retried = cold.get_or_render(44, Format::Html, [&] { return render_sized(4); });
+    check(retried && cold.try_get_nonblocking(44, Format::Html) == retried,
+          "A failed cold render can be retried and cached");
+
+
     // 2. RelatedReadingLru bounded eviction (MaxEntries = 256)
     server::RelatedReadingLru rlru;
     for (int i = 1; i <= 300; ++i) {

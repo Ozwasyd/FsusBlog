@@ -582,24 +582,36 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
         }
     }
 
+    // Destroy evicted response buffers outside the shard lock, after waking followers.
+    std::list<LruItem> evicted;
     {
         std::lock_guard lk(sh.mu);
-        sh.pending.erase(key);
         if (produced) {
-            std::size_t item_bytes = produced->detail_aeds.size() + produced->detail_aeds_gzip.size() +
-                                     produced->page_html.size() + produced->page_html_gzip.size() + 128;
-            if (item_bytes <= max_bytes_per_shard_ && sh.index.find(key) == sh.index.end()) {
-                while (sh.current_bytes + item_bytes > max_bytes_per_shard_ && !sh.lru.empty()) {
-                    auto& victim = sh.lru.back();
-                    sh.current_bytes = (victim.bytes <= sh.current_bytes) ? (sh.current_bytes - victim.bytes) : 0;
-                    sh.index.erase(victim.key);
-                    sh.lru.pop_back();
+            const std::size_t item_bytes = produced->detail_aeds.size() + produced->detail_aeds_gzip.size() +
+                                           produced->page_html.size() + produced->page_html_gzip.size() + 128;
+            if (item_bytes <= max_bytes_per_shard_) {
+                try {
+                    // Allocate both nodes before evicting anything or changing byte accounting.
+                    sh.lru.push_front(LruItem{key, item_bytes, produced});
+                    try {
+                        sh.index.emplace(key, sh.lru.begin());
+                    } catch (...) {
+                        sh.lru.pop_front();
+                        throw;
+                    }
+                    while (sh.current_bytes > max_bytes_per_shard_ - item_bytes) {
+                        const auto& victim = sh.lru.back();
+                        sh.current_bytes -= victim.bytes;
+                        sh.index.erase(victim.key);
+                        evicted.splice(evicted.end(), sh.lru, std::prev(sh.lru.end()));
+                    }
+                    sh.current_bytes += item_bytes;
+                } catch (const std::bad_alloc&) {
+                    // A successful render is still usable if the optional cache cannot store it.
                 }
-                sh.current_bytes += item_bytes;
-                sh.lru.push_front(LruItem{key, item_bytes, produced});
-                sh.index.emplace(key, sh.lru.begin());
             }
         }
+        sh.pending.erase(key);
     }
 
     {
