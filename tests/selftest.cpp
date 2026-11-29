@@ -1540,6 +1540,45 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         check_etag(7);
     }
 
+    {
+        // Pin the legacy corpus bytes with overlapping title/body positions,
+        // repeated terms, Unicode folds, and an incremental dirty-shard update.
+        constexpr std::size_t kPages = 40;
+        constexpr auto kPerPage = wire::limits::SearchIndexPageSize;
+        std::vector<contracts::PublishedArticleRecord> corpus(kPages * kPerPage, docs.front());
+        for (std::size_t i = 0; i < corpus.size(); ++i) {
+            corpus[i].id = static_cast<std::int32_t>(i + 1);
+            if (i % 4 == 0) {
+                corpus[i].title = "ABC ABC 中文ＡＢＣ 世界";
+                corpus[i].body_markdown = "ABC *ABC* 中文ABC 世界 世界 ABC. Straße ﬃ";
+            }
+        }
+        contracts::PublicSearchEngine base, updated;
+        base.build_incremental(1, corpus, nullptr, true, true, 1, 4);
+        check(base.local_fspk_page_count() == kPages, "Posting fixture page geometry");
+        for (std::size_t p = 0; p < kPages; ++p) ++corpus[p * kPerPage].revision;
+        updated.build_incremental(2, corpus, &base, true, true, 1, 4);
+        check(updated.build_stats().analyzed_docs == kPages &&
+              updated.build_stats().reused_fspk_pages == 0,
+              "Posting fixture rebuilds every shard with retained document analysis");
+        crypto::Sha256 gzip_hash, patch_hash;
+        const auto head = updated.local_fspk_delta_for(base.local_fspk_etag());
+        check(head.has_value(), "Posting fixture produces its first-page patch");
+        patch_hash.update(*head);
+        for (std::size_t p = 0; p < kPages; ++p) {
+            gzip_hash.update(updated.local_fspk_page_gzip(p));
+            if (p == 0) continue;
+            const auto part = updated.local_fspk_v2_patch_for(p, 1, base.local_fspk_page_etag(p));
+            check(part.has_value(), "Posting fixture produces each continuation patch");
+            patch_hash.update(part->bytes);
+        }
+        check(updated.local_fspk_etag() == "\"d3dd8e3bb5c3e78951ab734527dfcb2bd26030b82dd9af112d58a6b79adc3c3d\"" &&
+              updated.wide_manifest_digest() == "5b5b72753d7049c71848f42c2cde24c7677192e0f2cf1265f67d82fbd6942256" &&
+              to_lower_hex(gzip_hash.finalize()) == "8ebfe49192674620febb2fc79ce6eee5ad05c9525330b606f58ebaac429e597e" &&
+              to_lower_hex(patch_hash.finalize()) == "c7bf2d521f19c3b900730fb9fa1f92699b39ceeb256a2af56924deb4701e18ae",
+              "Canonical posting positions preserve legacy raw, wide, gzip and patch bytes");
+    }
+
     // Every indexed input invalidates independently, even when revision is
     // unchanged. Same-length body edits must compare contents, not size.
     std::array fields{docs[0], docs[1]};

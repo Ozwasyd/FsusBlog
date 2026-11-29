@@ -525,3 +525,18 @@ PostgreSQL 18 fixture on the MacBook measured median warm rebuild time
 at 61.5 to 55.7 ms without edits and 64.4 to 59.2 ms with one edited
 revision. The corresponding database lease medians were 48.9 to
 41.4 ms and 50.1 to 42.0 ms. These are local fixture measurements.
+
+### Canonical positions for rebuilt search shards
+
+Sort and deduplicate retained position lists once, at analysis time.
+Rebuilding a shard then borrows immutable positions without allocating
+or sorting a copy for each posting. The original positional limit,
+page-size estimate and serialized bytes are preserved.
+
+In two interleaved MacBook runs per version, the native 8,000-document
+fixture with all 40 shards dirty and only 40 documents reanalyzed
+took about 12.7 to 10.5 ms. A separate PostgreSQL 18 test with roughly
+10,000 articles and a tag rename and unlink that dirtied all 50 shards
+took 84.5 to 80.8 ms. Ordinary warm and cold rebuilds stayed broadly
+flat. These measurements describe bulk shard invalidation, not
+online search latency.

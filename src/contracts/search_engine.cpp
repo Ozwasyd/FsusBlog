@@ -569,6 +569,15 @@ struct AnalyzedDoc {
     for (const auto& [h, w] : wmap) doc->term_weights.emplace_back(h, w);
 
     if (need_corpus_data) {
+        // Keep canonical positions on the immutable analyzed document so
+        // every shard rebuild can encode them without copying or sorting.
+        for (auto& [hash, freq] : doc->corpus_terms) {
+            auto& positions = freq.positions;
+            if (positions.size() > 1) {
+                std::sort(positions.begin(), positions.end());
+                positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+            }
+        }
         doc->corpus_doc_length = std::max(1, std::max(corpus_total_len, max_pos_end));
         std::size_t text_bytes = a.title.size() + a.summary.size() +
                                  (a.category_id > 0 ? 16 + a.category_name.size() : 0);
@@ -622,12 +631,10 @@ struct AnalyzedDoc {
                 write_varint(posting_bytes, 0);
             } else {
                 has_pos = true;
-                auto sorted_pos = p.tf->positions;
-                std::sort(sorted_pos.begin(), sorted_pos.end());
-                sorted_pos.erase(std::unique(sorted_pos.begin(), sorted_pos.end()), sorted_pos.end());
-                write_varint(posting_bytes, static_cast<std::uint32_t>(sorted_pos.size()));
+                const auto& positions = p.tf->positions;
+                write_varint(posting_bytes, static_cast<std::uint32_t>(positions.size()));
                 int prior_off = 0;
-                for (const auto& cp : sorted_pos) {
+                for (const auto& cp : positions) {
                     write_varint(posting_bytes, static_cast<std::uint32_t>(cp.offset - prior_off));
                     write_varint(posting_bytes, static_cast<std::uint32_t>(cp.width));
                     write_varint(posting_bytes, static_cast<std::uint32_t>(cp.field));
