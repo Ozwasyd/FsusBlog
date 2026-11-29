@@ -1054,9 +1054,11 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         }
         json::Array pinned;
         try {
-            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-            auto pr = conn.get().query("SELECT article_id FROM public.v1_article_pin ORDER BY pin_order ASC LIMIT 10");
-            for (const auto& r : pr.rows) pinned.emplace_back(static_cast<std::int64_t>(r[0].as_i32()));
+            auto pins = [&] {
+                auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+                return conn->query("SELECT article_id FROM public.v1_article_pin ORDER BY pin_order ASC LIMIT 10");
+            }();
+            for (const auto& r : pins.rows) pinned.emplace_back(static_cast<std::int64_t>(r[0].as_i32()));
         } catch (...) {}
         json::Object o;
         o.emplace_back("generation", snap ? snap->generation : std::int64_t{0});

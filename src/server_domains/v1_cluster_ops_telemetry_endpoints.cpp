@@ -561,9 +561,13 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
 
     router.add(Method::Get, "/api/binary/stats", [&runtime](const http::Request& /*req*/) {
         auto snap = runtime.publications.current();
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        auto total_reads = conn.get().scalar("SELECT COALESCE(SUM(views), 0)::bigint FROM public.article_read_total")->as_i64(0);
-        auto total_comments = conn.get().scalar("SELECT COUNT(*) FROM public.comment WHERE moderation_status = 1 AND NOT deleted")->as_i64(0);
+        const auto [total_reads, total_comments] = [&] {
+            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+            const auto totals = conn->query(
+                "SELECT (SELECT COALESCE(SUM(views), 0)::bigint FROM public.article_read_total), "
+                "       (SELECT COUNT(*) FROM public.comment WHERE moderation_status = 1 AND NOT deleted)");
+            return std::pair{totals[0][0].as_i64(), totals[0][1].as_i64()};
+        }();
         json::Object o;
         o.emplace_back("publishedArticles", static_cast<std::int64_t>(snap ? snap->articles.size() : 0));
         o.emplace_back("categories", static_cast<std::int64_t>(snap ? snap->categories.size() : 0));
@@ -575,13 +579,15 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/stats/recent-comments", [&runtime](const http::Request& /*req*/) {
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        auto rows = conn.get().query(
-            "SELECT c.article_id, c.id, c.display_name, LEFT(c.body, 200), c.created_at, a.title "
-            "FROM public.comment c "
-            "JOIN public.article a ON a.id = c.article_id "
-            "WHERE c.moderation_status = 1 AND NOT c.deleted AND NOT a.deleted AND a.published_revision IS NOT NULL "
-            "ORDER BY c.created_at DESC, c.id DESC LIMIT 20");
+        auto rows = [&] {
+            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+            return conn->query(
+                "SELECT c.article_id, c.id, c.display_name, LEFT(c.body, 200), c.created_at, a.title "
+                "FROM public.comment c "
+                "JOIN public.article a ON a.id = c.article_id "
+                "WHERE c.moderation_status = 1 AND NOT c.deleted AND NOT a.deleted AND a.published_revision IS NOT NULL "
+                "ORDER BY c.created_at DESC, c.id DESC LIMIT 20");
+        }();
         json::Array arr;
         for (const auto& r : rows.rows) {
             json::Object o;
@@ -598,13 +604,15 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/stats/regions", [&runtime](const http::Request& /*req*/) {
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        auto rows = conn.get().query(
-            "SELECT region, SUM(hits)::bigint FROM ("
-            "  SELECT region, views::bigint AS hits FROM public.site_traffic_daily "
-            "  UNION ALL "
-            "  SELECT region, COUNT(*)::bigint AS hits FROM public.v1_rum_beacon GROUP BY region"
-            ") t GROUP BY region ORDER BY 2 DESC LIMIT 50");
+        auto rows = [&] {
+            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+            return conn->query(
+                "SELECT region, SUM(hits)::bigint FROM ("
+                "  SELECT region, views::bigint AS hits FROM public.site_traffic_daily "
+                "  UNION ALL "
+                "  SELECT region, COUNT(*)::bigint AS hits FROM public.v1_rum_beacon GROUP BY region"
+                ") t GROUP BY region ORDER BY 2 DESC LIMIT 50");
+        }();
         json::Array arr;
         for (const auto& r : rows.rows) {
             json::Object o;

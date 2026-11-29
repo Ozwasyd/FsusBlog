@@ -1394,12 +1394,23 @@ int main(void) {
         # 16b) RUM Telemetry, Public Stats, Regions, Recent Comments, Author Analytics, Cache/Health/Integrity
         st, _, _, raw = http_req(http_port, "POST", "/api/binary/telemetry/rum", rum_payload, {**base_mut, "Content-Type": "application/json"})
         assert st == 200 and json.loads(decode_aeds(raw)[1])["accepted"] is True
-        st, _, _, raw = http_req(http_port, "GET", "/api/binary/stats")
-        assert st == 200 and json.loads(decode_aeds(raw)[1])["publishedArticles"] >= 1
-        st, _, _, raw = http_req(http_port, "GET", "/api/binary/stats/recent-comments")
-        assert st == 200
-        st, _, _, raw = http_req(http_port, "GET", "/api/binary/stats/regions")
-        assert st == 200
+        st, hdrs, _, raw = http_req(http_port, "GET", "/api/binary/stats")
+        stats = json.loads(decode_aeds(raw)[1])
+        assert st == 200 and stats["publishedArticles"] >= 1 and "no-store" in hdrs["cache-control"]
+        assert stats["totalReads"] == int(export_sql("SELECT COALESCE(SUM(views), 0) FROM public.article_read_total"))
+        assert stats["approvedComments"] == int(export_sql("SELECT COUNT(*) FROM public.comment WHERE moderation_status=1 AND NOT deleted"))
+        st, hdrs, _, raw = http_req(http_port, "GET", "/api/binary/stats/recent-comments")
+        recent = json.loads(decode_aeds(raw)[1])["comments"]
+        assert st == 200 and "no-store" in hdrs["cache-control"] and recent
+        expected_ids = export_sql(
+            "SELECT c.id FROM public.comment c JOIN public.article a ON a.id=c.article_id "
+            "WHERE c.moderation_status=1 AND NOT c.deleted AND NOT a.deleted AND a.published_revision IS NOT NULL "
+            "ORDER BY c.created_at DESC, c.id DESC LIMIT 20"
+        )
+        assert [entry["commentId"] for entry in recent] == [int(value) for value in expected_ids.splitlines()]
+        st, hdrs, _, raw = http_req(http_port, "GET", "/api/binary/stats/regions")
+        regions = json.loads(decode_aeds(raw)[1])["regions"]
+        assert st == 200 and "no-store" in hdrs["cache-control"] and any(r["region"] == "CN" and r["hits"] >= 1 for r in regions)
         st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/analytics", headers=auth_hdrs)
         assert st == 200
         an = json.loads(decode_aeds(raw)[1])
@@ -1489,6 +1500,11 @@ int main(void) {
         assert st == 200 and json.loads(decode_aeds(raw)[1])["pinned"] is True
         st, _, _, raw = http_req(http_port, "GET", "/api/public/navigation-snapshot.aeds")
         assert st == 200 and art_id in json.loads(decode_aeds(raw)[1])["pinnedArticleIds"]
+        st, _, _, _ = http_req(http_port, "DELETE", f"/api/binary/author/articles/{art_id}/pin", headers=auth_hdrs)
+        assert st == 200
+        st, _, _, raw = http_req(http_port, "GET", "/api/public/navigation-snapshot.aeds")
+        assert st == 200 and art_id not in json.loads(decode_aeds(raw)[1])["pinnedArticleIds"]
+
 
         st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/prepublish-check", encode_aeds(240, json.dumps({
             "title": "Clean Post", "body": "# Intro\nThis is a clean well-structured technical article body.",
