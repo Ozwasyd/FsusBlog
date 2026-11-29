@@ -426,7 +426,7 @@ onBeforeUnmount(() => {
                 :disabled="busy || locked" @click="clearForm(); selected = row.comment">{{ t('account.message143') }}</FsusButton>
               <FsusButton v-if="canEdit(row) && editTarget?.comment !== row.comment" native-type="button" variant="ghost"
                 :disabled="busy || locked" @click="openEdit(row)">{{ t('account.message146') }}</FsusButton>
-              <FsusButton v-if="canDelete(row) && selected !== row.comment && editTarget?.comment !== row.comment" native-type="button" variant="danger"
+              <FsusButton v-if="canDelete(row) && selected !== row.comment && editTarget?.comment !== row.comment" native-type="button" variant="ghost" tone="danger"
                 :disabled="busy || locked" @click="requestDelete(row)">{{ t('account.commentsDeleteAction') }}</FsusButton>
             </FsusInlineActions>
           </template>

@@ -261,7 +261,7 @@ onBeforeUnmount(() => {
                 <FsusInlineActions class="taxonomy-actions">
                   <FsusButton variant="ghost" size="sm" @click="viewLinkedArticles(item)">{{ t('admin.taxonomy.viewArticles') }}</FsusButton>
                   <FsusButton v-if="canEditMetadata" variant="ghost" size="sm" :disabled="edited !== undefined" @click="openEditor(item.id, $event)">{{ t('admin.inventory.edit') }}</FsusButton>
-                  <FsusButton v-if="canEditMetadata" size="sm" variant="danger" :disabled="deleting" @click="openDelete(item, $event)">{{ t('account.message94') }}</FsusButton>
+                  <FsusButton v-if="canEditMetadata" size="sm" variant="ghost" tone="danger" :disabled="deleting" @click="openDelete(item, $event)">{{ t('account.message94') }}</FsusButton>
                 </FsusInlineActions>
               </td>
             </tr>

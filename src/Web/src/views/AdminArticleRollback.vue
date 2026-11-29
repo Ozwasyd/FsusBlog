@@ -268,7 +268,7 @@ const nativeInputAttrs = {
             {{ t('admin.rollback.confirmDraft') }}
           </FsusCheckbox>
           <div>
-            <FsusButton native-type="button" variant="danger" :disabled="!canRestoreDraft" :loading="busy" @click="rollback(true)">
+            <FsusButton native-type="button" variant="default" tone="danger" :disabled="!canRestoreDraft" :loading="busy" @click="rollback(true)">
               {{ t('admin.rollback.restoreDraft') }}
             </FsusButton>
           </div>

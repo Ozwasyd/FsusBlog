@@ -306,7 +306,7 @@ function historyShortcut(event: KeyboardEvent) {
           <p v-if="state.loadingAll" role="status">{{ t('author.canvas.loading_progress_of_total_records', { progress: state.bulkProgress, total: state.document.nodeCount + state.document.edgeCount }) }}</p>
           <FsusButton v-if="state.offset !== null" :disabled="state.disabled" @click="controller.load(true)">{{ t('author.canvas.load_more_records') }}</FsusButton>
           <FsusButton v-if="state.offset !== null" :disabled="state.disabled" @click="controller.loadAll()">{{ t('author.canvas.load_all_records') }}</FsusButton>
-          <FsusButton variant="danger" :disabled="state.disabled" @click="deleteDocument">{{ t('author.canvas.delete_canvas') }}</FsusButton>
+          <FsusButton variant="ghost" tone="danger" :disabled="state.disabled" @click="deleteDocument">{{ t('author.canvas.delete_canvas') }}</FsusButton>
         </footer>
       </section>
     </template>

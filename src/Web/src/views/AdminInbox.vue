@@ -265,7 +265,7 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
 .inbox-admin-toolbar-actions, .inbox-admin-status-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); align-items: safe center; }
 .inbox-admin-toolbar-actions { justify-content: space-between; }
 .inbox-admin-notice-form { display: grid; gap: var(--fsus-space-4); }
-.inbox-admin-status-form { display: grid; gap: 10px; padding: 10px 12px; border-block-start: 1px solid var(--fsus-color-border-lighter); background: var(--fsus-color-surface-base); }
+.inbox-admin-status-form { display: grid; gap: 10px; padding: var(--fsus-space-3) var(--fsus-space-4); border-block-start: 1px solid var(--fsus-color-border-lighter); background: var(--fsus-color-surface-base); }
 .inbox-admin-field { @include fields.account-field; }
 .inbox-admin-field label, .inbox-admin-field-label { @include fields.account-label; }
 .inbox-admin-item { display: grid; gap: 6px; padding: 10px 12px; background: transparent; transition: background-color 140ms ease, box-shadow 140ms ease; }
@@ -279,6 +279,6 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
 .inbox-admin-time { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .inbox-admin-alert-row { display: grid; gap: var(--fsus-space-2); padding: 8px 16px 12px; }
 .inbox-admin-account { overflow-wrap: anywhere; }
-@container inbox-composer (inline-size >= 34rem) { .inbox-admin-status-form { grid-template-columns: minmax(9.5rem, 11rem) minmax(0, 1fr) auto; align-items: end; } }
+@container inbox-composer (inline-size >= 28rem) { .inbox-admin-status-form { grid-template-columns: minmax(8rem, 10rem) minmax(0, 1fr) auto; align-items: end; } }
 @media (prefers-reduced-motion: reduce) { .inbox-admin-item { transition: none; } }
 </style>

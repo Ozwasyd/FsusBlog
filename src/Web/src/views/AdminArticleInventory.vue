@@ -277,7 +277,7 @@ async function confirmDelete() {
                 {{ t('admin.inventory.edit') }}
               </FsusButton>
             </RouterLink>
-            <FsusButton native-type="button" size="sm" variant="danger" :disabled="busy" @click="deleteFailure = ''; deleteTarget = row">
+            <FsusButton native-type="button" size="sm" variant="ghost" tone="danger" :disabled="busy" @click="deleteFailure = ''; deleteTarget = row">
               {{ t('account.message94') }}
             </FsusButton>
           </FsusInlineActions>

@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@fontsource/google-sans": "5.2.1",
-    "@ozwasyd/fsusui": "2.0.0-preview.3",
+    "@ozwasyd/fsusui": "2.0.0-preview.4",
     "katex": "0.17.0",
     "mermaid": "11.17.2",
     "shiki": "4.6.0",

@@ -12,8 +12,8 @@ importers:
         specifier: 5.2.1
         version: 5.2.1
       '@ozwasyd/fsusui':
-        specifier: 2.0.0-preview.3
-        version: 2.0.0-preview.3(katex@0.17.0)(mermaid@11.17.2)(shiki@4.6.0)(vue@3.5.32(typescript@6.0.2))
+        specifier: 2.0.0-preview.4
+        version: 2.0.0-preview.4(katex@0.17.0)(mermaid@11.17.2)(shiki@4.6.0)(vue@3.5.32(typescript@6.0.2))
       katex:
         specifier: 0.17.0
         version: 0.17.0
@@ -376,8 +376,8 @@ packages:
   '@mermaid-js/parser@1.2.1':
     resolution: {integrity: sha512-n12NohV3mrUyUL2o93IgG/ifeW9FTyeJn3zDxkhwa8MJ9Fxg3HQMlA3RiGmD/3UnJvheztkjjQAjA2T4LmUcpw==}
 
-  '@ozwasyd/fsusui@2.0.0-preview.3':
-    resolution: {integrity: sha512-yyJVA/bt3hanMGpw0XPmORle0X8LlxjrWucmpNkG98I06WEv94t2ud7o2vy1UoxlGCv3Fnz56/g7vP5V+Tyq0w==, tarball: https://npm.pkg.github.com/download/@ozwasyd/fsusui/2.0.0-preview.3/d842fa74fdce5772621e42ad6a5cc963c7f6d4cd}
+  '@ozwasyd/fsusui@2.0.0-preview.4':
+    resolution: {integrity: sha512-zD67gekFhdbtNh3HTYq6pOadiQNnhGYo1e6uy4HxypBFTjb9bUSUq+gDZPMXsswYxxB4qhrnNPasu9JJOru8KQ==, tarball: https://npm.pkg.github.com/download/@ozwasyd/fsusui/2.0.0-preview.4/6f73e8cc494c972c2640945dce173c0019a138ce}
     peerDependencies:
       katex: ^0.17.0
       mermaid: ^11.0.0
@@ -1870,7 +1870,7 @@ snapshots:
     dependencies:
       '@chevrotain/types': 11.1.2
 
-  '@ozwasyd/fsusui@2.0.0-preview.3(katex@0.17.0)(mermaid@11.17.2)(shiki@4.6.0)(vue@3.5.32(typescript@6.0.2))':
+  '@ozwasyd/fsusui@2.0.0-preview.4(katex@0.17.0)(mermaid@11.17.2)(shiki@4.6.0)(vue@3.5.32(typescript@6.0.2))':
     dependencies:
       '@floating-ui/dom': 1.8.0
       katex: 0.17.0

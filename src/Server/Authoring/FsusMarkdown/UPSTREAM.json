@@ -1,10 +1,10 @@
 {
   "repository": "https://github.com/Ozwasyd/FsusUI",
   "package": "@ozwasyd/fsusui",
-  "version": "2.0.0-preview.3",
-  "packageIntegrity": "sha512-yyJVA/bt3hanMGpw0XPmORle0X8LlxjrWucmpNkG98I06WEv94t2ud7o2vy1UoxlGCv3Fnz56/g7vP5V+Tyq0w==",
-  "tag": "v2.0.0-preview.3",
-  "commit": "635c5fab4b8a4b5c843b2a89876c66b31d93d210",
+  "version": "2.0.0-preview.4",
+  "packageIntegrity": "sha512-zD67gekFhdbtNh3HTYq6pOadiQNnhGYo1e6uy4HxypBFTjb9bUSUq+gDZPMXsswYxxB4qhrnNPasu9JJOru8KQ==",
+  "tag": "v2.0.0-preview.4",
+  "commit": "ca306bce8b00286f26f76747fa0820db599acebb",
   "sourceRoot": "vue/packages/wasm/markdown",
   "files": {
     "include/markdown_contract.hpp": "a2c943c2fc5ccacd546f18a85946873bfff8548cef84fcb273c0fdb582707486",

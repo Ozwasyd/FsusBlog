@@ -225,8 +225,10 @@ const nativeInputAttrs = {
             <h4 class="moderation-subheading">{{ t('admin.moderation.m41') }}</h4>
             <FsusResourceList class="moderation-revisions" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
               <FsusResourceListItem v-for="revision in state.revisions.rows" :key="revision.version" :title="t('admin.moderation.m68', { version: revision.version })">
-                <FsusTag size="sm" tone="info">{{ revision.operation }}</FsusTag>
-                <time :datetime="revision.createdAtUtc">{{ new Date(revision.createdAtUtc).toLocaleString() }}</time>
+                <div class="moderation-revision-meta">
+                  <FsusTag size="sm" tone="info">{{ revision.operation }}</FsusTag>
+                  <time :datetime="revision.createdAtUtc">{{ new Date(revision.createdAtUtc).toLocaleString() }}</time>
+                </div>
                 <p class="moderation-body">{{ revision.content }}</p>
                 <details class="moderation-digest-details">
                   <summary>{{ t('admin.moderation.m42') }}</summary>
@@ -266,6 +268,7 @@ const nativeInputAttrs = {
 .moderation-timeline-head { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .moderation-timeline-head strong { color: var(--fsus-color-text-primary); }
 .moderation-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fsus-typography-body-md-size); line-height: 1.5; color: var(--fsus-color-text-primary); }
+.moderation-revision-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .moderation-digest-details { display: grid; gap: 6px; }
 .moderation-digest-details summary { cursor: pointer; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .moderation-batch-panel { display: grid; gap: 10px; padding: 12px 16px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); }

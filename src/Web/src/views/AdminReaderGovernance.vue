@@ -285,7 +285,7 @@ const nativeInputAttrs = {
             </p>
 
           <template #actions>
-            <FsusButton v-if="item.enabled" variant="danger" :disabled="submitting" @click="openAction(item, false)">{{ t('admin.readers.disableAction') }}</FsusButton>
+            <FsusButton v-if="item.enabled" variant="ghost" tone="danger" :disabled="submitting" @click="openAction(item, false)">{{ t('admin.readers.disableAction') }}</FsusButton>
             <FsusButton v-else variant="ghost" :disabled="submitting" @click="openAction(item, true)">{{ t('admin.readers.enableAction') }}</FsusButton>
           </template>
         </FsusResourceListItem>

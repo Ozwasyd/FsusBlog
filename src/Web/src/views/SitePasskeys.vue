@@ -227,14 +227,14 @@ async function run(change?: Change | 'enroll') {
     <FsusResourceList v-else>
       <FsusResourceListItem v-for="(item, index) in passkeys" :key="item.reference ?? index"
         :title="item.name || (item.current ? t('account.message28') : t('account.message29'))">
-        <template v-if="item.name && item.current">
+        <div v-if="item.name && item.current" class="passkey-status-row">
           <FsusTag size="sm" tone="success">{{ t('account.message28') }}</FsusTag>
-        </template>
+        </div>
 
         <template v-if="item.reference && edit?.reference !== item.reference" #actions>
           <FsusInlineActions>
             <FsusButton variant="ghost" native-type="button" :disabled="busy || !!edit" @click="openEdit(item, 'rename')">{{ t('account.message42') }}</FsusButton>
-            <FsusButton v-if="passkeys && passkeys.length > 1" native-type="button" variant="danger" :disabled="busy || !!edit"
+            <FsusButton v-if="passkeys && passkeys.length > 1" native-type="button" variant="ghost" tone="danger" :disabled="busy || !!edit"
               @click="openEdit(item, 'remove')">{{ item.current ? t('account.message43') : t('account.message44') }}</FsusButton>
           </FsusInlineActions>
         </template>
@@ -285,4 +285,5 @@ async function run(change?: Change | 'enroll') {
 .passkey-remove-title { margin: 0; font-weight: 600; color: var(--fsus-color-text-primary); overflow-wrap: anywhere; }
 .passkey-remove-copy { margin: 4px 0 0; }
 .passkey-inline-start { justify-content: flex-start; }
+.passkey-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); }
 </style>

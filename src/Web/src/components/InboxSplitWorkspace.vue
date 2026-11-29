@@ -123,27 +123,27 @@ defineExpose({
 .inbox-ws-toolbar { display: grid; gap: var(--fsus-space-2); padding: var(--fsus-space-3); border-block-end: 1px solid var(--fsus-border-light); background: var(--fsus-color-surface-raised); }
 .inbox-ws-skeleton { padding: var(--fsus-space-4); }
 .inbox-ws-list-footer, .inbox-ws-earlier { display: flex; justify-content: center; padding: var(--fsus-space-2) var(--fsus-space-3); }
-.inbox-ws-thread { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; block-size: 100%; min-block-size: 0; }
+.inbox-ws-thread { display: grid; grid-template-rows: auto auto minmax(10rem, 1fr) auto; block-size: 100%; min-block-size: 0; }
 .inbox-ws-thread-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-3); padding: var(--fsus-space-3); }
 .inbox-ws-thread-title { flex: 1 1 12rem; min-inline-size: 0; margin: 0; font-size: var(--fsus-typography-heading-sm-size); overflow-wrap: anywhere; }
 .inbox-ws-thread-actions { display: flex; gap: var(--fsus-space-2); }
-.inbox-ws-thread-messages { min-block-size: 0; padding: var(--fsus-space-3); }
-.inbox-ws-context-bar { display: flex; flex-wrap: wrap; align-items: safe center; gap: var(--fsus-space-2); padding: var(--fsus-space-3); border-block: 1px solid var(--fsus-border-light); }
-.inbox-ws-message { margin-block: var(--fsus-space-3); }
+.inbox-ws-thread-messages { display: flex; flex-direction: column; min-block-size: 0; }
+.inbox-ws-context-bar { display: flex; flex-wrap: wrap; align-items: safe center; justify-content: flex-start; gap: var(--fsus-space-2); padding: var(--fsus-space-3); border-block: 1px solid var(--fsus-border-light); }
 .inbox-ws-message[data-kind='system'], .inbox-ws-message[data-kind='muted'] { color: var(--fsus-color-text-muted); }
 .inbox-ws-message-meta { margin: 0 0 var(--fsus-space-1); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); }
 .inbox-ws-message-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.inbox-ws-composer-stack { display: grid; container: inbox-composer / inline-size; padding: var(--fsus-space-3); border-block-start: 1px solid var(--fsus-border-light); }
+.inbox-ws-composer-stack { display: grid; container: inbox-composer / inline-size; min-inline-size: 0; }
 .inbox-ws-composer-actions { display: flex; justify-content: flex-end; margin-block-start: var(--fsus-space-2); }
 .inbox-ws-reply-field { display: grid; gap: var(--fsus-space-2); }
 .inbox-ws-reply-field label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-form-readable-text); line-height: 1.4; }
-.inbox-ws-closed-note { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; }
+.inbox-ws-closed-note { margin: 0; padding: var(--fsus-space-3) var(--fsus-space-4); border-block-start: 1px solid var(--fsus-border-light); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; }
 .inbox-ws-detail-loading-header { display: flex; align-items: safe center; gap: var(--fsus-space-2); padding: var(--fsus-space-3); border-block-end: 1px solid var(--fsus-border-light); }
 .inbox-ws-detail-loading-title { color: var(--fsus-color-text-primary); font-size: var(--fsus-typography-heading-sm-size); font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
 @media (max-width: 760px) { .inbox-ws-shell[data-selected='true'] > .inbox-ws-list-pane, .inbox-ws-shell[data-selected='false'] > .inbox-ws-detail-pane { display: none; } }
 @media (min-width: 761px) {
-  .inbox-ws-shell { block-size: clamp(30rem, calc(100dvh - 14.5rem), 52rem); grid-template-columns: minmax(18rem, 40%) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .inbox-ws-shell { block-size: clamp(38rem, calc(100dvh - 13rem), 52rem); grid-template-columns: minmax(15rem, 36%) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   .inbox-ws-list-pane { overflow-y: auto; border-inline-end: 1px solid var(--fsus-border-light); }
+  .inbox-ws-detail-pane { overflow-y: auto; }
   .inbox-ws-thread-messages { overflow-y: auto; }
 }
 @media (min-width: 1024px) { .inbox-ws-shell { grid-template-columns: minmax(21.5rem, 23.5rem) minmax(0, 1fr); } }

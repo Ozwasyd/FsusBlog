@@ -94,7 +94,8 @@ async function run(kind: 'load' | 'revoke', action: (id: string, signal: AbortSi
         <FsusButton
           v-if="list && list.sessions.length > 1"
           native-type="button"
-          variant="danger"
+          variant="ghost"
+          tone="danger"
           :disabled="busy"
           @click="revoke()"
         >{{ t('account.message75') }}</FsusButton>
@@ -110,11 +111,11 @@ async function run(kind: 'load' | 'revoke', action: (id: string, signal: AbortSi
         :key="item.id"
         :title="item.current ? t('account.message69') : t('account.message70')"
       >
-        <template v-if="item.current">
+        <div v-if="item.current" class="session-status-row">
           <FsusTag size="sm" tone="success">{{ t('admin.sessionCurrent') }}</FsusTag>
-        </template>
+        </div>
         <template v-if="!item.current" #actions>
-          <FsusButton variant="danger" native-type="button" :disabled="busy" @click="revoke(item.id)">
+          <FsusButton variant="ghost" tone="danger" native-type="button" :disabled="busy" @click="revoke(item.id)">
             {{ t('account.message73') }}
           </FsusButton>
         </template>
@@ -137,4 +138,5 @@ async function run(kind: 'load' | 'revoke', action: (id: string, signal: AbortSi
 
 <style scoped>
 .session-identifier { font-family: var(--fsus-typography-family-monospace); }
+.session-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); }
 </style>

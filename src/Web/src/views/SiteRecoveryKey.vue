@@ -166,7 +166,7 @@ function issue() {
           <h3 id="recovery-remove-heading" class="recovery-subpanel-title">{{ t('account.recoveryRemoveTitle') }}</h3>
           <p class="recovery-subpanel-copy">{{ t('account.message58') }}</p>
         </div>
-        <FsusButton variant="danger" v-if="!removing" native-type="button" :disabled="busy" @click="removing = true">{{ t('account.message43') }}</FsusButton>
+        <FsusButton variant="default" tone="danger" v-if="!removing" native-type="button" :disabled="busy" @click="removing = true">{{ t('account.message43') }}</FsusButton>
       </div>
       <form v-if="removing" class="recovery-remove-form" aria-labelledby="recovery-remove-heading" @submit.prevent="removeCurrent">
         <div class="recovery-field">

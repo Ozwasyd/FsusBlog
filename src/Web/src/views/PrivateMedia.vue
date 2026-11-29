@@ -270,7 +270,7 @@ onBeforeUnmount(() => scope.abort())
               </div>
               <div class="media-actions">
                 <FsusButton variant="ghost" @click="openPreview(item)">{{ t('account.message93') }}<span class="media-label"> {{ item.name }}</span></FsusButton>
-                <FsusButton variant="danger" :disabled="working || loading" @click="remove(item)">{{ t('account.message94') }}<span class="media-label"> {{ item.name }}</span></FsusButton>
+                <FsusButton variant="ghost" tone="danger" :disabled="working || loading" @click="remove(item)">{{ t('account.message94') }}<span class="media-label"> {{ item.name }}</span></FsusButton>
               </div>
             </li>
           </ul>

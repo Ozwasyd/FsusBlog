@@ -43,9 +43,7 @@ async function loadHistory() {
 <template>
   <FsusSettingsSection
     class="admin-session-history"
-
-
-  v-bind="{ 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-session-history-heading' }">
+    v-bind="{ 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-session-history-heading' }">
     <header class="session-history-heading">
       <div>
         <h2 id="admin-session-history-heading">{{ t('admin.sessionHistory') }}</h2>
@@ -61,19 +59,18 @@ async function loadHistory() {
         v-for="(row, index) in history"
         :key="index"
         :title="`${t('admin.signedIn')} · ${new Date(row.startedAt).toLocaleString()}`"
-
-      v-bind="{ 'data-fsus-density': 'compact' }">
-
+        v-bind="{ 'data-fsus-density': 'compact' }">
+        <div class="session-history-meta">
           <FsusTag size="sm" :tone="stateTagType(row.state)">{{ stateLabel(row.state) }}</FsusTag>
-
-        <FsusMetadataRow v-bind="{ 'data-fsus-density': 'compact' }">
-          <FsusMetadataItem :label="t('admin.scheduledExpiry')">
-            <time :datetime="new Date(row.expiresAt).toISOString()">{{ new Date(row.expiresAt).toLocaleString() }}</time>
-          </FsusMetadataItem>
-          <FsusMetadataItem v-if="row.state === 'ended' && row.endedAt !== null" :label="t('admin.endedAt')">
-            <time :datetime="new Date(row.endedAt).toISOString()">{{ new Date(row.endedAt).toLocaleString() }}</time>
-          </FsusMetadataItem>
-        </FsusMetadataRow>
+          <FsusMetadataRow v-bind="{ 'data-fsus-density': 'compact' }">
+            <FsusMetadataItem :label="t('admin.scheduledExpiry')">
+              <time :datetime="new Date(row.expiresAt).toISOString()">{{ new Date(row.expiresAt).toLocaleString() }}</time>
+            </FsusMetadataItem>
+            <FsusMetadataItem v-if="row.state === 'ended' && row.endedAt !== null" :label="t('admin.endedAt')">
+              <time :datetime="new Date(row.endedAt).toISOString()">{{ new Date(row.endedAt).toLocaleString() }}</time>
+            </FsusMetadataItem>
+          </FsusMetadataRow>
+        </div>
       </FsusResourceListItem>
     </FsusResourceList>
   </FsusSettingsSection>
@@ -85,4 +82,5 @@ async function loadHistory() {
 .session-history-heading > div { flex: 1 1 16rem; min-width: 0; }
 .session-history-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
 .session-history-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.session-history-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2) var(--fsus-space-3); }
 </style>

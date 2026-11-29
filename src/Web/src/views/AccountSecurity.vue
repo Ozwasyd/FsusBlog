@@ -254,7 +254,7 @@ function changeSecuritySession<T>(epoch: number, change: (signal: AbortSignal) =
                 <label for="disable-mfa-code">{{ t('account.message14') }}</label>
                 <div class="security-inline-row">
                   <FsusInput v-bind="disableInputAttrs" :model-value="code" @update:model-value="value => code = String(value)" autocomplete="one-time-code" :disabled="busy" />
-                  <FsusButton variant="danger" native-type="submit" :loading="busy" :disabled="!validMfaFactor(code)">{{ t('account.message15') }}</FsusButton>
+                  <FsusButton variant="default" tone="danger" native-type="submit" :loading="busy" :disabled="!validMfaFactor(code)">{{ t('account.message15') }}</FsusButton>
                 </div>
               </FsusFormItem>
             </form>
