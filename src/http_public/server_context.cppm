@@ -119,6 +119,8 @@ struct PrecompressedBlob {
     std::vector<std::uint8_t> gzip;
 };
 
+enum class ArticleArtifactFormat : std::uint8_t { Aeds, Html };
+
 struct PublishedArticleArtifact {
     std::array<std::uint8_t, 32> fingerprint{};
     bool has_cover = false;
@@ -167,16 +169,17 @@ public:
     explicit ColdArticleCache(std::size_t max_bytes = 96 * 1024 * 1024);
 
     // Strictly non-blocking O(1) probe for the network reactor thread (uses try_to_lock: NEVER waits or renders!)
-    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_get_nonblocking(std::int32_t article_id) noexcept;
+    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_get_nonblocking(
+        std::int32_t article_id, ArticleArtifactFormat format) noexcept;
 
     // Blocking SingleFlight + max-4 semaphore render path (ONLY invoked on Work Thread Pool!)
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> get_or_render(
-        std::int32_t article_id,
+        std::int32_t article_id, ArticleArtifactFormat format,
         const std::function<std::shared_ptr<const PublishedArticleArtifact>()>& render_fn);
 
 private:
     struct LruItem {
-        std::int32_t id = 0;
+        std::uint64_t key = 0;
         std::size_t bytes = 0;
         std::shared_ptr<const PublishedArticleArtifact> art;
     };
@@ -190,8 +193,8 @@ private:
     struct alignas(64) Shard {
         std::mutex mu;
         std::list<LruItem> lru;
-        std::unordered_map<std::int32_t, std::list<LruItem>::iterator> index;
-        std::unordered_map<std::int32_t, std::shared_ptr<InFlight>> pending;
+        std::unordered_map<std::uint64_t, std::list<LruItem>::iterator> index;
+        std::unordered_map<std::uint64_t, std::shared_ptr<InFlight>> pending;
         std::size_t current_bytes = 0;
     };
     std::size_t max_bytes_per_shard_;
@@ -308,9 +311,11 @@ struct PublicSnapshot {
     mutable RelatedReadingLru related_lru;
 
     // Wait-free reactor lookup: returns prewarmed or already-cached cold artifact; NEVER renders or waits!
-    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_resolve_article_artifact_nonblocking(std::int32_t article_id) const noexcept;
+    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_resolve_article_artifact_nonblocking(
+        std::int32_t article_id, ArticleArtifactFormat format) const noexcept;
     // Full WorkPool lookup: SingleFlight + max-4 semaphore + on-demand Markdown/Gzip render for cold articles
-    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> resolve_article_artifact(std::int32_t article_id) const;
+    [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> resolve_article_artifact(
+        std::int32_t article_id, ArticleArtifactFormat format) const;
 };
 
 // Strictly Wait-Free Striped RCU Snapshot Store + Off-Reactor Async Reaper + Coalesced Coordinator

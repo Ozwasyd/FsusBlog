@@ -394,7 +394,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             resp = http::Response::aeds_shared_gz(std::move(snap), art->detail_aeds, art->detail_aeds_gzip);
         } else if (req.on_reactor_thread) {
             // Strictly wait-free reactor fast path: NEVER acquires render_sem_, NEVER waits on SingleFlight CV, NEVER renders!
-            if (auto art = snap->cold_article_cache ? snap->cold_article_cache->try_get_nonblocking(*id_opt) : nullptr) {
+            if (auto art = snap->cold_article_cache ? snap->cold_article_cache->try_get_nonblocking(*id_opt, ArticleArtifactFormat::Aeds) : nullptr) {
                 runtime.publications.require_same(snap);
                 const PublishedArticleArtifact* ap = art.get();
                 has_cover = ap->has_cover;
@@ -418,7 +418,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             }
         } else {
             // Work Thread Pool execution: SingleFlight + max-4 semaphore + on-demand Markdown/Gzip render
-            if (auto art = snap->resolve_article_artifact(*id_opt)) {
+            if (auto art = snap->resolve_article_artifact(*id_opt, ArticleArtifactFormat::Aeds)) {
                 runtime.publications.require_same(snap);
                 const PublishedArticleArtifact* ap = art.get();
                 has_cover = ap->has_cover;
@@ -1262,7 +1262,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto snap = require_snapshot(runtime.publications);
         http::Response resp;
         if (req.on_reactor_thread) {
-            if (auto art = snap->try_resolve_article_artifact_nonblocking(id)) {
+            if (auto art = snap->try_resolve_article_artifact_nonblocking(id, ArticleArtifactFormat::Html)) {
                 runtime.publications.require_same(snap);
                 resp = http::Response::html_shared_gz(art, art->page_html, art->page_html_gzip);
             } else if (auto it = snap->preencoded_article_html.find(id); it != snap->preencoded_article_html.end()) {
@@ -1275,7 +1275,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 return http::Response::text("Article not found.", 404, "text/plain; charset=utf-8");
             }
         } else {
-            if (auto art = snap->resolve_article_artifact(id)) {
+            if (auto art = snap->resolve_article_artifact(id, ArticleArtifactFormat::Html)) {
                 runtime.publications.require_same(snap);
                 resp = http::Response::html_shared_gz(art, art->page_html, art->page_html_gzip);
             } else if (auto it = snap->preencoded_article_html.find(id); it != snap->preencoded_article_html.end()) {

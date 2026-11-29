@@ -285,24 +285,29 @@ struct ParsedOrigin {
     const contracts::PublicSeoSettings& seo,
     std::string_view base,
     std::string_view web_template,
-    const std::array<std::uint8_t, 32>& fp) {
+    const std::array<std::uint8_t, 32>& fp,
+    std::optional<ArticleArtifactFormat> format = std::nullopt) {
     auto art = std::make_shared<PublishedArticleArtifact>();
     art->fingerprint = fp;
     art->has_cover = has_published_media || !a.cover_url.empty();
-    art->detail_aeds = contracts::encode_article_detail_frame(generation, a);
-    art->detail_aeds_gzip = maybe_precompress_gzip(art->detail_aeds);
+    if (!format || *format == ArticleArtifactFormat::Aeds) {
+        art->detail_aeds = contracts::encode_article_detail_frame(generation, a);
+        art->detail_aeds_gzip = maybe_precompress_gzip(art->detail_aeds);
+    }
 
-    std::string body_html = a.body_html.empty() ? markdown::render_safe_html(a.body_markdown) : a.body_html;
-    std::string inner_content = std::format(
-        "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content>"
-        "<article class=\"reading-column editorial-page article-body\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
-        "<div class=\"blog-markdown\">{}</div></article></main></div>",
-        xml_escape(a.title), format_rfc3339(a.published_at_ms), format_rfc3339(a.published_at_ms), body_html);
-    std::string page_html = render_v2_shell_html(
-        web_template, appearance_active, {}, seo, base, inner_content, a.title, a.summary, "zh-CN", false, false,
-        std::format("/article/{}", a.id));
-    art->page_html = str_to_bytes(page_html);
-    art->page_html_gzip = maybe_precompress_gzip(art->page_html);
+    if (!format || *format == ArticleArtifactFormat::Html) {
+        std::string body_html = a.body_html.empty() ? markdown::render_safe_html(a.body_markdown) : a.body_html;
+        std::string inner_content = std::format(
+            "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content>"
+            "<article class=\"reading-column editorial-page article-body\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
+            "<div class=\"blog-markdown\">{}</div></article></main></div>",
+            xml_escape(a.title), format_rfc3339(a.published_at_ms), format_rfc3339(a.published_at_ms), body_html);
+        std::string page_html = render_v2_shell_html(
+            web_template, appearance_active, {}, seo, base, inner_content, a.title, a.summary, "zh-CN", false, false,
+            std::format("/article/{}", a.id));
+        art->page_html = str_to_bytes(page_html);
+        art->page_html_gzip = maybe_precompress_gzip(art->page_html);
+    }
     return art;
 }
 
@@ -519,33 +524,38 @@ SiteCapabilities SiteCapabilities::from_environment() {
 ColdArticleCache::ColdArticleCache(std::size_t max_bytes)
     : max_bytes_per_shard_(std::max<std::size_t>(64 * 1024, max_bytes / NumShards)) {}
 
-std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::try_get_nonblocking(std::int32_t article_id) noexcept {
+std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::try_get_nonblocking(
+    std::int32_t article_id, ArticleArtifactFormat format) noexcept {
+    const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(article_id)) << 1) |
+        static_cast<std::uint8_t>(format);
     Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
     std::unique_lock lk(sh.mu, std::try_to_lock);
     if (!lk.owns_lock()) return nullptr; // Never wait on reactor thread!
-    auto it = sh.index.find(article_id);
+    auto it = sh.index.find(key);
     if (it == sh.index.end()) return nullptr;
     return it->second->art;
 }
 
 std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
-    std::int32_t article_id,
+    std::int32_t article_id, ArticleArtifactFormat format,
     const std::function<std::shared_ptr<const PublishedArticleArtifact>()>& render_fn) {
+    const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(article_id)) << 1) |
+        static_cast<std::uint8_t>(format);
     Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
     std::shared_ptr<InFlight> flight;
     bool is_leader = false;
     {
         std::lock_guard lk(sh.mu);
-        if (auto it = sh.index.find(article_id); it != sh.index.end()) {
+        if (auto it = sh.index.find(key); it != sh.index.end()) {
             sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
             return it->second->art;
         }
-        auto pit = sh.pending.find(article_id);
+        auto pit = sh.pending.find(key);
         if (pit != sh.pending.end()) {
             flight = pit->second;
         } else {
             flight = std::make_shared<InFlight>();
-            sh.pending.emplace(article_id, flight);
+            sh.pending.emplace(key, flight);
             is_leader = true;
         }
     }
@@ -574,20 +584,20 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
 
     {
         std::lock_guard lk(sh.mu);
-        sh.pending.erase(article_id);
+        sh.pending.erase(key);
         if (produced) {
             std::size_t item_bytes = produced->detail_aeds.size() + produced->detail_aeds_gzip.size() +
                                      produced->page_html.size() + produced->page_html_gzip.size() + 128;
-            if (item_bytes <= max_bytes_per_shard_ && sh.index.find(article_id) == sh.index.end()) {
+            if (item_bytes <= max_bytes_per_shard_ && sh.index.find(key) == sh.index.end()) {
                 while (sh.current_bytes + item_bytes > max_bytes_per_shard_ && !sh.lru.empty()) {
                     auto& victim = sh.lru.back();
                     sh.current_bytes = (victim.bytes <= sh.current_bytes) ? (sh.current_bytes - victim.bytes) : 0;
-                    sh.index.erase(victim.id);
+                    sh.index.erase(victim.key);
                     sh.lru.pop_back();
                 }
                 sh.current_bytes += item_bytes;
-                sh.lru.push_front(LruItem{article_id, item_bytes, produced});
-                sh.index.emplace(article_id, sh.lru.begin());
+                sh.lru.push_front(LruItem{key, item_bytes, produced});
+                sh.index.emplace(key, sh.lru.begin());
             }
         }
     }
@@ -650,17 +660,18 @@ void RelatedReadingLru::put_with_gzip(
 }
 
 std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::try_resolve_article_artifact_nonblocking(
-    std::int32_t article_id) const noexcept {
+    std::int32_t article_id, ArticleArtifactFormat format) const noexcept {
     if (auto it = prewarmed_articles.find(article_id); it != prewarmed_articles.end()) {
         return it->second;
     }
     if (cold_article_cache) {
-        return cold_article_cache->try_get_nonblocking(article_id);
+        return cold_article_cache->try_get_nonblocking(article_id, format);
     }
     return nullptr;
 }
 
-std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_artifact(std::int32_t article_id) const {
+std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_artifact(
+    std::int32_t article_id, ArticleArtifactFormat format) const {
     if (auto it = prewarmed_articles.find(article_id); it != prewarmed_articles.end()) {
         return it->second;
     }
@@ -674,11 +685,11 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
         auto fp = compute_article_artifact_fingerprint(art_rec, seo.title, base);
         return render_article_artifact(
             generation, art_rec, articles_with_published_media.contains(article_id),
-            appearance_active, seo, base, web_template_html, fp);
+            appearance_active, seo, base, web_template_html, fp, format);
     };
 
     if (cold_article_cache) {
-        return cold_article_cache->get_or_render(article_id, do_render);
+        return cold_article_cache->get_or_render(article_id, format, do_render);
     }
     return do_render();
 }

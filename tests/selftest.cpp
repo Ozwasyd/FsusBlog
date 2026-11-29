@@ -686,7 +686,7 @@ void test_tiered_caches_and_projections() {
         std::vector<std::jthread> ths;
         for (int i = 0; i < 8; ++i) {
             ths.emplace_back([&]() {
-                auto art = cold.get_or_render(42, [&]() {
+                auto art = cold.get_or_render(42, server::ArticleArtifactFormat::Aeds, [&]() {
                     render_calls.fetch_add(1, std::memory_order_relaxed);
                     std::this_thread::sleep_for(std::chrono::milliseconds(15));
                     auto a = std::make_shared<server::PublishedArticleArtifact>();
@@ -698,6 +698,37 @@ void test_tiered_caches_and_projections() {
         }
     }
     check(render_calls.load() == 1, "ColdArticleCache SingleFlight collapsed 8 threads to 1 render");
+    using Format = server::ArticleArtifactFormat;
+    check(!cold.try_get_nonblocking(42, Format::Html), "AEDS hit does not populate the HTML entry");
+    std::binary_semaphore aeds_started(0), release_aeds(0);
+    std::jthread aeds([&] {
+        (void)cold.get_or_render(43, Format::Aeds, [&] {
+            aeds_started.release();
+            release_aeds.acquire();
+            auto result = std::make_shared<server::PublishedArticleArtifact>();
+            result->detail_aeds = {1};
+            return result;
+        });
+    });
+    aeds_started.acquire();
+    std::promise<bool> html_ready;
+    auto html_result = html_ready.get_future();
+    std::jthread html([&] {
+        auto out = cold.get_or_render(43, Format::Html, [] {
+            auto result = std::make_shared<server::PublishedArticleArtifact>();
+            result->page_html = {2};
+            return result;
+        });
+        html_ready.set_value(out && out->page_html == std::vector<std::uint8_t>{2});
+    });
+    const bool html_finished_independently = html_result.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    release_aeds.release();
+    aeds.join();
+    html.join();
+    check(html_finished_independently && html_result.get() &&
+          cold.try_get_nonblocking(43, Format::Aeds) && cold.try_get_nonblocking(43, Format::Html),
+          "Cold HTML can finish while same-article AEDS is in flight; both are cached independently");
+
 
     // 2. RelatedReadingLru bounded eviction (MaxEntries = 256)
     server::RelatedReadingLru rlru;
@@ -1637,6 +1668,8 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
         snap->generation = gen;
         snap->generation_header = std::to_string(gen);
         snap->seo.title = "FsusBlog V3 Limit Bench";
+        snap->web_template_html = "<!DOCTYPE html><html lang=\"en\"><head><title>Fsu's Blog</title></head>"
+                                  "<body><!--fsus-public-content--></body></html>";
         snap->base_url = "http://127.0.0.1:5080";
         snap->cold_article_cache = std::make_unique<server::ColdArticleCache>(32 * 1024 * 1024);
 
@@ -1757,7 +1790,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
           st_a.fast_path_deferred_total == 0 && st_a.fast_path_inline_total >= 4000,
           "Scenario A: 100% 200 OK (0 errors, 0 timeouts, 0 WorkPool deferral)");
 
-    // Scenario B: Adversarial 8-Thread Cold-Cache Render Stampede (600 distinct cold 12 KiB Markdown articles) on SAME 1 reactor!
+    // Scenario B: Mixed cold HTML and AEDS requests over 600 articles on the same single reactor.
     std::atomic<bool> cold_stop{false};
     std::atomic<int> cold_ok{0}, cold_503{0}, cold_err{0}, cold_to{0};
     std::vector<std::jthread> cold_attackers;
@@ -1770,7 +1803,11 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                 ++iter;
                 try {
                     if (!cli) cli = std::make_unique<KeepAliveBenchClient>(port);
-                    auto res = cli->get(std::format("/api/binary/article/{}.aeds", cold_id), true);
+                    // Keep #501 binary-only so the later HTML request tests an independent miss.
+                    const auto path = cold_id % 2 == 0
+                        ? std::format("/article/{}", cold_id)
+                        : std::format("/api/binary/article/{}.aeds", cold_id);
+                    auto res = cli->get(path, true);
                     if (res.status == 200) cold_ok.fetch_add(1, std::memory_order_relaxed);
                     else if (res.status == 503) { cold_503.fetch_add(1, std::memory_order_relaxed); cli.reset(); }
                     else { cold_err.fetch_add(1, std::memory_order_relaxed); cli.reset(); }
@@ -1801,7 +1838,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     check(cold_ok.load() > 0 && cold_err.load() == 0 && cold_to.load() == 0 && cold_503.load() == 0 && st_b.fast_path_deferred_total > 0,
           "Scenario B: cold-cache misses cooperatively offloaded to WorkPool with zero cold failures");
     check(s_cold.ok_p99_us < 2500.0,
-          "Scenario B: single-reactor 200-OK P99 remained <2.5ms during 8-thread cold Markdown+Gzip stampede");
+          "Scenario B: single-reactor 200-OK P99 remained <2.5ms during 8-thread mixed cold HTML and AEDS work");
 
     // Verify a now-warmed cold article (501) hits ColdArticleCache::try_get_nonblocking INLINE on reactor!
     auto warm_chk_pre = http_loopback_request(port, "GET", "/api/binary/article/501.aeds", "Accept-Encoding: gzip\r\n");
@@ -1813,6 +1850,23 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
           st_after_warm.fast_path_inline_total > st_before_warm.fast_path_inline_total &&
           st_after_warm.fast_path_deferred_total == st_before_warm.fast_path_deferred_total,
           "Scenario B: warmed cold article 501 promoted to non-blocking inline reactor hit");
+
+    {
+        const auto snapshot = pubs.current();
+        check(!snapshot->try_resolve_article_artifact_nonblocking(501, server::ArticleArtifactFormat::Html),
+              "Cold binary HTTP requests did not build the HTML representation");
+        const auto before_html = srv.stats();
+        KeepAliveBenchClient html_client(port);
+        const auto html = html_client.get("/article/501", true);
+        const auto after_html = srv.stats();
+        const auto cached_html = snapshot->try_resolve_article_artifact_nonblocking(501, server::ArticleArtifactFormat::Html);
+        check(html.status == 200 && cached_html && !cached_html->page_html.empty() && cached_html->detail_aeds.empty() &&
+              after_html.fast_path_deferred_total > before_html.fast_path_deferred_total,
+              std::format("First cold HTML HTTP request caches only HTML: status={}, HTML bytes={}, AEDS bytes={}, deferrals delta={}",
+                          html.status, cached_html ? cached_html->page_html.size() : 0,
+                          cached_html ? cached_html->detail_aeds.size() : 0,
+                          after_html.fast_path_deferred_total - before_html.fast_path_deferred_total));
+    }
 
     // Scenario C: Adversarial High-Frequency Live Snapshot Swaps (20 full swaps while probing 1 reactor!)
     std::vector<std::shared_ptr<server::PublicSnapshot>> prebuilt_snaps;

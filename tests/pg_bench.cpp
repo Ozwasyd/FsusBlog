@@ -1010,6 +1010,33 @@ int main(int argc, char** argv) {
                         "Hot refresh on a one-slot pool returns its lease and preserves ranking and exact bytes");
                 std::cout << "  [6f] Hot refresh returned the sole DB lease and encoded the updated top article byte-for-byte.\n";
             }
+            if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_COLD_FORMAT") == "1") {
+                const auto& src = snap1->articles.front();
+                const auto warm = snap1->prewarmed_articles.at(src.id);
+                server::PublicSnapshot cold;
+                cold.generation = snap1->generation;
+                cold.seo = snap1->seo;
+                cold.base_url = snap1->base_url;
+                cold.web_template_html = snap1->web_template_html;
+                cold.appearance_active = snap1->appearance_active;
+                cold.articles_with_published_media = snap1->articles_with_published_media;
+                cold.articles.push_back(src);
+                cold.articles.front().body_html.clear();
+                cold.article_index_by_id.emplace(src.id, 0);
+                cold.cold_article_cache = std::make_unique<server::ColdArticleCache>();
+                using Format = server::ArticleArtifactFormat;
+                const auto aeds = cold.resolve_article_artifact(src.id, Format::Aeds);
+                require(aeds && aeds->detail_aeds == warm->detail_aeds && aeds->detail_aeds_gzip == warm->detail_aeds_gzip &&
+                        aeds->page_html.empty() && aeds->page_html_gzip.empty() && aeds->has_cover == warm->has_cover &&
+                        !cold.try_resolve_article_artifact_nonblocking(src.id, Format::Html),
+                        "Cold AEDS matches prewarm bytes without doing HTML work");
+                const auto html = cold.resolve_article_artifact(src.id, Format::Html);
+                require(html && html->page_html == warm->page_html && html->page_html_gzip == warm->page_html_gzip &&
+                        html->detail_aeds.empty() && html->detail_aeds_gzip.empty() &&
+                        cold.try_resolve_article_artifact_nonblocking(src.id, Format::Aeds) == aeds,
+                        "Cold HTML matches prewarm bytes without doing AEDS work or displacing the cached AEDS");
+                std::cout << "  [6g] Format-specific cold HTML/AEDS matched prewarmed content and gzip byte-for-byte.\n";
+            }
             lease.stop();
         }
 
