@@ -17,6 +17,10 @@ const states: Record<Exclude<AuthorArticleState, 'deleted'>, string> = {
   get draft() { return t('admin.taxonomy.m16') }, get scheduled() { return t('author.authorTextSearch.scheduled') }, get published() { return t('admin.taxonomy.m15') }, get retracted() { return t('author.authorTextSearch.withdrawn') },
 }
 const filters = computed(() => Object.entries(states))
+const statusOptions = computed(() => [
+  { value: '' as Scope, label: t('author.articleLibraryRail.all.articles') },
+  ...filters.value.map(([value, label]) => ({ value: value as Scope, label })),
+])
 const keyword = ref('')
 const scope = ref<Scope>('')
 const taxonomyFilters = computed(() => [['category', t('page.category')], ['tag', t('page.tag')]] as const)
@@ -138,11 +142,9 @@ function stateLabel(item: AuthorArticleRow) {
       <FsusInput ref="search" :model-value="keyword" @update:model-value="keyword = String($event)" v-bind="{ maxlength: WireLimits.AuthorArticleKeywordChars }" />
     </FsusFormItem>
     <div class="library-field">
-      <label for="article-library-state">{{ t('author.articleLibraryResults.status') }}</label>
-      <select id="article-library-state" v-model="scope" class="library-select">
-        <option value="">{{ t('author.articleLibraryRail.all.articles') }}</option>
-        <option v-for="[value, label] in filters" :key="value" :value="value">{{ label }}</option>
-      </select>
+      <span class="library-field__label">{{ t('author.articleLibraryResults.status') }}</span>
+      <FsusSelect v-model="scope" :options="statusOptions"
+        v-bind="{ id: 'article-library-state', 'aria-label': t('author.articleLibraryResults.status') }" />
     </div>
     <template v-for="[kind, label] in taxonomyFilters" :key="kind">
       <div v-if="taxonomy[kind].length" class="library-field">
@@ -179,10 +181,7 @@ function stateLabel(item: AuthorArticleRow) {
 <style scoped>
 .library-filter { display: grid; gap: var(--fsus-space-3); padding-block-end: var(--fsus-space-3); border-block-end: 1px solid var(--fsus-color-border-lighter); }
 .library-field { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
-.library-field label, .library-field__label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-muted); }
-.library-select { appearance: none; inline-size: 100%; min-block-size: var(--fsus-control-height, 2.25rem); padding-inline: var(--fsus-space-3) 2rem; border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background-color: var(--fsus-color-surface-base); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2371717A' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right .625rem center; background-size: .875rem; color: var(--fsus-color-text-primary); font: inherit; font-size: var(--fsus-typography-body-md-size); cursor: pointer; transition: border-color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
-.library-select:hover { border-color: var(--fsus-color-text-decorative); }
-.library-select:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: -1px; }
+.library-field__label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-muted); }
 .library-filter__actions { display: flex; justify-content: flex-end; }
 .library-status, .library-error { margin: var(--fsus-space-3) 0 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
 .library-error { color: var(--fsus-color-status-danger); }
