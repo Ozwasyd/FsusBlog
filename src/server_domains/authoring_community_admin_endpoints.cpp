@@ -1712,106 +1712,83 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cursor_q = req.query_bounded("cursor", 19);
         std::optional<std::int64_t> cursor_id = cursor_q ? parse_i64_strict(*cursor_q) : std::nullopt;
 
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        pg::PgTransaction tx(conn.get(), pg::IsolationLevel::RepeatableRead, true);
-        conn.get().execute("SET LOCAL statement_timeout = '2s'");
+        // Positive IDs let both cursor paths use the same indexed inclusive upper bound.
+        const auto upper_id = cursor_id ? std::max<std::int64_t>(*cursor_id, 1) - 1
+                                        : std::numeric_limits<std::int64_t>::max();
+        auto rows = [&] {
+            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+            pg::PgTransaction tx(conn.get(), pg::IsolationLevel::RepeatableRead, true);
+            conn.get().execute("SET LOCAL statement_timeout = '2s'");
+            const std::array p{pg::PgParam::i32(article_id), pg::PgParam::i64(upper_id)};
+            auto page = conn.get().query(R"SQL(
+                WITH root_page AS MATERIALIZED (
+                    SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode,
+                           c.display_name, c.display_language, c.scope_label, c.created_at, c.edited_at
+                    FROM public.comment c
+                    WHERE c.article_id = $1 AND c.parent_id IS NULL AND c.moderation_status = 1 AND c.id <= $2
+                      AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
+                                      WHERE br.article_id = c.article_id AND br.comment_id = c.id)
+                    ORDER BY c.id DESC LIMIT 21
+                )
+                SELECT root_id, id, parent_id, reply_to_id, depth, deleted, body, author_mode,
+                       display_name, display_language, COALESCE(scope_label, ''), created_at, edited_at IS NOT NULL
+                FROM (
+                    SELECT r.id AS root_id, r.* FROM root_page r
+                    UNION ALL
+                    SELECT r.id, c.*
+                    FROM (SELECT id FROM root_page ORDER BY id DESC LIMIT 20) r
+                    CROSS JOIN LATERAL (
+                        SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode,
+                               c.display_name, c.display_language, c.scope_label, c.created_at, c.edited_at
+                        FROM public.comment c
+                        WHERE c.article_id = $1 AND c.parent_id = r.id AND c.moderation_status = 1
+                          AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
+                                          WHERE br.article_id = c.article_id AND br.comment_id = c.id)
+                        ORDER BY c.id ASC LIMIT 4
+                    ) c
+                ) nodes
+                ORDER BY root_id DESC, parent_id NULLS FIRST, id ASC
+            )SQL", p);
+            tx.commit();
+            return page;
+        }(); // Release the connection before shaping and encoding the response.
 
-        pg::PgResult root_rows;
-        if (cursor_id) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::i32(article_id), pg::PgParam::i64(*cursor_id)};
-            root_rows = conn.get().query(
-                "SELECT c.id, c.deleted, c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''), "
-                "c.created_at, c.edited_at IS NOT NULL "
-                "FROM public.comment c WHERE c.article_id = $1 AND c.parent_id IS NULL AND c.moderation_status = 1 AND c.id < $2 "
-                "  AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
-                "ORDER BY c.id DESC LIMIT 21",
-                p);
-        } else {
-            std::array<pg::PgParam, 1> p = {pg::PgParam::i32(article_id)};
-            root_rows = conn.get().query(
-                "SELECT c.id, c.deleted, c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''), "
-                "c.created_at, c.edited_at IS NOT NULL "
-                "FROM public.comment c WHERE c.article_id = $1 AND c.parent_id IS NULL AND c.moderation_status = 1 "
-                "  AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
-                "ORDER BY c.id DESC LIMIT 21",
-                p);
-        }
-
-        const bool has_more = root_rows.row_count() > 20;
-        const std::size_t cnt = std::min<std::size_t>(20, root_rows.row_count());
         std::optional<std::int64_t> next_cursor;
         std::vector<contracts::CommentRootWireView> roots;
-        roots.reserve(cnt);
-        std::vector<std::int64_t> root_ids;
-        root_ids.reserve(cnt);
-        std::unordered_map<std::int64_t, std::size_t> root_pos;
-        root_pos.reserve(cnt * 2 + 1);
+        roots.reserve(20);
+        for (const auto& row : rows.rows) {
+            const bool root = row[2].is_null;
+            if (root && roots.size() == 20) {
+                next_cursor = roots.back().node.id;
+                break;
+            }
+            if (!root && roots.back().children.size() == 3) {
+                roots.back().node.has_more_children = true;
+                continue;
+            }
 
-        for (std::size_t i = 0; i < cnt; ++i) {
-            const auto& r = root_rows[i];
-            contracts::CommentRootWireView rv;
-            rv.node.id = r[0].as_i64();
-            rv.node.root_id = rv.node.id;
-            rv.node.depth = 0;
-            rv.node.is_deleted = r[1].as_bool();
-            rv.node.content = rv.node.is_deleted ? "" : r[2].as_str();
-            rv.node.author.mode = static_cast<std::uint8_t>(r[3].as_i16());
-            rv.node.author.display_name = r[4].as_str();
-            rv.node.author.display_language = r[5].as_str();
-            rv.node.author.scope_label = r[6].as_str();
-            rv.node.created_at_ms = r[7].as_unix_ms();
-            rv.node.is_edited = r[8].as_bool();
-            if (has_more && i + 1 == cnt) next_cursor = rv.node.id;
-            root_pos.emplace(rv.node.id, i);
-            root_ids.push_back(rv.node.id);
-            roots.push_back(std::move(rv));
-        }
-
-        // Single batched window-function query for all up to 20 roots (eliminates N+1!)
-        if (!root_ids.empty()) {
-            std::array<pg::PgParam, 2> cp = {pg::PgParam::i32(article_id), pg::PgParam::i64_array(root_ids)};
-            auto crows = conn.get().query(
-                "SELECT parent_id, id, reply_to_id, depth, deleted, body, author_mode, display_name, "
-                "display_language, COALESCE(scope_label, ''), created_at, edited_at IS NOT NULL "
-                "FROM ("
-                "  SELECT parent_id, id, reply_to_id, depth, deleted, body, author_mode, display_name, "
-                "         display_language, scope_label, created_at, edited_at, "
-                "         ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY id ASC) AS rn "
-                "  FROM public.comment c "
-                "  WHERE c.article_id = $1 AND c.parent_id = ANY($2::bigint[]) AND c.moderation_status = 1 "
-                "    AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id)"
-                ") sub "
-                "WHERE rn <= 4 "
-                "ORDER BY parent_id ASC, id ASC",
-                cp);
-            for (const auto& cr : crows.rows) {
-                std::int64_t pid = cr[0].as_i64();
-                auto pit = root_pos.find(pid);
-                if (pit == root_pos.end()) continue;
-                auto& rv = roots[pit->second];
-                if (rv.children.size() >= 3) {
-                    rv.node.has_more_children = true;
-                    continue;
-                }
-                contracts::CommentNodeWireView cn;
-                cn.id = cr[1].as_i64();
-                cn.parent_id = pid;
-                cn.root_id = pid;
-                if (!cr[2].is_null) cn.reply_to_id = cr[2].as_i64();
-                cn.depth = cr[3].as_i32();
-                cn.is_deleted = cr[4].as_bool();
-                cn.content = cn.is_deleted ? "" : cr[5].as_str();
-                cn.author.mode = static_cast<std::uint8_t>(cr[6].as_i16());
-                cn.author.display_name = cr[7].as_str();
-                cn.author.display_language = cr[8].as_str();
-                cn.author.scope_label = cr[9].as_str();
-                cn.created_at_ms = cr[10].as_unix_ms();
-                cn.is_edited = cr[11].as_bool();
-                rv.children.push_back(std::move(cn));
-                rv.node.child_count = static_cast<std::int32_t>(rv.children.size());
+            contracts::CommentNodeWireView node;
+            node.root_id = row[0].as_i64();
+            node.id = row[1].as_i64();
+            if (!root) node.parent_id = row[2].as_i64();
+            if (!row[3].is_null) node.reply_to_id = row[3].as_i64();
+            node.depth = row[4].as_i32();
+            node.is_deleted = row[5].as_bool();
+            if (!node.is_deleted) node.content = row[6].as_str();
+            node.author.mode = static_cast<std::uint8_t>(row[7].as_i16());
+            node.author.display_name = row[8].as_str();
+            node.author.display_language = row[9].as_str();
+            node.author.scope_label = row[10].as_str();
+            node.created_at_ms = row[11].as_unix_ms();
+            node.is_edited = row[12].as_bool();
+            if (root) {
+                roots.push_back({std::move(node), {}});
+            } else {
+                auto& group = roots.back();
+                group.children.push_back(std::move(node));
+                group.node.child_count = static_cast<std::int32_t>(group.children.size());
             }
         }
-        tx.commit();
 
         auto resp = http::Response::aeds_owned(contracts::encode_comment_roots_frame(roots, next_cursor));
         resp.set_no_store();

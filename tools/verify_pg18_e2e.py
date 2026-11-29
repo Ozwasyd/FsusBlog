@@ -792,7 +792,7 @@ int main(void) {
         st, _, _, raw = http_req(http_port, "GET", f"/api/v2/public/search.aeds?q={q_enc}")
         assert st == 200 and decode_aeds(raw)[0] == 33081
 
-        # 11. Anti-N+1 CommentRoots Batched Window-Function Query
+        # 11. Bounded CommentRoots Read, Visibility and Cursor Parity
         seed_sql = f"""
         INSERT INTO public.comment
           (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted,
@@ -804,7 +804,15 @@ int main(void) {
           ({art_id}, 201, 101, 101, 0, 101, 1, 1, false, 'Reply 1', 3, 'Replier', 'zh-CN', pg_catalog.clock_timestamp()),
           ({art_id}, 202, 101, 101, 0, 101, 1, 1, false, 'Reply 2', 3, 'Replier', 'zh-CN', pg_catalog.clock_timestamp()),
           ({art_id}, 203, 101, 101, 0, 101, 1, 1, false, 'Reply 3', 3, 'Replier', 'zh-CN', pg_catalog.clock_timestamp()),
-          ({art_id}, 204, 101, 101, 0, 101, 1, 1, false, 'Reply 4', 3, 'Replier', 'zh-CN', pg_catalog.clock_timestamp());
+          ({art_id}, 204, 101, 101, 0, 101, 1, 1, false, 'Reply 4', 3, 'Replier', 'zh-CN', pg_catalog.clock_timestamp()),
+          ({art_id}, 200, 101, 101, 0, 101, 1, 1, false, 'Blocked reply', 3, 'Replier', 'zh-CN', pg_catalog.clock_timestamp());
+        UPDATE public.comment SET deleted = true WHERE article_id={art_id} AND id=102;
+        INSERT INTO public.comment_blocked_region (article_id, comment_id, region_code)
+          VALUES ({art_id}, 103, 'ZZ'), ({art_id}, 200, 'ZZ');
+        INSERT INTO public.comment
+          (article_id, id, root_id, depth, moderation_status, deleted, body, author_mode, display_name, display_language, created_at)
+          SELECT {art2_id}, i, i, 0, 1, false, 'Cursor root ' || i || '.', 3, 'Fixture', 'en', clock_timestamp()
+          FROM generate_series(300, 321) i;
         """
         subprocess.run(
             [str(PG_BIN / "psql"), "-h", str(tmpdir), "-p", str(pg_port), "-U", "fsus_app", "-d", "fsusblog_v3", "-v", "ON_ERROR_STOP=1", "-c", seed_sql],
@@ -816,6 +824,24 @@ int main(void) {
         assert st == 200
         ctype, cpay = decode_aeds(raw)
         assert ctype == 208 and b"Root comment 1" in cpay and b"Reply 1" in cpay and b"Reply 3" in cpay and b"Reply 4" not in cpay
+        assert struct.unpack_from("<q?i", cpay) == (0, False, 2)
+        assert all(hidden not in cpay for hidden in (b"Root comment 2", b"Root comment 3", b"Blocked reply"))
+        root2 = struct.calcsize("<q?i")
+        assert struct.unpack_from("<q", cpay, root2)[0] == 102 and cpay[root2 + 40] == 1
+        root1 = root2 + 64 + struct.unpack_from("<i", cpay, root2 + 60)[0] + 4  # Deleted root + empty children count.
+        assert struct.unpack_from("<q", cpay, root1)[0] == 101
+        assert struct.unpack_from("<i", cpay, root1 + 36)[0] == 3 and cpay[root1 + 41] == 1
+
+        for query, expected, visible, hidden in (
+            ("", (302, True, 20), b"Cursor root 302.", b"Cursor root 301."),
+            ("?cursor=302", (0, False, 2), b"Cursor root 301.", b"Cursor root 302."),
+            ("?cursor=-1", (0, False, 0), None, b"Cursor root "),
+        ):
+            st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art2_id}{query}")
+            ctype, cpay = decode_aeds(raw)
+            assert st == 200 and ctype == 208 and struct.unpack_from("<q?i", cpay) == expected
+            assert hidden not in cpay and (visible is None or visible in cpay)
+
 
         # 12. Private Media Upload + ArticleMedia Attach/Detach + EnsureUnreferenced 409 + Phase 2 E2E
         png_bytes = make_tiny_png()
