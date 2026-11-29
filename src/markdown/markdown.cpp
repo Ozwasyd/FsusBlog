@@ -1,3 +1,12 @@
+module;
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#endif
+
 module fsus.markdown;
 
 import std;
@@ -127,10 +136,63 @@ std::string make_slug(std::string_view text, std::unordered_map<std::string, int
     return std::format("{}-{}", base, cnt - 1);
 }
 
+// Inline parser delimiters plus the five HTML-escaped characters.
+constexpr std::string_view InlineSpecial = "\\`$![*_~&<>\"'";
+constexpr auto InlineSpecialByte = [] {
+    std::array<bool, 256> flags{};
+    for (unsigned char c : InlineSpecial) flags[c] = true;
+    return flags;
+}();
+#if defined(__aarch64__) || defined(__SSSE3__)
+// A byte is special iff its low-nibble row contains the bit for its high nibble.
+constexpr auto InlineLowMasks = [] {
+    std::array<std::uint8_t, 16> masks{};
+    for (unsigned char c : InlineSpecial) masks[c & 15u] |= 1u << (c >> 4);
+    return masks;
+}();
+constexpr std::array<std::uint8_t, 16> InlineHighMasks{1, 2, 4, 8, 16, 32, 64, 128};
+#endif
+
+[[nodiscard]] std::size_t plain_inline_end(std::string_view line, std::size_t pos) noexcept {
+    if (InlineSpecialByte[static_cast<unsigned char>(line[pos])]) return pos;
+
+#if defined(__aarch64__)
+    const auto low_masks = vld1q_u8(InlineLowMasks.data());
+    const auto high_masks = vld1q_u8(InlineHighMasks.data());
+    for (; line.size() - pos >= 16; pos += 16) {
+        const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t*>(line.data() + pos));
+        const auto lo = vqtbl1q_u8(low_masks, vandq_u8(bytes, vdupq_n_u8(15)));
+        const auto hi = vqtbl1q_u8(high_masks, vshrq_n_u8(bytes, 4));
+        if (vmaxvq_u8(vandq_u8(lo, hi)) != 0) break;
+    }
+#elif defined(__SSSE3__)
+    const auto low_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineLowMasks.data()));
+    const auto high_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineHighMasks.data()));
+    const auto nibble = _mm_set1_epi8(15);
+    for (; line.size() - pos >= 16; pos += 16) {
+        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(line.data() + pos));
+        const auto lo = _mm_shuffle_epi8(low_masks, _mm_and_si128(bytes, nibble));
+        const auto hi = _mm_shuffle_epi8(high_masks, _mm_and_si128(_mm_srli_epi16(bytes, 4), nibble));
+        const auto equal = _mm_cmpeq_epi8(_mm_and_si128(lo, hi), _mm_setzero_si128());
+        const auto matches = static_cast<unsigned>(_mm_movemask_epi8(equal)) ^ 0xffffu;
+        if (matches != 0) return pos + std::countr_zero(matches);
+    }
+#endif
+
+    while (pos < line.size() && !InlineSpecialByte[static_cast<unsigned char>(line[pos])]) ++pos;
+    return pos;
+}
+
 void render_inlines(std::string& out, std::string_view line, const HtmlRenderOptions& opts, bool* saw_math = nullptr) {
     std::size_t i = 0;
     const std::size_t n = line.size();
     while (i < n) {
+        const auto plain_end = plain_inline_end(line, i);
+        if (plain_end != i) {
+            out.append(line.data() + i, plain_end - i);
+            i = plain_end;
+            if (i == n) break;
+        }
         if (line[i] == '\\' && i + 1 < n) {
             append_html_escaped(out, line.substr(i + 1, 1));
             i += 2;

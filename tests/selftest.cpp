@@ -431,6 +431,32 @@ void test_low_level_primitives_and_crypto() {
     std::cout << "  [PASS] Hardware Crypto (SHA-256/AES-GCM/PMULL/CRC32), SWAR UTF-8, StripedCounter, IpCidrTable, FlatAcAutomaton\n";
 }
 
+void test_markdown_inline_run_boundaries() {
+    using Pair = std::pair<std::string_view, std::string_view>;
+    constexpr std::array cases{
+        Pair{"&<>\"'", "&amp;&lt;&gt;&quot;&#39;"},
+        Pair{R"(\*&)", "*&amp;"},
+        Pair{"`a<&`", "<code>a&lt;&amp;</code>"},
+        Pair{"$x+y$", "<span class=\"fsus-math-inline\">x+y</span>"},
+        Pair{"[ok](/docs)", "<a href=\"/docs\" rel=\"noopener noreferrer\">ok</a>"},
+        Pair{"![图](/image)", "<img src=\"/image\" alt=\"图\" loading=\"lazy\" />"},
+        Pair{"**bold** _em_ ~~old~~", "<strong>bold</strong> <em>em</em> <del>old</del>"},
+        Pair{"unclosed [ and ` and ~", "unclosed [ and ` and ~"},
+    };
+    for (std::size_t n = 0; n <= 40; ++n) {
+        const std::string prefix(n, 'x');
+        for (const auto& [input, output] : cases) {
+            std::string line = prefix;
+            line += input;
+            line += " UTF-8 段落";
+            std::string expected = "<p>" + prefix;
+            expected += output;
+            expected += " UTF-8 段落</p>\n";
+            check(markdown::render_safe_html(line) == expected, "Markdown plain runs stop at inline syntax and escaping");
+        }
+    }
+}
+
 void test_zip_and_image_and_js() {
     std::string sample;
     for (int i = 0; i < 200; ++i) sample += "FsusBlogV3-FastDEFLATE-Level1-And-Level6-Test! ";
@@ -2446,6 +2472,7 @@ int main() {
     test_pg_wire_sbo_binary_arrays_and_rowview();
     test_wait_free_striped_rcu();
     test_publication_reaper_lifetimes();
+    test_markdown_inline_run_boundaries();
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();
     test_wand_lsm_fspt_and_disk_spooled_wide_search();
