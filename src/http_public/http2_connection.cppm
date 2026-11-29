@@ -36,11 +36,12 @@ private:
         std::int64_t send_credit = 65'535;
         std::size_t sent = 0;
         std::size_t received = 0;
-        std::uint32_t id = 0;
         http::Method method = http::Method::Get;
         bool dispatched = false;
         bool replied = false;
     };
+    // Keep IDs contiguous and separate from the large, cold request state.
+    std::array<std::uint32_t, StreamCap> stream_ids_{};
     std::array<Stream, StreamCap> streams_{};
     Ingress ingress_;
     hpack::Decoder decoder_;
@@ -60,6 +61,7 @@ private:
     bool peer_going_away_ = false;
 
     [[nodiscard]] Stream* find(std::uint32_t id) noexcept;
+    [[nodiscard]] std::uint32_t& stream_id(Stream& stream) noexcept;
     void release(Stream& stream) noexcept;
     [[nodiscard]] ReadyMask stream_bit(const Stream& stream) const noexcept;
     void refresh_send_ready(const Stream& stream) noexcept;

@@ -244,3 +244,11 @@ single-stream result stayed near 6.3 ns. The x64 version keeps the
 mask-only accounting because the local-counter variant did not show a
 consistent gain there. A connection-state test checks that refilling an
 exhausted window resumes at the fifth stream after four streams send.
+
+HTTP/2 stream lookup keeps the 16 stream IDs contiguous, separately from
+large request objects. ARM64 and x64 compare four IDs at a time after the
+slot-zero fast path; non-SIMD builds search the same compact array. The
+first free slot still wins, and clearing an ID releases exactly that slot.
+A lookup-only fixture spanning all 16 slots took 4.46→2.87 ns on arm64
+and 9.95→5.46 ns on the x64 VPS; slot-zero-heavy arm64 stayed near 2 ns.
+These numbers do not include frame processing or network latency.

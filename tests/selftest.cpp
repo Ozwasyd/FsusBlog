@@ -789,6 +789,21 @@ void test_http2_data_windows() {
     check(dense.accept({frame_credit,0,8,0}, sink, dispatch) &&
           dense.pump(sink) == 16'384 && sent.back().id == 9,
           "Window refill resumes at the next stream, not the start of the array");
+
+    Connection reuse;
+    sent.clear();
+    check(reuse.begin(sink) && reuse.accept({zero_window,0,4,0}, sink, dispatch),
+          "Start HTTP/2 slot-reuse fixture with suspended DATA");
+    for (std::uint32_t id = 1; id < 32; id += 2) {
+        check(reuse.accept({request,id,1,5}, sink, dispatch), "Fill every HTTP/2 stream slot");
+    }
+    constexpr std::array<std::uint8_t, 4> cancel{0,0,0,8};
+    check(reuse.accept({cancel,1,3,0}, sink, dispatch) &&
+          reuse.accept({request,33,1,5}, sink, dispatch), "A cancelled stream frees its slot");
+    check(reuse.accept({frame_credit,31,8,0}, sink, dispatch) &&
+          reuse.accept({frame_credit,33,8,0}, sink, dispatch) &&
+          reuse.pump(sink) == 32'768 && sent[sent.size()-2].id == 33 && sent.back().id == 31,
+          "Lookup reaches the last slot and a new response reuses the first one");
 }
 
 void test_http2_late_completion() {

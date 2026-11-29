@@ -1,3 +1,9 @@
+module;
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 module fsus.http2.connection;
 
 import std;
@@ -56,10 +62,32 @@ bool Connection::begin(const Sink& sink) {
 }
 
 Connection::Stream* Connection::find(std::uint32_t id) noexcept {
-    for (auto& stream : streams_) {
-        if (stream.id == id) return &stream;
+    if (stream_ids_.front() == id) return streams_.data();
+#if defined(__x86_64__) || defined(_M_X64)
+    const auto target = _mm_set1_epi32(static_cast<int>(id));
+    for (std::size_t i = 0; i < StreamCap; i += 4) {
+        const auto ids = _mm_loadu_si128(reinterpret_cast<const __m128i*>(stream_ids_.data() + i));
+        const auto matches = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi32(ids, target)));
+        if (matches != 0) return &streams_[i + static_cast<unsigned>(std::countr_zero(matches)) / 4];
     }
+#elif defined(__aarch64__) && defined(__clang__)
+    using Lanes = std::uint32_t __attribute__((ext_vector_type(4)));
+    for (std::size_t i = 0; i < StreamCap; i += 4) {
+        Lanes ids;
+        std::memcpy(&ids, stream_ids_.data() + i, sizeof ids);
+        // Descending ranks preserve first-match order when finding a free slot.
+        const auto first = __builtin_reduce_max(std::bit_cast<Lanes>(ids == id) & Lanes{4, 3, 2, 1});
+        if (first != 0) return &streams_[i + 4 - first];
+    }
+#else
+    const auto it = std::find(stream_ids_.begin() + 1, stream_ids_.end(), id);
+    if (it != stream_ids_.end()) return &streams_[static_cast<std::size_t>(it - stream_ids_.begin())];
+#endif
     return nullptr;
+}
+
+std::uint32_t& Connection::stream_id(Stream& stream) noexcept {
+    return stream_ids_[static_cast<std::size_t>(&stream - streams_.data())];
 }
 
 Connection::ReadyMask Connection::stream_bit(const Stream& stream) const noexcept {
@@ -77,6 +105,7 @@ void Connection::release(Stream& stream) noexcept {
     buffered_ -= stream.received;
     if (stream.response) owned_response_bytes_ -= response_cost(*stream.response);
     // Release allocations rather than retaining up to a body cap per idle slot.
+    stream_id(stream) = 0;
     stream = {};
 }
 
@@ -102,11 +131,11 @@ bool Connection::stream_error(const Sink& sink, std::uint32_t id, std::uint32_t 
 
 bool Connection::finish(Stream& stream, const Sink& sink, const Dispatch& dispatch) {
     if (stream.length && *stream.length != stream.request.body.size()) {
-        return stream_error(sink, stream.id, Protocol);
+        return stream_error(sink, stream_id(stream), Protocol);
     }
     stream.method = stream.request.method;
     stream.dispatched = true;
-    auto response = dispatch(stream.id, stream.request);
+    auto response = dispatch(stream_id(stream), stream.request);
     return !response || respond(stream, std::move(*response), sink);
 }
 
@@ -121,36 +150,37 @@ bool Connection::complete(std::uint32_t id, http::Response response, const Sink&
 }
 
 bool Connection::respond(Stream& stream, http::Response response, const Sink& sink) {
+    const auto id = stream_id(stream);
     // This synchronous harness cannot own a paced descriptor or deferred work.
     if (response.sendfile_fd >= 0) {
         sys::close_fd(response.sendfile_fd);
         response.sendfile_fd = -1;
-        return stream_error(sink, stream.id, Internal);
+        return stream_error(sink, id, Internal);
     }
     if (response.worker_lane != http::WorkerLane::None || response.deferred_registration ||
-        response.status < 200) return stream_error(sink, stream.id, Internal);
+        response.status < 200) return stream_error(sink, id, Internal);
 
     const auto size = body(response).size();
     const bool no_content = response.status == 204 || response.status == 304;
     const bool end = no_content || stream.method == http::Method::Head || size == 0;
-    if (!end && response_cost(response) > BufferedBodyCap - owned_response_bytes_) return stream_error(sink, stream.id, Calm);
+    if (!end && response_cost(response) > BufferedBodyCap - owned_response_bytes_) return stream_error(sink, id, Calm);
 
     hpack::ResponseEncoder encoder(encoded_);
-    if (!encoder.begin(response.status)) return stream_error(sink, stream.id, Internal);
+    if (!encoder.begin(response.status)) return stream_error(sink, id, Internal);
     if (!no_content) {
         if (!response.content_type.empty() && !encoder.append("content-type", response.content_type)) {
-            return stream_error(sink, stream.id, Internal);
+            return stream_error(sink, id, Internal);
         }
         char digits[32];
         const auto [last, ec] = std::to_chars(digits, digits + sizeof(digits), size);
         if (ec != std::errc{} || !encoder.append("content-length", std::string_view(digits, last))) {
-            return stream_error(sink, stream.id, Internal);
+            return stream_error(sink, id, Internal);
         }
     }
     for (const auto& h : response.headers) {
         if (equals_lower(h.name, "content-type") || equals_lower(h.name, "content-length") ||
             equals_lower(h.name, "connection")) continue;
-        if (!encoder.append(h.name, h.value)) return stream_error(sink, stream.id, Internal);
+        if (!encoder.append(h.name, h.value)) return stream_error(sink, id, Internal);
     }
     const auto cap = ingress_.peer_settings().max_frame_payload;
     std::size_t pos = 0;
@@ -158,7 +188,7 @@ bool Connection::respond(Stream& stream, http::Response response, const Sink& si
         const auto length = std::min<std::size_t>(cap, encoded_.size() - pos);
         const bool last = pos + length == encoded_.size();
         const std::uint8_t flags = (last ? EndHeaders : 0) | (pos == 0 && end ? End : 0);
-        if (!emit(sink, pos == 0 ? Headers : Continuation, flags, stream.id,
+        if (!emit(sink, pos == 0 ? Headers : Continuation, flags, id,
                   std::span(encoded_).subspan(pos, length))) return false;
         pos += length;
     }
@@ -193,8 +223,9 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
         case IngressEvent::PeerSettings: {
             const auto next = ingress_.peer_settings().initial_window_size;
             const auto change = static_cast<std::int64_t>(next) - initial_credit_;
-            for (auto& stream : streams_) {
-                if (stream.id == 0) continue;
+            for (std::size_t i = 0; i < StreamCap; ++i) {
+                if (stream_ids_[i] == 0) continue;
+                auto& stream = streams_[i];
                 if (stream.send_credit + change > MaxStreamId) return connection_error(sink, Flow);
                 stream.send_credit += change;
                 refresh_send_ready(stream);
@@ -213,7 +244,7 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
             if (!stream || peer_going_away_) return stream_error(sink, last_stream_, Refused);
             const auto status = http::prepare_h2c_request(headers_, header.end_stream, stream->request, stream->length);
             if (status != http::H2RequestStatus::Ok) return stream_error(sink, last_stream_, Protocol);
-            stream->id = last_stream_;
+            stream_id(*stream) = last_stream_;
             stream->send_credit = initial_credit_;
             return !header.end_stream || finish(*stream, sink, dispatch);
         }
@@ -306,7 +337,7 @@ std::optional<std::size_t> Connection::pump(const Sink& sink) {
         const auto n = std::min({remaining.size(), static_cast<std::size_t>(cap),
                                  static_cast<std::size_t>(credit), static_cast<std::size_t>(stream.send_credit)});
         const bool last = n == remaining.size();
-        if (!emit(sink, Data, last ? End : 0, stream.id, remaining.first(n), stream.response)) {
+        if (!emit(sink, Data, last ? End : 0, stream_ids_[slot], remaining.first(n), stream.response)) {
             cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
             if constexpr (local_credit) send_credit_ = credit;
             return std::nullopt;
