@@ -191,6 +191,40 @@ void test_aeds_and_wire() {
     std::cout << "  [PASS] AEDS v2 In-Place Framing, Zero-Copy Ptr Encoders, Slice-by-8 CRC16 & Record Codec\n";
 }
 
+void test_p256_rfc6979_vectors() {
+    // RFC 6979 appendix A.2.5: P-256/SHA-256. Preserve the canonical
+    // low-S form used by the server (the "sample" vector supplies high-S).
+    const auto raw = from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721").value();
+    const auto public_key = from_hex(
+        "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
+        "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299").value();
+    const auto pair = crypto::p256_load_pkcs8(raw);
+    check(pair && std::ranges::equal(pair->uncompressed_public, public_key),
+          "RFC 6979 P-256 canonical public key");
+    const auto scalar = crypto::p256_load_private_scalar(pair->pkcs8_der);
+    check(scalar && std::ranges::equal(*scalar, raw), "P-256 scalar-only parser preserves PKCS#8 identity");
+    const std::array<std::uint8_t, 32> zero{};
+    check(!crypto::p256_load_private_scalar(zero), "P-256 scalar-only parser rejects zero");
+    const auto order = from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").value();
+    check(!crypto::p256_load_private_scalar(order), "P-256 scalar-only parser rejects group order");
+    const auto sample = from_hex(
+        "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+        "0834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9").value();
+    const auto other = from_hex(
+        "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367"
+        "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083").value();
+    auto sign_sample = crypto::p256_sign_p1363(*scalar, as_bytes("sample"));
+    const auto sign_other = crypto::p256_sign_p1363(*scalar, as_bytes("test"));
+    check(std::ranges::equal(sign_sample, sample) && std::ranges::equal(sign_other, other),
+          "RFC 6979 deterministic P-256 signatures including low-S normalization");
+    check(crypto::p256_verify_p1363(pair->uncompressed_public, as_bytes("sample"), sign_sample),
+          "RFC 6979 P-256 signature verification");
+    sign_sample.back() ^= 1;
+    check(!crypto::p256_verify_p1363(pair->uncompressed_public, as_bytes("sample"), sign_sample),
+          "P-256 rejects modified signature");
+    std::cout << "  [PASS] RFC 6979 deterministic P-256 key and signature vectors\n";
+}
+
 void test_low_level_primitives_and_crypto() {
     // Hardware SHA-256 (NIST short + multi-KB streaming)
     auto h = crypto::Sha256::hash("abc");
@@ -3238,6 +3272,7 @@ int main() {
     test_aeds_crc16_fold_boundaries();
     test_fixed_huffman_packing_parity();
     test_low_level_primitives_and_crypto();
+    test_p256_rfc6979_vectors();
     test_utf8_ascii_prefix_boundaries();
     test_pg_incremental_message_reader();
     test_pg_wire_sbo_binary_arrays_and_rowview();

@@ -327,3 +327,25 @@ delay (client pacing and queueing) from request/response duration; HTTP
 errors, timeouts, I/O errors and load-generator drops are separate counters.
 The article workload is hot and the sample is intentionally small:
 this is a wiring check, not a cold-cache or production performance claim.
+
+### P-256 publication fingerprint reuse
+
+On the MacBook with PostgreSQL 18, a disposable timing build measured
+roughly 41–57 ms for reading the configured key and deriving its public
+fingerprint, 37–42 ms for each of the two signatures and under 1 ms per
+measured proof SQL stage in the 50-request/s fixture. The server now
+keeps one public fingerprint keyed by the file's SHA-256 digest. The
+file is secured and read on every use; no private scalar is cached and
+each signature is still calculated from the current file. Warming the
+cache does not let a subsequent permission change bypass the file check;
+the fixture verifies that the failed publish does not advance the log
+and that the identical command can succeed after permissions are restored.
+
+Three alternating runs per variant against `1cc8f3c`, 150 requests each,
+all succeeded. Median of each run's publish p50 was 156.1 ms before and
+109.3 ms after (30% lower). The median of run p95s was 165.4 vs 116.9 ms,
+but one candidate run reached 232.2 ms. Five publishes per run are enough
+to spot this repeated CPU saving, not to certify tail latency or x64
+performance. The deterministic signing self-test uses the
+[RFC 6979 P-256 vectors](https://www.rfc-editor.org/rfc/rfc6979.html#appendix-A.2.5)
+with the server's existing low-S normalization.
