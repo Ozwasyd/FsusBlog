@@ -205,3 +205,17 @@ disconnect and server shutdown cancel ungranted waits. Buffered pipelined
 input is bounded; if its cap is reached, the admission deadline still
 bounds waiting. A client that half-closes its write side while parked is
 treated as disconnected. No other routes opt into this behavior.
+
+To verify the actual authenticated HTTP route under contention, run:
+
+```sh
+FSUSBLOG_E2E_MEDIA_POOL_CONTENTION=1 FSUSBLOG_E2E_H2_SHARED=1 \
+  python3 tools/verify_pg18_e2e.py
+```
+
+The opt-in fixture uses a one-slot pool and locks its temporary media
+table. It observes the first authorized query waiting inside PostgreSQL
+before sending the second request. The second returns a retryable AEDS
+503 before the lock is released, RSS remains readable, and both the
+first and a subsequent authenticated request return the original AEDS
+bytes after release.

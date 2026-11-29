@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -379,6 +380,55 @@ def cookie_header(jar: dict[str, str]) -> str:
     return "; ".join(f"{k}={v}" for k, v in jar.items())
 
 
+def verify_media_pool_contention(
+    tmpdir: pathlib.Path, pg_port: int, pg_env: dict[str, str], http_port: int,
+    auth_headers: dict[str, str], expected_body: bytes,
+) -> None:
+    path = "/api/v2/media/list.aeds"
+    psql = [
+        str(PG_BIN / "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+        "-h", str(tmpdir), "-p", str(pg_port), "-U", "postgres", "-d", "fsusblog_v3",
+    ]
+    with subprocess.Popen(psql, env=pg_env, text=True, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as blocker:
+        assert blocker.stdin is not None and blocker.stdout is not None
+        blocker.stdin.write("BEGIN; SET LOCAL lock_timeout='3s'; LOCK TABLE public.private_media IN ACCESS EXCLUSIVE MODE;\n")
+        blocker.stdin.write("\\echo fixture-lock-ready\n")
+        blocker.stdin.flush()
+        assert blocker.stdout.readline().strip() == "fixture-lock-ready", "Could not hold fixture table lock"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as callers:
+            first = callers.submit(http_req, http_port, "GET", path, headers=auth_headers)
+            try:
+                observer = (
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    "WHERE usename='fsus_app' AND wait_event_type='Lock' "
+                    "AND query LIKE '%FROM public.private_media WHERE owner_id%')"
+                )
+                stop = time.monotonic() + 3
+                while time.monotonic() < stop:
+                    value = subprocess.check_output(psql + ["-c", observer], env=pg_env, text=True, timeout=2)
+                    if value.strip() == "t":
+                        break
+                    time.sleep(0.025)
+                else:
+                    raise AssertionError("First authenticated media query never pinned the only pool slot")
+                second = callers.submit(http_req, http_port, "GET", path, headers=auth_headers)
+                rss, _, _, _ = http_req(http_port, "GET", "/feed/rss.xml")
+                assert rss == 200 and not first.done(), "RSS must respond while the only slot remains pinned"
+                status, headers, _, body = second.result(timeout=5)
+                assert status == 503 and headers.get("retry-after") and decode_aeds(body)[0] > 0, (
+                    f"Contended authenticated media list must return a retryable AEDS 503, got {status}")
+                assert not first.done(), "First media request must still be blocked when the waiter times out"
+            finally:
+                blocker.stdin.write("ROLLBACK;\n\\q\n")
+                blocker.stdin.flush()
+                assert blocker.wait(timeout=5) == 0, "Fixture PostgreSQL session must release the lock"
+            assert first.result(timeout=5)[3] == expected_body, "Pinned request must recover and preserve AEDS bytes"
+    status, _, _, body = http_req(http_port, "GET", path, headers=auth_headers)
+    assert status == 200 and body == expected_body, "New authenticated media request must succeed after release"
+    print("Private media contention: retryable timeout, RSS available, exact AEDS recovery.")
+
+
 def main() -> int:
     tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="fsusv3_", dir="/tmp"))
     pgdata = tmpdir / "pg"
@@ -530,6 +580,10 @@ int main(void) {
             env["FSUSBLOG_PDF_TOOL_ROOT"] = str(tool_root)
             env["FSUSBLOG_PDF_TOOL_SHA256"] = "1" * 64
 
+        probe_media_contention = os.environ.get("FSUSBLOG_E2E_MEDIA_POOL_CONTENTION") == "1"
+        if probe_media_contention:
+            env["FSUSBLOG_DB_POOL_SIZE"] = "1"
+
         srv_proc = subprocess.Popen(
             [str(BIN_DIR / "fsusblog-server"), "--host", "127.0.0.1", "--port", str(http_port)],
             env=env,
@@ -633,6 +687,8 @@ int main(void) {
         st, hdr, _, raw = http_req(http_port, "GET", "/api/v2/media/list.aeds", headers=auth_hdrs)
         assert st == 200 and "no-store" in hdr.get("cache-control", ""), "Authenticated media list failed"
         assert decode_aeds(raw)[0] > 0, "Media list must remain AEDS"
+        if probe_media_contention:
+            verify_media_pool_contention(tmpdir, pg_port, pg_env, http_port, auth_hdrs, raw)
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/media/list.aeds")
         assert st in (401, 403), "Anonymous media list must remain denied"
 
@@ -1004,7 +1060,6 @@ int main(void) {
         assert st == 200
 
         # Async DocumentExportWorker (DOCX) -> poll until state=3 -> Download!
-        import time
         exp_tid = uuid.uuid4()
         exp_create = encode_aeds(33044, exp_tid.bytes + struct.pack("<iqqB", art_id, cur_rev + 2, 1, 3)) # fmt=3 DOCX (V2 enum: 1=HTML,2=PDF,3=DOCX,4=EPUB)
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/document-exports/create.aeds", exp_create, auth_hdrs)
