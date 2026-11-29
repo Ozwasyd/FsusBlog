@@ -871,7 +871,25 @@ void probe_http2_loopback() {
         gate.wait();
         return http::Response::text("resumed");
     });
-    http::HttpServer server(router,{});
+    constexpr http::RouteMetadata inline_read{http::RatePolicy::Query, false, false, true};
+    std::atomic<unsigned> shield_visits{0}, inline_visits{0}, worker_visits{0};
+    router.add(http::Method::Get, "/fast-read", [](const http::Request& req) {
+        return http::Response::text(req.on_reactor_thread ? "inline" : "worker");
+    }, inline_read);
+    router.add(http::Method::Get, "/cold-read/{id:int}", [&](const http::Request& req) {
+        if (req.on_reactor_thread) {
+            ++inline_visits;
+            return http::Response::defer_to_work_pool(http::WorkerLane::ColdArticle);
+        }
+        ++worker_visits;
+        return http::Response::text(req.route_i32("id") == 7 ? "resumed once" : "missing route params");
+    }, inline_read);
+    http::RequestPipelineConfig cfg;
+    cfg.pre_route_shield = [&](const http::Request& req) -> std::optional<http::Response> {
+        if (req.path == "/cold-read/7") ++shield_visits;
+        return std::nullopt;
+    };
+    http::HttpServer server(router,std::move(cfg));
     LoopbackListener listener(server, 0);
     const auto port = listener.port();
 
@@ -909,8 +927,12 @@ void probe_http2_loopback() {
     }
     unblock.set_value();
     check(paused.get().ends_with("\r\n\r\nresumed"), "HTTP/2 gated route completes after release");
+    check(request("/fast-read").ends_with("\r\n\r\ninline"), "HTTP/2 nonblocking route runs on the I/O thread");
+    check(request("/cold-read/7").ends_with("\r\n\r\nresumed once") &&
+          shield_visits == 1 && inline_visits == 1 && worker_visits == 1,
+          "HTTP/2 cold fallback retains its admission without a second shield check");
     listener.stop();
-    std::cout << "  [PASS] curl HTTP/2 prior knowledge GET, HEAD, 110 KB download, 70 KB POST\n";
+    std::cout << "  [PASS] curl HTTP/2 prior knowledge GET, HEAD, 110 KB download, 70 KB POST, and inline/cold admission\n";
 }
 
 void test_markdown_inline_run_boundaries() {

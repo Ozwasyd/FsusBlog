@@ -292,6 +292,13 @@ public:
     void stop() noexcept;
 
     [[nodiscard]] Response dispatch_through_pipeline(Request& req);
+
+    // Only GET/HEAD routes marked nonblocking may execute on another reactor.
+    // A missing response with admitted_match set resumes the same admission on
+    // a worker. A missing response without it needs a fresh pipeline dispatch.
+    [[nodiscard]] std::optional<Response> try_inline_read(
+        Request& req, std::optional<Router::MatchResult>& admitted_match);
+    [[nodiscard]] Response resume_admitted_read(Request& req, const Router::MatchResult& match);
     [[nodiscard]] HttpServerStats stats() const noexcept;
 
 private:

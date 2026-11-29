@@ -2335,6 +2335,34 @@ Response HttpServer::dispatch_through_pipeline(Request& req) {
     return impl_->dispatch(req);
 }
 
+std::optional<Response> HttpServer::try_inline_read(
+    Request& req, std::optional<Router::MatchResult>& admitted_match) {
+    admitted_match.reset();
+    if ((req.method != Method::Get && req.method != Method::Head) || !req.body.empty()) {
+        return std::nullopt;
+    }
+    auto match = impl_->router.match(req.method, req.path, req.route_params);
+    if (!match.handler || !match.meta.nonblocking_fast_path) return std::nullopt;
+
+    req.on_reactor_thread = true;
+    struct ResetFlag {
+        Request& request;
+        ~ResetFlag() { request.on_reactor_thread = false; }
+    } reset{req};
+    auto response = impl_->dispatch_internal(req, &match, true, false);
+    if (response.worker_lane != WorkerLane::None || response.deferred_registration) {
+        impl_->stat_fast_deferred.add();
+        admitted_match.emplace(std::move(match));
+        return std::nullopt;
+    }
+    impl_->stat_fast_inline.add();
+    return response;
+}
+
+Response HttpServer::resume_admitted_read(Request& req, const Router::MatchResult& match) {
+    return impl_->dispatch_internal(req, &match, true, true);
+}
+
 HttpServerStats HttpServer::stats() const noexcept {
     if (!impl_) return {};
     return HttpServerStats{

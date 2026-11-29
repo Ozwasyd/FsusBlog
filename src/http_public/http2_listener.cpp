@@ -35,6 +35,7 @@ struct LoopbackListener::Impl {
         std::uint64_t peer = 0;
         std::uint32_t stream = 0;
         http::Request request;
+        std::optional<http::Router::MatchResult> admitted_match;
         std::size_t bytes = 0;
     };
     struct Result {
@@ -114,19 +115,30 @@ struct LoopbackListener::Impl {
         listener.fd = -1;
     }
 
-    bool enqueue(std::uint64_t peer, std::uint32_t stream, http::Request& request) {
+    bool enqueue(std::uint64_t peer, std::uint32_t stream, http::Request& request,
+                 std::optional<http::Router::MatchResult>& admitted_match) {
         const auto bytes = request.body.capacity();
         {
             std::lock_guard lock(jobs_mutex);
             if (dispatch_stopping || dispatched >= DispatchCap || bytes > DispatchBodyCap - dispatch_bytes) {
                 return false;
             }
-            jobs.push_back(Job{peer, stream, std::move(request), bytes});
+            jobs.push_back(Job{peer, stream, std::move(request), std::move(admitted_match), bytes});
             ++dispatched;
             dispatch_bytes += bytes;
         }
         jobs_ready.notify_one();
         return true;
+    }
+
+    static void enforce_response_limits(http::Response& response) {
+        if (response.sendfile_fd >= 0) {
+            sys::close_fd(response.sendfile_fd);
+            response.sendfile_fd = -1;
+            response = http::Response::text("File delivery is unavailable on the experimental HTTP/2 listener.", 501);
+        } else if (std::max(response.shared_body.size(), response.owned_body.capacity()) > Connection::BufferedBodyCap) {
+            response = http::Response::text("Experimental HTTP/2 response budget exceeded.", 503);
+        }
     }
 
     void dispatch_loop() {
@@ -141,14 +153,10 @@ struct LoopbackListener::Impl {
             }
             http::Response response;
             try {
-                response = server.dispatch_through_pipeline(job.request);
-                if (response.sendfile_fd >= 0) {
-                    sys::close_fd(response.sendfile_fd);
-                    response.sendfile_fd = -1;
-                    response = http::Response::text("File delivery is unavailable on the experimental HTTP/2 listener.", 501);
-                } else if (std::max(response.shared_body.size(), response.owned_body.capacity()) > Connection::BufferedBodyCap) {
-                    response = http::Response::text("Experimental HTTP/2 response budget exceeded.", 503);
-                }
+                response = job.admitted_match
+                    ? server.resume_admitted_read(job.request, *job.admitted_match)
+                    : server.dispatch_through_pipeline(job.request);
+                enforce_response_limits(response);
             } catch (...) {
                 response = http::Response::text("HTTP/2 request dispatch failed.", 500);
             }
@@ -233,7 +241,12 @@ struct LoopbackListener::Impl {
         const Connection::Dispatch dispatch = [&](std::uint32_t stream, http::Request& request) -> std::optional<http::Response> {
             request.remote_ip = p.remote_ip;
             request.peer_is_loopback = true;
-            if (enqueue(peer_id, stream, request)) return std::nullopt;
+            std::optional<http::Router::MatchResult> admitted;
+            if (auto response = server.try_inline_read(request, admitted)) {
+                enforce_response_limits(*response);
+                return response;
+            }
+            if (enqueue(peer_id, stream, request, admitted)) return std::nullopt;
             return http::Response::text("HTTP/2 dispatch queue is full.", 503);
         };
         const OutputQueue::Write writer = [&](auto spans, bool& blocked) {

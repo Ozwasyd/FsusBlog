@@ -144,3 +144,17 @@ This compares the current implementations, not the protocols in isolation:
 the ordinary listener can serve this hot route on an I/O lane, while the
 experimental listener goes through a worker handoff. There is no WAN/TLS or
 HTTP/3 measurement. Keep HTTP/1.1 as the default for now.
+
+Hot GET/HEAD requests whose routes are explicitly nonblocking now use the
+shared admission path on the HTTP/2 reactor. A cooperative cold miss keeps
+its already-admitted route match and resumes on a worker, so shield and
+rate checks are not repeated. Mutations, bodies and other routes remain on
+workers. The loopback probe verifies both the inline path and one-time cold
+admission.
+
+After this change, a repeat of the paired warm article run measured 3,239
+vs 2,946 req/s (HTTP/1.1 vs HTTP/2) sequentially, and 4,660 vs 5,093 req/s
+at eight concurrent requests. The latter p95 was 0.863 vs 0.739 ms, with
+eight vs one TCP connection. The samples varied widely and these results
+do not justify changing the default. Use them as an implementation
+baseline, not a protocol ranking.
