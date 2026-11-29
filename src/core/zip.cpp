@@ -132,11 +132,26 @@ inline std::uint32_t crc32_slice8_raw(std::uint32_t c, const std::uint8_t* p, st
 }
 #endif
 
-// Batched 32-bit-word BitWriter (4x fewer vector bounds checks & stores than byte-by-byte push_back)
+// Buffer little-endian bits and flush full words between tokens.
 class BitWriter {
 public:
     inline void write_bits(std::uint64_t bits, int count) {
-        bit_buf_ |= (bits << bit_cnt_);
+#if defined(__aarch64__) || defined(_M_ARM64)
+        // Wider writes were consistently faster on ARM64, but not on every x64 fixture.
+        const int old_count = bit_cnt_;
+        bit_buf_ |= bits << old_count;
+        bit_cnt_ += count;
+        if (bit_cnt_ >= 64) {
+            const auto offset = out_.size();
+            out_.resize(offset + 8);
+            write_u64_le(out_.data() + offset, bit_buf_);
+            // Only the new token can cross the word boundary. Counts are at most 31,
+            // so reaching this branch implies 33 <= old_count <= 63.
+            bit_buf_ = bits >> (64 - old_count);
+            bit_cnt_ -= 64;
+        }
+#else
+        bit_buf_ |= bits << bit_cnt_;
         bit_cnt_ += count;
         if (bit_cnt_ >= 32) {
             std::uint8_t tmp[4];
@@ -145,6 +160,7 @@ public:
             bit_buf_ >>= 32;
             bit_cnt_ -= 32;
         }
+#endif
     }
 
     void flush_byte_align() {
