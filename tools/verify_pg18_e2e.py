@@ -462,7 +462,12 @@ def main() -> int:
 
         http_port = free_tcp_port()
         h2_port = None
-        if os.environ.get("FSUSBLOG_E2E_H2") == "1":
+        h2_shared = os.environ.get("FSUSBLOG_E2E_H2_SHARED") == "1"
+        if h2_shared:
+            h2_port = http_port
+            env["FSUSBLOG_H2_SHARED_LOOPBACK"] = "1"
+            env.pop("FSUSBLOG_H2_LOOPBACK_PORT", None)
+        elif os.environ.get("FSUSBLOG_E2E_H2") == "1":
             h2_port = free_tcp_port()
             while h2_port == http_port:
                 h2_port = free_tcp_port()
@@ -792,6 +797,26 @@ int main(void) {
         assert gzip.decompress(gz_det) == raw_det
 
         if h2_port is not None:
+            if h2_shared:
+                before = b"PRI * HTTP/"
+                with socket.create_connection(("127.0.0.1", h2_port), timeout=2) as peer:
+                    peer.sendall(before)
+                    peer.settimeout(.1)
+                    try:
+                        early = peer.recv(1)
+                    except socket.timeout:
+                        pass
+                    else:
+                        raise AssertionError(f"partial HTTP/2 preface produced output: {early!r}")
+                    peer.settimeout(2)
+                    peer.sendall(b"2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+                    frame = b""
+                    while len(frame) < 9:
+                        part = peer.recv(9 - len(frame))
+                        assert part, "shared listener closed before server SETTINGS"
+                        frame += part
+                    assert frame[3:] == b"\x04\x00\x00\x00\x00\x00", frame
+                print("Shared loopback port recognized a fragmented HTTP/2 preface.")
             output = tmpdir / "h2-body.bin"
             for path in ("/feed/rss.xml", f"/api/binary/article/{art_id}.aeds"):
                 st, _, _, expected = http_req(http_port, "GET", path)
@@ -803,7 +828,7 @@ int main(void) {
                 )
                 assert st == 200 and result.stdout == "2" and output.read_bytes() == expected, path
             print("HTTP/2 V3 RSS and AEDS routes matched HTTP/1.1 bytes.")
-            if os.environ.get("FSUSBLOG_E2E_H2_BENCH") == "1":
+            if not h2_shared and os.environ.get("FSUSBLOG_E2E_H2_BENCH") == "1":
                 subprocess.run(
                     [sys.executable, str(REPO / "tools" / "bench_http_protocols.py"),
                      f"http://127.0.0.1:{http_port}", f"http://127.0.0.1:{h2_port}",

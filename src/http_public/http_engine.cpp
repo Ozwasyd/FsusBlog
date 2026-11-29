@@ -8,6 +8,7 @@ import fsus.zip;
 import fsus.aeds;
 import fsus.pg;
 import fsus.http2.hpack;
+import fsus.http2.frames;
 
 namespace fsus::http {
 
@@ -1279,6 +1280,7 @@ private:
 } // namespace
 
 struct HttpServer::Impl {
+    HttpServer::H2Handoff h2_handoff;
     Router& router;
     RequestPipelineConfig cfg;
     ImmediateConcurrencyLimiter query_limiter;
@@ -1854,6 +1856,7 @@ struct ConnState {
     std::size_t active_idx = std::numeric_limits<std::size_t>::max();
     std::string remote_ip;
     bool is_loopback = false;
+    bool protocol_decided = true;
     bool keep_alive = true;
     bool is_websocket = false;
     bool in_flight_async = false;
@@ -2376,7 +2379,15 @@ HttpServerStats HttpServer::stats() const noexcept {
     };
 }
 
+void HttpServer::set_h2_prior_knowledge_handoff(H2Handoff handoff) {
+    if (impl_->listener_fd >= 0) throw std::logic_error("Configure HTTP/2 handoff before binding.");
+    impl_->h2_handoff = std::move(handoff);
+}
+
 void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::size_t io_threads) {
+    if (impl_->h2_handoff && host != "127.0.0.1") {
+        throw std::invalid_argument("Shared HTTP/2 is restricted to 127.0.0.1.");
+    }
     impl_->listener_fd = sys::create_nonblocking_listener(host, port, 1024);
     impl_->local_port = sys::socket_local_port(impl_->listener_fd);
     impl_->internal_stop.store(false, std::memory_order_release);
@@ -2826,6 +2837,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         cs_ptr->conn_id = next_conn_id->fetch_add(1, std::memory_order_relaxed);
                         cs_ptr->remote_ip = std::move(ac.remote_ip);
                         cs_ptr->is_loopback = ac.is_loopback;
+                        cs_ptr->protocol_decided = !impl_->h2_handoff || !ac.is_loopback;
                         cs_ptr->last_activity_ns = now_ns;
                         ConnState& cs = conns.insert(std::move(cs_ptr));
                         set_interest(cs, true, false);
@@ -3012,6 +3024,23 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (nr > 0) {
                             cs.last_activity_ns = now_ns;
                             cs.in_buf.insert(cs.in_buf.end(), rbuf.data(), rbuf.data() + nr);
+                        }
+                    }
+
+                    if (!cs.protocol_decided) {
+                        const auto detected = http2::probe_preface(cs.in_buf);
+                        if (detected == http2::PrefaceState::Incomplete) {
+                            if (!cs.in_buf.empty() && cs.header_start_ns == 0) cs.header_start_ns = now_ns;
+                            continue;
+                        }
+                        cs.protocol_decided = true;
+                        if (detected == http2::PrefaceState::Match) {
+                            auto remote = std::move(cs.remote_ip);
+                            auto received = std::move(cs.in_buf);
+                            wctx.poller.remove(cfd);
+                            conns.erase(cfd);
+                            impl_->h2_handoff(cfd, std::move(remote), std::move(received));
+                            continue;
                         }
                     }
 

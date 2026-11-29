@@ -158,3 +158,19 @@ at eight concurrent requests. The latter p95 was 0.863 vs 0.739 ms, with
 eight vs one TCP connection. The samples varied widely and these results
 do not justify changing the default. Use them as an implementation
 baseline, not a protocol ranking.
+
+## Shared cleartext loopback port
+
+With `FSUSBLOG_H2_SHARED_LOOPBACK=1` and a 127.0.0.1 bind, the ordinary
+TCP listener checks only the first bytes of each new connection. An exact
+HTTP/2 prior-knowledge preface transfers the socket and its already-read
+bytes to the HTTP/2 reactor. All other prefixes stay on the existing
+HTTP/1.1 parser. A partial matching prefix waits for more bytes rather than
+being mistaken for an HTTP/1.1 request. The mode is default-off and cannot
+be combined with `FSUSBLOG_H2_LOOPBACK_PORT`.
+
+Use `curl --http1.1` and `curl --http2-prior-knowledge` against the same
+local origin to select each path in a test. This is connection detection,
+not a decision based on measured per-request latency. It provides neither
+TLS ALPN nor QUIC/HTTP/3. Reproduce the actual V3 and fragmented-preface
+checks with `FSUSBLOG_E2E_H2_SHARED=1 python3 tools/verify_pg18_e2e.py`.

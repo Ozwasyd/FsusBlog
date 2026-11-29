@@ -9,13 +9,15 @@ export namespace fsus::http2 {
 // intentionally not configurable. The shared HTTP server must outlive it.
 class LoopbackListener {
 public:
-    LoopbackListener(http::HttpServer& server, std::uint16_t port);
+    // nullopt provides a receiver for already accepted loopback sockets.
+    LoopbackListener(http::HttpServer& server, std::optional<std::uint16_t> port);
     ~LoopbackListener();
     LoopbackListener(const LoopbackListener&) = delete;
     LoopbackListener& operator=(const LoopbackListener&) = delete;
 
     [[nodiscard]] std::uint16_t port() const noexcept;
     void stop() noexcept;
+    void adopt(int fd, std::string remote_ip, std::vector<std::uint8_t> initial_input) noexcept;
 
 private:
     struct Impl;

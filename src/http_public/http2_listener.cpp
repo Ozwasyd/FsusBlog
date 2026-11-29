@@ -52,6 +52,9 @@ struct LoopbackListener::Impl {
     std::uint16_t port_number = 0;
     std::unordered_map<std::uint64_t, std::unique_ptr<Peer>> clients;
     std::uint64_t serial = 0;
+    std::mutex incoming_mutex;
+    std::vector<std::unique_ptr<Peer>> incoming;
+    bool accepting_handoffs = true;
     std::mutex jobs_mutex;
     std::condition_variable jobs_ready;
     std::deque<Job> jobs;
@@ -63,10 +66,12 @@ struct LoopbackListener::Impl {
     std::vector<std::jthread> dispatchers;
     std::jthread worker;
 
-    Impl(http::HttpServer& shared, std::uint16_t port) : server(shared) {
-        listener.fd = sys::create_nonblocking_listener("127.0.0.1", port, 32);
-        port_number = sys::socket_local_port(listener.fd);
-        poller.add_or_modify(listener.fd, 0, true, false);
+    Impl(http::HttpServer& shared, std::optional<std::uint16_t> port) : server(shared) {
+        if (port) {
+            listener.fd = sys::create_nonblocking_listener("127.0.0.1", *port, 32);
+            port_number = sys::socket_local_port(listener.fd);
+            poller.add_or_modify(listener.fd, 0, true, false);
+        }
         dispatchers.reserve(2);
         try {
             for (unsigned i = 0; i < 2; ++i) {
@@ -88,6 +93,9 @@ struct LoopbackListener::Impl {
                     std::cerr << "[fsusblog-h2c] experimental listener stopped: " << e.what() << '\n';
                 }
                 clients.clear();
+                std::lock_guard lock(incoming_mutex);
+                accepting_handoffs = false;
+                incoming.clear();
             });
         } catch (...) {
             stop_dispatchers();
@@ -107,11 +115,15 @@ struct LoopbackListener::Impl {
 
     void stop() noexcept {
         if (!worker.joinable()) return;
+        {
+            std::lock_guard lock(incoming_mutex);
+            accepting_handoffs = false;
+        }
         worker.request_stop();
         poller.wake();
         worker.join();
         stop_dispatchers();
-        sys::close_fd(listener.fd);
+        if (listener.fd >= 0) sys::close_fd(listener.fd);
         listener.fd = -1;
     }
 
@@ -214,6 +226,45 @@ struct LoopbackListener::Impl {
         if (it == clients.end()) return;
         poller.remove(it->second->socket.fd);
         clients.erase(it);
+    }
+
+    void adopt(int fd, std::string remote, std::vector<std::uint8_t> initial) noexcept {
+        Fd guard;
+        guard.fd = fd;
+        try {
+            {
+                std::lock_guard lock(incoming_mutex);
+                if (!accepting_handoffs || incoming.size() >= 16) return;
+                auto peer = std::make_unique<Peer>();
+                peer->socket.fd = std::exchange(guard.fd, -1);
+                peer->remote_ip = std::move(remote);
+                peer->input = std::move(initial);
+                incoming.push_back(std::move(peer));
+            }
+            poller.wake();
+        } catch (...) {
+            // Ownership stays with the guard or a peer, even on allocation failure.
+        }
+    }
+
+    void apply_handoffs() {
+        std::vector<std::unique_ptr<Peer>> ready;
+        {
+            std::lock_guard lock(incoming_mutex);
+            ready.swap(incoming);
+        }
+        for (auto& peer : ready) {
+            if (clients.size() >= 16) return;
+            const auto id = ++serial;
+            auto [it, inserted] = clients.emplace(id, std::move(peer));
+            if (!inserted) continue;
+            try {
+                if (drive(id, *it->second, false, false)) arm(id, *it->second);
+                else remove(id);
+            } catch (...) {
+                remove(id);
+            }
+        }
     }
 
     void accept_peers() {
@@ -338,6 +389,7 @@ struct LoopbackListener::Impl {
                     remove(id);
                 }
             }
+            apply_handoffs();
             apply_completions();
             const auto now = Clock::now();
             for (auto it = clients.begin(); it != clients.end();) {
@@ -353,10 +405,13 @@ struct LoopbackListener::Impl {
     ~Impl() { stop(); }
 };
 
-LoopbackListener::LoopbackListener(http::HttpServer& server, std::uint16_t port)
+LoopbackListener::LoopbackListener(http::HttpServer& server, std::optional<std::uint16_t> port)
     : impl_(std::make_unique<Impl>(server, port)) {}
 LoopbackListener::~LoopbackListener() = default;
 std::uint16_t LoopbackListener::port() const noexcept { return impl_->port_number; }
 void LoopbackListener::stop() noexcept { impl_->stop(); }
+void LoopbackListener::adopt(int fd, std::string remote, std::vector<std::uint8_t> initial) noexcept {
+    impl_->adopt(fd, std::move(remote), std::move(initial));
+}
 
 } // namespace fsus::http2

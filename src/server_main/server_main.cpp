@@ -164,16 +164,28 @@ int main(int argc, char** argv) {
         workers.start();
 
         http::HttpServer http_server(router, std::move(pipe_cfg));
+        std::shared_ptr<http2::LoopbackListener> h2;
+        const bool shared_h2 = sys::getenv_opt("FSUSBLOG_H2_SHARED_LOOPBACK") == "1";
+        const auto separate_h2 = sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PORT");
+        if (shared_h2) {
+            if (bind_host != "127.0.0.1" || separate_h2) {
+                throw std::runtime_error("Shared HTTP/2 requires a 127.0.0.1 bind and no separate HTTP/2 port.");
+            }
+            h2 = std::make_shared<http2::LoopbackListener>(http_server, std::nullopt);
+            http_server.set_h2_prior_knowledge_handoff(
+                [listener = std::weak_ptr(h2)](int fd, std::string remote, std::vector<std::uint8_t> data) noexcept {
+                    if (auto active = listener.lock()) active->adopt(fd, std::move(remote), std::move(data));
+                    else sys::close_fd(fd);
+                });
+        }
         http_server.bind_and_start(bind_host, bind_port, 0);
-
-        std::unique_ptr<http2::LoopbackListener> h2;
-        if (auto env = sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PORT")) {
+        if (separate_h2) {
             unsigned port = 0;
-            const auto [end, error] = std::from_chars(env->data(), env->data() + env->size(), port);
-            if (error != std::errc{} || end != env->data() + env->size() || port > 65535) {
+            const auto [end, error] = std::from_chars(separate_h2->data(), separate_h2->data() + separate_h2->size(), port);
+            if (error != std::errc{} || end != separate_h2->data() + separate_h2->size() || port > 65535) {
                 throw std::runtime_error("Invalid FSUSBLOG_H2_LOOPBACK_PORT.");
             }
-            h2 = std::make_unique<http2::LoopbackListener>(http_server, static_cast<std::uint16_t>(port));
+            h2 = std::make_shared<http2::LoopbackListener>(http_server, static_cast<std::uint16_t>(port));
         }
 
         auto snap = publications.current();
@@ -185,7 +197,7 @@ int main(int argc, char** argv) {
             snap ? snap->articles.size() : 0,
             schema_report.table_count);
         if (h2) {
-            std::cout << std::format("[fsusblog-server] Experimental h2c listening on 127.0.0.1:{}\n", h2->port());
+            std::cout << std::format("[fsusblog-server] Experimental h2c listening on 127.0.0.1:{}\n", shared_h2 ? http_server.bound_port() : h2->port());
         }
         std::cout.flush();
 

@@ -286,6 +286,10 @@ public:
     HttpServer(Router& router, RequestPipelineConfig pipeline_cfg);
     ~HttpServer();
 
+    // Optional cleartext protocol handoff, set before binding a loopback server.
+    // The receiver takes ownership of the fd, including on refusal.
+    using H2Handoff = std::function<void(int, std::string, std::vector<std::uint8_t>)>;
+    void set_h2_prior_knowledge_handoff(H2Handoff handoff);
     void bind_and_start(std::string_view host, std::uint16_t port, std::size_t io_threads = 0);
     [[nodiscard]] std::uint16_t bound_port() const noexcept;
     void run_until_stopped(std::atomic<bool>& stop_flag);
