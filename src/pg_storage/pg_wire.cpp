@@ -1592,7 +1592,7 @@ void PgConnection::execute_batch_sql(std::string_view multi_sql) {
 
 void PgConnection::start_query(std::string_view sql, std::span<const PgParam> params,
                                std::function<void(const PgRowView&)> on_row,
-                               std::chrono::steady_clock::time_point deadline) {
+                               std::chrono::steady_clock::time_point deadline, bool binary_results) {
     if (!is_healthy() || in_transaction() || impl_->advancing_query) {
         throw PgError("Stepped query requires an idle PostgreSQL connection.");
     }
@@ -1601,7 +1601,14 @@ void PgConnection::start_query(std::string_view sql, std::span<const PgParam> pa
     state->deadline = deadline;
     auto& packet = impl_->reusable_pkt;
     packet.clear();
-    Impl::append_parse_bind_desc_exec(packet, {}, sql, params, true, true, false, nullptr);
+    static const Impl::CachedStmt binary_format = [] {
+        Impl::CachedStmt format;
+        format.cols_known = true;
+        format.bind_result_fmt_suffix = {0, 1, 0, 1}; // One result format: binary for every column.
+        return format;
+    }();
+    Impl::append_parse_bind_desc_exec(packet, {}, sql, params, true, true, false,
+                                      binary_results ? &binary_format : nullptr);
     {
         MsgBuilder sync('S', packet);
         sync.finish();

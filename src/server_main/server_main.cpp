@@ -63,6 +63,7 @@ int main(int argc, char** argv) {
 
         pg::PgPool pool(pg_cfg, pool_size);
         pool.prewarm(4);
+        pg::PgQueryScheduler query_scheduler(pool_size);
         server::Publications publications(caps, lease);
         server::InboxStreamHub inbox_hub;
         Uuid inst_id{};
@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
             .inbox_hub = inbox_hub,
             .instance_id = inst_id,
             .started_at_ms = unix_ms_now(),
+            .query_scheduler = &query_scheduler,
         };
         crypto::fill_random(runtime.cursor_key);
         crypto::fill_random(runtime.pow_hmac_key);
@@ -208,6 +210,7 @@ int main(int argc, char** argv) {
         if (h2) h2->stop();
         workers.stop();
         http_server.stop();
+        query_scheduler.stop();
         lease.stop();
         return 0;
     } catch (const std::exception& ex) {

@@ -375,7 +375,7 @@ void probe_async_pool_wait(const pg::PgConnectionConfig& cfg) {
         return [&, cls](const http::Request&) {
             http::Response pending;
             pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
-                [&, cls](const http::Request&, std::stop_token stop, http::Response::DeferredResume resume) {
+                [&, cls](const http::Request&, std::stop_token stop, http::Response::DeferredResume resume, http::Response::DeferredPost) {
                     auto handler = [&, resume](Status status, std::optional<Pool::Lease> lease) {
                         if (status == Status::Cancelled) return;
                         if (!lease) { resume([] { return http::Response::text("No connection", 503); }); return; }

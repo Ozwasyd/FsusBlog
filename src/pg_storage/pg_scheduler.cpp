@@ -138,7 +138,7 @@ PgQueryScheduler::PgQueryScheduler(std::size_t capacity) : impl_(std::make_uniqu
 PgQueryScheduler::~PgQueryScheduler() { stop(); }
 
 bool PgQueryScheduler::submit(PgPool::Lease lease, std::string_view sql, std::span<const PgParam> params,
-                              Clock::time_point deadline, std::stop_token cancel, Row row, Done done) {
+                              Clock::time_point deadline, std::stop_token cancel, Row row, Done done, bool binary_results) {
     if (cancel.stop_requested() || !done) return false;
     auto job = std::make_unique<Impl::Job>();
     job->deadline = deadline;
@@ -151,7 +151,7 @@ bool PgQueryScheduler::submit(PgPool::Lease lease, std::string_view sql, std::sp
         // Reserve a queue entry before marking the connection in-flight.
         impl_->pending.emplace_back();
         try {
-            lease->start_query(sql, params, std::move(row), deadline);
+            lease->start_query(sql, params, std::move(row), deadline, binary_results);
         } catch (...) {
             impl_->pending.pop_back();
             throw;

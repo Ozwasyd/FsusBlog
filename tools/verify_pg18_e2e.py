@@ -1031,6 +1031,15 @@ int main(void) {
         media_uuid_bytes = m_pay[9:25]
         media_uuid = uuid.UUID(bytes=media_uuid_bytes)
 
+        st, hdr, _, listed = http_req(http_port, "GET", "/api/v2/media/list.aeds", headers=auth_hdrs)
+        assert st == 200 and "no-store" in hdr.get("cache-control", "") and listed == raw, (
+            "Scheduled media list must match the synchronous single-item response byte-for-byte")
+        before = struct.unpack_from("<q", m_pay, 41)[0]
+        st, _, _, older = http_req(
+            http_port, "GET", f"/api/v2/media/list.aeds?before={before}&beforeId={media_uuid}", headers=auth_hdrs)
+        assert st == 200 and struct.unpack_from("<i", decode_aeds(older)[1], 5)[0] == 0, (
+            "Scheduled media list must preserve cursor binding")
+
         # Attach media to Article #1 -> EnsureUnreferenced blocks PrivateMediaRemove with 409!
         att_pay = struct.pack("<iq", art_id, cur_rev + 1) + uuid.uuid4().bytes + media_uuid_bytes + b"\x01"
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/draft/media.aeds", encode_aeds(32871, att_pay), auth_hdrs)

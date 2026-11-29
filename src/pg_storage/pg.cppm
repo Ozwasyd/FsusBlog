@@ -471,7 +471,7 @@ public:
     // promptly, not wait for a socket event. Owners must also wake at the deadline.
     void start_query(std::string_view sql, std::span<const PgParam> params,
                      std::function<void(const PgRowView&)> on_row,
-                     std::chrono::steady_clock::time_point deadline);
+                     std::chrono::steady_clock::time_point deadline, bool binary_results = false);
     [[nodiscard]] QueryStep advance_query();
     [[nodiscard]] int query_socket() const noexcept;
     void cancel_query() noexcept; // An unsynchronized exchange is never returned to the pool.
@@ -677,7 +677,8 @@ public:
     // A rejected submission returns the lease and does not call done.
     // A successful one returns/discards its lease before calling done once.
     [[nodiscard]] bool submit(PgPool::Lease lease, std::string_view sql, std::span<const PgParam> params,
-                              Clock::time_point deadline, std::stop_token cancel, Row row, Done done);
+                              Clock::time_point deadline, std::stop_token cancel, Row row, Done done,
+                              bool binary_results = false);
     void stop() noexcept;
 
 private:

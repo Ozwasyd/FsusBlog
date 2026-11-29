@@ -292,3 +292,20 @@ The fixture asserts the scheduler capacity bound, completes an
 independent 150 KiB query while another remains locked in PostgreSQL,
 and verifies cancellation, expiry without readability, shutdown and
 full pool-capacity recovery.
+
+### Media list scheduled SQL
+
+HTTP/1.1 private media lists now use the shared SQL readiness driver
+after their normal administrator authentication. Authentication (a
+cached lookup or a synchronous query on a worker) is unchanged.
+Acquiring a new database connection can still block; waiting for a
+busy pool slot and waiting for the media SELECT do not occupy a
+general worker. The media query preserves the owner filter, cursor
+and binary PostgreSQL result types. HTTP/2 and direct invocations
+retain their synchronous path.
+
+The actual-route contention test still holds the only connection
+inside PostgreSQL and checks that RSS can respond and a competing
+authenticated media request receives the configured admission timeout.
+The populated list is also compared byte-for-byte with the synchronous
+upload result, including the timestamp, and its pagination is checked.

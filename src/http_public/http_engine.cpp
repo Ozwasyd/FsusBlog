@@ -2732,6 +2732,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             auto held = std::make_shared<HeldAdmission>(impl_, std::move(permit));
                             auto* impl = held->impl.get();
                             const auto meta = matched_ptr->meta;
+                            auto post = [impl, held, cancel](std::function<void()> work) -> bool {
+                                std::lock_guard lock(impl->resume_gate.mu);
+                                if (impl->resume_gate.closed || cancel.stop_requested()) return false;
+                                try {
+                                    return impl->general_work.enqueue([impl, held, cancel, work = std::move(work)] {
+                                        if (!cancel.stop_requested() &&
+                                            !impl->internal_stop.load(std::memory_order_acquire)) work();
+                                    });
+                                } catch (...) { return false; }
+                            };
                             (*resp.deferred_work)(*req_ptr, cancel,
                                 [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
                                     std::lock_guard lock(impl->resume_gate.mu);
@@ -2751,7 +2761,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                         })) return;
                                     } catch (...) {}
                                     send(impl->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated."));
-                                });
+                                }, std::move(post));
                         } catch (...) {
                             if (!cancel.stop_requested()) {
                                 send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));

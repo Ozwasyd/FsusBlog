@@ -241,49 +241,70 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
     return resp;
 }
 
+struct PrivateMediaQuery {
+    std::string_view sql;
+    std::array<pg::PgParam, 3> params;
+    std::size_t count;
+};
+
+PrivateMediaQuery private_media_query(Uuid owner, std::optional<Uuid> single_id,
+                                     std::optional<std::int64_t> before_ticks, std::optional<Uuid> before_id) {
+    if (single_id) {
+        return {"SELECT id, name, format, length, width, height, created_at "
+                "FROM public.private_media WHERE owner_id = $1 AND id = $2 AND phase = 1",
+                {pg::PgParam::uuid(owner), pg::PgParam::uuid(*single_id), {}}, 2};
+    }
+    if (before_ticks && before_id) {
+        const auto before_ms = (*before_ticks - 621355968000000000LL) / 10000LL;
+        return {"SELECT id, name, format, length, width, height, created_at "
+                "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
+                "  AND (FLOOR(EXTRACT(EPOCH FROM created_at) * 1000)::bigint, id) < ($2, $3) "
+                "ORDER BY created_at DESC, id DESC LIMIT 51",
+                {pg::PgParam::uuid(owner), pg::PgParam::i64(before_ms), pg::PgParam::uuid(*before_id)}, 3};
+    }
+    return {"SELECT id, name, format, length, width, height, created_at "
+            "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
+            "ORDER BY created_at DESC, id DESC LIMIT 51",
+            {pg::PgParam::uuid(owner), {}, {}}, 1};
+}
+
+struct PrivateMediaRows {
+    wire::Writer items;
+    std::int32_t count = 0;
+    bool has_more = false;
+
+    void append(const pg::PgRowView& row) {
+        if (count == 50) { has_more = true; return; }
+        items.uuid(row.as_uuid(0));
+        items.i32(row.as_i16(2));
+        items.i32(row.as_i32(3));
+        items.i32(row.as_i32(4));
+        items.i32(row.as_i32(5));
+        items.i64(row.as_unix_ms(6) * 10000LL + 621355968000000000LL);
+        items.text(row.as_str_view(1), 255);
+        ++count;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> frame(bool single_only = false) const {
+        wire::Writer w;
+        w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion));
+        w.boolean(!single_only && has_more);
+        w.i32(count);
+        w.fixed_bytes(items.written());
+        return wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written());
+    }
+};
+
 [[nodiscard]] std::vector<std::uint8_t> build_private_media_items_frame(
-    pg::PgConnection& db,
-    Uuid owner_id,
-    bool single_only = false,
+    pg::PgConnection& db, Uuid owner_id, bool single_only = false,
     std::optional<Uuid> single_id = std::nullopt,
     std::optional<std::int64_t> before_ticks = std::nullopt,
     std::optional<Uuid> before_id = std::nullopt) {
-    pg::PgResult rows;
-    if (single_only && single_id.has_value()) {
-        rows = db.query_args("SELECT id, name, format, length, width, height, created_at "
-            "FROM public.private_media WHERE owner_id = $1 AND id = $2 AND phase = 1",
-            owner_id, *single_id);
-    } else if (before_ticks.has_value() && before_id.has_value()) {
-        std::int64_t before_ms = (*before_ticks - 621355968000000000LL) / 10000LL;
-        rows = db.query_args("SELECT id, name, format, length, width, height, created_at "
-            "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
-            "  AND (FLOOR(EXTRACT(EPOCH FROM created_at) * 1000)::bigint, id) < ($2, $3) "
-            "ORDER BY created_at DESC, id DESC LIMIT 51",
-            owner_id, before_ms, *before_id);
-    } else {
-        rows = db.query_args("SELECT id, name, format, length, width, height, created_at "
-            "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
-            "ORDER BY created_at DESC, id DESC LIMIT 51",
-            owner_id);
-    }
-    const bool has_more = !single_only && rows.row_count() > 50;
-    const std::size_t count = std::min<std::size_t>(50, rows.row_count());
-
-    wire::Writer w;
-    w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion));
-    w.boolean(has_more);
-    w.i32(static_cast<std::int32_t>(count));
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto& r = rows[i];
-        w.uuid(r[0].as_uuid());
-        w.i32(r[2].as_i16());
-        w.i32(r[3].as_i32());
-        w.i32(r[4].as_i32());
-        w.i32(r[5].as_i32());
-        w.i64(r[6].as_unix_ms() * 10000LL + 621355968000000000LL);
-        w.text(r[1].as_str(), 255);
-    }
-    return wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written());
+    const auto query = private_media_query(owner_id, single_only ? single_id : std::nullopt, before_ticks, before_id);
+    PrivateMediaRows rows;
+    (void)db.query_each(query.sql, std::span(query.params).first(query.count),
+                       [&](const pg::PgRowView& row) { rows.append(row); });
+    return rows.frame(single_only);
 }
 
 [[nodiscard]] bool if_none_match_matches(const http::Request& req, std::string_view quoted_etag) noexcept {
@@ -1495,9 +1516,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 throw BusinessError(Rejection::Invalid, "Invalid private media cursor.");
             }
         }
-        auto read = [&runtime, before_ticks, before_id](pg::PgConnection& db, const http::Request& current) {
-            auto actor = runtime.require_admin(db, current, false);
-            auto frame = build_private_media_items_frame(db, actor.uuid, false, std::nullopt, before_ticks, before_id);
+        auto finish = [&runtime](std::vector<std::uint8_t> frame) {
             auto resp = http::Response::aeds_owned(std::move(frame));
             resp.set_no_store();
             if (runtime.capabilities.private_media_resumable) {
@@ -1509,28 +1528,60 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             return resp;
         };
         constexpr auto cls = pg::DbClass::PublicRead;
-        if (!req.allow_deferred_response) {
+        if (!req.allow_deferred_response || !runtime.query_scheduler) {
             auto conn = runtime.pool.acquire(cls);
-            return read(conn.get(), req);
+            const auto actor = runtime.require_admin(conn.get(), req, false);
+            return finish(build_private_media_items_frame(conn.get(), actor.uuid, false, std::nullopt, before_ticks, before_id));
         }
-        if (auto conn = runtime.pool.try_acquire_available(cls)) return read(conn->get(), req);
 
+        auto start = [&runtime, before_ticks, before_id, finish](pg::PgPool::Lease lease,
+                const http::Request& current, std::stop_token cancel, const http::Response::DeferredResume& resume) {
+            try {
+                if (cancel.stop_requested()) return;
+                if (!runtime.lease.is_current()) throw PublicUnavailableError();
+                const auto actor = runtime.require_admin(lease.get(), current, false);
+                const auto query = private_media_query(actor.uuid, std::nullopt, before_ticks, before_id);
+                const auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::max(1, runtime.pool.config().command_timeout_ms));
+                auto rows = std::make_shared<PrivateMediaRows>();
+                if (!runtime.query_scheduler->submit(std::move(lease), query.sql,
+                    std::span(query.params).first(query.count), deadline, cancel,
+                    [rows](const pg::PgRowView& row) { rows->append(row); },
+                    [rows, finish, resume](std::exception_ptr error) {
+                        resume([rows, finish, error] {
+                            if (error) std::rethrow_exception(error);
+                            return finish(rows->frame());
+                        });
+                    }, true)) throw PublicUnavailableError();
+            } catch (...) {
+                resume([error = std::current_exception()]() -> http::Response {
+                    std::rethrow_exception(error);
+                });
+            }
+        };
+        auto available = runtime.pool.try_acquire_available(cls);
+        auto ready = available ? std::make_shared<pg::PgPool::Lease>(std::move(*available)) : nullptr;
         http::Response pending;
         pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
-            [&pool = runtime.pool, read](const http::Request& current, std::stop_token cancel,
-                                         http::Response::DeferredResume resume) {
+            [&pool = runtime.pool, start, ready](const http::Request& current, std::stop_token cancel,
+                                               http::Response::DeferredResume resume, http::Response::DeferredPost post) {
+                if (ready) {
+                    start(std::move(*ready), current, cancel, resume);
+                    return;
+                }
                 auto unavailable = []() -> http::Response { throw PublicUnavailableError(); };
                 if (!pool.acquire_idle_async(cls, std::chrono::steady_clock::now() + std::chrono::seconds(2), cancel,
-                    [read, &current, resume, cancel, unavailable](pg::PgPool::AsyncStatus status,
-                                                                  std::optional<pg::PgPool::Lease> lease) {
+                    [start, &current, resume, post, cancel, unavailable](pg::PgPool::AsyncStatus status,
+                                                                       std::optional<pg::PgPool::Lease> lease) {
                         if (cancel.stop_requested() || status == pg::PgPool::AsyncStatus::Cancelled) return;
                         if (!lease) { resume(unavailable); return; }
                         try {
                             auto held = std::make_shared<pg::PgPool::Lease>(std::move(*lease));
-                            resume([read, &current, held] { return read(held->get(), current); });
-                        } catch (...) {
-                            resume(unavailable);
-                        }
+                            if (post([start, &current, resume, cancel, held] {
+                                start(std::move(*held), current, cancel, resume);
+                            })) return;
+                        } catch (...) {}
+                        resume(unavailable);
                     })) resume(unavailable);
             });
         return pending;

@@ -117,7 +117,8 @@ public:
     // continuation to the original server's general executor.
     using DeferredWork = std::function<Response()>;
     using DeferredResume = std::function<void(DeferredWork)>;
-    using DeferredWorkRegistration = std::function<void(const Request&, std::stop_token, DeferredResume)>;
+    using DeferredPost = std::function<bool(std::function<void()>)>;
+    using DeferredWorkRegistration = std::function<void(const Request&, std::stop_token, DeferredResume, DeferredPost)>;
     std::shared_ptr<const DeferredWorkRegistration> deferred_work;
     [[nodiscard]] bool is_deferred() const noexcept { return deferred_registration || deferred_work; }
 

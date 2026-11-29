@@ -540,6 +540,8 @@ struct ServerRuntimeContext {
     mutable std::shared_ptr<SessionProjection> session_cache = std::make_shared<SessionProjection>();
     mutable std::shared_ptr<SiteTrafficAggregator> traffic_agg = std::make_shared<SiteTrafficAggregator>();
 
+    pg::PgQueryScheduler* query_scheduler = nullptr;
+
     [[nodiscard]] AuthenticatedActor require_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] AuthenticatedActor require_admin(pg::PgConnection& db, const http::Request& req, bool require_permission_header = false) const;
