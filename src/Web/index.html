@@ -5,6 +5,36 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="color-scheme" content="light dark">
     <title>Fsu's Blog</title>
+    <style>
+      :where(html:has(#app:empty), body:has(#app:empty)) { margin: 0; background: var(--fsus-page, #F7F7F8); }
+      #app:empty { min-block-size: 100dvh; display: grid; place-items: center; }
+      #app:empty::before {
+        content: "";
+        box-sizing: border-box;
+        inline-size: 1.375rem;
+        block-size: 1.375rem;
+        border-radius: 50%;
+        border: 1.75px solid var(--fsus-color-border-subtle, #E4E4E7);
+        border-top-color: var(--fsus-color-action-primary, #2A599C);
+        opacity: 0;
+        animation: fsus-boot-fade 160ms ease 180ms forwards;
+      }
+      @media (prefers-color-scheme: dark) {
+        html:not([data-fsus-theme]):has(#app:empty),
+        html:not([data-fsus-theme]) body:has(#app:empty) { background: #09090B; }
+        html:not([data-fsus-theme]) #app:empty::before {
+          border-color: #27272A;
+          border-top-color: #4B79CC;
+        }
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        #app:empty::before {
+          animation: fsus-boot-fade 160ms ease 180ms forwards, fsus-boot-spin 720ms linear 180ms infinite;
+        }
+      }
+      @keyframes fsus-boot-fade { to { opacity: 1; } }
+      @keyframes fsus-boot-spin { to { rotate: 1turn; } }
+    </style>
   </head>
   <body class="fsus-root">
     <div id="app"><!--fsus-public-content--></div>
