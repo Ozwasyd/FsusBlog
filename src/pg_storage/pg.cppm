@@ -560,6 +560,14 @@ public:
     ~PgPool();
 
     [[nodiscard]] Lease acquire(DbClass cls = DbClass::PublicRead);
+    enum class AsyncStatus { Granted, TimedOut, Cancelled };
+    using AsyncReply = std::function<void(AsyncStatus, std::optional<Lease>)>;
+    // Borrow an existing healthy connection asynchronously. The callback
+    // must return promptly and post SQL to its executor, not run it inline.
+    // The caller must drain posted lease holders before destroying the pool.
+    // False means the bounded queue rejected registration (no callback).
+    [[nodiscard]] bool acquire_idle_async(DbClass cls, std::chrono::steady_clock::time_point deadline,
+                                          std::stop_token cancel, AsyncReply reply);
     void prewarm(std::size_t count);
     // Dedicated non-pooled connection for LISTEN/NOTIFY, pg_temp dedup sessions, or long-lived locks
     [[nodiscard]] std::unique_ptr<PgConnection> open_dedicated() const;
@@ -580,6 +588,21 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<std::unique_ptr<PgConnection>> idle_;
+
+    struct AsyncWait {
+        DbClass cls;
+        std::chrono::steady_clock::time_point deadline;
+        std::stop_token cancel;
+        AsyncReply reply;
+        std::int64_t queued_ns;
+        std::optional<std::stop_callback<std::function<void()>>> wake_on_cancel;
+    };
+    static constexpr std::size_t AsyncWaitCap = 256;
+    std::condition_variable async_cv_;
+    std::deque<std::unique_ptr<AsyncWait>> async_queue_;
+    std::jthread async_worker_;
+    bool async_stopping_ = false;
+    void dispatch_async_waiters();
 
     // Recent, approximate per-class telemetry, sampled separately for queue wait and lease hold.
     struct alignas(64) LatencyRing {

@@ -155,6 +155,121 @@ void probe_pool_wait_worker_contention(const pg::PgConnectionConfig& cfg) {
     }
 }
 
+void probe_async_pool_wait(const pg::PgConnectionConfig& cfg) {
+    using namespace std::chrono_literals;
+    using Pool = pg::PgPool;
+    using Class = pg::DbClass;
+    using Status = Pool::AsyncStatus;
+    using Clock = std::chrono::steady_clock;
+    Pool pool(cfg, 1);
+    pool.prewarm(1);
+    std::optional<Pool::Lease> held(pool.acquire(Class::Background));
+
+    std::promise<Status> cancelled, expired;
+    auto cancelled_future = cancelled.get_future();
+    auto expired_future = expired.get_future();
+    std::stop_source cancel_source;
+    require(pool.acquire_idle_async(Class::AuthSession, Clock::now() + 2s, cancel_source.get_token(),
+                [&](Status status, auto lease) {
+                    require(!lease, "Cancelled async waiter has no lease");
+                    cancelled.set_value(status);
+                }) &&
+            pool.acquire_idle_async(Class::PublicRead, Clock::now() + 30ms, {},
+                [&](Status status, auto lease) {
+                    require(!lease, "Expired async waiter has no lease");
+                    expired.set_value(status);
+                }), "Register cancellation and deadline probes");
+    cancel_source.request_stop();
+    require(cancelled_future.wait_for(1s) == std::future_status::ready &&
+            cancelled_future.get() == Status::Cancelled &&
+            expired_future.wait_for(1s) == std::future_status::ready &&
+            expired_future.get() == Status::TimedOut &&
+            pool.waiting_for_slot(Class::AuthSession) == 0 &&
+            pool.waiting_for_slot(Class::PublicRead) == 0,
+            "Cancellation and expiry complete while the database is still pinned");
+
+    struct Query {
+        Pool::Lease lease;
+        http::Response::DeferredReply reply;
+    };
+    std::mutex ready_mu;
+    std::condition_variable_any ready_cv;
+    std::deque<Query> ready;
+    std::jthread sql_worker([&](std::stop_token stop) {
+        for (;;) {
+            std::optional<Query> task;
+            {
+                std::unique_lock lock(ready_mu);
+                if (!ready_cv.wait(lock, stop, [&] { return !ready.empty(); })) break;
+                task.emplace(std::move(ready.front()));
+                ready.pop_front();
+            }
+            auto result = task->lease->scalar("SELECT 1::int4");
+            task->reply(http::Response::text("queried", result && result->as_i32() == 1 ? 200 : 500), {});
+        }
+    });
+
+    http::Router router;
+    auto query = [&](Class cls) {
+        return [&, cls](const http::Request&) {
+            http::Response pending;
+            pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
+                [&, cls](http::Response::DeferredReply reply) {
+                    auto handler = [&, reply](Status status, std::optional<Pool::Lease> lease) {
+                        if (status != Status::Granted || !lease) {
+                            reply(http::Response::text("No database connection", 503), {});
+                            return;
+                        }
+                        {
+                            std::lock_guard lock(ready_mu);
+                            ready.push_back({std::move(*lease), reply});
+                        }
+                        ready_cv.notify_one();
+                    };
+                    if (!pool.acquire_idle_async(cls, Clock::now() + 3s, {}, std::move(handler))) {
+                        reply(http::Response::text("Admission queue full", 503), {});
+                    }
+                });
+            return pending;
+        };
+    };
+    router.add(http::Method::Get, "/async-read", query(Class::PublicRead));
+    router.add(http::Method::Get, "/async-auth", query(Class::AuthSession));
+    router.add(http::Method::Get, "/independent", [](const http::Request&) {
+        return http::Response::text("worker", 200);
+    });
+    http::RequestPipelineConfig config;
+    config.work_threads = 2;
+    http::HttpServer srv(router, config);
+    srv.bind_and_start("127.0.0.1", 0, 1);
+    auto ok = [port = srv.bound_port()](std::string_view path) {
+        auto client = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+        auto bytes = std::format("GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
+        client.write_all(as_bytes(bytes));
+        std::array<std::uint8_t, 12> status{};
+        client.read_exact(status);
+        return std::string_view(reinterpret_cast<const char*>(status.data()), status.size()) == "HTTP/1.1 200";
+    };
+    auto read = std::async(std::launch::async, ok, "/async-read");
+    auto auth = std::async(std::launch::async, ok, "/async-auth");
+    const auto deadline = Clock::now() + 2s;
+    while ((pool.waiting_for_slot(Class::PublicRead) != 1 || pool.waiting_for_slot(Class::AuthSession) != 1) &&
+           Clock::now() < deadline) std::this_thread::sleep_for(100us);
+    require(pool.waiting_for_slot(Class::PublicRead) == 1 && pool.waiting_for_slot(Class::AuthSession) == 1,
+            "Both asynchronous HTTP queries park in the pool");
+    auto independent = std::async(std::launch::async, ok, "/independent");
+    require(independent.wait_for(1s) == std::future_status::ready && independent.get() &&
+            read.wait_for(0ms) == std::future_status::timeout && auth.wait_for(0ms) == std::future_status::timeout,
+            "Independent worker route completes before the held lease returns");
+    held.reset();
+    require(read.get() && auth.get(), "Both asynchronous routes subsequently execute real PostgreSQL queries");
+    sql_worker.request_stop();
+    sql_worker.join();
+    srv.stop();
+    std::cout << "  [pool-async] two parked PostgreSQL requests, independent route completed before lease release;"
+                 " cancellation and deadline passed\n";
+}
+
 void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionConfig& cfg,
                                   server::Publications& pubs, const server::SiteCapabilities& caps, pg::InstanceLease& lease) {
     using Class = pg::DbClass;
@@ -348,6 +463,7 @@ int main(int argc, char** argv) {
         pg::PgConnection db(cfg);
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_POOL_WAIT") == "1") {
             probe_pool_wait_worker_contention(cfg);
+            probe_async_pool_wait(cfg);
         }
 
         // =====================================================================

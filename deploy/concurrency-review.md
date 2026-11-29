@@ -169,3 +169,22 @@ full rebuild after the fixture's deletion transferred 20.41 MB of
 article bodies and matched home, RSS and all 1,200 prewarmed artifacts.
 The rights-only test verifies that changed copy permission and excerpt
 limits are reflected in AEDS without rereading the body.
+
+### Asynchronous admission, first slice
+
+The PostgreSQL pool can now queue an asynchronous request for an already
+open connection. The queue is bounded at 256 requests and one scheduler
+wakes on connection release, prewarm, deadline or cancellation. It honors
+the existing per-class caps and skips an ineligible class rather than
+blocking the next class behind it. It does not connect or run SQL on the
+scheduler; callers must post resumed work to an executor and drain lease
+holders before pool destruction. Synchronous acquisition is unchanged.
+
+The pool-wait probe also exercises the actual HTTP server with two fixture
+routes that defer and later execute real PostgreSQL queries. It holds the
+only connection, checks that both waiters are parked and that an unrelated
+worker route answers before release, then verifies both SQL results. It
+checks deadline expiry and explicit cancellation while the connection
+is still pinned. Production endpoints are not switched yet: the next
+slice needs connection-close cancellation and a shutdown-safe resume
+handle for the HTTP worker queue. SQL execution remains synchronous.

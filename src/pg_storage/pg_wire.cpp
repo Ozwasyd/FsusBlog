@@ -1935,6 +1935,12 @@ PgPool::PgPool(PgConnectionConfig cfg, std::size_t max_connections)
 }
 
 PgPool::~PgPool() {
+    {
+        std::lock_guard lk(mu_);
+        async_stopping_ = true;
+    }
+    async_cv_.notify_one();
+    if (async_worker_.joinable()) async_worker_.join();
     std::lock_guard lk(mu_);
     idle_.clear();
 }
@@ -1963,6 +1969,7 @@ void PgPool::prewarm(std::size_t count) {
         if (failed > 0 && active_total_ >= failed) active_total_ -= failed;
         for (auto& c : created) idle_.push_back(std::move(c));
         if (waiters_ > 0 && !created.empty()) cv_.notify_all();
+        if (!async_queue_.empty() && !created.empty()) async_cv_.notify_one();
     }
 }
 
@@ -2006,6 +2013,84 @@ PgPool::Lease PgPool::acquire(DbClass cls) {
         if (class_active_[ci] > 0) --class_active_[ci];
         if (waiters_ > 0) cv_.notify_all();
         throw;
+    }
+}
+
+bool PgPool::acquire_idle_async(DbClass cls, std::chrono::steady_clock::time_point deadline,
+                               std::stop_token cancel, AsyncReply reply) {
+    auto job = std::make_unique<AsyncWait>(cls, deadline, cancel, std::move(reply), monotonic_ns());
+    // Register outside mu_: stop_callback may invoke synchronously.
+    job->wake_on_cancel.emplace(cancel, [this] {
+        std::lock_guard lk(mu_);
+        async_cv_.notify_one();
+    });
+    {
+        std::lock_guard lk(mu_);
+        if (async_stopping_ || async_queue_.size() >= AsyncWaitCap) return false;
+        if (!async_worker_.joinable()) async_worker_ = std::jthread([this] { dispatch_async_waiters(); });
+        async_queue_.push_back(std::move(job));
+        const auto ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
+        slot_waiters_[ci].fetch_add(1, std::memory_order_relaxed);
+    }
+    async_cv_.notify_one();
+    return true;
+}
+
+void PgPool::dispatch_async_waiters() {
+    using Clock = std::chrono::steady_clock;
+    for (;;) {
+        std::unique_ptr<AsyncWait> job;
+        std::optional<Lease> lease;
+        AsyncStatus status = AsyncStatus::Cancelled;
+        {
+            std::unique_lock lk(mu_);
+            while (!job) {
+                if (async_queue_.empty() && async_stopping_) return;
+                auto next_deadline = Clock::time_point::max();
+                const auto now = Clock::now();
+                // FIFO across eligible classes. A class at its cap cannot
+                // block another class from using an available connection.
+                for (auto it = async_queue_.begin(); it != async_queue_.end(); ++it) {
+                    auto& item = **it;
+                    const auto ci = std::min<std::size_t>(static_cast<std::size_t>(item.cls), 3);
+                    if (async_stopping_ || item.cancel.stop_requested()) {
+                        status = AsyncStatus::Cancelled;
+                    } else if (item.deadline <= now) {
+                        status = AsyncStatus::TimedOut;
+                    } else {
+                        next_deadline = std::min(next_deadline, item.deadline);
+                        if (class_active_[ci] >= class_caps_[ci]) continue;
+                        while (!idle_.empty() && !idle_.back()->is_healthy()) {
+                            idle_.pop_back();
+                            --active_total_;
+                            if (waiters_ > 0) cv_.notify_all();
+                        }
+                        if (idle_.empty()) continue;
+                        ++class_active_[ci];
+                        lease.emplace(*this, std::move(idle_.back()), item.cls);
+                        idle_.pop_back();
+                        status = AsyncStatus::Granted;
+                    }
+                    job = std::move(*it);
+                    async_queue_.erase(it);
+                    slot_waiters_[ci].fetch_sub(1, std::memory_order_relaxed);
+                    if (lease) slot_wait_rings_[ci].record(monotonic_ns() - job->queued_ns);
+                    break;
+                }
+                if (!job) {
+                    if (next_deadline == Clock::time_point::max()) async_cv_.wait(lk);
+                    else async_cv_.wait_until(lk, next_deadline);
+                }
+            }
+        }
+        // Destroying a stop callback can wait for another thread. Never do
+        // that under the pool lock, and never invoke a user callback there.
+        job->wake_on_cancel.reset();
+        if (lease && job->cancel.stop_requested()) {
+            lease.reset();
+            status = AsyncStatus::Cancelled;
+        }
+        try { job->reply(status, std::move(lease)); } catch (...) {}
     }
 }
 
@@ -2057,6 +2142,7 @@ void PgPool::release(std::unique_ptr<PgConnection> conn, DbClass cls, std::int64
     } else {
         --active_total_;
     }
+    if (!async_queue_.empty()) async_cv_.notify_one();
     if (waiters_ > 0) {
         const bool any_capped =
             class_active_[0] >= class_caps_[0] || class_active_[1] >= class_caps_[1] ||
