@@ -156,7 +156,7 @@ void probe_pool_wait_worker_contention(const pg::PgConnectionConfig& cfg) {
 }
 
 void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionConfig& cfg,
-                                  server::Publications& pubs) {
+                                  server::Publications& pubs, const server::SiteCapabilities& caps, pg::InstanceLease& lease) {
     using Class = pg::DbClass;
     const auto initial = pubs.current();
     require(initial && !initial->articles.empty(), "Snapshot read baseline needs seeded articles");
@@ -219,22 +219,45 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
     }
     const auto previous = pubs.current();
     const auto& with_category = previous->articles[1];
+    const auto& rights_only = previous->articles[2];
     const auto category_id = with_category.category_id;
+    const auto rights_id = rights_only.id;
+    require(rights_only.category_id != category_id, "Rights-only fixture is outside the renamed category");
     const auto keep_id = with_category.id;
     const auto remove_id = previous->articles.back().id;
     (void)db.execute_args("UPDATE public.category SET name='Snapshot baseline renamed category' WHERE id=$1", category_id);
+    (void)db.execute_args("UPDATE public.article_revision_rights SET max_excerpt_chars=17, allow_code_copy=false "
+                          "WHERE article_id=$1 AND revision=$2", rights_id, rights_only.revision);
     (void)db.execute_args("UPDATE public.article SET deleted=true WHERE id=$1", remove_id);
     pg::PgPool pool(cfg, 1);
     pool.prewarm(1);
     const auto changed_scope = pubs.rebuild_from_db(pool, Class::PublicRead);
     const auto& kept = changed_scope->articles[changed_scope->article_index_by_id.at(keep_id)];
+    const auto& updated_rights = changed_scope->articles[changed_scope->article_index_by_id.at(rights_id)].rights;
+    require(updated_rights && updated_rights->max_excerpt_chars == 17 && !updated_rights->allow_code_copy &&
+            changed_scope->prewarmed_articles.at(rights_id)->detail_aeds !=
+                previous->prewarmed_articles.at(rights_id)->detail_aeds,
+            "A rights-only change invalidates the cached public AEDS bytes");
     require(changed_scope->body_rows_read == 0 && changed_scope->body_bytes_read == 0 &&
             changed_scope->articles.size() + 1 == previous->articles.size() &&
             !changed_scope->article_index_by_id.contains(remove_id) &&
             kept.category_name == "Snapshot baseline renamed category" &&
             kept.body_markdown == with_category.body_markdown,
             "A category rename and deletion are visible without refetching retained bodies");
-    std::cout << "  [snapshot-read] category rename and deletion visible; no retained body refetched\n";
+    server::Publications full(caps, lease);
+    const auto cold = full.rebuild_from_db(pool, Class::PublicRead);
+    require(cold->body_rows_read == changed_scope->articles.size() && cold->generation == changed_scope->generation &&
+            cold->preencoded_home_10.raw == changed_scope->preencoded_home_10.raw &&
+            cold->preencoded_rss.raw == changed_scope->preencoded_rss.raw,
+            "Warm and full reads produce the same home and RSS bytes");
+    for (const auto& [article, artifact] : cold->prewarmed_articles) {
+        const auto& warm = changed_scope->prewarmed_articles.at(article);
+        require(artifact->detail_aeds == warm->detail_aeds && artifact->page_html == warm->page_html,
+                "Warm and full reads produce the same prewarmed AEDS and HTML bytes");
+    }
+    std::cout << std::format(
+        "  [snapshot-read] category, rights and deletion visible; full-read parity for home, RSS and {} articles; "
+        "full body bytes={}\n", cold->prewarmed_articles.size(), cold->body_bytes_read);
 }
 
 void seed_public_media_projection(pg::PgConnection& db) {
@@ -365,7 +388,8 @@ int main(int argc, char** argv) {
         constexpr int kNumUsers = 5000;
         constexpr int kNumCats = 20;
         constexpr int kNumTags = 50;
-        constexpr int kNumArticles = 2000;
+        const bool snapshot_10k = sys::getenv_opt("FSUSBLOG_PGBENCH_SNAPSHOT_10K") == "1";
+        const int kNumArticles = snapshot_10k ? 10'000 : 2'000;
         constexpr int kNumComments = 20000;
         const std::int64_t now_ms = unix_ms_now();
         const std::int64_t exp_ms = now_ms + 86'400'000LL;
@@ -503,16 +527,23 @@ int main(int argc, char** argv) {
                 (void)db.copy_in_binary("COPY public.tag (id, name, description) FROM STDIN (FORMAT BINARY)", w.finish());
             }
 
-            // 2,000 articles + revisions + publications + taxonomy + rights + views (FKs are DEFERRABLE INITIALLY DEFERRED!)
+            // Articles + revisions + publications + taxonomy + rights + views (FKs are DEFERRABLE INITIALLY DEFERRED!)
             {
                 pg::PgBinaryCopyWriter wa, wr, wp, wc, wt, wv, wrr, wpr;
                 for (int a = 1; a <= kNumArticles; ++a) {
                     const auto& owner = admin_ids[static_cast<std::size_t>(a % kNumAdmins)];
                     const std::int64_t ts = now_ms - static_cast<std::int64_t>(kNumArticles - a) * 60'000LL;
                     const std::string title = std::format("PostgreSQL 18 Internals Deep Dive #{}", a);
-                    const std::string body = std::format(
+                    std::string body = std::format(
                         "## Article #{}\n\nVanilla PostgreSQL 18 Index-Only Scans, Partial Indexes, HOT updates, and PG v3 Pipeline Mode.\n",
                         a);
+                    if (snapshot_10k) {
+                        for (int paragraph = 1; paragraph <= 20; ++paragraph) {
+                            body += std::format(
+                                "\nParagraph {} of article {}: indexing, snapshot isolation, and repeatable reads in PostgreSQL.\n",
+                                paragraph, a);
+                        }
+                    }
                     const std::string summary = std::format("Deep engineering benchmark article #{} covering vanilla PG18 performance.", a);
 
                     wa.begin_row(9);
@@ -657,9 +688,9 @@ int main(int argc, char** argv) {
             tx.commit();
             const double seed_ms = static_cast<double>(monotonic_ns() - seed_t0) / 1e6;
             std::cout << std::format(
-                "  Seeded 5K users/sessions + 200 admins + 2K published articles (6K tags, 2K rights) + 20K comments in {:.1f} ms\n"
+                "  Seeded 5K users/sessions + 200 admins + {} published articles ({} tag links, {} rights) + 20K comments in {:.1f} ms\n"
                 "  Binary COPY (30,000 comment+owner rows) throughput: {:.0f} rows/sec ({:.1f} ms)\n\n",
-                seed_ms, 30000.0 / (copy_ms / 1000.0), copy_ms);
+                kNumArticles, kNumArticles * 3, kNumArticles, seed_ms, 30000.0 / (copy_ms / 1000.0), copy_ms);
         }
 
         // Update visibility maps + planner statistics (essential for PG 18 Heap Fetches: 0 Index-Only Scans!)
@@ -931,8 +962,8 @@ int main(int argc, char** argv) {
             require(mat_sum == zc_sum && zc_sum > 0, "Zero-copy query_each must match materialized query() byte-for-byte");
             sink ^= zc_sum;
             std::cout << std::format(
-                "  [3] Bulk 2K Articles Scan (PgResult P50)   : {:6.2f} ms/scan ({:.0f} rows/sec)\n"
-                "  [3] Bulk 2K Articles Scan (Zero-Copy P50)  : {:6.2f} ms/scan ({:.0f} rows/sec) | Speedup={:.2f}x\n",
+                "  [3] Bulk Article Scan (PgResult P50)   : {:6.2f} ms/scan ({:.0f} rows/sec)\n"
+                "  [3] Bulk Article Scan (Zero-Copy P50)  : {:6.2f} ms/scan ({:.0f} rows/sec) | Speedup={:.2f}x\n",
                 mat_ms, kNumArticles / (mat_ms / 1000.0),
                 zc_ms, kNumArticles / (zc_ms / 1000.0),
                 mat_ms / std::max(1e-6, zc_ms));
@@ -984,7 +1015,7 @@ int main(int argc, char** argv) {
                 ss.p50_us, ss.p99_us, sp.p50_us, sp.p99_us, ss.p50_us / std::max(1e-6, sp.p50_us));
         }
 
-        // Bench 5: Real InstanceLease Protected Transaction + Publications::rebuild_from_db() over 2,000 Published Articles
+        // Bench 5: Real InstanceLease Protected Transaction + Publications::rebuild_from_db() over the seeded corpus
         {
             pg::InstanceLease lease(cfg);
             auto rep = lease.start();
@@ -1009,7 +1040,7 @@ int main(int argc, char** argv) {
                 "  [5] InstanceLease Protected Tx (1-RTT BGN) : {:8.0f} TPS | P50={:5.1f}us P99={:6.1f}us (ACID sync_commit=on)\n",
                 st_tx.qps, st_tx.p50_us, st_tx.p99_us);
 
-            // Real Publications::rebuild_from_db over 2,000 published articles + 6,000 tags + 2,000 rights
+            // Real Publications::rebuild_from_db over the seeded articles, tags, and rights
             server::SiteCapabilities caps{};
             caps.db_connection_string = conn_str;
             caps.public_origin = "http://127.0.0.1:5080";
@@ -1026,17 +1057,18 @@ int main(int argc, char** argv) {
             const std::int64_t r0 = monotonic_ns();
             auto snap1 = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
             const double cold_rebuild_ms = static_cast<double>(monotonic_ns() - r0) / 1e6;
-            require(snap1 && snap1->articles.size() == kNumArticles &&
-                    snap1->body_rows_read == kNumArticles && snap1->body_bytes_read > 0,
+            require(snap1 && snap1->articles.size() == static_cast<std::size_t>(kNumArticles) &&
+                    snap1->body_rows_read == static_cast<std::size_t>(kNumArticles) && snap1->body_bytes_read > 0,
                     "Cold rebuild_from_db loads every article body");
 
             const std::int64_t r1 = monotonic_ns();
             auto snap2 = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
             const double warm_rebuild_ms = static_cast<double>(monotonic_ns() - r1) / 1e6;
-            require(snap2 && snap2->articles.size() == kNumArticles, "Warm rebuild_from_db must load all 2,000 articles");
+            require(snap2 && snap2->articles.size() == static_cast<std::size_t>(kNumArticles) &&
+                    snap2->body_rows_read == 0, "Unchanged warm rebuild retains every article without reading bodies");
             std::cout << std::format(
-                "  [6] Publications::rebuild_from_db (2K art) : cold={:6.1f} ms | warm incremental (pipelined zero-copy)={:5.1f} ms\n",
-                cold_rebuild_ms, warm_rebuild_ms);
+                "  [6] Publications::rebuild_from_db ({} art) : cold={:6.1f} ms | warm incremental (pipelined zero-copy)={:5.1f} ms\n",
+                kNumArticles, cold_rebuild_ms, warm_rebuild_ms);
             if (probe_media) probe_public_media_projection(db, snapshot_pool, lease, caps, pubs);
             const auto snapshot_lease_us = snapshot_pool.p99_lease_us(pg::DbClass::PublicRead);
             require(snapshot_lease_us > 0, "Snapshot read lease must be returned");
@@ -1076,9 +1108,9 @@ int main(int argc, char** argv) {
                 builder.join();
                 if (build_error) std::rethrow_exception(build_error);
                 const auto completed = concurrent_pubs.current();
-                require(completed && completed.get() != previous.get() && completed->articles.size() == kNumArticles &&
+                require(completed && completed.get() != previous.get() && completed->articles.size() == static_cast<std::size_t>(kNumArticles) &&
                         completed->prewarmed_articles.size() == server::PublicSnapshot::kArticlePrewarmLimit &&
-                        completed->search_engine.build_stats().total_docs == kNumArticles,
+                        completed->search_engine.build_stats().total_docs == static_cast<std::size_t>(kNumArticles),
                         "Publish one complete candidate while previous readers keep their snapshot");
                 std::cout << std::format(
                     "  [6c] One-slot probe: read lease={:.2f} ms | independent query before publication={}\n",
@@ -1122,8 +1154,8 @@ int main(int argc, char** argv) {
                 worker.join();
                 auto published = queued.current();
                 require(published && published.get() != previous.get() &&
-                        published->articles.size() == kNumArticles &&
-                        published->search_engine.build_stats().total_docs == kNumArticles,
+                        published->articles.size() == static_cast<std::size_t>(kNumArticles) &&
+                        published->search_engine.build_stats().total_docs == static_cast<std::size_t>(kNumArticles),
                         "Background worker alone must publish a complete snapshot");
                 std::cout << "  [6d] 16 background refresh requests returned while the sole DB slot was held; "
                              "worker published a complete snapshot after release.\n";
@@ -1140,7 +1172,7 @@ int main(int argc, char** argv) {
                         const auto start = monotonic_ns();
                         auto result = candidate.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
                         samples[mode].push_back(static_cast<double>(monotonic_ns() - start) / 1e6);
-                        require(result && result->articles.size() == kNumArticles &&
+                        require(result && result->articles.size() == static_cast<std::size_t>(kNumArticles) &&
                             result->prewarmed_articles.size() == server::PublicSnapshot::kArticlePrewarmLimit,
                             "Both worker modes must build the full expected prewarm set");
                         require(reference->generation == result->generation, "Prewarm snapshot generation parity");
@@ -1279,8 +1311,8 @@ int main(int argc, char** argv) {
                         "Cold HTML matches prewarm bytes without doing AEDS work or displacing the cached AEDS");
                 std::cout << "  [6g] Format-specific cold HTML/AEDS matched prewarmed content and gzip byte-for-byte.\n";
             }
-            if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_READ") == "1") {
-                probe_snapshot_read_baseline(db, cfg, pubs);
+            if (snapshot_10k || sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_READ") == "1") {
+                probe_snapshot_read_baseline(db, cfg, pubs, caps, lease);
             }
             lease.stop();
         }

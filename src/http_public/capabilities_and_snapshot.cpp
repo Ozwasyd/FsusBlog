@@ -216,10 +216,17 @@ private:
     for (const auto& t : a.tags) { feed_i32(t.id); feed_str(t.name); }
     feed_i32(a.rights.has_value() ? 1 : 0);
     if (a.rights.has_value()) {
-        feed_i64(a.rights->snapshot_id);
-        feed_str(a.rights->license_type);
-        feed_str(a.rights->copyright_holder);
-        feed_str(a.rights->rights_statement);
+        const auto& rights = *a.rights;
+        feed_i64(rights.snapshot_id);
+        feed_i32((rights.enabled ? 1 : 0) | (rights.allow_code_copy ? 2 : 0) |
+                 (rights.show_public_badge ? 4 : 0) | (rights.proof_binding_enabled ? 8 : 0));
+        feed_i32(rights.copyright_year);
+        feed_i32(rights.max_excerpt_chars);
+        feed_str(rights.license_type);
+        feed_str(rights.copyright_holder);
+        feed_str(rights.rights_statement);
+        feed_str(rights.attribution_template);
+        feed_str(rights.copy_policy);
     }
     return h.finalize();
 }

@@ -147,3 +147,25 @@ earlier full-read run. These were separate runs, so they establish read
 reduction, not a latency win. Category rename and deletion remained
 visible with zero retained bodies refetched. The public media projection
 probe and PostgreSQL E2E with HTTP/1.1 and HTTP/2 on one port passed.
+
+### 10,000-article acceptance
+
+```sh
+FSUSBLOG_PGBENCH_SNAPSHOT_10K=1 python3 tools/bench_pg18.py
+```
+
+This option scales the isolated fixture to 10,000 articles with roughly
+2 KiB each and automatically runs the snapshot probe. It checks the
+rights-only change on a different article from the category rename, so
+the category change cannot mask stale cached rights. It also compares
+home, RSS and prewarmed article HTML/AEDS bytes against a full rebuild
+from the same database state. The fixture checks logical reads and
+output parity, not a fixed latency threshold.
+
+The MacBook run returned one 2,080–2,110 B body for one edit in a
+20.42 MB logical body corpus; unchanged rebuilds returned zero bodies.
+The one-edit median was 82.58 ms total and 51.62 ms of lease hold. The
+full rebuild after the fixture's deletion transferred 20.41 MB of
+article bodies and matched home, RSS and all 1,200 prewarmed artifacts.
+The rights-only test verifies that changed copy permission and excerpt
+limits are reflected in AEDS without rereading the body.
