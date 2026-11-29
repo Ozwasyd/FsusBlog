@@ -190,16 +190,21 @@ void record_publication_proof_v2(
         key_id, spki_sha);
 
     std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(article_id), pg::PgParam::i64(revision)};
-    auto rev = db.query("SELECT title, body, COALESCE(author_summary, '') FROM public.article_revision WHERE article_id = $1 AND revision = $2", rp);
+    auto rev = db.query(
+        "SELECT r.title, r.body, COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
+        "ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
+        "WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id) "
+        "FROM public.article_revision r LEFT JOIN public.article_revision_category c "
+        "ON c.article_id = r.article_id AND c.revision = r.revision "
+        "WHERE r.article_id = $1 AND r.revision = $2",
+        rp);
     if (rev.empty()) return;
-    auto cat = db.scalar("SELECT category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2", rp);
-    auto trows = db.query("SELECT tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2 ORDER BY tag_id ASC", rp);
-    std::vector<std::int32_t> tids;
-    for (const auto& tr : trows.rows) tids.push_back(tr[0].as_i32());
+    const auto& canonical = rev[0];
+    auto ids = canonical[4].as_i32_array();
 
     auto content_sha = contracts::compute_article_canonical_sha256(
-        article_id, revision, published_at_ms, rev[0][0].as_str(), rev[0][1].as_str(), rev[0][2].as_str(),
-        cat ? cat->as_i32() : 0, tids);
+        article_id, revision, published_at_ms, canonical[0].as_str_view(), canonical[1].as_str_view(),
+        canonical[2].as_str_view(), canonical[3].as_i32(), ids);
     auto policy_sha = crypto::Sha256::hash(std::format("rights:{}:{}", rights_snapshot_id, publication_id));
 
     db.execute_args("INSERT INTO public.article_publication_canonical "
