@@ -749,6 +749,10 @@ void test_http2_data_windows() {
     const auto request = from_hex("828684410f7777772e6578616d706c652e636f6d").value();
     check(connection.accept({request,1,1,5}, sink, dispatch) &&
           connection.accept({request,3,1,5}, sink, dispatch), "Two active HTTP/2 response streams");
+    constexpr std::array<std::uint8_t, 6> zero_window{0,4,0,0,0,0};
+    check(connection.accept({zero_window,0,4,0}, sink, dispatch) && connection.pump(sink) == 0 &&
+          connection.accept({small_window,0,4,0}, sink, dispatch),
+          "SETTINGS pauses and resumes already queued streams");
     check(connection.pump(sink) == 8 && connection.pump(sink) == 0 &&
           sent[sent.size()-2].id == 1 && sent.back().id == 3,
           "HTTP/2 fair sweep uses per-stream credit and stalls at zero");

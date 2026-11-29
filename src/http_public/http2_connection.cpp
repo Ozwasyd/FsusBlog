@@ -62,7 +62,18 @@ Connection::Stream* Connection::find(std::uint32_t id) noexcept {
     return nullptr;
 }
 
+Connection::ReadyMask Connection::stream_bit(const Stream& stream) const noexcept {
+    return static_cast<ReadyMask>(1u << (&stream - streams_.data()));
+}
+
+void Connection::refresh_send_ready(const Stream& stream) noexcept {
+    const auto bit = stream_bit(stream);
+    if (stream.replied && stream.send_credit > 0) send_ready_ |= bit;
+    else send_ready_ &= static_cast<ReadyMask>(~bit);
+}
+
 void Connection::release(Stream& stream) noexcept {
+    send_ready_ &= static_cast<ReadyMask>(~stream_bit(stream));
     buffered_ -= stream.received;
     if (stream.response) owned_response_bytes_ -= response_cost(*stream.response);
     // Release allocations rather than retaining up to a body cap per idle slot.
@@ -160,6 +171,7 @@ bool Connection::respond(Stream& stream, http::Response response, const Sink& si
         stream.request = {};
         stream.response = std::make_shared<http::Response>(std::move(response));
         stream.replied = true;
+        refresh_send_ready(stream);
     }
     return true;
 }
@@ -185,6 +197,7 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
                 if (stream.id == 0) continue;
                 if (stream.send_credit + change > MaxStreamId) return connection_error(sink, Flow);
                 stream.send_credit += change;
+                refresh_send_ready(stream);
             }
             initial_credit_ = next;
             return emit(sink, Settings, End, 0);
@@ -222,6 +235,7 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
         if (auto* stream = find(id)) {
             if (stream->send_credit + increment > MaxStreamId) return stream_error(sink, id, Flow);
             stream->send_credit += increment;
+            refresh_send_ready(*stream);
         }
         return true;
     }
@@ -266,22 +280,31 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
 
 std::optional<std::size_t> Connection::pump(const Sink& sink) {
     if (!begun_ || stopped_) return std::nullopt;
+    const auto start = cursor_;
+    // Snapshot the eligible slots in cyclic order. Each gets at most one
+    // frame in this sweep; idle and flow-controlled slots are never touched.
+    auto ready = std::rotr(send_ready_, static_cast<int>(start));
     std::size_t advanced = 0;
-    for (std::size_t scanned = 0; scanned < StreamCap && send_credit_ > 0; ++scanned) {
-        auto& stream = streams_[cursor_];
-        cursor_ = (cursor_ + 1) % StreamCap;
-        if (!stream.replied || stream.send_credit <= 0) continue;
+    while (ready != 0 && send_credit_ > 0) {
+        const auto slot = (start + static_cast<unsigned>(std::countr_zero(ready))) % StreamCap;
+        ready &= static_cast<ReadyMask>(ready - 1u);
+        auto& stream = streams_[slot];
         const auto remaining = body(*stream.response).subspan(stream.sent);
         constexpr auto cap = DefaultMaxFramePayload;
         const auto n = std::min({remaining.size(), static_cast<std::size_t>(cap),
                                  static_cast<std::size_t>(send_credit_), static_cast<std::size_t>(stream.send_credit)});
         const bool last = n == remaining.size();
-        if (!emit(sink, Data, last ? End : 0, stream.id, remaining.first(n), stream.response)) return std::nullopt;
+        if (!emit(sink, Data, last ? End : 0, stream.id, remaining.first(n), stream.response)) {
+            cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
+            return std::nullopt;
+        }
         stream.sent += n;
         send_credit_ -= static_cast<std::int64_t>(n);
         stream.send_credit -= static_cast<std::int64_t>(n);
         advanced += n;
         if (last) release(stream);
+        else if (stream.send_credit == 0) send_ready_ &= static_cast<ReadyMask>(~(1u << slot));
+        if (send_credit_ == 0) cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
     }
     return advanced;
 }

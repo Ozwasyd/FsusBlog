@@ -225,3 +225,13 @@ runs of the native parser reduced a contiguous 35-byte request from
 88.2 to 82.6 ns and a 140-byte request from 223.4 to 208.0 ns. A fragmented
 request and a query-bearing request stayed within about 1%. These are
 parser timings, not network or handler timings.
+
+HTTP/2 DATA scheduling keeps a 16-bit mask of responses with positive
+stream credit. A sweep visits only set bits in the previous round-robin
+order. SETTINGS and WINDOW_UPDATE refresh eligibility; the global window
+still stops the sweep independently. In a seven-run synthetic sweep
+microbenchmark, MacBook arm64 measured 13.8→2.3 ns with no eligible streams
+and 15.9→6.5 ns with one; the x64 VPS measured 45.9→8.7 and 112.6→23.0 ns.
+With all 16 ready and only four frames fitting the connection window, the
+same fixture was slower (27.8→30.6 ns arm64, 124→131 ns x64). It uses a
+stub sink and does not model network or handler performance.

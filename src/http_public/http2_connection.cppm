@@ -51,13 +51,18 @@ private:
     std::int64_t send_credit_ = 65'535;
     std::size_t buffered_ = 0;
     std::size_t owned_response_bytes_ = 0;
-    std::size_t cursor_ = 0;
+    using ReadyMask = std::uint16_t;
+    static_assert(StreamCap == std::numeric_limits<ReadyMask>::digits);
+    ReadyMask send_ready_ = 0;
+    unsigned cursor_ = 0;
     bool begun_ = false;
     bool stopped_ = false;
     bool peer_going_away_ = false;
 
     [[nodiscard]] Stream* find(std::uint32_t id) noexcept;
     void release(Stream& stream) noexcept;
+    [[nodiscard]] ReadyMask stream_bit(const Stream& stream) const noexcept;
+    void refresh_send_ready(const Stream& stream) noexcept;
     [[nodiscard]] bool connection_error(const Sink& sink, std::uint32_t code);
     [[nodiscard]] bool stream_error(const Sink& sink, std::uint32_t id, std::uint32_t code);
     [[nodiscard]] bool finish(Stream& stream, const Sink& sink, const Dispatch& dispatch);
