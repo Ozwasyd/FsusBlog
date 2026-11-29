@@ -435,8 +435,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 resp = http::Response::aeds_shared(std::move(snap), raw);
                 resp.allow_dynamic_gzip = true;
             } else if (snap->article_index_by_id.contains(*id_opt)) {
-                // Cold article cache miss (or shard busy): cooperatively hand off to bounded Work Thread Pool!
-                return http::Response::defer_to_work_pool();
+                // Cold miss (or busy shard): keep CPU work off the network and general work threads.
+                return http::Response::defer_to_work_pool(http::WorkerLane::ColdArticle);
             } else {
                 runtime.publications.require_same(snap);
                 return http::Response::aeds_error(404, "Article not found.", "article_not_found", req.trace_id);
@@ -1302,7 +1302,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 runtime.publications.require_same(snap);
                 resp = http::Response::html_shared(snap, it->second);
             } else if (snap->article_index_by_id.contains(id)) {
-                return http::Response::defer_to_work_pool();
+                return http::Response::defer_to_work_pool(http::WorkerLane::ColdArticle);
             } else {
                 runtime.publications.require_same(snap);
                 return http::Response::text("Article not found.", 404, "text/plain; charset=utf-8");

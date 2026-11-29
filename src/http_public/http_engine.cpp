@@ -1298,32 +1298,73 @@ struct HttpServer::Impl {
     std::atomic<bool> internal_stop{false};
     std::vector<std::jthread> workers;
 
-    // Dedicated bounded Work Thread Pool for blocking DB/disk/export/mutation handlers
-    struct WorkTask {
-        std::function<void()> fn;
+    struct WorkPool {
+        explicit WorkPool(std::size_t capacity) : capacity(capacity) {}
+
+        bool enqueue(std::function<void()> task) {
+            {
+                std::lock_guard lock(mu);
+                if (closed || tasks.size() >= capacity) return false;
+                tasks.push_back(std::move(task));
+            }
+            cv.notify_one();
+            return true;
+        }
+
+        void start(std::size_t n) {
+            {
+                std::lock_guard lock(mu);
+                closed = false;
+            }
+            threads.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                threads.emplace_back([this] {
+                    sys::set_thread_worker_priority();
+                    while (true) {
+                        std::function<void()> task;
+                        {
+                            std::unique_lock lock(mu);
+                            cv.wait(lock, [this] { return closed || !tasks.empty(); });
+                            if (tasks.empty()) break;
+                            task = std::move(tasks.front());
+                            tasks.pop_front();
+                        }
+                        try { task(); } catch (...) {}
+                    }
+                });
+            }
+        }
+
+        void close(bool drain) noexcept {
+            {
+                std::lock_guard lock(mu);
+                closed = true;
+                if (!drain) tasks.clear();
+            }
+            cv.notify_all();
+        }
+
+        void join() noexcept { threads.clear(); }
+
+        const std::size_t capacity;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> tasks;
+        std::vector<std::jthread> threads;
+        bool closed = true;
     };
-    std::mutex work_mu;
-    std::condition_variable work_cv;
-    std::deque<WorkTask> work_queue;
-    std::vector<std::jthread> work_threads;
-    static constexpr std::size_t kMaxWorkQueue = 4096;
+
+    // CPU-heavy cold renders never park threads that are needed by DB/disk work.
+    WorkPool general_work{4096};
+    WorkPool cold_work;
 
     Impl(Router& r, RequestPipelineConfig pcfg)
         : router(r),
           cfg(std::move(pcfg)),
           query_limiter(std::max(1, pcfg.query_permits)),
           command_limiter(std::max(1, pcfg.command_permits)),
-          pdf_limiter(std::max(1, pcfg.pdf_permits)) {}
-
-    bool enqueue_work(std::function<void()> fn) {
-        {
-            std::lock_guard lk(work_mu);
-            if (work_queue.size() >= kMaxWorkQueue) return false;
-            work_queue.push_back(WorkTask{std::move(fn)});
-        }
-        work_cv.notify_one();
-        return true;
-    }
+          pdf_limiter(std::max(1, pcfg.pdf_permits)),
+          cold_work(static_cast<std::size_t>(std::clamp(cfg.query_permits, 1, 4096))) {}
 
     void start_work_pool() {
         std::size_t n = cfg.work_threads;
@@ -1331,36 +1372,16 @@ struct HttpServer::Impl {
             unsigned hw = std::thread::hardware_concurrency();
             n = std::clamp<std::size_t>(hw == 0 ? 8 : static_cast<std::size_t>(hw) * 2, 8, 32);
         }
-        work_threads.reserve(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            work_threads.emplace_back([this]() {
-                sys::set_thread_worker_priority();
-                while (true) {
-                    WorkTask task;
-                    {
-                        std::unique_lock lk(work_mu);
-                        work_cv.wait(lk, [this]() {
-                            return internal_stop.load(std::memory_order_acquire) || !work_queue.empty();
-                        });
-                        if (work_queue.empty()) {
-                            if (internal_stop.load(std::memory_order_acquire)) break;
-                            continue;
-                        }
-                        task = std::move(work_queue.front());
-                        work_queue.pop_front();
-                    }
-                    try { task.fn(); } catch (...) {}
-                }
-            });
-        }
+        general_work.start(n);
+        cold_work.start(4);
     }
 
     void stop_work_pool() noexcept {
         internal_stop.store(true, std::memory_order_release);
-        work_cv.notify_all();
-        work_threads.clear();
-        std::lock_guard lk(work_mu);
-        work_queue.clear();
+        general_work.close(true);
+        cold_work.close(false); // Queued reads have no effects; the reactor is closing their sockets.
+        general_work.join();
+        cold_work.join();
     }
 
     bool check_ip_rate(std::string_view ip, std::size_t policy_slot, int limit_per_sec) {
@@ -1514,7 +1535,7 @@ struct HttpServer::Impl {
         }
 
         // Cooperative Reactor Offload: return sentinel immediately without finalizing headers or gzip!
-        if (resp.deferred_to_work_pool || resp.deferred_registration) {
+        if (resp.worker_lane != WorkerLane::None || resp.deferred_registration) {
             if (resp.sendfile_fd >= 0) {
                 sys::close_fd(resp.sendfile_fd);
                 resp.sendfile_fd = -1;
@@ -2451,7 +2472,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return true;
             };
 
-            auto offload_to_work_pool = [&](ConnState& cs, Request req, Router::MatchResult matched, std::int64_t now_ns, bool already_admitted) -> bool {
+            auto offload_to_work_pool = [&](ConnState& cs, Request req, Router::MatchResult matched, std::int64_t now_ns, bool already_admitted, WorkerLane lane) -> bool {
                 impl_->stat_worker_pool.add();
                 cs.in_flight_async = true;
                 cs.last_activity_ns = now_ns;
@@ -2462,7 +2483,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 req.on_reactor_thread = false;
                 auto req_ptr = std::make_shared<Request>(std::move(req));
                 auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
-                bool queued = impl_->enqueue_work([this, worker_ctxs, wi, cfd, cid, ka, already_admitted, req_ptr, matched_ptr]() {
+                auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work : impl_->general_work;
+                bool queued = pool.enqueue([this, worker_ctxs, wi, cfd, cid, ka, already_admitted, req_ptr, matched_ptr]() {
                     auto send = [worker_ctxs, wi, cfd, cid, ka, req_ptr](Response resp) {
                         std::string hdrs = serialize_http_headers(*req_ptr, resp, ka);
                         if (req_ptr->method == Method::Head) strip_head_body(resp);
@@ -2614,7 +2636,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (can_try_inline) {
                         req.on_reactor_thread = true;
                         Response resp = impl_->dispatch_internal(req, &matched, false, false);
-                        if (resp.deferred_to_work_pool) {
+                        if (resp.worker_lane != WorkerLane::None) {
                             // Cold-cache miss, disk media open, dynamic scan, or large dynamic gzip -> seamless WorkPool handoff!
                             impl_->stat_fast_deferred.add();
                             Request moved_req = std::move(req);
@@ -2622,7 +2644,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             reusable_req.headers.reserve(16);
                             reusable_req.route_params.reserve(4);
                             reusable_req.trace_id.reserve(32);
-                            if (!offload_to_work_pool(cs, std::move(moved_req), std::move(matched), now_ns, true)) return false;
+                            if (!offload_to_work_pool(cs, std::move(moved_req), std::move(matched), now_ns, true, resp.worker_lane)) return false;
                             break;
                         }
                         impl_->stat_fast_inline.add();
@@ -2637,7 +2659,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         reusable_req.headers.reserve(16);
                         reusable_req.route_params.reserve(4);
                         reusable_req.trace_id.reserve(32);
-                        if (!offload_to_work_pool(cs, std::move(moved_req), std::move(matched), now_ns, false)) return false;
+                        if (!offload_to_work_pool(cs, std::move(moved_req), std::move(matched), now_ns, false, WorkerLane::General)) return false;
                         break;
                     }
                 }

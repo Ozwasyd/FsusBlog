@@ -83,6 +83,8 @@ public:
     }
 };
 
+enum class WorkerLane : std::uint8_t { None, General, ColdArticle };
+
 class Response {
 public:
     int status = 200;
@@ -94,7 +96,7 @@ public:
     std::span<const std::uint8_t> precompressed_gzip_body{};
     std::vector<std::uint8_t> owned_body;
     bool allow_dynamic_gzip = false;
-    bool deferred_to_work_pool = false;
+    WorkerLane worker_lane = WorkerLane::None;
     bool use_static_security_headers = false;
 
     using DeferredReply = std::function<void(Response, std::exception_ptr)>;
@@ -114,9 +116,9 @@ public:
     void clear_cookie(std::string_view name, bool secure);
     void set_no_store();
 
-    static Response defer_to_work_pool() noexcept {
+    static Response defer_to_work_pool(WorkerLane lane = WorkerLane::General) noexcept {
         Response r;
-        r.deferred_to_work_pool = true;
+        r.worker_lane = lane;
         return r;
     }
 

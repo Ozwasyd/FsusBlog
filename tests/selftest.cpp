@@ -1210,6 +1210,97 @@ void probe_cold_flight_worker_contention() {
     }
 }
 
+// Pause four distinct renders and observe what happens to a fifth and to unrelated work.
+void probe_distinct_cold_render_isolation() {
+    using namespace std::chrono_literals;
+    constexpr auto format = server::ArticleArtifactFormat::Aeds;
+    for (const auto lane : {http::WorkerLane::General, http::WorkerLane::ColdArticle}) {
+        const bool isolated = lane == http::WorkerLane::ColdArticle;
+        server::ColdArticleCache cold;
+        std::counting_semaphore<4> rendering(0), release_renders(0);
+        std::binary_semaphore fifth_seen(0), fifth_on_worker(0);
+        std::promise<void> independent_started;
+        auto independent_start = independent_started.get_future();
+        std::atomic<int> active{0}, peak{0};
+
+        http::Router router;
+        const http::RouteMetadata inline_probe{http::RatePolicy::None, false, false, true};
+        router.add(http::Method::Get, "/cold/{id:int}", [&](const http::Request& req) {
+            const auto id = req.route_i32("id").value();
+            if (req.on_reactor_thread) {
+                if (id == 5) fifth_seen.release();
+                return http::Response::defer_to_work_pool(lane);
+            }
+            if (id == 5) fifth_on_worker.release();
+            auto art = cold.get_or_render(id, format, [&] {
+                const int n = active.fetch_add(1) + 1;
+                int old = peak.load();
+                while (old < n && !peak.compare_exchange_weak(old, n)) {}
+                if (id <= 4) {
+                    rendering.release();
+                    if (!release_renders.try_acquire_for(5s)) throw std::runtime_error("fixture render not released");
+                }
+                auto out = std::make_shared<server::PublishedArticleArtifact>();
+                out->detail_aeds = {static_cast<std::uint8_t>(id)};
+                active.fetch_sub(1);
+                return out;
+            });
+            return http::Response::aeds_shared(art, art->detail_aeds);
+        }, inline_probe);
+        router.add(http::Method::Get, "/independent", [&](const http::Request&) {
+            independent_started.set_value();
+            return http::Response::text("independent", 200);
+        });
+        router.add(http::Method::Get, "/inline", [](const http::Request&) {
+            return http::Response::text("inline", 200);
+        }, inline_probe);
+
+        http::RequestPipelineConfig cfg;
+        cfg.lease_is_current = [] { return true; };
+        cfg.work_threads = 5;
+        cfg.query_permits = 1; // Test one queued cold slot; fixture routes do not use query permits.
+        http::HttpServer srv(router, cfg);
+        srv.bind_and_start("127.0.0.1", 0, 1);
+        const auto port = srv.bound_port();
+        auto request = [port](std::string path) {
+            return std::async(std::launch::async, [port, path = std::move(path)] {
+                return http_loopback_request(port, "GET", path);
+            });
+        };
+
+        std::vector<std::future<RawHttpResult>> first_four;
+        for (int id = 1; id <= 4; ++id) {
+            first_four.push_back(request(std::format("/cold/{}", id)));
+            check(rendering.try_acquire_for(2s), "Cold lane starts each of the first four renders");
+        }
+        auto fifth = request("/cold/5");
+        check(fifth_seen.try_acquire_for(2s), "Reactor sees fifth cold request");
+        check(http_loopback_request(port, "GET", "/inline").status == 200, "Reactor advances past fifth enqueue");
+        if (!isolated) check(fifth_on_worker.try_acquire_for(2s), "Control parks a general worker at the render cap");
+        const int overflow = isolated ? http_loopback_request(port, "GET", "/cold/6").status : 0;
+        auto independent = request("/independent");
+        const bool ran_before_release = independent_start.wait_for(isolated ? 2s : 150ms) == std::future_status::ready;
+        const bool fifth_was_queued = isolated && !fifth_on_worker.try_acquire();
+        release_renders.release(4);
+
+        for (std::size_t i = 0; i < first_four.size(); ++i) {
+            const auto result = first_four[i].get();
+            check(result.status == 200 && result.body == std::vector<std::uint8_t>{static_cast<std::uint8_t>(i + 1)},
+                  "Each paused render returns the right article");
+        }
+        const auto next = fifth.get();
+        check(next.status == 200 && next.body == std::vector<std::uint8_t>{5} && independent.get().status == 200,
+              "Queued cold read and unrelated work both complete");
+        check(ran_before_release == isolated && peak.load() == 4,
+              "Dedicated lane leaves general workers available without increasing render concurrency");
+        if (isolated) check(overflow == 503 && fifth_was_queued, "Dedicated lane bounds its queue and rejects overflow");
+        srv.stop();
+        std::cout << std::format("  [cold-lane] lane={} peak={} independent={} release; overflow={}\n",
+                                 isolated ? "dedicated" : "general", peak.load(),
+                                 ran_before_release ? "before" : "after", overflow);
+    }
+}
+
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
 
@@ -1916,8 +2007,19 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     pcfg.idle_keepalive_timeout_ms = 1500;
     pcfg.pre_route_shield = [](const http::Request& req) { return server::evaluate_v1_waf_shield(req); };
 
-    // Intentionally pin io_threads = 1 to mathematically PROVE zero reactor blocking!
+    // Both shipped article routes must select the isolated lane on real cache misses.
     http::HttpServer srv(router, pcfg);
+    for (const auto path : {"/api/binary/article/1300.aeds", "/article/1300"}) {
+        http::Request req;
+        req.path = path;
+        req.peer_is_loopback = true;
+        req.remote_ip = "127.0.0.1";
+        req.host = "127.0.0.1:5080";
+        req.on_reactor_thread = true;
+        check(srv.dispatch_through_pipeline(req).worker_lane == http::WorkerLane::ColdArticle,
+              "Public article cold route selects the dedicated render lane");
+    }
+    // Pin a single reactor to exercise isolation from the worker lanes.
     srv.bind_and_start("127.0.0.1", 0, 1);
     const std::uint16_t port = srv.bound_port();
 
@@ -2246,6 +2348,7 @@ int main() {
     test_tiered_caches_and_projections();
     test_http_pipeline_router_gzip_and_live_reactor();
     if (sys::getenv_opt("FSUSBLOG_COLD_FLIGHT_CONTENTION_PROBE") == "1") probe_cold_flight_worker_contention();
+    if (sys::getenv_opt("FSUSBLOG_COLD_LANE_PROBE") == "1") probe_distinct_cold_render_isolation();
     test_adversarial_tail_latency_and_reactor_isolation();
     run_microbenchmarks();
     std::cout << "\nALL C++23 MODULE SELF-TESTS PASSED!\n";
