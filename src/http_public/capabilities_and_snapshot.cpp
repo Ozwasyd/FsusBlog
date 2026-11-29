@@ -680,12 +680,12 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
     const auto& art_rec = articles[idx_it->second];
 
     auto do_render = [&]() -> std::shared_ptr<const PublishedArticleArtifact> {
-        const std::string default_base = std::format("{}://{}", "http", "localhost");
-        std::string_view base = base_url.empty() ? std::string_view(default_base) : std::string_view(base_url);
-        auto fp = compute_article_artifact_fingerprint(art_rec, seo.title, base);
+        const std::string_view base = base_url.empty() ? "http://localhost" : std::string_view(base_url);
+        // Cold entries are local to this immutable snapshot and keyed by ID and format.
+        // The fingerprint is only used when carrying prewarmed artifacts across generations.
         return render_article_artifact(
             generation, art_rec, articles_with_published_media.contains(article_id),
-            appearance_active, seo, base, web_template_html, fp, format);
+            appearance_active, seo, base, web_template_html, {}, format);
     };
 
     if (cold_article_cache) {

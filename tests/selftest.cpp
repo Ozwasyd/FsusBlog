@@ -1868,6 +1868,86 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                           after_html.fast_path_deferred_total - before_html.fast_path_deferred_total));
     }
 
+    if (sys::getenv_opt("FSUSBLOG_COLD_FIRST_HIT_PROBE") == "1") {
+        // These IDs are above Scenario B's 101–700 range, and each is requested once.
+        // Separate snapshots keep in-process measurements from warming HTTP entries.
+        using Format = server::ArticleArtifactFormat;
+        constexpr int sample_count = 48; // per format
+        using Samples = std::array<std::vector<double>, 2>;
+        auto report = [](std::string_view label, Samples& samples) {
+            for (std::size_t i = 0; i < samples.size(); ++i) {
+                auto& span = samples[i];
+                check(span.size() == sample_count, "All first-hit latency samples collected");
+                std::sort(span.begin(), span.end());
+                std::cout << std::format("  [first-hit] {} {} n={} P50={:.1f}us P95={:.1f}us\n",
+                    label, i == 0 ? "AEDS" : "HTML", span.size(), span[span.size() / 2],
+                    span[(span.size() - 1) * 95 / 100]);
+            }
+        };
+        Samples direct;
+        const auto isolated = build_snapshot(1, 0, sample_count * 2);
+        for (int j = 0; j < sample_count * 2; ++j) {
+            const auto start = monotonic_ns();
+            const auto out = isolated->resolve_article_artifact(j + 1, j % 2 ? Format::Html : Format::Aeds);
+            direct[j % 2].push_back(static_cast<double>(monotonic_ns() - start) / 1000.0);
+            check(out && (j % 2 ? !out->page_html.empty() : !out->detail_aeds.empty()),
+                  "Direct cold probe produced requested representation");
+        }
+        report("direct", direct);
+
+        auto http_first_hits = [&](int first_id, int client_count, std::string_view name) {
+            std::vector<Samples> clients(static_cast<std::size_t>(client_count));
+            std::vector<std::jthread> workers;
+            std::atomic<int> next{0};
+            std::atomic<int> errors{0};
+            std::latch ready(client_count);
+            std::latch start(1);
+            for (int c = 0; c < client_count; ++c) {
+                workers.emplace_back([&, c] {
+                    std::unique_ptr<KeepAliveBenchClient> conn;
+                    try {
+                        conn = std::make_unique<KeepAliveBenchClient>(port);
+                    } catch (...) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ready.count_down();
+                    start.wait();
+                    if (!conn) return;
+                    try {
+                        for (;;) {
+                            const int sample = next.fetch_add(1, std::memory_order_relaxed);
+                            if (sample >= sample_count * 2) break;
+                            const int id = first_id + sample;
+                            const auto path = sample % 2 ? std::format("/article/{}", id) :
+                                std::format("/api/binary/article/{}.aeds", id);
+                            const auto reply = conn->get(path, true);
+                            if (reply.status == 200 && reply.body_len != 0) {
+                                clients[c][sample % 2].push_back(reply.latency_us);
+                            } else {
+                                errors.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    } catch (...) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+            ready.wait();
+            start.count_down();
+            workers.clear();
+            check(errors.load(std::memory_order_relaxed) == 0, "HTTP first-hit requests succeeded");
+            Samples result;
+            for (const auto& client : clients) {
+                for (std::size_t i = 0; i < result.size(); ++i) {
+                    result[i].insert(result[i].end(), client[i].begin(), client[i].end());
+                }
+            }
+            report(name, result);
+        };
+        http_first_hits(701, 1, "HTTP 1 client");
+        http_first_hits(801, 8, "HTTP 8 clients");
+    }
+
     // Scenario C: Adversarial High-Frequency Live Snapshot Swaps (20 full swaps while probing 1 reactor!)
     std::vector<std::shared_ptr<server::PublicSnapshot>> prebuilt_snaps;
     for (std::int64_t g = 2; g <= 21; ++g) prebuilt_snaps.push_back(build_snapshot(g, 100, 1300));
