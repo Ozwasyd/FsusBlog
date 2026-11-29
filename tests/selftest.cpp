@@ -1099,6 +1099,82 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
         fast_ms);
 }
 
+// Opt-in topology probe, not an absolute latency gate or a production load test.
+void probe_cold_flight_worker_contention() {
+    using namespace std::chrono_literals;
+    using Format = server::ArticleArtifactFormat;
+    constexpr auto format = Format::Aeds;
+    for (const std::size_t workers : {2, 3}) {
+        server::ColdArticleCache cold;
+        std::binary_semaphore leader_started(0), release_render(0), unrelated_seen(0);
+        std::counting_semaphore<2> cold_dispatched(0);
+        std::promise<void> unrelated_started;
+        auto unrelated_start = unrelated_started.get_future();
+        std::atomic<int> renders{0};
+
+        http::Router router;
+        const http::RouteMetadata inline_probe{http::RatePolicy::None, false, false, true};
+        router.add(http::Method::Get, "/cold", [&](const http::Request& req) {
+            if (req.on_reactor_thread) return http::Response::defer_to_work_pool();
+            cold_dispatched.release();
+            auto artifact = cold.get_or_render(7, format, [&] {
+                if (renders.fetch_add(1) == 0) leader_started.release();
+                if (!release_render.try_acquire_for(4s)) throw std::runtime_error("fixture leader not released");
+                auto result = std::make_shared<server::PublishedArticleArtifact>();
+                result->detail_aeds = {1, 2, 3};
+                return result;
+            });
+            return http::Response::aeds_shared(artifact, artifact->detail_aeds);
+        }, inline_probe);
+        router.add(http::Method::Get, "/independent", [&](const http::Request& req) {
+            if (req.on_reactor_thread) {
+                unrelated_seen.release();
+                return http::Response::defer_to_work_pool();
+            }
+            unrelated_started.set_value();
+            return http::Response::text("independent", 200);
+        }, inline_probe);
+        router.add(http::Method::Get, "/inline", [](const http::Request&) {
+            return http::Response::text("inline", 200);
+        }, inline_probe);
+
+        http::RequestPipelineConfig cfg;
+        cfg.lease_is_current = [] { return true; };
+        cfg.work_threads = workers;
+        http::HttpServer srv(router, cfg);
+        srv.bind_and_start("127.0.0.1", 0, 1);
+        const auto port = srv.bound_port();
+        auto request = [port](std::string_view path) {
+            return std::async(std::launch::async, [port, path] {
+                return http_loopback_request(port, "GET", path);
+            });
+        };
+        auto leader = request("/cold");
+        check(leader_started.try_acquire_for(2s), "Cold fixture leader is running");
+        auto follower = request("/cold");
+        check(cold_dispatched.try_acquire_for(2s) && cold_dispatched.try_acquire_for(2s),
+              "Both requests for the same article have entered the worker pool");
+        auto unrelated = request("/independent");
+        check(unrelated_seen.try_acquire_for(2s), "Reactor saw independent request");
+        // A reply from the same reactor puts us past the independent request's enqueue.
+        const auto inline_response = http_loopback_request(port, "GET", "/inline");
+        const bool started_before_release = unrelated_start.wait_for(workers == 2 ? 150ms : 2s)
+            == std::future_status::ready;
+        release_render.release();
+        const auto first = leader.get();
+        const auto second = follower.get();
+        check(first.status == 200 && second.status == 200 && first.body == std::vector<std::uint8_t>{1, 2, 3} &&
+              first.body == second.body && renders.load() == 1, "Cold flight rendered once and served both clients");
+        check(inline_response.status == 200 && unrelated.get().status == 200,
+              "Inline and independent requests both served");
+        srv.stop();
+
+        std::cout << std::format("  [cold-flight] workers={} renders=1; inline OK before release; independent started {} release\n",
+                                 workers, started_before_release ? "before" : "after");
+        check(started_before_release == (workers == 3), "Fixture isolates work-pool contention to lack of a free worker");
+    }
+}
+
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
 
@@ -2134,6 +2210,7 @@ int main() {
     test_wand_lsm_fspt_and_disk_spooled_wide_search();
     test_tiered_caches_and_projections();
     test_http_pipeline_router_gzip_and_live_reactor();
+    if (sys::getenv_opt("FSUSBLOG_COLD_FLIGHT_CONTENTION_PROBE") == "1") probe_cold_flight_worker_contention();
     test_adversarial_tail_latency_and_reactor_isolation();
     run_microbenchmarks();
     std::cout << "\nALL C++23 MODULE SELF-TESTS PASSED!\n";
