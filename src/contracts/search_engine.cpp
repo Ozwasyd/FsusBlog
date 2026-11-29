@@ -447,32 +447,45 @@ inline void write_varint(std::vector<std::uint8_t>& out, std::uint32_t v) {
     return (v + 7uz) & ~7uz;
 }
 
-// 256-bit SHA-256 document content fingerprint for LSM incremental reuse (hardware SHA-256 accelerated!)
+// Keep byte comparison and hashing on the same ordered fields (tag descriptions
+// and other presentation-only fields do not affect the indexed document).
+[[nodiscard]] auto search_doc_fields(const PublishedArticleRecord& a) noexcept {
+    return std::tuple{
+        a.id, a.revision, a.published_generation, a.published_at_ms, a.category_id,
+        std::string_view{a.category_name}, std::string_view{a.title}, std::string_view{a.summary},
+        std::string_view{a.body_markdown},
+    };
+}
+
+[[nodiscard]] bool same_search_doc(const PublishedArticleRecord& a, const PublishedArticleRecord& b) noexcept {
+    return search_doc_fields(a) == search_doc_fields(b) &&
+           std::ranges::equal(a.tags, b.tags, [](const TagItem& x, const TagItem& y) {
+               return x.id == y.id && x.name == y.name;
+           });
+}
+
 [[nodiscard]] std::array<std::uint8_t, 32> compute_search_doc_fingerprint(const PublishedArticleRecord& a) noexcept {
     crypto::Sha256 h;
     auto feed_i32 = [&](std::int32_t v) {
         std::uint8_t b[4]; write_i32_le(b, v); h.update(b);
     };
-    auto feed_i64 = [&](std::int64_t v) {
-        std::uint8_t b[8]; write_i64_le(b, v); h.update(b);
+    auto feed = [&](auto v) {
+        using T = decltype(v);
+        if constexpr (std::is_same_v<T, std::int32_t>) {
+            feed_i32(v);
+        } else if constexpr (std::is_same_v<T, std::int64_t>) {
+            std::uint8_t b[8]; write_i64_le(b, v); h.update(b);
+        } else {
+            static_assert(std::is_same_v<T, std::string_view>);
+            feed_i32(static_cast<std::int32_t>(v.size()));
+            if (!v.empty()) h.update(v);
+        }
     };
-    auto feed_str = [&](std::string_view sv) {
-        feed_i32(static_cast<std::int32_t>(sv.size()));
-        if (!sv.empty()) h.update(sv);
-    };
-    feed_i32(a.id);
-    feed_i64(a.revision);
-    feed_i64(a.published_generation);
-    feed_i64(a.published_at_ms);
-    feed_i32(a.category_id);
-    feed_str(a.category_name);
-    feed_str(a.title);
-    feed_str(a.summary);
-    feed_str(a.body_markdown);
+    std::apply([&](auto... fields) { (feed(fields), ...); }, search_doc_fields(a));
     feed_i32(static_cast<std::int32_t>(a.tags.size()));
     for (const auto& t : a.tags) {
         feed_i32(t.id);
-        feed_str(t.name);
+        feed(std::string_view{t.name});
     }
     return h.finalize();
 }
@@ -1274,16 +1287,21 @@ void PublicSearchEngine::build_incremental(
 
     for (std::size_t i = 0; i < articles.size(); ++i) {
         const auto& a = articles[i];
-        auto fp = compute_search_doc_fingerprint(a);
-        const AnalyzedDoc* prev_doc = prev_impl ? prev_impl->find_doc(a.id) : nullptr;
-        if (prev_doc && prev_doc->fingerprint == fp && (!need_corpus || !prev_doc->corpus_terms.empty() || a.title.empty())) {
-            const auto [psi, pli] = prev_impl->doc_loc_by_id.at(a.id);
-            all_live_docs[i] = prev_impl->segments[psi].seg->docs[pli];
-            reused_ids.insert(a.id);
-            ++reused_cnt;
-        } else {
-            pending.push_back({i, fp});
+        if (prev_impl) {
+            const auto it = prev_impl->doc_loc_by_id.find(a.id);
+            if (it != prev_impl->doc_loc_by_id.end()) {
+                const auto [psi, pli] = it->second;
+                const auto& prev_doc = prev_impl->segments[psi].seg->docs[pli];
+                if ((!need_corpus || !prev_doc->corpus_terms.empty() || a.title.empty()) &&
+                    same_search_doc(a, prev_doc->article)) {
+                    all_live_docs[i] = prev_doc;
+                    reused_ids.insert(a.id);
+                    ++reused_cnt;
+                    continue;
+                }
+            }
         }
+        pending.push_back({i, compute_search_doc_fingerprint(a)});
     }
 
     // The analyzer tables are immutable. Initialize on the caller so workers

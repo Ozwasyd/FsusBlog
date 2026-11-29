@@ -1399,7 +1399,8 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     check(reconstructed.has_value() && crypto::fixed_time_equals(*reconstructed, eng2.local_fspk_package()),
           "FSPT v4 delta patch reconstructs gen 2 FSPK corpus bit-for-bit");
 
-    auto check_worker_parity = [&](const auto& serial, const auto& parallel, const auto& corpus, std::int64_t gen) {
+    auto check_worker_parity = [&](const auto& serial, const auto& parallel, const auto& corpus, std::int64_t gen,
+                                  bool compare_ranking = true) {
         check(std::ranges::equal(serial.local_fspk_package(), parallel.local_fspk_package()) &&
               serial.local_fspk_etag() == parallel.local_fspk_etag(),
               "Serial and parallel search builds emit identical local corpus bytes");
@@ -1420,6 +1421,7 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
                   serial.wide_shard_page_sha256(p) == parallel.wide_shard_page_sha256(p),
                   "Serial and parallel wide shard bytes and digest match");
         }
+        if (!compare_ranking) return;
         for (std::string_view query : {"quantum 软体", "engineering", "hypernova"}) {
             for (bool latest : {false, true}) {
                 const auto x = serial.search_page(query, std::nullopt, std::nullopt, latest, 0, 10);
@@ -1457,6 +1459,37 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     check(serial_patch.has_value() == parallel_patch.has_value() &&
           (!serial_patch || std::ranges::equal(*serial_patch, *parallel_patch)),
           "Serial and parallel incremental builds emit identical FSPT patches");
+
+    // Every indexed input invalidates independently, even when revision is
+    // unchanged. Same-length body edits must compare contents, not size.
+    std::array fields{docs[0], docs[1]};
+    contracts::PublicSearchEngine fields_baseline;
+    fields_baseline.build_incremental(1, fields, nullptr, true, true, 32 * 1024, 1);
+    auto expect_search_reuse = [&](auto modify, bool expect_reuse) {
+        auto changed = fields;
+        modify(changed[0]);
+        contracts::PublicSearchEngine warm, cold;
+        warm.build_incremental(2, changed, &fields_baseline, true, true, 32 * 1024, 1);
+        cold.build_incremental(2, changed, nullptr, true, true, 32 * 1024, 1);
+        check(warm.build_stats().reused_docs == (expect_reuse ? 2uz : 1uz),
+              "Search reuse tracks the exact indexed fields");
+        // Compare serialized corpus bytes across layouts. Ranking parity
+        // above compares serial and parallel runs with the same history.
+        check_worker_parity(cold, warm, changed, 2, expect_reuse);
+    };
+    expect_search_reuse([](auto& a) { a.id += 10000; }, false);
+    expect_search_reuse([](auto& a) { ++a.revision; }, false);
+    expect_search_reuse([](auto& a) { ++a.published_generation; }, false);
+    expect_search_reuse([](auto& a) { ++a.published_at_ms; }, false);
+    expect_search_reuse([](auto& a) { ++a.category_id; }, false);
+    expect_search_reuse([](auto& a) { a.category_name += " renamed"; }, false);
+    expect_search_reuse([](auto& a) { a.title += " edited"; }, false);
+    expect_search_reuse([](auto& a) { a.summary += " edited"; }, false);
+    expect_search_reuse([](auto& a) { a.body_markdown.front() = 'Z'; }, false);
+    expect_search_reuse([](auto& a) { ++a.tags.front().id; }, false);
+    expect_search_reuse([](auto& a) { a.tags.front().name += " renamed"; }, false);
+    expect_search_reuse([](auto& a) { a.tags.push_back({42, "new tag", ""}); }, false);
+    expect_search_reuse([](auto& a) { a.tags.front().description = "not indexed"; }, true);
 
     std::cout << "  [PASS] Serial/parallel search parity (1500 docs cold, 64 changes incremental)\n";
     if (sys::getenv_opt("FSUSBLOG_SEARCH_BENCH_COMPARE") == "1") {

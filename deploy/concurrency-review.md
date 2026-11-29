@@ -468,3 +468,16 @@ in ABBA order (9,999 articles after the deletion check) measured
 the local database and assembly, are not a latency gate, and do not
 measure HTTP performance. Native tests cover the UTF-8 boundary,
 long lines, CRLF, fences and complete search extraction.
+### Reuse of unchanged analyzed search documents
+
+Warm classification now compares the exact indexed fields and Markdown
+bytes against the retained analyzed document. Only new or changed inputs
+need the length-prefixed SHA-256 page-cache fingerprint and reanalysis.
+Corpus encoding and generation-dependent manifests and patches are unchanged.
+
+On the MacBook in the opt-in PostgreSQL 18, 10,000-article mixed-summary
+fixture (local corpus only), two interleaved baseline and candidate runs
+gave a warm median of 80.8 to 71.2 ms without a change and 82.9 to 72.8 ms
+with one edited revision (six samples per variant per case). For the edit,
+time outside the database lease went from 31.6 to 20.6 ms. These are
+snapshot rebuild timings, not production request latencies.
