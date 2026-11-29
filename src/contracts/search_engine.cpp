@@ -1492,6 +1492,21 @@ void PublicSearchEngine::build_incremental(
             pages_to_encode.push_back(i);
         }
 
+        // Wide-only unchanged rebuilds can use immutable disk pages in place.
+        // Keep the regular encoder when local bytes are needed, the budget
+        // now permits RAM, or any ordered slice key differs.
+        if (!build_local_corpus && build_wide_corpus && prev_impl && prev_impl->wide_spool_fd &&
+            !built_pages.empty() && prev_impl->wide_pages.size() == built_pages.size()) {
+            const auto& last = prev_impl->wide_pages.back();
+            if (last.spool_offset + last.byte_length > wide_ram_cap_bytes &&
+                std::ranges::equal(built_pages, prev_impl->wide_pages, {}, &SharedPageRecord::key,
+                                   &SharedPageRecord::key)) {
+                built_pages = prev_impl->wide_pages;
+                reused_pages = built_pages.size();
+                pages_to_encode.clear();
+            }
+        }
+
         // Only changed slices need workers. Each builds its own slot; offsets,
         // the aggregate digest, patches, and spooling retain page order.
         sys::run_bounded_cpu_batch(pages_to_encode.size(), analysis_workers, [&](std::size_t job) {

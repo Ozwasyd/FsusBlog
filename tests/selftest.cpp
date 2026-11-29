@@ -1625,7 +1625,55 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         check(wide_slice && wide_next_slice && wide_slice->fd == wide_next_slice->fd &&
               wide_only_next.local_fspk_page_count() == 0 &&
               wide_only_next.read_wide_shard_page_bytes(0) == old_bytes,
-              "Wide-only re-encoding still preserves identical file reuse");
+              "Wide-only unchanged rebuild preserves identical file reuse");
+        check(wide_only_next.build_stats().reused_fspk_pages == wide_only_next.wide_shard_page_count(),
+              "Wide-only unchanged rebuild skips encoding every spooled page");
+
+        const auto expect_wide_equal = [](const auto& fast, const auto& fresh) {
+            check(fast.wide_shard_page_count() == fresh.wide_shard_page_count() &&
+                  fast.wide_manifest_digest() == fresh.wide_manifest_digest() &&
+                  std::ranges::equal(fast.wide_manifest_frame(), fresh.wide_manifest_frame()) &&
+                  std::ranges::equal(fast.wide_manifest_frame_gzip(), fresh.wide_manifest_frame_gzip()),
+                  "Wide manifest bytes and digest equal a fresh rebuild");
+            for (std::size_t i = 0; i < fresh.wide_shard_page_count(); ++i) {
+                auto reference = fresh.read_wide_shard_page_bytes(i);
+                check(reference && fast.read_wide_shard_page_bytes(i) == reference,
+                      "Each wide shard matches a fresh rebuild");
+            }
+        };
+        contracts::PublicSearchEngine fresh, changed_wide, removed_wide, back_in_ram, restored_local;
+        fresh.build_incremental(16, corpus, nullptr, false, true, 1, 1);
+        expect_wide_equal(wide_only_next, fresh);
+        wide_only = contracts::PublicSearchEngine{};
+        check(wide_only_next.read_wide_shard_page_bytes(0) == old_bytes,
+              "An unchanged wide-only reader owns its shared descriptor");
+        changed_wide.build_incremental(17, changed, &wide_only_next, false, true, 1, 1);
+        fresh.build_incremental(17, changed, nullptr, false, true, 1, 1);
+        expect_wide_equal(changed_wide, fresh);
+        const auto changed_slice = changed_wide.wide_shard_spool_slice(0);
+        check(changed_slice && changed_slice->fd != wide_next_slice->fd,
+              "An edited wide-only page does not reuse the old file");
+        changed.pop_back();
+        removed_wide.build_incremental(18, changed, &wide_only_next, false, true, 1, 1);
+        fresh.build_incremental(18, changed, nullptr, false, true, 1, 1);
+        expect_wide_equal(removed_wide, fresh);
+        constexpr std::size_t ram_cap = 32 * 1024 * 1024;
+        back_in_ram.build_incremental(19, corpus, &wide_only_next, false, true, ram_cap, 1);
+        fresh.build_incremental(19, corpus, nullptr, false, true, ram_cap, 1);
+        expect_wide_equal(back_in_ram, fresh);
+        check(!back_in_ram.wide_shard_spool_slice(0) && back_in_ram.wide_shard_page(0),
+              "A larger RAM budget restores resident wide pages");
+        restored_local.build_incremental(20, corpus, &wide_only_next, true, true, 1, 1);
+        fresh.build_incremental(20, corpus, nullptr, true, true, 1, 1);
+        expect_wide_equal(restored_local, fresh);
+        check(restored_local.local_fspk_page_count() == fresh.local_fspk_page_count() &&
+              restored_local.local_fspk_page_count() > 0 &&
+              restored_local.local_fspk_etag() == fresh.local_fspk_etag(),
+              "Enabling local again rebuilds its resident pages and aggregate digest");
+        for (std::size_t i = 0; i < fresh.local_fspk_page_count(); ++i) {
+            check(std::ranges::equal(restored_local.local_fspk_page_gzip(i), fresh.local_fspk_page_gzip(i)),
+                  "Restored local gzip pages match a fresh build");
+        }
     }
 
     // Every indexed input invalidates independently, even when revision is

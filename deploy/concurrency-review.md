@@ -552,6 +552,22 @@ retain access until the last owner releases it.
 On the MacBook, an 8,000-article fixture with both local and wide corpora
 enabled and the default 32 MiB wide RAM cap spooled 63,790,608 bytes.
 Across two interleaved runs per version (five warm rebuilds in each
-run), the pooled median unchanged rebuild fell from 24.6 to 10.2 ms,
+run), the pooled median unchanged rebuild fell from 24.7 to 10.2 ms,
 and the rebuild skipped writing the ~61 MiB file. This measures the
 native search rebuild, not a PostgreSQL transaction or online request.
+
+
+### Skip encoding when an unchanged wide-only corpus remains on disk
+
+If local search artifacts are disabled, the previous file still exceeds
+the current wide RAM budget, and every ordered page key matches, reuse
+the already encoded pages. The manifest still goes through its usual
+generation-specific builder. Changes, deletion, an increased RAM cap
+or re-enabling local artifacts use the normal build path as needed.
+
+In a separate interleaved MacBook A/B test using the same 8,000 articles
+and 63,790,608-byte corpus with local artifacts disabled, the pooled
+median of ten unchanged rebuilds per version fell from 114.0 to 9.8 ms.
+Both versions reused the spool file; the new path also avoided shard
+encoding, compression and hashing. This measures the native search
+rebuild, not overall publishing or online latency.
