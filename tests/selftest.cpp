@@ -1335,6 +1335,16 @@ void test_fixed_huffman_packing_parity() {
     check(to_lower_hex(zip::gzip_compress(as_bytes(input), 1)) == expected[0] &&
           to_lower_hex(zip::gzip_compress(as_bytes(input), 6)) == expected[1],
           "Packed DEFLATE matches preserve the previous byte stream at both compression levels");
+
+    // Reuse one thread's hash table across unrelated inputs and a sliding-window wrap.
+    std::string other;
+    for (unsigned i = 0; i < 3000; ++i) other += std::format("abc {:#08x} -- ", i * 2654435761u);
+    const auto other_gzip = zip::gzip_compress(as_bytes(other), 1);
+    const auto decoded = zip::gzip_decompress(other_gzip);
+    check(decoded && std::ranges::equal(*decoded, as_bytes(other)) &&
+          to_lower_hex(zip::gzip_compress(as_bytes(input), 1)) == expected[0] &&
+          zip::gzip_compress(as_bytes(other), 1) == other_gzip,
+          "DEFLATE dictionary generations remain independent across calls");
 }
 
 void test_aeds_crc16_fold_boundaries() {

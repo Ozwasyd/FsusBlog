@@ -765,17 +765,22 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
     constexpr std::size_t HashSize = 1u << HashBits;
     constexpr std::size_t WinMask = 32767u;
     struct DeflateTls {
-        std::array<std::int32_t, HashSize> head{};
-        std::array<std::uint32_t, HashSize> gen{};
+        // High 32 bits tag this call; low 32 bits hold the last position.
+        // One bucket load/store instead of touching two separate arrays.
+        std::array<std::uint64_t, HashSize> slots{};
         std::array<std::int32_t, 32768> prev{};
         std::uint32_t cur_gen = 0;
     };
     thread_local DeflateTls tls;
     if (++tls.cur_gen == 0u) {
-        tls.gen.fill(0u);
+        // Clear old tags before reusing generation 1.
+        tls.slots.fill(0u);
         tls.cur_gen = 1u;
     }
-    const std::uint32_t g = tls.cur_gen;
+    const auto g = static_cast<std::uint64_t>(tls.cur_gen) << 32;
+    auto predecessor = [g](std::uint64_t entry) noexcept -> std::int32_t {
+        return entry >> 32 == g >> 32 ? static_cast<std::int32_t>(entry) : -1;
+    };
     const int max_chain = (level <= 1) ? 4 : ((level >= 6) ? 64 : 16);
     const int lazy_skip_insert = (level <= 1) ? 16 : 258;
 
@@ -783,9 +788,9 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
     const std::size_t n = input.size();
 
     auto hash3 = [raw](std::size_t p) noexcept -> std::size_t {
-        std::uint32_t v = (static_cast<std::uint32_t>(raw[p]) << 16) |
-                          (static_cast<std::uint32_t>(raw[p + 1]) << 8) |
-                          static_cast<std::uint32_t>(raw[p + 2]);
+        // Preserve hash order without reading a fourth byte at the input boundary.
+        const auto v = (static_cast<std::uint32_t>(std::byteswap(read_u16_le(raw + p))) << 8)
+                     | raw[p + 2];
         return ((v * 2654435761u) >> (32 - HashBits)) & (HashSize - 1);
     };
 
@@ -795,10 +800,9 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
         int best_dist = 0;
         if (pos + 3 <= n) [[likely]] {
             const std::size_t h = hash3(pos);
-            std::int32_t cur = (tls.gen[h] == g) ? tls.head[h] : -1;
+            std::int32_t cur = predecessor(tls.slots[h]);
             tls.prev[pos & WinMask] = cur;
-            tls.head[h] = static_cast<std::int32_t>(pos);
-            tls.gen[h] = g;
+            tls.slots[h] = g | static_cast<std::uint32_t>(pos);
 
             int chain = 0;
             const int max_len = static_cast<int>(std::min<std::size_t>(258, n - pos));
@@ -837,9 +841,8 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
                     const std::size_t pk = pos + static_cast<std::size_t>(k);
                     if (pk + 3 <= n) {
                         const std::size_t hk = hash3(pk);
-                        tls.prev[pk & WinMask] = (tls.gen[hk] == g) ? tls.head[hk] : -1;
-                        tls.head[hk] = static_cast<std::int32_t>(pk);
-                        tls.gen[hk] = g;
+                        tls.prev[pk & WinMask] = predecessor(tls.slots[hk]);
+                        tls.slots[hk] = g | static_cast<std::uint32_t>(pk);
                     }
                 }
             }
