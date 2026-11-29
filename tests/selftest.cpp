@@ -67,18 +67,7 @@ struct RawHttpResult {
     }
 };
 
-RawHttpResult http_loopback_request(
-    std::uint16_t port,
-    std::string_view method,
-    std::string_view path,
-    std::string_view extra_headers = {}) {
-    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
-    std::string req = std::format(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{}\r\n",
-        method, path, port, extra_headers);
-    sock.write_all(std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
-
+RawHttpResult read_loopback_response(sys::BlockingSocket& sock, std::string_view method) {
     std::string hdr_buf;
     hdr_buf.reserve(512);
     while (hdr_buf.size() < 65536) {
@@ -129,6 +118,21 @@ RawHttpResult http_loopback_request(
         sock.read_exact(out.body);
     }
     return out;
+}
+
+RawHttpResult http_loopback_request(
+    std::uint16_t port,
+    std::string_view method,
+    std::string_view path,
+    std::string_view extra_headers = {}) {
+    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+    std::string req = std::format(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{}\r\n",
+        method, path, port, extra_headers);
+    sock.write_all(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
+
+    return read_loopback_response(sock, method);
 }
 
 void test_aeds_and_wire() {
@@ -1104,7 +1108,10 @@ void probe_cold_flight_worker_contention() {
     using namespace std::chrono_literals;
     using Format = server::ArticleArtifactFormat;
     constexpr auto format = Format::Aeds;
-    for (const std::size_t workers : {2, 3}) {
+    constexpr std::size_t workers = 2;
+    for (const int scenario : {0, 1, 2}) {
+        const bool use_deferred = scenario != 0;
+        const bool fail_render = scenario == 2;
         server::ColdArticleCache cold;
         std::binary_semaphore leader_started(0), release_render(0), unrelated_seen(0);
         std::counting_semaphore<2> cold_dispatched(0);
@@ -1117,15 +1124,29 @@ void probe_cold_flight_worker_contention() {
         router.add(http::Method::Get, "/cold", [&](const http::Request& req) {
             if (req.on_reactor_thread) return http::Response::defer_to_work_pool();
             cold_dispatched.release();
+            server::ColdArticleCache::WaitRegistration wait;
             auto artifact = cold.get_or_render(7, format, [&] {
                 if (renders.fetch_add(1) == 0) leader_started.release();
                 if (!release_render.try_acquire_for(4s)) throw std::runtime_error("fixture leader not released");
+                if (fail_render) throw std::runtime_error("injected cold render failure");
                 auto result = std::make_shared<server::PublishedArticleArtifact>();
                 result->detail_aeds = {1, 2, 3};
                 return result;
-            });
-            return http::Response::aeds_shared(artifact, artifact->detail_aeds);
-        }, inline_probe);
+            }, use_deferred && req.allow_deferred_response ? &wait : nullptr);
+            if (!wait) return http::Response::aeds_shared(artifact, artifact->detail_aeds);
+            http::Response pending;
+            pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
+                [wait = std::move(wait)](http::Response::DeferredReply reply) {
+                    wait([reply = std::move(reply)](auto art, std::exception_ptr err) {
+                        auto out = art ? http::Response::aeds_shared(art, art->detail_aeds) : http::Response{};
+                        reply(std::move(out), err);
+                    });
+                });
+            return pending;
+        }, {http::RatePolicy::Query, false, false, true});
+        router.add(http::Method::Get, "/admission", [](const http::Request&) {
+            return http::Response::text("admitted", 200);
+        }, {http::RatePolicy::Query, false, false, true});
         router.add(http::Method::Get, "/independent", [&](const http::Request& req) {
             if (req.on_reactor_thread) {
                 unrelated_seen.release();
@@ -1141,6 +1162,8 @@ void probe_cold_flight_worker_contention() {
         http::RequestPipelineConfig cfg;
         cfg.lease_is_current = [] { return true; };
         cfg.work_threads = workers;
+        cfg.query_permits = 2;
+        cfg.query_rate_per_sec = 1'000'000;
         http::HttpServer srv(router, cfg);
         srv.bind_and_start("127.0.0.1", 0, 1);
         const auto port = srv.bound_port();
@@ -1151,27 +1174,39 @@ void probe_cold_flight_worker_contention() {
         };
         auto leader = request("/cold");
         check(leader_started.try_acquire_for(2s), "Cold fixture leader is running");
-        auto follower = request("/cold");
+        auto follower = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+        follower.write_all(as_bytes(std::format(
+            "GET /cold HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\n\r\n"
+            "GET /inline HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nConnection: close\r\n\r\n",
+            port)));
         check(cold_dispatched.try_acquire_for(2s) && cold_dispatched.try_acquire_for(2s),
               "Both requests for the same article have entered the worker pool");
         auto unrelated = request("/independent");
         check(unrelated_seen.try_acquire_for(2s), "Reactor saw independent request");
         // A reply from the same reactor puts us past the independent request's enqueue.
         const auto inline_response = http_loopback_request(port, "GET", "/inline");
-        const bool started_before_release = unrelated_start.wait_for(workers == 2 ? 150ms : 2s)
+        const bool started_before_release = unrelated_start.wait_for(use_deferred ? 2s : 150ms)
             == std::future_status::ready;
+        const auto saturated = http_loopback_request(port, "GET", "/admission");
         release_render.release();
         const auto first = leader.get();
-        const auto second = follower.get();
-        check(first.status == 200 && second.status == 200 && first.body == std::vector<std::uint8_t>{1, 2, 3} &&
-              first.body == second.body && renders.load() == 1, "Cold flight rendered once and served both clients");
-        check(inline_response.status == 200 && unrelated.get().status == 200,
-              "Inline and independent requests both served");
+        const auto second = read_loopback_response(follower, "GET");
+        const auto next = read_loopback_response(follower, "GET");
+        check(first.status == (fail_render ? 500 : 200) && first.status == second.status && renders.load() == 1,
+              "Cold flight rendered once and finalized for both clients including on error");
+        check(fail_render || (first.body == std::vector<std::uint8_t>{1, 2, 3} && first.body == second.body),
+              "Deferred request received identical response bytes");
+        check(inline_response.status == 200 && unrelated.get().status == 200 &&
+              next.status == 200 && next.body == std::vector<std::uint8_t>{'i', 'n', 'l', 'i', 'n', 'e'},
+              "Inline request still responds and pipelined reply stays ordered after deferred reply");
+        check(saturated.status == 503 && http_loopback_request(port, "GET", "/admission").status == 200,
+              "Waiting followers count toward admission but the permit is released on completion");
         srv.stop();
 
-        std::cout << std::format("  [cold-flight] workers={} renders=1; inline OK before release; independent started {} release\n",
-                                 workers, started_before_release ? "before" : "after");
-        check(started_before_release == (workers == 3), "Fixture isolates work-pool contention to lack of a free worker");
+        std::cout << std::format("  [cold-flight] workers={} followers={} render={}; independent started {} release\n",
+                                 workers, use_deferred ? "deferred" : "blocking", fail_render ? "error" : "OK",
+                                 started_before_release ? "before" : "after");
+        check(started_before_release == use_deferred, "Deferred followers leave a thread for unrelated requests");
     }
 }
 

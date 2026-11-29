@@ -34,6 +34,31 @@ namespace {
     return snap;
 }
 
+template<class MakeResponse>
+http::Response defer_article_response(ColdArticleCache::WaitRegistration wait,
+                                      const std::shared_ptr<const PublicSnapshot>& snapshot,
+                                      Publications& pubs, MakeResponse make) {
+    http::Response pending;
+    pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
+        [wait = std::move(wait), weak = std::weak_ptr(snapshot), &pubs, make](http::Response::DeferredReply reply) {
+            wait([reply = std::move(reply), weak, &pubs, make](ColdArticleCache::Artifact artifact, std::exception_ptr error) {
+                http::Response out;
+                if (!error) {
+                    try {
+                        auto snap = weak.lock();
+                        if (!artifact || !snap) throw PublicUnavailableError();
+                        pubs.require_same(snap);
+                        out = make(*snap, std::move(artifact));
+                    } catch (...) {
+                        error = std::current_exception();
+                    }
+                }
+                reply(std::move(out), error);
+            });
+        });
+    return pending;
+}
+
 [[nodiscard]] std::optional<std::int64_t> parse_strict_i64(std::string_view sv) noexcept {
     if (sv.empty() || sv.size() > 19) return std::nullopt;
     if (sv[0] == '+') return std::nullopt;
@@ -417,12 +442,20 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 return http::Response::aeds_error(404, "Article not found.", "article_not_found", req.trace_id);
             }
         } else {
-            // Work Thread Pool execution: SingleFlight + max-4 semaphore + on-demand Markdown/Gzip render
-            if (auto art = snap->resolve_article_artifact(*id_opt, ArticleArtifactFormat::Aeds)) {
+            ColdArticleCache::WaitRegistration wait;
+            if (auto art = snap->resolve_article_artifact(*id_opt, ArticleArtifactFormat::Aeds,
+                                                         req.allow_deferred_response ? &wait : nullptr)) {
                 runtime.publications.require_same(snap);
                 const PublishedArticleArtifact* ap = art.get();
                 has_cover = ap->has_cover;
                 resp = http::Response::aeds_shared_gz(std::move(art), ap->detail_aeds, ap->detail_aeds_gzip);
+            } else if (wait) {
+                return defer_article_response(std::move(wait), snap, runtime.publications, [](const auto& completed_snap, auto art) {
+                    auto out = http::Response::aeds_shared_gz(art, art->detail_aeds, art->detail_aeds_gzip);
+                    out.set_header(wire::headers::SearchIndexGeneration, completed_snap.generation_header);
+                    if (art->has_cover) out.set_header(wire::headers::PublicArticleMediaPresent, "1");
+                    return out;
+                });
             } else if (auto it = snap->preencoded_article_detail_aeds.find(*id_opt);
                        it != snap->preencoded_article_detail_aeds.end()) {
                 runtime.publications.require_same(snap);
@@ -1275,9 +1308,17 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 return http::Response::text("Article not found.", 404, "text/plain; charset=utf-8");
             }
         } else {
-            if (auto art = snap->resolve_article_artifact(id, ArticleArtifactFormat::Html)) {
+            ColdArticleCache::WaitRegistration wait;
+            if (auto art = snap->resolve_article_artifact(id, ArticleArtifactFormat::Html,
+                                                         req.allow_deferred_response ? &wait : nullptr)) {
                 runtime.publications.require_same(snap);
                 resp = http::Response::html_shared_gz(art, art->page_html, art->page_html_gzip);
+            } else if (wait) {
+                return defer_article_response(std::move(wait), snap, runtime.publications, [](const auto&, auto art) {
+                    auto out = http::Response::html_shared_gz(art, art->page_html, art->page_html_gzip);
+                    if (art->has_cover) out.set_header(wire::headers::PublicArticleMediaPresent, "1");
+                    return out;
+                });
             } else if (auto it = snap->preencoded_article_html.find(id); it != snap->preencoded_article_html.end()) {
                 runtime.publications.require_same(snap);
                 resp = http::Response::html_shared(snap, it->second);

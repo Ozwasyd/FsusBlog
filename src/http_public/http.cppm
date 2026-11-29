@@ -42,6 +42,7 @@ public:
     bool peer_is_loopback = false;
     bool is_https = false;
     bool on_reactor_thread = false;
+    bool allow_deferred_response = false; // Set only for a live worker dispatch.
     std::string trace_id;
 
     std::vector<HeaderPair> headers;
@@ -72,6 +73,7 @@ public:
         peer_is_loopback = false;
         is_https = false;
         on_reactor_thread = false;
+        allow_deferred_response = false;
         trace_id.clear();
         headers.clear();
         query_params.clear();
@@ -94,6 +96,10 @@ public:
     bool allow_dynamic_gzip = false;
     bool deferred_to_work_pool = false;
     bool use_static_security_headers = false;
+
+    using DeferredReply = std::function<void(Response, std::exception_ptr)>;
+    using DeferredRegistration = std::function<void(DeferredReply)>;
+    std::shared_ptr<const DeferredRegistration> deferred_registration;
 
     int sendfile_fd = -1;
     std::uint64_t sendfile_offset = 0;

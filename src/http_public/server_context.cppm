@@ -172,10 +172,15 @@ public:
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_get_nonblocking(
         std::int32_t article_id, ArticleArtifactFormat format) noexcept;
 
-    // Blocking SingleFlight + max-4 semaphore render path (ONLY invoked on Work Thread Pool!)
+    using Artifact = std::shared_ptr<const PublishedArticleArtifact>;
+    using Waiter = std::function<void(Artifact, std::exception_ptr)>;
+    using WaitRegistration = std::function<void(Waiter)>;
+
+    // Only workers render. Live followers can register for completion instead of waiting.
+    // A nonempty registration accompanies an empty result only if another worker owns the render.
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> get_or_render(
         std::int32_t article_id, ArticleArtifactFormat format,
-        const std::function<std::shared_ptr<const PublishedArticleArtifact>()>& render_fn);
+        const std::function<Artifact()>& render_fn, WaitRegistration* deferred = nullptr);
 
 private:
     struct LruItem {
@@ -189,6 +194,7 @@ private:
         bool done = false;
         std::shared_ptr<const PublishedArticleArtifact> art;
         std::exception_ptr err;
+        std::vector<Waiter> waiters;
     };
     struct alignas(64) Shard {
         std::mutex mu;
@@ -315,7 +321,8 @@ struct PublicSnapshot {
         std::int32_t article_id, ArticleArtifactFormat format) const noexcept;
     // Full WorkPool lookup: SingleFlight + max-4 semaphore + on-demand Markdown/Gzip render for cold articles
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> resolve_article_artifact(
-        std::int32_t article_id, ArticleArtifactFormat format) const;
+        std::int32_t article_id, ArticleArtifactFormat format,
+        ColdArticleCache::WaitRegistration* deferred = nullptr) const;
 };
 
 // Strictly Wait-Free Striped RCU Snapshot Store + Off-Reactor Async Reaper + Coalesced Coordinator

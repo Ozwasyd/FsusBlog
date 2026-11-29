@@ -538,7 +538,7 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::try_get_nonblo
 
 std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
     std::int32_t article_id, ArticleArtifactFormat format,
-    const std::function<std::shared_ptr<const PublishedArticleArtifact>()>& render_fn) {
+    const std::function<Artifact()>& render_fn, WaitRegistration* deferred) {
     const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(article_id)) << 1) |
         static_cast<std::uint8_t>(format);
     Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
@@ -560,6 +560,23 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
         }
     }
 
+    if (!is_leader && deferred) {
+        *deferred = [flight = std::move(flight)](Waiter waiter) {
+            Artifact artifact;
+            std::exception_ptr error;
+            {
+                std::lock_guard lock(flight->mu);
+                if (!flight->done) {
+                    flight->waiters.push_back(std::move(waiter));
+                    return;
+                }
+                artifact = flight->art;
+                error = flight->err;
+            }
+            waiter(std::move(artifact), error);
+        };
+        return nullptr;
+    }
     if (!is_leader) {
         std::unique_lock flk(flight->mu);
         flight->cv.wait(flk, [&]() { return flight->done; });
@@ -614,13 +631,19 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
         sh.pending.erase(key);
     }
 
+    std::vector<Waiter> waiters;
     {
         std::lock_guard flk(flight->mu);
+        waiters.swap(flight->waiters);
         flight->art = produced;
         flight->err = captured;
         flight->done = true;
     }
     flight->cv.notify_all();
+    // Completion can run immediately; never call into HTTP while holding a cache lock or render permit.
+    for (auto& waiter : waiters) {
+        try { waiter(produced, captured); } catch (...) {}
+    }
     if (captured) std::rethrow_exception(captured);
     return produced;
 }
@@ -683,7 +706,7 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::try_resolve_arti
 }
 
 std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_artifact(
-    std::int32_t article_id, ArticleArtifactFormat format) const {
+    std::int32_t article_id, ArticleArtifactFormat format, ColdArticleCache::WaitRegistration* deferred) const {
     if (auto it = prewarmed_articles.find(article_id); it != prewarmed_articles.end()) {
         return it->second;
     }
@@ -701,7 +724,7 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
     };
 
     if (cold_article_cache) {
-        return cold_article_cache->get_or_render(article_id, format, do_render);
+        return cold_article_cache->get_or_render(article_id, format, do_render, deferred);
     }
     return do_render();
 }

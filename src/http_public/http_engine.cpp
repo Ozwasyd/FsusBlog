@@ -1480,11 +1480,81 @@ struct HttpServer::Impl {
         return false;
     }
 
+    template<class Producer>
+    Response invoke_and_finish(const Request& req, const RouteMetadata& meta,
+                               bool materialize_static_headers, Producer&& produce) {
+        Response resp;
+        try {
+            resp = produce();
+        } catch (const BadHttpRequestError& e) {
+            resp = make_pipeline_error(req, e.status_code, e.what());
+        } catch (const ProtocolError& e) {
+            resp = make_pipeline_error(req, 400, e.what(), "protocol_error");
+        } catch (const PublicListError& e) {
+            resp = make_pipeline_error(req, e.status, e.what(), e.details);
+        } catch (const PublicSearchError& e) {
+            resp = make_pipeline_error(req, e.status, e.what(), e.details);
+        } catch (const AuthorHeadingBudgetError& e) {
+            resp = make_pipeline_error(req, 422, e.what(), "heading_budget_exceeded");
+        } catch (const BusinessError& e) {
+            int st = meta.private_media_hide_errors && (e.http_status() == 403 || e.http_status() == 404)
+                         ? 404
+                         : e.http_status();
+            resp = make_pipeline_error(req, st, st == 404 && meta.private_media_hide_errors ? "Not found." : e.what(), e.details);
+        } catch (const PublicUnavailableError& e) {
+            resp = make_pipeline_error(req, 503, e.what(), "temporarily_unavailable");
+        } catch (const pg::PgError& e) {
+            if (e.is_serialization_failure() || e.is_unique_violation()) {
+                resp = make_pipeline_error(req, 409, "Concurrent modification conflict.", "db_conflict");
+            } else {
+                resp = make_pipeline_error(req, 500, "Internal server error.");
+            }
+        } catch (const std::exception&) {
+            resp = make_pipeline_error(req, 500, "Internal server error.");
+        }
+
+        // Cooperative Reactor Offload: return sentinel immediately without finalizing headers or gzip!
+        if (resp.deferred_to_work_pool || resp.deferred_registration) {
+            if (resp.sendfile_fd >= 0) {
+                sys::close_fd(resp.sendfile_fd);
+                resp.sendfile_fd = -1;
+            }
+            return resp;
+        }
+
+        // Final post-commit lease verification for non-error responses on protected endpoints
+        if (resp.status < 500 && cfg.lease_is_current && !cfg.lease_is_current()) {
+            if (resp.sendfile_fd >= 0) {
+                sys::close_fd(resp.sendfile_fd);
+                resp.sendfile_fd = -1;
+            }
+            return make_pipeline_error(req, 503, "This operation is temporarily unavailable.", "lease_unavailable");
+        }
+
+        if (maybe_apply_gzip(req, resp)) {
+            if (resp.sendfile_fd >= 0) {
+                sys::close_fd(resp.sendfile_fd);
+                resp.sendfile_fd = -1;
+            }
+            return Response::defer_to_work_pool();
+        }
+        if (materialize_static_headers) {
+            apply_security_headers(req, resp);
+        } else {
+            resp.use_static_security_headers = true;
+        }
+        if (cfg.observe_traffic) {
+            try { cfg.observe_traffic(req, resp.status); } catch (...) {}
+        }
+        return resp;
+    }
+
     Response dispatch_internal(
         Request& req,
         const Router::MatchResult* prematched,
         bool materialize_static_headers,
-        bool already_admitted = false) {
+        bool already_admitted = false,
+        std::optional<ImmediateConcurrencyLimiter::Permit>* waiting_permit = nullptr) {
         if (!already_admitted) {
             stat_requests.add();
             if (req.trace_id.empty()) fill_trace_id_in_place(req.trace_id);
@@ -1606,68 +1676,11 @@ struct HttpServer::Impl {
             }
         }
 
-        Response resp;
-        try {
-            resp = (*matched.handler)(req);
-        } catch (const BadHttpRequestError& e) {
-            resp = make_pipeline_error(req, e.status_code, e.what());
-        } catch (const ProtocolError& e) {
-            resp = make_pipeline_error(req, 400, e.what(), "protocol_error");
-        } catch (const PublicListError& e) {
-            resp = make_pipeline_error(req, e.status, e.what(), e.details);
-        } catch (const PublicSearchError& e) {
-            resp = make_pipeline_error(req, e.status, e.what(), e.details);
-        } catch (const AuthorHeadingBudgetError& e) {
-            resp = make_pipeline_error(req, 422, e.what(), "heading_budget_exceeded");
-        } catch (const BusinessError& e) {
-            int st = matched.meta.private_media_hide_errors && (e.http_status() == 403 || e.http_status() == 404)
-                         ? 404
-                         : e.http_status();
-            resp = make_pipeline_error(req, st, st == 404 && matched.meta.private_media_hide_errors ? "Not found." : e.what(), e.details);
-        } catch (const PublicUnavailableError& e) {
-            resp = make_pipeline_error(req, 503, e.what(), "temporarily_unavailable");
-        } catch (const pg::PgError& e) {
-            if (e.is_serialization_failure() || e.is_unique_violation()) {
-                resp = make_pipeline_error(req, 409, "Concurrent modification conflict.", "db_conflict");
-            } else {
-                resp = make_pipeline_error(req, 500, "Internal server error.");
-            }
-        } catch (const std::exception&) {
-            resp = make_pipeline_error(req, 500, "Internal server error.");
-        }
-
-        // Cooperative Reactor Offload: return sentinel immediately without finalizing headers or gzip!
-        if (resp.deferred_to_work_pool) {
-            if (resp.sendfile_fd >= 0) {
-                sys::close_fd(resp.sendfile_fd);
-                resp.sendfile_fd = -1;
-            }
-            return resp;
-        }
-
-        // Final post-commit lease verification for non-error responses on protected endpoints
-        if (resp.status < 500 && cfg.lease_is_current && !cfg.lease_is_current()) {
-            if (resp.sendfile_fd >= 0) {
-                sys::close_fd(resp.sendfile_fd);
-                resp.sendfile_fd = -1;
-            }
-            return make_pipeline_error(req, 503, "This operation is temporarily unavailable.", "lease_unavailable");
-        }
-
-        if (maybe_apply_gzip(req, resp)) {
-            if (resp.sendfile_fd >= 0) {
-                sys::close_fd(resp.sendfile_fd);
-                resp.sendfile_fd = -1;
-            }
-            return Response::defer_to_work_pool();
-        }
-        if (materialize_static_headers) {
-            apply_security_headers(req, resp);
-        } else {
-            resp.use_static_security_headers = true;
-        }
-        if (cfg.observe_traffic) {
-            try { cfg.observe_traffic(req, resp.status); } catch (...) {}
+        auto resp = invoke_and_finish(req, matched.meta, materialize_static_headers, [&] {
+            return (*matched.handler)(req);
+        });
+        if (resp.deferred_registration && waiting_permit && permit) {
+            waiting_permit->emplace(std::move(*permit));
         }
         return resp;
     }
@@ -2450,16 +2463,39 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto req_ptr = std::make_shared<Request>(std::move(req));
                 auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
                 bool queued = impl_->enqueue_work([this, worker_ctxs, wi, cfd, cid, ka, already_admitted, req_ptr, matched_ptr]() {
-                    Response resp = impl_->dispatch_internal(*req_ptr, matched_ptr.get(), false, already_admitted);
-                    std::string hdrs = serialize_http_headers(*req_ptr, resp, ka);
-                    if (req_ptr->method == Method::Head) strip_head_body(resp);
-                    auto& dst_ctx = *(*worker_ctxs)[wi];
-                    {
-                        std::lock_guard lk(dst_ctx.completed_mu);
-                        dst_ctx.completed.push_back(CompletedResp{cfd, cid, ka, std::move(hdrs), std::move(resp)});
-                        dst_ctx.has_completed.store(true, std::memory_order_release);
+                    auto send = [worker_ctxs, wi, cfd, cid, ka, req_ptr](Response resp) {
+                        std::string hdrs = serialize_http_headers(*req_ptr, resp, ka);
+                        if (req_ptr->method == Method::Head) strip_head_body(resp);
+                        auto& dst_ctx = *(*worker_ctxs)[wi];
+                        {
+                            std::lock_guard lk(dst_ctx.completed_mu);
+                            dst_ctx.completed.push_back(CompletedResp{cfd, cid, ka, std::move(hdrs), std::move(resp)});
+                            dst_ctx.has_completed.store(true, std::memory_order_release);
+                        }
+                        dst_ctx.poller.wake();
+                    };
+                    std::optional<ImmediateConcurrencyLimiter::Permit> permit;
+                    req_ptr->allow_deferred_response = true;
+                    Response resp = impl_->dispatch_internal(*req_ptr, matched_ptr.get(), false, already_admitted, &permit);
+                    if (!resp.deferred_registration) {
+                        send(std::move(resp));
+                        return;
                     }
-                    dst_ctx.poller.wake();
+
+                    // Registration may complete immediately if the render finished between dispatch and subscription.
+                    // Keep the admitted request's permit until the result is finalized, not merely until this task returns.
+                    try {
+                        auto held = std::make_shared<decltype(permit)>(std::move(permit));
+                        const auto meta = matched_ptr->meta;
+                        (*resp.deferred_registration)([this, req_ptr, meta, send, held](Response out, std::exception_ptr error) {
+                            send(impl_->invoke_and_finish(*req_ptr, meta, false, [&] {
+                                if (error) std::rethrow_exception(error);
+                                return std::move(out);
+                            }));
+                        });
+                    } catch (...) {
+                        send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
+                    }
                 });
                 if (!queued) {
                     cs.in_flight_async = false;
