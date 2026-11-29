@@ -1060,7 +1060,7 @@ std::ptrdiff_t recv_nonblocking(int fd, std::span<std::uint8_t> buf, bool& would
 std::ptrdiff_t writev_nonblocking(int fd, std::span<const IoSpan> spans, bool& would_block) noexcept {
     would_block = false;
     if (spans.empty()) return 0;
-    std::array<struct iovec, 16> iov{};
+    std::array<struct iovec, 16> iov; // Only the populated prefix reaches writev.
     const std::size_t count = std::min<std::size_t>(spans.size(), iov.size());
     for (std::size_t i = 0; i < count; ++i) {
         iov[i].iov_base = const_cast<std::uint8_t*>(spans[i].data);

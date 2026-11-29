@@ -174,3 +174,24 @@ local origin to select each path in a test. This is connection detection,
 not a decision based on measured per-request latency. It provides neither
 TLS ALPN nor QUIC/HTTP/3. Reproduce the actual V3 and fragmented-preface
 checks with `FSUSBLOG_E2E_H2_SHARED=1 python3 tools/verify_pg18_e2e.py`.
+
+## Transport I/O reductions
+
+HTTP/1.1 remembers its delimiter scan offset while a header is fragmented.
+Once it knows the total request size, it only compares byte counts while
+waiting for the remainder, rather than re-parsing the header after every
+recv. It decodes into the reactor's shared Request once more when ready;
+no extra per-connection Request allocation is needed. The native probe
+exercises a split delimiter, a split body, and a pipelined next request.
+
+On the MacBook, an isolated before/after using the actual parser and
+seven alternating medians measured 411→409 ns for a contiguous 896-byte
+GET, 2,762→931 ns in 16-byte header chunks, and 29,585→1,174 ns for a
+5,015-byte POST in 64-byte chunks. These measurements include feeding
+chunks, not sockets or handler execution.
+
+HTTP/2 batches adjacent queued frames into up to 16 gather-write spans
+while preserving on-wire order and response ownership. The native tests
+exercise EAGAIN and a short write crossing frame boundaries. A fixture
+with 32 one-byte DATA frames uses four gather calls instead of 32.
+The shared syscall wrapper initializes only the iovec prefix it submits.

@@ -1868,6 +1868,9 @@ struct ConnState {
 
     std::vector<std::uint8_t> in_buf;
     std::size_t in_consumed = 0;
+    std::size_t header_scan_from = 0;
+    std::size_t pending_header_end = 0;
+    std::size_t pending_message_size = 0;
 
     // Scatter-gather zero-copy HTTP response state + progressive paced sendfile state
     std::string resp_header_bytes;
@@ -1941,13 +1944,16 @@ inline void assign_request_method(std::string_view m_str, Request& out_req) {
 enum class ParseStep { Incomplete, Ready, BadRequest, PayloadTooLarge };
 
 ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
-    const std::uint8_t* base = cs.in_buf.data() + cs.in_consumed;
     const std::size_t avail = cs.in_buf.size() - cs.in_consumed;
-    if (avail == 0) return ParseStep::Incomplete;
+    if (avail == 0 || avail < cs.pending_message_size) return ParseStep::Incomplete;
 
-    std::string_view sv(reinterpret_cast<const char*>(base), avail);
-    std::size_t hdr_end = sv.find("\r\n\r\n");
+    const auto* base = cs.in_buf.data() + cs.in_consumed;
+    const std::string_view sv(reinterpret_cast<const char*>(base), avail);
+    const auto hdr_end = cs.pending_message_size != 0
+        ? cs.pending_header_end : sv.find("\r\n\r\n", cs.header_scan_from);
     if (hdr_end == std::string_view::npos) {
+        // Only the last three bytes can start a delimiter crossing recv calls.
+        cs.header_scan_from = avail > 3 ? avail - 3 : 0;
         return (avail > kMaxHttpHeaderBytes) ? ParseStep::BadRequest : ParseStep::Incomplete;
     }
     if (hdr_end > kMaxHttpHeaderBytes) return ParseStep::BadRequest;
@@ -2030,8 +2036,16 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     if (ver == "HTTP/1.1" && out_req.host.empty()) return ParseStep::BadRequest;
 
     const std::size_t total_needed = hdr_end + 4 + content_len;
-    if (avail < total_needed) return ParseStep::Incomplete;
+    if (avail < total_needed) {
+        // Request storage is shared between sockets on this reactor. Retain
+        // offsets only, then decode once more into that storage when complete.
+        cs.pending_header_end = hdr_end;
+        cs.pending_message_size = total_needed;
+        return ParseStep::Incomplete;
+    }
 
+    cs.pending_message_size = 0;
+    cs.header_scan_from = 0;
     if (content_len > 0) {
         const std::uint8_t* bstart = base + hdr_end + 4;
         out_req.body.assign(bstart, bstart + content_len);

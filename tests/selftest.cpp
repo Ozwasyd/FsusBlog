@@ -850,6 +850,66 @@ void test_http2_short_write_queue() {
           "Queue preserves exact bytes and releases borrowed DATA after short writes and EAGAIN");
 }
 
+void test_http2_output_gather_batch() {
+    using namespace http2;
+    OutputQueue queue;
+    auto owner = std::make_shared<http::Response>(http::Response::text(std::string(32, 'x')));
+    std::weak_ptr<const http::Response> lifetime = owner;
+    std::vector<std::uint8_t> expected;
+    for (std::uint32_t i = 0; i < 32; ++i) {
+        std::array<std::uint8_t, FrameHeaderSize> header{};
+        check(write_frame_header(header, 1, 0, i == 31 ? 1 : 0, 1), "Test batched DATA header");
+        auto value = std::span(owner->owned_body).subspan(i, 1);
+        check(queue.push(header, value, owner), "Queue DATA for one gather batch");
+        expected.insert(expected.end(), header.begin(), header.end());
+        expected.push_back(value.front());
+    }
+    owner.reset();
+    std::size_t calls = 0;
+    std::vector<std::uint8_t> actual;
+    const OutputQueue::Write writer = [&](auto spans, bool&) -> std::ptrdiff_t {
+        ++calls;
+        check(spans.size() == 16, "A batch uses all 16 OS-supported span slots");
+        std::size_t bytes = 0;
+        for (const auto& s : spans) {
+            actual.insert(actual.end(), s.data, s.data + s.size);
+            bytes += s.size;
+        }
+        return static_cast<std::ptrdiff_t>(bytes);
+    };
+    for (int round = 0; round < 4; ++round) {
+        check(queue.flush(writer) == WriteResult::Progress, "Multi-frame gather write succeeds");
+        check(lifetime.expired() == (round == 3), "Shared DATA owner stays alive until the last frame");
+    }
+    check(queue.empty() && calls == 4 && actual == expected, "32 frames use four gather writes in order");
+}
+
+void test_http1_fragmented_body_pipeline() {
+    http::Router router;
+    router.add(http::Method::Post, "/frag", [](const http::Request& req) {
+        check(req.cookie("session") == "test" && req.query_bounded("a", 32) == "A B",
+              "Fragmented HTTP/1.1 retains decoded headers and query");
+        return http::Response::bytes_owned(req.body, "application/octet-stream");
+    });
+    router.add(http::Method::Get, "/after", [](const http::Request&) { return http::Response::text("next"); });
+    http::HttpServer server(router,{});
+    server.bind_and_start("127.0.0.1",0,1);
+    auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1",server.bound_port(),3000);
+    socket.write_all(as_bytes("POST /frag?a=A+B HTTP/1.1\r\nHost: localhost\r\nCookie: session=test\r\nContent-Length: 9\r\n\r"));
+    check(!socket.poll_readable(20), "An incomplete header delimiter is not rejected");
+    socket.write_all(as_bytes("\nabc"));
+    check(!socket.poll_readable(20), "An incomplete body does not dispatch");
+    socket.write_all(as_bytes("def"));
+    check(!socket.poll_readable(20), "A second fragment still does not dispatch early");
+    socket.write_all(as_bytes("ghiGET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    auto one = read_loopback_response(socket, "POST");
+    auto two = read_loopback_response(socket, "GET");
+    check(one.status == 200 && std::ranges::equal(one.body, as_bytes("abcdefghi")) &&
+          two.status == 200 && std::ranges::equal(two.body, as_bytes("next")),
+          "HTTP/1.1 resumes body offsets and resets its scan for the pipelined request");
+    server.stop();
+}
+
 void probe_http2_loopback() {
     using namespace http2;
     http::Router router;
@@ -3003,6 +3063,8 @@ int main() {
     test_http2_request_and_response_fields();
     test_http2_data_windows();
     test_http2_short_write_queue();
+    test_http2_output_gather_batch();
+    test_http1_fragmented_body_pipeline();
     test_http2_late_completion();
     if (sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PROBE") == "1") probe_http2_loopback();
     test_markdown_inline_run_boundaries();

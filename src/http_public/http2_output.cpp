@@ -52,26 +52,41 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
 
 WriteResult OutputQueue::flush(const Write& writer) {
     if (frames_.empty()) return WriteResult::Empty;
-    auto& f = frames_.front();
-    const auto bytes = f.owner ? f.data : std::span<const std::uint8_t>(f.copied);
-    const auto header_skip = std::min(f.sent, FrameHeaderSize);
-    const auto payload_skip = f.sent - header_skip;
-    const auto header = std::span(f.header).subspan(header_skip);
-    const auto rest = bytes.subspan(payload_skip);
-    std::array<sys::IoSpan, 2> spans{};
+    // Match the OS wrapper's iovec bound. Frames remain ordered on the
+    // wire, even when one syscall ends halfway through a later frame.
+    std::array<sys::IoSpan, 16> spans;
+    std::size_t offered = 0;
     std::size_t count = 0;
-    if (!header.empty()) spans[count++] = {header.data(), header.size()};
-    if (!rest.empty()) spans[count++] = {rest.data(), rest.size()};
+    const auto payload = [](const Frame& frame) {
+        return frame.owner ? frame.data : std::span<const std::uint8_t>(frame.copied);
+    };
+    for (const auto& frame : frames_) {
+        const auto header_skip = std::min(frame.sent, FrameHeaderSize);
+        const auto header = std::span(frame.header).subspan(header_skip);
+        const auto rest = payload(frame).subspan(frame.sent - header_skip);
+        const auto needed = static_cast<std::size_t>(!header.empty()) + static_cast<std::size_t>(!rest.empty());
+        if (needed > spans.size() - count) break;
+        if (!header.empty()) spans[count++] = {header.data(), header.size()};
+        if (!rest.empty()) spans[count++] = {rest.data(), rest.size()};
+        offered += header.size() + rest.size();
+    }
     bool blocked = false;
     const auto n = writer(std::span(spans).first(count), blocked);
     if (n <= 0) return blocked ? WriteResult::Blocked : WriteResult::Failed;
-    if (static_cast<std::size_t>(n) > header.size() + rest.size()) return WriteResult::Failed;
-    f.sent += static_cast<std::size_t>(n);
-    // Charge complete queued frames until their buffers are released.
-    if (f.sent == FrameHeaderSize + bytes.size()) {
-        wire_ -= f.sent;
-        if (f.owner) {
-            auto it = owners_.find(f.owner.get());
+    auto written = static_cast<std::size_t>(n);
+    if (written > offered) return WriteResult::Failed;
+    while (written != 0) {
+        auto& frame = frames_.front();
+        const auto size = FrameHeaderSize + payload(frame).size();
+        const auto advance = std::min(written, size - frame.sent);
+        frame.sent += advance;
+        written -= advance;
+        if (frame.sent != size) break;
+
+        // Charge complete queued frames until their buffers are released.
+        wire_ -= size;
+        if (frame.owner) {
+            auto it = owners_.find(frame.owner.get());
             if (--it->second.frames == 0) {
                 owned_ -= it->second.bytes;
                 owners_.erase(it);
