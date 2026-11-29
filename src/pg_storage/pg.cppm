@@ -560,6 +560,8 @@ public:
     ~PgPool();
 
     [[nodiscard]] Lease acquire(DbClass cls = DbClass::PublicRead);
+    // Never waits for a slot; establishing a connection can still block.
+    [[nodiscard]] std::optional<Lease> try_acquire_available(DbClass cls);
     enum class AsyncStatus { Granted, TimedOut, Cancelled };
     using AsyncReply = std::function<void(AsyncStatus, std::optional<Lease>)>;
     // Borrow an existing healthy connection asynchronously. The callback

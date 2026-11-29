@@ -157,7 +157,7 @@ bool Connection::respond(Stream& stream, http::Response response, const Sink& si
         response.sendfile_fd = -1;
         return stream_error(sink, id, Internal);
     }
-    if (response.worker_lane != http::WorkerLane::None || response.deferred_registration ||
+    if (response.worker_lane != http::WorkerLane::None || response.is_deferred() ||
         response.status < 200) return stream_error(sink, id, Internal);
 
     const auto size = body(response).size();

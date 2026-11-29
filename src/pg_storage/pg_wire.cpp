@@ -2016,6 +2016,40 @@ PgPool::Lease PgPool::acquire(DbClass cls) {
     }
 }
 
+std::optional<PgPool::Lease> PgPool::try_acquire_available(DbClass cls) {
+    const auto ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
+    {
+        std::lock_guard lk(mu_);
+        if (class_active_[ci] >= class_caps_[ci]) return std::nullopt;
+        // Leave an available idle connection to an already eligible waiter.
+        if (!idle_.empty() && std::ranges::any_of(async_queue_, [this](const auto& job) {
+            const auto index = std::min<std::size_t>(static_cast<std::size_t>(job->cls), 3);
+            return class_active_[index] < class_caps_[index];
+        })) return std::nullopt;
+        while (!idle_.empty()) {
+            auto conn = std::move(idle_.back());
+            idle_.pop_back();
+            if (conn->is_healthy()) {
+                ++class_active_[ci];
+                return std::optional<Lease>(std::in_place, *this, std::move(conn), cls);
+            }
+            --active_total_;
+        }
+        if (active_total_ >= max_size_) return std::nullopt;
+        ++active_total_;
+        ++class_active_[ci];
+    }
+    try {
+        return std::optional<Lease>(std::in_place, *this, std::make_unique<PgConnection>(cfg_), cls);
+    } catch (...) {
+        std::lock_guard lk(mu_);
+        --active_total_;
+        --class_active_[ci];
+        if (waiters_ > 0) cv_.notify_all();
+        throw;
+    }
+}
+
 bool PgPool::acquire_idle_async(DbClass cls, std::chrono::steady_clock::time_point deadline,
                                std::stop_token cancel, AsyncReply reply) {
     auto job = std::make_unique<AsyncWait>(cls, deadline, cancel, std::move(reply), monotonic_ns());

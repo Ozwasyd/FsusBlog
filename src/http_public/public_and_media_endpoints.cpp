@@ -1495,19 +1495,46 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 throw BusinessError(Rejection::Invalid, "Invalid private media cursor.");
             }
         }
-        auto conn = runtime.pool.acquire();
-        auto actor = runtime.require_admin(conn.get(), req, false);
-        auto frame = build_private_media_items_frame(conn.get(), actor.uuid, false, std::nullopt, before_ticks, before_id);
-        auto resp = http::Response::aeds_owned(std::move(frame));
-        resp.set_no_store();
-        if (runtime.capabilities.private_media_resumable) {
-            resp.set_header(wire::headers::PrivateMediaResumable, "1");
+        auto read = [&runtime, before_ticks, before_id](pg::PgConnection& db, const http::Request& current) {
+            auto actor = runtime.require_admin(db, current, false);
+            auto frame = build_private_media_items_frame(db, actor.uuid, false, std::nullopt, before_ticks, before_id);
+            auto resp = http::Response::aeds_owned(std::move(frame));
+            resp.set_no_store();
+            if (runtime.capabilities.private_media_resumable) {
+                resp.set_header(wire::headers::PrivateMediaResumable, "1");
+            }
+            if (runtime.lease.webp_media()) {
+                resp.set_header(wire::headers::PrivateMediaWebp, "1");
+            }
+            return resp;
+        };
+        constexpr auto cls = pg::DbClass::PublicRead;
+        if (!req.allow_deferred_response) {
+            auto conn = runtime.pool.acquire(cls);
+            return read(conn.get(), req);
         }
-        if (runtime.lease.webp_media()) {
-            resp.set_header(wire::headers::PrivateMediaWebp, "1");
-        }
-        return resp;
-    }, {RatePolicy::Command});
+        if (auto conn = runtime.pool.try_acquire_available(cls)) return read(conn->get(), req);
+
+        http::Response pending;
+        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+            [&pool = runtime.pool, read](const http::Request& current, std::stop_token cancel,
+                                         http::Response::DeferredResume resume) {
+                auto unavailable = []() -> http::Response { throw PublicUnavailableError(); };
+                if (!pool.acquire_idle_async(cls, std::chrono::steady_clock::now() + std::chrono::seconds(2), cancel,
+                    [read, &current, resume, cancel, unavailable](pg::PgPool::AsyncStatus status,
+                                                                  std::optional<pg::PgPool::Lease> lease) {
+                        if (cancel.stop_requested() || status == pg::PgPool::AsyncStatus::Cancelled) return;
+                        if (!lease) { resume(unavailable); return; }
+                        try {
+                            auto held = std::make_shared<pg::PgPool::Lease>(std::move(*lease));
+                            resume([read, &current, held] { return read(held->get(), current); });
+                        } catch (...) {
+                            resume(unavailable);
+                        }
+                    })) resume(unavailable);
+            });
+        return pending;
+    }, {RatePolicy::Command, false, false, false, true});
 
     router.add(Method::Post, wire::routes::PrivateMediaUpload, [&runtime](const http::Request& req) {
         if (!req.header("Content-Length")) {

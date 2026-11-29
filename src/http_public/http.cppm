@@ -113,6 +113,14 @@ public:
     using DeferredRegistration = std::function<void(DeferredReply)>;
     std::shared_ptr<const DeferredRegistration> deferred_registration;
 
+    // The registration parks without a worker; resume posts the ready
+    // continuation to the original server's general executor.
+    using DeferredWork = std::function<Response()>;
+    using DeferredResume = std::function<void(DeferredWork)>;
+    using DeferredWorkRegistration = std::function<void(const Request&, std::stop_token, DeferredResume)>;
+    std::shared_ptr<const DeferredWorkRegistration> deferred_work;
+    [[nodiscard]] bool is_deferred() const noexcept { return deferred_registration || deferred_work; }
+
     int sendfile_fd = -1;
     std::uint64_t sendfile_offset = 0;
     std::size_t sendfile_length = 0;
@@ -215,6 +223,7 @@ struct RouteMetadata {
     // Pure in-memory zero-DB snapshot routes execute inline on the kqueue/epoll reactor (zero thread-hop);
     // all DB/disk/mutation/export routes execute on the dedicated bounded Work Thread Pool.
     bool nonblocking_fast_path = false;
+    bool cancellable_deferred = false;
 };
 
 using RouteHandler = std::function<Response(const Request&)>;
@@ -285,6 +294,8 @@ class HttpServer {
 public:
     HttpServer(Router& router, RequestPipelineConfig pipeline_cfg);
     ~HttpServer();
+    HttpServer(const HttpServer&) = delete;
+    HttpServer& operator=(const HttpServer&) = delete;
 
     // Optional cleartext protocol handoff, set before binding a loopback server.
     // The receiver takes ownership of the fd, including on refusal.
@@ -307,7 +318,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 [[nodiscard]] std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_space = false);

@@ -188,3 +188,20 @@ checks deadline expiry and explicit cancellation while the connection
 is still pinned. Production endpoints are not switched yet: the next
 slice needs connection-close cancellation and a shutdown-safe resume
 handle for the HTTP worker queue. SQL execution remains synchronous.
+
+### HTTP/1.1 private media read pilot
+
+The private media list keeps its original cursor validation, authorization,
+owner filter and no-store AEDS response. A ready pool slot is acquired on
+the existing worker without a scheduler hop. Under slot contention, the
+request holds its original admission permit, parks with a two-second
+deadline and resumes on the existing bounded work queue when a connection
+becomes ready. It rechecks instance ownership before resumed work.
+Connection establishment and SQL are still synchronous once scheduled.
+The HTTP/2 and direct-call paths keep the original synchronous behavior.
+
+The opted-in connections observe socket input while parked so EOF,
+disconnect and server shutdown cancel ungranted waits. Buffered pipelined
+input is bounded; if its cap is reached, the admission deadline still
+bounds waiting. A client that half-closes its write side while parked is
+treated as disconnected. No other routes opt into this behavior.

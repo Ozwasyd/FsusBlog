@@ -1357,6 +1357,12 @@ struct HttpServer::Impl {
         bool closed = true;
     };
 
+    struct ResumeGate {
+        std::mutex mu;
+        bool closed = false;
+    };
+    ResumeGate resume_gate;
+
     // CPU-heavy cold renders never park threads that are needed by DB/disk work.
     WorkPool general_work{4096};
     WorkPool cold_work;
@@ -1370,6 +1376,10 @@ struct HttpServer::Impl {
           cold_work(static_cast<std::size_t>(std::clamp(cfg.query_permits, 1, 4096))) {}
 
     void start_work_pool() {
+        {
+            std::lock_guard lock(resume_gate.mu);
+            resume_gate.closed = false;
+        }
         std::size_t n = cfg.work_threads;
         if (n == 0) {
             unsigned hw = std::thread::hardware_concurrency();
@@ -1381,6 +1391,10 @@ struct HttpServer::Impl {
 
     void stop_work_pool() noexcept {
         internal_stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(resume_gate.mu);
+            resume_gate.closed = true;
+        }
         general_work.close(true);
         cold_work.close(false); // Queued reads have no effects; the reactor is closing their sockets.
         general_work.join();
@@ -1538,7 +1552,7 @@ struct HttpServer::Impl {
         }
 
         // Cooperative Reactor Offload: return sentinel immediately without finalizing headers or gzip!
-        if (resp.worker_lane != WorkerLane::None || resp.deferred_registration) {
+        if (resp.worker_lane != WorkerLane::None || resp.is_deferred()) {
             if (resp.sendfile_fd >= 0) {
                 sys::close_fd(resp.sendfile_fd);
                 resp.sendfile_fd = -1;
@@ -1703,7 +1717,7 @@ struct HttpServer::Impl {
         auto resp = invoke_and_finish(req, matched.meta, materialize_static_headers, [&] {
             return (*matched.handler)(req);
         });
-        if (resp.deferred_registration && waiting_permit && permit) {
+        if (resp.is_deferred() && waiting_permit && permit) {
             waiting_permit->emplace(std::move(*permit));
         }
         return resp;
@@ -1860,6 +1874,7 @@ struct ConnState {
     bool keep_alive = true;
     bool is_websocket = false;
     bool in_flight_async = false;
+    std::optional<std::stop_source> deferred_stop;
     bool want_read = false;
     bool want_write = false;
 
@@ -2326,7 +2341,7 @@ H2RequestStatus prepare_h2c_request(
 }
 
 HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
-    : impl_(std::make_unique<Impl>(router, std::move(pipeline_cfg))) {
+    : impl_(std::make_shared<Impl>(router, std::move(pipeline_cfg))) {
     if (!impl_->cfg.web_dist_dir.empty()) {
         std::string dist_root = impl_->cfg.web_dist_dir;
         router.set_fallback([dist_root](const Request& req) -> Response {
@@ -2398,7 +2413,7 @@ std::optional<Response> HttpServer::try_inline_read(
         ~ResetFlag() { request.on_reactor_thread = false; }
     } reset{req};
     auto response = impl_->dispatch_internal(req, &match, true, false);
-    if (response.worker_lane != WorkerLane::None || response.deferred_registration) {
+    if (response.worker_lane != WorkerLane::None || response.is_deferred()) {
         impl_->stat_fast_deferred.add();
         admitted_match.emplace(std::move(match));
         return std::nullopt;
@@ -2550,6 +2565,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             auto close_conn = [&](int cfd) {
                 if (ConnState* cs = conns.find(cfd)) {
+                    if (cs->deferred_stop) cs->deferred_stop->request_stop();
                     if (cs->active_resp.sendfile_fd >= 0) {
                         sys::close_fd(cs->active_resp.sendfile_fd);
                         cs->active_resp.sendfile_fd = -1;
@@ -2675,7 +2691,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 impl_->stat_worker_pool.add();
                 cs.in_flight_async = true;
                 cs.last_activity_ns = now_ns;
-                set_interest(cs, false, false);
+                std::stop_token cancel;
+                if (matched.meta.cancellable_deferred) cancel = cs.deferred_stop.emplace().get_token();
+                set_interest(cs, cancel.stop_possible(), false);
                 int cfd = cs.fd;
                 std::uint64_t cid = cs.conn_id;
                 bool ka = cs.keep_alive;
@@ -2683,7 +2701,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto req_ptr = std::make_shared<Request>(std::move(req));
                 auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
                 auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work : impl_->general_work;
-                bool queued = pool.enqueue([this, worker_ctxs, wi, cfd, cid, ka, already_admitted, req_ptr, matched_ptr]() {
+                bool queued = pool.enqueue([this, worker_ctxs, wi, cfd, cid, ka, already_admitted, req_ptr, matched_ptr, cancel]() {
+                    if (cancel.stop_requested()) return;
                     auto send = [worker_ctxs, wi, cfd, cid, ka, req_ptr](Response resp) {
                         std::string hdrs = serialize_http_headers(*req_ptr, resp, ka);
                         if (req_ptr->method == Method::Head) strip_head_body(resp);
@@ -2698,8 +2717,46 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::optional<ImmediateConcurrencyLimiter::Permit> permit;
                     req_ptr->allow_deferred_response = true;
                     Response resp = impl_->dispatch_internal(*req_ptr, matched_ptr.get(), false, already_admitted, &permit);
-                    if (!resp.deferred_registration) {
-                        send(std::move(resp));
+                    if (!resp.is_deferred()) {
+                        if (!cancel.stop_requested()) send(std::move(resp));
+                        else if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
+                        return;
+                    }
+
+                    if (resp.deferred_work) {
+                        try {
+                            struct HeldAdmission {
+                                std::shared_ptr<Impl> impl;
+                                std::optional<ImmediateConcurrencyLimiter::Permit> permit;
+                            };
+                            auto held = std::make_shared<HeldAdmission>(impl_, std::move(permit));
+                            auto* impl = held->impl.get();
+                            const auto meta = matched_ptr->meta;
+                            (*resp.deferred_work)(*req_ptr, cancel,
+                                [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
+                                    std::lock_guard lock(impl->resume_gate.mu);
+                                    if (impl->resume_gate.closed || cancel.stop_requested()) return;
+                                    try {
+                                        if (impl->general_work.enqueue([impl, req_ptr, meta, send, held, cancel,
+                                                                        work = std::move(work)] {
+                                            if (cancel.stop_requested() ||
+                                                impl->internal_stop.load(std::memory_order_acquire)) return;
+                                            auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
+                                                if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
+                                                    throw PublicUnavailableError();
+                                                return work();
+                                            });
+                                            if (!cancel.stop_requested()) send(std::move(out));
+                                            else if (out.sendfile_fd >= 0) sys::close_fd(out.sendfile_fd);
+                                        })) return;
+                                    } catch (...) {}
+                                    send(impl->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated."));
+                                });
+                        } catch (...) {
+                            if (!cancel.stop_requested()) {
+                                send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
+                            }
+                        }
                         return;
                     }
 
@@ -2719,6 +2776,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                 });
                 if (!queued) {
+                    cs.deferred_stop.reset();
                     cs.in_flight_async = false;
                     cs.keep_alive = false;
                     fill_trace_id_in_place(req_ptr->trace_id);
@@ -2904,6 +2962,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             continue;
                         }
                         cs->in_flight_async = false;
+                        cs->deferred_stop.reset();
                         cs->keep_alive = item.keep_alive;
                         cs->last_activity_ns = now_ns;
                         cs->resp_header_bytes = std::move(item.header_bytes);
@@ -2975,6 +3034,26 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                     if (evs[ei].hangup_or_error && !evs[ei].readable) {
                         close_conn(cfd);
+                        continue;
+                    }
+
+                    if (cs.deferred_stop && evs[ei].readable) {
+                        // Observe disconnects while a cancellable read is parked.
+                        // Preserve pipelined bytes, but do not grow this buffer
+                        // without bound or re-enter the parser before completion.
+                        const auto pending = cs.in_buf.size() - cs.in_consumed;
+                        if (pending >= rbuf.size()) {
+                            set_interest(cs, false, false);
+                            continue;
+                        }
+                        bool blocked = false;
+                        const auto n = sys::recv_nonblocking(cfd, std::span(rbuf).first(rbuf.size() - pending), blocked);
+                        if (n <= 0 && !blocked) {
+                            close_conn(cfd);
+                            continue;
+                        }
+                        if (n > 0) cs.in_buf.insert(cs.in_buf.end(), rbuf.data(), rbuf.data() + n);
+                        if (cs.in_buf.size() - cs.in_consumed >= rbuf.size()) set_interest(cs, false, false);
                         continue;
                     }
 

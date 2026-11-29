@@ -629,6 +629,13 @@ int main(void) {
         perm_sess = hdrs["x-fsus-admin-permission-session"]
         auth_hdrs = {**base_mut, "Cookie": cookie_header(admin_jar), "X-Fsus-Admin-Permission-Session": perm_sess}
 
+        # The HTTP/1.1 private media read remains permission-checked.
+        st, hdr, _, raw = http_req(http_port, "GET", "/api/v2/media/list.aeds", headers=auth_hdrs)
+        assert st == 200 and "no-store" in hdr.get("cache-control", ""), "Authenticated media list failed"
+        assert decode_aeds(raw)[0] > 0, "Media list must remain AEDS"
+        st, _, _, _ = http_req(http_port, "GET", "/api/v2/media/list.aeds")
+        assert st in (401, 403), "Anonymous media list must remain denied"
+
         # 4. Admin Handle Rename with Real Passkey Step-Up Bound to Command Fingerprint
         rename_cmd = encode_aeds(33079, aeds_text("lyuao") + aeds_text("lyuao_v3") + uuid.uuid4().bytes)
         # Without step-up proof -> 428
