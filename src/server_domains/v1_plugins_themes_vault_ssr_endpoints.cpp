@@ -633,18 +633,39 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     //    (NOTE: V1 AI writing assist is intentionally excluded per specification)
     // =========================================================================
     router.add(Method::Get, "/api/binary/author/content/export", [&runtime](const http::Request& req) {
-        // The query result owns its cells; archive assembly needs no database lease.
-        const auto rows = [&] {
+        struct ExportRow {
+            std::int32_t id;
+            bool published;
+            std::string_view title;
+            std::string_view body;
+            std::string_view summary;
+        };
+        // Copy borrowed wire text into request-owned storage. The connection is
+        // returned before any manifest formatting or archive assembly.
+        std::pmr::monotonic_buffer_resource text;
+        std::vector<ExportRow> rows;
+        const auto copy_text = [&](std::string_view view) -> std::string_view {
+            if (view.empty()) return {};
+            auto* dst = static_cast<char*>(text.allocate(view.size(), alignof(char)));
+            std::memcpy(dst, view.data(), view.size());
+            return {dst, view.size()};
+        };
+        {
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             (void)runtime.require_admin(conn.get(), req, false);
-            return conn->query(
+            (void)conn->query_each(
                 "SELECT a.id, a.title, a.body, a.published_revision IS NOT NULL, COALESCE(ar.author_summary, '') "
                 "FROM public.article a "
                 "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
-                "WHERE NOT a.deleted ORDER BY a.id ASC");
-        }();
+                "WHERE NOT a.deleted ORDER BY a.id ASC", {},
+                [&](const pg::PgRowView& row) {
+                    rows.push_back({row.as_i32(0), row.as_bool(3),
+                        copy_text(row.as_str_view(1)), copy_text(row.as_str_view(2)),
+                        copy_text(row.as_str_view(4))});
+                });
+        }
         std::vector<std::string> paths;
-        paths.reserve(rows.rows.size() + 1);
+        paths.reserve(rows.size() + 1);
         constexpr std::size_t max_reserve = 128 * 1024 * 1024;
         std::size_t max_archive_size = 22 + 76 + 2 * std::string_view("manifest.json").size();
         const auto add_to_hint = [&](std::size_t bytes) {
@@ -657,22 +678,22 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         std::string mjson = "{\"exportedAtUtc\":";
         json::append_quoted_string(mjson, format_iso8601_utc(unix_ms_now()));
         mjson += ",\"articles\":[";
-        for (const auto& r : rows.rows) {
+        for (const auto& r : rows) {
             if (!paths.empty()) mjson.push_back(',');
-            const auto aid = r[0].as_i32();
+            const auto aid = r.id;
             const auto& path = paths.emplace_back(std::format("articles/{}.md", aid));
             if (max_archive_size <= max_reserve) {
                 // Local/central ZIP headers, both paths, Markdown metadata, and raw body.
                 add_to_hint(76 + 2 * path.size() + 64);
-                add_to_hint(r[1].raw_span().size());
-                add_to_hint(r[2].raw_span().size());
-                add_to_hint(r[4].raw_span().size());
+                add_to_hint(r.title.size());
+                add_to_hint(r.body.size());
+                add_to_hint(r.summary.size());
             }
             std::format_to(std::back_inserter(mjson), "{{\"id\":{},\"path\":", aid);
             json::append_quoted_string(mjson, path);
             mjson += ",\"title\":";
-            json::append_quoted_string(mjson, r[1].as_str_view());
-            mjson += r[3].as_bool() ? ",\"published\":true}" : ",\"published\":false}";
+            json::append_quoted_string(mjson, r.title);
+            mjson += r.published ? ",\"published\":true}" : ",\"published\":false}";
         }
         mjson += "]}";
         paths.emplace_back("manifest.json");
@@ -680,11 +701,11 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         // Keep one reusable plaintext entry instead of retaining every Markdown copy.
         auto zbytes = zip::build_zip_archive_generated(paths, [&](std::size_t i, std::vector<std::uint8_t>& data)
             -> std::span<const std::uint8_t> {
-            if (i == rows.rows.size()) return as_bytes(mjson);
-            const auto& r = rows.rows[i];
-            const auto body = r[2].as_str_view();
+            if (i == rows.size()) return as_bytes(mjson);
+            const auto& r = rows[i];
+            const auto body = r.body;
             const auto header = std::format("---\ntitle: \"{}\"\nsummary: \"{}\"\npublished: {}\n---\n\n",
-                r[1].as_str_view(), r[4].as_str_view(), r[3].as_bool() ? "true" : "false");
+                r.title, r.summary, r.published ? "true" : "false");
             data.reserve(header.size() + body.size());
             data.insert(data.end(), header.begin(), header.end());
             data.insert(data.end(), body.begin(), body.end());
