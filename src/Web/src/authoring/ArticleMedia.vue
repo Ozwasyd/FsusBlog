@@ -166,7 +166,14 @@ function closePreview() {
   preview.value = undefined
 }
 
-watch([() => props.articleId, () => props.revision, () => props.credential, credentialEpoch, expanded], () => {
+watch([() => props.articleId, () => props.revision, () => props.credential, credentialEpoch, expanded], (next, previous) => {
+  const sameSessionArticle = Boolean(
+    previous
+    && next[0] === previous[0]
+    && next[2] === previous[2]
+    && next[3] === previous[3]
+    && next[4] && previous[4],
+  )
   task.abort()
   task = new AbortController()
   attached.value = []
@@ -179,7 +186,12 @@ watch([() => props.articleId, () => props.revision, () => props.credential, cred
   publishEnabled.value = false
   publishCoverEnabled.value = false
   closePreview()
-  library.value = []
+  // Preserve the current author's media list across same-article revision reloads
+  // so FsusSelect stays mounted instead of stranding a leaving teleported listbox.
+  if (!sameSessionArticle) {
+    library.value = []
+    more.value = false
+  }
   pending.value = false
   error.value = ''
   available.value = true
