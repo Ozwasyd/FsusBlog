@@ -1117,7 +1117,7 @@ struct ZipWriteEntry {
 
 template<bool Generated = false, class ReadEntry>
 std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, ReadEntry read_entry,
-                                                std::size_t reserve_hint = 0) {
+                                                std::size_t reserve_hint = 0, std::stop_token stop = {}) {
     struct CentralMeta {
         std::string_view path;
         std::uint16_t method = 0;
@@ -1140,6 +1140,9 @@ std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, R
     };
 
     for (std::size_t i = 0; i < count; ++i) {
+        if constexpr (Generated) {
+            if (stop.stop_requested()) return {};
+        }
         const auto e = read_entry(i);
         std::vector<std::uint8_t> payload;
         std::uint16_t method = 0;
@@ -1198,6 +1201,9 @@ std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, R
         central.push_back(std::move(meta));
     }
 
+    if constexpr (Generated) {
+        if (stop.stop_requested()) return {};
+    }
     const std::uint32_t cd_offset = static_cast<std::uint32_t>(out.size());
     for (const auto& m : central) {
         push_u32(0x02014b50u);
@@ -1245,12 +1251,12 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, i
 std::vector<std::uint8_t> build_zip_archive_generated(
     std::span<const std::string> paths,
     const std::function<std::span<const std::uint8_t>(std::size_t, std::vector<std::uint8_t>&)>& read_entry,
-    int level, std::size_t output_reserve_hint) {
+    int level, std::size_t output_reserve_hint, std::stop_token stop) {
     std::vector<std::uint8_t> scratch;
     return build_zip_archive_impl<true>(paths.size(), level, [&](std::size_t i) {
         scratch.clear();
         return ZipWriteEntry{paths[i], read_entry(i, scratch)};
-    }, output_reserve_hint <= 128 * 1024 * 1024 ? output_reserve_hint : 0);
+    }, output_reserve_hint <= 128 * 1024 * 1024 ? output_reserve_hint : 0, stop);
 }
 
 std::optional<std::vector<ZipEntry>> read_zip_archive(

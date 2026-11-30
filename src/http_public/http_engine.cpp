@@ -2448,13 +2448,14 @@ bool HttpServer::enqueue_admitted_bulk_export(
         [impl = impl_.get(), req = std::move(req), match = std::move(match), stop,
          complete = std::move(complete)]() mutable {
             if (stop.stop_requested()) return;
+            req.bulk_export_stop = stop;
             Response response;
             try {
                 response = impl->dispatch_internal(req, &match, true, true);
             } catch (...) {
                 response.status = 500;
             }
-            complete(std::move(response));
+            if (!stop.stop_requested()) complete(std::move(response));
         }, stop);
 }
 
@@ -2738,6 +2739,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::uint64_t cid = cs.conn_id;
                 bool ka = cs.keep_alive;
                 req.on_reactor_thread = false;
+                if (cs.bulk_export_in_flight) req.bulk_export_stop = cancel;
                 auto req_ptr = std::make_shared<Request>(std::move(req));
                 auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
                 auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work

@@ -1268,6 +1268,14 @@ void test_zip_and_image_and_js() {
               "Generated ZIP is byte-identical to materialized ZIP");
     }
 
+    std::stop_source stop_archive;
+    std::size_t generated_count = 0;
+    auto cancelled = zip::build_zip_archive_generated(paths, [&](std::size_t i, auto&) -> std::span<const std::uint8_t> {
+        if (++generated_count == 1) stop_archive.request_stop();
+        return generated_entries[i].data;
+    }, 1, 0, stop_archive.get_token());
+    check(cancelled.empty() && generated_count == 1, "Cancelled ZIP skips later entries and returns no archive");
+
     image::RgbaBitmap bmp;
     bmp.width = 4;
     bmp.height = 4;

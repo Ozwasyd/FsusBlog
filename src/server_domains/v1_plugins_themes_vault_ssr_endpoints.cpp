@@ -671,6 +671,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                         copy_text(title), copy_text(body), copy_text(summary)});
                 });
         }
+        if (req.bulk_export_stop.stop_requested()) return http::Response::text("Export cancelled.", 503);
         std::vector<std::string> paths;
         paths.reserve(rows.size() + 1);
         constexpr std::size_t max_reserve = 128 * 1024 * 1024;
@@ -686,6 +687,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         json::append_quoted_string(mjson, format_iso8601_utc(unix_ms_now()));
         mjson += ",\"articles\":[";
         for (const auto& r : rows) {
+            if (req.bulk_export_stop.stop_requested()) return http::Response::text("Export cancelled.", 503);
             if (!paths.empty()) mjson.push_back(',');
             const auto aid = r.id;
             const auto& path = paths.emplace_back(std::format("articles/{}.md", aid));
@@ -717,7 +719,8 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             data.insert(data.end(), header.begin(), header.end());
             data.insert(data.end(), body.begin(), body.end());
             return data;
-        }, 1, max_archive_size);
+        }, 1, max_archive_size, req.bulk_export_stop);
+        if (zbytes.empty()) return http::Response::text("Export cancelled.", 503);
         auto resp = http::Response::bytes_owned(std::move(zbytes), "application/zip", 200);
         resp.set_header("Content-Disposition", "attachment; filename=\"fsusblog-export.zip\"");
         resp.set_no_store();

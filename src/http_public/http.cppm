@@ -43,6 +43,7 @@ public:
     bool peer_is_loopback = false;
     bool is_https = false;
     bool on_reactor_thread = false;
+    std::stop_token bulk_export_stop;
     bool allow_deferred_response = false; // Set only for a live worker dispatch.
     std::string trace_id;
 
@@ -74,6 +75,7 @@ public:
         peer_is_loopback = false;
         is_https = false;
         on_reactor_thread = false;
+        bulk_export_stop = {};
         allow_deferred_response = false;
         trace_id.clear();
         headers.clear();
