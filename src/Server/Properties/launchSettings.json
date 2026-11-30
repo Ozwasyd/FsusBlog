@@ -9,8 +9,6 @@
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development",
         "FSUSBLOG_DB": "Host=127.0.0.1;Port=55432;Username=postgres;Database=fsusblog_dev",
-        "FSUSBLOG_ADMIN_ORIGIN": "http://localhost:5173",
-        "FSUSBLOG_ADMIN_RP_ID": "localhost",
         "FSUSBLOG_PASSKEY_ORIGIN": "http://localhost:5173",
         "FSUSBLOG_PASSKEY_RP_ID": "localhost"
       }
@@ -23,8 +21,6 @@
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development",
         "FSUSBLOG_DB": "Host=127.0.0.1;Port=55432;Username=postgres;Database=fsusblog_dev",
-        "FSUSBLOG_ADMIN_ORIGIN": "http://localhost:5080",
-        "FSUSBLOG_ADMIN_RP_ID": "localhost",
         "FSUSBLOG_PASSKEY_ORIGIN": "http://localhost:5080",
         "FSUSBLOG_PASSKEY_RP_ID": "localhost"
       }

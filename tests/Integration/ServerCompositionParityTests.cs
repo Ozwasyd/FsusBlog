@@ -8,7 +8,7 @@ namespace FsusBlog.V2.Integration.Tests;
 
 public sealed class ServerCompositionParityTests
 {
-    private static readonly PasskeyConfiguration AdminOrigin = new(new Uri("https://admin.example.test"), "admin.example.test");
+    private static readonly PasskeyConfiguration SiteOrigin = new(new Uri("https://blog.example.test"), "blog.example.test");
 
     [Fact]
     public void ExceptionMappingCoversEveryKnownAndUnknownFailureConsistently()
@@ -73,11 +73,11 @@ public sealed class ServerCompositionParityTests
         Assert.Equal("no-store", lostLease.Response.Headers.CacheControl.ToString());
         Assert.Empty(logger.Errors);
 
-        // 4. Non-admin origin hides admin & authoring routes with 404 + no-store before next()
-        foreach (var hiddenPath in new[] { "/admin", "/admin/articles/write", "/api/v2/admin/identity/passkey/begin.aeds", "/api/v2/authoring/save.aeds" })
+        // 4. Non-canonical origin hides admin & authoring routes with 404 + no-store before next()
+        foreach (var hiddenPath in new[] { "/admin", "/admin/articles/write", WireRoutes.AdminStepUpBegin, "/api/v2/authoring/save.aeds" })
         {
-            var hidden = PublicCtx(hiddenPath);
-            await AssertShortCircuit(hidden, GuardOptions(adminIdentity: AdminOrigin), 404);
+            var hidden = CreateContext("https", "other.example.test", hiddenPath, IPAddress.Loopback);
+            await AssertShortCircuit(hidden, GuardOptions(adminEnabled: true, siteOrigin: SiteOrigin), 404);
             Assert.Equal("no-store", hidden.Response.Headers.CacheControl.ToString());
             Assert.StartsWith(hiddenPath.StartsWith("/api", StringComparison.Ordinal) ? Aeds.ContentType : ServerHttp.TextContentType,
                 hidden.Response.ContentType, StringComparison.Ordinal);
@@ -106,10 +106,10 @@ public sealed class ServerCompositionParityTests
         Assert.Empty(logger.Errors);
 
         // 8. PrivateRead endpoint metadata hides exceptions as 404 with empty body
-        var privateRead = CreateContext("https", "admin.example.test", "/api/v2/media/content/1", IPAddress.Loopback);
+        var privateRead = CreateContext("https", "blog.example.test", "/api/v2/media/content/1", IPAddress.Loopback);
         privateRead.SetEndpoint(new Endpoint(_ => Task.CompletedTask, new EndpointMetadataCollection(new MediaEndpoints.PrivateRead()), "private-read"));
         await ServerPipeline.ExecuteRequestGuardAsync(privateRead, () => throw new BusinessException(Rejection.Unauthorized, "nope"),
-            GuardOptions(adminIdentity: AdminOrigin), logger);
+            GuardOptions(adminEnabled: true, siteOrigin: SiteOrigin), logger);
         Assert.Equal((404, "private,no-store", "no-referrer"),
             (privateRead.Response.StatusCode, privateRead.Response.Headers.CacheControl.ToString(), privateRead.Response.Headers["Referrer-Policy"].ToString()));
         Assert.Empty(ReadBody(privateRead));
@@ -158,7 +158,7 @@ public sealed class ServerCompositionParityTests
         await File.WriteAllTextAsync(Path.Combine(distDir.FullName, "index.html"),
             "<!doctype html><html lang=\"en\"><head><title>Fsu's Blog</title></head><body><!--fsus-public-content--></body></html>", ct);
 
-        var enabledEndpoints = await BuildEndpointSnapshots(fixture.ConnectionString, distDir.FullName, "https://admin.example.test", ct);
+        var enabledEndpoints = await BuildEndpointSnapshots(fixture.ConnectionString, distDir.FullName, adminEnabled: true, ct);
         foreach (var (route, methods, policy) in new (string, string[], string?)[]
         {
             (WireRoutes.PublicList, ["GET"], "query"), (WireRoutes.PublicArchive, ["GET"], "query"),
@@ -167,7 +167,7 @@ public sealed class ServerCompositionParityTests
             (WireRoutes.PublicIndex, ["GET"], null), (WireRoutes.PublicSearchCorpus, ["GET", "HEAD"], null),
             (WireRoutes.SignIn, ["POST"], "sign-in"), (WireRoutes.Session, ["GET"], null),
             (WireRoutes.AuthoringSession, ["GET"], "command"), (WireRoutes.SignOut, ["POST"], "command"),
-            (WireRoutes.Draft, ["GET"], "command"), (WireRoutes.AdminPasskeyBegin, ["POST"], "admin-passkey"),
+            (WireRoutes.Draft, ["GET"], "command"), (WireRoutes.AdminStepUpBegin, ["POST"], "admin-passkey"),
             (WireRoutes.AdminSession, ["GET"], "command"),
         }) AssertEndpoint(enabledEndpoints, route, methods, policy);
         foreach (var route in new[] { WireRoutes.Save, WireRoutes.Publish, WireRoutes.Retract, WireRoutes.Delete, WireRoutes.Restore })
@@ -180,7 +180,7 @@ public sealed class ServerCompositionParityTests
         }) AssertEndpoint(enabledEndpoints, route, ["GET"], null);
         Assert.Contains(enabledEndpoints, endpoint => endpoint.Pattern == "/api/{**rest}");
 
-        var disabledEndpoints = await BuildEndpointSnapshots(fixture.ConnectionString, distDir.FullName, "", ct);
+        var disabledEndpoints = await BuildEndpointSnapshots(fixture.ConnectionString, distDir.FullName, adminEnabled: false, ct);
         Assert.DoesNotContain(disabledEndpoints, endpoint =>
             endpoint.Pattern.StartsWith("/admin", StringComparison.Ordinal) ||
             endpoint.Pattern.StartsWith("/api/v2/admin/", StringComparison.Ordinal) ||
@@ -193,13 +193,12 @@ public sealed class ServerCompositionParityTests
     }
 
     [PostgresFact]
-    public async Task NonAdminOriginHidesAdminBeforeRateLimiterAndShellHeadersMatchContract()
+    public async Task NonCanonicalOriginHidesAdminBeforeRateLimiterAndShellHeadersMatchContract()
     {
         await using var fixture = await ScratchDatabase.CreateTimed(out var ct, TimeSpan.FromMinutes(1));
 
         const string clientIp = "198.51.100.42";
-        await using var server = await SiteAedsFixture.StartForwardedSite(fixture, "https://blog.example.test", clientIp, ct,
-            ("FSUSBLOG_ADMIN_ORIGIN", "https://admin.example.test"));
+        await using var server = await SiteAedsFixture.StartForwardedSite(fixture, "https://blog.example.test", clientIp, ct);
 
         Task<HttpResponseMessage> Send(HttpMethod method, string path, string host = "blog.example.test", bool sameOrigin = false)
         {
@@ -215,32 +214,31 @@ public sealed class ServerCompositionParityTests
 
         for (var i = 0; i < 12; i++)
         {
-            using var resp = Expect(NotFound, await Send(HttpMethod.Post, WireRoutes.AdminPasskeyBegin, sameOrigin: true));
+            using var resp = Expect(NotFound, await Send(HttpMethod.Post, WireRoutes.AdminStepUpBegin, "other.example.test", sameOrigin: true));
             Assert.Equal((true, ServerHttp.ContentSecurityPolicy, 404), (resp.Headers.CacheControl?.NoStore,
                 Assert.Single(resp.Headers.GetValues("Content-Security-Policy")),
                 SiteAedsFixture.DecodeApiError(await resp.Content.ReadAsByteArrayAsync(ct)).Status));
         }
         for (var i = 0; i < 4; i++)
         {
-            using var resp = Expect(NotFound, await Send(HttpMethod.Get, "/admin/articles/write"));
+            using var resp = Expect(NotFound, await Send(HttpMethod.Get, "/admin/articles/write", "other.example.test"));
             Assert.True(resp.Headers.CacheControl?.NoStore);
         }
         for (var i = 0; i < 9; i++)
         {
-            using var resp = await Send(HttpMethod.Post, WireRoutes.AdminPasskeyBegin, "admin.example.test", sameOrigin: true);
+            using var resp = await Send(HttpMethod.Post, WireRoutes.AdminStepUpBegin, "blog.example.test", sameOrigin: true);
             if (i < 8) Assert.NotEqual(TooManyRequests, resp.StatusCode);
             else Assert.Equal((TooManyRequests, 429), (resp.StatusCode, SiteAedsFixture.DecodeApiError(await resp.Content.ReadAsByteArrayAsync(ct)).Status));
         }
 
         foreach (var adminRoute in new[] { "/admin", "/admin/articles/write", "/admin/canvas" })
         {
-            using var resp = Ok(await Send(HttpMethod.Get, adminRoute, "admin.example.test"));
+            using var resp = Ok(await Send(HttpMethod.Get, adminRoute, "blog.example.test"));
             Assert.Equal((true, "noindex", ServerHttp.ContentSecurityPolicy), (resp.Headers.CacheControl?.NoStore,
                 Assert.Single(resp.Headers.GetValues("X-Robots-Tag")), Assert.Single(resp.Headers.GetValues("Content-Security-Policy"))));
             var html = await resp.Content.ReadAsStringAsync(ct);
-            Assert.All(["<meta name=\"fsus-public-origin\" content=\"https://blog.example.test\">", "<meta name=\"robots\" content=\"noindex, follow\">"],
-                expected => Assert.Contains(expected, html, StringComparison.Ordinal));
-            Assert.All(["/site-appearance/", "public-initial"], forbidden => Assert.DoesNotContain(forbidden, html, StringComparison.Ordinal));
+            Assert.Contains("<meta name=\"robots\" content=\"noindex, follow\">", html, StringComparison.Ordinal);
+            Assert.All(["fsus-public-origin", "/site-appearance/", "public-initial"], forbidden => Assert.DoesNotContain(forbidden, html, StringComparison.Ordinal));
         }
 
         using (var home = Ok(await Send(HttpMethod.Get, "/")))
@@ -311,7 +309,7 @@ public sealed class ServerCompositionParityTests
     private sealed record EndpointSnapshot(string Pattern, string[] Methods, string? RatePolicy);
 
     private static async Task<IReadOnlyList<EndpointSnapshot>> BuildEndpointSnapshots(
-        string connectionString, string dist, string adminOrigin, CancellationToken ct)
+        string connectionString, string dist, bool adminEnabled, CancellationToken ct)
     {
         var builder = WebApplication.CreateBuilder();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -320,7 +318,7 @@ public sealed class ServerCompositionParityTests
             ["FSUSBLOG_WEB_DIST"] = dist,
             ["Logging:LogLevel:Default"] = "Error",
             [PublicSiteConfiguration.OriginKey] = "https://blog.example.test",
-            ["FSUSBLOG_ADMIN_ORIGIN"] = adminOrigin,
+            [SiteCapabilities.AdminEnabledSetting] = adminEnabled ? "true" : "false",
         });
 
         using var bootstrap = await ServerServices.ConfigureAsync(builder, ct);
@@ -348,9 +346,9 @@ public sealed class ServerCompositionParityTests
         Assert.Contains(matches, e => e.Methods.SequenceEqual(normalizedExpected) && e.RatePolicy == expectedPolicy);
     }
 
-    private static RequestGuardOptions GuardOptions(bool leaseCurrent = true, PasskeyConfiguration? adminIdentity = null,
-        bool trustLoopbackProxy = false, bool publicMediaEnabled = false) =>
-        new(() => leaseCurrent, adminIdentity, trustLoopbackProxy, publicMediaEnabled, false, null, null);
+    private static RequestGuardOptions GuardOptions(bool leaseCurrent = true, bool adminEnabled = false,
+        PasskeyConfiguration? siteOrigin = null, bool trustLoopbackProxy = false, bool publicMediaEnabled = false) =>
+        new(() => leaseCurrent, adminEnabled, siteOrigin, trustLoopbackProxy, publicMediaEnabled, false, null, null);
 
     private static DefaultHttpContext CreateContext(string scheme, string host, string path, IPAddress remoteIp, string method = "GET")
     {

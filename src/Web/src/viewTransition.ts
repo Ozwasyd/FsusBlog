@@ -1,4 +1,4 @@
-import { runViewTransition, type ViewTransitionRunOptions, type ViewTransitionRunResult } from '@ozwasyd/element-plus'
+import { runViewTransition, type ViewTransitionRunOptions, type ViewTransitionRunResult } from '@ozwasyd/fsusui'
 
 let activeTransitions = 0
 

@@ -2,12 +2,12 @@
 import { t } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
-import { ElAlert, ElButton, ElInput, ElOption, ElSelect } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusInput, FsusSelect, FsusFormItem } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import type { PropertyMatches, PropertyQuery } from '../../../Contracts/property-query'
 import { changeSavedView, listSavedViews, placeSavedView, runSavedView, savedViewPlacement,
   type PlacementAction, type PlacementChange, type SavedView, type SavedViewCatalog, type SavedViewChange, type SavedViewPlacement } from '../../../Contracts/saved-views'
-import { currentSession, identityEpoch, invalidateSession } from '../authorSession'
+import { currentAuthorSession as currentSession, identityEpoch, invalidateSession } from '../session'
 import { savedViewLink, savedViewRoute } from './savedViewLink'
 
 const props = defineProps<{ query?: PropertyQuery; readOnly?: boolean }>()
@@ -232,9 +232,9 @@ function reload() {
 <template>
   <details class="saved-views" :open="visible" @toggle="toggle">
     <summary>{{ t('author.savedViewPanel.saved.views') }}</summary>
-    <div v-if="error" ref="alert" tabindex="-1"><ElAlert :title="error" type="error" :closable="false" /></div>
+    <div v-if="error" ref="alert" tabindex="-1"><FsusAlert :show-icon="false" :title="error" tone="danger" :closable="false" /></div>
     <p v-if="busy" role="status">{{ t('author.savedViewPanel.loading.saved.views') }}</p>
-    <ElButton v-if="error && !busy && !saving && !deepLink" text @click="reload">{{ t('author.savedViewPanel.reload.saved.views') }}</ElButton>
+    <FsusButton variant="ghost" v-if="error && !busy && !saving && !deepLink" @click="reload">{{ t('author.savedViewPanel.reload.saved.views') }}</FsusButton>
     <RouterLink v-if="deepLink" :to="{ name: savedViewRoute }">{{ t('author.savedViewPanel.back.to.all.views') }}</RouterLink>
     <template v-if="page">
       <nav v-if="placement?.pins.length" :aria-label="t('author.savedViewPanel.pinned.views')">
@@ -245,47 +245,47 @@ function reload() {
             </RouterLink>
           </li>
         </ul>
-        <ElButton v-if="placement.offset" text :disabled="busy || saving" @click="morePins">{{ t('author.savedViewPanel.more.pinned.views') }}</ElButton>
+        <FsusButton variant="ghost" v-if="placement.offset" :disabled="busy || saving" @click="morePins">{{ t('author.savedViewPanel.more.pinned.views') }}</FsusButton>
       </nav>
       <label for="saved-view-select">{{ t('author.savedViewPanel.select.saved.view') }}</label>
-      <ElSelect id="saved-view-select" v-model="selected" :ariaLabel="t('author.savedViewPanel.select.saved.view')" :disabled="busy || saving">
-        <ElOption v-if="!props.readOnly" value="" :label="t('author.savedViewPanel.create.saved.view')" />
-        <ElOption v-if="view && !page.views.some(entry => entry.id === view?.id)" :label="view.name" :value="view.id" />
-        <ElOption v-for="item in page.views" :key="item.id" :label="item.name" :value="item.id" />
-      </ElSelect>
-      <ElButton v-if="page.nextId" text :disabled="busy || saving" @click="load(true)">{{ t('author.savedViewPanel.more.saved.views') }}</ElButton>
+      <FsusSelect v-model="selected" :disabled="busy || saving"
+        :options="[...(!props.readOnly ? [{ value: '', label: t('author.savedViewPanel.create.saved.view') }] : []),
+          ...(view && !page.views.some(entry => entry.id === view?.id) ? [{ value: view.id, label: view.name }] : []),
+          ...page.views.map(item => ({ value: item.id, label: item.name }))]"
+        v-bind="{ id: 'saved-view-select', 'aria-label': t('author.savedViewPanel.select.saved.view') }" />
+      <FsusButton variant="ghost" v-if="page.nextId" :disabled="busy || saving" @click="load(true)">{{ t('author.savedViewPanel.more.saved.views') }}</FsusButton>
       <template v-if="view">
-        <ElButton :disabled="busy || saving" @click="openView()">{{ t('author.savedViewPanel.open.saved.view') }}</ElButton>
+        <FsusButton :disabled="busy || saving" @click="openView()">{{ t('author.savedViewPanel.open.saved.view') }}</FsusButton>
         <RouterLink v-if="placement" :to="{ name: savedViewRoute, query: { view: view.id, viewSchema: '1' } }">{{ t('author.savedViewPanel.saved.view.link') }}</RouterLink>
         <template v-if="!props.readOnly">
-          <ElButton v-if="placement && knowsPin" text :disabled="busy || saving" @click="place(pinned ? 'unpin' : 'pin')">
+          <FsusButton variant="ghost" v-if="placement && knowsPin" :disabled="busy || saving" @click="place(pinned ? 'unpin' : 'pin')">
             {{ pinned ? t('author.savedViewPanel.unpin.view') : t('author.savedViewPanel.pin.view') }}
-          </ElButton>
+          </FsusButton>
           <span v-if="pinIndex >= 0" ref="orderGroup">
-            <ElButton v-if="pinIndex > 0" text :disabled="busy || saving" @click="move(-1)">{{ t('author.savedViewPanel.move.pinned.view.up') }}</ElButton>
-            <ElButton v-if="(placement?.pins.length ?? 0) - pinIndex > (placement?.offset ? 2 : 1)"
-              text :disabled="busy || saving" @click="move(1)">{{ t('author.savedViewPanel.move.pinned.view.down') }}</ElButton>
+            <FsusButton variant="ghost" v-if="pinIndex > 0" :disabled="busy || saving" @click="move(-1)">{{ t('author.savedViewPanel.move.pinned.view.up') }}</FsusButton>
+            <FsusButton variant="ghost" v-if="(placement?.pins.length ?? 0) - pinIndex > (placement?.offset ? 2 : 1)" :disabled="busy || saving" @click="move(1)">{{ t('author.savedViewPanel.move.pinned.view.down') }}</FsusButton>
           </span>
-          <ElButton v-if="placement" text :disabled="busy || saving" @click="place(view.id === defaultId ? 'clear-default' : 'default')">
+          <FsusButton variant="ghost" v-if="placement" :disabled="busy || saving" @click="place(view.id === defaultId ? 'clear-default' : 'default')">
             {{ view.id === defaultId ? t('author.savedViewPanel.clear.default.view') : t('author.savedViewPanel.set.as.default.view') }}
-          </ElButton>
-          <ElButton text :disabled="busy || saving || view.id === defaultId" @click="deleting = true">{{ t('author.savedViewPanel.remove.saved.view') }}</ElButton>
+          </FsusButton>
+          <FsusButton variant="ghost" :disabled="busy || saving || view.id === defaultId" @click="deleting = true">{{ t('author.savedViewPanel.remove.saved.view') }}</FsusButton>
           <div v-if="deleting">
-            <ElButton :disabled="busy" @click="save('retire')">{{ t('author.savedViewPanel.confirm.view.removal') }}</ElButton>
-            <ElButton text @click="deleting = false">{{ t('nav.cancel') }}</ElButton>
+            <FsusButton :disabled="busy" @click="save('retire')">{{ t('author.savedViewPanel.confirm.view.removal') }}</FsusButton>
+            <FsusButton variant="ghost" @click="deleting = false">{{ t('nav.cancel') }}</FsusButton>
           </div>
         </template>
       </template>
       <template v-if="!props.readOnly">
-        <label for="saved-view-name">{{ t('author.savedViewPanel.saved.view.name') }}</label>
-        <ElInput id="saved-view-name" v-model="name" :disabled="busy || saving" />
-        <ElButton v-if="pendingPlacement" :disabled="busy" @click="place(pendingPlacement.action)">{{ t('author.savedViewPanel.retry.view.settings') }}</ElButton>
-        <ElButton v-if="pending" :disabled="busy" @click="save(pending.action)">{{ t('author.savedViewPanel.retry.saved.view.operation') }}</ElButton>
+        <FsusFormItem :label="t('author.savedViewPanel.saved.view.name')">
+          <FsusInput :model-value="name" @update:model-value="name = String($event)" :disabled="busy || saving" />
+        </FsusFormItem>
+        <FsusButton v-if="pendingPlacement" :disabled="busy" @click="place(pendingPlacement.action)">{{ t('author.savedViewPanel.retry.view.settings') }}</FsusButton>
+        <FsusButton v-if="pending" :disabled="busy" @click="save(pending.action)">{{ t('author.savedViewPanel.retry.saved.view.operation') }}</FsusButton>
         <template v-if="!saving">
-          <ElButton v-if="view" :disabled="busy || !name.trim()" @click="save('rename')">{{ t('author.savedViewPanel.rename.saved.view') }}</ElButton>
-          <ElButton v-if="props.query" :disabled="busy || !name.trim()" @click="save('save')">
+          <FsusButton v-if="view" :disabled="busy || !name.trim()" @click="save('rename')">{{ t('author.savedViewPanel.rename.saved.view') }}</FsusButton>
+          <FsusButton v-if="props.query" :disabled="busy || !name.trim()" @click="save('save')">
             {{ view ? t('author.savedViewPanel.update.view.with.current.conditions') : t('author.savedViewPanel.save.current.filters') }}
-          </ElButton>
+          </FsusButton>
           <p v-else-if="!view">{{ t('author.savedViewPanel.run.a.property.filter.to.save.its.conditions') }}</p>
         </template>
       </template>
@@ -297,7 +297,7 @@ function reload() {
             <RouterLink :to="{ name: 'edit', params: { id: item.id } }">{{ item.title }}</RouterLink>
           </li>
         </ul>
-        <ElButton v-if="result.nextCursor" :disabled="busy" @click="openView(true)">{{ t('author.savedViewPanel.more.matching.articles') }}</ElButton>
+        <FsusButton v-if="result.nextCursor" :disabled="busy" @click="openView(true)">{{ t('author.savedViewPanel.more.matching.articles') }}</FsusButton>
       </section>
     </template>
   </details>

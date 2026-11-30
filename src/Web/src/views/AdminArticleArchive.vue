@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import type { HTMLAttributes, InputHTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import {
-  ElAlert, ElButton, ElCheckbox, ElDangerZone, ElDialog, ElEmptyState, ElFormSection,
-  ElInlineActions, ElInput, ElResourceList,
-  ElResourceListItem, ElSettingsSection,
-} from '@ozwasyd/element-plus'
+  FsusAlert, FsusButton, FsusCheckbox, FsusDangerZone, FsusDialog, FsusEmptyState, FsusFormSection,
+  FsusInlineActions, FsusInput, FsusResourceList,
+  FsusResourceListItem, FsusSettingsSection,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import {
   AdminArchiveTarget, executeAdminArticleArchive, readAdminArticleArchiveAvailability,
@@ -25,6 +26,7 @@ const emit = defineEmits<{
   'working-change': [working: boolean]
   'invalidate-review': []
 }>()
+const archiveReasonAttrs = { id: 'admin-archive-reason' } satisfies InputHTMLAttributes
 const lifetime = new AbortController()
 const signal = AbortSignal.any([lifetime.signal, props.sessionSignal])
 const available = ref(false)
@@ -192,81 +194,79 @@ onMounted(async () => {
 
 <template>
   <div v-if="available" class="admin-archive">
-    <ElAlert v-if="failure" :title="t(failure)" type="error" :closable="false" />
-    <ElAlert v-if="notice" :title="notice" type="success" :closable="false" />
+    <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" />
+    <FsusAlert v-if="notice" :title="notice" tone="success" :closable="false" />
     <div v-if="retry">
-      <ElButton native-type="button" :loading="saving" :disabled="props.blocked || reading" @click="submit">
+      <FsusButton native-type="button" :loading="saving" :disabled="props.blocked || reading" @click="submit">
         {{ t('admin.archive.check') }}
-      </ElButton>
+      </FsusButton>
     </div>
-    <component :is="selected ? ElFormSection : ElDangerZone" v-else-if="review" class="archive-review" density="compact">
+    <component :is="selected ? FsusFormSection : FsusDangerZone" :title="selected ? '' : t('admin.archive.archive')" v-else-if="review" class="archive-review" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <template v-if="selected">
         <div class="archive-selected-head">
           <h3>{{ t('admin.archive.republishTitle', { title: selected.title }) }}</h3>
           <p class="archive-coordinates">{{ t('admin.archive.coordinates', { article: selected.articleId, revision: String(selected.revision), release: String(selected.privateReleaseId) }) }}</p>
           <div>
-            <ElButton native-type="button" text :disabled="blocked || reading" v-bind="{ 'aria-haspopup': 'dialog' }"
-              @click="openArchivePreview(selected)">{{ t('admin.archive.preview') }}</ElButton>
+            <FsusButton native-type="button" variant="ghost" :disabled="blocked || reading" v-bind="({ 'aria-haspopup': 'dialog' }) as HTMLAttributes"
+              @click="openArchivePreview(selected)">{{ t('admin.archive.preview') }}</FsusButton>
           </div>
         </div>
       </template>
       <div class="archive-field">
         <label for="admin-archive-reason">{{ selected ? t('admin.archive.republishReason') : t('admin.archive.archiveReason') }}</label>
-        <ElInput id="admin-archive-reason" v-model="reason" type="textarea" :disabled="blocked" @input="confirmed = false" />
+        <FsusInput v-bind="archiveReasonAttrs" :model-value="reason" type="textarea" :rows="2" :disabled="blocked" @update:model-value="value => reason = String(value)" @input="confirmed = false" />
       </div>
-      <ElCheckbox :model-value="confirmed" :disabled="blocked" @update:model-value="confirmed = $event === true">
+      <FsusCheckbox :model-value="confirmed" :disabled="blocked" @update:model-value="confirmed = $event === true">
         {{ selected ? t('admin.archive.confirmRepublish') : t('admin.archive.confirmArchive') }}
-      </ElCheckbox>
-      <ElInlineActions class="archive-actions">
-        <ElButton native-type="button" :type="selected ? 'primary' : 'danger'" :plain="!selected"
+      </FsusCheckbox>
+      <FsusInlineActions class="archive-actions">
+        <FsusButton native-type="button" :variant="selected ? 'primary' : 'danger'"
           :disabled="!canSubmit" :loading="saving" @click="submit">
           {{ selected ? t('admin.archive.republish') : t('admin.archive.archive') }}
-        </ElButton>
-        <ElButton v-if="selected" native-type="button" text :disabled="blocked || reading" @click="select()">{{ t('admin.archive.cancel') }}</ElButton>
-      </ElInlineActions>
+        </FsusButton>
+        <FsusButton v-if="selected" native-type="button" variant="ghost" :disabled="blocked || reading" @click="select()">{{ t('admin.archive.cancel') }}</FsusButton>
+      </FsusInlineActions>
     </component>
 
-    <ElSettingsSection class="admin-archive-list-section" title-tag="h3" ariaLabelledby="archived-articles-heading" v-bind="{ 'aria-busy': reading }" density="compact">
-      <template #title>
-        <span id="archived-articles-heading">{{ t('admin.archive.heading') }}</span>
-      </template>
-      <template #actions>
-        <ElInlineActions>
-          <ElButton native-type="button" text :disabled="blocked || reading" @click="load()">
+    <FsusSettingsSection class="admin-archive-list-section" v-bind="({ 'aria-busy': reading, 'data-fsus-density': 'compact', 'aria-labelledby': 'archived-articles-heading' }) as HTMLAttributes">
+      <header class="archive-list-heading">
+        <h3 id="archived-articles-heading">{{ t('admin.archive.heading') }}</h3>
+        <FsusInlineActions>
+          <FsusButton native-type="button" variant="ghost" :disabled="blocked || reading" @click="load()">
             {{ before === undefined ? t('admin.archive.refresh') : t('admin.archive.first') }}
-          </ElButton>
-          <ElButton v-if="page?.nextId" native-type="button" text :disabled="blocked || reading"
-            @click="load(page?.nextId ?? undefined)">{{ t('admin.archive.next') }}</ElButton>
-        </ElInlineActions>
-      </template>
-      <ElAlert v-if="listFailure" :title="t(listFailure)" type="error" :closable="false" />
-      <ElEmptyState v-else-if="page?.items.length === 0" size="inline" :title="t('admin.archive.empty')" role="status" />
-      <ElResourceList v-else-if="page" class="archive-list" density="compact">
-        <ElResourceListItem v-for="row in page.items" :key="row.articleId" :title="row.title">
-          <template #meta>
+          </FsusButton>
+          <FsusButton v-if="page?.nextId" native-type="button" variant="ghost" :disabled="blocked || reading"
+            @click="load(page?.nextId ?? undefined)">{{ t('admin.archive.next') }}</FsusButton>
+        </FsusInlineActions>
+      </header>
+      <FsusAlert v-if="listFailure" :title="t(listFailure)" tone="danger" :closable="false" />
+      <FsusEmptyState v-else-if="page?.items.length === 0" variant="inline" :title="t('admin.archive.empty')" role="status" />
+      <FsusResourceList v-else-if="page" class="archive-list" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+        <FsusResourceListItem v-for="row in page.items" :key="row.articleId" :title="row.title">
+
             <span>
               {{ t('admin.archive.row', { article: row.articleId, revision: String(row.revision) }) }}
               · <time :datetime="new Date(Number(row.archivedUnixMs)).toISOString()">
                 {{ archivedTime.format(Number(row.archivedUnixMs)) }}
               </time>
             </span>
-          </template>
-          <template #actions>
-            <ElButton native-type="button" text :disabled="blocked || reading" @click="select(row)">{{ t('admin.archive.review') }}</ElButton>
-          </template>
-        </ElResourceListItem>
-      </ElResourceList>
-    </ElSettingsSection>
 
-    <ElDialog :model-value="previewOpen" :title="t('admin.archive.sourceTitle')" append-to-body destroy-on-close
-      width="min(52rem, calc(100vw - 2rem))" top="5vh" @close="closeArchivePreview">
-      <ElAlert v-if="previewError" :title="t(previewError)" type="error" :closable="false" />
+          <template #actions>
+            <FsusButton native-type="button" variant="ghost" :disabled="blocked || reading" @click="select(row)">{{ t('admin.archive.review') }}</FsusButton>
+          </template>
+        </FsusResourceListItem>
+      </FsusResourceList>
+    </FsusSettingsSection>
+
+    <FsusDialog :open="previewOpen" :title="t('admin.archive.sourceTitle')" destroy-on-close
+      width="min(52rem, calc(100vw - 2rem))" @close="closeArchivePreview">
+      <FsusAlert v-if="previewError" :title="t(previewError)" tone="danger" :closable="false" />
       <template v-else-if="previewResult">
         <h3 class="archive-preview-title">{{ previewResult.title }}</h3>
         <pre class="archive-source" tabindex="0" :aria-label="t('admin.archive.sourceLabel')">{{ previewResult.markdown }}</pre>
       </template>
       <p v-else-if="previewOpen" role="status">{{ t('admin.archive.loading') }}</p>
-    </ElDialog>
+    </FsusDialog>
   </div>
 </template>
 
@@ -274,10 +274,12 @@ onMounted(async () => {
 @use '../review-panel' as layout;
 @use '../shared-fields' as fields;
 .admin-archive { display: grid; gap: 16px; }
+.archive-list-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
+.archive-list-heading h3 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
 .archive-selected-head, .archive-field { display: grid; gap: 6px; }
 .archive-selected-head h3 { @include layout.review-item-heading; }
-.archive-coordinates { margin: 0; font-size: var(--el-font-size-small); color: var(--el-text-color-secondary); overflow-wrap: anywhere; }
+.archive-coordinates { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); overflow-wrap: anywhere; }
 .archive-field label { @include fields.admin-label; }
 .archive-preview-title { margin: 0 0 10px; overflow-wrap: anywhere; }
-.archive-source { max-block-size: 55vh; margin: 0; padding: 12px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-surface-raised, var(--el-fill-color-light)); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.archive-source { max-block-size: 55vh; margin: 0; padding: 12px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

@@ -4,20 +4,22 @@ internal sealed class ServerProcess : IAsyncDisposable
 {
     internal const string DefaultAdminHost = "localhost";
     internal const string DefaultAdminOrigin = "http://localhost";
-    internal const string DefaultAdminCookie = "fsus-v2-admin-session";
+    internal const string DefaultAdminCookie = ServerHttp.HttpSessionCookie;
 
     private readonly Process _process;
     private readonly string _temporaryDist;
     private readonly BoundedLog _log;
     internal HttpClient Client { get; }
+    internal string CanonicalHost { get; }
     internal int ProcessId => _process.Id;
     internal string Logs => _log.ToString();
     internal Task WaitForExitAsync(CancellationToken ct) => _process.WaitForExitAsync(ct);
 
-    private ServerProcess(Process process, string temporaryDist, Uri address, BoundedLog log)
+    private ServerProcess(Process process, string temporaryDist, Uri address, string canonicalHost, BoundedLog log)
     {
         _process = process;
         _temporaryDist = temporaryDist;
+        CanonicalHost = canonicalHost;
         _log = log;
         Client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) { BaseAddress = address };
     }
@@ -51,12 +53,15 @@ internal sealed class ServerProcess : IAsyncDisposable
             start.Environment["Logging__LogLevel__Default"] = "Warning";
             start.Environment["Logging__LogLevel__Microsoft.Hosting.Lifetime"] = "Information";
             var explicitOriginBoundary = settings is not null && (
-                settings.ContainsKey("FSUSBLOG_ADMIN_ORIGIN") ||
                 settings.ContainsKey("FSUSBLOG_PUBLIC_ORIGIN") ||
                 settings.ContainsKey("FSUSBLOG_PASSKEY_ORIGIN") ||
+                settings.ContainsKey("FSUSBLOG_ADMIN_ENABLED") ||
                 settings.ContainsKey("FSUSBLOG_TRUST_LOOPBACK_PROXY"));
             if (!explicitOriginBoundary)
-                start.Environment["FSUSBLOG_ADMIN_ORIGIN"] = DefaultAdminOrigin;
+            {
+                start.Environment["FSUSBLOG_PASSKEY_ORIGIN"] = DefaultAdminOrigin;
+                start.Environment["FSUSBLOG_PASSKEY_RP_ID"] = DefaultAdminHost;
+            }
             if (settings is not null)
                 foreach (var setting in settings) start.Environment[setting.Key] = setting.Value;
 
@@ -83,7 +88,15 @@ internal sealed class ServerProcess : IAsyncDisposable
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             var uri = await listening.Task.WaitAsync(cancellationToken);
-            var server = new ServerProcess(process, dist, uri, log);
+            var configuredOrigin = start.Environment.TryGetValue("FSUSBLOG_PASSKEY_ORIGIN", out var pkOrigin) && !string.IsNullOrWhiteSpace(pkOrigin)
+                ? pkOrigin
+                : start.Environment.TryGetValue("FSUSBLOG_PUBLIC_ORIGIN", out var pubOrigin) && !string.IsNullOrWhiteSpace(pubOrigin)
+                    ? pubOrigin
+                    : DefaultAdminOrigin;
+            var canonicalHost = Uri.TryCreate(configuredOrigin, UriKind.Absolute, out var parsedOrigin)
+                ? parsedOrigin.Authority
+                : DefaultAdminHost;
+            var server = new ServerProcess(process, dist, uri, canonicalHost, log);
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, "/health/ready");

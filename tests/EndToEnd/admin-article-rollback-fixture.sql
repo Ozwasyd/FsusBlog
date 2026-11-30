@@ -2,7 +2,7 @@
 BEGIN;
 INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted)
 SELECT id,2,'Rollback fixture current title','The current public Markdown',2,2,false
-FROM public.admin_principal WHERE handle='tls-archive-article-owner';
+FROM public.blog_user WHERE name='tls-archive-article-owner' AND role='admin';
 INSERT INTO public.article_revision(article_id,revision,title,body,happened_at) VALUES
     (1,1,'Rollback fixture source title',E'Historical Markdown ready for restoration\n\n![Never fetched in source preview](https://archive-preview.invalid/from-source.png)\n',now()-interval '2 days'),
     (1,2,'Rollback fixture current title','The current public Markdown',now()-interval '1 day');
@@ -34,13 +34,13 @@ VALUES
     (1,1,true,'all-rights-reserved','Historical fixture rights',2024,'Retained rights policy','','append-attribution',60,false,true,true),
     (1,2,true,'all-rights-reserved','Current fixture rights',2026,'Current rights policy','','append-attribution',120,true,true,true);
 INSERT INTO public.article_publication_rights (article_id,publication_id,revision) VALUES (1,1,1),(1,2,2);
-INSERT INTO public.admin_principal (id,handle,user_handle,enabled,generation)
-VALUES ('a8e91b13-7706-4c71-8ead-61b201df1f7b','tls-other-inventory-author',decode(repeat('11',32),'hex'),true,1);
+INSERT INTO public.blog_user (id,name,role,enabled,generation)
+VALUES ('a8e91b13-7706-4c71-8ead-61b201df1f7b','tls-other-inventory-author','admin',true,1);
 WITH added AS (
     INSERT INTO public.article (owner_id,revision,title,body,deleted)
     SELECT CASE WHEN n=1 THEN u.id ELSE 'a8e91b13-7706-4c71-8ead-61b201df1f7b'::uuid END,
            1,'Inventory draft '||n,'Inventory summary '||n,n=22
-    FROM generate_series(1,22) n CROSS JOIN public.admin_principal u WHERE u.handle='tls-archive-article-owner'
+    FROM generate_series(1,22) n CROSS JOIN public.blog_user u WHERE u.name='tls-archive-article-owner' AND u.role='admin'
     ORDER BY n RETURNING *
 )
 INSERT INTO public.article_revision (article_id,revision,title,body,happened_at)

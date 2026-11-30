@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import type { InputHTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue'
-import { ElAlert, ElButton, ElInlineActions, ElInput } from '@ozwasyd/element-plus'
+import { FsusInput, FsusAlert, FsusButton, FsusInlineActions } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { changeTaxonomyMetadata, currentTaxonomyMetadata, normalizeTaxonomyMetadata, type AdminMetadataKind,
   type AdminTaxonomyMetadata, type AdminTaxonomyMetadataEdit } from '../../../Contracts/admin-tag-metadata'
@@ -80,31 +81,32 @@ function save() {
 
 onMounted(() => { if (!creating.value) void load() })
 onScopeDispose(() => lifetime.abort())
+const metadataInputAttrs = (field: 'name' | 'description') => ({ id: `admin-${props.kind}-${field}` } satisfies InputHTMLAttributes)
 </script>
 
 <template>
   <div class="tag-metadata-editor" :aria-label="heading" :aria-busy="busy">
-    <ElAlert v-if="error" :title="typeof error === 'string' ? error : t(error.key, { kind: t(error.kind === 'tag' ? 'admin.taxonomy.kindTag' : 'admin.taxonomy.kindCategory') })" type="error" :closable="false" />
+    <FsusAlert v-if="error" :title="typeof error === 'string' ? error : t(error.key, { kind: t(error.kind === 'tag' ? 'admin.taxonomy.kindTag' : 'admin.taxonomy.kindCategory') })" tone="danger" :closable="false" />
     <form v-if="creating || current" class="tag-metadata-form" @submit.prevent="save">
       <div class="tag-metadata-field">
         <label :for="`admin-${kind}-name`">{{ t('admin.tagMetadata.m16', { label }) }}</label>
-        <ElInput :id="`admin-${kind}-name`" v-model="name" :disabled="busy || !!outstanding || stale" />
+        <FsusInput v-bind="metadataInputAttrs('name')" :model-value="name" @update:model-value="value => name = String(value)" :disabled="busy || !!outstanding || stale" />
       </div>
       <div class="tag-metadata-field">
         <label :for="`admin-${kind}-description`">{{ t('admin.tagMetadata.m17', { label }) }}</label>
-        <ElInput :id="`admin-${kind}-description`" v-model="description" type="textarea" :disabled="busy || !!outstanding || stale" />
+        <FsusInput type="textarea" v-bind="metadataInputAttrs('description')" :model-value="description" @update:model-value="value => description = String(value)" :disabled="busy || !!outstanding || stale" />
       </div>
-      <ElAlert v-if="!normalized" :title="warning" type="warning" :closable="false" />
-      <ElInlineActions>
-        <ElButton :disabled="busy" @click="emit('close')">{{ t('nav.cancel') }}</ElButton>
-        <ElButton v-if="!creating && (stale || !current)" :disabled="busy" @click="load">{{ t('admin.tagMetadata.m18', { kind: kindLabel }) }}</ElButton>
-        <ElButton v-if="!stale" native-type="submit" type="primary" :disabled="!normalized || busy" :loading="busy">{{ submitLabel }}</ElButton>
-      </ElInlineActions>
+      <FsusAlert v-if="!normalized" :title="warning" tone="warning" :closable="false" />
+      <FsusInlineActions>
+        <FsusButton :disabled="busy" @click="emit('close')">{{ t('nav.cancel') }}</FsusButton>
+        <FsusButton v-if="!creating && (stale || !current)" :disabled="busy" @click="load">{{ t('admin.tagMetadata.m18', { kind: kindLabel }) }}</FsusButton>
+        <FsusButton v-if="!stale" native-type="submit" variant="primary" :disabled="!normalized || busy" :loading="busy">{{ submitLabel }}</FsusButton>
+      </FsusInlineActions>
     </form>
-    <ElInlineActions v-else>
-      <ElButton :disabled="busy" @click="emit('close')">{{ t('nav.cancel') }}</ElButton>
-      <ElButton v-if="!creating && (stale || !current)" :disabled="busy" @click="load">{{ t('admin.tagMetadata.m18', { kind: kindLabel }) }}</ElButton>
-    </ElInlineActions>
+    <FsusInlineActions v-else>
+      <FsusButton :disabled="busy" @click="emit('close')">{{ t('nav.cancel') }}</FsusButton>
+      <FsusButton v-if="!creating && (stale || !current)" :disabled="busy" @click="load">{{ t('admin.tagMetadata.m18', { kind: kindLabel }) }}</FsusButton>
+    </FsusInlineActions>
   </div>
 </template>
 

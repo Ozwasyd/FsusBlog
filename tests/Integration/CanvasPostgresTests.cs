@@ -77,7 +77,7 @@ public sealed class CanvasPostgresTests
         Assert.Equal(current.Body + visualPlan.InsertedMarkdown, (await test.Read(owner.Token, host.Id)).Body);
         Assert.Equal(false, await test.Scalar("select explicit_reference from public.canvas_edge where canvas_id=$1 and id=$2", document, visualEdge));
 
-        await test.Mutate("update public.admin_principal set generation=generation+1 where id=$1", owner.User.Id);
+        await test.Mutate("update public.blog_user set generation=generation+1 where id=$1", owner.User.Id);
         await Post(WireRoutes.CanvasConfirm, Wire.EncodeCanvasConfirm(new(plan.PlanId)), Unauthorized, owner.Token);
 
         Task<byte[]> Post(string path, byte[] bytes, HttpStatusCode status, string? token) =>
@@ -282,7 +282,7 @@ public sealed class CanvasPostgresTests
         Assert.Equal(Stale(currentPin), await Resolve(currentPin, requireCurrent: true));
         await test.Mutate("update public.article set deleted=true where id=$1", current.Id);
         Assert.Equal((CanvasReferenceState.Unavailable, CanvasReferenceState.Unavailable), ((await Resolve(heading)).State, (await Resolve(pin)).State));
-        await test.Mutate("update public.admin_principal set generation=generation+1 where id=$1", owner.User.Id);
+        await test.Mutate("update public.blog_user set generation=generation+1 where id=$1", owner.User.Id);
         await Request(HttpMethod.Get, Route(heading, 1), owner.Token, Unauthorized);
         await Request(HttpMethod.Get, Route(heading, 1, "&current=1"), owner.Token, Unauthorized, sessions: [ownerSession]);
 
@@ -426,7 +426,7 @@ public sealed class CanvasPostgresTests
             Assert.Equal(count, await test.CanvasCount(table, id));
         Assert.EndsWith("[Public target](/article/" + target.Id + ")", (await test.Read(owner.Token, source.Id)).Body);
 
-        await test.Mutate("update public.admin_principal set generation=generation+1 where id=$1", owner.User.Id);
+        await test.Mutate("update public.blog_user set generation=generation+1 where id=$1", owner.User.Id);
         await Write(delete, owner.Token, Unauthorized);
 
         Task<byte[]> Write(CanvasGraphCommand command, string token, HttpStatusCode status = OK) =>
@@ -518,7 +518,7 @@ public sealed class CanvasPostgresTests
 
         await test.Mutate("alter table public.canvas_link_plan drop constraint test_receipt_failure");
         Assert.Equal(2L, (await test.Confirm(author.Token, current.PlanId)).ArticleRevision);
-        await test.Mutate("update public.admin_principal set generation=generation+1 where id=$1", author.User.Id);
+        await test.Mutate("update public.blog_user set generation=generation+1 where id=$1", author.User.Id);
         await Denied(Rejection.Unauthorized, test.Confirm(author.Token, current.PlanId));
 
         Task SetExplicit(bool value) => test.Mutate("update public.canvas_edge set explicit_reference=$2 where canvas_id=$1", canvas.CanvasId, value);

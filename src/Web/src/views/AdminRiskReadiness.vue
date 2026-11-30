@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import type { InputHTMLAttributes } from 'vue'
+import type { HTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { onMounted, ref, shallowRef } from 'vue'
 import {
-  ElAlert, ElButton, ElCopyableDetail, ElFormSection, ElInlineActions, ElInput,
-  ElKeyValueGrid, ElKeyValueItem, ElSettingsSection,
-} from '@ozwasyd/element-plus'
+  FsusInput, FsusAlert, FsusButton, FsusCopyableDetail, FsusFormSection, FsusInlineActions,
+  FsusKeyValueGrid, FsusKeyValueItem, FsusSettingsSection,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import type { AdminSession } from '../../../Contracts/admin-identity'
 import { readAdminRiskReadiness } from '../../../Contracts/admin-risk-readiness'
@@ -81,41 +83,55 @@ async function change(rollback: boolean) {
 }
 
 onMounted(() => { void check(false) })
+const nativeInputAttrs = {
+  seconds: { id: 'root-comment-proof-seconds', inputmode: 'numeric' },
+} satisfies Record<string, InputHTMLAttributes>
+
 </script>
 
 <template>
-  <ElSettingsSection ariaLabelledby="admin-risk-controls-heading" :description="t('admin.riskSummary')" v-bind="{ 'aria-busy': busy }" density="compact">
-    <template #title><span id="admin-risk-controls-heading">{{ t('admin.riskControls') }}</span></template>
-    <template #actions><ElButton text :loading="checkLoading" @click="check(true)">{{ t('admin.checkRisk') }}</ElButton></template>
-    <ElAlert v-if="error" :title="t(error)" :closable="false" type="error" show-icon />
+  <FsusSettingsSection v-bind="({ 'aria-busy': busy, 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-risk-controls-heading' }) as HTMLAttributes">
+    <header class="risk-heading">
+      <div>
+        <h2 id="admin-risk-controls-heading">{{ t('admin.riskControls') }}</h2>
+        <p>{{ t('admin.riskSummary') }}</p>
+      </div>
+      <FsusButton variant="ghost" :loading="checkLoading" @click="check(true)">{{ t('admin.checkRisk') }}</FsusButton>
+    </header>
+    <FsusAlert v-if="error" :title="t(error)" :closable="false" tone="danger" show-icon />
     <div aria-live="polite">
-      <ElKeyValueGrid v-if="observation" density="compact">
-        <ElKeyValueItem :label="t('admin.publicCommentReads')" :value="t('admin.fixedConcurrency')" />
-        <ElKeyValueItem :label="t('admin.signedInRoots')" :value="observation.rootWriteMode === 1 ? t('admin.classicPowInstalled') : t('admin.routeNotInstalled')" />
-        <ElKeyValueItem :label="t('admin.signedInReplies')" :value="observation.replyWriteMode === 2 ? t('admin.replyTablePresent') : observation.replyWriteMode === 1 ? t('admin.replyTableAbsent') : t('admin.routeNotInstalled')" />
-        <ElKeyValueItem :label="t('admin.forwardedAddress')" :value="observation.forwardingMode === 1 ? t('admin.trustedLoopback') : t('admin.peerAddress')" />
-        <ElKeyValueItem :label="t('admin.dynamicRisk')" :value="t('admin.notInstalled')" />
-        <ElKeyValueItem :label="t('admin.strongAnonymous')" :value="t('admin.notInstalled')" />
-      </ElKeyValueGrid>
+      <FsusKeyValueGrid v-if="observation" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+        <FsusKeyValueItem :label="t('admin.publicCommentReads')" :value="t('admin.fixedConcurrency')" />
+        <FsusKeyValueItem :label="t('admin.signedInRoots')" :value="observation.rootWriteMode === 1 ? t('admin.classicPowInstalled') : t('admin.routeNotInstalled')" />
+        <FsusKeyValueItem :label="t('admin.signedInReplies')" :value="observation.replyWriteMode === 2 ? t('admin.replyTablePresent') : observation.replyWriteMode === 1 ? t('admin.replyTableAbsent') : t('admin.routeNotInstalled')" />
+        <FsusKeyValueItem :label="t('admin.forwardedAddress')" :value="observation.forwardingMode === 1 ? t('admin.trustedLoopback') : t('admin.peerAddress')" />
+        <FsusKeyValueItem :label="t('admin.dynamicRisk')" :value="t('admin.notInstalled')" />
+        <FsusKeyValueItem :label="t('admin.strongAnonymous')" :value="t('admin.notInstalled')" />
+      </FsusKeyValueGrid>
     </div>
-    <ElFormSection v-if="rootPolicy" title-tag="h3" ariaLabelledby="admin-root-comment-proof-heading" density="compact">
-      <template #title><span id="admin-root-comment-proof-heading">{{ t('admin.rootProofPolicy') }}</span></template>
-      <template #description><span aria-live="polite">{{ t('admin.proofGeneration', { generation: rootPolicy.generation.toString(), seconds: rootPolicy.proofSeconds }) }}</span></template>
-      <ElCopyableDetail class="policy-digest" :value="rootPolicy.digest" :label="t('admin.copy')" :copied-label="t('admin.copied')" :error-label="t('admin.copyFailed')" />
+    <FsusFormSection v-if="rootPolicy" v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-root-comment-proof-heading' }) as HTMLAttributes">
+      <h3 id="admin-root-comment-proof-heading">{{ t('admin.rootProofPolicy') }}</h3>
+      <p aria-live="polite">{{ t('admin.proofGeneration', { generation: rootPolicy.generation.toString(), seconds: rootPolicy.proofSeconds }) }}</p>
+      <FsusCopyableDetail :key="rootPolicy.digest" class="policy-digest" :value="rootPolicy.digest"
+        :copy-label="t('admin.copy')" :copied-label="t('admin.copied')" :copy-error-label="t('admin.copyFailed')" />
       <div class="risk-policy-field">
         <label for="root-comment-proof-seconds">{{ t('admin.proofLifetime') }}</label>
-        <ElInput id="root-comment-proof-seconds" v-model="seconds" v-bind="{ inputmode: 'numeric' }" :disabled="busy" />
+        <FsusInput v-bind="nativeInputAttrs.seconds" :model-value="seconds" @update:model-value="value => seconds = String(value)" :disabled="busy" />
       </div>
-      <ElInlineActions>
-        <ElButton type="primary" :disabled="busy || !validRootCommentPowSeconds(Number(seconds)) || Number(seconds) === rootPolicy.proofSeconds" @click="change(false)">{{ t('admin.applyProofLifetime') }}</ElButton>
-        <ElButton v-if="rootPolicy.previousSeconds > 0" :disabled="busy" @click="change(true)">{{ t('admin.restoreProofLifetime') }}</ElButton>
-      </ElInlineActions>
-    </ElFormSection>
-  </ElSettingsSection>
+      <FsusInlineActions>
+        <FsusButton variant="primary" :disabled="busy || !validRootCommentPowSeconds(Number(seconds)) || Number(seconds) === rootPolicy.proofSeconds" @click="change(false)">{{ t('admin.applyProofLifetime') }}</FsusButton>
+        <FsusButton v-if="rootPolicy.previousSeconds > 0" :disabled="busy" @click="change(true)">{{ t('admin.restoreProofLifetime') }}</FsusButton>
+      </FsusInlineActions>
+    </FsusFormSection>
+  </FsusSettingsSection>
 </template>
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
+.risk-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.risk-heading > div { flex: 1 1 16rem; min-width: 0; }
+.risk-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.risk-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .risk-policy-field { display: grid; gap: 6px; max-width: 280px; }
 .risk-policy-field label { @include fields.admin-label; }
 .policy-digest { overflow-wrap: anywhere; }

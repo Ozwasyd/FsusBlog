@@ -28,10 +28,10 @@ internal sealed class AdminModerationStore(AdminSessionGate gate, AdminStepUpSer
             where claim.state<>$8 or claim.expires_at<=clock_timestamp()
                 or claim.claimed_comment_version<>excluded.claimed_comment_version
                 or not exists (
-                    select from public.admin_principal p join public.admin_session s on s.principal_id=p.id
-                    where p.id=claim.principal_id and p.enabled and p.generation=claim.admin_generation
-                        and s.digest=claim.session_digest and s.generation=p.generation and s.expires_at>clock_timestamp()
-                        and exists (select from public.admin_passkey_credential where principal_id=p.id)
+                    select from public.blog_user p join public.user_session s on s.user_id=p.id
+                    where p.id=claim.principal_id and p.enabled and p.role='admin' and p.generation=claim.admin_generation
+                        and s.digest=claim.session_digest and s.generation=p.generation and s.passkey_credential_id is not null and s.expires_at>clock_timestamp()
+                        and exists (select from public.passkey_credential where user_id=p.id)
                 )
             returning claim_generation,claim_version,expires_at
             """, r => new AdminModerationClaim(target.ArticleId, target.CommentId, version, token,

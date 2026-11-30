@@ -4,7 +4,8 @@ namespace FsusBlog.V2.Server;
 
 internal sealed record RequestGuardOptions(
     Func<bool> LeaseIsCurrent,
-    PasskeyConfiguration? AdminIdentity,
+    bool AdminEnabled,
+    PasskeyConfiguration? SiteOrigin,
     bool TrustLoopbackProxy,
     bool PublicMediaEnabled,
     bool HasPublicationProofs,
@@ -41,7 +42,8 @@ internal static class ServerPipeline
         var hasPublicationProofs = app.Services.GetService<PublicationProofs>() is not null;
         var guardOptions = new RequestGuardOptions(
             LeaseIsCurrent: () => lease.IsCurrent,
-            AdminIdentity: capabilities.AdminIdentity,
+            AdminEnabled: capabilities.AdminEnabled,
+            SiteOrigin: capabilities.SitePasskey,
             TrustLoopbackProxy: capabilities.TrustLoopbackProxy,
             PublicMediaEnabled: bootstrap.PublicMediaEnabled,
             HasPublicationProofs: hasPublicationProofs,
@@ -89,7 +91,7 @@ internal static class ServerPipeline
                 ServerHttp.NoStore(ctx);
                 throw new PublicUnavailableException();
             }
-            if (!AdminIdentityEndpoints.IsAllowed(ctx, options.AdminIdentity))
+            if (!AdminIdentityEndpoints.IsAllowed(ctx, options.AdminEnabled, options.SiteOrigin))
             {
                 ServerHttp.NoStore(ctx);
                 throw new BusinessException(Rejection.NotFound, "This route is unavailable on the current origin.");
@@ -135,6 +137,25 @@ internal static class ServerPipeline
 
     private static void UseStaticAssets(WebApplication app, string webDist)
     {
+        var rootFavicon = ResolveRootFavicon(webDist);
+        if (rootFavicon is not null)
+        {
+            var faviconBytes = File.ReadAllBytes(rootFavicon);
+            app.Use(async (ctx, next) =>
+            {
+                if (ctx.Request.Path.Equals("/favicon.ico", StringComparison.OrdinalIgnoreCase) &&
+                    (HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method)))
+                {
+                    ctx.Response.ContentType = "image/x-icon";
+                    ctx.Response.Headers.CacheControl = "public, max-age=86400";
+                    ctx.Response.ContentLength = faviconBytes.Length;
+                    if (HttpMethods.IsGet(ctx.Request.Method))
+                        await ctx.Response.Body.WriteAsync(faviconBytes, ctx.RequestAborted);
+                    return;
+                }
+                await next();
+            });
+        }
         foreach (var asset in new[] { "assets", "dist" })
         {
             var assetDir = Path.Combine(webDist, asset);
@@ -145,6 +166,19 @@ internal static class ServerPipeline
                     RequestPath = "/" + asset
                 });
         }
+    }
+
+    private static string? ResolveRootFavicon(string webDist)
+    {
+        string[] candidates =
+        [
+            Path.Combine(webDist, "favicon.ico"),
+            Path.Combine(webDist, "assets", "favicon", "favicon.ico"),
+            Path.Combine(webDist, "public", "favicon.ico"),
+        ];
+        foreach (var candidate in candidates)
+            if (File.Exists(candidate)) return candidate;
+        return null;
     }
 
     private static void UseSocketUpgrades(WebApplication app, bool adminInboxLive)

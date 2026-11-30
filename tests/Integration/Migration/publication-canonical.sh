@@ -14,8 +14,8 @@ export FSUSBLOG_DB="$settings;Database=$database"
 
 # Seed a retained publication before native canonical binding, then exercise CLI canonical verification.
 "${sql[@]}" <<'SQL'
-INSERT INTO public.admin_principal(id,handle,user_handle,enabled,generation)
-    VALUES ('65235b8e-5d95-411a-8a9c-d1036d319b71','fixture-author',decode(repeat('01',32),'hex'),true,1);
+INSERT INTO public.blog_user(id,name,role,enabled,generation)
+    VALUES ('65235b8e-5d95-411a-8a9c-d1036d319b71','fixture-author','admin',true,1);
 BEGIN;
 INSERT INTO public.article(id,owner_id,revision,title,body,published_revision,publication_count,deleted)
     OVERRIDING SYSTEM VALUE VALUES (42,'65235b8e-5d95-411a-8a9c-d1036d319b71',9007199254740993,'Réseau 🐈',

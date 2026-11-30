@@ -107,6 +107,9 @@ export const FrameType = {
   AdminArticleTrashPublicationPreview: 33064,
   AdminArticleTrashPublicationIntent: 33065,
   AdminArticleTrashPublicationReceipt: 33066,
+  AdminArticleTrashPurgePreview: 33082,
+  AdminArticleTrashPurgeIntent: 33083,
+  AdminArticleTrashPurgeReceipt: 33084,
   RevisionMetadataComparison: 33068,
   AdminSitePageRevision: 32915,
   AdminSitePagePublish: 32916,
@@ -435,6 +438,7 @@ export const WireLimits = {
   MaxAdminArticleDraftRollbackFrameBytes: 2068,
   MaxAdminArticleArchiveFrameBytes: 2068,
   AdminArticleTrashRestoreIntentFrameBytes: 44,
+  AdminArticleTrashPurgeIntentFrameBytes: 45,
   AdminArticleArchivePageSize: 20,
   ArticleRightsTokenBytes: 48,
   ArticleRightsHolderBytes: 1024,
@@ -766,10 +770,6 @@ export const WireRoutes = {
   SitePasskeyEnrollComplete: "/api/v2/identity/passkeys/enroll/complete.aeds",
   SiteSessionRevoke: "/api/v2/identity/sessions/{id}/revoke.aeds",
   SiteSessionsRevokeOthers: "/api/v2/identity/sessions/revoke-others.aeds",
-  AdminBootstrapBegin: "/api/v2/admin/identity/bootstrap/begin.aeds",
-  AdminBootstrapComplete: "/api/v2/admin/identity/bootstrap/complete.aeds",
-  AdminPasskeyBegin: "/api/v2/admin/identity/passkey/begin.aeds",
-  AdminPasskeyComplete: "/api/v2/admin/identity/passkey/complete.aeds",
   AdminSession: "/api/v2/admin/identity/session.aeds",
   AdminHandleStepUpBegin: "/api/v2/admin/identity/handle/step-up/begin.aeds",
   AdminHandleStepUpComplete: "/api/v2/admin/identity/handle/step-up/complete.aeds",
@@ -780,7 +780,6 @@ export const WireRoutes = {
   AdminReaderStatusStepUpBegin: "/api/v2/admin/identity/readers/status/step-up/begin.aeds",
   AdminReaderStatusStepUpComplete: "/api/v2/admin/identity/readers/status/step-up/complete.aeds",
   AdminReaderStatusExecute: "/api/v2/admin/identity/readers/status/execute.aeds",
-  AdminSignOut: "/api/v2/admin/identity/sign-out.aeds",
   AdminStepUpBegin: "/api/v2/admin/identity/step-up/passkey/begin.aeds",
   AdminStepUpComplete: "/api/v2/admin/identity/step-up/passkey/complete.aeds",
   AdminCommentAppeals: "/api/v2/admin/identity/comments/appeals.aeds",
@@ -814,6 +813,11 @@ export const WireRoutes = {
   AdminArticleTrashPublicationBegin: "/api/v2/admin/identity/articles/trash/publication/step-up/begin.aeds",
   AdminArticleTrashPublicationComplete: "/api/v2/admin/identity/articles/trash/publication/step-up/complete.aeds",
   AdminArticleTrashPublicationExecute: "/api/v2/admin/identity/articles/trash/publication/execute.aeds",
+  AdminArticleTrashPurgeAvailability: "/api/v2/admin/identity/articles/trash/purge/available.aeds",
+  AdminArticleTrashPurgePreview: "/api/v2/admin/identity/articles/trash/purge/preview.aeds",
+  AdminArticleTrashPurgeBegin: "/api/v2/admin/identity/articles/trash/purge/step-up/begin.aeds",
+  AdminArticleTrashPurgeComplete: "/api/v2/admin/identity/articles/trash/purge/step-up/complete.aeds",
+  AdminArticleTrashPurgeExecute: "/api/v2/admin/identity/articles/trash/purge/execute.aeds",
   AdminArticleArchiveAvailability: "/api/v2/admin/identity/articles/archive/available.aeds",
   AdminArticleArchivePage: "/api/v2/admin/identity/articles/archive/page.aeds",
   AdminArticleArchivePreview: "/api/v2/admin/identity/articles/archive/preview.aeds",
@@ -962,6 +966,7 @@ export const WireHeaders = {
   CommentReplyEnabled: "X-Fsus-Comment-Reply-Enabled",
   CommentAuthorEditEnabled: "X-Fsus-Comment-Author-Edit",
   PublicCommentWriteEnabled: "X-Fsus-Comment-Write-Enabled",
+  PublicCommentPowExempt: "X-Fsus-Comment-Pow-Exempt",
   AdminModerationBatchEnabled: "X-Fsus-Admin-Moderation-Batch-Enabled",
   SubscriptionProof: "X-Fsus-Subscription-Proof",
   ClientMutationId: "X-Fsus-Client-Mutation-Id",
@@ -994,7 +999,6 @@ export const WireHeaders = {
   HtmlExportAttachment: "X-Fsus-Export-Attachment",
   SiteRefresh: "X-Fsus-Site-Refresh",
   SiteSessionContinuity: "X-Fsus-Site-Session-Continuity",
-  AdminBootstrapToken: "X-Fsus-Admin-Bootstrap-Token",
   AdminSitePageEditor: "X-Fsus-Admin-Site-Page-Editor",
   AdminSiteConfigEnabled: "X-Fsus-Admin-Site-Config",
   AdminPermissionSession: "X-Fsus-Admin-Permission-Session",
@@ -1011,6 +1015,13 @@ export const AdminSignInState = {
 } as const;
 
 export type AdminSignInState = typeof AdminSignInState[keyof typeof AdminSignInState];
+
+export const ArticleTrashPurgeDisposition = {
+  HardDelete: 1,
+  SealLedgerRetained: 2,
+} as const;
+
+export type ArticleTrashPurgeDisposition = typeof ArticleTrashPurgeDisposition[keyof typeof ArticleTrashPurgeDisposition];
 
 export const PublicSearchTotalRelation = {
   Exact: 0,
@@ -1435,6 +1446,33 @@ const adminArticleTrashPublicationReceiptFields = {
 };
 export type AdminArticleTrashPublicationReceipt = PodValue<typeof adminArticleTrashPublicationReceiptFields>;
 export const [encodeAdminArticleTrashPublicationReceipt, decodeAdminArticleTrashPublicationReceipt] = /* @__PURE__ */ definePodRecord(adminArticleTrashPublicationReceiptFields);
+
+const adminArticleTrashPurgePreviewFields = {
+  articleId: podField.i32,
+  expectedRevision: podField.i64,
+  disposition: /* @__PURE__ */ podField.enumU8(ArticleTrashPurgeDisposition),
+  blockingCanvasCount: podField.i32,
+  title: podField.text(WireLimits.TitleBytes),
+};
+export type AdminArticleTrashPurgePreview = PodValue<typeof adminArticleTrashPurgePreviewFields>;
+export const [encodeAdminArticleTrashPurgePreview, decodeAdminArticleTrashPurgePreview] = /* @__PURE__ */ definePodRecord(adminArticleTrashPurgePreviewFields);
+
+const adminArticleTrashPurgeIntentFields = {
+  articleId: podField.i32,
+  expectedRevision: podField.i64,
+  disposition: /* @__PURE__ */ podField.enumU8(ArticleTrashPurgeDisposition),
+  idempotencyKey: podField.uuid,
+};
+export type AdminArticleTrashPurgeIntent = PodValue<typeof adminArticleTrashPurgeIntentFields>;
+export const [encodeAdminArticleTrashPurgeIntent, decodeAdminArticleTrashPurgeIntent] = /* @__PURE__ */ definePodRecord(adminArticleTrashPurgeIntentFields);
+
+const adminArticleTrashPurgeReceiptFields = {
+  articleId: podField.i32,
+  expectedRevision: podField.i64,
+  disposition: /* @__PURE__ */ podField.enumU8(ArticleTrashPurgeDisposition),
+};
+export type AdminArticleTrashPurgeReceipt = PodValue<typeof adminArticleTrashPurgeReceiptFields>;
+export const [encodeAdminArticleTrashPurgeReceipt, decodeAdminArticleTrashPurgeReceipt] = /* @__PURE__ */ definePodRecord(adminArticleTrashPurgeReceiptFields);
 
 const adminSitePagesFields = {
   configuredMask: podField.i32,

@@ -5,4 +5,12 @@ export const adminWorkspacePages = [
   { section: 'identity', name: 'admin-identity', path: '/admin/identity', label: 'nav.security' },
 ] as const
 
+export const adminWorkspaceNavLinks = [
+  { path: '/admin/site', label: 'admin.workspace.site' },
+  { path: '/admin/articles', label: 'admin.articles.articles' },
+  { path: '/admin/assets', label: 'nav.assets' },
+  { path: '/admin/interaction', label: 'admin.workspace.interaction' },
+  { path: '/admin/identity', label: 'nav.security' },
+] as const
+
 export type AdminWorkspaceSection = typeof adminWorkspacePages[number]['section']

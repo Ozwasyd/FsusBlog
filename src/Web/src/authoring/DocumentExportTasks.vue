@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { ElAlert, ElButton, ElOption, ElSelect } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusSelect } from '@ozwasyd/fsusui'
 import { ApiError, ProtocolError } from '../../../Contracts/aeds'
 import {
   cancelDocumentExportTask, createDocumentExportTask, downloadDocumentExportTask, listDocumentExportTasks,
   readExportFormattingReceipt, hasExportWarnings, documentWarningLabels, type DocumentExportWarning,
   type DocumentExportFailure, type DocumentExportFormat, type DocumentExportStatus, type DocumentExportTask,
 } from '../../../Contracts/document-export-tasks'
-import { credentialEpoch, currentSession, identityEpoch, recheckCredential } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession, identityEpoch, recheckCredential } from '../session'
 import { downloadExport, exportFormatLabels } from './articleExport'
 
 const props = defineProps<{ article: number; revision: bigint; selected: bigint; active: boolean; disabled?: boolean }>()
@@ -190,36 +190,37 @@ onScopeDispose(stop)
 <template>
   <details v-if="eligible" class="document-export-tasks" @toggle="toggle">
     <summary>{{ t('author.documentExportTasks.document.export.tasks') }}</summary>
-    <div v-if="open" class="document-export-content" role="region" :aria-label="t('author.documentExportTasks.document.export.tasks')">
-      <p>{{ t('author.documentExportTasks.source.revision', { p0: String(selected) }) }}</p>
+    <div class="document-export-content" role="region" :aria-label="t('author.documentExportTasks.document.export.tasks')">
+      <p class="document-export-note">{{ t('author.documentExportTasks.source.revision', { p0: String(selected) }) }}</p>
       <div class="document-export-controls">
         <div class="document-export-format">
-          <ElSelect v-model="format" :ariaLabel="t('author.documentExportTasks.export.format')" :disabled="disabled || busy">
-            <ElOption v-for="value in formats" :key="value" :value="value" :label="exportFormatLabels[value]" />
-          </ElSelect>
+          <FsusSelect v-model="format" :disabled="disabled || busy" :options="formats.map(value => ({ value, label: exportFormatLabels[value] }))"
+            v-bind="{ 'aria-label': t('author.documentExportTasks.export.format') }" />
         </div>
-        <ElButton native-type="button" :disabled="disabled || busy" @click="create">{{ t('author.documentExportTasks.create.export.task') }}</ElButton>
-        <ElButton native-type="button" text :disabled="loading || busy" @click="load">{{ t('author.documentExportTasks.refresh.tasks') }}</ElButton>
+        <FsusButton size="sm" native-type="button" :disabled="disabled || busy" @click="create">{{ t('author.documentExportTasks.create.export.task') }}</FsusButton>
+        <FsusButton variant="ghost" size="sm" native-type="button" :disabled="loading || busy" @click="load">{{ t('author.documentExportTasks.refresh.tasks') }}</FsusButton>
       </div>
-      <p v-if="loading && !loaded" role="status">{{ t('author.documentExportTasks.loading.export.tasks') }}</p>
-      <p v-else-if="loaded && !tasks.length" role="status">{{ t('author.documentExportTasks.no.export.tasks.for.this.article') }}</p>
-      <ElAlert v-if="listError" :title="listError" type="error" :closable="false" />
-      <ElAlert v-if="actionError" :title="actionError" type="error" :closable="false" />
+      <p v-if="loading && !loaded" class="document-export-note" role="status">{{ t('author.documentExportTasks.loading.export.tasks') }}</p>
+      <p v-else-if="loaded && !tasks.length" class="document-export-note" role="status">{{ t('author.documentExportTasks.no.export.tasks.for.this.article') }}</p>
+      <FsusAlert :show-icon="false" v-if="listError" :title="listError" tone="danger" :closable="false" />
+      <FsusAlert :show-icon="false" v-if="actionError" :title="actionError" tone="danger" :closable="false" />
       <ul v-if="tasks.length" class="document-export-list" :aria-label="t('author.documentExportTasks.recent.export.tasks')">
         <li v-for="task in tasks" :key="task.id">
-          <strong>{{ t('author.revisionHistory.revision', { p0: String(exportFormatLabels[task.format]), p1: String(task.sourceRevision) }) }}</strong>
-          <span role="status">{{ task.status === 'succeeded' && !downloadable(task) ? t('admin.sessionExpired') : t(states[task.status]) }}</span>
-          <span v-if="task.failure !== 'none'">{{ t(failures[task.failure]) }}</span>
-          <div v-if="cancelable(task) || downloadable(task)">
-            <ElButton v-if="cancelable(task)" native-type="button" text :disabled="busy" @click="cancel(task)">{{ t('author.documentExportTasks.cancel.task') }}</ElButton>
+          <div class="document-export-item__head">
+            <strong>{{ t('author.revisionHistory.revision', { p0: String(exportFormatLabels[task.format]), p1: String(task.sourceRevision) }) }}</strong>
+            <span class="document-export-item__status" role="status">{{ task.status === 'succeeded' && !downloadable(task) ? t('admin.sessionExpired') : t(states[task.status]) }}</span>
+          </div>
+          <span v-if="task.failure !== 'none'" class="document-export-item__failure">{{ t(failures[task.failure]) }}</span>
+          <div v-if="cancelable(task) || downloadable(task)" class="document-export-item__actions">
+            <FsusButton variant="ghost" size="sm" v-if="cancelable(task)" native-type="button" :disabled="busy" @click="cancel(task)">{{ t('author.documentExportTasks.cancel.task') }}</FsusButton>
             <template v-if="downloadable(task)">
-              <ElButton native-type="button" text :disabled="busy" @click="download(task)">{{ t('author.documentExportTasks.download.export') }}</ElButton>
-              <ElButton native-type="button" text :disabled="busy" @click="download(task, 'receipt')">{{ t('author.documentExportTasks.download.receipt') }}</ElButton>
-              <ElButton v-if="hasExportWarnings(task.format)" native-type="button" text :disabled="busy" @click="download(task, 'review')">{{ t('author.documentExportTasks.review.formatting', { p0: String(exportFormatLabels[task.format]) }) }}</ElButton>
+              <FsusButton variant="ghost" size="sm" native-type="button" :disabled="busy" @click="download(task)">{{ t('author.documentExportTasks.download.export') }}</FsusButton>
+              <FsusButton variant="ghost" size="sm" native-type="button" :disabled="busy" @click="download(task, 'receipt')">{{ t('author.documentExportTasks.download.receipt') }}</FsusButton>
+              <FsusButton variant="ghost" size="sm" v-if="hasExportWarnings(task.format)" native-type="button" :disabled="busy" @click="download(task, 'review')">{{ t('author.documentExportTasks.review.formatting', { p0: String(exportFormatLabels[task.format]) }) }}</FsusButton>
             </template>
           </div>
-          <div v-if="downloadable(task) && formattingWarnings?.id === task.id" role="status">
-            <ul v-if="formattingWarnings.items.length">
+          <div v-if="downloadable(task) && formattingWarnings?.id === task.id" class="document-export-note" role="status">
+            <ul v-if="formattingWarnings.items.length" class="document-export-warnings">
               <li v-for="warning in formattingWarnings.items" :key="warning.code">
                 {{ documentWarningLabels[warning.code] }} ({{ warning.occurrences }})
               </li>
@@ -234,10 +235,17 @@ onScopeDispose(stop)
 
 <style scoped>
 .document-export-tasks summary { cursor: pointer; }
-.document-export-content { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); }
+.document-export-content { display: grid; gap: var(--fsus-space-3); padding-block: var(--fsus-space-2) 0; }
 .document-export-content p { margin: 0; }
+.document-export-note { font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
 .document-export-controls { display: flex; align-items: center; flex-wrap: wrap; gap: var(--fsus-space-2); }
-.document-export-format { inline-size: 8rem; max-inline-size: 100%; }
-.document-export-list { list-style: none; margin: 0; padding: 0; }
-.document-export-list li { display: grid; gap: var(--fsus-space-1); padding-block: var(--fsus-space-2); border-block-start: 1px solid var(--fsus-border); }
+.document-export-format { inline-size: 7.5rem; max-inline-size: 100%; }
+.document-export-list { display: grid; gap: var(--fsus-space-2); list-style: none; margin: 0; padding: 0; }
+.document-export-list > li { display: grid; gap: var(--fsus-space-1); padding: var(--fsus-space-2) var(--fsus-space-3); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-page); }
+.document-export-item__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); font-size: var(--fsus-typography-caption-md-size); }
+.document-export-item__head strong { font-weight: 600; color: var(--fsus-color-text-primary); }
+.document-export-item__status { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-muted); }
+.document-export-item__failure { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-status-danger); }
+.document-export-item__actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-1); }
+.document-export-warnings { margin: var(--fsus-space-1) 0 0; padding-inline-start: 1.15rem; }
 </style>

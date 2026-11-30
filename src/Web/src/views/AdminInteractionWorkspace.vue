@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { ElTabPane, ElTabs } from '@ozwasyd/element-plus'
+import { FsusTabPane, FsusTabs } from '@ozwasyd/fsusui'
 import type { AdminSession } from '../../../Contracts/admin-identity'
 import { t } from '../siteLocale'
 import AdminModerationControls from './AdminModerationControls.vue'
@@ -19,46 +19,42 @@ const selected = ref<string | number>('queue')
 </script>
 
 <template>
-  <ElTabs v-model="selected" class="admin-interaction-tabs">
-    <ElTabPane name="queue" :label="t('admin.moderation.m32')" lazy>
+  <FsusTabs v-model="selected" class="admin-interaction-tabs">
+    <FsusTabPane name="queue" :label="t('admin.moderation.m32')">
       <AdminModerationControls
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
       />
-    </ElTabPane>
-    <ElTabPane name="appeals" :label="t('admin.appeals.m1')" lazy>
+    </FsusTabPane>
+    <FsusTabPane name="appeals" :label="t('admin.appeals.m1')">
       <AdminAppealReview
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
       />
-    </ElTabPane>
-    <ElTabPane name="inbox" :label="t('admin.inbox.m1')" lazy>
+    </FsusTabPane>
+    <FsusTabPane name="inbox" :label="t('admin.inbox.m1')">
       <AdminInbox
-        v-if="selected === 'inbox'"
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
       />
-    </ElTabPane>
-    <ElTabPane name="readers" :label="t('admin.readers.tab')" lazy>
+    </FsusTabPane>
+    <FsusTabPane name="readers" :label="t('admin.readers.tab')">
       <AdminReaderGovernance
         :session="session"
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
       />
-    </ElTabPane>
-    <ElTabPane v-if="showRiskControls" name="protection" :label="t('admin.riskControls')" lazy>
+    </FsusTabPane>
+    <FsusTabPane v-if="showRiskControls" name="protection" :label="t('admin.riskControls')">
       <AdminRiskReadiness
-        v-if="selected === 'protection'"
         :session="session"
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
       />
-    </ElTabPane>
-  </ElTabs>
+    </FsusTabPane>
+  </FsusTabs>
 </template>
 
 <style scoped>
 .admin-interaction-tabs { min-width: 0; }
-.admin-interaction-tabs :deep(.el-tabs__content) { min-width: 0; overflow: visible; }
-.admin-interaction-tabs :deep(.el-tab-pane) { min-width: 0; }
 </style>

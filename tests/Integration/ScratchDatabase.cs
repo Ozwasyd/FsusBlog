@@ -167,7 +167,9 @@ internal sealed class ScratchDatabase : IAsyncDisposable
     {
         if (Store.TokenDigest(token) is not { } digest) return;
         await using var connection = await DataSource.OpenConnectionAsync(ct);
-        await FixtureSql.ExecuteAsync(connection, null, ct, "delete from public.admin_session where digest=$1", digest);
+        await using var tx = await connection.BeginTransactionAsync(ct);
+        await AdminSignInHistory.RetireAsync(connection, tx, null, digest, ct);
+        await tx.CommitAsync(ct);
     }
 
     internal async Task<(Guid Id, string Token, string Handle)> SignInAdmin(string name, CancellationToken ct,
@@ -188,19 +190,30 @@ internal sealed class ScratchDatabase : IAsyncDisposable
     internal async Task<(Guid Id, string Token, string Handle)> SignIn(Guid id, CancellationToken ct, int minutes = 2)
     {
         await using var connection = await DataSource.OpenConnectionAsync(ct);
-        if (await FixtureSql.ScalarAsync(connection, null, ct,
-                "select generation from public.admin_principal where id=$1 and enabled", id) is long generation)
+        await using var cmd = Store.Sql(connection, null, """
+            select u.generation, (select credential_id from public.passkey_credential where user_id=u.id limit 1)
+            from public.blog_user u where u.id=$1 and u.enabled and u.role='admin'
+            """, id);
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        if (await row.ReadAsync(ct) && !row.IsDBNull(1))
         {
+            var generation = row.GetInt64(0);
+            var credential = row.GetFieldValue<byte[]>(1);
+            await row.CloseAsync();
             var token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
             var digest = Store.TokenDigest(token)!;
-            await FixtureSql.ExecuteAsync(connection, null, ct, """
-                insert into public.admin_session(digest,principal_id,generation,expires_at)
-                values($1,$2,$3,clock_timestamp()+$4*interval '1 minute')
-                on conflict (principal_id) do update
-                    set digest=excluded.digest,generation=excluded.generation,expires_at=excluded.expires_at
-                """, digest, id, generation, minutes);
+            await using var tx = await connection.BeginTransactionAsync(ct);
+            var expires = new DateTimeOffset((DateTime)(await FixtureSql.ScalarAsync(connection, tx, ct,
+                "select date_trunc('milliseconds', clock_timestamp() + $1 * interval '1 minute')", minutes))!);
+            var signInId = await AdminSignInHistory.RecordEntryAsync(connection, tx, id, expires, ct);
+            await FixtureSql.ExecuteAsync(connection, tx, ct, """
+                insert into public.user_session(digest,user_id,generation,expires_at,passkey_credential_id,sign_in_id)
+                values($1,$2,$3,$4,$5,$6)
+                """, digest, id, generation, expires, credential, signInId);
+            await tx.CommitAsync(ct);
             return (id, token, SiteSessions.Id(id, digest));
         }
+        await row.CloseAsync();
         return await Redeem(id, await IssueTicket(id, ct, minutes), ct);
     }
 

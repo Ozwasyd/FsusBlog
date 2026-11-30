@@ -42,9 +42,7 @@ internal static class SiteAedsFixture
         if (authoring && !secure) request.Headers.Host = ServerProcess.DefaultAdminHost;
         if (token is not null)
         {
-            var cookie = authoring
-                ? (secure ? "__Host-FsusAdminSession" : ServerProcess.DefaultAdminCookie)
-                : "fsus-v2-session";
+            var cookie = secure ? ServerHttp.HttpsSessionCookie : ServerHttp.HttpSessionCookie;
             request.Headers.Add("Cookie", $"{cookie}={token}");
         }
         if (handle is not null) request.Headers.Add(WireHeaders.CurrentSession, handle);

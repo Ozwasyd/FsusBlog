@@ -142,11 +142,16 @@ test('administrator sign-in history matches C# vectors and rejects malformed sna
     const [name, hex] = line.split(' ');
     return [name, hexBytes(hex)] as const;
   });
-  equal(rejectVectors.length, 23);
+  equal(rejectVectors.length, 21);
   for (const [name, payload] of rejectVectors) {
     throws(() => decodeAdminSessionHistory(payload, generation), ProtocolError, name);
     if (wireRejectNames.has(name)) throws(() => decodeAdminSignInHistorySnapshot(payload), ProtocolError, name);
   }
+  const multiActivePayload = encodeAdminSignInHistorySnapshot({
+    generation,
+    signIns: [typicalWireRows[0], { ...typicalWireRows[1], endedAt: 0n, state: AdminSignInState.Current }],
+  });
+  equal(decodeAdminSessionHistory(multiActivePayload, generation).filter(row => row.state === 'current').length, 2);
   for (let length = 0; length < typical.length; length++) {
     throws(() => decodeAdminSessionHistory(typical.subarray(0, length), generation), ProtocolError);
     throws(() => decodeAdminSignInHistorySnapshot(typical.subarray(0, length)), ProtocolError);

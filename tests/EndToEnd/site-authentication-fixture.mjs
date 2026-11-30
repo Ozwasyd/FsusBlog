@@ -16,7 +16,7 @@ export function readTlsIdentityFixture(peerTicket, probe, error) {
   const ownerTicket = process.env.FSUSBLOG_TEST_SITE_TICKET
   const pins = process.env.FSUSBLOG_TEST_TLS_SPKI
   assert(url.hostname === 'localhost' && url.protocol === 'https:' && ownerTicket && peerTicket &&
-    ownerTicket !== peerTicket && probe && /^[A-Za-z0-9+/]{43}=,[A-Za-z0-9+/]{43}=$/.test(pins), error)
+    ownerTicket !== peerTicket && probe && /^[A-Za-z0-9+/]{43}=(?:,[A-Za-z0-9+/]{43}=)?$/.test(pins ?? ''), error)
   return { origin: url.origin, ownerTicket, pins }
 }
 
@@ -40,12 +40,12 @@ export async function secureLoginProtocol(page, response, message) {
   return security.protocol
 }
 
-export function readTlsPublicationFixture(error, hostname = '127.0.0.1') {
+export function readTlsPublicationFixture(error, hostname = 'localhost') {
   const url = new URL(process.env.FSUSBLOG_TEST_SITE_URL ?? 'http://invalid.test')
   const ticket = process.env.FSUSBLOG_TEST_SITE_TICKET
   const pins = process.env.FSUSBLOG_TEST_TLS_SPKI
   assert(url.hostname === hostname && url.protocol === 'https:' && /^[0-9a-f]{64}$/.test(ticket ?? '') &&
-    /^[A-Za-z0-9+/]{43}=,[A-Za-z0-9+/]{43}=$/.test(pins ?? ''), error)
+    /^[A-Za-z0-9+/]{43}=(?:,[A-Za-z0-9+/]{43}=)?$/.test(pins ?? ''), error)
   return { url, origin: url.origin, ticket, pins }
 }
 

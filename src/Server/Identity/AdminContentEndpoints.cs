@@ -83,6 +83,25 @@ internal static class AdminArticleTrashPublication
     }
 }
 
+internal static class AdminArticleTrashPurge
+{
+    internal static void Map(AdminActionRoutes actions, AdminArticleTrashPurgeStore store)
+    {
+        actions.ArticleAction<AdminArticleTrashPurgeIntent, AdminArticleTrashPurgeReceipt>(
+            WireRoutes.AdminArticleTrashPurgeAvailability, WireRoutes.AdminArticleTrashPurgeBegin,
+            WireRoutes.AdminArticleTrashPurgeComplete, WireRoutes.AdminArticleTrashPurgeExecute,
+            WireLimits.AdminArticleTrashPurgeIntentFrameBytes, Wire.DecodeAdminArticleTrashPurgeIntent, i => i.IdempotencyKey,
+            headerRequired: true, store.CheckTrashPurgeAvailability, store.BeginTrashPurgeStepUp, store.CompleteTrashPurgeStepUp,
+            (_, s, p, i, ct) => store.ExecuteTrashPurge(s, p, i, ct), Wire.EncodeAdminArticleTrashPurgeReceipt);
+        actions.App.MapCommandGet(WireRoutes.AdminArticleTrashPurgePreview, async (HttpContext ctx, CancellationToken ct) =>
+        {
+            var article = PositiveIntCoordinate(ctx, "articleId", static () => new BusinessException(Rejection.Invalid, "Invalid article ID."));
+            return Frame(Wire.EncodeAdminArticleTrashPurgePreview(
+                await store.PreviewTrashPurge(actions.Session(ctx), article, PositiveCoordinate(ctx, "revision"), ct)));
+        });
+    }
+}
+
 internal static class AdminTagMetadataEndpoints
 {
     internal const string Setting = "FSUSBLOG_ADMIN_TAG_METADATA";

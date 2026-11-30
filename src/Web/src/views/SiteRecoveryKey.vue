@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
-import { onMounted, onUnmounted, ref, watch } from 'vue'
-import { ElAlert, ElButton, ElCopyableDetail, ElInlineActions, ElInput, ElRiskNotice, ElTag } from '@ozwasyd/element-plus'
+import { onMounted, onUnmounted, ref, watch, type InputHTMLAttributes } from 'vue'
+import { FsusAlert, FsusButton, FsusCopyableDetail, FsusInlineActions, FsusInput, FsusTag } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { issueSiteRecoveryKey, removeCurrentSitePasskey, siteRecoveryAvailable, siteRecoveryStatus, validSiteRecoveryKey } from '../../../Contracts/recovery-key'
 import SecuritySectionCard from '../components/SecuritySectionCard.vue'
 import { credentialEpoch, currentSession, identityEpoch, refreshSession } from '../session'
 import { announceSiteAuthChange, readSiteAuthority, withSiteAuthMutation } from '../site-refresh-coordination'
+
+const removalKeyInputAttrs = {
+  id: 'site-passkey-removal-key', autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false', enterkeyhint: 'done',
+} satisfies InputHTMLAttributes
 
 const available = ref(false)
 const active = ref<boolean | null>(null)
@@ -142,19 +146,19 @@ function issue() {
     :description="active ? t('account.recoveryActiveSummary') : t('account.message55')"
     :has-body="Boolean(failure || issued || (active && currentSession.siteSessionId))">
     <template v-if="active !== null" #badge>
-      <ElTag size="small" :type="active ? 'success' : 'info'" disable-transitions>{{ t(active ? 'admin.configured' : 'account.recoveryUnsetTag') }}</ElTag>
+      <FsusTag size="sm" :tone="active ? 'success' : 'info'">{{ t(active ? 'admin.configured' : 'account.recoveryUnsetTag') }}</FsusTag>
     </template>
     <template v-if="(active !== null && !issued && !removing) || (active === null && failure)" #actions>
-      <ElButton v-if="active !== null && !issued && !removing" native-type="button" :loading="busy" @click="issue">{{ active ? t('account.message61') : t('account.message62') }}</ElButton>
-      <ElButton v-else-if="active === null && failure" native-type="button" :loading="busy" @click="refresh">{{ t('account.message63') }}</ElButton>
+      <FsusButton v-if="active !== null && !issued && !removing" native-type="button" :loading="busy" @click="issue">{{ active ? t('account.message61') : t('account.message62') }}</FsusButton>
+      <FsusButton v-else-if="active === null && failure" native-type="button" :loading="busy" @click="refresh">{{ t('account.message63') }}</FsusButton>
     </template>
-    <ElAlert v-if="failure" :title="failure" type="error" :closable="false" show-icon />
+    <FsusAlert v-if="failure" :title="failure" tone="danger" :closable="false" show-icon />
     <div v-if="issued" class="recovery-subpanel" aria-live="polite">
-      <ElRiskNotice type="warning">{{ t('account.message56') }}</ElRiskNotice>
-      <ElCopyableDetail :value="issued"><span data-testid="site-recovery-key">{{ issued }}</span></ElCopyableDetail>
-      <ElInlineActions class="recovery-inline-start" density="compact">
-        <ElButton native-type="button" @click="hideKey">{{ t('account.message57') }}</ElButton>
-      </ElInlineActions>
+      <FsusAlert tone="warning">{{ t('account.message56') }}</FsusAlert>
+      <FsusCopyableDetail v-bind="{ 'data-testid': 'site-recovery-key' }" :value="issued" />
+      <FsusInlineActions class="recovery-inline-start">
+        <FsusButton native-type="button" @click="hideKey">{{ t('account.message57') }}</FsusButton>
+      </FsusInlineActions>
     </div>
     <div v-else-if="active && currentSession.siteSessionId" class="recovery-action-block">
       <div class="recovery-subpanel-row">
@@ -162,18 +166,17 @@ function issue() {
           <h3 id="recovery-remove-heading" class="recovery-subpanel-title">{{ t('account.recoveryRemoveTitle') }}</h3>
           <p class="recovery-subpanel-copy">{{ t('account.message58') }}</p>
         </div>
-        <ElButton v-if="!removing" native-type="button" type="danger" plain :disabled="busy" @click="removing = true">{{ t('account.message43') }}</ElButton>
+        <FsusButton variant="default" tone="danger" v-if="!removing" native-type="button" :disabled="busy" @click="removing = true">{{ t('account.message43') }}</FsusButton>
       </div>
       <form v-if="removing" class="recovery-remove-form" aria-labelledby="recovery-remove-heading" @submit.prevent="removeCurrent">
         <div class="recovery-field">
           <label for="site-passkey-removal-key">{{ t('account.message59') }}</label>
-          <ElInput id="site-passkey-removal-key" v-model="removalKey" type="password" autocomplete="off"
-            v-bind="{ autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false', enterkeyhint: 'done' }" :disabled="busy" />
+          <FsusInput v-bind="removalKeyInputAttrs" :model-value="removalKey" @update:model-value="value => removalKey = String(value)" type="password" autocomplete="off" :disabled="busy" />
         </div>
-        <ElInlineActions class="recovery-inline-start" density="compact">
-          <ElButton native-type="submit" type="danger" :loading="busy" :disabled="busy || !validSiteRecoveryKey(removalKey.trim())">{{ t('account.message41') }}</ElButton>
-          <ElButton native-type="button" :disabled="busy" @click="closeRemoval">{{ t('nav.cancel') }}</ElButton>
-        </ElInlineActions>
+        <FsusInlineActions class="recovery-inline-start">
+          <FsusButton variant="danger" native-type="submit" :loading="busy" :disabled="busy || !validSiteRecoveryKey(removalKey.trim())">{{ t('account.message41') }}</FsusButton>
+          <FsusButton native-type="button" :disabled="busy" @click="closeRemoval">{{ t('nav.cancel') }}</FsusButton>
+        </FsusInlineActions>
       </form>
     </div>
   </SecuritySectionCard>

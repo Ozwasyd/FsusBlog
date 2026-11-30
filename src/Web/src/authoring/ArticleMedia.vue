@@ -2,11 +2,11 @@
 import { t } from '../siteLocale'
 import { computed, nextTick, onBeforeUnmount, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { ElButton, ElCheckbox, ElOption, ElSelect, ElSettingsSection } from '@ozwasyd/element-plus'
+import { FsusButton, FsusCheckbox, FsusSelect, FsusSettingsSection } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { articleMedia, privateArticlePreview, type ArticleAttachment, type AttachmentEdit } from '../../../Contracts/article-media'
 import type { PublishImagesSelection } from '../../../Contracts/published-media'
-import { credentialEpoch } from '../authorSession'
+import { credentialEpoch } from '../session'
 import { createDocumentExportTask } from '../../../Contracts/document-export-tasks'
 import { listMedia, type PrivateMediaItem } from '../../../Contracts/private-media'
 import { maxDocumentExportImages } from '../../../Contracts/markdown-export'
@@ -28,7 +28,7 @@ const publishCoverEnabled = ref(false)
 const publicationSelection = shallowRef<readonly string[]>([])
 const confirmation = shallowRef<PublishImagesSelection>()
 const confirmationHeading = ref<HTMLElement>()
-const reviewButton = ref<InstanceType<typeof ElButton>>()
+const reviewButton = ref<InstanceType<typeof FsusButton>>()
 const preview = shallowRef<{ id: string; path: string; type: string }>()
 const previewFormats = ['html', 'epub', 'docx'] as const
 const batchFormats = { html: 'HTML', epub: 'EPUB', docx: 'Word', pdf: 'PDF' } as const
@@ -166,7 +166,14 @@ function closePreview() {
   preview.value = undefined
 }
 
-watch([() => props.articleId, () => props.revision, () => props.credential, credentialEpoch, expanded], () => {
+watch([() => props.articleId, () => props.revision, () => props.credential, credentialEpoch, expanded], (next, previous) => {
+  const sameSessionArticle = Boolean(
+    previous
+    && next[0] === previous[0]
+    && next[2] === previous[2]
+    && next[3] === previous[3]
+    && next[4] && previous[4],
+  )
   task.abort()
   task = new AbortController()
   attached.value = []
@@ -179,7 +186,12 @@ watch([() => props.articleId, () => props.revision, () => props.credential, cred
   publishEnabled.value = false
   publishCoverEnabled.value = false
   closePreview()
-  library.value = []
+  // Preserve the current author's media list across same-article revision reloads
+  // so FsusSelect stays mounted instead of stranding a leaving teleported listbox.
+  if (!sameSessionArticle) {
+    library.value = []
+    more.value = false
+  }
   pending.value = false
   error.value = ''
   available.value = true
@@ -193,99 +205,134 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <ElSettingsSection density="compact" title-tag="h3" :title="t('author.articleMedia.private.attachments')">
+  <FsusSettingsSection>
+    <h3 class="inspector-section-title">{{ t('author.articleMedia.private.attachments') }}</h3>
     <div class="media-toggle">
-      <ElButton native-type="button" size="small" :disabled="pending" @click="expanded = !expanded">
+      <FsusButton native-type="button" size="sm" :disabled="pending" v-bind="{ 'aria-expanded': expanded }" @click="expanded = !expanded">
         {{ expanded ? t('author.articleMedia.hide.private.attachments') : t('author.articleMedia.manage.private.attachments') }}
-      </ElButton>
+      </FsusButton>
     </div>
-    <template v-if="expanded">
-      <p v-if="!available">{{ t('author.articleMedia.the.private.media.library.is.disabled') }}</p>
-      <template v-else>
-        <p v-if="error" role="alert">{{ error }}</p>
-        <ul v-if="attached.length" class="attachment-list">
-          <li v-for="asset in attached" :key="asset.id">
-            <span>{{ label(asset.id) }}</span>
-            <span v-if="cover === asset.id">{{ t('author.articleMedia.draft.cover') }}</span>
-            <ElButton v-if="cover !== undefined" native-type="button" text :disabled="pending || !canChange"
-              @click="emit('save', { cover: cover === asset.id ? null : asset.id })">
-              {{ cover === asset.id ? t('author.articleMedia.remove.draft.cover') : t('author.articleMedia.use.cover', { name: label(asset.id) }) }}
-            </ElButton>
-            <ElButton native-type="button" text :disabled="pending" @click="openPreview(asset.id)">{{ t('author.articleMedia.preview', { p0: String(label(asset.id)) }) }}</ElButton>
-            <ElButton native-type="button" text :disabled="pending || !canChange" @click="emit('save', { assetId: asset.id, attach: false })">{{ t('author.articleMedia.detach', { p0: String(label(asset.id)) }) }}</ElButton>
-            <ElCheckbox v-if="attached.length > 1" :model-value="exportSelection.includes(asset.id)"
-              :disabled="exportDisabled || (exportSelection.length >= maxDocumentExportImages && !exportSelection.includes(asset.id))"
-              @update:model-value="value => toggleExport(asset.id, value === true)">{{ t('author.articleMedia.include.in.exports', { p0: String(label(asset.id)) }) }}</ElCheckbox>
-            <ElCheckbox v-if="publishEnabled" :model-value="publicationSelection.includes(asset.id)"
-              :disabled="pending || !canPublish || !!confirmation"
-              @update:model-value="value => togglePublication(asset.id, value === true)">{{ t('author.articleMedia.publish', { p0: String(label(asset.id)) }) }}</ElCheckbox>
-          </li>
-        </ul>
-        <p v-else-if="!pending">{{ t('author.articleMedia.no.images.are.attached.to.this.revision') }}</p>
-        <p v-if="attached.length > maxDocumentExportImages">{{ t('author.articleMedia.select.up.to.saved.images.for.export', { p0: String(maxDocumentExportImages) }) }}</p>
-        <div v-if="savedImages && (attached.length > 1 || pdfAvailable)" class="attachment-actions" role="region" :aria-label="t('author.articleMedia.export.selected.images')">
-          <template v-for="(label, format) in batchFormats" :key="format">
-            <template v-if="format === 'pdf' ? pdfAvailable : attached.length > 1">
-              <MarkdownExportControl :article="articleId" :revision="revision" :selected="revision" :format="format"
-                :attachment="savedImages" :disabled="exportDisabled" />
-              <ElButton v-if="documentTasks" native-type="button"
-                :disabled="exportDisabled || queued(format, savedImages)" @click="queueDocument(format, savedImages)">
-                {{ queued(format, savedImages) ? t('author.articleMedia.saved.images.added', { format: label }) : t('author.articleMedia.queue.saved.images', { format: label }) }}
-              </ElButton>
-            </template>
-          </template>
-        </div>
-        <div v-if="publishEnabled && attached.length" class="publication-actions">
-          <ElButton v-if="!confirmation" ref="reviewButton" native-type="button"
-            :disabled="pending || !canPublish || !publicationSelection.length" @click="reviewPublication">{{ t('author.articleMedia.review.image.publication') }}</ElButton>
-          <section v-else :aria-label="t('author.articleMedia.confirm.image.publication')" class="publication-confirmation">
-            <h3 ref="confirmationHeading" tabindex="-1">{{ t('author.articleMedia.publish.selected.images') }}</h3>
-            <p>{{ t('author.articleMedia.anyone.can.download.these.images.after.publication.withdrawing') }}</p>
-            <ul>
-              <li v-for="asset in confirmation.assets" :key="asset">
-                {{ label(asset) }}<span v-if="publishCoverEnabled && asset === cover"> {{ t('author.articleMedia.article.cover') }}</span>
+    <Transition name="media-disclosure">
+      <div v-if="expanded" class="media-disclosure">
+        <div class="media-disclosure__inner">
+          <p v-if="!available" class="media-note">{{ t('author.articleMedia.the.private.media.library.is.disabled') }}</p>
+          <template v-else>
+            <p v-if="error" class="media-error" role="alert">{{ error }}</p>
+            <ul v-if="attached.length" class="attachment-list">
+              <li v-for="asset in attached" :key="asset.id" class="attachment-card">
+                <div class="attachment-card__head">
+                  <span class="attachment-card__name">{{ label(asset.id) }}</span>
+                  <span v-if="cover === asset.id" class="attachment-card__badge">{{ t('author.articleMedia.draft.cover') }}</span>
+                </div>
+                <div class="attachment-card__buttons">
+                  <FsusButton variant="ghost" size="sm" v-if="cover !== undefined" native-type="button" :disabled="pending || !canChange"
+                    @click="emit('save', { cover: cover === asset.id ? null : asset.id })">
+                    {{ cover === asset.id ? t('author.articleMedia.remove.draft.cover') : t('author.articleMedia.use.cover', { name: label(asset.id) }) }}
+                  </FsusButton>
+                  <FsusButton variant="ghost" size="sm" native-type="button" :disabled="pending" @click="openPreview(asset.id)">{{ t('author.articleMedia.preview', { p0: String(label(asset.id)) }) }}</FsusButton>
+                  <FsusButton variant="ghost" size="sm" native-type="button" :disabled="pending || !canChange" @click="emit('save', { assetId: asset.id, attach: false })">{{ t('author.articleMedia.detach', { p0: String(label(asset.id)) }) }}</FsusButton>
+                </div>
+                <div v-if="attached.length > 1 || publishEnabled" class="attachment-card__checks">
+                  <FsusCheckbox v-if="attached.length > 1" :model-value="exportSelection.includes(asset.id)"
+                    :disabled="exportDisabled || (exportSelection.length >= maxDocumentExportImages && !exportSelection.includes(asset.id))"
+                    @update:model-value="value => toggleExport(asset.id, value === true)">{{ t('author.articleMedia.include.in.exports', { p0: String(label(asset.id)) }) }}</FsusCheckbox>
+                  <FsusCheckbox v-if="publishEnabled" :model-value="publicationSelection.includes(asset.id)"
+                    :disabled="pending || !canPublish || !!confirmation"
+                    @update:model-value="value => togglePublication(asset.id, value === true)">{{ t('author.articleMedia.publish', { p0: String(label(asset.id)) }) }}</FsusCheckbox>
+                </div>
               </li>
             </ul>
-            <div class="attachment-actions">
-              <ElButton native-type="button" :disabled="pending || !canPublish" @click="publishSelection">{{ t('author.articleMedia.publish.article.with.selected.images') }}</ElButton>
-              <ElButton native-type="button" @click="cancelPublication">{{ t('author.articleMedia.cancel.image.publication') }}</ElButton>
+            <p v-else-if="!pending" class="media-note">{{ t('author.articleMedia.no.images.are.attached.to.this.revision') }}</p>
+            <p v-if="attached.length > maxDocumentExportImages" class="media-note">{{ t('author.articleMedia.select.up.to.saved.images.for.export', { p0: String(maxDocumentExportImages) }) }}</p>
+            <div v-if="savedImages && (attached.length > 1 || pdfAvailable)" class="attachment-actions" role="region" :aria-label="t('author.articleMedia.export.selected.images')">
+              <template v-for="(label, format) in batchFormats" :key="format">
+                <template v-if="format === 'pdf' ? pdfAvailable : attached.length > 1">
+                  <MarkdownExportControl size="sm" :article="articleId" :revision="revision" :selected="revision" :format="format"
+                    :attachment="savedImages" :disabled="exportDisabled" />
+                  <FsusButton v-if="documentTasks" size="sm" native-type="button"
+                    :disabled="exportDisabled || queued(format, savedImages)" @click="queueDocument(format, savedImages)">
+                    {{ queued(format, savedImages) ? t('author.articleMedia.saved.images.added', { format: label }) : t('author.articleMedia.queue.saved.images', { format: label }) }}
+                  </FsusButton>
+                </template>
+              </template>
             </div>
-          </section>
-        </div>
-        <div v-if="options.length" class="attachment-actions">
-          <ElSelect v-model="selected" :ariaLabel="t('author.articleMedia.choose.a.private.image')" :disabled="pending || !canChange" :placeholder="t('author.articleMedia.choose.a.private.image')">
-            <ElOption v-for="option in options" :key="option.id" :value="option.id" :label="option.name" />
-          </ElSelect>
-          <ElButton v-if="selected" native-type="button" :disabled="pending || !canChange" @click="emit('save', { assetId: selected, attach: true })">{{ t('author.articleMedia.attach.image') }}</ElButton>
-        </div>
-        <ElButton v-if="more" native-type="button" text :disabled="pending" @click="loadMore">{{ t('author.articleMedia.load.more.images') }}</ElButton>
-        <p><RouterLink to="/admin/assets">{{ t('author.articleMedia.open.asset.library') }}</RouterLink></p>
-        <div v-if="preview" class="attachment-preview">
-          <ElButton native-type="button" text @click="closePreview">{{ t('author.articleMedia.close.image.preview') }}</ElButton>
-          <img :src="preview.path" :alt="label(preview.id)" @error="error = t('author.articleMedia.preview.expired.again')" />
-          <template v-for="format in previewFormats" :key="format">
-            <MarkdownExportControl v-if="format !== 'docx' || preview.type === 'image/png' || preview.type === 'image/jpeg'"
-              :article="articleId" :revision="revision" :selected="revision" :format="format"
-              :attachment="preview.id" :disabled="exportDisabled" />
-            <ElButton v-if="format === 'html' && documentTasks" native-type="button"
-              :disabled="exportDisabled || queued(format, preview.id)" @click="queueDocument(format, preview.id)">
-              {{ queued(format, preview.id) ? t('author.articleMedia.html.task.added') : t('author.articleMedia.queue.html.with.this.image') }}
-            </ElButton>
+            <div v-if="publishEnabled && attached.length" class="publication-actions">
+              <FsusButton v-if="!confirmation" ref="reviewButton" size="sm" native-type="button"
+                :disabled="pending || !canPublish || !publicationSelection.length" @click="reviewPublication">{{ t('author.articleMedia.review.image.publication') }}</FsusButton>
+              <section v-else :aria-label="t('author.articleMedia.confirm.image.publication')" class="publication-confirmation">
+                <h3 ref="confirmationHeading" tabindex="-1">{{ t('author.articleMedia.publish.selected.images') }}</h3>
+                <p class="media-note">{{ t('author.articleMedia.anyone.can.download.these.images.after.publication.withdrawing') }}</p>
+                <ul>
+                  <li v-for="asset in confirmation.assets" :key="asset">
+                    {{ label(asset) }}<span v-if="publishCoverEnabled && asset === cover"> {{ t('author.articleMedia.article.cover') }}</span>
+                  </li>
+                </ul>
+                <div class="attachment-actions">
+                  <FsusButton size="sm" variant="primary" native-type="button" :disabled="pending || !canPublish" @click="publishSelection">{{ t('author.articleMedia.publish.article.with.selected.images') }}</FsusButton>
+                  <FsusButton size="sm" native-type="button" @click="cancelPublication">{{ t('author.articleMedia.cancel.image.publication') }}</FsusButton>
+                </div>
+              </section>
+            </div>
+            <div v-if="options.length" class="attachment-picker">
+              <FsusSelect v-model="selected" :disabled="pending || !canChange" :placeholder="t('author.articleMedia.choose.a.private.image')"
+                :options="options.map(option => ({ value: option.id, label: option.name }))"
+                v-bind="{ 'aria-label': t('author.articleMedia.choose.a.private.image') }" />
+              <FsusButton v-if="selected" size="sm" native-type="button" :disabled="pending || !canChange" @click="emit('save', { assetId: selected, attach: true })">{{ t('author.articleMedia.attach.image') }}</FsusButton>
+            </div>
+            <div class="media-footer">
+              <FsusButton variant="ghost" size="sm" v-if="more" native-type="button" :disabled="pending" @click="loadMore">{{ t('author.articleMedia.load.more.images') }}</FsusButton>
+              <RouterLink class="media-library-link" to="/admin/assets">{{ t('author.articleMedia.open.asset.library') }}</RouterLink>
+            </div>
+            <div v-if="preview" class="attachment-preview">
+              <FsusButton variant="ghost" size="sm" native-type="button" @click="closePreview">{{ t('author.articleMedia.close.image.preview') }}</FsusButton>
+              <img :src="preview.path" :alt="label(preview.id)" @error="error = t('author.articleMedia.preview.expired.again')" />
+              <div class="attachment-actions">
+                <template v-for="format in previewFormats" :key="format">
+                  <MarkdownExportControl v-if="format !== 'docx' || preview.type === 'image/png' || preview.type === 'image/jpeg'"
+                    size="sm" :article="articleId" :revision="revision" :selected="revision" :format="format"
+                    :attachment="preview.id" :disabled="exportDisabled" />
+                  <FsusButton v-if="format === 'html' && documentTasks" size="sm" native-type="button"
+                    :disabled="exportDisabled || queued(format, preview.id)" @click="queueDocument(format, preview.id)">
+                    {{ queued(format, preview.id) ? t('author.articleMedia.html.task.added') : t('author.articleMedia.queue.html.with.this.image') }}
+                  </FsusButton>
+                </template>
+              </div>
+            </div>
           </template>
         </div>
-      </template>
-    </template>
-  </ElSettingsSection>
+      </div>
+    </Transition>
+  </FsusSettingsSection>
 </template>
 
 <style scoped>
 .media-toggle { display: flex; }
-.attachment-list { padding: 0; list-style: none; min-inline-size: 0; max-inline-size: 100%; }
-.attachment-list li, .attachment-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; min-inline-size: 0; overflow-wrap: anywhere; }
-.attachment-actions > *:first-child { min-width: min(14rem, 100%); }
-.attachment-preview { display: grid; justify-items: start; gap: .5rem; }
-.attachment-preview img { max-width: 100%; max-height: 45vh; object-fit: contain; }
-.publication-actions { margin-block: .75rem; }
-.publication-confirmation { overflow-wrap: anywhere; }
-.publication-confirmation .attachment-actions > * { min-width: 0; margin: 0; }
+.media-disclosure { display: grid; grid-template-rows: 1fr; opacity: 1; }
+.media-disclosure__inner { display: grid; gap: var(--fsus-space-3); min-block-size: 0; min-inline-size: 0; overflow: hidden; }
+.media-disclosure-enter-active, .media-disclosure-leave-active { transition: grid-template-rows var(--fsus-motion-control, 220ms) var(--fsus-motion-emphasized, cubic-bezier(0.2, 0, 0, 1)), opacity var(--fsus-motion-control-fast, 140ms) var(--fsus-motion-standard, ease); }
+.media-disclosure-enter-from, .media-disclosure-leave-to { grid-template-rows: 0fr; opacity: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .media-disclosure-enter-active, .media-disclosure-leave-active { transition: opacity 100ms ease; }
+  .media-disclosure-enter-from, .media-disclosure-leave-to { grid-template-rows: 1fr; }
+}
+.media-note { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.media-error { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-status-danger); }
+.attachment-list { display: grid; gap: var(--fsus-space-2); margin: 0; padding: 0; list-style: none; min-inline-size: 0; max-inline-size: 100%; }
+.attachment-card { display: grid; gap: var(--fsus-space-2); padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-page); min-inline-size: 0; }
+.attachment-card__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); min-inline-size: 0; }
+.attachment-card__name { font-size: var(--fsus-typography-body-md-size); font-weight: 500; color: var(--fsus-color-text-primary); overflow-wrap: anywhere; }
+.attachment-card__badge { padding: 1px var(--fsus-space-2); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-pill); background: var(--fsus-paper); font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-action-primary); }
+.attachment-card__buttons, .attachment-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-1); min-inline-size: 0; overflow-wrap: anywhere; }
+.attachment-card__checks { display: grid; gap: var(--fsus-space-1); padding-block-start: var(--fsus-space-1); border-block-start: 1px solid var(--fsus-color-border-lighter); }
+.attachment-picker { display: grid; gap: var(--fsus-space-2); min-inline-size: 0; justify-items: start; }
+.attachment-picker > :first-child { inline-size: 100%; }
+.media-footer { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); }
+.media-library-link { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-action-primary); text-decoration: none; }
+.media-library-link:hover { text-decoration: underline; }
+.attachment-preview { display: grid; justify-items: start; gap: var(--fsus-space-2); padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-page); }
+.attachment-preview img { max-inline-size: 100%; max-block-size: 40vh; border-radius: var(--fsus-radius-control-small); object-fit: contain; }
+.publication-actions { display: grid; gap: var(--fsus-space-2); }
+.publication-confirmation { display: grid; gap: var(--fsus-space-2); padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-page); overflow-wrap: anywhere; }
+.publication-confirmation h3 { margin: 0; font-size: var(--fsus-typography-body-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
+.publication-confirmation ul { margin: 0; padding-inline-start: 1.15rem; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-primary); }
 </style>

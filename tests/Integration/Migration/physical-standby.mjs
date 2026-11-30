@@ -43,7 +43,7 @@ const visibility = async (origin, article, status, generation) => {
 const command = (id, revision, title = '', body = '') =>
   encodeArticleCommand({ id, expectedRevision: revision, idempotencyKey: randomUUID(), title, body })
 if (mode === 'write') {
-  token = 'fsus-v2-admin-session=' + (await readFile(input, 'utf8')).trim()
+  token = 'fsus-v2-session=' + (await readFile(input, 'utf8')).trim()
   const session = await request(promoted + WireRoutes.AuthoringSession, { headers: { Cookie: token } })
   assert.equal(session.status, 200)
   const sessionFrame = decodeFrame(new Uint8Array(await session.arrayBuffer()), FrameType.OperatorSession)

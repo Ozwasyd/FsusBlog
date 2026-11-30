@@ -237,7 +237,7 @@ internal sealed class AdminArticleArchiveStore(AdminSessionGate gate, AdminStepU
             and h.admin_actor_id=archived.principal_id and h.admin_command_id=archived.command_id
             and h.publication_no=archived.publication_no and h.happened_at=archived.published_at
             and h.kind='retract' and h.reason='{ArchivedArticleAuthority.Reason}'
-        where archived.destination=3 and not archived.from_archive and not a.deleted
+        where archived.destination=3 and not archived.from_archive and not a.deleted and a.purged_at is null
             and a.published_revision is null and a.publication_count=archived.publication_no
             and not exists(select from public.article_publication where article_id=a.id)
             and not ({ArchivedArticleAuthority.Available})
@@ -363,7 +363,7 @@ internal sealed class AdminArticleArchiveStore(AdminSessionGate gate, AdminStepU
 internal sealed class AdminArticleTrashRestoreStore(AdminSessionGate gate, AdminStepUpService stepUp)
 {
     internal const string TrashArticlePredicate = $"""
-        a.id=$1 and a.deleted and a.published_revision is null
+        a.id=$1 and a.deleted and a.purged_at is null and a.published_revision is null
             and not exists(select from public.article_publication p where p.article_id=a.id)
             and {ArchivedArticleAuthority.Available}
         """;

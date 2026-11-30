@@ -9,7 +9,7 @@ public sealed class CatalogPresenceSnapshotPostgresTests
     public void CatalogProbeScopeIsExplicitlyBoundedAndRejectsOutOfScopeLookups()
     {
         var scope = CurrentSchema.CatalogProbeScope;
-        Assert.Equal((85, 9, 5), (scope.RelationNames.Length, scope.ColumnRelationNames.Length, scope.CheckRelationNames.Length));
+        Assert.Equal((86, 9, 5), (scope.RelationNames.Length, scope.ColumnRelationNames.Length, scope.CheckRelationNames.Length));
         Assert.DoesNotContain("article_read_total", scope.RelationNames);
         Assert.DoesNotContain("article_read_total_rank", scope.RelationNames);
         foreach (Action invalid in new Action[]
@@ -39,7 +39,7 @@ public sealed class CatalogPresenceSnapshotPostgresTests
 
         recorder.Reset();
         Assert.False(await CurrentSchema.VerifyAsync(connection, ct));
-        Assert.Equal(17, recorder.SnapshotCommands().Count);
+        Assert.Equal(16, recorder.SnapshotCommands().Count);
 
         async Task RunReadOnlyTx(Func<NpgsqlTransaction, Task> body, bool commit = false)
         {
@@ -55,8 +55,8 @@ public sealed class CatalogPresenceSnapshotPostgresTests
             Assert.False(await CurrentSchema.VerifyCatalogAsync(connection, tx, ct));
             Assert.Equal(11, recorder.SnapshotCommands().Count);
             var snapshot = await CurrentSchema.LoadCatalogPresenceSnapshotAsync(connection, tx, ct);
-            Assert.Equal((85, 9, 5), (snapshot.ScopedRelationCount, snapshot.ScopedColumnRelationCount, snapshot.ScopedCheckRelationCount));
-            Assert.InRange(snapshot.ObservedRelationCount, 78, 85);
+            Assert.Equal((86, 9, 5), (snapshot.ScopedRelationCount, snapshot.ScopedColumnRelationCount, snapshot.ScopedCheckRelationCount));
+            Assert.InRange(snapshot.ObservedRelationCount, 79, 86);
             Assert.InRange(snapshot.ObservedColumnCount, 1, 150);
             Assert.InRange(snapshot.ObservedCheckCount, 1, 60);
         }, commit: true);

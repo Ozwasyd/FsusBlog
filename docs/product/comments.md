@@ -35,7 +35,7 @@
 
 ## 5. 管理员审核队列、批量审核与历史审计
 
-- **统一管理员授权**：评论审核与历史查询沿用统一管理员会话（已移除旧 `comment.moderate` 子权限拆分），所有管理入口均绑定管理员来源、有效会话与 `X-Fsus-Admin-Permission-Session` 响应头，高危决定受 45 秒一次性 Passkey Step-Up 保护（详见 [独立管理员身份](admin-identity.md)）。
+- **统一管理员授权**：评论审核与历史查询沿用统一管理员会话（已移除旧 `comment.moderate` 子权限拆分），所有管理入口均绑定规范来源、有效会话与 `X-Fsus-Admin-Permission-Session` 响应头，高危决定受 45 秒一次性 Passkey Step-Up 保护（详见 [统一账户与管理员身份](admin-identity.md)）。
 - **批量审核**：配置管理员源后 `FSUSBLOG_ADMIN_COMMENT_BATCH` 默认开启（可设 `false` 关闭），支持一次领取并审核 2–20 条待审评论；任一条状态/版本/领取失配或存在地区屏蔽时整批原子返回 `409`。
 - **评论修订历史与审核时间线**：
   - `GET /api/binary/author/comments/{commentId}/revisions`（AEDS `222`）：按最新到最旧分页（每页最多 64 条，通过 `Link` 续页）读取原文、编辑与删除快照及 SHA-256；字节、摘要或终态删除凭据不一致时 fail-closed 返回 `503`。

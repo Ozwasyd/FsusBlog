@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from 'vue'
 import {
-  ElAlert, ElButton, ElCopyableDetail, ElDiagnosticsItem, ElDiagnosticsList,
-  ElKeyValueGrid, ElKeyValueItem, ElSettingsSection, ElSkeleton, ElStatusSummary, ElTag,
-} from '@ozwasyd/element-plus'
+  FsusAlert, FsusButton, FsusCopyableDetail, FsusDiagnosticsList,
+  FsusKeyValueGrid, FsusKeyValueItem, FsusSettingsSection, FsusSkeleton, FsusStatusSummary, FsusTag,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { readAdminCluster } from '../../../Contracts/admin-cluster'
 import { readAdminAuthority, readAdminOperations, type AdminAuthority, type AdminOperationsStatus, type AdminSession } from '../../../Contracts/admin-identity'
@@ -93,61 +93,74 @@ onMounted(() => { void check(false) })
 </script>
 
 <template>
-  <ElSettingsSection class="admin-runtime" ariaLabelledby="admin-runtime-heading" :description="t('admin.runtimeSummary')" v-bind="{ 'aria-busy': busy }" density="compact">
-    <template #title><span id="admin-runtime-heading">{{ t('admin.runtimeTitle') }}</span></template>
-    <template #actions><ElButton text :loading="checkLoading" @click="check(true)">{{ t('admin.runtimeRecheck') }}</ElButton></template>
-    <ElAlert v-if="error" :title="t(error)" type="error" :closable="false" show-icon />
+  <FsusSettingsSection class="admin-runtime" v-bind="{ 'aria-busy': busy, 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-runtime-heading' }">
+    <header class="runtime-heading">
+      <div>
+        <h2 id="admin-runtime-heading">{{ t('admin.runtimeTitle') }}</h2>
+        <p>{{ t('admin.runtimeSummary') }}</p>
+      </div>
+      <FsusButton variant="ghost" :loading="checkLoading" @click="check(true)">{{ t('admin.runtimeRecheck') }}</FsusButton>
+    </header>
+    <FsusAlert v-if="error" :title="t(error)" tone="danger" :closable="false" show-icon />
     <div v-if="state" class="runtime-body" aria-live="polite">
-      <ElStatusSummary density="compact" :tone="summaryTone">
-        <template #label>{{ snapshotReady ? t('admin.runtimeHealthy') : t('admin.runtimePreparing') }}</template>
-        <template #status>
-          <ElTag size="small" :type="snapshotReady ? (hasPending ? 'warning' : 'success') : 'warning'">
-            {{ snapshotReady ? t('admin.snapshotReadySummary') : t('admin.snapshotNotReadySummary') }}
-          </ElTag>
-        </template>
-        <template #updated>
+      <FsusStatusSummary :tone="summaryTone"
+        :label="snapshotReady ? t('admin.runtimeHealthy') : t('admin.runtimePreparing')" v-bind="{ 'data-fsus-density': 'compact' }">
+        <FsusTag size="sm" :tone="snapshotReady ? (hasPending ? 'warning' : 'success') : 'warning'">
+          {{ snapshotReady ? t('admin.snapshotReadySummary') : t('admin.snapshotNotReadySummary') }}
+        </FsusTag>
+        <span class="runtime-checked">
           {{ t('admin.runtimeLastChecked') }} ·
           <time :datetime="new Date(state.cluster.observedAt).toISOString()">{{ formatTime(state.cluster.observedAt) }}</time>
-        </template>
-      </ElStatusSummary>
-      <ElKeyValueGrid density="compact">
-        <ElKeyValueItem :label="t('admin.runtimeSyncLabel')" :value="hasPending ? t('admin.runtimePendingCount', { count: pendingCount.toString() }) : t('admin.runtimeAllSynced')" />
-        <ElKeyValueItem :label="t('admin.runtimeVersionLabel')" :value="shortVersion" monospace />
-        <ElKeyValueItem :label="t('admin.processStart')">
+        </span>
+      </FsusStatusSummary>
+      <FsusKeyValueGrid v-bind="{ 'data-fsus-density': 'compact' }">
+        <FsusKeyValueItem :label="t('admin.runtimeSyncLabel')" :value="hasPending ? t('admin.runtimePendingCount', { count: pendingCount.toString() }) : t('admin.runtimeAllSynced')" />
+        <FsusKeyValueItem :label="t('admin.runtimeVersionLabel')"><code>{{ shortVersion }}</code></FsusKeyValueItem>
+        <FsusKeyValueItem :label="t('admin.processStart')">
           <time :datetime="new Date(state.cluster.startedAt).toISOString()">{{ formatTime(state.cluster.startedAt) }}</time>
-        </ElKeyValueItem>
-      </ElKeyValueGrid>
-      <ElDiagnosticsList density="compact">
-        <ElDiagnosticsItem density="compact" :detail-label="t('admin.runtimeTechnicalDetails')">
-          <template #detail>
+        </FsusKeyValueItem>
+      </FsusKeyValueGrid>
+      <FsusDiagnosticsList v-bind="{ 'data-fsus-density': 'compact' }">
+        <li class="runtime-detail-item">
+          <details>
+            <summary>{{ t('admin.runtimeTechnicalDetails') }}</summary>
             <div class="runtime-technical">
-              <ElKeyValueGrid density="compact">
-                <ElKeyValueItem :label="t('admin.runtimeSyncedCursor')" :value="state.operations.publicationWatermark.toString()" monospace />
-                <ElKeyValueItem :label="t('admin.runtimeLeaseCheck')" :value="t('admin.runtimeLeaseAge', { age: state.cluster.leaseAgeMs })" />
-                <ElKeyValueItem v-if="state.cluster.nodeId" :label="t('admin.nodeLabel')" :value="state.cluster.nodeId" />
-                <ElKeyValueItem v-if="state.operations.oldestPendingAt !== null" :label="t('admin.oldestPendingEvent')">
+              <FsusKeyValueGrid v-bind="{ 'data-fsus-density': 'compact' }">
+                <FsusKeyValueItem :label="t('admin.runtimeSyncedCursor')"><code>{{ state.operations.publicationWatermark.toString() }}</code></FsusKeyValueItem>
+                <FsusKeyValueItem :label="t('admin.runtimeLeaseCheck')" :value="t('admin.runtimeLeaseAge', { age: state.cluster.leaseAgeMs })" />
+                <FsusKeyValueItem v-if="state.cluster.nodeId" :label="t('admin.nodeLabel')" :value="state.cluster.nodeId" />
+                <FsusKeyValueItem v-if="state.operations.oldestPendingAt !== null" :label="t('admin.oldestPendingEvent')">
                   <time :datetime="new Date(state.operations.oldestPendingAt).toISOString()">{{ formatTime(state.operations.oldestPendingAt) }}</time>
-                </ElKeyValueItem>
-              </ElKeyValueGrid>
+                </FsusKeyValueItem>
+              </FsusKeyValueGrid>
               <div class="runtime-identifiers">
                 <div v-for="[label, value] in ([['admin.buildVersion', state.cluster.buildVersion], ['admin.instanceId', state.cluster.instanceId]] as const)" :key="label" class="runtime-identifier">
                   <span class="runtime-identifier-label">{{ t(label) }}</span>
-                  <ElCopyableDetail :value="value" :label="t('admin.copy')" :copied-label="t('admin.copied')" :error-label="t('admin.copyFailed')" />
+                  <FsusCopyableDetail :key="value" :value="value" :copy-label="t('admin.copy')"
+                    :copied-label="t('admin.copied')" :copy-error-label="t('admin.copyFailed')" />
                 </div>
               </div>
             </div>
-          </template>
-        </ElDiagnosticsItem>
-      </ElDiagnosticsList>
+          </details>
+        </li>
+      </FsusDiagnosticsList>
     </div>
-    <ElSkeleton v-else-if="checkLoading && !error" :rows="2" animated />
-  </ElSettingsSection>
+    <FsusSkeleton v-else-if="checkLoading && !error" :rows="2" animated />
+  </FsusSettingsSection>
 </template>
 
 <style scoped>
 .admin-runtime { min-width: 0; }
+.runtime-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.runtime-heading > div { flex: 1 1 16rem; min-width: 0; }
+.runtime-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.runtime-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.runtime-checked { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); }
+.runtime-detail-item { list-style: none; }
+.runtime-detail-item summary { cursor: pointer; }
+.runtime-detail-item details[open] > summary { margin-block-end: var(--fsus-space-3); }
 .runtime-body, .runtime-technical { display: grid; gap: var(--fsus-space-3); min-width: 0; }
 .runtime-identifiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: var(--fsus-space-3) var(--fsus-space-4); min-width: 0; }
 .runtime-identifier { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.runtime-identifier-label { color: var(--el-text-color-secondary); font-size: var(--el-font-size-extra-small); font-weight: 500; line-height: 1.45; }
+.runtime-identifier-label { color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-sm-size); font-weight: 500; line-height: 1.45; }
 </style>

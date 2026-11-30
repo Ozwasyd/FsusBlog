@@ -75,7 +75,7 @@ public sealed class AdminInboxReadPostgresTests
         Assert.Equal(("", 0), (Text(remaining), remaining.ReadInt32()));
         Assert.Equal(initial, await fixture.Scalar<long>("select read_through from public.inbox_conversation where id=$1", ticket));
         Assert.Equal(finalAccount, (await Send(WireRoutes.InboxReplay, accountToken, OK, site: true)).Body);
-        await fixture.Exec("update public.admin_principal set generation=generation+1 where id=$1", secondAdmin);
+        await fixture.Exec("update public.blog_user set generation=generation+1 where id=$1", secondAdmin);
         await Send(ack, secondToken, Unauthorized, second.Snapshot, newcomer);
 
         async Task<(byte[] Body, string? Snapshot, string? Unread)> Send(string path, string token, HttpStatusCode expectation,

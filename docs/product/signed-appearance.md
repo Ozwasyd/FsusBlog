@@ -1,6 +1,6 @@
 # 签名主题与字体
 
-v2 站点可以在部署时选择签名的主题和字体。未配置签名目录时使用 FsusUI 随发布包提供的样式。用于管理 Passkey 的独立管理员页面继续使用内置样式。
+v2 站点可以在部署时选择签名的主题和字体。未配置签名目录时使用 FsusUI 随发布包提供的样式。管理后台身份与设置页面继续使用内置样式。
 
 将 `FSUSBLOG_APPEARANCE_ROOT` 设为主机受信运维账号提供的绝对路径。目录应为 `0700`，文件为 `0400`，路径须解析到非符号链接的实际位置。它需要与静态发布目录及作者媒体目录分开。服务启动时只读该目录，分别验证已批准来源、原始归档摘要、ECDSA P1363 SHA-256 签名、公钥信任期限和声明的内容。错误配置或损坏归档会使启动失败。服务不会解压到磁盘，也不会装载包内程序。运维通过更换完整的只读目录并重启来发布或撤除外观。
 
@@ -19,13 +19,13 @@ v2 原生 ZIP 包必须含有 `manifest.json`，其中 `Format` 为 1。还需�
 
 在线启用可在配置了签名目录与 HTTPS 来源（单域名或独立管理域名均可）后自动激活（也可通过 `FSUSBLOG_APPEARANCE_ACTIVATION=false` 静默关闭）。新库由 `apply` 安装对应表结构。初始版本 0 读取部署文件中的主题与字体。管理员可以在 **Site appearance** 查看可用签名包、选择主题和字体或恢复上一组配置。每次保存绑定当前版本、当前包摘要、指定的下一组包摘要和回滚动作，并要求管理员 Passkey 用户验证和一次性 PoW。版本冲突返回 409。事务递增版本并记录管理员、时间、回滚标记和包摘要。只有仍受信的原始归档可以恢复。管理员选择仅修改数据库。
 
-**Appearance history** 从同一事务写入的启用审计读取全站变更。`GET /api/v2/admin/identity/appearance/history.aeds` 仅在独立管理员来源和在线外观启用时提供，要求当前有效的管理员会话并返回 `no-store`。记录按版本倒序，含版本、审计写入的 UTC 时间、管理员当前账号名称、操作类型，以及变更前后的主题与字体归档摘要。内置选项的摘要为空。默认读取 20 项，`limit` 可指定 1 到 50 项，`before` 只读取低于所给版本的记录。两者都使用无前导零的正整数，仅接受各一次。若还有早期记录，响应给出下一页使用的 `before`。
+**Appearance history** 从同一事务写入的启用审计读取全站变更。`GET /api/v2/admin/identity/appearance/history.aeds` 仅在管理后台与在线外观同时启用时提供，要求当前有效的管理员会话并返回 `no-store`。记录按版本倒序，含版本、审计写入的 UTC 时间、管理员当前账号名称、操作类型，以及变更前后的主题与字体归档摘要。内置选项的摘要为空。默认读取 20 项，`limit` 可指定 1 到 50 项，`before` 只读取低于所给版本的记录。两者都使用无前导零的正整数，仅接受各一次。若还有早期记录，响应给出下一页使用的 `before`。
 
 固定 v1 已注册 `GET /api/binary/author/ops/themes/activations/{scope}/history`，其中包含按范围保存的启用 UUID、配置版本、模式及失败记录。v2 历史使用实际保留的全站启用和回滚记录，单独以 AEDS 帧 33002 返回。审计中的内部管理员 UUID 和存储路径无需交给浏览器。版本 0 是部署选择，没有启用审计记录。 [固定 v1 历史路由](https://github.com/Ozwasyd/FsusBlog/blob/2605b438eed8f16d12ddddf033d08a6fa18fcd12/src/backend/Modules/Endpoints/ThemeAdminEndpoints.cs#L15-L29)
 
 启用此模式时，公开 HTML 链接同源 `/site-appearance/current.css`，该路径转向当前版本及字节 SHA-256 对应的样式。字体路径同样包含启用版本和字节摘要。新的启用或回滚均使用新的版本。过期的路径返回 404，即使当前包的内容曾在该版本启用。样式和字体响应设为 `no-store` 和 `Cross-Origin-Resource-Policy: same-origin`，请求用一秒预算取得当前版本并在响应前释放数据库事务。已经获准的响应可以传完，浏览器已加载的样式在重载后更新。密钥到期、检测到时钟回退或部署者更新撤销并重启时，站点恢复内置外观。发布者密钥撤销由运维更新独立批准材料。关闭在线开关后，重启恢复使用部署选定的主题和字体，数据库启用记录保留。
 
-在 **Site appearance** 选择当前受信的签名 `.fsfont` 后，可打开 **Font details** 查看已核验的家族名、许可证正文和名称、字重和字型、WOFF2 字节数及摘要、Unicode 范围和包内来源声明。v2 原生 ZIP 的详情展示其清单核验后的许可证和字体面。包内来源用于许可证追溯，签名信任仍来自运维独立批准的来源与密钥。`GET /api/v2/admin/identity/appearance/font.aeds?digest=<归档 SHA-256>` 要求独立管理员来源、在线外观已启用和当前有效的管理员会话，以 AEDS 帧 33039 返回 `no-store` 的结果。查询使用原始归档的小写 SHA-256。主题和未知包均无详情。查看详情无需启用所选字体。
+在 **Site appearance** 选择当前受信的签名 `.fsfont` 后，可打开 **Font details** 查看已核验的家族名、许可证正文和名称、字重和字型、WOFF2 字节数及摘要、Unicode 范围和包内来源声明。v2 原生 ZIP 的详情展示其清单核验后的许可证和字体面。包内来源用于许可证追溯，签名信任仍来自运维独立批准的来源与密钥。`GET /api/v2/admin/identity/appearance/font.aeds?digest=<归档 SHA-256>` 要求管理后台与在线外观均已启用且持有当前有效的管理员会话，以 AEDS 帧 33039 返回 `no-store` 的结果。查询使用原始归档的小写 SHA-256。主题和未知包均无详情。查看详情无需启用所选字体。
 
 浏览器场景用 `FSUSBLOG_TEST_ADMIN_APPEARANCE=1 FSUSBLOG_TEST_ADMIN_APPEARANCE_FSFONT=1` 启用。该场景比对实际签名归档、许可证和 WOFF2 的摘要及长度，并检查普通站点来源、匿名请求、读者凭据和会话撤销后的请求。
 
@@ -33,7 +33,7 @@ v2 原生 ZIP 包必须含有 `manifest.json`，其中 `Format` 为 1。还需�
 
 ## 启用兼容的 v1 主题颜色
 
-将符合此子集的包登记为 `"Format": "fstheme-v1-palette"`，使用 `<archive-sha256>.fstheme` 和原始 ZIP 的分离签名。部署者独立批准来源摘要与发布者公钥。管理员通过现有的 **Site appearance** 启用或回滚，使用原始 `.fstheme` 的归档摘要作为坐标。颜色沿用 v2 的站点同源外观作用域，覆盖公开和写作页面。独立管理员来源使用其内置样式。
+将符合此子集的包登记为 `"Format": "fstheme-v1-palette"`，使用 `<archive-sha256>.fstheme` 和原始 ZIP 的分离签名。部署者独立批准来源摘要与发布者公钥。管理员通过现有的 **Site appearance** 启用或回滚，使用原始 `.fstheme` 的归档摘要作为坐标。颜色沿用 v2 的站点同源外观作用域，覆盖公开和写作页面，管理后台页面继续使用其内置样式。
 
 此子集要求固定 v1 的五个必需条目、`["light", "dark"]`、仅 `supports.public` 为真、空的闭合配置、空白的 `styles/theme.css` 和声明的预览条目。`styles/tokens.css` 仅有两个规则，分别匹配 `:root[data-theme="<id>"]` 和带有 `[data-color-scheme="dark"]` 的同一主题根。每个规则依序声明 `--fsus-color-action-primary`、`--fsus-color-action-primary-hover`，值为带分号的六位十六进制颜色。程序沿用 v2 对比度检查，按固定模板输出四个颜色。预览图只参加归档结构和摘要检查。 [固定 v1 包格式](https://github.com/Ozwasyd/FsusBlog/blob/2605b438eed8f16d12ddddf033d08a6fa18fcd12/docs/themes/package-format.md)
 

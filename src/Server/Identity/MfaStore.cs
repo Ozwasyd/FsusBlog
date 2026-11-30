@@ -142,12 +142,12 @@ internal sealed class MfaStore(NpgsqlDataSource source, TotpSecret secrets, Inst
         bool persistentEnabled, CancellationToken ct) => Run(async (db, tx) =>
     {
         var (digest, bound) = (FlowDigest(attempt.Token), FlowDigest(binding));
-        var actor = await QueryRequired(db, tx, ct, """
-            select u.id,u.generation,s.account_id,f.scope
+        var (actor, isAdmin) = await QueryRequired(db, tx, ct, """
+            select u.id,u.generation,s.account_id,f.scope,u.role='admin'
             from public.blog_user u join public.passkey_subject s on s.user_id=u.id
             join public.mfa_flow f on f.user_id=u.id and f.generation=u.generation
             where u.enabled and f.digest=$1 and f.kind=$2 and f.expires_at>clock_timestamp() for update of u
-            """, r => new Subject(r.GetGuid(0), r.GetInt64(1), r.GetInt32(2), r.GetFieldValue<byte[]>(3)),
+            """, r => (new Subject(r.GetGuid(0), r.GetInt64(1), r.GetInt32(2), r.GetFieldValue<byte[]>(3)), r.GetBoolean(4)),
             Denied, digest, (int)Purpose.Login);
         if (actor.Scope.Length <= bound.Length || !CryptographicOperations.FixedTimeEquals(actor.Scope.AsSpan(0, bound.Length), bound))
             throw Denied();
@@ -159,19 +159,23 @@ internal sealed class MfaStore(NpgsqlDataSource source, TotpSecret secrets, Inst
             throw Denied();
         }
         await ReadFlow(db, tx, actor, Purpose.Login, attempt.Token, consume: true, ct);
-        var session = await IssueSession(db, tx, actor.Id, actor.Generation, actor.Scope[bound.Length..], mfa: true, persistent, ct);
+        var session = await IssueSession(db, tx, actor.Id, actor.Generation, isAdmin, actor.Scope[bound.Length..], mfa: true, persistent, ct);
         return (session, actor.Number);
     }, ct);
 
     internal static async Task<SiteRefreshStore.Issued> IssueSession(NpgsqlConnection db,
-        NpgsqlTransaction tx, Guid id, long generation, byte[] credential, bool mfa, bool persistent, CancellationToken ct)
+        NpgsqlTransaction tx, Guid id, long generation, bool isAdmin, byte[] credential, bool mfa, bool persistent, CancellationToken ct)
     {
         var (token, digest) = SiteRefreshStore.NewToken();
-        var expires = new DateTimeOffset((DateTime)(await Scalar(db, tx, ct, """
-            insert into public.user_session(digest,user_id,generation,expires_at,passkey_credential_id,totp_verified_at)
-            values($1,$2,$3,clock_timestamp()+interval '8 hours',$4,case when $5 then clock_timestamp() else null end)
-            returning expires_at
-            """, digest, id, generation, credential, mfa))!);
+        var expires = new DateTimeOffset((DateTime)(await Scalar(db, tx, ct,
+            "select date_trunc('milliseconds', clock_timestamp() + interval '8 hours')"))!);
+        long? signInId = isAdmin
+            ? await AdminSignInHistory.RecordEntryAsync(db, tx, id, expires, ct)
+            : null;
+        await Execute(db, tx, ct, """
+            insert into public.user_session(digest,user_id,generation,expires_at,passkey_credential_id,totp_verified_at,sign_in_id)
+            values($1,$2,$3,$4,$5,case when $6 then clock_timestamp() else null end,$7)
+            """, digest, id, generation, expires, credential, mfa, Optional(NpgsqlDbType.Bigint, signInId));
         return persistent ? await SiteRefreshStore.Start(db, tx, token, expires, ct) : new(token, expires);
     }
 
@@ -299,15 +303,15 @@ internal sealed class MfaStore(NpgsqlDataSource source, TotpSecret secrets, Inst
         NpgsqlTransaction tx, Subject actor, bool mfa, CancellationToken ct)
     {
         var (token, digest) = SiteRefreshStore.NewToken();
-        await Execute(db, tx, ct, "update public.blog_user set generation=generation+1 where id=$1", actor.Id);
+        await Execute(db, tx, ct, "update public.blog_user set generation=generation+1,generation_changed_at=clock_timestamp() where id=$1", actor.Id);
         var expiry = await Scalar(db, tx, ct, """
-            insert into public.user_session(digest,user_id,generation,expires_at,passkey_credential_id,totp_verified_at)
-            select $1,s.user_id,u.generation,s.expires_at,s.passkey_credential_id,case when $2 then clock_timestamp() else null end
+            insert into public.user_session(digest,user_id,generation,expires_at,passkey_credential_id,totp_verified_at,sign_in_id)
+            select $1,s.user_id,u.generation,s.expires_at,s.passkey_credential_id,case when $2 then clock_timestamp() else null end,s.sign_in_id
             from public.user_session s join public.blog_user u on u.id=s.user_id
             where s.digest=$3 and s.expires_at>clock_timestamp()
             returning expires_at
             """, digest, mfa, actor.Scope) is DateTime expiresAt ? expiresAt : throw Denied();
-        await Execute(db, tx, ct, "delete from public.user_session where user_id=$1 and digest<>$2", actor.Id, digest);
+        await AdminSignInHistory.RetireOthersAsync(db, tx, actor.Id, digest, ct);
         await Execute(db, tx, ct, "delete from public.mfa_flow where user_id=$1", actor.Id);
         return (token, expiry);
     }

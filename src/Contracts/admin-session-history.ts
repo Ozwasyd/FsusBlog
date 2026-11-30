@@ -32,7 +32,7 @@ export function decodeAdminSessionHistory(payload: Uint8Array, generation: bigin
     const expiresAt = time(signIn.expiresAt);
     if (expiresAt <= startedAt) throw invalid();
     if (signIn.state === AdminSignInState.Current) {
-      if (i !== 0 || signIn.endedAt !== 0n) throw invalid();
+      if (signIn.endedAt !== 0n) throw invalid();
       rows.push({ startedAt, expiresAt, endedAt: null, state: 'current' });
     } else {
       const endedAt = time(signIn.endedAt);

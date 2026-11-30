@@ -55,6 +55,10 @@ async function requireSameInput(page, host, element, content) {
     'Moving the Inspector must keep the same editing control and Vue slot')
   assert.equal(await label(page).inputValue(), content)
   assert.equal(await page.locator('#new-property-label').count(), 1, 'Rehosting must not clone the property input')
+  assert.equal(await label(page).count(), 1, 'Rehosting must not clone the property input')
+  assert.equal(await target.evaluate(input => input instanceof HTMLInputElement && input.id === 'new-property-label' &&
+    document.querySelectorAll(`#${CSS.escape(input.id)}`).length === 1), true,
+    'The same native property input must retain its unique stable ID')
 }
 
 export async function exerciseInspector({ page, screenshot, token, observations }) {

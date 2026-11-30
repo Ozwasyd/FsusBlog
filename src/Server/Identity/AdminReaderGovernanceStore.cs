@@ -30,7 +30,8 @@ internal sealed class AdminReaderGovernanceStore(AdminSessionGate gate, AdminSte
                     from public.blog_user u
                     left join public.passkey_subject s on s.user_id = u.id
                     left join public.comment_public_handle h on h.user_id = u.id
-                    where ($1 = ''
+                    where u.role = 'user'
+                      and ($1 = ''
                            or ($9 and s.account_id = $3)
                            or (not $9 and (
                                u.name ilike $2 escape '\'
@@ -75,9 +76,9 @@ internal sealed class AdminReaderGovernanceStore(AdminSessionGate gate, AdminSte
                     select count(*)::int as cnt from public.comment_account_owner co where co.user_id = p.id
                 ) cm on p.id is not null
                 left join lateral (
-                    select a.happened_at, ap.handle as actor_handle, a.reason
+                    select a.happened_at, ap.name as actor_handle, a.reason
                     from public.admin_reader_governance_audit a
-                    join public.admin_principal ap on ap.id = a.principal_id
+                    join public.blog_user ap on ap.id = a.principal_id
                     where a.user_id = p.id order by a.id desc limit 1
                 ) ga on p.id is not null
                 order by p.account_id desc nulls last, p.id desc nulls last
@@ -134,8 +135,8 @@ internal sealed class AdminReaderGovernanceStore(AdminSessionGate gate, AdminSte
 
             var previousEnabled = await CheckTarget(db, tx, normalized, forUpdate: true, ct);
             var nextGeneration = (long)(await SqlCommands.Scalar(db, tx, ct, """
-                update public.blog_user set enabled = $2, generation = generation + 1
-                where id = $1 returning generation
+                update public.blog_user set enabled = $2, generation = generation + 1, generation_changed_at = clock_timestamp()
+                where id = $1 and role = 'user' returning generation
                 """, normalized.UserId, normalized.TargetEnabled) ?? throw TargetNotFound());
 
             var revokedSessions = 0;
@@ -174,7 +175,7 @@ internal sealed class AdminReaderGovernanceStore(AdminSessionGate gate, AdminSte
         AdminReaderStatusCommand command, bool forUpdate, CancellationToken ct)
     {
         var (enabled, generation) = await SqlCommands.QueryRequired(db, tx, ct,
-            $"select enabled, generation from public.blog_user where id = $1{(forUpdate ? " for update" : "")}",
+            $"select enabled, generation from public.blog_user where id = $1 and role = 'user'{(forUpdate ? " for update" : "")}",
             r => (r.GetBoolean(0), r.GetInt64(1)), TargetNotFound, command.UserId);
         if (generation != command.ExpectedGeneration || enabled == command.TargetEnabled)
             throw new BusinessException(Rejection.Conflict, "The reader account state changed. Reload the reader list.");

@@ -25,6 +25,23 @@ internal sealed partial class WebPages(string template, PublicSiteConfiguration?
     private const string HeadClose = "</head>";
     private const string DefaultTitleTag = "<title>Fsu's Blog</title>";
     private const string DefaultHtmlLangTag = "<html lang=\"en\">";
+    private const string DefaultFaviconLinks =
+        "<link rel=\"icon\" type=\"image/svg+xml\" href=\"" + PublicSiteConfiguration.DefaultFaviconSvgUrl + "\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"96x96\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-96x96.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"96x96\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-96x96.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"64x64\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-64x64.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"64x64\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-64x64.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"48x48\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-48x48.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"48x48\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-48x48.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-32x32.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-32x32.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"16x16\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-16x16.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"16x16\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-16x16.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/x-icon\" href=\"" + PublicSiteConfiguration.DefaultFaviconIcoUrl + "\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/x-icon\" href=\"" + PublicSiteConfiguration.DefaultFaviconDarkIcoUrl + "\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"mask-icon\" href=\"" + PublicSiteConfiguration.DefaultSafariPinnedTabUrl + "\" color=\"" + PublicSiteConfiguration.DefaultSafariPinnedTabColor + "\">";
+    private const string DefaultAppleTouchIconLink =
+        "<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"" + PublicSiteConfiguration.DefaultAppleTouchIconUrl + "\">";
     private static readonly string[] ServerManagedMetaNames =
     [
         "fsus-public-search-mode",
@@ -33,7 +50,6 @@ internal sealed partial class WebPages(string template, PublicSiteConfiguration?
         "fsus-pdf-export",
         "fsus-public-hot-articles",
         "fsus-article-read-proof",
-        "fsus-public-origin",
         "fsus-locale",
         "fsus-site-title"
     ];
@@ -140,7 +156,7 @@ internal sealed partial class WebPages(string template, PublicSiteConfiguration?
             <div class="public-initial-actions">{searchLink}<a href="/login">{SiteLocale.Html(locale, "nav.login")}</a>{SiteLocale.Selector(locale)}</div>
             </div></header><main id="page-content" tabindex="-1" data-fsus-public-content{flow}>{content}</main></div>
             """;
-        return RenderPage(shell, title, description, locale, noIndex, publicPath, useAppearance: true, locale: locale, publicOrigin: null, currentSeo: currentSeo);
+        return RenderPage(shell, title, description, locale, noIndex, publicPath, useAppearance: true, locale: locale, currentSeo: currentSeo);
     }
 
     private static string RenderBrandHtml(Contracts.SiteSeo? seo)
@@ -171,14 +187,14 @@ internal sealed partial class WebPages(string template, PublicSiteConfiguration?
 
     internal byte[] ReaderRegistrationPage(string locale = SiteLocale.Default) => SiteAuthPage(locale, "page.register", "readerRegistration.subtitle");
 
-    // Admin and authoring surfaces opt out of public appearance stylesheets and carry optional canonical public origin.
-    internal byte[] AdminPage(string? publicOrigin = null) =>
+    // Admin and authoring surfaces opt out of public appearance stylesheets.
+    internal byte[] AdminPage() =>
         RenderPage(content: "", title: null, description: null, language: null, noIndex: true,
-            publicPath: null, useAppearance: false, locale: null, publicOrigin: publicOrigin);
+            publicPath: null, useAppearance: false, locale: null);
 
     internal byte[] Page(string content = "", string? title = null, string? description = null, string? language = null,
         bool noIndex = false, string? publicPath = null, bool useAppearance = true, string? locale = null) =>
-        RenderPage(content, title, description, language, noIndex, publicPath, useAppearance, locale, publicOrigin: null);
+        RenderPage(content, title, description, language, noIndex, publicPath, useAppearance, locale);
 
     private byte[] SiteAuthPage(string locale, string title, string subtitle) => RenderPage($"""
         <header class="site-auth-header"><div class="site-auth-bar">
@@ -188,10 +204,10 @@ internal sealed partial class WebPages(string template, PublicSiteConfiguration?
         <h1>{SiteLocale.Html(locale, title)}</h1><p>{SiteLocale.Html(locale, subtitle)}</p></div>
         <noscript>{SiteLocale.Html(locale, "login.noScript")}</noscript></main>
         """, title: SiteLocale.Text(locale, title), description: null, language: locale, noIndex: true,
-        publicPath: null, useAppearance: true, locale: locale, publicOrigin: null);
+        publicPath: null, useAppearance: true, locale: locale);
 
     private byte[] RenderPage(string content, string? title, string? description, string? language,
-        bool noIndex, string? publicPath, bool useAppearance, string? locale, string? publicOrigin, Contracts.SiteSeo? currentSeo = null)
+        bool noIndex, string? publicPath, bool useAppearance, string? locale, Contracts.SiteSeo? currentSeo = null)
     {
         var seo = currentSeo ?? site?.Seo;
         var currentTitle = seo?.Title ?? PublicSiteConfiguration.DefaultTitle;
@@ -245,11 +261,23 @@ internal sealed partial class WebPages(string template, PublicSiteConfiguration?
                     Meta("author", seo.Author);
                     Meta("theme-color", seo.ThemeColor);
                     Meta("og:image", seo.OgImage, "property");
+                }
+                if (seo.FaviconSvgUrl.Length > 0 || seo.FaviconIcoUrl.Length > 0 || seo.FaviconPngUrl.Length > 0)
+                {
                     Link("icon", seo.FaviconSvgUrl, "image/svg+xml");
                     Link("icon", seo.FaviconIcoUrl, "image/x-icon");
                     Link("icon", seo.FaviconPngUrl, "image/png");
-                    Link("apple-touch-icon", seo.AppleTouchIconUrl, null);
                 }
+                else
+                {
+                    head.Append(DefaultFaviconLinks);
+                    if (existingMetaNames.Add("msapplication-config"))
+                        Meta("msapplication-config", PublicSiteConfiguration.DefaultBrowserConfigUrl);
+                }
+                if (seo.AppleTouchIconUrl.Length > 0)
+                    Link("apple-touch-icon", seo.AppleTouchIconUrl, null);
+                else
+                    head.Append(DefaultAppleTouchIconLink);
 
                 void Meta(string name, string value, string attribute = "name")
                 {
@@ -262,14 +290,6 @@ internal sealed partial class WebPages(string template, PublicSiteConfiguration?
                     var typed = type is null ? "" : $" type=\"{type}\"";
                     head.Append($"<link rel=\"{relation}\"{typed} href=\"{encoder.Encode(url)}\">");
                 }
-            }
-
-            if (!string.IsNullOrWhiteSpace(publicOrigin))
-            {
-                if (publicOrigin.Contains('\0'))
-                    throw new InvalidOperationException("Public origin contains an invalid character.");
-                if (existingMetaNames.Add("fsus-public-origin"))
-                    head.Append($"<meta name=\"fsus-public-origin\" content=\"{encoder.Encode(publicOrigin)}\">");
             }
 
             if (head.Length > 0)

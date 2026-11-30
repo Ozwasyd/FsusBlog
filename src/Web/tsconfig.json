@@ -10,7 +10,7 @@
     "skipLibCheck": true,
     "jsx": "preserve",
     "jsxImportSource": "vue",
-    "types": ["vite/client", "node", "@ozwasyd/element-plus/global"],
+    "types": ["vite/client", "node", "@ozwasyd/fsusui/global"],
     "paths": {
       "vue": ["./node_modules/vue"],
       "@vue/*": ["./node_modules/@vue/*"]

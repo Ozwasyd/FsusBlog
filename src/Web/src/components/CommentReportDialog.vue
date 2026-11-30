@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
 import { onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { ElAlert, ElButton, ElDialog, ElInput, ElOption, ElSelect } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton, FsusDialog, FsusFormItem, FsusInput, FsusSelect } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { commentReportReasons, reportComment, type CommentReportReason } from '../../../Contracts/comment-reports'
 import { WireLimits } from '../../../Contracts/wire.generated'
@@ -13,7 +13,7 @@ const reasonLabels: Record<CommentReportReason, MessageKey> = {
   spam: 'comment.reason.spam', harassment: 'comment.reason.harassment', hate: 'comment.reason.hate', privacy: 'comment.reason.privacy',
   illegal: 'comment.reason.illegal', misinformation: 'comment.reason.misinformation', other: 'comment.reason.other',
 }
-const reason = ref<CommentReportReason>()
+const reason = ref<CommentReportReason | null>(null)
 const detail = ref('')
 const pending = ref(false)
 const error = ref<MessageKey | ''>('')
@@ -23,7 +23,7 @@ let request: AbortController | undefined
 function reset() {
   request?.abort()
   request = undefined
-  reason.value = undefined
+  reason.value = null
   detail.value = ''
   pending.value = false
   error.value = ''
@@ -72,27 +72,27 @@ async function send() {
 </script>
 
 <template>
-  <ElDialog :model-value="!!commentId" :title="t('comment.reportTitle')" append-to-body destroy-on-close
-    :close-on-click-modal="false" :before-close="dismiss" width="min(calc(100vw - 2rem), 30rem)">
+  <FsusDialog :open="!!commentId" :title="t('comment.reportTitle')" destroy-on-close
+    :close-on-click-backdrop="false" :before-close="dismiss" width="min(calc(100vw - 2rem), 30rem)">
     <p v-if="receipt" role="status">
       {{ receipt.duplicate ? t('comment.reportDuplicate') : t('comment.reportSaved') }}
       {{ t('comment.reportId', { id: String(receipt.id) }) }}
     </p>
     <div v-else class="comment-report-fields">
-      <ElSelect v-model="reason" :ariaLabel="t('comment.reportReason')" :placeholder="t('comment.chooseReason')" :disabled="pending">
-        <ElOption v-for="choice in commentReportReasons" :key="choice" :label="t(reasonLabels[choice])" :value="choice" />
-      </ElSelect>
-      <ElInput v-model="detail" type="textarea" :label="t('comment.reportDetails')" v-bind="{ rows: 4, maxlength: WireLimits.CommentReportDetailChars }"
-        :disabled="pending" />
-      <ElAlert v-if="error" :title="t(error)" type="error" :closable="false" />
+      <FsusSelect :model-value="reason" @update:model-value="value => reason = commentReportReasons.find(choice => choice === value) ?? null" v-bind="{ 'aria-label': t('comment.reportReason') }" :placeholder="t('comment.chooseReason')" :disabled="pending" :options="commentReportReasons.map(value => ({ value, label: t(reasonLabels[value]) }))" />
+      <FsusFormItem :label="t('comment.reportDetails')">
+        <FsusInput :model-value="detail" @update:model-value="value => detail = String(value)" type="textarea" v-bind="{ rows: 4, maxlength: WireLimits.CommentReportDetailChars }"
+          :disabled="pending" />
+      </FsusFormItem>
+      <FsusAlert v-if="error" :title="t(error)" tone="danger" :closable="false" :show-icon="false" />
     </div>
     <template #footer>
-      <ElButton native-type="button" @click="close">{{ receipt ? t('comment.close') : t('comment.cancel') }}</ElButton>
-      <ElButton v-if="!receipt" native-type="button" type="primary" :disabled="!reason || pending" :loading="pending" @click="send">
+      <FsusButton native-type="button" @click="close">{{ receipt ? t('comment.close') : t('comment.cancel') }}</FsusButton>
+      <FsusButton v-if="!receipt" native-type="button" variant="primary" :disabled="!reason || pending" :loading="pending" @click="send">
         {{ t('comment.sendReport') }}
-      </ElButton>
+      </FsusButton>
     </template>
-  </ElDialog>
+  </FsusDialog>
 </template>
 
 <style scoped>

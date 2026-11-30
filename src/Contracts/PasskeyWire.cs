@@ -101,10 +101,11 @@ public static class PasskeyWire
         return Aeds.Encode(FrameType.AuthLoginFlow, payload);
     }
 
-    public static byte[] AuthenticatedAdministrator()
+    public static byte[] AuthenticatedAdministrator(int accountId = 1)
     {
+        if (accountId <= 0) throw new ArgumentOutOfRangeException(nameof(accountId));
         var payload = new byte[PasskeyAuthLoginFlowSize];
-        BinaryPrimitives.WriteInt32LittleEndian(payload, 1);
+        BinaryPrimitives.WriteInt32LittleEndian(payload, accountId);
         payload[4] = 1;
         payload[7] = 1;
         "administrator"u8.CopyTo(payload.AsSpan(8));

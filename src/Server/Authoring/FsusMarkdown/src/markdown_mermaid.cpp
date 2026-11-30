@@ -410,7 +410,7 @@ struct parsed_node_token final {
   out.append("\" preserveAspectRatio=\"xMidYMid meet\" role=\"img\" aria-label=\"Mermaid diagram\">");
   out.append("<defs><marker id=\"");
   out.append(marker_id);
-  out.append("\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path class=\"mermaid-arrow\" d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"var(--el-text-color-secondary, #71717a)\" /></marker></defs>");
+  out.append("\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path class=\"mermaid-arrow\" d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"var(--fsus-color-text-quiet, #71717a)\" /></marker></defs>");
 
   for (const auto& edge : graph.edges) {
     const auto from_it = node_boxes.find(edge.from_key);
@@ -434,7 +434,7 @@ struct parsed_node_token final {
     out.append(std::to_string(x2));
     out.append("\" y2=\"");
     out.append(std::to_string(y2));
-    out.append("\" stroke=\"var(--el-text-color-secondary, #71717a)\" stroke-width=\"2\" marker-end=\"url(#");
+    out.append("\" stroke=\"var(--fsus-color-text-quiet, #71717a)\" stroke-width=\"2\" marker-end=\"url(#");
     out.append(marker_id);
     out.append(")\" />");
   }
@@ -451,12 +451,12 @@ struct parsed_node_token final {
     out.append(std::to_string(box.width));
     out.append("\" height=\"");
     out.append(std::to_string(box.height));
-    out.append("\" rx=\"16\" fill=\"var(--el-bg-color-overlay, #ffffff)\" stroke=\"var(--el-border-color, #d4d4d8)\" stroke-width=\"1.5\" />");
+    out.append("\" rx=\"16\" fill=\"var(--fsus-color-surface-overlay, #ffffff)\" stroke=\"var(--fsus-color-border-subtle, #e4e4e7)\" stroke-width=\"1.5\" />");
     out.append("<text class=\"mermaid-label\" x=\"");
     out.append(std::to_string(box.center_x));
     out.append("\" y=\"");
     out.append(std::to_string(box.center_y));
-    out.append("\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"var(--el-text-color-primary, #18181b)\" font-size=\"14\" font-family=\"Google Sans, Noto Sans SC, system-ui, sans-serif\">");
+    out.append("\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"var(--fsus-color-text-primary, #0f0f11)\" font-size=\"14\" font-family=\"Google Sans, Noto Sans SC, system-ui, sans-serif\">");
     out.append(label);
     out.append("</text>");
   }

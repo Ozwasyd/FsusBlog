@@ -124,7 +124,7 @@ await isolated.withBrowserEvidence(browser, evidence, 'comment-author-delete-res
 
   await challenge(reader, {}, root, 401)
   await challenge(outsider, outsiderAuth, root, 404)
-  await challenge(publisher, publisherAuth, root, 401)
+  await challenge(publisher, publisherAuth, root, 404)
   await challenge(commenter, commenterAuth, 9007199254740993n, 404)
   await challenge(commenter, commenterAuth, root, 400, 'status')
   await challenge(commenter, outsiderAuth, root, 409)

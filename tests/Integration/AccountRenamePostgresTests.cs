@@ -12,12 +12,19 @@ public sealed class AccountRenamePostgresTests
         var admin = await fixture.AdminAsync("rename-admin-caller", 15, key: [2]);
         var currentSessionId = SiteSessions.Id(reader.Id, Store.TokenDigest(reader.Token)!);
 
+        var adminSessionId = SiteSessions.Id(admin.Id, Store.TokenDigest(admin.Token)!);
+
         await using var server = await ServerProcess.Start(fixture.ConnectionString, ct);
 
-        // Unauthenticated or admin-cookie requests must fail with 401.
+        // Unauthenticated requests must fail with 401; another account's session ID with a valid admin session must fail with 409.
         await CheckStatusAsync(Unauthorized, SendSite(HttpMethod.Get, null, currentSessionId));
-        await AdminStatus(server.Client, HttpMethod.Get, WireRoutes.SiteDisplayName, admin.Token, ct, Unauthorized,
+        await AdminStatus(server.Client, HttpMethod.Get, WireRoutes.SiteDisplayName, admin.Token, ct, Conflict,
             configure: r => r.Headers.Add(WireHeaders.CurrentSession, currentSessionId));
+
+        // Unified admin account can manage its own public display name using its own current session binding.
+        using (var adminDisplay = Ok(await SendSite(HttpMethod.Post, admin.Token, adminSessionId,
+            Wire.EncodeSiteDisplayNameCommand(new SiteDisplayNameCommand("站长公开名")))))
+            Assert.Equal("站长公开名", Wire.DecodeSiteDisplayNameState(await adminDisplay.Content.ReadAsByteArrayAsync(ct)).DisplayName);
 
         // Wrong X-Fsus-Current-Session must fail with 409.
         await CheckStatusAsync(Conflict, SendSite(HttpMethod.Get, reader.Token, new string('f', 64)));

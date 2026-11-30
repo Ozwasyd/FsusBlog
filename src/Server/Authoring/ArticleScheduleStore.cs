@@ -10,7 +10,7 @@ internal static class ArticleScheduleStore
     {
         var published = await RevisionHistoryStore.LockCurrent(db, tx, actor, id, expected, ct);
         return new(id, expected, Milliseconds(await SqlCommands.Scalar(db, tx, ct, """
-            select s.due_at from public.article_schedule s join public.admin_principal p on p.id=s.actor_id and p.generation=s.generation
+            select s.due_at from public.article_schedule s join public.blog_user p on p.id=s.actor_id and p.generation=s.generation and p.enabled and p.role='admin'
             where s.article_id=$1 and s.revision=$2 and s.actor_id=$3
             """, id, expected, actor.Id)), published);
     }
@@ -75,8 +75,8 @@ internal static class ArticleScheduleStore
         {
             // Account updates lock the account before any article. Skip a busy account instead of reversing that order.
             if (await SqlCommands.Scalar(db, tx, ct, """
-                select p.enabled and p.generation=$2
-                from public.admin_principal p where p.id=$1 for share skip locked
+                select p.enabled and p.role='admin' and p.generation=$2
+                from public.blog_user p where p.id=$1 for share skip locked
                 """, candidate.Actor, candidate.Generation) is not bool permitted) continue;
             var check = await SqlCommands.QueryOneValue(db, tx, ct, $"""
                 select a.published_revision,s.revision=a.revision and s.actor_id=a.owner_id and not a.deleted

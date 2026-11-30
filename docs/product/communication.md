@@ -18,7 +18,7 @@
 
 ## 2. 管理端工单队列与协作能力
 
-所有管理端站内信能力均在配置合法管理员源后**默认自动开启**（可逐项显式设为 `false` 静默关闭，或设 `FSUSBLOG_ADMIN_ORIGIN=""` 关闭全部管理入口）；所需表结构随 `FsusBlog.V2.Cli` 统一的 `plan` / `apply` 初始化；鉴权采用统一管理员会话与 `X-Fsus-Admin-Permission-Session`（已移除旧 `admin.manage` 子权限拆分）：
+所有管理端站内信能力均在启用管理后台后**默认自动开启**（可逐项显式设为 `false` 静默关闭，或设 `FSUSBLOG_ADMIN_ENABLED=false` 关闭全部管理入口）；所需表结构随 `FsusBlog.V2.Cli` 统一的 `plan` / `apply` 初始化；鉴权采用统一管理员会话与 `X-Fsus-Admin-Permission-Session`（已移除旧 `admin.manage` 子权限拆分）：
 
 | 能力 | 覆盖环境变量（默认开启） | 核心契约与安全边界 |
 | --- | --- | --- |

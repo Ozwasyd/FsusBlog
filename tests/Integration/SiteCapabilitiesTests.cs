@@ -3,7 +3,6 @@ namespace FsusBlog.V2.Integration.Tests;
 public sealed class SiteCapabilitiesTests
 {
     private const string PublicOrigin = "https://blog.example.test";
-    private const string AdminOrigin = "https://admin.example.test";
 
     private static string TempDist() => Path.Combine(Path.GetTempPath(), "fsusblog-cap-" + Guid.NewGuid().ToString("N"));
     private static IConfiguration BuildConfig(Dictionary<string, string?> values) => new ConfigurationBuilder().AddInMemoryCollection(values).Build();
@@ -34,20 +33,20 @@ public sealed class SiteCapabilitiesTests
     public void MinimalConfigActivatesZeroConfigDefaultsWithoutRequiringOptionalPrerequisites()
     {
         var c = Resolve([]);
-        Assert.All(new object?[] { c.PublicSite.Origin, c.SitePasskey, c.AdminIdentity, c.PrivateMediaRoot, c.PublicMediaRoot, c.SitePagesRoot, c.AppearanceRoot, c.TrafficRegionsPath, c.TrafficOrigin }, Assert.Null);
+        Assert.All(new object?[] { c.PublicSite.Origin, c.SitePasskey, c.PrivateMediaRoot, c.PublicMediaRoot, c.SitePagesRoot, c.AppearanceRoot, c.TrafficRegionsPath, c.TrafficOrigin }, Assert.Null);
         Assert.All([c.PublicCommentSubmissions, c.SignedInCommentReplies, c.PrivateInboxWrites, c.DocumentExportTasks, c.PublicHotArticles, c.LocalSearchCorpus, c.WideSearchCorpus, c.SiteConfigOverrideActive], Assert.True);
         Assert.Equal("server", c.PublicSearchMode);
-        Assert.All([c.TrustLoopbackProxy, c.PrivateMediaResumable, c.ArticleReadProof, c.SiteTraffic, c.SiteTrafficReadable, c.ReaderRegistration, c.SitePersistentRefresh, c.SitePageEditor, c.SiteConfigEditor, c.OnlineAppearance], Assert.False);
+        Assert.All([c.TrustLoopbackProxy, c.AdminEnabled, c.PrivateMediaResumable, c.ArticleReadProof, c.SiteTraffic, c.SiteTrafficReadable, c.ReaderRegistration, c.SitePersistentRefresh, c.SitePageEditor, c.SiteConfigEditor, c.OnlineAppearance], Assert.False);
         CheckAdminChannels(c, Assert.False);
         CheckAdminArticleTools(c, Assert.False);
     }
 
     [Fact]
-    public void PublicAndAdminOriginsAutoInferRpIdsAndActivateMatchingCapabilities()
+    public void PublicOriginAutoInfersRpIdAndActivatesMatchingCapabilities()
     {
-        var c = Resolve(new() { [PublicSiteConfiguration.OriginKey] = PublicOrigin, ["FSUSBLOG_ADMIN_ORIGIN"] = AdminOrigin });
-        Assert.Equal((PublicOrigin, new Uri(PublicOrigin), "blog.example.test", new Uri(AdminOrigin), "admin.example.test", new Uri(PublicOrigin)),
-            (c.PublicSite.Origin, c.SitePasskey?.Origin, c.SitePasskey?.RpId, c.AdminIdentity?.Origin, c.AdminIdentity?.RpId, c.TrafficOrigin));
+        var c = Resolve(new() { [PublicSiteConfiguration.OriginKey] = PublicOrigin });
+        Assert.Equal((PublicOrigin, new Uri(PublicOrigin), "blog.example.test", true, new Uri(PublicOrigin)),
+            (c.PublicSite.Origin, c.SitePasskey?.Origin, c.SitePasskey?.RpId, c.AdminEnabled, c.TrafficOrigin));
         Assert.All([c.ArticleReadProof, c.SiteTraffic, c.SiteTrafficReadable, c.ReaderRegistration, c.SitePersistentRefresh, c.SitePageEditor, c.SiteConfigEditor], Assert.True);
         CheckAdminChannels(c, Assert.True);
         CheckAdminArticleTools(c, Assert.True);
@@ -55,7 +54,7 @@ public sealed class SiteCapabilitiesTests
     }
 
     [Fact]
-    public void SinglePublicOriginAutoDerivesBothSiteAndAdminPasskeysAndHttpsCapabilities()
+    public void SinglePublicOriginAutoDerivesPasskeyAndSupportsExplicitAdminDisable()
     {
         using var directories = new SiteFixtureDirectories("fsusblog-single-origin-", "fsusblog-single-dist-");
         var (root, webDist) = directories.Paths;
@@ -64,17 +63,17 @@ public sealed class SiteCapabilitiesTests
 
         var c = Resolve(new() { [SiteCapabilities.DataDirSetting] = root.FullName, [PublicSiteConfiguration.OriginKey] = PublicOrigin }, webDist.FullName);
         var blogUri = new Uri(PublicOrigin);
-        Assert.Equal((PublicOrigin, blogUri, "blog.example.test", blogUri, "blog.example.test"),
-            (c.PublicSite.Origin, c.SitePasskey?.Origin, c.SitePasskey?.RpId, c.AdminIdentity?.Origin, c.AdminIdentity?.RpId));
+        Assert.Equal((PublicOrigin, blogUri, "blog.example.test", true),
+            (c.PublicSite.Origin, c.SitePasskey?.Origin, c.SitePasskey?.RpId, c.AdminEnabled));
         Assert.All([c.ReaderRegistration, c.SitePersistentRefresh, c.AdminInboxReplies, c.AdminCommentBatch, c.SitePageEditor, c.SiteConfigEditor, c.OnlineAppearance], Assert.True);
         CheckAdminArticleTools(c, Assert.True);
 
         var publicOnly = Resolve(new()
         {
-            [SiteCapabilities.DataDirSetting] = root.FullName, [PublicSiteConfiguration.OriginKey] = PublicOrigin, ["FSUSBLOG_ADMIN_ORIGIN"] = "",
+            [SiteCapabilities.DataDirSetting] = root.FullName, [PublicSiteConfiguration.OriginKey] = PublicOrigin, [SiteCapabilities.AdminEnabledSetting] = "false",
         }, webDist.FullName);
         Assert.Equal(blogUri, publicOnly.SitePasskey?.Origin);
-        Assert.Null(publicOnly.AdminIdentity);
+        Assert.False(publicOnly.AdminEnabled);
         Assert.All([publicOnly.AdminInboxReplies, publicOnly.AdminCommentBatch, publicOnly.SitePageEditor, publicOnly.SiteConfigEditor, publicOnly.OnlineAppearance], Assert.False);
         CheckAdminArticleTools(publicOnly, Assert.False);
     }
@@ -87,7 +86,7 @@ public sealed class SiteCapabilitiesTests
         Directory.CreateDirectory(Path.Combine(root.FullName, "appearance"));
         Dictionary<string, string?> cfg = new()
         {
-            [SiteCapabilities.DataDirSetting] = root.FullName, [PublicSiteConfiguration.OriginKey] = PublicOrigin, ["FSUSBLOG_ADMIN_ORIGIN"] = AdminOrigin,
+            [SiteCapabilities.DataDirSetting] = root.FullName, [PublicSiteConfiguration.OriginKey] = PublicOrigin,
         };
         var initial = Resolve(cfg, webDist.FullName);
         Assert.Equal((Path.Combine(root.FullName, "private-media"), Path.Combine(root.FullName, "public-media")),
@@ -118,7 +117,7 @@ public sealed class SiteCapabilitiesTests
         var c = Resolve(new()
         {
             [SiteCapabilities.DataDirSetting] = root.FullName, [PublicSiteConfiguration.OriginKey] = PublicOrigin,
-            ["FSUSBLOG_ADMIN_ORIGIN"] = AdminOrigin, ["FSUSBLOG_PASSKEY_ORIGIN"] = "", [MediaEndpoints.StorageSetting] = "",
+            ["FSUSBLOG_PASSKEY_ORIGIN"] = "", [MediaEndpoints.StorageSetting] = "",
             ["FSUSBLOG_SITE_PAGES"] = "", [AppearanceAssets.RootSetting] = "", [SiteCapabilities.PublicCommentsSetting] = "false",
             [CommentReplies.Setting] = "false", [InboxWriteEndpoints.Setting] = "false", [DocumentExportEndpoints.Setting] = "false",
             [PublicHotArticles.Setting] = "false", [WideSearchCorpusEndpoints.Setting] = "false",
@@ -134,7 +133,7 @@ public sealed class SiteCapabilitiesTests
 
         Assert.All(new object?[] { c.SitePasskey, c.PrivateMediaRoot, c.PublicMediaRoot, c.SitePagesRoot, c.AppearanceRoot }, Assert.Null);
         Assert.Equal("local", c.PublicSearchMode);
-        Assert.All([c.PublicCommentSubmissions, c.SignedInCommentReplies, c.PrivateInboxWrites, c.DocumentExportTasks, c.PublicHotArticles, c.WideSearchCorpus,
+        Assert.All([c.AdminEnabled, c.PublicCommentSubmissions, c.SignedInCommentReplies, c.PrivateInboxWrites, c.DocumentExportTasks, c.PublicHotArticles, c.WideSearchCorpus,
             c.PrivateMediaResumable, c.ArticleReadProof, c.SiteTraffic, c.SiteTrafficReadable, c.ReaderRegistration, c.SitePersistentRefresh, c.SitePageEditor, c.OnlineAppearance], Assert.False);
         CheckAdminChannels(c, Assert.False);
         CheckAdminArticleTools(c, Assert.False);
@@ -148,6 +147,9 @@ public sealed class SiteCapabilitiesTests
         {
             [(PublicHotArticles.Setting, "maybe")],
             [(SiteCapabilities.LocalSearchCorpusSetting, "maybe")],
+            [(SiteCapabilities.AdminEnabledSetting, "maybe")],
+            [(SiteCapabilities.AdminEnabledSetting, "true")],
+            [(PublicSiteConfiguration.OriginKey, PublicOrigin), ("FSUSBLOG_PASSKEY_ORIGIN", ""), (SiteCapabilities.AdminEnabledSetting, "true")],
             [(SiteCapabilities.PublicSearchModeSetting, "local"), (SiteCapabilities.LocalSearchCorpusSetting, "false")],
             [(ArticleReadEndpoints.Setting, "true")],
             [(SiteTraffic.EnabledSetting, "true")],
@@ -156,33 +158,33 @@ public sealed class SiteCapabilitiesTests
             [(AdminArticleRollbackEndpoints.Setting, "true")],
             [(AdminTagMetadataEndpoints.Setting, "true")],
             [(AdminTagMetadataEndpoints.CategorySetting, "true")],
-            [("FSUSBLOG_ADMIN_ORIGIN", AdminOrigin), ("FSUSBLOG_ADMIN_RP_ID", "other.example.test"), (PublicSiteConfiguration.OriginKey, PublicOrigin)],
+            [("FSUSBLOG_PASSKEY_ORIGIN", PublicOrigin), ("FSUSBLOG_PASSKEY_RP_ID", "other.example.test")],
             [(SiteCapabilities.DataDirSetting, webDist)],
-            [("FSUSBLOG_ADMIN_ORIGIN", AdminOrigin), (SitePages.EditorSetting, "true")],
-            [(PublicSiteConfiguration.OriginKey, PublicOrigin), ("FSUSBLOG_ADMIN_ORIGIN", AdminOrigin), (AppearanceAssets.OnlineSetting, "true")],
+            [(SiteCapabilities.AdminEnabledSetting, "false"), (PublicSiteConfiguration.OriginKey, PublicOrigin), (SitePages.EditorSetting, "true")],
+            [(PublicSiteConfiguration.OriginKey, PublicOrigin), (AppearanceAssets.OnlineSetting, "true")],
         })
             Assert.Throws<InvalidOperationException>(() => Resolve(settings.ToDictionary(item => item.Key, item => item.Value), webDist));
     }
 
     [Fact]
-    public void LoopbackAdminOriginActivatesLocalEditingCapabilities()
+    public void LoopbackPasskeyOriginActivatesLocalEditingCapabilities()
     {
         using var directories = new SiteFixtureDirectories("fsusblog-loopback-admin-", "fsusblog-loopback-dist-");
         var (root, webDist) = directories.Paths;
         CreateSitePages(root);
         WriteAppearanceFixture(root);
 
-        var capabilities = Resolve(new() { [SiteCapabilities.DataDirSetting] = root.FullName, ["FSUSBLOG_ADMIN_ORIGIN"] = "http://localhost:5173" }, webDist.FullName);
-        Assert.Equal((new Uri("http://localhost:5173"), "localhost"), (capabilities.AdminIdentity?.Origin, capabilities.AdminIdentity?.RpId));
+        var capabilities = Resolve(new() { [SiteCapabilities.DataDirSetting] = root.FullName, ["FSUSBLOG_PASSKEY_ORIGIN"] = "http://localhost:5173" }, webDist.FullName);
+        Assert.Equal((new Uri("http://localhost:5173"), "localhost", true), (capabilities.SitePasskey?.Origin, capabilities.SitePasskey?.RpId, capabilities.AdminEnabled));
         Assert.All([capabilities.AdminTagMetadata, capabilities.AdminCategoryMetadata, capabilities.AdminArticleRollback,
             capabilities.SitePageEditor, capabilities.SiteConfigEditor, capabilities.OnlineAppearance, capabilities.SiteTrafficReadable], Assert.True);
         Assert.False(capabilities.SiteTraffic);
         Assert.Null(capabilities.TrafficOrigin);
 
-        var disabledTraffic = Resolve(new() { [SiteCapabilities.DataDirSetting] = root.FullName, ["FSUSBLOG_ADMIN_ORIGIN"] = "http://localhost:5173", [SiteTraffic.EnabledSetting] = "false" }, webDist.FullName);
+        var disabledTraffic = Resolve(new() { [SiteCapabilities.DataDirSetting] = root.FullName, ["FSUSBLOG_PASSKEY_ORIGIN"] = "http://localhost:5173", [SiteTraffic.EnabledSetting] = "false" }, webDist.FullName);
         Assert.All([disabledTraffic.SiteTraffic, disabledTraffic.SiteTrafficReadable], Assert.False);
 
-        Assert.Throws<InvalidOperationException>(() => Resolve(new() { [SiteCapabilities.DataDirSetting] = root.FullName, ["FSUSBLOG_ADMIN_ORIGIN"] = "http://localhost:5173", [SiteTraffic.EnabledSetting] = "true" }, webDist.FullName));
+        Assert.Throws<InvalidOperationException>(() => Resolve(new() { [SiteCapabilities.DataDirSetting] = root.FullName, ["FSUSBLOG_PASSKEY_ORIGIN"] = "http://localhost:5173", [SiteTraffic.EnabledSetting] = "true" }, webDist.FullName));
     }
 
     [Fact]
@@ -226,7 +228,7 @@ public sealed class SiteCapabilitiesTests
             SendHttps(client, method, route, clientIp, ct, cookie, host);
 
         await using (var enabled = await SiteAedsFixture.StartForwardedSite(fixture, PublicOrigin, clientIp, ct,
-            ("FSUSBLOG_ADMIN_ORIGIN", AdminOrigin), (SiteCapabilities.DataDirSetting, dataDir.FullName)))
+            (SiteCapabilities.DataDirSetting, dataDir.FullName)))
         {
             Assert.All(["private-media", "public-media"], dir => Assert.True(Directory.Exists(Path.Combine(dataDir.FullName, dir))));
             var html = await OkString(HttpsSend(enabled.Client, HttpMethod.Get, "/"), ct);
@@ -247,9 +249,9 @@ public sealed class SiteCapabilitiesTests
             }
             Assert.Equal(OK, hotStatus);
 
-            using (var resp = Ok(await HttpsSend(enabled.Client, HttpMethod.Get, WireRoutes.InboxWriteAvailability, $"fsus-v2-session={readerToken}")))
+            using (var resp = Ok(await HttpsSend(enabled.Client, HttpMethod.Get, WireRoutes.InboxWriteAvailability, $"{ServerHttp.HttpsSessionCookie}={readerToken}")))
                 Assert.Equal("1", Assert.Single(resp.Headers.GetValues(WireHeaders.InboxWriteEnabled)));
-            await CheckStatusAsync(OK, HttpsSend(enabled.Client, HttpMethod.Get, "/admin", host: "admin.example.test"));
+            await CheckStatusAsync(OK, HttpsSend(enabled.Client, HttpMethod.Get, "/admin"));
         }
 
         await using (var disabled = await SiteAedsFixture.StartForwardedSite(fixture, PublicOrigin, clientIp, ct,
@@ -267,14 +269,14 @@ public sealed class SiteCapabilitiesTests
                 WireRoutes.SiteRefreshAvailability, WireRoutes.PublicArticleHot.Replace("{size}", "10"), WireRoutes.PublicSearchWideManifest })
                 await CheckStatusAsync(NotFound, HttpsSend(disabled.Client, HttpMethod.Get, route));
 
-            using (var resp = Ok(await HttpsSend(disabled.Client, HttpMethod.Get, WireRoutes.InboxWriteAvailability, $"fsus-v2-session={readerToken}")))
+            using (var resp = Ok(await HttpsSend(disabled.Client, HttpMethod.Get, WireRoutes.InboxWriteAvailability, $"{ServerHttp.HttpsSessionCookie}={readerToken}")))
                 Assert.Equal("0", Assert.Single(resp.Headers.GetValues(WireHeaders.InboxWriteEnabled)));
             await CheckStatusAsync(NotFound, HttpsSend(disabled.Client, HttpMethod.Post, WireRoutes.InboxCreatePowChallenge));
         }
     }
 
     [PostgresFact]
-    public async Task UnifiedSingleOriginIsolatesReaderAndAdminSessionsOnSameHost()
+    public async Task UnifiedSingleOriginUsesUnifiedCookieAndRoleIsolationOnSameHost()
     {
         if (OperatingSystem.IsWindows()) return;
         await using var fixture = await ScratchDatabase.CreateTimed(out var ct);
@@ -282,9 +284,8 @@ public sealed class SiteCapabilitiesTests
         var (_, adminToken, _) = await fixture.AdminAsync("single-origin-admin", 10, [1], [2]);
 
         const string clientIp = "198.51.100.20";
-        var readerCookie = $"fsus-v2-session={readerToken}";
-        var adminCookie = $"__Host-FsusAdminSession={adminToken}";
-        var bothCookies = $"{readerCookie}; {adminCookie}";
+        var readerCookie = $"{ServerHttp.HttpsSessionCookie}={readerToken}";
+        var adminCookie = $"{ServerHttp.HttpsSessionCookie}={adminToken}";
 
         Task<byte[]> ExpectGet(HttpClient client, string path, HttpStatusCode status, string? cookie = null, string host = "blog.example.test") =>
             ExpectBytes(status, SendHttps(client, HttpMethod.Get, path, clientIp, ct, cookie, host), ct);
@@ -295,35 +296,50 @@ public sealed class SiteCapabilitiesTests
             await ExpectGet(server.Client, "/admin", OK);
             await ExpectGet(server.Client, "/admin", NotFound, host: "other.example.test");
 
-            var readerSession = Wire.DecodeSession(await ExpectGet(server.Client, WireRoutes.Session, OK, bothCookies));
-            Assert.Equal(("single-origin-reader", false), (readerSession.Name, readerSession.CanAuthor));
-            await ExpectGet(server.Client, WireRoutes.Session, Unauthorized, adminCookie);
+            using (var readerResp = Ok(await SendHttps(server.Client, HttpMethod.Get, WireRoutes.Session, clientIp, ct, readerCookie)))
+            {
+                var readerSession = Wire.DecodeSession(await readerResp.Content.ReadAsByteArrayAsync(ct));
+                Assert.Equal(("single-origin-reader", false), (readerSession.Name, readerSession.CanAuthor));
+                Assert.False(readerResp.Headers.Contains(WireHeaders.AdminPermissionSession));
+            }
+            using (var adminResp = Ok(await SendHttps(server.Client, HttpMethod.Get, WireRoutes.Session, clientIp, ct, adminCookie)))
+            {
+                var adminSession = Wire.DecodeSession(await adminResp.Content.ReadAsByteArrayAsync(ct));
+                Assert.Equal(("single-origin-admin", true), (adminSession.Name, adminSession.CanAuthor));
+                Assert.True(adminResp.Headers.Contains(WireHeaders.AdminPermissionSession));
+            }
 
-            var authorSession = Wire.DecodeSession(await ExpectGet(server.Client, WireRoutes.AuthoringSession, OK, bothCookies));
+            var authorSession = Wire.DecodeSession(await ExpectGet(server.Client, WireRoutes.AuthoringSession, OK, adminCookie));
             Assert.Equal(("single-origin-admin", true), (authorSession.Name, authorSession.CanAuthor));
             await ExpectGet(server.Client, WireRoutes.AuthoringSession, Unauthorized, readerCookie);
             await ExpectGet(server.Client, WireRoutes.AuthoringSession, NotFound, adminCookie, "other.example.test");
 
-            Assert.Equal("single-origin-admin", Wire.DecodeAdminSessionSnapshot(await ExpectGet(server.Client, WireRoutes.AdminSession, OK, bothCookies)).Handle);
+            Assert.Equal("single-origin-admin", Wire.DecodeAdminSessionSnapshot(await ExpectGet(server.Client, WireRoutes.AdminSession, OK, adminCookie)).Handle);
             await ExpectGet(server.Client, WireRoutes.AdminSession, Unauthorized, readerCookie);
         }
 
-        await using (var publicOnly = await SiteAedsFixture.StartForwardedSite(fixture, PublicOrigin, clientIp, ct, ("FSUSBLOG_ADMIN_ORIGIN", "")))
+        await using (var publicOnly = await SiteAedsFixture.StartForwardedSite(fixture, PublicOrigin, clientIp, ct, (SiteCapabilities.AdminEnabledSetting, "false")))
         {
             await ExpectGet(publicOnly.Client, "/", OK);
+            using (var adminResp = Ok(await SendHttps(publicOnly.Client, HttpMethod.Get, WireRoutes.Session, clientIp, ct, adminCookie)))
+            {
+                var session = Wire.DecodeSession(await adminResp.Content.ReadAsByteArrayAsync(ct));
+                Assert.Equal(("single-origin-admin", false), (session.Name, session.CanAuthor));
+                Assert.False(adminResp.Headers.Contains(WireHeaders.AdminPermissionSession));
+            }
             foreach (var blocked in new[] { "/admin", WireRoutes.AdminSession, WireRoutes.AuthoringSession })
                 await ExpectGet(publicOnly.Client, blocked, NotFound, adminCookie);
         }
     }
 
     [Fact]
-    public async Task ExplicitAdminClosureSkipsPasskeyParsingAndDomainStoresConstructWithoutPasskeyConfig()
+    public async Task ExplicitAdminClosureDisablesAdminCapabilitiesAndDomainStoresConstructWithoutPasskeyConfig()
     {
         var c = Resolve(new()
         {
-            [PublicSiteConfiguration.OriginKey] = PublicOrigin, ["FSUSBLOG_ADMIN_ORIGIN"] = "", ["FSUSBLOG_ADMIN_RP_ID"] = "admin.example.test",
+            [PublicSiteConfiguration.OriginKey] = PublicOrigin, [SiteCapabilities.AdminEnabledSetting] = "false",
         });
-        Assert.Null(c.AdminIdentity);
+        Assert.False(c.AdminEnabled);
         Assert.All([c.AdminArticleRollback, c.AdminCommentBatch, c.AdminInboxReplies, c.AdminTagMetadata, c.AdminCategoryMetadata], Assert.False);
 
         await using var dataSource = NpgsqlDataSource.Create("Host=127.0.0.1;Port=5432;Username=postgres;Database=postgres");
@@ -339,6 +355,7 @@ public sealed class SiteCapabilitiesTests
             new AdminModerationBatchStore(gate, stepUp), new AdminCommentAppealStore(gate, stepUp), new AdminCommentRiskStore(gate, stepUp),
             new AdminArticleRollbackStore(gate, stepUp), new AdminArticleArchiveStore(gate, stepUp),
             new AdminArticleTrashRestoreStore(gate, stepUp), new AdminArticleTrashPublicationStore(gate, stepUp),
+            new AdminArticleTrashPurgeStore(gate, stepUp),
         };
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>

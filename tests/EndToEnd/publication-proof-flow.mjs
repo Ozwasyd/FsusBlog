@@ -16,8 +16,8 @@ const { origin, ticket, pins } = readTlsPublicationFixture(
   'Use the isolated publication proof HTTPS runner with a disposable site ticket and TLS leaf pins.', 'localhost')
 const admin = new URL(process.env.FSUSBLOG_TEST_ADMIN_URL)
 const bootstrap = process.env.FSUSBLOG_TEST_ADMIN_TICKET
-assert(admin.protocol === 'https:' && admin.hostname === 'admin.localhost' && /^[a-f0-9]{64}$/.test(bootstrap ?? ''),
-  'Use the isolated administrator origin and its fixture Passkey setup ticket.')
+assert(admin.protocol === 'https:' && admin.hostname === 'localhost' && /^[a-f0-9]{64}$/.test(bootstrap ?? ''),
+  'Use the isolated canonical origin and its fixture Passkey setup ticket.')
 const evidence = resolve(process.env.FSUSBLOG_TEST_EVIDENCE ?? 'artifacts/publication-proof-browser')
 const browser = await launchIdentityBrowser(pins)
 const calls = [], faults = [], expectedHttp = [], checks = {}

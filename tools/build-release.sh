@@ -13,15 +13,17 @@ dotnet=${DOTNET_BIN:-dotnet}
   echo 'Build from a clean FsusBlog checkout.' >&2
   exit 2
 }
-ui_pkg="$repo/src/Web/node_modules/@ozwasyd/element-plus"
+ui_pkg="$repo/src/Web/node_modules/@ozwasyd/fsusui"
 [[ -f "$repo/src/Web/node_modules/vite/bin/vite.js" && -f "$repo/src/Web/node_modules/vue-tsc/bin/vue-tsc.js" && -f "$ui_pkg/package.json" ]] || {
-  echo 'Install the locked Web dependencies (including @ozwasyd/element-plus) first.' >&2
+  echo 'Install the locked Web dependencies (including @ozwasyd/fsusui) first.' >&2
   exit 2
 }
 # The npm payload has no gitHead. Bind the installed identity and frozen lock
 # entry to the source receipt shared with the vendored FsusUI Markdown code.
 ui_coordinates=$(node - "$ui_pkg/package.json" <<'NODE'
 const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const installed = readJson(process.argv[2]);
 const upstream = readJson('src/Server/Authoring/FsusMarkdown/UPSTREAM.json');
@@ -31,7 +33,7 @@ const lock = fs.readFileSync('src/Web/pnpm-lock.yaml', 'utf8');
 const packageResolution = lock.split('\n').findIndex((line) => line === `  '${id}':`);
 const integrity = packageResolution < 0 ? undefined
   : /^    resolution: \{integrity: (sha512-[A-Za-z0-9+/]{86}==)(?:[,}])/.exec(lock.split('\n')[packageResolution + 1])?.[1];
-if (installed.name !== '@ozwasyd/element-plus' || installed.name !== upstream.package ||
+if (installed.name !== '@ozwasyd/fsusui' || installed.name !== upstream.package ||
     installed.version !== upstream.version || installed.version !== web.dependencies?.[installed.name] ||
     !integrity || integrity !== upstream.packageIntegrity ||
     upstream.repository !== 'https://github.com/Ozwasyd/FsusUI' ||
@@ -40,16 +42,35 @@ if (installed.name !== '@ozwasyd/element-plus' || installed.name !== upstream.pa
   console.error(`FsusUI release source receipt does not match the installed and locked package: ${id}`);
   process.exit(2);
 }
+const sourceRoot = 'src/Server/Authoring/FsusMarkdown';
+const sources = ['include/markdown_contract.hpp', 'src/markdown_contract.cpp', 'src/markdown_latex.hpp',
+  'src/markdown_latex.cpp', 'src/markdown_mermaid.hpp', 'src/markdown_mermaid.cpp', 'src/markdown_syntax_export.cpp', 'LICENSE'];
+const runtime = ['ep_wasm.mjs', 'ep_wasm.wasm', 'markdown_basic.js', 'markdown_basic.wasm',
+  'markdown_simd.js', 'markdown_simd.wasm', 'markdown-heavy-feature-frame.mjs'].map(name => `dist/wasm/${name}`);
+for (const [root, expected, recorded] of [[sourceRoot, sources, upstream.files],
+    [path.dirname(process.argv[2]), runtime, upstream.runtimeAssets]]) {
+  if (!recorded || Object.keys(recorded).sort().join('\n') !== [...expected].sort().join('\n')) {
+    console.error(`Incomplete FsusUI source or runtime receipt: ${root}`);
+    process.exit(2);
+  }
+  for (const name of expected) {
+    const digest = createHash('sha256').update(fs.readFileSync(path.join(root, name))).digest('hex');
+    if (digest !== recorded[name]) {
+      console.error(`FsusUI file differs from its exact source receipt: ${name}`);
+      process.exit(2);
+    }
+  }
+}
 console.log(`${id} ${upstream.commit}`);
 NODE
 )
 read -r ui_pkg_id ui_commit <<< "$ui_coordinates"
-wasm="$ui_pkg/es/wasm/dist"
+wasm="$ui_pkg/dist/wasm"
+wasm_files=(ep_wasm.mjs ep_wasm.wasm markdown_basic.js markdown_basic.wasm markdown_simd.js markdown_simd.wasm markdown-heavy-feature-frame.mjs)
 wasm_stems=(ep_wasm markdown_basic markdown_simd)
-wasm_files=(ep_wasm.mjs ep_wasm.wasm markdown_basic.js markdown_basic.wasm markdown_simd.js markdown_simd.wasm)
 for f in "${wasm_files[@]}"; do
   [[ -s "$wasm/$f" ]] || {
-    printf 'Missing bundled @ozwasyd/element-plus Wasm asset: %s\n' "$f" >&2
+    printf 'Missing bundled @ozwasyd/fsusui Wasm asset: %s\n' "$f" >&2
     exit 2
   }
 done
@@ -115,7 +136,7 @@ for name in "${wasm_stems[@]}"; do
     exit 1
   fi
 done
-cp -- "$scratch/source/deploy"/{nginx.conf.example,Caddyfile,Caddyfile.admin,README.md,fsusblog-daily-checkpoint.service,fsusblog-daily-checkpoint.timer} "$scratch/package/"
+cp -- "$scratch/source/deploy"/{nginx.conf.example,Caddyfile,README.md,fsusblog-daily-checkpoint.service,fsusblog-daily-checkpoint.timer} "$scratch/package/"
 {
   printf 'fsusblog_commit=%s\nfsusui_package=%s\nfsusui_commit=%s\n' "$rev" "$ui_pkg_id" "$ui_commit"
   printf 'server_rid=%s\nheading_parser=%s\n' "$server_rid" "$heading_parser"

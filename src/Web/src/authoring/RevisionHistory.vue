@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
-import { computed, onScopeDispose, ref, shallowRef, useId, watch } from 'vue'
-import { ElAlert, ElButton, ElCheckbox, ElDialog, ElInput } from '@ozwasyd/element-plus'
+import { computed, nextTick, onScopeDispose, ref, shallowRef, useId, watch } from 'vue'
+import { FsusAlert, FsusButton, FsusCheckbox, FsusDialog, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import {
   compareDraftRevision, compareRevisionMetadata, draftRevisionHistory, validRollbackReason, type RevisionHistoryItem,
@@ -12,8 +12,9 @@ import type { Draft, RevisionComparison } from '../../../Contracts/wire.generate
 import MarkdownExportControl from './MarkdownExportControl.vue'
 import DocumentExportTasks from './DocumentExportTasks.vue'
 import RevisionPropertyPage from './RevisionPropertyPage.vue'
-import { credentialEpoch, currentSession, identityEpoch } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession, identityEpoch } from '../session'
 import type { HistoricalSearchSeek } from './canvasEditorHandoff'
+import { focusInspectorOpener } from './inspectorFocus'
 import { textareaSourceRange, verifySourceMatch } from './sourceCoordinates'
 
 const props = defineProps<{
@@ -111,6 +112,7 @@ const metadataChanges = computed(() => {
 })
 let historyRequest: AbortController | undefined
 let compareRequest: AbortController | undefined
+let comparisonOpener: HTMLButtonElement | undefined
 
 function clearHistoryList() {
   items.value = []
@@ -156,6 +158,24 @@ function openComparisonModal() {
   comparisonOpen.value = true
 }
 
+watch(comparisonOpen, (shown, _, cleanup) => {
+  let current = true
+  cleanup(() => { current = false })
+  void nextTick(() => {
+    if (!current || comparisonOpen.value !== shown) return
+    if (shown) {
+      revealHistorical()
+      return
+    }
+    releaseComparisonModal()
+    const opener = comparisonOpener
+    comparisonOpener = undefined
+    if (opener) void nextTick(() => {
+      if (current && !comparisonOpen.value) focusInspectorOpener(opener, null)
+    })
+  })
+}, { flush: 'post' })
+
 async function load(more = false) {
   if (loading.value || (more && !cursor.value)) return
   const controller = historyRequest = new AbortController()
@@ -181,7 +201,8 @@ async function load(more = false) {
   }
 }
 
-async function compare(source: bigint) {
+async function compare(source: bigint, event: MouseEvent) {
+  comparisonOpener = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : undefined
   compareRequest?.abort()
   propertiesOpen.value = false
   metadataOpen.value = false
@@ -337,30 +358,34 @@ onScopeDispose(() => {
 <template>
   <details class="revision-history" @toggle="toggle">
     <summary>{{ t('author.revisionHistory.revision.history') }}</summary>
-    <p v-if="loading" role="status">{{ t('author.revisionHistory.loading.revisions') }}</p>
-    <ElAlert v-if="error" :title="error" type="error" :closable="false" />
-    <ElButton v-if="error && !items.length" text @click="load()">{{ t('author.revisionHistory.reload.revisions') }}</ElButton>
-    <ul class="revision-items">
-      <li v-for="item in items" :key="item.revision.toString()">
-        <div>{{ t('author.revisionHistory.revision', { p0: String(item.title), p1: String(item.revision) }) }}</div>
-        <small>
-          {{ date.format(item.savedAt) }}
-          <span v-if="item.revision === props.revision"> {{ t('author.revisionHistory.current.draft') }}</span>
-          <span v-if="item.revision === published"> {{ t('author.revisionHistory.published') }}</span>
-        </small>
-        <p v-if="item.sourceRevision">{{ t('author.revisionHistory.restored.from.revision', { p0: String(item.sourceRevision), p1: String(item.reason) }) }}</p>
-        <ElButton v-if="item.revision < props.revision" text v-bind="{ 'aria-haspopup': 'dialog' }" @click="compare(item.revision)">
-          {{ t('author.revisionHistory.compare.revision', { p0: String(item.revision) }) }}
-        </ElButton>
+    <p v-if="loading" class="revision-status" role="status">{{ t('author.revisionHistory.loading.revisions') }}</p>
+    <FsusAlert v-if="error" :title="error" tone="danger" :closable="false" :show-icon="false" />
+    <div v-if="error && !items.length" class="revision-actions">
+      <FsusButton variant="ghost" size="sm" @click="load()">{{ t('author.revisionHistory.reload.revisions') }}</FsusButton>
+    </div>
+    <ul v-if="items.length" class="revision-items">
+      <li v-for="item in items" :key="item.revision.toString()" class="revision-item">
+        <div class="revision-item__title">{{ t('author.revisionHistory.revision', { p0: String(item.title), p1: String(item.revision) }) }}</div>
+        <div class="revision-item__meta">
+          <small>{{ date.format(item.savedAt) }}</small>
+          <span v-if="item.revision === props.revision" class="revision-item__badge">{{ t('author.revisionHistory.current.draft') }}</span>
+          <span v-if="item.revision === published" class="revision-item__badge revision-item__badge--published">{{ t('author.revisionHistory.published') }}</span>
+        </div>
+        <p v-if="item.sourceRevision" class="revision-item__note">{{ t('author.revisionHistory.restored.from.revision', { p0: String(item.sourceRevision), p1: String(item.reason) }) }}</p>
+        <div v-if="item.revision < props.revision" class="revision-actions">
+          <FsusButton variant="ghost" size="sm" v-bind="{ 'aria-haspopup': 'dialog' }" @click="compare(item.revision, $event)">
+            {{ t('author.revisionHistory.compare.revision', { p0: String(item.revision) }) }}
+          </FsusButton>
+        </div>
       </li>
     </ul>
-    <ElButton v-if="cursor" :disabled="loading" text @click="load(true)">{{ t('admin.moderation.m43') }}</ElButton>
-    <ElDialog
-      :model-value="comparisonOpen" :title="historical ? t('author.revisionHistory.historical.search.position') : t('author.revisionHistory.revision.comparison')" append-to-body destroy-on-close
-      width="min(72rem, calc(100vw - 2rem))" top="4vh"
-      @opened="revealHistorical"
-      @close="closeComparison"
-      @closed="releaseComparisonModal"
+    <div v-if="cursor" class="revision-actions">
+      <FsusButton :disabled="loading" variant="ghost" size="sm" @click="load(true)">{{ t('admin.moderation.m43') }}</FsusButton>
+    </div>
+    <FsusDialog
+      :open="comparisonOpen" :title="historical ? t('author.revisionHistory.historical.search.position') : t('author.revisionHistory.revision.comparison')" destroy-on-close
+      width="min(72rem, calc(100vw - 2rem))"
+      @update:open="value => { if (!value) closeComparison() }"
     >
       <section v-if="historical" class="revision-comparison">
         <p>{{ t('author.revisionHistory.earlier.saved.revision', { p0: String(historical.seek.target.revision) }) }}</p>
@@ -368,9 +393,9 @@ onScopeDispose(() => {
           :aria-label="historicalLabel[historical.seek.target.field]" readonly rows="8" />
       </section>
       <p v-if="comparing" role="status">{{ t('author.revisionHistory.loading.both.saved.revisions') }}</p>
-      <ElAlert v-if="comparisonError" :title="comparisonError" type="error" :closable="false" />
+      <FsusAlert v-if="comparisonError" :title="comparisonError" tone="danger" :closable="false" :show-icon="false" />
       <div v-if="pair && changed" class="revision-comparison">
-        <ElCheckbox v-if="editor" :model-value="compareEditor" @update:model-value="compareEditor = $event === true">{{ t('author.revisionHistory.compare.with.current.editor') }}</ElCheckbox>
+        <FsusCheckbox v-if="editor" :model-value="compareEditor" @update:model-value="compareEditor = $event === true">{{ t('author.revisionHistory.compare.with.current.editor') }}</FsusCheckbox>
         <p>{{ changed.title ? t('author.revisionHistory.title_changed') : t('author.revisionHistory.title_unchanged') }} {{ changed.body ? t('author.revisionHistory.markdown_changed') : t('author.revisionHistory.markdown_unchanged') }}</p>
         <p v-if="changed.body">{{ t('author.revisionHistory.earlier.markdown.length.difference.utf.16', { p0: String(changed.markdownDelta > 0 ? '+' : ''), p1: String(changed.markdownDelta) }) }}</p>
         <div class="revision-sources">
@@ -410,31 +435,44 @@ onScopeDispose(() => {
               :label="t('author.revisionHistory.current.saved.properties')" />
           </div>
         </details>
-        <MarkdownExportControl v-for="format in exportFormats" :key="format ?? 'md'"
-          :article="props.articleId" :revision="props.revision" :selected="pair.sourceRevision" v-bind="format ? { format } : {}" />
+        <div class="revision-export-row">
+          <MarkdownExportControl v-for="format in exportFormats" :key="format ?? 'md'" size="sm"
+            :article="props.articleId" :revision="props.revision" :selected="pair.sourceRevision" v-bind="format ? { format } : {}" />
+        </div>
         <DocumentExportTasks :article="props.articleId" :revision="props.revision" :selected="pair.sourceRevision"
           :active="comparisonOpen" />
-        <label :for="`${compareId}-reason`">{{ t('author.revisionHistory.reason.for.restoring.this.draft') }}</label>
-        <ElInput :id="`${compareId}-reason`" v-model="reason" />
-        <p>{{ t('author.revisionHistory.use.8.to.500.characters.restoring.copies.the') }}</p>
-        <p v-if="!props.canRollback">{{ t('author.revisionHistory.save.pending.changes.before.restoring.a.revision') }}</p>
-        <ElButton :disabled="!allowed" @click="restore">{{ t('author.revisionHistory.restore.as.new.draft') }}</ElButton>
+        <FsusFormItem :label="t('author.revisionHistory.reason.for.restoring.this.draft')">
+          <FsusInput :model-value="reason" @update:model-value="reason = String($event)" />
+        </FsusFormItem>
+        <p class="revision-item__note">{{ t('author.revisionHistory.use.8.to.500.characters.restoring.copies.the') }}</p>
+        <p v-if="!props.canRollback" class="revision-item__note">{{ t('author.revisionHistory.save.pending.changes.before.restoring.a.revision') }}</p>
+        <div class="revision-actions">
+          <FsusButton size="sm" variant="primary" :disabled="!allowed" @click="restore">{{ t('author.revisionHistory.restore.as.new.draft') }}</FsusButton>
+        </div>
       </div>
-    </ElDialog>
+    </FsusDialog>
   </details>
 </template>
 
 <style scoped>
 .revision-history summary { cursor: pointer; }
-.revision-items { list-style: none; margin: .75rem 0 0; padding: 0; }
-.revision-items > li { padding: .5rem 0; overflow-wrap: anywhere; }
-.revision-comparison { display: grid; gap: .6rem; }
-.historical-source { box-sizing: border-box; inline-size: 100%; max-block-size: min(55dvh, 24rem); padding: .65rem; color: var(--fsus-ink); background: var(--fsus-paper); border: 1px solid var(--fsus-border); font: inherit; }
+.revision-status, .revision-item__note { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.revision-status { padding-block-start: var(--fsus-space-2); }
+.revision-items { display: grid; list-style: none; margin: var(--fsus-space-2) 0 0; padding: 0; }
+.revision-item { display: grid; gap: var(--fsus-space-1); padding: var(--fsus-space-2) 0; border-block-start: 1px solid var(--fsus-color-border-lighter); overflow-wrap: anywhere; }
+.revision-item:first-child { border-block-start: 0; padding-block-start: 0; }
+.revision-item__title { font-size: var(--fsus-typography-body-md-size); font-weight: 500; line-height: 1.4; color: var(--fsus-color-text-primary); }
+.revision-item__meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-1); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; }
+.revision-item__badge { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); line-height: 1.3; }
+.revision-item__badge--published { color: var(--fsus-color-action-primary); font-weight: 500; }
+.revision-actions, .revision-export-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-1); }
+.revision-comparison { display: grid; gap: var(--fsus-space-3); }
+.historical-source { box-sizing: border-box; inline-size: 100%; max-block-size: min(55dvh, 24rem); padding: .65rem; color: var(--fsus-color-text-primary); background: var(--fsus-color-surface-base); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); font: inherit; }
 .revision-comparison p, .revision-source h3 { margin: 0; }
 .revision-sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--fsus-space-4); }
-.revision-source { min-inline-size: 0; padding: var(--fsus-space-3); border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control); overflow-wrap: anywhere; }
-.revision-source h3 { font-size: 1rem; }
+.revision-source { min-inline-size: 0; padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-page); overflow-wrap: anywhere; }
+.revision-source h3 { font-size: var(--fsus-typography-body-md-size); font-weight: 600; }
 .revision-metadata dd { margin-inline-start: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.revision-source pre { white-space: pre-wrap; max-block-size: min(40dvh, 24rem); overflow: auto; overscroll-behavior: contain; margin-block: var(--fsus-space-2) 0; }
+.revision-source pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .8125rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: min(40dvh, 24rem); overflow: auto; overscroll-behavior: contain; margin-block: var(--fsus-space-2) 0; padding: var(--fsus-space-2); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control-small); background: var(--fsus-paper); }
 @media (max-width: 740px) { .revision-sources { grid-template-columns: minmax(0, 1fr); } }
 </style>

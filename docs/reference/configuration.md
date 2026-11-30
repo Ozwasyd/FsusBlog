@@ -41,10 +41,9 @@ export FSUSBLOG_TRUST_LOOPBACK_PROXY=true
 
 | 变量名 | 适用组件 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `FSUSBLOG_PASSKEY_ORIGIN` | Server | 推导自 `FSUSBLOG_PUBLIC_ORIGIN` | 读者 Passkey Relying Party Origin；显式设为 `""` 可静默关闭站点 Passkey（同步关闭读者注册与持久续期） |
-| `FSUSBLOG_PASSKEY_RP_ID` | Server | 推导自 `FSUSBLOG_PASSKEY_ORIGIN` 主机名 | 读者 Passkey RP ID；显式提供不匹配主机名时启动即报错 |
-| `FSUSBLOG_ADMIN_ORIGIN` | Server | 推导自 `FSUSBLOG_PUBLIC_ORIGIN` | 管理员与创作后台 Origin。显式设为 `""` 关闭全部后台与创作入口（纯公开只读节点）；也可设为独立管理域名（如 `https://manage.example.org`） |
-| `FSUSBLOG_ADMIN_RP_ID` | Server | 推导自 `FSUSBLOG_ADMIN_ORIGIN` 主机名 | 管理员 Passkey RP ID；显式提供不匹配主机名时启动即报错 |
+| `FSUSBLOG_PASSKEY_ORIGIN` | Server | 推导自 `FSUSBLOG_PUBLIC_ORIGIN` | 统一站点 Passkey Relying Party Origin（读者与管理员共用）；显式设为 `""` 可静默关闭站点 Passkey（同步关闭读者注册、持久续期与默认管理后台） |
+| `FSUSBLOG_PASSKEY_RP_ID` | Server | 推导自 `FSUSBLOG_PASSKEY_ORIGIN` 主机名 | 统一站点 Passkey RP ID；显式提供不匹配主机名时启动即报错 |
+| `FSUSBLOG_ADMIN_ENABLED` | Server | 站点 Passkey 就绪时为 `true` | 是否在规范单源上挂载管理后台与创作入口。显式设为 `false` 时，所有 `/admin/*`、`/api/v2/admin/identity/*`、`/api/v2/authoring/*`、`/api/v2/media/*` 与 `/api/binary/author/comments/*` 均 fail-closed 返回 404；显式设为 `true` 但未配置规范 Passkey Origin 时启动即报错 |
 | `FSUSBLOG_TOTP_KEY_HEX` | Server | 未设置（关闭 TOTP） | 64 位十六进制（32 字节）专用密钥，用于加密存储站点账号 TOTP 密钥 |
 | `FSUSBLOG_RECOVERY_KEY_PEPPER_HEX` | Server | 未设置（关闭 Recovery Key） | 64 位十六进制（32 字节）专用密钥，用于站点账号恢复密钥派生；不得与 `FSUSBLOG_TOTP_KEY_HEX` 相同 |
 | `FSUSBLOG_SUBSCRIPTION_HMAC_KEY` | Server / Cli | 未设置（关闭订阅偏好） | 订阅取消签名证明专用 HMAC 密钥（需同时配置有效 `FSUSBLOG_PUBLIC_ORIGIN`） |
@@ -76,7 +75,7 @@ export FSUSBLOG_TRUST_LOOPBACK_PROXY=true
 
 ### 3.2 管理后台子能力
 
-以下开关均依赖已激活管理员源（自动推导或显式 `FSUSBLOG_ADMIN_ORIGIN`）；显式设 `FSUSBLOG_ADMIN_ORIGIN=""` 会一次性关闭全部管理入口，也可按单项 `=false` 静默关闭：
+以下开关均依赖已启用管理后台（配置规范站点 Passkey Origin 且 `FSUSBLOG_ADMIN_ENABLED` 未设为 `false`）；显式设 `FSUSBLOG_ADMIN_ENABLED=false` 会一次性关闭全部管理入口，也可按单项 `=false` 静默关闭：
 
 | 变量名 | 默认行为 | 说明 |
 | --- | --- | --- |
@@ -167,16 +166,14 @@ export FSUSBLOG_TRUST_LOOPBACK_PROXY=true
 
 ## 8. 反向代理部署变量（Caddy 模板）
 
-适用于 [`deploy/Caddyfile`](../../deploy/Caddyfile) 与可选拆分管理域名的 [`deploy/Caddyfile.admin`](../../deploy/Caddyfile.admin)（Nginx 模板 [`deploy/nginx.conf.example`](../../deploy/nginx.conf.example) 直接修改配置文件）：
+适用于单域名 [`deploy/Caddyfile`](../../deploy/Caddyfile)（Nginx 模板 [`deploy/nginx.conf.example`](../../deploy/nginx.conf.example) 直接修改配置文件）：
 
 | 变量名 | 说明 |
 | --- | --- |
 | `FSUSBLOG_PUBLIC_ADDRESS` | Caddy 公开站点监听地址（如 `https://blog.example.org`） |
 | `FSUSBLOG_PROXY_BIND` | Caddy 绑定网卡地址（如 `0.0.0.0`） |
 | `FSUSBLOG_UPSTREAM_PORT` | 本机回环 Kestrel 上游端口（如 `5080`） |
-| `FSUSBLOG_TLS_CERTIFICATE` / `FSUSBLOG_TLS_KEY` | 公开站点 TLS 证书链与私钥路径 |
-| `FSUSBLOG_ADMIN_ADDRESS` | 可选独立管理域名地址（如 `https://manage.example.org`，仅 `Caddyfile.admin`） |
-| `FSUSBLOG_ADMIN_TLS_CERTIFICATE` / `FSUSBLOG_ADMIN_TLS_KEY` | 可选独立管理域名的 TLS 证书链与私钥路径 |
+| `FSUSBLOG_TLS_CERTIFICATE` / `FSUSBLOG_TLS_KEY` | 站点 TLS 证书链与私钥路径 |
 
 ---
 

@@ -62,8 +62,8 @@ corpus = json.load(open(sys.argv[1], encoding="utf-8"))
 def esc(s): return "'" + s.replace("'", "''") + "'"
 lines = [
     "BEGIN;",
-    "INSERT INTO public.admin_principal (id,handle,user_handle,enabled,generation) "
-    "VALUES ('5e3986ac-4d8e-5c55-91f6-202611140044','eval-author',decode(repeat('22',32),'hex'),true,1);",
+    "INSERT INTO public.blog_user (id,name,role,enabled,generation) "
+    "VALUES ('5e3986ac-4d8e-5c55-91f6-202611140044','eval-author','admin',true,1);",
 ]
 cats = {}
 tags = {}

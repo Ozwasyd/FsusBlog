@@ -77,7 +77,7 @@ if [[ ${FSUSBLOG_TEST_MEDIA_WEBP:-0} == 1 ]]; then
   "${migrate[@]}" media-webp schema >> "$evidence/schema.log"
 fi
 "${migrate[@]}" verify >> "$evidence/schema.log"
-export FSUSBLOG_TEST_TICKET="$("${migrate[@]}" operator browser-author)"
+export FSUSBLOG_TEST_TICKET="$("${migrate[@]}" operator browser-reader)"
 flow=${FSUSBLOG_TEST_FLOW:-blog}
 media_flow=0
 case "$flow" in
@@ -133,15 +133,12 @@ const listener = createServer().listen(0, '127.0.0.1', () => {
 JS
 )
 url="http://localhost:$http_port"
-export FSUSBLOG_ADMIN_ORIGIN="$url" FSUSBLOG_ADMIN_RP_ID=localhost
+export FSUSBLOG_PASSKEY_ORIGIN="$url" FSUSBLOG_PASSKEY_RP_ID=localhost
 reader_registration=0
 if [[ $flow == comment-author-delete || $flow == reader-registration ||
   ( $flow == public-route-transition && ${FSUSBLOG_TEST_AUTH_TRANSITIONS:-0} == 1 ) ]]; then
   reader_registration=1
   export FSUSBLOG_READER_REGISTRATION=true
-fi
-if [[ $reader_registration == 1 || $flow == passkey || $flow == site-sessions || $flow == mfa ]]; then
-  export FSUSBLOG_PASSKEY_ORIGIN="$url" FSUSBLOG_PASSKEY_RP_ID=localhost
 fi
 if [[ $flow == search-corpus-reuse ]]; then
   export FSUSBLOG_PUBLIC_SEARCH_MODE=auto

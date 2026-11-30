@@ -1,7 +1,6 @@
 import { ApiError, ProtocolError } from './aeds.ts';
 import { decodePod } from './binary.ts';
-import { post, postEmpty, request } from './internal/http.ts';
-import { requestPasskeyAssertion, requestPasskeyAttestation } from './passkey.ts';
+import { post, request } from './internal/http.ts';
 import {
   decodeAdminOperationsStatus,
   decodeAdminSessionSnapshot,
@@ -30,10 +29,6 @@ export type AdminCommentQueue = Readonly<{
   batchEnabled: boolean;
 }>;
 
-export function validAdminBootstrapToken(ticket: string): boolean {
-  return /^[0-9a-f]{64}$/.test(ticket);
-}
-
 export async function readAdminAuthority(signal?: AbortSignal): Promise<AdminAuthority> {
   try {
     const session = await request(WireRoutes.AdminSession, FrameType.AdminSessionSnapshot, readAdminSession, signal);
@@ -45,25 +40,6 @@ export async function readAdminAuthority(signal?: AbortSignal): Promise<AdminAut
     }
     throw error;
   }
-}
-
-export async function bootstrapAdminPasskey(ticket: string, signal?: AbortSignal): Promise<void> {
-  if (!validAdminBootstrapToken(ticket)) throw new ProtocolError('Invalid administrator bootstrap key.');
-  const headers = { [WireHeaders.AdminBootstrapToken]: ticket };
-  const attestation = await requestPasskeyAttestation(WireRoutes.AdminBootstrapBegin, signal, undefined, headers);
-  await postEmpty(WireRoutes.AdminBootstrapComplete, signal, attestation, headers);
-}
-
-export async function signInAdmin(signal?: AbortSignal): Promise<AdminSession> {
-  const assertion = await requestPasskeyAssertion(WireRoutes.AdminPasskeyBegin, signal);
-  await postEmpty(WireRoutes.AdminPasskeyComplete, signal, assertion);
-  const authority = await readAdminAuthority(signal);
-  if (authority.status !== 'active') throw new ProtocolError('The administrator session is unavailable.');
-  return authority.session;
-}
-
-export async function signOutAdmin(signal?: AbortSignal): Promise<void> {
-  await postEmpty(WireRoutes.AdminSignOut, signal);
 }
 
 const permissionSessionPattern = /^[a-f0-9]{64}$/;

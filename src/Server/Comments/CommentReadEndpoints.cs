@@ -29,7 +29,7 @@ internal static class CommentReadEndpoints
         if (capabilities.PublicCommentSubmissions)
         {
             var replies = capabilities.SignedInCommentReplies;
-            MapSubmissions(app, cookie, replies, rootPowPolicy);
+            MapSubmissions(app, cookie, replies, rootPowPolicy, capabilities.AdminInboxActivityOrder);
             app.MapCommandGet(WireRoutes.PublicCommentEligibility, async (HttpContext ctx, int articleId, Store store, CancellationToken ct) =>
             {
                 if (!long.TryParse(ctx.Request.Query["publication"].FirstOrDefault(), NumberStyles.None,
@@ -41,6 +41,8 @@ internal static class CommentReadEndpoints
                         var eligibility = await CommentWriteStore.Eligibility(db, tx, actor, articleId, publication, ct);
                         if (replies && await FsusBlogV2.Storage.CurrentSchema.HasCommentReplySchemaAsync(db, tx, ct))
                             ctx.Response.Headers[WireHeaders.CommentReplyEnabled] = "1";
+                        if (actor.CanAuthor)
+                            ctx.Response.Headers[WireHeaders.PublicCommentPowExempt] = "1";
                         return eligibility;
                     }, ct);
                 return ServerHttp.Frame(Wire.EncodePublicCommentEligibility(result));
@@ -50,7 +52,7 @@ internal static class CommentReadEndpoints
         return new(RootSubmission: false, SignedInReply: false, RootPowPolicy: false);
     }
 
-    private static void MapSubmissions(WebApplication app, string cookie, bool replies, bool rootPowPolicy)
+    private static void MapSubmissions(WebApplication app, string cookie, bool replies, bool rootPowPolicy, bool fenceVisibleMessages)
     {
         MapRoute(WireRoutes.PublicCommentPowChallenge, isReply: false, issue: true);
         MapRoute(WireRoutes.SubmitPublicComment, isReply: false, issue: false);
@@ -78,14 +80,21 @@ internal static class CommentReadEndpoints
                     return await store.WithSession(session, false, async (db, tx, actor) =>
                     {
                         if (isReply) SiteSessions.RequireCurrent(actor.Id, Store.TokenDigest(session)!, expected);
-                        if (issue) await CommentWriteStore.AdmitChallenge(db, tx, actor, input, ct, parent);
-                        var proof = issue ? null : ScopedPow.ReadProof(ctx);
-                        var policy = !isReply && rootPowPolicy ? await RootCommentPowPolicy.Read(db, tx, ct) : null;
                         if (issue)
+                        {
+                            await CommentWriteStore.AdmitChallenge(db, tx, actor, input, ct, parent);
+                            var policy = !isReply && rootPowPolicy ? await RootCommentPowPolicy.Read(db, tx, ct) : null;
                             return PowWire.EncodeChallenge(pow.Issue(scope, context, session!, source,
                                 rootNonce ?? ScopedPow.ReadClientNonce(ctx), frame, policy));
-                        await pow.Consume(db, tx, scope, context, session!, source, frame, proof!, ct, policy);
-                        return Wire.EncodePublicCommentSubmissionResult(await CommentWriteStore.Submit(db, tx, actor, input, ct, parent));
+                        }
+                        if (!actor.CanAuthor)
+                        {
+                            var proof = ScopedPow.ReadProof(ctx);
+                            var policy = !isReply && rootPowPolicy ? await RootCommentPowPolicy.Read(db, tx, ct) : null;
+                            await pow.Consume(db, tx, scope, context, session!, source, frame, proof, ct, policy);
+                        }
+                        return Wire.EncodePublicCommentSubmissionResult(
+                            await CommentWriteStore.Submit(db, tx, actor, input, ct, parent, fenceVisibleMessages));
                     }, ct);
                 }, scope));
         }

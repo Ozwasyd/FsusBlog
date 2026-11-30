@@ -18,8 +18,11 @@ const publishPath = WireRoutes.ArticlePublishImages
 const webp = process.env.FSUSBLOG_TEST_MEDIA_WEBP === '1'
 const chosenContentType = webp ? 'image/webp' : 'image/png'
 const expectedResourceStatuses = new Map([
-  [WireRoutes.Session, '401'], [WireRoutes.SiteRefreshStatus, '404'], [WireRoutes.PasskeyAvailability, '404'],
-  [WireRoutes.RecoveryKeyAvailability, '404'], ['/favicon.ico', '404'],
+  [WireRoutes.Session, new Set(['401'])],
+  [WireRoutes.SiteRefreshStatus, new Set(['401', '404'])],
+  [WireRoutes.PasskeyAvailability, new Set(['404'])],
+  [WireRoutes.RecoveryKeyAvailability, new Set(['404'])],
+  ['/favicon.ico', new Set(['404'])],
 ])
 const pin = process.env.FSUSBLOG_TEST_TLS_SPKI
 if (pin !== undefined) assert(origin.startsWith('https:') && /^[A-Za-z0-9+/]{43}=$/.test(pin))
@@ -40,7 +43,7 @@ async function verifyDevice(author, index, { name: device, colorScheme, viewport
         if (message.type() !== 'error') return
         const url = URL.parse(message.location().url, origin)
         const status = /^Failed to load resource: the server responded with a status of (\d{3})\b/.exec(message.text())?.[1]
-        if (url?.origin === origin && status && expectedResourceStatuses.get(url.pathname) === status) return
+        if (url?.origin === origin && status && expectedResourceStatuses.get(url.pathname)?.has(status)) return
         if (active === page && phase === `${device}: fixtures` && url?.origin === origin &&
             url.pathname === WireRoutes.AdminSession && status === '401') return
         errors.push(`${url?.pathname ?? ''} ${message.text()}`)

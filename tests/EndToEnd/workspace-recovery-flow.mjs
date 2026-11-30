@@ -112,10 +112,19 @@ await withBrowserEvidence(browser, evidence, 'workspace-recovery-result.json', {
   }).toEqual([second.id, first.id, second.id, removed.id, -preview.id])
 
   await deleteDraft(originContext, removed)
-  const rendererCrashed = original.waitForEvent('crash', { timeout: 10_000 })
+  const rendererCrashed = original.waitForEvent('crash', { timeout: 15_000 })
   const renderer = await originContext.newCDPSession(original)
-  void renderer.send('Page.crash').catch(() => {})
-  await rendererCrashed
+  // Terminate the renderer process from the browser side (SIGKILL, no beforeunload/pagehide)
+  // so Linux full-headless Chromium 147 does not stall in crash handling on Page.crash.
+  const crashFallback = setTimeout(() => {
+    void renderer.send('Page.crash').catch(() => {})
+  }, 2_000)
+  void original.goto('chrome://kill').catch(() => {})
+  try {
+    await rendererCrashed
+  } finally {
+    clearTimeout(crashFallback)
+  }
   assert.equal((await layout(outsider, outsiderSession)).revision, 0n)
   await layout(outsider, session, undefined, 409)
 

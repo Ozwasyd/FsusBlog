@@ -1,7 +1,7 @@
 @mixin admin-label {
-  font-size: var(--el-font-size-small);
+  font-size: var(--fsus-typography-caption-md-size);
   font-weight: 500;
-  color: var(--el-text-color-regular);
+  color: var(--fsus-form-readable-text);
 }
 
 @mixin account-field {
@@ -11,8 +11,8 @@
 }
 
 @mixin account-label {
-  font-size: var(--el-font-size-small);
+  font-size: var(--fsus-typography-caption-md-size);
   font-weight: 500;
-  color: var(--el-text-color-regular);
+  color: var(--fsus-form-readable-text);
   line-height: 1.4;
 }

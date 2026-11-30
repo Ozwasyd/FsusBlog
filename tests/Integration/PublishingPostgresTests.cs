@@ -244,8 +244,8 @@ public sealed class PublishingPostgresTests
         var siteUser = await fixture.SignInSiteUser("site-reader", ct, minutes: 1);
         var author = await fixture.SignIn("author", ct, canAuthor: true, minutes: 1);
         var expiringAdmin = await fixture.SignIn("expiring-admin", ct, canAuthor: true, minutes: 1);
-        Assert.Equal(1, await fixture.Exec("update public.admin_principal set generation=generation+1 where id=$1", author.Id));
-        Assert.Equal(1, await fixture.Exec("update public.admin_session set expires_at=clock_timestamp()-interval '1 second' where principal_id=$1", expiringAdmin.Id));
+        Assert.Equal(1, await fixture.Exec("update public.blog_user set generation=generation+1 where id=$1", author.Id));
+        Assert.Equal(1, await fixture.Exec("update public.user_session set expires_at=clock_timestamp()-interval '1 second' where user_id=$1", expiringAdmin.Id));
         foreach (var token in new[] { reader.Token, siteUser.Token, null, author.Token, expiringAdmin.Token })
             await BusinessAssert.Denied(Rejection.Unauthorized, () => publications.Command(store, token, ArticleAction.Save, edit, ct));
         Assert.Equal(0L, await fixture.Scalar<long>("select count(*) from public.article"));

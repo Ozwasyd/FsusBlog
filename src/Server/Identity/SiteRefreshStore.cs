@@ -121,10 +121,21 @@ internal sealed class SiteRefreshStore(NpgsqlDataSource source, InstanceLease? l
             where family_id=$1 and refresh_digest=$4 and generation=$5 and idle_expires_at>clock_timestamp()
             returning idle_expires_at
             """, family.Id, refreshDigest, family.Access, family.Refresh, family.Generation) is DateTime idle ? new DateTimeOffset(idle) : throw Changed();
-        var accessExpires = await Scalar(db, tx, ct, """
+        await AdminStepUpService.ClearSessionAsync(db, tx, family.Access, ct);
+        var updatedSession = await QueryOneValue(db, tx, ct, """
             update public.user_session set digest=$2,expires_at=least($3,statement_timestamp()+interval '8 hours')
-            where digest=$1 and generation=$4 returning expires_at
-            """, family.Access, accessDigest, idleExpires, family.AccountGeneration) is DateTime expiry ? new DateTimeOffset(expiry) : throw Changed();
+            where digest=$1 and generation=$4 returning user_id,expires_at,sign_in_id
+            """, r => (UserId: r.GetGuid(0), ExpiresAt: r.GetFieldValue<DateTimeOffset>(1),
+                SignInId: r.IsDBNull(2) ? (long?)null : r.GetInt64(2)),
+            family.Access, accessDigest, idleExpires, family.AccountGeneration) ?? throw Changed();
+        var accessExpires = updatedSession.ExpiresAt;
+        if (updatedSession.SignInId is { } signInId)
+        {
+            await Execute(db, tx, ct, """
+                update public.admin_sign_in set expires_at=greatest(expires_at,$3)
+                where principal_id=$1 and id=$2 and ended_at is null
+                """, updatedSession.UserId, signInId, accessExpires);
+        }
         await Execute(db, tx, ct, """
             with expired as (
                 select refresh_digest from public.site_session_refresh_tombstone where expires_at<=clock_timestamp()
@@ -137,7 +148,7 @@ internal sealed class SiteRefreshStore(NpgsqlDataSource source, InstanceLease? l
     }
 
     private static Task Delete(NpgsqlConnection db, NpgsqlTransaction tx, byte[] access, CancellationToken ct) =>
-        Execute(db, tx, ct, "delete from public.user_session where digest=$1", access);
+        AdminSignInHistory.RetireAsync(db, tx, null, access, ct);
 
     internal static (string Token, byte[] Digest) NewToken()
     {

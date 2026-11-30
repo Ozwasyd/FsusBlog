@@ -109,7 +109,7 @@ server {
     proxy_set_header X-Real-IP         "";
 
     # Optional: restrict admin and authoring entry points to your VPN / office IPs.
-    # (Admin routes still enforce Passkey auth, __Host-FsusAdminSession SameSite=Strict
+    # (Admin routes still enforce Passkey auth, __Host-FsusSession SameSite=Strict
     # cookies, X-Fsus-Admin-Permission-Session binding, and 45s Passkey Step-Up.)
     #
     # location ~ ^/(admin(/|$)|api/v2/(admin|authoring)/|api/binary/author/comments/) {

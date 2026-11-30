@@ -45,12 +45,19 @@ internal static partial class Cli
     {
         var (action, handle) = arguments switch
         {
-            ["bootstrap" or "rotate-passkey" or "revoke-all" or "disable", var name] => (arguments[0], name),
-            _ => throw new ArgumentException("Use admin-identity bootstrap HANDLE, rotate-passkey HANDLE, revoke-all HANDLE, or disable HANDLE.")
+            ["bootstrap" or "promote" or "demote" or "rotate-passkey" or "revoke-all" or "disable", var name] => (arguments[0], name),
+            _ => throw new ArgumentException("Use admin-identity bootstrap HANDLE, promote NAME, demote NAME, rotate-passkey NAME, revoke-all NAME, or disable NAME.")
         };
-        if (handle.Length is < 1 or > 64 || !char.IsAsciiLetterLower(handle[0]) ||
-            !handle.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '-' or '.'))
-            throw new ArgumentException("Use a lowercase administrator handle of up to 64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter.");
+        if (action == "bootstrap")
+        {
+            if (handle.Length is < 1 or > 64 || !char.IsAsciiLetterLower(handle[0]) ||
+                !handle.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '-' or '.'))
+                throw new ArgumentException("Use a lowercase administrator handle of up to 64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter.");
+        }
+        else
+        {
+            CheckName(handle);
+        }
 
         await CurrentSchema.VerifyAsync(connection, ct);
         await using var tx = await connection.BeginTransactionAsync(ct);
@@ -59,29 +66,56 @@ internal static partial class Cli
             throw new InvalidOperationException("Administrator identity requires ordinary integrity triggers.");
 
         Guid principal;
-        long generation;
         if (action == "bootstrap")
         {
             principal = Guid.NewGuid();
-            generation = 1;
             await ExecuteAsync(connection, tx,
-                "insert into public.admin_principal(id,handle,user_handle,enabled,generation) values($1,$2,$3,true,1)",
-                ct, principal, handle, RandomNumberGenerator.GetBytes(32));
+                "insert into public.blog_user(id,name,role,enabled,generation) values($1,$2,'admin',true,1)",
+                ct, principal, handle);
+        }
+        else if (action == "promote")
+        {
+            principal = await ScalarAsync(connection, tx,
+                "select id from public.blog_user where name=$1 and role='user' and enabled for update", ct, handle) is Guid id
+                ? id : throw new InvalidOperationException("Enabled non-administrator account not found.");
+            await ExecuteAsync(connection, tx,
+                "update public.blog_user set role='admin',generation=generation+1,generation_changed_at=pg_catalog.clock_timestamp() where id=$1",
+                ct, principal);
+            await AdminSignInHistory.RetireAsync(connection, tx, principal, null, ct);
+            await ExecuteAsync(connection, tx, "delete from public.login_ticket where user_id=$1", ct, principal);
+            await ExecuteAsync(connection, tx, "delete from public.passkey_challenge where user_id=$1", ct, principal);
+            await ExecuteAsync(connection, tx, "delete from public.mfa_setup where user_id=$1", ct, principal);
+            await ExecuteAsync(connection, tx, "delete from public.mfa_flow where user_id=$1", ct, principal);
         }
         else
         {
             principal = await ScalarAsync(connection, tx,
-                "select id from public.admin_principal where handle=$1 and enabled for update", ct, handle) is Guid id
-                ? id : throw new InvalidOperationException("Enabled administrator principal not found.");
-            generation = (long)(await ScalarAsync(connection, tx, """
-                update public.admin_principal set generation=generation+1,generation_changed_at=pg_catalog.clock_timestamp(),enabled=$2
-                where id=$1 returning generation
-                """, ct, principal, action != "disable"))!;
+                "select id from public.blog_user where name=$1 and role='admin' and enabled for update", ct, handle) is Guid id
+                ? id : throw new InvalidOperationException("Enabled administrator account not found.");
+            var nextRole = action == "demote" ? "user" : "admin";
+            var nextEnabled = action != "disable";
+            await ExecuteAsync(connection, tx, """
+                update public.blog_user
+                set role=$2,enabled=$3,generation=generation+1,generation_changed_at=pg_catalog.clock_timestamp()
+                where id=$1
+                """, ct, principal, nextRole, nextEnabled);
             await AdminSignInHistory.RetireAsync(connection, tx, principal, null, ct);
-            await ExecuteAsync(connection, tx, "delete from public.admin_invitation where principal_id=$1", ct, principal);
-            await ExecuteAsync(connection, tx, "delete from public.admin_challenge where principal_id=$1", ct, principal);
+            await ExecuteAsync(connection, tx, "delete from public.login_ticket where user_id=$1", ct, principal);
+            await ExecuteAsync(connection, tx, "delete from public.passkey_challenge where user_id=$1", ct, principal);
+            await ExecuteAsync(connection, tx, "delete from public.mfa_setup where user_id=$1", ct, principal);
+            await ExecuteAsync(connection, tx, "delete from public.mfa_flow where user_id=$1", ct, principal);
+            await ExecuteAsync(connection, tx, "delete from public.site_recovery_flow where user_id=$1", ct, principal);
             if (action is "rotate-passkey" or "disable")
-                await ExecuteAsync(connection, tx, "delete from public.admin_passkey_credential where principal_id=$1", ct, principal);
+            {
+                await ExecuteAsync(connection, tx, "delete from public.site_recovery_rebind where user_id=$1", ct, principal);
+                await ExecuteAsync(connection, tx, "delete from public.site_recovery_key where user_id=$1", ct, principal);
+                await ExecuteAsync(connection, tx, "delete from public.passkey_credential where user_id=$1", ct, principal);
+            }
+            if (action == "disable")
+            {
+                await ExecuteAsync(connection, tx, "delete from public.mfa_recovery_code where user_id=$1", ct, principal);
+                await ExecuteAsync(connection, tx, "delete from public.mfa_totp where user_id=$1", ct, principal);
+            }
         }
 
         await ExecuteAsync(connection, tx, """
@@ -95,9 +129,9 @@ internal static partial class Cli
             try
             {
                 await ExecuteAsync(connection, tx, """
-                    insert into public.admin_invitation(digest,principal_id,generation,expires_at)
-                    values($1,$2,$3,pg_catalog.clock_timestamp()+interval '10 minutes')
-                    """, ct, SHA256.HashData(secret), principal, generation);
+                    insert into public.login_ticket(digest,user_id,expires_at)
+                    values($1,$2,pg_catalog.clock_timestamp()+interval '10 minutes')
+                    """, ct, SHA256.HashData(secret), principal);
                 await tx.CommitAsync(ct);
                 Console.WriteLine(Convert.ToHexStringLower(secret));
             }
@@ -106,7 +140,13 @@ internal static partial class Cli
         else
         {
             await tx.CommitAsync(ct);
-            Console.WriteLine(action == "disable" ? "Disabled administrator principal." : "Revoked administrator sessions and invitations.");
+            Console.WriteLine(action switch
+            {
+                "promote" => "Promoted user account to administrator.",
+                "demote" => "Demoted administrator account to regular user.",
+                "disable" => "Disabled administrator account.",
+                _ => "Revoked administrator sessions and tickets."
+            });
         }
     }
 
@@ -114,7 +154,6 @@ internal static partial class Cli
     {
         await using var tx = await BeginStoppedOperationAsync(db, ct);
         var enabled = await CurrentSchema.VerifyCatalogAsync(db, tx, ct);
-        await CurrentSchema.VerifyAdminIdentityMarkerAsync(db, tx, ct);
         await CurrentSchema.ReadRecoverySiteIdAsync(db, tx, ct);
         if (!enabled)
         {
@@ -237,7 +276,6 @@ internal static partial class Cli
         {
             Media = new() { ArticleMedia = true }, AdminContent = new() { ArticleRollback = true }
         });
-        await CurrentSchema.VerifyAdminIdentityMarkerAsync(connection, tx, ct);
         if (await ScalarAsync(connection, tx, "SELECT id FROM public.article WHERE id=$1 AND NOT deleted FOR UPDATE", ct, article) is null)
             throw new InvalidOperationException("A live article is required to record historical responsibility.");
 

@@ -3,22 +3,36 @@ namespace FsusBlog.V2.Server.Comments;
 internal static class CommentWriteStore
 {
     internal static async Task<PublicCommentEligibility> Eligibility(NpgsqlConnection db, NpgsqlTransaction tx,
-        Identity actor, int articleId, long publication, CancellationToken ct)
+        Identity actor, int articleId, long publication, CancellationToken ct) =>
+        (await EligibilityWithOwner(db, tx, actor, articleId, publication, ct)).Eligibility;
+
+    private static async Task<(PublicCommentEligibility Eligibility, Guid ArticleOwner)> EligibilityWithOwner(
+        NpgsqlConnection db, NpgsqlTransaction tx, Identity actor, int articleId, long publication, CancellationToken ct)
     {
-        var name = await SqlCommands.Scalar(db, tx, ct, """
-            select h.display_name from public.article a
-            join public.article_publication p on p.article_id=a.id and p.revision=a.published_revision
-            join public.comment_public_write w on w.article_id=a.id
-            join public.comment_public_handle h on h.user_id=$3
-            where a.id=$1 and not a.deleted and p.publication_id=$2 and p.published_at<=statement_timestamp()
-            for share of a,p,w,h
-            """, articleId, publication, actor.Id) as string ??
+        var result = actor.CanAuthor
+            ? await SqlCommands.QueryOneValue(db, tx, ct, """
+                select coalesce(h.display_name,$4),a.owner_id from public.article a
+                join public.article_publication p on p.article_id=a.id and p.revision=a.published_revision
+                join public.comment_public_write w on w.article_id=a.id
+                left join public.comment_public_handle h on h.user_id=$3
+                where a.id=$1 and not a.deleted and p.publication_id=$2 and p.published_at<=statement_timestamp()
+                for share of a,p,w
+                """, r => (DisplayName: r.GetString(0), OwnerId: r.GetGuid(1)), articleId, publication, actor.Id, actor.Name)
+            : await SqlCommands.QueryOneValue(db, tx, ct, """
+                select h.display_name,a.owner_id from public.article a
+                join public.article_publication p on p.article_id=a.id and p.revision=a.published_revision
+                join public.comment_public_write w on w.article_id=a.id
+                join public.comment_public_handle h on h.user_id=$3
+                where a.id=$1 and not a.deleted and p.publication_id=$2 and p.published_at<=statement_timestamp()
+                for share of a,p,w,h
+                """, r => (DisplayName: r.GetString(0), OwnerId: r.GetGuid(1)), articleId, publication, actor.Id);
+        if (result is not var (name, ownerId))
             throw new BusinessException(Rejection.Forbidden, "Public comment submission is unavailable for this publication.");
-        return new(articleId, publication, name);
+        return (new(articleId, publication, name), ownerId);
     }
 
     internal static async Task<PublicCommentSubmissionResult> Submit(NpgsqlConnection db, NpgsqlTransaction tx,
-        Identity actor, PublicCommentSubmission input, CancellationToken ct, long? parent = null)
+        Identity actor, PublicCommentSubmission input, CancellationToken ct, long? parent = null, bool fenceVisibleMessages = false)
     {
         input = input with { Body = Normalize(input.Body) };
         var hash = Fingerprint(input, parent);
@@ -33,9 +47,13 @@ internal static class CommentWriteStore
             actor.Id, input.IdempotencyKey) is { } replayed)
             return replayed;
 
-        var eligible = await Eligibility(db, tx, actor, input.ArticleId, input.Publication, ct);
+        var (eligible, articleOwner) = await EligibilityWithOwner(db, tx, actor, input.ArticleId, input.Publication, ct);
         if (!string.Equals(eligible.DisplayName, input.DisplayName, StringComparison.Ordinal))
             throw new BusinessException(Rejection.Conflict, "The public display name changed. Reload and confirm it before sending.");
+
+        short moderationStatus = actor.CanAuthor ? (short)1 : (short)0;
+        var authorBadge = actor.CanAuthor ? (articleOwner == actor.Id ? "author" : "admin") : null;
+        var badgeParam = SqlCommands.Optional(NpgsqlDbType.Text, authorBadge);
 
         var target = parent is long predecessor ? await CommentReplies.LockParent(db, tx, input.ArticleId, predecessor, ct) : null;
         var id = (long)(parent is null
@@ -43,27 +61,30 @@ internal static class CommentWriteStore
                 with identity as (select nextval(pg_get_serial_sequence('public.comment','id')) as id),
                 new_comment as (
                     insert into public.comment(article_id,id,root_id,depth,moderation_status,deleted,body,author_mode,
-                        display_name,display_language,created_at)
-                    select $1,id,id,0,0,false,$2,3,$3,'zh-CN',statement_timestamp() from identity returning id
-                )
-                insert into public.comment_submit_command(user_id,command_id,fingerprint,article_id,comment_id)
-                select $4,$5,$6,$1,id from new_comment returning comment_id
-                """, input.ArticleId, input.Body, eligible.DisplayName, actor.Id, input.IdempotencyKey, hash)
-            : await SqlCommands.Scalar(db, tx, ct, """
-                with new_comment as (
-                    insert into public.comment(article_id,root_id,parent_id,parent_depth,reply_to_id,depth,
-                        moderation_status,deleted,body,author_mode,display_name,display_language,created_at)
-                    values ($1,$7,$8,$9,$8,$9+1,0,false,$2,3,$3,'zh-CN',statement_timestamp()) returning id
+                        display_name,display_language,author_badge,created_at)
+                    select $1,id,id,0,$7,false,$2,3,$3,'zh-CN',$8,statement_timestamp() from identity returning id
                 )
                 insert into public.comment_submit_command(user_id,command_id,fingerprint,article_id,comment_id)
                 select $4,$5,$6,$1,id from new_comment returning comment_id
                 """, input.ArticleId, input.Body, eligible.DisplayName, actor.Id, input.IdempotencyKey, hash,
-                target!.Root, parent.Value, target.Depth))!;
+                moderationStatus, badgeParam)
+            : await SqlCommands.Scalar(db, tx, ct, """
+                with new_comment as (
+                    insert into public.comment(article_id,root_id,parent_id,parent_depth,reply_to_id,depth,
+                        moderation_status,deleted,body,author_mode,display_name,display_language,author_badge,created_at)
+                    values ($1,$7,$8,$9,$8,$9+1,$10,false,$2,3,$3,'zh-CN',$11,statement_timestamp()) returning id
+                )
+                insert into public.comment_submit_command(user_id,command_id,fingerprint,article_id,comment_id)
+                select $4,$5,$6,$1,id from new_comment returning comment_id
+                """, input.ArticleId, input.Body, eligible.DisplayName, actor.Id, input.IdempotencyKey, hash,
+                target!.Root, parent.Value, target.Depth, moderationStatus, badgeParam))!;
         if (await CurrentSchema.HasCommentAuthorDeleteSchemaAsync(db, tx, ct))
             await SqlCommands.Execute(db, tx, ct,
                 "insert into public.comment_account_owner(article_id,comment_id,user_id) values($1,$2,$3)",
                 input.ArticleId, id, actor.Id);
-        return new(input.ArticleId, id, 0, false);
+        if (moderationStatus == 1 && parent is not null)
+            await CommentReplies.DeliverApproved(db, tx, input.ArticleId, id, fenceVisibleMessages, ct);
+        return new(input.ArticleId, id, moderationStatus, false);
     }
 
     internal static async Task AdmitChallenge(NpgsqlConnection db, NpgsqlTransaction tx,
@@ -176,9 +197,10 @@ internal static class CommentAuthorEdits
         if (string.Equals(body, target.Body, StringComparison.Ordinal))
             throw new BusinessException(Rejection.Invalid, "The edited comment matches its current text.");
 
+        short nextStatus = actor.CanAuthor && target.ModerationStatus == 1 ? (short)1 : (short)0;
         return await SqlCommands.QueryRequired(db, tx, ct, """
             with changed as (
-                update public.comment c set body=$4,edited_at=clock_timestamp(),moderation_status=0,
+                update public.comment c set body=$4,edited_at=clock_timestamp(),moderation_status=$9,
                     moderation_version=c.moderation_version+1
                 where c.article_id=$1 and c.id=$2 and c.moderation_version=$3 and c.moderation_status=$8 and not c.deleted
                     and c.created_at+$7*interval '1 minute'>=clock_timestamp()
@@ -188,7 +210,7 @@ internal static class CommentAuthorEdits
                 insert into public.comment_author_edited
                     (article_id,comment_id,user_id,comment_version,previous_version,previous_status,moderation_status,
                      previous_body,body,previous_body_digest,body_digest,happened_at)
-                select article_id,id,$5,moderation_version,$3,$8,0,$6,body,pg_catalog.sha256(convert_to($6,'UTF8')),
+                select article_id,id,$5,moderation_version,$3,$8,$9,$6,body,pg_catalog.sha256(convert_to($6,'UTF8')),
                     pg_catalog.sha256(convert_to(body,'UTF8')),edited_at from changed
                 returning article_id,comment_id,comment_version
             ), outbox as (
@@ -196,9 +218,9 @@ internal static class CommentAuthorEdits
                 select article_id,comment_id,comment_version,'CommentEdited' from revision returning comment_id
             )
             select changed.moderation_version,changed.edited_at from changed join outbox on outbox.comment_id=changed.id
-            """, result => new CommentAuthorMutation(true, "ok", result.GetInt64(0), 0, result.GetDateTime(1)),
+            """, result => new CommentAuthorMutation(true, "ok", result.GetInt64(0), nextStatus, result.GetDateTime(1)),
             Stale, target.Article, id, target.Version, body, actor.Id, target.Body, WireLimits.CommentAuthorEditWindowMinutes,
-            target.ModerationStatus);
+            target.ModerationStatus, nextStatus);
     }
 
     private static async Task<Target> Find(NpgsqlConnection db, NpgsqlTransaction tx, Guid owner, long id, bool locking,

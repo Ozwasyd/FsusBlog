@@ -283,10 +283,35 @@ public sealed class AdminReaderGovernancePostgresTests
         await CheckStatusAsync(Unauthorized, server.Client.SendAsync(checkReader, ct));
     }
 
+    [PostgresFact]
+    public async Task ReaderGovernanceExcludesAndRefusesAdministratorAccounts()
+    {
+        await using var fixture = await ScratchDatabase.CreateTimed(out var ct);
+        var admin = await fixture.AdminAsync("gov-admin-one", 10, RandomNumberGenerator.GetBytes(32), [1], ct);
+        var peerAdmin = await fixture.AdminAsync("gov-admin-two", 10, RandomNumberGenerator.GetBytes(32), [2], ct);
+        var reader = await fixture.SignInSiteUser("gov-only-reader", ct, minutes: 10);
+        var (_, store) = OpenStore(fixture);
+
+        var (page, _) = await store.ListReaders(admin.Token, Query(), ct);
+        Assert.Equal(1, page.Total);
+        Assert.Equal(reader.Id, Assert.Single(page.Items).UserId);
+        Assert.DoesNotContain(page.Items, item => item.UserId == admin.Id || item.UserId == peerAdmin.Id);
+
+        foreach (var targetAdmin in new[] { admin.Id, peerAdmin.Id })
+        {
+            var command = new AdminReaderStatusCommand(targetAdmin, 1, false, Guid.NewGuid(), "Attempt to disable an administrator online");
+            await Denied(Rejection.NotFound, () => store.BeginStatusStepUp(admin.Token, command, ct));
+            var proof = await SeedProof(fixture, admin, AdminReaderGovernanceStore.CommandFingerprint(command), 45);
+            await Denied(Rejection.NotFound, () => store.ExecuteStatusChange(admin.Token, proof, command, ct));
+        }
+
+        Assert.True(await fixture.Scalar<bool>("select enabled and role='admin' from public.blog_user where id=$1", peerAdmin.Id));
+    }
+
     private static (AdminSessionGate Gate, AdminReaderGovernanceStore Store) OpenStore(ScratchDatabase fixture)
     {
         var gate = new AdminSessionGate(fixture.DataSource, null);
-        var passkeys = new AdminPasskeyStore(fixture.DataSource, null, new PasskeyConfiguration(new Uri("http://localhost"), "localhost"));
+        var passkeys = new PasskeyStore(fixture.DataSource, new PasskeyConfiguration(new Uri("http://localhost"), "localhost"));
         return (gate, new AdminReaderGovernanceStore(gate, new AdminStepUpService(gate, passkeys)));
     }
 

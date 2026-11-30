@@ -11,8 +11,8 @@ internal static class InboxFixture
     {
         var settings = new Dictionary<string, string>
         {
-            ["FSUSBLOG_ADMIN_ORIGIN"] = AdminOrigin,
-            ["FSUSBLOG_ADMIN_RP_ID"] = AdminHost,
+            ["FSUSBLOG_PASSKEY_ORIGIN"] = AdminOrigin,
+            ["FSUSBLOG_PASSKEY_RP_ID"] = AdminHost,
         };
         foreach (var flag in enabled) settings.Add(flag, "true");
         return ServerProcess.Start(fixture.ConnectionString, ct, settings);
@@ -23,7 +23,7 @@ internal static class InboxFixture
     {
         var request = SiteAedsFixture.Request(method, path, frame, site ? token : null, handle: null);
         if (adminHost) request.Headers.Host = AdminHost;
-        if (!site) request.Headers.Add("Cookie", $"fsus-v2-admin-session={token}");
+        if (!site) request.Headers.Add("Cookie", $"{ServerHttp.HttpSessionCookie}={token}");
         return request;
     }
 

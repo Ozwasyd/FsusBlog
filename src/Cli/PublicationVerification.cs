@@ -24,6 +24,7 @@ internal static partial class Cli
             """, token) is int scheduleId)
             throw new InvalidOperationException($"Article {scheduleId} has inconsistent pending publication coordinates.");
         await VerifyPublicationMediaAsync(connection, transaction, token);
+        await VerifyPurgedArticlesAsync(connection, transaction, token);
         if (await ScalarAsync(connection, transaction, """
             select count(*) from public.article a where a.publication_count>0 and not exists (
                 select from public.article_publication_history h where h.article_id=a.id
@@ -41,9 +42,32 @@ internal static partial class Cli
             WHERE a.published_revision IS DISTINCT FROM p.revision
                OR (p.publication_id IS NOT NULL AND p.publication_no <> a.publication_count)
                OR (a.deleted AND p.article_id IS NOT NULL)
+               OR (a.purged_at IS NOT NULL AND (NOT a.deleted OR a.published_revision IS NOT NULL OR p.article_id IS NOT NULL))
             LIMIT 1
             """, token) is int id)
             throw new InvalidOperationException($"Article {id} has inconsistent publication coordinates.");
+    }
+
+    private static async Task VerifyPurgedArticlesAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct)
+    {
+        if (!await CurrentSchema.HasAdminArticleTrashPurgeAsync(db, tx, ct)) return;
+        if (await ScalarAsync(db, tx, """
+            SELECT a.id FROM public.article a
+            WHERE a.purged_at IS NOT NULL AND (
+                NOT a.deleted OR a.published_revision IS NOT NULL
+                OR EXISTS (SELECT FROM public.article_publication p WHERE p.article_id = a.id)
+                OR EXISTS (SELECT FROM public.article_schedule s WHERE s.article_id = a.id)
+                OR EXISTS (SELECT FROM public.author_recent_open r WHERE r.article_id = a.id)
+                OR EXISTS (SELECT FROM public.author_text_document d WHERE d.article_id = a.id)
+                OR NOT EXISTS (SELECT FROM public.admin_article_trash_purge g WHERE g.article_id = a.id AND g.disposition = 2)
+            )
+            UNION ALL
+            SELECT g.article_id FROM public.admin_article_trash_purge g
+            WHERE (g.disposition = 1 AND EXISTS (SELECT FROM public.article a WHERE a.id = g.article_id))
+               OR (g.disposition = 2 AND NOT EXISTS (SELECT FROM public.article a WHERE a.id = g.article_id AND a.purged_at IS NOT NULL))
+            LIMIT 1
+            """, ct) is int article)
+            throw new InvalidOperationException($"Article {article} has inconsistent trash purge metadata.");
     }
 
     private static async Task VerifyPublicationMediaAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct)

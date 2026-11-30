@@ -174,9 +174,10 @@ internal static class ArchivedArticleAuthority
     internal const string Reason = "administrator-rollback-archived";
 
     internal const string Available = $"""
-        (select h.kind='retract' and h.reason='{Reason}'
-         from public.article_publication_history h
-         where h.article_id=a.id order by h.event_no desc limit 1) is not true
+        not exists(select from public.article a_purged where a_purged.id=a.id and a_purged.purged_at is not null)
+        and (select h.kind='retract' and h.reason='{Reason}'
+             from public.article_publication_history h
+             where h.article_id=a.id order by h.event_no desc limit 1) is not true
         """;
 
     internal static async Task<bool> IsLockedArchived(NpgsqlConnection db, NpgsqlTransaction tx, int article, CancellationToken ct) =>
@@ -204,7 +205,7 @@ internal static class ArticleInventorySql
     internal static string CurrentSchedule(int generationParameter, bool crossAuthor = false)
     {
         var generation = "$" + generationParameter.ToString(CultureInfo.InvariantCulture);
-        if (crossAuthor) generation = $"coalesce((select p.generation from public.admin_principal p where p.id=a.owner_id and p.enabled),{generation})";
+        if (crossAuthor) generation = $"coalesce((select p.generation from public.blog_user p where p.id=a.owner_id and p.enabled and p.role='admin'),{generation})";
         return $"""
             left join public.article_schedule s on s.article_id=a.id and s.revision=a.revision
                 and s.actor_id=a.owner_id and s.generation={generation} and not a.deleted

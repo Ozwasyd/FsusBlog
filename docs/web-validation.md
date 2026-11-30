@@ -6,7 +6,7 @@
 
 ## 1. 离线恢复、类型检查与构建
 
-前端依赖锁定于 `src/Web/pnpm-lock.yaml`（Node 24 / pnpm 10 / Playwright / `@ozwasyd/element-plus`），直接消费 GitHub Packages 发布的 `@ozwasyd/element-plus` npm 包及其内置原生 Wasm（见 [FsusUI 接入与原生组件契约](fsusui.md)）：
+前端依赖锁定于 `src/Web/pnpm-lock.yaml`（Node 24 / pnpm 10 / Playwright / `@ozwasyd/fsusui@2.0.0`），直接消费 GitHub Packages 发布的 npm 包及其内置原生 Wasm。公开入口和上游标签见 [FsusUI 接入与原生组件契约](fsusui.md)。
 
 ```sh
 cd src/Web
@@ -15,8 +15,8 @@ pnpm run typecheck
 pnpm run build
 ```
 
-- `typecheck` 启用 Vue 严格模板检查，覆盖全部 `src/Web/` 源码、`src/Contracts/` TypeScript 协议客户端与 `@ozwasyd/element-plus` 公开组件类型。
-- 构建启动前 fail-closed 核验 `@ozwasyd/element-plus` 内置的 6 个原生 Wasm 产物完整存在；缺文件时拒绝启动构建。
+- `typecheck` 启用 Vue 严格模板检查，覆盖全部 `src/Web/` 源码、`src/Contracts/` TypeScript 协议客户端与 `@ozwasyd/fsusui` 公开组件类型。
+- 构建启动前 fail-closed 核验 `@ozwasyd/fsusui` 的 `dist/wasm/` 中 6 个原生 Wasm 产物及 `markdown-heavy-feature-frame.mjs` 完整存在，缺文件时拒绝启动构建。
 
 ## 2. 一键隔离端到端浏览器套件
 

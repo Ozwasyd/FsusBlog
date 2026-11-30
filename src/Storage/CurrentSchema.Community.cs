@@ -18,7 +18,7 @@ internal static partial class CurrentSchema
             "f adverse_id public.admin_comment_moderation:id",
             "f article_id,comment_id,user_id public.comment_account_owner:article_id,comment_id,user_id"),
         Table("comment_appeal_decision appeal_id:int8 principal_id:uuid session_reference:bytea granted:bool reason:text decided_at:timestamptz",
-            "p appeal_id", "f appeal_id public.comment_appeal:id", "f principal_id public.admin_principal:id",
+            "p appeal_id", "f appeal_id public.comment_appeal:id", "f principal_id public.blog_user:id",
             Bytes32("session_reference"), "c reason octet_length(reason)>=10ANDoctet_length(reason)<=4000"),
         Table("comment_appeal_event appeal_id:int8 kind:int2 previous_status:int2 next_status:int2 occurred_at:timestamptz",
             "p appeal_id,kind", "f appeal_id public.comment_appeal:id",
@@ -56,7 +56,7 @@ internal static partial class CurrentSchema
         Table("comment_author_edited article_id:int4 comment_id:int8 user_id:uuid comment_version:int8 previous_version:int8 previous_status:int2 moderation_status:int2 previous_body:text body:text previous_body_digest:bytea body_digest:bytea happened_at:timestamptz",
             "p article_id,comment_id,comment_version",
             "f article_id,comment_id,user_id public.comment_account_owner:article_id,comment_id,user_id",
-            Pos("previous_version"), "c moderation_status moderation_status=0",
+            Pos("previous_version"), "c moderation_status moderation_status=ANY(ARRAY[0,1])",
             "c previous_body octet_length(previous_body)<=12288",
             "c body octet_length(body)>=1ANDoctet_length(body)<=4096",
             Bytes32("previous_body_digest", "body_digest"),
@@ -85,7 +85,7 @@ internal static partial class CurrentSchema
 
     private static readonly SchemaFacts CommentReplyShape = Table(
         "comment_reply_notice article_id:int4 reply_id:int8 recipient_id:uuid conversation_id:int8 message_id:int8 moderation_version:int8 delivered_at:timestamptz",
-        "p article_id,reply_id", "u conversation_id", "c moderation_version moderation_version>1",
+        "p article_id,reply_id", "u conversation_id", "c moderation_version moderation_version>0",
         "f article_id,reply_id public.comment_account_owner:article_id,comment_id",
         "f recipient_id,conversation_id public.inbox_conversation:account_id,id",
         "f conversation_id,message_id public.inbox_message:conversation_id,id");
@@ -107,7 +107,7 @@ internal static partial class CurrentSchema
         HasRelationAsync(db, tx, CommentReportRelation, ct);
 
     private static SchemaFacts GetCommentShape(bool requireModerationVersion) => Tables(
-        Table("comment article_id:int4 id:int8:d parent_id:int8? root_id:int8 parent_depth:int4? reply_to_id:int8? depth:int4 moderation_status:int2 deleted:bool body:text author_mode:int2 display_name:text display_language:text scope_label:text? created_at:timestamptz edited_at:timestamptz?" +
+        Table("comment article_id:int4 id:int8:d parent_id:int8? root_id:int8 parent_depth:int4? reply_to_id:int8? depth:int4 moderation_status:int2 deleted:bool body:text author_mode:int2 display_name:text display_language:text author_badge:text? scope_label:text? created_at:timestamptz edited_at:timestamptz?" +
                 (requireModerationVersion ? " moderation_version:int8=1" : ""),
             "f article_id public.article:id",
             "f article_id,root_id,parent_id,parent_depth public.comment:article_id,root_id,id,depth",
@@ -117,6 +117,7 @@ internal static partial class CurrentSchema
             "c body octet_length(body)<=12288", "c author_mode author_mode=ANY(ARRAY[1,3,4])",
             "c display_name octet_length(display_name)>=1ANDoctet_length(display_name)<=384",
             "c display_language display_language=ANY(ARRAY['zh-CN'::text,'en'::text])",
+            "c author_badge author_badgeISNULLOR(author_badge=ANY(ARRAY['author'::text,'admin'::text]))",
             "c scope_label,author_mode scope_labelISNULLORauthor_mode<>3ANDoctet_length(scope_label)<=512",
             Pos("id"), "c depth depth>=0ANDdepth<=256",
             "c parent_id,parent_depth,depth,root_id,id,reply_to_id parent_idISNULLANDparent_depthISNULLANDdepth=0ANDroot_id=idANDreply_to_idISNULLORparent_idISNOTNULLANDparent_depthISNOTNULLANDparent_id<idANDparent_depth=(depth-1)ANDdepth>0",

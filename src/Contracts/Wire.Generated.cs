@@ -110,6 +110,9 @@ public enum FrameType : ushort
     AdminArticleTrashPublicationPreview = 33064,
     AdminArticleTrashPublicationIntent = 33065,
     AdminArticleTrashPublicationReceipt = 33066,
+    AdminArticleTrashPurgePreview = 33082,
+    AdminArticleTrashPurgeIntent = 33083,
+    AdminArticleTrashPurgeReceipt = 33084,
     RevisionMetadataComparison = 33068,
     AdminSitePageRevision = 32915,
     AdminSitePagePublish = 32916,
@@ -257,6 +260,12 @@ public enum AdminSignInState : byte
     Current = 1,
     Ended = 2,
     Expired = 3,
+}
+
+public enum ArticleTrashPurgeDisposition : byte
+{
+    HardDelete = 1,
+    SealLedgerRetained = 2,
 }
 
 public enum PublicSearchTotalRelation : byte
@@ -470,6 +479,7 @@ public static class WireLimits
     public const int MaxAdminArticleDraftRollbackFrameBytes = 2068;
     public const int MaxAdminArticleArchiveFrameBytes = 2068;
     public const int AdminArticleTrashRestoreIntentFrameBytes = 44;
+    public const int AdminArticleTrashPurgeIntentFrameBytes = 45;
     public const int AdminArticleArchivePageSize = 20;
     public const int ArticleRightsTokenBytes = 48;
     public const int ArticleRightsHolderBytes = 1024;
@@ -803,10 +813,6 @@ public static class WireRoutes
     public const string SitePasskeyEnrollComplete = "/api/v2/identity/passkeys/enroll/complete.aeds";
     public const string SiteSessionRevoke = "/api/v2/identity/sessions/{id}/revoke.aeds";
     public const string SiteSessionsRevokeOthers = "/api/v2/identity/sessions/revoke-others.aeds";
-    public const string AdminBootstrapBegin = "/api/v2/admin/identity/bootstrap/begin.aeds";
-    public const string AdminBootstrapComplete = "/api/v2/admin/identity/bootstrap/complete.aeds";
-    public const string AdminPasskeyBegin = "/api/v2/admin/identity/passkey/begin.aeds";
-    public const string AdminPasskeyComplete = "/api/v2/admin/identity/passkey/complete.aeds";
     public const string AdminSession = "/api/v2/admin/identity/session.aeds";
     public const string AdminHandleStepUpBegin = "/api/v2/admin/identity/handle/step-up/begin.aeds";
     public const string AdminHandleStepUpComplete = "/api/v2/admin/identity/handle/step-up/complete.aeds";
@@ -817,7 +823,6 @@ public static class WireRoutes
     public const string AdminReaderStatusStepUpBegin = "/api/v2/admin/identity/readers/status/step-up/begin.aeds";
     public const string AdminReaderStatusStepUpComplete = "/api/v2/admin/identity/readers/status/step-up/complete.aeds";
     public const string AdminReaderStatusExecute = "/api/v2/admin/identity/readers/status/execute.aeds";
-    public const string AdminSignOut = "/api/v2/admin/identity/sign-out.aeds";
     public const string AdminStepUpBegin = "/api/v2/admin/identity/step-up/passkey/begin.aeds";
     public const string AdminStepUpComplete = "/api/v2/admin/identity/step-up/passkey/complete.aeds";
     public const string AdminCommentAppeals = "/api/v2/admin/identity/comments/appeals.aeds";
@@ -851,6 +856,11 @@ public static class WireRoutes
     public const string AdminArticleTrashPublicationBegin = "/api/v2/admin/identity/articles/trash/publication/step-up/begin.aeds";
     public const string AdminArticleTrashPublicationComplete = "/api/v2/admin/identity/articles/trash/publication/step-up/complete.aeds";
     public const string AdminArticleTrashPublicationExecute = "/api/v2/admin/identity/articles/trash/publication/execute.aeds";
+    public const string AdminArticleTrashPurgeAvailability = "/api/v2/admin/identity/articles/trash/purge/available.aeds";
+    public const string AdminArticleTrashPurgePreview = "/api/v2/admin/identity/articles/trash/purge/preview.aeds";
+    public const string AdminArticleTrashPurgeBegin = "/api/v2/admin/identity/articles/trash/purge/step-up/begin.aeds";
+    public const string AdminArticleTrashPurgeComplete = "/api/v2/admin/identity/articles/trash/purge/step-up/complete.aeds";
+    public const string AdminArticleTrashPurgeExecute = "/api/v2/admin/identity/articles/trash/purge/execute.aeds";
     public const string AdminArticleArchiveAvailability = "/api/v2/admin/identity/articles/archive/available.aeds";
     public const string AdminArticleArchivePage = "/api/v2/admin/identity/articles/archive/page.aeds";
     public const string AdminArticleArchivePreview = "/api/v2/admin/identity/articles/archive/preview.aeds";
@@ -1000,6 +1010,7 @@ public static class WireHeaders
     public const string CommentReplyEnabled = "X-Fsus-Comment-Reply-Enabled";
     public const string CommentAuthorEditEnabled = "X-Fsus-Comment-Author-Edit";
     public const string PublicCommentWriteEnabled = "X-Fsus-Comment-Write-Enabled";
+    public const string PublicCommentPowExempt = "X-Fsus-Comment-Pow-Exempt";
     public const string AdminModerationBatchEnabled = "X-Fsus-Admin-Moderation-Batch-Enabled";
     public const string SubscriptionProof = "X-Fsus-Subscription-Proof";
     public const string ClientMutationId = "X-Fsus-Client-Mutation-Id";
@@ -1032,7 +1043,6 @@ public static class WireHeaders
     public const string HtmlExportAttachment = "X-Fsus-Export-Attachment";
     public const string SiteRefresh = "X-Fsus-Site-Refresh";
     public const string SiteSessionContinuity = "X-Fsus-Site-Session-Continuity";
-    public const string AdminBootstrapToken = "X-Fsus-Admin-Bootstrap-Token";
     public const string AdminSitePageEditor = "X-Fsus-Admin-Site-Page-Editor";
     public const string AdminSiteConfigEnabled = "X-Fsus-Admin-Site-Config";
     public const string AdminPermissionSession = "X-Fsus-Admin-Permission-Session";
@@ -1080,6 +1090,9 @@ public sealed record AdminArticleTrashRestoreReceipt(int ArticleId, long Revisio
 public sealed record AdminArticleTrashPublicationPreview(int ArticleId, long ExpectedRevision, long SourceRevision, long SourcePublicationId, string Title);
 public sealed record AdminArticleTrashPublicationIntent(int ArticleId, long ExpectedRevision, long SourceRevision, long SourcePublicationId, Guid IdempotencyKey, string Reason);
 public sealed record AdminArticleTrashPublicationReceipt(int ArticleId, long Revision, long SourceRevision, long SourcePublicationId, long PublicationId);
+public sealed record AdminArticleTrashPurgePreview(int ArticleId, long ExpectedRevision, ArticleTrashPurgeDisposition Disposition, int BlockingCanvasCount, string Title);
+public sealed record AdminArticleTrashPurgeIntent(int ArticleId, long ExpectedRevision, ArticleTrashPurgeDisposition Disposition, Guid IdempotencyKey);
+public sealed record AdminArticleTrashPurgeReceipt(int ArticleId, long ExpectedRevision, ArticleTrashPurgeDisposition Disposition);
 public sealed record AdminSitePages(int ConfiguredMask);
 public sealed record AdminSitePageRevision(string Slug, long Revision, string Digest, string Markdown);
 public sealed record AdminSitePagePublish(string Slug, long ExpectedRevision, string ExpectedDigest, string Markdown);
@@ -1144,6 +1157,18 @@ public static partial class Wire
     private static AdminSignInState ReadAdminSignInState(ref Reader reader) => (AdminSignInState)reader.Byte() switch
     {
         var value and (AdminSignInState.Current or AdminSignInState.Ended or AdminSignInState.Expired) => value,
+        _ => throw new ProtocolException("Invalid AEDS enum value"),
+    };
+
+    private static void WriteArticleTrashPurgeDisposition(Writer writer, ArticleTrashPurgeDisposition value) => writer.Byte(value switch
+    {
+        ArticleTrashPurgeDisposition.HardDelete or ArticleTrashPurgeDisposition.SealLedgerRetained => (byte)value,
+        _ => throw new ProtocolException("Invalid AEDS enum value"),
+    });
+
+    private static ArticleTrashPurgeDisposition ReadArticleTrashPurgeDisposition(ref Reader reader) => (ArticleTrashPurgeDisposition)reader.Byte() switch
+    {
+        var value and (ArticleTrashPurgeDisposition.HardDelete or ArticleTrashPurgeDisposition.SealLedgerRetained) => value,
         _ => throw new ProtocolException("Invalid AEDS enum value"),
     };
 
@@ -1477,6 +1502,45 @@ public static partial class Wire
     public static AdminArticleTrashPublicationReceipt DecodeAdminArticleTrashPublicationReceipt(ReadOnlySpan<byte> frame) =>
         DecodeRecord<AdminArticleTrashPublicationReceipt>(FrameType.AdminArticleTrashPublicationReceipt, frame, static (ref Reader reader) =>
             new(reader.I32(), reader.I64(), reader.I64(), reader.I64(), reader.I64()), Validate);
+
+    public static byte[] EncodeAdminArticleTrashPurgePreview(AdminArticleTrashPurgePreview value) =>
+        EncodeRecord(FrameType.AdminArticleTrashPurgePreview, value, Validate, static (writer, record) =>
+        {
+            writer.I32(record.ArticleId);
+            writer.I64(record.ExpectedRevision);
+            WriteArticleTrashPurgeDisposition(writer, record.Disposition);
+            writer.I32(record.BlockingCanvasCount);
+            writer.Text(record.Title, TitleBytes);
+        });
+
+    public static AdminArticleTrashPurgePreview DecodeAdminArticleTrashPurgePreview(ReadOnlySpan<byte> frame) =>
+        DecodeRecord<AdminArticleTrashPurgePreview>(FrameType.AdminArticleTrashPurgePreview, frame, static (ref Reader reader) =>
+            new(reader.I32(), reader.I64(), ReadArticleTrashPurgeDisposition(ref reader), reader.I32(), reader.Text(TitleBytes)), Validate);
+
+    public static byte[] EncodeAdminArticleTrashPurgeIntent(AdminArticleTrashPurgeIntent value) =>
+        EncodeRecord(FrameType.AdminArticleTrashPurgeIntent, value, Validate, static (writer, record) =>
+        {
+            writer.I32(record.ArticleId);
+            writer.I64(record.ExpectedRevision);
+            WriteArticleTrashPurgeDisposition(writer, record.Disposition);
+            writer.Uuid(record.IdempotencyKey);
+        });
+
+    public static AdminArticleTrashPurgeIntent DecodeAdminArticleTrashPurgeIntent(ReadOnlySpan<byte> frame) =>
+        DecodeRecord<AdminArticleTrashPurgeIntent>(FrameType.AdminArticleTrashPurgeIntent, frame, static (ref Reader reader) =>
+            new(reader.I32(), reader.I64(), ReadArticleTrashPurgeDisposition(ref reader), reader.Uuid()), Validate);
+
+    public static byte[] EncodeAdminArticleTrashPurgeReceipt(AdminArticleTrashPurgeReceipt value) =>
+        EncodeRecord(FrameType.AdminArticleTrashPurgeReceipt, value, Validate, static (writer, record) =>
+        {
+            writer.I32(record.ArticleId);
+            writer.I64(record.ExpectedRevision);
+            WriteArticleTrashPurgeDisposition(writer, record.Disposition);
+        });
+
+    public static AdminArticleTrashPurgeReceipt DecodeAdminArticleTrashPurgeReceipt(ReadOnlySpan<byte> frame) =>
+        DecodeRecord<AdminArticleTrashPurgeReceipt>(FrameType.AdminArticleTrashPurgeReceipt, frame, static (ref Reader reader) =>
+            new(reader.I32(), reader.I64(), ReadArticleTrashPurgeDisposition(ref reader)), Validate);
 
     public static byte[] EncodeAdminSitePages(AdminSitePages value) =>
         EncodeRecord(FrameType.AdminSitePages, value, Validate, static (writer, record) => writer.I32(record.ConfiguredMask));

@@ -190,6 +190,7 @@ inline constexpr uint32_t MaxAdminArticleRollbackFrameBytes = 2064;
 inline constexpr uint32_t MaxAdminArticleDraftRollbackFrameBytes = 2068;
 inline constexpr uint32_t MaxAdminArticleArchiveFrameBytes = 2068;
 inline constexpr uint32_t AdminArticleTrashRestoreIntentFrameBytes = 44;
+inline constexpr uint32_t AdminArticleTrashPurgeIntentFrameBytes = 45;
 inline constexpr uint32_t AdminArticleArchivePageSize = 20;
 inline constexpr uint32_t ArticleRightsTokenBytes = 48;
 inline constexpr uint32_t ArticleRightsHolderBytes = 1024;
@@ -535,6 +536,9 @@ enum class FrameType : uint16_t {
     AdminArticleTrashPublicationPreview = 33064,
     AdminArticleTrashPublicationIntent = 33065,
     AdminArticleTrashPublicationReceipt = 33066,
+    AdminArticleTrashPurgePreview = 33082,
+    AdminArticleTrashPurgeIntent = 33083,
+    AdminArticleTrashPurgeReceipt = 33084,
     RevisionMetadataComparison = 33068,
     AdminSitePageRevision = 32915,
     AdminSitePagePublish = 32916,
@@ -729,7 +733,7 @@ inline constexpr FrameRange frameRanges[] = {
     {33032, 33049},
     {33055, 33066},
     {33068, 33068},
-    {33070, 33081},
+    {33070, 33084},
 };
 }
 

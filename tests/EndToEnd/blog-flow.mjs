@@ -115,7 +115,11 @@ monitor(visitor, 'visitor')
 const visible = locator => locator.waitFor({ state: 'visible' })
 const hidden = locator => locator.waitFor({ state: 'hidden' })
 const screen = (page, name) => isolated.saveShot(page, config.evidence, `${name}.png`, {})
-const closeInspector = () => loc.exactButton(publisher.getByRole('complementary', { name: 'Article inspector' }), 'Close').click()
+const closeInspector = async () => {
+  const inspector = publisher.getByRole('complementary', { name: 'Article inspector' })
+  await loc.exactButton(inspector, 'Close').click()
+  await hidden(inspector)
+}
 
 async function waitForHotRanking(generation) {
   if (!serverHome.includes('<meta name="fsus-public-hot-articles" content="1">')) return
@@ -408,7 +412,7 @@ await isolated.withBrowserEvidence(
     await loc.exactLabel(publisher, 'Title').fill(title)
     await loc.exactLabel(publisher, 'Body').fill(body)
     if (config.requireNative) {
-      await visible(publisher.locator('.el-markdown-editor'))
+      await visible(publisher.locator('.workspace-source__markdown'))
       await hidden(publisher.getByText('Rich editing unavailable.', { exact: false }))
     }
 
@@ -605,9 +609,9 @@ await isolated.withBrowserEvidence(
     await loc.exactButton(visitor, 'Menu').click()
     const theme = loc.roleWithExactName(visitor, 'radiogroup', 'Theme mode').filter({ visible: true })
     await loc.exactText(theme, 'Dark').click()
+    await visitor.waitForFunction(() => document.documentElement.classList.contains('dark'))
     assert.equal(await loc.exactRadio(theme, 'Dark').isChecked(), true)
     await loc.exactButton(visitor, 'Menu').click()
-    await visitor.waitForFunction(() => document.documentElement.classList.contains('dark'))
     await isolated.assertScrollWidth(visitor, 375)
     await screen(visitor, 'home-mobile-dark')
     await loc.exactLink(visitor, title).click()
@@ -888,10 +892,10 @@ await isolated.withBrowserEvidence(
     await exercisePropertyBatch(publisher, observations)
     if (config.requireNative) await exercisePublicFragments()
     await publisher.goto(`${origin}/admin/identity`)
-    const signOut = waitForPathResponse(publisher, () => WireRoutes.AdminSignOut)
-    await loc.exactButton(publisher, 'Log out of administrator session').click()
+    const signOut = waitForPathResponse(publisher, () => WireRoutes.SignOut)
+    await loc.exactButton(publisher, 'Log out').click()
     assertStatus(await signOut, 200)
-    await visible(loc.exactHeading(publisher, 'Administrator access'))
+    await publisher.waitForURL(`${origin}/`)
     assertStatus(await publisher.request.get(`${origin}${WireRoutes.AuthoringSession}`), 401)
     observations.push('CAS rejects stale edit, reload reads the durable winner, withdrawal removes public access and index entry, logout returns to anonymous shell.')
     assert(responses.some(response => response.path === WireRoutes.Save && response.status === 409))

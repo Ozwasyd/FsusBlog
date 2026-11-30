@@ -5,7 +5,7 @@
 
 BEGIN;
 
-SELECT id AS fixture_owner FROM public.admin_principal WHERE handle = 'browser-author'
+SELECT id AS fixture_owner FROM public.blog_user WHERE name = 'browser-author' AND role = 'admin'
 \gset
 
 INSERT INTO public.category (id, name, description)

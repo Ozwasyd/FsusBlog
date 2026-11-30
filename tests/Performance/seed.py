@@ -116,9 +116,6 @@ def write_guard(out, database, admin_schema):
         ("authoring_recovery_site",
          "SELECT count(*) = 1 AND bool_and(singleton AND site_id <> ''00000000-0000-0000-0000-000000000000'') FROM public.authoring_recovery_site",
          "Fixture target has an invalid authoring recovery bootstrap marker"),
-        ("admin_identity_schema",
-         f"SELECT count(*) = 1 AND bool_and(singleton AND version = {admin_schema}) FROM public.admin_identity_schema",
-         "Fixture target has an invalid administrator identity bootstrap marker"),
         ("site_page_content",
          "SELECT count(*) = 4 AND array_agg(slug ORDER BY slug) = ARRAY[''about'',''copyright'',''guidelines'',''privacy''] AND bool_and(revision = 0 AND markdown IS NULL) FROM public.site_page_content",
          "Fixture target has nonempty or incomplete site page bootstrap data"),
@@ -220,8 +217,8 @@ def write_inserts(out):
     )
     out.write(
         f"""\\.
-INSERT INTO public.admin_principal (id,handle,user_handle,enabled,generation)
-    VALUES ('{OWNER}','performance-fixture-author',decode(repeat('11',32),'hex'),true,1);
+INSERT INTO public.blog_user (id,name,role,enabled,generation)
+    VALUES ('{OWNER}','performance-fixture-author','admin',true,1);
 INSERT INTO public.category (id,name)
     SELECT id,'fixture category ' || lpad(id::text,2,'0') FROM generate_series(1,{CATEGORIES}) AS series(id);
 INSERT INTO public.tag (id,name)

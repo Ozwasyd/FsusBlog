@@ -6,8 +6,8 @@
 
 ## 1. 范围与身份隔离
 
-- 已登录普通读者在 `/user/identity/mfa` 查看并管理自己的活跃会话。列表标记当前浏览器会话，展示实际到期时间、登录方式及 TOTP 二次验证状态，最多返回当前会话及另外 100 条有效会话。
-- 本组接口严格服务于普通读者身份（`blog_user` / `fsus-v2-session`）；管理员登录历史与会话隔离独立运行在管理源 `/api/v2/admin/identity/sessions/history.aeds`（见 [独立管理员身份](admin-identity.md)）。
+- 已登录站点账户（含普通读者与管理员）均可在 `/user/identity/mfa` 查看并管理自己的活跃会话。列表标记当前浏览器会话，展示实际到期时间、登录方式及 TOTP 二次验证状态，最多返回当前会话及另外 100 条有效会话。
+- 本组接口基于统一账户表（`blog_user`）、会话表（`user_session`）与单会话 Cookie（HTTPS 下 `__Host-FsusSession`，本机回环 `fsus-v2-session`）；管理员近期登录历史另由 `/api/v2/admin/identity/sessions/history.aeds` 提供（见 [统一账户与管理员身份](admin-identity.md)）。
 
 ## 2. 接口与防重放契约
 

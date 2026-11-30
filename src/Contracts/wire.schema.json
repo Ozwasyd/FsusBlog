@@ -119,6 +119,9 @@
     "AdminArticleTrashPublicationPreview": 33064,
     "AdminArticleTrashPublicationIntent": 33065,
     "AdminArticleTrashPublicationReceipt": 33066,
+    "AdminArticleTrashPurgePreview": 33082,
+    "AdminArticleTrashPurgeIntent": 33083,
+    "AdminArticleTrashPurgeReceipt": 33084,
     "RevisionMetadataComparison": 33068,
     "AdminSitePageRevision": 32915,
     "AdminSitePagePublish": 32916,
@@ -352,10 +355,6 @@
     "SitePasskeyEnrollComplete": "/api/v2/identity/passkeys/enroll/complete.aeds",
     "SiteSessionRevoke": "/api/v2/identity/sessions/{id}/revoke.aeds",
     "SiteSessionsRevokeOthers": "/api/v2/identity/sessions/revoke-others.aeds",
-    "AdminBootstrapBegin": "/api/v2/admin/identity/bootstrap/begin.aeds",
-    "AdminBootstrapComplete": "/api/v2/admin/identity/bootstrap/complete.aeds",
-    "AdminPasskeyBegin": "/api/v2/admin/identity/passkey/begin.aeds",
-    "AdminPasskeyComplete": "/api/v2/admin/identity/passkey/complete.aeds",
     "AdminSession": "/api/v2/admin/identity/session.aeds",
     "AdminHandleStepUpBegin": "/api/v2/admin/identity/handle/step-up/begin.aeds",
     "AdminHandleStepUpComplete": "/api/v2/admin/identity/handle/step-up/complete.aeds",
@@ -366,7 +365,6 @@
     "AdminReaderStatusStepUpBegin": "/api/v2/admin/identity/readers/status/step-up/begin.aeds",
     "AdminReaderStatusStepUpComplete": "/api/v2/admin/identity/readers/status/step-up/complete.aeds",
     "AdminReaderStatusExecute": "/api/v2/admin/identity/readers/status/execute.aeds",
-    "AdminSignOut": "/api/v2/admin/identity/sign-out.aeds",
     "AdminStepUpBegin": "/api/v2/admin/identity/step-up/passkey/begin.aeds",
     "AdminStepUpComplete": "/api/v2/admin/identity/step-up/passkey/complete.aeds",
     "AdminCommentAppeals": "/api/v2/admin/identity/comments/appeals.aeds",
@@ -400,6 +398,11 @@
     "AdminArticleTrashPublicationBegin": "/api/v2/admin/identity/articles/trash/publication/step-up/begin.aeds",
     "AdminArticleTrashPublicationComplete": "/api/v2/admin/identity/articles/trash/publication/step-up/complete.aeds",
     "AdminArticleTrashPublicationExecute": "/api/v2/admin/identity/articles/trash/publication/execute.aeds",
+    "AdminArticleTrashPurgeAvailability": "/api/v2/admin/identity/articles/trash/purge/available.aeds",
+    "AdminArticleTrashPurgePreview": "/api/v2/admin/identity/articles/trash/purge/preview.aeds",
+    "AdminArticleTrashPurgeBegin": "/api/v2/admin/identity/articles/trash/purge/step-up/begin.aeds",
+    "AdminArticleTrashPurgeComplete": "/api/v2/admin/identity/articles/trash/purge/step-up/complete.aeds",
+    "AdminArticleTrashPurgeExecute": "/api/v2/admin/identity/articles/trash/purge/execute.aeds",
     "AdminArticleArchiveAvailability": "/api/v2/admin/identity/articles/archive/available.aeds",
     "AdminArticleArchivePage": "/api/v2/admin/identity/articles/archive/page.aeds",
     "AdminArticleArchivePreview": "/api/v2/admin/identity/articles/archive/preview.aeds",
@@ -547,6 +550,7 @@
     "CommentReplyEnabled": "X-Fsus-Comment-Reply-Enabled",
     "CommentAuthorEditEnabled": "X-Fsus-Comment-Author-Edit",
     "PublicCommentWriteEnabled": "X-Fsus-Comment-Write-Enabled",
+    "PublicCommentPowExempt": "X-Fsus-Comment-Pow-Exempt",
     "AdminModerationBatchEnabled": "X-Fsus-Admin-Moderation-Batch-Enabled",
     "SubscriptionProof": "X-Fsus-Subscription-Proof",
     "ClientMutationId": "X-Fsus-Client-Mutation-Id",
@@ -579,7 +583,6 @@
     "HtmlExportAttachment": "X-Fsus-Export-Attachment",
     "SiteRefresh": "X-Fsus-Site-Refresh",
     "SiteSessionContinuity": "X-Fsus-Site-Session-Continuity",
-    "AdminBootstrapToken": "X-Fsus-Admin-Bootstrap-Token",
     "AdminSitePageEditor": "X-Fsus-Admin-Site-Page-Editor",
     "AdminSiteConfigEnabled": "X-Fsus-Admin-Site-Config",
     "AdminPermissionSession": "X-Fsus-Admin-Permission-Session",
@@ -758,6 +761,7 @@
     "MaxAdminArticleDraftRollbackFrameBytes": 2068,
     "MaxAdminArticleArchiveFrameBytes": 2068,
     "AdminArticleTrashRestoreIntentFrameBytes": 44,
+    "AdminArticleTrashPurgeIntentFrameBytes": 45,
     "AdminArticleArchivePageSize": 20,
     "ArticleRightsTokenBytes": 48,
     "ArticleRightsHolderBytes": 1024,
@@ -1002,6 +1006,13 @@
         "Current": 1,
         "Ended": 2,
         "Expired": 3
+      }
+    },
+    "ArticleTrashPurgeDisposition": {
+      "type": "u8",
+      "values": {
+        "HardDelete": 1,
+        "SealLedgerRetained": 2
       }
     },
     "PublicSearchTotalRelation": {
@@ -1285,6 +1296,15 @@
     },
     "AdminArticleTrashPublicationReceipt": {
       "fields": [{"group": "ArticleReceiptRevisions"}, ["SourcePublicationId", "i64"], ["PublicationId", "i64"]]
+    },
+    "AdminArticleTrashPurgePreview": {
+      "fields": [["ArticleId", "i32"], ["ExpectedRevision", "i64"], ["Disposition", "enum", "ArticleTrashPurgeDisposition"], ["BlockingCanvasCount", "i32"], ["Title", "text", "TitleBytes"]]
+    },
+    "AdminArticleTrashPurgeIntent": {
+      "fields": [["ArticleId", "i32"], ["ExpectedRevision", "i64"], ["Disposition", "enum", "ArticleTrashPurgeDisposition"], ["IdempotencyKey", "uuid"]]
+    },
+    "AdminArticleTrashPurgeReceipt": {
+      "fields": [["ArticleId", "i32"], ["ExpectedRevision", "i64"], ["Disposition", "enum", "ArticleTrashPurgeDisposition"]]
     },
     "AdminSitePages": {
       "fields": [["ConfiguredMask", "i32"]]

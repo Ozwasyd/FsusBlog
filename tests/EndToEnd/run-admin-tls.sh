@@ -92,24 +92,14 @@ with socket.socket() as public, socket.socket() as upstream:
     print(public.getsockname()[1], upstream.getsockname()[1])
 PY
 )
-public_host=127.0.0.1 admin_host=localhost public_san=IP:127.0.0.1 admin_san=DNS:localhost
-if enabled FSUSBLOG_TEST_SITE_RECOVERY || enabled FSUSBLOG_TEST_SITE_REFRESH; then
-  public_host=localhost admin_host=127.0.0.1 public_san=DNS:localhost admin_san=IP:127.0.0.1
-fi
-if enabled FSUSBLOG_TEST_SITE_REFRESH || enabled FSUSBLOG_TEST_ADMIN_MODERATION ||
-  enabled FSUSBLOG_TEST_PUBLICATION_PROOF || enabled FSUSBLOG_TEST_PUBLICATION_HEAD ||
-  enabled FSUSBLOG_TEST_READER_GOVERNANCE; then
-  public_host=localhost public_san=DNS:localhost admin_host=admin.localhost admin_san=DNS:admin.localhost
-fi
-export FSUSBLOG_PUBLIC_ADDRESS="https://$public_host:$public_port" FSUSBLOG_ADMIN_ADDRESS="https://$admin_host:$public_port"
+public_host=localhost public_san=DNS:localhost
+export FSUSBLOG_PUBLIC_ADDRESS="https://$public_host:$public_port"
 export FSUSBLOG_PROXY_BIND=127.0.0.1 FSUSBLOG_UPSTREAM_PORT="$upstream_port"
 export FSUSBLOG_TLS_CERTIFICATE="$scratch/public.pem" FSUSBLOG_TLS_KEY="$scratch/public.key"
-export FSUSBLOG_ADMIN_TLS_CERTIFICATE="$scratch/admin.pem" FSUSBLOG_ADMIN_TLS_KEY="$scratch/admin.key"
 export XDG_DATA_HOME="$scratch/caddy-data" XDG_CONFIG_HOME="$scratch/caddy-config"
 export FSUSBLOG_TRUST_LOOPBACK_PROXY=true FSUSBLOG_PUBLIC_ORIGIN="$FSUSBLOG_PUBLIC_ADDRESS"
-export FSUSBLOG_ADMIN_ORIGIN="$FSUSBLOG_ADMIN_ADDRESS" FSUSBLOG_ADMIN_RP_ID="$admin_host"
 export FSUSBLOG_PASSKEY_ORIGIN="$FSUSBLOG_PUBLIC_ADDRESS" FSUSBLOG_PASSKEY_RP_ID="$public_host"
-export FSUSBLOG_TEST_SITE_URL="$FSUSBLOG_PUBLIC_ADDRESS" FSUSBLOG_TEST_ADMIN_URL="$FSUSBLOG_ADMIN_ADDRESS"
+export FSUSBLOG_TEST_SITE_URL="$FSUSBLOG_PUBLIC_ADDRESS" FSUSBLOG_TEST_ADMIN_URL="$FSUSBLOG_PUBLIC_ADDRESS"
 export FSUSBLOG_DB="${FSUSBLOG_TEST_DB%;};Database=$database" NODE_EXTRA_CA_CERTS="$scratch/ca.pem"
 
 if [[ ${FSUSBLOG_TEST_PUBLIC_SITE_CONFIG:-0} == 1 ]]; then
@@ -120,7 +110,7 @@ if [[ ${FSUSBLOG_TEST_PUBLIC_SITE_CONFIG:-0} == 1 ]]; then
 fi
 
 {
-  printf 'start=%s\npublic=%s\nadmin=%s\n' "$(date -u +%FT%TZ)" "$FSUSBLOG_PUBLIC_ADDRESS" "$FSUSBLOG_ADMIN_ADDRESS"
+  printf 'start=%s\npublic=%s\n' "$(date -u +%FT%TZ)" "$FSUSBLOG_PUBLIC_ADDRESS"
   git rev-parse HEAD
   "$dotnet" --version
   "$caddy" version
@@ -154,13 +144,11 @@ issue_leaf() {
   gen_rsa ca
   openssl req -new -x509 -key "$scratch/ca.key" -days 1 -sha256 -config "$scratch/ca.cnf" -out "$scratch/ca.pem"
   issue_leaf public "$public_san"
-  issue_leaf admin "$admin_san"
 } > "$evidence/certificates.log" 2>&1
 spki() { openssl x509 -in "$1" -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A; }
 public_spki=$(spki "$FSUSBLOG_TLS_CERTIFICATE")
-admin_spki=$(spki "$FSUSBLOG_ADMIN_TLS_CERTIFICATE")
-[[ -n "$public_spki" && -n "$admin_spki" && "$public_spki" != "$admin_spki" ]]
-export FSUSBLOG_TEST_TLS_SPKI="$public_spki,$admin_spki"
+[[ -n "$public_spki" ]]
+export FSUSBLOG_TEST_TLS_SPKI="$public_spki"
 
 "${pg}createdb" --no-password --maintenance-db=postgres -T template0 "$database"
 created=1
@@ -328,7 +316,7 @@ elif [[ ${FSUSBLOG_TEST_ADMIN_SITE_PAGES:-0} == 1 ]]; then
 BEGIN;
 INSERT INTO public.article(owner_id,revision,title,body,published_revision,publication_count,deleted,created_at)
   SELECT id,1,'Root comment policy fixture','A public article for the comment proof fixture.',1,1,false,statement_timestamp()
-  FROM public.admin_principal WHERE handle='tls-admin-fixture';
+  FROM public.blog_user WHERE name='tls-admin-fixture' AND role='admin';
 INSERT INTO public.article_revision(article_id,revision,title,body,happened_at)
   SELECT id,revision,title,body,created_at FROM public.article;
 INSERT INTO public.article_publication(article_id,revision,published_at)
@@ -394,14 +382,14 @@ if [[ ${FSUSBLOG_TEST_PUBLICATION_PROOF:-0} == 1 ]]; then
   export IntegrityProof__Signing__Keys__browser_fixture__NotBeforeUtc=2020-01-01T00:00:00.000000Z IntegrityProof__Signing__Keys__browser_fixture__NotAfterUtc=2099-01-01T00:00:00.000000Z
 fi
 
-"$caddy" validate --config deploy/Caddyfile.admin --adapter caddyfile > "$evidence/caddy-validation.log" 2>&1
+"$caddy" validate --config deploy/Caddyfile --adapter caddyfile > "$evidence/caddy-validation.log" 2>&1
 "$dotnet" "$server" --urls "http://127.0.0.1:$upstream_port" > "$evidence/server.log" 2>&1 &
 server_pid=$!
-"$caddy" run --config deploy/Caddyfile.admin --adapter caddyfile > "$evidence/caddy.log" 2>&1 &
+"$caddy" run --config deploy/Caddyfile --adapter caddyfile > "$evidence/caddy.log" 2>&1 &
 proxy_pid=$!
 probe() {
   curl --silent --show-error --max-time 2 --noproxy '*' --cacert "$scratch/ca.pem" \
-    --resolve "$public_host:$public_port:127.0.0.1" --resolve "$admin_host:$public_port:127.0.0.1" --output /dev/null --write-out '%{http_code}' "$@"
+    --resolve "$public_host:$public_port:127.0.0.1" --output /dev/null --write-out '%{http_code}' "$@"
 }
 restart_server() {
   local log=$1 ready_path=${2:-/health/ready} out=${3:-/dev/null}
@@ -432,19 +420,12 @@ expect() {
 }
 {
   expect public-health 204 "$FSUSBLOG_PUBLIC_ADDRESS/health/ready"
-  expect naked-upstream-denied 400 -H "Host: $admin_host:$public_port" "http://127.0.0.1:$upstream_port/admin/identity"
-  expect public-host-authoring-denied 404 "$FSUSBLOG_PUBLIC_ADDRESS/api/v2/authoring/session.aeds"
-  expect public-host-administrator-denied 404 "$FSUSBLOG_PUBLIC_ADDRESS/api/v2/admin/identity/session.aeds"
-  expect forged-forwarded-host-denied 404 -H "X-Forwarded-Host: $admin_host:$public_port" "$FSUSBLOG_PUBLIC_ADDRESS/api/v2/admin/identity/session.aeds"
-  if [[ ${FSUSBLOG_TEST_SITE_RECOVERY:-0} != 1 && ${FSUSBLOG_TEST_SITE_REFRESH:-0} != 1 ]]; then
-    expect administrator-shell 200 "$FSUSBLOG_ADMIN_ADDRESS/admin/identity"
-    expect administrator-authoring-shell 200 "$FSUSBLOG_ADMIN_ADDRESS/admin/articles/write"
-    expect anonymous-authoring-session 401 "$FSUSBLOG_ADMIN_ADDRESS/api/v2/authoring/session.aeds"
-    expect anonymous-administrator-session 401 "$FSUSBLOG_ADMIN_ADDRESS/api/v2/admin/identity/session.aeds"
-    expect administrator-host-public-denied 404 "$FSUSBLOG_ADMIN_ADDRESS/"
-    expect administrator-authority-preserved 401 -H "X-Forwarded-Host: $public_host:$public_port" -H 'X-Forwarded-Proto: http' "$FSUSBLOG_ADMIN_ADDRESS/api/v2/admin/identity/session.aeds"
-    expect mismatched-tls-sni-and-host-denied 421 --http1.1 -H "Host: $admin_host:$public_port" "$FSUSBLOG_PUBLIC_ADDRESS/admin/identity"
-  fi
+  expect naked-upstream-denied 400 -H "Host: $public_host:$public_port" "http://127.0.0.1:$upstream_port/admin/identity"
+  expect administrator-shell 200 "$FSUSBLOG_PUBLIC_ADDRESS/admin/identity"
+  expect administrator-authoring-shell 200 "$FSUSBLOG_PUBLIC_ADDRESS/admin/articles/write"
+  expect anonymous-authoring-session 401 "$FSUSBLOG_PUBLIC_ADDRESS/api/v2/authoring/session.aeds"
+  expect anonymous-administrator-session 401 "$FSUSBLOG_PUBLIC_ADDRESS/api/v2/admin/identity/session.aeds"
+  expect administrator-authority-preserved 401 -H "X-Forwarded-Host: evil.example:$public_port" -H 'X-Forwarded-Proto: http' "$FSUSBLOG_PUBLIC_ADDRESS/api/v2/admin/identity/session.aeds"
 } > "$evidence/ingress-probes.log"
 
 if [[ ${FSUSBLOG_TEST_SITE_RECOVERY:-0} == 1 ]]; then
@@ -476,7 +457,7 @@ if [[ ${FSUSBLOG_TEST_ADMIN_RISK_CASE:-} == root-pow-policy ]]; then
   assert_counts root-comment-pow-audit.txt "
     select 'policy='||generation||':'||proof_seconds from public.root_comment_pow_policy where singleton
     union all select 'audit='||a.generation||':'||a.previous_seconds||':'||a.proof_seconds||':'||a.rollback
-        from public.root_comment_pow_policy_audit a join public.admin_principal p on p.id=a.principal_id where p.handle='tls-admin-fixture'
+        from public.root_comment_pow_policy_audit a join public.blog_user p on p.id=a.principal_id where p.name='tls-admin-fixture'
     union all select 'comments='||count(*) from public.comment_submit_command
     union all select 'proofs='||count(*) from public.scoped_pow_consumed
   " policy=3:120 audit=2:120:60:false audit=3:60:120:true comments=1 proofs=1
@@ -485,7 +466,7 @@ if [[ ${FSUSBLOG_TEST_ADMIN_APPEARANCE:-0} == 1 ]]; then
   [[ "$appearance_before" == "$(shasum -a 256 "$FSUSBLOG_APPEARANCE_ROOT/appearance.json")" ]]
   assert_counts appearance-counts.txt "
     select 'attributed_changes=' || count(*) from public.appearance_activation_audit a
-      join public.admin_principal p on p.id=a.principal_id where p.handle='tls-admin-fixture'
+      join public.blog_user p on p.id=a.principal_id where p.name='tls-admin-fixture'
     union all select 'exact_rollback=' || count(*) from public.appearance_activation_audit restore
       join public.appearance_activation_audit change on change.revision=1
       join public.appearance_activation active on active.revision=restore.revision
@@ -524,8 +505,8 @@ if [[ ${FSUSBLOG_SITE_PAGE_EDITOR:-false} == true ]]; then
   assert_counts site-page-publication-counts.txt "
     select 'audited_published_pages=' || count(*) from public.site_page_publish_audit a
       join public.site_page_content p on p.slug=a.slug and p.revision=a.revision
-      join public.admin_principal admin on admin.id=a.principal_id
-      where a.slug='about' and a.revision=1 and admin.handle='tls-admin-fixture'
+      join public.blog_user admin on admin.id=a.principal_id
+      where a.slug='about' and a.revision=1 and admin.name='tls-admin-fixture'
         and a.previous_digest<>a.next_digest and a.next_digest=sha256(convert_to(p.markdown,'UTF8'))
     union all select 'consumed_site_page_step_up=' || count(*) from public.admin_site_page_step_up
   " audited_published_pages=1 consumed_site_page_step_up=0
@@ -535,16 +516,16 @@ fi
 if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ROLLBACK:-0} == 1 && ${FSUSBLOG_TEST_ADMIN_ARTICLE_ARCHIVE:-0} != 1 ]]; then
   assert_counts admin-article-rollback-counts.txt "
     select 'exact_admin_rollback=' || count(*) from public.admin_article_rollback r
-      join public.admin_principal p on p.id=r.principal_id
+      join public.blog_user p on p.id=r.principal_id
       join public.article a on a.id=r.article_id
-      join public.admin_principal owner on owner.id=a.owner_id
+      join public.blog_user owner on owner.id=a.owner_id
       join public.article_publication_history h on h.article_id=r.article_id and h.revision=r.revision
         and h.publication_id=r.publication_id and h.kind='replace'
       join public.article_revision_responsibility n on n.id=r.responsibility_snapshot_id
       join public.article_revision_responsibility s on s.id=n.source_snapshot_id
       join public.article_revision restored on restored.article_id=r.article_id and restored.revision=r.revision
       join public.article_revision source on source.article_id=r.article_id and source.revision=r.source_revision
-      where p.handle='tls-admin-fixture' and owner.handle='tls-archive-article-owner'
+      where p.name='tls-admin-fixture' and owner.name='tls-archive-article-owner'
         and h.admin_actor_id=p.id and h.admin_command_id=r.command_id and h.actor_id is null
         and n.responsible_party=s.responsible_party and n.basis=s.basis and n.reference=s.reference
         and r.destination=2 and r.source_revision=1 and r.previous_revision=2 and r.revision=3 and restored.body=source.body
@@ -557,9 +538,9 @@ if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ROLLBACK:-0} == 1 && ${FSUSBLOG_TEST_ADMIN_A
     select 'one_publish_event=' || count(*) from public.blog_outbox where article_id=1 and revision=3 and kind='publish'
     union all
     select 'exact_admin_draft_rollback=' || count(*) from public.admin_article_rollback r
-      join public.admin_principal p on p.id=r.principal_id
+      join public.blog_user p on p.id=r.principal_id
       join public.article a on a.id=r.article_id and a.revision=r.revision and a.published_revision is null
-      join public.admin_principal owner on owner.id=a.owner_id
+      join public.blog_user owner on owner.id=a.owner_id
       join public.admin_article_rollback prior on prior.article_id=r.article_id and prior.publication_id=r.previous_publication_id
       join public.article_publication_history h on h.article_id=r.article_id and h.revision=r.revision
         and h.publication_id is null and h.supersedes_id=r.previous_publication_id
@@ -570,7 +551,7 @@ if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ROLLBACK:-0} == 1 && ${FSUSBLOG_TEST_ADMIN_A
       join public.article_publication_rights w on w.id=r.rights_snapshot_id and w.article_id=r.article_id
         and w.revision=r.revision and w.publication_id=r.publication_id
       join public.article_revision_rights policy on policy.article_id=w.article_id and policy.revision=w.revision
-      where p.handle='tls-admin-fixture' and owner.handle='tls-archive-article-owner'
+      where p.name='tls-admin-fixture' and owner.name='tls-archive-article-owner'
         and h.admin_actor_id=p.id and h.admin_command_id=r.command_id and h.actor_id is null
         and n.responsible_party=s.responsible_party and n.basis=s.basis and n.reference=s.reference
         and policy.copyright_holder='Historical fixture rights' and a.title=source.title and a.body=source.body
@@ -587,14 +568,14 @@ fi
 if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ARCHIVE:-0} == 1 ]]; then
   assert_counts admin-article-archive-counts.txt "
     select 'exact_admin_archive=' || count(*) from public.admin_article_rollback r
-      join public.admin_principal p on p.id=r.principal_id
+      join public.blog_user p on p.id=r.principal_id
       join public.article_publication_history h on h.article_id=r.article_id and h.revision=r.revision
         and h.admin_actor_id=r.principal_id and h.admin_command_id=r.command_id
         and h.kind='retract' and h.reason='administrator-rollback-archived' and h.publication_id is null
         and h.supersedes_id=r.previous_publication_id and h.publication_no=r.publication_no and h.happened_at=r.published_at
       join public.article_revision archived on archived.article_id=r.article_id and archived.revision=r.revision
       join public.article_revision source on source.article_id=r.article_id and source.revision=r.source_revision
-      where p.handle='tls-admin-fixture' and r.destination=3 and not r.from_archive
+      where p.name='tls-admin-fixture' and r.destination=3 and not r.from_archive
         and r.article_id=1 and r.source_revision=1 and r.source_publication_id=1
         and r.previous_revision=2 and r.previous_publication_id=2 and r.revision=3 and r.publication_no=3
         and (archived.title,archived.body)=(source.title,source.body)
@@ -602,9 +583,9 @@ if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ARCHIVE:-0} == 1 ]]; then
         and not exists (select from public.article_publication_canonical c where c.article_id=r.article_id and c.revision=r.revision)
     union all
     select 'exact_admin_republication=' || count(*) from public.admin_article_rollback r
-      join public.admin_principal p on p.id=r.principal_id
+      join public.blog_user p on p.id=r.principal_id
       join public.article a on a.id=r.article_id
-      join public.admin_principal owner on owner.id=a.owner_id
+      join public.blog_user owner on owner.id=a.owner_id
       join public.article_revision republished on republished.article_id=r.article_id and republished.revision=r.revision
       join public.admin_article_rollback archived on archived.article_id=r.article_id and archived.revision=r.previous_revision
         and archived.publication_id=r.previous_publication_id and archived.destination=3 and not archived.from_archive
@@ -618,16 +599,16 @@ if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ARCHIVE:-0} == 1 ]]; then
       join public.article_publication_canonical c on c.article_id=r.article_id and c.revision=r.revision
         and c.publication_id=r.publication_id and c.rights_snapshot_id=r.rights_snapshot_id and c.transition='publish'
       join public.blog_outbox e on e.id=c.outbox_id and e.kind='publish' and e.processed_at is not null
-      where p.handle='tls-admin-fixture' and owner.handle='tls-archive-article-owner' and r.destination=2 and r.from_archive
+      where p.name='tls-admin-fixture' and owner.name='tls-archive-article-owner' and r.destination=2 and r.from_archive
         and r.article_id=1 and r.previous_revision=3 and r.revision=4 and r.publication_no=4
         and r.source_revision=archived.source_revision and r.source_publication_id=archived.source_publication_id
         and (republished.title,republished.body)=(archived_source.title,archived_source.body)
     union all
     select 'exact_admin_trash_republication=' || count(*) from public.admin_article_rollback r
-      join public.admin_principal p on p.id=r.principal_id
+      join public.blog_user p on p.id=r.principal_id
       join public.article a on a.id=r.article_id and not a.deleted and a.revision=r.revision and a.published_revision=r.revision
         and a.publication_count=r.publication_no
-      join public.admin_principal owner on owner.id=a.owner_id
+      join public.blog_user owner on owner.id=a.owner_id
       join public.article_publication active on active.article_id=a.id and active.revision=r.revision
         and active.publication_id=r.publication_id and active.publication_no=r.publication_no
       join public.article_publication_history h on h.article_id=a.id and h.revision=r.revision
@@ -647,7 +628,7 @@ if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ARCHIVE:-0} == 1 ]]; then
       join public.article_publication_canonical c on c.article_id=a.id and c.revision=r.revision
         and c.publication_id=r.publication_id and c.rights_snapshot_id=r.rights_snapshot_id and c.transition='publish'
       join public.blog_outbox e on e.id=c.outbox_id and e.kind='publish' and e.processed_at is not null
-      where p.handle='tls-admin-fixture' and owner.handle='tls-archive-article-owner' and r.destination=2 and r.from_trash and not r.from_archive
+      where p.name='tls-admin-fixture' and owner.name='tls-archive-article-owner' and r.destination=2 and r.from_trash and not r.from_archive
         and r.article_id=1 and r.previous_revision=6 and r.source_revision=4 and r.revision=7 and r.publication_no=5
         and r.previous_publication_id=r.source_publication_id and r.publication_id<>r.source_publication_id
         and r.rights_snapshot_id<>former.rights_snapshot_id
@@ -665,9 +646,9 @@ if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ARCHIVE:-0} == 1 ]]; then
       where article_id=1 and revision=4 and kind='publish' and processed_at is not null
     union all
     select 'exact_trash_restore=' || count(*) from public.admin_article_trash_restore t
-      join public.admin_principal p on p.id=t.principal_id
+      join public.blog_user p on p.id=t.principal_id
       join public.article a on a.id=t.article_id and a.revision=t.revision
-      join public.admin_principal owner on owner.id=a.owner_id
+      join public.blog_user owner on owner.id=a.owner_id
       join public.article_revision prior on prior.article_id=a.id and prior.revision=t.previous_revision
       join public.article_revision draft on draft.article_id=a.id and draft.revision=t.revision
       join public.article_revision_media m on m.article_id=a.id and m.revision=t.revision
@@ -677,7 +658,7 @@ if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ARCHIVE:-0} == 1 ]]; then
       join public.article_revision_property_snapshot s on s.article_id=a.id and s.revision=t.revision
       join public.article_property_snapshot_field f on (f.article_id,f.schema_revision,f.value_revision)=(s.article_id,s.schema_revision,s.value_revision)
       where a.id=23 and t.previous_revision=1 and t.revision=2 and not a.deleted and a.published_revision is null
-        and p.handle='tls-admin-fixture' and owner.handle='tls-other-inventory-author' and f.data='\"Private restored property\"'::jsonb
+        and p.name='tls-admin-fixture' and owner.name='tls-other-inventory-author' and f.data='\"Private restored property\"'::jsonb
         and (draft.title,draft.body,draft.author_summary)=(prior.title,prior.body,prior.author_summary)
         and not exists (select from public.article_publication where article_id=a.id)
         and not exists (select from public.article_command where article_id=a.id and revision=2)
@@ -688,16 +669,10 @@ if [[ ${FSUSBLOG_TEST_ADMIN_ARTICLE_ARCHIVE:-0} == 1 ]]; then
   cli verify > "$evidence/admin-article-archive-schema-verify.log" 2>&1
 fi
 db -Atc "
-  select 'admin_sessions=' || count(*) from public.admin_session
-  union all select 'admin_invitations=' || count(*) from public.admin_invitation
-  union all select 'admin_challenges=' || count(*) from public.admin_challenge
+  select 'admin_sessions=' || count(*) from public.user_session s join public.blog_user u on u.id=s.user_id where u.role='admin'
+  union all select 'admin_tickets=' || count(*) from public.login_ticket t join public.blog_user u on u.id=t.user_id where u.role='admin'
+  union all select 'passkey_challenges=' || count(*) from public.passkey_challenge
   union all select 'offline_audit_with_actor=' || count(*) from public.admin_identity_audit where actor=session_user
-  union all select 'offline_ops_permission_changes=' || count(*) from public.admin_identity_audit
-    where actor=session_user and action in ('grant:audit.read','revoke:audit.read')
-  union all select 'offline_moderation_permission_changes=' || count(*) from public.admin_identity_audit
-    where actor=session_user and action in ('grant:comment.moderate','revoke:comment.moderate')
-  union all select 'offline_taxonomy_permission_changes=' || count(*) from public.admin_identity_audit
-    where actor=session_user and action in ('grant:article.write','revoke:article.write')
 " > "$evidence/after-counts.txt"
 if [[ ${FSUSBLOG_TEST_ADMIN_MODERATION:-0} == 1 ]]; then
   expected_reply=${FSUSBLOG_TEST_COMMENT_REPLY:-0}
@@ -707,10 +682,10 @@ if [[ ${FSUSBLOG_TEST_ADMIN_MODERATION:-0} == 1 ]]; then
     union all select 'rejected=' || count(*) from public.admin_comment_moderation where next_status=2
     union all select 'attributed_decisions=' || count(*)
       from public.admin_comment_moderation m
-      join public.admin_principal p on p.id=m.principal_id
+      join public.blog_user p on p.id=m.principal_id
       join public.comment c on c.article_id=m.article_id and c.id=m.comment_id
       join public.admin_comment_claim claim on claim.article_id=m.article_id and claim.comment_id=m.comment_id
-      where p.handle='tls-admin-fixture' and m.reason='Moderation integration fixture'
+      where p.name='tls-admin-fixture' and m.reason='Moderation integration fixture'
         and m.previous_status=0 and (c.moderation_status=m.next_status or exists (
             select 1 from public.comment_appeal a join public.comment_appeal_decision d on d.appeal_id=a.id
             where a.adverse_id=m.id and d.granted and c.moderation_status=1))
@@ -722,12 +697,12 @@ if [[ ${FSUSBLOG_TEST_ADMIN_MODERATION:-0} == 1 ]]; then
   if [[ $expected_batch == 1 ]]; then
     assert_counts comment-batch-audit.txt "
       select 'batch_audit_' || b.decision || '=' || count(*) from public.admin_comment_batch b
-      join public.admin_principal principal on principal.id=b.principal_id
+      join public.blog_user principal on principal.id=b.principal_id
       join public.admin_comment_batch_item item on item.batch_id=b.id
       join public.admin_comment_moderation m on m.id=item.moderation_id
       join public.comment c on (c.article_id,c.id)=(m.article_id,m.comment_id)
       join public.admin_comment_claim claim on (claim.article_id,claim.comment_id)=(c.article_id,c.id)
-      where b.item_count=2 and principal.handle='tls-admin-fixture' and m.principal_id=b.principal_id and claim.principal_id=b.principal_id
+      where b.item_count=2 and principal.name='tls-admin-fixture' and m.principal_id=b.principal_id and claim.principal_id=b.principal_id
         and m.previous_status=0 and m.next_status=b.decision and c.moderation_status=b.decision
         and c.moderation_version=m.comment_version+1 and claim.state=3
       group by b.decision order by b.decision
@@ -781,9 +756,9 @@ if [[ ${FSUSBLOG_TEST_ADMIN_MODERATION:-0} == 1 ]]; then
       select 'independent_grant=' || count(*) from public.comment_appeal a
       join public.comment_appeal_decision d on d.appeal_id=a.id
       join public.admin_comment_moderation m on m.id=a.adverse_id
-      join public.admin_principal reviewer on reviewer.id=d.principal_id
+      join public.blog_user reviewer on reviewer.id=d.principal_id
       join public.comment_appeal_event e on e.appeal_id=a.id and e.kind=2
-      where d.granted and d.principal_id<>m.principal_id and reviewer.handle='tls-appeal-reviewer'
+      where d.granted and d.principal_id<>m.principal_id and reviewer.name='tls-appeal-reviewer'
         and e.previous_status=2 and e.next_status=1
     " independent_grant=1
   fi

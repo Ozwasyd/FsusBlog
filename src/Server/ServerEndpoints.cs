@@ -7,26 +7,26 @@ internal static class ServerEndpoints
         var capabilities = bootstrap.Capabilities;
         var publications = app.Services.GetRequiredService<Publications>();
         var lease = app.Services.GetRequiredService<InstanceLease>();
-        var authorCookie = ServerHttp.AuthorCookie(capabilities);
+        var sessionCookie = ServerHttp.SessionCookieName(capabilities);
 
-        MapSiteAndCommunicationEndpoints(app, bootstrap, authorCookie);
-        MapMediaEndpoints(app, bootstrap, publications, authorCookie);
-        await MapPublicContentEndpointsAsync(app, bootstrap, publications, lease, authorCookie);
-        MapAuthoringEndpoints(app, capabilities, publications, authorCookie);
-        MapCommentsAndAdministrationEndpoints(app, capabilities, publications, lease);
+        MapSiteAndCommunicationEndpoints(app, bootstrap, sessionCookie);
+        MapMediaEndpoints(app, bootstrap, publications, sessionCookie);
+        await MapPublicContentEndpointsAsync(app, bootstrap, publications, lease, sessionCookie);
+        MapAuthoringEndpoints(app, capabilities, publications, sessionCookie);
+        MapCommentsAndAdministrationEndpoints(app, capabilities, publications, lease, sessionCookie);
         PageShellEndpoints.Map(app, publications, bootstrap.PublicMediaEnabled);
     }
 
-    private static void MapSiteAndCommunicationEndpoints(WebApplication app, ServerBootstrapContext bootstrap, string authorCookie)
+    private static void MapSiteAndCommunicationEndpoints(WebApplication app, ServerBootstrapContext bootstrap, string sessionCookie)
     {
         var capabilities = bootstrap.Capabilities;
         bootstrap.Appearance?.Map(app);
-        PasskeyEndpoints.Map(app, ServerHttp.SessionCookie, capabilities);
-        SiteSessionEndpoints.Map(app, ServerHttp.SessionCookie, capabilities.SitePersistentRefresh);
-        SiteDisplayNameEndpoints.Map(app, ServerHttp.SessionCookie);
-        InboxEndpoints.Map(app, ServerHttp.SessionCookie, capabilities);
-        InboxStreamEndpoints.Map(app, ServerHttp.SessionCookie);
-        IdentitySessionEndpoints.Map(app, ServerHttp.SessionCookie, authorCookie, capabilities.SitePersistentRefresh);
+        PasskeyEndpoints.Map(app, sessionCookie, capabilities);
+        SiteSessionEndpoints.Map(app, sessionCookie, capabilities.SitePersistentRefresh);
+        SiteDisplayNameEndpoints.Map(app, sessionCookie);
+        InboxEndpoints.Map(app, sessionCookie, capabilities);
+        InboxStreamEndpoints.Map(app, sessionCookie);
+        IdentitySessionEndpoints.Map(app, sessionCookie, capabilities, bootstrap.Appearance);
     }
 
     private static void MapMediaEndpoints(WebApplication app, ServerBootstrapContext bootstrap, Publications publications, string authorCookie)
@@ -86,12 +86,12 @@ internal static class ServerEndpoints
     }
 
     private static void MapCommentsAndAdministrationEndpoints(WebApplication app, SiteCapabilities capabilities,
-        Publications publications, InstanceLease lease)
+        Publications publications, InstanceLease lease, string sessionCookie)
     {
-        var commentRoutes = CommentReadEndpoints.Map(app, publications, ServerHttp.SessionCookie,
+        var commentRoutes = CommentReadEndpoints.Map(app, publications, sessionCookie,
             lease.RootCommentPowPolicyInstalled, capabilities);
-        if (capabilities.AdminIdentity is not null)
-            AdminIdentityEndpoints.Map(app, capabilities, commentRoutes);
-        CommentAuthorDeleteEndpoints.Map(app, ServerHttp.SessionCookie);
+        if (capabilities.AdminEnabled)
+            AdminIdentityEndpoints.Map(app, capabilities, sessionCookie, commentRoutes);
+        CommentAuthorDeleteEndpoints.Map(app, sessionCookie);
     }
 }

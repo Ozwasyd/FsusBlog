@@ -8,22 +8,23 @@ internal static partial class CurrentSchema
 
     private static SchemaFacts GetCoreShape(bool hasArticleSummary) => Tables(
         Singleton("v2_schema singleton:bool version:int4"),
-        Table("blog_user id:uuid name:text enabled:bool generation:int8", "p id", "u name", Pos("generation")),
-        Table("admin_principal id:uuid handle:text user_handle:bytea enabled:bool generation:int8 generation_changed_at:timestamptz=clock_timestamp",
-            "p id", "u handle", "c handle handle~'^[a-z][a-z0-9_.-]{0,63}$'::text", "u user_handle", Bytes32("user_handle"), Pos("generation")),
+        Table("blog_user id:uuid name:text role:text='user'::text enabled:bool generation:int8 generation_changed_at:timestamptz=clock_timestamp",
+            "p id", "u name", "c role role=ANY(ARRAY['user'::text,'admin'::text])", Pos("generation")),
         Table("login_ticket digest:bytea user_id:uuid expires_at:timestamptz",
             "p digest", Bytes32("digest"), "f user_id public.blog_user:id"),
-        Table("user_session digest:bytea user_id:uuid generation:int8 expires_at:timestamptz passkey_credential_id:bytea? totp_verified_at:timestamptz?",
-            "p digest", Bytes32("digest"), Pos("generation"), "f user_id public.blog_user:id"),
-        Table("article id:int4:a owner_id:uuid revision:int8 title:text body:text published_revision:int8? publication_count:int4=0 deleted:bool created_at:timestamptz=now updated_at:timestamptz=now",
-            "p id", Pos("revision"), NonNeg("publication_count"), "f owner_id public.admin_principal:id",
+        Table("user_session digest:bytea user_id:uuid generation:int8 expires_at:timestamptz passkey_credential_id:bytea? totp_verified_at:timestamptz? sign_in_id:int8?",
+            "p digest", Bytes32("digest"), Pos("generation"), "f user_id public.blog_user:id",
+            "f user_id,sign_in_id public.admin_sign_in:principal_id,id"),
+        Table("article id:int4:a owner_id:uuid revision:int8 title:text body:text published_revision:int8? publication_count:int4=0 deleted:bool purged_at:timestamptz? created_at:timestamptz=now updated_at:timestamptz=now",
+            "p id", Pos("revision"), NonNeg("publication_count"), "f owner_id public.blog_user:id",
+            "c purged_at,deleted,published_revision purged_atISNULLORdeletedANDpublished_revisionISNULL",
             "f id,revision public.article_revision:article_id,revision deferred",
             "f id,published_revision public.article_revision:article_id,revision deferred"),
         Table("article_revision article_id:int4 revision:int8 title:text body:text happened_at:timestamptz" + (hasArticleSummary ? " author_summary:text?" : ""),
             "p article_id,revision", Pos("revision"), "f article_id public.article:id",
             If(hasArticleSummary, "c author_summary char_length(author_summary)>=1ANDchar_length(author_summary)<=512" )),
         Table("article_command actor_id:uuid command_id:uuid fingerprint:bytea article_id:int4 revision:int8 title:text body:text published:bool",
-            "p actor_id,command_id", Bytes32("fingerprint"), "f actor_id public.admin_principal:id",
+            "p actor_id,command_id", Bytes32("fingerprint"), "f actor_id public.blog_user:id",
             "f article_id public.article:id", "f article_id,revision public.article_revision:article_id,revision"),
         Table("article_publication article_id:int4 publication_id:int8:d revision:int8 publication_no:int4=1 published_at:timestamptz",
             "p article_id", "u publication_id", Pos("publication_no"), "f article_id public.article:id",
@@ -42,7 +43,6 @@ internal static partial class CurrentSchema
             throw new InvalidOperationException("The database is an isolated legacy import candidate and cannot serve.");
 
         var webpMedia = await VerifyCatalogAsync(connection, transaction, cancellationToken, CatalogVerificationOptions.FromAdmission(admission));
-        await VerifyAdminIdentityMarkerAsync(connection, transaction, cancellationToken);
         await ReadRecoverySiteIdAsync(connection, transaction, cancellationToken);
         var markerError = $"Expected a single FsusBlog V2 schema marker at version {Version}.";
         if (await ReadSingleVersionAsync(connection, transaction, "SELECT version FROM public.v2_schema", markerError, cancellationToken) != Version)
@@ -268,9 +268,9 @@ internal static partial class CurrentSchema
                                                       'admin_comment_batch_step_up', 'admin_root_comment_pow_step_up',
                                                       'admin_article_trash_step_up', 'admin_reader_governance_step_up',
                                                       'admin_handle_step_up')
-                                         AND target.relname = 'admin_session')
+                                         AND target.relname = 'user_session')
                                      OR (c.relname = 'site_session_refresh_tombstone' AND target.relname = 'site_session_refresh')
-                                     OR (c.relname = 'author_document_export' AND target.relname IN ('admin_principal', 'article_revision'))
+                                     OR (c.relname = 'author_document_export' AND target.relname IN ('blog_user', 'article_revision'))
                                      OR (c.relname = 'site_passkey_name' AND target.relname = 'passkey_credential'))
                                    THEN ' delete-cascade'
                               WHEN k.confdeltype = 'c' AND k.confupdtype = 'c' AND n.nspname = 'public'

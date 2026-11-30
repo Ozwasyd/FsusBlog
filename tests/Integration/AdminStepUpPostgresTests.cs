@@ -12,7 +12,7 @@ public sealed class AdminStepUpPostgresTests
         var other = await fixture.AdminAsync("other-moderator", 10, RandomNumberGenerator.GetBytes(32), [2], ct);
         var siteUser = await fixture.SignInSiteUser("step-up-site-user", ct);
         var gate = new AdminSessionGate(fixture.DataSource, null);
-        var service = new AdminStepUpService(gate, new AdminPasskeyStore(fixture.DataSource, null, new PasskeyConfiguration(new Uri("http://localhost"), "localhost")));
+        var service = new AdminStepUpService(gate, new PasskeyStore(fixture.DataSource, new PasskeyConfiguration(new Uri("http://localhost"), "localhost")));
         var intent = new AdminModerationIntent(1, 1, 0, 1, "Policy reviewed");
         await Denied(Rejection.Unauthorized, () => service.BeginModerationStepUp(siteUser.Token, intent, ct));
         await Denied(Rejection.NotFound, () => service.BeginModerationStepUp(moderator.Token, intent with { CommentId = 3 }, ct));
@@ -44,7 +44,7 @@ public sealed class AdminStepUpPostgresTests
         proof = await SeedProof(moderator.Id, moderator.Digest, lifetime: 45);
         var waiting = await fixture.InTx(async (db, revoke) =>
         {
-            Assert.Equal(1, await FixtureSql.ExecuteAsync(db, revoke, ct, "update public.admin_principal set generation=2 where id=$1", moderator.Id));
+            Assert.Equal(1, await FixtureSql.ExecuteAsync(db, revoke, ct, "update public.blog_user set generation=2 where id=$1", moderator.Id));
             var pending = Consume(moderator.Token, proof, intent);
             while (!pending.IsCompleted && !await fixture.Scalar<bool>("""
                 select exists(select from pg_catalog.pg_stat_activity a
@@ -52,7 +52,7 @@ public sealed class AdminStepUpPostgresTests
                 """, db.ProcessID))
                 await Task.Delay(15, ct);
             Assert.False(pending.IsCompleted);
-            Assert.Equal(1, await FixtureSql.ExecuteAsync(db, revoke, ct, "delete from public.admin_session where digest=$1", moderator.Digest));
+            Assert.Equal(1, await FixtureSql.ExecuteAsync(db, revoke, ct, "delete from public.user_session where digest=$1", moderator.Digest));
             return pending;
         }, ct);
         await Denied(Rejection.Unauthorized, () => waiting);

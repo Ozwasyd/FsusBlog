@@ -20,11 +20,12 @@ public sealed class AdminDocumentRouteTests
     {
         foreach (var candidate in new[] { path, path + "/" })
         {
-            Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", candidate), Configuration));
-            Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "other.example.test", candidate), Configuration));
-            Assert.False(AdminIdentityEndpoints.IsAllowed(Request("http", "blog.example.test", candidate), Configuration));
-            Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test:444", candidate), Configuration));
-            Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", candidate), null));
+            Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", candidate), true, Configuration));
+            Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", candidate), false, Configuration));
+            Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "other.example.test", candidate), true, Configuration));
+            Assert.False(AdminIdentityEndpoints.IsAllowed(Request("http", "blog.example.test", candidate), true, Configuration));
+            Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test:444", candidate), true, Configuration));
+            Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", candidate), true, null));
         }
     }
 
@@ -38,14 +39,15 @@ public sealed class AdminDocumentRouteTests
     [InlineData("/api/v2/identity/session.aeds")]
     public void PublicRoutesCoexistOnUnifiedOriginAndWhenAdminIsDisabled(string path)
     {
-        Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), Configuration));
-        Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "other.example.test", path), Configuration));
-        Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), null));
+        Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), true, Configuration));
+        Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), false, Configuration));
+        Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "other.example.test", path), true, Configuration));
+        Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), false, null));
     }
 
     [Theory]
     [InlineData("/api/v2/admin/identity/session.aeds")]
-    [InlineData("/api/v2/admin/identity/passkey/begin.aeds")]
+    [InlineData("/api/v2/admin/identity/step-up/passkey/begin.aeds")]
     [InlineData("/api/v2/authoring/session.aeds")]
     [InlineData("/api/v2/authoring/save.aeds")]
     [InlineData("/api/v2/media/upload.aeds")]
@@ -54,10 +56,11 @@ public sealed class AdminDocumentRouteTests
     [InlineData("/admin/articles/extra")]
     public void AdministratorAndAuthoringRoutesFailClosedOutsideConfiguredOrigin(string path)
     {
-        Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), Configuration));
-        Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "other.example.test", path), Configuration));
-        Assert.False(AdminIdentityEndpoints.IsAllowed(Request("http", "blog.example.test", path), Configuration));
-        Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), null));
+        Assert.True(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), true, Configuration));
+        Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), false, Configuration));
+        Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "other.example.test", path), true, Configuration));
+        Assert.False(AdminIdentityEndpoints.IsAllowed(Request("http", "blog.example.test", path), true, Configuration));
+        Assert.False(AdminIdentityEndpoints.IsAllowed(Request("https", "blog.example.test", path), true, null));
     }
 
     private static DefaultHttpContext Request(string scheme, string host, string path)

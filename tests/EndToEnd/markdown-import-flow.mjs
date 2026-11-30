@@ -25,9 +25,9 @@ export async function exerciseMarkdownImport({ page, origin, bytes, title, body 
     assert.equal(await save.isEnabled(), false)
     assert.equal(saveRequests.length, 0, 'Loading local Markdown must not save a draft.')
   }
-  async function chooseFile(buffer) {
+  async function chooseFile(buffer, name = 'article.md') {
     await loc.exactLabel(importer, 'Markdown file').setInputFiles({
-      name: 'article.md', mimeType: 'text/markdown', buffer,
+      name, mimeType: 'text/markdown', buffer,
     })
   }
   async function cancelImport() {
@@ -57,6 +57,22 @@ export async function exerciseMarkdownImport({ page, origin, bytes, title, body 
     await cancelImport()
 
     await launcher.click()
+    await chooseFile(Buffer.from('Plain Chinese story body.\n', 'utf8'), '梦.md')
+    const importerTitle = loc.exactLabel(importer, 'Title for plain Markdown')
+    await page.waitForFunction(({ id, value }) => document.getElementById(id)?.value === value,
+      { id: await importerTitle.getAttribute('id'), value: '梦' })
+    await importerTitle.focus()
+    await importerTitle.evaluate(node => {
+      node.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }))
+      node.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'meng' }))
+    })
+    assert.equal(await importer.isVisible(), true, 'IME composition inside Import Markdown must not unmount the panel.')
+    await importerTitle.evaluate(node => {
+      node.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '梦' }))
+    })
+    await cancelImport()
+
+    await launcher.click()
     await chooseFile(bytes)
     await expectBlank()
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375)
@@ -65,7 +81,7 @@ export async function exerciseMarkdownImport({ page, origin, bytes, title, body 
       { id: sourceId, value: exported.replace(/\r\n?/gu, '\n') })
     await action('Load into draft').click()
     await importer.waitFor({ state: 'hidden' })
-    await launcher.waitFor({ state: 'hidden' })
+    await launcher.waitFor({ state: 'visible' })
     assert.equal(await titleInput.inputValue(), title)
     assert.equal(await bodyInput.inputValue(), body.replace(/\r\n?/gu, '\n'))
     assert.equal(saveRequests.length, 0)
@@ -93,13 +109,39 @@ export async function exerciseMarkdownImport({ page, origin, bytes, title, body 
     await loc.exactHeading(page, 'Edit article').waitFor()
     assert.equal(await titleInput.inputValue(), title)
     assert.equal(await bodyInput.inputValue(), body.replace(/\r\n?/gu, '\n'))
-    await launcher.waitFor({ state: 'hidden' })
+    await launcher.waitFor({ state: 'visible' })
 
     await button('Inspector').click()
     const downloaded = await readMarkdownDownload(page, button('Download saved Markdown'), body)
     assert.equal(downloaded.title, title)
     assert.equal(downloaded.revision, draft.revision)
-    return draft
+    await page.keyboard.press('Escape')
+    await launcher.waitFor({ state: 'visible' })
+
+    const yamlTitle = 'YAML Frontmatter Import'
+    const yamlBody = 'Imported body after frontmatter.'
+    const yamlBytes = Buffer.from(`---\ntitle: "${yamlTitle}"\ntags:\n  - demo\n---\n\n${yamlBody}`, 'utf8')
+    await launcher.click()
+    await loc.exactText(importer, 'Loading replaces the current draft title and body. Save to update the server.').waitFor()
+    await chooseFile(yamlBytes, 'frontmatter.md')
+    await page.waitForFunction(({ id, value }) => document.getElementById(id)?.value === value,
+      { id: await importerTitle.getAttribute('id'), value: yamlTitle })
+    await action('Load into draft').click()
+    await importer.waitFor({ state: 'hidden' })
+    assert.equal(await titleInput.inputValue(), yamlTitle)
+    assert.equal(await bodyInput.inputValue(), yamlBody)
+    assert.equal(saveRequests.length, 1)
+
+    const [replacedResponse] = await Promise.all([
+      waitForPathResponse(page, () => WireRoutes.Save, 'POST'),
+      save.click(),
+    ])
+    const replacedDraft = await readDraft(replacedResponse)
+    assert.equal(replacedDraft.id, draft.id)
+    assert.equal(replacedDraft.title, yamlTitle)
+    assert.equal(replacedDraft.body, yamlBody)
+    assert.equal(saveRequests.length, 2)
+    return replacedDraft
   } finally {
     page.off('request', recordSave)
   }

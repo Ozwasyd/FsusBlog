@@ -2,11 +2,11 @@
 import { t } from '../siteLocale'
 import { nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { ElButton, ElLink } from '@ozwasyd/element-plus'
+import { FsusButton, FsusLink } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
 import { savedViewPlacement, type SavedViewPlacement } from '../../../Contracts/saved-views'
 import { WireLimits } from '../../../Contracts/wire.generated'
-import { credentialEpoch, currentSession } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession } from '../session'
 import { savedViewRoute } from './savedViewLink'
 
 defineProps<{ active: boolean; disabled: boolean }>()
@@ -78,27 +78,37 @@ onBeforeUnmount(() => request?.abort())
 
 <template>
   <nav v-if="active" ref="navigation" :aria-label="t('author.articleLibrarySaved.pinned.saved.views')" class="pinned-views">
-    <p v-if="loading" role="status">{{ t('author.articleLibrarySaved.loading.pinned.views') }}</p>
-    <p v-else-if="failure" role="alert">{{ failure }}</p>
-    <ElButton v-if="failure" text native-type="button" @click="load()">{{ t('author.articleLibrarySaved.reload.pinned.views') }}</ElButton>
-    <p v-if="placement?.pins.length === 0" role="status">{{ t('author.articleLibrarySaved.no.pinned.views.on.this.page') }}</p>
+    <p v-if="loading" class="pinned-status" role="status">{{ t('author.articleLibrarySaved.loading.pinned.views') }}</p>
+    <p v-else-if="failure" class="pinned-error" role="alert">{{ failure }}</p>
+    <div v-if="failure">
+      <FsusButton variant="ghost" size="sm" native-type="button" @click="load()">{{ t('author.articleLibrarySaved.reload.pinned.views') }}</FsusButton>
+    </div>
+    <p v-if="placement?.pins.length === 0" class="pinned-status" role="status">{{ t('author.articleLibrarySaved.no.pinned.views.on.this.page') }}</p>
     <ul v-if="placement?.pins.length">
       <li v-for="view in placement.pins" :key="view.id">
         <RouterLink :to="{ name: savedViewRoute, query: { view: view.id, viewSchema: '1' } }" custom v-slot="{ href, navigate }">
-          <ElLink :href="href" :disabled="disabled" @click="navigate">{{ view.name }}</ElLink>
+          <FsusLink class="pinned-view-link" :href="href" :disabled="disabled" @click="navigate">{{ view.name }}</FsusLink>
         </RouterLink>
       </li>
     </ul>
     <div v-if="offset || placement?.offset" class="pinned-pages">
-      <ElButton text native-type="button" :disabled="!offset" @click="movePage(-1)">{{ t('author.articleLibrarySaved.previous.pinned.views') }}</ElButton>
-      <ElButton text native-type="button" :disabled="!placement?.offset" @click="movePage(1)">{{ t('author.articleLibrarySaved.next.pinned.views') }}</ElButton>
+      <FsusButton variant="ghost" size="sm" native-type="button" :disabled="!offset" @click="movePage(-1)">{{ t('author.articleLibrarySaved.previous.pinned.views') }}</FsusButton>
+      <FsusButton variant="ghost" size="sm" native-type="button" :disabled="!placement?.offset" @click="movePage(1)">{{ t('author.articleLibrarySaved.next.pinned.views') }}</FsusButton>
     </div>
   </nav>
 </template>
 
 <style scoped>
-.pinned-views ul { list-style: none; padding: 0; margin-block: 0; }
-.pinned-views li { padding-block: var(--fsus-space-1); overflow-wrap: anywhere; }
-.pinned-views .el-link { min-block-size: var(--fsus-control-height-action); max-inline-size: 100%; text-align: start; }
-.pinned-pages { display: flex; flex-wrap: wrap; justify-content: space-between; }
+.pinned-views { display: grid; gap: var(--fsus-space-2); opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .pinned-views { transition: opacity var(--fsus-motion-control-fast, 140ms) var(--fsus-motion-standard, ease); }
+  @starting-style { .pinned-views { opacity: 0; } }
+}
+.pinned-status, .pinned-error { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.pinned-error { color: var(--fsus-color-status-danger); }
+.pinned-views ul { display: grid; gap: 2px; list-style: none; padding: 0; margin: 0; }
+.pinned-views li { overflow-wrap: anywhere; }
+.pinned-views .pinned-view-link { box-sizing: border-box; display: flex; align-items: center; inline-size: 100%; min-block-size: 2.25rem; padding: var(--fsus-space-1) var(--fsus-space-2); border-radius: var(--fsus-radius-control); font-size: var(--fsus-typography-body-md-size); font-weight: 500; text-align: start; transition: background-color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+.pinned-views .pinned-view-link:hover { background: var(--fsus-color-fill-light); }
+.pinned-pages { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-2); border-block-start: 1px solid var(--fsus-color-border-lighter); }
 </style>

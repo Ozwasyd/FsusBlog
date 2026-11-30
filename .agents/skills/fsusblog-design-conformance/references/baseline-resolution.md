@@ -2,7 +2,7 @@
 
 Use this reference when the task depends on current FsusUI design or rendered behavior. An editorial-only correction or isolated policy change does not require an upstream checkout.
 
-FsusBlog V2 consumes the pinned `@ozwasyd/element-plus` npm package from GitHub Packages configured in [`src/Web/package.json`](../../../../src/Web/package.json), [`src/Web/pnpm-lock.yaml`](../../../../src/Web/pnpm-lock.yaml), and [`src/Web/.npmrc`](../../../../src/Web/.npmrc), documented in [`docs/fsusui.md`](../../../../docs/fsusui.md). Business code must import only public `@ozwasyd/element-plus` entry points and must not mask FsusUI defects with private selectors or forged tokens.
+FsusBlog V2 consumes the pinned `@ozwasyd/fsusui` npm package from GitHub Packages configured in [`src/Web/package.json`](../../../../src/Web/package.json), [`src/Web/pnpm-lock.yaml`](../../../../src/Web/pnpm-lock.yaml), and [`src/Web/.npmrc`](../../../../src/Web/.npmrc), documented in [`docs/fsusui.md`](../../../../docs/fsusui.md). Business code must import only public `@ozwasyd/fsusui` entry points and must not mask FsusUI defects with private selectors or forged tokens.
 
 For the active package baseline, record the resolved package name, exact version, lockfile integrity digest, and matching upstream commit/tag when consulting upstream `docs/design.md` or `fsusui-design-conformance` (if a sibling checkout is present for design review).
 

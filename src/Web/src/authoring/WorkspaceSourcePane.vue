@@ -2,10 +2,11 @@
 import { t } from '../siteLocale'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import {
-  createMarkdownOutlineModel, defaultMarkdownEditorCommands, ElAlert, ElButton, ElInput, ElMarkdownEditor,
+  createMarkdownOutlineModel, defaultMarkdownEditorCommands, FsusMarkdownEditor,
   resolveMarkdownOutlineActive, type MarkdownEditorMode, type MarkdownEditorOutlineItem,
   type MarkdownEditorSelectionEvent, type MarkdownEditorTransactionEvent,
-} from '@ozwasyd/element-plus'
+} from '@ozwasyd/fsusui/markdown'
+import { FsusAlert, FsusButton } from '@ozwasyd/fsusui'
 import type { Draft } from '../../../Contracts/client'
 import type { BodyEdit } from '../../../Contracts/article-body-insertion'
 import { WireLimits } from '../../../Contracts/wire.generated'
@@ -35,10 +36,11 @@ const emit = defineEmits<{
   outlineVisibility: [open: boolean]
 }>()
 const nativeMarkdown = import.meta.env.FSUS_MARKDOWN_NATIVE
-const markdown = ref<InstanceType<typeof ElMarkdownEditor>>()
+const markdown = ref<InstanceType<typeof FsusMarkdownEditor>>()
 const titleInput = ref<HTMLInputElement>()
 const outlineRail = ref<InstanceType<typeof ArticleOutlineRail>>()
 const splitOutlineSlot = ref<HTMLElement>()
+const importLauncherSlot = ref<HTMLElement>()
 // The clipboard confirmation is teleported outside its editor and has no public closing hook.
 const comparisonCommands = defaultMarkdownEditorCommands.filter(command => command.key !== 'paste-as-markdown')
 const titleId = computed(() => props.focus ? 'article-title' : `article-title-${props.pane.tab.sessionId}`)
@@ -235,19 +237,19 @@ defineExpose({
 <template>
   <section :id="`workspace-source-${pane.tab.sessionId}`" class="workspace-source" tabindex="-1" :aria-label="groupName"
     :class="{ 'workspace-source--secondary': pane.tab.group === 'secondary', 'workspace-source--split': split }"
-    v-bind="{ hidden: concealed, inert: concealed }"
-    @compositionstart.capture="emit('compose', true)" @compositionend="emit('compose', false)">
+    v-bind="{ hidden: concealed, inert: concealed }">
     <header v-if="split" class="workspace-source__heading">
       <h2>{{ groupName }}</h2>
       <div class="workspace-source__heading-actions">
         <span ref="splitOutlineSlot" class="workspace-source__outline-slot" />
-        <ElButton v-if="!focus" text size="small" native-type="button" :disabled="!canSwitch" @click="emit('activate')">{{ t('author.workspaceSourcePane.edit.in.this.group') }}</ElButton>
+        <FsusButton variant="ghost" v-if="!focus" size="sm" native-type="button" :disabled="!canSwitch" @click="emit('activate')">{{ t('author.workspaceSourcePane.edit.in.this.group') }}</FsusButton>
       </div>
     </header>
     <div v-if="$slots.before" class="workspace-source__notices">
       <slot name="before" />
     </div>
-    <div class="workspace-source__header">
+    <div class="workspace-source__header"
+      @compositionstart.capture="emit('compose', true)" @compositionend.capture="emit('compose', false)">
       <label class="visually-hidden" :for="titleId">{{ t('author.authorTextSearch.title') }}</label>
       <input :id="titleId" ref="titleInput" class="workspace-source__title" type="text" :value="pane.draft.title"
         :placeholder="t('author.workspaceSourcePane.write.the.article.title')" :readonly="!focus" :disabled="focus && blocked"
@@ -255,7 +257,8 @@ defineExpose({
       <div class="workspace-source__meta">
         <div class="workspace-source__meta-left">
           <span class="workspace-source__bytes">{{ t('author.workspaceSourcePane.bytes', { p0: String(titleLength), p1: String(WireLimits.TitleBytes) }) }}</span>
-          <span v-if="focus && (pane.tab.articleId === 0 || pane.tab.risk === 'dirty' || pane.tab.risk === 'conflict')" class="workspace-source__hint">{{ t('author.workspaceSourcePane.save.the.draft.before.publishing') }}</span>
+          <span v-if="focus && pane.tab.articleId === 0" class="workspace-source__hint">{{ t('author.workspaceSourcePane.save.draft.for.inspector') }}</span>
+          <span v-else-if="focus && pane.tab.risk === 'dirty'" class="workspace-source__hint">{{ t('author.workspaceSourcePane.unsaved.changes.save.on.publish') }}</span>
         </div>
         <div class="workspace-source__meta-right">
           <label class="visually-hidden" :for="bodyId">{{ t('author.authorTextSearch.body') }}</label>
@@ -263,14 +266,16 @@ defineExpose({
             :headings="outlineSnapshot?.model.items ?? []" :active="outlineActive" :state="outlineState" :disabled="outlineDisabled"
             :reveal="revealOutline" :launcher-target="split ? splitOutlineSlot : outlineLauncherTarget"
             :dock-target="outlineDockTarget" :fallback-opener="outlineFallbackOpener" @visibility="onOutlineVisibility" />
-          <ElButton v-if="nativeMarkdown && focus && !concealed" text size="small" native-type="button" :disabled="blocked"
-            @click="foreground && markdown?.openSearch()">{{ t('author.workspaceSourcePane.find.in.body') }}</ElButton>
+          <span ref="importLauncherSlot" class="workspace-source__meta-slot" />
+          <FsusButton variant="ghost" v-if="nativeMarkdown && focus && !concealed" class="workspace-source__meta-action" size="sm" native-type="button" :disabled="blocked"
+            @click="foreground && markdown?.openSearch()">{{ t('author.workspaceSourcePane.find.in.body') }}</FsusButton>
         </div>
       </div>
     </div>
-    <div v-if="$slots.import" class="workspace-source__import"><slot name="import" /></div>
-    <div class="workspace-source__body">
-      <ElMarkdownEditor v-if="nativeMarkdown" ref="markdown" class="workspace-source__markdown" :textarea-id="bodyId"
+    <div v-if="$slots.import" class="workspace-source__import"><slot name="import" :launcher-target="importLauncherSlot" /></div>
+    <div class="workspace-source__body"
+      @compositionstart.capture="emit('compose', true)" @compositionend.capture="emit('compose', false)">
+      <FsusMarkdownEditor v-if="nativeMarkdown" ref="markdown" class="workspace-source__markdown" :textarea-id="bodyId"
         :locale-text="{ textarea: { source: t('author.authorTextSearch.body'), live: t('author.authorTextSearch.body') } }"
         :model-value="editorSource" @update:model-value="edit('body', $event)" :placeholder="t('author.workspaceSourcePane.start.writing.here')"
         @transaction="editorTransaction" @selection-change="editorSelectionChanged" @mode-change="outlineMode = $event"
@@ -278,9 +283,8 @@ defineExpose({
         :chrome="split ? 'framed' : 'embedded'" :editor-profile="split ? 'markdown' : 'prose'"
         :mode="split ? 'source' : undefined" :commands="split ? comparisonCommands : undefined" :show-mode-switcher="!split" />
       <template v-else>
-        <ElAlert :title="t('author.workspaceSourcePane.rich.editing.unavailable.edit.the.original.markdown.below')" type="info" :closable="false" />
-        <ElInput :id="bodyId" :model-value="editorSource" @update:model-value="edit('body', $event)" type="textarea"
-          :autosize="{ minRows: 14 }" :placeholder="t('author.workspaceSourcePane.start.writing.here')" :readonly="!focus" :disabled="focus && blocked" />
+        <FsusAlert :show-icon="false" :title="t('author.workspaceSourcePane.rich.editing.unavailable.edit.the.original.markdown.below')" tone="info" :closable="false" />
+        <textarea :id="bodyId" class="workspace-source__fallback" :value="editorSource" @input="edit('body', ($event.target as HTMLTextAreaElement).value)" rows="14" :placeholder="t('author.workspaceSourcePane.start.writing.here')" :readonly="!focus" :disabled="focus && blocked" />
       </template>
     </div>
     <div v-if="$slots.after" class="workspace-source__after"><slot name="after" /></div>
@@ -302,8 +306,14 @@ defineExpose({
 .workspace-source__title:disabled { opacity: 0.65; }
 .workspace-source__meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); min-block-size: 2rem; }
 .workspace-source__meta-left, .workspace-source__meta-right { position: relative; display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); }
+.workspace-source__meta-right { gap: var(--fsus-space-1); }
+.workspace-source__meta-slot { display: contents; }
+.workspace-source__meta-right :deep(.workspace-source__meta-action) { color: var(--fsus-color-text-muted); padding-inline: var(--fsus-space-2); }
+.workspace-source__meta-right :deep(.workspace-source__meta-action:not(:disabled):hover),
+.workspace-source__meta-right :deep(.workspace-source__meta-action[aria-expanded="true"]) { color: var(--fsus-ink); background: var(--fsus-color-fill-light); }
 .workspace-source__bytes, .workspace-source__hint { color: var(--fsus-color-text-muted); font-size: .8125rem; line-height: 1.4; }
 .workspace-source__bytes { font-variant-numeric: tabular-nums; }
+.workspace-source__fallback { inline-size: 100%; resize: vertical; min-block-size: 20rem; padding: var(--fsus-space-3); border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control); background: var(--fsus-paper); color: var(--fsus-ink); font: inherit; }
 .workspace-source__body { display: flex; flex: 1 1 auto; flex-direction: column; min-inline-size: 0; min-block-size: 0; }
 .workspace-source__markdown { flex: 1 1 auto; }
 @media (max-width: 1023px) {

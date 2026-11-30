@@ -2,7 +2,7 @@
 import { t } from '../siteLocale'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
-import { ElAlert, ElButton } from '@ozwasyd/element-plus'
+import { FsusAlert, FsusButton } from '@ozwasyd/fsusui'
 import { consumeInitialSitePage, isSitePageSlug, readSitePage, updateSitePageRobots } from '../sitePageEntry'
 
 const route = useRoute()
@@ -64,8 +64,8 @@ watch([slug, retry], async ([value], _, cleanup) => {
     </header>
     <p v-if="state === 'loading'" role="status">{{ t('reading.loadingPage') }}</p>
     <section v-else-if="state === 'failed'">
-      <ElAlert :title="t('reading.pageFailed')" type="error" :closable="false" />
-      <ElButton @click="retry++">{{ t('reading.retry') }}</ElButton>
+      <FsusAlert :title="t('reading.pageFailed')" tone="danger" :closable="false" :show-icon="false" />
+      <FsusButton @click="retry++">{{ t('reading.retry') }}</FsusButton>
       <RouterLink to="/">{{ t('reading.returnHome') }}</RouterLink>
     </section>
     <div v-else-if="page" v-bind="{ class: 'blog-markdown', 'data-site-page-body': '', 'data-state': page.configured ? 'published' : 'unconfigured' }" :lang="page.bodyLanguage" v-html="page.body" />

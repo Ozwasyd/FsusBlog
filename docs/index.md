@@ -77,7 +77,7 @@
 - [站点账号保持登录](product/site-persistent-refresh.md)
 - [站点账号二次验证（TOTP MFA）](product/mfa.md)
 - [站点账号 Recovery Key](product/site-recovery-key.md)
-- [独立管理员身份与安全防护](product/admin-identity.md)
+- [统一账户与管理员身份](product/admin-identity.md)
 - [管理员分类与标签管理](product/admin-taxonomy.md)
 - [管理员文章回滚与归档](product/admin-article-rollback.md)
 - [创作扩展包与操作授权](product/extension-authority.md)

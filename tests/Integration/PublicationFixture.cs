@@ -36,12 +36,9 @@ internal static class PublicationFixture
         return directory;
     }
 
-    private const string AdminHost = "admin.example.test";
-
     internal static Dictionary<string, string> NativeSettings(string origin, string keyId, string privateKey) => new()
     {
         ["FSUSBLOG_PUBLIC_ORIGIN"] = origin,
-        ["FSUSBLOG_ADMIN_ORIGIN"] = "https://" + AdminHost,
         ["FSUSBLOG_TRUST_LOOPBACK_PROXY"] = "true",
         [Signing + "NativeV2Enabled"] = "true",
         [Signing + "CurrentKeyId"] = keyId,
@@ -114,7 +111,7 @@ internal static class PublicationFixture
         ArticleCommand command, CancellationToken ct)
     {
         using var request = SiteAedsFixture.Request(HttpMethod.Post, route, Wire.EncodeArticleCommand(command), token, handle: null, secure: true);
-        Forward(request, AdminHost);
+        Forward(request, server.CanonicalHost);
         using var response = await server.Client.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
         return Wire.DecodeDraft(await response.Content.ReadAsByteArrayAsync(ct));

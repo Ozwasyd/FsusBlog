@@ -39,13 +39,13 @@ await isolated.withBrowserEvidence(browser, evidence, 'browser-result.json', () 
       const css = getComputedStyle(document.documentElement)
       return {
         action: css.getPropertyValue('--fsus-color-action-primary').trim(),
-        primary: css.getPropertyValue('--el-color-primary').trim(),
+        accent: css.getPropertyValue('--fsus-accent').trim(),
         font: css.fontFamily,
         fontStatus: loaded?.status,
       }
     })
     assert.equal(appearance.action, colorScheme === 'light' ? '#225533' : '#99eeaa')
-    assert.equal(appearance.primary, appearance.action)
+    assert.equal(appearance.accent, appearance.action)
     assert.match(appearance.font, /^FsusBlogSiteFont,/)
     assert.equal(appearance.fontStatus, 'loaded')
     assertStatus(await page.request.get('/site-appearance/appearance.json'), 404)

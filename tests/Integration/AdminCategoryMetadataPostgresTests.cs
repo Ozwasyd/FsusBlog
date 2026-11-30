@@ -118,7 +118,7 @@ public sealed class AdminCategoryMetadataPostgresTests
         await restarted.Refresh(ct);
         Assert.Equal((after.Generation, new TaxonomyName(created.Id, "Renamed category")),
             (restarted.Snapshot!.Generation, restarted.Snapshot.Article(draft.Id)!.Category));
-        await fixture.Exec("update public.admin_principal set generation=generation+1 where id=$1", adminId);
+        await fixture.Exec("update public.blog_user set generation=generation+1 where id=$1", adminId);
         await BusinessAssert.Denied(Rejection.Unauthorized, () => Execute(rename, null));
 
         async Task<ArticleState> Edit(ArticleAction action, int id, long revision, string title = "", string body = "") =>

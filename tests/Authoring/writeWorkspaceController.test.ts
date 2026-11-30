@@ -611,3 +611,157 @@ test('writeCommandAdapter selects exact transport, verifies save replies, and ma
   })
   assert.deepEqual(await summaryAdapter.updateSummary('summary')(baseDraft, signal, 'k-sum'), { kind: 'blocked', reason: 'unavailable' })
 })
+
+test('markdown import stays available during IME composition, dirty drafts, and existing saved articles', async () => {
+  const fresh = await openHarness({ initialArticleId: 0 })
+  const freshPane = fresh.snap().sourcePanes[0]!
+  assert.equal(fresh.flags().canImportDraft, true)
+
+  fresh.controller.changeComposition(freshPane, true)
+  assert.equal(fresh.flags().canSwitch, false)
+  assert.equal(fresh.flags().canImportDraft, true)
+  const freshOutcome = fresh.controller.loadImportedDraft(freshPane, { title: '梦', body: '正文内容' })
+  assert.equal(freshOutcome.imported, true)
+  assert.equal(fresh.snap().composing, undefined)
+  assert.equal(fresh.flags().canSwitch, true)
+  assert.equal(fresh.flags().canImportDraft, true)
+  fresh.assertOriginal('梦', '正文内容')
+  assert.equal(fresh.persistedRecovery.length, 1)
+
+  const existing = await openHarness({ initialArticleId: 10 })
+  const existingPane = existing.snap().sourcePanes[0]!
+  assert.equal(existing.flags().canImportDraft, true)
+  assert.equal(existing.controller.edit(existingPane, 'body', 'Body 10!', [{ offset: 7, removedLength: 0, insert: '!' }]), true)
+  assert.equal(existing.flags().canImportDraft, true)
+
+  const replaced = existing.controller.loadImportedDraft(existingPane, { title: '导入替换标题', body: '导入替换正文' })
+  assert.equal(replaced.imported, true)
+  existing.assertOriginal('导入替换标题', '导入替换正文')
+  assert.equal(existing.snap().original?.id, 10)
+  assert.equal(existing.snap().original?.revision, 3n)
+  await existing.save()
+  assert.ok(existing.events.some(event => event.startsWith('full:save:10:')))
+  assert.equal(existing.snap().original?.revision, 4n)
+})
+
+test('publish chains save then publish for new and dirty drafts, halts on save conflict, and stays blocked on dirty metadata', async () => {
+  const fresh = await openHarness({ initialArticleId: 0 })
+  const freshPane = fresh.snap().sourcePanes[0]!
+  assert.equal(fresh.flags().canPublish, false)
+  assert.equal(fresh.controller.edit(freshPane, 'title', 'Direct Publish Title'), true)
+  assert.equal(fresh.flags().canPublish, false)
+  assert.equal(fresh.controller.edit(freshPane, 'body', 'Direct publish body.'), true)
+  assert.equal(fresh.flags().canPublish, true)
+
+  await fresh.controller.submit('publish')
+  const createdId = fresh.snap().original?.id ?? 0
+  assert.ok(createdId > 0)
+  assert.equal(fresh.snap().original?.published, true)
+  assert.equal(fresh.snap().original?.revision, 2n)
+  assert.equal(fresh.snap().tab?.risk, 'clean')
+  assert.equal(fresh.snap().notice, 'author.write.articlePublished')
+  assert.deepEqual(
+    fresh.events.filter(event => event.includes(':save:') || event.includes(':publish:')).map(event => event.split(':').slice(0, 3).join(':')),
+    ['full:save:0', `full:publish:${createdId}`],
+  )
+
+  const dirty = await openHarness({ initialArticleId: 10 })
+  const dirtyPane = dirty.snap().sourcePanes[0]!
+  dirty.controller.setSummaryDirty(true)
+  assert.equal(dirty.flags().canPublish, false)
+  dirty.controller.setSummaryDirty(false)
+  assert.equal(dirty.controller.edit(dirtyPane, 'title', 'Updated Before Publish'), true)
+  assert.equal(dirty.flags().canPublish, true)
+
+  await dirty.controller.submit('publish')
+  assert.equal(dirty.snap().original?.title, 'Updated Before Publish')
+  assert.equal(dirty.snap().original?.published, true)
+  assert.equal(dirty.snap().original?.revision, 5n)
+  assert.equal(dirty.snap().tab?.risk, 'clean')
+
+  const conflicting = await openHarness({
+    initialArticleId: 10,
+    transport: {
+      articleAction: async action => {
+        if (action === 'save') throw new ApiError('stale revision', 409)
+        throw new Error('publish must not run after save conflict')
+      },
+    },
+  })
+  const conflictPane = conflicting.snap().sourcePanes[0]!
+  assert.equal(conflicting.controller.edit(conflictPane, 'title', 'Conflicting Edit'), true)
+  await conflicting.controller.submit('publish')
+  assert.equal(conflicting.snap().tab?.risk, 'conflict')
+  assert.equal(conflicting.snap().original?.published, false)
+  assert.equal(conflicting.snap().failure, 'author.write.theServerHasANewerRevisionCopyYour')
+})
+
+test('summary editing stays available on dirty drafts, chains save then summary, and reports exact block reasons', async () => {
+  const h = await openHarness({ initialArticleId: 10 })
+  expectFields(h.flags(), { canChangeSummary: true, summaryBlockReason: undefined })
+
+  h.controller.setTaxonomyDirty(true)
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.taxonomyDirty' })
+  h.controller.setTaxonomyDirty(false)
+
+  h.controller.setPropertyPending(true)
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.propertyPending' })
+  h.controller.setPropertyPending(false)
+
+  h.setRecoveryState([], true)
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.recoveryChecking' })
+  h.setRecoveryState([{
+    writer: 'w1', editSequence: 1, baseRevision: 3n,
+    title: 'Recovered', body: 'Recovered body', updatedAt: 500, expiresAt: 10_000, relationship: 'restore',
+  }], false)
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.recoveryPending' })
+  h.setRecoveryState([], false)
+
+  h.editCurrent('title', '   ')
+  expectFields(h.flags(), { canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.invalidDraft' })
+
+  h.editCurrent('title', 'Updated Title With Summary')
+  h.editCurrent('body', 'Updated body with summary')
+  expectFields(h.flags(), { articleDirty: true, canChangeSummary: true, summaryBlockReason: undefined })
+
+  const summarySaved: Array<{ revision: bigint; text: string }> = []
+  const chained = await openHarness({
+    initialArticleId: 10,
+    transport: {
+      saveDraftSummary: async input => {
+        summarySaved.push({ revision: input.expectedRevision, text: input.text })
+        return makeDraft({
+          id: input.id, revision: input.expectedRevision + 1n,
+          title: 'Dirty Title', body: 'Dirty Body',
+        })
+      },
+    },
+  })
+  chained.editCurrent('title', 'Dirty Title')
+  chained.editCurrent('body', 'Dirty Body')
+  chained.controller.setSummaryDirty(true)
+  await chained.controller.saveSummary({
+    articleId: 10, revision: 3n, credential: chained.getSession()!.siteSessionId!, text: 'Chained summary',
+  })
+  assert.deepEqual(summarySaved, [{ revision: 4n, text: 'Chained summary' }])
+  expectFields(chained.snap(), { notice: 'author.write.summarySaved', summarySaving: false, summaryDirty: false })
+  expectFields(chained.snap().original, { revision: 5n, title: 'Dirty Title', body: 'Dirty Body' })
+  expectFields(chained.flags(), { articleDirty: false, canChangeSummary: true, summaryBlockReason: undefined })
+
+  const blockedDraft = await openHarness({
+    initialArticleId: 10,
+    transport: {
+      articleAction: async () => { throw new ApiError('CAS conflict', 409) },
+      saveDraftSummary: async () => { throw new Error('summary save must not run after draft save conflict') },
+    },
+  })
+  blockedDraft.editCurrent('title', 'Conflicting Dirty Title')
+  blockedDraft.controller.setSummaryDirty(true)
+  await blockedDraft.controller.saveSummary({
+    articleId: 10, revision: 3n, credential: blockedDraft.getSession()!.siteSessionId!, text: 'Unsaved summary',
+  })
+  expectFields(blockedDraft.snap(), { summarySaving: false, summaryDirty: true })
+  expectFields(blockedDraft.flags(), {
+    hasConflict: true, canChangeSummary: false, summaryBlockReason: 'author.articleSummary.blocked.conflict',
+  })
+})

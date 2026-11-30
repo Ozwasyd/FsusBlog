@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import type { HTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import {
-  ElAlert, ElButton, ElCopyableDetail, ElEmptyState, ElFormSection, ElInlineActions,
-  ElKeyValueGrid, ElKeyValueItem, ElOption,
-  ElResourceList, ElResourceListItem, ElSelect, ElSettingsSection,
-} from '@ozwasyd/element-plus'
+  FsusAlert, FsusButton, FsusCopyableDetail, FsusEmptyState, FsusFormSection, FsusInlineActions,
+  FsusKeyValueGrid, FsusKeyValueItem,
+  FsusResourceList, FsusResourceListItem, FsusSelect, FsusSettingsSection,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import { applyAppearance, readAdminAppearance, readAppearanceCatalog, readAppearanceFontDetail, readAppearanceHistory } from '../../../Contracts/admin-appearance'
 import { isAdminSessionLost, useAdminRequests } from './adminSessionClear'
@@ -25,9 +26,22 @@ const busy = ref(false)
 const notice = ref<MessageKey | ''>('')
 const error = ref<MessageKey | ''>('')
 const selectedFont = computed(() => catalog.value?.find(item => item.font && item.archive === font.value))
+const themeOptions = computed(() => packageOptions(false))
+const fontOptions = computed(() => packageOptions(true))
 const canApply = computed(() => state.value && (theme.value !== state.value.theme || font.value !== state.value.font) &&
   (!theme.value || catalog.value?.some(item => !item.font && item.archive === theme.value)) &&
   (!font.value || selectedFont.value))
+
+function packageOptions(isFont: boolean) {
+  const current = isFont ? state.value?.font : state.value?.theme
+  return [
+    ...(current && !catalog.value?.some(item => item.archive === current)
+      ? [{ value: current, label: t('admin.unavailablePackage'), disabled: true }] : []),
+    { value: '', label: t('admin.builtIn') },
+    ...(catalog.value?.filter(item => item.font === isFont)
+      .map(item => ({ value: item.archive, label: `${item.id} ${item.version}` })) ?? []),
+  ]
+}
 
 async function read(request: AbortSignal) {
   const [next, packages] = await Promise.all([readAdminAppearance(request), readAppearanceCatalog(request)])
@@ -120,130 +134,117 @@ const requests = useAdminRequests(() => props.sessionSignal, () => {
 </script>
 
 <template>
-  <ElSettingsSection ariaLabelledby="admin-appearance" density="compact">
-    <template #title>
-      <span id="admin-appearance">{{ t('admin.siteAppearance') }}</span>
-    </template>
-    <template #actions>
-      <ElButton :loading="busy" @click="run(read)">{{ t('admin.checkAppearance') }}</ElButton>
-    </template>
+  <FsusSettingsSection v-bind="({ 'aria-labelledby': 'admin-appearance' }) as HTMLAttributes">
+    <header class="appearance-heading">
+      <h2 id="admin-appearance">{{ t('admin.siteAppearance') }}</h2>
+      <FsusButton :loading="busy" @click="run(read)">{{ t('admin.checkAppearance') }}</FsusButton>
+    </header>
 
-    <ElAlert v-if="error" :title="t(error)" type="error" :closable="false" />
+    <FsusAlert v-if="error" :title="t(error)" tone="danger" :closable="false" />
     <p v-if="notice" class="appearance-status" role="status">{{ t(notice) }}</p>
 
     <template v-if="state && catalog">
       <div class="appearance-summary">
         <p class="appearance-active">{{ t('admin.activeAppearance', { theme: name(state.theme), font: name(state.font) }) }}</p>
-        <ElAlert v-if="!state.serving" :title="t('admin.appearanceFallback')" type="warning" :closable="false" />
+        <FsusAlert v-if="!state.serving" :title="t('admin.appearanceFallback')" tone="warning" :closable="false" />
       </div>
 
-      <ElFormSection density="compact">
+      <FsusFormSection>
         <div class="appearance-fields">
           <div class="appearance-field">
             <label for="admin-appearance-theme">{{ t('admin.theme') }}</label>
-            <ElSelect id="admin-appearance-theme" v-model="theme" :ariaLabel="t('admin.theme')" :disabled="busy">
-              <ElOption v-if="state.theme && !catalog.some(item => item.archive === state?.theme)" :value="state.theme" :label="t('admin.unavailablePackage')" disabled />
-              <ElOption value="" :label="t('admin.builtIn')" />
-              <ElOption v-for="item in catalog.filter(item => !item.font)" :key="item.archive" :value="item.archive" :label="`${item.id} ${item.version}`" />
-            </ElSelect>
+            <FsusSelect v-model="theme" :options="themeOptions" :disabled="busy" v-bind="({ 'id': 'admin-appearance-theme', 'aria-label': t('admin.theme') }) as HTMLAttributes" />
           </div>
           <div class="appearance-field">
             <label for="admin-appearance-font">{{ t('admin.font') }}</label>
-            <ElSelect id="admin-appearance-font" v-model="font" :ariaLabel="t('admin.font')" :disabled="busy">
-              <ElOption v-if="state.font && !catalog.some(item => item.archive === state?.font)" :value="state.font" :label="t('admin.unavailablePackage')" disabled />
-              <ElOption value="" :label="t('admin.builtIn')" />
-              <ElOption v-for="item in catalog.filter(item => item.font)" :key="item.archive" :value="item.archive" :label="`${item.id} ${item.version}`" />
-            </ElSelect>
+            <FsusSelect v-model="font" :options="fontOptions" :disabled="busy" v-bind="({ 'id': 'admin-appearance-font', 'aria-label': t('admin.font') }) as HTMLAttributes" />
           </div>
         </div>
-        <ElInlineActions>
-          <ElButton type="primary" :disabled="busy || !canApply" @click="apply(false)">{{ t('admin.applyAppearance') }}</ElButton>
-          <ElButton v-if="state.canRollback" :disabled="busy" @click="apply(true)">
+        <FsusInlineActions>
+          <FsusButton variant="primary" :disabled="busy || !canApply" @click="apply(false)">{{ t('admin.applyAppearance') }}</FsusButton>
+          <FsusButton v-if="state.canRollback" :disabled="busy" @click="apply(true)">
             {{ t('admin.restoreAppearance', { theme: name(state.previousTheme), font: name(state.previousFont) }) }}
-          </ElButton>
-          <ElButton v-if="selectedFont" :disabled="busy" @click="readFontDetail(selectedFont.archive)">
+          </FsusButton>
+          <FsusButton v-if="selectedFont" :disabled="busy" @click="readFontDetail(selectedFont.archive)">
             {{ t('admin.fontDetails') }}
-          </ElButton>
-          <ElButton :disabled="busy" @click="readHistory()">
+          </FsusButton>
+          <FsusButton :disabled="busy" @click="readHistory()">
             {{ historyBefore === undefined ? t('admin.checkAppearanceHistory') : t('admin.latestAppearance') }}
-          </ElButton>
-        </ElInlineActions>
-      </ElFormSection>
+          </FsusButton>
+        </FsusInlineActions>
+      </FsusFormSection>
 
-      <ElSettingsSection v-if="fontDetail" class="font-details" title-tag="h3" ariaLabelledby="admin-font-details" density="compact">
-        <template #title>
-          <span id="admin-font-details" ref="fontDetailHeading" tabindex="-1">{{ t('admin.fontDetails') }}</span>
-        </template>
-        <template #description>{{ fontDetail.name || fontDetail.id }} {{ fontDetail.version }}</template>
-        <ElKeyValueGrid density="compact">
-          <ElKeyValueItem v-if="fontDetail.family" :label="t('admin.fontFamily')" :value="fontDetail.family" />
-          <ElKeyValueItem :label="t('admin.archiveSha')" monospace>
-            <ElCopyableDetail :value="fontDetail.archiveDigest" />
-          </ElKeyValueItem>
-          <ElKeyValueItem
+      <FsusSettingsSection v-if="fontDetail" class="font-details" v-bind="({ 'aria-labelledby': 'admin-font-details' }) as HTMLAttributes">
+        <h3 id="admin-font-details" ref="fontDetailHeading" tabindex="-1">{{ t('admin.fontDetails') }}</h3>
+        <p>{{ fontDetail.name || fontDetail.id }} {{ fontDetail.version }}</p>
+        <FsusKeyValueGrid>
+          <FsusKeyValueItem v-if="fontDetail.family" :label="t('admin.fontFamily')" :value="fontDetail.family" />
+          <FsusKeyValueItem :label="t('admin.archiveSha')">
+            <FsusCopyableDetail :value="fontDetail.archiveDigest" />
+          </FsusKeyValueItem>
+          <FsusKeyValueItem
             :label="t('admin.fontFace')"
             :value="t('admin.fontFaceDescription', { weight: fontDetail.faceWeight, style: fontDetail.faceStyle, bytes: fontDetail.faceBytes })"
           />
-          <ElKeyValueItem :label="t('admin.faceSha')" monospace>
-            <ElCopyableDetail :value="fontDetail.faceDigest" />
-          </ElKeyValueItem>
-          <ElKeyValueItem v-if="fontDetail.unicodeRange" :label="t('admin.unicodeRange')" monospace>
+          <FsusKeyValueItem :label="t('admin.faceSha')">
+            <FsusCopyableDetail :value="fontDetail.faceDigest" />
+          </FsusKeyValueItem>
+          <FsusKeyValueItem v-if="fontDetail.unicodeRange" :label="t('admin.unicodeRange')">
             <code>{{ fontDetail.unicodeRange }}</code>
-          </ElKeyValueItem>
-          <ElKeyValueItem
+          </FsusKeyValueItem>
+          <FsusKeyValueItem
             v-if="fontDetail.sourceKind"
             :label="t('admin.source')"
             :value="`${fontDetail.sourcePackage} ${fontDetail.sourceVersion} · ${fontDetail.sourceUpstream} (${fontDetail.sourceKind})`"
           />
-          <ElKeyValueItem :label="t('admin.license')" :value="fontDetail.licenseName" />
-        </ElKeyValueGrid>
+          <FsusKeyValueItem :label="t('admin.license')" :value="fontDetail.licenseName" />
+        </FsusKeyValueGrid>
         <pre class="font-license-text">{{ fontDetail.licenseText }}</pre>
-      </ElSettingsSection>
+      </FsusSettingsSection>
 
-      <ElSettingsSection v-if="history" title-tag="h3" ariaLabelledby="admin-appearance-history" density="compact">
-        <template #title>
-          <span id="admin-appearance-history" ref="historyHeading" tabindex="-1">{{ t('admin.appearanceHistory') }}</span>
-        </template>
-        <ElEmptyState v-if="history.items.length === 0" :title="t('admin.noAppearanceHistory')" />
-        <ElResourceList v-else class="appearance-history" density="compact">
-          <ElResourceListItem
+      <FsusSettingsSection v-if="history" v-bind="({ 'aria-labelledby': 'admin-appearance-history' }) as HTMLAttributes">
+        <h3 id="admin-appearance-history" ref="historyHeading" tabindex="-1">{{ t('admin.appearanceHistory') }}</h3>
+        <FsusEmptyState v-if="history.items.length === 0" :title="t('admin.noAppearanceHistory')" />
+        <FsusResourceList v-else class="appearance-history">
+          <FsusResourceListItem
             v-for="change in history.items"
             :key="String(change.revision)"
             :title="t('admin.appearanceRevision', { action: change.rollback ? t('admin.rolledBack') : t('admin.applied'), revision: String(change.revision) })"
           >
-            <template #meta>
-              <span>
-                <time :datetime="historyTime(change.happenedUnixMs)">{{ historyTime(change.happenedUnixMs) }}</time>
-                · {{ change.actor }}
-              </span>
-            </template>
-            <ElKeyValueGrid density="compact">
-              <ElKeyValueItem :label="t('admin.themeArchive')">
+            <span class="appearance-history-meta">
+              <time :datetime="historyTime(change.happenedUnixMs)">{{ historyTime(change.happenedUnixMs) }}</time>
+              · {{ change.actor }}
+            </span>
+            <FsusKeyValueGrid>
+              <FsusKeyValueItem :label="t('admin.themeArchive')">
                 <code>{{ change.previousTheme || t('admin.builtIn') }}</code> → <code>{{ change.theme || t('admin.builtIn') }}</code>
-              </ElKeyValueItem>
-              <ElKeyValueItem :label="t('admin.fontArchive')">
+              </FsusKeyValueItem>
+              <FsusKeyValueItem :label="t('admin.fontArchive')">
                 <code>{{ change.previousFont || t('admin.builtIn') }}</code> → <code>{{ change.font || t('admin.builtIn') }}</code>
-              </ElKeyValueItem>
-            </ElKeyValueGrid>
-          </ElResourceListItem>
-        </ElResourceList>
+              </FsusKeyValueItem>
+            </FsusKeyValueGrid>
+          </FsusResourceListItem>
+        </FsusResourceList>
         <div v-if="history.nextBefore" class="appearance-history-more">
-          <ElButton :disabled="busy" @click="readHistory(history.nextBefore ?? undefined)">
+          <FsusButton :disabled="busy" @click="readHistory(history.nextBefore ?? undefined)">
             {{ t('admin.earlierAppearance') }}
-          </ElButton>
+          </FsusButton>
         </div>
-      </ElSettingsSection>
+      </FsusSettingsSection>
     </template>
-  </ElSettingsSection>
+  </FsusSettingsSection>
 </template>
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
-.appearance-status, .appearance-active { margin: 0; font-size: var(--el-font-size-small); color: var(--el-text-color-regular); }
+.appearance-status, .appearance-active { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-primary); }
+.appearance-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.appearance-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.appearance-history-meta { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); }
 .appearance-summary { display: grid; gap: 8px; }
 .appearance-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
 .appearance-field { display: grid; gap: 6px; }
 .appearance-field label { @include fields.admin-label; }
-.font-license-text { margin: 0; padding: 12px; border: 1px solid var(--el-border-color-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-surface-raised, var(--el-fill-color-light)); color: var(--el-text-color-secondary); font-size: var(--el-font-size-extra-small); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
+.font-license-text { margin: 0; padding: 12px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
 .appearance-history-more { display: flex; justify-content: flex-start; }
 </style>

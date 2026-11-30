@@ -1,11 +1,10 @@
 import { createSessionExpiry, createSessionRead } from './sessionLifecycle'
 import { computed, shallowRef } from 'vue'
 import { api, ApiError, type Session } from '../../Contracts/client'
-import { bootstrapAdminPasskey, validAdminBootstrapToken } from '../../Contracts/admin-identity'
 import { beginPasskeyProvision, completePasskeyProvision, loginWithPasskey } from '../../Contracts/passkey'
 import { completeMfaLogin, type Factor } from '../../Contracts/mfa'
 import { hasSiteRefreshCookie, signOutSiteRefresh } from '../../Contracts/site-refresh'
-import { announceAdminAuthChange, markAdminSessionHint } from './authorSession'
+import { purgeVerifiedDraftScope, verifyDraftScope } from './authoring/draftScope'
 import { announceSiteAuthChange, readSiteAuthority, refreshSiteAuthority, withSiteAuthMutation } from './site-refresh-coordination'
 
 const authority = shallowRef<{ session: Session | null; identity: number; credential: number }>({
@@ -16,6 +15,7 @@ let mutation: number | undefined
 let pendingMfa: string | undefined
 
 export const currentSession = computed(() => authority.value.session)
+export const currentAuthorSession = computed(() => authority.value.session?.canAuthor ? authority.value.session : null)
 export const identityEpoch = computed(() => authority.value.identity)
 export const credentialEpoch = computed(() => authority.value.credential)
 
@@ -25,8 +25,10 @@ function updateSession(value: Session | null, newLogin = false) {
   const next = value && value.expiresAt > Date.now() ? value : null
   const changed = newLogin || previous?.generation !== next?.generation || previous?.name !== next?.name ||
     previous?.canAuthor !== next?.canAuthor || previous?.siteRefresh !== next?.siteRefresh ||
+    previous?.appearanceEnabled !== next?.appearanceEnabled || previous?.siteConfigEnabled !== next?.siteConfigEnabled ||
     (previous?.siteSessionContinuity ?? previous?.siteSessionId) !== (next?.siteSessionContinuity ?? next?.siteSessionId)
-  const replacedCredential = previous?.siteSessionId !== next?.siteSessionId
+  const replacedCredential = previous?.siteSessionId !== next?.siteSessionId ||
+    previous?.permissionSession !== next?.permissionSession
   if (!changed && !replacedCredential && previous?.expiresAt === next?.expiresAt && (previous === null) === (next === null)) {
     return
   }
@@ -83,20 +85,12 @@ export async function signInWithPasskey(signal?: AbortSignal, rememberMe = false
       box.outcome = { kind: 'mfa', token: result.token }
       return null
     }
-    if (result.role === 'admin') {
-      box.outcome = { kind: 'admin' }
-      return undefined
-    }
-    box.outcome = { kind: 'reader' }
+    box.outcome = { kind: result.role }
     return result.session
   }, signal)
   if (!accepted) return { kind: 'aborted' }
   const { outcome } = box
   if (outcome.kind === 'mfa') pendingMfa = outcome.token
-  if (outcome.kind === 'admin') {
-    markAdminSessionHint(true)
-    announceAdminAuthChange()
-  }
   return outcome
 }
 
@@ -111,16 +105,7 @@ export function cancelMfaLogin(token: string) {
 export async function registerFirstPasskey(ticket: string, signal?: AbortSignal) {
   pendingMfa = undefined
   await mutateLogin(async () => {
-    let started: Awaited<ReturnType<typeof beginPasskeyProvision>>
-    try {
-      started = await beginPasskeyProvision(ticket, signal)
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401 && validAdminBootstrapToken(ticket)) {
-        await bootstrapAdminPasskey(ticket, signal)
-        return undefined
-      }
-      throw error
-    }
+    const started = await beginPasskeyProvision(ticket, signal)
     await completePasskeyProvision(started, signal)
     return null
   }, signal)
@@ -147,13 +132,27 @@ async function mutateLogin(perform: () => Promise<Session | null | undefined>, s
 
 export async function signOut(signal?: AbortSignal) {
   pendingMfa = undefined
+  const epoch = authority.value.identity
+  const author = authority.value.session?.canAuthor === true
   const persistent = authority.value.session?.siteRefresh === 'persistent'
   const request = ++requestEpoch
   mutation = request
   try {
     await withSiteAuthMutation(signal, async () => {
       if (request !== requestEpoch || signal?.aborted) return
+      if (author) {
+        try {
+          await verifyDraftScope(epoch, () => request === requestEpoch && epoch === identityEpoch.value,
+            () => currentAuthorSession.value?.siteSessionId, signal)
+        } catch (error) {
+          if (!(error instanceof ApiError && error.status === 401)) {
+            // Best-effort draft scope capture before sign-out completes.
+          }
+        }
+      }
+      if (request !== requestEpoch || signal?.aborted) return
       updateSession(null)
+      if (author) await purgeVerifiedDraftScope(epoch).catch(() => {})
       const hasRefresh = persistent || await hasSiteRefreshCookie(signal)
       if (request !== requestEpoch || signal?.aborted) return
       if (hasRefresh) await signOutSiteRefresh(signal)

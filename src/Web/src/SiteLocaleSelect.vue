@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ElRadioButton, ElRadioGroup } from '@ozwasyd/element-plus'
+import { FsusRadioButton, FsusRadioGroup } from '@ozwasyd/fsusui'
 import SiteHeaderDropdown from './SiteHeaderDropdown.vue'
 import { selectSiteLocale, siteLocale, t } from './siteLocale'
 
@@ -16,10 +16,10 @@ function chooseLocale(value: string | number | boolean | undefined) {
 <template>
   <SiteHeaderDropdown v-if="desktop" class="site-locale-menu"
     :label="t('nav.language')" :selected="siteLocale" :items="options" @select="selectSiteLocale" />
-  <ElRadioGroup v-else class="public-menu-segment-group public-menu-locale-group fsus-radio-group--touch"
-    size="small" :label="t('nav.language')" :model-value="siteLocale" @update:model-value="chooseLocale">
-    <ElRadioButton v-for="option in options" :key="option.value" class="public-menu-segment" :value="option.value">
+  <FsusRadioGroup v-else class="public-menu-segment-group public-menu-locale-group"
+    v-bind="{ 'aria-label': t('nav.language') }" :model-value="siteLocale" @update:model-value="chooseLocale">
+    <FsusRadioButton v-for="option in options" :key="option.value" class="public-menu-segment" :value="option.value">
       <span :lang="option.value">{{ option.label }}</span>
-    </ElRadioButton>
-  </ElRadioGroup>
+    </FsusRadioButton>
+  </FsusRadioGroup>
 </template>

@@ -1,6 +1,6 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
-import type { ElInput } from '@ozwasyd/element-plus'
+import type { FsusInput } from '@ozwasyd/fsusui'
 import { api, type Draft } from '../../../Contracts/client'
 import { assignTaxonomy } from '../../../Contracts/taxonomy-client'
 import { rollbackDraft } from '../../../Contracts/revision-history'
@@ -11,8 +11,7 @@ import { saveWithBodyEdits, saveWithBodyInsertion, saveWithBodyInsertions } from
 import { editArticleMedia } from '../../../Contracts/article-media'
 import { publishArticleImages } from '../../../Contracts/published-media'
 import { t } from '../siteLocale'
-import { publicOriginBase } from '../siteBrand'
-import { credentialEpoch, currentSession, identityEpoch, recheckCredential, refreshSession } from '../authorSession'
+import { credentialEpoch, currentAuthorSession as currentSession, identityEpoch, recheckCredential, refreshSession } from '../session'
 import { consumeAuthoringSessionPreload } from '../workspacePreload'
 import type WorkspaceTabs from './WorkspaceTabs.vue'
 import type { DraftMarkdown } from './draftMarkdownImport'
@@ -32,7 +31,7 @@ import type { RecentlyClosed, WorkspaceGroup, WorkspaceSource, WorkspaceTab } fr
 export function useWriteWorkspace() {
   const route = useRoute(), router = useRouter()
   const id = computed(() => articleRouteId(route.name, route.params.id))
-  const tabsControl = ref<InstanceType<typeof WorkspaceTabs>>(), articleInput = ref<InstanceType<typeof ElInput>>(), reload = ref(0)
+  const tabsControl = ref<InstanceType<typeof WorkspaceTabs>>(), articleInput = ref<InstanceType<typeof FsusInput>>(), reload = ref(0)
 
   const recovery = editorRecovery()
   const { candidates: recoveryItems, failure: recoveryFailure, guarded: recoveryChecking } = recovery
@@ -93,8 +92,7 @@ export function useWriteWorkspace() {
   const { metadataDirty, recoveryBlocked, pending, editable, credential, inputArticle } = flagRefs
   const openAddress = computed(() => inputArticle.value === undefined ? undefined : articleRouteDestination(inputArticle.value))
   const selectedPanelTitle = computed(() => state.tab?.title ? t('author.write.contentTitle', { title: state.tab.title }) : t('author.write.articleContent'))
-  const publicBase = publicOriginBase()
-  const publishedPath = computed(() => state.original?.published ? `${publicBase}/article/${state.original.id}` : '')
+  const publishedPath = computed(() => state.original?.published ? `/article/${state.original.id}` : '')
 
   let deferredFocus: Readonly<{ sessionId: number; epoch: number; pane: HTMLElement; current?: () => boolean }> | undefined
 
@@ -131,10 +129,15 @@ export function useWriteWorkspace() {
   onMounted(() => { void controller.mountSessionCheck(preloadedAuth); toggleListeners('addEventListener') })
   onUnmounted(() => { controller.dispose(); unsubscribeController(); toggleListeners('removeEventListener') })
 
-  async function focusSource(target: WorkspaceTab, epoch: number, whenFocusLost?: () => boolean): Promise<void> {
+  async function focusSource(
+    target: WorkspaceTab,
+    epoch: number,
+    whenFocusLost?: () => boolean,
+    isFocusLost: () => boolean = () => document.activeElement === document.body,
+  ): Promise<void> {
     await nextTick()
     if (epoch !== identityEpoch.value || state.tab?.sessionId !== target.sessionId || !editable.value) return
-    if (whenFocusLost && (document.activeElement !== document.body || !whenFocusLost())) return
+    if (whenFocusLost && (!isFocusLost() || !whenFocusLost())) return
     if (!recoveryBlocked.value && !pending.value && !metadataDirty.value) {
       document.getElementById('article-body')?.focus({ preventScroll: true })
       return
@@ -171,7 +174,7 @@ export function useWriteWorkspace() {
   }
 
   async function reopenRecent(item: RecentlyClosed, event: MouseEvent,
-    dialog?: Readonly<{ afterClose: (focus: () => void) => void; current: () => boolean }>): Promise<void> {
+    dialog?: Readonly<{ afterClose: (focus: () => void) => void; current: () => boolean; focusLost?: () => boolean }>): Promise<void> {
     const opener = event.currentTarget
     const current = controller.registry.activeTab
     const epoch = identityEpoch.value
@@ -180,7 +183,7 @@ export function useWriteWorkspace() {
     if (controller.registry.recentlyClosed.some(entry => entry.articleId === item.articleId)) return
     const restore = () => {
       void focusSource(current, epoch, () => !controller.lifetime.signal.aborted && route.path === path &&
-        dialog?.current() !== false && !opener.isConnected)
+        (dialog ? dialog.current() : !opener.isConnected), dialog?.focusLost)
     }
     if (dialog) dialog.afterClose(restore)
     else restore()
@@ -207,14 +210,15 @@ export function useWriteWorkspace() {
     return () => { void focusSource(moved, epoch) }
   }
 
-  async function loadImportedDraft(pane: WorkspaceSource<Draft>, imported: DraftMarkdown): Promise<void> {
+  async function loadImportedDraft(pane: WorkspaceSource<Draft>, imported: DraftMarkdown): Promise<boolean> {
     const outcome = controller.loadImportedDraft(pane, imported)
-    if (!outcome.imported) return
+    if (!outcome.imported) return false
     await nextTick()
     if (!controller.lifetime.signal.aborted && credential.value === outcome.handle &&
         state.tab?.sessionId === outcome.sessionId) {
       document.getElementById('article-title')?.focus()
     }
+    return true
   }
 
   async function closeGroupTabs(event: MouseEvent, onlyRight: boolean): Promise<void> {

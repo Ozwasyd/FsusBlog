@@ -60,7 +60,7 @@ public sealed class AdminTagMetadataPostgresTests
         var restarted = Project();
         await restarted.Refresh(ct);
         Assert.Equal((epochTwo.Generation, 1), (restarted.Snapshot!.Generation, restarted.Snapshot.Taxonomy.TagByName("Ancienne")));
-        await fixture.Exec("update public.admin_principal set generation=generation+1 where id=$1", id);
+        await fixture.Exec("update public.blog_user set generation=generation+1 where id=$1", id);
         await Assert.ThrowsAsync<BusinessException>(() => Execute(first, null));
 
         Publications Project() => new(fixture.DataSource, new WebPages("<html><head></head><!--fsus-public-content--></html>"),

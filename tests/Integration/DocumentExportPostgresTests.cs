@@ -187,7 +187,7 @@ public sealed partial class DocumentExportPostgresTests
         await Poll(token => fixture.ScalarAsync<bool>(token,
             "select not exists(select 1 from public.author_document_export where owner_id=$1 and id=$2)", owner.Id, epubId),
             "The expired task was not removed by the worker on restart.", ct);
-        await fixture.Exec("delete from public.admin_session where digest=$1", Store.TokenDigest(owner.Token)!);
+        await fixture.Exec("delete from public.user_session where digest=$1", Store.TokenDigest(owner.Token)!);
         await last.Reject(ListRoute(older.Id), null, Unauthorized);
         await last.Receipt(wordId, Unauthorized);
     }

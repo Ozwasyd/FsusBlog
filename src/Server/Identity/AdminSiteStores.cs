@@ -8,21 +8,25 @@ internal sealed class AdminSignInHistoryStore(AdminSessionGate gate)
         gate.WithLiveAdminPermission(token, async (db, tx, admin) =>
         {
             var signIns = await SqlCommands.QueryList(db, tx, ct, """
-                select h.started_at,h.expires_at,h.ended_at,coalesce(h.id=s.sign_in_id,false)
+                select h.started_at,coalesce(us.expires_at,h.expires_at),h.ended_at,
+                       (us.digest is not null and us.expires_at>clock_timestamp() and us.generation=$2) as is_active
                 from public.admin_sign_in h
-                join public.admin_session s on s.principal_id=h.principal_id and s.digest=$2
+                left join public.user_session us on us.user_id=h.principal_id and us.sign_in_id=h.id
                 where h.principal_id=$1 order by h.id desc limit $3
                 """, reader =>
             {
                 var started = reader.GetUnixMilliseconds(0);
                 var expires = reader.GetUnixMilliseconds(1);
-                var current = reader.GetBoolean(3);
-                if (current != reader.IsDBNull(2) || (current && expires != admin.Snapshot.ExpiresAt))
+                var active = reader.GetBoolean(3);
+                if (active && !reader.IsDBNull(2))
                     throw new PublicUnavailableException();
-                var ended = current ? 0 : reader.GetUnixMilliseconds(2);
-                var state = current ? AdminSignInState.Current : ended == expires ? AdminSignInState.Expired : AdminSignInState.Ended;
+                if (active)
+                    return new AdminSignIn(started, expires, 0, AdminSignInState.Current);
+                var ended = reader.IsDBNull(2) ? expires : reader.GetUnixMilliseconds(2);
+                var state = ended >= expires ? AdminSignInState.Expired : AdminSignInState.Ended;
+                if (state == AdminSignInState.Expired) ended = expires;
                 return new AdminSignIn(started, expires, ended, state);
-            }, admin.Id, admin.Digest, AdminSignInHistory.RetainedSignIns);
+            }, admin.Id, admin.Snapshot.Generation, AdminSignInHistory.RetainedSignIns);
             return new AdminSignInHistorySnapshot(admin.Snapshot.Generation, signIns);
         }, ct);
 }
@@ -317,7 +321,7 @@ internal sealed partial class AdminHandleStore(AdminSessionGate gate, AdminStepU
             var previousHandle = await VerifyRenamePreconditions(db, tx, admin, normalized, lockPrincipal: true, ct);
             try
             {
-                if (await SqlCommands.Execute(db, tx, ct, "update public.admin_principal set handle = $2 where id = $1",
+                if (await SqlCommands.Execute(db, tx, ct, "update public.blog_user set name = $2 where id = $1 and role = 'admin' and enabled",
                     admin.Id, normalized.NewHandle) != 1)
                     throw AdminSessionGate.Denied();
             }
@@ -363,12 +367,12 @@ internal sealed partial class AdminHandleStore(AdminSessionGate gate, AdminStepU
         bool lockPrincipal, CancellationToken ct)
     {
         var currentHandle = (await SqlCommands.Scalar(db, tx, ct,
-            "select handle from public.admin_principal where id = $1" + (lockPrincipal ? " for update" : ""),
+            "select name from public.blog_user where id = $1 and role = 'admin' and enabled" + (lockPrincipal ? " for update" : ""),
             admin.Id) as string) ?? throw AdminSessionGate.Denied();
         if (!string.Equals(currentHandle, normalized.ExpectedHandle, StringComparison.Ordinal))
             throw new BusinessException(Rejection.Conflict, "The administrator handle changed before this update completed.");
         if (await SqlCommands.Scalar(db, tx, ct,
-            "select 1 from public.admin_principal where handle = $1 and id <> $2", normalized.NewHandle, admin.Id) is not null)
+            "select 1 from public.blog_user where name = $1 and id <> $2", normalized.NewHandle, admin.Id) is not null)
             throw new BusinessException(Rejection.Conflict, "This administrator handle is already in use.");
         return currentHandle;
     }

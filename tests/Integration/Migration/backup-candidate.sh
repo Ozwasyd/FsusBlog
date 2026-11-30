@@ -46,8 +46,8 @@ bytes="$(wc -c < "$scratch/input/$media_leaf" | tr -d '[:space:]')"
 digest="$(shasum -a 256 "$scratch/input/$media_leaf" | awk '{print $1}')"
 "${source_sql[@]}" -v bytes="$bytes" -v digest="$digest" -v media_id="$media_id" <<'SQL'
 BEGIN;
-INSERT INTO public.admin_principal(id,handle,user_handle,enabled,generation)
-    VALUES ('20000000-0000-0000-0000-000000000001','backup-test-owner',decode(repeat('11',32),'hex'),true,1);
+INSERT INTO public.blog_user(id,name,role,enabled,generation)
+    VALUES ('20000000-0000-0000-0000-000000000001','backup-test-owner','admin',true,1);
 INSERT INTO public.article(owner_id,revision,title,body,deleted)
     VALUES ('20000000-0000-0000-0000-000000000001',1,'Test title','Fixture private body',false);
 INSERT INTO public.article_revision(article_id,revision,title,body,happened_at)

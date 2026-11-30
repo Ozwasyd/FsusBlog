@@ -83,7 +83,7 @@ public sealed class AdminCommentQueuePostgresTests
         Aeds.Decode(publicFrame, FrameType.CommentTreeRootCursor);
         Assert.True(publicFrame.AsSpan().IndexOf("Approved public comment control"u8) >= 0);
         Assert.True(publicFrame.AsSpan().IndexOf(Encoding.UTF8.GetBytes(pending)) < 0);
-        await fixture.Exec("update public.admin_principal set generation=generation+1,generation_changed_at=clock_timestamp() where id=$1", admin);
+        await fixture.Exec("update public.blog_user set generation=generation+1,generation_changed_at=clock_timestamp() where id=$1", admin);
         await Denied(Rejection.Unauthorized, () => adminStore.CommentQueue(adminToken, QueryCollection.Empty, ct));
 
         async Task<ArticleState> ArticleCommand(ArticleAction action, int id, long revision, string title) =>

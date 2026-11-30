@@ -236,11 +236,9 @@ public sealed partial class NightlyFixturePostgresTests(ITestOutputHelper output
             AdminContent = new() { ArticleRollback = true },
             Publication = new() { Canonical = true }
         });
-        await CurrentSchema.VerifyAdminIdentityMarkerAsync(db, tx, ct);
         if (await FixtureSql.ScalarAsync(db, tx, ct, """
             select not exists (select from public.article) and not exists (select from public.blog_user)
                and not exists (select from public.comment) and not exists (select from public.blog_outbox)
-               and not exists (select from public.admin_principal)
                and (select last_value=1 and not is_called from public.article_id_seq)
                and (select last_value=1 and not is_called from public.article_publication_publication_id_seq)
                and (select count(*)=32 and bool_and(id between 1 and 32 and name='Nightly category ' || lpad(id::text,2,'0'))
@@ -295,12 +293,12 @@ public sealed partial class NightlyFixturePostgresTests(ITestOutputHelper output
         var proof = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
         await Exec1(db, tx, ct, """
             with session as (
-                update public.admin_session set expires_at=clock_timestamp()+interval '2 minutes'
-                where digest=$1 and principal_id=$2 and generation=1 and expires_at>clock_timestamp()
-                returning digest,principal_id,generation
+                update public.user_session set expires_at=clock_timestamp()+interval '2 minutes'
+                where digest=$1 and user_id=$2 and generation=1 and expires_at>clock_timestamp()
+                returning digest,user_id,generation
             )
             insert into public.admin_article_rollback_step_up(digest,principal_id,session_digest,generation,action,body_digest,expires_at,kind)
-            select $3,principal_id,digest,generation,8,$4,clock_timestamp()+interval '45 seconds',2 from session
+            select $3,user_id,digest,generation,8,$4,clock_timestamp()+interval '45 seconds',2 from session
             """, sessionDigest, ArchiveAdministrator, SHA256.HashData(Encoding.ASCII.GetBytes(proof)),
                 AdminArticleArchiveStore.ArticleArchiveIntentDigest(intent));
         return proof;
@@ -322,11 +320,11 @@ public sealed partial class NightlyFixturePostgresTests(ITestOutputHelper output
             await RequireSql(db, tx, ct,
                 "select not exists (select from public.admin_article_rollback_step_up where principal_id=$1)", ArchiveAdministrator);
             await RequireSql(db, tx, ct, """
-                with sessions as (delete from public.admin_session where principal_id=$1 returning 1),
-                     credentials as (delete from public.admin_passkey_credential where principal_id=$1 returning 1),
+                with sessions as (delete from public.user_session where user_id=$1 returning 1),
+                     credentials as (delete from public.passkey_credential where user_id=$1 returning 1),
                      principal as (
-                        update public.admin_principal set enabled=false,generation=2,generation_changed_at=clock_timestamp()
-                        where id=$1 and enabled and generation=1 returning 1
+                        update public.blog_user set enabled=false,generation=2,generation_changed_at=clock_timestamp()
+                        where id=$1 and role='admin' and enabled and generation=1 returning 1
                      )
                 select (select count(*) from sessions)=1 and (select count(*) from credentials)=1 and
                        (select count(*) from principal)=1

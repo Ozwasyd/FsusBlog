@@ -89,27 +89,9 @@ public sealed class PageShellAssemblyTests
             ["public-initial", "site-auth-header", "fsus-public-origin"]);
 
         // 5. Admin & authoring shell (/admin*, /admin/articles/write, /admin/canvas, /admin/assets)
-        AssertMarkers(Encoding.UTF8.GetString(pages.AdminPage(site.Origin)),
-            [noIndex, "<meta name=\"fsus-public-origin\" content=\"https://blog.example.test\">",
-             "<meta name=\"fsus-site-title\" content=\"Fsu &lt;Blog&gt; &amp; Notes\">", DocumentExportEndpoints.Marker, "<div id=\"app\"></div>"],
-            ["/site-appearance/", "public-initial", "site-auth-header", "rel=\"canonical\"", DistributionSnapshot.RssPath, "name=\"author\""]);
-
-        // Admin shell without configured public origin omits fsus-public-origin cleanly
-        AssertMarkers(Encoding.UTF8.GetString(pages.AdminPage(null)),
-            [noIndex], ["fsus-public-origin", "/site-appearance/"]);
-    }
-
-    [Fact]
-    public void AdminPageHtmlEncodesPublicOriginAndRejectsNullBytes()
-    {
-        var pages = WebPages.Create(BaselineTemplate, new PageShellCapabilities());
-        var encoded = Encoding.UTF8.GetString(pages.AdminPage("https://blog.example.test/\"<>&'"));
-        Assert.Contains(
-            "<meta name=\"fsus-public-origin\" content=\"https://blog.example.test/&quot;&lt;&gt;&amp;&#x27;\">",
-            encoded, StringComparison.Ordinal);
-        Assert.Equal(1, CountOccurrences(encoded, "fsus-public-origin"));
-
-        Assert.Throws<InvalidOperationException>(() => pages.AdminPage("https://blog.example.test\0evil"));
+        AssertMarkers(Encoding.UTF8.GetString(pages.AdminPage()),
+            [noIndex, "<meta name=\"fsus-site-title\" content=\"Fsu &lt;Blog&gt; &amp; Notes\">", DocumentExportEndpoints.Marker, "<div id=\"app\"></div>"],
+            ["fsus-public-origin", "/site-appearance/", "public-initial", "site-auth-header", "rel=\"canonical\"", DistributionSnapshot.RssPath, "name=\"author\""]);
     }
 
     [Fact]
@@ -120,9 +102,9 @@ public sealed class PageShellAssemblyTests
 
         // Repeated renders on the same WebPages instance must remain pure and produce identical output
         var pages = WebPages.Create(BaselineTemplate, new PageShellCapabilities(DocumentExportTasks: true), site, appearance);
-        var first = Encoding.UTF8.GetString(pages.AdminPage("https://blog.example.test"));
-        Assert.Equal(first, Encoding.UTF8.GetString(pages.AdminPage("https://blog.example.test")));
-        AssertOnce(first, "fsus-public-origin", "name=\"robots\"", "fsus-site-title", DocumentExportEndpoints.Marker);
+        var first = Encoding.UTF8.GetString(pages.AdminPage());
+        Assert.Equal(first, Encoding.UTF8.GetString(pages.AdminPage()));
+        AssertOnce(first, "name=\"robots\"", "fsus-site-title", DocumentExportEndpoints.Marker);
 
         // Direct WebPages construction with pre-existing head meta/stylesheet still must not duplicate tags
         var prePopulated = "<!doctype html><html lang=\"en\"><head>" +
@@ -130,14 +112,13 @@ public sealed class PageShellAssemblyTests
             "<meta name=\"robots\" content=\"noindex, follow\">" +
             "<meta name=\"fsus-locale\" content=\"en\">" +
             "<meta name=\"fsus-site-title\" content=\"Existing\">" +
-            "<meta name=\"fsus-public-origin\" content=\"https://existing.test\">" +
             "</head><body><!--fsus-public-content--></body></html>";
         var direct = new WebPages(prePopulated, site, appearance);
         var directPublic = Encoding.UTF8.GetString(direct.PublicPage("hello", noIndex: true, locale: "en"));
         AssertOnce(directPublic, "/site-appearance/current.css", "name=\"robots\"", "name=\"fsus-locale\"", "name=\"fsus-site-title\"");
 
-        var directAdmin = Encoding.UTF8.GetString(direct.AdminPage("https://other.test"));
-        AssertOnce(directAdmin, "name=\"fsus-public-origin\"", "name=\"robots\"");
+        var directAdmin = Encoding.UTF8.GetString(direct.AdminPage());
+        AssertOnce(directAdmin, "name=\"robots\"");
 
         // Content containing </head> or slot marker must not inject head metadata inside body
         var trickyContent = "<pre></head><!--fsus-public-content--></pre>";
@@ -155,7 +136,6 @@ public sealed class PageShellAssemblyTests
     [InlineData("<html><head></head><head></HEAD><body><!--fsus-public-content--></body></html>", "duplicate closing head tags")]
     [InlineData("<html><body><!--fsus-public-content--></body></head></html>", "invalid head/content slot order")]
     [InlineData("<html><head><meta name=\"fsus-pdf-export\" content=\"1\"></head><body><!--fsus-public-content--></body></html>", "must not pre-define server marker")]
-    [InlineData("<html><head><meta name='fsus-public-origin' content='https://evil.test'></head><body><!--fsus-public-content--></body></html>", "must not pre-define server marker")]
     [InlineData("<html><head><meta name = fsus-locale content=en></head><body><!--fsus-public-content--></body></html>", "must not pre-define server marker")]
     [InlineData("<html><head><link rel=\"stylesheet\" href=\"/site-appearance/current.css\"></head><body><!--fsus-public-content--></body></html>", "must not pre-define site appearance")]
     public void PrepareTemplateFailsClosedOnMalformedOrTamperedShellInputs(string rawHtml, string expectedReason)
@@ -171,6 +151,69 @@ public sealed class PageShellAssemblyTests
         var error = Assert.Throws<InvalidOperationException>(() =>
             WebPages.PrepareTemplate(BaselineTemplate, new PageShellCapabilities(PublicSearchMode: "hybrid")));
         Assert.Contains(SiteCapabilities.PublicSearchModeSetting, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DefaultIconPackRendersAcrossAllSurfacesAndCustomIconsCleanlyOverrideDefaults()
+    {
+        var defaultSite = PublicSiteConfiguration.Read(new ConfigurationBuilder().Build());
+        var defaultPages = WebPages.Create(BaselineTemplate, new PageShellCapabilities(), defaultSite);
+
+        string[] expectedDefaults =
+        [
+            "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/favicon/favicon.svg\">",
+            "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/assets/favicon/favicon-32x32.png\" media=\"(prefers-color-scheme: light)\">",
+            "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/assets/favicon/favicon-dark-32x32.png\" media=\"(prefers-color-scheme: dark)\">",
+            "<link rel=\"icon\" type=\"image/x-icon\" href=\"/assets/favicon/favicon.ico\" media=\"(prefers-color-scheme: light)\">",
+            "<link rel=\"icon\" type=\"image/x-icon\" href=\"/assets/favicon/favicon-dark.ico\" media=\"(prefers-color-scheme: dark)\">",
+            "<link rel=\"mask-icon\" href=\"/assets/favicon/safari-pinned-tab.svg\" color=\"#2A599C\">",
+            "<meta name=\"msapplication-config\" content=\"/assets/favicon/browserconfig.xml\">",
+            "<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/assets/favicon/apple-touch-icon.png\">",
+        ];
+
+        foreach (var html in new[]
+        {
+            Encoding.UTF8.GetString(defaultPages.PublicPage("<p>Home</p>", publicPath: "/", locale: "en")),
+            Encoding.UTF8.GetString(defaultPages.SiteLoginPage("en")),
+            Encoding.UTF8.GetString(defaultPages.Page()),
+            Encoding.UTF8.GetString(defaultPages.AdminPage()),
+        })
+        {
+            AssertMarkers(html, expectedDefaults, []);
+            AssertOnce(html, "href=\"/assets/favicon/favicon.svg\"", "rel=\"mask-icon\"", "name=\"msapplication-config\"");
+        }
+
+        using (var manifest = JsonDocument.Parse(PublicSiteConfiguration.BuildManifest(defaultSite.Seo)))
+        {
+            var icons = manifest.RootElement.GetProperty("icons").EnumerateArray().ToArray();
+            Assert.Equal(4, icons.Length);
+            Assert.Equal(
+                [("/assets/favicon/android-chrome-192x192.png", "192x192", "any"),
+                 ("/assets/favicon/android-chrome-512x512.png", "512x512", "any"),
+                 ("/assets/favicon/maskable-icon-192x192.png", "192x192", "maskable"),
+                 ("/assets/favicon/maskable-icon-512x512.png", "512x512", "maskable")],
+                icons.Select(i => (i.GetProperty("src").GetString(), i.GetProperty("sizes").GetString(), i.GetProperty("purpose").GetString())).ToArray());
+        }
+
+        var customSite = PublicSiteConfiguration.Read(new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [$"{PublicSiteConfiguration.SeoKey}:FaviconSvgUrl"] = "/assets/custom-icon.svg",
+                [$"{PublicSiteConfiguration.SeoKey}:AppleTouchIconUrl"] = "/assets/custom-apple.png",
+                [$"{PublicSiteConfiguration.SeoKey}:PwaIcon512Url"] = "/assets/custom-512.png",
+            })
+            .Build());
+        var customPages = WebPages.Create(BaselineTemplate, new PageShellCapabilities(), customSite);
+        AssertMarkers(Encoding.UTF8.GetString(customPages.PublicPage("<p>Home</p>", publicPath: "/", locale: "en")),
+            ["<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/custom-icon.svg\">",
+             "<link rel=\"apple-touch-icon\" href=\"/assets/custom-apple.png\">"],
+            ["/assets/favicon/favicon.svg", "/assets/favicon/safari-pinned-tab.svg", "/assets/favicon/apple-touch-icon.png", "msapplication-config"]);
+
+        using (var manifest = JsonDocument.Parse(PublicSiteConfiguration.BuildManifest(customSite.Seo)))
+        {
+            var icon = Assert.Single(manifest.RootElement.GetProperty("icons").EnumerateArray());
+            Assert.Equal("/assets/custom-512.png", icon.GetProperty("src").GetString());
+        }
     }
 
     [Fact]

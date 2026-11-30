@@ -2,7 +2,8 @@ namespace FsusBlog.V2.Server;
 
 internal static class ServerHttp
 {
-    internal const string SessionCookie = "fsus-v2-session";
+    internal const string HttpSessionCookie = "fsus-v2-session";
+    internal const string HttpsSessionCookie = "__Host-FsusSession";
     internal const string BinaryContentType = Aeds.ContentType;
     internal const string HtmlContentType = "text/html; charset=utf-8";
     internal const string TextContentType = "text/plain; charset=utf-8";
@@ -10,10 +11,14 @@ internal static class ServerHttp
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; " +
         "img-src 'self' data: blob: https:; worker-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
-    internal static string AuthorCookie(SiteCapabilities capabilities) =>
-        capabilities.AdminIdentity is { } adminIdentity
-            ? AdminIdentityEndpoints.SessionCookieName(adminIdentity)
-            : SessionCookie;
+    internal static string SessionCookieName(SiteCapabilities capabilities) =>
+        capabilities.SitePasskey?.Origin.Scheme == Uri.UriSchemeHttps ||
+        (capabilities.SitePasskey is null && capabilities.TrustLoopbackProxy)
+            ? HttpsSessionCookie
+            : HttpSessionCookie;
+
+    internal static string SessionCookieName(bool isHttps) =>
+        isHttps ? HttpsSessionCookie : HttpSessionCookie;
 
     internal static void NoStore(HttpContext ctx) => ctx.Response.Headers.CacheControl = "no-store";
 
@@ -98,11 +103,14 @@ internal static class ServerHttp
 
     internal static IResult EmptyFrame() => Frame(Wire.EncodeEmptySuccess());
 
-    internal static IResult SessionResponse(HttpContext ctx, Identity actor, string token)
+    internal static IResult SessionResponse(HttpContext ctx, Identity actor, string token) =>
+        SessionResponse(ctx, actor, token, actor.CanAuthor);
+
+    internal static IResult SessionResponse(HttpContext ctx, Identity actor, string token, bool canAuthor)
     {
         ctx.Response.Headers[WireHeaders.AccessExpiresAtUtc] = actor.ExpiresAt.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
         ctx.Response.Headers[WireHeaders.CurrentSession] = SiteSessions.Id(actor.Id, Store.TokenDigest(token)!);
-        return Frame(Wire.EncodeSession(new(actor.Name, actor.Generation, actor.CanAuthor)));
+        return Frame(Wire.EncodeSession(new(actor.Name, actor.Generation, canAuthor)));
     }
 
     internal static IResult DraftResponse(ArticleState state) =>

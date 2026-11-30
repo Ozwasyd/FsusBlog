@@ -403,7 +403,8 @@ await isolated.withBrowserEvidence(browser, evidence, 'article-library-result.js
     observations.push(suffix ? { exactCategoryAndTagQuery: true } : { taxonomyClearRestoresUnfilteredPage: true })
   }
   await pane.getByLabel('Search article titles').fill('重复标题')
-  await loc.exactLabel(pane, 'Status').selectOption('draft')
+  await loc.exactCombobox(pane, 'Status').click()
+  await loc.exactOption(page, 'Draft').click()
   await button(pane, 'Filter articles').click()
   const duplicates = list(pane).getByRole('button', { name: /重复标题/ })
   await expect(duplicates).toHaveCount(2)

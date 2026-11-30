@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { t, siteLocale } from '../siteLocale'
 import { ref, shallowRef, watch } from 'vue'
-import { ElButton } from '@ozwasyd/element-plus'
+import { FsusButton } from '@ozwasyd/fsusui'
 import { listRecentOpens, type RecentOpenCursor, type RecentOpens } from '../../../Contracts/author-recent-opens'
 import { ApiError } from '../../../Contracts/client'
-import { currentSession, identityEpoch } from '../authorSession'
+import { currentAuthorSession as currentSession, identityEpoch } from '../session'
 import { moveLibraryFocus } from './articleLibraryKeyboard'
 
 const props = defineProps<{ active: boolean; version: number; articleId?: number; disabled: boolean }>()
@@ -76,11 +76,13 @@ function keyEvent(event: KeyboardEvent, id: number) {
 </script>
 
 <template>
-  <section v-if="active" :aria-label="t('author.articleLibraryRecent.recent.article.opens')">
-    <p v-if="loading" role="status">{{ t('author.articleLibraryRecent.loading.recent.opens') }}</p>
-    <p v-else-if="failed" role="alert">{{ t('author.articleLibraryRecent.could.not.load.recent.opens') }}</p>
-    <ElButton v-if="failed" text native-type="button" @click="retry++">{{ t('author.articleLibraryRecent.retry.recent.opens') }}</ElButton>
-    <p v-if="page?.items.length === 0" role="status">{{ t('author.articleLibraryRecent.no.recent.opens') }}</p>
+  <section v-if="active" class="recent-panel" :aria-label="t('author.articleLibraryRecent.recent.article.opens')">
+    <p v-if="loading" class="recent-status" role="status">{{ t('author.articleLibraryRecent.loading.recent.opens') }}</p>
+    <p v-else-if="failed" class="recent-error" role="alert">{{ t('author.articleLibraryRecent.could.not.load.recent.opens') }}</p>
+    <div v-if="failed" class="recent-retry">
+      <FsusButton variant="ghost" size="sm" native-type="button" @click="retry++">{{ t('author.articleLibraryRecent.retry.recent.opens') }}</FsusButton>
+    </div>
+    <p v-if="page?.items.length === 0" class="recent-status" role="status">{{ t('author.articleLibraryRecent.no.recent.opens') }}</p>
     <ul v-if="page?.items.length" ref="results" class="recent-results" @keydown="moveLibraryFocus($event, results)">
       <li v-for="item in page.items" :key="item.articleId">
         <button type="button" :disabled="disabled" :aria-current="item.articleId === articleId ? 'true' : undefined"
@@ -91,18 +93,26 @@ function keyEvent(event: KeyboardEvent, id: number) {
       </li>
     </ul>
     <div v-if="cursors.length > 1 || page?.next" class="recent-pages">
-      <ElButton text native-type="button" :disabled="loading || !page || cursors.length === 1" @click="movePage(false)">{{ t('author.articleLibraryRecent.previous.recent.opens') }}</ElButton>
-      <ElButton text native-type="button" :disabled="loading || !page?.next" @click="movePage(true)">{{ t('author.articleLibraryRecent.next.recent.opens') }}</ElButton>
+      <FsusButton variant="ghost" size="sm" native-type="button" :disabled="loading || !page || cursors.length === 1" @click="movePage(false)">{{ t('author.articleLibraryRecent.previous.recent.opens') }}</FsusButton>
+      <FsusButton variant="ghost" size="sm" native-type="button" :disabled="loading || !page?.next" @click="movePage(true)">{{ t('author.articleLibraryRecent.next.recent.opens') }}</FsusButton>
     </div>
   </section>
 </template>
 
 <style scoped>
-.recent-results { display: grid; gap: .2rem; list-style: none; padding: 0; }
-.recent-results button { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; inline-size: 100%;
-  min-block-size: var(--fsus-control-height-action); border: 1px solid transparent; border-radius: var(--fsus-radius-control); background: transparent;
-  color: var(--fsus-ink); text-align: start; font: inherit; overflow-wrap: anywhere; cursor: pointer; }
-.recent-results button:hover:not(:disabled), .recent-results button[aria-current] { border-color: var(--fsus-color-action-primary); }
-.recent-results time { font-size: .8em; flex: none; color: var(--fsus-color-text-muted); }
-.recent-pages { display: flex; flex-wrap: wrap; justify-content: space-between; }
+.recent-panel { display: grid; gap: var(--fsus-space-2); opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .recent-panel { transition: opacity var(--fsus-motion-control-fast, 140ms) var(--fsus-motion-standard, ease); }
+  @starting-style { .recent-panel { opacity: 0; } }
+}
+.recent-status, .recent-error { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; color: var(--fsus-color-text-muted); }
+.recent-error { color: var(--fsus-color-status-danger); }
+.recent-results { display: grid; gap: 2px; list-style: none; margin: 0; padding: 0; }
+.recent-results button { display: grid; gap: 2px; inline-size: 100%; padding: var(--fsus-space-2); border: 1px solid transparent; border-radius: var(--fsus-radius-control); background: transparent; color: var(--fsus-color-text-primary); text-align: start; font: inherit; font-size: var(--fsus-typography-body-md-size); line-height: 1.4; overflow-wrap: anywhere; cursor: pointer; transition: background-color var(--fsus-motion-control-fast) var(--fsus-motion-standard), border-color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
+.recent-results button:hover:not(:disabled) { background: var(--fsus-color-fill-light); }
+.recent-results button[aria-current="true"] { border-color: var(--fsus-color-action-primary); background: var(--fsus-state-selected-bg); }
+.recent-results button:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: -2px; }
+.recent-results span { font-weight: 500; overflow-wrap: anywhere; }
+.recent-results time { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-muted); font-variant-numeric: tabular-nums; }
+.recent-pages { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-2); border-block-start: 1px solid var(--fsus-color-border-lighter); }
 </style>

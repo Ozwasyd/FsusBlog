@@ -18,7 +18,7 @@ export async function seedModeration({ reader, adminOrigin, siteOrigin, body }) 
     await signInFreshAdmin(await publisher.newPage(), adminOrigin, bootstrap)
     const draft = await admin.createDraft(publisher, 'Moderation fixture article', 'Published fixture for pending comment isolation.')
     await admin.publishDraft(publisher, draft)
-    assertStatus(await publisher.request.post(adminOrigin + WireRoutes.AdminSignOut, { headers: { Origin: adminOrigin } }), 200)
+    assertStatus(await publisher.request.post(adminOrigin + WireRoutes.SignOut, { headers: { Origin: adminOrigin } }), 200)
     return draft.id
   })
 

@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import type { InputHTMLAttributes } from 'vue'
+import type { HTMLAttributes } from 'vue'
 import { t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import {
-  ElAlert, ElButton, ElCheckbox, ElDangerZone, ElEmptyState, ElFormSection,
-  ElInput, ElKeyValueGrid, ElKeyValueItem, ElSettingsSection, ElSkeleton,
-} from '@ozwasyd/element-plus'
+  FsusInput, FsusAlert, FsusButton, FsusCheckbox, FsusDangerZone, FsusEmptyState, FsusFormSection,
+  FsusKeyValueGrid, FsusKeyValueItem, FsusSettingsSection, FsusSkeleton,
+} from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
 import {
   executeAdminArticleDraftRollback, readAdminArticleDraftRollbackAvailability, requestAdminArticleDraftRollbackProof,
@@ -137,7 +139,7 @@ async function rollback(toDraft: boolean) {
       error.value = 'admin.rollback.changed'
     } else if (!attempted && cause instanceof ApiError && cause.status === 401) {
       emit('session-lost', cause)
-    } else if (attempted && (!(cause instanceof ApiError) || cause.status >= 500)) {
+    } else if (attempted && (!(cause instanceof ApiError) || cause.status>= 500)) {
       retry.value = intent
       error.value = toDraft ? 'admin.rollback.draftUnknown'
         : 'admin.rollback.publicUnknown'
@@ -183,95 +185,100 @@ onMounted(async () => {
   } finally { if (!signal.aborted) checkingAvailability.value = false }
 })
 onScopeDispose(() => lifetime.abort())
+const nativeInputAttrs = {
+  article: { id: 'admin-rollback-article' },
+  source: { id: 'admin-rollback-source' },
+  reason: { id: 'admin-rollback-reason' },
+  draftReason: { id: 'admin-rollback-draft-reason' },
+} satisfies Record<string, InputHTMLAttributes>
+
 </script>
 
 <template>
-  <ElSkeleton v-if="checkingAvailability" :rows="3" />
-  <ElEmptyState v-else-if="!available" :title="t('admin.rollback.unavailable')" size="compact" />
-  <ElSettingsSection
+  <FsusSkeleton v-if="checkingAvailability" :rows="3" />
+  <FsusEmptyState v-else-if="!available" :title="t('admin.rollback.unavailable')" variant="compact" />
+  <FsusSettingsSection
     v-if="available"
     class="article-rollback"
-    ariaLabelledby="admin-article-rollback-heading"
-    v-bind="{ 'aria-busy': busy || archiveWorking }"
-    density="compact"
-  >
-    <template #title>
-      <span id="admin-article-rollback-heading">{{ t('admin.rollback.heading') }}</span>
-    </template>
 
-    <ElFormSection density="compact">
+    v-bind="({ ...({ 'aria-busy': busy || archiveWorking }), 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-article-rollback-heading' }) as HTMLAttributes"
+
+>
+    <header class="admin-section-header"><div><h2><span id="admin-article-rollback-heading">{{ t('admin.rollback.heading') }}</span></h2></div></header>
+
+    <FsusFormSection v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <form class="rollback-lookup-form" @submit.prevent="readPreview">
         <div class="rollback-lookup-fields">
           <div class="rollback-field">
             <label for="admin-rollback-article">{{ t('admin.moderation.m35') }}</label>
-            <ElInput id="admin-rollback-article" v-model="articleId" v-bind="{ inputmode: 'numeric' }" :disabled="editingLocked" @input="resetPreview" />
+            <FsusInput :model-value="articleId" @update:model-value="value => articleId = String(value)" v-bind="{ ...nativeInputAttrs.article, ...({ inputmode: 'numeric' }) }" :disabled="editingLocked" @input="resetPreview" />
           </div>
           <div class="rollback-field">
             <label for="admin-rollback-source">{{ t('admin.rollback.historicalRevision') }}</label>
-            <ElInput id="admin-rollback-source" v-model="sourceRevision" v-bind="{ inputmode: 'numeric' }" :disabled="editingLocked" @input="resetPreview" />
+            <FsusInput :model-value="sourceRevision" @update:model-value="value => sourceRevision = String(value)" v-bind="{ ...nativeInputAttrs.source, ...({ inputmode: 'numeric' }) }" :disabled="editingLocked" @input="resetPreview" />
           </div>
         </div>
         <div>
-          <ElButton native-type="submit" :disabled="!sourceCoordinates || editingLocked">{{ t('admin.rollback.preview') }}</ElButton>
+          <FsusButton native-type="submit" :disabled="!sourceCoordinates || editingLocked">{{ t('admin.rollback.preview') }}</FsusButton>
         </div>
       </form>
-    </ElFormSection>
+    </FsusFormSection>
 
-    <ElAlert v-if="error" :title="t(error)" type="error" :closable="false" />
-    <ElAlert v-if="receiptTitle" :title="receiptTitle" type="success" :closable="false" />
+    <FsusAlert v-if="error" :title="t(error)" tone="danger" :closable="false" />
+    <FsusAlert v-if="receiptTitle" :title="receiptTitle" tone="success" :closable="false" />
 
     <div v-if="retry">
-      <ElButton native-type="button" :loading="busy" @click="checkReceipt">
+      <FsusButton native-type="button" :loading="busy" @click="checkReceipt">
         {{ draftRetry ? t('admin.rollback.checkDraft') : t('admin.rollback.checkPublic') }}
-      </ElButton>
+      </FsusButton>
     </div>
 
     <div v-else-if="preview" class="rollback-preview">
       <h3>{{ preview.sourceTitle }}</h3>
-      <ElKeyValueGrid density="compact">
-        <ElKeyValueItem :label="t('admin.rollback.currentRevision')" :value="String(preview.currentRevision)" />
-        <ElKeyValueItem :label="t('admin.rollback.currentPublication')" :value="String(preview.currentPublicationId)" />
-        <ElKeyValueItem :label="t('admin.rollback.sourceRevision')" :value="String(preview.sourceRevision)" />
-        <ElKeyValueItem :label="t('admin.rollback.sourcePublication')" :value="String(preview.sourcePublicationId)" />
-      </ElKeyValueGrid>
+      <FsusKeyValueGrid v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+        <FsusKeyValueItem :label="t('admin.rollback.currentRevision')" :value="String(preview.currentRevision)" />
+        <FsusKeyValueItem :label="t('admin.rollback.currentPublication')" :value="String(preview.currentPublicationId)" />
+        <FsusKeyValueItem :label="t('admin.rollback.sourceRevision')" :value="String(preview.sourceRevision)" />
+        <FsusKeyValueItem :label="t('admin.rollback.sourcePublication')" :value="String(preview.sourcePublicationId)" />
+      </FsusKeyValueGrid>
 
-      <ElAlert v-if="!preview.packageComplete" :title="blockers[preview.blockingReason]" type="warning" :closable="false" />
+      <FsusAlert v-if="!preview.packageComplete" :title="blockers[preview.blockingReason]" tone="warning" :closable="false" />
       <template v-else>
-        <ElFormSection density="compact">
+        <FsusFormSection v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
           <div class="rollback-field">
             <label for="admin-rollback-reason">{{ t('admin.rollback.reason') }}</label>
-            <ElInput id="admin-rollback-reason" v-model="reason" type="textarea" :disabled="editingLocked" @input="confirmed = false" />
+            <FsusInput v-bind="nativeInputAttrs.reason" type="textarea" :model-value="reason" @update:model-value="value => reason = String(value)" :disabled="editingLocked" @input="confirmed = false" />
           </div>
-          <ElCheckbox :model-value="confirmed" :disabled="editingLocked" @update:model-value="confirmed = $event === true">
+          <FsusCheckbox :model-value="confirmed" :disabled="editingLocked" @update:model-value="confirmed = $event === true">
             {{ t('admin.rollback.confirmPublic') }}
-          </ElCheckbox>
+          </FsusCheckbox>
           <div>
-            <ElButton native-type="button" type="primary" :disabled="!canPublish" :loading="busy" @click="rollback(false)">
+            <FsusButton native-type="button" variant="primary" :disabled="!canPublish" :loading="busy" @click="rollback(false)">
               {{ t('admin.rollback.publish') }}
-            </ElButton>
+            </FsusButton>
           </div>
-        </ElFormSection>
+        </FsusFormSection>
 
-        <ElDangerZone v-if="draftAvailable" class="draft-rollback" density="compact">
+        <FsusDangerZone :title="t('admin.rollback.restoreDraft')" v-if="draftAvailable" class="draft-rollback" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
           <div class="rollback-field">
             <label for="admin-rollback-draft-reason">{{ t('admin.rollback.draftReason') }}</label>
-            <ElInput id="admin-rollback-draft-reason" v-model="draftReason" type="textarea" :disabled="editingLocked" @input="draftConfirmed = false" />
+            <FsusInput v-bind="nativeInputAttrs.draftReason" type="textarea" :model-value="draftReason" @update:model-value="value => draftReason = String(value)" :disabled="editingLocked" @input="draftConfirmed = false" />
           </div>
-          <ElCheckbox :model-value="draftConfirmed" :disabled="editingLocked" @update:model-value="draftConfirmed = $event === true">
+          <FsusCheckbox :model-value="draftConfirmed" :disabled="editingLocked" @update:model-value="draftConfirmed = $event === true">
             {{ t('admin.rollback.confirmDraft') }}
-          </ElCheckbox>
+          </FsusCheckbox>
           <div>
-            <ElButton native-type="button" type="danger" plain :disabled="!canRestoreDraft" :loading="busy" @click="rollback(true)">
+            <FsusButton native-type="button" variant="default" tone="danger" :disabled="!canRestoreDraft" :loading="busy" @click="rollback(true)">
               {{ t('admin.rollback.restoreDraft') }}
-            </ElButton>
+            </FsusButton>
           </div>
-        </ElDangerZone>
+        </FsusDangerZone>
       </template>
     </div>
 
     <AdminArticleArchive :session-signal="signal" :preview="preview" :blocked="busy || !!retry"
       @working-change="archiveWorking = $event" @invalidate-review="resetPreview()" @session-lost="emit('session-lost', $event)" />
-  </ElSettingsSection>
+  </FsusSettingsSection>
 </template>
 
 <style scoped lang="scss">
@@ -281,4 +288,10 @@ onScopeDispose(() => lifetime.abort())
 .rollback-lookup-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .rollback-field label { @include fields.admin-label; }
 .rollback-preview h3 { @include layout.review-item-heading; }
+
+.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
+.admin-section-header > div:first-child { flex: 1 1 16rem; min-width: 0; }
+.admin-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
+.admin-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
+.admin-section-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }
 </style>

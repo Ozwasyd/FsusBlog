@@ -20,13 +20,13 @@ const { origin, ownerTicket, pins } = auth.readTlsIdentityFixture(peerTicket, pr
 const adminOrigin = new URL(process.env.FSUSBLOG_TEST_ADMIN_URL).origin
 const adminBootstrap = process.env.FSUSBLOG_TEST_ADMIN_TICKET
 const adminPeerBootstrap = process.env.FSUSBLOG_TEST_SITE_REFRESH_ADMIN_PEER
-assert(adminOrigin !== origin && adminBootstrap && adminPeerBootstrap)
+assert(adminOrigin === origin && adminBootstrap && adminPeerBootstrap)
 const adminFxAuthor = authorFixture(adminOrigin, [])
 const englishLocale = { name: 'fsus_locale', value: 'en', url: origin }
 const { isApi, waitApi, clickApi } = auth.siteApi(origin, (target, predicate) => target.waitForEvent('response', { predicate, timeout: 12_000 }))
 const evidence = resolve(process.env.FSUSBLOG_TEST_EVIDENCE ?? 'artifacts/site-refresh-browser')
 
-const cookieNames = { access: 'fsus-v2-session', refresh: '__Secure-FsusSiteRefresh' }
+const cookieNames = { access: origin.startsWith('https://') ? '__Host-FsusSession' : 'fsus-v2-session', refresh: '__Secure-FsusSiteRefresh' }
 const refreshPath = '/api/v2/identity/refresh'
 const browser = await auth.launchIdentityBrowser(pins)
 const state = {
@@ -84,10 +84,12 @@ await auth.withRedactedEvidence(browser, evidence, 'site-refresh-result.json', s
   const restored = await browser.newContext({ storageState: persisted })
   await restored.addCookies([englishLocale])
   auth.observeSiteContext(restored, origin, 'restored', responses, faults)
-  const writer = await restored.newPage()
+  const authorContext = await browser.newContext()
+  await authorContext.addCookies([englishLocale])
+  const writer = await authorContext.newPage()
   await writer.bringToFront()
   await signInFreshAdmin(writer, adminOrigin, adminBootstrap)
-  const authoringHandle = await auth.readSessionHandle(restored, adminOrigin, R.AuthoringSession)
+  const authoringHandle = await auth.readSessionHandle(authorContext, adminOrigin, R.AuthoringSession)
   const workspace = await openDirtyWorkspace(writer, authoringHandle)
   const first = await restored.newPage(), second = await restored.newPage()
   const stale = await auth.request.newContext({ storageState: { cookies: [oldAccess, oldRefresh], origins: [] } })
@@ -118,7 +120,7 @@ await auth.withRedactedEvidence(browser, evidence, 'site-refresh-result.json', s
     checks.twoTabsRestoredViaOneRotation = true
 
     state.phase = 'reader-rotation-preserves-editor'
-    assert.equal(await auth.readSessionHandle(restored, adminOrigin, R.AuthoringSession), authoringHandle)
+    assert.equal(await auth.readSessionHandle(authorContext, adminOrigin, R.AuthoringSession), authoringHandle)
     await verifyDirtyWorkspace(writer, workspace)
     checks.readerRotationRetainedDirtyWorkspaceAndInspector = true
     state.phase = 'persist-dirty-workspace'
@@ -132,7 +134,7 @@ await auth.withRedactedEvidence(browser, evidence, 'site-refresh-result.json', s
     checks.dirtyWorkspaceSavedUsingIndependentAdminCredential = true
 
     state.phase = 'stale-editor-create-rejected'
-    await rejectStaleDraftCreate(await restored.storageState(), authoringHandle)
+    await rejectStaleDraftCreate(await authorContext.storageState(), authoringHandle)
     checks.staleCreateRejectedAfterAccountSwitch = true
 
     state.phase = 'rotation-replay'
@@ -141,7 +143,10 @@ await auth.withRedactedEvidence(browser, evidence, 'site-refresh-result.json', s
     await checkSession(restored, 401)
     assertStatus(await rotateVia(restored.request), 401)
     checks.retiredTokenReplayRevokedFamily = true
-  } finally { await stale.dispose() }
+  } finally {
+    await stale.dispose()
+    await authorContext.close()
+  }
   const peerAfter = await checkSession(peer.context, 200)
   assert(peerAfter.name === peerState.name && peerAfter.generation === peerState.generation &&
     (await cookie(peer.context, 'access')).value === peerCookie.value, 'An independent session changed during another account’s rotation.')

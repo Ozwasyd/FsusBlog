@@ -1,10 +1,10 @@
 {
   "repository": "https://github.com/Ozwasyd/FsusUI",
-  "package": "@ozwasyd/element-plus",
-  "version": "1.6.0",
-  "packageIntegrity": "sha512-qFz4l3PmNMPr9ccn5oQPhOEnnhL5ld6bFg5XKN3mh7klqH2DEpgwg9kw7r6Fgu07ncPqJQbgfyprRTNv9OJj6w==",
-  "tag": "v1.6.0",
-  "commit": "c4c70eb07e3bd25cfa190e6cbaaed68a68ab6f11",
+  "package": "@ozwasyd/fsusui",
+  "version": "2.0.0",
+  "packageIntegrity": "sha512-8qMmm8QXiNlMcfaGFfHMiNfOyOvHM102x4pkBEYcuxSqgyXQe3VxfERksuuIqXb2iQV74vl4+f4Lu0qzqhGiOQ==",
+  "tag": "v2.0.0",
+  "commit": "5629dc6d074759085d5ec657c6ba156e88575465",
   "sourceRoot": "vue/packages/wasm/markdown",
   "files": {
     "include/markdown_contract.hpp": "a2c943c2fc5ccacd546f18a85946873bfff8548cef84fcb273c0fdb582707486",
@@ -12,8 +12,17 @@
     "src/markdown_latex.hpp": "ecc91e1658a9a2c05ab0ae89b2e04192eca18b2b0e62bc9dc26f4e0d819074ea",
     "src/markdown_latex.cpp": "5600ffb794948a9ab4827b932fd22d78e5d55066a18e434003999fe71034e405",
     "src/markdown_mermaid.hpp": "08c236d19048946dc2216f9673d5f5e0dcfe890cdcc80590df07ddd9aeb4ce02",
-    "src/markdown_mermaid.cpp": "493ba7a9bb738f7da9a3c8762759b1d978805a48fa1e3e0a2e7b62ec8dfaccf1",
+    "src/markdown_mermaid.cpp": "2c4093235a6c2566728c0cf31e9bc846292840ce6ed6755bb6adb0f25f4b80eb",
     "src/markdown_syntax_export.cpp": "aa578407ab474ef47e810da5c3322224f58ffc8bb097a9c722ae0d700cce5d23",
     "LICENSE": "0790118bb4d66681db1d63181f72ef68e632d632f6db0373ef87cf328561af27"
+  },
+  "runtimeAssets": {
+    "dist/wasm/ep_wasm.mjs": "2b60410624260a0f8a8c9577b5f82a9f0d9b6f585d4e4650617aad162c441d7a",
+    "dist/wasm/ep_wasm.wasm": "9f57e7c9d212a9be6c88eb879cd43f5238e357a62730c78c6d03101c5d1c155c",
+    "dist/wasm/markdown_basic.js": "522f3a949632a75c85ab689d11cba0cd451ae409bcddf78b05c0ca9b0d4da673",
+    "dist/wasm/markdown_basic.wasm": "caab73f9206592533faa5250dc0a4e28d41d4be2780e33b9df6179e7d5a214a0",
+    "dist/wasm/markdown_simd.js": "9e810dcd66bc6e40f1a296ba35c8b531c800d3f1d91bfd99e7d0a2e6d6d27d15",
+    "dist/wasm/markdown_simd.wasm": "e9e81cf99383b26beeb945166694fd4dada92d04900f67f0e95a92db5d292f69",
+    "dist/wasm/markdown-heavy-feature-frame.mjs": "b80cf44e9ec811700c6def8f23c9fa3a4e322357feaf6fd4c09828d233a7e703"
   }
 }

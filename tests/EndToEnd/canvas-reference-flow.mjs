@@ -21,7 +21,7 @@ export async function exerciseCanvasReferences({ page, origin, createDraft, scre
   const preview = () => page.getByRole('region', { name: 'Canvas reference preview' })
   const resolved = () => preview().getByRole('status').filter({ hasText: 'Reference resolved.' })
   const openAction = () => exactButton(preview(), 'Open in editor')
-  const nativeEditor = () => page.locator('.el-markdown-editor')
+  const nativeEditor = () => page.locator('.workspace-source__markdown')
   const canvasHeading = exactHeading(page, title)
   const editorPath = `${origin}/admin/articles/edit/${article.id}`
   const draftReadPath = id => origin + WireRoutes.Draft.replace('{id:int}', String(id))
@@ -259,7 +259,7 @@ export async function exerciseCanvasReferences({ page, origin, createDraft, scre
     const race = await resolveSelected()
     await resolved().waitFor()
     await page.evaluate(() => {
-      const field = '.el-markdown-editor, #article-body'
+      const field = '.workspace-source__markdown, #article-body'
       window.canvasReferenceEditorMounted = false
       const observer = new MutationObserver(records => {
         if (records.some(record => Array.from(record.addedNodes).some(node =>

@@ -19,17 +19,17 @@
   }
 
   #{$list} {
-    border: 1px solid var(--el-border-color-lighter);
+    border: 1px solid var(--fsus-color-border-lighter);
     border-radius: var(--fsus-radius-panel, 12px);
-    background: var(--el-bg-color);
+    background: var(--fsus-color-surface-base);
     overflow: hidden;
   }
 }
 
 @mixin review-item-heading {
   margin: 0;
-  font-size: var(--el-font-size-base);
+  font-size: var(--fsus-typography-body-md-size);
   font-weight: 600;
-  color: var(--el-text-color-primary);
+  color: var(--fsus-color-text-primary);
   overflow-wrap: anywhere;
 }

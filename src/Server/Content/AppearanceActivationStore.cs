@@ -26,8 +26,8 @@ internal static class AppearanceActivationStore
         long? before, int limit, CancellationToken ct)
     {
         var items = await SqlCommands.QueryList(db, tx, ct, """
-            select a.revision,a.happened_at,p.handle,a.rollback,a.previous_theme_digest,a.previous_font_digest,a.theme_digest,a.font_digest
-            from public.appearance_activation_audit a join public.admin_principal p on p.id=a.principal_id
+            select a.revision,a.happened_at,p.name,a.rollback,a.previous_theme_digest,a.previous_font_digest,a.theme_digest,a.font_digest
+            from public.appearance_activation_audit a join public.blog_user p on p.id=a.principal_id
             where a.revision<=$1 order by a.revision desc limit $2
             """, rows => new AdminAppearanceChange(rows.GetInt64(0), new DateTimeOffset(rows.GetDateTime(1)).ToUnixTimeMilliseconds(),
                 rows.GetString(2), rows.GetBoolean(3), rows.GetString(4), rows.GetString(5), rows.GetString(6), rows.GetString(7)),
