@@ -333,6 +333,10 @@ std::string stringify(const Value& val) {
     return out;
 }
 
+void append_quoted_string(std::string& out, std::string_view raw) {
+    write_quoted_into(out, raw);
+}
+
 std::string quote_string(std::string_view raw) {
     std::string out;
     out.reserve(raw.size() + 2);

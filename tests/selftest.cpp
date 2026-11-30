@@ -1257,10 +1257,12 @@ void test_zip_and_image_and_js() {
         entries[0].path, entries[1].path, entries[2].path, entries[3].path};
     for (int level : {0, 1}) {
         std::size_t next = 0;
-        auto generated = zip::build_zip_archive_generated(paths, [&](std::size_t i, auto& scratch) {
+        auto generated = zip::build_zip_archive_generated(paths, [&](std::size_t i, auto& scratch) -> std::span<const std::uint8_t> {
             check(i == next++ && scratch.empty(), "Generated ZIP visits ordered, cleared entries");
             const auto& bytes = generated_entries[i].data;
+            if (i + 1 == paths.size()) return bytes;
             scratch.insert(scratch.end(), bytes.begin(), bytes.end());
+            return scratch;
         }, level);
         check(next == paths.size() && generated == zip::build_zip_archive(generated_entries, level),
               "Generated ZIP is byte-identical to materialized ZIP");

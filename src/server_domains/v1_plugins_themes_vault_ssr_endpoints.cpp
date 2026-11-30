@@ -644,28 +644,26 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 "WHERE NOT a.deleted ORDER BY a.id ASC");
         }();
         std::vector<std::string> paths;
-        json::Array manifest_arr;
         paths.reserve(rows.rows.size() + 1);
-        manifest_arr.reserve(rows.rows.size());
+        std::string mjson = "{\"exportedAtUtc\":";
+        json::append_quoted_string(mjson, format_iso8601_utc(unix_ms_now()));
+        mjson += ",\"articles\":[";
         for (const auto& r : rows.rows) {
+            if (!paths.empty()) mjson.push_back(',');
             const auto aid = r[0].as_i32();
             const auto& path = paths.emplace_back(std::format("articles/{}.md", aid));
-            manifest_arr.emplace_back(json::obj(
-                "id", static_cast<std::int64_t>(aid),
-                "path", path,
-                "title", r[1].as_str_view(),
-                "published", r[3].as_bool()));
+            std::format_to(std::back_inserter(mjson), "{{\"id\":{},\"path\":", aid);
+            json::append_quoted_string(mjson, path);
+            mjson += ",\"title\":";
+            json::append_quoted_string(mjson, r[1].as_str_view());
+            mjson += r[3].as_bool() ? ",\"published\":true}" : ",\"published\":false}";
         }
-        const auto mjson = json::stringify(json::obj(
-            "exportedAtUtc", format_iso8601_utc(unix_ms_now()),
-            "articles", std::move(manifest_arr)));
+        mjson += "]}";
         paths.emplace_back("manifest.json");
         // Keep one reusable plaintext entry instead of retaining every Markdown copy.
-        auto zbytes = zip::build_zip_archive_generated(paths, [&](std::size_t i, std::vector<std::uint8_t>& data) {
-            if (i == rows.rows.size()) {
-                data.assign(mjson.begin(), mjson.end());
-                return;
-            }
+        auto zbytes = zip::build_zip_archive_generated(paths, [&](std::size_t i, std::vector<std::uint8_t>& data)
+            -> std::span<const std::uint8_t> {
+            if (i == rows.rows.size()) return as_bytes(mjson);
             const auto& r = rows.rows[i];
             const auto body = r[2].as_str_view();
             const auto header = std::format("---\ntitle: \"{}\"\nsummary: \"{}\"\npublished: {}\n---\n\n",
@@ -673,6 +671,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             data.reserve(header.size() + body.size());
             data.insert(data.end(), header.begin(), header.end());
             data.insert(data.end(), body.begin(), body.end());
+            return data;
         });
         auto resp = http::Response::bytes_owned(std::move(zbytes), "application/zip", 200);
         resp.set_header("Content-Disposition", "attachment; filename=\"fsusblog-export.zip\"");

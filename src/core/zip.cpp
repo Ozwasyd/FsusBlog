@@ -1224,13 +1224,12 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, i
 
 std::vector<std::uint8_t> build_zip_archive_generated(
     std::span<const std::string> paths,
-    const std::function<void(std::size_t, std::vector<std::uint8_t>&)>& fill_entry,
+    const std::function<std::span<const std::uint8_t>(std::size_t, std::vector<std::uint8_t>&)>& read_entry,
     int level) {
     std::vector<std::uint8_t> scratch;
     return build_zip_archive_impl(paths.size(), level, [&](std::size_t i) {
         scratch.clear();
-        fill_entry(i, scratch);
-        return ZipWriteEntry{paths[i], scratch};
+        return ZipWriteEntry{paths[i], read_entry(i, scratch)};
     });
 }
 

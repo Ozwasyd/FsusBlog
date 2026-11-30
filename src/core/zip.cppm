@@ -30,10 +30,11 @@ struct ZipEntry {
 };
 
 [[nodiscard]] std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, int level = 1);
-// Calls fill_entry in path order using one cleared but reusable payload buffer.
+// Supply payload bytes in path order. A returned view must stay valid until
+// the next call (it may refer to the cleared and reusable scratch buffer).
 [[nodiscard]] std::vector<std::uint8_t> build_zip_archive_generated(
     std::span<const std::string> paths,
-    const std::function<void(std::size_t, std::vector<std::uint8_t>&)>& fill_entry,
+    const std::function<std::span<const std::uint8_t>(std::size_t, std::vector<std::uint8_t>&)>& read_entry,
     int level = 1);
 [[nodiscard]] std::optional<std::vector<ZipEntry>> read_zip_archive(
     std::span<const std::uint8_t> archive_bytes,

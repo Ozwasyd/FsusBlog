@@ -148,6 +148,7 @@ struct ParseOptions {
 [[nodiscard]] std::optional<Value> parse(std::string_view json_text, ParseOptions opts = {});
 [[nodiscard]] std::optional<Value> parse(std::span<const std::uint8_t> utf8_bytes, ParseOptions opts = {});
 [[nodiscard]] std::string stringify(const Value& val);
+void append_quoted_string(std::string& out, std::string_view raw);
 [[nodiscard]] std::string quote_string(std::string_view raw);
 
 } // namespace fsus::json
