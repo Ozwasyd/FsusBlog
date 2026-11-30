@@ -1302,13 +1302,23 @@ struct HttpServer::Impl {
     std::vector<std::jthread> workers;
 
     struct WorkPool {
-        explicit WorkPool(std::size_t capacity) : capacity(capacity) {}
+        explicit WorkPool(std::size_t capacity, bool prune_cancelled = false)
+            : capacity(capacity), prune_cancelled(prune_cancelled) {}
 
-        bool enqueue(std::function<void()> task) {
+        struct Task {
+            std::function<void()> run;
+            std::stop_token cancel;
+        };
+
+        bool enqueue(std::function<void()> task, std::stop_token cancel = {}) {
             {
                 std::lock_guard lock(mu);
-                if (closed || tasks.size() >= capacity) return false;
-                tasks.push_back(std::move(task));
+                if (closed || cancel.stop_requested()) return false;
+                if (tasks.size() >= capacity && prune_cancelled) {
+                    std::erase_if(tasks, [](const Task& queued) { return queued.cancel.stop_requested(); });
+                }
+                if (tasks.size() >= capacity) return false;
+                tasks.push_back(Task{std::move(task), std::move(cancel)});
             }
             cv.notify_one();
             return true;
@@ -1324,7 +1334,7 @@ struct HttpServer::Impl {
                 threads.emplace_back([this] {
                     sys::set_thread_worker_priority();
                     while (true) {
-                        std::function<void()> task;
+                        Task task;
                         {
                             std::unique_lock lock(mu);
                             cv.wait(lock, [this] { return closed || !tasks.empty(); });
@@ -1332,7 +1342,7 @@ struct HttpServer::Impl {
                             task = std::move(tasks.front());
                             tasks.pop_front();
                         }
-                        try { task(); } catch (...) {}
+                        if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
                     }
                 });
             }
@@ -1350,9 +1360,10 @@ struct HttpServer::Impl {
         void join() noexcept { threads.clear(); }
 
         const std::size_t capacity;
+        const bool prune_cancelled;
         std::mutex mu;
         std::condition_variable cv;
-        std::deque<std::function<void()>> tasks;
+        std::deque<Task> tasks;
         std::vector<std::jthread> threads;
         bool closed = true;
     };
@@ -1366,7 +1377,7 @@ struct HttpServer::Impl {
     // CPU-heavy cold renders never park threads that are needed by DB/disk work.
     WorkPool general_work{4096};
     WorkPool cold_work;
-    WorkPool bulk_export_work{6};
+    WorkPool bulk_export_work{6, true};
 
     Impl(Router& r, RequestPipelineConfig pcfg)
         : router(r),
@@ -2435,9 +2446,14 @@ bool HttpServer::enqueue_admitted_bulk_export(
         [impl = impl_.get(), req = std::move(req), match = std::move(match), stop,
          complete = std::move(complete)]() mutable {
             if (stop.stop_requested()) return;
-            auto response = impl->dispatch_internal(req, &match, true, true);
+            Response response;
+            try {
+                response = impl->dispatch_internal(req, &match, true, true);
+            } catch (...) {
+                response.status = 500;
+            }
             complete(std::move(response));
-        });
+        }, stop);
 }
 
 Response HttpServer::resume_admitted_read(Request& req, const Router::MatchResult& match) {

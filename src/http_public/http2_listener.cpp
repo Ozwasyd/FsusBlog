@@ -19,6 +19,12 @@ struct LoopbackListener::Impl {
     };
     using Clock = std::chrono::steady_clock;
     static constexpr std::size_t InputCap = 2 * (DefaultMaxFramePayload + FrameHeaderSize);
+    struct ExportTicket {
+        std::stop_source stop;
+        std::size_t bytes = 0;
+        // Pending accounting is held exactly once, under jobs_mutex.
+        bool pending = true;
+    };
     struct Peer {
         // Leave receive storage uninitialized: only bytes written by recv
         // or copied in during the protocol handoff are exposed to the parser.
@@ -32,6 +38,7 @@ struct LoopbackListener::Impl {
         Clock::time_point progress = accepted;
         Connection connection;
         OutputQueue output;
+        std::unordered_map<std::uint32_t, std::shared_ptr<ExportTicket>> exports;
         bool prefaced = false;
         bool closing = false;
     };
@@ -76,7 +83,6 @@ struct LoopbackListener::Impl {
     };
     const std::shared_ptr<ExportCompletionGate> export_gate{
         std::shared_ptr<ExportCompletionGate>(new ExportCompletionGate{{}, this})};
-    std::stop_source export_stop;
 
     Impl(http::HttpServer& shared, std::optional<std::uint16_t> port) : server(shared) {
         if (port) {
@@ -104,6 +110,7 @@ struct LoopbackListener::Impl {
                 catch (const std::exception& e) {
                     std::cerr << "[fsusblog-h2c] experimental listener stopped: " << e.what() << '\n';
                 }
+                for (const auto& [id, peer] : clients) cancel_bulk_exports(*peer);
                 clients.clear();
                 std::lock_guard lock(incoming_mutex);
                 accepting_handoffs = false;
@@ -134,7 +141,6 @@ struct LoopbackListener::Impl {
         worker.request_stop();
         poller.wake();
         worker.join();
-        export_stop.request_stop();
         {
             std::lock_guard lock(export_gate->mutex);
             export_gate->owner = nullptr;
@@ -160,26 +166,56 @@ struct LoopbackListener::Impl {
         return true;
     }
 
-    bool enqueue_bulk_export(std::uint64_t peer, std::uint32_t stream, http::Request& request,
-                             http::Router::MatchResult& admitted_match) {
-        const auto bytes = request.body.capacity();
+    void cancel_bulk_export(const std::shared_ptr<ExportTicket>& ticket) noexcept {
         {
             std::lock_guard lock(jobs_mutex);
-            if (dispatch_stopping || dispatched >= DispatchCap || bytes > DispatchBodyCap - dispatch_bytes) {
+            if (ticket->pending) {
+                ticket->pending = false;
+                --dispatched;
+                dispatch_bytes -= ticket->bytes;
+            }
+        }
+        ticket->stop.request_stop();
+    }
+
+    void cancel_bulk_exports(Peer& peer) noexcept {
+        for (const auto& [stream, ticket] : peer.exports) cancel_bulk_export(ticket);
+        peer.exports.clear();
+    }
+
+    bool enqueue_bulk_export(std::uint64_t peer, Peer& client, std::uint32_t stream, http::Request& request,
+                             http::Router::MatchResult& admitted_match) {
+        auto ticket = std::make_shared<ExportTicket>();
+        ticket->bytes = request.body.capacity();
+        client.exports.emplace(stream, ticket);
+        {
+            std::lock_guard lock(jobs_mutex);
+            if (dispatch_stopping || dispatched >= DispatchCap || ticket->bytes > DispatchBodyCap - dispatch_bytes) {
+                client.exports.erase(stream);
                 return false;
             }
             ++dispatched;
-            dispatch_bytes += bytes;
+            dispatch_bytes += ticket->bytes;
         }
         try {
-            auto complete = [gate = export_gate, peer, stream, bytes](http::Response response) {
-                enforce_response_limits(response);
+            auto complete = [gate = export_gate, peer, stream, ticket](http::Response response) {
+                try {
+                    enforce_response_limits(response);
+                } catch (...) {
+                    response = http::Response{};
+                    response.status = 500;
+                }
                 std::lock_guard gate_lock(gate->mutex);
                 if (auto* self = gate->owner) {
                     {
                         std::lock_guard lock(self->jobs_mutex);
-                        self->dispatch_bytes -= bytes;
-                        if (self->dispatch_stopping) return;
+                        if (!ticket->pending) return;
+                        ticket->pending = false;
+                        self->dispatch_bytes -= ticket->bytes;
+                        if (self->dispatch_stopping) {
+                            --self->dispatched;
+                            return;
+                        }
                         try {
                             self->completed.push_back(Result{peer, stream, std::move(response)});
                         } catch (...) {
@@ -192,11 +228,10 @@ struct LoopbackListener::Impl {
                 }
             };
             if (server.enqueue_admitted_bulk_export(std::move(request), std::move(admitted_match),
-                                                    export_stop.get_token(), std::move(complete))) return true;
+                                                    ticket->stop.get_token(), std::move(complete))) return true;
         } catch (...) {}
-        std::lock_guard lock(jobs_mutex);
-        --dispatched;
-        dispatch_bytes -= bytes;
+        cancel_bulk_export(ticket);
+        client.exports.erase(stream);
         return false;
     }
 
@@ -257,6 +292,7 @@ struct LoopbackListener::Impl {
             const auto id = it->peer;
             if (auto peer_it = clients.find(id); peer_it != clients.end() && !peer_it->second->closing) {
                 auto& peer = *peer_it->second;
+                peer.exports.erase(it->stream);
                 if (!peer.output.can_accept()) { ++it; continue; }
                 const Connection::Sink sink = [&](auto header, auto payload, const Connection::Owner& owner) {
                     return peer.output.push(header, payload, owner);
@@ -281,6 +317,7 @@ struct LoopbackListener::Impl {
     void remove(std::uint64_t id) {
         auto it = clients.find(id);
         if (it == clients.end()) return;
+        cancel_bulk_exports(*it->second);
         poller.remove(it->second->socket.fd);
         clients.erase(it);
     }
@@ -356,7 +393,7 @@ struct LoopbackListener::Impl {
                 return response;
             }
             if (lane == http::WorkerLane::BulkExport) {
-                if (admitted && enqueue_bulk_export(peer_id, stream, request, *admitted)) return std::nullopt;
+                if (admitted && enqueue_bulk_export(peer_id, p, stream, request, *admitted)) return std::nullopt;
                 auto response = http::Response::text("Bulk export capacity busy.", 503);
                 response.set_header("Retry-After", "1");
                 response.set_no_store();
@@ -423,6 +460,15 @@ struct LoopbackListener::Impl {
                 }
                 p.consumed += frame.wire_size();
                 if (!p.connection.accept(frame, sink, dispatch)) { p.closing = true; break; }
+                // A valid RST_STREAM has released the protocol stream. Drop work
+                // still queued for it and suppress a late result if it was running.
+                constexpr std::uint8_t rst_stream_frame = 3;
+                if (frame.type == rst_stream_frame && frame.payload.size() == 4) {
+                    if (auto it = p.exports.find(frame.stream_id); it != p.exports.end()) {
+                        cancel_bulk_export(it->second);
+                        p.exports.erase(it);
+                    }
+                }
             }
             while (!p.closing && p.output.can_pump()) {
                 const auto n = p.connection.pump(sink);

@@ -450,6 +450,34 @@ def verify_shared_bulk_queue(
         headers, body = result.stdout[:-3].split(b"\r\n\r\n", 1)
         return int(result.stdout[-3:]), headers.lower(), body
 
+    def h2_frame(kind: int, flags: int, stream: int, payload: bytes = b"") -> bytes:
+        return len(payload).to_bytes(3, "big") + bytes((kind, flags)) + struct.pack("!I", stream) + payload
+
+    def hpack_string(value: str) -> bytes:
+        raw = value.encode("ascii")
+        n = len(raw)
+        if n < 127:
+            return bytes((n,)) + raw
+        prefix = bytearray((127,))
+        n -= 127
+        while n >= 128:
+            prefix.append((n & 127) | 128)
+            n >>= 7
+        prefix.append(n)
+        return prefix + raw
+
+    def read_exact(peer: socket.socket, size: int) -> bytes:
+        out = bytearray()
+        while len(out) < size:
+            chunk = peer.recv(size - len(out))
+            assert chunk, "HTTP/2 peer closed before PING acknowledgement"
+            out.extend(chunk)
+        return bytes(out)
+
+    fields = [(":method", "GET"), (":scheme", "http"), (":authority", f"127.0.0.1:{h2_port}"), (":path", path)]
+    fields += [(k.lower(), v) for k, v in auth_headers.items()]
+    block = b"".join(b"\x00" + hpack_string(k) + hpack_string(v) for k, v in fields)
+
     with subprocess.Popen(psql, env=pg_env, text=True, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as blocker:
         blocker.stdin.write("BEGIN; SET LOCAL lock_timeout='3s'; LOCK TABLE public.article IN ACCESS EXCLUSIVE MODE;\n")
@@ -469,11 +497,31 @@ def verify_shared_bulk_queue(
                     time.sleep(0.025)
                 else:
                     raise AssertionError("Three mixed-protocol exports did not reach the shared workers")
-                waiting = [callers.submit(request, bool(i % 2)) for i in range(6)]
-                time.sleep(0.35)
-                for protocol in (False, True):
-                    status, headers, _ = request(protocol, timeout=2)
-                    assert status == 503 and b"retry-after: 1" in headers, (protocol, status, headers)
+                with socket.create_connection(("127.0.0.1", h2_port), timeout=2) as queued_h2:
+                    queued_h2.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" +
+                                      h2_frame(4, 0, 0) + h2_frame(1, 5, 1, block))
+                    waiting = [callers.submit(request, bool(i % 2)) for i in range(5)]
+                    time.sleep(0.35)
+                    for protocol in (False, True):
+                        status, headers, _ = request(protocol, timeout=2)
+                        assert status == 503 and b"retry-after: 1" in headers, (protocol, status, headers)
+                    # An ACK to the following PING proves the preceding reset was processed.
+                    ping = b"reset-ok"
+                    queued_h2.sendall(h2_frame(3, 0, 1, struct.pack("!I", 8)) + h2_frame(6, 0, 0, ping))
+                    for _ in range(8):
+                        head = read_exact(queued_h2, 9)
+                        payload = read_exact(queued_h2, int.from_bytes(head[:3], "big"))
+                        assert int.from_bytes(head[5:], "big") == 0, "Reset stream unexpectedly received a result"
+                        if head[3:5] == b"\x06\x01" and payload == ping:
+                            break
+                    else:
+                        raise AssertionError("No PING ACK after cancelling the queued export")
+                    replacement = callers.submit(request, False)
+                    waiting.append(replacement)
+                    time.sleep(0.15)
+                    assert not replacement.done(), "HTTP/1.1 did not reclaim the reset HTTP/2 slot"
+                    status, headers, _ = request(True, timeout=2)
+                    assert status == 503 and b"retry-after: 1" in headers
                 value = subprocess.check_output(psql + ["-c", observer], env=pg_env, text=True, timeout=2)
                 assert int(value) == 3, "HTTP/2 did not share the HTTP/1.1 active-worker cap"
             finally:
@@ -487,7 +535,7 @@ def verify_shared_bulk_queue(
                     assert "manifest.json" in archive.namelist() and archive.testzip() is None
     for protocol in (False, True):
         assert request(protocol)[0] == 200
-    print("Shared export lane: three active + six waiting across HTTP/1.1 and HTTP/2; retry and recovery passed.")
+    print("Shared export lane: three active + six waiting; HTTP/2 reset freed a slot for HTTP/1.1.")
 
 
 def benchmark_mixed_arrivals(http_port: int, origin: str, article_id: int, auth: dict[str, str],
