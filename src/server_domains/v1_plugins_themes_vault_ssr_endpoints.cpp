@@ -645,21 +645,27 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         }();
         std::vector<zip::ZipEntry> entries;
         json::Array manifest_arr;
+        // Borrow text from the owned query result and copy the body straight into its ZIP entry.
+        entries.reserve(rows.rows.size() + 1);
+        manifest_arr.reserve(rows.rows.size());
         for (const auto& r : rows.rows) {
-            std::int32_t aid = r[0].as_i32();
-            std::string title = r[1].as_str();
-            std::string body = r[2].as_str();
-            bool pub = r[3].as_bool();
-            std::string sum = r[4].as_str();
-            std::string md = std::format("---\ntitle: \"{}\"\nsummary: \"{}\"\npublished: {}\n---\n\n{}",
-                title, sum, pub ? "true" : "false", body);
-            std::string path = std::format("articles/{}.md", aid);
-            entries.push_back(zip::ZipEntry{path, std::vector<std::uint8_t>(md.begin(), md.end()), false});
+            const auto aid = r[0].as_i32();
+            const auto title = r[1].as_str_view();
+            const auto body = r[2].as_str_view();
+            const bool pub = r[3].as_bool();
+            const auto summary = r[4].as_str_view();
+            auto header = std::format("---\ntitle: \"{}\"\nsummary: \"{}\"\npublished: {}\n---\n\n",
+                title, summary, pub ? "true" : "false");
+            auto path = std::format("articles/{}.md", aid);
             manifest_arr.emplace_back(json::obj(
                 "id", static_cast<std::int64_t>(aid),
                 "path", path,
                 "title", title,
                 "published", pub));
+            auto& data = entries.emplace_back(zip::ZipEntry{std::move(path), {}, false}).data;
+            data.reserve(header.size() + body.size());
+            data.insert(data.end(), header.begin(), header.end());
+            data.insert(data.end(), body.begin(), body.end());
         }
         std::string mjson = json::stringify(json::obj(
             "exportedAtUtc", format_iso8601_utc(unix_ms_now()),

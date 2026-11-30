@@ -2137,12 +2137,16 @@ int main(void) {
             articles = manifest["articles"]
             assert [a["id"] for a in articles] == sorted({a["id"] for a in articles})
             assert names == [a["path"] for a in articles] + ["manifest.json"]
-            exported = next(a for a in articles if a["id"] == art_id)
-            assert exported["path"] == f"articles/{art_id}.md"
-            st, _, _, individual = http_req(
-                http_port, "GET", f"/api/binary/author/articles/{art_id}/export", headers=auth_hdrs,
-            )
-            assert st == 200 and zf.read(exported["path"]) == individual
+            assert any(a["id"] == art_id for a in articles)
+            for exported in articles:
+                article_id = exported["id"]
+                assert exported["path"] == f"articles/{article_id}.md"
+                st, _, _, individual = http_req(
+                    http_port, "GET", f"/api/binary/author/articles/{article_id}/export", headers=auth_hdrs,
+                )
+                assert st == 200 and zf.read(exported["path"]) == individual
+                assert f'title: "{exported["title"]}"'.encode("utf-8") in individual
+                assert (b"published: true" if exported["published"] else b"published: false") in individual
 
         st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/articles/import", encode_aeds(240, json.dumps({
             "markdown": "---\ntitle: \"Imported Frontmatter\"\nsummary: \"From E2E\"\npublished: true\n---\n\n# Heading 1\nBody text here.",
