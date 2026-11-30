@@ -80,11 +80,18 @@ internal static partial class CurrentSchema
             "f article_id,previous_revision public.article_revision:article_id,revision",
             "f article_id,revision public.article_revision:article_id,revision",
             Bytes32("fingerprint"), "c previous_revision,revision previous_revision=(revision-1)"),
-        StepUpShape("admin_article_trash_step_up", "action=10"));
+        Table("admin_article_trash_purge principal_id:uuid command_id:uuid fingerprint:bytea article_id:int4 expected_revision:int8 disposition:int2 happened_at:timestamptz=clock_timestamp",
+            "p principal_id,command_id", "f principal_id public.blog_user:id",
+            Bytes32("fingerprint"), Pos("article_id"), Pos("expected_revision"),
+            "c disposition disposition=ANY(ARRAY[1,2])"),
+        StepUpShape("admin_article_trash_step_up", "action=ANY(ARRAY[10,15])"));
 
     private static readonly RelationGroup AdminArticleTrashRestoreRelations = Relations(AdminArticleTrashRestoreShape, "The administrator trash restore schema is incomplete.");
 
     internal static Task<bool> HasAdminArticleTrashRestoreAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct) =>
+        AdminArticleTrashRestoreRelations.IsPresentAsync(db, tx, ct);
+
+    internal static Task<bool> HasAdminArticleTrashPurgeAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct) =>
         AdminArticleTrashRestoreRelations.IsPresentAsync(db, tx, ct);
 
     private static readonly SchemaFacts AdminCommentBatchShape = Tables(

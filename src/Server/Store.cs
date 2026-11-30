@@ -95,7 +95,7 @@ internal sealed class Store(NpgsqlDataSource source, InstanceLease? lease = null
     internal static async Task<ArticleState> Find(NpgsqlConnection db, NpgsqlTransaction tx, Identity actor, int id, bool locking,
         CancellationToken ct, bool includeDeleted = false)
     {
-        const string owned = "from public.article a where a.id=$1 and ($2 or not a.deleted)";
+        const string owned = "from public.article a where a.id=$1 and a.purged_at is null and ($2 or not a.deleted)";
         if (locking && await Scalar(db, tx, ct, $"select a.id {owned} for update", id, includeDeleted) is null)
             throw new BusinessException(Rejection.NotFound, "Article not found.");
         // A fresh statement after locking observes the archive event committed by any prior holder.

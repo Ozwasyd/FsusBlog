@@ -15,7 +15,8 @@ internal enum AdminStepUpAction
     RestoreDeletedPublication = 11,
     ChangeReaderStatus = 12,
     UpdateSiteConfig = 13,
-    RenameAdminHandle = 14
+    RenameAdminHandle = 14,
+    PurgeArticleTrash = 15
 }
 
 // Manages administrator Step-Up challenges and single-use proof consumption inside the live session transaction.
@@ -74,13 +75,15 @@ internal sealed class AdminStepUpService(AdminSessionGate gate, PasskeyStore? pa
     {
         var verifier = RequirePasskeys();
         var articleTransition = action is AdminStepUpAction.PublishArticleRollback or AdminStepUpAction.DraftArticleRollback or
-            AdminStepUpAction.ArticleArchive or AdminStepUpAction.RestoreArticleTrash or AdminStepUpAction.RestoreDeletedPublication;
+            AdminStepUpAction.ArticleArchive or AdminStepUpAction.RestoreArticleTrash or AdminStepUpAction.RestoreDeletedPublication or
+            AdminStepUpAction.PurgeArticleTrash;
         var transition = action switch
         {
             AdminStepUpAction.DraftArticleRollback => "draft rollback",
             AdminStepUpAction.ArticleArchive => "archive transition",
             AdminStepUpAction.RestoreArticleTrash => "trash restore",
             AdminStepUpAction.RestoreDeletedPublication => "former publication restore",
+            AdminStepUpAction.PurgeArticleTrash => "trash permanent deletion",
             _ => "published rollback"
         };
         var challenge = await gate.WithLiveAdmin(session, async (db, tx, admin) =>
@@ -188,7 +191,7 @@ internal sealed class AdminStepUpService(AdminSessionGate gate, PasskeyStore? pa
         AdminStepUpAction.ReviewCommentAppeal => "public.comment_appeal_admin_step_up",
         AdminStepUpAction.ModerateCommentBatch => "public.admin_comment_batch_step_up",
         AdminStepUpAction.ActivateRootCommentPow => "public.admin_root_comment_pow_step_up",
-        AdminStepUpAction.RestoreArticleTrash => "public.admin_article_trash_step_up",
+        AdminStepUpAction.RestoreArticleTrash or AdminStepUpAction.PurgeArticleTrash => "public.admin_article_trash_step_up",
         AdminStepUpAction.ChangeReaderStatus => "public.admin_reader_governance_step_up",
         AdminStepUpAction.UpdateSiteConfig => "public.admin_site_config_step_up",
         AdminStepUpAction.RenameAdminHandle => "public.admin_handle_step_up",

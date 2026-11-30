@@ -174,9 +174,10 @@ internal static class ArchivedArticleAuthority
     internal const string Reason = "administrator-rollback-archived";
 
     internal const string Available = $"""
-        (select h.kind='retract' and h.reason='{Reason}'
-         from public.article_publication_history h
-         where h.article_id=a.id order by h.event_no desc limit 1) is not true
+        not exists(select from public.article a_purged where a_purged.id=a.id and a_purged.purged_at is not null)
+        and (select h.kind='retract' and h.reason='{Reason}'
+             from public.article_publication_history h
+             where h.article_id=a.id order by h.event_no desc limit 1) is not true
         """;
 
     internal static async Task<bool> IsLockedArchived(NpgsqlConnection db, NpgsqlTransaction tx, int article, CancellationToken ct) =>

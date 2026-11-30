@@ -239,6 +239,22 @@ public static partial class Wire
     private static void Validate(AdminArticleTrashRestoreReceipt value) =>
         Check(value.ArticleId > 0 && value.Revision >= 2, "Invalid administrator trash restore receipt.");
 
+    private static bool ValidTrashPurgeDisposition(ArticleTrashPurgeDisposition value) =>
+        value is ArticleTrashPurgeDisposition.HardDelete or ArticleTrashPurgeDisposition.SealLedgerRetained;
+
+    private static void Validate(AdminArticleTrashPurgePreview value) =>
+        Check(value.ArticleId > 0 && value.ExpectedRevision > 0 && ValidTrashPurgeDisposition(value.Disposition) &&
+            value.BlockingCanvasCount >= 0 && !string.IsNullOrWhiteSpace(value.Title),
+            "Invalid administrator trash purge preview.");
+
+    private static void Validate(AdminArticleTrashPurgeIntent value) =>
+        Check(value.ArticleId > 0 && value.ExpectedRevision > 0 && ValidTrashPurgeDisposition(value.Disposition) &&
+            value.IdempotencyKey != Guid.Empty, "Invalid administrator trash purge intent.");
+
+    private static void Validate(AdminArticleTrashPurgeReceipt value) =>
+        Check(value.ArticleId > 0 && value.ExpectedRevision > 0 && ValidTrashPurgeDisposition(value.Disposition),
+            "Invalid administrator trash purge receipt.");
+
     internal static void Validate(AdminClusterStatus value) =>
         Check(value.Mode == 1 && value.InstanceId != Guid.Empty && ValidClusterNodeId(value.NodeId) &&
             value.BuildVersion.Length is >= 1 and <= AdminClusterVersionBytes &&

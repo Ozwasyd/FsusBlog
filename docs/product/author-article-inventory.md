@@ -16,6 +16,12 @@
 
 启用管理员文章回滚时，回收站对有可核验旧发布的文章显示 **Restore former publication with Passkey**。管理员确认的是作者删除所撤回的确切公开修订和发布坐标。预览只显示旧公开标题。写入重新核对删除尾事件、预期修订、权利和公开附件。新发布拷贝原公开修订，保存过但从未发布的修改仍留在原私有历史。已有责任快照沿用来源，旧发布没有责任快照时记录本次管理员的授权理由及所确认的发布坐标。操作写入新发布、独立命令和 outbox，并允许同一授权管理员重试获取原回执。
 
-v1 用 `/api/binary/admin/article` 的 ArticleList 帧提供独立管理员目录。V2 回收站分别提供恢复私有稿件与恢复公开发布。旧列表帧和旧 `/api/binary/admin/article/restore/{id}` 的协议兼容、批量管理及永久删除仍待实现。 [v1 管理接口](https://github.com/Ozwasyd/FsusBlog/blob/2605b438eed8f16d12ddddf033d08a6fa18fcd12/src/backend/Modules/Endpoints/Binary/BinaryEndpoints.Articles.cs) · [v1 发布行为](https://github.com/Ozwasyd/FsusBlog/blob/2605b438eed8f16d12ddddf033d08a6fa18fcd12/src/backend/Services/ArticleService.LifecycleAndReadModels.cs#L113-L178)
+管理页回收站还提供 **Delete permanently**（AEDS 33082–33084，Passkey Step-Up 动作 15，共用 `admin_article_trash_step_up` 与无外键幂等审计表 `admin_article_trash_purge`）：
+
+- 预检端点 `GET /api/v2/admin/identity/articles/trash/purge/preview.aeds` 返回文章标题、预期修订、处置方式（`ArticleTrashPurgeDisposition`：`1 = HardDelete`，`2 = SealLedgerRetained`）及仍在引用该文章的画布数（`blockingCanvasCount`）。若任意 `canvas_node` 或 `canvas_link_plan` 仍引用该文章，预检标记阻塞并在 Step-Up `begin` 与 `execute` 均返回 `409 Conflict` 失败关闭。
+- **从未公开发布过的纯私有草稿**（`publication_count = 0` 且无历史发布、评论、管理员回滚或阅读统计记录）：在单事务中按外键逆序物理删除文章、修订、私有属性、搜索倒排、定时排期、媒体引用与命令记录（保留 `private_media` 资产本体于媒体库）。
+- **曾经公开发布过的文章**：写入不可逆封存戳 `article.purged_at` 并清理易失的作者索引、最近打开与排期，使其在所有列表、回收站、恢复、编辑、搜索、属性和画布入口彻底不可见且不可恢复；同时原样保留 `article_revision`、`article_publication_history`、`article_publication_canonical`、`article_publication_proof` 与 `article_publication_transparency`，确保离线 `FsusBlog.V2.Cli verify`、规范发布核验与透明日志校验完全通过。
+
+v1 用 `/api/binary/admin/article` 的 ArticleList 帧提供独立管理员目录。V2 回收站分别提供恢复私有稿件、恢复公开发布与永久删除/封存。旧列表帧、旧 `/api/binary/admin/article/restore/{id}` 的协议兼容及批量管理仍待实现。 [v1 管理接口](https://github.com/Ozwasyd/FsusBlog/blob/2605b438eed8f16d12ddddf033d08a6fa18fcd12/src/backend/Modules/Endpoints/Binary/BinaryEndpoints.Articles.cs) · [v1 发布行为](https://github.com/Ozwasyd/FsusBlog/blob/2605b438eed8f16d12ddddf033d08a6fa18fcd12/src/backend/Services/ArticleService.LifecycleAndReadModels.cs#L113-L178)
 
 旧恢复请求只有路径文章 ID，并复用绑定管理员会话的通用敏感证明。V2 公开恢复另需实际核对的删除修订、旧公开修订、发布坐标和命令 UUID。这些坐标参与 Passkey 和幂等校验。保持旧无请求体客户端需要补齐经过坐标核验的证明签发与回执关联。 [v1 客户端](https://github.com/Ozwasyd/FsusBlog/blob/2605b438eed8f16d12ddddf033d08a6fa18fcd12/src/frontend/src/api/article.ts#L257-L268) · [v1 证明校验](https://github.com/Ozwasyd/FsusBlog/blob/2605b438eed8f16d12ddddf033d08a6fa18fcd12/src/backend/Modules/Endpoints/Binary/BinaryEndpoints.cs#L108-L131)

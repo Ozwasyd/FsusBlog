@@ -105,6 +105,7 @@ internal static class AdminIdentityEndpoints
         AdminCommentRevisions.Map(app, new(gate), sessionCookie);
         AdminArticleTrashRestore.Map(actions, trashRestore);
         AdminArticleTrashPublication.Map(actions, new(gate, stepUp));
+        AdminArticleTrashPurge.Map(actions, new(gate, stepUp));
         if (capabilities.AdminTagMetadata || capabilities.AdminCategoryMetadata)
         {
             var tagMetadata = new AdminTagMetadataStore(gate);

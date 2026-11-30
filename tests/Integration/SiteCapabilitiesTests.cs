@@ -355,6 +355,7 @@ public sealed class SiteCapabilitiesTests
             new AdminModerationBatchStore(gate, stepUp), new AdminCommentAppealStore(gate, stepUp), new AdminCommentRiskStore(gate, stepUp),
             new AdminArticleRollbackStore(gate, stepUp), new AdminArticleArchiveStore(gate, stepUp),
             new AdminArticleTrashRestoreStore(gate, stepUp), new AdminArticleTrashPublicationStore(gate, stepUp),
+            new AdminArticleTrashPurgeStore(gate, stepUp),
         };
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>

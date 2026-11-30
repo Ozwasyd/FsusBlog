@@ -280,8 +280,10 @@ CREATE TABLE public.article (
     published_revision bigint,
     publication_count integer NOT NULL DEFAULT 0 CONSTRAINT article_publication_count_nonnegative CHECK (publication_count >= 0),
     deleted boolean NOT NULL,
+    purged_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT article_purged_requires_deleted CHECK (purged_at IS NULL OR (deleted AND published_revision IS NULL))
 );
 
 CREATE TABLE public.article_revision (
@@ -553,7 +555,7 @@ CREATE TABLE public.admin_article_trash_step_up (
     session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
         CHECK (octet_length(session_digest) = 32),
     generation bigint NOT NULL CHECK (generation > 0),
-    action integer NOT NULL CHECK (action = 10),
+    action integer NOT NULL CHECK (action IN (10, 15)),
     body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
@@ -561,6 +563,18 @@ CREATE TABLE public.admin_article_trash_step_up (
     UNIQUE (session_digest, kind),
     CHECK ((kind = 1 AND options IS NOT NULL) OR (kind = 2 AND options IS NULL))
 );
+
+CREATE TABLE public.admin_article_trash_purge (
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
+    command_id uuid NOT NULL,
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
+    article_id integer NOT NULL CHECK (article_id > 0),
+    expected_revision bigint NOT NULL CHECK (expected_revision > 0),
+    disposition smallint NOT NULL CHECK (disposition IN (1, 2)),
+    happened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (principal_id, command_id)
+);
+CREATE INDEX admin_article_trash_purge_article ON public.admin_article_trash_purge (article_id, happened_at DESC);
 
 CREATE TABLE public.article_publication_history (
     article_id integer NOT NULL,

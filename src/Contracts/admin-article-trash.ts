@@ -4,7 +4,11 @@ import { optionalAdminProofHeaders, proveAdminStepUp } from './admin-step-up.ts'
 import { post, request } from './internal/http.ts';
 import { decodeAdminArticleTrashRestoreReceipt, encodeAdminArticleTrashRestoreIntent, decodeAdminArticleTrashPublicationPreview,
   decodeAdminArticleTrashPublicationReceipt, encodeAdminArticleTrashPublicationIntent,
-  FrameType, WireHeaders, WireRoutes, type AdminArticleTrashRestoreIntent, type AdminArticleTrashPublicationIntent } from './wire.generated.ts';
+  decodeAdminArticleTrashPurgePreview, decodeAdminArticleTrashPurgeReceipt, encodeAdminArticleTrashPurgeIntent,
+  ArticleTrashPurgeDisposition, FrameType, WireHeaders, WireRoutes,
+  type AdminArticleTrashRestoreIntent, type AdminArticleTrashPublicationIntent, type AdminArticleTrashPurgeIntent } from './wire.generated.ts';
+
+export { ArticleTrashPurgeDisposition };
 
 export function readTrashRestoreAvailability(signal: AbortSignal) {
   return readAdminAvailability(WireRoutes.AdminArticleTrashRestoreAvailability, signal);
@@ -66,4 +70,41 @@ export function executeTrashRestore(intent: AdminArticleTrashRestoreIntent, proo
 
 function frame(intent: AdminArticleTrashRestoreIntent) {
   return encodeFrame(FrameType.AdminArticleTrashRestoreIntent, encodeAdminArticleTrashRestoreIntent(intent));
+}
+
+export function readTrashPurgeAvailability(signal: AbortSignal) {
+  return readAdminAvailability(WireRoutes.AdminArticleTrashPurgeAvailability, signal);
+}
+
+export function readTrashPurgePreview(articleId: number, revision: bigint, signal: AbortSignal) {
+  const parameters = new URLSearchParams({ articleId: String(articleId), revision: String(revision) });
+  return request(`${WireRoutes.AdminArticleTrashPurgePreview}?${parameters}`, FrameType.AdminArticleTrashPurgePreview,
+    payload => {
+      const preview = decodeAdminArticleTrashPurgePreview(payload);
+      if (preview.articleId !== articleId || preview.expectedRevision !== revision ||
+          preview.blockingCanvasCount < 0 || !preview.title.trim())
+        throw new ProtocolError('Invalid trash purge preview.');
+      return preview;
+    }, signal);
+}
+
+export function requestTrashPurgeProof(intent: AdminArticleTrashPurgeIntent, signal: AbortSignal) {
+  return proveAdminStepUp({
+    begin: WireRoutes.AdminArticleTrashPurgeBegin,
+    complete: WireRoutes.AdminArticleTrashPurgeComplete,
+  }, purgeFrame(intent), signal, { [WireHeaders.ClientMutationId]: intent.idempotencyKey });
+}
+
+export function executeTrashPurge(intent: AdminArticleTrashPurgeIntent, proof: string | undefined, signal: AbortSignal) {
+  return post(WireRoutes.AdminArticleTrashPurgeExecute, FrameType.AdminArticleTrashPurgeReceipt, payload => {
+    const receipt = decodeAdminArticleTrashPurgeReceipt(payload);
+    if (receipt.articleId !== intent.articleId || receipt.expectedRevision !== intent.expectedRevision ||
+        receipt.disposition !== intent.disposition)
+      throw new ProtocolError('Invalid administrator trash purge receipt.');
+    return receipt;
+  }, signal, purgeFrame(intent), { ...optionalAdminProofHeaders(proof), [WireHeaders.ClientMutationId]: intent.idempotencyKey });
+}
+
+function purgeFrame(intent: AdminArticleTrashPurgeIntent) {
+  return encodeFrame(FrameType.AdminArticleTrashPurgeIntent, encodeAdminArticleTrashPurgeIntent(intent));
 }

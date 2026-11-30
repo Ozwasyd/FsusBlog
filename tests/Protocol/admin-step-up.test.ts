@@ -14,8 +14,9 @@ import {
   requestAdminArticleDraftRollbackProof, requestAdminArticleRollbackProof,
 } from '../../src/Contracts/admin-article-rollback.ts';
 import {
-  executeTrashPublication, executeTrashRestore, readTrashPublicationAvailability, readTrashRestoreAvailability,
-  requestTrashPublicationProof, requestTrashRestoreProof,
+  ArticleTrashPurgeDisposition, executeTrashPublication, executeTrashPurge, executeTrashRestore,
+  readTrashPublicationAvailability, readTrashPurgeAvailability, readTrashPurgePreview, readTrashRestoreAvailability,
+  requestTrashPublicationProof, requestTrashPurgeProof, requestTrashRestoreProof,
 } from '../../src/Contracts/admin-article-trash.ts';
 import { readAdminCluster } from '../../src/Contracts/admin-cluster.ts';
 import {
@@ -36,7 +37,8 @@ import { PodWriter } from '../../src/Contracts/binary.ts';
 import { decideAdminAppeal, readAdminAppeals } from '../../src/Contracts/comment-appeals.ts';
 import {
   encodeAdminAppearanceCommand, encodeAdminArticleArchiveReceipt,
-  encodeAdminArticleTrashPublicationReceipt, encodeAdminArticleTrashRestoreReceipt,
+  encodeAdminArticleTrashPublicationReceipt, encodeAdminArticleTrashPurgePreview, encodeAdminArticleTrashPurgeReceipt,
+  encodeAdminArticleTrashRestoreReceipt,
   encodeAdminClusterStatus, encodeAdminModerationIntent, encodeAdminOperationsStatus,
   encodeAdminRiskReadiness, encodeAdminRootCommentPowCommand, encodeAdminRootCommentPowPolicy, encodeAdminSitePagePublish,
   encodeAdminSitePages, FrameType, WireHeaders, WireLimits, WireRoutes,
@@ -332,14 +334,35 @@ test('all migrated administrator Step-Up actions preserve exact routes, bytes, h
     intent: { articleId: 9, expectedRevision: 5n, idempotencyKey: trashKey }, receipt: { articleId: 9, revision: 6n },
     encodeReceipt: encodeAdminArticleTrashRestoreReceipt, prove: requestTrashRestoreProof, execute: executeTrashRestore, proof: altProof, mutation: trashKey,
   });
+  const purgeIntent = { articleId: 9, expectedRevision: 5n, disposition: ArticleTrashPurgeDisposition.HardDelete, idempotencyKey: trashKey };
+  const purgeReceipt = { articleId: 9, expectedRevision: 5n, disposition: ArticleTrashPurgeDisposition.HardDelete };
+  await checkReplay({
+    routes: [WireRoutes.AdminArticleTrashPurgeBegin, WireRoutes.AdminArticleTrashPurgeComplete, WireRoutes.AdminArticleTrashPurgeExecute],
+    frame: FrameType.AdminArticleTrashPurgeIntent, receiptFrame: FrameType.AdminArticleTrashPurgeReceipt,
+    intent: purgeIntent, receipt: purgeReceipt,
+    encodeReceipt: encodeAdminArticleTrashPurgeReceipt, prove: requestTrashPurgeProof, execute: executeTrashPurge, proof: altProof, mutation: trashKey,
+  });
+  handlers.set(WireRoutes.AdminArticleTrashPurgeExecute, () =>
+    encodedResponse(FrameType.AdminArticleTrashPurgeReceipt,
+      encodeAdminArticleTrashPurgeReceipt({ ...purgeReceipt, disposition: ArticleTrashPurgeDisposition.SealLedgerRetained })));
+  await rejects(() => executeTrashPurge(purgeIntent, undefined, signal), ProtocolError);
+  handlers.set(`${WireRoutes.AdminArticleTrashPurgePreview}?articleId=9&revision=5`, () =>
+    encodedResponse(FrameType.AdminArticleTrashPurgePreview, encodeAdminArticleTrashPurgePreview({
+      articleId: 9, expectedRevision: 5n, disposition: ArticleTrashPurgeDisposition.SealLedgerRetained, blockingCanvasCount: 2, title: 'Sealed draft',
+    })));
+  deepEqual(await readTrashPurgePreview(9, 5n, signal), {
+    articleId: 9, expectedRevision: 5n, disposition: ArticleTrashPurgeDisposition.SealLedgerRetained, blockingCanvasCount: 2, title: 'Sealed draft',
+  });
 
   // Availability helpers
   for (const [route, status] of [
     [WireRoutes.AdminArticleArchiveAvailability, 204], [WireRoutes.AdminArticleTrashRestoreAvailability, 404],
-    [WireRoutes.AdminArticleTrashPublicationAvailability, 403], ['/bad-availability', 200],
+    [WireRoutes.AdminArticleTrashPublicationAvailability, 403], [WireRoutes.AdminArticleTrashPurgeAvailability, 204],
+    ['/bad-availability', 200],
   ] as const) handlers.set(route, () => new Response(null, { status }));
   equal(await readAdminArticleArchiveAvailability(signal), true);
   equal(await readTrashRestoreAvailability(signal), false);
+  equal(await readTrashPurgeAvailability(signal), true);
   await rejects(() => readTrashPublicationAvailability(signal), { status: 403 });
   await rejects(() => readAdminAvailability('/bad-availability', signal), ProtocolError);
 
