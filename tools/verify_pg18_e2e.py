@@ -1448,18 +1448,27 @@ int main(void) {
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/full-text/search.aeds", encode_aeds(33006, aeds_text("引擎")), auth_hdrs)
         assert st == 200
 
-        # Async DocumentExportWorker (DOCX) -> poll until state=3 -> Download!
-        exp_tid = uuid.uuid4()
-        exp_create = encode_aeds(33044, exp_tid.bytes + struct.pack("<iqqB", art_id, cur_rev + 2, 1, 3)) # fmt=3 DOCX (V2 enum: 1=HTML,2=PDF,3=DOCX,4=EPUB)
-        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/document-exports/create.aeds", exp_create, auth_hdrs)
-        assert st == 200
-        dl_bytes = b""
-        for _ in range(25):
-            st, _, _, dl_bytes = http_req(http_port, "POST", "/api/v2/authoring/document-exports/download.aeds", encode_aeds(33045, exp_tid.bytes), auth_hdrs)
-            if st == 200:
-                break
-            time.sleep(0.25)
-        assert st == 200 and dl_bytes[:2] == b"PK", f"Async DOCX export download failed: status={st}"
+        # DOCX and EPUB must keep the original stored media bytes, not just a valid ZIP header.
+        expected_image = (data_dir / "private-media" / str(media_uuid)).read_bytes()
+        for fmt, image_prefix in ((3, "word/media/image1."), (4, "OEBPS/images/img1.")):
+            exp_tid = uuid.uuid4()
+            exp_create = encode_aeds(33044, exp_tid.bytes + struct.pack("<iqqB", art_id, cur_rev + 2, cur_rev + 2, fmt))
+            st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/document-exports/create.aeds", exp_create, auth_hdrs)
+            assert st == 200
+            for _ in range(25):
+                st, _, _, dl_bytes = http_req(
+                    http_port, "POST", "/api/v2/authoring/document-exports/download.aeds",
+                    encode_aeds(33045, exp_tid.bytes), auth_hdrs,
+                )
+                if st == 200:
+                    break
+                time.sleep(0.25)
+            assert st == 200, f"Async document export (format={fmt}) failed: status={st}"
+            with zipfile.ZipFile(io.BytesIO(dl_bytes)) as archive:
+                assert archive.testzip() is None
+                images = [entry for entry in archive.infolist() if entry.filename.startswith(image_prefix)]
+                assert len(images) == 1 and images[0].compress_type == zipfile.ZIP_STORED
+                assert archive.read(images[0]) == expected_image
 
         # Seed a durable claim left by a previous process and a queued task past its deadline.
         # No shared application state or external renderer is involved.

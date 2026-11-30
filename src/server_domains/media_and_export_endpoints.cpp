@@ -87,7 +87,7 @@ struct EmbeddedExportImage {
 [[nodiscard]] std::vector<std::uint8_t> build_rich_docx_export(
     std::string_view title,
     std::string_view body_md,
-    std::span<const EmbeddedExportImage> images) {
+    std::vector<EmbeddedExportImage> images) {
     const std::string ns_pkg = "http://schemas.openxmlformats.org/package/2006/content-types";
     const std::string ns_rel = "http://schemas.openxmlformats.org/package/2006/relationships";
     const std::string ns_doc = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
@@ -125,7 +125,7 @@ struct EmbeddedExportImage {
             : (images[i].format == image::MediaFormat::Webp ? "webp" : "png");
         std::string target = std::format("media/image{}.{}", i + 1, ext);
         doc_rels += std::format("<Relationship Id=\"rIdImg{}\" Type=\"{}\" Target=\"{}\"/>", i + 1, ns_img, target);
-        entries.push_back(zip::ZipEntry{"word/" + target, images[i].bytes, true});
+        entries.push_back(zip::ZipEntry{"word/" + target, std::move(images[i].bytes), true});
     }
     doc_rels += "</Relationships>";
 
@@ -187,7 +187,7 @@ struct EmbeddedExportImage {
 [[nodiscard]] std::vector<std::uint8_t> build_rich_epub_export(
     std::string_view title,
     std::string_view body_md,
-    std::span<const EmbeddedExportImage> images) {
+    std::vector<EmbeddedExportImage> images) {
     const std::string ns_cnt = "urn:oasis:names:tc:opendocument:xmlns:container";
     const std::string ns_opf = "http://www.idpf.org/2007/opf";
     const std::string ns_dc = "http://purl.org/dc/elements/1.1/";
@@ -215,7 +215,7 @@ struct EmbeddedExportImage {
         manifest_items += std::format("<item id=\"img{}\" href=\"{}\" media-type=\"{}\"/>",
                                       i + 1, href, image::content_type_for(images[i].format));
         img_html += std::format("<figure><img src=\"{}\" alt=\"{}\"/></figure>", href, http::html_escape(images[i].name));
-        entries.push_back(zip::ZipEntry{"OEBPS/" + href, images[i].bytes, true});
+        entries.push_back(zip::ZipEntry{"OEBPS/" + href, std::move(images[i].bytes), true});
     }
 
     std::string modified = format_iso8601_utc(unix_ms_now());
@@ -612,8 +612,8 @@ void run_document_export_worker_tick(ServerRuntimeContext& runtime, std::stop_to
                 try {
                     if (job->format == 1) output = build_rich_html_export(title, body, images);
                     else if (job->format == 2) output = render_pdf_sandboxed_or_fallback(runtime, title, body, images);
-                    else if (job->format == 3) output = build_rich_docx_export(title, body, images);
-                    else if (job->format == 4) output = build_rich_epub_export(title, body, images);
+                    else if (job->format == 3) output = build_rich_docx_export(title, body, std::move(images));
+                    else if (job->format == 4) output = build_rich_epub_export(title, body, std::move(images));
                 } catch (...) {
                     output.clear();
                 }
