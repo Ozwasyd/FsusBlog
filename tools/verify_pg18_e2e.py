@@ -2157,6 +2157,24 @@ int main(void) {
                 assert f'title: "{exported["title"]}"'.encode("utf-8") in individual
                 assert (b"published: true" if exported["published"] else b"published: false") in individual
 
+        if h2_port is not None:
+            output = tmpdir / "h2-export.zip"
+            for request_headers, expected_status in (({}, 401), (auth_hdrs, 200)):
+                curl_headers = [arg for item in request_headers.items() for arg in ("-H", f"{item[0]}: {item[1]}")]
+                result = subprocess.run(
+                    ["curl", "--http2-prior-knowledge", "--silent", "--show-error", "--noproxy", "*",
+                     "--max-time", "5", "--output", str(output), "--write-out", "%{http_version} %{http_code}",
+                     *curl_headers, f"http://127.0.0.1:{h2_port}{bulk_export}"],
+                    capture_output=True, text=True, check=True, timeout=7,
+                )
+                assert result.stdout == f"2 {expected_status}", result.stdout
+                if expected_status == 200:
+                    with zipfile.ZipFile(output) as zf:
+                        assert zf.namelist() == names and zf.testzip() is None
+                        with zipfile.ZipFile(io.BytesIO(zraw)) as h1:
+                            assert all(zf.read(name) == h1.read(name) for name in names if name != "manifest.json")
+                            assert json.loads(zf.read("manifest.json"))["articles"] == articles
+
         st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/articles/import", encode_aeds(240, json.dumps({
             "markdown": "---\ntitle: \"Imported Frontmatter\"\nsummary: \"From E2E\"\npublished: true\n---\n\n# Heading 1\nBody text here.",
         }).encode()), auth_hdrs)

@@ -1366,6 +1366,7 @@ struct HttpServer::Impl {
     // CPU-heavy cold renders never park threads that are needed by DB/disk work.
     WorkPool general_work{4096};
     WorkPool cold_work;
+    WorkPool bulk_export_work{6};
 
     Impl(Router& r, RequestPipelineConfig pcfg)
         : router(r),
@@ -1387,6 +1388,7 @@ struct HttpServer::Impl {
         }
         general_work.start(n);
         cold_work.start(4);
+        bulk_export_work.start(3);
     }
 
     void stop_work_pool() noexcept {
@@ -1397,8 +1399,10 @@ struct HttpServer::Impl {
         }
         general_work.close(true);
         cold_work.close(false); // Queued reads have no effects; the reactor is closing their sockets.
+        bulk_export_work.close(false);
         general_work.join();
         cold_work.join();
+        bulk_export_work.join();
     }
 
     bool check_ip_rate(std::string_view ip, std::size_t policy_slot, int limit_per_sec) {
@@ -2700,7 +2704,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 req.on_reactor_thread = false;
                 auto req_ptr = std::make_shared<Request>(std::move(req));
                 auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
-                auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work : impl_->general_work;
+                auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
+                    : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
                 bool queued = pool.enqueue([this, worker_ctxs, wi, cfd, cid, ka, already_admitted, req_ptr, matched_ptr, cancel]() {
                     if (cancel.stop_requested()) return;
                     auto send = [worker_ctxs, wi, cfd, cid, ka, req_ptr](Response resp) {
@@ -2790,7 +2795,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     cs.in_flight_async = false;
                     cs.keep_alive = false;
                     fill_trace_id_in_place(req_ptr->trace_id);
-                    cs.active_resp = impl_->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated.");
+                    cs.active_resp = impl_->make_pipeline_error(*req_ptr, 503,
+                        lane == WorkerLane::BulkExport ? "Bulk export capacity busy." : "Server execution queue saturated.");
+                    if (lane == WorkerLane::BulkExport) cs.active_resp.set_header("Retry-After", "1");
                     serialize_http_headers_into(*req_ptr, cs.active_resp, false, cs.resp_header_bytes);
                     cs.has_active_resp = true;
                     return try_flush_http(cs, now_ns);

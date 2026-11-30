@@ -633,6 +633,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     //    (NOTE: V1 AI writing assist is intentionally excluded per specification)
     // =========================================================================
     router.add(Method::Get, "/api/binary/author/content/export", [&runtime](const http::Request& req) {
+        if (req.on_reactor_thread) return http::Response::defer_to_work_pool(http::WorkerLane::BulkExport);
         struct ExportRow {
             std::int32_t id;
             bool published;
@@ -721,7 +722,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         resp.set_header("Content-Disposition", "attachment; filename=\"fsusblog-export.zip\"");
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query, true});
+    }, {RatePolicy::Query, true, false, true});
 
     router.add(Method::Get, "/api/binary/author/articles/{articleId:int}/export", [&runtime](const http::Request& req) {
         std::int32_t aid = req.route_i32("articleId").value_or(0);

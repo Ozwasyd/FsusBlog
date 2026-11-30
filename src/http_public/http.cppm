@@ -93,7 +93,7 @@ enum class H2RequestStatus : std::uint8_t { Ok, Malformed, Unsupported, BodyTooL
     std::span<http2::hpack::Header> fields, bool end_stream, Request& request,
     std::optional<std::size_t>& content_length);
 
-enum class WorkerLane : std::uint8_t { None, General, ColdArticle };
+enum class WorkerLane : std::uint8_t { None, General, ColdArticle, BulkExport };
 
 class Response {
 public:
