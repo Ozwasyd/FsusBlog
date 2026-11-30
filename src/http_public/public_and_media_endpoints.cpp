@@ -153,60 +153,64 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
     // 2. Zero-copy Pointer Filtering using pre-built taxonomy & popularity indices (NO PublishedArticleRecord copies!)
     std::vector<const contracts::PublishedArticleRecord*> filtered;
     const bool has_kw = keyword.has_value() && !keyword->empty();
+    const bool direct = !has_kw && !filter_cat && !filter_tag &&
+        (sort_mode != "popular" || snap->popular_article_order.size() == snap->articles.size());
 
-    auto matches_kw = [&](const contracts::PublishedArticleRecord& a) noexcept {
-        return !has_kw || a.title.contains(*keyword) || a.summary.contains(*keyword);
-    };
+    if (!direct) {
+        auto matches_kw = [&](const contracts::PublishedArticleRecord& a) noexcept {
+            return !has_kw || a.title.contains(*keyword) || a.summary.contains(*keyword);
+        };
 
-    if (filter_cat && !filter_tag && sort_mode != "popular") {
-        if (auto it = snap->articles_by_category.find(*filter_cat); it != snap->articles_by_category.end()) {
-            filtered.reserve(it->second.size());
-            for (std::uint32_t idx : it->second) {
+        if (filter_cat && !filter_tag && sort_mode != "popular") {
+            if (auto it = snap->articles_by_category.find(*filter_cat); it != snap->articles_by_category.end()) {
+                filtered.reserve(it->second.size());
+                for (std::uint32_t idx : it->second) {
+                    const auto& a = snap->articles[idx];
+                    if (matches_kw(a)) filtered.push_back(&a);
+                }
+            }
+        } else if (filter_tag && !filter_cat && sort_mode != "popular") {
+            if (auto it = snap->articles_by_tag.find(*filter_tag); it != snap->articles_by_tag.end()) {
+                filtered.reserve(it->second.size());
+                for (std::uint32_t idx : it->second) {
+                    const auto& a = snap->articles[idx];
+                    if (matches_kw(a)) filtered.push_back(&a);
+                }
+            }
+        } else if (sort_mode == "popular" && !snap->popular_article_order.empty()) {
+            filtered.reserve(snap->popular_article_order.size());
+            for (std::uint32_t idx : snap->popular_article_order) {
                 const auto& a = snap->articles[idx];
+                if (filter_cat && a.category_id != *filter_cat) continue;
+                if (filter_tag) {
+                    bool has_t = false;
+                    for (const auto& tg : a.tags) if (tg.id == *filter_tag) { has_t = true; break; }
+                    if (!has_t) continue;
+                }
                 if (matches_kw(a)) filtered.push_back(&a);
             }
-        }
-    } else if (filter_tag && !filter_cat && sort_mode != "popular") {
-        if (auto it = snap->articles_by_tag.find(*filter_tag); it != snap->articles_by_tag.end()) {
-            filtered.reserve(it->second.size());
-            for (std::uint32_t idx : it->second) {
-                const auto& a = snap->articles[idx];
+        } else {
+            filtered.reserve(snap->articles.size());
+            for (const auto& a : snap->articles) {
+                if (filter_cat && a.category_id != *filter_cat) continue;
+                if (filter_tag) {
+                    bool has_t = false;
+                    for (const auto& tg : a.tags) if (tg.id == *filter_tag) { has_t = true; break; }
+                    if (!has_t) continue;
+                }
                 if (matches_kw(a)) filtered.push_back(&a);
             }
-        }
-    } else if (sort_mode == "popular" && !snap->popular_article_order.empty()) {
-        filtered.reserve(snap->popular_article_order.size());
-        for (std::uint32_t idx : snap->popular_article_order) {
-            const auto& a = snap->articles[idx];
-            if (filter_cat && a.category_id != *filter_cat) continue;
-            if (filter_tag) {
-                bool has_t = false;
-                for (const auto& tg : a.tags) if (tg.id == *filter_tag) { has_t = true; break; }
-                if (!has_t) continue;
+            if (sort_mode == "popular") {
+                std::sort(filtered.begin(), filtered.end(), [](const auto* x, const auto* y) {
+                    if (x->views != y->views) return x->views > y->views;
+                    return x->id > y->id;
+                });
             }
-            if (matches_kw(a)) filtered.push_back(&a);
         }
-    } else {
-        filtered.reserve(snap->articles.size());
-        for (const auto& a : snap->articles) {
-            if (filter_cat && a.category_id != *filter_cat) continue;
-            if (filter_tag) {
-                bool has_t = false;
-                for (const auto& tg : a.tags) if (tg.id == *filter_tag) { has_t = true; break; }
-                if (!has_t) continue;
-            }
-            if (matches_kw(a)) filtered.push_back(&a);
-        }
-        if (sort_mode == "popular") {
-            std::sort(filtered.begin(), filtered.end(), [](const auto* x, const auto* y) {
-                if (x->views != y->views) return x->views > y->views;
-                return x->id > y->id;
-            });
-        }
-    }
 
-    if (sort_mode == "oldest") {
-        std::reverse(filtered.begin(), filtered.end());
+        if (sort_mode == "oldest") {
+            std::reverse(filtered.begin(), filtered.end());
+        }
     }
 
     std::string full_scope = std::format("{}|{}|{}|{}|{}",
@@ -220,12 +224,24 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
         }
     }
 
+    const std::size_t total = direct ? snap->articles.size() : filtered.size();
+    std::array<const contracts::PublishedArticleRecord*, 100> page_ptrs;
     std::span<const contracts::PublishedArticleRecord* const> slice{};
     std::string next_cursor;
-    if (start_idx < filtered.size()) {
-        std::size_t count = std::min<std::size_t>(static_cast<std::size_t>(size), filtered.size() - start_idx);
-        slice = std::span<const contracts::PublishedArticleRecord* const>(filtered.data() + start_idx, count);
-        if (start_idx + count < filtered.size()) {
+    if (start_idx < total) {
+        const std::size_t count = std::min<std::size_t>(static_cast<std::size_t>(size), total - start_idx);
+        if (direct) {
+            for (std::size_t i = 0; i < count; ++i) {
+                auto idx = start_idx + i;
+                if (sort_mode == "oldest") idx = total - 1 - idx;
+                else if (sort_mode == "popular") idx = snap->popular_article_order[idx];
+                page_ptrs[i] = &snap->articles[idx];
+            }
+            slice = std::span(page_ptrs).first(count);
+        } else {
+            slice = std::span<const contracts::PublishedArticleRecord* const>(filtered.data() + start_idx, count);
+        }
+        if (start_idx + count < total) {
             next_cursor = make_list_cursor(
                 runtime.cursor_key, snap->generation, full_scope,
                 static_cast<std::int32_t>(start_idx + count));
@@ -233,7 +249,7 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
     }
 
     auto frame = contracts::encode_article_list_frame_ptrs(
-        snap->generation, static_cast<std::int32_t>(filtered.size()), slice, next_cursor);
+        snap->generation, static_cast<std::int32_t>(total), slice, next_cursor);
     runtime.publications.require_same(snap);
     auto resp = http::Response::aeds_owned(std::move(frame));
     resp.allow_dynamic_gzip = true;
