@@ -1109,7 +1109,7 @@ std::optional<std::vector<std::uint8_t>> gzip_decompress(
 
 std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, int level) {
     struct CentralMeta {
-        std::string path;
+        std::string_view path;
         std::uint16_t method = 0;
         std::uint32_t crc = 0;
         std::uint32_t comp_size = 0;
@@ -1130,10 +1130,8 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, i
     for (const auto& e : entries) {
         std::vector<std::uint8_t> payload;
         std::uint16_t method = 0;
-        if (e.store_uncompressed || e.data.empty() || level <= 0) {
-            payload = e.data;
-            method = 0;
-        } else {
+        const bool store_direct = e.store_uncompressed || e.data.empty() || level <= 0;
+        if (!store_direct) {
             payload = deflate_raw(e.data, level);
             if (payload.size() >= e.data.size()) {
                 payload = e.data;
@@ -1142,11 +1140,13 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, i
                 method = 8;
             }
         }
+        // Precompressed entries bypass the temporary compression buffer.
+        const auto& bytes = store_direct ? e.data : payload;
         CentralMeta meta{};
         meta.path = e.path;
         meta.method = method;
         meta.crc = crc32(e.data);
-        meta.comp_size = static_cast<std::uint32_t>(payload.size());
+        meta.comp_size = static_cast<std::uint32_t>(bytes.size());
         meta.uncomp_size = static_cast<std::uint32_t>(e.data.size());
         meta.local_offset = static_cast<std::uint32_t>(out.size());
 
@@ -1163,7 +1163,7 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, i
         push_u16(static_cast<std::uint16_t>(meta.path.size()));
         push_u16(0);
         out.insert(out.end(), meta.path.begin(), meta.path.end());
-        out.insert(out.end(), payload.begin(), payload.end());
+        out.insert(out.end(), bytes.begin(), bytes.end());
 
         central.push_back(std::move(meta));
     }

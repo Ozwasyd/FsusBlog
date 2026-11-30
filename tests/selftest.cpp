@@ -1233,14 +1233,23 @@ void test_zip_and_image_and_js() {
     auto ungz6 = zip::gzip_decompress(gz6);
     check(ungz6.has_value() && crypto::fixed_time_equals(*ungz6, sb), "Level-6 Gzip roundtrip");
 
-    std::array<zip::ZipEntry, 2> entries = {{
-        {"mimetype", std::vector<std::uint8_t>{'o', 'k'}, true},
-        {"body.txt", std::vector<std::uint8_t>(sb.begin(), sb.end()), false},
+    const std::array<zip::ZipEntry, 4> entries = {{
+        {"mimetype", std::vector<std::uint8_t>(sb.begin(), sb.end()), true},
+        {"正文.txt", std::vector<std::uint8_t>(sb.begin(), sb.end()), false},
+        {"tiny.bin", {0, 69, 255}, false},
+        {"empty", {}, false},
     }};
-    auto archive = zip::build_zip_archive(entries, 1);
-    auto unpacked = zip::read_zip_archive(archive);
-    check(unpacked.has_value() && unpacked->size() == 2 &&
-          crypto::fixed_time_equals((*unpacked)[1].data, sb), "Fast level-1 ZIP archive roundtrip");
+    constexpr std::array<bool, 4> stored_at_level_1{true, false, true, true};
+    for (int level : {0, 1}) {
+        auto archive = zip::build_zip_archive(entries, level);
+        auto unpacked = zip::read_zip_archive(archive);
+        check(unpacked.has_value() && unpacked->size() == entries.size(), "ZIP archive roundtrip");
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            check((*unpacked)[i].path == entries[i].path && (*unpacked)[i].data == entries[i].data &&
+                  (*unpacked)[i].store_uncompressed == (level == 0 || stored_at_level_1[i]),
+                  "ZIP preserves file order, names, bytes and storage method");
+        }
+    }
 
     image::RgbaBitmap bmp;
     bmp.width = 4;
