@@ -6,7 +6,7 @@ import { useRoute, useRouter } from 'vue-router'
 import type { ThemeMode } from '@ozwasyd/fsusui/theme'
 import AccountWorkspace from '../AccountWorkspace.vue'
 import SiteAuthLayout from '../SiteAuthLayout.vue'
-import { adminWorkspacePages } from '../adminWorkspaceRoutes'
+import { adminWorkspaceNavLinks, adminWorkspacePages } from '../adminWorkspaceRoutes'
 import {
   FsusInput, FsusAlert, FsusButton, FsusDialog, FsusInlineActions, FsusKeyValueGrid, FsusKeyValueItem,
   FsusSettingsSection, FsusSkeleton, FsusTag, FsusPageHeader,
@@ -213,7 +213,7 @@ onUnmounted(() => {
 })
 
 const links = computed(() =>
-  adminWorkspacePages.map(({ path, label }) => ({ to: path, label: t(label) })),
+  adminWorkspaceNavLinks.map(({ path, label }) => ({ to: path, label: t(label) })),
 )
 
 function handleSessionLoss(error: unknown): boolean {

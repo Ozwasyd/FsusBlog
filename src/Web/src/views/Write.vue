@@ -192,6 +192,7 @@ function onMoreCommand(command: unknown) {
     case 'workspace': openWorkspaceDialog(); break
     case 'open-saved-workspace': openSavedWorkspace(); break
     case 'canvases': void router.push('/admin/canvas'); break
+    case 'assets': void router.push('/admin/assets'); break
     case 'withdraw': void submit('retract'); break
   }
 }
@@ -300,6 +301,7 @@ function onMoreCommand(command: unknown) {
               <FsusDropdownItem command="workspace" :disabled="!canSwitch">{{ t('author.write.workspaceTools') }}</FsusDropdownItem>
               <FsusDropdownItem v-if="!persistentWorkspace && id !== undefined" command="open-saved-workspace" :disabled="!canSwitch">{{ t('author.write.openSavedWorkspace') }}</FsusDropdownItem>
               <FsusDropdownItem command="canvases">{{ t('page.canvas') }}</FsusDropdownItem>
+              <FsusDropdownItem command="assets">{{ t('nav.assets') }}</FsusDropdownItem>
               <FsusDropdownItem v-if="editable && original?.published && !retry" command="withdraw" divided :disabled="cannotWrite || dirty">{{ t('author.write.withdraw') }}</FsusDropdownItem>
             </FsusDropdownMenu>
           </template>
