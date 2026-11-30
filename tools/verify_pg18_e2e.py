@@ -478,8 +478,12 @@ def verify_shared_bulk_queue(
     fields += [(k.lower(), v) for k, v in auth_headers.items()]
     block = b"".join(b"\x00" + hpack_string(k) + hpack_string(v) for k, v in fields)
 
-    with subprocess.Popen(psql, env=pg_env, text=True, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as blocker:
+    raw_headers = "".join(f"{k}: {v}\r\n" for k, v in auth_headers.items())
+    raw_request = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\n{raw_headers}\r\n").encode()
+    with (subprocess.Popen(psql, env=pg_env, text=True, stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as blocker,
+          socket.create_connection(("127.0.0.1", http_port), timeout=3) as reset_h1,
+          socket.create_connection(("127.0.0.1", http_port), timeout=3) as fin_h1):
         blocker.stdin.write("BEGIN; SET LOCAL lock_timeout='3s'; LOCK TABLE public.article IN ACCESS EXCLUSIVE MODE;\n")
         blocker.stdin.write("\\echo bulk-lock-ready\n")
         blocker.stdin.flush()
@@ -500,7 +504,10 @@ def verify_shared_bulk_queue(
                 with socket.create_connection(("127.0.0.1", h2_port), timeout=2) as queued_h2:
                     queued_h2.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" +
                                       h2_frame(4, 0, 0) + h2_frame(1, 5, 1, block))
-                    waiting = [callers.submit(request, bool(i % 2)) for i in range(5)]
+                    reset_h1.sendall(raw_request)
+                    fin_h1.sendall(raw_request)
+                    fin_h1.shutdown(socket.SHUT_WR)
+                    waiting = [callers.submit(request, bool(i % 2)) for i in range(3)]
                     time.sleep(0.35)
                     for protocol in (False, True):
                         status, headers, _ = request(protocol, timeout=2)
@@ -522,12 +529,26 @@ def verify_shared_bulk_queue(
                     assert not replacement.done(), "HTTP/1.1 did not reclaim the reset HTTP/2 slot"
                     status, headers, _ = request(True, timeout=2)
                     assert status == 503 and b"retry-after: 1" in headers
+                reset_h1.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                reset_h1.close()
+                time.sleep(0.15)
+                replacement = callers.submit(request, True)
+                waiting.append(replacement)
+                time.sleep(0.15)
+                assert not replacement.done(), "HTTP/2 did not reclaim the reset HTTP/1.1 slot"
+                status, headers, _ = request(False, timeout=2)
+                assert status == 503 and b"retry-after: 1" in headers
                 value = subprocess.check_output(psql + ["-c", observer], env=pg_env, text=True, timeout=2)
                 assert int(value) == 3, "HTTP/2 did not share the HTTP/1.1 active-worker cap"
             finally:
                 blocker.stdin.write("ROLLBACK;\n\\q\n")
                 blocker.stdin.flush()
                 assert blocker.wait(timeout=5) == 0
+            half_closed = http.client.HTTPResponse(fin_h1)
+            half_closed.begin()
+            assert half_closed.status == 200 and half_closed.getheader("Connection") == "close"
+            with zipfile.ZipFile(io.BytesIO(half_closed.read())) as archive:
+                assert "manifest.json" in archive.namelist() and archive.testzip() is None
             for pending in active + waiting:
                 status, _, data = pending.result(timeout=5)
                 assert status == 200
@@ -535,7 +556,7 @@ def verify_shared_bulk_queue(
                     assert "manifest.json" in archive.namelist() and archive.testzip() is None
     for protocol in (False, True):
         assert request(protocol)[0] == 200
-    print("Shared export lane: three active + six waiting; HTTP/2 reset freed a slot for HTTP/1.1.")
+    print("Shared export lane: both resets free capacity and an HTTP/1.1 half-close still delivers the ZIP.")
 
 
 def benchmark_mixed_arrivals(http_port: int, origin: str, article_id: int, auth: dict[str, str],

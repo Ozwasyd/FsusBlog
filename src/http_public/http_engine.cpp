@@ -1889,6 +1889,8 @@ struct ConnState {
     bool keep_alive = true;
     bool is_websocket = false;
     bool in_flight_async = false;
+    bool bulk_export_in_flight = false;
+    bool bulk_export_read_eof = false;
     std::optional<std::stop_source> deferred_stop;
     bool want_read = false;
     bool want_write = false;
@@ -2726,7 +2728,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 cs.in_flight_async = true;
                 cs.last_activity_ns = now_ns;
                 std::stop_token cancel;
-                if (matched.meta.cancellable_deferred) cancel = cs.deferred_stop.emplace().get_token();
+                cs.bulk_export_in_flight = lane == WorkerLane::BulkExport;
+                cs.bulk_export_read_eof = false;
+                if (matched.meta.cancellable_deferred || cs.bulk_export_in_flight) {
+                    cancel = cs.deferred_stop.emplace().get_token();
+                }
                 set_interest(cs, cancel.stop_possible(), false);
                 int cfd = cs.fd;
                 std::uint64_t cid = cs.conn_id;
@@ -2819,10 +2825,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     } catch (...) {
                         send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
                     }
-                });
+                }, cs.bulk_export_in_flight ? cancel : std::stop_token{});
                 if (!queued) {
                     cs.deferred_stop.reset();
                     cs.in_flight_async = false;
+                    cs.bulk_export_in_flight = false;
                     cs.keep_alive = false;
                     fill_trace_id_in_place(req_ptr->trace_id);
                     cs.active_resp = impl_->make_pipeline_error(*req_ptr, 503,
@@ -3010,7 +3017,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                         cs->in_flight_async = false;
                         cs->deferred_stop.reset();
-                        cs->keep_alive = item.keep_alive;
+                        cs->keep_alive = item.keep_alive && !cs->bulk_export_read_eof;
+                        if (item.keep_alive && cs->bulk_export_read_eof) {
+                            constexpr std::string_view keep = "\r\nConnection: keep-alive\r\n";
+                            if (const auto at = item.header_bytes.find(keep); at != std::string::npos) {
+                                item.header_bytes.replace(at, keep.size(), "\r\nConnection: close\r\n");
+                            }
+                        }
+                        cs->bulk_export_in_flight = false;
+                        cs->bulk_export_read_eof = false;
                         cs->last_activity_ns = now_ns;
                         cs->resp_header_bytes = std::move(item.header_bytes);
                         cs->active_resp = std::move(item.resp);
@@ -3096,7 +3111,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         bool blocked = false;
                         const auto n = sys::recv_nonblocking(cfd, std::span(rbuf).first(rbuf.size() - pending), blocked);
                         if (n <= 0 && !blocked) {
-                            close_conn(cfd);
+                            if (n == 0 && cs.bulk_export_in_flight) {
+                                // FIN only closes the client's write side. Keep the
+                                // export alive and finish its response before closing.
+                                cs.bulk_export_read_eof = true;
+                                set_interest(cs, false, false);
+                            } else {
+                                close_conn(cfd);
+                            }
                             continue;
                         }
                         if (n > 0) cs.in_buf.insert(cs.in_buf.end(), rbuf.data(), rbuf.data() + n);
