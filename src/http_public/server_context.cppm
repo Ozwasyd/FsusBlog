@@ -231,6 +231,73 @@ private:
     ShardedLruCache<std::int32_t, Entry, 1> cache_{MaxEntries};
 };
 
+// Bounded worker-only reuse for filtered list pages. The snapshot instance, not
+// just its generation, owns these entries: view counts can change on rebuild.
+class FilteredListFrameCache {
+public:
+    using Frame = std::shared_ptr<const std::vector<std::uint8_t>>;
+    static constexpr std::size_t kMaxFrameCapacity = 32 * 1024;
+
+    struct Key {
+        std::string_view scope;
+        std::size_t offset;
+        int size;
+        std::optional<std::int32_t> category;
+        std::optional<std::int32_t> tag;
+
+        [[nodiscard]] std::size_t hash() const noexcept {
+            auto h = std::hash<std::string_view>{}(scope);
+            h ^= offset + (h << 6) + (h >> 2);
+            h ^= static_cast<std::size_t>(size) + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    [[nodiscard]] Frame lookup(const Key& key, bool& admit) {
+        auto h = key.hash();
+        auto& slot = slots_[h % slots_.size()];
+        std::lock_guard lock(slot.mu);
+        if (matches(slot, key)) return slot.frame;
+        admit = slot.observed && *slot.observed == h;
+        slot.observed = h;
+        return {};
+    }
+
+    [[nodiscard]] Frame add(const Key& key, std::vector<std::uint8_t>&& bytes) {
+        auto& slot = slots_[key.hash() % slots_.size()];
+        std::lock_guard lock(slot.mu);
+        if (matches(slot, key)) return slot.frame;
+        auto scope = std::string(key.scope);
+        auto frame = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
+        slot.scope = std::move(scope);
+        slot.offset = key.offset;
+        slot.size = key.size;
+        slot.category = key.category;
+        slot.tag = key.tag;
+        slot.frame = frame;
+        return frame;
+    }
+
+private:
+    struct Slot {
+        std::mutex mu;
+        std::optional<std::size_t> observed;
+        std::string scope;
+        std::size_t offset = 0;
+        int size = 0;
+        std::optional<std::int32_t> category;
+        std::optional<std::int32_t> tag;
+        Frame frame;
+    };
+
+    static bool matches(const Slot& slot, const Key& key) noexcept {
+        return slot.frame && slot.offset == key.offset && slot.size == key.size &&
+               slot.category == key.category && slot.tag == key.tag && slot.scope == key.scope;
+    }
+
+    std::array<Slot, 64> slots_;
+};
+
 struct PublicSnapshot {
     static constexpr std::size_t kArticlePrewarmLimit = 1200;
     static constexpr std::size_t kRelatedCandidateWindow = 121;
@@ -318,6 +385,7 @@ struct PublicSnapshot {
     contracts::PublicSearchEngine search_engine;
 
     mutable RelatedReadingLru related_lru;
+    mutable FilteredListFrameCache filtered_list_frames;
 
     // Wait-free reactor lookup: returns prewarmed or already-cached cold artifact; NEVER renders or waits!
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_resolve_article_artifact_nonblocking(

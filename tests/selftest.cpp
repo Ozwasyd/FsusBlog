@@ -1855,6 +1855,30 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     std::cout << "  [PASS] Block-Max WAND (1500 docs), LSM Incremental + Compaction, FSPT v4 Delta & Disk-Spooled Wide Search\n";
 }
 
+void test_filtered_list_frame_cache() {
+    using Cache = server::FilteredListFrameCache;
+    Cache before;
+    Cache after;
+    const Cache::Key key{"archive|popular|fixture|0|0", 0, 20, {}, {}};
+    bool admit = false;
+    check(!before.lookup(key, admit) && !admit, "single list query does not populate the cache");
+    check(!before.lookup(key, admit) && admit, "repeat list query may populate the cache");
+    const auto frame = before.add(key, {1});
+    check(before.lookup(key, admit) == frame, "cached list frame shares ownership");
+    auto other = key;
+    other.offset = 20;
+    check(!before.lookup(other, admit), "different list offset misses");
+    other = key;
+    other.size = 10;
+    check(!before.lookup(other, admit), "different page size misses");
+    other = key;
+    other.scope = "archive|popular|other|0|0";
+    check(!before.lookup(other, admit), "different filter misses");
+    check(!after.lookup(key, admit) && !admit, "rebuilt snapshot starts with an empty list cache");
+    check(before.lookup(key, admit) == frame, "in-flight old snapshot retains its own frame");
+    std::cout << "  [PASS] Filtered list reuse, exact keys and snapshot isolation\n";
+}
+
 void test_tiered_caches_and_projections() {
     // 1. ColdArticleCache LRU + SingleFlight dedup
     server::ColdArticleCache cold(1024 * 1024);
@@ -3694,6 +3718,7 @@ int main() {
     test_zip_and_image_and_js();
     test_v1_crypto_redis_js_lua();
     test_wand_lsm_fspt_and_disk_spooled_wide_search();
+    test_filtered_list_frame_cache();
     test_tiered_caches_and_projections();
     test_http_pipeline_router_gzip_and_live_reactor();
     if (sys::getenv_opt("FSUSBLOG_COLD_FLIGHT_CONTENTION_PROBE") == "1") probe_cold_flight_worker_contention();

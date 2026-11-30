@@ -156,6 +156,33 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
     const bool direct = !has_kw && !filter_cat && !filter_tag &&
         (sort_mode != "popular" || snap->popular_article_order.size() == snap->articles.size());
 
+    std::string full_scope = std::format("{}|{}|{}|{}|{}",
+        scope_tag, sort_mode, keyword.value_or(""),
+        filter_cat.value_or(0), filter_tag.value_or(0));
+
+    std::size_t start_idx = static_cast<std::size_t>(page - 1) * static_cast<std::size_t>(size);
+    if (cursor_opt) {
+        if (auto off = verify_list_cursor(runtime.cursor_key, *cursor_opt, snap->generation, full_scope)) {
+            start_idx = static_cast<std::size_t>(*off);
+        }
+    }
+
+    auto finish = [&](http::Response resp) {
+        runtime.publications.require_same(snap);
+        resp.allow_dynamic_gzip = true;
+        resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+        return resp;
+    };
+    const bool reuse = !req.on_reactor_thread && snap->articles.size() > 64 &&
+        (has_kw || filter_cat || filter_tag);
+    const FilteredListFrameCache::Key cache_key{full_scope, start_idx, size, filter_cat, filter_tag};
+    bool admit = false;
+    if (reuse) {
+        if (auto frame = snap->filtered_list_frames.lookup(cache_key, admit)) {
+            return finish(http::Response::aeds_shared(frame, *frame));
+        }
+    }
+
     if (!direct) {
         auto matches_kw = [&](const contracts::PublishedArticleRecord& a) noexcept {
             return !has_kw || a.title.contains(*keyword) || a.summary.contains(*keyword);
@@ -213,17 +240,6 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
         }
     }
 
-    std::string full_scope = std::format("{}|{}|{}|{}|{}",
-        scope_tag, sort_mode, keyword.value_or(""),
-        filter_cat.value_or(0), filter_tag.value_or(0));
-
-    std::size_t start_idx = static_cast<std::size_t>(page - 1) * static_cast<std::size_t>(size);
-    if (cursor_opt) {
-        if (auto off = verify_list_cursor(runtime.cursor_key, *cursor_opt, snap->generation, full_scope)) {
-            start_idx = static_cast<std::size_t>(*off);
-        }
-    }
-
     const std::size_t total = direct ? snap->articles.size() : filtered.size();
     std::array<const contracts::PublishedArticleRecord*, 100> page_ptrs;
     std::span<const contracts::PublishedArticleRecord* const> slice{};
@@ -250,11 +266,11 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
 
     auto frame = contracts::encode_article_list_frame_ptrs(
         snap->generation, static_cast<std::int32_t>(total), slice, next_cursor);
-    runtime.publications.require_same(snap);
-    auto resp = http::Response::aeds_owned(std::move(frame));
-    resp.allow_dynamic_gzip = true;
-    resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
-    return resp;
+    if (admit && frame.capacity() <= FilteredListFrameCache::kMaxFrameCapacity) {
+        auto shared = snap->filtered_list_frames.add(cache_key, std::move(frame));
+        return finish(http::Response::aeds_shared(shared, *shared));
+    }
+    return finish(http::Response::aeds_owned(std::move(frame)));
 }
 
 struct PrivateMediaQuery {
