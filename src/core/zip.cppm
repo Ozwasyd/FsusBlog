@@ -30,6 +30,11 @@ struct ZipEntry {
 };
 
 [[nodiscard]] std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, int level = 1);
+// Calls fill_entry in path order using one cleared but reusable payload buffer.
+[[nodiscard]] std::vector<std::uint8_t> build_zip_archive_generated(
+    std::span<const std::string> paths,
+    const std::function<void(std::size_t, std::vector<std::uint8_t>&)>& fill_entry,
+    int level = 1);
 [[nodiscard]] std::optional<std::vector<ZipEntry>> read_zip_archive(
     std::span<const std::uint8_t> archive_bytes,
     std::size_t max_entries = 512,

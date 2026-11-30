@@ -1107,7 +1107,16 @@ std::optional<std::vector<std::uint8_t>> gzip_decompress(
     return inflated;
 }
 
-std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, int level) {
+namespace {
+
+struct ZipWriteEntry {
+    std::string_view path;
+    std::span<const std::uint8_t> data;
+    bool store_uncompressed = false;
+};
+
+template<class ReadEntry>
+std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, ReadEntry read_entry) {
     struct CentralMeta {
         std::string_view path;
         std::uint16_t method = 0;
@@ -1118,7 +1127,7 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, i
     };
     std::vector<std::uint8_t> out;
     std::vector<CentralMeta> central;
-    central.reserve(entries.size());
+    central.reserve(count);
 
     auto push_u16 = [&](std::uint16_t v) {
         std::uint8_t b[2]; write_u16_le(b, v); out.insert(out.end(), b, b + 2);
@@ -1127,21 +1136,22 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, i
         std::uint8_t b[4]; write_u32_le(b, v); out.insert(out.end(), b, b + 4);
     };
 
-    for (const auto& e : entries) {
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto e = read_entry(i);
         std::vector<std::uint8_t> payload;
         std::uint16_t method = 0;
         const bool store_direct = e.store_uncompressed || e.data.empty() || level <= 0;
         if (!store_direct) {
             payload = deflate_raw(e.data, level);
             if (payload.size() >= e.data.size()) {
-                payload = e.data;
+                payload.assign(e.data.begin(), e.data.end());
                 method = 0;
             } else {
                 method = 8;
             }
         }
         // Precompressed entries bypass the temporary compression buffer.
-        const auto& bytes = store_direct ? e.data : payload;
+        const auto bytes = store_direct ? e.data : std::span<const std::uint8_t>(payload);
         CentralMeta meta{};
         meta.path = e.path;
         meta.method = method;
@@ -1201,6 +1211,27 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, i
     push_u32(cd_offset);
     push_u16(0);
     return out;
+}
+
+} // namespace
+
+std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, int level) {
+    return build_zip_archive_impl(entries.size(), level, [&](std::size_t i) {
+        const auto& e = entries[i];
+        return ZipWriteEntry{e.path, e.data, e.store_uncompressed};
+    });
+}
+
+std::vector<std::uint8_t> build_zip_archive_generated(
+    std::span<const std::string> paths,
+    const std::function<void(std::size_t, std::vector<std::uint8_t>&)>& fill_entry,
+    int level) {
+    std::vector<std::uint8_t> scratch;
+    return build_zip_archive_impl(paths.size(), level, [&](std::size_t i) {
+        scratch.clear();
+        fill_entry(i, scratch);
+        return ZipWriteEntry{paths[i], scratch};
+    });
 }
 
 std::optional<std::vector<ZipEntry>> read_zip_archive(
