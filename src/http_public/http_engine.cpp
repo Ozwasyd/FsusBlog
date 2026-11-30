@@ -1301,6 +1301,41 @@ struct HttpServer::Impl {
     std::atomic<bool> internal_stop{false};
     std::vector<std::jthread> workers;
 
+    struct BulkSendBudget {
+        static constexpr std::size_t cap = 256 * 1024 * 1024;
+        std::atomic<std::size_t> outstanding{0};
+
+        bool try_charge(std::size_t bytes) noexcept {
+            auto used = outstanding.load(std::memory_order_relaxed);
+            do {
+                // A single oversize export still works, but only when alone.
+                if (used != 0 && (used >= cap || bytes > cap - used)) return false;
+            } while (!outstanding.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
+            return true;
+        }
+    };
+    struct BulkSendCharge {
+        std::shared_ptr<BulkSendBudget> budget;
+        std::shared_ptr<const void> previous_guard;
+        std::size_t bytes = 0;
+        ~BulkSendCharge() {
+            if (bytes != 0) budget->outstanding.fetch_sub(bytes, std::memory_order_relaxed);
+        }
+    };
+    const std::shared_ptr<BulkSendBudget> bulk_send_budget = std::make_shared<BulkSendBudget>();
+
+    bool hold_bulk_send_budget(Response& response) {
+        const auto bytes = response.owned_body.capacity();
+        if (response.status != 200 || bytes == 0) return true;
+        auto charge = std::make_shared<BulkSendCharge>();
+        charge->budget = bulk_send_budget;
+        if (!bulk_send_budget->try_charge(bytes)) return false;
+        charge->bytes = bytes;
+        charge->previous_guard = std::move(response.lifetime_guard);
+        response.lifetime_guard = std::move(charge);
+        return true;
+    }
+
     struct WorkPool {
         explicit WorkPool(std::size_t capacity, bool prune_cancelled = false)
             : capacity(capacity), prune_cancelled(prune_cancelled) {}
@@ -2744,7 +2779,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
                 auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
                     : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
-                bool queued = pool.enqueue([this, worker_ctxs, wi, cfd, cid, ka, already_admitted, req_ptr, matched_ptr, cancel]() {
+                bool queued = pool.enqueue([this, worker_ctxs, wi, cfd, cid, ka, already_admitted, req_ptr, matched_ptr, cancel, lane]() {
                     if (cancel.stop_requested()) return;
                     auto send = [worker_ctxs, wi, cfd, cid, ka, req_ptr](Response resp) {
                         std::string hdrs = serialize_http_headers(*req_ptr, resp, ka);
@@ -2761,8 +2796,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     req_ptr->allow_deferred_response = true;
                     Response resp = impl_->dispatch_internal(*req_ptr, matched_ptr.get(), false, already_admitted, &permit);
                     if (!resp.is_deferred()) {
-                        if (!cancel.stop_requested()) send(std::move(resp));
-                        else if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
+                        if (cancel.stop_requested()) {
+                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
+                            return;
+                        }
+                        if (lane == WorkerLane::BulkExport && req_ptr->method != Method::Head &&
+                            !impl_->hold_bulk_send_budget(resp)) {
+                            resp = impl_->make_pipeline_error(*req_ptr, 503, "Bulk export sending capacity busy.");
+                        }
+                        send(std::move(resp));
                         return;
                     }
 
