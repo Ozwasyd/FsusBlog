@@ -135,6 +135,10 @@ migrate=(env -i PATH="$PATH" LC_ALL=C FSUSBLOG_DB="$(dsn "$primary_sock")" "$dot
 openssl rand -hex 32 > "$run/admin-session"
 PGHOST="$primary_sock" PGPORT="$port" psql -XAtw -v ON_ERROR_STOP=1 \
   -v "session=$(<"$run/admin-session")" <<'SQL'
+BEGIN;
+INSERT INTO public.passkey_subject(user_id,user_handle)
+SELECT id,decode(repeat('11',32),'hex')
+FROM public.blog_user WHERE name='standby-fixture-author' AND role='admin';
 WITH fixture AS (
   SELECT id,generation FROM public.blog_user WHERE name='standby-fixture-author' AND role='admin'
 ), credential AS (
@@ -145,6 +149,7 @@ WITH fixture AS (
 INSERT INTO public.user_session(digest,user_id,generation,expires_at,passkey_credential_id)
 SELECT pg_catalog.sha256(decode(:'session','hex')),f.id,f.generation,clock_timestamp()+interval '10 minutes',c.credential_id
 FROM fixture f JOIN credential c ON c.user_id=f.id;
+COMMIT;
 SQL
 PGHOST="$primary_sock" PGPORT="$port" pg_basebackup --no-password --checkpoint=fast --pgdata="$run/standby" -R -X stream
 pg_verifybackup "$run/standby"
