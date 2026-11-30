@@ -8,10 +8,10 @@ import { assertOwnedFile, sha256, writePrivate } from './nightly-owned-evidence.
 
 const maxWindowBytes = 8 * 1024 * 1024;
 const sql = {
-  roots: '3a7744e36ae426a125d80cb2e78ddc4b6d642a535bc73d18e71af3e972b3f39c',
-  previews: '65c33e4a0140b498a79e5b02eff0f1fa4deeceae0611c6276563bb9bd762dd3c',
-  parent: 'f002da45a91df45a7b6db44f3a3164e0e75efadf06757893d896c218537a3820',
-  children: '4c812cbdf5244cf37019be61b78c6b5ee28f1b9ee6c573e1b00ac0a54c574521',
+  roots: 'b2481b20208258b1f2a29b0604730615474e010c24f42e966ecaa844f629c969',
+  previews: '4de2ec9174020529afc73e7d82f190782f6e1bcca727edfd67e245f9223aa907',
+  parent: 'b8bd3ca4c67b8e67a0e9ba75d1469418c3493ff64b9a935422519ac5e7350564',
+  children: 'ff550b697e7b2fb0507be614ebe9fa03c5c7f00ef42d04141946434fcb481cfa',
 };
 const command = (name, types, values) => ({ name, fingerprint: sql[name], types, values });
 const expected = event => event.caseId === 'comment-nested-root-expansion'
