@@ -1747,6 +1747,12 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     expect_search_reuse([](auto& a) { a.title += " edited"; }, false);
     expect_search_reuse([](auto& a) { a.summary += " edited"; }, false);
     expect_search_reuse([](auto& a) {
+        const auto body = std::string_view(a.body_markdown);
+        a.body_markdown = std::string(body);
+        check(!body.empty() && std::string_view(a.body_markdown).data() != body.data(),
+              "Equal-body fixture uses independent immutable storage");
+    }, true);
+    expect_search_reuse([](auto& a) {
         auto body = std::string(std::string_view(a.body_markdown));
         body.front() = 'Z';
         a.body_markdown = std::move(body);

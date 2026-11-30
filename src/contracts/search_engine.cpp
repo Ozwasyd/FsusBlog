@@ -449,16 +449,16 @@ inline void write_varint(std::vector<std::uint8_t>& out, std::uint32_t v) {
 
 // Keep byte comparison and hashing on the same ordered fields (tag descriptions
 // and other presentation-only fields do not affect the indexed document).
-[[nodiscard]] auto search_doc_fields(const PublishedArticleRecord& a) noexcept {
+[[nodiscard]] auto search_doc_header_fields(const PublishedArticleRecord& a) noexcept {
     return std::tuple{
         a.id, a.revision, a.published_generation, a.published_at_ms, a.category_id,
         std::string_view{a.category_name}, std::string_view{a.title}, std::string_view{a.summary},
-        std::string_view{a.body_markdown},
     };
 }
 
 [[nodiscard]] bool same_search_doc(const PublishedArticleRecord& a, const PublishedArticleRecord& b) noexcept {
-    return search_doc_fields(a) == search_doc_fields(b) &&
+    return search_doc_header_fields(a) == search_doc_header_fields(b) &&
+           a.body_markdown == b.body_markdown &&
            std::ranges::equal(a.tags, b.tags, [](const TagItem& x, const TagItem& y) {
                return x.id == y.id && x.name == y.name;
            });
@@ -481,7 +481,8 @@ inline void write_varint(std::vector<std::uint8_t>& out, std::uint32_t v) {
             if (!v.empty()) h.update(v);
         }
     };
-    std::apply([&](auto... fields) { (feed(fields), ...); }, search_doc_fields(a));
+    std::apply([&](auto... fields) { (feed(fields), ...); }, search_doc_header_fields(a));
+    feed(std::string_view{a.body_markdown});
     feed_i32(static_cast<std::int32_t>(a.tags.size()));
     for (const auto& t : a.tags) {
         feed_i32(t.id);
