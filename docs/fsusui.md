@@ -6,7 +6,7 @@
 
 ## 1. 前端 npm 包接入（GitHub Packages）
 
-FsusBlog v2 前端通过 GitHub Packages npm 包 `@ozwasyd/fsusui@2.0.0-preview.7` 消费 FsusUI 组件、主题与原生 Markdown Wasm 运行时。包名和精确版本由依赖清单及锁文件共同固定，组件与设计基线对应上游标签 `v2.0.0-preview.7`，提交为 `1908e419361e682189a38adf1fd6fe910e78a30c`。业务代码通过以下公开入口导入组件与运行时，**不得复制 FsusUI token 或以私有选择器掩盖上游缺陷**。
+FsusBlog v2 前端通过 GitHub Packages npm 包 `@ozwasyd/fsusui@2.0.0` 消费 FsusUI 组件、主题与原生 Markdown Wasm 运行时。包名和精确版本由依赖清单及锁文件共同固定，组件与设计基线对应上游标签 `v2.0.0`，提交为 `5629dc6d074759085d5ec657c6ba156e88575465`。业务代码通过以下公开入口导入组件与运行时，**不得复制 FsusUI token 或以私有选择器掩盖上游缺陷**。
 
 | 公开消费入口 | 用途 |
 | --- | --- |
@@ -35,7 +35,7 @@ pnpm run typecheck
 pnpm run build
 ```
 
-- 组件名称、配置上下文、图标和编辑器类型以 `@ozwasyd/fsusui@2.0.0-preview.7` 的公开声明为准。升级时须同步核对业务消费入口、事件和暴露方法，并运行严格类型检查与相关浏览器流程。
+- 组件名称、配置上下文、图标和编辑器类型以 `@ozwasyd/fsusui@2.0.0` 的公开声明为准。升级时须同步核对业务消费入口、事件和暴露方法，并运行严格类型检查与相关浏览器流程。
 
 ## 2. 内置原生 Markdown Wasm 校验
 
@@ -48,7 +48,7 @@ pnpm run build
 
 作者章节标题搜索依赖的 C++23 原生动态库 `libfsus_author_heading`（macOS `.dylib` / Linux `.so`）由 [`src/Server/FsusBlog.V2.Server.csproj`](../src/Server/FsusBlog.V2.Server.csproj) 直接编译本仓内嵌目录 [`src/Server/Authoring/FsusMarkdown/`](../src/Server/Authoring/FsusMarkdown/) 下的 7 个源码/头文件，随发布产物输出 MIT 许可 `licenses/FsusUI-MIT.txt`。
 
-- 来源版本、精确提交 SHA、包完整性与逐文件 SHA-256 记录于 [`src/Server/Authoring/FsusMarkdown/UPSTREAM.json`](../src/Server/Authoring/FsusMarkdown/UPSTREAM.json)，对应 `@ozwasyd/fsusui@2.0.0-preview.7` 及其上游标签。
+- 来源版本、精确提交 SHA、包完整性与逐文件 SHA-256 记录于 [`src/Server/Authoring/FsusMarkdown/UPSTREAM.json`](../src/Server/Authoring/FsusMarkdown/UPSTREAM.json)，对应 `@ozwasyd/fsusui@2.0.0` 及其上游标签。
 - 升级 `@ozwasyd/fsusui` 版本时，若上游 `vue/packages/wasm/markdown/` C++ 语法解析源码有变更，须同步更新 `src/Server/Authoring/FsusMarkdown/` 与 `UPSTREAM.json`，并运行 `dotnet build` 与作者搜索集成测试核验一致性。
 
 前端构建与浏览器验收入口见 [Web 构建与端到端验证](web-validation.md)。
