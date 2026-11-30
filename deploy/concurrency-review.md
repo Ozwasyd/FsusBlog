@@ -519,6 +519,20 @@ lease, the corresponding medians were 20.5 to 14.0 ms and 23.2 to 16.2 ms.
 Cold medians and fixture peak RSS stayed roughly flat. These are local
 snapshot timings, not production request latencies.
 
+### Reuse the category dictionary in snapshot reads
+
+The article projection retains the optional category ID but does not join
+or transmit the category name for each article. After the lease, names
+come from the category dictionary read in the same repeatable-read
+transaction. Missing category links still produce the existing empty
+category, and the category list's validation is unchanged.
+
+Three alternating MacBook PostgreSQL 18 runs per variant in the same
+mixed-summary 10,000-article fixture measured median warm rebuilds at
+53.4 to 51.2 ms unchanged and 55.7 to 53.2 ms with one edit. The respective
+database lease medians were 43.2 to 40.9 ms and 43.8 to 41.4 ms; cold
+rebuilds were about 196 ms in both variants.
+
 ### Compact tag edges in snapshot reads
 
 The repeatable-read transaction streams only article and tag IDs for

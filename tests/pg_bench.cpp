@@ -636,6 +636,30 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
             edited_tags->preencoded_home_10.raw == cold_tags->preencoded_home_10.raw &&
             edited_tags->search_engine.local_fspk_etag() == cold_tags->search_engine.local_fspk_etag(),
             "Warm and cold tag projection preserves taxonomy, home and local search bytes");
+    require(with_category.category_id > 0 && rights_only.category_id > 0, "Fixture starts with two category links");
+    {
+        pg::PgTransaction tx(db);
+        (void)db.execute_args("UPDATE public.article_revision_category SET category_id=$3 "
+                              "WHERE article_id=$1 AND revision=$2", with_category.id, with_category.revision, rights_only.category_id);
+        (void)db.execute_args("DELETE FROM public.article_revision_category "
+                              "WHERE article_id=$1 AND revision=$2", rights_only.id, rights_only.revision);
+        tx.commit();
+    }
+    const auto category_edges = pubs.rebuild_from_db(pool, Class::PublicRead);
+    const auto& reassigned = category_edges->articles.at(category_edges->article_index_by_id.at(with_category.id));
+    const auto& absent = category_edges->articles.at(category_edges->article_index_by_id.at(rights_only.id));
+    require(category_edges->body_rows_read == 0 &&
+            reassigned.category_id == rights_only.category_id && reassigned.category_name == rights_only.category_name &&
+            absent.category_id == 0 && absent.category_name.empty(),
+            "Category hydration distinguishes reassigned and missing links without rereading bodies");
+    {
+        pg::PgTransaction tx(db);
+        (void)db.execute_args("UPDATE public.article_revision_category SET category_id=$3 "
+                              "WHERE article_id=$1 AND revision=$2", with_category.id, with_category.revision, with_category.category_id);
+        (void)db.execute_args("INSERT INTO public.article_revision_category (article_id, revision, category_id) VALUES ($1,$2,$3)",
+                              rights_only.id, rights_only.revision, rights_only.category_id);
+        tx.commit();
+    }
     std::cout << std::format(
         "  [snapshot-read] category, rights and deletion visible; full-read parity for home, RSS and {} articles; "
         "full body bytes={}\n", cold->prewarmed_articles.size(), cold->body_bytes_read);

@@ -1063,6 +1063,7 @@ struct Publications::SnapshotBuildInput {
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
     std::unordered_map<std::int32_t, std::vector<std::int32_t>> tag_ids_by_article;
     std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
+    std::vector<bool> article_has_category;
     std::vector<RawCatRow> raw_cats;
     std::vector<RawTagRow> raw_tags;
 };
@@ -1108,14 +1109,13 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
             "       ar.title, {}, COALESCE(ar.author_summary, ''), "
             "       a.created_at, a.updated_at, ap.published_at, "
-            "       COALESCE(arc.category_id, 0), COALESCE(cat.name, ''), "
+            "       arc.category_id, "
             "       {}, "
             "       {} "
             "FROM public.article_publication ap "
             "JOIN public.article a ON a.id = ap.article_id "
             "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
             "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
-            "LEFT JOIN public.category cat ON cat.id = arc.category_id "
             "{} "
             "{} "
             "WHERE NOT a.deleted "
@@ -1215,7 +1215,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             art_sql,
             {},
             [&](const pg::PgRowView& rv) {
-                if (rv.size() < 14) return;
+                if (rv.size() < 13) return;
                 contracts::PublishedArticleRecord rec;
                 rec.id = rv.as_i32(0);
                 rec.revision = rv.as_i64(1);
@@ -1243,9 +1243,9 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 rec.updated_at_ms = rv.as_unix_ms(8);
                 rec.published_at_ms = rv.as_unix_ms(9);
                 rec.category_id = rv.as_i32(10);
-                rec.category_name = rv.as_str(11);
-                rec.views = rv.as_i32(12);
-                auto cover_hex = rv.as_str_view(13);
+                input.article_has_category.push_back(!rv.is_null(10));
+                rec.views = rv.as_i32(11);
+                auto cover_hex = rv.as_str_view(12);
                 if (!cover_hex.empty()) {
                     rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
                 }
@@ -1402,12 +1402,20 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         std::unordered_map<std::int32_t, std::int32_t> tag_counts_map;
         snap->article_index_by_id.reserve(snap->articles.size());
 
+        std::unordered_map<std::int32_t, const SnapshotBuildInput::RawCatRow*> category_rows;
+        category_rows.reserve(raw_cats.size());
+        for (const auto& c : raw_cats) category_rows.emplace(c.id, &c);
         std::unordered_map<std::int32_t, const SnapshotBuildInput::RawTagRow*> tag_rows;
         tag_rows.reserve(raw_tags.size());
         for (const auto& t : raw_tags) tag_rows.emplace(t.id, &t);
 
         for (std::size_t row_i = 0; row_i < snap->articles.size(); ++row_i) {
             auto& rec = snap->articles[row_i];
+            if (input.article_has_category[row_i]) {
+                if (const auto row = category_rows.find(rec.category_id); row != category_rows.end()) {
+                    rec.category_name = row->second->name;
+                }
+            }
             if (rec.summary.empty() && !snap->derived_summaries[row_i]) {
                 snap->derived_summaries[row_i] = true;
                 rec.summary = markdown::extract_summary(rec.body_markdown);
