@@ -1506,8 +1506,15 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     // Tier-1 Prewarm: newest 1200 articles only, with O(1) cross-generation artifact reuse!
     const std::size_t prewarm_n = std::min<std::size_t>(PublicSnapshot::kArticlePrewarmLimit, snap->articles.size());
     // Compare shared metadata once, then have each worker fill only its own result slots.
+    // Any SEO metadata consumed by render_v2_shell_html can change the
+    // prewarmed HTML independently of the article's publication revision.
+    auto shell_seo = [](const contracts::PublicSeoSettings& s) {
+        return std::tie(s.title, s.description, s.author, s.theme_color, s.og_image,
+                        s.favicon_svg_url, s.favicon_ico_url, s.favicon_png_url, s.apple_touch_icon_url);
+    };
     const bool can_reuse = prev_snap && prev_snap->web_template_html == snap->web_template_html &&
-        prev_snap->appearance_active == snap->appearance_active;
+        prev_snap->appearance_active == snap->appearance_active &&
+        shell_seo(prev_snap->seo) == shell_seo(snap->seo);
     const PublicSnapshot& source = *snap;
     auto prepare_article = [&](std::size_t i) -> std::shared_ptr<const PublishedArticleArtifact> {
         const auto& a = source.articles[i];

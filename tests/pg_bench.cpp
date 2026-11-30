@@ -660,6 +660,26 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
                               rights_only.id, rights_only.revision, rights_only.category_id);
         tx.commit();
     }
+    const auto before_seo_snapshot = pubs.rebuild_from_db(pool, Class::PublicRead);
+    constexpr std::string_view seo_author = "Snapshot fixture author";
+    (void)db.execute_args("UPDATE public.site_config_override SET revision=1, seo_json=$1, compliance_json='{}' "
+                          "WHERE singleton AND revision=0", R"({"author":"Snapshot fixture author"})");
+    const auto seo_warm = pubs.rebuild_from_db(pool, Class::PublicRead);
+    const auto art_id = seo_warm->articles.front().id;
+    const auto& before_seo = before_seo_snapshot->prewarmed_articles.at(art_id);
+    const auto& after_seo = seo_warm->prewarmed_articles.at(art_id);
+    const std::string rendered(after_seo->page_html.begin(), after_seo->page_html.end());
+    require(seo_warm->seo.author == seo_author && seo_warm->body_rows_read == 0 &&
+            before_seo->detail_aeds == after_seo->detail_aeds && before_seo->page_html != after_seo->page_html &&
+            rendered.find("<meta name=\"author\" content=\"Snapshot fixture author\">") != std::string::npos,
+            "Changing only SEO author refreshes prewarmed HTML but not article AEDS");
+    server::Publications seo_reference(caps, lease);
+    const auto seo_cold = seo_reference.rebuild_from_db(pool, Class::PublicRead);
+    const auto& seo_cold_article = seo_cold->prewarmed_articles.at(art_id);
+    require(seo_cold_article->page_html == after_seo->page_html &&
+            seo_cold_article->page_html_gzip == after_seo->page_html_gzip,
+            "SEO-only update matches independently prepared HTML and gzip bytes");
+    (void)db.execute("UPDATE public.site_config_override SET revision=0, seo_json=NULL, compliance_json=NULL WHERE singleton");
     std::cout << std::format(
         "  [snapshot-read] category, rights and deletion visible; full-read parity for home, RSS and {} articles; "
         "full body bytes={}\n", cold->prewarmed_articles.size(), cold->body_bytes_read);
