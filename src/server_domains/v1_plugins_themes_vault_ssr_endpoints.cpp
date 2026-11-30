@@ -645,6 +645,15 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         }();
         std::vector<std::string> paths;
         paths.reserve(rows.rows.size() + 1);
+        constexpr std::size_t max_reserve = 128 * 1024 * 1024;
+        std::size_t max_archive_size = 22 + 76 + 2 * std::string_view("manifest.json").size();
+        const auto add_to_hint = [&](std::size_t bytes) {
+            if (max_archive_size > max_reserve || bytes > max_reserve - max_archive_size) {
+                max_archive_size = max_reserve + 1;
+            } else {
+                max_archive_size += bytes;
+            }
+        };
         std::string mjson = "{\"exportedAtUtc\":";
         json::append_quoted_string(mjson, format_iso8601_utc(unix_ms_now()));
         mjson += ",\"articles\":[";
@@ -652,6 +661,13 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             if (!paths.empty()) mjson.push_back(',');
             const auto aid = r[0].as_i32();
             const auto& path = paths.emplace_back(std::format("articles/{}.md", aid));
+            if (max_archive_size <= max_reserve) {
+                // Local/central ZIP headers, both paths, Markdown metadata, and raw body.
+                add_to_hint(76 + 2 * path.size() + 64);
+                add_to_hint(r[1].raw_span().size());
+                add_to_hint(r[2].raw_span().size());
+                add_to_hint(r[4].raw_span().size());
+            }
             std::format_to(std::back_inserter(mjson), "{{\"id\":{},\"path\":", aid);
             json::append_quoted_string(mjson, path);
             mjson += ",\"title\":";
@@ -660,6 +676,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         }
         mjson += "]}";
         paths.emplace_back("manifest.json");
+        add_to_hint(mjson.size());
         // Keep one reusable plaintext entry instead of retaining every Markdown copy.
         auto zbytes = zip::build_zip_archive_generated(paths, [&](std::size_t i, std::vector<std::uint8_t>& data)
             -> std::span<const std::uint8_t> {
@@ -672,7 +689,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             data.insert(data.end(), header.begin(), header.end());
             data.insert(data.end(), body.begin(), body.end());
             return data;
-        });
+        }, 1, max_archive_size);
         auto resp = http::Response::bytes_owned(std::move(zbytes), "application/zip", 200);
         resp.set_header("Content-Disposition", "attachment; filename=\"fsusblog-export.zip\"");
         resp.set_no_store();
