@@ -2403,7 +2403,8 @@ Response HttpServer::dispatch_through_pipeline(Request& req) {
 }
 
 std::optional<Response> HttpServer::try_inline_read(
-    Request& req, std::optional<Router::MatchResult>& admitted_match) {
+    Request& req, std::optional<Router::MatchResult>& admitted_match, WorkerLane& lane) {
+    lane = WorkerLane::None;
     admitted_match.reset();
     if ((req.method != Method::Get && req.method != Method::Head) || !req.body.empty()) {
         return std::nullopt;
@@ -2419,11 +2420,24 @@ std::optional<Response> HttpServer::try_inline_read(
     auto response = impl_->dispatch_internal(req, &match, true, false);
     if (response.worker_lane != WorkerLane::None || response.is_deferred()) {
         impl_->stat_fast_deferred.add();
+        lane = response.worker_lane;
         admitted_match.emplace(std::move(match));
         return std::nullopt;
     }
     impl_->stat_fast_inline.add();
     return response;
+}
+
+bool HttpServer::enqueue_admitted_bulk_export(
+    Request req, Router::MatchResult match, std::stop_token stop,
+    std::function<void(Response)> complete) {
+    return impl_->bulk_export_work.enqueue(
+        [impl = impl_.get(), req = std::move(req), match = std::move(match), stop,
+         complete = std::move(complete)]() mutable {
+            if (stop.stop_requested()) return;
+            auto response = impl->dispatch_internal(req, &match, true, true);
+            complete(std::move(response));
+        });
 }
 
 Response HttpServer::resume_admitted_read(Request& req, const Router::MatchResult& match) {

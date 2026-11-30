@@ -313,7 +313,12 @@ public:
     // A missing response with admitted_match set resumes the same admission on
     // a worker. A missing response without it needs a fresh pipeline dispatch.
     [[nodiscard]] std::optional<Response> try_inline_read(
-        Request& req, std::optional<Router::MatchResult>& admitted_match);
+        Request& req, std::optional<Router::MatchResult>& admitted_match,
+        WorkerLane& lane);
+    // Consume a previously admitted read on the shared bulk-export workers.
+    [[nodiscard]] bool enqueue_admitted_bulk_export(
+        Request req, Router::MatchResult match, std::stop_token stop,
+        std::function<void(Response)> complete);
     [[nodiscard]] Response resume_admitted_read(Request& req, const Router::MatchResult& match);
     [[nodiscard]] HttpServerStats stats() const noexcept;
 

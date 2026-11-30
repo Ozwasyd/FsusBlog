@@ -70,6 +70,13 @@ struct LoopbackListener::Impl {
     bool dispatch_stopping = false;
     std::vector<std::jthread> dispatchers;
     std::jthread worker;
+    struct ExportCompletionGate {
+        std::mutex mutex;
+        Impl* owner;
+    };
+    const std::shared_ptr<ExportCompletionGate> export_gate{
+        std::shared_ptr<ExportCompletionGate>(new ExportCompletionGate{{}, this})};
+    std::stop_source export_stop;
 
     Impl(http::HttpServer& shared, std::optional<std::uint16_t> port) : server(shared) {
         if (port) {
@@ -127,6 +134,11 @@ struct LoopbackListener::Impl {
         worker.request_stop();
         poller.wake();
         worker.join();
+        export_stop.request_stop();
+        {
+            std::lock_guard lock(export_gate->mutex);
+            export_gate->owner = nullptr;
+        }
         stop_dispatchers();
         if (listener.fd >= 0) sys::close_fd(listener.fd);
         listener.fd = -1;
@@ -146,6 +158,46 @@ struct LoopbackListener::Impl {
         }
         jobs_ready.notify_one();
         return true;
+    }
+
+    bool enqueue_bulk_export(std::uint64_t peer, std::uint32_t stream, http::Request& request,
+                             http::Router::MatchResult& admitted_match) {
+        const auto bytes = request.body.capacity();
+        {
+            std::lock_guard lock(jobs_mutex);
+            if (dispatch_stopping || dispatched >= DispatchCap || bytes > DispatchBodyCap - dispatch_bytes) {
+                return false;
+            }
+            ++dispatched;
+            dispatch_bytes += bytes;
+        }
+        try {
+            auto complete = [gate = export_gate, peer, stream, bytes](http::Response response) {
+                enforce_response_limits(response);
+                std::lock_guard gate_lock(gate->mutex);
+                if (auto* self = gate->owner) {
+                    {
+                        std::lock_guard lock(self->jobs_mutex);
+                        self->dispatch_bytes -= bytes;
+                        if (self->dispatch_stopping) return;
+                        try {
+                            self->completed.push_back(Result{peer, stream, std::move(response)});
+                        } catch (...) {
+                            --self->dispatched;
+                            self->dispatch_stopping = true;
+                            self->jobs_ready.notify_all();
+                        }
+                    }
+                    self->poller.wake();
+                }
+            };
+            if (server.enqueue_admitted_bulk_export(std::move(request), std::move(admitted_match),
+                                                    export_stop.get_token(), std::move(complete))) return true;
+        } catch (...) {}
+        std::lock_guard lock(jobs_mutex);
+        --dispatched;
+        dispatch_bytes -= bytes;
+        return false;
     }
 
     static void enforce_response_limits(http::Response& response) {
@@ -298,8 +350,16 @@ struct LoopbackListener::Impl {
             request.remote_ip = p.remote_ip;
             request.peer_is_loopback = true;
             std::optional<http::Router::MatchResult> admitted;
-            if (auto response = server.try_inline_read(request, admitted)) {
+            auto lane = http::WorkerLane::None;
+            if (auto response = server.try_inline_read(request, admitted, lane)) {
                 enforce_response_limits(*response);
+                return response;
+            }
+            if (lane == http::WorkerLane::BulkExport) {
+                if (admitted && enqueue_bulk_export(peer_id, stream, request, *admitted)) return std::nullopt;
+                auto response = http::Response::text("Bulk export capacity busy.", 503);
+                response.set_header("Retry-After", "1");
+                response.set_no_store();
                 return response;
             }
             if (enqueue(peer_id, stream, request, admitted)) return std::nullopt;

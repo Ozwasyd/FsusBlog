@@ -429,6 +429,67 @@ def verify_media_pool_contention(
     print("Private media contention: retryable timeout, RSS available, exact AEDS recovery.")
 
 
+def verify_shared_bulk_queue(
+    tmpdir: pathlib.Path, pg_port: int, pg_env: dict[str, str], http_port: int, h2_port: int,
+    auth_headers: dict[str, str],
+) -> None:
+    path = "/api/binary/author/content/export"
+    psql = [str(PG_BIN / "psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+            "-h", str(tmpdir), "-p", str(pg_port), "-U", "postgres", "-d", "fsusblog_v3"]
+    curl_headers = [arg for item in auth_headers.items() for arg in ("-H", f"{item[0]}: {item[1]}")]
+
+    def request(http2: bool = False, timeout: float = 8) -> tuple[int, bytes, bytes]:
+        port = h2_port if http2 else http_port
+        result = subprocess.run(
+            ["curl", "--http2-prior-knowledge" if http2 else "--http1.1",
+             "--silent", "--show-error", "--noproxy", "*", "--max-time", str(timeout),
+             "--dump-header", "-", "--write-out", "%{http_code}", *curl_headers,
+             f"http://127.0.0.1:{port}{path}"],
+            capture_output=True, check=True, timeout=timeout + 1,
+        )
+        headers, body = result.stdout[:-3].split(b"\r\n\r\n", 1)
+        return int(result.stdout[-3:]), headers.lower(), body
+
+    with subprocess.Popen(psql, env=pg_env, text=True, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as blocker:
+        blocker.stdin.write("BEGIN; SET LOCAL lock_timeout='3s'; LOCK TABLE public.article IN ACCESS EXCLUSIVE MODE;\n")
+        blocker.stdin.write("\\echo bulk-lock-ready\n")
+        blocker.stdin.flush()
+        assert blocker.stdout.readline().strip() == "bulk-lock-ready"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=9) as callers:
+            active = [callers.submit(request, v) for v in (False, True, False)]
+            try:
+                observer = ("SELECT count(*) FROM pg_stat_activity WHERE usename='fsus_app' "
+                            "AND wait_event_type='Lock' AND query LIKE 'SELECT a.id, a.title, a.body, a.published_revision%'")
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    value = subprocess.check_output(psql + ["-c", observer], env=pg_env, text=True, timeout=2)
+                    if int(value) == 3:
+                        break
+                    time.sleep(0.025)
+                else:
+                    raise AssertionError("Three mixed-protocol exports did not reach the shared workers")
+                waiting = [callers.submit(request, bool(i % 2)) for i in range(6)]
+                time.sleep(0.35)
+                for protocol in (False, True):
+                    status, headers, _ = request(protocol, timeout=2)
+                    assert status == 503 and b"retry-after: 1" in headers, (protocol, status, headers)
+                value = subprocess.check_output(psql + ["-c", observer], env=pg_env, text=True, timeout=2)
+                assert int(value) == 3, "HTTP/2 did not share the HTTP/1.1 active-worker cap"
+            finally:
+                blocker.stdin.write("ROLLBACK;\n\\q\n")
+                blocker.stdin.flush()
+                assert blocker.wait(timeout=5) == 0
+            for pending in active + waiting:
+                status, _, data = pending.result(timeout=5)
+                assert status == 200
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    assert "manifest.json" in archive.namelist() and archive.testzip() is None
+    for protocol in (False, True):
+        assert request(protocol)[0] == 200
+    print("Shared export lane: three active + six waiting across HTTP/1.1 and HTTP/2; retry and recovery passed.")
+
+
 def benchmark_mixed_arrivals(http_port: int, origin: str, article_id: int, auth: dict[str, str],
                              signing_key_path: pathlib.Path) -> None:
     from bench_http_arrivals import Request, run
@@ -2174,6 +2235,9 @@ int main(void) {
                         with zipfile.ZipFile(io.BytesIO(zraw)) as h1:
                             assert all(zf.read(name) == h1.read(name) for name in names if name != "manifest.json")
                             assert json.loads(zf.read("manifest.json"))["articles"] == articles
+
+        if h2_port is not None and os.environ.get("FSUSBLOG_E2E_H2_BULK_QUEUE") == "1":
+            verify_shared_bulk_queue(tmpdir, pg_port, pg_env, http_port, h2_port, auth_hdrs)
 
         st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/articles/import", encode_aeds(240, json.dumps({
             "markdown": "---\ntitle: \"Imported Frontmatter\"\nsummary: \"From E2E\"\npublished: true\n---\n\n# Heading 1\nBody text here.",
