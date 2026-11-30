@@ -708,6 +708,12 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         paths.emplace_back("manifest.json");
         add_to_hint(mjson.size());
         // Keep one reusable plaintext entry instead of retaining every Markdown copy.
+        std::function<bool(std::size_t)> fits;
+        if (const auto* used = req.bulk_export_send_used) {
+            fits = [used](std::size_t bytes) {
+                return http::bulk_export_send_fits(used->load(std::memory_order_relaxed), bytes);
+            };
+        }
         auto zbytes = zip::build_zip_archive_generated(paths, [&](std::size_t i, std::vector<std::uint8_t>& data)
             -> std::span<const std::uint8_t> {
             if (i == rows.size()) return as_bytes(mjson);
@@ -719,8 +725,11 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             data.insert(data.end(), header.begin(), header.end());
             data.insert(data.end(), body.begin(), body.end());
             return data;
-        }, 1, max_archive_size, req.bulk_export_stop);
-        if (zbytes.empty()) return http::Response::text("Export cancelled.", 503);
+        }, 1, max_archive_size, req.bulk_export_stop, fits);
+        if (zbytes.empty()) {
+            if (req.bulk_export_stop.stop_requested()) return http::Response::text("Export cancelled.", 503);
+            throw PublicUnavailableError("Bulk export sending capacity busy.");
+        }
         auto resp = http::Response::bytes_owned(std::move(zbytes), "application/zip", 200);
         resp.set_header("Content-Disposition", "attachment; filename=\"fsusblog-export.zip\"");
         resp.set_no_store();

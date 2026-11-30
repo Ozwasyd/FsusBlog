@@ -32,13 +32,14 @@ struct ZipEntry {
 [[nodiscard]] std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, int level = 1);
 // Supply payload bytes in path order. A returned view must stay valid until
 // the next call (it may refer to the cleared and reusable scratch buffer).
-// A cancelled build returns no bytes, never a partial archive.
+// Cancellation or refusal of actual output size returns no bytes, never a partial archive.
 [[nodiscard]] std::vector<std::uint8_t> build_zip_archive_generated(
     std::span<const std::string> paths,
     const std::function<std::span<const std::uint8_t>(std::size_t, std::vector<std::uint8_t>&)>& read_entry,
     int level = 1,
     std::size_t output_reserve_hint = 0,
-    std::stop_token stop = {});
+    std::stop_token stop = {},
+    const std::function<bool(std::size_t)>& fits = {});
 [[nodiscard]] std::optional<std::vector<ZipEntry>> read_zip_archive(
     std::span<const std::uint8_t> archive_bytes,
     std::size_t max_entries = 512,

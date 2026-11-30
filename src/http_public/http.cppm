@@ -31,6 +31,11 @@ struct CookieOptions {
     std::optional<int> max_age_seconds;
 };
 
+inline constexpr std::size_t BulkExportSendBudgetBytes = 256 * 1024 * 1024;
+[[nodiscard]] inline bool bulk_export_send_fits(std::size_t used, std::size_t bytes) noexcept {
+    return used == 0 || (used < BulkExportSendBudgetBytes && bytes <= BulkExportSendBudgetBytes - used);
+}
+
 class Request {
 public:
     Method method = Method::Get;
@@ -44,6 +49,8 @@ public:
     bool is_https = false;
     bool on_reactor_thread = false;
     std::stop_token bulk_export_stop;
+    // Borrowed from the server only for the synchronous HTTP/1.1 export handler.
+    const std::atomic<std::size_t>* bulk_export_send_used = nullptr;
     bool allow_deferred_response = false; // Set only for a live worker dispatch.
     std::string trace_id;
 
@@ -76,6 +83,7 @@ public:
         is_https = false;
         on_reactor_thread = false;
         bulk_export_stop = {};
+        bulk_export_send_used = nullptr;
         allow_deferred_response = false;
         trace_id.clear();
         headers.clear();

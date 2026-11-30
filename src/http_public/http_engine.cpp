@@ -1302,14 +1302,13 @@ struct HttpServer::Impl {
     std::vector<std::jthread> workers;
 
     struct BulkSendBudget {
-        static constexpr std::size_t cap = 256 * 1024 * 1024;
         std::atomic<std::size_t> outstanding{0};
 
         bool try_charge(std::size_t bytes) noexcept {
             auto used = outstanding.load(std::memory_order_relaxed);
             do {
                 // A single oversize export still works, but only when alone.
-                if (used != 0 && (used >= cap || bytes > cap - used)) return false;
+                if (!bulk_export_send_fits(used, bytes)) return false;
             } while (!outstanding.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
             return true;
         }
@@ -2774,7 +2773,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::uint64_t cid = cs.conn_id;
                 bool ka = cs.keep_alive;
                 req.on_reactor_thread = false;
-                if (cs.bulk_export_in_flight) req.bulk_export_stop = cancel;
+                if (cs.bulk_export_in_flight) {
+                    req.bulk_export_stop = cancel;
+                    if (req.method != Method::Head) req.bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
+                }
                 auto req_ptr = std::make_shared<Request>(std::move(req));
                 auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
                 auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work

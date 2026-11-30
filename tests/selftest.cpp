@@ -1276,6 +1276,13 @@ void test_zip_and_image_and_js() {
     }, 1, 0, stop_archive.get_token());
     check(cancelled.empty() && generated_count == 1, "Cancelled ZIP skips later entries and returns no archive");
 
+    std::size_t inspected = 0;
+    auto over_budget = zip::build_zip_archive_generated(paths, [&](std::size_t i, auto&) -> std::span<const std::uint8_t> {
+        ++inspected;
+        return generated_entries[i].data;
+    }, 1, 0, {}, [](std::size_t bytes) { return bytes <= 22; });
+    check(over_budget.empty() && inspected == 1, "ZIP budget stops before later entries or sending partial bytes");
+
     image::RgbaBitmap bmp;
     bmp.width = 4;
     bmp.height = 4;

@@ -1117,7 +1117,8 @@ struct ZipWriteEntry {
 
 template<bool Generated = false, class ReadEntry>
 std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, ReadEntry read_entry,
-                                                std::size_t reserve_hint = 0, std::stop_token stop = {}) {
+                                                std::size_t reserve_hint = 0, std::stop_token stop = {},
+                                                const std::function<bool(std::size_t)>& fits = {}) {
     struct CentralMeta {
         std::string_view path;
         std::uint16_t method = 0;
@@ -1131,6 +1132,7 @@ std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, R
     central.reserve(count);
     constexpr std::size_t reserve_trigger = 8 * 1024 * 1024;
     std::size_t raw_seen = 0;
+    std::size_t central_bytes = 22;
 
     auto push_u16 = [&](std::uint16_t v) {
         std::uint8_t b[2]; write_u16_le(b, v); out.insert(out.end(), b, b + 2);
@@ -1158,20 +1160,16 @@ std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, R
         }
         // Precompressed entries bypass the temporary compression buffer.
         const auto bytes = store_direct ? e.data : std::span<const std::uint8_t>(payload);
-        CentralMeta meta{};
-        meta.path = e.path;
-        meta.method = method;
-        meta.crc = crc32(e.data);
-        meta.comp_size = static_cast<std::uint32_t>(bytes.size());
-        meta.uncomp_size = static_cast<std::uint32_t>(e.data.size());
-        meta.local_offset = static_cast<std::uint32_t>(out.size());
-
         if constexpr (Generated) {
+            const auto next_size = out.size() + 30 + e.path.size() + bytes.size();
+            central_bytes += 46 + e.path.size();
+            // This is a lower bound on the finished archive: no guesses about
+            // how much later entries will compress. The send charge still wins races.
+            if (fits && !fits(next_size + central_bytes)) return {};
             if (reserve_hint != 0) {
                 raw_seen += e.data.size();
-                const auto next_size = out.size() + 30 + e.path.size() + bytes.size();
                 if (next_size >= reserve_trigger && next_size >= raw_seen / 2) {
-                    if (reserve_hint > out.capacity()) {
+                    if (reserve_hint > out.capacity() && (!fits || fits(reserve_hint))) {
                         try {
                             out.reserve(reserve_hint);
                         } catch (const std::bad_alloc&) {
@@ -1182,6 +1180,14 @@ std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, R
                 }
             }
         }
+
+        CentralMeta meta{};
+        meta.path = e.path;
+        meta.method = method;
+        meta.crc = crc32(e.data);
+        meta.comp_size = static_cast<std::uint32_t>(bytes.size());
+        meta.uncomp_size = static_cast<std::uint32_t>(e.data.size());
+        meta.local_offset = static_cast<std::uint32_t>(out.size());
 
         // Local file header (0x04034b50) with deterministic MS-DOS epoch 1980-01-01 00:00:00 (date=0x0021, time=0)
         push_u32(0x04034b50u);
@@ -1251,12 +1257,13 @@ std::vector<std::uint8_t> build_zip_archive(std::span<const ZipEntry> entries, i
 std::vector<std::uint8_t> build_zip_archive_generated(
     std::span<const std::string> paths,
     const std::function<std::span<const std::uint8_t>(std::size_t, std::vector<std::uint8_t>&)>& read_entry,
-    int level, std::size_t output_reserve_hint, std::stop_token stop) {
+    int level, std::size_t output_reserve_hint, std::stop_token stop,
+    const std::function<bool(std::size_t)>& fits) {
     std::vector<std::uint8_t> scratch;
     return build_zip_archive_impl<true>(paths.size(), level, [&](std::size_t i) {
         scratch.clear();
         return ZipWriteEntry{paths[i], read_entry(i, scratch)};
-    }, output_reserve_hint <= 128 * 1024 * 1024 ? output_reserve_hint : 0, stop);
+    }, output_reserve_hint <= 128 * 1024 * 1024 ? output_reserve_hint : 0, stop, fits);
 }
 
 std::optional<std::vector<ZipEntry>> read_zip_archive(
