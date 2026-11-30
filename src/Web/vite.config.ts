@@ -32,13 +32,24 @@ const webPort = Number(process.env.FSUS_WEB_PORT ?? 5173)
 
 const sitePagePaths = new Set(['/about', '/privacy', '/guidelines', '/copyright'])
 
+const defaultDevIconTags = [
+  '<link rel="icon" type="image/svg+xml" href="/assets/favicon/favicon.svg">',
+  '<link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon/favicon-32x32.png" media="(prefers-color-scheme: light)">',
+  '<link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon/favicon-dark-32x32.png" media="(prefers-color-scheme: dark)">',
+  '<link rel="icon" type="image/x-icon" href="/assets/favicon/favicon.ico" media="(prefers-color-scheme: light)">',
+  '<link rel="icon" type="image/x-icon" href="/assets/favicon/favicon-dark.ico" media="(prefers-color-scheme: dark)">',
+  '<link rel="apple-touch-icon" sizes="180x180" href="/assets/favicon/apple-touch-icon.png">',
+  '<link rel="mask-icon" href="/assets/favicon/safari-pinned-tab.svg" color="#2A599C">',
+  '<meta name="msapplication-config" content="/assets/favicon/browserconfig.xml">',
+]
+
 function fetchServerShellFragments(requestPath: string, requestHost: string | undefined): Promise<{ headTags: string[]; publicContent?: string }> {
   return new Promise(resolveFragments => {
     let target: URL
     try {
       target = new URL(serverUrl)
     } catch {
-      resolveFragments({ headTags: [] })
+      resolveFragments({ headTags: defaultDevIconTags })
       return
     }
     const cleanPath = requestPath.split('?', 1)[0] || '/'
@@ -54,7 +65,7 @@ function fetchServerShellFragments(requestPath: string, requestHost: string | un
     }, res => {
       if (res.statusCode !== 200) {
         res.resume()
-        resolveFragments({ headTags: [] })
+        resolveFragments({ headTags: defaultDevIconTags })
         return
       }
       let body = ''
@@ -66,19 +77,23 @@ function fetchServerShellFragments(requestPath: string, requestHost: string | un
       res.on('end', () => {
         const headEnd = body.indexOf('</head>')
         const head = headEnd >= 0 ? body.slice(0, headEnd) : body
-        const metas = head.match(/<meta\s+name="fsus-[^"]+"[^>]*>/gi) ?? []
+        const metas = head.match(/<meta\s+name="(?:fsus-[^"]+|msapplication-config)"[^>]*>/gi) ?? []
         const styles = head.match(/<link\s+rel="stylesheet"\s+href="\/site-appearance\/[^"]+"[^>]*>/gi) ?? []
         const manifests = head.match(/<link\s+rel="manifest"\s+href="\/manifest\.webmanifest"[^>]*>/gi) ?? []
+        const icons = head.match(/<link\s+rel="(?:icon|apple-touch-icon|mask-icon)"[^>]*>/gi) ?? []
         let publicContent: string | undefined
         if (isSitePage) {
           const match = body.match(/<div\s+id="app">([\s\S]*?)<\/div>\s*(?:<script|<\/body>)/i)
           if (match?.[1]) publicContent = match[1]
         }
-        resolveFragments({ headTags: [...metas, ...styles, ...manifests], publicContent })
+        resolveFragments({
+          headTags: [...metas, ...styles, ...manifests, ...(icons.length > 0 ? icons : defaultDevIconTags)],
+          publicContent,
+        })
       })
     })
-    req.on('timeout', () => { req.destroy(); resolveFragments({ headTags: [] }) })
-    req.on('error', () => resolveFragments({ headTags: [] }))
+    req.on('timeout', () => { req.destroy(); resolveFragments({ headTags: defaultDevIconTags }) })
+    req.on('error', () => resolveFragments({ headTags: defaultDevIconTags }))
     req.end()
   })
 }

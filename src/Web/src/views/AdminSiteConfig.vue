@@ -41,15 +41,15 @@ const brandLogos: readonly SiteConfigField[] = [
   { key: 'siteWordmarkUrl', hint: 'admin.siteConfig.siteWordmarkHint', placeholder: '/assets/wordmark.svg', identifier: true },
 ]
 const favicons: readonly SiteConfigField[] = [
-  { key: 'faviconSvgUrl', placeholder: '/assets/favicon.svg', identifier: true },
-  { key: 'faviconIcoUrl', placeholder: '/assets/favicon.ico', identifier: true },
-  { key: 'faviconPngUrl', placeholder: '/assets/favicon.png', identifier: true },
-  { key: 'appleTouchIconUrl', placeholder: '/assets/apple-touch-icon.png', identifier: true },
+  { key: 'faviconSvgUrl', placeholder: '/assets/favicon/favicon.svg', identifier: true },
+  { key: 'faviconIcoUrl', placeholder: '/assets/favicon/favicon.ico', identifier: true },
+  { key: 'faviconPngUrl', placeholder: '/assets/favicon/favicon-32x32.png', identifier: true },
+  { key: 'appleTouchIconUrl', placeholder: '/assets/favicon/apple-touch-icon.png', identifier: true },
 ]
 const pwaIcons: readonly SiteConfigField[] = [
-  { key: 'pwaIcon192Url', placeholder: '/assets/icon-192.png', identifier: true },
-  { key: 'pwaIcon512Url', placeholder: '/assets/icon-512.png', identifier: true },
-  { key: 'pwaMaskableIconUrl', placeholder: '/assets/icon-maskable-512.png', identifier: true },
+  { key: 'pwaIcon192Url', placeholder: '/assets/favicon/android-chrome-192x192.png', identifier: true },
+  { key: 'pwaIcon512Url', placeholder: '/assets/favicon/android-chrome-512x512.png', identifier: true },
+  { key: 'pwaMaskableIconUrl', placeholder: '/assets/favicon/maskable-icon-512x512.png', identifier: true },
 ]
 const manifestColors = { themeColor: { fallback: '#1f4e79', manifestKey: 'theme_color' }, backgroundColor: { fallback: '#ffffff', manifestKey: 'background_color' } } as const
 const manifestNames: readonly SiteConfigField[] = [
@@ -241,7 +241,10 @@ const previewWordmark = computed(() => activePreview(safeBrandAssetUrl(form.site
 const previewPoliceBadge = computed(() => activePreview(safeBrandAssetUrl(form.policeBadgeIconUrl)))
 const manifestPreviewName = computed(() => form.manifestName.trim() || form.title.trim() || "Fsu's Blog")
 const manifestPreviewShortName = computed(() => form.manifestShortName.trim() || manifestPreviewName.value)
-const manifestIconCount = computed(() => [form.pwaIcon192Url, form.pwaIcon512Url, form.pwaMaskableIconUrl].filter(v => safeBrandAssetUrl(v).length> 0).length)
+const manifestIconCount = computed(() => {
+  const custom = [form.pwaIcon192Url, form.pwaIcon512Url, form.pwaMaskableIconUrl].filter(v => safeBrandAssetUrl(v).length > 0).length
+  return custom > 0 ? custom : 4
+})
 
 const currentYear = new Date().getFullYear()
 const previewCopyright = computed(() => {

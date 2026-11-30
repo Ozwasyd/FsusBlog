@@ -25,6 +25,23 @@ internal sealed partial class WebPages(string template, PublicSiteConfiguration?
     private const string HeadClose = "</head>";
     private const string DefaultTitleTag = "<title>Fsu's Blog</title>";
     private const string DefaultHtmlLangTag = "<html lang=\"en\">";
+    private const string DefaultFaviconLinks =
+        "<link rel=\"icon\" type=\"image/svg+xml\" href=\"" + PublicSiteConfiguration.DefaultFaviconSvgUrl + "\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"96x96\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-96x96.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"96x96\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-96x96.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"64x64\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-64x64.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"64x64\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-64x64.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"48x48\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-48x48.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"48x48\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-48x48.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-32x32.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-32x32.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"16x16\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-16x16.png\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"16x16\" href=\"" + PublicSiteConfiguration.DefaultFaviconBasePath + "/favicon-dark-16x16.png\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"icon\" type=\"image/x-icon\" href=\"" + PublicSiteConfiguration.DefaultFaviconIcoUrl + "\" media=\"(prefers-color-scheme: light)\">" +
+        "<link rel=\"icon\" type=\"image/x-icon\" href=\"" + PublicSiteConfiguration.DefaultFaviconDarkIcoUrl + "\" media=\"(prefers-color-scheme: dark)\">" +
+        "<link rel=\"mask-icon\" href=\"" + PublicSiteConfiguration.DefaultSafariPinnedTabUrl + "\" color=\"" + PublicSiteConfiguration.DefaultSafariPinnedTabColor + "\">";
+    private const string DefaultAppleTouchIconLink =
+        "<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"" + PublicSiteConfiguration.DefaultAppleTouchIconUrl + "\">";
     private static readonly string[] ServerManagedMetaNames =
     [
         "fsus-public-search-mode",
@@ -244,11 +261,23 @@ internal sealed partial class WebPages(string template, PublicSiteConfiguration?
                     Meta("author", seo.Author);
                     Meta("theme-color", seo.ThemeColor);
                     Meta("og:image", seo.OgImage, "property");
+                }
+                if (seo.FaviconSvgUrl.Length > 0 || seo.FaviconIcoUrl.Length > 0 || seo.FaviconPngUrl.Length > 0)
+                {
                     Link("icon", seo.FaviconSvgUrl, "image/svg+xml");
                     Link("icon", seo.FaviconIcoUrl, "image/x-icon");
                     Link("icon", seo.FaviconPngUrl, "image/png");
-                    Link("apple-touch-icon", seo.AppleTouchIconUrl, null);
                 }
+                else
+                {
+                    head.Append(DefaultFaviconLinks);
+                    if (existingMetaNames.Add("msapplication-config"))
+                        Meta("msapplication-config", PublicSiteConfiguration.DefaultBrowserConfigUrl);
+                }
+                if (seo.AppleTouchIconUrl.Length > 0)
+                    Link("apple-touch-icon", seo.AppleTouchIconUrl, null);
+                else
+                    head.Append(DefaultAppleTouchIconLink);
 
                 void Meta(string name, string value, string attribute = "name")
                 {

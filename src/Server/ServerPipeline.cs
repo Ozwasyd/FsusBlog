@@ -137,6 +137,25 @@ internal static class ServerPipeline
 
     private static void UseStaticAssets(WebApplication app, string webDist)
     {
+        var rootFavicon = ResolveRootFavicon(webDist);
+        if (rootFavicon is not null)
+        {
+            var faviconBytes = File.ReadAllBytes(rootFavicon);
+            app.Use(async (ctx, next) =>
+            {
+                if (ctx.Request.Path.Equals("/favicon.ico", StringComparison.OrdinalIgnoreCase) &&
+                    (HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method)))
+                {
+                    ctx.Response.ContentType = "image/x-icon";
+                    ctx.Response.Headers.CacheControl = "public, max-age=86400";
+                    ctx.Response.ContentLength = faviconBytes.Length;
+                    if (HttpMethods.IsGet(ctx.Request.Method))
+                        await ctx.Response.Body.WriteAsync(faviconBytes, ctx.RequestAborted);
+                    return;
+                }
+                await next();
+            });
+        }
         foreach (var asset in new[] { "assets", "dist" })
         {
             var assetDir = Path.Combine(webDist, asset);
@@ -147,6 +166,19 @@ internal static class ServerPipeline
                     RequestPath = "/" + asset
                 });
         }
+    }
+
+    private static string? ResolveRootFavicon(string webDist)
+    {
+        string[] candidates =
+        [
+            Path.Combine(webDist, "favicon.ico"),
+            Path.Combine(webDist, "assets", "favicon", "favicon.ico"),
+            Path.Combine(webDist, "public", "favicon.ico"),
+        ];
+        foreach (var candidate in candidates)
+            if (File.Exists(candidate)) return candidate;
+        return null;
     }
 
     private static void UseSocketUpgrades(WebApplication app, bool adminInboxLive)

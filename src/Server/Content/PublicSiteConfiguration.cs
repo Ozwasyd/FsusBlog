@@ -13,6 +13,18 @@ internal sealed class PublicSiteConfiguration
     internal const string DefaultTitle = "Fsu's Blog";
     internal const string DefaultDescription = "Public articles from Fsu's Blog.";
     internal const string DefaultAuthor = "Fsu";
+    internal const string DefaultFaviconBasePath = "/assets/favicon";
+    internal const string DefaultFaviconSvgUrl = DefaultFaviconBasePath + "/favicon.svg";
+    internal const string DefaultFaviconIcoUrl = DefaultFaviconBasePath + "/favicon.ico";
+    internal const string DefaultFaviconDarkIcoUrl = DefaultFaviconBasePath + "/favicon-dark.ico";
+    internal const string DefaultAppleTouchIconUrl = DefaultFaviconBasePath + "/apple-touch-icon.png";
+    internal const string DefaultSafariPinnedTabUrl = DefaultFaviconBasePath + "/safari-pinned-tab.svg";
+    internal const string DefaultSafariPinnedTabColor = "#2A599C";
+    internal const string DefaultBrowserConfigUrl = DefaultFaviconBasePath + "/browserconfig.xml";
+    internal const string DefaultPwaIcon192Url = DefaultFaviconBasePath + "/android-chrome-192x192.png";
+    internal const string DefaultPwaIcon512Url = DefaultFaviconBasePath + "/android-chrome-512x512.png";
+    internal const string DefaultPwaMaskableIcon192Url = DefaultFaviconBasePath + "/maskable-icon-192x192.png";
+    internal const string DefaultPwaMaskableIcon512Url = DefaultFaviconBasePath + "/maskable-icon-512x512.png";
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     internal sealed record Snapshot(
@@ -217,9 +229,19 @@ internal sealed class PublicSiteConfiguration
             if (seo.BackgroundColor.Length > 0)
                 writer.WriteString("background_color", seo.BackgroundColor);
             writer.WriteStartArray("icons");
-            WriteIcon(writer, seo.PwaIcon192Url, "192x192", "any");
-            WriteIcon(writer, seo.PwaIcon512Url, "512x512", "any");
-            WriteIcon(writer, seo.PwaMaskableIconUrl, "512x512", "maskable");
+            if (seo.PwaIcon192Url.Length > 0 || seo.PwaIcon512Url.Length > 0 || seo.PwaMaskableIconUrl.Length > 0)
+            {
+                WriteIcon(writer, seo.PwaIcon192Url, "192x192", "any");
+                WriteIcon(writer, seo.PwaIcon512Url, "512x512", "any");
+                WriteIcon(writer, seo.PwaMaskableIconUrl, "512x512", "maskable");
+            }
+            else
+            {
+                WriteIcon(writer, DefaultPwaIcon192Url, "192x192", "any");
+                WriteIcon(writer, DefaultPwaIcon512Url, "512x512", "any");
+                WriteIcon(writer, DefaultPwaMaskableIcon192Url, "192x192", "maskable");
+                WriteIcon(writer, DefaultPwaMaskableIcon512Url, "512x512", "maskable");
+            }
             writer.WriteEndArray();
             writer.WriteEndObject();
         }

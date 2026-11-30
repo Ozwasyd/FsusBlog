@@ -154,6 +154,69 @@ public sealed class PageShellAssemblyTests
     }
 
     [Fact]
+    public void DefaultIconPackRendersAcrossAllSurfacesAndCustomIconsCleanlyOverrideDefaults()
+    {
+        var defaultSite = PublicSiteConfiguration.Read(new ConfigurationBuilder().Build());
+        var defaultPages = WebPages.Create(BaselineTemplate, new PageShellCapabilities(), defaultSite);
+
+        string[] expectedDefaults =
+        [
+            "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/favicon/favicon.svg\">",
+            "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/assets/favicon/favicon-32x32.png\" media=\"(prefers-color-scheme: light)\">",
+            "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/assets/favicon/favicon-dark-32x32.png\" media=\"(prefers-color-scheme: dark)\">",
+            "<link rel=\"icon\" type=\"image/x-icon\" href=\"/assets/favicon/favicon.ico\" media=\"(prefers-color-scheme: light)\">",
+            "<link rel=\"icon\" type=\"image/x-icon\" href=\"/assets/favicon/favicon-dark.ico\" media=\"(prefers-color-scheme: dark)\">",
+            "<link rel=\"mask-icon\" href=\"/assets/favicon/safari-pinned-tab.svg\" color=\"#2A599C\">",
+            "<meta name=\"msapplication-config\" content=\"/assets/favicon/browserconfig.xml\">",
+            "<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/assets/favicon/apple-touch-icon.png\">",
+        ];
+
+        foreach (var html in new[]
+        {
+            Encoding.UTF8.GetString(defaultPages.PublicPage("<p>Home</p>", publicPath: "/", locale: "en")),
+            Encoding.UTF8.GetString(defaultPages.SiteLoginPage("en")),
+            Encoding.UTF8.GetString(defaultPages.Page()),
+            Encoding.UTF8.GetString(defaultPages.AdminPage()),
+        })
+        {
+            AssertMarkers(html, expectedDefaults, []);
+            AssertOnce(html, "href=\"/assets/favicon/favicon.svg\"", "rel=\"mask-icon\"", "name=\"msapplication-config\"");
+        }
+
+        using (var manifest = JsonDocument.Parse(PublicSiteConfiguration.BuildManifest(defaultSite.Seo)))
+        {
+            var icons = manifest.RootElement.GetProperty("icons").EnumerateArray().ToArray();
+            Assert.Equal(4, icons.Length);
+            Assert.Equal(
+                [("/assets/favicon/android-chrome-192x192.png", "192x192", "any"),
+                 ("/assets/favicon/android-chrome-512x512.png", "512x512", "any"),
+                 ("/assets/favicon/maskable-icon-192x192.png", "192x192", "maskable"),
+                 ("/assets/favicon/maskable-icon-512x512.png", "512x512", "maskable")],
+                icons.Select(i => (i.GetProperty("src").GetString(), i.GetProperty("sizes").GetString(), i.GetProperty("purpose").GetString())).ToArray());
+        }
+
+        var customSite = PublicSiteConfiguration.Read(new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [$"{PublicSiteConfiguration.SeoKey}:FaviconSvgUrl"] = "/assets/custom-icon.svg",
+                [$"{PublicSiteConfiguration.SeoKey}:AppleTouchIconUrl"] = "/assets/custom-apple.png",
+                [$"{PublicSiteConfiguration.SeoKey}:PwaIcon512Url"] = "/assets/custom-512.png",
+            })
+            .Build());
+        var customPages = WebPages.Create(BaselineTemplate, new PageShellCapabilities(), customSite);
+        AssertMarkers(Encoding.UTF8.GetString(customPages.PublicPage("<p>Home</p>", publicPath: "/", locale: "en")),
+            ["<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/custom-icon.svg\">",
+             "<link rel=\"apple-touch-icon\" href=\"/assets/custom-apple.png\">"],
+            ["/assets/favicon/favicon.svg", "/assets/favicon/safari-pinned-tab.svg", "/assets/favicon/apple-touch-icon.png", "msapplication-config"]);
+
+        using (var manifest = JsonDocument.Parse(PublicSiteConfiguration.BuildManifest(customSite.Seo)))
+        {
+            var icon = Assert.Single(manifest.RootElement.GetProperty("icons").EnumerateArray());
+            Assert.Equal("/assets/custom-512.png", icon.GetProperty("src").GetString());
+        }
+    }
+
+    [Fact]
     public void ContentSecurityPolicyPreservesRequiredDirectives()
     {
         const string expected =

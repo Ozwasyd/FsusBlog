@@ -24,8 +24,12 @@ public sealed class PublicSiteConfigurationPostgresTests
     public async Task PublicPodMetadataHtmlAndFeedsShareOneExplicitSite()
     {
         await using var database = await ScratchDatabase.CreateTimed(out var ct, TimeSpan.FromSeconds(30));
+        var stagedWeb = StagePublicWebDist();
+        try
+        {
         var settings = new Dictionary<string, string>
         {
+            ["FSUSBLOG_WEB_DIST"] = stagedWeb,
             ["FSUSBLOG_PUBLIC_ORIGIN"] = "https://blog.example.test:443/",
             ["FSUSBLOG_PUBLIC_SEO__Title"] = "North & <South>",
             ["FSUSBLOG_PUBLIC_SEO__Description"] = "Visible <script>description</script> & text",
@@ -78,10 +82,41 @@ public sealed class PublicSiteConfigurationPostgresTests
         Assert.True(manifestResponse.Headers.CacheControl!.NoStore);
         Assert.Equal("application/manifest+json", manifestResponse.Content.Headers.ContentType!.MediaType);
         using var manifestDoc = JsonDocument.Parse(await manifestResponse.Content.ReadAsStringAsync(ct));
-        Assert.Equal((settings["FSUSBLOG_PUBLIC_SEO__Title"], "#123456", "standalone"),
+        Assert.Equal((settings["FSUSBLOG_PUBLIC_SEO__Title"], "#123456", "standalone", 4),
             (manifestDoc.RootElement.GetProperty("name").GetString(),
                 manifestDoc.RootElement.GetProperty("theme_color").GetString(),
-                manifestDoc.RootElement.GetProperty("display").GetString()));
+                manifestDoc.RootElement.GetProperty("display").GetString(),
+                manifestDoc.RootElement.GetProperty("icons").GetArrayLength()));
+
+        using (var rootIcon = Ok(await Request("/favicon.ico")))
+        {
+            Assert.Equal("image/x-icon", rootIcon.Content.Headers.ContentType!.MediaType);
+            Assert.Equal(["nosniff"], rootIcon.Headers.GetValues("X-Content-Type-Options"));
+            Assert.True(rootIcon.Headers.Contains("Content-Security-Policy"));
+            Assert.NotEmpty(await rootIcon.Content.ReadAsByteArrayAsync(ct));
+        }
+        using (var rootIconHead = Ok(await Request("/favicon.ico", HttpMethod.Head)))
+        {
+            Assert.Equal("image/x-icon", rootIconHead.Content.Headers.ContentType!.MediaType);
+            Assert.Empty(await rootIconHead.Content.ReadAsByteArrayAsync(ct));
+        }
+        using (var rootIconPost = await Request("/favicon.ico", HttpMethod.Post))
+            Assert.NotEqual(HttpStatusCode.OK, rootIconPost.StatusCode);
+        await CheckStatusAsync(NotFound, Request("/index.html"));
+        foreach (var (assetPath, expectedType) in new[]
+        {
+            ("/assets/favicon/favicon.svg", "image/svg+xml"),
+            ("/assets/favicon/safari-pinned-tab.svg", "image/svg+xml"),
+            ("/assets/favicon/maskable-icon-512x512.png", "image/png"),
+            ("/assets/favicon/browserconfig.xml", "text/xml"),
+        })
+        {
+            using var assetResp = Ok(await Request(assetPath));
+            var mediaType = assetResp.Content.Headers.ContentType!.MediaType;
+            Assert.True(mediaType == expectedType || (assetPath.EndsWith(".xml") && mediaType == "application/xml"),
+                $"Unexpected Content-Type '{mediaType}' for '{assetPath}'.");
+            Assert.NotEmpty(await assetResp.Content.ReadAsByteArrayAsync(ct));
+        }
         var rss = XDocument.Parse(await server.Client.GetStringAsync("/feed/rss.xml", ct));
         var channel = rss.Root!.Element("channel")!;
         Assert.Equal((seo.Fixed(0, 256), seo.Blob), (channel.Element("title")!.Value, WebUtility.HtmlDecode(channel.Element("description")!.Value)));
@@ -109,6 +144,11 @@ public sealed class PublicSiteConfigurationPostgresTests
             using var request = new HttpRequestMessage(method ?? HttpMethod.Get, path);
             request.Headers.Host = "forged.example";
             return await server.Client.SendAsync(request, ct);
+        }
+        }
+        finally
+        {
+            if (Directory.Exists(stagedWeb)) Directory.Delete(stagedWeb, recursive: true);
         }
     }
 
@@ -245,5 +285,26 @@ public sealed class PublicSiteConfigurationPostgresTests
         Assert.Equal((0, length, length), (BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(slice)),
             BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(slice + 4)), BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(podSize))));
         return new(bytes, Encoding.UTF8.GetString(bytes.AsSpan(podSize + 4, length)));
+    }
+
+    private static string StagePublicWebDist()
+    {
+        var current = new DirectoryInfo(AppContext.BaseDirectory);
+        while (current is not null && !File.Exists(Path.Combine(current.FullName, "FsusBlog.V2.slnx")))
+            current = current.Parent;
+        Assert.NotNull(current);
+        var publicDir = Path.Combine(current!.FullName, "src", "Web", "public");
+        Assert.True(Directory.Exists(publicDir), $"Expected checked-in static icon directory at '{publicDir}'.");
+        var dist = Directory.CreateTempSubdirectory("fsusblog-v2-public-web-").FullName;
+        File.WriteAllText(Path.Combine(dist, "index.html"),
+            "<!doctype html><html lang=\"en\"><head><title>Fsu's Blog</title></head><body><!--fsus-public-content--></body></html>");
+        foreach (var file in Directory.EnumerateFiles(publicDir, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(publicDir, file);
+            var destination = Path.Combine(dist, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(file, destination, overwrite: true);
+        }
+        return dist;
     }
 }
