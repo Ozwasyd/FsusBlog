@@ -10,7 +10,7 @@ FsusBlog v2 是一个面向自托管与可验证部署的模块化单体内容�
 - **在线与离线严格分离**：`FsusBlog.V2.Server` 仅以 DML-only 数据库账号运行，启动时通过共享程序集 `FsusBlog.V2.Storage.dll` 只读校验 Schema（fail-closed）；建库初始化（`plan`/`apply`/`verify`）、密钥生成、管理员引导与高危维护集中在离线工具 `FsusBlog.V2.Cli`。
 - **单机独占租约与热读零库访问**：由 PostgreSQL 独占 advisory lock 守卫不可变 `PublicSnapshot`，HTML、AEDS、Feed 与搜索分片共享同一公开代次，撤回后旧代次立即可拒绝。
 - **跨栈 AEDS v2 协议**：业务接口统一承载二进制帧（`application/octet-stream`），无 JSON 业务回退；由 `src/Contracts/wire.schema.json` 自动生成 C#、TypeScript 与 C++ 构件。
-- **纵深安全与统一单域名部署**：默认单域名 HTTPS 拓扑（支持可选拆分管理域名或纯公开只读模式），读者与管理员在数据库表、Passkey、Cookie 与会话接口上严格隔离，辅以严格 CSP、Passkey Step-Up、Scoped PoW 与双人申诉复核。
+- **纵深安全与统一单域名部署**：默认单域名 HTTPS 拓扑（支持 `FSUSBLOG_ADMIN_ENABLED=false` fail-closed 纯公开只读模式），普通读者与管理员共用统一账户/Passkey/会话模型（`blog_user`/`passkey_credential`/`user_session` 与单会话 Cookie），角色仅允许通过离线 CLI（`admin-identity bootstrap|promote|demote`）授予或撤销，辅以严格 CSP、Passkey Step-Up、Scoped PoW 与双人申诉复核。
 - **创作、搜索与内容完整性**：消费 `@ozwasyd/fsusui`（FsusUI）提供双栏工作区、属性筛选、万节点 Canvas、多格式导出、本地分片/宽语料/服务端 FAS4 三模式搜索，以及公开验证密钥、透明日志与每日 Merkle 检查点。
 
 ## 解决方案分层

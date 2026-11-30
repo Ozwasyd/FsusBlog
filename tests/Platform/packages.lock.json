@@ -99,7 +99,7 @@
       "fsusblog.v2.platform": {
         "type": "Project",
         "dependencies": {
-          "FsusBlog.V2.Core": "[1.0.0, )"
+          "FsusBlog.V2.Core": "[2.1.0, )"
         }
       }
     }
