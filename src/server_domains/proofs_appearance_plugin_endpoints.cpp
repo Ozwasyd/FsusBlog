@@ -255,28 +255,33 @@ void record_publication_proof_v2(
     std::string key_id = runtime.capabilities.current_signing_key_id.empty() ? "key-v1" : runtime.capabilities.current_signing_key_id;
     std::string origin = runtime.capabilities.public_origin.value_or("https://localhost");
 
-    // Ensure key row exists in publication_proof_key
-    db.execute_args("INSERT INTO public.publication_proof_key (key_id, version, spki_sha256, not_before, not_after) "
+    constexpr std::string_view key_sql =
+        "INSERT INTO public.publication_proof_key (key_id, version, spki_sha256, not_before, not_after) "
         "VALUES ($1, 1, $2, pg_catalog.clock_timestamp() - interval '1 day', pg_catalog.clock_timestamp() + interval '10 years') "
-        "ON CONFLICT (key_id) DO NOTHING",
-        key_id, spki_sha);
-
-    std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(article_id), pg::PgParam::i64(revision)};
-    auto rev = db.query(
+        "ON CONFLICT (key_id) DO NOTHING";
+    constexpr std::string_view revision_sql =
         "SELECT r.title, r.body, COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
         "ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
         "WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id) "
         "FROM public.article_revision r LEFT JOIN public.article_revision_category c "
         "ON c.article_id = r.article_id AND c.revision = r.revision "
-        "WHERE r.article_id = $1 AND r.revision = $2",
-        rp);
-    if (rev.empty()) return;
-    const auto& canonical = rev[0];
-    auto ids = canonical[4].as_i32_array();
-
-    auto content_sha = contracts::compute_article_canonical_sha256(
-        article_id, revision, published_at_ms, canonical[0].as_str_view(), canonical[1].as_str_view(),
-        canonical[2].as_str_view(), canonical[3].as_i32(), ids);
+        "WHERE r.article_id = $1 AND r.revision = $2";
+    const std::array kp{pg::PgParam::text(key_id), pg::PgParam::bytea(spki_sha)};
+    const std::array rp{pg::PgParam::i32(article_id), pg::PgParam::i64(revision)};
+    std::array<std::uint8_t, 32> content_sha{};
+    bool found = false;
+    // Preserve statement order and the existing transaction; only remove a wire sync.
+    const std::array<pg::PgPipelineItem, 2> work{{
+        {key_sql, kp, {}, true},
+        {revision_sql, rp, [&](const pg::PgRowView& row) {
+            content_sha = contracts::compute_article_canonical_sha256(
+                article_id, revision, published_at_ms, row.as_str_view(0), row.as_str_view(1),
+                row.as_str_view(2), row.as_i32(3), row.as_i32_array(4));
+            found = true;
+        }, false},
+    }};
+    (void)db.execute_pipeline(work);
+    if (!found) return;
     auto policy_sha = crypto::Sha256::hash(std::format("rights:{}:{}", rights_snapshot_id, publication_id));
 
     db.execute_args("INSERT INTO public.article_publication_canonical "

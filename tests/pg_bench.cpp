@@ -801,6 +801,22 @@ int main(int argc, char** argv) {
         const std::string conn_str = argv[1];
         auto cfg = pg::PgConnectionConfig::parse(conn_str);
         pg::PgConnection db(cfg);
+        {
+            constexpr std::string_view select = "SELECT ARRAY[-7,0,42]::int4[], ARRAY[]::int4[]";
+            const std::array<std::int32_t, 3> expected{-7, 0, 42};
+            for (int i = 0; i < 3; ++i) {
+                bool seen = false;
+                const std::array<pg::PgPipelineItem, 1> steps{{
+                    {select, {}, [&](const pg::PgRowView& row) {
+                        require(std::ranges::equal(row.as_i32_array(0), expected) &&
+                                row.as_i32_array(1).empty(), "Streaming int4[] matches PostgreSQL wire values");
+                        seen = true;
+                    }, false},
+                }};
+                (void)db.execute_pipeline(steps);
+                require(seen, "Canonical tag array pipeline emitted exactly one row");
+            }
+        }
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_QUERY_SCHEDULER") == "1") probe_query_scheduler(cfg);
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_STEPPED_QUERY") == "1") probe_stepped_query(cfg);
         if (sys::getenv_opt("FSUSBLOG_PGBENCH_PROBE_PIPELINE_DUPLEX") == "1") probe_pipeline_duplex(cfg);

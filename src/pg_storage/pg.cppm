@@ -372,6 +372,7 @@ public:
 
     [[nodiscard]] bool as_bool(std::size_t idx, bool def = false) const noexcept;
     [[nodiscard]] std::int16_t as_i16(std::size_t idx, std::int16_t def = 0) const noexcept;
+    [[nodiscard]] std::vector<std::int32_t> as_i32_array(std::size_t idx) const;
     [[nodiscard]] std::int32_t as_i32(std::size_t idx, std::int32_t def = 0) const noexcept;
     [[nodiscard]] std::int64_t as_i64(std::size_t idx, std::int64_t def = 0) const noexcept;
     [[nodiscard]] double as_f64(std::size_t idx, double def = 0.0) const;

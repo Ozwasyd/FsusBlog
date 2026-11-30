@@ -791,6 +791,7 @@ std::vector<std::string> PgCell::as_text_array() const { return ref_of(*this).as
 // Zero-Copy PgRowView Decoders (pointing directly into 64 KiB socket RX buffer)
 // =============================================================================
 bool PgRowView::as_bool(std::size_t idx, bool def) const noexcept { return ref_of(cells_, count_, idx).as_bool(def); }
+std::vector<std::int32_t> PgRowView::as_i32_array(std::size_t idx) const { return ref_of(cells_, count_, idx).as_int_array<std::int32_t>(); }
 std::int16_t PgRowView::as_i16(std::size_t idx, std::int16_t def) const noexcept { return ref_of(cells_, count_, idx).as_signed<std::int16_t>(def); }
 std::int32_t PgRowView::as_i32(std::size_t idx, std::int32_t def) const noexcept { return ref_of(cells_, count_, idx).as_signed<std::int32_t>(def); }
 std::int64_t PgRowView::as_i64(std::size_t idx, std::int64_t def) const noexcept { return ref_of(cells_, count_, idx).as_signed<std::int64_t>(def); }

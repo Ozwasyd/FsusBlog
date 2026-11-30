@@ -612,3 +612,18 @@ Two interleaved MacBook runs per variant measured the 9,999-article
 PostgreSQL 18 fixture's cold snapshot at 205.6 to 193.6 ms (median);
 warm and one-edit runs were broadly flat. The cold runs are synthetic
 snapshot builds, not service startup or request latency.
+
+### Pipeline publication proof setup before entering the head lock
+
+Send key registration and the canonical revision read as two ordered
+statements in one PostgreSQL pipeline synchronization. Compute the same
+canonical digest from the borrowed result row. Key-file validation, SQL
+order, transaction, transparency locking, and signing stay unchanged.
+
+In two interleaved pairs on the MacBook with a disposable PostgreSQL 18,
+delaying every ReadyForQuery response by 8 ms reduced the measured setup
+stage median from 20.6–20.8 ms to 10.4–10.5 ms (34 samples per run).
+The loopback stage changed from 0.29–0.30 ms to 0.19–0.21 ms. The
+end-to-end publish timings did not show a consistent improvement in
+these fixtures; this removes one synchronization, not one signature or
+one database statement.
