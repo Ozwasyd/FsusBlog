@@ -632,12 +632,17 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     // C. Bulk Content Export/Import, Templates, Pins, Prepublish, Preview & Locale
     //    (NOTE: V1 AI writing assist is intentionally excluded per specification)
     // =========================================================================
-    add_admin_route(router, runtime, Method::Get, "/api/binary/author/content/export", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
-        auto rows = db.query(
-            "SELECT a.id, a.title, a.body, a.published_revision IS NOT NULL, COALESCE(ar.author_summary, '') "
-            "FROM public.article a "
-            "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
-            "WHERE NOT a.deleted ORDER BY a.id ASC");
+    router.add(Method::Get, "/api/binary/author/content/export", [&runtime](const http::Request& req) {
+        // The query result owns its cells; archive assembly needs no database lease.
+        const auto rows = [&] {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            (void)runtime.require_admin(conn.get(), req, false);
+            return conn->query(
+                "SELECT a.id, a.title, a.body, a.published_revision IS NOT NULL, COALESCE(ar.author_summary, '') "
+                "FROM public.article a "
+                "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
+                "WHERE NOT a.deleted ORDER BY a.id ASC");
+        }();
         std::vector<zip::ZipEntry> entries;
         json::Array manifest_arr;
         for (const auto& r : rows.rows) {
@@ -665,7 +670,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         resp.set_header("Content-Disposition", "attachment; filename=\"fsusblog-export.zip\"");
         resp.set_no_store();
         return resp;
-    });
+    }, {RatePolicy::Query, true});
 
     router.add(Method::Get, "/api/binary/author/articles/{articleId:int}/export", [&runtime](const http::Request& req) {
         std::int32_t aid = req.route_i32("articleId").value_or(0);

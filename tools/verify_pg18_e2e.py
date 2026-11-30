@@ -2124,11 +2124,25 @@ int main(void) {
         assert st == 200 and json.loads(decode_aeds(raw)[1])["version"] == 1
 
         # 16e) Bulk Content ZIP Export/Import, Templates, Pins, Prepublish Check, Preview, Locale, Vault Sync & AOT
-        st, _, _, zraw = http_req(http_port, "GET", "/api/binary/author/content/export", headers=auth_hdrs)
+        bulk_export = "/api/binary/author/content/export"
+        st, _, _, _ = http_req(http_port, "GET", bulk_export)
+        assert st == 401, f"Anonymous bulk export must be denied: {st}"
+        st, headers, _, zraw = http_req(http_port, "GET", bulk_export, headers=auth_hdrs)
         assert st == 200 and zraw[:4] == b"PK\x03\x04"
+        assert headers["content-type"] == "application/zip" and "no-store" in headers["cache-control"]
+        assert headers["content-disposition"] == 'attachment; filename="fsusblog-export.zip"'
         with zipfile.ZipFile(io.BytesIO(zraw)) as zf:
             names = zf.namelist()
-            assert "manifest.json" in names and any(n.startswith("articles/") and n.endswith(".md") for n in names)
+            manifest = json.loads(zf.read("manifest.json"))
+            articles = manifest["articles"]
+            assert [a["id"] for a in articles] == sorted({a["id"] for a in articles})
+            assert names == [a["path"] for a in articles] + ["manifest.json"]
+            exported = next(a for a in articles if a["id"] == art_id)
+            assert exported["path"] == f"articles/{art_id}.md"
+            st, _, _, individual = http_req(
+                http_port, "GET", f"/api/binary/author/articles/{art_id}/export", headers=auth_hdrs,
+            )
+            assert st == 200 and zf.read(exported["path"]) == individual
 
         st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/articles/import", encode_aeds(240, json.dumps({
             "markdown": "---\ntitle: \"Imported Frontmatter\"\nsummary: \"From E2E\"\npublished: true\n---\n\n# Heading 1\nBody text here.",
