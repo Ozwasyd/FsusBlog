@@ -644,12 +644,6 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         // returned before any manifest formatting or archive assembly.
         std::pmr::monotonic_buffer_resource text;
         std::vector<ExportRow> rows;
-        const auto copy_text = [&](std::string_view view) -> std::string_view {
-            if (view.empty()) return {};
-            auto* dst = static_cast<char*>(text.allocate(view.size(), alignof(char)));
-            std::memcpy(dst, view.data(), view.size());
-            return {dst, view.size()};
-        };
         {
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             (void)runtime.require_admin(conn.get(), req, false);
@@ -659,9 +653,21 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
                 "WHERE NOT a.deleted ORDER BY a.id ASC", {},
                 [&](const pg::PgRowView& row) {
+                    const auto title = row.as_str_view(1);
+                    const auto body = row.as_str_view(2);
+                    const auto summary = row.as_str_view(4);
+                    // Wire lengths are bounded by one validated PostgreSQL DataRow.
+                    const auto total = title.size() + body.size() + summary.size();
+                    char* dst = total ? static_cast<char*>(text.allocate(total, alignof(char))) : nullptr;
+                    const auto copy_text = [&](std::string_view view) -> std::string_view {
+                        if (view.empty()) return {};
+                        auto* begin = dst;
+                        std::memcpy(begin, view.data(), view.size());
+                        dst += view.size();
+                        return {begin, view.size()};
+                    };
                     rows.push_back({row.as_i32(0), row.as_bool(3),
-                        copy_text(row.as_str_view(1)), copy_text(row.as_str_view(2)),
-                        copy_text(row.as_str_view(4))});
+                        copy_text(title), copy_text(body), copy_text(summary)});
                 });
         }
         std::vector<std::string> paths;
