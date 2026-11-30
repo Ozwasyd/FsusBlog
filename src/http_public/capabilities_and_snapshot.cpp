@@ -1255,12 +1255,11 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         });
         // Resolve names and descriptions from the taxonomy rows already
         // read by this transaction instead of repeating them on every edge.
+        // Assembly joins these edges only to the already-filtered articles.
         pipe.push_back({
             "SELECT ap.article_id, artg.tag_id "
             "FROM public.article_publication ap "
-            "JOIN public.article a ON a.id = ap.article_id "
-            "JOIN public.article_revision_tag artg ON artg.article_id = ap.article_id AND artg.revision = ap.revision "
-            "WHERE NOT a.deleted",
+            "JOIN public.article_revision_tag artg ON artg.article_id = ap.article_id AND artg.revision = ap.revision",
             {},
             [&tag_ids_by_article](const pg::PgRowView& rv) {
                 if (rv.size() >= 2) tag_ids_by_article[rv.as_i32(0)].push_back(rv.as_i32(1));

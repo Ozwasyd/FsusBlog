@@ -534,7 +534,16 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
     const auto rights_id = rights_only.id;
     require(rights_only.category_id != category_id, "Rights-only fixture is outside the renamed category");
     const auto keep_id = with_category.id;
-    const auto remove_id = previous->articles.back().id;
+    const auto& removed = previous->articles.back();
+    const auto remove_id = removed.id;
+    constexpr std::string_view deleted_term = "tombstonefixtureterm";
+    require(!removed.tags.empty(), "Deleted fixture must have published tag edges");
+    const auto deleted_tag = removed.tags.front().id;
+    const auto finds_removed = [&](const auto& snap) {
+        const auto hits = snap->search_engine.search(deleted_term, std::nullopt, deleted_tag);
+        return std::ranges::any_of(hits, [&](const auto& hit) { return hit.article_id == remove_id; });
+    };
+    require(finds_removed(previous), "Deleted fixture is searchable through its tag before deletion");
     (void)db.execute_args("UPDATE public.category SET name='Snapshot baseline renamed category' WHERE id=$1", category_id);
     (void)db.execute_args("UPDATE public.article_revision_rights SET max_excerpt_chars=17, allow_code_copy=false "
                           "WHERE article_id=$1 AND revision=$2", rights_id, rights_only.revision);
@@ -554,6 +563,23 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
             kept.category_name == "Snapshot baseline renamed category" &&
             kept.body_markdown == with_category.body_markdown,
             "A category rename and deletion are visible without refetching retained bodies");
+    require(db.scalar("SELECT 1 FROM public.article_publication WHERE article_id=$1",
+                      std::array{pg::PgParam::i32(remove_id)}).has_value() &&
+            !finds_removed(changed_scope),
+            "A retained publication row cannot make a deleted article searchable");
+    for (const auto& tag : removed.tags) {
+        const auto count = [&](const auto& snap) { return snap->tag_counts.at(snap->tag_index_by_id.at(tag.id)); };
+        const auto no_deleted_posts = [&](const auto& indices) {
+            const auto& slots = indices.at(tag.id);
+            return std::ranges::none_of(slots, [&](const auto slot) {
+                return changed_scope->articles.at(slot).id == remove_id;
+            });
+        };
+        require(count(changed_scope) + 1 == count(previous) &&
+                no_deleted_posts(changed_scope->articles_by_tag) &&
+                no_deleted_posts(changed_scope->related_tag_window),
+                "Retained tag edges do not leak into counts, lists or related candidates");
+    }
     server::Publications full(caps, lease);
     const auto cold_start = monotonic_ns();
     const auto cold = full.rebuild_from_db(pool, Class::PublicRead);
@@ -563,6 +589,10 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
             cold->preencoded_home_10.raw == changed_scope->preencoded_home_10.raw &&
             cold->preencoded_rss.raw == changed_scope->preencoded_rss.raw,
             "Warm and full reads produce the same home and RSS bytes");
+    require(cold->preencoded_tags_aeds == changed_scope->preencoded_tags_aeds &&
+            cold->articles_by_tag == changed_scope->articles_by_tag &&
+            cold->related_tag_window == changed_scope->related_tag_window && !finds_removed(cold),
+            "Cold and warm tag projections both exclude the deleted publication");
     for (const auto& article : cold->articles) {
         const auto& warm = changed_scope->articles[changed_scope->article_index_by_id.at(article.id)];
         require(warm.summary == article.summary, "Every generated and authored summary matches cold build");
@@ -963,7 +993,8 @@ int main(int argc, char** argv) {
                 for (int a = 1; a <= kNumArticles; ++a) {
                     const auto& owner = admin_ids[static_cast<std::size_t>(a % kNumAdmins)];
                     const std::int64_t ts = now_ms - static_cast<std::int64_t>(kNumArticles - a) * 60'000LL;
-                    const std::string title = std::format("PostgreSQL 18 Internals Deep Dive #{}", a);
+                    const std::string title = std::format("PostgreSQL 18 Internals Deep Dive #{}{}", a,
+                        snapshot_10k && a == 1 ? " tombstonefixtureterm" : "");
                     std::string body = std::format(
                         "## Article #{}\n\nVanilla PostgreSQL 18 Index-Only Scans, Partial Indexes, HOT updates, and PG v3 Pipeline Mode.\n",
                         a);
