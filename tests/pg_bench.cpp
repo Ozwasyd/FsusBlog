@@ -476,10 +476,22 @@ void probe_snapshot_read_baseline(pg::PgConnection& db, const pg::PgConnectionCo
         for (const auto& article : next->articles) {
             body_bytes += article.body_markdown.size();
             const auto& old = previous->articles[previous->article_index_by_id.at(article.id)];
-            if (article.body_markdown == old.body_markdown) continue;
+            if (article.body_markdown == old.body_markdown) {
+                if (article.revision == old.revision && article.published_generation == old.published_generation &&
+                    article.body_markdown.size() > 0) {
+                    require(std::string_view(article.body_markdown).data() == std::string_view(old.body_markdown).data(),
+                            "Unchanged revisions share their immutable body storage");
+                }
+                continue;
+            }
             require(article.id == id && article.revision == old.revision + 1 &&
                     article.published_generation > old.published_generation,
                     "Only the fixture publication changes its body");
+            const auto new_body = std::string_view(article.body_markdown);
+            const auto old_body = std::string_view(old.body_markdown);
+            constexpr std::string_view edit = "Baseline edit. ";
+            require(new_body.starts_with(edit) && new_body.substr(edit.size()) == old_body,
+                    "A retained snapshot still has the preceding revision's exact body");
             changed_bytes += article.body_markdown.size();
             ++changed_bodies;
         }

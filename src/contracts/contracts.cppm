@@ -34,6 +34,28 @@ struct ArticleRightsSummary {
     std::string copy_policy;
 };
 
+// Cheap immutable copies for read snapshots that share a publication revision.
+class SharedArticleBody {
+public:
+    SharedArticleBody& operator=(std::string body) {
+        body_ = body.empty() ? nullptr : std::make_shared<const std::string>(std::move(body));
+        return *this;
+    }
+
+    [[nodiscard]] operator std::string_view() const noexcept {
+        return body_ ? std::string_view(*body_) : std::string_view{};
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return body_ ? body_->size() : 0; }
+
+    friend bool operator==(const SharedArticleBody& a, const SharedArticleBody& b) noexcept {
+        return a.body_ == b.body_ || std::string_view(a) == std::string_view(b);
+    }
+
+private:
+    std::shared_ptr<const std::string> body_;
+};
+
 struct PublishedArticleRecord {
     std::int32_t id = 0;
     std::int64_t revision = 1;
@@ -49,7 +71,7 @@ struct PublishedArticleRecord {
     std::string category_name;
     std::string title;
     std::string summary;
-    std::string body_markdown;
+    SharedArticleBody body_markdown;
     std::string body_html;
     std::string cover_url;
     std::vector<TagItem> tags;

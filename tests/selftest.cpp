@@ -1445,7 +1445,8 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     auto edited = docs;
     for (std::size_t i = 0; i < 64; ++i) {
         ++edited[i].revision;
-        edited[i].body_markdown += " Updated architecture hypernova.";
+        edited[i].body_markdown = std::string(std::string_view(edited[i].body_markdown)) +
+            " Updated architecture hypernova.";
     }
     contracts::PublicSearchEngine serial_delta;
     contracts::PublicSearchEngine parallel_delta;
@@ -1745,7 +1746,24 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     expect_search_reuse([](auto& a) { a.category_name += " renamed"; }, false);
     expect_search_reuse([](auto& a) { a.title += " edited"; }, false);
     expect_search_reuse([](auto& a) { a.summary += " edited"; }, false);
-    expect_search_reuse([](auto& a) { a.body_markdown.front() = 'Z'; }, false);
+    expect_search_reuse([](auto& a) {
+        auto body = std::string(std::string_view(a.body_markdown));
+        body.front() = 'Z';
+        a.body_markdown = std::move(body);
+    }, false);
+    {
+        contracts::PublishedArticleRecord retained;
+        {
+            contracts::PublishedArticleRecord original;
+            original.body_markdown = "Original article body owned by two snapshots.";
+            retained = original;
+            check(std::string_view(retained.body_markdown).data() ==
+                    std::string_view(original.body_markdown).data(), "Identical article copies share body storage");
+            original.body_markdown = "Replacement article body.";
+        }
+        check(std::string_view(retained.body_markdown) == "Original article body owned by two snapshots.",
+                "Retained article body survives replacement and destruction of the original");
+    }
     expect_search_reuse([](auto& a) { ++a.tags.front().id; }, false);
     expect_search_reuse([](auto& a) { a.tags.front().name += " renamed"; }, false);
     expect_search_reuse([](auto& a) { a.tags.push_back({42, "new tag", ""}); }, false);

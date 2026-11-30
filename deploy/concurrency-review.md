@@ -132,8 +132,14 @@ in-place maintenance rewrites of published bodies must restart the
 process or use a new revision. Titles, summaries, taxonomy, rights and
 media are read afresh, and articles not in the projection are removed.
 
-Reused body bytes are copied into the candidate only after returning the
-database lease. This does not yet share body storage across snapshots.
+After returning the database lease, the candidate shares immutable
+publication bodies with the prior snapshot instead of copying their bytes.
+Changed revisions own separate bytes, and either snapshot can outlive the other.
+In three interleaved MacBook PostgreSQL 18 runs per variant with 10,000
+articles and about 20.4 MB of body payload, warm rebuild medians went from
+56.7 to 52.5 ms unchanged and 57.6 to 54.7 ms with one edit. The cold-build
+medians were 195.8 and 197.6 ms. The ~20.4 MB is deduplicated body payload
+between adjacent unchanged snapshots, not a measured RSS reduction.
 The probe now reports actual article body columns returned by PostgreSQL
 (`body_rows_read`, `body_bytes_read`); metadata and wire overhead are
 not included. A changed batch adds a query round trip, so fewer body

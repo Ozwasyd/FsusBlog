@@ -1380,7 +1380,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     auto& snap = input.snapshot;
     auto& db_pages = input.db_pages;
     snap->derived_summaries.resize(snap->articles.size());
-    // Copy immutable source bytes only after returning the database lease.
+    // Share immutable revision bodies only after returning the database lease.
     for (const auto& [slot, previous_slot] : input.reused_bodies) {
         auto& next = snap->articles[slot];
         const auto& previous = prev_snap->articles[previous_slot];
