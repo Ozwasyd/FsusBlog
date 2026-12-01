@@ -624,32 +624,75 @@ struct AnalyzedDoc {
         std::uint32_t size;
         const std::uint8_t* payload;
     };
-    struct TermRun {
-        std::uint32_t hash;
-        std::size_t begin, count;
+    // A page-local flat table maps a term hash to a dense run. The table
+    // stores the full hash, so hash zero is valid and collisions probe normally.
+    // Page estimation charges at least 40 bytes per posting, bounding all
+    // counts, dense indices and cursors well below uint32_t.
+    struct TermSlot {
+        std::uint32_t hash = 0;
+        std::uint32_t run_plus_one = 0;
     };
-    // Count before scattering into one allocation. The second pass keeps
-    // document order within each term; sorted runs preserve wire order.
-    std::unordered_map<std::uint32_t, std::size_t> slots;
+    struct TermRun {
+        std::uint32_t cursor = 0;
+        std::uint32_t count = 0;
+    };
+    std::vector<TermSlot> slots(64);
+    std::vector<TermRun> runs;
+    std::vector<std::uint64_t> ordered_terms;
+    auto locate = [](std::span<TermSlot> table, std::uint32_t hash) -> TermSlot& {
+        const auto mask = table.size() - 1;
+        const auto mixed = static_cast<std::uint32_t>(hash * 0x9e3779b1u);
+        std::size_t i = (mixed ^ (mixed >> 16)) & mask;
+        while (table[i].run_plus_one && table[i].hash != hash) i = (i + 1) & mask;
+        return table[i];
+    };
+
     std::size_t payload_bytes = 0;
+    std::size_t posting_count = 0;
     for (const auto* d : docs) {
         payload_bytes += d->corpus_posting_payload.size();
-        for (const auto& term : d->corpus_terms) ++slots[term.hash];
+        posting_count += d->corpus_terms.size();
     }
-    std::vector<TermRun> runs;
-    runs.reserve(slots.size());
-    for (const auto& [hash, count] : slots) runs.push_back({hash, 0, count});
-    std::ranges::sort(runs, {}, &TermRun::hash);
-    std::size_t item_count = 0;
-    for (auto& run : runs) {
-        run.begin = item_count;
-        slots.find(run.hash)->second = item_count;
-        item_count += run.count;
-    }
-    std::vector<PostingItem> postings(item_count);
+    std::vector<std::uint32_t> posting_runs;
+    posting_runs.reserve(posting_count);
     for (const auto* d : docs) {
         for (const auto& term : d->corpus_terms) {
-            postings[slots.find(term.hash)->second++] =
+            auto* slot = &locate(slots, term.hash);
+            if (slot->run_plus_one == 0) {
+                if (runs.size() >= slots.size() * 3 / 4) {
+                    std::vector<TermSlot> grown(slots.size() * 2);
+                    for (const auto& occupied : slots) {
+                        if (occupied.run_plus_one) locate(grown, occupied.hash) = occupied;
+                    }
+                    slots.swap(grown);
+                    slot = &locate(slots, term.hash);
+                }
+                const auto index = static_cast<std::uint32_t>(runs.size());
+                slot->hash = term.hash;
+                slot->run_plus_one = index + 1;
+                ordered_terms.push_back((std::uint64_t{term.hash} << 32) | index);
+                runs.push_back({0, 1});
+            } else {
+                ++runs[slot->run_plus_one - 1].count;
+            }
+            posting_runs.push_back(slot->run_plus_one - 1);
+        }
+    }
+    std::ranges::sort(ordered_terms);
+    std::uint32_t item_count = 0;
+    for (auto key : ordered_terms) {
+        auto& run = runs[static_cast<std::uint32_t>(key)];
+        run.cursor = item_count;
+        item_count += run.count;
+    }
+    std::vector<PostingItem> postings(posting_count);
+    // The recorded dense indices are in the same order as the document walk.
+    // Scattering therefore does not have to hash or probe the term again.
+    auto run_id = posting_runs.begin();
+    for (const auto* d : docs) {
+        for (const auto& term : d->corpus_terms) {
+            auto& run = runs[*run_id++];
+            postings[run.cursor++] =
                 PostingItem{d->article.id, term.size, d->corpus_posting_payload.data() + term.offset};
         }
     }
@@ -666,8 +709,10 @@ struct AnalyzedDoc {
     std::vector<std::uint8_t> posting_bytes;
     posting_bytes.reserve(payload_bytes + item_count * 2 + runs.size());
 
-    for (const auto& [hash, begin, count] : runs) {
-        const auto plist = std::span(postings).subspan(begin, count);
+    for (const auto key : ordered_terms) {
+        const auto hash = static_cast<std::uint32_t>(key >> 32);
+        const auto& run = runs[static_cast<std::uint32_t>(key)];
+        const auto plist = std::span(postings).subspan(run.cursor - run.count, run.count);
         auto start = static_cast<std::int32_t>(posting_bytes.size());
         write_varint(posting_bytes, static_cast<std::uint32_t>(plist.size()));
         std::int32_t prev_id = 0;
