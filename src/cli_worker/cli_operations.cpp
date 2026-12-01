@@ -234,84 +234,167 @@ int cmd_inventory(std::span<const std::string_view> rest) {
 
 int cmd_admin_identity(std::span<const std::string_view> rest) {
     if (rest.size() < 2) {
-        throw std::runtime_error("Usage: fsusblog-cli admin-identity <bootstrap|rotate-passkey|revoke-all|disable> <HANDLE>");
+        throw std::runtime_error("Usage: fsusblog-cli admin-identity <bootstrap|promote|demote|rotate-passkey|revoke-all|disable> <HANDLE|NAME>");
     }
     std::string_view sub = rest[0];
     std::string_view handle = rest[1];
-    if (!is_valid_admin_handle(handle)) {
-        throw std::runtime_error("Admin handle must match ^[a-z][a-z0-9_.-]{0,63}$.");
+    if (sub == "bootstrap") {
+        if (!is_valid_admin_handle(handle)) {
+            throw std::runtime_error("Admin handle must match ^[a-z][a-z0-9_.-]{0,63}$.");
+        }
+    } else if (handle.empty() || handle.size() > 64) {
+        throw std::runtime_error("Account name must be 1..64 bytes.");
     }
 
     auto db = connect_from_env();
     pg::PgTransaction tx(db);
 
-    if (sub == "bootstrap" || sub == "rotate-passkey") {
-        auto existing = db.query_args("SELECT id, generation FROM public.admin_principal WHERE handle = $1 FOR UPDATE", handle);
+    auto retire_sessions = [&](const Uuid& pid) {
+        std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
+        db.execute(
+            "WITH retired AS (DELETE FROM public.user_session WHERE user_id = $1 RETURNING user_id, sign_in_id) "
+            "UPDATE public.admin_sign_in si "
+            "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+            "FROM retired WHERE retired.sign_in_id IS NOT NULL "
+            "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
+            dp);
+        db.execute(
+            "UPDATE public.admin_sign_in SET ended_at = LEAST(expires_at, GREATEST(started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+            "WHERE principal_id = $1 AND ended_at IS NULL",
+            dp);
+    };
+
+    if (sub == "bootstrap") {
+        auto existing = db.query_args("SELECT id, generation FROM public.blog_user WHERE name = $1 FOR UPDATE", handle);
         Uuid pid{};
         std::int64_t next_gen = 1;
         if (existing.empty()) {
             pid = crypto::make_uuid_v4();
-            auto uh = crypto::random_bytes(32);
-            db.execute_args("INSERT INTO public.admin_principal (id, handle, user_handle, enabled, generation) "
-                "VALUES ($1, $2, $3, true, 1)",
-                pid, handle, uh);
+            db.execute_args("INSERT INTO public.blog_user (id, name, role, enabled, generation) "
+                "VALUES ($1, $2, 'admin', true, 1)",
+                pid, handle);
         } else {
             pid = existing[0][0].as_uuid();
             next_gen = existing[0][1].as_i64() + 1;
-            db.execute_args("UPDATE public.admin_principal SET enabled = true, generation = $1, "
+            db.execute_args("UPDATE public.blog_user SET role = 'admin', enabled = true, generation = $1, "
                 "generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $2",
                 next_gen, pid);
+            retire_sessions(pid);
             std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
-            db.execute(
-                "UPDATE public.admin_sign_in SET ended_at = LEAST(pg_catalog.clock_timestamp(), expires_at) "
-                "WHERE principal_id = $1 AND ended_at IS NULL", dp);
-            db.execute("DELETE FROM public.admin_session WHERE principal_id = $1", dp);
-            db.execute("DELETE FROM public.admin_passkey_credential WHERE principal_id = $1", dp);
+            db.execute("DELETE FROM public.login_ticket WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.passkey_challenge WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.mfa_setup WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.mfa_flow WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.site_recovery_flow WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.site_recovery_rebind WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.site_recovery_key WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.passkey_credential WHERE user_id = $1", dp);
         }
 
         auto [tok, dig] = crypto::generate_token_43();
-        const std::int64_t exp_ms = unix_ms_now() + 30 * 60 * 1000LL;
-        db.execute_args("INSERT INTO public.admin_invitation (digest, principal_id, generation, expires_at) "
-            "VALUES ($1, $2, $3, $4) "
-            "ON CONFLICT (principal_id) DO UPDATE SET digest = EXCLUDED.digest, "
-            "generation = EXCLUDED.generation, expires_at = EXCLUDED.expires_at",
-            dig, pid, next_gen, pg::PgTimestamptz{exp_ms});
-
+        const std::int64_t exp_ms = unix_ms_now() + 10 * 60 * 1000LL;
+        db.execute_args("INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)",
+            dig, pid, pg::PgTimestamptz{exp_ms});
         db.execute_args("INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
-            "VALUES ($1, $2, pg_catalog.clock_timestamp(), 'fsusblog-cli')",
-            pid, sub);
+            "VALUES ($1, 'bootstrap', pg_catalog.clock_timestamp(), 'fsusblog-cli')",
+            pid);
         tx.commit();
 
         std::cout << json::stringify(json::obj(
             "principalId", pid.to_string(),
             "handle", std::string(handle),
+            "role", std::string("admin"),
             "generation", next_gen,
+            "ticket", tok,
             "bootstrapToken", tok,
             "expiresAtUtc", format_iso8601_utc(exp_ms))) << "\n";
         return 0;
     }
 
-    if (sub == "revoke-all" || sub == "disable") {
-        bool disable_flag = (sub == "disable");
-        auto rows = db.query_args("SELECT id, generation FROM public.admin_principal WHERE handle = $1 FOR UPDATE", handle);
-        if (rows.empty()) throw std::runtime_error("Admin principal not found.");
+    if (sub == "promote") {
+        auto rows = db.query_args(
+            "SELECT id, generation FROM public.blog_user WHERE name = $1 AND role = 'user' AND enabled FOR UPDATE",
+            handle);
+        if (rows.empty()) throw std::runtime_error("Enabled non-administrator account not found.");
         Uuid pid = rows[0][0].as_uuid();
         std::int64_t next_gen = rows[0][1].as_i64() + 1;
-        db.execute_args("UPDATE public.admin_principal SET enabled = $1, generation = $2, "
-            "generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $3",
-            !disable_flag, next_gen, pid);
+        db.execute_args(
+            "UPDATE public.blog_user SET role = 'admin', generation = $1, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $2",
+            next_gen, pid);
+        retire_sessions(pid);
         std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
-        db.execute(
-            "UPDATE public.admin_sign_in SET ended_at = LEAST(pg_catalog.clock_timestamp(), expires_at) "
-            "WHERE principal_id = $1 AND ended_at IS NULL", dp);
-        db.execute("DELETE FROM public.admin_session WHERE principal_id = $1", dp);
-        db.execute("DELETE FROM public.admin_invitation WHERE principal_id = $1", dp);
+        db.execute("DELETE FROM public.login_ticket WHERE user_id = $1", dp);
+        db.execute("DELETE FROM public.passkey_challenge WHERE user_id = $1", dp);
+        db.execute("DELETE FROM public.mfa_setup WHERE user_id = $1", dp);
+        db.execute("DELETE FROM public.mfa_flow WHERE user_id = $1", dp);
+        db.execute_args("INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
+            "VALUES ($1, 'promote', pg_catalog.clock_timestamp(), 'fsusblog-cli')",
+            pid);
         tx.commit();
 
         std::cout << json::stringify(json::obj(
             "principalId", pid.to_string(),
             "handle", std::string(handle),
-            "enabled", !disable_flag,
+            "role", std::string("admin"),
+            "enabled", true,
+            "generation", next_gen)) << "\n";
+        return 0;
+    }
+
+    if (sub == "demote" || sub == "rotate-passkey" || sub == "revoke-all" || sub == "disable") {
+        auto rows = db.query_args(
+            "SELECT id, generation FROM public.blog_user WHERE name = $1 AND role = 'admin' AND enabled FOR UPDATE",
+            handle);
+        if (rows.empty()) throw std::runtime_error("Enabled administrator account not found.");
+        Uuid pid = rows[0][0].as_uuid();
+        std::int64_t next_gen = rows[0][1].as_i64() + 1;
+        const std::string next_role = (sub == "demote") ? "user" : "admin";
+        const bool next_enabled = (sub != "disable");
+        db.execute_args(
+            "UPDATE public.blog_user SET role = $1, enabled = $2, generation = $3, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $4",
+            next_role, next_enabled, next_gen, pid);
+        retire_sessions(pid);
+        std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
+        db.execute("DELETE FROM public.login_ticket WHERE user_id = $1", dp);
+        db.execute("DELETE FROM public.passkey_challenge WHERE user_id = $1", dp);
+        db.execute("DELETE FROM public.mfa_setup WHERE user_id = $1", dp);
+        db.execute("DELETE FROM public.mfa_flow WHERE user_id = $1", dp);
+        db.execute("DELETE FROM public.site_recovery_flow WHERE user_id = $1", dp);
+        if (sub == "rotate-passkey" || sub == "disable") {
+            db.execute("DELETE FROM public.site_recovery_rebind WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.site_recovery_key WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.passkey_credential WHERE user_id = $1", dp);
+        }
+        if (sub == "disable") {
+            db.execute("DELETE FROM public.mfa_recovery_code WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.mfa_totp WHERE user_id = $1", dp);
+        }
+        db.execute_args("INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
+            "VALUES ($1, $2, pg_catalog.clock_timestamp(), 'fsusblog-cli')",
+            pid, sub);
+
+        if (sub == "rotate-passkey") {
+            auto [tok, dig] = crypto::generate_token_43();
+            const std::int64_t exp_ms = unix_ms_now() + 10 * 60 * 1000LL;
+            db.execute_args("INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)",
+                dig, pid, pg::PgTimestamptz{exp_ms});
+            tx.commit();
+            std::cout << json::stringify(json::obj(
+                "principalId", pid.to_string(),
+                "handle", std::string(handle),
+                "role", next_role,
+                "generation", next_gen,
+                "ticket", tok,
+                "bootstrapToken", tok,
+                "expiresAtUtc", format_iso8601_utc(exp_ms))) << "\n";
+            return 0;
+        }
+        tx.commit();
+        std::cout << json::stringify(json::obj(
+            "principalId", pid.to_string(),
+            "handle", std::string(handle),
+            "role", next_role,
+            "enabled", next_enabled,
             "generation", next_gen)) << "\n";
         return 0;
     }
@@ -329,22 +412,17 @@ int cmd_operator_or_ticket(std::string_view name, bool ensure_admin) {
     std::array<pg::PgParam, 1> np = {pg::PgParam::text(name)};
     auto urows = db.query("SELECT id, generation FROM public.blog_user WHERE name = $1 FOR UPDATE", np);
     Uuid uid{};
+    const std::string role = ensure_admin ? "admin" : "user";
     if (urows.empty()) {
         uid = crypto::make_uuid_v4();
-        db.execute_args("INSERT INTO public.blog_user (id, name, enabled, generation) VALUES ($1, $2, true, 1)", uid, name);
+        db.execute_args("INSERT INTO public.blog_user (id, name, role, enabled, generation) VALUES ($1, $2, $3, true, 1)",
+            uid, name, role);
     } else {
         uid = urows[0][0].as_uuid();
-        db.execute_args("UPDATE public.blog_user SET enabled = true WHERE id = $1", uid);
-    }
-
-    if (ensure_admin && is_valid_admin_handle(name)) {
-        auto arows = db.query("SELECT id FROM public.admin_principal WHERE handle = $1", np);
-        if (arows.empty()) {
-            Uuid pid = crypto::make_uuid_v4();
-            auto uh = crypto::random_bytes(32);
-            db.execute_args("INSERT INTO public.admin_principal (id, handle, user_handle, enabled, generation) "
-                "VALUES ($1, $2, $3, true, 1)",
-                pid, name, uh);
+        if (ensure_admin) {
+            db.execute_args("UPDATE public.blog_user SET role = 'admin', enabled = true WHERE id = $1", uid);
+        } else {
+            db.execute_args("UPDATE public.blog_user SET enabled = true WHERE id = $1", uid);
         }
     }
 
@@ -357,6 +435,7 @@ int cmd_operator_or_ticket(std::string_view name, bool ensure_admin) {
     std::cout << json::stringify(json::obj(
         "userId", uid.to_string(),
         "name", std::string(name),
+        "role", role,
         "ticket", ticket_tok,
         "expiresAtUtc", format_iso8601_utc(exp_ms))) << "\n";
     return 0;
@@ -365,12 +444,20 @@ int cmd_operator_or_ticket(std::string_view name, bool ensure_admin) {
 int cmd_revoke(std::string_view name) {
     auto db = connect_from_env();
     pg::PgTransaction tx(db);
-    auto rows = db.query_args("UPDATE public.blog_user SET generation = generation + 1 WHERE name = $1 RETURNING id, generation",
+    auto rows = db.query_args(
+        "UPDATE public.blog_user SET generation = generation + 1, generation_changed_at = pg_catalog.clock_timestamp() "
+        "WHERE name = $1 RETURNING id, generation",
         name);
     if (rows.empty()) throw std::runtime_error("User not found.");
     Uuid uid = rows[0][0].as_uuid();
     std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(uid)};
-    db.execute("DELETE FROM public.user_session WHERE user_id = $1", dp);
+    db.execute(
+        "WITH retired AS (DELETE FROM public.user_session WHERE user_id = $1 RETURNING user_id, sign_in_id) "
+        "UPDATE public.admin_sign_in si "
+        "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+        "FROM retired WHERE retired.sign_in_id IS NOT NULL "
+        "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
+        dp);
     db.execute("DELETE FROM public.login_ticket WHERE user_id = $1", dp);
     tx.commit();
 

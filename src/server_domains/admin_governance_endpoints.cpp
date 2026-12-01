@@ -132,7 +132,7 @@ http::Response handle_author_article_page_query(
         if (!article_id || *article_id <= 0) throw BusinessError(Rejection::Invalid, "Invalid article filter.");
     }
 
-    std::string where = trash ? "WHERE a.deleted" : "WHERE NOT a.deleted";
+    std::string where = trash ? "WHERE a.deleted AND a.purged_at IS NULL" : "WHERE NOT a.deleted";
     std::vector<pg::PgParam> params;
     if (owner_scoped) {
         params.push_back(pg::PgParam::uuid(admin.uuid));
@@ -505,7 +505,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 need_proof = true;
                 return;
             }
-            auto arows = db.query_args("SELECT revision, title, body FROM public.article WHERE id = $1 AND deleted FOR UPDATE",
+            auto arows = db.query_args("SELECT revision, title, body FROM public.article WHERE id = $1 AND deleted AND purged_at IS NULL FOR UPDATE",
                 cmd.article_id);
             if (arows.empty() || arows[0][0].as_i64() != cmd.expected_revision) {
                 throw BusinessError(Rejection::Conflict, "Deleted article not found or revision changed.");
@@ -538,7 +538,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 "FROM public.article a "
                 "JOIN public.article_publication_history h ON h.article_id = a.id AND h.publication_id IS NOT NULL "
                 "JOIN public.article_revision r ON r.article_id = a.id AND r.revision = h.revision "
-                "WHERE a.id = $1 AND a.deleted ORDER BY h.event_no DESC LIMIT 1", art_id);
+                "WHERE a.id = $1 AND a.deleted AND a.purged_at IS NULL ORDER BY h.event_no DESC LIMIT 1", art_id);
             if (rows.empty()) throw BusinessError(Rejection::NotFound, "Trashed article publication not found.");
             auto [cur_rev, src_rev, src_pub, title] = rows[0].unpack<std::int64_t, std::int64_t, std::int64_t, std::string>();
             return wire::AdminArticleTrashPublicationPreview{art_id, cur_rev, src_rev, src_pub, std::move(title)};
@@ -547,7 +547,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     add_admin_step_up_execute<AdminStepUpAction::RestoreDeletedPublication, wire::AdminArticleTrashPublicationIntent, 4096, true>(
         router, runtime, wire::routes::AdminArticleTrashPublicationExecute,
         [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleTrashPublicationIntent& cmd, const std::array<std::uint8_t, 32>& fp) {
-            auto arows = db.query_args("SELECT revision, publication_count FROM public.article WHERE id = $1 AND deleted FOR UPDATE", cmd.article_id);
+            auto arows = db.query_args("SELECT revision, publication_count FROM public.article WHERE id = $1 AND deleted AND purged_at IS NULL FOR UPDATE", cmd.article_id);
             if (arows.empty() || arows[0][0].as_i64() != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Article revision changed.");
             auto srows = db.query_args("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", cmd.article_id, cmd.source_revision);
             if (srows.empty()) throw BusinessError(Rejection::NotFound, "Source revision not found.");
@@ -585,6 +585,209 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         });
 
     // =========================================================================
+    // 4b. Admin Article Trash Permanent Deletion (5 routes: Availability, Preview, Begin, Complete, Execute)
+    // =========================================================================
+    auto read_trash_purge_preview = [](pg::PgConnection& db, std::int32_t art_id, std::int64_t expected_rev, bool locking) -> wire::AdminArticleTrashPurgePreview {
+        if (art_id <= 0 || expected_rev <= 0) {
+            throw BusinessError(Rejection::Invalid, "Invalid article trash purge coordinates.");
+        }
+        if (locking) {
+            if (!db.scalar_args("SELECT id FROM public.article WHERE id = $1 FOR UPDATE", art_id)) {
+                throw BusinessError(Rejection::Conflict, "The deleted article changed before this action completed.");
+            }
+        }
+        auto rows = db.query_args(
+            "SELECT a.revision, a.title, ("
+            "  a.publication_count > 0"
+            "  OR EXISTS(SELECT 1 FROM public.article_publication p WHERE p.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.article_publication_history h WHERE h.article_id = a.id"
+            "      AND (h.publication_id IS NOT NULL OR h.publication_no > 0 OR h.kind <> 'delete' OR h.admin_actor_id IS NOT NULL))"
+            "  OR EXISTS(SELECT 1 FROM public.article_publication_rights pr WHERE pr.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.article_publication_responsibility ps WHERE ps.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.article_publication_canonical pc WHERE pc.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.article_publication_media pm WHERE pm.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.admin_article_rollback rb WHERE rb.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.comment c WHERE c.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.comment_public_write cw WHERE cw.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.article_read_hour rh WHERE rh.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.article_read_dwell rd WHERE rd.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.article_read_total rt WHERE rt.article_id = a.id)"
+            "  OR EXISTS(SELECT 1 FROM public.v1_anon_nullifier vn WHERE vn.article_id = a.id)"
+            ") "
+            "FROM public.article a "
+            "WHERE a.id = $1 AND a.deleted AND a.purged_at IS NULL AND a.published_revision IS NULL "
+            "  AND NOT EXISTS(SELECT 1 FROM public.article_publication p WHERE p.article_id = a.id)",
+            art_id);
+        if (rows.empty() || rows[0][0].as_i64() != expected_rev) {
+            throw BusinessError(Rejection::Conflict, "The deleted article changed before this action completed.");
+        }
+        auto blk_cell = db.scalar_args(
+            "SELECT COUNT(DISTINCT canvas_id)::int FROM ("
+            "  SELECT canvas_id FROM public.canvas_node WHERE article_id = $1 "
+            "  UNION "
+            "  SELECT canvas_id FROM public.canvas_link_plan WHERE applied_article_id = $1"
+            ") refs",
+            art_id);
+        std::int32_t blocking_canvas = blk_cell ? blk_cell->as_i32() : 0;
+        const bool retained = rows[0][2].as_bool();
+        wire::AdminArticleTrashPurgePreview preview{};
+        preview.article_id = art_id;
+        preview.expected_revision = rows[0][0].as_i64();
+        preview.disposition = retained
+            ? wire::ArticleTrashPurgeDisposition::SealLedgerRetained
+            : wire::ArticleTrashPurgeDisposition::HardDelete;
+        preview.blocking_canvas_count = blocking_canvas;
+        preview.title = rows[0][1].as_str();
+        return preview;
+    };
+
+    auto require_actionable_purge = [](const wire::AdminArticleTrashPurgeIntent& intent,
+                                       const wire::AdminArticleTrashPurgePreview& preview) {
+        if (preview.disposition != intent.disposition) {
+            throw BusinessError(Rejection::Conflict, "The article trash purge disposition changed. Reload the trash.");
+        }
+        if (preview.blocking_canvas_count > 0) {
+            throw BusinessError(Rejection::Conflict,
+                std::format("This article is still referenced by {} Canvas document(s). Remove those Canvas references before permanently deleting it.",
+                    preview.blocking_canvas_count));
+        }
+    };
+
+    add_admin_availability(router, runtime, wire::routes::AdminArticleTrashPurgeAvailability);
+
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminArticleTrashPurgePreview,
+        [read_trash_purge_preview](pg::PgConnection& db, const AuthenticatedActor&, const http::Request& req) {
+            auto art_id = parse_int<std::int32_t>(req.query_bounded("articleId", 10).value_or("")).value_or(0);
+            auto rev = parse_int<std::int64_t>(req.query_bounded("revision", 19).value_or("")).value_or(0);
+            return read_trash_purge_preview(db, art_id, rev, false);
+        }, RatePolicy::Query, false, true);
+
+    router.add(Method::Post, wire::routes::AdminArticleTrashPurgeBegin,
+        [&runtime, read_trash_purge_preview, require_actionable_purge](const http::Request& req) {
+            auto cmd = wire::Aeds::decode_record<wire::AdminArticleTrashPurgeIntent>(
+                req.require_aeds_body(wire::limits::AdminArticleTrashPurgeIntentFrameBytes),
+                wire::limits::AdminArticleTrashPurgeIntentFrameBytes);
+            auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            auto admin = runtime.require_admin(conn.get(), req, false);
+            std::vector<std::uint8_t> frame;
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                auto preview = read_trash_purge_preview(db, cmd.article_id, cmd.expected_revision, false);
+                require_actionable_purge(cmd, preview);
+                frame = runtime.begin_admin_step_up(db, admin, AdminStepUpAction::PurgeArticleTrash, fp);
+            });
+            return aeds_no_store(std::move(frame));
+        }, {RatePolicy::Command, true});
+
+    add_admin_step_up_complete<AdminStepUpAction::PurgeArticleTrash>(router, runtime, wire::routes::AdminArticleTrashPurgeComplete);
+
+    router.add(Method::Post, wire::routes::AdminArticleTrashPurgeExecute,
+        [&runtime, read_trash_purge_preview, require_actionable_purge](const http::Request& req) {
+            auto cmd = wire::Aeds::decode_record<wire::AdminArticleTrashPurgeIntent>(
+                req.require_aeds_body(wire::limits::AdminArticleTrashPurgeIntentFrameBytes),
+                wire::limits::AdminArticleTrashPurgeIntentFrameBytes);
+            auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+            auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+            auto admin = runtime.require_admin(conn.get(), req, true);
+            wire::AdminArticleTrashPurgeReceipt receipt{};
+            bool need_proof = false;
+
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                auto ex = db.query_args(
+                    "SELECT fingerprint, article_id, expected_revision, disposition "
+                    "FROM public.admin_article_trash_purge WHERE principal_id = $1 AND command_id = $2",
+                    admin.uuid, cmd.idempotency_key);
+                if (!ex.empty()) {
+                    if (!crypto::fixed_time_equals(ex[0][0].as_bytes(), fp)) {
+                        throw BusinessError(Rejection::Conflict, "This administrator command key is already in use.");
+                    }
+                    receipt = wire::AdminArticleTrashPurgeReceipt{
+                        ex[0][1].as_i32(), ex[0][2].as_i64(),
+                        static_cast<wire::ArticleTrashPurgeDisposition>(ex[0][3].as_i16())
+                    };
+                    return;
+                }
+                if (!runtime.consume_admin_step_up_proof(db, admin, AdminStepUpAction::PurgeArticleTrash,
+                                                         req.header(wire::headers::MfaProof), fp)) {
+                    need_proof = true;
+                    return;
+                }
+                auto preview = read_trash_purge_preview(db, cmd.article_id, cmd.expected_revision, true);
+                require_actionable_purge(cmd, preview);
+
+                if (preview.disposition == wire::ArticleTrashPurgeDisposition::HardDelete) {
+                    static constexpr std::array<std::string_view, 28> kDeleteStmts = {
+                        "DELETE FROM public.article_revision_cover WHERE article_id = $1",
+                        "DELETE FROM public.article_revision_media WHERE article_id = $1",
+                        "DELETE FROM public.author_document_export WHERE article_id = $1",
+                        "DELETE FROM public.author_text_posting WHERE article_id = $1",
+                        "DELETE FROM public.author_text_document WHERE article_id = $1",
+                        "DELETE FROM public.author_text_property_posting WHERE article_id = $1",
+                        "DELETE FROM public.author_text_property_document WHERE article_id = $1",
+                        "DELETE FROM public.article_revision_property_snapshot WHERE article_id = $1",
+                        "DELETE FROM public.article_property_snapshot_field WHERE article_id = $1",
+                        "DELETE FROM public.article_property_snapshot WHERE article_id = $1",
+                        "DELETE FROM public.property_value_command WHERE article_id = $1",
+                        "DELETE FROM public.property_value WHERE article_id = $1",
+                        "DELETE FROM public.property_article WHERE article_id = $1",
+                        "DELETE FROM public.author_recent_open WHERE article_id = $1",
+                        "DELETE FROM public.article_schedule WHERE article_id = $1",
+                        "DELETE FROM public.article_schedule_receipt r USING public.article_command c WHERE r.actor_id = c.actor_id AND r.command_id = c.command_id AND c.article_id = $1",
+                        "DELETE FROM public.article_rollback WHERE article_id = $1",
+                        "DELETE FROM public.admin_article_trash_restore WHERE article_id = $1",
+                        "DELETE FROM public.article_body_insertion WHERE article_id = $1",
+                        "DELETE FROM public.article_revision_tag WHERE article_id = $1",
+                        "DELETE FROM public.article_revision_category WHERE article_id = $1",
+                        "UPDATE public.article_revision_responsibility SET source_snapshot_id = NULL WHERE article_id = $1 AND source_snapshot_id IS NOT NULL",
+                        "DELETE FROM public.article_revision_responsibility WHERE article_id = $1",
+                        "DELETE FROM public.article_revision_rights WHERE article_id = $1",
+                        "DELETE FROM public.article_publication_history WHERE article_id = $1",
+                        "DELETE FROM public.blog_outbox WHERE article_id = $1",
+                        "DELETE FROM public.article_command WHERE article_id = $1",
+                        "DELETE FROM public.article_revision WHERE article_id = $1",
+                    };
+                    for (auto sql : kDeleteStmts) {
+                        db.execute_args(sql, cmd.article_id);
+                    }
+                    if (db.execute_args("DELETE FROM public.article WHERE id = $1", cmd.article_id) != 1) {
+                        throw BusinessError(Rejection::Conflict, "The deleted article changed before this action completed.");
+                    }
+                } else {
+                    static constexpr std::array<std::string_view, 6> kSealCleanupStmts = {
+                        "DELETE FROM public.author_recent_open WHERE article_id = $1",
+                        "DELETE FROM public.author_text_posting WHERE article_id = $1",
+                        "DELETE FROM public.author_text_document WHERE article_id = $1",
+                        "DELETE FROM public.author_text_property_posting WHERE article_id = $1",
+                        "DELETE FROM public.author_text_property_document WHERE article_id = $1",
+                        "DELETE FROM public.article_schedule WHERE article_id = $1",
+                    };
+                    for (auto sql : kSealCleanupStmts) {
+                        db.execute_args(sql, cmd.article_id);
+                    }
+                    if (db.execute_args(
+                            "UPDATE public.article SET purged_at = pg_catalog.clock_timestamp() "
+                            "WHERE id = $1 AND deleted AND purged_at IS NULL AND published_revision IS NULL AND revision = $2",
+                            cmd.article_id, cmd.expected_revision) != 1) {
+                        throw BusinessError(Rejection::Conflict, "The deleted article changed before this action completed.");
+                    }
+                }
+
+                db.execute_args(
+                    "INSERT INTO public.admin_article_trash_purge "
+                    "(principal_id, command_id, fingerprint, article_id, expected_revision, disposition) "
+                    "VALUES ($1, $2, $3, $4, $5, $6)",
+                    admin.uuid, cmd.idempotency_key, fp, cmd.article_id, cmd.expected_revision,
+                    static_cast<std::int16_t>(preview.disposition));
+
+                receipt = wire::AdminArticleTrashPurgeReceipt{
+                    cmd.article_id, cmd.expected_revision, preview.disposition
+                };
+            });
+            if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+            return aeds_no_store(receipt, admin.permission_session);
+        }, {RatePolicy::Command, true});
+
+    // =========================================================================
     // 5. Admin Article Archive (6 routes: Availability, Page, Preview, StepUp Begin/Complete, Execute)
     // =========================================================================
     add_admin_step_up_ceremony<AdminStepUpAction::ArticleArchive, wire::AdminArticleArchiveIntent,
@@ -601,7 +804,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 "SELECT r.article_id, r.revision, r.publication_id, r.publication_no, r.published_at, a.title "
                 "FROM public.admin_article_rollback r "
                 "JOIN public.article a ON a.id = r.article_id AND a.revision = r.revision "
-                "WHERE r.destination = 3 AND NOT a.deleted AND a.published_revision IS NULL "
+                "WHERE r.destination = 3 AND NOT a.deleted AND a.purged_at IS NULL AND a.published_revision IS NULL "
                 "  AND ($1 = 0 OR r.article_id < $1) "
                 "ORDER BY r.article_id DESC LIMIT 21", before_id);
             bool has_more = rows.row_count() > wire::limits::AdminArticleArchivePageSize;
@@ -623,7 +826,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             auto rows = db.query_args(
                 "SELECT r.revision, r.publication_id, a.title, a.body "
                 "FROM public.admin_article_rollback r JOIN public.article a ON a.id = r.article_id AND a.revision = r.revision "
-                "WHERE r.article_id = $1 AND r.destination = 3 AND NOT a.deleted LIMIT 1", art_id);
+                "WHERE r.article_id = $1 AND r.destination = 3 AND NOT a.deleted AND a.purged_at IS NULL LIMIT 1", art_id);
             if (rows.empty()) throw BusinessError(Rejection::NotFound, "Archived article not found.");
             auto [rev, pub_id, title, body] = rows[0].unpack<std::int64_t, std::int64_t, std::string, std::string>();
             return wire::AdminArticleArchivePreview{art_id, rev, pub_id, std::move(title), std::move(body)};
@@ -732,7 +935,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count = 0)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NOT NULL)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count > 0)::int, "
-                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted)::int, "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted AND a.purged_at IS NULL)::int, "
                   "       COUNT(DISTINCT art.article_id)::int "
                   "FROM public.tag t "
                   "LEFT JOIN public.article_revision_tag art ON art.tag_id = t.id "
@@ -744,7 +947,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count = 0)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NOT NULL)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count > 0)::int, "
-                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted)::int, "
+                  "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted AND a.purged_at IS NULL)::int, "
                   "       COUNT(DISTINCT arc.article_id)::int "
                   "FROM public.category c "
                   "LEFT JOIN public.article_revision_category arc ON arc.category_id = c.id "

@@ -344,7 +344,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 1> fp = {pg::PgParam::bytea(tok_dig)};
             auto rows = db.query(
-                "SELECT u.id, u.generation, ps.account_id, f.scope, f.options "
+                "SELECT u.id, u.generation, ps.account_id, f.scope, f.options, u.role "
                 "FROM public.blog_user u "
                 "JOIN public.passkey_subject ps ON ps.user_id = u.id "
                 "JOIN public.mfa_flow f ON f.user_id = u.id AND f.generation = u.generation "
@@ -357,6 +357,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             account_id = rows[0][2].as_i32();
             auto scope = rows[0][3].as_bytes();
             std::string opts = rows[0][4].as_str();
+            const bool is_admin_acct = (rows[0][5].as_str() == "admin");
             if (scope.size() <= 32 || !crypto::fixed_time_equals(std::span<const std::uint8_t>(scope.data(), 32), bind_dig)) {
                 throw BusinessError(Rejection::Unauthorized, "MFA login binding mismatch.");
             }
@@ -368,9 +369,21 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             std::span<const std::uint8_t> cred_id(scope.data() + 32, scope.size() - 32);
             auto [stok, sdig] = crypto::generate_token_hex();
             sess_tok = std::move(stok);
-            db.execute_args("INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, totp_verified_at) "
-                "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
-                sdig, uid, ugen, pg::PgTimestamptz{access_exp_ms}, cred_id);
+            auto exp_c = db.scalar("SELECT date_trunc('milliseconds', pg_catalog.clock_timestamp() + interval '8 hours')");
+            if (exp_c) access_exp_ms = exp_c->as_unix_ms();
+            std::optional<std::int64_t> sign_in_id;
+            if (is_admin_acct) {
+                auto si_c = db.scalar_args(
+                    "INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at) "
+                    "VALUES ($1, date_trunc('milliseconds', pg_catalog.clock_timestamp()), $2) RETURNING id",
+                    uid, pg::PgTimestamptz{access_exp_ms});
+                if (si_c) sign_in_id = si_c->as_i64();
+            }
+            db.execute_args(
+                "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, totp_verified_at, sign_in_id) "
+                "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp(), $6)",
+                sdig, uid, ugen, pg::PgTimestamptz{access_exp_ms}, cred_id,
+                sign_in_id ? pg::PgParam::i64(*sign_in_id) : pg::PgParam::null(pg::oid::Int8));
             if (persistent) {
                 auto [rtok, rdig] = crypto::generate_token_hex();
                 refresh_tok = std::move(rtok);
@@ -396,7 +409,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
         del_mfa.path = wire::routes::MfaChallengeVerify;
         del_mfa.max_age_seconds = 0;
         resp.add_set_cookie("fsus-v2-mfa-login", "", del_mfa);
-        attach_reader_session_cookie(runtime.capabilities, req, resp, sess_tok, refresh_tok ? refresh_exp_ms : access_exp_ms);
+        attach_session_cookie(runtime.capabilities, req, resp, sess_tok, refresh_tok ? refresh_exp_ms : access_exp_ms);
         if (refresh_tok) attach_refresh_cookie(runtime.capabilities, req, resp, *refresh_tok, refresh_exp_ms);
         return resp;
     }, {RatePolicy::Command});
@@ -423,17 +436,23 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             std::array<pg::PgParam, 1> up = {pg::PgParam::uuid(actor.uuid)};
             db.execute("DELETE FROM public.mfa_recovery_code WHERE user_id = $1", up);
             db.execute("DELETE FROM public.mfa_totp WHERE user_id = $1", up);
-            db.execute("UPDATE public.blog_user SET generation = generation + 1 WHERE id = $1", up);
+            db.execute("UPDATE public.blog_user SET generation = generation + 1, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $1", up);
 
             auto [ntok, ndig] = crypto::generate_token_hex();
             next_tok = std::move(ntok);
-            auto exp_c = db.scalar_args("INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, totp_verified_at) "
-                "SELECT $1, s.user_id, u.generation, s.expires_at, s.passkey_credential_id, NULL "
+            auto exp_c = db.scalar_args("INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, totp_verified_at, sign_in_id) "
+                "SELECT $1, s.user_id, u.generation, s.expires_at, s.passkey_credential_id, NULL, s.sign_in_id "
                 "FROM public.user_session s JOIN public.blog_user u ON u.id = s.user_id "
                 "WHERE s.digest = $2 AND s.expires_at > pg_catalog.clock_timestamp() RETURNING expires_at",
                 ndig, actor.token_sha256);
             if (exp_c) next_exp_ms = exp_c->as_unix_ms();
-            db.execute_args("DELETE FROM public.user_session WHERE user_id = $1 AND digest <> $2", actor.uuid, ndig);
+            db.execute_args(
+                "WITH retired AS (DELETE FROM public.user_session WHERE user_id = $1 AND digest <> $2 RETURNING user_id, sign_in_id) "
+                "UPDATE public.admin_sign_in si "
+                "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+                "FROM retired WHERE retired.sign_in_id IS NOT NULL "
+                "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
+                actor.uuid, ndig);
             db.execute("DELETE FROM public.mfa_flow WHERE user_id = $1", up);
             ok = true;
         });
@@ -442,7 +461,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
 
         auto resp = http::Response::aeds_empty_success();
         resp.set_no_store();
-        if (!next_tok.empty()) attach_reader_session_cookie(runtime.capabilities, req, resp, next_tok, next_exp_ms);
+        if (!next_tok.empty()) attach_session_cookie(runtime.capabilities, req, resp, next_tok, next_exp_ms);
         return resp;
     }, {RatePolicy::Command});
 
@@ -509,7 +528,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto rtok = req.cookie(refresh_cookie_name(req));
             auto rdig = rtok ? crypto::hash_session_token(*rtok) : std::nullopt;
             if (!rdig) return http::Response::aeds_error(401, "REFRESH_EXPIRED_OR_UNKNOWN", {}, req.trace_id);
-            auto atok = req.cookie(SiteCapabilities::reader_cookie_name());
+            auto atok = req.cookie(runtime.capabilities.session_cookie_name());
             auto adig = atok ? crypto::hash_session_token(*atok) : std::nullopt;
 
             enum class RStatus { Rotated, Contention, Rejected, Compromised };
@@ -568,11 +587,19 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                     if (!idle_c) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
                     next_idle_exp = idle_c->as_unix_ms();
 
-                    auto acc_c = db.scalar_args("UPDATE public.user_session SET digest = $2, expires_at = LEAST($3, statement_timestamp() + interval '8 hours') "
-                        "WHERE digest = $1 AND generation = $4 RETURNING expires_at",
+                    clear_admin_step_up_for_session(db, cur_access);
+                    auto acc_rows = db.query_args(
+                        "UPDATE public.user_session SET digest = $2, expires_at = LEAST($3, statement_timestamp() + interval '8 hours') "
+                        "WHERE digest = $1 AND generation = $4 RETURNING user_id, expires_at, sign_in_id",
                         cur_access, na_dig, pg::PgTimestamptz{next_idle_exp}, acct_gen);
-                    if (!acc_c) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
-                    next_access_exp = acc_c->as_unix_ms();
+                    if (acc_rows.empty()) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
+                    next_access_exp = acc_rows[0][1].as_unix_ms();
+                    if (!acc_rows[0][2].is_null) {
+                        db.execute_args(
+                            "UPDATE public.admin_sign_in SET expires_at = GREATEST(expires_at, $3) "
+                            "WHERE principal_id = $1 AND id = $2 AND ended_at IS NULL",
+                            acc_rows[0][0].as_uuid(), acc_rows[0][2].as_i64(), pg::PgTimestamptz{next_access_exp});
+                    }
                     db.execute(
                         "WITH expired AS ("
                         "  SELECT refresh_digest FROM public.site_session_refresh_tombstone "
@@ -608,7 +635,13 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                     return;
                 }
                 // Replay outside contention window -> compromise detected -> revoke entire family!
-                db.execute_args("DELETE FROM public.user_session WHERE digest = $1", cur_access);
+                db.execute_args(
+                    "WITH retired AS (DELETE FROM public.user_session WHERE digest = $1 RETURNING user_id, sign_in_id) "
+                    "UPDATE public.admin_sign_in si "
+                    "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+                    "FROM retired WHERE retired.sign_in_id IS NOT NULL "
+                    "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
+                    cur_access);
                 if (cur_access.size() == 32) {
                     std::array<std::uint8_t, 32> ev{};
                     std::memcpy(ev.data(), cur_access.data(), 32);
@@ -623,7 +656,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             if (status == RStatus::Rotated) {
                 auto resp = http::Response::aeds_empty_success();
                 resp.set_no_store();
-                attach_reader_session_cookie(runtime.capabilities, req, resp, next_access, next_idle_exp);
+                attach_session_cookie(runtime.capabilities, req, resp, next_access, next_idle_exp);
                 resp.set_header(wire::headers::AccessExpiresAtUtc, format_iso8601_utc(next_access_exp));
                 attach_refresh_cookie(runtime.capabilities, req, resp, next_refresh, next_idle_exp);
                 return resp;
@@ -640,29 +673,38 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             if (!req.body.empty()) throw BusinessError(Rejection::Invalid, "This action does not accept a request body.");
             auto rtok = req.cookie(refresh_cookie_name(req));
             auto rdig = rtok ? crypto::hash_session_token(*rtok) : std::nullopt;
-            auto atok = req.cookie(SiteCapabilities::reader_cookie_name());
+            auto atok = req.cookie(runtime.capabilities.session_cookie_name());
             auto adig = atok ? crypto::hash_session_token(*atok) : std::nullopt;
 
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                auto retire_digest = [&](std::span<const std::uint8_t> d) {
+                    db.execute_args(
+                        "WITH retired AS (DELETE FROM public.user_session WHERE digest = $1 RETURNING user_id, sign_in_id) "
+                        "UPDATE public.admin_sign_in si "
+                        "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+                        "FROM retired WHERE retired.sign_in_id IS NOT NULL "
+                        "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
+                        d);
+                };
                 if (rdig) {
                     auto acc = db.scalar_args("SELECT f.access_digest FROM public.site_session_refresh f "
                         "WHERE f.refresh_digest = $1 OR f.family_id = ("
                         "  SELECT family_id FROM public.site_session_refresh_tombstone WHERE refresh_digest = $1 LIMIT 1)",
                         *rdig);
                     if (acc && !acc->is_null) {
-                        db.execute_args("DELETE FROM public.user_session WHERE digest = $1", acc->as_bytes());
+                        retire_digest(acc->as_bytes());
                     }
                 }
                 if (adig) {
-                    db.execute_args("DELETE FROM public.user_session WHERE digest = $1", *adig);
+                    retire_digest(*adig);
                 }
             });
             if (adig && runtime.session_cache) runtime.session_cache->invalidate_digest(*adig);
 
             auto resp = http::Response::aeds_empty_success();
             resp.set_no_store();
-            resp.clear_cookie(SiteCapabilities::reader_cookie_name(), req.is_https || (runtime.capabilities.public_scheme == "https"));
+            clear_session_cookie(runtime.capabilities, req, resp);
             clear_refresh_cookie(runtime.capabilities, req, resp);
             return resp;
         }, {RatePolicy::Command});
@@ -1033,14 +1075,20 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 removed_current = true;
             }
             std::array<pg::PgParam, 2> del_p = {pg::PgParam::bytea(*target_cred), pg::PgParam::uuid(actor.uuid)};
-            db.execute("DELETE FROM public.user_session WHERE user_id = $2 AND passkey_credential_id = $1", del_p);
+            db.execute(
+                "WITH retired AS (DELETE FROM public.user_session WHERE user_id = $2 AND passkey_credential_id = $1 RETURNING user_id, sign_in_id) "
+                "UPDATE public.admin_sign_in si "
+                "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+                "FROM retired WHERE retired.sign_in_id IS NOT NULL "
+                "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
+                del_p);
             db.execute("DELETE FROM public.passkey_credential WHERE credential_id = $1 AND user_id = $2", del_p);
         });
         if (runtime.session_cache) runtime.session_cache->invalidate_actor(actor.uuid, false);
         auto resp = http::Response::aeds_empty_success();
         resp.set_header("Cache-Control", "private, no-store");
         if (removed_current) {
-            resp.clear_cookie(SiteCapabilities::reader_cookie_name(), req.is_https || (runtime.capabilities.public_scheme == "https"));
+            clear_session_cookie(runtime.capabilities, req, resp);
             clear_refresh_cookie(runtime.capabilities, req, resp);
         }
         return resp;
@@ -1508,7 +1556,13 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 if (!ver) throw BusinessError(Rejection::Unauthorized, "Passkey verification failed.");
 
                 std::array<pg::PgParam, 1> up = {pg::PgParam::uuid(actor.uuid)};
-                db.execute("DELETE FROM public.user_session WHERE user_id = $1", up);
+                db.execute(
+                    "WITH retired AS (DELETE FROM public.user_session WHERE user_id = $1 RETURNING user_id, sign_in_id) "
+                    "UPDATE public.admin_sign_in si "
+                    "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+                    "FROM retired WHERE retired.sign_in_id IS NOT NULL "
+                    "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
+                    up);
                 db.execute("DELETE FROM public.passkey_credential WHERE credential_id = $1 AND user_id = $2", kp);
                 db.execute("DELETE FROM public.site_recovery_rebind WHERE user_id = $1", up);
             });
@@ -1516,7 +1570,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto resp = http::Response::aeds_empty_success();
             resp.set_no_store();
             const bool sec = req.is_https || (runtime.capabilities.public_scheme == "https");
-            resp.clear_cookie(SiteCapabilities::reader_cookie_name(), sec);
+            clear_session_cookie(runtime.capabilities, req, resp);
             clear_refresh_cookie(runtime.capabilities, req, resp);
             http::CookieOptions del_rb;
             del_rb.http_only = true;
@@ -1609,11 +1663,14 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 need_proof = true;
                 return;
             }
-            auto cur = db.scalar_args("SELECT handle FROM public.admin_principal WHERE id = $1 FOR UPDATE", admin.uuid);
+            auto cur = db.scalar_args("SELECT name FROM public.blog_user WHERE id = $1 AND role = 'admin' AND enabled FOR UPDATE", admin.uuid);
             if (!cur || cur->as_str() != cmd.expected_handle) {
                 throw BusinessError(Rejection::Conflict, "Administrator handle changed.");
             }
-            db.execute_args("UPDATE public.admin_principal SET handle = $2 WHERE id = $1", admin.uuid, cmd.new_handle);
+            if (db.scalar_args("SELECT 1 FROM public.blog_user WHERE name = $1 AND id <> $2", cmd.new_handle, admin.uuid)) {
+                throw BusinessError(Rejection::Conflict, "This administrator handle is already in use.");
+            }
+            db.execute_args("UPDATE public.blog_user SET name = $2 WHERE id = $1 AND role = 'admin' AND enabled", admin.uuid, cmd.new_handle);
             auto ts = db.scalar_args("INSERT INTO public.admin_handle_rename_audit (principal_id, command_id, fingerprint, previous_handle, next_handle) "
                 "VALUES ($1, $2, $3, $4, $5) RETURNING happened_at",
                 admin.uuid, cmd.idempotency_key, fp, cmd.expected_handle, cmd.new_handle);
@@ -1671,7 +1728,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             "  FROM public.blog_user u "
             "  LEFT JOIN public.passkey_subject s ON s.user_id = u.id "
             "  LEFT JOIN public.comment_public_handle h ON h.user_id = u.id "
-            "  WHERE ($1 = '' OR ($9 AND s.account_id = $3) OR (NOT $9 AND ("
+            "  WHERE u.role = 'user' AND ($1 = '' OR ($9 AND s.account_id = $3) OR (NOT $9 AND ("
             "        u.name ILIKE $2 ESCAPE '\\' OR COALESCE(h.display_name, '') ILIKE $2 ESCAPE '\\' OR ($3::int4 IS NOT NULL AND s.account_id = $3))))"
             "), totals AS ("
             "  SELECT COUNT(*) FILTER (WHERE $4::bool IS NULL OR enabled = $4)::int AS total, "
@@ -1693,8 +1750,8 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             "LEFT JOIN LATERAL (SELECT COUNT(*)::int AS cnt FROM public.user_session us "
             "                   WHERE us.user_id = p.id AND us.generation = p.generation AND us.expires_at > pg_catalog.clock_timestamp()) sess ON p.id IS NOT NULL "
             "LEFT JOIN LATERAL (SELECT COUNT(*)::int AS cnt FROM public.comment_account_owner co WHERE co.user_id = p.id) cm ON p.id IS NOT NULL "
-            "LEFT JOIN LATERAL (SELECT a.happened_at, ap.handle AS actor_handle, a.reason FROM public.admin_reader_governance_audit a "
-            "                   JOIN public.admin_principal ap ON ap.id = a.principal_id WHERE a.user_id = p.id ORDER BY a.id DESC LIMIT 1) ga ON p.id IS NOT NULL "
+            "LEFT JOIN LATERAL (SELECT a.happened_at, ap.name AS actor_handle, a.reason FROM public.admin_reader_governance_audit a "
+            "                   JOIN public.blog_user ap ON ap.id = a.principal_id WHERE a.user_id = p.id ORDER BY a.id DESC LIMIT 1) ga ON p.id IS NOT NULL "
             "ORDER BY p.account_id DESC NULLS LAST, p.id DESC NULLS LAST",
             kw,
             like_pat,
@@ -1754,7 +1811,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::vector<std::uint8_t> frame;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto urows = db.query_args("SELECT enabled, generation FROM public.blog_user WHERE id = $1", cmd.user_id);
+            auto urows = db.query_args("SELECT enabled, generation FROM public.blog_user WHERE id = $1 AND role = 'user'", cmd.user_id);
             if (urows.empty()) throw BusinessError(Rejection::NotFound, "Reader account not found.");
             if (urows[0][1].as_i64() != cmd.expected_generation || urows[0][0].as_bool() == cmd.target_enabled) {
                 throw BusinessError(Rejection::Conflict, "The reader account state changed.");
@@ -1798,13 +1855,13 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 return;
             }
             std::array<pg::PgParam, 1> up = {pg::PgParam::uuid(cmd.user_id)};
-            auto urows = db.query("SELECT enabled, generation FROM public.blog_user WHERE id = $1 FOR UPDATE", up);
+            auto urows = db.query("SELECT enabled, generation FROM public.blog_user WHERE id = $1 AND role = 'user' FOR UPDATE", up);
             if (urows.empty()) throw BusinessError(Rejection::NotFound, "Reader account not found.");
             bool prev_enabled = urows[0][0].as_bool();
             if (urows[0][1].as_i64() != cmd.expected_generation || prev_enabled == cmd.target_enabled) {
                 throw BusinessError(Rejection::Conflict, "The reader account state changed.");
             }
-            auto ng = db.scalar_args("UPDATE public.blog_user SET enabled = $2, generation = generation + 1 WHERE id = $1 RETURNING generation",
+            auto ng = db.scalar_args("UPDATE public.blog_user SET enabled = $2, generation = generation + 1, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $1 RETURNING generation",
                 cmd.user_id, cmd.target_enabled);
             std::int64_t next_gen = ng ? ng->as_i64() : (cmd.expected_generation + 1);
             std::int32_t revoked = 0;

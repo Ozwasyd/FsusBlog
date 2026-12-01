@@ -113,6 +113,7 @@ void fill_trace_id_in_place(std::string& out) {
     if (rel_path.ends_with(".webp")) return "image/webp";
     if (rel_path.ends_with(".ico")) return "image/x-icon";
     if (rel_path.ends_with(".woff2")) return "font/woff2";
+    if (rel_path.ends_with(".woff")) return "font/woff";
     if (rel_path.ends_with(".txt")) return "text/plain; charset=utf-8";
     if (rel_path.ends_with(".xml")) return "application/xml; charset=utf-8";
     return "application/octet-stream";
@@ -711,9 +712,9 @@ struct HttpServer::Impl {
             if (!origin || *origin == "null") return false;
             std::string expected_cur = std::format("{}://{}", req.scheme, req.host);
             if (!ascii_iequals(*origin, expected_cur)) return false;
-            if (admin_only_route && cfg.admin_origin_authority.has_value() && cfg.admin_origin_scheme.has_value()) {
-                std::string expected_adm = std::format("{}://{}", *cfg.admin_origin_scheme, *cfg.admin_origin_authority);
-                if (!ascii_iequals(*origin, expected_adm)) return false;
+            if (admin_only_route && cfg.public_origin_authority.has_value() && cfg.public_origin_scheme.has_value()) {
+                std::string expected_pub = std::format("{}://{}", *cfg.public_origin_scheme, *cfg.public_origin_authority);
+                if (!ascii_iequals(*origin, expected_pub)) return false;
             }
         }
         return true;
@@ -871,15 +872,15 @@ struct HttpServer::Impl {
 
         const bool path_is_admin = is_admin_surface_path(req.path);
         if (!already_admitted) {
-            // Canonical Admin Origin Gate (before routing & rate limiting so non-admin origins return 404 and never leak 429)
+            // Single-Origin Admin Gate (before routing & rate limiting so disabled/non-canonical origins return 404 and never leak 429)
             if (path_is_admin) {
                 if (!cfg.admin_enabled) {
                     return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
                 }
-                if (cfg.admin_origin_authority.has_value() && !ascii_iequals(req.host, *cfg.admin_origin_authority)) {
+                if (cfg.public_origin_authority.has_value() && !ascii_iequals(req.host, *cfg.public_origin_authority)) {
                     return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
                 }
-                if (cfg.admin_origin_scheme.has_value() && !ascii_iequals(req.scheme, *cfg.admin_origin_scheme)) {
+                if (cfg.public_origin_scheme.has_value() && !ascii_iequals(req.scheme, *cfg.public_origin_scheme)) {
                     return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
                 }
             }
@@ -916,7 +917,10 @@ struct HttpServer::Impl {
                 if (!cfg.admin_enabled) {
                     return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
                 }
-                if (cfg.admin_origin_authority.has_value() && !ascii_iequals(req.host, *cfg.admin_origin_authority)) {
+                if (cfg.public_origin_authority.has_value() && !ascii_iequals(req.host, *cfg.public_origin_authority)) {
+                    return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
+                }
+                if (cfg.public_origin_scheme.has_value() && !ascii_iequals(req.scheme, *cfg.public_origin_scheme)) {
                     return make_pipeline_error(req, 404, "This route is unavailable on the current origin.");
                 }
             }
@@ -1469,42 +1473,60 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
             if (req.method != Method::Get && req.method != Method::Head) {
                 return Response::text("Not found.", 404, "text/plain; charset=utf-8");
             }
-            std::string rel = (req.path == "/" || req.path.empty()) ? "index.html" : std::string(req.path.substr(1));
-            if (rel.contains("..") || rel.contains('\\')) return Response::text("Not found.", 404);
-            try {
-                auto dir = sys::DirFd::open_dir(dist_root, false, false);
-                if (rel.find('/') == std::string::npos) {
-                    auto f = dir.open_readonly_no_follow(rel);
-                    auto st = f.fstat_info();
-                    if (st.is_regular) {
-                        Response r;
-                        r.status = 200;
-                        r.content_type = std::string(guess_static_mime(rel));
-                        r.sendfile_fd = f.release();
-                        r.sendfile_offset = 0;
-                        r.sendfile_length = static_cast<std::size_t>(st.size);
-                        return r;
-                    }
-                } else {
-                    std::string full = dist_root + "/" + rel;
-                    auto st = sys::stat_path(full, false);
-                    if (st.exists && st.is_regular) {
-                        std::size_t slash = rel.rfind('/');
-                        auto sub = sys::DirFd::open_dir(dist_root + "/" + rel.substr(0, slash), false, false);
-                        auto f = sub.open_readonly_no_follow(rel.substr(slash + 1));
-                        Response r;
-                        r.status = 200;
-                        r.content_type = std::string(guess_static_mime(rel));
-                        r.sendfile_fd = f.release();
-                        r.sendfile_offset = 0;
-                        r.sendfile_length = static_cast<std::size_t>(st.size);
-                        if (rel.starts_with("assets/")) {
-                            r.set_header("Cache-Control", "public, max-age=31536000, immutable");
+            auto serve_rel = [&](std::string_view rel_path, std::optional<std::string_view> explicit_cache) -> std::optional<Response> {
+                try {
+                    auto slash = rel_path.rfind('/');
+                    if (slash == std::string_view::npos) {
+                        auto dir = sys::DirFd::open_dir(dist_root, false, false);
+                        auto f = dir.open_readonly_no_follow(rel_path);
+                        auto st = f.fstat_info();
+                        if (st.is_regular) {
+                            Response r;
+                            r.status = 200;
+                            r.content_type = std::string(guess_static_mime(rel_path));
+                            r.sendfile_fd = f.release();
+                            r.sendfile_offset = 0;
+                            r.sendfile_length = static_cast<std::size_t>(st.size);
+                            if (explicit_cache) r.set_header("Cache-Control", *explicit_cache);
+                            return r;
                         }
-                        return r;
+                    } else {
+                        std::string full = std::format("{}/{}", dist_root, rel_path);
+                        auto st = sys::stat_path(full, false);
+                        if (st.exists && st.is_regular) {
+                            auto sub = sys::DirFd::open_dir(std::format("{}/{}", dist_root, rel_path.substr(0, slash)), false, false);
+                            auto f = sub.open_readonly_no_follow(rel_path.substr(slash + 1));
+                            Response r;
+                            r.status = 200;
+                            r.content_type = std::string(guess_static_mime(rel_path));
+                            r.sendfile_fd = f.release();
+                            r.sendfile_offset = 0;
+                            r.sendfile_length = static_cast<std::size_t>(st.size);
+                            if (explicit_cache) {
+                                r.set_header("Cache-Control", *explicit_cache);
+                            } else if (rel_path.starts_with("assets/favicon/")) {
+                                r.set_header("Cache-Control", "public, max-age=86400");
+                            } else if (rel_path.starts_with("assets/")) {
+                                r.set_header("Cache-Control", "public, max-age=31536000, immutable");
+                            }
+                            return r;
+                        }
+                    }
+                } catch (...) {}
+                return std::nullopt;
+            };
+            if (ascii_iequals(req.path, "/favicon.ico")) {
+                for (std::string_view cand : {"favicon.ico", "assets/favicon/favicon.ico", "public/favicon.ico"}) {
+                    if (auto r = serve_rel(cand, "public, max-age=86400")) {
+                        r->content_type = "image/x-icon";
+                        return std::move(*r);
                     }
                 }
-            } catch (...) {}
+                return Response::text("Not found.", 404);
+            }
+            std::string rel = (req.path == "/" || req.path.empty()) ? "index.html" : std::string(req.path.substr(1));
+            if (rel.contains("..") || rel.contains('\\')) return Response::text("Not found.", 404);
+            if (auto r = serve_rel(rel, std::nullopt)) return std::move(*r);
             return Response::text("Not found.", 404);
         });
     }

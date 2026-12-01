@@ -636,8 +636,8 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
             }
             page_limit = static_cast<std::size_t>(*lv);
         }
-        auto rows = db.query_args("SELECT a.revision, a.happened_at, ap.handle, a.rollback, a.previous_theme_digest, a.previous_font_digest, a.theme_digest, a.font_digest "
-            "FROM public.appearance_activation_audit a JOIN public.admin_principal ap ON ap.id = a.principal_id "
+        auto rows = db.query_args("SELECT a.revision, a.happened_at, ap.name, a.rollback, a.previous_theme_digest, a.previous_font_digest, a.theme_digest, a.font_digest "
+            "FROM public.appearance_activation_audit a JOIN public.blog_user ap ON ap.id = a.principal_id "
             "WHERE ($1 = 0 OR a.revision < $1) ORDER BY a.revision DESC LIMIT $2",
             before, static_cast<std::int32_t>(page_limit + 1));
         bool has_more = rows.row_count() > page_limit;

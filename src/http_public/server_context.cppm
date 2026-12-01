@@ -35,11 +35,7 @@ struct SiteCapabilities {
     std::optional<std::string> passkey_origin;
     std::optional<std::string> passkey_rp_id;
 
-    std::optional<std::string> admin_origin;
-    std::optional<std::string> admin_scheme;
-    std::optional<std::string> admin_authority;
-    std::optional<std::string> admin_rp_id;
-    bool admin_enabled = false;
+    bool admin_enabled = true;
 
     std::string data_dir;
     std::string private_media_root;
@@ -107,11 +103,16 @@ struct SiteCapabilities {
 
     [[nodiscard]] static SiteCapabilities from_environment();
 
-    [[nodiscard]] std::string author_cookie_name() const {
-        if (!admin_enabled) return "fsus-v2-session";
-        return (admin_scheme == "https") ? "__Host-FsusAdminSession" : "fsus-v2-admin-session";
+    [[nodiscard]] std::string_view session_cookie_name() const noexcept {
+        if ((passkey_origin && passkey_origin->starts_with("https://")) ||
+            (!passkey_origin && (public_scheme == "https" || trust_loopback_proxy))) {
+            return "__Host-FsusSession";
+        }
+        return "fsus-v2-session";
     }
-    [[nodiscard]] static constexpr std::string_view reader_cookie_name() noexcept { return "fsus-v2-session"; }
+    [[nodiscard]] bool session_cookie_secure(bool req_is_https) const noexcept {
+        return req_is_https || session_cookie_name() == "__Host-FsusSession";
+    }
 };
 
 struct PrecompressedBlob {
@@ -559,6 +560,7 @@ enum class AdminStepUpAction : std::int32_t {
     ChangeReaderStatus = 12,
     UpdateSiteConfig = 13,
     RenameAdminHandle = 14,
+    PurgeArticleTrash = 15,
 };
 
 // Sharded Bounded In-Process Auth/Session Projection with Negative Caching & Explicit Revocation
@@ -573,29 +575,24 @@ public:
         std::optional<AuthenticatedActor> actor; // nullopt on negative cache hit
     };
 
-    [[nodiscard]] LookupResult lookup(const std::array<std::uint8_t, 32>& digest, bool is_admin) const;
+    [[nodiscard]] LookupResult lookup(const std::array<std::uint8_t, 32>& digest) const;
     void store_positive(const std::array<std::uint8_t, 32>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms);
-    void store_negative(const std::array<std::uint8_t, 32>& digest, bool is_admin, std::int64_t ttl_ms = 2000);
+    void store_negative(const std::array<std::uint8_t, 32>& digest, std::int64_t ttl_ms = 2000);
 
     void invalidate_digest(const std::array<std::uint8_t, 32>& digest);
-    void invalidate_actor(const Uuid& actor_uuid, bool is_admin);
+    void invalidate_actor(const Uuid& actor_uuid, bool is_admin = false);
 
 private:
-    struct Key {
-        std::array<std::uint8_t, 32> digest{};
-        bool is_admin = false;
-        bool operator==(const Key&) const noexcept = default;
-    };
     struct KeyHash {
-        std::size_t operator()(const Key& k) const noexcept {
-            return static_cast<std::size_t>(read_u64_le(k.digest.data()) ^ (k.is_admin ? 0x9E3779B97F4A7C15ULL : 0ULL));
+        std::size_t operator()(const std::array<std::uint8_t, 32>& k) const noexcept {
+            return static_cast<std::size_t>(read_u64_le(k.data()) ^ read_u64_le(k.data() + 8));
         }
     };
     struct Entry {
         std::optional<AuthenticatedActor> actor;
         std::int64_t cache_until_ms = 0;
     };
-    mutable ShardedLruCache<Key, Entry, NumShards, KeyHash> cache_{MaxEntriesPerShard};
+    mutable ShardedLruCache<std::array<std::uint8_t, 32>, Entry, NumShards, KeyHash> cache_{MaxEntriesPerShard};
 };
 
 // 10-Second Lock-Free Striped Site Traffic Aggregator flushed via single unnest() upsert (V2 SiteTraffic parity)

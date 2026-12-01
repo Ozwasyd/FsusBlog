@@ -191,7 +191,7 @@ std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_vie
     bool need_refresh = false;
     auto conn = runtime.pool.acquire(pg::DbClass::Background);
     runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-        auto adm = db.scalar("SELECT id FROM public.admin_principal WHERE enabled ORDER BY generation_changed_at ASC LIMIT 1");
+        auto adm = db.scalar("SELECT id FROM public.blog_user WHERE role = 'admin' AND enabled ORDER BY generation_changed_at ASC LIMIT 1");
         if (!adm) return;
         Uuid owner = adm->as_uuid();
         for (const auto& pm : changed) {

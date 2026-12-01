@@ -192,6 +192,7 @@ inline constexpr std::uint32_t MaxAdminArticleRollbackFrameBytes = 2064u;
 inline constexpr std::uint32_t MaxAdminArticleDraftRollbackFrameBytes = 2068u;
 inline constexpr std::uint32_t MaxAdminArticleArchiveFrameBytes = 2068u;
 inline constexpr std::uint32_t AdminArticleTrashRestoreIntentFrameBytes = 44u;
+inline constexpr std::uint32_t AdminArticleTrashPurgeIntentFrameBytes = 45u;
 inline constexpr std::uint32_t AdminArticleArchivePageSize = 20u;
 inline constexpr std::uint32_t ArticleRightsTokenBytes = 48u;
 inline constexpr std::uint32_t ArticleRightsHolderBytes = 1024u;
@@ -523,10 +524,6 @@ inline constexpr std::string_view SitePasskeyEnrollApprove = "/api/v2/identity/p
 inline constexpr std::string_view SitePasskeyEnrollComplete = "/api/v2/identity/passkeys/enroll/complete.aeds";
 inline constexpr std::string_view SiteSessionRevoke = "/api/v2/identity/sessions/{id}/revoke.aeds";
 inline constexpr std::string_view SiteSessionsRevokeOthers = "/api/v2/identity/sessions/revoke-others.aeds";
-inline constexpr std::string_view AdminBootstrapBegin = "/api/v2/admin/identity/bootstrap/begin.aeds";
-inline constexpr std::string_view AdminBootstrapComplete = "/api/v2/admin/identity/bootstrap/complete.aeds";
-inline constexpr std::string_view AdminPasskeyBegin = "/api/v2/admin/identity/passkey/begin.aeds";
-inline constexpr std::string_view AdminPasskeyComplete = "/api/v2/admin/identity/passkey/complete.aeds";
 inline constexpr std::string_view AdminSession = "/api/v2/admin/identity/session.aeds";
 inline constexpr std::string_view AdminHandleStepUpBegin = "/api/v2/admin/identity/handle/step-up/begin.aeds";
 inline constexpr std::string_view AdminHandleStepUpComplete = "/api/v2/admin/identity/handle/step-up/complete.aeds";
@@ -537,7 +534,6 @@ inline constexpr std::string_view AdminReaderAccounts = "/api/v2/admin/identity/
 inline constexpr std::string_view AdminReaderStatusStepUpBegin = "/api/v2/admin/identity/readers/status/step-up/begin.aeds";
 inline constexpr std::string_view AdminReaderStatusStepUpComplete = "/api/v2/admin/identity/readers/status/step-up/complete.aeds";
 inline constexpr std::string_view AdminReaderStatusExecute = "/api/v2/admin/identity/readers/status/execute.aeds";
-inline constexpr std::string_view AdminSignOut = "/api/v2/admin/identity/sign-out.aeds";
 inline constexpr std::string_view AdminStepUpBegin = "/api/v2/admin/identity/step-up/passkey/begin.aeds";
 inline constexpr std::string_view AdminStepUpComplete = "/api/v2/admin/identity/step-up/passkey/complete.aeds";
 inline constexpr std::string_view AdminCommentAppeals = "/api/v2/admin/identity/comments/appeals.aeds";
@@ -571,6 +567,11 @@ inline constexpr std::string_view AdminArticleTrashPublicationAvailability = "/a
 inline constexpr std::string_view AdminArticleTrashPublicationBegin = "/api/v2/admin/identity/articles/trash/publication/step-up/begin.aeds";
 inline constexpr std::string_view AdminArticleTrashPublicationComplete = "/api/v2/admin/identity/articles/trash/publication/step-up/complete.aeds";
 inline constexpr std::string_view AdminArticleTrashPublicationExecute = "/api/v2/admin/identity/articles/trash/publication/execute.aeds";
+inline constexpr std::string_view AdminArticleTrashPurgeAvailability = "/api/v2/admin/identity/articles/trash/purge/available.aeds";
+inline constexpr std::string_view AdminArticleTrashPurgePreview = "/api/v2/admin/identity/articles/trash/purge/preview.aeds";
+inline constexpr std::string_view AdminArticleTrashPurgeBegin = "/api/v2/admin/identity/articles/trash/purge/step-up/begin.aeds";
+inline constexpr std::string_view AdminArticleTrashPurgeComplete = "/api/v2/admin/identity/articles/trash/purge/step-up/complete.aeds";
+inline constexpr std::string_view AdminArticleTrashPurgeExecute = "/api/v2/admin/identity/articles/trash/purge/execute.aeds";
 inline constexpr std::string_view AdminArticleArchiveAvailability = "/api/v2/admin/identity/articles/archive/available.aeds";
 inline constexpr std::string_view AdminArticleArchivePage = "/api/v2/admin/identity/articles/archive/page.aeds";
 inline constexpr std::string_view AdminArticleArchivePreview = "/api/v2/admin/identity/articles/archive/preview.aeds";
@@ -719,6 +720,7 @@ inline constexpr std::string_view PowClientNonce = "X-Fsus-Pow-Client-Nonce";
 inline constexpr std::string_view CommentReplyEnabled = "X-Fsus-Comment-Reply-Enabled";
 inline constexpr std::string_view CommentAuthorEditEnabled = "X-Fsus-Comment-Author-Edit";
 inline constexpr std::string_view PublicCommentWriteEnabled = "X-Fsus-Comment-Write-Enabled";
+inline constexpr std::string_view PublicCommentPowExempt = "X-Fsus-Comment-Pow-Exempt";
 inline constexpr std::string_view AdminModerationBatchEnabled = "X-Fsus-Admin-Moderation-Batch-Enabled";
 inline constexpr std::string_view SubscriptionProof = "X-Fsus-Subscription-Proof";
 inline constexpr std::string_view ClientMutationId = "X-Fsus-Client-Mutation-Id";
@@ -751,7 +753,6 @@ inline constexpr std::string_view CurrentSession = "X-Fsus-Current-Session";
 inline constexpr std::string_view HtmlExportAttachment = "X-Fsus-Export-Attachment";
 inline constexpr std::string_view SiteRefresh = "X-Fsus-Site-Refresh";
 inline constexpr std::string_view SiteSessionContinuity = "X-Fsus-Site-Session-Continuity";
-inline constexpr std::string_view AdminBootstrapToken = "X-Fsus-Admin-Bootstrap-Token";
 inline constexpr std::string_view AdminSitePageEditor = "X-Fsus-Admin-Site-Page-Editor";
 inline constexpr std::string_view AdminSiteConfigEnabled = "X-Fsus-Admin-Site-Config";
 inline constexpr std::string_view AdminPermissionSession = "X-Fsus-Admin-Permission-Session";
@@ -865,6 +866,9 @@ enum class FrameType : std::uint16_t {
     AdminArticleTrashPublicationPreview = 33064,
     AdminArticleTrashPublicationIntent = 33065,
     AdminArticleTrashPublicationReceipt = 33066,
+    AdminArticleTrashPurgePreview = 33082,
+    AdminArticleTrashPurgeIntent = 33083,
+    AdminArticleTrashPurgeReceipt = 33084,
     RevisionMetadataComparison = 33068,
     AdminSitePageRevision = 32915,
     AdminSitePagePublish = 32916,
@@ -1008,7 +1012,7 @@ enum class FrameType : std::uint16_t {
 };
 
 namespace detail {
-inline constexpr std::array<std::uint16_t, 245> KnownFrameIds = {
+inline constexpr std::array<std::uint16_t, 248> KnownFrameIds = {
     static_cast<std::uint16_t>(FrameType::ArticleList), static_cast<std::uint16_t>(FrameType::ArticleDetail), static_cast<std::uint16_t>(FrameType::ArticleHot), static_cast<std::uint16_t>(FrameType::ArticleSearch), static_cast<std::uint16_t>(FrameType::PublicSearchResult), static_cast<std::uint16_t>(FrameType::PublicSearchWideManifest), static_cast<std::uint16_t>(FrameType::ArticleRelatedReading), static_cast<std::uint16_t>(FrameType::CommentThreadReplyCursor),
     static_cast<std::uint16_t>(FrameType::PowChallenge), static_cast<std::uint16_t>(FrameType::PublicCommentSubmission), static_cast<std::uint16_t>(FrameType::PublicCommentReply), static_cast<std::uint16_t>(FrameType::PublicCommentSubmissionResult), static_cast<std::uint16_t>(FrameType::PublicCommentEligibility), static_cast<std::uint16_t>(FrameType::CommentManagementChallengeRequest), static_cast<std::uint16_t>(FrameType::CommentManagementChallengeResponse), static_cast<std::uint16_t>(FrameType::CommentAuthorEditRequest),
     static_cast<std::uint16_t>(FrameType::CommentAuthorMutationResult), static_cast<std::uint16_t>(FrameType::CommentAuthorStatusRequest), static_cast<std::uint16_t>(FrameType::CommentAuthorAppealRequest), static_cast<std::uint16_t>(FrameType::CommentRevisionList), static_cast<std::uint16_t>(FrameType::CommentReportRequest), static_cast<std::uint16_t>(FrameType::CommentReportResult), static_cast<std::uint16_t>(FrameType::CommentModerationTimeline), static_cast<std::uint16_t>(FrameType::CommentAppealDecisionRequest),
@@ -1022,24 +1026,24 @@ inline constexpr std::array<std::uint16_t, 245> KnownFrameIds = {
     static_cast<std::uint16_t>(FrameType::AdminOperationsStatus), static_cast<std::uint16_t>(FrameType::AdminRiskReadiness), static_cast<std::uint16_t>(FrameType::AdminRootCommentPowPolicy), static_cast<std::uint16_t>(FrameType::AdminRootCommentPowCommand), static_cast<std::uint16_t>(FrameType::AdminClusterStatus), static_cast<std::uint16_t>(FrameType::AdminSignInHistory), static_cast<std::uint16_t>(FrameType::AdminSiteTraffic), static_cast<std::uint16_t>(FrameType::AdminReaderAccountPage),
     static_cast<std::uint16_t>(FrameType::AdminReaderStatusCommand), static_cast<std::uint16_t>(FrameType::AdminReaderStatusReceipt), static_cast<std::uint16_t>(FrameType::AdminSitePages), static_cast<std::uint16_t>(FrameType::AdminArticleRollbackIntent), static_cast<std::uint16_t>(FrameType::AdminArticleRollbackPreview), static_cast<std::uint16_t>(FrameType::AdminArticleRollbackReceipt), static_cast<std::uint16_t>(FrameType::AdminArticleDraftRollbackIntent), static_cast<std::uint16_t>(FrameType::AdminArticleDraftRollbackReceipt),
     static_cast<std::uint16_t>(FrameType::AdminArticleArchiveIntent), static_cast<std::uint16_t>(FrameType::AdminArticleArchiveReceipt), static_cast<std::uint16_t>(FrameType::AdminArticleArchivePage), static_cast<std::uint16_t>(FrameType::AdminArticleArchivePreview), static_cast<std::uint16_t>(FrameType::AdminArticleTrashRestoreIntent), static_cast<std::uint16_t>(FrameType::AdminArticleTrashRestoreReceipt), static_cast<std::uint16_t>(FrameType::AdminArticleTrashPublicationPreview), static_cast<std::uint16_t>(FrameType::AdminArticleTrashPublicationIntent),
-    static_cast<std::uint16_t>(FrameType::AdminArticleTrashPublicationReceipt), static_cast<std::uint16_t>(FrameType::RevisionMetadataComparison), static_cast<std::uint16_t>(FrameType::AdminSitePageRevision), static_cast<std::uint16_t>(FrameType::AdminSitePagePublish), static_cast<std::uint16_t>(FrameType::AdminSiteConfigState), static_cast<std::uint16_t>(FrameType::AdminSiteConfigCommand), static_cast<std::uint16_t>(FrameType::AdminAppearanceState), static_cast<std::uint16_t>(FrameType::AdminAppearanceCatalog),
-    static_cast<std::uint16_t>(FrameType::AdminAppearanceCommand), static_cast<std::uint16_t>(FrameType::AdminAppearanceHistory), static_cast<std::uint16_t>(FrameType::AdminAppearanceFontDetail), static_cast<std::uint16_t>(FrameType::AdminTaxonomyPage), static_cast<std::uint16_t>(FrameType::AdminTaxonomyDependencies), static_cast<std::uint16_t>(FrameType::AdminCommentQueue), static_cast<std::uint16_t>(FrameType::AdminInboxPage), static_cast<std::uint16_t>(FrameType::AdminInboxThread),
-    static_cast<std::uint16_t>(FrameType::AdminInboxNotice), static_cast<std::uint16_t>(FrameType::AdminInboxSharedPage), static_cast<std::uint16_t>(FrameType::AdminInboxSharedThread), static_cast<std::uint16_t>(FrameType::AdminTagMetadataCommand), static_cast<std::uint16_t>(FrameType::AdminTagMetadata), static_cast<std::uint16_t>(FrameType::AdminTagCreateCommand), static_cast<std::uint16_t>(FrameType::ArticleCoverCommand), static_cast<std::uint16_t>(FrameType::AdminCategoryMetadataCommand),
-    static_cast<std::uint16_t>(FrameType::AdminCategoryMetadata), static_cast<std::uint16_t>(FrameType::AdminModerationIntent), static_cast<std::uint16_t>(FrameType::AdminModerationClaimRequest), static_cast<std::uint16_t>(FrameType::AdminModerationClaim), static_cast<std::uint16_t>(FrameType::AdminModerationDecision), static_cast<std::uint16_t>(FrameType::AdminModerationBatchTargets), static_cast<std::uint16_t>(FrameType::AdminModerationBatchClaims), static_cast<std::uint16_t>(FrameType::AdminModerationBatchDecision),
-    static_cast<std::uint16_t>(FrameType::AdminModerationBatchReceipt), static_cast<std::uint16_t>(FrameType::RecoveryKeyOperation), static_cast<std::uint16_t>(FrameType::RecoveryKeyIssued), static_cast<std::uint16_t>(FrameType::RecoveryKeyStatus), static_cast<std::uint16_t>(FrameType::RecoveryKeyVerify), static_cast<std::uint16_t>(FrameType::Draft), static_cast<std::uint16_t>(FrameType::ArticleCommand), static_cast<std::uint16_t>(FrameType::RevisionHistory),
-    static_cast<std::uint16_t>(FrameType::RevisionComparison), static_cast<std::uint16_t>(FrameType::DraftRollback), static_cast<std::uint16_t>(FrameType::ArticleRightsPolicy), static_cast<std::uint16_t>(FrameType::ArticleRightsCommand), static_cast<std::uint16_t>(FrameType::ArticleSchedule), static_cast<std::uint16_t>(FrameType::ArticleScheduleCommand), static_cast<std::uint16_t>(FrameType::AuthorArticlePage), static_cast<std::uint16_t>(FrameType::InboxReplay),
-    static_cast<std::uint16_t>(FrameType::CanvasCreate), static_cast<std::uint16_t>(FrameType::CanvasCreated), static_cast<std::uint16_t>(FrameType::CanvasPreview), static_cast<std::uint16_t>(FrameType::CanvasLinkPlan), static_cast<std::uint16_t>(FrameType::CanvasConfirm), static_cast<std::uint16_t>(FrameType::CanvasLinked), static_cast<std::uint16_t>(FrameType::CanvasGraphCommand), static_cast<std::uint16_t>(FrameType::CanvasGraphReceipt),
-    static_cast<std::uint16_t>(FrameType::CanvasGraphList), static_cast<std::uint16_t>(FrameType::CanvasGraphPage), static_cast<std::uint16_t>(FrameType::CanvasGraphHistory), static_cast<std::uint16_t>(FrameType::CanvasReferenceResolution), static_cast<std::uint16_t>(FrameType::CanvasBundleIntake), static_cast<std::uint16_t>(FrameType::CanvasBundlePlan), static_cast<std::uint16_t>(FrameType::CanvasBundleExecute), static_cast<std::uint16_t>(FrameType::PropertyDefinitionCommand),
-    static_cast<std::uint16_t>(FrameType::PropertyWorkspaceRequest), static_cast<std::uint16_t>(FrameType::PropertyTextCommand), static_cast<std::uint16_t>(FrameType::PropertyCommandReceipt), static_cast<std::uint16_t>(FrameType::PropertyWorkspace), static_cast<std::uint16_t>(FrameType::PropertySchemaCommand), static_cast<std::uint16_t>(FrameType::PropertyValueCommand), static_cast<std::uint16_t>(FrameType::PropertyEditor), static_cast<std::uint16_t>(FrameType::PropertyFilterCatalog),
-    static_cast<std::uint16_t>(FrameType::PropertyFilterabilityCommand), static_cast<std::uint16_t>(FrameType::PropertyArticleQuery), static_cast<std::uint16_t>(FrameType::PropertyArticlePage), static_cast<std::uint16_t>(FrameType::PropertyArticleQueryGroup), static_cast<std::uint16_t>(FrameType::PropertyKeywordQuery), static_cast<std::uint16_t>(FrameType::SavedViewCatalog), static_cast<std::uint16_t>(FrameType::SavedViewCommand), static_cast<std::uint16_t>(FrameType::SavedViewReceipt),
-    static_cast<std::uint16_t>(FrameType::SavedViewExecute), static_cast<std::uint16_t>(FrameType::SavedViewPlacementCommand), static_cast<std::uint16_t>(FrameType::SavedViewPlacement), static_cast<std::uint16_t>(FrameType::DraftRecoveryScope), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceSnapshot), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceCommand), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceLayout), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceLayoutCommand),
-    static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceGroups), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceGroupsCommand), static_cast<std::uint16_t>(FrameType::AuthorRecentOpenPage), static_cast<std::uint16_t>(FrameType::AuthorRecentOpenCommand), static_cast<std::uint16_t>(FrameType::AuthorRecentOpenReceipt), static_cast<std::uint16_t>(FrameType::AuthorTextSearchQuery), static_cast<std::uint16_t>(FrameType::AuthorTextSearchPage), static_cast<std::uint16_t>(FrameType::AuthorTextRankedQuery),
-    static_cast<std::uint16_t>(FrameType::AuthorTextRankedPage), static_cast<std::uint16_t>(FrameType::AuthorTextFacetedQuery), static_cast<std::uint16_t>(FrameType::AuthorTextFacetedPage), static_cast<std::uint16_t>(FrameType::AuthorTextQualifiedQuery), static_cast<std::uint16_t>(FrameType::ArticleSummaryCommand), static_cast<std::uint16_t>(FrameType::ArticleSummary), static_cast<std::uint16_t>(FrameType::AuthorTextSummaryQuery), static_cast<std::uint16_t>(FrameType::AuthorTextSummaryPage),
-    static_cast<std::uint16_t>(FrameType::AuthorTextHeadingQuery), static_cast<std::uint16_t>(FrameType::AuthorTextHeadingPage), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyFacetQuery), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyFacetPage), static_cast<std::uint16_t>(FrameType::AuthorTextPropertySortQuery), static_cast<std::uint16_t>(FrameType::AuthorTextPropertySortPage), static_cast<std::uint16_t>(FrameType::PropertyProjectionCatalog), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextQuery),
-    static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextPage), static_cast<std::uint16_t>(FrameType::ArticleBodyInsertionCommand), static_cast<std::uint16_t>(FrameType::DraftRevisionBodyInsertion), static_cast<std::uint16_t>(FrameType::PropertyTextHitRequest), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextQualifiedQuery), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextQualifiedPage), static_cast<std::uint16_t>(FrameType::ArticleBodyInsertionsCommand), static_cast<std::uint16_t>(FrameType::DraftRevisionBodyInsertionChain),
-    static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextMixedQuery), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextMixedPage), static_cast<std::uint16_t>(FrameType::ArticleBodyEditsCommand), static_cast<std::uint16_t>(FrameType::DraftRevisionBodyEditChain), static_cast<std::uint16_t>(FrameType::DocumentExportCreate), static_cast<std::uint16_t>(FrameType::DocumentExportTaskRef), static_cast<std::uint16_t>(FrameType::DocumentExportTask), static_cast<std::uint16_t>(FrameType::DocumentExportTaskList),
-    static_cast<std::uint16_t>(FrameType::PropertyValueBatchCommand), static_cast<std::uint16_t>(FrameType::PropertyValueBatchReceipt), static_cast<std::uint16_t>(FrameType::PropertyDefinitionProjectionCommand), static_cast<std::uint16_t>(FrameType::PropertyDefinitionProjection), static_cast<std::uint16_t>(FrameType::DraftTaxonomy), static_cast<std::uint16_t>(FrameType::TaxonomyAssignment), static_cast<std::uint16_t>(FrameType::MfaSetupStart), static_cast<std::uint16_t>(FrameType::MfaSetupVerify),
-    static_cast<std::uint16_t>(FrameType::MfaProfile), static_cast<std::uint16_t>(FrameType::MfaChallengeResult), static_cast<std::uint16_t>(FrameType::MfaSetupVerifyRequest), static_cast<std::uint16_t>(FrameType::MfaChallengeStartRequest), static_cast<std::uint16_t>(FrameType::MfaChallengeVerifyRequest),
+    static_cast<std::uint16_t>(FrameType::AdminArticleTrashPublicationReceipt), static_cast<std::uint16_t>(FrameType::AdminArticleTrashPurgePreview), static_cast<std::uint16_t>(FrameType::AdminArticleTrashPurgeIntent), static_cast<std::uint16_t>(FrameType::AdminArticleTrashPurgeReceipt), static_cast<std::uint16_t>(FrameType::RevisionMetadataComparison), static_cast<std::uint16_t>(FrameType::AdminSitePageRevision), static_cast<std::uint16_t>(FrameType::AdminSitePagePublish), static_cast<std::uint16_t>(FrameType::AdminSiteConfigState),
+    static_cast<std::uint16_t>(FrameType::AdminSiteConfigCommand), static_cast<std::uint16_t>(FrameType::AdminAppearanceState), static_cast<std::uint16_t>(FrameType::AdminAppearanceCatalog), static_cast<std::uint16_t>(FrameType::AdminAppearanceCommand), static_cast<std::uint16_t>(FrameType::AdminAppearanceHistory), static_cast<std::uint16_t>(FrameType::AdminAppearanceFontDetail), static_cast<std::uint16_t>(FrameType::AdminTaxonomyPage), static_cast<std::uint16_t>(FrameType::AdminTaxonomyDependencies),
+    static_cast<std::uint16_t>(FrameType::AdminCommentQueue), static_cast<std::uint16_t>(FrameType::AdminInboxPage), static_cast<std::uint16_t>(FrameType::AdminInboxThread), static_cast<std::uint16_t>(FrameType::AdminInboxNotice), static_cast<std::uint16_t>(FrameType::AdminInboxSharedPage), static_cast<std::uint16_t>(FrameType::AdminInboxSharedThread), static_cast<std::uint16_t>(FrameType::AdminTagMetadataCommand), static_cast<std::uint16_t>(FrameType::AdminTagMetadata),
+    static_cast<std::uint16_t>(FrameType::AdminTagCreateCommand), static_cast<std::uint16_t>(FrameType::ArticleCoverCommand), static_cast<std::uint16_t>(FrameType::AdminCategoryMetadataCommand), static_cast<std::uint16_t>(FrameType::AdminCategoryMetadata), static_cast<std::uint16_t>(FrameType::AdminModerationIntent), static_cast<std::uint16_t>(FrameType::AdminModerationClaimRequest), static_cast<std::uint16_t>(FrameType::AdminModerationClaim), static_cast<std::uint16_t>(FrameType::AdminModerationDecision),
+    static_cast<std::uint16_t>(FrameType::AdminModerationBatchTargets), static_cast<std::uint16_t>(FrameType::AdminModerationBatchClaims), static_cast<std::uint16_t>(FrameType::AdminModerationBatchDecision), static_cast<std::uint16_t>(FrameType::AdminModerationBatchReceipt), static_cast<std::uint16_t>(FrameType::RecoveryKeyOperation), static_cast<std::uint16_t>(FrameType::RecoveryKeyIssued), static_cast<std::uint16_t>(FrameType::RecoveryKeyStatus), static_cast<std::uint16_t>(FrameType::RecoveryKeyVerify),
+    static_cast<std::uint16_t>(FrameType::Draft), static_cast<std::uint16_t>(FrameType::ArticleCommand), static_cast<std::uint16_t>(FrameType::RevisionHistory), static_cast<std::uint16_t>(FrameType::RevisionComparison), static_cast<std::uint16_t>(FrameType::DraftRollback), static_cast<std::uint16_t>(FrameType::ArticleRightsPolicy), static_cast<std::uint16_t>(FrameType::ArticleRightsCommand), static_cast<std::uint16_t>(FrameType::ArticleSchedule),
+    static_cast<std::uint16_t>(FrameType::ArticleScheduleCommand), static_cast<std::uint16_t>(FrameType::AuthorArticlePage), static_cast<std::uint16_t>(FrameType::InboxReplay), static_cast<std::uint16_t>(FrameType::CanvasCreate), static_cast<std::uint16_t>(FrameType::CanvasCreated), static_cast<std::uint16_t>(FrameType::CanvasPreview), static_cast<std::uint16_t>(FrameType::CanvasLinkPlan), static_cast<std::uint16_t>(FrameType::CanvasConfirm),
+    static_cast<std::uint16_t>(FrameType::CanvasLinked), static_cast<std::uint16_t>(FrameType::CanvasGraphCommand), static_cast<std::uint16_t>(FrameType::CanvasGraphReceipt), static_cast<std::uint16_t>(FrameType::CanvasGraphList), static_cast<std::uint16_t>(FrameType::CanvasGraphPage), static_cast<std::uint16_t>(FrameType::CanvasGraphHistory), static_cast<std::uint16_t>(FrameType::CanvasReferenceResolution), static_cast<std::uint16_t>(FrameType::CanvasBundleIntake),
+    static_cast<std::uint16_t>(FrameType::CanvasBundlePlan), static_cast<std::uint16_t>(FrameType::CanvasBundleExecute), static_cast<std::uint16_t>(FrameType::PropertyDefinitionCommand), static_cast<std::uint16_t>(FrameType::PropertyWorkspaceRequest), static_cast<std::uint16_t>(FrameType::PropertyTextCommand), static_cast<std::uint16_t>(FrameType::PropertyCommandReceipt), static_cast<std::uint16_t>(FrameType::PropertyWorkspace), static_cast<std::uint16_t>(FrameType::PropertySchemaCommand),
+    static_cast<std::uint16_t>(FrameType::PropertyValueCommand), static_cast<std::uint16_t>(FrameType::PropertyEditor), static_cast<std::uint16_t>(FrameType::PropertyFilterCatalog), static_cast<std::uint16_t>(FrameType::PropertyFilterabilityCommand), static_cast<std::uint16_t>(FrameType::PropertyArticleQuery), static_cast<std::uint16_t>(FrameType::PropertyArticlePage), static_cast<std::uint16_t>(FrameType::PropertyArticleQueryGroup), static_cast<std::uint16_t>(FrameType::PropertyKeywordQuery),
+    static_cast<std::uint16_t>(FrameType::SavedViewCatalog), static_cast<std::uint16_t>(FrameType::SavedViewCommand), static_cast<std::uint16_t>(FrameType::SavedViewReceipt), static_cast<std::uint16_t>(FrameType::SavedViewExecute), static_cast<std::uint16_t>(FrameType::SavedViewPlacementCommand), static_cast<std::uint16_t>(FrameType::SavedViewPlacement), static_cast<std::uint16_t>(FrameType::DraftRecoveryScope), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceSnapshot),
+    static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceCommand), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceLayout), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceLayoutCommand), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceGroups), static_cast<std::uint16_t>(FrameType::AuthoringWorkspaceGroupsCommand), static_cast<std::uint16_t>(FrameType::AuthorRecentOpenPage), static_cast<std::uint16_t>(FrameType::AuthorRecentOpenCommand), static_cast<std::uint16_t>(FrameType::AuthorRecentOpenReceipt),
+    static_cast<std::uint16_t>(FrameType::AuthorTextSearchQuery), static_cast<std::uint16_t>(FrameType::AuthorTextSearchPage), static_cast<std::uint16_t>(FrameType::AuthorTextRankedQuery), static_cast<std::uint16_t>(FrameType::AuthorTextRankedPage), static_cast<std::uint16_t>(FrameType::AuthorTextFacetedQuery), static_cast<std::uint16_t>(FrameType::AuthorTextFacetedPage), static_cast<std::uint16_t>(FrameType::AuthorTextQualifiedQuery), static_cast<std::uint16_t>(FrameType::ArticleSummaryCommand),
+    static_cast<std::uint16_t>(FrameType::ArticleSummary), static_cast<std::uint16_t>(FrameType::AuthorTextSummaryQuery), static_cast<std::uint16_t>(FrameType::AuthorTextSummaryPage), static_cast<std::uint16_t>(FrameType::AuthorTextHeadingQuery), static_cast<std::uint16_t>(FrameType::AuthorTextHeadingPage), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyFacetQuery), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyFacetPage), static_cast<std::uint16_t>(FrameType::AuthorTextPropertySortQuery),
+    static_cast<std::uint16_t>(FrameType::AuthorTextPropertySortPage), static_cast<std::uint16_t>(FrameType::PropertyProjectionCatalog), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextQuery), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextPage), static_cast<std::uint16_t>(FrameType::ArticleBodyInsertionCommand), static_cast<std::uint16_t>(FrameType::DraftRevisionBodyInsertion), static_cast<std::uint16_t>(FrameType::PropertyTextHitRequest), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextQualifiedQuery),
+    static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextQualifiedPage), static_cast<std::uint16_t>(FrameType::ArticleBodyInsertionsCommand), static_cast<std::uint16_t>(FrameType::DraftRevisionBodyInsertionChain), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextMixedQuery), static_cast<std::uint16_t>(FrameType::AuthorTextPropertyTextMixedPage), static_cast<std::uint16_t>(FrameType::ArticleBodyEditsCommand), static_cast<std::uint16_t>(FrameType::DraftRevisionBodyEditChain), static_cast<std::uint16_t>(FrameType::DocumentExportCreate),
+    static_cast<std::uint16_t>(FrameType::DocumentExportTaskRef), static_cast<std::uint16_t>(FrameType::DocumentExportTask), static_cast<std::uint16_t>(FrameType::DocumentExportTaskList), static_cast<std::uint16_t>(FrameType::PropertyValueBatchCommand), static_cast<std::uint16_t>(FrameType::PropertyValueBatchReceipt), static_cast<std::uint16_t>(FrameType::PropertyDefinitionProjectionCommand), static_cast<std::uint16_t>(FrameType::PropertyDefinitionProjection), static_cast<std::uint16_t>(FrameType::DraftTaxonomy),
+    static_cast<std::uint16_t>(FrameType::TaxonomyAssignment), static_cast<std::uint16_t>(FrameType::MfaSetupStart), static_cast<std::uint16_t>(FrameType::MfaSetupVerify), static_cast<std::uint16_t>(FrameType::MfaProfile), static_cast<std::uint16_t>(FrameType::MfaChallengeResult), static_cast<std::uint16_t>(FrameType::MfaSetupVerifyRequest), static_cast<std::uint16_t>(FrameType::MfaChallengeStartRequest), static_cast<std::uint16_t>(FrameType::MfaChallengeVerifyRequest),
 };
 consteval std::array<std::uint64_t, 1024> build_known_frame_bits() noexcept {
     std::array<std::uint64_t, 1024> bits{};
@@ -1173,6 +1177,12 @@ enum class AdminSignInState : std::uint8_t {
     Expired = 3,
 };
 template <> struct WireEnumTraits<AdminSignInState> { static constexpr std::array<AdminSignInState, 3> Values = {AdminSignInState::Current, AdminSignInState::Ended, AdminSignInState::Expired}; };
+
+enum class ArticleTrashPurgeDisposition : std::uint8_t {
+    HardDelete = 1,
+    SealLedgerRetained = 2,
+};
+template <> struct WireEnumTraits<ArticleTrashPurgeDisposition> { static constexpr std::array<ArticleTrashPurgeDisposition, 2> Values = {ArticleTrashPurgeDisposition::HardDelete, ArticleTrashPurgeDisposition::SealLedgerRetained}; };
 
 enum class PublicSearchTotalRelation : std::uint8_t {
     Exact = 0,
@@ -1680,6 +1690,39 @@ struct AdminArticleTrashPublicationReceipt {
     bool operator==(const AdminArticleTrashPublicationReceipt&) const = default;
     static constexpr auto wire_fields() noexcept { return std::tuple{FieldDesc<&AdminArticleTrashPublicationReceipt::article_id>{}, FieldDesc<&AdminArticleTrashPublicationReceipt::revision>{}, FieldDesc<&AdminArticleTrashPublicationReceipt::source_revision>{}, FieldDesc<&AdminArticleTrashPublicationReceipt::source_publication_id>{}, FieldDesc<&AdminArticleTrashPublicationReceipt::publication_id>{}}; }
     static AdminArticleTrashPublicationReceipt read_fields(Reader& r) { return read_described_fields<AdminArticleTrashPublicationReceipt>(r); }
+};
+
+struct AdminArticleTrashPurgePreview {
+    static constexpr FrameType Frame = FrameType::AdminArticleTrashPurgePreview;
+    std::int32_t article_id{};
+    std::int64_t expected_revision{};
+    ArticleTrashPurgeDisposition disposition{};
+    std::int32_t blocking_canvas_count{};
+    std::string title{};
+    bool operator==(const AdminArticleTrashPurgePreview&) const = default;
+    static constexpr auto wire_fields() noexcept { return std::tuple{FieldDesc<&AdminArticleTrashPurgePreview::article_id>{}, FieldDesc<&AdminArticleTrashPurgePreview::expected_revision>{}, FieldDesc<&AdminArticleTrashPurgePreview::disposition>{}, FieldDesc<&AdminArticleTrashPurgePreview::blocking_canvas_count>{}, FieldDesc<&AdminArticleTrashPurgePreview::title, limits::TitleBytes>{}}; }
+    static AdminArticleTrashPurgePreview read_fields(Reader& r) { return read_described_fields<AdminArticleTrashPurgePreview>(r); }
+};
+
+struct AdminArticleTrashPurgeIntent {
+    static constexpr FrameType Frame = FrameType::AdminArticleTrashPurgeIntent;
+    std::int32_t article_id{};
+    std::int64_t expected_revision{};
+    ArticleTrashPurgeDisposition disposition{};
+    Uuid idempotency_key{};
+    bool operator==(const AdminArticleTrashPurgeIntent&) const = default;
+    static constexpr auto wire_fields() noexcept { return std::tuple{FieldDesc<&AdminArticleTrashPurgeIntent::article_id>{}, FieldDesc<&AdminArticleTrashPurgeIntent::expected_revision>{}, FieldDesc<&AdminArticleTrashPurgeIntent::disposition>{}, FieldDesc<&AdminArticleTrashPurgeIntent::idempotency_key>{}}; }
+    static AdminArticleTrashPurgeIntent read_fields(Reader& r) { return read_described_fields<AdminArticleTrashPurgeIntent>(r); }
+};
+
+struct AdminArticleTrashPurgeReceipt {
+    static constexpr FrameType Frame = FrameType::AdminArticleTrashPurgeReceipt;
+    std::int32_t article_id{};
+    std::int64_t expected_revision{};
+    ArticleTrashPurgeDisposition disposition{};
+    bool operator==(const AdminArticleTrashPurgeReceipt&) const = default;
+    static constexpr auto wire_fields() noexcept { return std::tuple{FieldDesc<&AdminArticleTrashPurgeReceipt::article_id>{}, FieldDesc<&AdminArticleTrashPurgeReceipt::expected_revision>{}, FieldDesc<&AdminArticleTrashPurgeReceipt::disposition>{}}; }
+    static AdminArticleTrashPurgeReceipt read_fields(Reader& r) { return read_described_fields<AdminArticleTrashPurgeReceipt>(r); }
 };
 
 struct AdminSitePages {
@@ -2440,6 +2483,9 @@ void validate_record(const AdminArticleTrashRestoreReceipt& value);
 void validate_record(const AdminArticleTrashPublicationPreview& value);
 void validate_record(const AdminArticleTrashPublicationIntent& value);
 void validate_record(const AdminArticleTrashPublicationReceipt& value);
+void validate_record(const AdminArticleTrashPurgePreview& value);
+void validate_record(const AdminArticleTrashPurgeIntent& value);
+void validate_record(const AdminArticleTrashPurgeReceipt& value);
 void validate_record(const AdminSitePages& value);
 void validate_record(const AdminSitePageRevision& value);
 void validate_record(const AdminSitePagePublish& value);

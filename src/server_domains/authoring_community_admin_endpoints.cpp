@@ -123,27 +123,39 @@ std::string to_ascii_lower(std::string_view s) {
     return out;
 }
 
-void attach_reader_session_cookie(
+void attach_session_cookie(
     const SiteCapabilities& caps, const http::Request& req, http::Response& resp, std::string_view token, std::int64_t expires_ms) {
     http::CookieOptions opts;
     opts.http_only = true;
-    opts.secure = req.is_https || (caps.public_scheme == "https");
+    opts.secure = caps.session_cookie_secure(req.is_https);
     opts.same_site = "Strict";
     opts.path = "/";
     opts.expires_unix_ms = expires_ms;
-    resp.add_set_cookie(SiteCapabilities::reader_cookie_name(), token, opts);
+    resp.add_set_cookie(caps.session_cookie_name(), token, opts);
     resp.set_header(wire::headers::AccessExpiresAtUtc, format_iso8601_utc(expires_ms));
 }
 
-void attach_admin_session_cookie(
-    const SiteCapabilities& caps, const http::Request& req, http::Response& resp, std::string_view token, std::int64_t expires_ms) {
-    http::CookieOptions opts;
-    opts.http_only = true;
-    opts.secure = req.is_https || (caps.admin_scheme == "https");
-    opts.same_site = "Strict";
-    opts.path = "/";
-    opts.expires_unix_ms = expires_ms;
-    resp.add_set_cookie(caps.author_cookie_name(), token, opts);
+void clear_session_cookie(const SiteCapabilities& caps, const http::Request& req, http::Response& resp) {
+    resp.clear_cookie(caps.session_cookie_name(), caps.session_cookie_secure(req.is_https));
+}
+
+void clear_admin_step_up_for_session(pg::PgConnection& db, std::span<const std::uint8_t> session_digest) {
+    static constexpr std::array<std::string_view, 11> kTables = {
+        "public.admin_step_up",
+        "public.admin_site_page_step_up",
+        "public.admin_article_rollback_step_up",
+        "public.admin_appearance_step_up",
+        "public.comment_appeal_admin_step_up",
+        "public.admin_comment_batch_step_up",
+        "public.admin_root_comment_pow_step_up",
+        "public.admin_article_trash_step_up",
+        "public.admin_reader_governance_step_up",
+        "public.admin_site_config_step_up",
+        "public.admin_handle_step_up",
+    };
+    for (auto tbl : kTables) {
+        db.execute_args(std::format("DELETE FROM {} WHERE session_digest = $1", tbl), session_digest);
+    }
 }
 
 namespace {
@@ -1594,7 +1606,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             auto page = conn.get().query(R"SQL(
                 WITH root_page AS MATERIALIZED (
                     SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode,
-                           c.display_name, c.display_language, c.scope_label, c.created_at, c.edited_at
+                           c.display_name, c.display_language, c.scope_label, c.created_at, c.edited_at, c.author_badge
                     FROM public.comment c
                     WHERE c.article_id = $1 AND c.parent_id IS NULL AND c.moderation_status = 1 AND c.id <= $2
                       AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
@@ -1602,7 +1614,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     ORDER BY c.id DESC LIMIT 21
                 )
                 SELECT root_id, id, parent_id, reply_to_id, depth, deleted, body, author_mode,
-                       display_name, display_language, COALESCE(scope_label, ''), created_at, edited_at IS NOT NULL
+                       display_name, display_language, COALESCE(scope_label, ''), created_at, edited_at IS NOT NULL,
+                       COALESCE(author_badge, '')
                 FROM (
                     SELECT r.id AS root_id, r.* FROM root_page r
                     UNION ALL
@@ -1610,7 +1623,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     FROM (SELECT id FROM root_page ORDER BY id DESC LIMIT 20) r
                     CROSS JOIN LATERAL (
                         SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode,
-                               c.display_name, c.display_language, c.scope_label, c.created_at, c.edited_at
+                               c.display_name, c.display_language, c.scope_label, c.created_at, c.edited_at, c.author_badge
                         FROM public.comment c
                         WHERE c.article_id = $1 AND c.parent_id = r.id AND c.moderation_status = 1
                           AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
@@ -1652,6 +1665,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             node.author.scope_label = row[10].as_str();
             node.created_at_ms = row[11].as_unix_ms();
             node.is_edited = row[12].as_bool();
+            if (!node.is_deleted) node.author.author_badge = row[13].as_str();
             if (root) {
                 roots.push_back({std::move(node), {}});
             } else {
@@ -1688,7 +1702,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             const std::array p{pg::PgParam::i32(article_id), pg::PgParam::i64(*parent_id)};
             return conn->query(R"SQL(
                 SELECT p.root_id, c.id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode, c.display_name,
-                       c.display_language, COALESCE(c.scope_label, ''), c.created_at, c.edited_at IS NOT NULL
+                       c.display_language, COALESCE(c.scope_label, ''), c.created_at, c.edited_at IS NOT NULL,
+                       COALESCE(c.author_badge, '')
                 FROM public.comment p
                 LEFT JOIN LATERAL (
                     SELECT c.* FROM public.comment c
@@ -1720,6 +1735,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             cn.author.scope_label = cr[9].as_str();
             cn.created_at_ms = cr[10].as_unix_ms();
             cn.is_edited = cr[11].as_bool();
+            if (!cn.is_deleted) cn.author.author_badge = cr[12].as_str();
             children.push_back(std::move(cn));
         }
         auto resp = http::Response::aeds_owned(
@@ -1749,6 +1765,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         resp.set_no_store();
         if (runtime.capabilities.signed_in_comment_replies) {
             resp.set_header(wire::headers::CommentReplyEnabled, "1");
+        }
+        if (actor.is_admin && runtime.capabilities.admin_enabled) {
+            resp.set_header(wire::headers::PublicCommentPowExempt, "1");
         }
         return resp;
     }, {RatePolicy::Query});
@@ -1805,25 +1824,39 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 return;
             }
 
-            auto sec_cell = db.scalar("SELECT proof_seconds FROM public.root_comment_pow_policy WHERE singleton");
-            std::int32_t ttl = sec_cell ? sec_cell->as_i32(120) : 120;
-            runtime.verify_and_consume_scoped_pow( db, req, std::format("root-comment:{}", actor.uuid.to_string()), ttl);
+            const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
+            if (!is_admin_direct) {
+                auto sec_cell = db.scalar("SELECT proof_seconds FROM public.root_comment_pow_policy WHERE singleton");
+                std::int32_t ttl = sec_cell ? sec_cell->as_i32(120) : 120;
+                runtime.verify_and_consume_scoped_pow( db, req, std::format("root-comment:{}", actor.uuid.to_string()), ttl);
+            }
 
-            auto open_w = db.scalar_args("SELECT 1 FROM public.comment_public_write WHERE article_id = $1", sub.article_id);
-            if (!open_w) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
+            auto art_owner = db.scalar_args(
+                "SELECT a.owner_id FROM public.article a "
+                "JOIN public.comment_public_write w ON w.article_id = a.id "
+                "WHERE a.id = $1 AND NOT a.deleted",
+                sub.article_id);
+            if (!art_owner) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
 
-            auto screen = screen_comment_content(
-                runtime, db, sub.article_id, req.header("X-Fsus-Region").value_or(""), sub.body, false);
-            if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
+            if (!is_admin_direct) {
+                auto screen = screen_comment_content(
+                    runtime, db, sub.article_id, req.header("X-Fsus-Region").value_or(""), sub.body, false);
+                if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
+            }
+
+            const std::int16_t mod_status = is_admin_direct ? 1 : 0;
+            const pg::PgParam badge_param = is_admin_direct
+                ? pg::PgParam::text(art_owner->as_uuid() == actor.uuid ? "author" : "admin")
+                : pg::PgParam::null(pg::oid::Text);
 
             auto next_id_cell = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))");
             std::int64_t cid = next_id_cell ? next_id_cell->as_i64() : 1;
 
             db.execute_args("INSERT INTO public.comment "
                 "(article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
-                " body, author_mode, display_name, display_language, created_at) "
-                "VALUES ($1, $2, NULL, $2, NULL, NULL, 0, 0, false, $3, 3, $4, 'zh-CN', pg_catalog.clock_timestamp())",
-                sub.article_id, cid, sub.body, sub.display_name);
+                " body, author_mode, display_name, display_language, author_badge, created_at) "
+                "VALUES ($1, $2, NULL, $2, NULL, NULL, 0, $3, false, $4, 3, $5, 'zh-CN', $6, pg_catalog.clock_timestamp())",
+                sub.article_id, cid, mod_status, sub.body, sub.display_name, badge_param);
 
             db.execute_args("INSERT INTO public.comment_public_handle (user_id, display_name) VALUES ($1, $2) "
                 "ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name",
@@ -1836,7 +1869,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 "VALUES ($1, $2, $3, $4, $5)",
                 actor.uuid, sub.idempotency_key, fp, sub.article_id, cid);
 
-            res = wire::PublicCommentSubmissionResult{sub.article_id, cid, 0, false};
+            res = wire::PublicCommentSubmissionResult{sub.article_id, cid, static_cast<std::int32_t>(mod_status), false};
         });
 
         return aeds_no_store(res);
@@ -1876,14 +1909,28 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 return;
             }
 
-            runtime.verify_and_consume_scoped_pow( db, req, std::format("reply-comment:{}", actor.uuid.to_string()));
+            const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
+            if (!is_admin_direct) {
+                runtime.verify_and_consume_scoped_pow( db, req, std::format("reply-comment:{}", actor.uuid.to_string()));
+            }
 
-            auto open_w = db.scalar_args("SELECT 1 FROM public.comment_public_write WHERE article_id = $1", sub.article_id);
-            if (!open_w) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
+            auto art_owner = db.scalar_args(
+                "SELECT a.owner_id FROM public.article a "
+                "JOIN public.comment_public_write w ON w.article_id = a.id "
+                "WHERE a.id = $1 AND NOT a.deleted",
+                sub.article_id);
+            if (!art_owner) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
 
-            auto screen = screen_comment_content(
-                runtime, db, sub.article_id, req.header("X-Fsus-Region").value_or(""), sub.body, false);
-            if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
+            if (!is_admin_direct) {
+                auto screen = screen_comment_content(
+                    runtime, db, sub.article_id, req.header("X-Fsus-Region").value_or(""), sub.body, false);
+                if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
+            }
+
+            const std::int16_t mod_status = is_admin_direct ? 1 : 0;
+            const pg::PgParam badge_param = is_admin_direct
+                ? pg::PgParam::text(art_owner->as_uuid() == actor.uuid ? "author" : "admin")
+                : pg::PgParam::null(pg::oid::Text);
 
             std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(sub.article_id), pg::PgParam::i64(sub.parent_id)};
             auto prows = db.query(
@@ -1902,20 +1949,11 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             auto next_id_cell = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))");
             std::int64_t cid = next_id_cell ? next_id_cell->as_i64() : 1;
 
-            std::array<pg::PgParam, 7> ip = {
-                pg::PgParam::i32(sub.article_id),
-                pg::PgParam::i64(cid),
-                pg::PgParam::i64(sub.parent_id),
-                pg::PgParam::i64(root_id),
-                pg::PgParam::i32(p_depth),
-                pg::PgParam::i32(p_depth + 1),
-                pg::PgParam::text(sub.body),
-            };
             db.execute_args("INSERT INTO public.comment "
                 "(article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
-                " body, author_mode, display_name, display_language, created_at) "
-                "VALUES ($1, $2, $3, $4, $5, $3, $6, 0, false, $7, 3, $8, 'zh-CN', pg_catalog.clock_timestamp())",
-                ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], sub.display_name);
+                " body, author_mode, display_name, display_language, author_badge, created_at) "
+                "VALUES ($1, $2, $3, $4, $5, $3, $6, $7, false, $8, 3, $9, 'zh-CN', $10, pg_catalog.clock_timestamp())",
+                sub.article_id, cid, sub.parent_id, root_id, p_depth, p_depth + 1, mod_status, sub.body, sub.display_name, badge_param);
 
             db.execute_args("INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) VALUES ($1, $2, $3)",
                 sub.article_id, cid, actor.uuid);
@@ -1924,7 +1962,11 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 "VALUES ($1, $2, $3, $4, $5)",
                 actor.uuid, sub.idempotency_key, fp, sub.article_id, cid);
 
-            res = wire::PublicCommentSubmissionResult{sub.article_id, cid, 0, false};
+            if (mod_status == 1) {
+                deliver_approved_reply_notice(runtime, db, sub.article_id, cid, 1);
+            }
+
+            res = wire::PublicCommentSubmissionResult{sub.article_id, cid, static_cast<std::int32_t>(mod_status), false};
         });
 
         return aeds_no_store(res);

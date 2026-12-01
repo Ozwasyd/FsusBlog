@@ -142,7 +142,7 @@ SchemaVerificationReport verify_current_schema(PgConnection& conn, SchemaAdmissi
     for (const auto& tbl : expected_tables) {
         if (!present_tables.contains(tbl)) {
             if (tbl == "author_document_export" && !admission.document_exports) continue;
-            if (tbl.starts_with("admin_") && !admission.admin_identity && tbl != "admin_principal" && tbl != "admin_identity_schema") continue;
+            if (tbl.starts_with("admin_") && !admission.admin_identity) continue;
             rep.errors.push_back(std::format("Missing required PostgreSQL relation public.{}.", tbl));
         }
     }
@@ -156,9 +156,8 @@ SchemaVerificationReport verify_current_schema(PgConnection& conn, SchemaAdmissi
         return rep;
     }
 
-    // Pipeline schema marker version checks (2 RTTs -> 1 RTT)
+    // Pipeline schema marker version check
     std::vector<std::int32_t> v2_vers;
-    std::vector<std::int32_t> adm_vers;
     std::vector<PgPipelineItem> ver_pipe;
     ver_pipe.push_back({
         "SELECT version FROM public.v2_schema",
@@ -166,23 +165,10 @@ SchemaVerificationReport verify_current_schema(PgConnection& conn, SchemaAdmissi
         [&](const PgRowView& rv) { if (rv.size() > 0) v2_vers.push_back(rv.as_i32(0)); },
         false,
     });
-    const bool check_adm = present_tables.contains("admin_identity_schema");
-    if (check_adm) {
-        ver_pipe.push_back({
-            "SELECT version FROM public.admin_identity_schema",
-            {},
-            [&](const PgRowView& rv) { if (rv.size() > 0) adm_vers.push_back(rv.as_i32(0)); },
-            false,
-        });
-    }
     (void)conn.execute_pipeline(ver_pipe);
 
     if (v2_vers.size() != 1 || v2_vers[0] != 1) {
         rep.errors.emplace_back("Expected a single FsusBlog V2 schema marker at version 1.");
-        return rep;
-    }
-    if (check_adm && (adm_vers.size() != 1 || adm_vers[0] != 8)) {
-        rep.errors.emplace_back("Expected admin_identity_schema marker at version 8.");
         return rep;
     }
     if (admission.article_summary && !has_summary_col) {

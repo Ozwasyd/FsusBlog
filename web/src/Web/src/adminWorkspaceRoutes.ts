@@ -1,0 +1,20 @@
+export const adminWorkspacePages = [
+  { section: 'site', name: 'admin-site', path: '/admin/site', label: 'admin.workspace.site' },
+  { section: 'articles', name: 'admin-articles', path: '/admin/articles', label: 'admin.articles.articles' },
+  { section: 'interaction', name: 'admin-interaction', path: '/admin/interaction', label: 'admin.workspace.interaction' },
+  { section: 'shield', name: 'admin-shield', path: '/admin/shield', label: 'admin.workspace.shield' },
+  { section: 'ops', name: 'admin-ops', path: '/admin/ops', label: 'admin.workspace.ops' },
+  { section: 'identity', name: 'admin-identity', path: '/admin/identity', label: 'nav.security' },
+] as const
+
+export const adminWorkspaceNavLinks = [
+  { path: '/admin/site', label: 'admin.workspace.site' },
+  { path: '/admin/articles', label: 'admin.articles.articles' },
+  { path: '/admin/assets', label: 'nav.assets' },
+  { path: '/admin/interaction', label: 'admin.workspace.interaction' },
+  { path: '/admin/shield', label: 'admin.workspace.shield' },
+  { path: '/admin/ops', label: 'admin.workspace.ops' },
+  { path: '/admin/identity', label: 'nav.security' },
+] as const
+
+export type AdminWorkspaceSection = typeof adminWorkspacePages[number]['section']

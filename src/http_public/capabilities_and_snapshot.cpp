@@ -292,7 +292,6 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
 [[nodiscard]] std::string render_v2_shell_html(
     std::string_view prepared_template,
     bool appearance_active,
-    std::string_view public_origin,
     const contracts::PublicSeoSettings& seo,
     std::string_view base_url,
     std::string_view content_html,
@@ -302,6 +301,25 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
     bool is_admin,
     bool no_index,
     std::string_view public_path) {
+    static constexpr std::string_view kDefaultFaviconLinks =
+        "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/favicon/favicon.svg\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"96x96\" href=\"/assets/favicon/favicon-96x96.png\" media=\"(prefers-color-scheme: light)\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"96x96\" href=\"/assets/favicon/favicon-dark-96x96.png\" media=\"(prefers-color-scheme: dark)\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"64x64\" href=\"/assets/favicon/favicon-64x64.png\" media=\"(prefers-color-scheme: light)\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"64x64\" href=\"/assets/favicon/favicon-dark-64x64.png\" media=\"(prefers-color-scheme: dark)\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"48x48\" href=\"/assets/favicon/favicon-48x48.png\" media=\"(prefers-color-scheme: light)\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"48x48\" href=\"/assets/favicon/favicon-dark-48x48.png\" media=\"(prefers-color-scheme: dark)\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/assets/favicon/favicon-32x32.png\" media=\"(prefers-color-scheme: light)\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/assets/favicon/favicon-dark-32x32.png\" media=\"(prefers-color-scheme: dark)\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"16x16\" href=\"/assets/favicon/favicon-16x16.png\" media=\"(prefers-color-scheme: light)\">"
+        "<link rel=\"icon\" type=\"image/png\" sizes=\"16x16\" href=\"/assets/favicon/favicon-dark-16x16.png\" media=\"(prefers-color-scheme: dark)\">"
+        "<link rel=\"icon\" type=\"image/x-icon\" href=\"/assets/favicon/favicon.ico\" media=\"(prefers-color-scheme: light)\">"
+        "<link rel=\"icon\" type=\"image/x-icon\" href=\"/assets/favicon/favicon-dark.ico\" media=\"(prefers-color-scheme: dark)\">"
+        "<link rel=\"mask-icon\" href=\"/assets/favicon/safari-pinned-tab.svg\" color=\"#2A599C\">"
+        "<meta name=\"msapplication-config\" content=\"/assets/favicon/browserconfig.xml\">";
+    static constexpr std::string_view kDefaultAppleTouchIconLink =
+        "<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/assets/favicon/apple-touch-icon.png\">";
+
     std::string doc(prepared_template);
     const std::string_view site_title = seo.title.empty() ? "Fsu's Blog" : std::string_view(seo.title);
     std::string full_title = page_title.empty()
@@ -313,7 +331,7 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
     }
 
     std::string head;
-    head.reserve(768);
+    head.reserve(2048);
     auto append_attr = [&head](std::string_view prefix, std::string_view value) {
         head.append(prefix);
         head += xml_escape(value);
@@ -326,9 +344,6 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
         append_attr("<meta name=\"fsus-locale\" content=\"", locale);
     }
     append_attr("<meta name=\"fsus-site-title\" content=\"", site_title);
-    if (is_admin && !public_origin.empty()) {
-        append_attr("<meta name=\"fsus-public-origin\" content=\"", public_origin);
-    }
     std::string_view desc = description.empty() && !is_admin && !no_index ? std::string_view(seo.description) : description;
     if (!desc.empty()) {
         append_attr("<meta name=\"description\" content=\"", desc);
@@ -350,10 +365,18 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
         if (!seo.author.empty()) append_attr("<meta name=\"author\" content=\"", seo.author);
         if (!seo.theme_color.empty()) append_attr("<meta name=\"theme-color\" content=\"", seo.theme_color);
         if (!seo.og_image.empty()) append_attr("<meta property=\"og:image\" content=\"", seo.og_image);
+    }
+    if (!seo.favicon_svg_url.empty() || !seo.favicon_ico_url.empty() || !seo.favicon_png_url.empty()) {
         if (!seo.favicon_svg_url.empty()) append_attr("<link rel=\"icon\" type=\"image/svg+xml\" href=\"", seo.favicon_svg_url);
         if (!seo.favicon_ico_url.empty()) append_attr("<link rel=\"icon\" type=\"image/x-icon\" href=\"", seo.favicon_ico_url);
         if (!seo.favicon_png_url.empty()) append_attr("<link rel=\"icon\" type=\"image/png\" href=\"", seo.favicon_png_url);
-        if (!seo.apple_touch_icon_url.empty()) append_attr("<link rel=\"apple-touch-icon\" href=\"", seo.apple_touch_icon_url);
+    } else {
+        head.append(kDefaultFaviconLinks);
+    }
+    if (!seo.apple_touch_icon_url.empty()) {
+        append_attr("<link rel=\"apple-touch-icon\" href=\"", seo.apple_touch_icon_url);
+    } else {
+        head.append(kDefaultAppleTouchIconLink);
     }
 
     if (!head.empty()) {
@@ -392,12 +415,12 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
         }
         const auto published_at = format_rfc3339(a.published_at_ms);
         std::string inner_content = std::format(
-            "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content>"
-            "<article class=\"reading-column editorial-page article-body\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
-            "<div class=\"blog-markdown\">{}</div></article></main></div>",
+            "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
+            "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
+            "<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body>{}</div></article></main></div>",
             xml_escape(a.title), published_at, published_at, body_html);
         std::string page_html = render_v2_shell_html(
-            web_template, appearance_active, {}, seo, base, inner_content, a.title, a.summary, "zh-CN", false, false,
+            web_template, appearance_active, seo, base, inner_content, a.title, a.summary, "zh-CN", false, false,
             std::format("/article/{}", a.id));
         art->page_html = to_bytes(page_html);
         art->page_html_gzip = maybe_precompress_gzip(art->page_html);
@@ -476,19 +499,7 @@ SiteCapabilities SiteCapabilities::from_environment() {
         caps.passkey_rp_id = po.host_only;
     }
 
-    if (auto adm = sys::getenv_opt("FSUSBLOG_ADMIN_ORIGIN"); adm && !adm->empty()) {
-        auto ao = parse_origin_strict(*adm, "FSUSBLOG_ADMIN_ORIGIN");
-        caps.admin_origin = ao.normalized;
-        caps.admin_scheme = ao.scheme;
-        caps.admin_authority = ao.authority;
-        caps.admin_rp_id = ao.host_only;
-        caps.admin_enabled = true;
-    } else {
-        caps.admin_enabled = parse_env_bool("FSUSBLOG_ADMIN_ENABLED", true);
-        if (caps.admin_enabled && caps.passkey_rp_id.has_value()) {
-            caps.admin_rp_id = caps.passkey_rp_id;
-        }
-    }
+    caps.admin_enabled = parse_env_bool("FSUSBLOG_ADMIN_ENABLED", true);
 
     caps.data_dir = sys::getenv_opt("FSUSBLOG_DATA_DIR").value_or("data");
     caps.private_media_root = sys::getenv_opt("FSUSBLOG_PRIVATE_MEDIA_ROOT").value_or(caps.data_dir + "/private-media");
@@ -499,6 +510,27 @@ SiteCapabilities SiteCapabilities::from_environment() {
     caps.traffic_regions_path = sys::getenv_opt("FSUSBLOG_SITE_TRAFFIC_REGIONS").value_or("");
     caps.web_dist_dir = sys::getenv_opt("FSUSBLOG_WEB_DIST_DIR")
         .value_or(sys::getenv_opt("FSUSBLOG_WEB_DIST").value_or(""));
+    if (caps.web_dist_dir.empty()) {
+        for (const char* cand : {"web/src/Web/dist", "../web/src/Web/dist", "../../web/src/Web/dist"}) {
+            if (sys::stat_path(std::string(cand) + "/index.html").exists) {
+                caps.web_dist_dir = cand;
+                break;
+            }
+        }
+    }
+    if (caps.web_dist_dir.empty()) {
+        for (const char* cand : {"web/src/Web/public", "../web/src/Web/public", "../../web/src/Web/public"}) {
+            if (sys::stat_path(std::string(cand) + "/favicon.ico").exists) {
+                caps.web_dist_dir = cand;
+                break;
+            }
+        }
+    }
+    if (!caps.web_dist_dir.empty()) {
+        std::error_code ec;
+        auto abs_dist = std::filesystem::weakly_canonical(std::filesystem::absolute(caps.web_dist_dir, ec), ec);
+        if (!ec && !abs_dist.empty()) caps.web_dist_dir = abs_dist.string();
+    }
     caps.node_id = sys::getenv_opt("FSUSBLOG_NODE_ID").value_or("primary-0");
 
     auto cpu_worker_limit = [](std::string_view name) {
@@ -1647,7 +1679,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 "<div class=\"blog-markdown\" data-site-page-body lang=\"zh-CN\">{}</div></article></main></div>",
                 slug, state_str, xml_escape(t), rendered_md);
             return make_precompressed(to_bytes(render_v2_shell_html(
-                snap->web_template_html, snap->appearance_active, {}, snap->seo, base, content, t, {},
+                snap->web_template_html, snap->appearance_active, snap->seo, base, content, t, {},
                 english ? "en" : "zh-CN", false, !configured, pub_path)));
         };
         snap->preencoded_site_pages_html[s_slug] = build_site_page_html(false);
@@ -1791,27 +1823,46 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         mf.emplace_back("short_name", snap->seo.manifest_short_name);
         mf.emplace_back("start_url", "/");
         mf.emplace_back("display", "standalone");
-        mf.emplace_back("theme_color", snap->seo.theme_color);
-        mf.emplace_back("background_color", snap->seo.background_color);
+        if (!snap->seo.theme_color.empty()) mf.emplace_back("theme_color", snap->seo.theme_color);
+        if (!snap->seo.background_color.empty()) mf.emplace_back("background_color", snap->seo.background_color);
+        json::Array icons;
+        auto push_icon = [&](std::string_view src, std::string_view sizes, std::string_view purpose) {
+            if (src.empty()) return;
+            icons.emplace_back(json::obj(
+                "src", std::string(src),
+                "sizes", std::string(sizes),
+                "type", std::string("image/png"),
+                "purpose", std::string(purpose)));
+        };
+        if (!snap->seo.pwa_icon_192_url.empty() || !snap->seo.pwa_icon_512_url.empty() || !snap->seo.pwa_maskable_icon_url.empty()) {
+            push_icon(snap->seo.pwa_icon_192_url, "192x192", "any");
+            push_icon(snap->seo.pwa_icon_512_url, "512x512", "any");
+            push_icon(snap->seo.pwa_maskable_icon_url, "512x512", "maskable");
+        } else {
+            push_icon("/assets/favicon/android-chrome-192x192.png", "192x192", "any");
+            push_icon("/assets/favicon/android-chrome-512x512.png", "512x512", "any");
+            push_icon("/assets/favicon/maskable-icon-192x192.png", "192x192", "maskable");
+            push_icon("/assets/favicon/maskable-icon-512x512.png", "512x512", "maskable");
+        }
+        mf.emplace_back("icons", std::move(icons));
         snap->preencoded_manifest_json = to_bytes(json::stringify(json::Value(std::move(mf))));
     }
 
     {
         auto zh_shell = make_precompressed(to_bytes(render_v2_shell_html(
-            snap->web_template_html, snap->appearance_active, {}, snap->seo, base, {}, {}, {},
+            snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
             "zh-CN", false, false, "/")));
         snap->preencoded_index_shell_html = std::move(zh_shell.raw);
         snap->preencoded_index_shell_gzip = std::move(zh_shell.gzip);
 
         auto en_shell = make_precompressed(to_bytes(render_v2_shell_html(
-            snap->web_template_html, snap->appearance_active, {}, snap->seo, base, {}, {}, {},
+            snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
             "en", false, false, "/")));
         snap->preencoded_index_shell_en_html = std::move(en_shell.raw);
         snap->preencoded_index_shell_en_gzip = std::move(en_shell.gzip);
 
-        std::string_view pub_org = caps_.public_origin.has_value() ? std::string_view(*caps_.public_origin) : std::string_view(base);
         auto adm_shell = make_precompressed(to_bytes(render_v2_shell_html(
-            snap->web_template_html, false, pub_org, snap->seo, base, {}, {}, {},
+            snap->web_template_html, false, snap->seo, base, {}, {}, {},
             {}, true, true, {})));
         snap->preencoded_admin_shell_html = std::move(adm_shell.raw);
         snap->preencoded_admin_shell_gzip = std::move(adm_shell.gzip);
@@ -1915,9 +1966,9 @@ void InboxStreamHub::notify_admins(std::span<const std::uint8_t> wake_frame) {
 // =============================================================================
 // SessionProjection (16-Shard Bounded LRU + Negative Cache + Explicit Revocation)
 // =============================================================================
-SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::uint8_t, 32>& digest, bool is_admin) const {
+SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::uint8_t, 32>& digest) const {
     const std::int64_t now_ms = unix_ms_now();
-    auto hit = cache_.get_if(Key{digest, is_admin}, [now_ms](const Entry& e) noexcept {
+    auto hit = cache_.get_if(digest, [now_ms](const Entry& e) noexcept {
         return now_ms < e.cache_until_ms && (!e.actor.has_value() || now_ms < e.actor->expires_at_ms);
     });
     return hit ? LookupResult{true, std::move(hit->actor)} : LookupResult{false, std::nullopt};
@@ -1925,21 +1976,20 @@ SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::
 
 void SessionProjection::store_positive(const std::array<std::uint8_t, 32>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms) {
     const std::int64_t until = std::min(actor.expires_at_ms, unix_ms_now() + ttl_ms);
-    cache_.put(Key{digest, actor.is_admin}, Entry{actor, until});
+    cache_.put(digest, Entry{actor, until});
 }
 
-void SessionProjection::store_negative(const std::array<std::uint8_t, 32>& digest, bool is_admin, std::int64_t ttl_ms) {
-    cache_.put(Key{digest, is_admin}, Entry{std::nullopt, unix_ms_now() + ttl_ms});
+void SessionProjection::store_negative(const std::array<std::uint8_t, 32>& digest, std::int64_t ttl_ms) {
+    cache_.put(digest, Entry{std::nullopt, unix_ms_now() + ttl_ms});
 }
 
 void SessionProjection::invalidate_digest(const std::array<std::uint8_t, 32>& digest) {
-    cache_.erase(Key{digest, false});
-    cache_.erase(Key{digest, true});
+    cache_.erase(digest);
 }
 
-void SessionProjection::invalidate_actor(const Uuid& actor_uuid, bool is_admin) {
-    cache_.erase_if([&](const Key& k, const Entry& e) noexcept {
-        return k.is_admin == is_admin && e.actor.has_value() && e.actor->uuid == actor_uuid;
+void SessionProjection::invalidate_actor(const Uuid& actor_uuid, bool /*is_admin*/) {
+    cache_.erase_if([&](const std::array<std::uint8_t, 32>& /*k*/, const Entry& e) noexcept {
+        return e.actor.has_value() && e.actor->uuid == actor_uuid;
     });
 }
 
@@ -2092,20 +2142,20 @@ std::size_t SiteTrafficAggregator::flush_to_db(pg::PgConnection& db) {
 std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     pg::PgConnection& db,
     const http::Request& req) const {
-    auto tok = req.cookie(SiteCapabilities::reader_cookie_name());
+    auto tok = req.cookie(capabilities.session_cookie_name());
     auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
     if (!dig_opt) return std::nullopt;
     const auto digest = *dig_opt;
 
     if (session_cache) {
-        auto cached = session_cache->lookup(digest, false);
+        auto cached = session_cache->lookup(digest);
         if (cached.hit) return cached.actor;
     }
 
     std::optional<AuthenticatedActor> found;
     (void)db.query_each_args(
         "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at, "
-        "       sr.family_id, sr.idle_expires_at "
+        "       sr.family_id, sr.idle_expires_at, u.role "
         "FROM public.user_session s "
         "JOIN public.blog_user u ON u.id = s.user_id "
         "LEFT JOIN public.passkey_subject ps ON ps.user_id = u.id "
@@ -2113,7 +2163,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
         "WHERE s.digest = $1 AND u.enabled AND s.generation = u.generation "
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
         [&](const pg::PgRowView& rv) {
-            if (found.has_value() || rv.size() < 8) return;
+            if (found.has_value() || rv.size() < 9) return;
             AuthenticatedActor actor;
             actor.uuid = rv.as_uuid(0);
             actor.handle_or_name = rv.as_str(1);
@@ -2125,17 +2175,20 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
                 actor.refresh_family_id = rv.as_uuid(6);
                 actor.refresh_idle_expires_at_ms = rv.as_unix_ms(7);
             }
-            actor.is_admin = false;
+            actor.is_admin = (rv.as_str(8) == "admin");
             actor.token_sha256 = digest;
             actor.session_id_hex = to_lower_hex(digest);
+            if (actor.is_admin) {
+                actor.permission_session = admin_permission_binding(digest);
+            }
             found.emplace(std::move(actor));
         },
         digest);
     if (!found.has_value()) {
-        if (session_cache) session_cache->store_negative(digest, false, 2000);
+        if (session_cache) session_cache->store_negative(digest, 2000);
         return std::nullopt;
     }
-    if (session_cache) session_cache->store_positive(digest, *found, 15000);
+    if (session_cache) session_cache->store_positive(digest, *found, found->is_admin ? 5000 : 15000);
     return found;
 }
 
@@ -2167,7 +2220,9 @@ std::string_view ServerRuntimeContext::admin_step_up_table(AdminStepUpAction act
         case AdminStepUpAction::ReviewCommentAppeal: return "public.comment_appeal_admin_step_up";
         case AdminStepUpAction::ModerateCommentBatch: return "public.admin_comment_batch_step_up";
         case AdminStepUpAction::ActivateRootCommentPow: return "public.admin_root_comment_pow_step_up";
-        case AdminStepUpAction::RestoreArticleTrash: return "public.admin_article_trash_step_up";
+        case AdminStepUpAction::RestoreArticleTrash:
+        case AdminStepUpAction::PurgeArticleTrash:
+            return "public.admin_article_trash_step_up";
         case AdminStepUpAction::ChangeReaderStatus: return "public.admin_reader_governance_step_up";
         case AdminStepUpAction::UpdateSiteConfig: return "public.admin_site_config_step_up";
         case AdminStepUpAction::RenameAdminHandle: return "public.admin_handle_step_up";
@@ -2180,14 +2235,19 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
     const AuthenticatedActor& admin,
     AdminStepUpAction action,
     std::span<const std::uint8_t, 32> body_digest) const {
-    if (!capabilities.admin_rp_id || !capabilities.admin_origin) {
+    if (!capabilities.passkey_rp_id || !capabilities.passkey_origin) {
         throw BusinessError(Rejection::NotFound, "Administrator Passkey verification is not configured.");
     }
-    auto crow = db.scalar_args("SELECT credential_id FROM public.admin_passkey_credential WHERE principal_id = $1", admin.uuid);
-    if (!crow || crow->is_null) {
+    auto crows = db.query_args(
+        "SELECT credential_id FROM public.passkey_credential WHERE user_id = $1 ORDER BY created_at ASC, credential_id ASC",
+        admin.uuid);
+    if (crows.empty()) {
         throw BusinessError(Rejection::Unauthorized, "Administrator Passkey credential is required for step-up.");
     }
-    auto cred_id = crow->as_bytes();
+    std::vector<std::vector<std::uint8_t>> allowed;
+    allowed.reserve(crows.rows.size());
+    for (const auto& r : crows.rows) allowed.push_back(r[0].as_bytes());
+
     auto challenge = crypto::random_bytes(32);
     auto tok_raw = crypto::random_bytes(32);
     std::string state_tok = base64url_encode(tok_raw);
@@ -2195,7 +2255,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
 
     std::string opts_json = json::stringify(json::obj(
         "challenge", base64url_encode(challenge),
-        "rpId", *capabilities.admin_rp_id));
+        "rpId", *capabilities.passkey_rp_id));
 
     std::string sql = std::format(
         "INSERT INTO {} (digest, principal_id, session_digest, generation, action, body_digest, options, expires_at, kind) "
@@ -2207,8 +2267,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
     db.execute_args(sql,
         tok_dig, admin.uuid, admin.token_sha256, admin.generation, static_cast<std::int32_t>(action), body_digest, opts_json);
 
-    std::array<std::vector<std::uint8_t>, 1> allowed = {std::move(cred_id)};
-    return contracts::encode_passkey_login_begin_frame(state_tok, 60000, *capabilities.admin_rp_id, challenge, allowed);
+    return contracts::encode_passkey_login_begin_frame(state_tok, 60000, *capabilities.passkey_rp_id, challenge, allowed);
 }
 
 std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
@@ -2216,7 +2275,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     const AuthenticatedActor& admin,
     AdminStepUpAction action,
     const contracts::PasskeyLoginCompleteInput& assertion) const {
-    if (!capabilities.admin_rp_id || !capabilities.admin_origin) {
+    if (!capabilities.passkey_rp_id || !capabilities.passkey_origin) {
         throw BusinessError(Rejection::NotFound, "Administrator Passkey verification is not configured.");
     }
     if (assertion.remember_me) {
@@ -2246,15 +2305,15 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
         throw BusinessError(Rejection::Unauthorized, "Corrupt administrator step-up challenge.");
     }
 
-    auto cred_rows = db.query_args("SELECT public_key, sign_count FROM public.admin_passkey_credential "
-        "WHERE credential_id = $1 AND principal_id = $2 FOR UPDATE",
+    auto cred_rows = db.query_args("SELECT public_key, sign_count FROM public.passkey_credential "
+        "WHERE credential_id = $1 AND user_id = $2 FOR UPDATE",
         assertion.raw_id, admin.uuid);
     if (cred_rows.empty()) {
         throw BusinessError(Rejection::Unauthorized, "Administrator Passkey credential mismatch.");
     }
     auto ver = crypto::verify_webauthn_assertion(
-        *capabilities.admin_rp_id,
-        *capabilities.admin_origin,
+        *capabilities.passkey_rp_id,
+        *capabilities.passkey_origin,
         *expected_challenge,
         cred_rows[0][0].as_bytes(),
         static_cast<std::uint32_t>(cred_rows[0][1].as_i64()),
@@ -2265,7 +2324,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     if (!ver) {
         throw BusinessError(Rejection::Unauthorized, "Administrator Passkey step-up assertion failed.");
     }
-    db.execute_args("UPDATE public.admin_passkey_credential SET sign_count = $1, backed_up = $2 WHERE credential_id = $3",
+    db.execute_args("UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() WHERE credential_id = $3",
         static_cast<std::int64_t>(ver->sign_count), ver->backup_state, assertion.raw_id);
 
     auto proof_raw = crypto::random_bytes(32);
@@ -2310,8 +2369,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
         throw BusinessError(Rejection::NotFound, "Not found.");
     }
 
-    std::string cookie_name = capabilities.author_cookie_name();
-    auto tok = req.cookie(cookie_name);
+    auto tok = req.cookie(capabilities.session_cookie_name());
     auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
     if (!dig_opt) {
         throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
@@ -2330,9 +2388,9 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     // High-privilege step-up/permission mutations always verify live against DB (fail-closed invariant);
     // standard admin reads hit bounded 5s projection with immediate explicit invalidation on sign-out/revoke.
     if (!require_permission_header && session_cache) {
-        auto cached = session_cache->lookup(digest, true);
+        auto cached = session_cache->lookup(digest);
         if (cached.hit) {
-            if (!cached.actor.has_value()) {
+            if (!cached.actor.has_value() || !cached.actor->is_admin) {
                 throw BusinessError(Rejection::Unauthorized, "Administrator session invalid or expired.");
             }
             return *cached.actor;
@@ -2341,19 +2399,27 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
 
     std::optional<AuthenticatedActor> found;
     (void)db.query_each_args(
-        "SELECT ap.id, ap.handle, ap.generation, s.expires_at "
-        "FROM public.admin_session s "
-        "JOIN public.admin_principal ap ON ap.id = s.principal_id "
-        "WHERE s.digest = $1 AND ap.enabled AND s.generation = ap.generation "
+        "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at, "
+        "       sr.family_id, sr.idle_expires_at "
+        "FROM public.user_session s "
+        "JOIN public.blog_user u ON u.id = s.user_id "
+        "LEFT JOIN public.passkey_subject ps ON ps.user_id = u.id "
+        "LEFT JOIN public.site_session_refresh sr ON sr.access_digest = s.digest AND sr.idle_expires_at > pg_catalog.clock_timestamp() "
+        "WHERE s.digest = $1 AND u.enabled AND u.role = 'admin' AND s.generation = u.generation "
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
         [&](const pg::PgRowView& rv) {
-            if (found.has_value() || rv.size() < 4) return;
+            if (found.has_value() || rv.size() < 8) return;
             AuthenticatedActor actor;
             actor.uuid = rv.as_uuid(0);
-            actor.account_id = 1;
             actor.handle_or_name = rv.as_str(1);
             actor.generation = rv.as_i64(2);
             actor.expires_at_ms = rv.as_unix_ms(3);
+            actor.account_id = rv.as_i32(4);
+            if (!rv.is_null(5)) actor.totp_verified_at_ms = rv.as_unix_ms(5);
+            if (!rv.is_null(6)) {
+                actor.refresh_family_id = rv.as_uuid(6);
+                actor.refresh_idle_expires_at_ms = rv.as_unix_ms(7);
+            }
             actor.is_admin = true;
             actor.token_sha256 = digest;
             actor.session_id_hex = to_lower_hex(digest);
@@ -2362,7 +2428,6 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
         },
         digest);
     if (!found.has_value()) {
-        if (session_cache) session_cache->store_negative(digest, true, 2000);
         throw BusinessError(Rejection::Unauthorized, "Administrator session invalid or expired.");
     }
     if (session_cache) session_cache->store_positive(digest, *found, 5000);

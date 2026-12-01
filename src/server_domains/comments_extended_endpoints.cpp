@@ -79,7 +79,8 @@ static std::string sibling_side_sql(bool has_parent, bool before) {
                c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''),
                c.created_at, c.edited_at IS NOT NULL, false,
                (SELECT COUNT(*)::int FROM public.comment ch
-                 WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted)
+                 WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted),
+               COALESCE(c.author_badge, '')
         FROM public.comment c
         WHERE c.article_id = $1 AND {} AND {} AND c.moderation_status = 1 AND NOT c.deleted
           AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
@@ -128,14 +129,16 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 "         c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, '') AS scope_label, "
                 "         c.created_at, (c.edited_at IS NOT NULL) AS is_edited, "
                 "         EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) AS blocked, "
-                "         (SELECT COUNT(*)::int FROM public.comment ch WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted) AS child_count "
+                "         (SELECT COUNT(*)::int FROM public.comment ch WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted) AS child_count, "
+                "         COALESCE(c.author_badge, '') AS author_badge "
                 "  FROM public.comment c WHERE c.article_id = $1 AND c.id = $2 "
                 "  UNION ALL "
                 "  SELECT p.id, p.parent_id, p.root_id, p.reply_to_id, p.depth, p.moderation_status, p.deleted, "
                 "         p.body, p.author_mode, p.display_name, p.display_language, COALESCE(p.scope_label, ''), "
                 "         p.created_at, (p.edited_at IS NOT NULL), "
                 "         EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = p.article_id AND br.comment_id = p.id), "
-                "         (SELECT COUNT(*)::int FROM public.comment ch WHERE ch.article_id = p.article_id AND ch.parent_id = p.id AND ch.moderation_status = 1 AND NOT ch.deleted) "
+                "         (SELECT COUNT(*)::int FROM public.comment ch WHERE ch.article_id = p.article_id AND ch.parent_id = p.id AND ch.moderation_status = 1 AND NOT ch.deleted), "
+                "         COALESCE(p.author_badge, '') "
                 "  FROM public.comment p JOIN chain ch ON p.article_id = $1 AND p.id = ch.parent_id"
                 ") SELECT * FROM chain ORDER BY depth ASC", p);
             if (chain.empty()) return {};
@@ -186,6 +189,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             std::string lang = r[10].as_str();
             n.author.display_language = (lang == "en" || lang == "zh-CN") ? lang : "zh-CN";
             n.author.scope_label = (hidden || n.author.mode == 3) ? "" : r[11].as_str();
+            n.author.author_badge = hidden ? "" : r[16].as_str();
             n.created_at_ms = r[12].as_unix_ms();
             n.is_edited = !hidden && r[13].as_bool();
             return n;
@@ -195,7 +199,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         for (std::size_t i = 0; i + 1 < rows.chain.row_count(); ++i) ancestors.push_back(make_node(rows.chain[i]));
         auto target_node = make_node(rows.chain[rows.chain.row_count() - 1]);
 
-        auto next = std::ranges::find_if(rows.siblings.rows, [](const auto& row) { return !row[16].as_bool(); });
+        auto next = std::ranges::find_if(rows.siblings.rows, [](const auto& row) { return !row[17].as_bool(); });
         const auto prev_count = static_cast<std::size_t>(next - rows.siblings.rows.begin());
         const auto next_count = rows.siblings.row_count() - prev_count;
         const auto before_limit = static_cast<std::size_t>(half);
@@ -221,7 +225,8 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
             return conn.get().query_args(
                 "SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode, "
-                "       c.display_name, c.display_language, COALESCE(c.scope_label, ''), c.created_at, (c.edited_at IS NOT NULL) "
+                "       c.display_name, c.display_language, COALESCE(c.scope_label, ''), c.created_at, (c.edited_at IS NOT NULL), "
+                "       COALESCE(c.author_badge, '') "
                 "FROM public.comment c "
                 "WHERE c.article_id = $1 AND c.root_id = $2 AND c.id <> $2 AND c.moderation_status = 1 AND c.id > $3 "
                 "  AND NOT EXISTS(SELECT 1 FROM public.comment_blocked_region br WHERE br.article_id = c.article_id AND br.comment_id = c.id) "
@@ -248,6 +253,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             n.author.scope_label = r[9].as_str();
             n.created_at_ms = r[10].as_unix_ms();
             n.is_edited = r[11].as_bool();
+            if (!n.is_deleted) n.author.author_badge = r[12].as_str();
             if (has_more && i + 1 == cnt) next_cur = n.id;
             nodes.push_back(std::move(n));
         }
@@ -465,6 +471,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
         std::int64_t next_ver = 0;
+        std::int16_t next_status = 0;
         std::int64_t edited_ms = unix_ms_now();
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -489,17 +496,18 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             }
             std::string prev_body = cur[0][2].as_str();
             next_ver = prev_ver + 1;
+            next_status = (actor.is_admin && runtime.capabilities.admin_enabled && prev_st == 1) ? 1 : 0;
 
-            auto ts = db.scalar_args("UPDATE public.comment SET body = $3, moderation_status = 0, moderation_version = $4, edited_at = pg_catalog.clock_timestamp() "
+            auto ts = db.scalar_args("UPDATE public.comment SET body = $3, moderation_status = $4, moderation_version = $5, edited_at = pg_catalog.clock_timestamp() "
                 "WHERE article_id = $1 AND id = $2 RETURNING edited_at",
-                art_id, *cid, new_body, next_ver);
+                art_id, *cid, new_body, next_status, next_ver);
             if (ts) edited_ms = ts->as_unix_ms();
 
             const auto prev_d = crypto::Sha256::hash(prev_body);
             using P = pg::PgParam;
-            const std::array<P, 11> ed_p = {
+            const std::array<P, 12> ed_p = {
                 P::i32(art_id), P::i64(*cid), P::uuid(actor.uuid), P::i64(next_ver), P::i64(prev_ver),
-                P::i16(static_cast<std::int16_t>(prev_st)), P::text(prev_body), P::text(new_body),
+                P::i16(static_cast<std::int16_t>(prev_st)), P::i16(next_status), P::text(prev_body), P::text(new_body),
                 P::bytea(prev_d), P::bytea(next_d), P::timestamptz_ms(edited_ms),
             };
             const std::array<P, 3> ob_p = {P::i32(art_id), P::i64(*cid), P::i64(next_ver)};
@@ -507,7 +515,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 {"INSERT INTO public.comment_author_edited "
                  "(article_id, comment_id, user_id, comment_version, previous_version, previous_status, moderation_status, "
                  " previous_body, body, previous_body_digest, body_digest, happened_at) "
-                 "VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11)", ed_p, {}, true},
+                 "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)", ed_p, {}, true},
                 {"INSERT INTO public.comment_author_edit_outbox (article_id, comment_id, comment_version, event_type) VALUES ($1, $2, $3, 'CommentEdited')", ob_p, {}, true},
             }};
             (void)db.execute_pipeline(pipe);
@@ -517,7 +525,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         out.emplace_back("success", true);
         out.emplace_back("code", "ok");
         out.emplace_back("currentVersion", next_ver);
-        out.emplace_back("moderationStatus", std::int64_t{0});
+        out.emplace_back("moderationStatus", static_cast<std::int64_t>(next_status));
         out.emplace_back("editedAtUtc", format_iso8601_utc(edited_ms));
         auto resp = http::Response::aeds_owned(encode_json_frame(wire::FrameType::CommentAuthorMutationResult, json::Value(std::move(out))));
         resp.set_no_store();

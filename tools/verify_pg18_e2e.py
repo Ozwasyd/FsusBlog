@@ -999,7 +999,7 @@ def main() -> int:
         plan_path = tmpdir / "plan.json"
         subprocess.run([str(BIN_DIR / "fsusblog-cli"), "plan", str(plan_path)], env=env, check=True, capture_output=True, text=True)
         apply_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "apply", str(plan_path)], env=env, check=True, capture_output=True, text=True).stdout)
-        assert apply_out["applied"] is True and apply_out["tableCount"] == 187
+        assert apply_out["applied"] is True and apply_out["tableCount"] == 182, f"Unexpected tableCount: {apply_out}"
 
         op_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "operator", "lyuao"], env=env, check=True, capture_output=True, text=True).stdout)
         boot_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "admin-identity", "bootstrap", "lyuao"], env=env, check=True, capture_output=True, text=True).stdout)
@@ -1027,7 +1027,6 @@ def main() -> int:
         env.pop("FSUSBLOG_H2_SHARED_LOOPBACK", None)
         origin = f"http://127.0.0.1:{http_port}"
         env["FSUSBLOG_PUBLIC_ORIGIN"] = origin
-        env["FSUSBLOG_ADMIN_ORIGIN"] = origin
         env["FSUSBLOG_DATA_DIR"] = str(data_dir)
         env["FSUSBLOG_ARTICLE_READ_PROOF"] = "1"
         env["FSUSBLOG_SITE_TRAFFIC"] = "1"
@@ -1035,7 +1034,6 @@ def main() -> int:
         env["FSUSBLOG_SITE_PERSISTENT_REFRESH"] = "1"
         env["FSUSBLOG_READER_REGISTRATION"] = "1"
         env["FSUSBLOG_PASSKEY_RP_ID"] = "127.0.0.1"
-        env["FSUSBLOG_ADMIN_RP_ID"] = "127.0.0.1"
         env["FSUSBLOG_SITE_PAGES"] = "1"
         env["FSUSBLOG_SIGNING_KEY_ID"] = "key-v1"
         env["FSUSBLOG_SIGNING_KEY_PATH"] = str(signing_key_path)
@@ -1137,17 +1135,17 @@ int main(void) {
         )
         assert st == 404, f"Wrong host on admin surface must return 404, got {st}"
 
-        # 2. Real Administrator Passkey Bootstrap (ECDSA P-256 + CBOR + Ceremony Cookie)
+        # 2. V2.1.0 Unified Administrator Passkey Provisioning & Login (ECDSA P-256 + CBOR + Ceremony Cookie)
         admin_jar: dict[str, str] = {}
         admin_key = SoftPasskey("127.0.0.1", origin)
         st, _, sc, raw = http_req(
             http_port,
             "POST",
-            "/api/v2/admin/identity/bootstrap/begin.aeds",
-            b"",
-            {**base_mut, "X-Fsus-Admin-Bootstrap-Token": boot_out["bootstrapToken"]},
+            "/api/v2/identity/passkey/register/begin.aeds",
+            encode_aeds(32768, aeds_text(boot_out["ticket"])),
+            base_mut,
         )
-        assert st == 200, f"AdminBootstrapBegin failed: {st}"
+        assert st == 200, f"PasskeyProvisionBegin failed: {st}"
         parse_cookie_jar(admin_jar, sc)
         state_tok, rp_id, admin_uh, chall = decode_passkey_register_begin(raw)
         assert rp_id == "127.0.0.1"
@@ -1156,11 +1154,27 @@ int main(void) {
         st, _, sc, raw = http_req(
             http_port,
             "POST",
-            "/api/v2/admin/identity/bootstrap/complete.aeds",
+            "/api/v2/identity/passkey/register/complete.aeds",
             reg_frame,
-            {**base_mut, "X-Fsus-Admin-Bootstrap-Token": boot_out["bootstrapToken"], "Cookie": cookie_header(admin_jar)},
+            {**base_mut, "Cookie": cookie_header(admin_jar)},
         )
-        assert st == 200 and decode_aeds(raw)[0] == 240, f"AdminBootstrapComplete failed: {st}"
+        assert st == 200 and decode_aeds(raw)[0] == 240, f"PasskeyProvisionComplete failed: {st}"
+        parse_cookie_jar(admin_jar, sc)
+
+        # Log in via unified Passkey login (mints unified fsus-v2-session cookie with admin authority)
+        st, _, sc, raw = http_req(http_port, "POST", "/api/binary/auth/passkey/login/begin", b"", base_mut)
+        assert st == 200, f"PasskeyLoginBegin failed: {st}"
+        l_state, l_rp, l_chall = decode_passkey_login_begin(raw)
+        assert l_rp == "127.0.0.1"
+        assert_frame = admin_key.make_assertion(l_state, l_chall, discoverable=True)
+        st, _, sc, raw = http_req(
+            http_port,
+            "POST",
+            "/api/binary/auth/passkey/login/complete",
+            assert_frame,
+            base_mut,
+        )
+        assert st == 200 and decode_aeds(raw)[0] == 18, f"PasskeyLoginComplete failed: {st}"
         parse_cookie_jar(admin_jar, sc)
 
         # Verify AdminSession emits X-Fsus-Admin-Permission-Session & CSP includes wasm-unsafe-eval
@@ -1170,25 +1184,24 @@ int main(void) {
         assert len(perm_sess) == 64, f"Missing/invalid X-Fsus-Admin-Permission-Session: {perm_sess!r}"
         assert "'wasm-unsafe-eval'" in hdrs.get("content-security-policy", "")
 
-        # 3. Admin Sign-Out + Real Admin Passkey Login Assertion (with counter increment + ceremony cookie)
-        st, _, sc, _ = http_req(http_port, "POST", "/api/v2/admin/identity/sign-out.aeds", b"", {**base_mut, "Cookie": cookie_header(admin_jar)})
+        # 3. Unified Sign-Out + Second Passkey Login Assertion (with counter increment)
+        st, _, sc, _ = http_req(http_port, "POST", "/api/v2/identity/sign-out.aeds", b"", {**base_mut, "Cookie": cookie_header(admin_jar)})
         assert st == 200
         parse_cookie_jar(admin_jar, sc)
 
-        st, _, sc, raw = http_req(http_port, "POST", "/api/v2/admin/identity/passkey/begin.aeds", b"", base_mut)
+        st, _, sc, raw = http_req(http_port, "POST", "/api/binary/auth/passkey/login/begin", b"", base_mut)
         assert st == 200
-        parse_cookie_jar(admin_jar, sc)
         l_state, l_rp, l_chall = decode_passkey_login_begin(raw)
         assert l_rp == "127.0.0.1"
         assert_frame = admin_key.make_assertion(l_state, l_chall, discoverable=True)
         st, _, sc, raw = http_req(
             http_port,
             "POST",
-            "/api/v2/admin/identity/passkey/complete.aeds",
+            "/api/binary/auth/passkey/login/complete",
             assert_frame,
-            {**base_mut, "Cookie": cookie_header(admin_jar)},
+            base_mut,
         )
-        assert st == 200 and decode_aeds(raw)[0] == 240, f"AdminPasskeyComplete failed: {st}"
+        assert st == 200 and decode_aeds(raw)[0] == 18, f"Second PasskeyLoginComplete failed: {st}"
         parse_cookie_jar(admin_jar, sc)
         st, hdrs, _, _ = http_req(http_port, "GET", "/api/v2/admin/identity/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 200
@@ -1761,7 +1774,7 @@ int main(void) {
                 export_sql(
                     "INSERT INTO public.author_text_rebuild_job "
                     "(owner_id,profile,definition_id,owner_generation,schema_revision,definition_revision,available_at) "
-                    f"SELECT id,4,'{definition}',generation,1,1,clock_timestamp() FROM public.admin_principal WHERE id='{owner}'"
+                    f"SELECT id,4,'{definition}',generation,1,1,clock_timestamp() FROM public.blog_user WHERE id='{owner}'"
                 )
                 expected_digest = hashlib.sha256(raw_value.encode()).hexdigest()
                 deadline = time.monotonic() + 20
@@ -2043,12 +2056,12 @@ int main(void) {
         assert st == 200 and json.loads(raw)["responsibleParty"] == "Editorial"
 
         bm_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "backup", "measure"], env=env, check=True, capture_output=True, text=True).stdout)
-        assert bm_out["tableCount"] == 187 and len(bm_out["manifestSha256"]) == 64
+        assert bm_out["tableCount"] == 182 and len(bm_out["manifestSha256"]) == 64
         pm_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "article-public-media", "verify"], env=env, check=True, capture_output=True, text=True).stdout)
         assert pm_out["ok"] is True
         ext_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "extension", "init"], env=env, check=True, capture_output=True, text=True).stdout)
         assert ext_out["initialized"] is True
-        ntf_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "notify", "lyuao", "System Check", "All systems nominal"], env=env, check=True, capture_output=True, text=True).stdout)
+        ntf_out = json.loads(subprocess.run([str(BIN_DIR / "fsusblog-cli"), "notify", "lyuao_v3", "System Check", "All systems nominal"], env=env, check=True, capture_output=True, text=True).stdout)
         assert ntf_out["sequence"] >= 1
 
         # 14. Phase 5 E2E: V1 Content Filter (FlatAcAutomaton + TC/SC), Anti-Spam, Legal Region Policy,
@@ -2294,7 +2307,7 @@ int main(void) {
         st, _, _, raw = http_req(http_port, "GET", "/api/ops/health/ready-detail", headers=auth_hdrs)
         assert st == 200 and json.loads(decode_aeds(raw)[1])["ok"] is True
         st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/ops/backup", headers=auth_hdrs)
-        assert st == 200 and json.loads(decode_aeds(raw)[1])["tableCount"] == 187
+        assert st == 200 and json.loads(decode_aeds(raw)[1])["tableCount"] == 182
         st, _, _, raw = http_req(http_port, "GET", "/api/binary/author/ops/dangerous-operations/policy", headers=auth_hdrs)
         assert st == 200 and json.loads(decode_aeds(raw)[1])["requirePasskeyStepUp"] is True
         st, _, _, raw = http_req(http_port, "POST", "/api/binary/author/integrity/fix", encode_aeds(240, b"{}"), auth_hdrs)
@@ -2639,9 +2652,72 @@ int main(void) {
         if os.environ.get("FSUSBLOG_E2E_MIXED_ARRIVALS") == "1":
             benchmark_mixed_arrivals(http_port, origin, art_id, auth_hdrs, signing_key_path)
 
+        # 18. V2.1.0 Default Favicon/PWA Shell + V3 Admin SPA Shells + Admin Direct Comment + Permanent Trash Purge
+        st, _, _, home_html = http_req(http_port, "GET", "/")
+        assert st == 200 and b"favicon.svg" in home_html and b"fsus-public-origin" not in home_html, "Home HTML V2.1.0 shell parity"
+        st, _, _, ico_bytes = http_req(http_port, "GET", "/favicon.ico")
+        assert st == 200 and len(ico_bytes) > 100, f"Default /favicon.ico missing: {st}"
+        st, _, _, manifest_bytes = http_req(http_port, "GET", "/manifest.webmanifest")
+        assert st == 200 and b"android-chrome-192x192.png" in manifest_bytes, f"Default PWA icons missing in manifest: {st} {manifest_bytes!r}"
+        st, _, _, svg_bytes = http_req(http_port, "GET", "/assets/favicon/favicon.svg")
+        assert st == 200 and b"<svg" in svg_bytes, f"Default /assets/favicon/favicon.svg missing: {st}"
+        for admin_spa in ("/admin/shield", "/admin/ops"):
+            st, spa_hdrs, _, spa_html = http_req(http_port, "GET", admin_spa)
+            assert st == 200 and b"<!doctype html>" in spa_html.lower() and b'id="app"' in spa_html and "noindex" in spa_hdrs.get("x-robots-tag", ""), f"Admin SPA shell {admin_spa} failed: {st}"
+
+        # Admin PoW-exempt direct public comment + official author badge
+        pub_gen = int(export_sql(f"SELECT publication_id FROM public.article_publication WHERE article_id={art_id}"))
+        st, elig_hdrs, _, _ = http_req(
+            http_port, "GET", f"/api/v2/comments/eligibility/{art_id}.aeds?publication={pub_gen}",
+            headers={"Cookie": cookie_header(admin_jar)},
+        )
+        assert st == 200 and elig_hdrs.get("x-fsus-comment-pow-exempt") == "1", f"Admin PoW exemption missing: {st} {elig_hdrs}"
+        direct_body = encode_aeds(
+            32792,
+            struct.pack("<iq", art_id, pub_gen) + uuid.uuid4().bytes + b"\x01" + aeds_text("lyuao_v3") + aeds_text("Direct official admin note without PoW."),
+        )
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/comments/submit.aeds", direct_body, auth_hdrs)
+        assert st == 200 and decode_aeds(raw)[0] == 32793, f"Admin direct comment submit failed: {st}"
+        rcpt_pay = decode_aeds(raw)[1]
+        assert rcpt_pay[12] == 1, f"Admin direct comment must publish immediately (status=1), got {rcpt_pay[12]}"
+        st, _, _, raw = http_req(http_port, "GET", f"/api/binary/comment/{art_id}")
+        assert st == 200 and b"author" in decode_aeds(raw)[1], "Official author badge missing in comment roots"
+
+        # V2.1.0 Permanent Trash Purge (Availability -> Preview -> Step-Up -> Execute hard-delete)
+        st, _, _, _ = http_req(http_port, "GET", "/api/v2/admin/identity/articles/trash/purge/available.aeds", headers=auth_hdrs)
+        assert st == 204, f"Trash purge availability failed: {st}"
+        td_title, td_body = aeds_text("Disposable Trash Purge Article"), aeds_text("Temporary body to purge.")
+        td_draft = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + td_title + td_body
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, td_draft), auth_hdrs)
+        assert st == 200
+        td_id, td_rev = struct.unpack_from("<iq", decode_aeds(raw)[1])
+        td_del = struct.pack("<iq", td_id, td_rev) + uuid.uuid4().bytes + td_title + td_body
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/delete.aeds", encode_aeds(32771, td_del), auth_hdrs)
+        assert st == 200
+        td_rev = int(export_sql(f"SELECT revision FROM public.article WHERE id={td_id}"))
+        st, _, _, raw = http_req(
+            http_port, "GET",
+            f"/api/v2/admin/identity/articles/trash/purge/preview.aeds?articleId={td_id}&revision={td_rev}",
+            headers=auth_hdrs,
+        )
+        assert st == 200 and decode_aeds(raw)[0] == 33082, f"Trash purge preview failed: {st}"
+        purge_intent = encode_aeds(33083, struct.pack("<iqB", td_id, td_rev, 1) + uuid.uuid4().bytes)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/articles/trash/purge/step-up/begin.aeds", purge_intent, auth_hdrs)
+        assert st == 200
+        ps_state, _, ps_chall = decode_passkey_login_begin(raw)
+        ps_assert = admin_key.make_assertion(ps_state, ps_chall, discoverable=False)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/admin/identity/articles/trash/purge/step-up/complete.aeds", ps_assert, auth_hdrs)
+        assert st == 200
+        ps_proof = decode_mfa_challenge_result_proof(raw)
+        st, _, _, raw = http_req(
+            http_port, "POST", "/api/v2/admin/identity/articles/trash/purge/execute.aeds", purge_intent,
+            {**auth_hdrs, "X-Fsus-Mfa-Proof": ps_proof},
+        )
+        assert st == 200 and decode_aeds(raw)[0] == 33084, f"Trash purge execute failed: {st}"
+
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 200
-        st, _, _, _ = http_req(http_port, "POST", "/api/v2/admin/identity/sign-out.aeds", b"", {**base_mut, "Cookie": cookie_header(admin_jar)})
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/identity/sign-out.aeds", b"", {**base_mut, "Cookie": cookie_header(admin_jar)})
         assert st == 200
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/authoring/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         assert st == 401, f"Revoked session must fail immediately, got {st}"

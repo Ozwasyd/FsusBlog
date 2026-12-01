@@ -609,10 +609,10 @@ std::vector<std::uint8_t> encode_auth_authenticated_reader_frame(
     return Aeds::encode(FrameType::AuthLoginFlow, payload);
 }
 
-std::vector<std::uint8_t> encode_auth_authenticated_admin_frame() {
+std::vector<std::uint8_t> encode_auth_authenticated_admin_frame(std::int32_t account_id) {
     using namespace wire;
     std::vector<std::uint8_t> payload(layouts::PasskeyAuthLoginFlowSize, 0);
-    write_i32_le(payload.data(), 1);
+    write_i32_le(payload.data(), account_id > 0 ? account_id : 1);
     payload[4] = 1;
     payload[7] = 1;
     static constexpr std::string_view kAdmin = "administrator";
@@ -986,7 +986,7 @@ PowProofInput decode_pow_proof_header(std::string_view raw_header) {
 namespace {
 
 std::vector<std::uint8_t> encode_comment_author_blob(const CommentAuthorWireView& a) {
-    std::array<std::string_view, 4> strs = {a.display_name, a.display_language, "", a.scope_label};
+    std::array<std::string_view, 4> strs = {a.display_name, a.display_language, a.author_badge, a.scope_label};
     std::size_t total_str = 0;
     for (auto s : strs) total_str += s.size();
     std::vector<std::uint8_t> out(36 + total_str, 0);

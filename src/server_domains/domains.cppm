@@ -37,10 +37,10 @@ void copy_revision_metadata(pg::PgConnection& db, std::int32_t article_id, std::
 [[nodiscard]] json::Value decode_json_or_aeds_body(const http::Request& req, std::size_t max_bytes = 512 * 1024);
 [[nodiscard]] http::Response make_admin_availability_204(std::string_view permission_session);
 [[nodiscard]] std::string to_ascii_lower(std::string_view s);
-void attach_reader_session_cookie(
+void attach_session_cookie(
     const SiteCapabilities& caps, const http::Request& req, http::Response& resp, std::string_view token, std::int64_t expires_ms);
-void attach_admin_session_cookie(
-    const SiteCapabilities& caps, const http::Request& req, http::Response& resp, std::string_view token, std::int64_t expires_ms);
+void clear_session_cookie(const SiteCapabilities& caps, const http::Request& req, http::Response& resp);
+void clear_admin_step_up_for_session(pg::PgConnection& db, std::span<const std::uint8_t> session_digest);
 
 // =============================================================================
 // C++23 Thin-Facade Route Combinators & Admin Step-Up Workflow Templates

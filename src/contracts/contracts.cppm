@@ -193,7 +193,7 @@ struct PublicComplianceSettings {
 [[nodiscard]] std::vector<std::uint8_t> encode_auth_authenticated_reader_frame(
     std::int32_t account_id,
     std::optional<std::string_view> pending_mfa_token_43 = std::nullopt);
-[[nodiscard]] std::vector<std::uint8_t> encode_auth_authenticated_admin_frame();
+[[nodiscard]] std::vector<std::uint8_t> encode_auth_authenticated_admin_frame(std::int32_t account_id = 1);
 
 [[nodiscard]] std::vector<std::uint8_t> encode_passkey_login_begin_frame(
     std::string_view state_token_43,
@@ -311,6 +311,7 @@ struct CommentAuthorWireView {
     std::uint8_t mode = 3; // 1=LegacyPseudonymous, 3=Public, 4=ZkAnonymous
     std::string display_name;
     std::string display_language = "zh-CN";
+    std::string author_badge; // "", "author", or "admin"
     std::string scope_label;
 };
 

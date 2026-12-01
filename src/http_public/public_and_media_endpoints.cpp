@@ -1403,6 +1403,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         for (std::string_view p : {
                  "/admin", "/admin/articles", "/admin/articles/write", "/admin/articles/workspace",
                  "/admin/canvas", "/admin/assets", "/admin/interaction", "/admin/site", "/admin/identity",
+                 "/admin/shield", "/admin/ops",
                  "/admin/articles/edit/{id:int}", "/admin/canvas/{id:guid}"}) {
             router.add(Method::Get, p, serve_admin_shell, kAdminHtml);
         }

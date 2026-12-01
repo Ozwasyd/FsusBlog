@@ -169,8 +169,6 @@ int main(int argc, char** argv) {
         pipe_cfg.has_publication_proofs = caps.native_v2_signing_enabled;
         pipe_cfg.public_origin_scheme = caps.public_scheme;
         pipe_cfg.public_origin_authority = caps.public_authority;
-        pipe_cfg.admin_origin_scheme = caps.admin_scheme;
-        pipe_cfg.admin_origin_authority = caps.admin_authority;
         pipe_cfg.admin_enabled = caps.admin_enabled;
         pipe_cfg.web_dist_dir = caps.web_dist_dir;
         pipe_cfg.pre_route_shield = [](const http::Request& req) {
@@ -205,7 +203,8 @@ int main(int argc, char** argv) {
                     const std::string_view p = req.path;
                     // Count public HTML document views only (V2 parity)
                     if (p.starts_with("/api/") || p.starts_with("/admin") || p.starts_with("/feed/") ||
-                        p.starts_with("/public-media/") || p.starts_with("/health") || p.starts_with("/ready") ||
+                        p.starts_with("/public-media/") || p.starts_with("/assets/") || p.starts_with("/site-appearance/") ||
+                        p.starts_with("/health") || p.starts_with("/ready") || p == "/favicon.ico" ||
                         p == "/robots.txt" || p.starts_with("/sitemap") || p == "/manifest.webmanifest") {
                         return;
                     }

@@ -587,9 +587,9 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
     if (!dry_run) {
         auto db = connect_target_from_env();
         pg::PgTransaction tx(db);
-        auto owner_c = db.scalar("SELECT id FROM public.admin_principal WHERE enabled ORDER BY generation_changed_at ASC LIMIT 1");
+        auto owner_c = db.scalar("SELECT id FROM public.blog_user WHERE role = 'admin' AND enabled ORDER BY generation_changed_at ASC LIMIT 1");
         if (!owner_c) {
-            throw std::runtime_error("Target database has no enabled admin_principal. Run admin-identity bootstrap first.");
+            throw std::runtime_error("Target database has no enabled administrator account. Run admin-identity bootstrap first.");
         }
         Uuid owner_id = owner_c->as_uuid();
 

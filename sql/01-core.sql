@@ -8,20 +8,12 @@ CREATE TABLE public.v2_schema (
 CREATE TABLE public.blog_user (
     id uuid CONSTRAINT blog_user_pk PRIMARY KEY,
     name text NOT NULL CONSTRAINT blog_user_name_key UNIQUE,
+    role text NOT NULL DEFAULT 'user' CONSTRAINT blog_user_role_check CHECK (role IN ('user', 'admin')),
     enabled boolean NOT NULL,
-    generation bigint NOT NULL CONSTRAINT blog_user_generation CHECK (generation > 0)
-);
-CREATE INDEX blog_user_auth_cover ON public.blog_user (id, generation) INCLUDE (name) WHERE enabled;
-
-CREATE TABLE public.admin_principal (
-    id uuid PRIMARY KEY,
-    handle text NOT NULL UNIQUE CHECK (handle ~ '^[a-z][a-z0-9_.-]{0,63}$'),
-    user_handle bytea NOT NULL UNIQUE CHECK (octet_length(user_handle) = 32),
-    enabled boolean NOT NULL,
-    generation bigint NOT NULL CHECK (generation > 0),
+    generation bigint NOT NULL CONSTRAINT blog_user_generation CHECK (generation > 0),
     generation_changed_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
-CREATE INDEX admin_principal_auth_cover ON public.admin_principal (id, generation) INCLUDE (handle) WHERE enabled;
+CREATE INDEX blog_user_auth_cover ON public.blog_user (id, generation) INCLUDE (name, role) WHERE enabled;
 
 CREATE TABLE public.login_ticket (
     digest bytea CONSTRAINT login_ticket_pk PRIMARY KEY
@@ -59,6 +51,15 @@ CREATE TABLE public.site_passkey_name (
     FOREIGN KEY (credential_id, user_id) REFERENCES public.passkey_credential (credential_id, user_id) ON DELETE CASCADE
 );
 
+CREATE TABLE public.admin_sign_in (
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
+    id bigint GENERATED ALWAYS AS IDENTITY,
+    started_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL CHECK (expires_at > started_at),
+    ended_at timestamptz CHECK (ended_at >= started_at AND ended_at <= expires_at),
+    PRIMARY KEY (principal_id, id)
+);
+
 CREATE TABLE public.user_session (
     digest bytea CONSTRAINT user_session_pk PRIMARY KEY
         CONSTRAINT user_session_digest_size CHECK (octet_length(digest) = 32),
@@ -67,11 +68,14 @@ CREATE TABLE public.user_session (
     expires_at timestamptz NOT NULL,
     passkey_credential_id bytea,
     totp_verified_at timestamptz,
+    sign_in_id bigint,
     CONSTRAINT user_session_passkey_credential_owner FOREIGN KEY (passkey_credential_id, user_id)
-        REFERENCES public.passkey_credential (credential_id, user_id)
+        REFERENCES public.passkey_credential (credential_id, user_id),
+    CONSTRAINT user_session_sign_in_fkey FOREIGN KEY (user_id, sign_in_id)
+        REFERENCES public.admin_sign_in (principal_id, id)
 );
 CREATE INDEX user_session_user ON public.user_session (user_id);
-CREATE INDEX user_session_auth_cover ON public.user_session (digest) INCLUDE (user_id, generation, expires_at, totp_verified_at);
+CREATE INDEX user_session_auth_cover ON public.user_session (digest) INCLUDE (user_id, generation, expires_at, totp_verified_at, sign_in_id);
 CREATE INDEX user_session_user_active ON public.user_session (user_id, generation, expires_at DESC) INCLUDE (digest, passkey_credential_id, totp_verified_at);
 
 CREATE TABLE public.passkey_challenge (
@@ -81,6 +85,7 @@ CREATE TABLE public.passkey_challenge (
     options text NOT NULL CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
     binding_digest bytea CHECK (octet_length(binding_digest) = 32),
+    started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     CHECK ((user_id IS NULL AND generation IS NULL AND binding_digest IS NULL) OR
            (user_id IS NOT NULL AND generation IS NOT NULL AND generation > 0 AND binding_digest IS NOT NULL))
 );
@@ -187,66 +192,9 @@ CREATE TABLE public.site_recovery_rebind (
     CHECK ((request_digest IS NULL) = (completed_at IS NULL))
 );
 
-CREATE TABLE public.admin_identity_schema (
-    singleton boolean PRIMARY KEY CHECK (singleton),
-    version integer NOT NULL CHECK (version = 8)
-);
-INSERT INTO public.admin_identity_schema (singleton, version) VALUES (true, 8);
-
-CREATE TABLE public.admin_passkey_credential (
-    credential_id bytea PRIMARY KEY CHECK (octet_length(credential_id) BETWEEN 1 AND 1023),
-    principal_id uuid NOT NULL UNIQUE REFERENCES public.admin_principal (id),
-    public_key bytea NOT NULL CHECK (octet_length(public_key) BETWEEN 1 AND 16384),
-    sign_count bigint NOT NULL CHECK (sign_count BETWEEN 0 AND 4294967295),
-    backup_eligible boolean NOT NULL,
-    backed_up boolean NOT NULL CHECK (NOT backed_up OR backup_eligible)
-) WITH (fillfactor = 80);
-
-CREATE TABLE public.admin_invitation (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
-    principal_id uuid NOT NULL UNIQUE REFERENCES public.admin_principal (id),
-    generation bigint NOT NULL CHECK (generation > 0),
-    expires_at timestamptz NOT NULL
-);
-
-CREATE TABLE public.admin_challenge (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
-    principal_id uuid REFERENCES public.admin_principal (id),
-    generation bigint,
-    binding_digest bytea NOT NULL CHECK (octet_length(binding_digest) = 32),
-    kind integer NOT NULL,
-    options text NOT NULL CHECK (octet_length(options) BETWEEN 1 AND 8192),
-    expires_at timestamptz NOT NULL,
-    started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    CHECK ((kind = 1 AND principal_id IS NULL AND generation IS NULL) OR
-           (kind = 2 AND principal_id IS NOT NULL AND generation IS NOT NULL AND generation > 0))
-);
-CREATE INDEX admin_challenge_expires ON public.admin_challenge (expires_at);
-CREATE INDEX admin_challenge_principal ON public.admin_challenge (principal_id);
-
-CREATE TABLE public.admin_sign_in (
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
-    id bigint GENERATED ALWAYS AS IDENTITY,
-    started_at timestamptz NOT NULL,
-    expires_at timestamptz NOT NULL CHECK (expires_at > started_at),
-    ended_at timestamptz CHECK (ended_at >= started_at AND ended_at <= expires_at),
-    PRIMARY KEY (principal_id, id)
-);
-
-CREATE TABLE public.admin_session (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
-    principal_id uuid NOT NULL UNIQUE REFERENCES public.admin_principal (id),
-    generation bigint NOT NULL CHECK (generation > 0),
-    expires_at timestamptz NOT NULL,
-    sign_in_id bigint,
-    CONSTRAINT admin_session_sign_in_fkey FOREIGN KEY (principal_id, sign_in_id)
-        REFERENCES public.admin_sign_in (principal_id, id)
-);
-CREATE INDEX admin_session_auth_cover ON public.admin_session (digest) INCLUDE (principal_id, generation, expires_at);
-
 CREATE TABLE public.admin_identity_audit (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     action text NOT NULL CHECK (octet_length(action) BETWEEN 1 AND 48),
     happened_at timestamptz NOT NULL,
     actor text NOT NULL CHECK (octet_length(actor) BETWEEN 1 AND 255)
@@ -254,8 +202,8 @@ CREATE TABLE public.admin_identity_audit (
 
 CREATE TABLE public.admin_step_up (
     digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
-    session_digest bytea NOT NULL REFERENCES public.admin_session (digest) ON DELETE CASCADE
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
+    session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
         CHECK (octet_length(session_digest) = 32),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action = 1),
@@ -269,8 +217,8 @@ CREATE TABLE public.admin_step_up (
 
 CREATE TABLE public.admin_reader_governance_step_up (
     digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
-    session_digest bytea NOT NULL REFERENCES public.admin_session (digest) ON DELETE CASCADE
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
+    session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
         CHECK (octet_length(session_digest) = 32),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action = 12),
@@ -285,7 +233,7 @@ CREATE TABLE public.admin_reader_governance_step_up (
 CREATE TABLE public.admin_reader_governance_audit (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES public.blog_user (id),
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
     fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
     previous_enabled boolean NOT NULL,
@@ -303,8 +251,8 @@ CREATE INDEX admin_reader_governance_audit_user ON public.admin_reader_governanc
 
 CREATE TABLE public.admin_handle_step_up (
     digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
-    session_digest bytea NOT NULL REFERENCES public.admin_session (digest) ON DELETE CASCADE
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
+    session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
         CHECK (octet_length(session_digest) = 32),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action = 14),
@@ -318,7 +266,7 @@ CREATE TABLE public.admin_handle_step_up (
 
 CREATE TABLE public.admin_handle_rename_audit (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
     fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
     previous_handle text NOT NULL CHECK (previous_handle ~ '^[a-z][a-z0-9_.-]{0,63}$'),
@@ -330,18 +278,20 @@ CREATE TABLE public.admin_handle_rename_audit (
 
 CREATE TABLE public.article (
     id integer GENERATED ALWAYS AS IDENTITY CONSTRAINT article_pk PRIMARY KEY,
-    owner_id uuid NOT NULL CONSTRAINT article_owner_fk REFERENCES public.admin_principal (id),
+    owner_id uuid NOT NULL CONSTRAINT article_owner_fk REFERENCES public.blog_user (id),
     revision bigint NOT NULL CONSTRAINT article_revision_positive CHECK (revision > 0),
     title text NOT NULL,
     body text NOT NULL,
     published_revision bigint,
     publication_count integer NOT NULL DEFAULT 0 CONSTRAINT article_publication_count_nonnegative CHECK (publication_count >= 0),
     deleted boolean NOT NULL,
+    purged_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT article_purged_requires_deleted CHECK (purged_at IS NULL OR (deleted AND published_revision IS NULL))
 ) WITH (fillfactor = 80);
 CREATE INDEX article_live_created ON public.article (created_at DESC, id DESC) INCLUDE (updated_at) WHERE NOT deleted;
-CREATE INDEX article_owner_updated ON public.article (owner_id, updated_at DESC, id DESC) INCLUDE (revision, published_revision, deleted, created_at);
+CREATE INDEX article_owner_updated ON public.article (owner_id, updated_at DESC, id DESC) INCLUDE (revision, published_revision, deleted, purged_at, created_at);
 
 CREATE TABLE public.article_revision (
     article_id integer NOT NULL CONSTRAINT article_revision_article_fk REFERENCES public.article (id),
@@ -362,7 +312,7 @@ ALTER TABLE public.article
     REFERENCES public.article_revision (article_id, revision) DEFERRABLE INITIALLY DEFERRED;
 
 CREATE TABLE public.article_command (
-    actor_id uuid NOT NULL CONSTRAINT article_command_actor_fk REFERENCES public.admin_principal (id),
+    actor_id uuid NOT NULL CONSTRAINT article_command_actor_fk REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
     fingerprint bytea NOT NULL CONSTRAINT article_command_fingerprint_size CHECK (octet_length(fingerprint) = 32),
     article_id integer NOT NULL CONSTRAINT article_command_article_fk REFERENCES public.article (id),
@@ -444,7 +394,7 @@ CREATE TABLE public.taxonomy_epoch (
 INSERT INTO public.taxonomy_epoch VALUES (true, 0);
 
 CREATE TABLE public.admin_tag_metadata_command (
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     request_id uuid NOT NULL,
     tag_id integer NOT NULL REFERENCES public.tag (id),
     revision bigint NOT NULL CHECK (revision >= 0),
@@ -461,7 +411,7 @@ CREATE TABLE public.admin_tag_metadata_command (
 CREATE INDEX admin_tag_metadata_revision ON public.admin_tag_metadata_command (tag_id, revision DESC) WHERE changed;
 
 CREATE TABLE public.admin_category_metadata_command (
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     request_id uuid NOT NULL,
     category_id integer NOT NULL REFERENCES public.category (id),
     revision bigint NOT NULL CHECK (revision >= 0),
@@ -550,7 +500,7 @@ CREATE TABLE public.article_publication_responsibility (
 );
 
 CREATE TABLE public.admin_article_rollback (
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
     fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
     article_id integer NOT NULL,
@@ -582,8 +532,8 @@ CREATE TABLE public.admin_article_rollback (
 
 CREATE TABLE public.admin_article_rollback_step_up (
     digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
-    session_digest bytea NOT NULL REFERENCES public.admin_session (digest) ON DELETE CASCADE
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
+    session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
         CHECK (octet_length(session_digest) = 32),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CONSTRAINT admin_article_rollback_step_up_action_check CHECK (action IN (3, 7, 8, 11)),
@@ -596,7 +546,7 @@ CREATE TABLE public.admin_article_rollback_step_up (
 );
 
 CREATE TABLE public.admin_article_trash_restore (
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
     fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
     article_id integer NOT NULL,
@@ -612,11 +562,11 @@ CREATE TABLE public.admin_article_trash_restore (
 
 CREATE TABLE public.admin_article_trash_step_up (
     digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
-    principal_id uuid NOT NULL REFERENCES public.admin_principal (id),
-    session_digest bytea NOT NULL REFERENCES public.admin_session (digest) ON DELETE CASCADE
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
+    session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
         CHECK (octet_length(session_digest) = 32),
     generation bigint NOT NULL CHECK (generation > 0),
-    action integer NOT NULL CHECK (action = 10),
+    action integer NOT NULL CHECK (action IN (10, 15)),
     body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
@@ -624,6 +574,18 @@ CREATE TABLE public.admin_article_trash_step_up (
     UNIQUE (session_digest, kind),
     CHECK ((kind = 1 AND options IS NOT NULL) OR (kind = 2 AND options IS NULL))
 );
+
+CREATE TABLE public.admin_article_trash_purge (
+    principal_id uuid NOT NULL REFERENCES public.blog_user (id),
+    command_id uuid NOT NULL,
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
+    article_id integer NOT NULL CHECK (article_id > 0),
+    expected_revision bigint NOT NULL CHECK (expected_revision > 0),
+    disposition smallint NOT NULL CHECK (disposition IN (1, 2)),
+    happened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (principal_id, command_id)
+);
+CREATE INDEX admin_article_trash_purge_article ON public.admin_article_trash_purge (article_id, happened_at DESC);
 
 CREATE TABLE public.article_publication_history (
     article_id integer NOT NULL,

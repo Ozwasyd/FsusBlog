@@ -145,7 +145,7 @@ void validate_record(const AdminModerationIntent& v) {
     check_no_nul(v.reason);
 }
 void validate_record(const AdminSessionSnapshot& v) {
-    check_admin_handle(v.handle);
+    check(!v.handle.empty() && v.handle.size() <= 64 && !v.handle.contains('\0') && is_valid_utf8(v.handle), "Invalid administrator handle.");
     check(v.generation > 0 && is_valid_unix_ms(v.expires_at), "Invalid admin session coordinates.");
 }
 void validate_record(const AdminOperationsStatus& v) {
@@ -268,6 +268,27 @@ void validate_record(const AdminArticleTrashPublicationIntent& v) {
 }
 void validate_record(const AdminArticleTrashPublicationReceipt& v) {
     check_pos("Invalid trash publication receipt.", v.article_id, v.revision, v.source_revision, v.publication_id);
+}
+void validate_record(const AdminArticleTrashPurgePreview& v) {
+    check_pos("Invalid trash purge preview.", v.article_id, v.expected_revision);
+    check(v.disposition == ArticleTrashPurgeDisposition::HardDelete ||
+          v.disposition == ArticleTrashPurgeDisposition::SealLedgerRetained,
+          "Invalid trash purge disposition.");
+    check(v.blocking_canvas_count >= 0, "Invalid blocking canvas count.");
+    check_no_nul(v.title);
+}
+void validate_record(const AdminArticleTrashPurgeIntent& v) {
+    check_pos("Invalid trash purge intent.", v.article_id, v.expected_revision);
+    check(v.disposition == ArticleTrashPurgeDisposition::HardDelete ||
+          v.disposition == ArticleTrashPurgeDisposition::SealLedgerRetained,
+          "Invalid trash purge disposition.");
+    check(!v.idempotency_key.is_empty(), "Invalid trash purge intent.");
+}
+void validate_record(const AdminArticleTrashPurgeReceipt& v) {
+    check_pos("Invalid trash purge receipt.", v.article_id, v.expected_revision);
+    check(v.disposition == ArticleTrashPurgeDisposition::HardDelete ||
+          v.disposition == ArticleTrashPurgeDisposition::SealLedgerRetained,
+          "Invalid trash purge disposition.");
 }
 
 void validate_record(const AdminSitePages& v) { check(v.configured_mask >= 0, "Invalid site pages mask."); }

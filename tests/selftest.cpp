@@ -172,6 +172,39 @@ void test_aeds_and_wire() {
     auto d2 = wire::Aeds::decode_record<wire::Draft>(frame);
     check(d == d2, "Draft roundtrip");
 
+    // V2.1.0 AdminArticleTrashPurge records, CommentAuthorWireView badge & unified AuthLoginFlow admin frame
+    {
+        wire::AdminArticleTrashPurgePreview prev{9, 1, wire::ArticleTrashPurgeDisposition::HardDelete, 0, "Trashed Title"};
+        auto pf = wire::Aeds::encode_record(prev);
+        check(wire::Aeds::decode_record<wire::AdminArticleTrashPurgePreview>(pf) == prev, "TrashPurgePreview roundtrip");
+
+        wire::AdminArticleTrashPurgeIntent intent{9, 1, wire::ArticleTrashPurgeDisposition::HardDelete, crypto::make_uuid_v4()};
+        auto inf = wire::Aeds::encode_record(intent);
+        check(wire::Aeds::decode_record<wire::AdminArticleTrashPurgeIntent>(inf) == intent, "TrashPurgeIntent roundtrip");
+
+        wire::AdminArticleTrashPurgeReceipt rcpt{9, 1, wire::ArticleTrashPurgeDisposition::HardDelete};
+        auto rf = wire::Aeds::encode_record(rcpt);
+        check(wire::Aeds::decode_record<wire::AdminArticleTrashPurgeReceipt>(rf) == rcpt, "TrashPurgeReceipt roundtrip");
+
+        auto adm_auth = contracts::encode_auth_authenticated_admin_frame(7);
+        auto adm_pay = wire::Aeds::decode(adm_auth, wire::FrameType::AuthLoginFlow);
+        check(adm_pay.size() == wire::layouts::PasskeyAuthLoginFlowSize &&
+              read_i32_le(adm_pay.data()) == 7 && adm_pay[4] == 1 && adm_pay[7] == 1,
+              "Unified AuthLoginFlow admin frame preserves account_id");
+
+        contracts::CommentAuthorWireView badge_author{3, "Alice", "zh-CN", "author", ""};
+        contracts::CommentRootWireView rv{};
+        rv.node.id = 101;
+        rv.node.root_id = 101;
+        rv.node.content = "Official note";
+        rv.node.author = badge_author;
+        std::array<contracts::CommentRootWireView, 1> roots = {rv};
+        auto root_frame = contracts::encode_comment_roots_frame(roots, std::nullopt);
+        auto root_pay = wire::Aeds::decode(root_frame, wire::FrameType::CommentTreeRootCursor);
+        std::string_view root_sv(reinterpret_cast<const char*>(root_pay.data()), root_pay.size());
+        check(root_sv.find("author") != std::string_view::npos, "CommentNodeWireView carries official author badge");
+    }
+
     // Zero-copy pointer-span list & hot encoders match value-span encoders bit-for-bit
     std::vector<contracts::PublishedArticleRecord> recs(2);
     recs[0].id = 11; recs[0].title = "First"; recs[0].views = 50; recs[0].published_at_ms = 1730000000000LL;
@@ -1932,7 +1965,10 @@ void test_public_article_shell_splice() {
           html.contains("<meta name=\"author\" content=\"Editor&#39;s note\">") &&
           html.contains("<link rel=\"canonical\" href=\"https://example.test/?q=one&amp;n=2/article/7\">") &&
           html.contains("<link rel=\"stylesheet\" href=\"/site-appearance/current.css\">") &&
-          html.contains("<div class=\"blog-markdown\"><p>Stored body</p></div>") &&
+          html.contains("favicon.svg") &&
+          !html.contains("fsus-public-origin") &&
+          html.contains("data-fsus-surface=\"reading\"") &&
+          html.contains("<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body><p>Stored body</p></div>") &&
           html.ends_with("<aside><!--fsus-public-content--></aside></body></html>") &&
           !html.contains("Not selected"),
           "Article shell preserves escaping, SEO metadata, cached HTML and first-marker semantics");
@@ -4313,20 +4349,20 @@ void test_tiered_caches_and_projections() {
     actor.token_sha256 = d1;
 
     sc.store_positive(d1, actor, 15'000);
-    auto r1 = sc.lookup(d1, false);
+    auto r1 = sc.lookup(d1);
     check(r1.hit && r1.actor.has_value() && r1.actor->handle_or_name == "alice", "SessionProjection positive hit");
 
-    sc.store_negative(d2, false, 5'000);
-    auto r2 = sc.lookup(d2, false);
+    sc.store_negative(d2, 5'000);
+    auto r2 = sc.lookup(d2);
     check(r2.hit && !r2.actor.has_value(), "SessionProjection negative hit");
 
     sc.invalidate_digest(d1);
-    check(!sc.lookup(d1, false).hit, "SessionProjection invalidate_digest immediate eviction");
+    check(!sc.lookup(d1).hit, "SessionProjection invalidate_digest immediate eviction");
 
     actor.token_sha256 = d3;
     sc.store_positive(d3, actor, 15'000);
     sc.invalidate_actor(u1, false);
-    check(!sc.lookup(d3, false).hit, "SessionProjection invalidate_actor evicts all actor sessions");
+    check(!sc.lookup(d3).hit, "SessionProjection invalidate_actor evicts all actor sessions");
 
     // 4. WebSocket shared pre-framed RFC 6455 binary frame builder
     auto ws_frame = http::WebSocketConnection::encode_binary_frame(wire::Aeds::empty_success_frame_view());
@@ -4342,9 +4378,6 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     caps.public_origin = origin;
     caps.public_scheme = "http";
     caps.public_authority = "127.0.0.1:5080";
-    caps.admin_origin = origin;
-    caps.admin_scheme = "http";
-    caps.admin_authority = "127.0.0.1:5080";
     caps.admin_enabled = true;
     caps.local_search_corpus = true;
     caps.wide_search_corpus = true;
@@ -4460,8 +4493,7 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     pcfg.lease_is_current = []() { return true; };
     pcfg.public_origin_scheme = "http";
     pcfg.public_origin_authority = "127.0.0.1:5080";
-    pcfg.admin_origin_scheme = "http";
-    pcfg.admin_origin_authority = "127.0.0.1:5080";
+    pcfg.admin_enabled = true;
 
     http::HttpServer srv(router, pcfg);
 

@@ -16,3 +16,8 @@ __pycache__/
 .env
 .env.*
 /data-local/
+
+# Frontend dependencies & build outputs
+/web/src/Web/node_modules/
+/web/src/Web/dist/
+/web/src/Web/tsconfig.tsbuildinfo

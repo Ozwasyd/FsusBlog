@@ -317,8 +317,6 @@ struct RequestPipelineConfig {
     bool has_publication_proofs = false;
     std::optional<std::string> public_origin_scheme;
     std::optional<std::string> public_origin_authority;
-    std::optional<std::string> admin_origin_scheme;
-    std::optional<std::string> admin_origin_authority;
     bool admin_enabled = true;
     bool enable_http2 = true;
     bool enable_http3 = false;

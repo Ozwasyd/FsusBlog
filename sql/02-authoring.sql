@@ -32,7 +32,7 @@ CREATE TABLE public.article_body_insertion (
 );
 
 CREATE TABLE public.authoring_workspace (
-    user_id uuid PRIMARY KEY REFERENCES public.admin_principal (id),
+    user_id uuid PRIMARY KEY REFERENCES public.blog_user (id),
     schema_version integer NOT NULL CHECK (schema_version = 1),
     revision bigint NOT NULL CHECK (revision > 0),
     updated_at timestamptz NOT NULL,
@@ -48,7 +48,7 @@ CREATE TABLE public.authoring_workspace (
 
 CREATE TABLE public.author_recent_open_collection (
     site_id uuid NOT NULL,
-    owner_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    owner_id uuid NOT NULL REFERENCES public.blog_user (id),
     revision bigint NOT NULL CHECK (revision > 0),
     PRIMARY KEY (site_id, owner_id)
 );
@@ -80,7 +80,7 @@ CREATE TABLE public.author_recent_open_receipt (
 
 CREATE TABLE public.author_saved_view_collection (
     site_id uuid NOT NULL,
-    owner_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    owner_id uuid NOT NULL REFERENCES public.blog_user (id),
     revision bigint NOT NULL CHECK (revision > 0),
     PRIMARY KEY (site_id, owner_id)
 );
@@ -149,7 +149,7 @@ CREATE TABLE public.author_saved_view_placement_command (
 );
 
 CREATE TABLE public.property_schema (
-    owner_id uuid PRIMARY KEY REFERENCES public.admin_principal (id),
+    owner_id uuid PRIMARY KEY REFERENCES public.blog_user (id),
     revision bigint NOT NULL CHECK (revision >= 0)
 );
 
@@ -239,7 +239,7 @@ CREATE TABLE public.article_revision_property_snapshot (
 );
 
 CREATE TABLE public.author_text_document (
-    owner_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    owner_id uuid NOT NULL REFERENCES public.blog_user (id),
     article_id integer NOT NULL,
     revision bigint NOT NULL,
     profile integer NOT NULL CONSTRAINT author_text_document_profile_check CHECK (profile BETWEEN 1 AND 3),
@@ -302,7 +302,7 @@ CREATE TABLE public.author_text_property_posting (
 );
 
 CREATE TABLE public.author_text_rebuild_job (
-    owner_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    owner_id uuid NOT NULL REFERENCES public.blog_user (id),
     profile integer NOT NULL CHECK (profile BETWEEN 1 AND 4),
     definition_id uuid NOT NULL,
     owner_generation bigint NOT NULL CHECK (owner_generation > 0),
@@ -316,7 +316,7 @@ CREATE TABLE public.author_text_rebuild_job (
 
 CREATE TABLE public.authoring_canvas (
     id uuid PRIMARY KEY,
-    owner_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    owner_id uuid NOT NULL REFERENCES public.blog_user (id),
     revision bigint NOT NULL CHECK (revision > 0),
     title text NOT NULL,
     viewport_x integer NOT NULL,
@@ -361,7 +361,7 @@ CREATE INDEX canvas_edge_document_order ON public.canvas_edge (canvas_id, sort_o
 CREATE TABLE public.canvas_document_event (
     canvas_id uuid NOT NULL REFERENCES public.authoring_canvas (id),
     revision bigint NOT NULL CHECK (revision > 0),
-    actor_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    actor_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
     command_kind integer NOT NULL,
     fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
@@ -422,7 +422,7 @@ CREATE TABLE public.canvas_history_transition (
 
 CREATE TABLE public.private_media (
     id uuid PRIMARY KEY,
-    owner_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    owner_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
     request_hash bytea NOT NULL CHECK (octet_length(request_hash) = 32),
     content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
@@ -457,7 +457,7 @@ CREATE TABLE public.article_revision_cover (
 
 CREATE TABLE public.private_media_upload (
     id uuid PRIMARY KEY,
-    owner_id uuid NOT NULL REFERENCES public.admin_principal (id),
+    owner_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
     name text NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 255),
     format smallint NOT NULL CHECK (format BETWEEN 1 AND 2),
@@ -511,7 +511,7 @@ CREATE TABLE public.article_publication_cover (
 );
 
 CREATE TABLE public.author_document_export (
-    owner_id uuid NOT NULL REFERENCES public.admin_principal (id) ON DELETE CASCADE,
+    owner_id uuid NOT NULL REFERENCES public.blog_user (id) ON DELETE CASCADE,
     id uuid NOT NULL,
     article_id integer NOT NULL,
     expected_revision bigint NOT NULL,

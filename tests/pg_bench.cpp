@@ -880,23 +880,22 @@ int main(int argc, char** argv) {
         {
             pg::PgTransaction tx(db, pg::IsolationLevel::ReadCommitted, false);
 
-            // Admin principals + sessions (200 rows so PG 18 planner genuinely uses Index-Only Scans)
+            // Unified V2.1.0 admin accounts + sessions in blog_user / user_session (200 rows)
             {
                 pg::PgBinaryCopyWriter w;
                 for (int i = 0; i < kNumAdmins; ++i) {
                     admin_ids[i] = make_deterministic_uuid(0xAA01, static_cast<std::uint64_t>(i + 1));
-                    auto uh = make_digest("admin_uh", static_cast<std::uint64_t>(i + 1));
                     w.begin_row(5);
                     w.field_uuid(admin_ids[i]);
                     w.field_text(std::format("admin_{:04d}", i));
-                    w.field_bytes(uh);
+                    w.field_text("admin");
                     w.field_bool(true);
                     w.field_i64(1);
                 }
                 auto n = db.copy_in_binary(
-                    "COPY public.admin_principal (id, handle, user_handle, enabled, generation) FROM STDIN (FORMAT BINARY)",
+                    "COPY public.blog_user (id, name, role, enabled, generation) FROM STDIN (FORMAT BINARY)",
                     w.finish());
-                require(n == kNumAdmins, "admin_principal Binary COPY row count");
+                require(n == kNumAdmins, "admin blog_user Binary COPY row count");
             }
             {
                 pg::PgBinaryCopyWriter w;
@@ -909,9 +908,9 @@ int main(int argc, char** argv) {
                     write_pg_timestamptz_field(w, exp_ms);
                 }
                 auto n = db.copy_in_binary(
-                    "COPY public.admin_session (digest, principal_id, generation, expires_at) FROM STDIN (FORMAT BINARY)",
+                    "COPY public.user_session (digest, user_id, generation, expires_at) FROM STDIN (FORMAT BINARY)",
                     w.finish());
-                require(n == kNumAdmins, "admin_session Binary COPY row count");
+                require(n == kNumAdmins, "admin user_session Binary COPY row count");
             }
 
             // 5,000 blog_user + passkey_subject + user_session + 2,500 site_session_refresh
@@ -1238,20 +1237,20 @@ int main(int argc, char** argv) {
         }
 
         const std::string kAdminAuthSql =
-            "SELECT ap.id, ap.handle, ap.generation, s.expires_at "
-            "FROM public.admin_session s "
-            "JOIN public.admin_principal ap ON ap.id = s.principal_id "
-            "WHERE s.digest = $1 AND ap.enabled AND s.generation = ap.generation "
+            "SELECT u.id, u.name, u.generation, s.expires_at, s.sign_in_id "
+            "FROM public.user_session s "
+            "JOIN public.blog_user u ON u.id = s.user_id "
+            "WHERE s.digest = $1 AND u.enabled AND u.role = 'admin' AND s.generation = u.generation "
             "  AND s.expires_at > pg_catalog.clock_timestamp()";
         {
             std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(admin_digests[7])};
             std::array<std::string_view, 3> want = {
-                "Index Only Scan using admin_session_auth_cover",
-                "Index Only Scan using admin_principal_auth_cover",
+                "Index Only Scan using user_session_auth_cover",
+                "Index Only Scan using blog_user_auth_cover",
                 "Heap Fetches: 0",
             };
             std::array<std::string_view, 1> forbid = {"Seq Scan"};
-            check_plan("2. Admin Auth 2-Table Covering Index-Only Join", kAdminAuthSql, p, want, forbid);
+            check_plan("2. Unified Admin Auth 2-Table Covering Index-Only Join", kAdminAuthSql, p, want, forbid);
         }
 
         {
