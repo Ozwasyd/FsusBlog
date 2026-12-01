@@ -878,7 +878,34 @@ public:
         return tail_ == head_.load(std::memory_order_acquire);
     }
 
-    // Single-consumer FIFO drain. Invokes fn(T&) for every item currently enqueued.
+    // Strictly wait-free consumer-side readiness probe: touches only tail_->next (zero contention with head_).
+    [[nodiscard]] bool has_ready() const noexcept {
+        return tail_->next.load(std::memory_order_acquire) != nullptr;
+    }
+
+    // Strictly non-blocking / wait-free single-consumer drain:
+    // Pops all published FIFO nodes and returns immediately without spinning or yielding if a
+    // lower-priority producer was preempted between head_.exchange() and prev->next.store().
+    // Eliminates QoS priority inversion on high-priority I/O reactors (producer signals poller.wake() after linking).
+    template <typename Fn>
+    std::size_t try_drain(Fn&& fn) {
+        std::size_t count = 0;
+        while (true) {
+            Node* t = tail_;
+            Node* next = t->next.load(std::memory_order_acquire);
+            if (!next) break;
+            tail_ = next;
+            delete t;
+            T item(std::move(*next->ptr()));
+            std::destroy_at(next->ptr());
+            next->has_value = false;
+            ++count;
+            fn(item);
+        }
+        return count;
+    }
+
+    // Complete single-consumer FIFO drain (for shutdown/teardown when waiting for in-flight link completion).
     template <typename Fn>
     std::size_t drain(Fn&& fn) {
         std::size_t count = 0;

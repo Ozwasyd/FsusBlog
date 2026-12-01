@@ -6036,17 +6036,17 @@ void test_lock_free_primitives_and_hot_paths() {
         std::array<std::uint32_t, kProducers> next_expected{};
         std::uint64_t total_received = 0;
         while (total_received < static_cast<std::uint64_t>(kProducers) * kPerProducer) {
-            std::size_t n = q.drain([&](Msg& m) {
+            std::size_t n = q.has_ready() ? q.try_drain([&](Msg& m) {
                 check(m.producer < kProducers, "MPSC producer id in range");
                 check(m.seq == next_expected[m.producer], "MPSC preserves per-producer strict FIFO order");
                 check(m.payload && *m.payload == ((std::uint64_t{m.producer} << 32) | m.seq), "MPSC move-only payload intact");
                 ++next_expected[m.producer];
                 ++total_received;
-            });
+            }) : 0;
             if (n == 0) std::this_thread::yield();
         }
         producers.clear();
-        check(q.empty_approx(), "MPSC queue empty after full drain");
+        check(!q.has_ready() && q.empty_approx(), "MPSC queue empty after full drain");
         // Verify destructor safely destroys remaining move-only items
         std::atomic<int> destroyed{0};
         struct Tracked {

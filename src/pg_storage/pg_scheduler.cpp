@@ -71,8 +71,8 @@ struct PgQueryScheduler::Impl {
     }
 
     void accept_pending() {
-        if (pending_.empty_approx()) return;
-        pending_.drain([&](std::unique_ptr<Job>& job) {
+        if (!pending_.has_ready()) return;
+        pending_.try_drain([&](std::unique_ptr<Job>& job) {
             const auto key = (std::uint64_t{++serial} << 32) | static_cast<std::uint32_t>(job->fd);
             try {
                 // Insert an empty entry first: if allocation fails, retain

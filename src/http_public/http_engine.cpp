@@ -2378,16 +2378,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
                 std::int64_t now_ns = monotonic_ns();
 
-                // 1. Accept handoffs from acceptor (lock-free MPSC queue; zero mutex!)
-                if (!wctx.incoming_clients.empty_approx()) {
-                    wctx.incoming_clients.drain([&](sys::AcceptedClient& ac) {
+                // 1. Accept handoffs from acceptor (wait-free nonblocking MPSC drain; zero mutex, zero yield!)
+                if (wctx.incoming_clients.has_ready()) {
+                    wctx.incoming_clients.try_drain([&](sys::AcceptedClient& ac) {
                         adopt_client(std::move(ac), now_ns);
                     });
                 }
 
-                // 2. Drain completed responses from Work Thread Pools (lock-free MPSC; HTTP/1.1 + HTTP/2 unified!)
-                if (!wctx.completed.empty_approx()) {
-                    wctx.completed.drain([&](CompletedResp& item) {
+                // 2. Drain completed responses from Work Thread Pools (wait-free nonblocking MPSC; zero QoS inversion!)
+                if (wctx.completed.has_ready()) {
+                    wctx.completed.try_drain([&](CompletedResp& item) {
                         ConnState* cs = conns.find(item.fd);
                         if (!cs || cs->conn_id != item.conn_id) {
                             if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
@@ -3101,9 +3101,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
                 std::int64_t now_ns = monotonic_ns();
 
-                // 1. Drain completed async WorkPool responses (lock-free MPSC; zero mutex!)
-                if (!h3_ctx->completed.empty_approx()) {
-                    h3_ctx->completed.drain([&](CompletedH3Resp& item) {
+                // 1. Drain completed async WorkPool responses (wait-free nonblocking MPSC; zero mutex, zero yield!)
+                if (h3_ctx->completed.has_ready()) {
+                    h3_ctx->completed.try_drain([&](CompletedH3Resp& item) {
                         auto it = by_cid.find(item.cid);
                         if (it == by_cid.end()) {
                             if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
