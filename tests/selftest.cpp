@@ -22,6 +22,7 @@ import fsus.http2.connection;
 import fsus.http2.output;
 import fsus.quic.wire;
 import fsus.quic.crypto;
+import fsus.quic.tls;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -907,6 +908,140 @@ void test_quic_wire_and_packet_crypto() {
     }
 
     std::cout << "  [PASS] QUIC v1 Wire, Frames, Transport Parameters & Packet Crypto (RFC 9000 A.1/A.3, RFC 9001 A.2/Key-Phase, Coalesced AES-128/256-GCM)\n";
+}
+
+void test_quic_tls13_handshake() {
+    using namespace quic;
+    auto p256_id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+
+    // Build an Ed25519 identity fixture to verify Ed25519 CertificateVerify signing path
+    auto ed_id = std::make_shared<crypto::TlsIdentity>(*p256_id);
+    ed_id->key_type = crypto::TlsKeyType::Ed25519;
+    crypto::fill_random(ed_id->private_key);
+
+    auto run_handshake = [&](const std::shared_ptr<const crypto::TlsIdentity>& id,
+                             CipherSuite pref_cs, std::uint16_t share_group, bool expect_hrr) {
+        TlsServerConfig scfg{};
+        scfg.identity = id;
+        scfg.alpn = "h3";
+        scfg.local_transport_params.initial_max_data = 2 * 1024 * 1024;
+        scfg.local_transport_params.initial_source_connection_id = ConnectionId::from_span(as_bytes("srv00001")).value();
+        scfg.local_transport_params.original_destination_connection_id = ConnectionId::from_span(as_bytes("origdcid")).value();
+
+        TlsClientConfig ccfg{};
+        ccfg.sni = "localhost";
+        ccfg.alpn = "h3";
+        ccfg.preferred_cipher = pref_cs;
+        ccfg.key_share_group = share_group;
+        ccfg.local_transport_params.initial_max_data = 1024 * 1024;
+        ccfg.local_transport_params.initial_source_connection_id = ConnectionId::from_span(as_bytes("cli00001")).value();
+
+        Tls13QuicServer srv(scfg);
+        Tls13QuicClient cli(ccfg);
+        TlsClientOutput cout{};
+        check(cli.start(cout) && !cout.initial_crypto.empty(), "TLS 1.3 client emits ClientHello");
+
+        TlsHandshakeOutput sout{};
+        check(srv.on_crypto_data(EncryptionLevel::Initial, cout.initial_crypto, sout),
+              "TLS 1.3 server accepts ClientHello");
+        check(sout.sent_hello_retry_request == expect_hrr, "HelloRetryRequest expectation matches");
+
+        if (expect_hrr) {
+            TlsClientOutput cout2{};
+            check(cli.on_crypto_data(EncryptionLevel::Initial, sout.initial_crypto, cout2) &&
+                  !cout2.initial_crypto.empty(), "TLS 1.3 client responds to HelloRetryRequest with CH2");
+            sout = TlsHandshakeOutput{};
+            check(srv.on_crypto_data(EncryptionLevel::Initial, cout2.initial_crypto, sout) &&
+                  !sout.sent_hello_retry_request, "TLS 1.3 server completes ServerHello flight after HRR");
+        }
+
+        check(sout.client_handshake_keys && sout.server_handshake_keys &&
+              sout.client_app_keys && sout.server_app_keys &&
+              !sout.initial_crypto.empty() && !sout.handshake_crypto.empty(),
+              "TLS 1.3 server derives Handshake + 1-RTT keys and emits EE/Cert/CV/Finished");
+
+        TlsClientOutput cout3{};
+        check(cli.on_crypto_data(EncryptionLevel::Initial, sout.initial_crypto, cout3) &&
+              cout3.client_handshake_keys && cout3.server_handshake_keys,
+              "TLS 1.3 client processes ServerHello and derives Handshake keys");
+        check(cli.on_crypto_data(EncryptionLevel::Handshake, sout.handshake_crypto, cout3) &&
+              cout3.handshake_complete && cout3.client_app_keys && cout3.server_app_keys &&
+              !cout3.handshake_crypto.empty(),
+              "TLS 1.3 client verifies Server Finished and derives 1-RTT keys");
+
+        TlsHandshakeOutput sout2{};
+        check(srv.on_crypto_data(EncryptionLevel::Handshake, cout3.handshake_crypto, sout2) &&
+              sout2.handshake_complete && srv.is_complete(),
+              "TLS 1.3 server verifies Client Finished and completes handshake");
+        check(srv.selected_cipher() == pref_cs && cli.negotiated_cipher() == pref_cs &&
+              srv.negotiated_alpn() == "h3" && cli.negotiated_alpn() == "h3" &&
+              srv.client_sni() == "localhost" &&
+              srv.peer_transport_params().initial_max_data == 1024 * 1024 &&
+              cli.peer_transport_params().initial_max_data == 2 * 1024 * 1024,
+              "Negotiated cipher, ALPN, SNI, and bidirectional QUIC transport parameters match");
+
+        // Cross-check 1-RTT packet protection key parity: server seals -> client opens!
+        const auto dcid = ConnectionId::from_span(as_bytes("cli00001")).value();
+        std::array<std::uint8_t, 128> pkt{};
+        const std::string payload = "HELLO_HTTP3_OVER_TLS13_1RTT";
+        std::size_t pn_off = 0;
+        const std::size_t hlen = write_short_header(pkt, dcid, false, 7, 1, pn_off);
+        std::memcpy(pkt.data() + hlen, payload.data(), payload.size());
+        const std::size_t total = hlen + payload.size() + AeadTagSize;
+        check(protect_packet(*sout.server_app_keys, std::span(pkt).first(total), hlen, pn_off, 1, 7, payload.size()),
+              "Server seals 1-RTT packet with derived application traffic key");
+        std::uint64_t pn = 0;
+        std::size_t poff = 0, plen = 0;
+        check(unprotect_packet(*cout3.server_app_keys, std::span(pkt).first(total), pn_off, 0, pn, poff, plen) &&
+              pn == 7 && plen == payload.size() &&
+              std::ranges::equal(std::span(pkt).subspan(poff, plen), as_bytes(payload)),
+              "Client opens server 1-RTT packet bit-exact (confirms full TLS 1.3 key schedule parity)");
+    };
+
+    // 1. X25519 + TLS_AES_128_GCM_SHA256 + ECDSA P-256
+    run_handshake(p256_id, CipherSuite::Aes128GcmSha256, 0x001D, false);
+    // 2. P-256 ECDHE + TLS_AES_256_GCM_SHA384 + ECDSA P-256
+    run_handshake(p256_id, CipherSuite::Aes256GcmSha384, 0x0017, false);
+    // 3. Empty key_share -> HelloRetryRequest -> X25519 + Ed25519 CertificateVerify
+    run_handshake(ed_id, CipherSuite::Aes128GcmSha256, 0, true);
+
+    // 4. Fail-closed checks: ALPN mismatch & tampered Client Finished
+    {
+        TlsServerConfig scfg{};
+        scfg.identity = p256_id;
+        scfg.alpn = "h3";
+        TlsClientConfig ccfg{};
+        ccfg.alpn = "h2"; // Wrong ALPN!
+        Tls13QuicServer srv(scfg);
+        Tls13QuicClient cli(ccfg);
+        TlsClientOutput cout{};
+        check(cli.start(cout), "Start wrong-ALPN client");
+        TlsHandshakeOutput sout{};
+        check(!srv.on_crypto_data(EncryptionLevel::Initial, cout.initial_crypto, sout) &&
+              srv.quic_error_code() == transport_error::CryptoErrorBase + tls_alert::NoApplicationProtocol,
+              "ALPN mismatch fails closed with no_application_protocol alert");
+    }
+    {
+        TlsServerConfig scfg{};
+        scfg.identity = p256_id;
+        TlsClientConfig ccfg{};
+        Tls13QuicServer srv(scfg);
+        Tls13QuicClient cli(ccfg);
+        TlsClientOutput cout{};
+        check(cli.start(cout), "Start tamper-Finished client");
+        TlsHandshakeOutput sout{};
+        check(srv.on_crypto_data(EncryptionLevel::Initial, cout.initial_crypto, sout), "ServerHello succeeds");
+        TlsClientOutput cout2{};
+        check(cli.on_crypto_data(EncryptionLevel::Initial, sout.initial_crypto, cout2) &&
+              cli.on_crypto_data(EncryptionLevel::Handshake, sout.handshake_crypto, cout2), "Client produces Finished");
+        cout2.handshake_crypto.back() ^= 0xFFu; // Tamper client Finished MAC
+        TlsHandshakeOutput sout2{};
+        check(!srv.on_crypto_data(EncryptionLevel::Handshake, cout2.handshake_crypto, sout2) &&
+              srv.quic_error_code() == transport_error::CryptoErrorBase + tls_alert::DecryptError,
+              "Tampered Client Finished fails closed with decrypt_error alert");
+    }
+
+    std::cout << "  [PASS] Native TLS 1.3 QUIC Handshake (X25519/P-256, AES-128/256-GCM, ECDSA/Ed25519, HelloRetryRequest, 1-RTT Key Parity, Fail-Closed Alerts)\n";
 }
 
 void test_public_article_timestamp_rendering() {
@@ -5049,6 +5184,7 @@ int main() {
     test_low_level_primitives_and_crypto();
     test_quic_tls_crypto_and_udp_primitives();
     test_quic_wire_and_packet_crypto();
+    test_quic_tls13_handshake();
     test_p256_rfc6979_vectors();
     test_utf8_ascii_prefix_boundaries();
     test_pg_incremental_message_reader();
