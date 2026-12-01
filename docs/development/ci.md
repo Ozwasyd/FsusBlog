@@ -61,3 +61,18 @@ python3 -B -m unittest discover -s tests/CI -p '*_test.py' -v
 GitHub 保留测试报告、覆盖排除摘要、工具链信息和成功浏览器运行凭据 14 天。只上传显式报告目录，不上传数据库、私钥、npm 配置、账号引导票据或浏览器会话存储。失败时先查看具体 job 的首次错误，不用重跑掩盖确定性失败，也不要放宽测试来消除环境阻塞。
 
 该工作流仅做 CI，不自动部署、发布版本、合并 PR 或关闭 issue。
+
+## 5. Docker 镜像验证与发布工作流
+
+容器构建与发布由独立工作流 [docker-publish.yml](../../.github/workflows/docker-publish.yml) 负责，使用根目录 [Dockerfile](../../Dockerfile) 与 [docker-smoke.sh](../../tools/docker-smoke.sh)：
+
+| 触发条件 | 执行内容 | 是否推送 Docker Hub |
+| --- | --- | --- |
+| `pull_request`（命中容器/构建路径） | 构建 `linux/amd64` 镜像并执行隔离 PostgreSQL 18 冒烟验证（`docker-verify`） | 否（不读取 Docker Hub Secret） |
+| `push` 标签 `v*` | 先通过 `docker-verify`，再构建并推送 `linux/amd64` + `linux/arm64` 多架构镜像至 `docker.io/<user>/fsusblogserver:<tag>`；当标签为稳定版 `vX.Y.Z` 时同步更新 `:latest` | 是 |
+| `workflow_dispatch` | 默认仅执行 `docker-verify`；显式勾选 `push=true` 时才推送指定 `image_tag`（可选 `publish_latest=true`） | 按输入控制 |
+
+发布前置条件：
+
+- 仓库必须配置 GitHub Actions Secret `DOCKERHUB_TOKEN`（具备推送权限的 Docker Hub Personal Access Token）；`DOCKERHUB_USERNAME` 可通过 Secret 或 Repository Variable 配置，未配置时默认 `ozwasyd`。缺失 `DOCKERHUB_TOKEN` 时发布任务 fail-closed 退出。
+- 构建阶段通过 `fetch-depth: 0` 保留完整 Git 历史以满足 `tools/build-release.sh` 与 `tools/verify-release.py`，并通过 BuildKit `--secret` 传递短期 `github.token` 拉取 `@ozwasyd/fsusui`，不写入镜像层；`docker-smoke.sh` 额外扫描 `docker history` 防止凭据泄漏。

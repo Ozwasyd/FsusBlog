@@ -91,7 +91,7 @@ git bundle verify history.bundle
 dotnet /srv/fsusblog/server/FsusBlog.V2.Server.dll --urls http://127.0.0.1:5080
 ```
 
-如需审计源码历史，可在空裸仓库执行 `git fetch /absolute/path/to/history.bundle HEAD:refs/heads/main` 与 `git fsck --full`。完整部署与配置详见：
+如需审计源码历史，可在空裸仓库执行 `git fetch /absolute/path/to/history.bundle HEAD:refs/heads/main` 与 `git fsck --full`。也可直接使用已发布的 Docker Hub 多架构镜像（`ozwasyd/fsusblogserver:latest` / `ozwasyd/fsusblogserver:vX.Y.Z`，支持 `linux/amd64` 与 `linux/arm64`）或基于根目录 [`Dockerfile`](Dockerfile) 自建镜像。完整部署与配置详见：
 
 - [单域名 TLS 反代部署（Nginx / Caddy）](deploy/README.md)
 - [运行与部署配置参考](docs/reference/configuration.md)
