@@ -1,0 +1,214 @@
+module fsus.quic.crypto;
+
+import std;
+import fsus.types;
+import fsus.crypto;
+import fsus.quic.wire;
+
+namespace fsus::quic {
+
+void PacketKeys::init_from_secret(CipherSuite cs, std::span<const std::uint8_t> traffic_secret) noexcept {
+    ready = false;
+    suite = cs;
+    const std::size_t hlen = cipher_hash_len(cs);
+    if (traffic_secret.size() != hlen) return;
+    secret.fill(0);
+    std::memcpy(secret.data(), traffic_secret.data(), hlen);
+    secret_len = static_cast<std::uint8_t>(hlen);
+
+    if (cs == CipherSuite::Aes128GcmSha256) {
+        std::span<const std::uint8_t, 32> sec(secret.data(), 32);
+        std::array<std::uint8_t, 16> key{};
+        std::array<std::uint8_t, 16> hp_key{};
+        crypto::hkdf_expand_label_sha256(sec, "quic key", {}, key);
+        crypto::hkdf_expand_label_sha256(sec, "quic iv", {}, iv);
+        crypto::hkdf_expand_label_sha256(sec, "quic hp", {}, hp_key);
+        aead.init_aes128(key);
+        hp.init_aes128(hp_key);
+    } else {
+        std::span<const std::uint8_t, 48> sec(secret.data(), 48);
+        std::array<std::uint8_t, 32> key{};
+        std::array<std::uint8_t, 32> hp_key{};
+        crypto::hkdf_expand_label_sha384(sec, "quic key", {}, key);
+        crypto::hkdf_expand_label_sha384(sec, "quic iv", {}, iv);
+        crypto::hkdf_expand_label_sha384(sec, "quic hp", {}, hp_key);
+        aead.init_aes256(key);
+        hp.init_aes256(hp_key);
+    }
+    ready = true;
+}
+
+std::array<std::uint8_t, 12> PacketKeys::make_nonce(std::uint64_t packet_number) const noexcept {
+    std::array<std::uint8_t, 12> nonce = iv;
+    for (int i = 0; i < 8; ++i) {
+        nonce[11 - i] ^= static_cast<std::uint8_t>((packet_number >> (i * 8)) & 0xFFu);
+    }
+    return nonce;
+}
+
+std::array<std::uint8_t, 5> PacketKeys::header_mask(std::span<const std::uint8_t, 16> sample) const noexcept {
+    const auto enc = hp.encrypt_block(sample);
+    std::array<std::uint8_t, 5> mask{};
+    std::memcpy(mask.data(), enc.data(), 5);
+    return mask;
+}
+
+InitialKeys derive_initial_keys(std::span<const std::uint8_t> dcid) noexcept {
+    // RFC 9001 §5.2 QUIC v1 Initial Salt
+    static constexpr std::array<std::uint8_t, 20> kQuicV1Salt{
+        0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+        0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+    };
+    const auto initial_secret = crypto::hkdf_extract_sha256(kQuicV1Salt, dcid);
+    std::array<std::uint8_t, 32> client_secret{};
+    std::array<std::uint8_t, 32> server_secret{};
+    crypto::hkdf_expand_label_sha256(initial_secret, "client in", {}, client_secret);
+    crypto::hkdf_expand_label_sha256(initial_secret, "server in", {}, server_secret);
+
+    InitialKeys out{};
+    out.client.init_from_secret(CipherSuite::Aes128GcmSha256, client_secret);
+    out.server.init_from_secret(CipherSuite::Aes128GcmSha256, server_secret);
+    return out;
+}
+
+PacketKeys derive_next_key_phase(const PacketKeys& current) noexcept {
+    PacketKeys next{};
+    if (!current.ready) return next;
+    next.suite = current.suite;
+    next.secret_len = current.secret_len;
+    next.hp = current.hp; // RFC 9001 §6.1: Header protection key does NOT change across key updates!
+    if (current.suite == CipherSuite::Aes128GcmSha256) {
+        std::span<const std::uint8_t, 32> cur_sec(current.secret.data(), 32);
+        std::span<std::uint8_t, 32> nxt_sec(next.secret.data(), 32);
+        crypto::hkdf_expand_label_sha256(cur_sec, "quic ku", {}, nxt_sec);
+        std::array<std::uint8_t, 16> key{};
+        crypto::hkdf_expand_label_sha256(nxt_sec, "quic key", {}, key);
+        crypto::hkdf_expand_label_sha256(nxt_sec, "quic iv", {}, next.iv);
+        next.aead.init_aes128(key);
+    } else {
+        std::span<const std::uint8_t, 48> cur_sec(current.secret.data(), 48);
+        std::span<std::uint8_t, 48> nxt_sec(next.secret.data(), 48);
+        crypto::hkdf_expand_label_sha384(cur_sec, "quic ku", {}, nxt_sec);
+        std::array<std::uint8_t, 32> key{};
+        crypto::hkdf_expand_label_sha384(nxt_sec, "quic key", {}, key);
+        crypto::hkdf_expand_label_sha384(nxt_sec, "quic iv", {}, next.iv);
+        next.aead.init_aes256(key);
+    }
+    next.ready = true;
+    return next;
+}
+
+bool protect_packet(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t header_len,
+    std::size_t pn_offset,
+    std::size_t pn_len,
+    std::uint64_t packet_number,
+    std::size_t plaintext_len) noexcept {
+    if (!keys.ready || pn_len < 1 || pn_len > 4 || pn_offset + pn_len != header_len) return false;
+    const std::size_t total_len = header_len + plaintext_len + AeadTagSize;
+    if (total_len > packet_buf.size() || pn_offset + 4 + 16 > total_len) return false;
+
+    const auto nonce = keys.make_nonce(packet_number);
+    std::array<std::uint8_t, 16> tag{};
+    keys.aead.seal(
+        nonce,
+        packet_buf.first(header_len),
+        packet_buf.subspan(header_len, plaintext_len),
+        packet_buf.data() + header_len,
+        tag);
+    std::memcpy(packet_buf.data() + header_len + plaintext_len, tag.data(), 16);
+
+    // RFC 9001 §5.4.1 / §5.4.2 Header Protection
+    const std::span<const std::uint8_t, 16> sample(packet_buf.data() + pn_offset + 4, 16);
+    const auto mask = keys.header_mask(sample);
+    if ((packet_buf[0] & 0x80u) != 0) {
+        packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & 0x0Fu);
+    } else {
+        packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & 0x1Fu);
+    }
+    for (std::size_t i = 0; i < pn_len; ++i) {
+        packet_buf[pn_offset + i] ^= mask[1 + i];
+    }
+    return true;
+}
+
+bool remove_header_protection(
+    const PacketKeys& hp_keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t pn_offset,
+    std::uint64_t largest_pn,
+    UnprotectedHeaderInfo& out) noexcept {
+    out = UnprotectedHeaderInfo{};
+    if (!hp_keys.ready || packet_buf.empty() || pn_offset + 4 + 16 > packet_buf.size()) return false;
+
+    const std::span<const std::uint8_t, 16> sample(packet_buf.data() + pn_offset + 4, 16);
+    const auto mask = hp_keys.header_mask(sample);
+    const bool is_long = (packet_buf[0] & 0x80u) != 0;
+    packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & (is_long ? 0x0Fu : 0x1Fu));
+
+    const std::size_t pn_len = static_cast<std::size_t>(packet_buf[0] & 0x03u) + 1;
+    if (pn_offset + pn_len + AeadTagSize > packet_buf.size()) return false;
+
+    // RFC 9000 §17.2/17.3: Reserved bits MUST be zero after removing header protection.
+    if (is_long) {
+        if ((packet_buf[0] & 0x0Cu) != 0) return false;
+    } else {
+        if ((packet_buf[0] & 0x18u) != 0) return false;
+        out.key_phase = (packet_buf[0] & 0x04u) != 0;
+    }
+
+    std::uint32_t trunc_pn = 0;
+    for (std::size_t i = 0; i < pn_len; ++i) {
+        packet_buf[pn_offset + i] ^= mask[1 + i];
+        trunc_pn = (trunc_pn << 8) | packet_buf[pn_offset + i];
+    }
+
+    out.pn_len = pn_len;
+    out.header_len = pn_offset + pn_len;
+    out.packet_number = decode_packet_number(largest_pn, trunc_pn, pn_len * 8);
+    out.applied_mask = mask;
+    return true;
+}
+
+bool decrypt_packet_payload(
+    const PacketKeys& aead_keys,
+    std::span<std::uint8_t> packet_buf,
+    const UnprotectedHeaderInfo& info,
+    std::size_t& out_payload_len) noexcept {
+    if (!aead_keys.ready || info.header_len + AeadTagSize > packet_buf.size()) return false;
+    const std::size_t ct_len = packet_buf.size() - info.header_len - AeadTagSize;
+    const auto nonce = aead_keys.make_nonce(info.packet_number);
+    const std::span<const std::uint8_t, 16> tag(packet_buf.data() + info.header_len + ct_len, 16);
+    if (!aead_keys.aead.open(
+            nonce,
+            packet_buf.first(info.header_len),
+            packet_buf.subspan(info.header_len, ct_len),
+            tag,
+            packet_buf.data() + info.header_len)) {
+        return false;
+    }
+    out_payload_len = ct_len;
+    return true;
+}
+
+bool unprotect_packet(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t pn_offset,
+    std::uint64_t largest_pn,
+    std::uint64_t& out_pn,
+    std::size_t& out_payload_offset,
+    std::size_t& out_payload_len,
+    bool* out_key_phase) noexcept {
+    UnprotectedHeaderInfo info{};
+    if (!remove_header_protection(keys, packet_buf, pn_offset, largest_pn, info)) return false;
+    if (!decrypt_packet_payload(keys, packet_buf, info, out_payload_len)) return false;
+    out_pn = info.packet_number;
+    out_payload_offset = info.header_len;
+    if (out_key_phase) *out_key_phase = info.key_phase;
+    return true;
+}
+
+} // namespace fsus::quic

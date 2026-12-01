@@ -20,6 +20,8 @@ import fsus.http2.hpack;
 import fsus.http2.ingress;
 import fsus.http2.connection;
 import fsus.http2.output;
+import fsus.quic.wire;
+import fsus.quic.crypto;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -686,6 +688,225 @@ void test_quic_tls_crypto_and_udp_primitives() {
     }
 
     std::cout << "  [PASS] QUIC/TLS 1.3 Crypto & UDP Primitives (SHA-384, RFC 7748 X25519, P-256 ECDHE, NIST AES-128-GCM, RFC 9001 A.1/A.2, X.509 v3, Nonblocking UDP)\n";
+}
+
+void test_quic_wire_and_packet_crypto() {
+    using namespace quic;
+
+    // 1. RFC 9000 §A.1 VarInt exact vectors
+    {
+        const std::pair<std::uint64_t, std::string_view> vectors[] = {
+            {37ULL, "25"},
+            {15293ULL, "7bbd"},
+            {494878333ULL, "9d7f3e7d"},
+            {151288809941952652ULL, "c2197c5eff14e88c"},
+        };
+        for (const auto& [val, hex] : vectors) {
+            std::vector<std::uint8_t> enc;
+            append_varint(enc, val);
+            check(to_lower_hex(enc) == hex, "QUIC varint encoding matches RFC 9000 A.1");
+            std::size_t pos = 0;
+            std::uint64_t dec = 0;
+            check(read_varint(enc, pos, dec) && pos == enc.size() && dec == val, "QUIC varint decoding matches RFC 9000 A.1");
+        }
+        // RFC 9000 §16: non-minimal 2-byte encoding of 37 (`40 25`) must still decode to 37 cleanly
+        const auto non_min = from_hex("4025").value();
+        std::size_t pos = 0;
+        std::uint64_t val = 0;
+        check(read_varint(non_min, pos, val) && pos == 2 && val == 37, "QUIC varint accepts non-minimal encodings");
+    }
+
+    // 2. RFC 9000 Appendix A.3 Packet Number Reconstruction exact vector
+    {
+        check(decode_packet_number(0xa82f30eaULL, 0x9b32u, 16) == 0xa82f9b32ULL,
+              "RFC 9000 A.3 packet number reconstruction exact match");
+        check(packet_number_length(0, std::nullopt) == 1 &&
+              packet_number_length(200, 0ULL) == 2 &&
+              packet_number_length(40000, 0ULL) == 3,
+              "RFC 9000 A.2 packet number encoding lengths");
+    }
+
+    // 3. QUIC Frame Codec (all frame types round-trip + multi-range ACK + malformed rejection)
+    {
+        std::array<std::uint8_t, 512> buf{};
+        std::size_t len = 0;
+        len += write_ping_frame(std::span(buf).subspan(len));
+        const std::array<AckRange, 3> ranges{{{100, 105}, {90, 95}, {10, 12}}};
+        len += write_ack_frame(std::span(buf).subspan(len), ranges, 42);
+        len += write_crypto_frame(std::span(buf).subspan(len), 16, as_bytes("client-hello-frag"));
+        len += write_stream_frame(std::span(buf).subspan(len), 4, 128, as_bytes("http3-body"), true, true);
+        len += write_max_data_frame(std::span(buf).subspan(len), 4 * 1024 * 1024);
+        len += write_max_stream_data_frame(std::span(buf).subspan(len), 4, 512 * 1024);
+        len += write_max_streams_frame(std::span(buf).subspan(len), true, 64);
+        len += write_reset_stream_frame(std::span(buf).subspan(len), 8, 0x010C, 2048);
+        len += write_stop_sending_frame(std::span(buf).subspan(len), 12, 0x010C);
+        constexpr std::array<std::uint8_t, 8> pchal{1, 2, 3, 4, 5, 6, 7, 8};
+        len += write_path_challenge_frame(std::span(buf).subspan(len), pchal);
+        len += write_path_response_frame(std::span(buf).subspan(len), pchal);
+        constexpr std::array<std::uint8_t, 16> rtok{0xAA};
+        const auto ncid = ConnectionId::from_span(as_bytes("cid12345")).value();
+        len += write_new_connection_id_frame(std::span(buf).subspan(len), 2, 1, ncid, rtok);
+        len += write_handshake_done_frame(std::span(buf).subspan(len));
+        len += write_connection_close_frame(std::span(buf).subspan(len), false, transport_error::ProtocolViolation, 0x06, "bad");
+        // Trailing padding
+        buf[len++] = 0; buf[len++] = 0; buf[len++] = 0;
+
+        std::size_t pos = 0;
+        ParsedFrame f{};
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Ping, "Parse PING");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Ack &&
+              f.largest_acked == 105 && f.ack_delay == 42 && f.ack_range_count == 3 &&
+              f.ack_ranges[0].smallest == 100 && f.ack_ranges[1].largest == 95 && f.ack_ranges[1].smallest == 90 &&
+              f.ack_ranges[2].largest == 12 && f.ack_ranges[2].smallest == 10, "Parse multi-range ACK");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Crypto &&
+              f.offset == 16 && std::ranges::equal(f.data, as_bytes("client-hello-frag")), "Parse CRYPTO");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Stream &&
+              f.stream_id == 4 && f.offset == 128 && f.fin && std::ranges::equal(f.data, as_bytes("http3-body")), "Parse STREAM");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::MaxData && f.value == 4 * 1024 * 1024, "Parse MAX_DATA");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::MaxStreamData && f.stream_id == 4 && f.value == 512 * 1024, "Parse MAX_STREAM_DATA");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::MaxStreamsBidi && f.value == 64, "Parse MAX_STREAMS");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::ResetStream && f.stream_id == 8 && f.value == 0x010C && f.value2 == 2048, "Parse RESET_STREAM");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::StopSending && f.stream_id == 12 && f.value == 0x010C, "Parse STOP_SENDING");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::PathChallenge && f.path_data == pchal, "Parse PATH_CHALLENGE");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::PathResponse && f.path_data == pchal, "Parse PATH_RESPONSE");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::NewConnectionId && f.value == 2 && f.value2 == 1 && f.new_cid == ncid && f.reset_token == rtok, "Parse NEW_CONNECTION_ID");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::HandshakeDone, "Parse HANDSHAKE_DONE");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::ConnectionCloseTransport &&
+              f.value == transport_error::ProtocolViolation && f.value2 == 0x06 && std::ranges::equal(f.data, as_bytes("bad")), "Parse CONNECTION_CLOSE");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Padding && pos == len, "Parse coalesced PADDING");
+
+        // Reject unknown frame type
+        constexpr std::array<std::uint8_t, 2> bad_frame{0x3F, 0x00};
+        std::size_t bpos = 0;
+        check(!parse_frame(bad_frame, bpos, f), "Reject unknown QUIC frame type");
+    }
+
+    // 4. QUIC Transport Parameters round-trip + GREASE skip + invalid rejection
+    {
+        TransportParameters tp{};
+        tp.original_destination_connection_id = ConnectionId::from_span(as_bytes("origdcid")).value();
+        tp.initial_source_connection_id = ConnectionId::from_span(as_bytes("initscid")).value();
+        tp.max_idle_timeout_ms = 30'000;
+        tp.initial_max_data = 2 * 1024 * 1024;
+        tp.initial_max_stream_data_bidi_remote = 512 * 1024;
+        tp.initial_max_streams_bidi = 64;
+        tp.disable_active_migration = true;
+        auto encoded = encode_transport_parameters(tp);
+        // Append an unknown GREASE transport parameter (id = 0x1B07, 2 bytes)
+        append_varint(encoded, 0x1B07ULL);
+        append_varint(encoded, 2);
+        encoded.push_back(0xDE); encoded.push_back(0xAD);
+
+        TransportParameters decoded{};
+        check(decode_transport_parameters(encoded, decoded) &&
+              decoded.original_destination_connection_id == tp.original_destination_connection_id &&
+              decoded.initial_source_connection_id == tp.initial_source_connection_id &&
+              decoded.max_idle_timeout_ms == 30'000 &&
+              decoded.initial_max_data == 2 * 1024 * 1024 &&
+              decoded.initial_max_stream_data_bidi_remote == 512 * 1024 &&
+              decoded.initial_max_streams_bidi == 64 &&
+              decoded.disable_active_migration,
+              "QUIC TransportParameters round-trip preserves all values and ignores GREASE");
+
+        // Reject max_udp_payload_size < 1200 (RFC 9000 §18.2)
+        std::vector<std::uint8_t> bad_tp;
+        append_varint(bad_tp, 0x03);
+        append_varint(bad_tp, 2);
+        append_varint(bad_tp, 1000);
+        check(!decode_transport_parameters(bad_tp, decoded), "Reject max_udp_payload_size < 1200");
+    }
+
+    // 5. QUIC Packet Protection (Initial + Handshake + Coalesced + 1-RTT AES-128 & AES-256 + Key Phase Rotation)
+    {
+        const auto dcid_raw = from_hex("8394c8f03e515708").value();
+        const auto dcid = ConnectionId::from_span(dcid_raw).value();
+        const auto scid = ConnectionId::from_span(as_bytes("srv12345")).value();
+        const auto init_keys = derive_initial_keys(dcid.span());
+
+        // Cross-check RFC 9001 A.2 header mask via PacketKeys directly
+        const auto sample_vec = from_hex("d1b1c98dd7689fb8ec11d242b123dc9b").value();
+        std::array<std::uint8_t, 16> sample{};
+        std::memcpy(sample.data(), sample_vec.data(), 16);
+        check(to_lower_hex(init_keys.client.header_mask(sample)) == "437b9aec36",
+              "PacketKeys::header_mask matches RFC 9001 Appendix A.2 exact bytes");
+
+        // Build coalesced datagram: [Client Initial (pn=2)] + [Handshake (pn=0)]
+        std::array<std::uint8_t, 512> dgram{};
+        std::size_t p1_pn_off = 0;
+        const std::string p1_payload = "CRYPTO_CLIENT_HELLO_PAYLOAD_0123456789";
+        const std::size_t p1_hdr = write_long_header(dgram, PacketType::Initial, dcid, scid, {}, 2, 2, p1_payload.size(), p1_pn_off);
+        std::memcpy(dgram.data() + p1_hdr, p1_payload.data(), p1_payload.size());
+        const std::size_t p1_total = p1_hdr + p1_payload.size() + AeadTagSize;
+        check(protect_packet(init_keys.client, std::span(dgram).first(p1_total), p1_hdr, p1_pn_off, 2, 2, p1_payload.size()),
+              "Protect Client Initial packet in place");
+
+        // Second coalesced packet: Handshake with AES-256-GCM-SHA384
+        PacketKeys hs_keys{};
+        std::array<std::uint8_t, 48> hs_sec{};
+        for (std::size_t i = 0; i < 48; ++i) hs_sec[i] = static_cast<std::uint8_t>(i * 7 + 3);
+        hs_keys.init_from_secret(CipherSuite::Aes256GcmSha384, hs_sec);
+        const std::string p2_payload = "HANDSHAKE_FINISHED_PAYLOAD_ABCDEF";
+        std::size_t p2_pn_off = 0;
+        const std::size_t p2_hdr = write_long_header(std::span(dgram).subspan(p1_total), PacketType::Handshake, dcid, scid, {}, 0, 1, p2_payload.size(), p2_pn_off);
+        std::memcpy(dgram.data() + p1_total + p2_hdr, p2_payload.data(), p2_payload.size());
+        const std::size_t p2_total = p2_hdr + p2_payload.size() + AeadTagSize;
+        check(protect_packet(hs_keys, std::span(dgram).subspan(p1_total, p2_total), p2_hdr, p2_pn_off, 1, 0, p2_payload.size()),
+              "Protect coalesced Handshake AES-256-GCM packet in place");
+
+        // Parse & decrypt both coalesced packets cleanly
+        const std::size_t dgram_len = p1_total + p2_total;
+        ParsedPacketHeader h1{};
+        check(parse_packet_header(std::span(dgram).first(dgram_len), scid.len, h1) &&
+              h1.type == PacketType::Initial && h1.dcid == dcid && h1.scid == scid && h1.payload_end == p1_total,
+              "Parse first coalesced Initial packet boundary");
+        std::uint64_t pn1 = 999;
+        std::size_t off1 = 0, len1 = 0;
+        check(unprotect_packet(init_keys.client, std::span(dgram).first(h1.payload_end), h1.pn_offset, 0, pn1, off1, len1) &&
+              pn1 == 2 && len1 == p1_payload.size() &&
+              std::ranges::equal(std::span(dgram).subspan(off1, len1), as_bytes(p1_payload)),
+              "Unprotect Client Initial packet recovers exact PN and payload");
+
+        ParsedPacketHeader h2{};
+        auto tail = std::span(dgram).subspan(h1.payload_end, dgram_len - h1.payload_end);
+        check(parse_packet_header(tail, scid.len, h2) && h2.type == PacketType::Handshake && h2.payload_end == p2_total,
+              "Parse second coalesced Handshake packet boundary");
+        std::uint64_t pn2 = 999;
+        std::size_t off2 = 0, len2 = 0;
+        check(unprotect_packet(hs_keys, tail.first(h2.payload_end), h2.pn_offset, 0, pn2, off2, len2) &&
+              pn2 == 0 && len2 == p2_payload.size() &&
+              std::ranges::equal(tail.subspan(off2, len2), as_bytes(p2_payload)),
+              "Unprotect Handshake AES-256-GCM packet recovers exact PN and payload");
+
+        // 1-RTT Short Header + Key Phase 0 -> 1 Rotation (RFC 9001 §6)
+        PacketKeys app0 = init_keys.server;
+        PacketKeys app1 = derive_next_key_phase(app0);
+        std::array<std::uint8_t, 128> pkt1{};
+        const std::string app_msg = "HTTP3_STREAM_FRAME_DATA_KEY_PHASE_1";
+        std::size_t s_pn_off = 0;
+        const std::size_t s_hdr = write_short_header(pkt1, scid, true, 42, 2, s_pn_off);
+        std::memcpy(pkt1.data() + s_hdr, app_msg.data(), app_msg.size());
+        const std::size_t s_total = s_hdr + app_msg.size() + AeadTagSize;
+        check(protect_packet(app1, std::span(pkt1).first(s_total), s_hdr, s_pn_off, 2, 42, app_msg.size()),
+              "Protect 1-RTT packet with rotated Key Phase 1");
+
+        ParsedPacketHeader hs{};
+        check(parse_packet_header(std::span(pkt1).first(s_total), scid.len, hs) && hs.type == PacketType::OneRtt && hs.dcid == scid,
+              "Parse 1-RTT short header");
+        UnprotectedHeaderInfo uinfo{};
+        // Note: Header protection uses app0.hp (unchanged across key updates per RFC 9001 §6.1!)
+        check(remove_header_protection(app0, std::span(pkt1).first(s_total), hs.pn_offset, 40, uinfo) &&
+              uinfo.packet_number == 42 && uinfo.key_phase == true,
+              "1-RTT header protection key remains valid across Key Phase 0 -> 1 update");
+        std::size_t app_len = 0;
+        check(!decrypt_packet_payload(app0, std::span(pkt1).first(s_total), uinfo, app_len),
+              "Old key phase 0 rejects key phase 1 ciphertext");
+        check(decrypt_packet_payload(app1, std::span(pkt1).first(s_total), uinfo, app_len) &&
+              app_len == app_msg.size() &&
+              std::ranges::equal(std::span(pkt1).subspan(uinfo.header_len, app_len), as_bytes(app_msg)),
+              "Rotated key phase 1 decrypts 1-RTT payload bit-exact");
+    }
+
+    std::cout << "  [PASS] QUIC v1 Wire, Frames, Transport Parameters & Packet Crypto (RFC 9000 A.1/A.3, RFC 9001 A.2/Key-Phase, Coalesced AES-128/256-GCM)\n";
 }
 
 void test_public_article_timestamp_rendering() {
@@ -4827,6 +5048,7 @@ int main() {
     test_fixed_huffman_packing_parity();
     test_low_level_primitives_and_crypto();
     test_quic_tls_crypto_and_udp_primitives();
+    test_quic_wire_and_packet_crypto();
     test_p256_rfc6979_vectors();
     test_utf8_ascii_prefix_boundaries();
     test_pg_incremental_message_reader();

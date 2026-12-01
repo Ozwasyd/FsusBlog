@@ -1,0 +1,101 @@
+export module fsus.quic.crypto;
+
+import std;
+import fsus.types;
+import fsus.crypto;
+import fsus.quic.wire;
+
+export namespace fsus::quic {
+
+enum class CipherSuite : std::uint16_t {
+    Aes128GcmSha256 = 0x1301,
+    Aes256GcmSha384 = 0x1302,
+};
+
+enum class EncryptionLevel : std::uint8_t {
+    Initial = 0,
+    Handshake = 1,
+    Application = 2,
+};
+
+[[nodiscard]] constexpr std::size_t cipher_hash_len(CipherSuite suite) noexcept {
+    return (suite == CipherSuite::Aes256GcmSha384) ? 48u : 32u;
+}
+
+[[nodiscard]] constexpr std::size_t cipher_key_len(CipherSuite suite) noexcept {
+    return (suite == CipherSuite::Aes256GcmSha384) ? 32u : 16u;
+}
+
+// Pre-expanded zero-allocation QUIC packet protection keys (RFC 9001 §5)
+struct PacketKeys {
+    crypto::AesGcmContext aead{};
+    crypto::AesGcmContext hp{};
+    std::array<std::uint8_t, 12> iv{};
+    std::array<std::uint8_t, 48> secret{};
+    std::uint8_t secret_len = 0;
+    CipherSuite suite = CipherSuite::Aes128GcmSha256;
+    bool ready = false;
+
+    void init_from_secret(CipherSuite cs, std::span<const std::uint8_t> traffic_secret) noexcept;
+    [[nodiscard]] std::array<std::uint8_t, 12> make_nonce(std::uint64_t packet_number) const noexcept;
+    [[nodiscard]] std::array<std::uint8_t, 5> header_mask(std::span<const std::uint8_t, 16> sample) const noexcept;
+};
+
+struct InitialKeys {
+    PacketKeys client{};
+    PacketKeys server{};
+};
+
+// RFC 9001 §5.2 QUIC v1 Initial Key Derivation
+[[nodiscard]] InitialKeys derive_initial_keys(std::span<const std::uint8_t> dcid) noexcept;
+
+// RFC 9001 §6 1-RTT Key Phase Update ("quic ku")
+[[nodiscard]] PacketKeys derive_next_key_phase(const PacketKeys& current) noexcept;
+
+// Zero-allocation in-place QUIC packet protection (AEAD seal + RFC 9001 §5.4 Header Protection)
+// packet_buf must hold [0..header_len) header, [header_len..header_len+plaintext_len) plaintext,
+// and 16 trailing bytes for AEAD tag (total size == header_len + plaintext_len + 16).
+[[nodiscard]] bool protect_packet(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t header_len,
+    std::size_t pn_offset,
+    std::size_t pn_len,
+    std::uint64_t packet_number,
+    std::size_t plaintext_len) noexcept;
+
+struct UnprotectedHeaderInfo {
+    std::uint64_t packet_number = 0;
+    std::size_t pn_len = 0;
+    std::size_t header_len = 0;
+    bool key_phase = false;
+    std::array<std::uint8_t, 5> applied_mask{};
+};
+
+// Removes RFC 9001 §5.4 header protection in place and validates reserved bits.
+[[nodiscard]] bool remove_header_protection(
+    const PacketKeys& hp_keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t pn_offset,
+    std::uint64_t largest_pn,
+    UnprotectedHeaderInfo& out) noexcept;
+
+// Decrypts payload in place after remove_header_protection(); returns false on AEAD failure.
+[[nodiscard]] bool decrypt_packet_payload(
+    const PacketKeys& aead_keys,
+    std::span<std::uint8_t> packet_buf,
+    const UnprotectedHeaderInfo& info,
+    std::size_t& out_payload_len) noexcept;
+
+// Convenience single-shot unprotect (remove HP + decrypt payload in place)
+[[nodiscard]] bool unprotect_packet(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t pn_offset,
+    std::uint64_t largest_pn,
+    std::uint64_t& out_pn,
+    std::size_t& out_payload_offset,
+    std::size_t& out_payload_len,
+    bool* out_key_phase = nullptr) noexcept;
+
+} // namespace fsus::quic
