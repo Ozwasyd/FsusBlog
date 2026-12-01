@@ -1489,7 +1489,13 @@ void PublicSearchEngine::build_incremental(
         }
 
         built_pages.resize(slices.size());
-        std::vector<std::size_t> pages_to_encode;
+        const bool may_build_local = build_local_corpus &&
+            slices.size() <= wire::limits::SearchCorpusMaxPages;
+        const bool previous_had_local = prev_impl && !prev_impl->local_pages.empty();
+        auto gzip_eligible = [](std::size_t size) noexcept {
+            return size >= 1024 && size <= 4 * 1024 * 1024;
+        };
+        std::vector<std::size_t> pages_to_prepare;
         for (std::size_t i = 0; i < slices.size(); ++i) {
             auto& rec = built_pages[i];
             rec.key.docs.reserve(slices[i].size());
@@ -1499,16 +1505,20 @@ void PublicSearchEngine::build_incremental(
                 if (auto pit = prev_pages_by_first_id.find(rec.key.docs.front().first);
                     pit != prev_pages_by_first_id.end() && pit->second->key == rec.key) {
                     rec.ram_bytes = pit->second->ram_bytes;
-                    rec.gzip_bytes = pit->second->gzip_bytes;
+                    if (may_build_local) rec.gzip_bytes = pit->second->gzip_bytes;
                     rec.byte_length = pit->second->byte_length;
                     rec.sha256 = pit->second->sha256;
                     rec.sha256_hex = pit->second->sha256_hex;
                     rec.quoted_etag = pit->second->quoted_etag;
                     ++reused_pages;
+                    // Resident wide pages may never have needed compression.
+                    if (may_build_local && !previous_had_local && !rec.gzip_bytes && gzip_eligible(rec.byte_length)) {
+                        pages_to_prepare.push_back(i);
+                    }
                     continue;
                 }
             }
-            pages_to_encode.push_back(i);
+            pages_to_prepare.push_back(i);
         }
 
         // Only reuse disk pages when neither corpus needs resident bytes.
@@ -1516,35 +1526,36 @@ void PublicSearchEngine::build_incremental(
             !built_pages.empty() && prev_impl->wide_pages.size() == built_pages.size()) {
             const auto& last = prev_impl->wide_pages.back();
             const auto size = last.spool_offset + last.byte_length;
-            const bool local_would_fit = build_local_corpus &&
-                built_pages.size() <= wire::limits::SearchCorpusMaxPages &&
+            const bool local_would_fit = may_build_local &&
                 size <= wire::limits::SearchCorpusTotalBytes;
             if (!local_would_fit && size > wide_ram_cap_bytes &&
                 std::ranges::equal(built_pages, prev_impl->wide_pages, {}, &SharedPageRecord::key,
                                    &SharedPageRecord::key)) {
                 built_pages = prev_impl->wide_pages;
                 reused_pages = built_pages.size();
-                pages_to_encode.clear();
+                pages_to_prepare.clear();
             }
         }
 
-        // Only changed slices need workers. Each builds its own slot; offsets,
-        // the aggregate digest, patches, and spooling retain page order.
-        sys::run_bounded_cpu_batch(pages_to_encode.size(), analysis_workers, [&](std::size_t job) {
-            const auto i = pages_to_encode[job];
+        // Wide shard responses do not use precompressed pages. Only a local corpus
+        // needs page gzip; offsets and digests keep the same order either way.
+        sys::run_bounded_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {
+            const auto i = pages_to_prepare[job];
             auto& rec = built_pages[i];
-            auto raw = std::make_shared<std::vector<std::uint8_t>>(encode_fspk_v4_shard(slices[i]));
-            rec.byte_length = raw->size();
-            rec.sha256 = crypto::Sha256::hash(*raw);
-            rec.sha256_hex = to_lower_hex(rec.sha256);
-            rec.quoted_etag = std::format("\"{}\"", rec.sha256_hex);
-            if (raw->size() >= 1024 && raw->size() <= 4 * 1024 * 1024) {
-                auto gz = zip::gzip_compress(*raw, 1);
-                if (gz.size() + 64 < raw->size()) {
+            if (!rec.ram_bytes) {
+                auto raw = std::make_shared<std::vector<std::uint8_t>>(encode_fspk_v4_shard(slices[i]));
+                rec.byte_length = raw->size();
+                rec.sha256 = crypto::Sha256::hash(*raw);
+                rec.sha256_hex = to_lower_hex(rec.sha256);
+                rec.quoted_etag = std::format("\"{}\"", rec.sha256_hex);
+                rec.ram_bytes = std::move(raw);
+            }
+            if (may_build_local && gzip_eligible(rec.byte_length)) {
+                auto gz = zip::gzip_compress(*rec.ram_bytes, 1);
+                if (gz.size() + 64 < rec.byte_length) {
                     rec.gzip_bytes = std::make_shared<std::vector<std::uint8_t>>(std::move(gz));
                 }
             }
-            rec.ram_bytes = std::move(raw);
         });
 
         page_metas.reserve(built_pages.size());
@@ -1565,7 +1576,7 @@ void PublicSearchEngine::build_incremental(
         }
 
         // Local FSPK corpus (shares std::shared_ptr buffers with wide — ZERO deep copy!)
-        if (build_local_corpus && built_pages.size() <= wire::limits::SearchCorpusMaxPages &&
+        if (may_build_local &&
             static_cast<std::uint64_t>(running_offset) <= wire::limits::SearchCorpusTotalBytes) {
             auto& prefix = next->local_prefix_sha;
             prefix.reserve(built_pages.size());

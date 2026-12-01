@@ -1716,6 +1716,20 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
             check(std::ranges::equal(restored_local.local_fspk_page_gzip(i), fresh.local_fspk_page_gzip(i)),
                   "Restored local gzip pages match a fresh build");
         }
+
+        contracts::PublicSearchEngine local_from_ram;
+        local_from_ram.build_incremental(20, corpus, &back_in_ram, true, true, ram_cap, 1);
+        expect_wide_equal(local_from_ram, fresh);
+        check(local_from_ram.build_stats().reused_fspk_pages == fresh.local_fspk_page_count() &&
+              local_from_ram.local_fspk_etag() == fresh.local_fspk_etag(),
+              "Restoring local after wide-only in RAM reuses raw pages and their digests");
+        bool found_gzip = false;
+        for (std::size_t i = 0; i < fresh.local_fspk_page_count(); ++i) {
+            found_gzip |= !fresh.local_fspk_page_gzip(i).empty();
+            check(std::ranges::equal(local_from_ram.local_fspk_page_gzip(i), fresh.local_fspk_page_gzip(i)),
+                  "Restoring local after wide-only in RAM produces the canonical gzip");
+        }
+        check(found_gzip, "Wide-only RAM transition exercises a compressible page");
     }
 
     // Opt-in: exercise the real 64 MiB local and 32 MiB wide budgets.
