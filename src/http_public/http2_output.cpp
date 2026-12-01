@@ -1,7 +1,7 @@
 module fsus.http2.output;
 
 import std;
-import fsus.http;
+import fsus.http.types;
 import fsus.http2.connection;
 import fsus.http2.frames;
 import fsus.sys;
@@ -13,10 +13,16 @@ bool OutputQueue::can_accept() const noexcept {
     return FrameCap - frames_.size() >= 8 && WireCap - wire_ >= 64 * 1024;
 }
 
+std::size_t OutputQueue::pump_frame_budget() const noexcept {
+    constexpr std::size_t max_data_wire = DefaultMaxFramePayload + FrameHeaderSize;
+    if (owned_ >= OwnerCap && owners_.size() > 1) return 0;
+    const std::size_t frame_room = FrameCap - frames_.size();
+    const std::size_t wire_room = (WireCap - wire_) / max_data_wire;
+    return std::min<std::size_t>({frame_room, wire_room, 16});
+}
+
 bool OutputQueue::can_pump() const noexcept {
-    return FrameCap - frames_.size() >= Connection::StreamCap &&
-           WireCap - wire_ >= Connection::StreamCap * (DefaultMaxFramePayload + FrameHeaderSize) &&
-           OwnerCap - owned_ >= Connection::BufferedBodyCap;
+    return pump_frame_budget() > 0;
 }
 
 bool OutputQueue::push(std::span<const std::uint8_t> header,
@@ -34,8 +40,10 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
         } else if (auto it = owners_.find(id); it != owners_.end()) {
             frame.charge = &it->second;
         } else {
-            const auto charge = std::max(owner->shared_body.size(), owner->owned_body.capacity());
-            if (charge > OwnerCap - owned_) return false;
+            // Shared immutable snapshot buffers do not add per-connection heap cost.
+            const auto charge = owner->shared_body.empty() ? owner->owned_body.capacity() : 0;
+            // Allow one oversize owned response (e.g. bulk export ZIP) when alone in the queue.
+            if (charge > 0 && owned_ != 0 && (owned_ >= OwnerCap || charge > OwnerCap - owned_)) return false;
             added = owners_.try_emplace(id, Charge{owner, 0, charge}).first;
             frame.charge = &added->second;
         }

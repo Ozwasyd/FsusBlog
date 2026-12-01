@@ -12,7 +12,18 @@ admin.blog.example.com {
         -Server
     }
 
+    @ws_inbox path /api/v2/inbox/stream
+    reverse_proxy @ws_inbox 127.0.0.1:5080 {
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+        header_up X-Real-IP {remote_host}
+        flush_interval -1
+    }
+
     reverse_proxy 127.0.0.1:5080 {
+        transport http {
+            versions h2c 2
+        }
         header_up X-Forwarded-Proto {scheme}
         header_up X-Forwarded-Host {host}
         header_up X-Real-IP {remote_host}

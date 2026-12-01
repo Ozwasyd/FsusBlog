@@ -1,7 +1,7 @@
 export module fsus.http2.output;
 
 import std;
-import fsus.http;
+import fsus.http.types;
 import fsus.http2.connection;
 import fsus.http2.frames;
 import fsus.sys;
@@ -22,9 +22,10 @@ public:
     OutputQueue& operator=(const OutputQueue&) = delete;
 
     // A reactor checks these before accepting a complete input frame or
-    // running a full Connection::pump sweep. Pressure pauses production.
+    // running a Connection::pump sweep. Pressure pauses production.
     [[nodiscard]] bool can_accept() const noexcept;
     [[nodiscard]] bool can_pump() const noexcept;
+    [[nodiscard]] std::size_t pump_frame_budget() const noexcept;
 
     [[nodiscard]] bool push(std::span<const std::uint8_t> header,
                             std::span<const std::uint8_t> payload, const Connection::Owner& owner);

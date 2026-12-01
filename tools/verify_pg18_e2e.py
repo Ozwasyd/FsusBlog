@@ -1021,17 +1021,10 @@ def main() -> int:
         checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
         http_port = free_tcp_port()
-        h2_port = None
-        h2_shared = os.environ.get("FSUSBLOG_E2E_H2_SHARED") == "1"
-        if h2_shared:
-            h2_port = http_port
-            env["FSUSBLOG_H2_SHARED_LOOPBACK"] = "1"
-            env.pop("FSUSBLOG_H2_LOOPBACK_PORT", None)
-        elif os.environ.get("FSUSBLOG_E2E_H2") == "1":
-            h2_port = free_tcp_port()
-            while h2_port == http_port:
-                h2_port = free_tcp_port()
-            env["FSUSBLOG_H2_LOOPBACK_PORT"] = str(h2_port)
+        # HTTP/2 (h2c prior knowledge) is natively integrated on the main server port.
+        h2_port = http_port
+        env.pop("FSUSBLOG_H2_LOOPBACK_PORT", None)
+        env.pop("FSUSBLOG_H2_SHARED_LOOPBACK", None)
         origin = f"http://127.0.0.1:{http_port}"
         env["FSUSBLOG_PUBLIC_ORIGIN"] = origin
         env["FSUSBLOG_ADMIN_ORIGIN"] = origin
@@ -1375,45 +1368,69 @@ int main(void) {
         assert st == 200 and gz_hdrs.get("content-encoding") == "gzip" and "accept-encoding" in gz_hdrs.get("vary", "").lower()
         assert gzip.decompress(gz_det) == raw_det
 
-        if h2_port is not None:
-            if h2_shared:
-                before = b"PRI * HTTP/"
-                with socket.create_connection(("127.0.0.1", h2_port), timeout=2) as peer:
-                    peer.sendall(before)
-                    peer.settimeout(.1)
-                    try:
-                        early = peer.recv(1)
-                    except socket.timeout:
-                        pass
-                    else:
-                        raise AssertionError(f"partial HTTP/2 preface produced output: {early!r}")
-                    peer.settimeout(2)
-                    peer.sendall(b"2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
-                    frame = b""
-                    while len(frame) < 9:
-                        part = peer.recv(9 - len(frame))
-                        assert part, "shared listener closed before server SETTINGS"
-                        frame += part
-                    assert frame[3:] == b"\x04\x00\x00\x00\x00\x00", frame
-                print("Shared loopback port recognized a fragmented HTTP/2 preface.")
-            output = tmpdir / "h2-body.bin"
-            for path in ("/feed/rss.xml", f"/api/binary/article/{art_id}.aeds"):
-                st, _, _, expected = http_req(http_port, "GET", path)
-                result = subprocess.run(
-                    ["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error",
-                     "--noproxy", "*", "--max-time", "5", "--output", str(output),
-                     "--write-out", "%{http_version}", f"http://127.0.0.1:{h2_port}{path}"],
-                    capture_output=True, text=True, check=True, timeout=7,
-                )
-                assert st == 200 and result.stdout == "2" and output.read_bytes() == expected, path
-            print("HTTP/2 V3 RSS and AEDS routes matched HTTP/1.1 bytes.")
-            if not h2_shared and os.environ.get("FSUSBLOG_E2E_H2_BENCH") == "1":
-                subprocess.run(
-                    [sys.executable, str(REPO / "tools" / "bench_http_protocols.py"),
-                     f"http://127.0.0.1:{http_port}", f"http://127.0.0.1:{h2_port}",
-                     f"/api/binary/article/{art_id}.aeds"],
-                    check=True,
-                )
+        # 9b. Integrated HTTP/2 (h2c) verification on the shared production port
+        before = b"PRI * HTTP/"
+        with socket.create_connection(("127.0.0.1", h2_port), timeout=2) as peer:
+            peer.sendall(before)
+            peer.settimeout(.1)
+            try:
+                early = peer.recv(1)
+            except socket.timeout:
+                pass
+            else:
+                raise AssertionError(f"partial HTTP/2 preface produced output: {early!r}")
+            peer.settimeout(2)
+            peer.sendall(b"2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            frame = b""
+            while len(frame) < 9:
+                part = peer.recv(9 - len(frame))
+                assert part, "shared listener closed before server SETTINGS"
+                frame += part
+            assert frame[3:] == b"\x04\x00\x00\x00\x00\x00", frame
+        print("Integrated HTTP/2 port recognized a fragmented HTTP/2 preface.")
+
+        output = tmpdir / "h2-body.bin"
+        for path in ("/feed/rss.xml", f"/api/binary/article/{art_id}.aeds"):
+            st, _, _, expected = http_req(http_port, "GET", path)
+            result = subprocess.run(
+                ["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error",
+                 "--noproxy", "*", "--max-time", "5", "--output", str(output),
+                 "--write-out", "%{http_version}", f"http://127.0.0.1:{h2_port}{path}"],
+                capture_output=True, text=True, check=True, timeout=7,
+            )
+            assert st == 200 and result.stdout == "2" and output.read_bytes() == expected, path
+
+        # Verify gzip negotiation & multiplexed parallel streams on 1 HTTP/2 TCP connection
+        gz_out = tmpdir / "h2-gz.bin"
+        result = subprocess.run(
+            ["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error",
+             "--noproxy", "*", "--max-time", "5", "-H", "Accept-Encoding: gzip",
+             "--output", str(gz_out), "--write-out", "%{http_version}",
+             f"http://127.0.0.1:{h2_port}/api/binary/article/{art_id}.aeds"],
+            capture_output=True, text=True, check=True, timeout=7,
+        )
+        assert result.stdout == "2" and gzip.decompress(gz_out.read_bytes()) == raw_det, "HTTP/2 gzip mismatch"
+
+        par_cmd = [
+            "curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error",
+            "--noproxy", "*", "--max-time", "5", "--parallel", "--parallel-max", "8",
+            "--write-out", "%{http_version} %{http_code} %{num_connects}\n",
+        ]
+        for path in ("/feed/rss.xml", "/feed/atom.xml", "/sitemap.xml", f"/api/binary/article/{art_id}.aeds") * 2:
+            par_cmd += ["--url", f"http://127.0.0.1:{h2_port}{path}", "--output", "/dev/null"]
+        par_res = subprocess.run(par_cmd, capture_output=True, text=True, check=True, timeout=10)
+        par_rows = [line.split() for line in par_res.stdout.splitlines()]
+        assert len(par_rows) == 8 and all(r[0] == "2" and r[1] == "200" for r in par_rows), par_rows
+        assert sum(int(r[2]) for r in par_rows) == 1, f"Expected 1 multiplexed HTTP/2 connection, got {par_rows}"
+        print("Integrated HTTP/2 RSS, AEDS, gzip, and 8-stream multiplexed requests verified.")
+
+        if os.environ.get("FSUSBLOG_E2E_H2_BENCH") == "1":
+            subprocess.run(
+                [sys.executable, str(REPO / "tools" / "bench_http_protocols.py"),
+                 f"http://127.0.0.1:{http_port}", f"http://127.0.0.1:{h2_port}",
+                 f"/api/binary/article/{art_id}.aeds"],
+                check=True,
+            )
 
 
         # 10. Search Corpus LSM Incremental Rebuild + Pre-encoded Projections
@@ -1583,6 +1600,31 @@ int main(void) {
         st, hdr, _, listed = http_req(http_port, "GET", "/api/v2/media/list.aeds", headers=auth_hdrs)
         assert st == 200 and "no-store" in hdr.get("cache-control", "") and listed == raw, (
             "Scheduled media list must match the synchronous single-item response byte-for-byte")
+
+        # Verify deferred_work scheduled SQL media list + sendfile_fd private media read over HTTP/2!
+        h2_auth_args = [arg for item in auth_hdrs.items() for arg in ("-H", f"{item[0]}: {item[1]}")]
+        h2_media_out = tmpdir / "h2-media-list.bin"
+        res = subprocess.run(
+            ["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error", "--noproxy", "*",
+             "--max-time", "5", "--output", str(h2_media_out), "--write-out", "%{http_version}",
+             *h2_auth_args, f"http://127.0.0.1:{h2_port}/api/v2/media/list.aeds"],
+            capture_output=True, text=True, check=True, timeout=7,
+        )
+        assert res.stdout == "2" and h2_media_out.read_bytes() == listed, (
+            "HTTP/2 scheduled media list must match HTTP/1.1 byte-for-byte")
+
+        st_raw, _, _, h1_media_raw = http_req(http_port, "GET", f"/api/v2/media/raw/{media_uuid}", headers=auth_hdrs)
+        assert st_raw == 200 and len(h1_media_raw) > 0, f"HTTP/1.1 private media raw failed: {st_raw}"
+        h2_raw_out = tmpdir / "h2-media-raw.bin"
+        res = subprocess.run(
+            ["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error", "--noproxy", "*",
+             "--max-time", "5", "--output", str(h2_raw_out), "--write-out", "%{http_version}",
+             *h2_auth_args, f"http://127.0.0.1:{h2_port}/api/v2/media/raw/{media_uuid}"],
+            capture_output=True, text=True, check=True, timeout=7,
+        )
+        assert res.stdout == "2" and h2_raw_out.read_bytes() == h1_media_raw, (
+            "HTTP/2 sendfile_fd private media raw must match HTTP/1.1 byte-for-byte")
+
         before = struct.unpack_from("<q", m_pay, 41)[0]
         st, _, _, older = http_req(
             http_port, "GET", f"/api/v2/media/list.aeds?before={before}&beforeId={media_uuid}", headers=auth_hdrs)

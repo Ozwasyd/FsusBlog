@@ -2,7 +2,7 @@
 
 FsusBlogV3 ships as three zero-dependency native C++23 binaries:
 
-- `fsusblog-server`: Online HTTP/1.1 + WebSocket + AEDS v2 + V1/V2 fused server (DML-only PostgreSQL 18 role).
+- `fsusblog-server`: Online HTTP/1.1 + HTTP/2 (h2c prior knowledge) + WebSocket + AEDS v2 + V1/V2 fused server (DML-only PostgreSQL 18 role).
 - `fsusblog-cli`: Offline DDL schema bootstrap (`plan`/`apply`/`verify`), secret generation, break-glass `admin-identity`, publication transparency checkpoints, deterministic backup measurement, and legacy SQLite3/MySQL/PG migration (`migrate-legacy`).
 - `fsusblog-plugin-worker`: Sandboxed pure-JS deterministic plugin runner invoked inside OS-level isolation (`sandbox-exec` on macOS, `rlimit` + `PR_SET_NO_NEW_PRIVS` on Linux).
 
@@ -46,6 +46,13 @@ export FSUSBLOG_PUBLIC_ORIGIN="https://blog.example.com"
 `FSUSBLOG_SNAPSHOT_PREWARM_WORKERS` controls CPU-only article prewarming after the snapshot database read. The default (`0`) uses up to half the reported hardware threads, capped at four total participants including the rebuild thread. Small batches remain serial. Set `1` for a single-vCPU deployment or for a serial performance baseline; set `2`–`4` to bound the work for the allotted CPU. Readers keep using the previous snapshot while a refresh runs; the candidate is published only once complete.
 
 `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` uses the same range for analysis of changed search documents. Fingerprinting, reuse decisions, and final assembly remain ordered. Search and article prewarming use the CPU budget in separate phases rather than stacking worker pools.
+
+## Native HTTP/2 (`h2c`) transport
+
+`fsusblog-server` natively speaks both HTTP/1.1 (including RFC 6455 WebSocket upgrade on `/api/v2/inbox/stream`) and cleartext HTTP/2 prior knowledge (`h2c`) on its main listener port, sharing the same multi-reactor `kqueue`/`epoll` loops, worker lanes, deferred SQL scheduler, file streaming, rate limits, and origin gates.
+
+- Enabled by default (`FSUSBLOG_HTTP2=1`). Set `FSUSBLOG_HTTP2=0` to disable HTTP/2 prior-knowledge detection and accept HTTP/1.1 only.
+- TLS termination remains at the edge reverse proxy (`Caddyfile`, `nginx.conf.example`); see `deploy/native-http2.md` for protocol boundaries, limits, and proxy notes.
 
 ## PostgreSQL connection budget
 

@@ -565,4 +565,38 @@ bool ResponseEncoder::append(std::string_view name, std::string_view value, bool
     return true;
 }
 
+bool ResponseEncoder::append_static_security_headers() {
+    struct StaticSecBlock {
+        std::vector<std::uint8_t> bytes;
+        std::size_t list_bytes = 0;
+        std::size_t field_count = 5;
+        StaticSecBlock() {
+            std::vector<std::uint8_t> tmp;
+            ResponseEncoder enc(tmp);
+            (void)enc.begin(200);
+            const std::size_t wire_start = tmp.size();
+            const std::size_t list_start = enc.header_list_bytes();
+            (void)enc.append("x-content-type-options", "nosniff");
+            (void)enc.append("x-frame-options", "DENY");
+            (void)enc.append("referrer-policy", "same-origin");
+            (void)enc.append("permissions-policy", "camera=(), microphone=(), geolocation=()");
+            (void)enc.append(
+                "content-security-policy",
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob: https:; worker-src 'self' blob:; connect-src 'self' ws: wss:; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+            bytes.assign(tmp.begin() + static_cast<std::ptrdiff_t>(wire_start), tmp.end());
+            list_bytes = enc.header_list_bytes() - list_start;
+        }
+    };
+    static const StaticSecBlock block;
+    if (!started_ || fields_ + block.field_count > MaxFields || remaining_ < block.list_bytes) {
+        return false;
+    }
+    out_.insert(out_.end(), block.bytes.begin(), block.bytes.end());
+    remaining_ -= block.list_bytes;
+    fields_ += block.field_count;
+    return true;
+}
+
 } // namespace fsus::http2::hpack

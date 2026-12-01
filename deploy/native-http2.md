@@ -295,3 +295,66 @@ two-byte Huffman inputs, every decoded byte value, and the header budget.
 A 128-byte browser-style header value decoded in 450→370 ns on arm64 and
 871→573 ns on x64. On arm64, a 1 KiB full-byte-range fixture was about
 4% slower. These are decoder-only measurements.
+
+## Production pipeline integration
+
+Cleartext HTTP/2 prior knowledge (`h2c`) is now integrated directly into
+`HttpServer`'s main multi-reactor event loops and shared worker lanes on the
+primary listener port, replacing the experimental `LoopbackListener` sidecar
+and `FSUSBLOG_H2_LOOPBACK_PORT`.
+
+- **Shared-port protocol selection**: Every accepted socket probes the initial
+  bytes in place on its owning `kqueue`/`epoll` reactor with no cross-thread
+  handoff. An exact HTTP/2 prior-knowledge preface upgrades the connection in
+  place; all other prefixes proceed on the HTTP/1.1 + WebSocket parser.
+  Enabled by default (`FSUSBLOG_HTTP2=1`); set `FSUSBLOG_HTTP2=0` to disable
+  HTTP/2 detection and serve HTTP/1.1 only.
+- **Full execution-lane parity**: HTTP/2 shares the exact inline fast-path
+  reactor execution, `general_work`, `cold_work` (including SingleFlight
+  `deferred_registration` followers), `bulk_export_work` (including the shared
+  `BulkSendBudget` and per-stream `RST_STREAM` cancellation), and `deferred_work`
+  (`PgPool::acquire_idle_async` + `PgQueryScheduler` for private media lists).
+  Responses flush immediately via nonblocking gather writes (`writev`) in the
+  same reactor turn rather than waiting for an extra writable event round-trip.
+- **File streaming (`sendfile_fd`), pacing, and revocation**: Public media,
+  private media (`/api/v2/media/raw/{id}`), and `web_dist_dir` static assets
+  stream directly from `FileFd` via `pread` in bounded DATA frames without
+  buffering the file in RAM, honoring `sendfile_burst_bytes`,
+  `sendfile_pace_bytes_per_sec` on the reactor's shared `paced_heap`, and
+  mid-stream `sendfile_still_valid` revocation (`RST_STREAM(CANCEL)`).
+- **Budgets, flow control, and DoS hardening**:
+  - Up to 64 concurrent streams per connection (`SETTINGS_MAX_CONCURRENT_STREAMS`),
+    `256 KiB` stream / `1 MiB` connection receive windows with half-window
+    batched `WINDOW_UPDATE`s and strict `FLOW_CONTROL_ERROR` enforcement.
+  - Request bodies share HTTP/1.1's `24 MiB` cap (`kMaxHttpBodyBytes`);
+    oversized `Content-Length` responds with HTTP `413` + `RST_STREAM(NO_ERROR)`.
+  - Concurrent owned response buffering is capped at `8 MiB` per connection
+    (`16 MiB` in `OutputQueue`), while immutable `PublicSnapshot` `shared_body`
+    responses incur zero per-connection heap charge and a single large owned
+    response (such as a bulk ZIP export) may drain alone up to
+    `BulkExportSendBudgetBytes`.
+  - Pre-encoded stateless HPACK static security headers match HTTP/1.1 byte-for-byte
+    with override, `X-Fsus-Trace-Id`, and HSTS parity; hop-by-hop headers are stripped.
+  - Supports RFC 9113 request trailers, `PRIORITY` frame validation, rapid-reset
+    (CVE-2023-44487) and control-frame flood cutoffs (`GOAWAY(ENHANCE_YOUR_CALM)`),
+    Slowloris/stalled-window eviction, and graceful `GOAWAY(NO_ERROR)` on idle
+    close and `HttpServer::stop()`.
+- **Explicit boundaries**: Public TLS termination remains at the reverse proxy
+  (`deploy/Caddyfile`, `deploy/nginx.conf.example`). QUIC/HTTP/3 and RFC 8441
+  HTTP/2 WebSockets are not implemented; `/api/v2/inbox/stream` remains HTTP/1.1
+  WebSocket Upgrade on the same backend port.
+
+### Same-port paired comparison (integrated pipeline)
+
+On the MacBook ARM64 against the warm PostgreSQL 18 E2E fixture (`1,676`-byte
+article AEDS, `FSUSBLOG_E2E_H2_BENCH=1 python3 tools/verify_pg18_e2e.py`, five
+alternating pairs of 96 requests on the same server port):
+
+| Client workload | HTTP/1.1 | Integrated HTTP/2 (`h2c`) |
+| --- | --- | --- |
+| Sequential (`q=1`, 1 TCP connection) | 2,898 req/s; p50/p95 0.117/0.179 ms | 2,866 req/s; p50/p95 0.117/0.207 ms |
+| Eight concurrent (`q=8`) | 3,028 req/s; p50/p95 0.246/1.612 ms; 8 TCP connections | 3,483 req/s; p50/p95 0.228/1.065 ms; 1 TCP connection |
+
+Batch timings include curl process overhead and reflect local loopback only,
+not WAN or TLS edge latency. Default `fsusblog-selftest` and `verify_pg18_e2e.py`
+now exercise the integrated HTTP/2 transport unconditionally.

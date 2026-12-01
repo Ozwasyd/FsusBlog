@@ -70,8 +70,6 @@ def main() -> None:
         parser.error("count must be 1–256, pairs 1–9, parallel 2–16")
     if not args.route.startswith("/") or args.route.startswith("//") or any(c.isspace() for c in args.route):
         parser.error("route must start with one slash and contain no whitespace")
-    if args.h1 == args.h2:
-        parser.error("use the distinct HTTP/1.1 and HTTP/2 listener origins")
 
     origins = {"1.1": args.h1, "2": args.h2}
     urls = {v: origin + args.route for v, origin in origins.items()}

@@ -1,0 +1,326 @@
+export module fsus.http.types;
+
+import std;
+import fsus.types;
+import fsus.aeds;
+import fsus.http2.hpack;
+
+export namespace fsus::http {
+
+inline constexpr std::size_t kMaxHttpHeaderBytes = 32 * 1024;
+inline constexpr std::size_t kMaxHttpBodyBytes = 24 * 1024 * 1024;
+inline constexpr std::size_t BulkExportSendBudgetBytes = 256 * 1024 * 1024;
+
+inline constexpr std::string_view kStaticCspHeader =
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https:; worker-src 'self' blob:; connect-src 'self' ws: wss:; "
+    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+inline constexpr std::string_view kStaticHstsHeader = "max-age=31536000; includeSubDomains";
+
+enum class Method : std::uint8_t {
+    Get = 0,
+    Head = 1,
+    Post = 2,
+    Put = 3,
+    Delete = 4,
+    Options = 5,
+    Other = 6,
+};
+
+struct HeaderPair {
+    std::string name;
+    std::string value;
+};
+
+struct CookieOptions {
+    bool http_only = true;
+    bool secure = false;
+    std::string_view same_site = "Strict";
+    std::string_view path = "/";
+    std::optional<std::int64_t> expires_unix_ms;
+    std::optional<int> max_age_seconds;
+};
+
+[[nodiscard]] inline bool bulk_export_send_fits(std::size_t used, std::size_t bytes) noexcept {
+    return used == 0 || (used < BulkExportSendBudgetBytes && bytes <= BulkExportSendBudgetBytes - used);
+}
+
+class Request {
+public:
+    Method method = Method::Get;
+    std::string raw_method;
+    std::string scheme = "http";
+    std::string host;
+    std::string path;
+    std::string raw_query;
+    std::string remote_ip;
+    bool peer_is_loopback = false;
+    bool is_https = false;
+    bool on_reactor_thread = false;
+    std::stop_token bulk_export_stop;
+    // Borrowed from the server only for the synchronous export handler.
+    const std::atomic<std::size_t>* bulk_export_send_used = nullptr;
+    bool allow_deferred_response = false; // Set only for a live worker dispatch.
+    std::string trace_id;
+
+    std::vector<HeaderPair> headers;
+    std::vector<std::pair<std::string, std::string>> query_params;
+    std::vector<std::pair<std::string, std::string>> cookies;
+    std::vector<std::pair<std::string, std::string>> route_params;
+    std::vector<std::uint8_t> body;
+
+    [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept;
+    [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::string_view> route_param(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::int32_t> route_i32(std::string_view name) const;
+
+    [[nodiscard]] std::optional<std::string_view> query_bounded(std::string_view name, std::size_t max_chars) const;
+    [[nodiscard]] std::optional<std::string_view> read_list_cursor() const;
+    [[nodiscard]] std::optional<std::string_view> read_search_cursor() const;
+    [[nodiscard]] std::span<const std::uint8_t> require_aeds_body(std::size_t max_bytes) const;
+
+    void reset_for_reuse() noexcept {
+        method = Method::Get;
+        raw_method.clear();
+        scheme.assign("http");
+        host.clear();
+        path.clear();
+        raw_query.clear();
+        remote_ip.clear();
+        peer_is_loopback = false;
+        is_https = false;
+        on_reactor_thread = false;
+        bulk_export_stop = {};
+        bulk_export_send_used = nullptr;
+        allow_deferred_response = false;
+        trace_id.clear();
+        headers.clear();
+        query_params.clear();
+        cookies.clear();
+        route_params.clear();
+        body.clear();
+    }
+};
+
+enum class H2RequestStatus : std::uint8_t { Ok, Malformed, Unsupported, BodyTooLarge };
+
+// Converts decoded HTTP/2 fields for a cleartext origin. Moves regular fields
+// on success. The caller sets peer metadata and verifies the body length before
+// dispatching an open stream; this function does not dispatch or trust a scheme.
+[[nodiscard]] H2RequestStatus prepare_h2c_request(
+    std::span<http2::hpack::Header> fields, bool end_stream, Request& request,
+    std::optional<std::size_t>& content_length);
+
+enum class WorkerLane : std::uint8_t { None, General, ColdArticle, BulkExport };
+
+class Response {
+public:
+    int status = 200;
+    std::string content_type = "application/octet-stream";
+    std::vector<HeaderPair> headers;
+
+    std::shared_ptr<const void> lifetime_guard;
+    std::span<const std::uint8_t> shared_body{};
+    std::span<const std::uint8_t> precompressed_gzip_body{};
+    std::vector<std::uint8_t> owned_body;
+    bool allow_dynamic_gzip = false;
+    WorkerLane worker_lane = WorkerLane::None;
+    bool use_static_security_headers = false;
+
+    using DeferredReply = std::function<void(Response, std::exception_ptr)>;
+    using DeferredRegistration = std::function<void(DeferredReply)>;
+    std::shared_ptr<const DeferredRegistration> deferred_registration;
+
+    // The registration parks without a worker; resume posts the ready
+    // continuation to the original server's general executor.
+    using DeferredWork = std::function<Response()>;
+    using DeferredResume = std::function<void(DeferredWork)>;
+    using DeferredPost = std::function<bool(std::function<void()>)>;
+    using DeferredWorkRegistration = std::function<void(const Request&, std::stop_token, DeferredResume, DeferredPost)>;
+    std::shared_ptr<const DeferredWorkRegistration> deferred_work;
+    [[nodiscard]] bool is_deferred() const noexcept { return deferred_registration || deferred_work; }
+
+    int sendfile_fd = -1;
+    std::uint64_t sendfile_offset = 0;
+    std::size_t sendfile_length = 0;
+    std::size_t sendfile_burst_bytes = 0;
+    std::size_t sendfile_pace_bytes_per_sec = 0;
+    std::function<bool()> sendfile_still_valid;
+
+    void set_header(std::string_view name, std::string_view value);
+    void remove_header(std::string_view name);
+    void add_set_cookie(std::string_view name, std::string_view value, const CookieOptions& opts);
+    void clear_cookie(std::string_view name, bool secure);
+    void set_no_store();
+
+    static Response defer_to_work_pool(WorkerLane lane = WorkerLane::General) noexcept {
+        Response r;
+        r.worker_lane = lane;
+        return r;
+    }
+
+    static Response aeds_owned(std::vector<std::uint8_t> frame, int status_code = 200);
+    static Response aeds_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> frame, int status_code = 200);
+    static Response aeds_shared_gz(std::shared_ptr<const void> guard, std::span<const std::uint8_t> frame, std::span<const std::uint8_t> gzip_frame, int status_code = 200);
+    static Response aeds_empty_success();
+    static Response aeds_error(int status_code, std::string_view message, std::string_view details, std::string_view trace_id);
+    static Response text(std::string body_text, int status_code = 200, std::string_view media_type = "text/plain; charset=utf-8");
+    static Response html_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, int status_code = 200);
+    static Response html_shared_gz(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, std::span<const std::uint8_t> gzip_html, int status_code = 200);
+    static Response bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code = 200);
+};
+
+class WebSocketConnection {
+public:
+    virtual ~WebSocketConnection() = default;
+    virtual bool send_binary(std::span<const std::uint8_t> payload) = 0;
+    virtual bool send_text(std::string_view payload) = 0;
+    // Zero-copy shared pre-framed RFC 6455 fanout (fuses V1 SharedNotificationStreamFrame)
+    virtual bool send_preframed(std::shared_ptr<const std::vector<std::uint8_t>> shared_frame) = 0;
+    virtual void close(std::uint16_t code = 1000, std::string_view reason = {}) = 0;
+    [[nodiscard]] virtual bool is_open() const noexcept = 0;
+
+    [[nodiscard]] static std::shared_ptr<const std::vector<std::uint8_t>> encode_binary_frame(std::span<const std::uint8_t> payload);
+};
+
+struct WebSocketHandler {
+    std::function<bool(const Request&, Response& reject_resp)> authorize;
+    std::function<void(std::shared_ptr<WebSocketConnection>, const Request&)> on_open;
+    std::function<void(std::shared_ptr<WebSocketConnection>, std::span<const std::uint8_t>, bool is_binary)> on_message;
+    std::function<void(std::shared_ptr<WebSocketConnection>)> on_close;
+};
+
+class ImmediateConcurrencyLimiter {
+public:
+    explicit ImmediateConcurrencyLimiter(int permits) noexcept : limit_(permits) {}
+
+    class Permit {
+    public:
+        Permit() noexcept = default;
+        explicit Permit(ImmediateConcurrencyLimiter* owner) noexcept : owner_(owner) {}
+        ~Permit() {
+            if (owner_) owner_->active_.fetch_sub(1, std::memory_order_release);
+        }
+        Permit(const Permit&) = delete;
+        Permit& operator=(const Permit&) = delete;
+        Permit(Permit&& other) noexcept : owner_(std::exchange(other.owner_, nullptr)) {}
+        [[nodiscard]] explicit operator bool() const noexcept { return owner_ != nullptr; }
+    private:
+        ImmediateConcurrencyLimiter* owner_ = nullptr;
+    };
+
+    [[nodiscard]] Permit try_acquire() noexcept {
+        int cur = active_.load(std::memory_order_relaxed);
+        while (cur < limit_) {
+            if (active_.compare_exchange_weak(cur, cur + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+                return Permit(this);
+            }
+        }
+        return Permit{};
+    }
+
+    [[nodiscard]] int limit() const noexcept { return limit_; }
+    [[nodiscard]] int active_approx() const noexcept { return active_.load(std::memory_order_relaxed); }
+
+private:
+    int limit_;
+    alignas(64) std::atomic<int> active_{0};
+};
+
+enum class RatePolicy : std::uint8_t {
+    None = 0,
+    Query = 1,
+    Command = 2,
+    PdfExport = 3,
+    PublicMedia = 4,
+};
+
+struct RouteMetadata {
+    RatePolicy rate_policy = RatePolicy::None;
+    bool admin_only_origin = false;
+    bool private_media_hide_errors = false;
+    // Pure in-memory zero-DB snapshot routes execute inline on the kqueue/epoll reactor (zero thread-hop);
+    // all DB/disk/mutation/export routes execute on the dedicated bounded Work Thread Pool.
+    bool nonblocking_fast_path = false;
+    bool cancellable_deferred = false;
+};
+
+using RouteHandler = std::function<Response(const Request&)>;
+
+class Router {
+public:
+    Router();
+    ~Router();
+
+    void add(Method method, std::string_view pattern, RouteHandler handler, RouteMetadata meta = {});
+    void add_methods(std::span<const Method> methods, std::string_view pattern, RouteHandler handler, RouteMetadata meta = {});
+    void add_websocket(std::string_view exact_path, WebSocketHandler ws_handler, bool admin_only_origin = false);
+    void set_fallback(RouteHandler fallback_handler);
+
+    struct MatchResult {
+        const RouteHandler* handler = nullptr;
+        RouteMetadata meta{};
+        bool path_matched_other_method = false;
+        std::vector<Method> allowed_methods;
+    };
+
+    [[nodiscard]] MatchResult match(Method method, std::string_view path, std::vector<std::pair<std::string, std::string>>& out_params) const;
+    [[nodiscard]] bool is_nonblocking_fast_path(Method method, std::string_view path) const noexcept;
+    [[nodiscard]] const WebSocketHandler* match_websocket(std::string_view path, bool& out_admin_only) const noexcept;
+
+private:
+    struct Node;
+    struct CompiledWsRoute;
+    std::unique_ptr<Node> root_;
+    std::vector<CompiledWsRoute> ws_routes_;
+    RouteHandler fallback_;
+};
+
+struct HttpServerStats {
+    std::uint64_t requests_total = 0;
+    std::uint64_t fast_path_inline_total = 0;
+    std::uint64_t fast_path_deferred_total = 0;
+    std::uint64_t worker_pool_total = 0;
+    std::uint64_t gzip_responses_total = 0;
+    std::uint64_t rate_limited_total = 0;
+    std::uint64_t slow_clients_evicted_total = 0;
+    std::uint64_t h2_connections_total = 0;
+    std::uint64_t h2_streams_total = 0;
+};
+
+struct RequestPipelineConfig {
+    std::function<bool()> lease_is_current;
+    bool trust_loopback_proxy = false;
+    bool public_media_enabled = false;
+    bool has_publication_proofs = false;
+    std::optional<std::string> public_origin_scheme;
+    std::optional<std::string> public_origin_authority;
+    std::optional<std::string> admin_origin_scheme;
+    std::optional<std::string> admin_origin_authority;
+    bool admin_enabled = true;
+    bool enable_http2 = true;
+    std::string web_dist_dir;
+    int query_permits = 256;
+    int command_permits = 64;
+    int pdf_permits = 2;
+    int query_rate_per_sec = 400;
+    std::size_t work_threads = 0;
+    int header_read_timeout_ms = 10'000;
+    int idle_keepalive_timeout_ms = 30'000;
+    int write_stall_timeout_ms = 30'000;
+    std::function<void(const Request&, int status)> observe_traffic;
+    std::function<std::optional<Response>(const Request&)> pre_route_shield;
+};
+
+[[nodiscard]] std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_space = false);
+[[nodiscard]] std::string html_escape(std::string_view raw);
+
+// Shared HTTP parsing helpers used by both HTTP/1.1 and HTTP/2 transports.
+[[nodiscard]] bool ascii_iequals(std::string_view a, std::string_view b) noexcept;
+[[nodiscard]] std::string_view trim_ows(std::string_view sv) noexcept;
+void parse_cookies(std::string_view raw, std::vector<std::pair<std::string, std::string>>& out);
+void assign_request_method(std::string_view m_str, Request& out_req);
+[[nodiscard]] bool assign_request_target(std::string_view target, Request& out_req);
+
+} // namespace fsus::http

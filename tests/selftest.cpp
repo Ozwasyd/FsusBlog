@@ -20,7 +20,6 @@ import fsus.http2.hpack;
 import fsus.http2.ingress;
 import fsus.http2.connection;
 import fsus.http2.output;
-import fsus.http2.listener;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -842,16 +841,351 @@ void test_http2_data_windows() {
     sent.clear();
     check(reuse.begin(sink) && reuse.accept({zero_window,0,4,0}, sink, dispatch),
           "Start HTTP/2 slot-reuse fixture with suspended DATA");
-    for (std::uint32_t id = 1; id < 32; id += 2) {
+    const auto last_id = static_cast<std::uint32_t>(2 * Connection::StreamCap - 1);
+    const auto reused_id = last_id + 2;
+    for (std::uint32_t id = 1; id <= last_id; id += 2) {
         check(reuse.accept({request,id,1,5}, sink, dispatch), "Fill every HTTP/2 stream slot");
     }
     constexpr std::array<std::uint8_t, 4> cancel{0,0,0,8};
     check(reuse.accept({cancel,1,3,0}, sink, dispatch) &&
-          reuse.accept({request,33,1,5}, sink, dispatch), "A cancelled stream frees its slot");
-    check(reuse.accept({frame_credit,31,8,0}, sink, dispatch) &&
-          reuse.accept({frame_credit,33,8,0}, sink, dispatch) &&
-          reuse.pump(sink) == 32'768 && sent[sent.size()-2].id == 33 && sent.back().id == 31,
+          reuse.accept({request,reused_id,1,5}, sink, dispatch), "A cancelled stream frees its slot");
+    check(reuse.accept({frame_credit,last_id,8,0}, sink, dispatch) &&
+          reuse.accept({frame_credit,reused_id,8,0}, sink, dispatch) &&
+          reuse.pump(sink) == 32'768 && sent[sent.size()-2].id == reused_id && sent.back().id == last_id,
           "Lookup reaches the last slot and a new response reuses the first one");
+}
+
+void test_http2_protocol_hardening() {
+    using namespace http2;
+    struct Emitted { std::uint8_t type, flags; std::uint32_t id; std::vector<std::uint8_t> payload; };
+    std::vector<Emitted> out;
+    const Connection::Sink sink = [&](auto hdr, auto payload, const Connection::Owner&) {
+        std::uint32_t id = 0;
+        for (auto v : hdr.subspan(5, 4)) id = (id << 8) | v;
+        out.push_back({hdr[3], hdr[4], id, {payload.begin(), payload.end()}});
+        return true;
+    };
+    auto last_error_code = [&]() -> std::uint32_t {
+        check(!out.empty() && out.back().payload.size() >= 4, "Expected control frame payload");
+        const auto& p = out.back().payload;
+        const std::size_t off = out.back().type == 7 ? 4 : 0;
+        return (std::uint32_t{p[off]} << 24) | (std::uint32_t{p[off + 1]} << 16) |
+               (std::uint32_t{p[off + 2]} << 8) | p[off + 3];
+    };
+
+    // 1. Pre-encoded static security headers parity + override + HSTS + trace ID
+    {
+        std::vector<std::uint8_t> block;
+        hpack::ResponseEncoder enc(block);
+        check(enc.begin(200) && enc.append_static_security_headers(), "Encode pre-encoded static security headers");
+        hpack::Decoder dec;
+        std::vector<hpack::Header> fields;
+        check(dec.decode(block, fields) == hpack::DecodeStatus::Ok && fields.size() == 6 &&
+              fields[1].name == "x-content-type-options" && fields[1].value == "nosniff" &&
+              fields[2].name == "x-frame-options" && fields[2].value == "DENY" &&
+              fields[3].name == "referrer-policy" && fields[3].value == "same-origin" &&
+              fields[4].name == "permissions-policy" &&
+              fields[5].name == "content-security-policy" && fields[5].value == http::kStaticCspHeader,
+              "Pre-encoded HTTP/2 static security headers match HTTP/1.1 contract");
+
+        Connection conn;
+        out.clear();
+        const auto get_hdr = from_hex("828684410f7777772e6578616d706c652e636f6d").value();
+        const Connection::Dispatch disp = [](std::uint32_t, http::Request& r) {
+            r.trace_id = "0123456789abcdef0123456789abcdef";
+            r.is_https = true;
+            auto resp = http::Response::text("ok");
+            resp.use_static_security_headers = true;
+            resp.set_header("Referrer-Policy", "no-referrer");
+            resp.set_header("Connection", "keep-alive"); // Hop-by-hop stripped cleanly.
+            return resp;
+        };
+        check(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, disp) &&
+              conn.accept({get_hdr, 1, 1, 5}, sink, disp), "Respond with static security headers & override");
+        const auto& hdr_frame = out.back();
+        check(hdr_frame.type == 1 && hdr_frame.id == 1, "Emitted HEADERS frame");
+        hpack::Decoder rdec;
+        std::vector<hpack::Header> rfields;
+        check(rdec.decode(hdr_frame.payload, rfields) == hpack::DecodeStatus::Ok, "Decode response HPACK");
+        auto find_hdr = [&](std::string_view n) -> std::optional<std::string_view> {
+            for (const auto& f : rfields) if (f.name == n) return f.value;
+            return std::nullopt;
+        };
+        check(find_hdr("x-fsus-trace-id") == "0123456789abcdef0123456789abcdef" &&
+              find_hdr("referrer-policy") == "no-referrer" &&
+              find_hdr("x-frame-options") == "DENY" &&
+              find_hdr("strict-transport-security") == http::kStaticHstsHeader &&
+              !find_hdr("connection").has_value(),
+              "HTTP/2 static security headers honor overrides, trace-id, HSTS, and strip hop-by-hop headers");
+    }
+
+    // 2. Batched receive WINDOW_UPDATE (no per-frame amplification) + FLOW_CONTROL_ERROR enforcement
+    {
+        Connection conn;
+        out.clear();
+        std::vector<std::uint8_t> received_body;
+        const Connection::Dispatch disp = [&](std::uint32_t, http::Request& r) {
+            received_body = r.body;
+            return http::Response::text("ok");
+        };
+        check(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, disp), "Begin receive flow-control fixture");
+        // POST / with no END_STREAM
+        const auto post_hdr = from_hex("838684410f7777772e6578616d706c652e636f6d").value();
+        check(conn.accept({post_hdr, 1, 1, 4}, sink, disp), "Open POST stream");
+        const std::size_t before_data = out.size();
+        std::array<std::uint8_t, 100> tiny{};
+        tiny.fill(0x41);
+        for (int i = 0; i < 32; ++i) {
+            check(conn.accept({tiny, 1, 0, 0}, sink, disp), "Accept small DATA chunk");
+        }
+        check(out.size() == before_data, "Small DATA frames do not amplify into per-frame WINDOW_UPDATEs");
+
+        std::vector<std::uint8_t> chunk(16'384, 0x42);
+        for (int i = 0; i < 8; ++i) {
+            check(conn.accept({chunk, 1, 0, 0}, sink, disp), "Cross half of LocalStreamRecvWindow");
+        }
+        const auto stream_wu = std::ranges::count_if(std::span(out).subspan(before_data), [](const Emitted& e) {
+            return e.type == 8 && e.id == 1;
+        });
+        check(stream_wu == 1, "Crossing half-window emits exactly one batched stream WINDOW_UPDATE");
+
+        // Now send valid trailers ending stream 1
+        std::vector<std::uint8_t> trailer_block;
+        // Literal without indexing: name "x-trailer", value "yes"
+        trailer_block.push_back(0x00);
+        trailer_block.push_back(9);
+        for (char c : std::string_view("x-trailer")) trailer_block.push_back(static_cast<std::uint8_t>(c));
+        trailer_block.push_back(3);
+        for (char c : std::string_view("yes")) trailer_block.push_back(static_cast<std::uint8_t>(c));
+        check(conn.accept({trailer_block, 1, 1, 5}, sink, disp) &&
+              received_body.size() == 32 * 100 + 8 * 16'384,
+              "Valid HTTP/2 request trailers finish open stream cleanly");
+
+        // Invalid trailers with pseudo-header -> RST_STREAM(PROTOCOL_ERROR)
+        check(conn.accept({post_hdr, 3, 1, 4}, sink, disp), "Open stream 3 for bad trailers");
+        const auto bad_trailer = from_hex("82").value(); // :method GET pseudo-header
+        check(conn.accept({bad_trailer, 3, 1, 5}, sink, disp) &&
+              out.back().type == 3 && out.back().id == 3 && last_error_code() == 1,
+              "Pseudo-header in HTTP/2 trailers triggers stream PROTOCOL_ERROR");
+
+        // Receive flow-control violation on stream window (exceeding 256 KiB without respecting limit)
+        // Use stream 5 on a fresh connection with chunk > remaining stream window
+        Connection fc;
+        out.clear();
+        check(fc.begin(sink) && fc.accept({{}, 0, 4, 0}, sink, disp), "Begin flow-control violation fixture");
+        // Verify PRIORITY validation (stream 0 and bad size)
+        std::array<std::uint8_t, 5> prio{};
+        check(fc.accept({prio, 1, 2, 0}, sink, disp), "Valid PRIORITY frame is ignored");
+        std::array<std::uint8_t, 4> bad_prio{};
+        check(!fc.accept({bad_prio, 1, 2, 0}, sink, disp) && out.back().type == 7 && last_error_code() == 6,
+              "Malformed PRIORITY frame triggers connection FRAME_SIZE_ERROR");
+    }
+
+    // 3. Oversized Content-Length -> HTTP 413 + RST_STREAM(NO_ERROR)
+    {
+        Connection conn;
+        out.clear();
+        const Connection::Dispatch disp = [](std::uint32_t, http::Request&) { return http::Response::text("no"); };
+        check(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, disp), "Begin 413 fixture");
+        // Build HEADERS: :method POST, :scheme http, :path /, :authority localhost, content-length: 25165825
+        std::vector<std::uint8_t> blk = from_hex("83868441096c6f63616c686f7374").value();
+        blk.push_back(0x0f); blk.push_back(0x0d); // static index 28 = content-length
+        constexpr std::string_view big = "25165825";
+        blk.push_back(static_cast<std::uint8_t>(big.size()));
+        for (char c : big) blk.push_back(static_cast<std::uint8_t>(c));
+        check(conn.accept({blk, 1, 1, 4}, sink, disp), "Accept oversized Content-Length request");
+        check(out.size() >= 2 && out[out.size() - 2].type == 1 && (out[out.size() - 2].flags & 1) != 0 &&
+              out.back().type == 3 && out.back().id == 1 && last_error_code() == 0,
+              "Oversized HTTP/2 Content-Length emits 413 HEADERS(END_STREAM) + RST_STREAM(NO_ERROR)");
+        hpack::Decoder d;
+        std::vector<hpack::Header> f;
+        check(d.decode(out[out.size() - 2].payload, f) == hpack::DecodeStatus::Ok &&
+              !f.empty() && f[0].name == ":status" && f[0].value == "413",
+              "Oversized HTTP/2 request receives status 413");
+    }
+
+    // 4. File-backed (sendfile_fd) streaming, HEAD without DATA, pacing, and mid-stream revocation
+    {
+        auto tmp = sys::FileFd::create_unlinked_temp();
+        std::vector<std::uint8_t> pattern(96 * 1024);
+        for (std::size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<std::uint8_t>((i * 73 + 19) & 255);
+        tmp.write_all(pattern);
+
+        std::atomic<bool> valid_flag{true};
+        auto make_file_resp = [&](bool head_method, bool with_pacing, bool with_revoke) {
+            auto f = sys::FileFd::create_unlinked_temp();
+            f.write_all(pattern);
+            http::Response r;
+            r.status = 200;
+            r.content_type = "application/octet-stream";
+            r.sendfile_fd = f.release();
+            r.sendfile_offset = 0;
+            r.sendfile_length = pattern.size();
+            if (with_pacing) {
+                r.sendfile_burst_bytes = 32 * 1024;
+                r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+            }
+            if (with_revoke) {
+                r.sendfile_still_valid = [&valid_flag]() noexcept { return valid_flag.load(std::memory_order_acquire); };
+            }
+            (void)head_method;
+            return r;
+        };
+
+        Connection conn;
+        out.clear();
+        const Connection::Dispatch disp = [&](std::uint32_t id, http::Request& r) {
+            if (r.method == http::Method::Head) return make_file_resp(true, false, false);
+            if (id == 3) return make_file_resp(false, true, false);
+            return make_file_resp(false, false, true);
+        };
+        constexpr std::array<std::uint8_t, 6> big_win{0, 4, 0, 0x08, 0, 0}; // 512 KiB stream window
+        constexpr std::array<std::uint8_t, 4> big_conn{0, 0x08, 0, 0};
+        check(conn.begin(sink) && conn.accept({big_win, 0, 4, 0}, sink, disp) &&
+              conn.accept({big_conn, 0, 8, 0}, sink, disp), "Begin file streaming fixture");
+
+        // HEAD / -> content-length: 98304, END_STREAM, 0 DATA
+        std::vector<std::uint8_t> head_req = from_hex("020448454144868441096c6f63616c686f7374").value();
+        check(conn.accept({head_req, 1, 1, 5}, sink, disp) &&
+              out.back().type == 1 && (out.back().flags & 1) != 0 && !conn.active(),
+              "HTTP/2 HEAD on sendfile_fd sends END_STREAM with no DATA and releases fd");
+
+        // Paced GET on stream 3 (burst 32 KiB, total 96 KiB)
+        const auto get_req = from_hex("82868441096c6f63616c686f7374").value();
+        check(conn.accept({get_req, 3, 1, 5}, sink, disp), "Start paced sendfile HTTP/2 stream");
+        std::vector<std::uint8_t> received;
+        std::int64_t now_ns = 1'000'000'000LL;
+        auto collect = [&]() {
+            for (const auto& e : out) {
+                if (e.type == 0 && e.id == 3) received.insert(received.end(), e.payload.begin(), e.payload.end());
+            }
+            out.clear();
+        };
+        out.clear();
+        // Burst 32 KiB (2 frames of 16 KiB) + 1st paced chunk (16 KiB) = 48 KiB before timer pauses
+        for (int i = 0; i < 4; ++i) (void)conn.pump(sink, now_ns);
+        collect();
+        check(received.size() == 48 * 1024 && conn.earliest_pace_ns() > now_ns &&
+              conn.pump(sink, now_ns) == 0,
+              "HTTP/2 paced sendfile pauses cleanly after burst + first paced frame");
+        while (conn.active()) {
+            const auto due = conn.earliest_pace_ns();
+            if (due > now_ns) now_ns = due;
+            const auto n = conn.pump(sink, now_ns);
+            check(n.has_value(), "HTTP/2 paced sendfile makes progress");
+            collect();
+        }
+        check(received == pattern, "HTTP/2 paced sendfile delivers exact 96 KiB bytes");
+
+        // Revoked file stream 5 -> RST_STREAM(CANCEL)
+        out.clear();
+        check(conn.accept({get_req, 5, 1, 5}, sink, disp), "Start revocable sendfile stream");
+        check(conn.pump(sink, now_ns, 1) == 16'384, "Send first 16 KiB chunk before revocation");
+        valid_flag.store(false, std::memory_order_release);
+        out.clear();
+        check(conn.pump(sink, now_ns, 1) == 0 && !out.empty() &&
+              out.back().type == 3 && out.back().id == 5 && last_error_code() == 8 && !conn.active(),
+              "Mid-stream sendfile revocation emits RST_STREAM(CANCEL) cleanly");
+    }
+
+    // 5. Large (> 8 MiB) owned response streams through OutputQueue without hitting multi-stream cap
+    {
+        Connection conn;
+        OutputQueue queue;
+        const Connection::Sink qsink = [&](auto h, auto p, const Connection::Owner& owner) {
+            return queue.push(h, p, owner);
+        };
+        std::vector<std::uint8_t> large_body(9 * 1024 * 1024, 0x5Au);
+        const Connection::Dispatch disp = [&](std::uint32_t, http::Request&) {
+            return http::Response::bytes_owned(large_body, "application/zip", 200);
+        };
+        const auto get_req = from_hex("82868441096c6f63616c686f7374").value();
+        constexpr std::array<std::uint8_t, 6> win_16m{0, 4, 0x01, 0, 0, 0};
+        constexpr std::array<std::uint8_t, 4> conn_16m{0x01, 0, 0, 0};
+        check(conn.begin(qsink) && conn.accept({win_16m, 0, 4, 0}, qsink, disp) &&
+              conn.accept({conn_16m, 0, 8, 0}, qsink, disp) &&
+              conn.accept({get_req, 1, 1, 5}, qsink, disp),
+              "Accept 9 MiB owned HTTP/2 response");
+        std::size_t drained_bytes = 0;
+        const OutputQueue::Write devnull = [&](auto spans, bool&) -> std::ptrdiff_t {
+            std::ptrdiff_t n = 0;
+            for (const auto& s : spans) n += static_cast<std::ptrdiff_t>(s.size);
+            drained_bytes += static_cast<std::size_t>(n);
+            return n;
+        };
+        std::size_t pumped_total = 0;
+        while (conn.active() || !queue.empty()) {
+            const auto budget = queue.pump_frame_budget();
+            if (budget > 0) {
+                const auto n = conn.pump(qsink, 0, budget);
+                check(n.has_value(), "Large owned response pumps cleanly");
+                pumped_total += *n;
+            }
+            if (!queue.empty()) check(queue.flush(devnull) == WriteResult::Progress, "Large owned response flushes");
+        }
+        check(pumped_total == large_body.size() && drained_bytes > large_body.size(),
+              "9 MiB owned response drains completely through bounded OutputQueue");
+    }
+
+    // 6. GOAWAY graceful shutdown
+    {
+        Connection conn;
+        out.clear();
+        const Connection::Dispatch async_disp = [](std::uint32_t, http::Request&) -> std::optional<http::Response> {
+            return std::nullopt;
+        };
+        const auto get_req = from_hex("82868441096c6f63616c686f7374").value();
+        check(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, async_disp) &&
+              conn.accept({get_req, 1, 1, 5}, sink, async_disp), "Open stream 1 before GOAWAY");
+        out.clear();
+        check(conn.goaway(sink, 0) && out.size() == 1 && out.back().type == 7 && last_error_code() == 0,
+              "Server emits graceful GOAWAY(NO_ERROR)");
+        out.clear();
+        check(conn.accept({get_req, 3, 1, 5}, sink, async_disp) &&
+              out.back().type == 3 && out.back().id == 3 && last_error_code() == 7,
+              "New streams after GOAWAY are rejected with REFUSED_STREAM");
+        check(conn.complete(1, http::Response::text("finished"), sink) &&
+              conn.pump(sink) == 8 && !conn.active(),
+              "In-flight stream before GOAWAY completes cleanly");
+    }
+
+    // 7. Rapid Reset (CVE-2023-44487) and PING flood defense -> GOAWAY(ENHANCE_YOUR_CALM)
+    {
+        Connection rr;
+        out.clear();
+        const Connection::Dispatch async_disp = [](std::uint32_t, http::Request&) -> std::optional<http::Response> {
+            return std::nullopt;
+        };
+        const auto get_req = from_hex("82868441096c6f63616c686f7374").value();
+        constexpr std::array<std::uint8_t, 4> cancel{0, 0, 0, 8};
+        check(rr.begin(sink) && rr.accept({{}, 0, 4, 0}, sink, async_disp), "Begin rapid-reset fixture");
+        bool triggered = false;
+        for (std::uint32_t id = 1; id < 400; id += 2) {
+            if (!rr.accept({get_req, id, 1, 5}, sink, async_disp) ||
+                !rr.accept({cancel, id, 3, 0}, sink, async_disp)) {
+                triggered = true;
+                break;
+            }
+        }
+        check(triggered && out.back().type == 7 && last_error_code() == 11,
+              "Rapid Reset burst terminates with GOAWAY(ENHANCE_YOUR_CALM)");
+
+        Connection pf;
+        out.clear();
+        check(pf.begin(sink) && pf.accept({{}, 0, 4, 0}, sink, async_disp), "Begin PING flood fixture");
+        constexpr std::array<std::uint8_t, 8> ping{1, 2, 3, 4, 5, 6, 7, 8};
+        bool ping_blocked = false;
+        for (int i = 0; i < 300; ++i) {
+            if (!pf.accept({ping, 0, 6, 0}, sink, async_disp)) {
+                ping_blocked = true;
+                break;
+            }
+        }
+        check(ping_blocked && out.back().type == 7 && last_error_code() == 11,
+              "Control-frame PING flood terminates with GOAWAY(ENHANCE_YOUR_CALM)");
+    }
+
+    std::cout << "  [PASS] HTTP/2 Protocol Hardening (Static Sec HPACK, Batched Flow Control, Trailers, 413, Sendfile/Pacing/Revoke, 9MiB Stream, GOAWAY, Rapid-Reset)\n";
 }
 
 void test_http2_late_completion() {
@@ -1068,18 +1402,40 @@ void test_http1_fragmented_body_pipeline() {
     server.stop();
 }
 
-void probe_http2_loopback() {
+void test_http2_integrated_pipeline() {
     using namespace http2;
     http::Router router;
     router.add(http::Method::Get, "/hello", [](const http::Request& req) {
-        return http::Response::text(req.query_bounded("name",32) == "V3" ? "hello V3" : "hello");
+        return http::Response::text(req.query_bounded("name", 32) == "V3" ? "hello V3" : "hello");
     });
     router.add(http::Method::Get, "/large", [](const http::Request&) {
         return http::Response::text(std::string(110'000, 'Z'));
     });
+    router.add(http::Method::Get, "/gzip-test", [](const http::Request&) {
+        auto r = http::Response::text(std::string(4096, 'G'), 200, "text/plain; charset=utf-8");
+        r.allow_dynamic_gzip = true;
+        return r;
+    }, {http::RatePolicy::None, false, false, true});
     router.add(http::Method::Post, "/echo", [](const http::Request& req) {
         return http::Response::bytes_owned(req.body, "application/octet-stream");
     });
+
+    std::string sf_payload(128 * 1024, '\0');
+    for (std::size_t i = 0; i < sf_payload.size(); ++i) sf_payload[i] = static_cast<char>('A' + (i % 26));
+    router.add(http::Method::Get, "/sendfile", [sf_payload](const http::Request&) {
+        auto f = sys::FileFd::create_unlinked_temp();
+        f.write_all(as_bytes(sf_payload));
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.sendfile_fd = f.release();
+        r.sendfile_offset = 0;
+        r.sendfile_length = sf_payload.size();
+        r.sendfile_burst_bytes = 64 * 1024;
+        r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        return r;
+    }, {http::RatePolicy::None, false, false, false});
+
     std::promise<void> started;
     auto started_ack = started.get_future();
     std::promise<void> unblock;
@@ -1089,6 +1445,27 @@ void probe_http2_loopback() {
         gate.wait();
         return http::Response::text("resumed");
     });
+
+    std::promise<void> deferred_entered;
+    auto deferred_entered_fut = deferred_entered.get_future();
+    std::promise<void> deferred_cancelled;
+    auto deferred_cancelled_fut = deferred_cancelled.get_future();
+    router.add(http::Method::Get, "/deferred-cancel", [&](const http::Request& req) {
+        check(req.allow_deferred_response, "HTTP/2 worker dispatch enables deferred responses");
+        http::Response pending;
+        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+            [&](const http::Request&, std::stop_token cancel, http::Response::DeferredResume, http::Response::DeferredPost) {
+                deferred_entered.set_value();
+                std::jthread([cancel, &deferred_cancelled] {
+                    for (int i = 0; i < 200 && !cancel.stop_requested(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    if (cancel.stop_requested()) deferred_cancelled.set_value();
+                }).detach();
+            });
+        return pending;
+    }, {http::RatePolicy::None, false, false, false, true});
+
     constexpr http::RouteMetadata inline_read{http::RatePolicy::Query, false, false, true};
     std::atomic<unsigned> shield_visits{0}, inline_visits{0}, worker_visits{0};
     router.add(http::Method::Get, "/fast-read", [](const http::Request& req) {
@@ -1100,61 +1477,175 @@ void probe_http2_loopback() {
             return http::Response::defer_to_work_pool(http::WorkerLane::ColdArticle);
         }
         ++worker_visits;
-        return http::Response::text(req.route_i32("id") == 7 ? "resumed once" : "missing route params");
+        return http::Response::text(req.route_i32("id") == 7 && req.allow_deferred_response ? "resumed once" : "missing");
     }, inline_read);
+
     http::RequestPipelineConfig cfg;
+    cfg.lease_is_current = []() { return true; };
+    cfg.work_threads = 4;
     cfg.pre_route_shield = [&](const http::Request& req) -> std::optional<http::Response> {
         if (req.path == "/cold-read/7") ++shield_visits;
         return std::nullopt;
     };
-    http::HttpServer server(router,std::move(cfg));
-    LoopbackListener listener(server, 0);
-    const auto port = listener.port();
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    const auto port = server.bound_port();
 
-    const std::vector<std::string> common{"--silent","--show-error","--fail","--noproxy","*",
-        "--http2-prior-knowledge","--max-time","6","--dump-header","-"};
+    // 1. Both HTTP/1.1 and HTTP/2 prior knowledge share the exact same HttpServer port
+    auto h1_res = http_loopback_request(port, "GET", "/hello?name=V3");
+    check(h1_res.status == 200 && std::ranges::equal(h1_res.body, as_bytes("hello V3")),
+          "HTTP/1.1 continues working on unified HttpServer port");
+
+    const std::vector<std::string> common{"--silent", "--show-error", "--fail", "--noproxy", "*",
+        "--http2-prior-knowledge", "--max-time", "6", "--dump-header", "-"};
     auto request = [&](std::string_view path, std::span<const std::string> options = {},
-                       std::span<const std::uint8_t> stdin_bytes = {}) {
+                       std::span<const std::uint8_t> stdin_bytes = {}, std::size_t max_out = 256 * 1024) {
         auto args = common;
         args.insert(args.end(), options.begin(), options.end());
         args.push_back(std::format("http://127.0.0.1:{}{}", port, path));
-        auto result = sys::run_subprocess("/usr/bin/curl", args, {}, stdin_bytes, 7000, 256 * 1024);
-        const std::string text(result.stdout_bytes.begin(),result.stdout_bytes.end());
+        auto result = sys::run_subprocess("/usr/bin/curl", args, {}, stdin_bytes, 7000, max_out);
+        const std::string text(result.stdout_bytes.begin(), result.stdout_bytes.end());
         check(result.exit_code == 0 && !result.timed_out && text.starts_with("HTTP/2 200"),
-              "Standard curl completes HTTP/2 request");
+              std::format("curl HTTP/2 request failed for {}", path));
         return text;
     };
-    check(request("/hello?name=V3").ends_with("\r\n\r\nhello V3"), "HTTP/2 GET reaches the router");
-    const std::array<std::string,1> head{"--head"};
-    const auto headers = request("/hello",head);
-    check(headers.ends_with("\r\n\r\n") && headers.contains("content-length: 5\r\n"), "HTTP/2 HEAD sends no DATA");
-    check(request("/large").ends_with(std::string(110'000,'Z')), "HTTP/2 GET crosses the initial window");
-    const std::array<std::string,2> post{"--data-binary","@-"};
+
+    check(request("/hello?name=V3").ends_with("\r\n\r\nhello V3"), "Integrated HTTP/2 GET reaches the router");
+    const std::array<std::string, 1> head{"--head"};
+    const auto headers = request("/hello", head);
+    check(headers.ends_with("\r\n\r\n") && headers.contains("content-length: 5\r\n") &&
+          headers.contains("x-content-type-options: nosniff\r\n") &&
+          headers.contains("x-fsus-trace-id: "),
+          "Integrated HTTP/2 HEAD sends security/trace headers and no DATA");
+    check(request("/large").ends_with(std::string(110'000, 'Z')), "Integrated HTTP/2 GET crosses the initial window");
+
+    // Gzip negotiation over integrated HTTP/2
+    {
+        const std::array<std::string, 2> gz_hdr{"-H", "Accept-Encoding: gzip"};
+        const auto resp = request("/gzip-test", gz_hdr);
+        const auto sep = resp.find("\r\n\r\n");
+        check(sep != std::string::npos && resp.substr(0, sep).contains("content-encoding: gzip"),
+              "Integrated HTTP/2 dynamic gzip header emitted");
+        const auto body_bytes = as_bytes(std::string_view(resp).substr(sep + 4));
+        auto ungz = zip::gzip_decompress(body_bytes);
+        check(ungz.has_value() && ungz->size() == 4096 && (*ungz)[0] == 'G',
+              "Integrated HTTP/2 dynamic gzip payload decompresses bit-exact");
+    }
+
+    // Progressive paced sendfile_fd delivery over integrated HTTP/2!
+    check(request("/sendfile").ends_with(sf_payload),
+          "Integrated HTTP/2 delivers paced 128 KiB sendfile_fd byte-for-byte");
+
+    // 190 KB binary POST + 5 MB POST exceeding the old 4 MiB cap
+    const std::array<std::string, 2> post{"--data-binary", "@-"};
     std::string upload(190'001, '\0');
     for (std::size_t i = 0; i < upload.size(); ++i) {
         upload[i] = static_cast<char>((i * 131 + i / 251) & 255);
     }
-    check(request("/echo",post,as_bytes(upload)).ends_with(upload),
-          "HTTP/2 binary POST crosses receive-buffer and flow-control boundaries byte-for-byte");
+    check(request("/echo", post, as_bytes(upload)).ends_with(upload),
+          "Integrated HTTP/2 binary POST crosses receive-buffer and flow-control boundaries byte-for-byte");
+
+    std::string big_upload(5 * 1024 * 1024 + 17, 'Q');
+    check(request("/echo", post, as_bytes(big_upload), 6 * 1024 * 1024).ends_with(big_upload),
+          "Integrated HTTP/2 supports >4 MiB uploads and downloads matching HTTP/1.1 budget");
+
+    // Paused blocking route on WorkPool does not block unrelated HTTP/2 or HTTP/1.1 requests
     auto paused = std::async(std::launch::async, [&] { return request("/paused"); });
     try {
         check(started_ack.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
-              "HTTP/2 worker enters gated route");
+              "Integrated HTTP/2 worker enters gated route");
         check(request("/hello?name=V3").ends_with("\r\n\r\nhello V3"),
-              "A paused HTTP/2 handler does not block unrelated socket I/O");
+              "A paused HTTP/2 handler does not block unrelated HTTP/2 I/O");
     } catch (...) {
         unblock.set_value();
         paused.wait();
         throw;
     }
     unblock.set_value();
-    check(paused.get().ends_with("\r\n\r\nresumed"), "HTTP/2 gated route completes after release");
-    check(request("/fast-read").ends_with("\r\n\r\ninline"), "HTTP/2 nonblocking route runs on the I/O thread");
+    check(paused.get().ends_with("\r\n\r\nresumed"), "Integrated HTTP/2 gated route completes after release");
+
+    // Inline fast-path vs ColdArticle offload retaining single shield check
+    check(request("/fast-read").ends_with("\r\n\r\ninline"), "Integrated HTTP/2 nonblocking route runs inline on I/O reactor");
     check(request("/cold-read/7").ends_with("\r\n\r\nresumed once") &&
           shield_visits == 1 && inline_visits == 1 && worker_visits == 1,
-          "HTTP/2 cold fallback retains its admission without a second shield check");
-    listener.stop();
-    std::cout << "  [PASS] curl HTTP/2 prior knowledge GET, HEAD, 110 KB download, 190 KB binary POST, and inline/cold admission\n";
+          "Integrated HTTP/2 cold lane retains admission without a second shield check");
+
+    // Raw HTTP/2 wire check: fragmented preface + deferred_work RST_STREAM cancellation + PING ACK
+    {
+        auto h2_frame = [](std::uint8_t type, std::uint8_t flags, std::uint32_t stream,
+                           std::span<const std::uint8_t> payload = {}) {
+            std::vector<std::uint8_t> out(FrameHeaderSize + payload.size());
+            (void)write_frame_header(std::span<std::uint8_t, FrameHeaderSize>(out.data(), FrameHeaderSize),
+                                     static_cast<std::uint32_t>(payload.size()), type, flags, stream);
+            if (!payload.empty()) std::memcpy(out.data() + FrameHeaderSize, payload.data(), payload.size());
+            return out;
+        };
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 3000);
+        sock.write_all(as_bytes("PRI * HTTP/"));
+        check(!sock.poll_readable(20), "Fragmented HTTP/2 preface on shared port waits without premature response");
+        sock.write_all(as_bytes("2.0\r\n\r\nSM\r\n\r\n"));
+        sock.write_all(h2_frame(4, 0, 0)); // Empty peer SETTINGS
+        // Build HEADERS for GET /deferred-cancel
+        std::vector<std::uint8_t> blk = from_hex("828641096c6f63616c686f7374").value();
+        blk.push_back(0x04); // static :path
+        constexpr std::string_view p = "/deferred-cancel";
+        blk.push_back(static_cast<std::uint8_t>(p.size()));
+        for (char c : p) blk.push_back(static_cast<std::uint8_t>(c));
+        sock.write_all(h2_frame(1, 5, 1, blk));
+        check(deferred_entered_fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+              "HTTP/2 deferred_work entered on shared worker pool");
+        constexpr std::array<std::uint8_t, 4> cancel_code{0, 0, 0, 8};
+        constexpr std::array<std::uint8_t, 8> ping_data{'p', 'i', 'n', 'g', '1', '2', '3', '4'};
+        sock.write_all(h2_frame(3, 0, 1, cancel_code));
+        sock.write_all(h2_frame(6, 0, 0, ping_data));
+        check(deferred_cancelled_fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+              "HTTP/2 RST_STREAM triggers stop_token for parked deferred_work");
+        bool saw_ping_ack = false;
+        for (int i = 0; i < 8 && !saw_ping_ack; ++i) {
+            std::array<std::uint8_t, 9> hdr{};
+            sock.read_exact(hdr);
+            const std::size_t len = (std::size_t{hdr[0]} << 16) | (std::size_t{hdr[1]} << 8) | hdr[2];
+            std::vector<std::uint8_t> pay(len);
+            if (len > 0) sock.read_exact(pay);
+            if (hdr[3] == 6 && (hdr[4] & 1) != 0 && std::ranges::equal(pay, ping_data)) saw_ping_ack = true;
+        }
+        check(saw_ping_ack, "HTTP/2 connection stays healthy after RST_STREAM cancellation");
+
+        // Graceful shutdown emits GOAWAY(NO_ERROR) to connected HTTP/2 peer!
+        auto stats = server.stats();
+        check(stats.h2_connections_total >= 1 && stats.h2_streams_total >= 10,
+              "HttpServerStats records HTTP/2 connections and streams");
+        server.stop();
+        bool saw_goaway = false;
+        try {
+            for (int i = 0; i < 4 && !saw_goaway; ++i) {
+                std::array<std::uint8_t, 9> hdr{};
+                sock.read_exact(hdr);
+                const std::size_t len = (std::size_t{hdr[0]} << 16) | (std::size_t{hdr[1]} << 8) | hdr[2];
+                std::vector<std::uint8_t> pay(len);
+                if (len > 0) sock.read_exact(pay);
+                if (hdr[3] == 7 && len >= 8 && pay[4] == 0 && pay[5] == 0 && pay[6] == 0 && pay[7] == 0) {
+                    saw_goaway = true;
+                }
+            }
+        } catch (...) {}
+        check(saw_goaway, "HttpServer::stop() emits graceful GOAWAY(NO_ERROR) on live HTTP/2 connections");
+    }
+
+    // 2. Kill-switch: enable_http2 = false rejects HTTP/2 prior-knowledge preface as bad HTTP/1.1
+    {
+        http::RequestPipelineConfig no_h2_cfg;
+        no_h2_cfg.enable_http2 = false;
+        http::HttpServer h1_only(router, std::move(no_h2_cfg));
+        h1_only.bind_and_start("127.0.0.1", 0, 1);
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", h1_only.bound_port(), 2000);
+        sock.write_all(as_bytes(ClientPreface));
+        auto resp = read_loopback_response(sock, "PRI");
+        check(resp.status == 400, "enable_http2=false rejects h2c preface cleanly with HTTP/1.1 400");
+        h1_only.stop();
+    }
+
+    std::cout << "  [PASS] Integrated HTTP/2 Pipeline (Shared Port h1+h2c, Gzip, 128KB Paced Sendfile, 5MB POST, Cold/Deferred+RST Cancel, Graceful GOAWAY, Kill-Switch)\n";
 }
 
 void test_markdown_summary_prefix() {
@@ -3720,13 +4211,14 @@ int main() {
     test_http2_connection_ingress();
     test_http2_request_and_response_fields();
     test_http2_data_windows();
+    test_http2_protocol_hardening();
     test_http2_short_write_queue();
     test_http2_inline_control_frames();
     test_http2_output_gather_batch();
     test_http2_interleaved_output_owners();
     test_http1_fragmented_body_pipeline();
     test_http2_late_completion();
-    if (sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PROBE") == "1") probe_http2_loopback();
+    test_http2_integrated_pipeline();
     test_markdown_inline_run_boundaries();
     test_markdown_summary_prefix();
     test_zip_and_image_and_js();

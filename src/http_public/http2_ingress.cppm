@@ -37,6 +37,7 @@ public:
     [[nodiscard]] IngressEvent accept(const FrameView& frame, HeaderBlockView& header);
 
     [[nodiscard]] const PeerSettings& peer_settings() const noexcept { return settings_; }
+    [[nodiscard]] bool has_pending_headers() const noexcept { return pending_id_ != 0; }
 
 private:
     std::vector<std::uint8_t> fragments_;

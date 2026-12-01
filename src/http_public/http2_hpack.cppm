@@ -40,6 +40,9 @@ public:
     explicit ResponseEncoder(std::vector<std::uint8_t>& output) noexcept : out_(output) {}
     [[nodiscard]] bool begin(int status);
     [[nodiscard]] bool append(std::string_view name, std::string_view value, bool never_index = false);
+    // Appends the five invariant FsusBlog security headers from one pre-encoded stateless HPACK block.
+    [[nodiscard]] bool append_static_security_headers();
+    [[nodiscard]] std::size_t header_list_bytes() const noexcept { return MaxHeaderListBytes - remaining_; }
 
 private:
     std::vector<std::uint8_t>& out_;

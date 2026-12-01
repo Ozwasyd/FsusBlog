@@ -5,7 +5,6 @@ import fsus.crypto;
 import fsus.aeds;
 import fsus.pg;
 import fsus.http;
-import fsus.http2.listener;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -162,52 +161,45 @@ int main(int argc, char** argv) {
             };
         }
 
+        bool enable_http2 = true;
+        if (auto h2_env = sys::getenv_opt("FSUSBLOG_HTTP2"); h2_env && !h2_env->empty()) {
+            if (*h2_env == "1" || *h2_env == "true" || *h2_env == "TRUE" || *h2_env == "yes") {
+                enable_http2 = true;
+            } else if (*h2_env == "0" || *h2_env == "false" || *h2_env == "FALSE" || *h2_env == "no") {
+                enable_http2 = false;
+            } else {
+                throw std::runtime_error("Invalid boolean environment variable FSUSBLOG_HTTP2.");
+            }
+        }
+        if (sys::getenv_opt("FSUSBLOG_H2_SHARED_LOOPBACK") == "1" && !enable_http2) {
+            throw std::runtime_error("Conflicting HTTP/2 configuration: FSUSBLOG_H2_SHARED_LOOPBACK=1 requires FSUSBLOG_HTTP2=1.");
+        }
+        if (sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PORT")) {
+            throw std::runtime_error("FSUSBLOG_H2_LOOPBACK_PORT is retired; HTTP/2 (h2c) is served natively on the main listener port.");
+        }
+        pipe_cfg.enable_http2 = enable_http2;
+
         server::BackgroundWorkers workers(runtime);
         workers.start();
 
         http::HttpServer http_server(router, std::move(pipe_cfg));
-        std::shared_ptr<http2::LoopbackListener> h2;
-        const bool shared_h2 = sys::getenv_opt("FSUSBLOG_H2_SHARED_LOOPBACK") == "1";
-        const auto separate_h2 = sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PORT");
-        if (shared_h2) {
-            if (bind_host != "127.0.0.1" || separate_h2) {
-                throw std::runtime_error("Shared HTTP/2 requires a 127.0.0.1 bind and no separate HTTP/2 port.");
-            }
-            h2 = std::make_shared<http2::LoopbackListener>(http_server, std::nullopt);
-            http_server.set_h2_prior_knowledge_handoff(
-                [listener = std::weak_ptr(h2)](int fd, std::string remote, std::vector<std::uint8_t> data) noexcept {
-                    if (auto active = listener.lock()) active->adopt(fd, std::move(remote), std::move(data));
-                    else sys::close_fd(fd);
-                });
-        }
         http_server.bind_and_start(bind_host, bind_port, 0);
-        if (separate_h2) {
-            unsigned port = 0;
-            const auto [end, error] = std::from_chars(separate_h2->data(), separate_h2->data() + separate_h2->size(), port);
-            if (error != std::errc{} || end != separate_h2->data() + separate_h2->size() || port > 65535) {
-                throw std::runtime_error("Invalid FSUSBLOG_H2_LOOPBACK_PORT.");
-            }
-            h2 = std::make_shared<http2::LoopbackListener>(http_server, static_cast<std::uint16_t>(port));
-        }
 
         auto snap = publications.current();
         std::cout << std::format(
-            "[fsusblog-server] Listening on {}:{} (generation={}, articles={}, tables={})\n",
+            "[fsusblog-server] Listening on {}:{} (protocols={}, generation={}, articles={}, tables={})\n",
             bind_host,
             http_server.bound_port(),
+            enable_http2 ? "http/1.1+ws+h2c" : "http/1.1+ws",
             snap ? snap->generation : 0,
             snap ? snap->articles.size() : 0,
             schema_report.table_count);
-        if (h2) {
-            std::cout << std::format("[fsusblog-server] Experimental h2c listening on 127.0.0.1:{}\n", shared_h2 ? http_server.bound_port() : h2->port());
-        }
         std::cout.flush();
 
         std::atomic<bool> stop_flag{false};
         sys::install_termination_handlers(&stop_flag);
         http_server.run_until_stopped(stop_flag);
 
-        if (h2) h2->stop();
         workers.stop();
         http_server.stop();
         query_scheduler.stop();
