@@ -461,6 +461,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             throw BusinessError(Rejection::Invalid, "Invalid comment edit content or challenge.");
         }
 
+        const auto next_d = crypto::Sha256::hash(new_body);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
         std::int64_t next_ver = 0;
@@ -494,25 +495,22 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 art_id, *cid, new_body, next_ver);
             if (ts) edited_ms = ts->as_unix_ms();
 
-            auto prev_d = crypto::Sha256::hash(prev_body);
-            auto next_d = crypto::Sha256::hash(new_body);
-            db.execute_args("INSERT INTO public.comment_author_edited "
-                "(article_id, comment_id, user_id, comment_version, previous_version, previous_status, moderation_status, "
-                " previous_body, body, previous_body_digest, body_digest, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11)",
-                art_id,
-                *cid,
-                actor.uuid,
-                next_ver,
-                prev_ver,
-                static_cast<std::int16_t>(prev_st),
-                prev_body,
-                new_body,
-                prev_d,
-                next_d,
-                pg::PgTimestamptz{edited_ms});
-            db.execute_args("INSERT INTO public.comment_author_edit_outbox (article_id, comment_id, comment_version, event_type) VALUES ($1, $2, $3, 'CommentEdited')",
-                art_id, *cid, next_ver);
+            const auto prev_d = crypto::Sha256::hash(prev_body);
+            using P = pg::PgParam;
+            const std::array<P, 11> ed_p = {
+                P::i32(art_id), P::i64(*cid), P::uuid(actor.uuid), P::i64(next_ver), P::i64(prev_ver),
+                P::i16(static_cast<std::int16_t>(prev_st)), P::text(prev_body), P::text(new_body),
+                P::bytea(prev_d), P::bytea(next_d), P::timestamptz_ms(edited_ms),
+            };
+            const std::array<P, 3> ob_p = {P::i32(art_id), P::i64(*cid), P::i64(next_ver)};
+            const std::array<pg::PgPipelineItem, 2> pipe = {{
+                {"INSERT INTO public.comment_author_edited "
+                 "(article_id, comment_id, user_id, comment_version, previous_version, previous_status, moderation_status, "
+                 " previous_body, body, previous_body_digest, body_digest, happened_at) "
+                 "VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11)", ed_p, {}, true},
+                {"INSERT INTO public.comment_author_edit_outbox (article_id, comment_id, comment_version, event_type) VALUES ($1, $2, $3, 'CommentEdited')", ob_p, {}, true},
+            }};
+            (void)db.execute_pipeline(pipe);
         });
 
         json::Object out;
@@ -551,14 +549,21 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             if (cur.empty() || cur[0][3].as_bool()) throw BusinessError(Rejection::NotFound, "Comment not found.");
             next_ver = cur[0][0].as_i64() + 1;
             std::int16_t st = cur[0][1].as_i16();
-            auto bdig = crypto::Sha256::hash(cur[0][2].as_str());
+            const auto bdig = crypto::Sha256::hash(cur[0][2].as_str());
 
-            db.execute_args("UPDATE public.comment SET deleted = true, body = '', moderation_version = $3 WHERE article_id = $1 AND id = $2",
-                art_id, *cid, next_ver);
-            db.execute_args("INSERT INTO public.comment_author_deleted (article_id, comment_id, user_id, comment_version, moderation_status, body_digest, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp())",
-                art_id, *cid, actor.uuid, next_ver, static_cast<std::int16_t>(st), bdig);
-            db.execute("INSERT INTO public.comment_author_delete_outbox (article_id, comment_id, event_type) VALUES ($1, $2, 'CommentDeleted')", qp);
+            using P = pg::PgParam;
+            const std::array<P, 3> upd_p = {P::i32(art_id), P::i64(*cid), P::i64(next_ver)};
+            const std::array<P, 6> del_p = {
+                P::i32(art_id), P::i64(*cid), P::uuid(actor.uuid), P::i64(next_ver),
+                P::i16(static_cast<std::int16_t>(st)), P::bytea(bdig),
+            };
+            const std::array<pg::PgPipelineItem, 3> pipe = {{
+                {"UPDATE public.comment SET deleted = true, body = '', moderation_version = $3 WHERE article_id = $1 AND id = $2", upd_p, {}, true},
+                {"INSERT INTO public.comment_author_deleted (article_id, comment_id, user_id, comment_version, moderation_status, body_digest, happened_at) "
+                 "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp())", del_p, {}, true},
+                {"INSERT INTO public.comment_author_delete_outbox (article_id, comment_id, event_type) VALUES ($1, $2, 'CommentDeleted')", qp, {}, true},
+            }};
+            (void)db.execute_pipeline(pipe);
         });
 
         json::Object out;

@@ -1491,20 +1491,29 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
         try {
             struct CachedPublicMediaDir {
-                std::mutex mu;
-                std::string path;
-                std::shared_ptr<sys::DirFd> dir;
-                std::shared_ptr<sys::DirFd> get(const std::string& p) {
-                    std::lock_guard lk(mu);
-                    if (dir && dir->valid() && path == p) return dir;
-                    dir = std::make_shared<sys::DirFd>(sys::DirFd::open_dir(p, false, false));
-                    path = p;
-                    return dir;
+                struct Entry {
+                    std::string path;
+                    sys::DirFd dir;
+                };
+                WaitFreeStripedRcu<Entry, 16, 16> rcu;
+                std::mutex writer_mu;
+
+                std::shared_ptr<const Entry> get(const std::string& p) {
+                    if (auto cur = rcu.load(); cur && cur->dir.valid() && cur->path == p) {
+                        return cur;
+                    }
+                    std::lock_guard lk(writer_mu);
+                    if (auto cur = rcu.load(); cur && cur->dir.valid() && cur->path == p) {
+                        return cur;
+                    }
+                    auto next = std::make_shared<Entry>(Entry{p, sys::DirFd::open_dir(p, false, false)});
+                    rcu.store(next);
+                    return next;
                 }
             };
             static CachedPublicMediaDir cached_root;
             auto root = cached_root.get(runtime.capabilities.public_media_root);
-            auto f = root->open_readonly_no_follow(std::string(*dig_sv));
+            auto f = root->dir.open_readonly_no_follow(std::string(*dig_sv));
             if (f.fstat_info().size != expected_len) return http::Response::text("Not found.", 404);
             runtime.publications.require_same(snap);
             http::Response resp;
@@ -1834,28 +1843,38 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             else if (dwell_ms >= 60'000) bucket = 2;
             else if (dwell_ms >= 20'000) bucket = 1;
 
-            // Bounded 64K-entry in-memory read-ticket dedup filter + single atomic CTE SQL (1 DB roundtrip!)
+            // Wait-free 65,536-slot (16384 x 4-way) atomic read-ticket dedup filter + single atomic CTE SQL (1 DB roundtrip!)
+            // 14-bit bucket + 63-bit tag = 77-bit SHA-256 fingerprint; PG ON CONFLICT DO NOTHING enforces exact durability.
             struct ReadTicketDedup {
-                struct DigestHash {
-                    std::size_t operator()(const std::array<std::uint8_t, 32>& d) const noexcept {
-                        return static_cast<std::size_t>(read_u64_le(d.data()) ^ read_u64_le(d.data() + 8));
-                    }
+                enum : std::size_t { NumBuckets = 16384, Ways = 4 };
+                struct alignas(64) Bucket {
+                    std::array<std::atomic<std::uint64_t>, Ways> tags{};
+                    std::atomic<std::uint32_t> next_evict{0};
                 };
-                std::mutex mu;
-                std::deque<std::array<std::uint8_t, 32>> fifo;
-                std::unordered_set<std::array<std::uint8_t, 32>, DigestHash> seen;
+                std::unique_ptr<std::array<Bucket, NumBuckets>> buckets =
+                    std::make_unique<std::array<Bucket, NumBuckets>>();
 
-                bool try_mark_seen(const std::array<std::uint8_t, 32>& d) {
-                    constexpr std::size_t kCap = 65536;
-                    std::lock_guard lk(mu);
-                    if (seen.contains(d)) return true;
-                    if (fifo.size() >= kCap) {
-                        seen.erase(fifo.front());
-                        fifo.pop_front();
+                bool try_mark_seen(const std::array<std::uint8_t, 32>& d) noexcept {
+                    const std::size_t bidx = static_cast<std::size_t>(read_u64_le(d.data())) & (NumBuckets - 1);
+                    const std::uint64_t tag = read_u64_le(d.data() + 8) | 1ULL;
+                    Bucket& b = (*buckets)[bidx];
+                    std::size_t empty_way = Ways;
+                    for (std::size_t w = 0; w < Ways; ++w) {
+                        const std::uint64_t cur = b.tags[w].load(std::memory_order_acquire);
+                        if (cur == tag) return true;
+                        if (cur == 0 && empty_way == Ways) empty_way = w;
                     }
-                    fifo.push_back(d);
-                    seen.insert(d);
-                    return false;
+                    if (empty_way < Ways) {
+                        std::uint64_t expected = 0;
+                        if (b.tags[empty_way].compare_exchange_strong(
+                                expected, tag, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            return false;
+                        }
+                        if (expected == tag) return true;
+                    }
+                    const std::size_t victim = b.next_evict.fetch_add(1, std::memory_order_relaxed) & (Ways - 1);
+                    const std::uint64_t prev = b.tags[victim].exchange(tag, std::memory_order_acq_rel);
+                    return prev == tag;
                 }
             };
             static ReadTicketDedup ticket_dedup;

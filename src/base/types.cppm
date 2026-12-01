@@ -627,12 +627,15 @@ private:
 // - Readers execute ZERO loops, ZERO spinlocks (no test_and_set), ZERO CAS retries, ZERO mutexes.
 // - Each reader touches ONLY its own 64-byte cache-line-aligned stripe (`head.fetch_add(1)` + `exits[idx].fetch_add(1)`).
 // - Reclaimed displaced snapshots can be routed to an off-reactor background reaper callback.
+// - Parameterizable stripe/slot footprint (default 64x128 for hot global singletons; smaller e.g. 16x16 for per-snapshot cells).
 // ============================================================================
-template <typename T>
+template <typename T, std::size_t NumStripesV = 64, std::size_t NumSlotsV = 128>
 class WaitFreeStripedRcu {
+    static_assert(NumStripesV >= 1 && (NumStripesV & (NumStripesV - 1)) == 0, "NumStripes must be a power of 2");
+    static_assert(NumSlotsV >= 2 && NumSlotsV <= 128, "NumSlots must be in [2, 128]");
 public:
-    static constexpr std::size_t NumStripes = 64;
-    static constexpr std::size_t NumSlots = 128; // top 8 bits of 64-bit head hold slot_idx (0..127); low 56 bits hold entries
+    static constexpr std::size_t NumStripes = NumStripesV;
+    static constexpr std::size_t NumSlots = NumSlotsV; // top 8 bits of 64-bit head hold slot_idx (0..127); low 56 bits hold entries
     static constexpr std::uint64_t EntryMask = (1ULL << 56) - 1ULL;
 
     struct alignas(64) Stripe {
@@ -819,6 +822,89 @@ private:
     }
 
     std::unique_ptr<State> state_;
+};
+
+// ============================================================================
+// Wait-Free Producer Lock-Free MPSC FIFO Queue (Vyukov intrusive stub-node queue):
+// - Producers execute strictly 1 atomic exchange + 1 release store (zero mutexes, zero CAS loops).
+// - Single consumer drains available items in strict FIFO order without blocking producers.
+// - Safe for arbitrary non-trivial move-only types (e.g., AcceptedClient, CompletedResp, PgJob).
+// ============================================================================
+template <typename T>
+class LockFreeMpscQueue {
+    struct Node {
+        std::atomic<Node*> next{nullptr};
+        alignas(T) unsigned char storage[sizeof(T)]{};
+        bool has_value = false;
+
+        Node() noexcept = default;
+        template <typename... Args>
+        explicit Node(std::in_place_t, Args&&... args) {
+            std::construct_at(reinterpret_cast<T*>(storage), std::forward<Args>(args)...);
+            has_value = true;
+        }
+        ~Node() noexcept {
+            if (has_value) std::destroy_at(std::launder(reinterpret_cast<T*>(storage)));
+        }
+        T* ptr() noexcept { return std::launder(reinterpret_cast<T*>(storage)); }
+    };
+
+public:
+    LockFreeMpscQueue() {
+        Node* stub = new Node();
+        head_.store(stub, std::memory_order_relaxed);
+        tail_ = stub;
+    }
+
+    ~LockFreeMpscQueue() noexcept {
+        drain([](T&) noexcept {});
+        delete tail_;
+    }
+
+    LockFreeMpscQueue(const LockFreeMpscQueue&) = delete;
+    LockFreeMpscQueue& operator=(const LockFreeMpscQueue&) = delete;
+
+    template <typename... Args>
+    void emplace(Args&&... args) {
+        Node* n = new Node(std::in_place, std::forward<Args>(args)...);
+        Node* prev = head_.exchange(n, std::memory_order_acq_rel);
+        prev->next.store(n, std::memory_order_release);
+    }
+
+    void push(T val) { emplace(std::move(val)); }
+
+    // Lock-free approximate emptiness check (exact when called on consumer thread with no concurrent pushes)
+    [[nodiscard]] bool empty_approx() const noexcept {
+        return tail_ == head_.load(std::memory_order_acquire);
+    }
+
+    // Single-consumer FIFO drain. Invokes fn(T&) for every item currently enqueued.
+    template <typename Fn>
+    std::size_t drain(Fn&& fn) {
+        std::size_t count = 0;
+        while (true) {
+            Node* t = tail_;
+            Node* next = t->next.load(std::memory_order_acquire);
+            if (!next) {
+                if (t == head_.load(std::memory_order_acquire)) break;
+                // Producer finished head_.exchange(n) and is executing prev->next.store(n).
+                std::this_thread::yield();
+                continue;
+            }
+            tail_ = next;
+            delete t;
+            T item(std::move(*next->ptr()));
+            std::destroy_at(next->ptr());
+            next->has_value = false;
+            ++count;
+            fn(item);
+        }
+        return count;
+    }
+
+private:
+    alignas(64) std::atomic<Node*> head_{nullptr};
+    alignas(64) Node* tail_ = nullptr;
 };
 
 // Generic Bounded Sharded LRU Cache (count- or weight-bounded, optional nonblocking try_lock & SingleFlight)

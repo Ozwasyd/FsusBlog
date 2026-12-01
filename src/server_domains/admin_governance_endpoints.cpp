@@ -269,11 +269,15 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
                 art_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str());
             copy_revision_metadata(db, art_id, cur_rev, next_rev);
-            db.execute_args("UPDATE public.article SET revision = $1, published_revision = NULL, deleted = true, updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
-                next_rev, art_id);
-            db.execute("DELETE FROM public.article_publication WHERE article_id = $1", lp);
-            db.execute_args("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'delete', pg_catalog.clock_timestamp())",
-                art_id, next_rev);
+            using P = pg::PgParam;
+            const std::array<P, 2> upd_p = {P::i64(next_rev), P::i32(art_id)};
+            const std::array<P, 2> ob_p = {P::i32(art_id), P::i64(next_rev)};
+            const std::array<pg::PgPipelineItem, 3> pipe = {{
+                {"UPDATE public.article SET revision = $1, published_revision = NULL, deleted = true, updated_at = pg_catalog.clock_timestamp() WHERE id = $2", upd_p, {}, true},
+                {"DELETE FROM public.article_publication WHERE article_id = $1", lp, {}, true},
+                {"INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'delete', pg_catalog.clock_timestamp())", ob_p, {}, true},
+            }};
+            (void)db.execute_pipeline(pipe);
         });
         { auto rel = std::move(conn); }
         (void)runtime.publications.refresh_coalesced(runtime.pool);
@@ -946,14 +950,19 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     add_admin_tx<true>(router, runtime, Method::Put, wire::routes::AdminLegacySitePageUpdate,
         [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
             auto [slug, md] = contracts::decode_page_content_update_frame(req.require_aeds_body(650000));
+            const auto next_d = crypto::Sha256::hash(md);
             auto cur = db.query_args("SELECT revision, COALESCE(markdown, '') FROM public.site_page_content WHERE slug = $1 FOR UPDATE", slug);
             if (cur.empty()) throw BusinessError(Rejection::NotFound, "Unknown site page slug.");
             std::int64_t next_rev = cur[0][0].as_i64() + 1;
-            auto prev_d = crypto::Sha256::hash(cur[0][1].as_str());
-            auto next_d = crypto::Sha256::hash(md);
-            db.execute_args("UPDATE public.site_page_content SET revision = $1, markdown = $2 WHERE slug = $3", next_rev, md, slug);
-            db.execute_args("INSERT INTO public.site_page_publish_audit (slug, revision, principal_id, previous_digest, next_digest, happened_at) VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
-                            slug, next_rev, admin.uuid, prev_d, next_d);
+            const auto prev_d = crypto::Sha256::hash(cur[0][1].as_str());
+            using P = pg::PgParam;
+            const std::array<P, 3> upd_p = {P::i64(next_rev), P::text(md), P::text(slug)};
+            const std::array<P, 5> aud_p = {P::text(slug), P::i64(next_rev), P::uuid(admin.uuid), P::bytea(prev_d), P::bytea(next_d)};
+            const std::array<pg::PgPipelineItem, 2> pipe = {{
+                {"UPDATE public.site_page_content SET revision = $1, markdown = $2 WHERE slug = $3", upd_p, {}, true},
+                {"INSERT INTO public.site_page_publish_audit (slug, revision, principal_id, previous_digest, next_digest, happened_at) VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())", aud_p, {}, true},
+            }};
+            (void)db.execute_pipeline(pipe);
         }, true, false);
 
     // =========================================================================

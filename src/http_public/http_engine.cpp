@@ -174,20 +174,25 @@ struct TransparentStrHash {
 }
 
 // =============================================================================
-// 64-Shard O(1) GCRA Per-IP Rate Limiter (131,072 IP capacity, zero global lock,
-// zero alloc on hot IP lookup, O(1) LRU tail eviction — fuses V2 PublicMediaAddressRate)
+// Lock-Free 8-Way Set-Associative Atomic GCRA Per-IP Rate Limiter
+// (16384 x 8 = 131,072 slots, ZERO mutexes, ZERO heap allocations per IP,
+//  16-slot thread-local batch lease + 64-bit lock-free CAS TAT updates)
 // =============================================================================
 class ShardedGcraLimiter {
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free, "64-bit lock-free atomics required");
+    static_assert(std::atomic<std::int64_t>::is_always_lock_free, "64-bit lock-free atomics required");
 public:
-    static constexpr std::size_t NumShards = 64;
-    static constexpr std::size_t MaxEntriesPerShard = 2048; // 64 * 2048 = 131,072 IPs
+    static constexpr std::size_t NumBuckets = 16384;
+    static constexpr std::size_t Ways = 8; // 16384 * 8 = 131,072 IP/policy slots
 
-    ShardedGcraLimiter() noexcept : instance_id_(next_instance_id()) {}
+    ShardedGcraLimiter()
+        : instance_id_(next_instance_id()),
+          buckets_(std::make_unique<std::array<Bucket, NumBuckets>>()) {}
 
-    [[nodiscard]] bool allow(std::string_view ip, std::size_t policy_slot, int rate_per_sec) {
+    [[nodiscard]] bool allow(std::string_view ip, std::size_t policy_slot, int rate_per_sec) noexcept {
         if (rate_per_sec <= 0) return false;
         const std::size_t slot = std::min<std::size_t>(policy_slot, 3);
-        const std::size_t hash = TransparentStrHash{}(ip);
+        const std::uint64_t hash = static_cast<std::uint64_t>(TransparentStrHash{}(ip));
         const std::int64_t now_ns = monotonic_ns();
 
         const int max_batch = (rate_per_sec >= 128 && ip.size() <= 46)
@@ -196,7 +201,7 @@ public:
 
         struct LocalLease {
             std::uint64_t owner_id = 0;
-            std::size_t hash = 0;
+            std::uint64_t hash = 0;
             std::size_t slot = 0;
             int rate = 0;
             int remaining = 0;
@@ -204,7 +209,8 @@ public:
             std::uint8_t ip_len = 0;
             char ip_buf[48]{};
         };
-        thread_local std::array<LocalLease, 4> tls_cache{};
+        static constexpr std::size_t kTlsSlots = 16;
+        thread_local std::array<LocalLease, kTlsSlots> tls_cache{};
         thread_local std::size_t tls_evict_idx = 0;
 
         LocalLease* matched_tls = nullptr;
@@ -228,49 +234,109 @@ public:
             }
         }
 
-        Shard& sh = shards_[hash & (NumShards - 1)];
+        const std::uint64_t key_mix = mix64(hash ^ (static_cast<std::uint64_t>(slot + 1) * 0xD6E8FEB86659FD93ULL));
+        const std::size_t bucket_idx = static_cast<std::size_t>(key_mix & (NumBuckets - 1));
+        const std::uint64_t tag = mix64(key_mix ^ (static_cast<std::uint64_t>(ip.size()) * 0xA0761D6478BD642FULL)) | 1ULL;
+
+        Bucket& b = (*buckets_)[bucket_idx];
         const std::int64_t emission_ns = std::max<std::int64_t>(1LL, 1'000'000'000LL / static_cast<std::int64_t>(rate_per_sec));
         const std::int64_t burst_tokens = std::max<std::int64_t>(4, rate_per_sec);
         const std::int64_t burst_ns = emission_ns * burst_tokens;
         int granted = 1;
 
-        {
-            std::lock_guard lk(sh.mu);
-            auto it = sh.index.find(ip);
-            if (it != sh.index.end()) {
-                auto list_it = it->second;
-                if (expired_unused > 0) {
-                    list_it->tat_ns[slot] -= emission_ns * expired_unused;
+        for (unsigned attempt = 0; ; ++attempt) {
+            if ((attempt & 15u) == 15u) std::this_thread::yield();
+
+            std::size_t hit_way = Ways;
+            std::size_t empty_way = Ways;
+            std::size_t victim_way = 0;
+            std::int64_t victim_tat = std::numeric_limits<std::int64_t>::max();
+            std::uint64_t victim_tag = 0;
+
+            for (std::size_t w = 0; w < Ways; ++w) {
+                const std::uint64_t t = b.ways[w].tag.load(std::memory_order_acquire);
+                if (t == tag) {
+                    hit_way = w;
+                    break;
                 }
-                std::int64_t tat = std::max(now_ns, list_it->tat_ns[slot]);
-                if (tat - now_ns > burst_ns) {
-                    return false;
+                if (t == 0) {
+                    if (empty_way == Ways) empty_way = w;
+                } else if (empty_way == Ways) {
+                    const std::int64_t wt = b.ways[w].tat_ns.load(std::memory_order_relaxed);
+                    if (wt < victim_tat) {
+                        victim_tat = wt;
+                        victim_way = w;
+                        victim_tag = t;
+                    }
                 }
-                if (hot_refill && max_batch > 1) {
-                    std::int64_t headroom = burst_ns - (tat - now_ns);
-                    std::int64_t affordable = 1 + (headroom / emission_ns);
-                    granted = static_cast<int>(std::min<std::int64_t>(max_batch, std::max<std::int64_t>(1, affordable / 4)));
+            }
+
+            if (hit_way < Ways) {
+                Slot& sl = b.ways[hit_way];
+                std::int64_t cur_tat = sl.tat_ns.load(std::memory_order_acquire);
+                bool ok = false;
+                while (sl.tag.load(std::memory_order_acquire) == tag) {
+                    std::int64_t adj_tat = cur_tat;
+                    if (expired_unused > 0) {
+                        adj_tat -= emission_ns * expired_unused;
+                    }
+                    const std::int64_t tat = std::max(now_ns, adj_tat);
+                    if (tat - now_ns > burst_ns) {
+                        return false;
+                    }
+                    granted = 1;
+                    if (hot_refill && max_batch > 1) {
+                        const std::int64_t headroom = burst_ns - (tat - now_ns);
+                        const std::int64_t affordable = 1 + (headroom / emission_ns);
+                        granted = static_cast<int>(std::min<std::int64_t>(max_batch, std::max<std::int64_t>(1, affordable / 4)));
+                    }
+                    const std::int64_t next_tat = tat + emission_ns * granted;
+                    if (sl.tat_ns.compare_exchange_weak(
+                            cur_tat, next_tat, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        ok = true;
+                        break;
+                    }
                 }
-                list_it->tat_ns[slot] = tat + emission_ns * granted;
-                if (list_it != sh.lru.begin()) {
-                    sh.lru.splice(sh.lru.begin(), sh.lru, list_it);
+                if (ok) break;
+                continue;
+            }
+
+            if (empty_way < Ways) {
+                // Tags transition 0 -> non-zero monotonically, so racing inserts pick the same lowest empty_way.
+                Slot& sl = b.ways[empty_way];
+                std::uint64_t expected = 0;
+                if (sl.tag.compare_exchange_strong(
+                        expected, tag, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    std::int64_t cur = sl.tat_ns.load(std::memory_order_acquire);
+                    bool ok = false;
+                    while (sl.tag.load(std::memory_order_acquire) == tag) {
+                        const std::int64_t tat = std::max(now_ns, cur);
+                        if (tat - now_ns > burst_ns) return false;
+                        if (sl.tat_ns.compare_exchange_weak(
+                                cur, tat + emission_ns, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            granted = 1;
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (ok) break;
                 }
-            } else {
-                if (sh.lru.size() >= MaxEntriesPerShard) {
-                    auto& victim = sh.lru.back();
-                    sh.index.erase(victim.ip);
-                    sh.lru.pop_back();
-                }
-                Entry e;
-                e.ip = std::string(ip);
-                e.tat_ns[slot] = now_ns + emission_ns * granted;
-                sh.lru.push_front(std::move(e));
-                sh.index.emplace(std::string_view(sh.lru.front().ip), sh.lru.begin());
+                continue;
+            }
+
+            // Bucket full: evict oldest (minimum TAT) way lock-free
+            Slot& sl = b.ways[victim_way];
+            std::uint64_t expected = victim_tag;
+            if (expected != 0 && sl.tag.compare_exchange_strong(
+                    expected, tag, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                sl.tat_ns.store(now_ns + emission_ns, std::memory_order_release);
+                granted = 1;
+                break;
             }
         }
 
         if (max_batch > 1) {
-            LocalLease& dst = matched_tls ? *matched_tls : tls_cache[(tls_evict_idx++) & 3];
+            LocalLease& dst = matched_tls ? *matched_tls : tls_cache[(tls_evict_idx++) & (kTlsSlots - 1)];
             dst.owner_id = instance_id_;
             dst.hash = hash;
             dst.slot = slot;
@@ -284,24 +350,29 @@ public:
     }
 
 private:
+    static constexpr std::uint64_t mix64(std::uint64_t x) noexcept {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+    }
+
     static std::uint64_t next_instance_id() noexcept {
         static std::atomic<std::uint64_t> seq{1};
         return seq.fetch_add(1, std::memory_order_relaxed);
     }
 
-    struct Entry {
-        std::string ip;
-        std::array<std::int64_t, 4> tat_ns{};
+    struct Slot {
+        std::atomic<std::uint64_t> tag{0};
+        std::atomic<std::int64_t> tat_ns{0};
     };
 
-    struct alignas(64) Shard {
-        std::mutex mu;
-        std::list<Entry> lru;
-        std::unordered_map<std::string_view, std::list<Entry>::iterator, TransparentStrHash, std::equal_to<>> index;
+    struct alignas(64) Bucket {
+        std::array<Slot, Ways> ways{};
     };
 
     std::uint64_t instance_id_ = 0;
-    std::array<Shard, NumShards> shards_;
+    std::unique_ptr<std::array<Bucket, NumBuckets>> buckets_;
 };
 
 } // namespace
@@ -334,6 +405,7 @@ struct HttpServer::Impl {
     alignas(64) std::atomic<std::int64_t> last_pressure_eval_ns{0};
 
     int listener_fd = -1;
+    std::vector<int> extra_listener_fds;
     std::uint16_t local_port = 0;
     int udp_fd = -1;
     std::uint16_t local_h3_port = 0;
@@ -1508,19 +1580,49 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         Response resp;
     };
 
+    static constexpr std::uint64_t kListenerEventTag = std::numeric_limits<std::uint64_t>::max() - 1ULL;
+
     struct alignas(64) WorkerCtx {
         sys::EventPoller poller;
-        alignas(64) std::atomic<bool> has_incoming{false};
-        std::mutex incoming_mu;
-        std::vector<sys::AcceptedClient> incoming_clients;
-        alignas(64) std::atomic<bool> has_completed{false};
-        std::mutex completed_mu;
-        std::vector<CompletedResp> completed;
+        int own_listener_fd = -1; // Per-reactor direct accept FD (io_threads==1 or Linux SO_REUSEPORT)
+        LockFreeMpscQueue<sys::AcceptedClient> incoming_clients;
+        LockFreeMpscQueue<CompletedResp> completed;
     };
     auto worker_ctxs = std::make_shared<std::vector<std::unique_ptr<WorkerCtx>>>();
     for (std::size_t i = 0; i < io_threads; ++i) {
         worker_ctxs->push_back(std::make_unique<WorkerCtx>());
     }
+
+    // Shared-Nothing direct accept:
+    // - io_threads == 1: single reactor owns listener_fd directly (zero acceptor thread, zero handoff).
+    // - Linux io_threads > 1: bind per-reactor SO_REUSEPORT listeners for kernel 4-tuple RSS distribution.
+    // - macOS io_threads > 1 (or fallback): central acceptor feeds wait-free LockFreeMpscQueue per reactor.
+    bool direct_accept = false;
+    if (io_threads == 1) {
+        (*worker_ctxs)[0]->own_listener_fd = impl_->listener_fd;
+        direct_accept = true;
+    }
+#if defined(__linux__)
+    else if (io_threads > 1 && impl_->local_port != 0) {
+        std::vector<int> extras;
+        extras.reserve(io_threads - 1);
+        try {
+            for (std::size_t i = 1; i < io_threads; ++i) {
+                extras.push_back(sys::create_nonblocking_listener(host, impl_->local_port, 1024));
+            }
+            (*worker_ctxs)[0]->own_listener_fd = impl_->listener_fd;
+            for (std::size_t i = 1; i < io_threads; ++i) {
+                (*worker_ctxs)[i]->own_listener_fd = extras[i - 1];
+            }
+            impl_->extra_listener_fds = std::move(extras);
+            direct_accept = true;
+        } catch (...) {
+            for (int fd : extras) sys::close_fd(fd);
+            extras.clear();
+        }
+    }
+#endif
+
     {
         std::lock_guard lock(impl_->wake_mu);
         impl_->wake_reactors.clear();
@@ -1530,12 +1632,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             });
         }
     }
-    auto next_conn_id = std::make_shared<std::atomic<std::uint64_t>>(1);
 
     for (std::size_t wi = 0; wi < io_threads; ++wi) {
-        impl_->workers.emplace_back([this, worker_ctxs, wi, next_conn_id]() {
+        impl_->workers.emplace_back([this, worker_ctxs, wi]() {
             sys::set_thread_io_priority();
             auto& wctx = *(*worker_ctxs)[wi];
+            std::uint64_t local_conn_seq = 1;
+            const std::uint64_t reactor_id_prefix = static_cast<std::uint64_t>(wi) << 48;
 
             // O(1) flat direct-indexed FD table + dense active list
             constexpr int kFlatLimit = 65536;
@@ -1768,14 +1871,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             is_https = req_ptr->is_https;
                         }
                         auto& dst_ctx = *(*worker_ctxs)[wi];
-                        {
-                            std::lock_guard lk(dst_ctx.completed_mu);
-                            dst_ctx.completed.push_back(CompletedResp{
-                                cfd, cid, h2_stream_id, ka, is_https,
-                                std::move(trace), std::move(hdrs), std::move(resp),
-                            });
-                            dst_ctx.has_completed.store(true, std::memory_order_release);
-                        }
+                        dst_ctx.completed.emplace(
+                            cfd, cid, h2_stream_id, ka, is_https,
+                            std::move(trace), std::move(hdrs), std::move(resp));
                         dst_ctx.poller.wake();
                     };
 
@@ -2261,48 +2359,44 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return true;
             };
 
+            auto adopt_client = [&](sys::AcceptedClient&& ac, std::int64_t now_ns) {
+                auto cs_ptr = std::make_unique<ConnState>();
+                cs_ptr->fd = ac.fd;
+                cs_ptr->conn_id = reactor_id_prefix | (local_conn_seq++);
+                cs_ptr->remote_ip = std::move(ac.remote_ip);
+                cs_ptr->is_loopback = ac.is_loopback;
+                cs_ptr->protocol = impl_->cfg.enable_http2 ? ConnProtocol::Probing : ConnProtocol::Http1;
+                cs_ptr->last_activity_ns = now_ns;
+                ConnState& cs = conns.insert(std::move(cs_ptr));
+                set_interest(cs, true, false);
+            };
+
+            if (wctx.own_listener_fd >= 0) {
+                wctx.poller.add_or_modify(wctx.own_listener_fd, kListenerEventTag, true, false);
+            }
+
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
                 std::int64_t now_ns = monotonic_ns();
 
-                // 1. Accept handoffs from acceptor (zero-mutex fast check when idle!)
-                if (wctx.has_incoming.load(std::memory_order_acquire)) {
-                    std::vector<sys::AcceptedClient> batch;
-                    {
-                        std::lock_guard lk(wctx.incoming_mu);
-                        batch.swap(wctx.incoming_clients);
-                        wctx.has_incoming.store(false, std::memory_order_release);
-                    }
-                    for (auto& ac : batch) {
-                        auto cs_ptr = std::make_unique<ConnState>();
-                        cs_ptr->fd = ac.fd;
-                        cs_ptr->conn_id = next_conn_id->fetch_add(1, std::memory_order_relaxed);
-                        cs_ptr->remote_ip = std::move(ac.remote_ip);
-                        cs_ptr->is_loopback = ac.is_loopback;
-                        cs_ptr->protocol = impl_->cfg.enable_http2 ? ConnProtocol::Probing : ConnProtocol::Http1;
-                        cs_ptr->last_activity_ns = now_ns;
-                        ConnState& cs = conns.insert(std::move(cs_ptr));
-                        set_interest(cs, true, false);
-                    }
+                // 1. Accept handoffs from acceptor (lock-free MPSC queue; zero mutex!)
+                if (!wctx.incoming_clients.empty_approx()) {
+                    wctx.incoming_clients.drain([&](sys::AcceptedClient& ac) {
+                        adopt_client(std::move(ac), now_ns);
+                    });
                 }
 
-                // 2. Drain completed responses from Work Thread Pools (HTTP/1.1 + HTTP/2 unified!)
-                if (wctx.has_completed.load(std::memory_order_acquire)) {
-                    std::vector<CompletedResp> done;
-                    {
-                        std::lock_guard lk(wctx.completed_mu);
-                        done.swap(wctx.completed);
-                        wctx.has_completed.store(false, std::memory_order_release);
-                    }
-                    for (auto& item : done) {
+                // 2. Drain completed responses from Work Thread Pools (lock-free MPSC; HTTP/1.1 + HTTP/2 unified!)
+                if (!wctx.completed.empty_approx()) {
+                    wctx.completed.drain([&](CompletedResp& item) {
                         ConnState* cs = conns.find(item.fd);
                         if (!cs || cs->conn_id != item.conn_id) {
                             if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
-                            continue;
+                            return;
                         }
                         if (item.h2_stream_id != 0) {
                             if (cs->protocol != ConnProtocol::Http2 || !cs->h2 || cs->h2->closing) {
                                 if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
-                                continue;
+                                return;
                             }
                             cs->h2->pending_completions.push_back(H2PendingCompletion{
                                 item.h2_stream_id,
@@ -2315,7 +2409,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             } catch (...) {
                                 close_conn(cs->fd);
                             }
-                            continue;
+                            return;
                         }
                         cs->in_flight_async = false;
                         cs->deferred_stop.reset();
@@ -2334,14 +2428,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         cs->has_active_resp = true;
                         if (!try_flush_http(*cs, now_ns)) {
                             close_conn(cs->fd);
-                            continue;
+                            return;
                         }
                         if (!cs->has_active_resp && !cs->in_flight_async && cs->in_buf.size() > cs->in_consumed) {
                             if (!process_http_requests(*cs, now_ns)) {
                                 close_conn(cs->fd);
                             }
                         }
-                    }
+                    });
                 }
 
                 // 3. O(log P) Min-Heap Flush for active paced-sendfile timers (HTTP/1.1 + HTTP/2)
@@ -2468,6 +2562,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 now_ns = monotonic_ns();
 
                 for (std::size_t ei = 0; ei < nev; ++ei) {
+                    if (evs[ei].user_data == kListenerEventTag && wctx.own_listener_fd >= 0) {
+                        while (auto client = sys::accept_nonblocking(wctx.own_listener_fd)) {
+                            adopt_client(std::move(*client), now_ns);
+                        }
+                        continue;
+                    }
                     int cfd = evs[ei].fd;
                     ConnState* cs_ptr = conns.find(cfd);
                     if (!cs_ptr) continue;
@@ -2716,41 +2816,43 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
                 close_conn(cfd);
             }
-            std::lock_guard lk(wctx.completed_mu);
-            for (auto& item : wctx.completed) {
-                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
+            if (wctx.own_listener_fd >= 0) {
+                wctx.poller.remove(wctx.own_listener_fd);
             }
-            wctx.completed.clear();
+            wctx.incoming_clients.drain([](sys::AcceptedClient& ac) {
+                if (ac.fd >= 0) sys::close_fd(ac.fd);
+            });
+            wctx.completed.drain([](CompletedResp& item) {
+                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
+            });
         });
     }
 
-    // Acceptor thread multiplexing listener_fd across I/O workers
-    auto accept_poller = std::make_shared<sys::EventPoller>();
-    {
-        std::lock_guard lock(impl_->wake_mu);
-        impl_->wake_reactors.push_back([accept_poller]() noexcept { accept_poller->wake(); });
-    }
-    impl_->workers.emplace_back([this, worker_ctxs, io_threads, accept_poller]() {
-        sys::set_thread_io_priority();
-        accept_poller->add_or_modify(impl_->listener_fd, 1, true, false);
-        std::array<sys::EventPoller::Event, 16> evs{};
-        std::size_t rr = 0;
-
-        while (!impl_->internal_stop.load(std::memory_order_acquire)) {
-            std::size_t n = accept_poller->wait(evs, 200);
-            if (n == 0) continue;
-            while (auto client = sys::accept_nonblocking(impl_->listener_fd)) {
-                auto& target = *(*worker_ctxs)[rr % io_threads];
-                ++rr;
-                {
-                    std::lock_guard lk(target.incoming_mu);
-                    target.incoming_clients.push_back(std::move(*client));
-                    target.has_incoming.store(true, std::memory_order_release);
-                }
-                target.poller.wake();
-            }
+    // Acceptor thread multiplexing listener_fd across I/O workers when per-reactor direct accept is not active
+    if (!direct_accept) {
+        auto accept_poller = std::make_shared<sys::EventPoller>();
+        {
+            std::lock_guard lock(impl_->wake_mu);
+            impl_->wake_reactors.push_back([accept_poller]() noexcept { accept_poller->wake(); });
         }
-    });
+        impl_->workers.emplace_back([this, worker_ctxs, io_threads, accept_poller]() {
+            sys::set_thread_io_priority();
+            accept_poller->add_or_modify(impl_->listener_fd, 1, true, false);
+            std::array<sys::EventPoller::Event, 16> evs{};
+            std::size_t rr = 0;
+
+            while (!impl_->internal_stop.load(std::memory_order_acquire)) {
+                std::size_t n = accept_poller->wait(evs, 200);
+                if (n == 0) continue;
+                while (auto client = sys::accept_nonblocking(impl_->listener_fd)) {
+                    auto& target = *(*worker_ctxs)[rr % io_threads];
+                    ++rr;
+                    target.incoming_clients.push(std::move(*client));
+                    target.poller.wake();
+                }
+            }
+        });
+    }
 
     // Dedicated Native QUIC v1 / TLS 1.3 / HTTP/3 UDP Reactor Thread (RFC 9000/9001/9002/9114/9204)
     if (impl_->udp_fd >= 0 && impl_->cfg.tls_identity) {
@@ -2762,9 +2864,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         };
         struct alignas(64) H3ReactorCtx {
             sys::EventPoller poller;
-            alignas(64) std::atomic<bool> has_completed{false};
-            std::mutex completed_mu;
-            std::vector<CompletedH3Resp> completed;
+            LockFreeMpscQueue<CompletedH3Resp> completed;
         };
         auto h3_ctx = std::make_shared<H3ReactorCtx>();
         {
@@ -2859,13 +2959,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
                             return;
                         }
-                        {
-                            std::lock_guard lk(h3_ctx->completed_mu);
-                            h3_ctx->completed.push_back(CompletedH3Resp{
-                                cid, stream_id, req_ptr->trace_id, std::move(resp),
-                            });
-                            h3_ctx->has_completed.store(true, std::memory_order_release);
-                        }
+                        h3_ctx->completed.emplace(cid, stream_id, req_ptr->trace_id, std::move(resp));
                         h3_ctx->poller.wake();
                     };
 
@@ -3007,26 +3101,20 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
                 std::int64_t now_ns = monotonic_ns();
 
-                // 1. Drain completed async WorkPool responses
-                if (h3_ctx->has_completed.load(std::memory_order_acquire)) {
-                    std::vector<CompletedH3Resp> done;
-                    {
-                        std::lock_guard lk(h3_ctx->completed_mu);
-                        done.swap(h3_ctx->completed);
-                        h3_ctx->has_completed.store(false, std::memory_order_release);
-                    }
-                    for (auto& item : done) {
+                // 1. Drain completed async WorkPool responses (lock-free MPSC; zero mutex!)
+                if (!h3_ctx->completed.empty_approx()) {
+                    h3_ctx->completed.drain([&](CompletedH3Resp& item) {
                         auto it = by_cid.find(item.cid);
                         if (it == by_cid.end()) {
                             if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
-                            continue;
+                            return;
                         }
                         auto& peer = *it->second;
                         peer.in_flight_cancels.erase(item.stream_id);
                         (void)peer.conn.complete(item.stream_id, std::move(item.resp),
                                                  http3::ResponseMeta{item.trace_id, impl_->alt_svc_header});
                         flush_peer(peer, now_ns);
-                    }
+                    });
                 }
 
                 // 2. Receive incoming UDP datagrams in batches (recvmmsg on Linux, nonblocking batch on macOS)
@@ -3160,11 +3248,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             }
             peers.clear();
             by_cid.clear();
-            std::lock_guard lk(h3_ctx->completed_mu);
-            for (auto& item : h3_ctx->completed) {
+            h3_ctx->completed.drain([](CompletedH3Resp& item) {
                 if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
-            }
-            h3_ctx->completed.clear();
+            });
         });
     }
 }
@@ -3193,6 +3279,10 @@ void HttpServer::stop() noexcept {
         std::lock_guard lock(impl_->wake_mu);
         impl_->wake_reactors.clear();
     }
+    for (int fd : impl_->extra_listener_fds) {
+        if (fd >= 0) sys::close_fd(fd);
+    }
+    impl_->extra_listener_fds.clear();
     if (impl_->listener_fd >= 0) {
         sys::close_fd(impl_->listener_fd);
         impl_->listener_fd = -1;

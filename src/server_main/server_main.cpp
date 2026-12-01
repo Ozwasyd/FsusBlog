@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
             return server::evaluate_v1_waf_shield(req);
         };
         if (caps.site_traffic_collect || caps.site_traffic) {
-            struct RegionRule { IpCidrTable table; std::string code; };
+            struct RegionRule { IpCidrTable table; std::size_t region_idx = 0; };
             auto region_rules = std::make_shared<std::vector<RegionRule>>();
             if (!caps.traffic_regions_path.empty() && sys::stat_path(caps.traffic_regions_path).exists) {
                 std::ifstream rf(caps.traffic_regions_path);
@@ -194,7 +194,7 @@ int main(int argc, char** argv) {
                 }
                 for (const auto& [code, cidrs] : by_code) {
                     RegionRule rr;
-                    rr.code = code;
+                    rr.region_idx = runtime.traffic_agg ? runtime.traffic_agg->register_region(code) : 0;
                     for (const auto& c : cidrs) (void)rr.table.add_cidr_v4(c);
                     rr.table.finalize();
                     region_rules->push_back(std::move(rr));
@@ -209,16 +209,18 @@ int main(int argc, char** argv) {
                         p == "/robots.txt" || p.starts_with("/sitemap") || p == "/manifest.webmanifest") {
                         return;
                     }
-                    std::string region = "unknown";
-                    if (auto ip4 = IpCidrTable::parse_ipv4(req.remote_ip)) {
-                        for (const auto& rr : *region_rules) {
-                            if (rr.table.contains_v4(*ip4)) {
-                                region = rr.code;
-                                break;
+                    std::size_t region_idx = 0; // Slot 0 = "unknown" (zero allocs, zero locks!)
+                    if (!region_rules->empty()) {
+                        if (auto ip4 = IpCidrTable::parse_ipv4(req.remote_ip)) {
+                            for (const auto& rr : *region_rules) {
+                                if (rr.table.contains_v4(*ip4)) {
+                                    region_idx = rr.region_idx;
+                                    break;
+                                }
                             }
                         }
                     }
-                    runtime.traffic_agg->record_hit(region);
+                    runtime.traffic_agg->record_hit_indexed(region_idx);
                 }
             };
         }

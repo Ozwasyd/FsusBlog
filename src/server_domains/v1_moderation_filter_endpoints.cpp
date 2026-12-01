@@ -120,9 +120,10 @@ struct CompiledFilterSnapshot {
 };
 
 struct FilterEngineState {
-    std::mutex mu;
-    std::shared_ptr<const CompiledFilterSnapshot> current;
-    bool loaded_from_db = false;
+    std::mutex writer_mu; // ONLY acquired by rare admin filter/policy updates, NEVER on read path!
+    std::shared_ptr<const CompiledFilterSnapshot> canonical_snap;
+    WaitFreeStripedRcu<CompiledFilterSnapshot> rcu_;
+    std::atomic<bool> loaded_from_db{false};
 
     FilterEngineState() {
         auto init = std::make_shared<CompiledFilterSnapshot>();
@@ -131,12 +132,13 @@ struct FilterEngineState {
             {"telegram", 1.2}, {"whatsapp", 1.2}, {"加微", 2.5}, {"代开发票", 3.2},
             {"博彩", 3.0}, {"兼职刷单", 3.2}, {"点击链接", 2.0}, {"vx", 1.5},
         };
-        current = std::move(init);
+        canonical_snap = init;
+        rcu_.store(std::move(init));
     }
 
-    std::shared_ptr<const CompiledFilterSnapshot> snapshot() {
-        std::lock_guard lk(mu);
-        return current;
+    // Strictly wait-free O(1) read (zero mutexes, zero CAS retries)
+    [[nodiscard]] std::shared_ptr<const CompiledFilterSnapshot> snapshot() const noexcept {
+        return rcu_.load();
     }
 
     std::shared_ptr<const CompiledFilterSnapshot> reload_from_db(pg::PgConnection& db) {
@@ -200,9 +202,14 @@ struct FilterEngineState {
             }
         }
 
-        std::lock_guard lk(mu);
-        current = next;
-        loaded_from_db = true;
+        std::lock_guard lk(writer_mu);
+        next->generation = canonical_snap->generation + 1;
+        next->global_comments_enabled = canonical_snap->global_comments_enabled;
+        next->global_anonymous_enabled = canonical_snap->global_anonymous_enabled;
+        next->global_pre_moderation = canonical_snap->global_pre_moderation;
+        canonical_snap = next;
+        rcu_.store(next);
+        loaded_from_db.store(true, std::memory_order_release);
         return next;
     }
 };
@@ -255,7 +262,7 @@ ContentScreeningDecision screen_comment_content(
     bool is_anonymous) {
     auto& eng = filter_engine();
     auto snap = eng.snapshot();
-    if (!eng.loaded_from_db) {
+    if (!eng.loaded_from_db.load(std::memory_order_acquire)) {
         try { snap = eng.reload_from_db(db); } catch (...) {}
     }
 
@@ -410,13 +417,14 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
         auto& eng = filter_engine();
-        std::lock_guard lk(eng.mu);
-        auto next = std::make_shared<CompiledFilterSnapshot>(*eng.current);
+        std::lock_guard lk(eng.writer_mu);
+        auto next = std::make_shared<CompiledFilterSnapshot>(*eng.canonical_snap);
         next->generation += 1;
         if (auto* v = doc.find("globalCommentsEnabled")) next->global_comments_enabled = v->as_bool(true);
         if (auto* v = doc.find("globalAnonymousEnabled")) next->global_anonymous_enabled = v->as_bool(true);
         if (auto* v = doc.find("globalPreModeration")) next->global_pre_moderation = v->as_bool(true);
-        eng.current = next;
+        eng.canonical_snap = next;
+        eng.rcu_.store(next);
         return aeds_json_resp(json::obj("updated", true, "generation", next->generation));
     }, {RatePolicy::Command, true});
 
@@ -703,11 +711,12 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
         auto& eng = filter_engine();
-        std::lock_guard lk(eng.mu);
-        auto next = std::make_shared<CompiledFilterSnapshot>(*eng.current);
+        std::lock_guard lk(eng.writer_mu);
+        auto next = std::make_shared<CompiledFilterSnapshot>(*eng.canonical_snap);
         if (auto* v = doc.find("enabled")) next->global_anonymous_enabled = v->as_bool(true);
         if (auto* v = doc.find("requirePreModeration")) next->global_pre_moderation = v->as_bool(true);
-        eng.current = next;
+        eng.canonical_snap = next;
+        eng.rcu_.store(next);
         return aeds_json_resp(json::obj(
             "enabled", next->global_anonymous_enabled,
             "requirePreModeration", next->global_pre_moderation));

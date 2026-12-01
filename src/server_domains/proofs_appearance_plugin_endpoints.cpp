@@ -227,15 +227,12 @@ void record_publication_proof_v2(
 
     auto key_raw = sys::read_file_secure_0600(runtime.capabilities.native_v2_private_key_file, 16384);
     // Keep checking the live file and its permissions. Cache only the public
-    // fingerprint, keyed by the exact file contents; never retain the scalar.
+    // fingerprint via wait-free RCU, keyed by exact file contents; never retain the scalar.
     const auto file_sha = crypto::Sha256::hash(key_raw);
     std::optional<std::array<std::uint8_t, 32>> cached_spki_sha;
-    {
-        std::lock_guard lock(runtime.proof_key_fingerprint_mu);
-        const auto& cached = runtime.proof_key_fingerprint;
-        if (cached && crypto::fixed_time_equals(cached->file_sha256, file_sha)) {
-            cached_spki_sha = cached->spki_sha256;
-        }
+    if (auto guard = runtime.proof_key_fingerprint_rcu.read_guard();
+        guard && crypto::fixed_time_equals(guard->file_sha256, file_sha)) {
+        cached_spki_sha = guard->spki_sha256;
     }
 
     std::array<std::uint8_t, 32> spki_sha;
@@ -249,8 +246,9 @@ void record_publication_proof_v2(
         if (!kp) return;
         scalar = kp->private_scalar;
         spki_sha = crypto::Sha256::hash(kp->spki_der);
-        std::lock_guard lock(runtime.proof_key_fingerprint_mu);
-        runtime.proof_key_fingerprint = ServerRuntimeContext::ProofKeyFingerprint{file_sha, spki_sha};
+        runtime.proof_key_fingerprint_rcu.store(
+            std::make_shared<const ServerRuntimeContext::ProofKeyFingerprint>(
+                ServerRuntimeContext::ProofKeyFingerprint{file_sha, spki_sha}));
     }
     std::string key_id = runtime.capabilities.current_signing_key_id.empty() ? "key-v1" : runtime.capabilities.current_signing_key_id;
     std::string origin = runtime.capabilities.public_origin.value_or("https://localhost");

@@ -940,11 +940,21 @@ void Publications::run_background_refresh(pg::PgPool& pool, std::stop_token stop
 }
 
 Publications::SchemaTableFlags Publications::ensure_table_flags(pg::PgConnection& db) const {
-    {
-        std::lock_guard lk(flags_mu_);
-        if (table_flags_.initialized) return table_flags_;
-    }
-    SchemaTableFlags f{};
+    auto unpack = [](std::uint32_t bits) noexcept -> SchemaTableFlags {
+        SchemaTableFlags f{};
+        f.initialized = (bits & (1u << 0)) != 0;
+        f.taxonomy_epoch = (bits & (1u << 1)) != 0;
+        f.site_config_override = (bits & (1u << 2)) != 0;
+        f.site_page_content = (bits & (1u << 3)) != 0;
+        f.article_read_total = (bits & (1u << 4)) != 0;
+        f.article_publication_media = (bits & (1u << 5)) != 0;
+        f.article_publication_cover = (bits & (1u << 6)) != 0;
+        return f;
+    };
+    const std::uint32_t cached = table_flags_bits_.load(std::memory_order_acquire);
+    if ((cached & 1u) != 0) return unpack(cached);
+
+    std::uint32_t bits = (1u << 0);
     static const std::array<std::string, 6> kProbeNames = {
         "taxonomy_epoch",
         "site_config_override",
@@ -956,20 +966,18 @@ Publications::SchemaTableFlags Publications::ensure_table_flags(pg::PgConnection
     (void)db.query_each_args("SELECT c.relname "
         "FROM pg_catalog.pg_class c "
         "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])", [&f](const pg::PgRowView& rv) {
+        "WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])", [&bits](const pg::PgRowView& rv) {
             auto name = rv.as_str_view(0);
-            if (name == "taxonomy_epoch") f.taxonomy_epoch = true;
-            else if (name == "site_config_override") f.site_config_override = true;
-            else if (name == "site_page_content") f.site_page_content = true;
-            else if (name == "article_read_total") f.article_read_total = true;
-            else if (name == "article_publication_media") f.article_publication_media = true;
-            else if (name == "article_publication_cover") f.article_publication_cover = true;
+            if (name == "taxonomy_epoch") bits |= (1u << 1);
+            else if (name == "site_config_override") bits |= (1u << 2);
+            else if (name == "site_page_content") bits |= (1u << 3);
+            else if (name == "article_read_total") bits |= (1u << 4);
+            else if (name == "article_publication_media") bits |= (1u << 5);
+            else if (name == "article_publication_cover") bits |= (1u << 6);
         },
         kProbeNames);
-    f.initialized = true;
-    std::lock_guard lk(flags_mu_);
-    table_flags_ = f;
-    return f;
+    table_flags_bits_.store(bits, std::memory_order_release);
+    return unpack(bits);
 }
 
 void Publications::store_hot_unlocked(std::shared_ptr<const HotArticlesProjection> next) noexcept {
@@ -1936,42 +1944,144 @@ void SessionProjection::invalidate_actor(const Uuid& actor_uuid, bool is_admin) 
 }
 
 // =============================================================================
-// SiteTrafficAggregator (10-Second In-Memory Aggregation + Single unnest Upsert)
+// SiteTrafficAggregator (10-Second Lock-Free Striped Aggregation + Single unnest Upsert)
 // =============================================================================
-void SiteTrafficAggregator::record_hit(std::string_view region) {
-    auto now = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now());
-    std::string day_str = std::format("{:%Y-%m-%d}", std::chrono::sys_days{now});
-    std::string reg = region.empty() ? "unknown" : std::string(region);
-    std::string key = day_str + "|" + reg;
-    std::lock_guard lk(mu_);
-    if (auto it = pending_.find(key); it != pending_.end()) {
-        ++it->second;
-    } else if (pending_.size() < PendingLimit) {
-        pending_.emplace(std::move(key), 1);
+namespace {
+constexpr std::uint64_t hash_region_sv(std::string_view sv) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : sv) {
+        h ^= static_cast<std::uint64_t>(c);
+        h *= 1099511628211ULL;
     }
+    return h ^ (h >> 33);
+}
+} // namespace
+
+SiteTrafficAggregator::SiteTrafficAggregator()
+    : stripes_(std::make_unique<std::array<Stripe, NumStripes>>()) {
+    // Slot 0 is permanently reserved for "unknown" so default traffic needs zero hashing.
+    constexpr std::string_view kUnknown = "unknown";
+    regions_[0].len = static_cast<std::uint8_t>(kUnknown.size());
+    std::memcpy(regions_[0].name, kUnknown.data(), kUnknown.size());
+    regions_[0].state.store(2, std::memory_order_release);
+    active_mask_[0].store(1ULL, std::memory_order_release);
+}
+
+std::size_t SiteTrafficAggregator::register_region(std::string_view region) noexcept {
+    if (region.empty() || region == "unknown") return 0;
+    if (region.size() > sizeof(RegionSlot::name)) {
+        region = region.substr(0, sizeof(RegionSlot::name));
+    }
+    constexpr std::size_t kMask = MaxRegions - 1;
+    // Start probing in [1, MaxRegions-1] since slot 0 is permanently "unknown".
+    std::size_t start = static_cast<std::size_t>(hash_region_sv(region)) & kMask;
+    for (std::size_t step = 0; step < MaxRegions; ++step) {
+        const std::size_t idx = (start + step) & kMask;
+        if (idx == 0) continue;
+        RegionSlot& slot = regions_[idx];
+        std::uint8_t st = slot.state.load(std::memory_order_acquire);
+        if (st == 0) {
+            std::uint8_t expected = 0;
+            if (slot.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                slot.len = static_cast<std::uint8_t>(region.size());
+                std::memcpy(slot.name, region.data(), region.size());
+                slot.state.store(2, std::memory_order_release);
+                active_mask_[idx >> 6].fetch_or(1ULL << (idx & 63u), std::memory_order_release);
+                return idx;
+            }
+            st = expected;
+        }
+        while (st == 1) {
+            std::this_thread::yield();
+            st = slot.state.load(std::memory_order_acquire);
+        }
+        if (st == 2 && slot.len == region.size() && std::memcmp(slot.name, region.data(), slot.len) == 0) {
+            return idx;
+        }
+    }
+    return kInvalidRegion;
+}
+
+void SiteTrafficAggregator::record_hit_indexed(std::size_t region_idx) noexcept {
+    if (region_idx >= MaxRegions) return;
+    const std::int64_t utc_day = std::chrono::floor<std::chrono::days>(
+        std::chrono::system_clock::now()).time_since_epoch().count();
+    const std::size_t parity = static_cast<std::size_t>(utc_day & 1);
+    DayCounter& cell = (*stripes_)[thread_stripe()].by_parity[parity][region_idx];
+    cell.day.store(utc_day, std::memory_order_relaxed);
+    cell.count.fetch_add(1, std::memory_order_release);
+}
+
+void SiteTrafficAggregator::record_hit(std::string_view region) noexcept {
+    const std::size_t idx = register_region(region);
+    if (idx < MaxRegions) record_hit_indexed(idx);
+}
+
+std::size_t SiteTrafficAggregator::drain_pending(std::vector<std::string>& days,
+                                                 std::vector<std::string>& regions,
+                                                 std::vector<std::int64_t>& counts) {
+    days.clear();
+    regions.clear();
+    counts.clear();
+
+    struct DayRegionKey {
+        std::int64_t day = 0;
+        std::size_t region_idx = 0;
+        bool operator==(const DayRegionKey&) const noexcept = default;
+    };
+    struct DayRegionKeyHash {
+        std::size_t operator()(const DayRegionKey& k) const noexcept {
+            return static_cast<std::size_t>(k.day * 1315423911LL) ^ (k.region_idx * 2654435761ULL);
+        }
+    };
+
+    std::unordered_map<DayRegionKey, std::int64_t, DayRegionKeyHash> agg;
+    for (std::size_t word_idx = 0; word_idx < active_mask_.size(); ++word_idx) {
+        std::uint64_t bits = active_mask_[word_idx].load(std::memory_order_acquire);
+        while (bits != 0) {
+            const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
+            bits &= (bits - 1);
+            const std::size_t ridx = (word_idx << 6) | static_cast<std::size_t>(bit);
+            if (regions_[ridx].state.load(std::memory_order_acquire) != 2) continue;
+
+            for (std::size_t parity = 0; parity < 2; ++parity) {
+                for (std::size_t s = 0; s < NumStripes; ++s) {
+                    DayCounter& cell = (*stripes_)[s].by_parity[parity][ridx];
+                    if (cell.count.load(std::memory_order_relaxed) == 0) continue;
+                    const std::uint64_t c = cell.count.exchange(0, std::memory_order_acq_rel);
+                    if (c == 0) continue;
+                    const std::int64_t d = cell.day.load(std::memory_order_acquire);
+                    agg[DayRegionKey{d, ridx}] += static_cast<std::int64_t>(c);
+                }
+            }
+        }
+    }
+    if (agg.empty()) return 0;
+
+    std::unordered_map<std::int64_t, std::string> formatted_days;
+    days.reserve(agg.size());
+    regions.reserve(agg.size());
+    counts.reserve(agg.size());
+    for (const auto& [k, v] : agg) {
+        if (v <= 0) continue;
+        auto dit = formatted_days.find(k.day);
+        if (dit == formatted_days.end()) {
+            const auto sd = std::chrono::sys_days{std::chrono::days{k.day}};
+            dit = formatted_days.emplace(k.day, std::format("{:%Y-%m-%d}", sd)).first;
+        }
+        const RegionSlot& slot = regions_[k.region_idx];
+        days.push_back(dit->second);
+        regions.emplace_back(slot.name, slot.len);
+        counts.push_back(v);
+    }
+    return days.size();
 }
 
 std::size_t SiteTrafficAggregator::flush_to_db(pg::PgConnection& db) {
-    std::unordered_map<std::string, std::int64_t> batch;
-    {
-        std::lock_guard lk(mu_);
-        if (pending_.empty()) return 0;
-        batch.swap(pending_);
-    }
     std::vector<std::string> days;
     std::vector<std::string> regions;
     std::vector<std::int64_t> counts;
-    days.reserve(batch.size());
-    regions.reserve(batch.size());
-    counts.reserve(batch.size());
-    for (const auto& [k, v] : batch) {
-        auto sep = k.find('|');
-        if (sep == std::string::npos || v <= 0) continue;
-        days.push_back(k.substr(0, sep));
-        regions.push_back(k.substr(sep + 1));
-        counts.push_back(v);
-    }
-    if (days.empty()) return 0;
+    if (drain_pending(days, regions, counts) == 0) return 0;
     db.execute_args("INSERT INTO public.site_traffic_daily (day, region, views) "
         "SELECT d, r, v FROM unnest($1::date[], $2::text[], $3::bigint[]) AS t(d, r, v) "
         "ON CONFLICT (day, region) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",

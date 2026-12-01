@@ -7,6 +7,8 @@ namespace fsus::pg {
 
 struct PgQueryScheduler::Impl {
     using Step = PgConnection::QueryStep;
+    static constexpr std::uint64_t kClosedBit = 1ULL << 63;
+    static constexpr std::uint64_t kCountMask = kClosedBit - 1ULL;
 
     struct Job {
         std::optional<PgPool::Lease> lease;
@@ -20,10 +22,9 @@ struct PgQueryScheduler::Impl {
 
     const std::size_t capacity;
     sys::EventPoller poller;
-    std::mutex mu;
-    std::vector<std::unique_ptr<Job>> pending;
-    std::size_t outstanding = 0;
-    bool closed = false;
+    // Top bit = closed flag; low 63 bits = exact count of reserved + active jobs (zero mutexes!).
+    alignas(64) std::atomic<std::uint64_t> state_{0};
+    LockFreeMpscQueue<std::unique_ptr<Job>> pending_;
 
     // Everything below is confined to the readiness thread.
     std::unordered_map<std::uint64_t, std::unique_ptr<Job>> active;
@@ -39,10 +40,7 @@ struct PgQueryScheduler::Impl {
         if (error) (*job->lease)->cancel_query();
         job->wake_on_cancel.reset();
         job->lease.reset();
-        {
-            std::lock_guard lock(mu);
-            --outstanding;
-        }
+        state_.fetch_sub(1, std::memory_order_acq_rel);
         try { job->done(std::move(error)); } catch (...) {}
     }
 
@@ -73,12 +71,8 @@ struct PgQueryScheduler::Impl {
     }
 
     void accept_pending() {
-        std::vector<std::unique_ptr<Job>> incoming;
-        {
-            std::lock_guard lock(mu);
-            incoming.swap(pending);
-        }
-        for (auto& job : incoming) {
+        if (pending_.empty_approx()) return;
+        pending_.drain([&](std::unique_ptr<Job>& job) {
             const auto key = (std::uint64_t{++serial} << 32) | static_cast<std::uint32_t>(job->fd);
             try {
                 // Insert an empty entry first: if allocation fails, retain
@@ -89,7 +83,7 @@ struct PgQueryScheduler::Impl {
             } catch (...) {
                 finish(std::move(job), std::current_exception());
             }
-        }
+        });
     }
 
     void run(std::stop_token stop) noexcept {
@@ -123,14 +117,16 @@ struct PgQueryScheduler::Impl {
             reason = std::current_exception();
         }
 
-        std::vector<std::unique_ptr<Job>> remaining;
-        {
-            std::lock_guard lock(mu);
-            closed = true;
-            remaining.swap(pending);
-        }
-        for (auto& job : remaining) finish(std::move(job), reason);
+        state_.fetch_or(kClosedBit, std::memory_order_acq_rel);
         while (!active.empty()) retire(active.begin()->first, reason);
+        // Drain every pending job, including any concurrent submit() that reserved a slot
+        // right before kClosedBit was published (bounded wait until kCountMask reaches 0).
+        while ((state_.load(std::memory_order_acquire) & kCountMask) > 0) {
+            const std::size_t drained = pending_.drain([&](std::unique_ptr<Job>& job) {
+                finish(std::move(job), reason);
+            });
+            if (drained == 0) std::this_thread::yield();
+        }
     }
 };
 
@@ -145,31 +141,38 @@ bool PgQueryScheduler::submit(PgPool::Lease lease, std::string_view sql, std::sp
     job->cancel = cancel;
     job->done = std::move(done);
     job->wake_on_cancel.emplace(cancel, [poller = &impl_->poller] { poller->wake(); });
-    {
-        std::lock_guard lock(impl_->mu);
-        if (impl_->closed || impl_->outstanding == impl_->capacity || cancel.stop_requested()) return false;
-        // Reserve a queue entry before marking the connection in-flight.
-        impl_->pending.emplace_back();
-        try {
-            lease->start_query(sql, params, std::move(row), deadline, binary_results);
-        } catch (...) {
-            impl_->pending.pop_back();
-            throw;
+
+    // Lock-free atomic admission + slot reservation (also rejects once closed)
+    std::uint64_t cur = impl_->state_.load(std::memory_order_acquire);
+    while (true) {
+        if ((cur & Impl::kClosedBit) != 0 || (cur & Impl::kCountMask) >= impl_->capacity || cancel.stop_requested()) {
+            return false;
         }
+        if (impl_->state_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
+
+    // Encode stepped PG wire query and enqueue completely outside any lock!
+    try {
+        lease->start_query(sql, params, std::move(row), deadline, binary_results);
         job->fd = lease->query_socket();
         job->lease.emplace(std::move(lease));
-        impl_->pending.back() = std::move(job);
-        ++impl_->outstanding;
+        impl_->pending_.push(std::move(job));
+    } catch (...) {
+        if (job && job->lease) {
+            (*job->lease)->cancel_query();
+            job->lease.reset();
+        }
+        impl_->state_.fetch_sub(1, std::memory_order_acq_rel);
+        throw;
     }
     impl_->poller.wake();
     return true;
 }
 
 void PgQueryScheduler::stop() noexcept {
-    {
-        std::lock_guard lock(impl_->mu);
-        impl_->closed = true;
-    }
+    impl_->state_.fetch_or(Impl::kClosedBit, std::memory_order_acq_rel);
     impl_->worker.request_stop();
     impl_->poller.wake();
     if (impl_->worker.joinable()) impl_->worker.join();

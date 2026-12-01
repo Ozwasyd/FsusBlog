@@ -627,3 +627,30 @@ The loopback stage changed from 0.29–0.30 ms to 0.19–0.21 ms. The
 end-to-end publish timings did not show a consistent improvement in
 these fixtures; this removes one synchronization, not one signature or
 one database statement.
+
+### Three-direction lock-free data plane, reactor handoff, and write-lock compression
+
+1. **User-space lock-free read data plane**:
+   - `SiteTrafficAggregator` replaces its single global `std::mutex`, `std::format`, and per-hit string allocations with pre-registered / lock-free region slots (slot `0` = `"unknown"`) and 16 cache-line-aligned thread stripes × 2 UTC-day parity buckets. Hot-path `record_hit_indexed()` executes wait-free `O(1)` atomic increments with zero heap allocations; ISO date formatting runs once per distinct day during the 10-second `flush_to_db` unnest upsert.
+   - `ShardedGcraLimiter` replaces its 64 mutex-locked LRU shards with a lock-free 16,384 × 8-way (131,072-slot) 64-bit atomic TAT table (`is_always_lock_free`) plus a 16-slot `thread_local` batch lease cache, preserving exact GCRA burst/rate bounds with zero mutexes and zero per-IP heap allocations.
+   - `WaitFreeStripedRcu<T, NumStripes, NumSlots>` now supports compact footprints (e.g. `16 × 16`). `FilteredListFrameCache::lookup()`, `FilterEngineState::snapshot()`, `CachedPublicMediaDir::get()`, and `ServerRuntimeContext::proof_key_fingerprint_rcu` read wait-free via RCU; `Publications::table_flags_bits_` uses a single `std::atomic<std::uint32_t>` bitmask; `ReadTicketDedup` uses a wait-free 16,384 × 4-way atomic fingerprint table backed by PostgreSQL `ON CONFLICT DO NOTHING`.
+
+2. **Reactor shared-nothing accept & lock-free cross-thread queues**:
+   - Added `LockFreeMpscQueue<T>` (Vyukov wait-free producer, single-consumer FIFO queue) in `src/base/types.cppm`.
+   - TCP reactors (`WorkerCtx`) and the UDP HTTP/3 reactor (`H3ReactorCtx`) replace `incoming_mu` / `completed_mu` with `LockFreeMpscQueue`, and assign connection IDs from thread-private reactor counters instead of a shared atomic counter. Single-reactor mode (`io_threads == 1`) accepts directly on the reactor; Linux multi-reactor mode (`io_threads > 1`) binds per-reactor `SO_REUSEPORT` listeners (falling back to the lock-free MPSC acceptor on macOS or bind restriction).
+   - `PgQueryScheduler` removes its `std::mutex`, combining `closed` and `outstanding` into one 64-bit atomic state word, submitting jobs via `LockFreeMpscQueue`, running `lease->start_query()` completely outside locks, and draining reserved in-flight slots cleanly on shutdown.
+
+3. **Write-path optimistic CAS & lock-critical-section RTT compression**:
+   - `AuthoringWorkspace`, `AuthoringWorkspaceLayout`, and `AuthoringWorkspaceGroups` replace `SELECT revision ... FOR UPDATE` + upsert (2 RTTs) with single-statement optimistic CAS (`INSERT ... ON CONFLICT DO NOTHING RETURNING updated_at` for `expected_revision == 0`; `UPDATE ... WHERE user_id = $1 AND revision = $N RETURNING updated_at` for `expected_revision > 0`), eliminating explicit `FOR UPDATE` while keeping exact conflict semantics.
+   - `record_v1_audit_event` formats its canonical audit payload before acquiring the connection/transaction and fuses `pg_advisory_xact_lock` + `SELECT entry_sha256 ... ORDER BY seq DESC LIMIT 1` into one strict-FIFO PG v3 pipeline RTT.
+   - `Publish`, `Draft Save`, `AdminArticleDelete`, `AdminSiteConfig`, `AdminSitePagePublish`, `AdminLegacySitePageUpdate`, `CommentAuthorEdit`, and `CommentAuthorDelete` move request-side SHA-256 hashing outside the row lock and pipeline dependent write batches inside existing transactions while preserving all security locks, foreign-key ordering, and rollback atomicity.
+
+Verification:
+- `python3 tools/build.py --run-selftest --pg-bench` (includes 8-producer 400K-item MPSC FIFO stress test, compact RCU reclamation test, 8-thread `SiteTrafficAggregator` test, concurrent `FilteredListFrameCache` test, multi-thread/multi-IP lock-free GCRA test, HTTP/1.1 + HTTP/2 + HTTP/3 pipelines, and adversarial tail-latency suite).
+- `FSUSBLOG_COLD_FLIGHT_CONTENTION_PROBE=1 FSUSBLOG_COLD_LANE_PROBE=1 ./build/bin/fsusblog-selftest`.
+- `PG_BIN="$(brew --prefix postgresql@18)/bin" FSUSBLOG_PGBENCH_PROBE_QUERY_SCHEDULER=1 FSUSBLOG_PGBENCH_PROBE_AUDIT_ORDER=1 FSUSBLOG_PGBENCH_PROBE_POOL_WAIT=1 FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_LEASE=1 FSUSBLOG_PGBENCH_PROBE_HOT_REFRESH=1 FSUSBLOG_PGBENCH_PROBE_PUBLIC_MEDIA=1 FSUSBLOG_PGBENCH_PROBE_COLD_FORMAT=1 python3 tools/bench_pg18.py --tcp`.
+- Isolated PostgreSQL 18 E2E runs (`verify_pg18_e2e.py`):
+  - `FSUSBLOG_E2E_PUBLISH_CONTENTION=1 FSUSBLOG_E2E_SCHEDULED_HEAD_BATCH=1 FSUSBLOG_E2E_H2_SHARED=1`
+  - `FSUSBLOG_E2E_MEDIA_POOL_CONTENTION=1 FSUSBLOG_E2E_H2_SHARED=1`
+  - `FSUSBLOG_E2E_SINGLE_PG_SLOT=1`
+  (Note: `FSUSBLOG_E2E_MEDIA_POOL_CONTENTION=1` and `FSUSBLOG_E2E_SINGLE_PG_SLOT=1` restrict `FSUSBLOG_DB_POOL_SIZE=1` and must be run separately from `FSUSBLOG_E2E_SCHEDULED_HEAD_BATCH=1`, which interleaves two concurrent publishing transactions.)

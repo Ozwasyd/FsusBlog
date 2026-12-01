@@ -233,10 +233,13 @@ private:
 
 // Bounded worker-only reuse for filtered list pages. The snapshot instance, not
 // just its generation, owns these entries: view counts can change on rebuild.
+// Wait-free O(1) lookup via compact striped RCU + atomic repeat-observation filter;
+// writer_mu_ is touched only on rare cache admission after repeat observation.
 class FilteredListFrameCache {
 public:
     using Frame = std::shared_ptr<const std::vector<std::uint8_t>>;
     static constexpr std::size_t kMaxFrameCapacity = 32 * 1024;
+    static constexpr std::size_t kNumSlots = 64;
 
     struct Key {
         std::string_view scope;
@@ -254,34 +257,47 @@ public:
     };
 
     [[nodiscard]] Frame lookup(const Key& key, bool& admit) {
-        auto h = key.hash();
-        auto& slot = slots_[h % slots_.size()];
-        std::lock_guard lock(slot.mu);
-        if (matches(slot, key)) return slot.frame;
-        admit = slot.observed && *slot.observed == h;
-        slot.observed = h;
+        const auto h = key.hash();
+        const std::size_t idx = h & (kNumSlots - 1);
+        if (auto guard = table_rcu_.read_guard(); guard) {
+            if (const auto& entry = (*guard.get())[idx]; entry && matches(*entry, key)) {
+                admit = false;
+                return entry->frame;
+            }
+        }
+        const std::size_t obs_tag = h | 1ULL;
+        const std::size_t prev = observed_[idx].exchange(obs_tag, std::memory_order_relaxed);
+        admit = (prev == obs_tag);
         return {};
     }
 
     [[nodiscard]] Frame add(const Key& key, std::vector<std::uint8_t>&& bytes) {
-        auto& slot = slots_[key.hash() % slots_.size()];
-        std::lock_guard lock(slot.mu);
-        if (matches(slot, key)) return slot.frame;
-        auto scope = std::string(key.scope);
-        auto frame = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
-        slot.scope = std::move(scope);
-        slot.offset = key.offset;
-        slot.size = key.size;
-        slot.category = key.category;
-        slot.tag = key.tag;
-        slot.frame = frame;
-        return frame;
+        const std::size_t idx = key.hash() & (kNumSlots - 1);
+        std::lock_guard lock(writer_mu_);
+        if (canonical_table_) {
+            if (const auto& existing = (*canonical_table_)[idx]; existing && matches(*existing, key)) {
+                return existing->frame;
+            }
+        }
+        auto entry = std::make_shared<Entry>();
+        entry->scope = std::string(key.scope);
+        entry->offset = key.offset;
+        entry->size = key.size;
+        entry->category = key.category;
+        entry->tag = key.tag;
+        entry->frame = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
+
+        auto next_table = canonical_table_
+            ? std::make_shared<Table>(*canonical_table_)
+            : std::make_shared<Table>();
+        (*next_table)[idx] = entry;
+        canonical_table_ = next_table;
+        table_rcu_.store(std::move(next_table));
+        return entry->frame;
     }
 
 private:
-    struct Slot {
-        std::mutex mu;
-        std::optional<std::size_t> observed;
+    struct Entry {
         std::string scope;
         std::size_t offset = 0;
         int size = 0;
@@ -289,13 +305,17 @@ private:
         std::optional<std::int32_t> tag;
         Frame frame;
     };
+    using Table = std::array<std::shared_ptr<const Entry>, kNumSlots>;
 
-    static bool matches(const Slot& slot, const Key& key) noexcept {
-        return slot.frame && slot.offset == key.offset && slot.size == key.size &&
-               slot.category == key.category && slot.tag == key.tag && slot.scope == key.scope;
+    static bool matches(const Entry& entry, const Key& key) noexcept {
+        return entry.frame && entry.offset == key.offset && entry.size == key.size &&
+               entry.category == key.category && entry.tag == key.tag && entry.scope == key.scope;
     }
 
-    std::array<Slot, 64> slots_;
+    std::array<std::atomic<std::size_t>, kNumSlots> observed_{};
+    WaitFreeStripedRcu<Table, 16, 16> table_rcu_{};
+    std::mutex writer_mu_{};
+    std::shared_ptr<const Table> canonical_table_{};
 };
 
 struct PublicSnapshot {
@@ -476,7 +496,7 @@ private:
     std::shared_ptr<const PublicSnapshot> assemble_snapshot(SnapshotBuildInput input,
                                                             std::shared_ptr<const PublicSnapshot> previous);
 
-    // Cached optional schema table existence flags (probed once in 1 RTT; zero pg_class lookups on hot rebuilds!)
+    // Cached optional schema table existence flags (probed once in 1 RTT; wait-free single-word atomic bitmask!)
     struct SchemaTableFlags {
         bool initialized = false;
         bool taxonomy_epoch = false;
@@ -486,8 +506,7 @@ private:
         bool article_publication_media = false;
         bool article_publication_cover = false;
     };
-    mutable std::mutex flags_mu_;
-    mutable SchemaTableFlags table_flags_{};
+    mutable std::atomic<std::uint32_t> table_flags_bits_{0};
     SchemaTableFlags ensure_table_flags(pg::PgConnection& db) const;
 };
 
@@ -579,17 +598,58 @@ private:
     mutable ShardedLruCache<Key, Entry, NumShards, KeyHash> cache_{MaxEntriesPerShard};
 };
 
-// 10-Second In-Memory Site Traffic Aggregator flushed via single unnest() upsert (V2 SiteTraffic parity)
+// 10-Second Lock-Free Striped Site Traffic Aggregator flushed via single unnest() upsert (V2 SiteTraffic parity)
+// - Hot path (`record_hit_indexed` / `record_hit`): ZERO mutexes, ZERO heap allocations, ZERO std::format.
+// - Per-thread 64B-aligned stripes x 2 UTC-day parity buckets give a full 24h rollover window for 10s flushes.
 class SiteTrafficAggregator {
 public:
-    static constexpr std::size_t PendingLimit = 8192;
+    static constexpr std::size_t MaxRegions = 512;
+    static constexpr std::size_t NumStripes = 16;
+    static constexpr std::size_t kInvalidRegion = MaxRegions;
 
-    void record_hit(std::string_view region = "unknown");
+    SiteTrafficAggregator();
+
+    // Lock-free idempotent region registration (slot 0 is always "unknown").
+    [[nodiscard]] std::size_t register_region(std::string_view region) noexcept;
+
+    // Strictly wait-free O(1) hot-path counter increment (zero locks, zero allocations).
+    void record_hit_indexed(std::size_t region_idx) noexcept;
+
+    // Lock-free string entry point (zero allocs; fast-paths "" / "unknown" directly to slot 0).
+    void record_hit(std::string_view region = "unknown") noexcept;
+
+    // Drain aggregated counts into caller-provided (day_str, region, count) vectors without touching DB (for tests).
+    std::size_t drain_pending(std::vector<std::string>& days,
+                              std::vector<std::string>& regions,
+                              std::vector<std::int64_t>& counts);
+
     std::size_t flush_to_db(pg::PgConnection& db);
 
 private:
-    std::mutex mu_;
-    std::unordered_map<std::string, std::int64_t> pending_; // "YYYY-MM-DD|region" -> count
+    struct RegionSlot {
+        std::atomic<std::uint8_t> state{0}; // 0=empty, 1=initializing, 2=ready
+        std::uint8_t len = 0;
+        char name[32]{};
+    };
+
+    struct DayCounter {
+        std::atomic<std::int64_t> day{0};
+        std::atomic<std::uint64_t> count{0};
+    };
+
+    struct alignas(64) Stripe {
+        std::array<std::array<DayCounter, MaxRegions>, 2> by_parity{};
+    };
+
+    static std::size_t thread_stripe() noexcept {
+        static std::atomic<std::size_t> next_id{0};
+        thread_local const std::size_t id = next_id.fetch_add(1, std::memory_order_relaxed) & (NumStripes - 1);
+        return id;
+    }
+
+    std::array<RegionSlot, MaxRegions> regions_{};
+    std::array<std::atomic<std::uint64_t>, MaxRegions / 64> active_mask_{};
+    std::unique_ptr<std::array<Stripe, NumStripes>> stripes_;
 };
 
 struct ServerRuntimeContext {
@@ -612,8 +672,7 @@ struct ServerRuntimeContext {
         std::array<std::uint8_t, 32> file_sha256;
         std::array<std::uint8_t, 32> spki_sha256;
     };
-    std::mutex proof_key_fingerprint_mu{};
-    std::optional<ProofKeyFingerprint> proof_key_fingerprint{};
+    WaitFreeStripedRcu<ProofKeyFingerprint, 16, 16> proof_key_fingerprint_rcu{};
     mutable std::shared_ptr<SiteTrafficAggregator> traffic_agg = std::make_shared<SiteTrafficAggregator>();
 
     pg::PgQueryScheduler* query_scheduler = nullptr;

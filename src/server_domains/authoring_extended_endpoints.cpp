@@ -2333,19 +2333,28 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::AuthoringWorkspaceLayout out{2, 1, unix_ms_now(), cmd.active_article_id, cmd.tabs, 0, cmd.inspector_open};
 
+        if (cmd.expected_revision < 0) throw BusinessError(Rejection::Conflict, "Workspace revision changed.");
+        out.revision = cmd.expected_revision + 1;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto cur = db.scalar_args("SELECT revision FROM public.authoring_workspace WHERE user_id = $1 FOR UPDATE", admin.uuid);
-            std::int64_t cur_rev = cur ? cur->as_i64() : 0;
-            if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Workspace revision changed.");
-            out.revision = cur_rev + 1;
-            auto ts = db.scalar_args("INSERT INTO public.authoring_workspace "
-                "(user_id, schema_version, revision, updated_at, active_article_id, tabs, inspector_open) "
-                "VALUES ($1, 1, $2, pg_catalog.clock_timestamp(), $3, $4, $5) "
-                "ON CONFLICT (user_id) DO UPDATE SET revision = EXCLUDED.revision, updated_at = EXCLUDED.updated_at, "
-                "active_article_id = EXCLUDED.active_article_id, tabs = EXCLUDED.tabs, inspector_open = EXCLUDED.inspector_open "
-                "RETURNING updated_at",
-                admin.uuid, out.revision, cmd.active_article_id, cmd.tabs, cmd.inspector_open);
-            if (ts) out.updated_at_unix_ms = ts->as_unix_ms();
+            // Single-statement optimistic CAS (zero explicit FOR UPDATE; 2 RTTs -> 1 RTT)
+            std::optional<pg::PgCell> ts;
+            if (cmd.expected_revision == 0) {
+                ts = db.scalar_args(
+                    "INSERT INTO public.authoring_workspace "
+                    "(user_id, schema_version, revision, updated_at, active_article_id, tabs, inspector_open) "
+                    "VALUES ($1, 1, 1, pg_catalog.clock_timestamp(), $2, $3, $4) "
+                    "ON CONFLICT (user_id) DO NOTHING RETURNING updated_at",
+                    admin.uuid, cmd.active_article_id, cmd.tabs, cmd.inspector_open);
+            } else {
+                ts = db.scalar_args(
+                    "UPDATE public.authoring_workspace "
+                    "SET revision = $2, updated_at = pg_catalog.clock_timestamp(), "
+                    "active_article_id = $3, tabs = $4, inspector_open = $5 "
+                    "WHERE user_id = $1 AND revision = $6 RETURNING updated_at",
+                    admin.uuid, out.revision, cmd.active_article_id, cmd.tabs, cmd.inspector_open, cmd.expected_revision);
+            }
+            if (!ts) throw BusinessError(Rejection::Conflict, "Workspace revision changed.");
+            out.updated_at_unix_ms = ts->as_unix_ms();
         });
         return aeds_no_store(out);
     }, {RatePolicy::Command, true});
@@ -2391,28 +2400,44 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             cmd.secondary_active_article_id, cmd.secondary_tabs, cmd.focused_group
         };
 
+        if (cmd.expected_revision < 0) throw BusinessError(Rejection::Conflict, "Workspace revision changed.");
+        out.revision = cmd.expected_revision + 1;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto cur = db.scalar_args("SELECT revision FROM public.authoring_workspace WHERE user_id = $1 FOR UPDATE", admin.uuid);
-            std::int64_t cur_rev = cur ? cur->as_i64() : 0;
-            if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Workspace revision changed.");
-            out.revision = cur_rev + 1;
-            auto ts = db.scalar_args("INSERT INTO public.authoring_workspace "
-                "(user_id, schema_version, revision, updated_at, active_article_id, tabs, inspector_open, "
-                " secondary_active_article_id, secondary_tabs, focused_group) "
-                "VALUES ($1, 1, $2, pg_catalog.clock_timestamp(), $3, $4, $5, $6, $7, $8) "
-                "ON CONFLICT (user_id) DO UPDATE SET revision = EXCLUDED.revision, updated_at = EXCLUDED.updated_at, "
-                "active_article_id = EXCLUDED.active_article_id, tabs = EXCLUDED.tabs, inspector_open = EXCLUDED.inspector_open, "
-                "secondary_active_article_id = EXCLUDED.secondary_active_article_id, secondary_tabs = EXCLUDED.secondary_tabs, "
-                "focused_group = EXCLUDED.focused_group RETURNING updated_at",
-                admin.uuid,
-                out.revision,
-                cmd.active_article_id,
-                cmd.tabs,
-                cmd.inspector_open,
-                cmd.secondary_active_article_id,
-                cmd.secondary_tabs,
-                cmd.focused_group);
-            if (ts) out.updated_at_unix_ms = ts->as_unix_ms();
+            // Single-statement optimistic CAS (zero explicit FOR UPDATE; 2 RTTs -> 1 RTT)
+            std::optional<pg::PgCell> ts;
+            if (cmd.expected_revision == 0) {
+                ts = db.scalar_args(
+                    "INSERT INTO public.authoring_workspace "
+                    "(user_id, schema_version, revision, updated_at, active_article_id, tabs, inspector_open, "
+                    " secondary_active_article_id, secondary_tabs, focused_group) "
+                    "VALUES ($1, 1, 1, pg_catalog.clock_timestamp(), $2, $3, $4, $5, $6, $7) "
+                    "ON CONFLICT (user_id) DO NOTHING RETURNING updated_at",
+                    admin.uuid,
+                    cmd.active_article_id,
+                    cmd.tabs,
+                    cmd.inspector_open,
+                    cmd.secondary_active_article_id,
+                    cmd.secondary_tabs,
+                    cmd.focused_group);
+            } else {
+                ts = db.scalar_args(
+                    "UPDATE public.authoring_workspace "
+                    "SET revision = $2, updated_at = pg_catalog.clock_timestamp(), "
+                    "active_article_id = $3, tabs = $4, inspector_open = $5, "
+                    "secondary_active_article_id = $6, secondary_tabs = $7, focused_group = $8 "
+                    "WHERE user_id = $1 AND revision = $9 RETURNING updated_at",
+                    admin.uuid,
+                    out.revision,
+                    cmd.active_article_id,
+                    cmd.tabs,
+                    cmd.inspector_open,
+                    cmd.secondary_active_article_id,
+                    cmd.secondary_tabs,
+                    cmd.focused_group,
+                    cmd.expected_revision);
+            }
+            if (!ts) throw BusinessError(Rejection::Conflict, "Workspace revision changed.");
+            out.updated_at_unix_ms = ts->as_unix_ms();
         });
         return aeds_no_store(out);
     }, {RatePolicy::Command, true});

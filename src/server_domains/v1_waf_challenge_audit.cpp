@@ -335,21 +335,34 @@ void record_v1_audit_event(
     std::string_view target_id,
     std::string_view outcome,
     std::string_view detail_json) {
+    // Format canonical audit payload BEFORE acquiring DB connection or global audit lock.
+    const std::string canonical = std::format("fsus:audit:v1|{}|{}|{}|{}|{}|{}|{}|{}",
+        stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json);
+
     auto write_to = [&](pg::PgConnection& db) {
         // PostgreSQL holds this ordering fence until commit/rollback, including
         // when an append belongs to the caller's existing protected transaction.
+        // Fuse advisory_xact_lock + head hash lookup into 1 strict-FIFO PG v3 pipeline RTT.
         constexpr std::int32_t audit_lock_domain = 0x46535553;
         constexpr std::int32_t audit_lock_key = 0x41554454;
         const std::array lock_params = {pg::PgParam::i32(audit_lock_domain), pg::PgParam::i32(audit_lock_key)};
-        (void)db.execute("SELECT pg_catalog.pg_advisory_xact_lock($1, $2)", lock_params);
-        auto prev_r = db.scalar("SELECT entry_sha256 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
         std::array<std::uint8_t, 32> prev_sha{};
-        if (prev_r) {
-            auto pb = prev_r->as_bytes();
-            if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
-        }
-        std::string canonical = std::format("fsus:audit:v1|{}|{}|{}|{}|{}|{}|{}|{}",
-            stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json);
+        const std::array<pg::PgPipelineItem, 2> lock_and_head = {{
+            {"SELECT pg_catalog.pg_advisory_xact_lock($1, $2)", lock_params, {}, true},
+            {
+                "SELECT entry_sha256 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1",
+                {},
+                [&prev_sha](const pg::PgRowView& rv) {
+                    if (rv.size() > 0 && !rv.is_null(0)) {
+                        auto pb = rv.as_bytes(0);
+                        if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
+                    }
+                },
+                false,
+            },
+        }};
+        (void)db.execute_pipeline(lock_and_head);
+
         crypto::Sha256 h;
         h.update(prev_sha);
         h.update(canonical);

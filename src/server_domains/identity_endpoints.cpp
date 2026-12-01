@@ -1178,6 +1178,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         std::int64_t next_rev = 0;
         std::string next_dig;
         auto cmd_digest = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+        const std::int64_t planned_next_rev = cmd.expected_revision + 1;
+        const std::string planned_next_dig = compute_site_config_digest(planned_next_rev, next_seo_str, next_comp_str);
+        const auto planned_next_b = from_hex(planned_next_dig, true);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             if (!runtime.consume_admin_step_up_proof(
                     db, admin, AdminStepUpAction::UpdateSiteConfig,
@@ -1194,17 +1197,19 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             if (cur_rev != cmd.expected_revision || cur_dig != cmd.expected_digest) {
                 throw BusinessError(Rejection::Conflict, "Site configuration changed concurrently.");
             }
-            next_rev = cur_rev + 1;
-            next_dig = compute_site_config_digest(next_rev, next_seo_str, next_comp_str);
-
-            db.execute_args("UPDATE public.site_config_override SET revision = $1, seo_json = $2, compliance_json = $3 WHERE singleton",
-                next_rev, next_seo_str, next_comp_str);
+            next_rev = planned_next_rev;
+            next_dig = planned_next_dig;
 
             auto prev_b = from_hex(cur_dig, true);
-            auto next_b = from_hex(next_dig, true);
-            db.execute_args("INSERT INTO public.site_config_audit (revision, principal_id, previous_digest, next_digest, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                next_rev, admin.uuid, *prev_b, *next_b);
+            using P = pg::PgParam;
+            const std::array<P, 3> upd_p = {P::i64(next_rev), P::text(next_seo_str), P::text(next_comp_str)};
+            const std::array<P, 4> aud_p = {P::i64(next_rev), P::uuid(admin.uuid), P::bytea(*prev_b), P::bytea(*planned_next_b)};
+            const std::array<pg::PgPipelineItem, 2> pipe = {{
+                {"UPDATE public.site_config_override SET revision = $1, seo_json = $2, compliance_json = $3 WHERE singleton", upd_p, {}, true},
+                {"INSERT INTO public.site_config_audit (revision, principal_id, previous_digest, next_digest, happened_at) "
+                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())", aud_p, {}, true},
+            }};
+            (void)db.execute_pipeline(pipe);
         });
 
         {
@@ -1256,10 +1261,10 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::int64_t next_rev = 0;
-        auto next_dig_arr = crypto::Sha256::hash(cmd.markdown);
+        const auto next_dig_arr = crypto::Sha256::hash(cmd.markdown);
+        const auto cmd_dig = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto cmd_dig = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
             if (!runtime.consume_admin_step_up_proof(db, admin, AdminStepUpAction::PublishSitePage,
                                                      req.header(wire::headers::MfaProof), cmd_dig)) {
                 throw BusinessError(428, "MFA_PROOF_REQUIRED", "admin_step_up_required");
@@ -1274,12 +1279,15 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 throw BusinessError(Rejection::Conflict, "Site page changed concurrently.");
             }
             next_rev = cur_rev + 1;
-            db.execute_args("UPDATE public.site_page_content SET revision = $1, markdown = $2 WHERE slug = $3",
-                next_rev, cmd.markdown, cmd.slug);
-
-            db.execute_args("INSERT INTO public.site_page_publish_audit (slug, revision, principal_id, previous_digest, next_digest, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
-                cmd.slug, next_rev, admin.uuid, prev_dig_arr, next_dig_arr);
+            using P = pg::PgParam;
+            const std::array<P, 3> upd_p = {P::i64(next_rev), P::text(cmd.markdown), P::text(cmd.slug)};
+            const std::array<P, 5> aud_p = {P::text(cmd.slug), P::i64(next_rev), P::uuid(admin.uuid), P::bytea(prev_dig_arr), P::bytea(next_dig_arr)};
+            const std::array<pg::PgPipelineItem, 2> pipe = {{
+                {"UPDATE public.site_page_content SET revision = $1, markdown = $2 WHERE slug = $3", upd_p, {}, true},
+                {"INSERT INTO public.site_page_publish_audit (slug, revision, principal_id, previous_digest, next_digest, happened_at) "
+                 "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())", aud_p, {}, true},
+            }};
+            (void)db.execute_pipeline(pipe);
         });
 
         {

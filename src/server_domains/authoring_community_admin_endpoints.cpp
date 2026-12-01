@@ -477,45 +477,94 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     cmd.id, next_rev, cmd.title, cmd.body);
                 copy_revision_metadata(db, cmd.id, cur_rev, next_rev);
 
-                if (has_single_ins || has_multi_ins || has_edits) {
-                    auto src_dig = crypto::Sha256::hash(prev_body);
-                    auto dst_dig = crypto::Sha256::hash(cmd.body);
-                    if (has_single_ins && body_ops.size() == 1) {
-                        db.execute_args("INSERT INTO public.article_body_insertion "
-                            "(article_id, revision, source_revision, offset_utf16, length_utf16, source_digest, body_digest) "
-                            "VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                            cmd.id, next_rev, cur_rev, body_ops[0].offset, body_ops[0].length_or_removed, src_dig, dst_dig);
-                    } else if (has_multi_ins && !body_ops.empty()) {
-                        std::vector<std::int32_t> flat;
-                        for (const auto& op : body_ops) { flat.push_back(op.offset); flat.push_back(op.length_or_removed); }
-                        db.execute_args("INSERT INTO public.article_body_insertion "
-                            "(article_id, revision, source_revision, source_digest, body_digest, operations) "
-                            "VALUES ($1, $2, $3, $4, $5, $6)",
-                            cmd.id, next_rev, cur_rev, src_dig, dst_dig, flat);
-                    } else if (has_edits && !body_ops.empty()) {
-                        std::vector<std::int32_t> flat;
-                        std::vector<std::string> txts;
-                        for (const auto& op : body_ops) {
-                            flat.push_back(op.offset);
-                            flat.push_back(op.length_or_removed);
-                            txts.push_back(op.insert);
-                        }
-                        db.execute_args("INSERT INTO public.article_body_insertion "
-                            "(article_id, revision, source_revision, source_digest, body_digest, operations, edit_texts) "
-                            "VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                            cmd.id, next_rev, cur_rev, src_dig, dst_dig, flat, txts);
-                    }
-                }
-
-                db.execute_args("UPDATE public.article SET revision = $1, title = $2, body = $3, updated_at = pg_catalog.clock_timestamp() "
-                    "WHERE id = $4",
-                    next_rev, cmd.title, cmd.body, cmd.id);
+                const auto dst_dig = (has_single_ins || has_multi_ins || has_edits)
+                    ? crypto::Sha256::hash(cmd.body) : std::array<std::uint8_t, 32>{};
+                const auto src_dig = (has_single_ins || has_multi_ins || has_edits)
+                    ? crypto::Sha256::hash(prev_body) : std::array<std::uint8_t, 32>{};
 
                 result.id = cmd.id;
                 result.revision = next_rev;
                 result.title = cmd.title;
                 result.body = cmd.body;
                 result.published = !arows[0][1].is_null;
+
+                // Pipeline final writes while holding article row lock (up to 3 RTTs -> 1 RTT)
+                using P = pg::PgParam;
+                std::vector<pg::PgPipelineItem> fin_pipe;
+                fin_pipe.reserve(3);
+
+                std::array<P, 7> ins_single_p{};
+                std::array<P, 6> ins_multi_p{};
+                std::array<P, 7> ins_edits_p{};
+                std::vector<std::int32_t> flat;
+                std::vector<std::string> txts;
+                if (has_single_ins && body_ops.size() == 1) {
+                    ins_single_p = {
+                        P::i32(cmd.id), P::i64(next_rev), P::i64(cur_rev),
+                        P::i32(body_ops[0].offset), P::i32(body_ops[0].length_or_removed),
+                        P::bytea(src_dig), P::bytea(dst_dig),
+                    };
+                    fin_pipe.push_back({
+                        "INSERT INTO public.article_body_insertion "
+                        "(article_id, revision, source_revision, offset_utf16, length_utf16, source_digest, body_digest) "
+                        "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                        ins_single_p, {}, true,
+                    });
+                } else if (has_multi_ins && !body_ops.empty()) {
+                    flat.reserve(body_ops.size() * 2);
+                    for (const auto& op : body_ops) { flat.push_back(op.offset); flat.push_back(op.length_or_removed); }
+                    ins_multi_p = {
+                        P::i32(cmd.id), P::i64(next_rev), P::i64(cur_rev),
+                        P::bytea(src_dig), P::bytea(dst_dig), P::i32_array(flat),
+                    };
+                    fin_pipe.push_back({
+                        "INSERT INTO public.article_body_insertion "
+                        "(article_id, revision, source_revision, source_digest, body_digest, operations) "
+                        "VALUES ($1, $2, $3, $4, $5, $6)",
+                        ins_multi_p, {}, true,
+                    });
+                } else if (has_edits && !body_ops.empty()) {
+                    flat.reserve(body_ops.size() * 2);
+                    txts.reserve(body_ops.size());
+                    for (const auto& op : body_ops) {
+                        flat.push_back(op.offset);
+                        flat.push_back(op.length_or_removed);
+                        txts.push_back(op.insert);
+                    }
+                    ins_edits_p = {
+                        P::i32(cmd.id), P::i64(next_rev), P::i64(cur_rev),
+                        P::bytea(src_dig), P::bytea(dst_dig), P::i32_array(flat), P::text_array(txts),
+                    };
+                    fin_pipe.push_back({
+                        "INSERT INTO public.article_body_insertion "
+                        "(article_id, revision, source_revision, source_digest, body_digest, operations, edit_texts) "
+                        "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                        ins_edits_p, {}, true,
+                    });
+                }
+
+                const std::array<P, 4> upd_art_p = {
+                    P::i64(next_rev), P::text(cmd.title), P::text(cmd.body), P::i32(cmd.id),
+                };
+                fin_pipe.push_back({
+                    "UPDATE public.article SET revision = $1, title = $2, body = $3, updated_at = pg_catalog.clock_timestamp() "
+                    "WHERE id = $4",
+                    upd_art_p, {}, true,
+                });
+
+                const std::array<P, 8> cmd_p = {
+                    P::uuid(admin.uuid), P::uuid(cmd.idempotency_key), P::bytea(fp),
+                    P::i32(result.id), P::i64(result.revision), P::text(result.title),
+                    P::text(result.body), P::boolean(result.published),
+                };
+                fin_pipe.push_back({
+                    "INSERT INTO public.article_command "
+                    "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    cmd_p, {}, true,
+                });
+                (void)db.execute_pipeline(fin_pipe);
+                return;
             }
 
             db.execute_args("INSERT INTO public.article_command "
@@ -580,76 +629,133 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 cmd.id, next_rev, cmd.title, cmd.body);
             copy_revision_metadata(db, cmd.id, cur_rev, next_rev);
 
-            db.execute_args("UPDATE public.article SET revision = $1, published_revision = $1, title = $2, body = $3, "
-                "publication_count = $4, updated_at = pg_catalog.clock_timestamp() WHERE id = $5",
-                next_rev, cmd.title, cmd.body, next_pub_no, cmd.id);
+            // Batch A: strict-FIFO PG v3 pipeline while holding article FOR UPDATE (7 RTTs -> 1 RTT)
+            using P = pg::PgParam;
+            const std::int64_t pub_ts_ms = unix_ms_now();
+            const std::array<P, 5> upd_art_p = {
+                P::i64(next_rev), P::text(cmd.title), P::text(cmd.body), P::i32(next_pub_no), P::i32(cmd.id),
+            };
+            const std::array<P, 8> art_cmd_p = {
+                P::uuid(admin.uuid), P::uuid(cmd.idempotency_key), P::bytea(fp),
+                P::i32(cmd.id), P::i64(next_rev), P::text(cmd.title), P::text(cmd.body), P::boolean(true),
+            };
+            const std::array<P, 1> prev_p = {P::i32(cmd.id)};
+            const std::array<P, 4> pub_ups_p = {
+                P::i32(cmd.id), P::i64(next_rev), P::i32(next_pub_no), P::timestamptz_ms(pub_ts_ms),
+            };
+            const std::array<P, 2> rev_rights_p = {P::i32(cmd.id), P::i64(next_rev)};
 
-            db.execute_args("INSERT INTO public.article_command "
+            std::optional<std::int64_t> prev_pub_id;
+            std::int64_t pub_id = 1;
+            std::int32_t ev_no = 1;
+
+            std::vector<pg::PgPipelineItem> batch_a;
+            batch_a.reserve(7);
+            batch_a.push_back({
+                "UPDATE public.article SET revision = $1, published_revision = $1, title = $2, body = $3, "
+                "publication_count = $4, updated_at = pg_catalog.clock_timestamp() WHERE id = $5",
+                upd_art_p, {}, true,
+            });
+            batch_a.push_back({
+                "INSERT INTO public.article_command "
                 "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                admin.uuid, cmd.idempotency_key, fp, cmd.id, next_rev, cmd.title, cmd.body, true);
-
-            std::array<pg::PgParam, 1> prev_p = {pg::PgParam::i32(cmd.id)};
-            auto prev_pub = db.scalar("SELECT publication_id FROM public.article_publication WHERE article_id = $1", prev_p);
-            const std::int64_t pub_ts_ms = unix_ms_now();
-
-            auto pub_id_cell = db.scalar_args("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+                art_cmd_p, {}, true,
+            });
+            batch_a.push_back({
+                "SELECT publication_id FROM public.article_publication WHERE article_id = $1",
+                prev_p,
+                [&prev_pub_id](const pg::PgRowView& rv) {
+                    if (rv.size() > 0 && !rv.is_null(0)) prev_pub_id = rv.as_i64(0);
+                },
+                false,
+            });
+            batch_a.push_back({
+                "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
                 "VALUES ($1, $2, $3, $4) "
                 "ON CONFLICT (article_id) DO UPDATE SET "
                 "publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
                 "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, "
                 "published_at = EXCLUDED.published_at "
                 "RETURNING publication_id",
-                cmd.id, next_rev, next_pub_no, pg::PgTimestamptz{pub_ts_ms});
-            std::int64_t pub_id = pub_id_cell ? pub_id_cell->as_i64() : 1;
-
-            auto ev_no_cell = db.scalar(
-                "SELECT COALESCE(MAX(event_no), 0) + 1 FROM public.article_publication_history WHERE article_id = $1", prev_p);
-            std::int32_t ev_no = ev_no_cell ? ev_no_cell->as_i32(1) : 1;
-            std::string hist_kind = prev_pub ? "replace" : "publish";
-
-            db.execute_args("INSERT INTO public.article_publication_history "
-                "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'author-publish', $8, $9, $10)",
-                cmd.id,
-                ev_no,
-                next_rev,
-                next_pub_no,
-                pub_id,
-                prev_pub ? pg::PgParam::i64(prev_pub->as_i64()) : pg::PgParam::null(pg::oid::Int8),
-                hist_kind,
-                pg::PgTimestamptz{pub_ts_ms},
-                admin.uuid,
-                cmd.idempotency_key);
-
-            // Ensure rights snapshot exists when native v2 signing is enabled, then bind publication rights
+                pub_ups_p,
+                [&pub_id](const pg::PgRowView& rv) {
+                    if (rv.size() > 0 && !rv.is_null(0)) pub_id = rv.as_i64(0);
+                },
+                false,
+            });
+            batch_a.push_back({
+                "SELECT COALESCE(MAX(event_no), 0) + 1 FROM public.article_publication_history WHERE article_id = $1",
+                prev_p,
+                [&ev_no](const pg::PgRowView& rv) {
+                    if (rv.size() > 0 && !rv.is_null(0)) ev_no = rv.as_i32(0, 1);
+                },
+                false,
+            });
+            batch_a.push_back({
+                "INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING",
+                prev_p, {}, true,
+            });
             if (runtime.capabilities.native_v2_signing_enabled) {
-                db.execute_args("INSERT INTO public.article_revision_rights "
+                batch_a.push_back({
+                    "INSERT INTO public.article_revision_rights "
                     "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
                     " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
                     "VALUES ($1, $2, true, 'AllRightsReserved', '', EXTRACT(YEAR FROM clock_timestamp())::int, '', '', 'excerpt', 300, true, true, true) "
                     "ON CONFLICT (article_id, revision) DO NOTHING",
-                    cmd.id, next_rev);
+                    rev_rights_p, {}, true,
+                });
             }
-            auto rgt_id_c = db.scalar_args("INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
-                "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
-                "RETURNING id",
-                cmd.id, pub_id, next_rev);
-            std::int64_t rights_snapshot_id = rgt_id_c ? rgt_id_c->as_i64() : 0;
+            (void)db.execute_pipeline(batch_a);
 
-            // Enable public comment writes for published article
-            db.execute(
-                "INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING",
-                prev_p);
+            // Batch B: history + publication_rights + outbox in 1 strict-FIFO pipeline RTT (3 RTTs -> 1 RTT)
+            std::string hist_kind = prev_pub_id ? "replace" : "publish";
+            const std::array<P, 10> hist_p = {
+                P::i32(cmd.id),
+                P::i32(ev_no),
+                P::i64(next_rev),
+                P::i32(next_pub_no),
+                P::i64(pub_id),
+                prev_pub_id ? P::i64(*prev_pub_id) : P::null(pg::oid::Int8),
+                P::text(hist_kind),
+                P::timestamptz_ms(pub_ts_ms),
+                P::uuid(admin.uuid),
+                P::uuid(cmd.idempotency_key),
+            };
+            const std::array<P, 3> pub_rights_p = {P::i32(cmd.id), P::i64(pub_id), P::i64(next_rev)};
+            std::int64_t rights_snapshot_id = 0;
+            std::int64_t outbox_id = 0;
+            const std::array<pg::PgPipelineItem, 3> batch_b = {{
+                {
+                    "INSERT INTO public.article_publication_history "
+                    "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, 'author-publish', $8, $9, $10)",
+                    hist_p, {}, true,
+                },
+                {
+                    "INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
+                    "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
+                    "RETURNING id",
+                    pub_rights_p,
+                    [&rights_snapshot_id](const pg::PgRowView& rv) {
+                        if (rv.size() > 0 && !rv.is_null(0)) rights_snapshot_id = rv.as_i64(0);
+                    },
+                    false,
+                },
+                {
+                    "INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) "
+                    "VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp()) RETURNING id",
+                    rev_rights_p,
+                    [&outbox_id](const pg::PgRowView& rv) {
+                        if (rv.size() > 0 && !rv.is_null(0)) outbox_id = rv.as_i64(0);
+                    },
+                    false,
+                },
+            }};
+            (void)db.execute_pipeline(batch_b);
 
             // Materialize attached draft images & cover into content-addressed public media
             materialize_publication_media(runtime, db, cmd.id, pub_id, next_rev);
-
-            // Record processed outbox entry
-            auto ob_id_c = db.scalar_args("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) "
-                "VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp()) RETURNING id",
-                cmd.id, next_rev);
-            std::int64_t outbox_id = ob_id_c ? ob_id_c->as_i64() : 0;
 
             // Emit Native Publication Proofs v2 (canonical hash + ECDSA P-256 signature + transparency log head)
             record_publication_proof_v2(
@@ -1362,18 +1468,30 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::AuthoringWorkspaceSnapshot snap{1, 1, unix_ms_now(), cmd.active_article_id, cmd.tabs, 0};
 
+        if (cmd.expected_revision < 0) {
+            throw BusinessError(Rejection::Conflict, "Authoring workspace changed concurrently.");
+        }
+        snap.revision = cmd.expected_revision + 1;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto cur = db.scalar_args("SELECT revision FROM public.authoring_workspace WHERE user_id = $1 FOR UPDATE", admin.uuid);
-            std::int64_t cur_rev = cur ? cur->as_i64() : 0;
-            if (cur_rev != cmd.expected_revision) {
+            // Single-statement optimistic CAS (zero explicit FOR UPDATE; 2 RTTs -> 1 RTT)
+            std::optional<pg::PgCell> ts;
+            if (cmd.expected_revision == 0) {
+                ts = db.scalar_args(
+                    "INSERT INTO public.authoring_workspace (user_id, schema_version, revision, updated_at, active_article_id, tabs) "
+                    "VALUES ($1, 1, 1, pg_catalog.clock_timestamp(), $2, $3) "
+                    "ON CONFLICT (user_id) DO NOTHING RETURNING updated_at",
+                    admin.uuid, cmd.active_article_id, cmd.tabs);
+            } else {
+                ts = db.scalar_args(
+                    "UPDATE public.authoring_workspace "
+                    "SET revision = $2, updated_at = pg_catalog.clock_timestamp(), active_article_id = $3, tabs = $4 "
+                    "WHERE user_id = $1 AND revision = $5 RETURNING updated_at",
+                    admin.uuid, snap.revision, cmd.active_article_id, cmd.tabs, cmd.expected_revision);
+            }
+            if (!ts) {
                 throw BusinessError(Rejection::Conflict, "Authoring workspace changed concurrently.");
             }
-            snap.revision = cur_rev + 1;
-            db.execute_args("INSERT INTO public.authoring_workspace (user_id, schema_version, revision, updated_at, active_article_id, tabs) "
-                "VALUES ($1, 1, $2, pg_catalog.clock_timestamp(), $3, $4) "
-                "ON CONFLICT (user_id) DO UPDATE SET revision = EXCLUDED.revision, "
-                "updated_at = EXCLUDED.updated_at, active_article_id = EXCLUDED.active_article_id, tabs = EXCLUDED.tabs",
-                admin.uuid, snap.revision, cmd.active_article_id, cmd.tabs);
+            snap.updated_at_unix_ms = ts->as_unix_ms();
         });
 
         return aeds_no_store(snap);
