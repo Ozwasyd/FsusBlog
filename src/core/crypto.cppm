@@ -51,12 +51,32 @@ private:
     std::size_t buf_len_ = 0;
 };
 
+class Sha384 {
+public:
+    Sha384() noexcept { reset(); }
+    void reset() noexcept;
+    void update(std::span<const std::uint8_t> data) noexcept;
+    void update(std::string_view text) noexcept {
+        update(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    }
+    [[nodiscard]] std::array<std::uint8_t, 48> finalize() noexcept;
+    [[nodiscard]] static std::array<std::uint8_t, 48> hash(std::span<const std::uint8_t> data) noexcept;
+
+private:
+    std::array<std::uint64_t, 8> state_{};
+    std::array<std::uint8_t, 128> block_{};
+    std::uint64_t total_lo_ = 0;
+    std::uint64_t total_hi_ = 0;
+    std::size_t buf_len_ = 0;
+};
+
 // RFC 6455 WebSocket handshake & TOTP SHA-1
 [[nodiscard]] std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data) noexcept;
 [[nodiscard]] std::array<std::uint8_t, 20> hmac_sha1(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept;
 
-// HMAC, PBKDF2, HKDF
+// HMAC, PBKDF2, HKDF (including RFC 8446 / RFC 9001 TLS 1.3 & QUIC HKDF-Expand-Label)
 [[nodiscard]] std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept;
+[[nodiscard]] std::array<std::uint8_t, 48> hmac_sha384(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept;
 [[nodiscard]] std::array<std::uint8_t, 64> hmac_sha512(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept;
 [[nodiscard]] std::array<std::uint8_t, 32> pbkdf2_hmac_sha256(
     std::span<const std::uint8_t> password,
@@ -67,8 +87,85 @@ private:
     std::span<const std::uint8_t> salt,
     std::span<const std::uint8_t> info,
     std::size_t length);
+[[nodiscard]] std::array<std::uint8_t, 32> hkdf_extract_sha256(
+    std::span<const std::uint8_t> salt,
+    std::span<const std::uint8_t> ikm) noexcept;
+void hkdf_expand_sha256(
+    std::span<const std::uint8_t, 32> prk,
+    std::span<const std::uint8_t> info,
+    std::span<std::uint8_t> out) noexcept;
+void hkdf_expand_label_sha256(
+    std::span<const std::uint8_t, 32> secret,
+    std::string_view label,
+    std::span<const std::uint8_t> context,
+    std::span<std::uint8_t> out) noexcept;
+[[nodiscard]] std::array<std::uint8_t, 48> hkdf_extract_sha384(
+    std::span<const std::uint8_t> salt,
+    std::span<const std::uint8_t> ikm) noexcept;
+void hkdf_expand_sha384(
+    std::span<const std::uint8_t, 48> prk,
+    std::span<const std::uint8_t> info,
+    std::span<std::uint8_t> out) noexcept;
+void hkdf_expand_label_sha384(
+    std::span<const std::uint8_t, 48> secret,
+    std::string_view label,
+    std::span<const std::uint8_t> context,
+    std::span<std::uint8_t> out) noexcept;
 
-// AES-256-GCM (12-byte nonce, 16-byte authentication tag)
+// Pre-expanded hardware-accelerated AES-128/256-GCM + ECB context (zero-alloc QUIC packet AEAD & header protection)
+class alignas(16) AesGcmContext {
+public:
+    AesGcmContext() noexcept = default;
+    void init_aes128(std::span<const std::uint8_t, 16> key) noexcept;
+    void init_aes256(std::span<const std::uint8_t, 32> key) noexcept;
+    [[nodiscard]] bool initialized() const noexcept { return rounds_ == 10 || rounds_ == 14; }
+    [[nodiscard]] std::uint8_t rounds() const noexcept { return rounds_; }
+
+    // Single-block AES-ECB (used for RFC 9001 §5.4.3 QUIC header protection mask generation)
+    [[nodiscard]] std::array<std::uint8_t, 16> encrypt_block(std::span<const std::uint8_t, 16> in) const noexcept;
+
+    // Zero-allocation in-place/buffer-to-buffer AEAD seal & open (dst may alias src for in-place QUIC crypto)
+    void seal(
+        std::span<const std::uint8_t, 12> nonce,
+        std::span<const std::uint8_t> aad,
+        std::span<const std::uint8_t> plaintext,
+        std::uint8_t* dst_ciphertext,
+        std::array<std::uint8_t, 16>& out_tag) const noexcept;
+    [[nodiscard]] bool open(
+        std::span<const std::uint8_t, 12> nonce,
+        std::span<const std::uint8_t> aad,
+        std::span<const std::uint8_t> ciphertext,
+        std::span<const std::uint8_t, 16> tag,
+        std::uint8_t* dst_plaintext) const noexcept;
+
+private:
+    alignas(16) std::array<std::uint8_t, 240> rk_{};
+    alignas(16) std::array<std::uint8_t, 128> ghash_powers_{};
+    std::uint8_t rounds_ = 0;
+};
+
+// AES-128-GCM & AES-256-GCM (12-byte nonce, 16-byte authentication tag) + single-block ECB helpers
+[[nodiscard]] std::array<std::uint8_t, 16> aes128_ecb_block(
+    std::span<const std::uint8_t, 16> key,
+    std::span<const std::uint8_t, 16> in) noexcept;
+[[nodiscard]] std::array<std::uint8_t, 16> aes256_ecb_block(
+    std::span<const std::uint8_t, 32> key,
+    std::span<const std::uint8_t, 16> in) noexcept;
+
+[[nodiscard]] std::vector<std::uint8_t> aes128_gcm_seal(
+    std::span<const std::uint8_t, 16> key,
+    std::span<const std::uint8_t, 12> nonce,
+    std::span<const std::uint8_t> plaintext,
+    std::span<const std::uint8_t> aad,
+    std::array<std::uint8_t, 16>& out_tag);
+
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> aes128_gcm_open(
+    std::span<const std::uint8_t, 16> key,
+    std::span<const std::uint8_t, 12> nonce,
+    std::span<const std::uint8_t> ciphertext,
+    std::span<const std::uint8_t> aad,
+    std::span<const std::uint8_t, 16> tag);
+
 [[nodiscard]] std::vector<std::uint8_t> aes256_gcm_seal(
     std::span<const std::uint8_t, 32> key,
     std::span<const std::uint8_t, 12> nonce,
@@ -134,6 +231,37 @@ struct P256KeyPair {
     std::span<const std::uint8_t, 32> seed,
     std::span<const std::uint8_t> message);
 [[nodiscard]] std::array<std::uint8_t, 32> ed25519_public_from_seed(std::span<const std::uint8_t, 32> seed);
+
+// Constant-time X25519 (RFC 7748) & P-256 ECDHE key exchange for TLS 1.3 / QUIC
+[[nodiscard]] std::array<std::uint8_t, 32> x25519_public_from_private(std::span<const std::uint8_t, 32> private_key) noexcept;
+[[nodiscard]] std::optional<std::array<std::uint8_t, 32>> x25519_shared_secret(
+    std::span<const std::uint8_t, 32> private_key,
+    std::span<const std::uint8_t, 32> peer_public) noexcept;
+[[nodiscard]] std::optional<std::array<std::uint8_t, 32>> p256_ecdhe_shared_secret(
+    std::span<const std::uint8_t, 32> private_scalar,
+    std::span<const std::uint8_t, 65> peer_uncompressed_public);
+
+// TLS 1.3 server identity (PEM/DER X.509 certificate chain + P-256 or Ed25519 private key)
+enum class TlsKeyType : std::uint8_t { P256 = 0, Ed25519 = 1 };
+
+struct TlsIdentity {
+    TlsKeyType key_type = TlsKeyType::P256;
+    std::array<std::uint8_t, 32> private_key{}; // P-256 scalar or Ed25519 32-byte seed
+    std::vector<std::vector<std::uint8_t>> cert_chain_der; // Leaf certificate first
+};
+
+[[nodiscard]] std::optional<std::vector<std::vector<std::uint8_t>>> load_pem_certificates(std::string_view pem);
+[[nodiscard]] std::optional<std::array<std::uint8_t, 32>> load_tls_private_key(
+    std::span<const std::uint8_t> pem_or_der,
+    TlsKeyType& out_type);
+[[nodiscard]] std::optional<TlsIdentity> load_tls_identity_pem(
+    std::string_view cert_pem,
+    std::span<const std::uint8_t> key_pem_or_der);
+[[nodiscard]] std::string encode_der_cert_to_pem(std::span<const std::uint8_t> der);
+[[nodiscard]] TlsIdentity generate_self_signed_p256_identity(
+    std::string_view common_name = "localhost",
+    std::span<const std::string_view> dns_sans = {},
+    std::span<const std::array<std::uint8_t, 4>> ipv4_sans = {});
 
 [[nodiscard]] bool rsa_pkcs1_sha256_verify(
     std::span<const std::uint8_t> modulus_be,

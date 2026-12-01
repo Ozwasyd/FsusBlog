@@ -257,6 +257,42 @@ private:
 [[nodiscard]] std::ptrdiff_t sendfile_nonblocking(int sock_fd, int file_fd, std::uint64_t offset, std::size_t count, bool& would_block) noexcept;
 void close_fd(int fd) noexcept;
 
+// Non-blocking UDP Socket Primitives (used by Native QUIC v1 / HTTP/3 Engine)
+struct UdpEndpoint {
+    std::array<std::uint8_t, 16> addr_bytes{}; // IPv4 in [0..3], IPv6 in [0..15]
+    std::uint16_t port = 0;
+    bool is_ipv6 = false;
+    bool is_loopback = false;
+
+    [[nodiscard]] bool operator==(const UdpEndpoint&) const noexcept = default;
+    [[nodiscard]] std::string to_ip_string() const;
+};
+
+struct UdpPacketMeta {
+    UdpEndpoint peer{};
+    std::size_t size = 0;
+};
+
+[[nodiscard]] int create_nonblocking_udp_listener(std::string_view bind_host, std::uint16_t port, bool reuse_port = true);
+[[nodiscard]] int create_nonblocking_udp_client(bool ipv6 = false);
+[[nodiscard]] std::optional<UdpEndpoint> udp_endpoint_from_ip(std::string_view ip, std::uint16_t port) noexcept;
+[[nodiscard]] std::ptrdiff_t udp_recvfrom_nonblocking(
+    int fd,
+    std::span<std::uint8_t> buf,
+    UdpEndpoint& out_peer,
+    bool& would_block) noexcept;
+[[nodiscard]] std::ptrdiff_t udp_sendto_nonblocking(
+    int fd,
+    std::span<const std::uint8_t> buf,
+    const UdpEndpoint& peer,
+    bool& would_block) noexcept;
+[[nodiscard]] std::size_t udp_recv_batch(
+    int fd,
+    std::span<std::uint8_t*> bufs,
+    std::size_t buf_cap,
+    std::span<UdpPacketMeta> out_meta,
+    bool& would_block) noexcept;
+
 // Subprocess execution with stdin/stdout capture and hard wall-clock timeout (for PDF toolchain & PluginWorker)
 struct SubprocessResult {
     int exit_code = -1;

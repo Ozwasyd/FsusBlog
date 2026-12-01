@@ -1178,6 +1178,273 @@ void close_fd(int fd) noexcept {
     if (fd >= 0) ::close(fd);
 }
 
+namespace {
+
+void configure_udp_socket(int fd, int family) noexcept {
+    // Best-effort enlarge kernel UDP buffers (4 MiB -> 2 MiB -> 1 MiB) for QUIC burst absorption.
+    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024}) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
+    }
+    for (int sz : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024}) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
+    }
+    if (family == AF_INET) {
+#if defined(IP_DONTFRAG)
+        int one = 1;
+        ::setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &one, sizeof(one));
+#elif defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)
+        int val = IP_PMTUDISC_DO;
+        ::setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &val, sizeof(val));
+#endif
+    } else if (family == AF_INET6) {
+#if defined(IPV6_DONTFRAG)
+        int one = 1;
+        ::setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &one, sizeof(one));
+#elif defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DO)
+        int val = IPV6_PMTUDISC_DO;
+        ::setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &val, sizeof(val));
+#endif
+    }
+}
+
+void sockaddr_to_udp_endpoint(const struct sockaddr_storage& ss, UdpEndpoint& out) noexcept {
+    out = UdpEndpoint{};
+    if (ss.ss_family == AF_INET) {
+        const auto* a4 = reinterpret_cast<const struct sockaddr_in*>(&ss);
+        std::memcpy(out.addr_bytes.data(), &a4->sin_addr.s_addr, 4);
+        out.port = ntohs(a4->sin_port);
+        out.is_ipv6 = false;
+        out.is_loopback = ((ntohl(a4->sin_addr.s_addr) & 0xFF000000u) == 0x7F000000u);
+    } else if (ss.ss_family == AF_INET6) {
+        const auto* a6 = reinterpret_cast<const struct sockaddr_in6*>(&ss);
+        std::memcpy(out.addr_bytes.data(), &a6->sin6_addr.s6_addr, 16);
+        out.port = ntohs(a6->sin6_port);
+        out.is_ipv6 = true;
+        if (IN6_IS_ADDR_LOOPBACK(&a6->sin6_addr)) {
+            out.is_loopback = true;
+        } else if (IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr)) {
+            std::uint32_t v4 = 0;
+            std::memcpy(&v4, &a6->sin6_addr.s6_addr[12], 4);
+            out.is_loopback = ((ntohl(v4) & 0xFF000000u) == 0x7F000000u);
+        }
+    }
+}
+
+socklen_t udp_endpoint_to_sockaddr(const UdpEndpoint& ep, struct sockaddr_storage& ss) noexcept {
+    std::memset(&ss, 0, sizeof(ss));
+    if (!ep.is_ipv6) {
+        auto* a4 = reinterpret_cast<struct sockaddr_in*>(&ss);
+        a4->sin_family = AF_INET;
+        a4->sin_port = htons(ep.port);
+        std::memcpy(&a4->sin_addr.s_addr, ep.addr_bytes.data(), 4);
+        return static_cast<socklen_t>(sizeof(struct sockaddr_in));
+    }
+    auto* a6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
+    a6->sin6_family = AF_INET6;
+    a6->sin6_port = htons(ep.port);
+    std::memcpy(&a6->sin6_addr.s6_addr, ep.addr_bytes.data(), 16);
+    return static_cast<socklen_t>(sizeof(struct sockaddr_in6));
+}
+
+} // namespace
+
+std::string UdpEndpoint::to_ip_string() const {
+    char buf[INET6_ADDRSTRLEN]{};
+    if (!is_ipv6) {
+        struct in_addr a4{};
+        std::memcpy(&a4.s_addr, addr_bytes.data(), 4);
+        if (::inet_ntop(AF_INET, &a4, buf, sizeof(buf))) return std::string(buf);
+    } else {
+        struct in6_addr a6{};
+        std::memcpy(&a6.s6_addr, addr_bytes.data(), 16);
+        if (::inet_ntop(AF_INET6, &a6, buf, sizeof(buf))) return std::string(buf);
+    }
+    return {};
+}
+
+std::optional<UdpEndpoint> udp_endpoint_from_ip(std::string_view ip, std::uint16_t port) noexcept {
+    if (ip.empty() || ip.size() >= INET6_ADDRSTRLEN) return std::nullopt;
+    char zbuf[INET6_ADDRSTRLEN]{};
+    std::memcpy(zbuf, ip.data(), ip.size());
+    struct in_addr a4{};
+    if (::inet_pton(AF_INET, zbuf, &a4) == 1) {
+        UdpEndpoint ep{};
+        std::memcpy(ep.addr_bytes.data(), &a4.s_addr, 4);
+        ep.port = port;
+        ep.is_ipv6 = false;
+        ep.is_loopback = ((ntohl(a4.s_addr) & 0xFF000000u) == 0x7F000000u);
+        return ep;
+    }
+    struct in6_addr a6{};
+    if (::inet_pton(AF_INET6, zbuf, &a6) == 1) {
+        UdpEndpoint ep{};
+        std::memcpy(ep.addr_bytes.data(), &a6.s6_addr, 16);
+        ep.port = port;
+        ep.is_ipv6 = true;
+        if (IN6_IS_ADDR_LOOPBACK(&a6)) {
+            ep.is_loopback = true;
+        } else if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            std::uint32_t v4 = 0;
+            std::memcpy(&v4, &a6.s6_addr[12], 4);
+            ep.is_loopback = ((ntohl(v4) & 0xFF000000u) == 0x7F000000u);
+        }
+        return ep;
+    }
+    return std::nullopt;
+}
+
+int create_nonblocking_udp_listener(std::string_view bind_host, std::uint16_t port, bool reuse_port) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+    hints.ai_flags = AI_PASSIVE;
+
+    std::string h(bind_host.empty() ? "127.0.0.1" : bind_host);
+    std::string p = std::to_string(port);
+    struct addrinfo* res = nullptr;
+    if (::getaddrinfo(h.c_str(), p.c_str(), &hints, &res) != 0 || !res) {
+        throw std::runtime_error("getaddrinfo failed for UDP listener: " + h);
+    }
+
+    int udp_fd = -1;
+    for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        int fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        set_cloexec_nonblock(fd, true);
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#if defined(SO_REUSEPORT)
+        if (reuse_port) ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#else
+        (void)reuse_port;
+#endif
+        if (rp->ai_family == AF_INET6) {
+            int v6only = (h == "::" || h == "[::]") ? 0 : 1;
+            ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        }
+        configure_udp_socket(fd, rp->ai_family);
+        if (::bind(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+            udp_fd = fd;
+            break;
+        }
+        ::close(fd);
+    }
+    ::freeaddrinfo(res);
+    if (udp_fd < 0) {
+        throw std::runtime_error(std::format("Failed to bind UDP listener on {}:{}", h, port));
+    }
+    return udp_fd;
+}
+
+int create_nonblocking_udp_client(bool ipv6) {
+    const int family = ipv6 ? AF_INET6 : AF_INET;
+    int fd = ::socket(family, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) throw std::runtime_error("Failed to create UDP client socket");
+    set_cloexec_nonblock(fd, true);
+    configure_udp_socket(fd, family);
+    return fd;
+}
+
+std::ptrdiff_t udp_recvfrom_nonblocking(
+    int fd,
+    std::span<std::uint8_t> buf,
+    UdpEndpoint& out_peer,
+    bool& would_block) noexcept {
+    would_block = false;
+    struct sockaddr_storage ss{};
+    socklen_t slen = sizeof(ss);
+    while (true) {
+        ssize_t n = ::recvfrom(fd, buf.data(), buf.size(), 0,
+                               reinterpret_cast<struct sockaddr*>(&ss), &slen);
+        if (n >= 0) {
+            sockaddr_to_udp_endpoint(ss, out_peer);
+            return static_cast<std::ptrdiff_t>(n);
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            would_block = true;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+std::ptrdiff_t udp_sendto_nonblocking(
+    int fd,
+    std::span<const std::uint8_t> buf,
+    const UdpEndpoint& peer,
+    bool& would_block) noexcept {
+    would_block = false;
+    struct sockaddr_storage ss{};
+    const socklen_t slen = udp_endpoint_to_sockaddr(peer, ss);
+    while (true) {
+        ssize_t n = ::sendto(fd, buf.data(), buf.size(), 0,
+                             reinterpret_cast<const struct sockaddr*>(&ss), slen);
+        if (n >= 0) return static_cast<std::ptrdiff_t>(n);
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            would_block = true;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+std::size_t udp_recv_batch(
+    int fd,
+    std::span<std::uint8_t*> bufs,
+    std::size_t buf_cap,
+    std::span<UdpPacketMeta> out_meta,
+    bool& would_block) noexcept {
+    would_block = false;
+    const std::size_t max_n = std::min({bufs.size(), out_meta.size(), std::size_t{32}});
+    if (max_n == 0 || buf_cap == 0) return 0;
+#if defined(__linux__) && defined(MSG_WAITFORONE)
+    std::array<struct mmsghdr, 32> msgs{};
+    std::array<struct iovec, 32> iovs{};
+    std::array<struct sockaddr_storage, 32> addrs{};
+    for (std::size_t i = 0; i < max_n; ++i) {
+        iovs[i].iov_base = bufs[i];
+        iovs[i].iov_len = buf_cap;
+        msgs[i].msg_hdr.msg_name = &addrs[i];
+        msgs[i].msg_hdr.msg_namelen = sizeof(struct sockaddr_storage);
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+    int rc = 0;
+    while (true) {
+        rc = ::recvmmsg(fd, msgs.data(), static_cast<unsigned int>(max_n), MSG_DONTWAIT, nullptr);
+        if (rc >= 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            would_block = true;
+            return 0;
+        }
+        return 0;
+    }
+    for (int i = 0; i < rc; ++i) {
+        sockaddr_to_udp_endpoint(addrs[static_cast<std::size_t>(i)], out_meta[static_cast<std::size_t>(i)].peer);
+        out_meta[static_cast<std::size_t>(i)].size = static_cast<std::size_t>(msgs[static_cast<std::size_t>(i)].msg_len);
+    }
+    return static_cast<std::size_t>(rc);
+#else
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < max_n; ++i) {
+        bool wb = false;
+        const auto n = udp_recvfrom_nonblocking(fd, std::span<std::uint8_t>(bufs[i], buf_cap), out_meta[i].peer, wb);
+        if (n < 0) break;
+        if (wb) {
+            would_block = (count == 0);
+            break;
+        }
+        out_meta[i].size = static_cast<std::size_t>(n);
+        ++count;
+    }
+    return count;
+#endif
+}
+
 SubprocessResult run_subprocess(
     std::string_view executable,
     std::span<const std::string> args,

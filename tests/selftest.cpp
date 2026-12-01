@@ -470,6 +470,224 @@ void test_low_level_primitives_and_crypto() {
     std::cout << "  [PASS] Hardware Crypto (SHA-256/AES-GCM/PMULL/CRC32), SWAR UTF-8, StripedCounter, IpCidrTable, FlatAcAutomaton\n";
 }
 
+void test_quic_tls_crypto_and_udp_primitives() {
+    auto hex_arr32 = [](std::string_view hex) {
+        auto v = from_hex(hex).value();
+        check(v.size() == 32, "Expected 32-byte hex vector");
+        std::array<std::uint8_t, 32> out{};
+        std::memcpy(out.data(), v.data(), 32);
+        return out;
+    };
+    auto hex_arr16 = [](std::string_view hex) {
+        auto v = from_hex(hex).value();
+        check(v.size() == 16, "Expected 16-byte hex vector");
+        std::array<std::uint8_t, 16> out{};
+        std::memcpy(out.data(), v.data(), 16);
+        return out;
+    };
+    auto hex_arr12 = [](std::string_view hex) {
+        auto v = from_hex(hex).value();
+        check(v.size() == 12, "Expected 12-byte hex vector");
+        std::array<std::uint8_t, 12> out{};
+        std::memcpy(out.data(), v.data(), 12);
+        return out;
+    };
+
+    // 1. FIPS 180-4 SHA-384 + HMAC-SHA384 + HKDF-SHA384
+    {
+        auto d384 = crypto::Sha384::hash(as_bytes("abc"));
+        check(to_lower_hex(d384) ==
+              "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+              "SHA-384('abc') matches FIPS 180-4 vector");
+        auto prk384 = crypto::hkdf_extract_sha384(as_bytes("salt"), as_bytes("ikm"));
+        std::array<std::uint8_t, 32> key384{};
+        crypto::hkdf_expand_label_sha384(prk384, "quic key", {}, key384);
+        check(key384 != std::array<std::uint8_t, 32>{}, "HKDF-SHA384 Expand-Label produces non-zero key");
+    }
+
+    // 2. RFC 7748 §6.1 X25519 Official Diffie-Hellman Test Vector + low-order rejection
+    {
+        const auto a_priv = hex_arr32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        const auto a_pub = crypto::x25519_public_from_private(a_priv);
+        check(to_lower_hex(a_pub) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+              "RFC 7748 X25519 Alice public key exact match");
+
+        const auto b_priv = hex_arr32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        const auto b_pub = crypto::x25519_public_from_private(b_priv);
+        check(to_lower_hex(b_pub) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+              "RFC 7748 X25519 Bob public key exact match");
+
+        const auto shared_ab = crypto::x25519_shared_secret(a_priv, b_pub);
+        const auto shared_ba = crypto::x25519_shared_secret(b_priv, a_pub);
+        check(shared_ab.has_value() && shared_ba.has_value() && *shared_ab == *shared_ba &&
+              to_lower_hex(*shared_ab) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+              "RFC 7748 X25519 shared secret exact match");
+
+        // Low-order peer point (all zeros) must be rejected per RFC 7748 §6.1
+        constexpr std::array<std::uint8_t, 32> zero_pub{};
+        check(!crypto::x25519_shared_secret(a_priv, zero_pub).has_value(),
+              "X25519 rejects all-zero low-order peer public key");
+    }
+
+    // 3. P-256 ECDHE agreement + off-curve rejection
+    {
+        auto kp1 = crypto::p256_generate_keypair();
+        auto kp2 = crypto::p256_generate_keypair();
+        auto s12 = crypto::p256_ecdhe_shared_secret(kp1.private_scalar, kp2.uncompressed_public);
+        auto s21 = crypto::p256_ecdhe_shared_secret(kp2.private_scalar, kp1.uncompressed_public);
+        check(s12.has_value() && s21.has_value() && *s12 == *s21, "P-256 ECDHE shared secrets agree");
+        auto bad_pub = kp2.uncompressed_public;
+        bad_pub[64] ^= 0x01u;
+        check(!crypto::p256_ecdhe_shared_secret(kp1.private_scalar, bad_pub).has_value(),
+              "P-256 ECDHE rejects off-curve peer public key");
+    }
+
+    // 4. NIST SP 800-38D AES-128-GCM official Test Case 4 (60B PT + 20B AAD) & in-place AesGcmContext
+    {
+        const auto k = hex_arr16("feffe9928665731c6d6a8f9467308308");
+        const auto iv = hex_arr12("cafebabefacedbaddecaf888");
+        const auto pt = from_hex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39").value();
+        const auto aad = from_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2").value();
+        std::array<std::uint8_t, 16> tag{};
+        auto ct = crypto::aes128_gcm_seal(k, iv, pt, aad, tag);
+        check(to_lower_hex(ct) ==
+              "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+              "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091" &&
+              to_lower_hex(tag) == "5bc94fbc3221a5db94fae95ae7121a47",
+              "AES-128-GCM matches NIST SP 800-38D Test Case 4 bit-exact");
+
+        // In-place AesGcmContext seal + open + tamper check (AES-128 & AES-256)
+        crypto::AesGcmContext ctx128;
+        ctx128.init_aes128(k);
+        std::vector<std::uint8_t> buf = pt;
+        std::array<std::uint8_t, 16> tag2{};
+        ctx128.seal(iv, aad, buf, buf.data(), tag2);
+        check(buf == ct && tag2 == tag, "In-place AesGcmContext AES-128 seal matches NIST vector");
+        std::array<std::uint8_t, 16> bad_tag = tag2;
+        bad_tag[0] ^= 0x80u;
+        check(!ctx128.open(iv, aad, buf, bad_tag, buf.data()) && buf == ct,
+              "In-place AesGcmContext open rejects tampered tag without modifying ciphertext");
+        check(ctx128.open(iv, aad, buf, tag2, buf.data()) && buf == pt,
+              "In-place AesGcmContext open decrypts bit-exact");
+
+        // Multi-block (>64B stitched 4-way loop) AES-128-GCM round-trip
+        std::vector<std::uint8_t> big(1234, 0xA5u);
+        for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<std::uint8_t>(i * 31 + 7);
+        std::vector<std::uint8_t> big_buf = big;
+        ctx128.seal(iv, aad, big_buf, big_buf.data(), tag2);
+        check(big_buf != big && ctx128.open(iv, aad, big_buf, tag2, big_buf.data()) && big_buf == big,
+              "4-way stitched AES-128-GCM handles 1234-byte QUIC payload in place");
+    }
+
+    // 5. RFC 9001 Appendix A.1 QUIC v1 Initial Secrets + Header Protection Keys Exact Vectors
+    {
+        const auto dcid = from_hex("8394c8f03e515708").value();
+        const auto salt = from_hex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a").value();
+        const auto initial_secret = crypto::hkdf_extract_sha256(salt, dcid);
+        check(to_lower_hex(initial_secret) == "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44",
+              "RFC 9001 A.1 initial_secret exact match");
+
+        std::array<std::uint8_t, 32> client_sec{}, server_sec{};
+        crypto::hkdf_expand_label_sha256(initial_secret, "client in", {}, client_sec);
+        crypto::hkdf_expand_label_sha256(initial_secret, "server in", {}, server_sec);
+        check(to_lower_hex(client_sec) == "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea" &&
+              to_lower_hex(server_sec) == "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b",
+              "RFC 9001 A.1 client/server initial secrets exact match");
+
+        std::array<std::uint8_t, 16> c_key{}, c_hp{}, s_key{}, s_hp{};
+        std::array<std::uint8_t, 12> c_iv{}, s_iv{};
+        crypto::hkdf_expand_label_sha256(client_sec, "quic key", {}, c_key);
+        crypto::hkdf_expand_label_sha256(client_sec, "quic iv", {}, c_iv);
+        crypto::hkdf_expand_label_sha256(client_sec, "quic hp", {}, c_hp);
+        crypto::hkdf_expand_label_sha256(server_sec, "quic key", {}, s_key);
+        crypto::hkdf_expand_label_sha256(server_sec, "quic iv", {}, s_iv);
+        crypto::hkdf_expand_label_sha256(server_sec, "quic hp", {}, s_hp);
+        check(to_lower_hex(c_key) == "1f369613dd76d5467730efcbe3b1a22d" &&
+              to_lower_hex(c_iv)  == "fa044b2f42a3fd3b46fb255c" &&
+              to_lower_hex(c_hp)  == "9f50449e04a0e810283a1e9933adedd2" &&
+              to_lower_hex(s_key) == "cf3a5331653c364c88f0f379b6067e37" &&
+              to_lower_hex(s_iv)  == "0ac1493ca1905853b0bba03e" &&
+              to_lower_hex(s_hp)  == "c206b8d9b9f0f37644430b490eeaa314",
+              "RFC 9001 A.1 client/server quic key, iv, hp exact match");
+
+        // RFC 9001 Appendix A.2 header protection mask check on sample
+        const auto sample = hex_arr16("d1b1c98dd7689fb8ec11d242b123dc9b");
+        const auto mask = crypto::aes128_ecb_block(c_hp, sample);
+        check(to_lower_hex(std::span<const std::uint8_t>(mask.data(), 5)) == "437b9aec36",
+              "RFC 9001 A.2 AES-128-ECB header protection mask exact match");
+    }
+
+    // 6. Self-signed X.509 v3 P-256 cert + PEM round-trip + Ed25519 PKCS#8 loader
+    {
+        auto id = crypto::generate_self_signed_p256_identity("localhost");
+        check(id.key_type == crypto::TlsKeyType::P256 && id.cert_chain_der.size() == 1 && id.cert_chain_der[0][0] == 0x30,
+              "Generated self-signed X.509 v3 P-256 identity");
+        const std::string cert_pem = crypto::encode_der_cert_to_pem(id.cert_chain_der[0]);
+        auto kp = crypto::p256_load_pkcs8(id.private_key);
+        check(kp.has_value(), "Reload P-256 PKCS#8");
+        auto reloaded = crypto::load_tls_identity_pem(cert_pem, kp->pkcs8_der);
+        check(reloaded.has_value() && reloaded->key_type == crypto::TlsKeyType::P256 &&
+              reloaded->private_key == id.private_key && reloaded->cert_chain_der == id.cert_chain_der,
+              "TLS identity PEM/PKCS#8 round-trip matches bit-exact");
+
+        // Ed25519 PKCS#8 DER parse check (RFC 8410)
+        std::vector<std::uint8_t> ed_pkcs8{
+            0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70,
+            0x04, 0x22, 0x04, 0x20,
+        };
+        std::array<std::uint8_t, 32> ed_seed{};
+        for (std::size_t i = 0; i < 32; ++i) { ed_seed[i] = static_cast<std::uint8_t>(i + 1); ed_pkcs8.push_back(ed_seed[i]); }
+        crypto::TlsKeyType kt = crypto::TlsKeyType::P256;
+        auto parsed_ed = crypto::load_tls_private_key(ed_pkcs8, kt);
+        check(parsed_ed.has_value() && kt == crypto::TlsKeyType::Ed25519 && *parsed_ed == ed_seed,
+              "Ed25519 PKCS#8 private key loader extracts exact 32-byte seed");
+    }
+
+    // 7. Non-blocking UDP loopback send/recv + batch recv
+    {
+        int srv_fd = sys::create_nonblocking_udp_listener("127.0.0.1", 0, false);
+        int cli_fd = sys::create_nonblocking_udp_client(false);
+        const std::uint16_t port = sys::socket_local_port(srv_fd);
+        check(port != 0, "UDP listener bound ephemeral loopback port");
+        auto dst = sys::udp_endpoint_from_ip("127.0.0.1", port);
+        check(dst.has_value() && dst->is_loopback && dst->to_ip_string() == "127.0.0.1", "Parsed IPv4 loopback UdpEndpoint");
+
+        bool wb = false;
+        std::array<std::uint8_t, 64> rx{};
+        sys::UdpEndpoint peer{};
+        check(sys::udp_recvfrom_nonblocking(srv_fd, rx, peer, wb) == 0 && wb, "Empty UDP recv returns would_block");
+
+        const auto msg1 = as_bytes("fsus-quic-udp-1");
+        const auto msg2 = as_bytes("fsus-quic-udp-22");
+        check(sys::udp_sendto_nonblocking(cli_fd, msg1, *dst, wb) == static_cast<std::ptrdiff_t>(msg1.size()) && !wb,
+              "UDP client sends datagram 1");
+        check(sys::udp_sendto_nonblocking(cli_fd, msg2, *dst, wb) == static_cast<std::ptrdiff_t>(msg2.size()) && !wb,
+              "UDP client sends datagram 2");
+
+        std::array<std::array<std::uint8_t, 64>, 4> batch_bufs{};
+        std::array<std::uint8_t*, 4> ptrs{batch_bufs[0].data(), batch_bufs[1].data(), batch_bufs[2].data(), batch_bufs[3].data()};
+        std::array<sys::UdpPacketMeta, 4> meta{};
+        std::size_t got = 0;
+        for (int retry = 0; retry < 20 && got < 2; ++retry) {
+            std::size_t n = sys::udp_recv_batch(srv_fd, std::span(ptrs).subspan(got), 64, std::span(meta).subspan(got), wb);
+            got += n;
+            if (got < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(got == 2 && meta[0].size == msg1.size() && meta[1].size == msg2.size() &&
+              std::ranges::equal(std::span(batch_bufs[0].data(), meta[0].size), msg1) &&
+              std::ranges::equal(std::span(batch_bufs[1].data(), meta[1].size), msg2) &&
+              meta[0].peer.is_loopback && meta[0].peer.port != 0,
+              "UDP batch recv receives both datagrams bit-exact with loopback peer address");
+
+        sys::close_fd(cli_fd);
+        sys::close_fd(srv_fd);
+    }
+
+    std::cout << "  [PASS] QUIC/TLS 1.3 Crypto & UDP Primitives (SHA-384, RFC 7748 X25519, P-256 ECDHE, NIST AES-128-GCM, RFC 9001 A.1/A.2, X.509 v3, Nonblocking UDP)\n";
+}
+
 void test_public_article_timestamp_rendering() {
     using namespace std::chrono;
     auto utc_ms = [](sys_days day) {
@@ -4608,6 +4826,7 @@ int main() {
     test_aeds_crc16_fold_boundaries();
     test_fixed_huffman_packing_parity();
     test_low_level_primitives_and_crypto();
+    test_quic_tls_crypto_and_udp_primitives();
     test_p256_rfc6979_vectors();
     test_utf8_ascii_prefix_boundaries();
     test_pg_incremental_message_reader();
