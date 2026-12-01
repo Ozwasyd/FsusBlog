@@ -1,0 +1,65 @@
+# Three-Mode Public Search and Author Full-Text Search
+
+> **Role**: Functional contract
+> **Audience**: Search/backend/frontend engineers and operators
+> **Authority**: Implemented in `src/contracts/search_engine.cpp`, `src/http_public/public_and_media_endpoints.cpp`, `src/server_domains/authoring_extended_endpoints.cpp`, `data/CaseFolding.txt`, and `contracts/search-sc-tc-map.json`.
+
+## 1. Scope & Boundaries
+
+Covers both **zero-database-query public search** (built inside `PublicSnapshot` with server BM25+WAND, local FSPK v4 shards + FSPT v4 deltas, and disk-spooled wide corpus) and **PostgreSQL-backed author full-text & property search** across private drafts and revisions.
+
+## 2. Prerequisites & Configuration
+
+| Variable / Asset | Default | Behavior |
+| --- | --- | --- |
+| `FSUSBLOG_PUBLIC_SEARCH_MODE` | `"server"` | `"server" \| "auto" \| "local"` (fail-closed on any other non-empty string) |
+| `FSUSBLOG_LOCAL_SEARCH_CORPUS` | `1` | Builds local FSPK v4 shards (`<= 128` pages, `<= 64 MiB` total) |
+| `FSUSBLOG_WIDE_SEARCH_CORPUS` | `1` | Builds wide corpus (`<= 512` pages, `<= 256 MiB` total; disk-spooled above `32 MiB`) |
+| `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` | `0` (auto) | Parallel changed-document analyzer threads (`0..4`; `1` forces serial; empty string throws) |
+| `TMPDIR` | `"/tmp"` | Directory for unlinked `0600` wide-corpus spool files (`FileFd::create_unlinked_temp`) |
+| `data/CaseFolding.txt` & `contracts/search-sc-tc-map.json` | Embedded | Compiled into 65,536-entry BMP `AnalyzerTables` (Unicode 17 `C`+`F` folding + Traditional->Simplified Chinese) |
+
+> **Factual note on `contracts/search-lexicon.json`**: Although embedded into `fsus.resources`, `src/contracts/search_engine.cpp` does not invoke lexicon segmentation. Tokenization uses a 15-word stopword set (`the, and, for, with, that, this, from, are, was, were, 的, 了, 和, 是, 在`) and CJK unigram+bigram extraction.
+
+## 3. Behavior Contract
+
+### 3.1 Text Normalization & Tokenization (`AnalyzerTables`)
+
+- **Pure-ASCII SWAR Fast Path**: 8-byte `0x8080808080808080` scan bypasses the 256 KiB BMP table via a 128-entry `AsciiWordFoldLut`.
+- **Unicode & CJK**: Folds fullwidth ASCII (`FF01..FF5E`), Unicode 17 case folding (`C` and `F`), and Traditional-to-Simplified Chinese. Non-CJK tokens include ASCII alphanumerics + Latin Extended + Greek/Cyrillic (`<= 128 B/token`, `<= 32,768` tokens). CJK runs emit unigrams for length 1, and **unigrams (index time only; skipped at query time) + overlapping bigrams** (both index and query time) for length >= 2. Terms are hashed with Murmur3-32 (`seed = 0`).
+
+### 3.2 Server-Side LSM BM25 + Block-Max WAND (`FAS4` & `PublicSearchV2`)
+
+- **Field Weights**: `title = 4.5`, `category = 3.0`, `tags = 3.0`, `headings = 2.5`, `summary = 2.2`, `code = 1.4`, `body = 1.0`. BM25 parameters: `k1 = 1.2`, `b = 0.75`.
+- **Block-Max WAND**: Each immutable `SearchSegment` stores 64-document skip blocks (`BlockMeta{max_doc, max_tf_norm}`). Enabled when `!sort_latest && total_df_work > 512 && top_k <= 256`; switches `PublicSearchTotalRelation` from `Exact` (`0`) to `LowerBound` (`1`) whenever a block is pruned. Match tiers rank `Primary` (`0`, all query terms matched) strictly above `Relaxed` (`1`, partial match).
+- **Snippets & Highlights**: Computed lazily only for the returned slice (`Summary -> Body -> Title`, `[-80, +320]` UTF-8 window, max `16` highlights) with UTF-16 code-unit bounds verified never to split surrogate pairs.
+- **Incremental LSM Rebuilds**: Diffs documents against the prior snapshot, analyzes only changed documents in parallel, carries forward immutable segments with 64-bit tombstone bitsets, appends a delta segment, and compacts into one clean segment when `segments > 6`, tombstones `> 25%`, or `avgdl` drifts `> 20%`.
+- **Caching**: `BoundedSearchFrameCache` (512 entries / `8 MiB` cap, skips frames `> 4 MiB`) with SingleFlight deduplication.
+- **Routes**:
+  - `GET /api/binary/article/search/query.aeds` — legacy FAS4 (`FrameType::ArticleSearch = 4`, magic `"FAS4"`, `q <= 128`, `sort=relevance|latest`, header `X-Fsus-Search-Total`).
+  - `GET /api/v2/public/search.aeds` — `PublicSearchResult` (`FrameType = 33081`, profile `3` / `"bm25f-concept-v3"`, `size` `1..100`, HMAC-signed `SearchCursor`).
+  - `GET /api/v2/public/index.aeds` — paginated index (`200` items/page, max `200` pages, headers `X-Fsus-Search-Index-Pages`, `X-Fsus-Search-Index-Generation`).
+
+### 3.3 Local FSPK v4 Shards, FSPT v4 Deltas & Disk-Spooled Wide Corpus
+
+- **FSPK v4 / FHS2 v4 (`GET|HEAD /api/v2/public/search-corpus`)**: Published articles sorted ascending by `article.id`, partitioned at `200` docs or `8 MiB - 512 B` per page (caps: `128` pages / `64 MiB` local). Quantizes `[title_tf, meta_tf, body_tf]` (`0..17`) and up to 256 delta-encoded positions. Unchanged pages are reused O(1) across snapshot generations by `(article_id, fingerprint)`.
+- **FSPT v4 Delta Patches** (emitted only when patch `<= 50%` of target):
+  - **Page-0 Delta (V3)**: 24 B `FSPT` v4 header (`<= 512 KiB`), triggered by client `X-Fsus-Search-Corpus-Delta-From` -> response `X-Fsus-Search-Corpus-Delta: fspt-v4`.
+  - **Continuation Page Patch (V2, `page >= 2`)**: 108 B `FSPT` v4 header (`<= 64 KiB` patch on `<= 512 KiB` page), negotiated via `Accept: application/vnd.fsus.search-patch` + `baseGeneration` + `If-None-Match` (`X-Fsus-Search-Corpus-Target-Digest`).
+- **Wide Corpus (`GET|HEAD /api/v2/public/search-corpus/wide/v1/manifest.aeds` & `pages/{page}`)**: Caps `512` pages / `256 MiB`. Shares RAM buffers with local corpus up to `32 MiB`; above `32 MiB`, spools to an unlinked `0600` temp file (reusing the prior spool FD when manifest SHA-256 matches) and serves pages locklessly via `pread_exact`.
+
+### 3.4 Author Full-Text & Property Search
+
+- **Endpoint**: `POST /api/v2/authoring/full-text/search.aeds` (admin auth, owner-scoped) dispatches all **11** V2 query-to-page `FrameType`s (`AuthorTextSearchQuery`, `Ranked`, `Faceted`, `Qualified`, `Summary`, `Heading`, `PropertyFacet`, `PropertySort`, `PropertyText`, `PropertyTextQualified`, `PropertyTextMixed`).
+- **Background Indexing**: `run_author_text_rebuild_tick` runs every `4 s` in `BackgroundWorkers` (8 dirty articles + 4 property rebuild jobs/tick), storing postings with both UTF-8 and UTF-16 token offsets in `author_text_document`, `author_text_posting`, `author_text_property_document`, `author_text_property_posting`, and `author_text_rebuild_job`.
+
+## 4. Security & Privacy Boundaries
+
+- Public search indexes exclusively published, non-deleted articles from `PublicSnapshot`—never private drafts, deleted articles, or author-only properties.
+- Search cursors are HMAC-SHA256-authenticated against `(generation, offset, SHA256(sort|query))`; stale or tampered cursors fail closed cleanly so clients restart from page 1.
+- Wide-corpus spool files are created unlinked with mode `0600` inside `TMPDIR` and are reclaimed automatically by the OS upon snapshot retirement or process exit.
+
+## 5. Verification Entry Points
+
+- `python3 tools/build.py --run-selftest` (`test_wand_lsm_fspt_and_disk_spooled_wide_search`; opt-in `FSUSBLOG_SEARCH_BENCH_COMPARE=1`, `FSUSBLOG_SEARCH_OVER_CAP_SELFTEST=1`)
+- `python3 tools/verify_pg18_e2e.py` (opt-in `FSUSBLOG_E2E_AUTHOR_TEXT_BATCH=1`, `FSUSBLOG_E2E_PROPERTY_TEXT_BATCH=1`)

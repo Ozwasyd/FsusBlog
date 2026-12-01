@@ -12,6 +12,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  docs:
+    name: Documentation Integrity & Code Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify documentation links, structure, and code/config/module/CLI/schema parity
+        run: |
+          python3 tools/check-docs.py
+
   linux-x86_64:
     name: Linux x86_64 (Clang + libc++ C++23 Modules + PG18 E2E)
     runs-on: ubuntu-24.04

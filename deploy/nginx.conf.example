@@ -1,6 +1,6 @@
 # FsusBlogV3 Production Nginx 1.25+ Reverse Proxy Example (HTTP/3 QUIC + HTTP/2 + WebSocket)
 # Enable FSUSBLOG_TRUST_LOOPBACK_PROXY=1 when proxying from 127.0.0.1.
-# Alternatively, fsusblog-server can terminate HTTP/3 natively over UDP (see deploy/native-http3.md).
+# Alternatively, fsusblog-server can terminate HTTP/3 natively over UDP (see docs/architecture/native-http3.md).
 
 upstream fsusblog_v3_backend {
     server 127.0.0.1:5080 max_fails=3 fail_timeout=10s;
