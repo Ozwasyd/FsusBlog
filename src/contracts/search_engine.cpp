@@ -616,6 +616,40 @@ struct AnalyzedDoc {
     return doc;
 }
 
+// Build-time mapping from a term hash to the dense run assigned on first use.
+class DenseTermSlots {
+public:
+    [[nodiscard]] std::uint32_t find_or_insert(std::uint32_t hash, std::uint32_t next_index) {
+        auto* slot = &locate(slots_, hash);
+        if (slot->run_plus_one) return slot->run_plus_one - 1;
+        if (next_index >= slots_.size() * 3 / 4) {
+            std::vector<Slot> grown(slots_.size() * 2);
+            for (const auto& occupied : slots_) {
+                if (occupied.run_plus_one) locate(grown, occupied.hash) = occupied;
+            }
+            slots_.swap(grown);
+            slot = &locate(slots_, hash);
+        }
+        *slot = {hash, next_index + 1};
+        return next_index;
+    }
+
+private:
+    struct Slot {
+        std::uint32_t hash = 0;
+        std::uint32_t run_plus_one = 0; // zero denotes an empty slot, not an empty hash
+    };
+    std::vector<Slot> slots_ = std::vector<Slot>(64);
+
+    static Slot& locate(std::span<Slot> table, std::uint32_t hash) noexcept {
+        const auto mask = table.size() - 1;
+        const auto mixed = static_cast<std::uint32_t>(hash * 0x9e3779b1u);
+        std::size_t i = (mixed ^ (mixed >> 16)) & mask;
+        while (table[i].run_plus_one && table[i].hash != hash) i = (i + 1) & mask;
+        return table[i];
+    }
+};
+
 // Encodes one FSPK v4 / FHS2 v4 shard package directly from AnalyzedDoc pointers (zero copy!)
 [[nodiscard]] std::vector<std::uint8_t> encode_fspk_v4_shard(std::span<const AnalyzedDoc* const> docs) {
     using namespace wire;
@@ -624,28 +658,15 @@ struct AnalyzedDoc {
         std::uint32_t size;
         const std::uint8_t* payload;
     };
-    // A page-local flat table maps a term hash to a dense run. The table
-    // stores the full hash, so hash zero is valid and collisions probe normally.
     // Page estimation charges at least 40 bytes per posting, bounding all
     // counts, dense indices and cursors well below uint32_t.
-    struct TermSlot {
-        std::uint32_t hash = 0;
-        std::uint32_t run_plus_one = 0;
-    };
     struct TermRun {
         std::uint32_t cursor = 0;
         std::uint32_t count = 0;
     };
-    std::vector<TermSlot> slots(64);
+    DenseTermSlots slots;
     std::vector<TermRun> runs;
     std::vector<std::uint64_t> ordered_terms;
-    auto locate = [](std::span<TermSlot> table, std::uint32_t hash) -> TermSlot& {
-        const auto mask = table.size() - 1;
-        const auto mixed = static_cast<std::uint32_t>(hash * 0x9e3779b1u);
-        std::size_t i = (mixed ^ (mixed >> 16)) & mask;
-        while (table[i].run_plus_one && table[i].hash != hash) i = (i + 1) & mask;
-        return table[i];
-    };
 
     std::size_t payload_bytes = 0;
     std::size_t posting_count = 0;
@@ -657,25 +678,14 @@ struct AnalyzedDoc {
     posting_runs.reserve(posting_count);
     for (const auto* d : docs) {
         for (const auto& term : d->corpus_terms) {
-            auto* slot = &locate(slots, term.hash);
-            if (slot->run_plus_one == 0) {
-                if (runs.size() >= slots.size() * 3 / 4) {
-                    std::vector<TermSlot> grown(slots.size() * 2);
-                    for (const auto& occupied : slots) {
-                        if (occupied.run_plus_one) locate(grown, occupied.hash) = occupied;
-                    }
-                    slots.swap(grown);
-                    slot = &locate(slots, term.hash);
-                }
-                const auto index = static_cast<std::uint32_t>(runs.size());
-                slot->hash = term.hash;
-                slot->run_plus_one = index + 1;
+            const auto index = slots.find_or_insert(term.hash, static_cast<std::uint32_t>(runs.size()));
+            if (index == runs.size()) {
                 ordered_terms.push_back((std::uint64_t{term.hash} << 32) | index);
                 runs.push_back({0, 1});
             } else {
-                ++runs[slot->run_plus_one - 1].count;
+                ++runs[index].count;
             }
-            posting_runs.push_back(slot->run_plus_one - 1);
+            posting_runs.push_back(index);
         }
     }
     std::ranges::sort(ordered_terms);
@@ -891,15 +901,26 @@ struct BlockMeta {
 };
 
 struct TermPostingsBlock {
-    std::vector<SegmentPosting> postings;
-    std::vector<BlockMeta> blocks; // 1 block per 64 postings
+    std::size_t posting_offset = 0;
+    std::size_t posting_count = 0;
+    std::size_t block_offset = 0;
     float max_tf_norm = 0.0f;
 };
 
 struct SearchSegment {
     std::vector<std::shared_ptr<const AnalyzedDoc>> docs;
     std::unordered_map<std::uint32_t, TermPostingsBlock> postings;
+    std::vector<SegmentPosting> posting_storage;
+    std::vector<BlockMeta> block_storage;
     float built_avgdl = 1.0f;
+
+    [[nodiscard]] std::span<const SegmentPosting> term_postings(const TermPostingsBlock& term) const noexcept {
+        return std::span(posting_storage).subspan(term.posting_offset, term.posting_count);
+    }
+
+    [[nodiscard]] std::span<const BlockMeta> term_blocks(const TermPostingsBlock& term) const noexcept {
+        return std::span(block_storage).subspan(term.block_offset, (term.posting_count + kBlockDocs - 1) / kBlockDocs);
+    }
 };
 
 struct LiveSegmentRef {
@@ -928,32 +949,66 @@ struct LiveSegmentRef {
     seg->docs = std::move(docs);
     seg->built_avgdl = std::max(1.0f, global_avgdl);
 
-    for (std::uint32_t local_idx = 0; local_idx < static_cast<std::uint32_t>(seg->docs.size()); ++local_idx) {
-        const auto& d = *seg->docs[local_idx];
-        const double norm = kBm25K1 * (1.0 - kBm25B + kBm25B * (static_cast<double>(d.doc_len) / static_cast<double>(seg->built_avgdl)));
-        for (const auto& [term_h, tf] : d.term_weights) {
-            float tf_factor = static_cast<float>((static_cast<double>(tf) * (kBm25K1 + 1.0)) / (static_cast<double>(tf) + norm));
-            seg->postings[term_h].postings.push_back(SegmentPosting{local_idx, tf_factor});
+    std::size_t total_postings = 0;
+    for (const auto& doc : seg->docs) total_postings += doc->term_weights.size();
+    std::vector<std::uint32_t> posting_runs;
+    posting_runs.reserve(total_postings);
+    struct TermRun {
+        TermPostingsBlock term;
+        std::uint32_t hash;
+    };
+    std::vector<TermRun> terms;
+    {
+        DenseTermSlots slots;
+        for (const auto& doc : seg->docs) {
+            for (const auto& [term_h, _] : doc->term_weights) {
+                const auto index = slots.find_or_insert(term_h, static_cast<std::uint32_t>(terms.size()));
+                if (index == terms.size()) terms.push_back({{}, term_h});
+                ++terms[index].term.posting_count;
+                posting_runs.push_back(index);
+            }
         }
     }
 
-    // Build 64-doc Block-Max skip metadata for every term
-    for (auto& [_, tp] : seg->postings) {
-        const std::size_t n = tp.postings.size();
-        const std::size_t nblocks = (n + kBlockDocs - 1) / kBlockDocs;
-        tp.blocks.reserve(nblocks);
-        float term_max = 0.0f;
-        for (std::size_t b = 0; b < nblocks; ++b) {
-            std::size_t s = b * kBlockDocs;
-            std::size_t e = std::min(n, s + kBlockDocs);
-            float bmax = 0.0f;
-            for (std::size_t k = s; k < e; ++k) {
-                if (tp.postings[k].tf_norm_factor > bmax) bmax = tp.postings[k].tf_norm_factor;
-            }
-            if (bmax > term_max) term_max = bmax;
-            tp.blocks.push_back(BlockMeta{tp.postings[e - 1].local_doc, bmax});
+    std::size_t posting_offset = 0;
+    std::size_t block_offset = 0;
+    for (auto& [term, _] : terms) {
+        term.posting_offset = posting_offset;
+        term.block_offset = block_offset;
+        posting_offset += term.posting_count;
+        block_offset += (term.posting_count + kBlockDocs - 1) / kBlockDocs;
+    }
+    seg->posting_storage.resize(total_postings);
+    seg->block_storage.resize(block_offset);
+
+    // Scatter in input document order using the recorded run IDs. This keeps
+    // both each term's postings and block-max metadata in contiguous storage.
+    auto run_id = posting_runs.begin();
+    for (std::uint32_t local_idx = 0; local_idx < static_cast<std::uint32_t>(seg->docs.size()); ++local_idx) {
+        const auto& d = *seg->docs[local_idx];
+        const double norm = kBm25K1 * (1.0 - kBm25B + kBm25B * (static_cast<double>(d.doc_len) / static_cast<double>(seg->built_avgdl)));
+        for (const auto& [_, tf] : d.term_weights) {
+            float tf_factor = static_cast<float>((static_cast<double>(tf) * (kBm25K1 + 1.0)) / (static_cast<double>(tf) + norm));
+            auto& term = terms[*run_id++].term;
+            seg->posting_storage[term.posting_offset++] = {local_idx, tf_factor};
         }
-        tp.max_tf_norm = term_max;
+    }
+
+    seg->postings.reserve(terms.size());
+    for (auto& [term, hash] : terms) {
+        term.posting_offset -= term.posting_count;
+        const auto postings = seg->term_postings(term);
+        auto* block = seg->block_storage.data() + term.block_offset;
+        for (std::size_t start = 0; start < postings.size(); start += kBlockDocs) {
+            const auto end = std::min(postings.size(), start + kBlockDocs);
+            float block_max = 0.0f;
+            for (const auto& posting : postings.subspan(start, end - start)) {
+                if (posting.tf_norm_factor > block_max) block_max = posting.tf_norm_factor;
+            }
+            if (block_max > term.max_tf_norm) term.max_tf_norm = block_max;
+            *block++ = {postings[end - 1].local_doc, block_max};
+        }
+        seg->postings.emplace(hash, term);
     }
     return seg;
 }
@@ -1483,10 +1538,10 @@ void PublicSearchEngine::build_incremental(
         const bool all_alive = (sref.live_count == sref.seg->docs.size());
         for (const auto& [term_h, tp] : sref.seg->postings) {
             if (all_alive) {
-                next->global_df[term_h] += static_cast<std::uint32_t>(tp.postings.size());
+                next->global_df[term_h] += static_cast<std::uint32_t>(tp.posting_count);
             } else {
                 std::uint32_t live_in_seg = 0;
-                for (const auto& sp : tp.postings) {
+                for (const auto& sp : sref.seg->term_postings(tp)) {
                     if (sref.is_alive(sp.local_doc)) ++live_in_seg;
                 }
                 if (live_in_seg > 0) next->global_df[term_h] += live_in_seg;
@@ -2048,18 +2103,20 @@ SearchPageResult PublicSearchEngine::search_page(
         std::vector<SegTermCursor> overflow_cursors;
         for (const auto& qt : qterms) {
             auto pit = seg.postings.find(qt.hash);
-            if (pit == seg.postings.end() || pit->second.postings.empty()) continue;
+            if (pit == seg.postings.end()) continue;
             const auto& tpb = pit->second;
+            const auto postings = seg.term_postings(tpb);
+            const auto blocks = seg.term_blocks(tpb);
             SegTermCursor cur{
-                tpb.postings.data(),
-                tpb.blocks.data(),
-                tpb.postings.size(),
-                tpb.blocks.size(),
+                postings.data(),
+                blocks.data(),
+                postings.size(),
+                blocks.size(),
                 qt.idf,
                 static_cast<double>(tpb.max_tf_norm) * qt.idf,
                 0,
                 0,
-                tpb.postings[0].local_doc,
+                postings.front().local_doc,
             };
             if (active_n < stack_cursors.size() && overflow_cursors.empty()) {
                 stack_cursors[active_n++] = cur;
