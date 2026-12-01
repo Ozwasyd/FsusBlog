@@ -1,0 +1,336 @@
+export module fsus.quic.connection;
+
+import std;
+import fsus.types;
+import fsus.crypto;
+import fsus.http.types;
+import fsus.quic.wire;
+import fsus.quic.crypto;
+import fsus.quic.tls;
+
+export namespace fsus::quic {
+
+enum class QuicRole : std::uint8_t { Server = 0, Client = 1 };
+
+enum class QuicState : std::uint8_t {
+    Handshaking = 0,
+    Established = 1,
+    Draining = 2,
+    Closed = 3,
+};
+
+struct QuicConnectionConfig {
+    QuicRole role = QuicRole::Server;
+    std::shared_ptr<const crypto::TlsIdentity> tls_identity; // Server only
+    std::string alpn = "h3";
+    std::string client_sni = "localhost"; // Client only
+    CipherSuite client_preferred_cipher = CipherSuite::Aes128GcmSha256;
+    std::uint16_t client_key_share_group = 0x001D;
+    std::uint64_t max_idle_timeout_ms = 30'000;
+    std::uint64_t max_concurrent_bidi_streams = 64;
+    std::uint64_t max_concurrent_uni_streams = 16;
+    bool adaptive_transport = true;
+};
+
+struct QuicStreamEvent {
+    std::uint64_t stream_id = 0;
+    bool readable = false;
+    bool fin = false;
+    bool reset_by_peer = false;
+    bool stop_sending_by_peer = false;
+    std::uint64_t peer_error_code = 0;
+};
+
+struct QuicConnectionStats {
+    std::uint64_t packets_in = 0;
+    std::uint64_t packets_out = 0;
+    std::uint64_t packets_lost = 0;
+    std::uint64_t bytes_in = 0;
+    std::uint64_t bytes_out = 0;
+    std::uint64_t bdp_window_grows = 0;
+    std::int64_t smoothed_rtt_ns = 0;
+    std::int64_t min_rtt_ns = 0;
+    std::size_t cwnd_bytes = 0;
+    std::size_t bytes_in_flight = 0;
+};
+
+// Complete RFC 9000 / 9001 / 9002 QUIC v1 Connection State Machine with:
+// - 3 Packet Number Spaces (Initial / Handshake / Application 1-RTT)
+// - Coalesced UDP datagram RX/TX & 3x anti-amplification defense
+// - RFC 9002 RTT estimation, loss detection, PTO recovery, and NewReno congestion control + pacing
+// - Adaptive BDP receive-window auto-tuning & ServerPressureLevel throttling
+// - Multiplexed bidirectional & unidirectional streams with bounded memory
+class QuicConnection {
+public:
+    static constexpr std::uint64_t InitialConnRecvWindow = 1024 * 1024;
+    static constexpr std::uint64_t MaxConnRecvWindow = 8 * 1024 * 1024;
+    static constexpr std::uint64_t InitialStreamRecvWindow = 256 * 1024;
+    static constexpr std::uint64_t MaxStreamRecvWindow = 4 * 1024 * 1024;
+    static constexpr std::size_t MaxStreamSendBuffer = 8 * 1024 * 1024;
+
+    using DatagramSink = std::function<bool(std::span<const std::uint8_t>)>;
+
+    // Construct a server connection from the client's first Initial packet CIDs.
+    QuicConnection(QuicConnectionConfig cfg, ConnectionId local_scid, ConnectionId client_initial_dcid, ConnectionId client_scid, std::int64_t now_ns);
+
+    // Construct a client connection ready to emit its Initial ClientHello flight.
+    QuicConnection(QuicConnectionConfig cfg, ConnectionId local_scid, ConnectionId server_initial_dcid, std::int64_t now_ns);
+
+    // Feed a raw UDP datagram (may contain multiple coalesced QUIC packets).
+    // Returns false if the connection entered Closed state due to a fatal error.
+    [[nodiscard]] bool on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns);
+
+    // Generate & emit ready QUIC datagrams (coalescing Initial/Handshake/1-RTT when appropriate)
+    // subject to anti-amplification, congestion window, and pacing. Returns number of datagrams emitted.
+    std::size_t poll_transmit(std::int64_t now_ns, const DatagramSink& sink, std::size_t max_datagrams = 16);
+
+    // Advance loss detection, PTO, ACK delay, and idle timeouts.
+    void on_timeout(std::int64_t now_ns);
+
+    // Earliest monotonic_ns deadline when on_timeout() or poll_transmit() (pacing) must run (0 = none).
+    [[nodiscard]] std::int64_t next_deadline_ns() const noexcept;
+
+    // Apply live server pressure (throttles BDP window ceiling, stream concurrency headroom, and idle timeout).
+    void apply_pressure(http::ServerPressureLevel level) noexcept;
+
+    // Stream Operations
+    [[nodiscard]] std::optional<std::uint64_t> open_local_bidi_stream();
+    [[nodiscard]] std::optional<std::uint64_t> open_local_uni_stream();
+    [[nodiscard]] std::size_t write_stream(std::uint64_t stream_id, std::span<const std::uint8_t> data, bool fin = false);
+    [[nodiscard]] std::size_t stream_send_buffered(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] bool stream_can_send_more(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] std::size_t read_stream(std::uint64_t stream_id, std::vector<std::uint8_t>& out, std::size_t max_bytes, bool& out_fin);
+    [[nodiscard]] std::size_t stream_readable_bytes(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] bool stream_is_fin(std::uint64_t stream_id) const noexcept;
+    void reset_stream(std::uint64_t stream_id, std::uint64_t app_error_code);
+    void stop_sending(std::uint64_t stream_id, std::uint64_t app_error_code);
+    void close_stream_state_if_done(std::uint64_t stream_id);
+
+    // Drain pending stream events (readable data, FIN, peer RESET_STREAM, peer STOP_SENDING).
+    [[nodiscard]] std::vector<QuicStreamEvent> take_stream_events();
+
+    // Initiate graceful or error CONNECTION_CLOSE.
+    void close(bool is_application, std::uint64_t error_code, std::string_view reason = {});
+
+    // Accessors
+    [[nodiscard]] QuicRole role() const noexcept { return cfg_.role; }
+    [[nodiscard]] QuicState state() const noexcept { return state_; }
+    [[nodiscard]] bool is_established() const noexcept { return state_ == QuicState::Established; }
+    [[nodiscard]] bool is_closed() const noexcept { return state_ == QuicState::Closed; }
+    [[nodiscard]] bool is_draining() const noexcept { return state_ == QuicState::Draining; }
+    [[nodiscard]] const ConnectionId& local_cid() const noexcept { return local_scid_; }
+    [[nodiscard]] const ConnectionId& peer_cid() const noexcept { return peer_cid_; }
+    [[nodiscard]] const ConnectionId& original_dcid() const noexcept { return original_dcid_; }
+    [[nodiscard]] const std::string& peer_sni() const noexcept;
+    [[nodiscard]] const std::string& negotiated_alpn() const noexcept;
+    [[nodiscard]] QuicConnectionStats stats() const noexcept;
+    [[nodiscard]] std::uint64_t target_stream_recv_window() const noexcept { return target_stream_recv_window_; }
+    [[nodiscard]] std::uint64_t target_conn_recv_window() const noexcept { return target_conn_recv_window_; }
+    [[nodiscard]] std::uint64_t take_bdp_window_grows() noexcept { return std::exchange(bdp_window_grows_delta_, 0); }
+
+private:
+    enum PnSpace : std::size_t { SpaceInitial = 0, SpaceHandshake = 1, SpaceApp = 2, NumSpaces = 3 };
+
+    struct ByteRange {
+        std::uint64_t offset = 0;
+        std::size_t length = 0;
+    };
+
+    struct SentStreamChunk {
+        std::uint64_t stream_id = 0;
+        std::uint64_t offset = 0;
+        std::size_t length = 0;
+        bool fin = false;
+    };
+
+    struct SentPacket {
+        std::uint64_t pn = 0;
+        std::int64_t sent_ns = 0;
+        std::size_t bytes = 0;
+        bool ack_eliciting = false;
+        bool in_flight = false;
+        bool has_handshake_done = false;
+        std::vector<ByteRange> crypto_ranges;
+        std::vector<SentStreamChunk> stream_chunks;
+    };
+
+    struct SpaceState {
+        std::uint64_t next_tx_pn = 0;
+        std::optional<std::uint64_t> largest_rx_pn;
+        std::int64_t largest_rx_time_ns = 0;
+        std::optional<std::uint64_t> largest_acked;
+        std::vector<AckRange> rx_ranges; // Descending by largest PN
+        bool ack_needed = false;
+        std::uint32_t ack_eliciting_rx = 0;
+        std::int64_t ack_deadline_ns = 0;
+
+        std::deque<SentPacket> sent_packets;
+        std::int64_t loss_time_ns = 0;
+
+        // CRYPTO stream state
+        std::vector<std::uint8_t> tx_crypto;
+        std::size_t tx_crypto_next = 0;
+        std::deque<ByteRange> tx_crypto_retransmit;
+        std::map<std::uint64_t, std::vector<std::uint8_t>> rx_crypto_reasm;
+        std::uint64_t rx_crypto_next = 0;
+        std::size_t rx_crypto_buffered = 0;
+
+        PacketKeys tx_keys{};
+        PacketKeys rx_keys{};
+        bool discarded = false;
+    };
+
+    struct StreamState {
+        std::uint64_t id = 0;
+        // Receive side
+        std::map<std::uint64_t, std::vector<std::uint8_t>> rx_reasm;
+        std::deque<std::uint8_t> rx_ready;
+        std::uint64_t rx_next_off = 0;
+        std::uint64_t rx_highest_off = 0;
+        std::uint64_t rx_consumed = 0;
+        std::uint64_t rx_max_data = InitialStreamRecvWindow;
+        std::optional<std::uint64_t> rx_fin_offset;
+        bool rx_fin_seen = false;
+        bool rx_reset = false;
+        bool rx_max_data_dirty = false;
+        bool stop_sending_queued = false;
+        std::uint64_t stop_sending_error = 0;
+
+        // Send side
+        std::vector<std::uint8_t> tx_buf; // Holds unacknowledged bytes from tx_ack_base_off onward
+        std::uint64_t tx_ack_base_off = 0;
+        std::uint64_t tx_next_off = 0;    // Next fresh stream offset to transmit
+        std::deque<ByteRange> tx_retransmit;
+        std::uint64_t tx_max_data = 0;    // Peer's advertised stream send credit
+        bool tx_fin_queued = false;
+        bool tx_fin_sent = false;
+        bool tx_fin_retransmit = false;
+        bool tx_reset_queued = false;
+        bool tx_reset_sent = false;
+        std::uint64_t tx_reset_error = 0;
+        bool peer_stopped_sending = false;
+    };
+
+    QuicConnectionConfig cfg_;
+    QuicState state_ = QuicState::Handshaking;
+    ConnectionId local_scid_{};
+    ConnectionId peer_cid_{};
+    ConnectionId original_dcid_{};
+    std::array<std::uint8_t, 16> stateless_reset_token_{};
+
+    std::unique_ptr<Tls13QuicServer> tls_server_;
+    std::unique_ptr<Tls13QuicClient> tls_client_;
+    TransportParameters local_tp_{};
+    TransportParameters peer_tp_{};
+    bool peer_tp_ready_ = false;
+    bool handshake_confirmed_ = false;
+    bool send_handshake_done_ = false;
+    bool send_new_cid_ = false;
+    bool peer_address_validated_ = false;
+    bool tx_key_phase_ = false;
+    bool rx_key_phase_ = false;
+    PacketKeys next_rx_app_keys_{};
+    PacketKeys prev_rx_app_keys_{};
+
+    std::array<SpaceState, NumSpaces> spaces_{};
+    std::unordered_map<std::uint64_t, StreamState> streams_;
+    std::vector<std::uint64_t> stream_rr_order_;
+    std::size_t stream_rr_cursor_ = 0;
+    std::unordered_map<std::uint64_t, QuicStreamEvent> pending_events_;
+
+    // Connection-level flow control & stream limits
+    std::uint64_t conn_rx_highest_ = 0;
+    std::uint64_t conn_rx_consumed_ = 0;
+    std::uint64_t conn_rx_max_data_ = InitialConnRecvWindow;
+    bool conn_max_data_dirty_ = false;
+    std::uint64_t conn_tx_sent_ = 0;
+    std::uint64_t conn_tx_max_data_ = 0;
+    std::uint64_t max_peer_bidi_streams_ = 64;
+    std::uint64_t max_peer_uni_streams_ = 16;
+    std::uint64_t completed_peer_bidi_streams_ = 0;
+    std::uint64_t completed_peer_uni_streams_ = 0;
+    bool max_streams_bidi_dirty_ = false;
+    bool max_streams_uni_dirty_ = false;
+    std::uint64_t peer_max_bidi_streams_ = 0;
+    std::uint64_t peer_max_uni_streams_ = 0;
+    std::uint64_t next_local_bidi_id_ = 0;
+    std::uint64_t next_local_uni_id_ = 0;
+
+    // Adaptive BDP & ServerPressureLevel state
+    http::ServerPressureLevel pressure_ = http::ServerPressureLevel::Normal;
+    std::uint64_t target_stream_recv_window_ = InitialStreamRecvWindow;
+    std::uint64_t target_conn_recv_window_ = InitialConnRecvWindow;
+    bool bdp_eval_started_ = false;
+    std::int64_t last_bdp_eval_ns_ = 0;
+    std::int64_t last_bdp_grow_ns_ = 0;
+    std::uint64_t bdp_bytes_mark_ = 0;
+    std::uint64_t bdp_window_grows_total_ = 0;
+    std::uint64_t bdp_window_grows_delta_ = 0;
+
+    // Anti-amplification (server only until validated)
+    std::uint64_t pre_val_bytes_rx_ = 0;
+    std::uint64_t pre_val_bytes_tx_ = 0;
+
+    // RFC 9002 RTT, Loss Detection, PTO & Congestion Control + Pacing
+    std::int64_t created_ns_ = 0;
+    std::int64_t last_activity_ns_ = 0;
+    std::int64_t min_rtt_ns_ = 0;
+    std::int64_t smoothed_rtt_ns_ = 333'000'000LL; // 333ms RFC 9002 initial RTT
+    std::int64_t rttvar_ns_ = 166'500'000LL;
+    std::int64_t latest_rtt_ns_ = 0;
+    bool has_rtt_sample_ = false;
+    std::uint32_t pto_count_ = 0;
+    std::int64_t pto_deadline_ns_ = 0;
+    std::array<std::uint8_t, NumSpaces> probe_packets_{};
+
+    std::size_t max_datagram_size_ = 1200;
+    std::size_t cwnd_ = 14'720;
+    std::size_t ssthresh_ = std::numeric_limits<std::size_t>::max();
+    std::size_t bytes_in_flight_ = 0;
+    std::int64_t congestion_recovery_start_ns_ = 0;
+    std::int64_t next_pace_ns_ = 0;
+    std::size_t pace_burst_budget_ = 4 * 1200;
+
+    // Pending PATH_RESPONSE & CONNECTION_CLOSE
+    std::optional<std::array<std::uint8_t, 8>> pending_path_response_;
+    bool close_pending_ = false;
+    bool close_is_app_ = false;
+    std::uint64_t close_error_code_ = 0;
+    std::uint64_t close_frame_type_ = 0;
+    std::string close_reason_;
+    std::int64_t drain_until_ns_ = 0;
+
+    // Telemetry
+    std::uint64_t stat_packets_in_ = 0;
+    std::uint64_t stat_packets_out_ = 0;
+    std::uint64_t stat_packets_lost_ = 0;
+    std::uint64_t stat_bytes_in_ = 0;
+    std::uint64_t stat_bytes_out_ = 0;
+
+    void init_common(std::int64_t now_ns);
+    void apply_peer_transport_params(const TransportParameters& tp);
+    void record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_eliciting, std::int64_t now_ns);
+    [[nodiscard]] bool process_decrypted_payload(PnSpace space, std::span<const std::uint8_t> payload, std::int64_t now_ns, bool& out_ack_eliciting);
+    [[nodiscard]] bool on_crypto_frame(PnSpace space, std::uint64_t offset, std::span<const std::uint8_t> data, std::int64_t now_ns);
+    [[nodiscard]] bool on_stream_frame(const ParsedFrame& f, std::int64_t now_ns);
+    void on_ack_frame(PnSpace space, const ParsedFrame& f, std::int64_t now_ns);
+    void update_rtt(std::int64_t latest_rtt, std::uint64_t ack_delay_raw) noexcept;
+    void detect_lost_packets(PnSpace space, std::int64_t now_ns);
+    void on_packet_lost(PnSpace space, const SentPacket& pkt);
+    void on_congestion_event(std::int64_t sent_time_ns) noexcept;
+    void arm_loss_and_pto_timers(std::int64_t now_ns) noexcept;
+    void maybe_grow_bdp_windows(std::int64_t now_ns) noexcept;
+    void maybe_replenish_peer_streams() noexcept;
+    void discard_space(PnSpace space) noexcept;
+    [[nodiscard]] std::size_t build_space_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t max_bytes,
+                                                 std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting);
+    [[nodiscard]] StreamState* get_or_open_peer_stream(std::uint64_t stream_id);
+    [[nodiscard]] bool is_local_stream(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] bool is_bidi_stream(std::uint64_t stream_id) const noexcept { return (stream_id & 2ULL) == 0; }
+    [[nodiscard]] std::int64_t effective_idle_timeout_ns() const noexcept;
+    [[nodiscard]] bool can_send_more_bytes(std::size_t bytes) const noexcept;
+    void mark_stream_event(std::uint64_t id, bool readable, bool fin, bool reset = false, bool stop_sending = false, std::uint64_t err = 0);
+    void set_transport_error(std::uint64_t code, std::uint64_t frame_type = 0, std::string_view reason = {});
+};
+
+} // namespace fsus::quic

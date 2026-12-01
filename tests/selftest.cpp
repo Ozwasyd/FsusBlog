@@ -23,6 +23,7 @@ import fsus.http2.output;
 import fsus.quic.wire;
 import fsus.quic.crypto;
 import fsus.quic.tls;
+import fsus.quic.connection;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -1042,6 +1043,202 @@ void test_quic_tls13_handshake() {
     }
 
     std::cout << "  [PASS] Native TLS 1.3 QUIC Handshake (X25519/P-256, AES-128/256-GCM, ECDSA/Ed25519, HelloRetryRequest, 1-RTT Key Parity, Fail-Closed Alerts)\n";
+}
+
+void test_quic_connection_and_recovery() {
+    using namespace quic;
+    auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+
+    // 1. End-to-end 1-RTT QUIC v1 Handshake + 512 KiB Bidirectional Stream + Flow Control + BDP Auto-Tuning
+    {
+        std::int64_t now = 1'000'000'000LL;
+        const auto cli_cid = ConnectionId::from_span(as_bytes("cli00001")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("initdcid")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("srv00001")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        QuicConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        scfg.alpn = "h3";
+        QuicConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        auto pump_pair = [&](int rounds, std::int64_t rtt_half_ns, bool drop_every_7th = false, bool reorder = false) {
+            std::uint64_t seq = 0;
+            for (int r = 0; r < rounds; ++r) {
+                std::vector<std::vector<std::uint8_t>> c2s, s2c;
+                cli.poll_transmit(now, [&](auto dg) {
+                    if (drop_every_7th && (++seq % 7 == 0)) return true;
+                    c2s.emplace_back(dg.begin(), dg.end());
+                    return true;
+                }, 128);
+                if (reorder && c2s.size() >= 2) std::swap(c2s[0], c2s[1]);
+                now += rtt_half_ns;
+                for (const auto& dg : c2s) check(srv.on_datagram(dg, now), "Server processes client datagram");
+
+                srv.poll_transmit(now, [&](auto dg) {
+                    if (drop_every_7th && (++seq % 7 == 0)) return true;
+                    s2c.emplace_back(dg.begin(), dg.end());
+                    return true;
+                }, 128);
+                if (reorder && s2c.size() >= 2) std::swap(s2c[0], s2c[1]);
+                now += rtt_half_ns;
+                for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "Client processes server datagram");
+
+                cli.on_timeout(now);
+                srv.on_timeout(now);
+            }
+        };
+
+        // Complete 1-RTT QUIC v1 + TLS 1.3 handshake (with 10ms simulated RTT)
+        pump_pair(4, 5'000'000LL);
+        check(cli.is_established() && srv.is_established(),
+              "QUIC v1 client and server establish 1-RTT connection seamlessly");
+        check(srv.stats().smoothed_rtt_ns > 0 && cli.stats().smoothed_rtt_ns > 0,
+              "RFC 9002 RTT estimator measures live RTT during handshake");
+
+        // Open client bidirectional stream 0, upload 512 KiB (>2x initial 256 KiB stream window), echo back 512 KiB!
+        auto sid_opt = cli.open_local_bidi_stream();
+        check(sid_opt.has_value() && *sid_opt == 0, "Client opens bidirectional stream 0");
+        const std::uint64_t sid = *sid_opt;
+        std::vector<std::uint8_t> payload(512 * 1024);
+        for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>((i * 131 + 17) & 0xFFu);
+
+        std::size_t cli_written = cli.write_stream(sid, payload, true);
+        check(cli_written == payload.size(), "Client queues full 512 KiB upload on stream 0");
+
+        std::vector<std::uint8_t> srv_got;
+        bool srv_fin = false;
+        std::vector<std::uint8_t> cli_got;
+        bool cli_fin = false;
+        bool srv_replied = false;
+
+        for (int iter = 0; iter < 120 && !cli_fin; ++iter) {
+            pump_pair(1, 5'000'000LL);
+            if (!srv_fin) {
+                bool fin = false;
+                (void)srv.read_stream(sid, srv_got, 65536, fin);
+                if (fin) {
+                    srv_fin = true;
+                    check(srv_got == payload, "Server receives 512 KiB QUIC upload bit-exact across flow-control updates");
+                    check(srv.write_stream(sid, srv_got, true) == srv_got.size(), "Server queues 512 KiB echo response");
+                    srv_replied = true;
+                }
+            }
+            if (srv_replied && !cli_fin) {
+                bool fin = false;
+                (void)cli.read_stream(sid, cli_got, 65536, fin);
+                if (fin) cli_fin = true;
+            }
+        }
+        check(srv_fin && cli_fin && cli_got == payload,
+              "Full-duplex 512 KiB QUIC stream crosses MAX_STREAM_DATA / MAX_DATA windows bit-exact");
+        check(srv.target_stream_recv_window() > QuicConnection::InitialStreamRecvWindow &&
+              srv.stats().bdp_window_grows >= 1,
+              "QUIC adaptive BDP receive window auto-tunes upward on sustained upload");
+
+        // High-pressure clamp resets BDP receive window target back to conservative 256 KiB / 1 MiB
+        srv.apply_pressure(http::ServerPressureLevel::High);
+        check(srv.target_stream_recv_window() == QuicConnection::InitialStreamRecvWindow &&
+              srv.target_conn_recv_window() == QuicConnection::InitialConnRecvWindow,
+              "QUIC ServerPressureLevel::High clamps BDP receive windows");
+
+        // Graceful CONNECTION_CLOSE transitions peer to Draining
+        cli.close(true, 0x0100, "graceful");
+        pump_pair(2, 5'000'000LL);
+        check(srv.is_draining() || srv.is_closed(), "Graceful CONNECTION_CLOSE drains server cleanly");
+    }
+
+    // 2. Simulated 14% Packet Loss + Reordering + RFC 9002 Loss Recovery & Retransmission + RESET_STREAM
+    {
+        std::int64_t now = 2'000'000'000LL;
+        const auto cli_cid = ConnectionId::from_span(as_bytes("losscli1")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("lossdcid")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("losssrv1")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.client_preferred_cipher = CipherSuite::Aes256GcmSha384;
+        ccfg.client_key_share_group = 0; // Also exercise HelloRetryRequest over full QUIC Initial transport!
+        QuicConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        QuicConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        // Complete HRR + AES-256-GCM handshake cleanly first
+        for (int r = 0; r < 6 && !(cli.is_established() && srv.is_established()); ++r) {
+            std::vector<std::vector<std::uint8_t>> c2s, s2c;
+            cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+            now += 5'000'000LL;
+            for (const auto& dg : c2s) check(srv.on_datagram(dg, now), "HRR server RX");
+            srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+            now += 5'000'000LL;
+            for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "HRR client RX");
+        }
+        check(cli.is_established() && srv.is_established(),
+              "QUIC v1 completes HelloRetryRequest + AES-256-GCM handshake seamlessly");
+
+        // Now send 128 KiB over a lossy (every 7th datagram dropped) & reordered channel!
+        const std::uint64_t sid = cli.open_local_bidi_stream().value();
+        std::vector<std::uint8_t> lossy_data(128 * 1024);
+        for (std::size_t i = 0; i < lossy_data.size(); ++i) lossy_data[i] = static_cast<std::uint8_t>((i * 53 + 9) & 0xFFu);
+        check(cli.write_stream(sid, lossy_data, true) == lossy_data.size(), "Queue 128 KiB over lossy channel");
+
+        std::vector<std::uint8_t> srv_got;
+        bool srv_fin = false;
+        std::uint64_t drop_counter = 0;
+        for (int iter = 0; iter < 180 && !srv_fin; ++iter) {
+            std::vector<std::vector<std::uint8_t>> c2s, s2c;
+            cli.poll_transmit(now, [&](auto dg) {
+                if ((++drop_counter % 7) == 3) return true; // Drop ~14% of client datagrams!
+                c2s.emplace_back(dg.begin(), dg.end());
+                return true;
+            }, 8);
+            if (c2s.size() >= 2) std::swap(c2s[0], c2s[1]); // Out-of-order delivery!
+            now += 10'000'000LL;
+            for (const auto& dg : c2s) check(srv.on_datagram(dg, now), "Lossy server RX");
+
+            srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+            now += 10'000'000LL;
+            for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "Lossy client RX");
+
+            // Advance PTO / loss timers when idle
+            const auto dl = cli.next_deadline_ns();
+            if (dl > now && c2s.empty()) now = dl;
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+
+            bool fin = false;
+            (void)srv.read_stream(sid, srv_got, 65536, fin);
+            if (fin) srv_fin = true;
+        }
+        check(srv_fin && srv_got == lossy_data && cli.stats().packets_lost >= 1,
+              "RFC 9002 loss detection + PTO recovery delivers 128 KiB bit-exact under 14% packet loss and reordering");
+
+        // Verify RESET_STREAM event propagation
+        const std::uint64_t sid2 = cli.open_local_bidi_stream().value();
+        (void)cli.write_stream(sid2, as_bytes("partial"), false);
+        cli.reset_stream(sid2, 0x010C);
+        bool saw_reset = false;
+        for (int r = 0; r < 6 && !saw_reset; ++r) {
+            std::vector<std::vector<std::uint8_t>> c2s;
+            cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+            now += 5'000'000LL;
+            for (const auto& dg : c2s) check(srv.on_datagram(dg, now), "Server RX reset");
+            for (const auto& ev : srv.take_stream_events()) {
+                if (ev.stream_id == sid2 && ev.reset_by_peer && ev.peer_error_code == 0x010C) saw_reset = true;
+            }
+        }
+        check(saw_reset, "RESET_STREAM propagates exact application error code to peer");
+    }
+
+    std::cout << "  [PASS] QUIC v1 Connection & RFC 9002 Recovery (1-RTT Handshake, HRR+AES-256, 512KB Flow-Control+BDP, 14% Loss+Reordering Retransmit, RESET_STREAM, Close)\n";
 }
 
 void test_public_article_timestamp_rendering() {
@@ -5185,6 +5382,7 @@ int main() {
     test_quic_tls_crypto_and_udp_primitives();
     test_quic_wire_and_packet_crypto();
     test_quic_tls13_handshake();
+    test_quic_connection_and_recovery();
     test_p256_rfc6979_vectors();
     test_utf8_ascii_prefix_boundaries();
     test_pg_incremental_message_reader();
