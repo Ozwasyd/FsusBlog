@@ -1087,6 +1087,14 @@ int main(void) {
         if probe_media_contention:
             env["FSUSBLOG_DB_POOL_SIZE"] = "1"
 
+        for bad_var, bad_val in (("FSUSBLOG_ADAPTIVE_TRANSPORT", "maybe"), ("FSUSBLOG_H2_MAX_STREAMS", "999")):
+            bad_res = subprocess.run(
+                [str(BIN_DIR / "fsusblog-server"), "--host", "127.0.0.1", "--port", str(http_port)],
+                env={**env, bad_var: bad_val},
+                capture_output=True, text=True, timeout=5,
+            )
+            assert bad_res.returncode != 0 and bad_var in bad_res.stderr, f"Expected fail-closed for {bad_var}={bad_val}: {bad_res.stderr}"
+
         srv_proc = subprocess.Popen(
             [str(BIN_DIR / "fsusblog-server"), "--host", "127.0.0.1", "--port", str(http_port)],
             env=env,
@@ -1094,7 +1102,8 @@ int main(void) {
             stderr=subprocess.PIPE,
             text=True,
         )
-        assert "Listening on" in srv_proc.stdout.readline()
+        listen_line = srv_proc.stdout.readline()
+        assert "Listening on" in listen_line and "adaptive=on" in listen_line, listen_line
 
         base_mut = {"Content-Type": "application/octet-stream", "Origin": origin, "Sec-Fetch-Site": "same-origin"}
 

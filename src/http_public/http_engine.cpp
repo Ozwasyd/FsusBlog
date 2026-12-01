@@ -319,6 +319,10 @@ struct HttpServer::Impl {
     StripedCounter stat_slow_clients_evicted;
     StripedCounter stat_h2_connections;
     StripedCounter stat_h2_streams;
+    StripedCounter stat_h2_bdp_grows;
+    StripedCounter stat_h2_settings_adjustments;
+    alignas(64) std::atomic<std::uint8_t> live_pressure{0};
+    alignas(64) std::atomic<std::int64_t> last_pressure_eval_ns{0};
 
     int listener_fd = -1;
     std::uint16_t local_port = 0;
@@ -379,6 +383,7 @@ struct HttpServer::Impl {
                 }
                 if (tasks.size() >= capacity) return false;
                 tasks.push_back(Task{std::move(task), std::move(cancel)});
+                queued_approx.store(tasks.size(), std::memory_order_relaxed);
             }
             cv.notify_one();
             return true;
@@ -401,6 +406,7 @@ struct HttpServer::Impl {
                             if (tasks.empty()) break;
                             task = std::move(tasks.front());
                             tasks.pop_front();
+                            queued_approx.store(tasks.size(), std::memory_order_relaxed);
                         }
                         if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
                     }
@@ -412,15 +418,23 @@ struct HttpServer::Impl {
             {
                 std::lock_guard lock(mu);
                 closed = true;
-                if (!drain) tasks.clear();
+                if (!drain) {
+                    tasks.clear();
+                    queued_approx.store(0, std::memory_order_relaxed);
+                }
             }
             cv.notify_all();
         }
 
         void join() noexcept { threads.clear(); }
 
+        [[nodiscard]] std::size_t approx_depth() const noexcept {
+            return queued_approx.load(std::memory_order_relaxed);
+        }
+
         const std::size_t capacity;
         const bool prune_cancelled;
+        alignas(64) std::atomic<std::size_t> queued_approx{0};
         std::mutex mu;
         std::condition_variable cv;
         std::deque<Task> tasks;
@@ -492,6 +506,65 @@ struct HttpServer::Impl {
         bool ok = gcra_limiter.allow(ip, policy_slot, limit_per_sec);
         if (!ok) stat_rate_limited.add();
         return ok;
+    }
+
+    [[nodiscard]] ServerPressureLevel current_pressure() const noexcept {
+        return static_cast<ServerPressureLevel>(live_pressure.load(std::memory_order_relaxed));
+    }
+
+    ServerPressureLevel evaluate_pressure(std::int64_t now_ns) noexcept {
+        if (!cfg.adaptive_transport) {
+            live_pressure.store(static_cast<std::uint8_t>(ServerPressureLevel::Normal), std::memory_order_relaxed);
+            return ServerPressureLevel::Normal;
+        }
+        auto prev_eval = last_pressure_eval_ns.load(std::memory_order_relaxed);
+        if (now_ns > 0 && prev_eval > 0 && (now_ns - prev_eval) < 20'000'000LL) {
+            return current_pressure();
+        }
+        if (!last_pressure_eval_ns.compare_exchange_strong(prev_eval, now_ns, std::memory_order_relaxed)) {
+            return current_pressure();
+        }
+
+        auto pct = [](std::size_t used, std::size_t cap) noexcept -> std::size_t {
+            if (cap == 0) return 0;
+            return (used >= cap) ? 100 : (used * 100) / cap;
+        };
+
+        // Measure system-wide CPU/DB/RAM saturation (bulk_export_work stays lane-isolated;
+        // only its shared 256 MiB send-RAM budget contributes to global transport pressure).
+        const std::size_t gen_pct = pct(general_work.approx_depth(), general_work.capacity);
+        const std::size_t cold_pct = pct(cold_work.approx_depth(), cold_work.capacity);
+        const std::size_t queue_pct = std::max(gen_pct, cold_pct);
+        const std::size_t bulk_send_pct = pct(
+            bulk_send_budget->outstanding.load(std::memory_order_relaxed),
+            BulkExportSendBudgetBytes);
+        const std::size_t q_lim_pct = pct(
+            static_cast<std::size_t>(std::max(0, query_limiter.active_approx())),
+            static_cast<std::size_t>(std::max(1, query_limiter.limit())));
+        const std::size_t c_lim_pct = pct(
+            static_cast<std::size_t>(std::max(0, command_limiter.active_approx())),
+            static_cast<std::size_t>(std::max(1, command_limiter.limit())));
+        const std::size_t lim_pct = std::max(q_lim_pct, c_lim_pct);
+
+        const auto prev = current_pressure();
+        ServerPressureLevel next = prev;
+        if (queue_pct >= 75 || bulk_send_pct >= 80 || lim_pct >= 85) {
+            next = ServerPressureLevel::High;
+        } else if (prev == ServerPressureLevel::High) {
+            if (queue_pct < 60 && bulk_send_pct < 65 && lim_pct < 70) {
+                next = (queue_pct >= 40 || bulk_send_pct >= 50 || lim_pct >= 60)
+                    ? ServerPressureLevel::Elevated
+                    : ServerPressureLevel::Normal;
+            }
+        } else if (queue_pct >= 40 || bulk_send_pct >= 50 || lim_pct >= 60) {
+            next = ServerPressureLevel::Elevated;
+        } else if (prev == ServerPressureLevel::Elevated) {
+            if (queue_pct < 25 && bulk_send_pct < 35 && lim_pct < 45) {
+                next = ServerPressureLevel::Normal;
+            }
+        }
+        live_pressure.store(static_cast<std::uint8_t>(next), std::memory_order_relaxed);
+        return next;
     }
 
     void apply_security_headers(const Request& req, Response& resp) const {
@@ -956,9 +1029,9 @@ struct H2PendingCompletion {
 };
 
 struct H2ConnState {
-    static constexpr std::size_t InputCap = 2 * (http2::DefaultMaxFramePayload + http2::FrameHeaderSize);
+    static constexpr std::size_t InputCap = 64 * 1024 + 2 * http2::FrameHeaderSize;
 
-    H2ConnState() {}
+    explicit H2ConnState(http2::ConnectionConfig cfg = {}) : connection(cfg) {}
     ~H2ConnState() {
         for (auto& [_, src] : in_flight_cancels) src.request_stop();
         for (auto& item : pending_completions) {
@@ -1118,6 +1191,19 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
 
     const std::size_t total_needed = hdr_end + 4 + content_len;
     if (avail < total_needed) {
+        if (cs.in_consumed > 0) {
+            std::memmove(cs.in_buf.data(), cs.in_buf.data() + cs.in_consumed, avail);
+            cs.in_buf.resize(avail);
+            cs.in_consumed = 0;
+        }
+        // Progressive bounded pre-reservation: blocks spoofed large Content-Length memory bombs
+        // while avoiding repeated geometric reallocs on genuine large uploads.
+        const std::size_t body_have = avail > hdr_end + 4 ? avail - (hdr_end + 4) : 0;
+        const std::size_t progressive = hdr_end + 4 + std::max<std::size_t>(64 * 1024, body_have * 4);
+        const std::size_t target_cap = std::min(total_needed, progressive);
+        if (cs.in_buf.capacity() < target_cap) {
+            cs.in_buf.reserve(target_cap);
+        }
         cs.pending_header_end = hdr_end;
         cs.pending_message_size = total_needed;
         return ParseStep::Incomplete;
@@ -1128,10 +1214,16 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     if (content_len > 0) {
         const std::uint8_t* bstart = base + hdr_end + 4;
         out_req.body.assign(bstart, bstart + content_len);
+    } else if (out_req.body.capacity() > 64 * 1024) {
+        std::vector<std::uint8_t>{}.swap(out_req.body);
     }
     cs.in_consumed += total_needed;
     if (cs.in_consumed == cs.in_buf.size()) {
-        cs.in_buf.clear();
+        if (cs.in_buf.capacity() > 64 * 1024) {
+            std::vector<std::uint8_t>{}.swap(cs.in_buf);
+        } else {
+            cs.in_buf.clear();
+        }
         cs.in_consumed = 0;
     }
     return ParseStep::Ready;
@@ -1338,6 +1430,9 @@ HttpServerStats HttpServer::stats() const noexcept {
         .slow_clients_evicted_total = impl_->stat_slow_clients_evicted.sum(),
         .h2_connections_total = impl_->stat_h2_connections.sum(),
         .h2_streams_total = impl_->stat_h2_streams.sum(),
+        .h2_bdp_window_grows_total = impl_->stat_h2_bdp_grows.sum(),
+        .h2_settings_adjustments_total = impl_->stat_h2_settings_adjustments.sum(),
+        .pressure_level = impl_->current_pressure(),
     };
 }
 
@@ -1583,7 +1678,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
                 cs.has_active_resp = false;
                 cs.active_resp = Response{};
-                cs.resp_header_bytes.clear();
+                if (cs.resp_header_bytes.capacity() > 8192) {
+                    std::string{}.swap(cs.resp_header_bytes);
+                } else {
+                    cs.resp_header_bytes.clear();
+                }
                 cs.hdr_sent = 0;
                 cs.body_sent = 0;
                 cs.sendfile_next_ns = 0;
@@ -1831,10 +1930,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (flush_output() == http2::WriteResult::Failed) return false;
                 }
 
-                // 2. Receive incoming bytes directly into bounded per-connection buffer
+                // 2. Receive incoming bytes directly into bounded per-connection buffer (adaptive recv quantum)
                 const auto buffered = h2.input_end - h2.consumed;
                 if (readable && !h2.closing && !h2.read_eof && h2.output.can_accept() && buffered < H2ConnState::InputCap) {
-                    const auto limit = std::min<std::size_t>(http2::DefaultMaxFramePayload, H2ConnState::InputCap - buffered);
+                    const std::size_t desired_read = h2.connection.has_receiving_stream()
+                        ? (32 * 1024)
+                        : http2::DefaultMaxFramePayload;
+                    const auto limit = std::min<std::size_t>(desired_read, H2ConnState::InputCap - buffered);
                     if (buffered == 0) {
                         h2.input_end = h2.consumed = 0;
                     } else if (limit > H2ConnState::InputCap - h2.input_end) {
@@ -1894,9 +1996,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                         h2.consumed += frame.wire_size();
                         progressed = true;
-                        if (!h2.connection.accept(frame, sink, dispatch)) {
+                        if (!h2.connection.accept(frame, sink, dispatch, now_ns)) {
                             h2.closing = true;
                             break;
+                        }
+                        if (const auto grows = h2.connection.take_bdp_window_grows(); grows > 0) {
+                            impl_->stat_h2_bdp_grows.add(grows);
                         }
                         // On RST_STREAM, immediately cancel any in-flight worker or queued completion.
                         constexpr std::uint8_t kRstStreamFrame = 3;
@@ -1919,9 +2024,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         h2.consumed = h2.input_end = 0;
                     }
 
-                    // 3c. Pump flow-controlled DATA frames (memory & file-backed)
+                    // 3c. Pump flow-controlled DATA frames (memory & file-backed) with adaptive frame sizing
                     while (!h2.closing) {
-                        const auto budget = h2.output.pump_frame_budget();
+                        const auto frame_cap = h2.connection.recommended_data_frame_cap();
+                        const auto budget = h2.output.pump_frame_budget(frame_cap);
                         if (budget == 0) break;
                         const auto n = h2.connection.pump(sink, now_ns, budget);
                         if (!n) { h2.closing = true; break; }
@@ -2213,16 +2319,25 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                 }
 
-                // 4. Periodic Slow-Client / Slowloris / Write-Stall / Idle-KeepAlive Eviction Sweep
+                // 4. Periodic Pressure Evaluation, Adaptive HTTP/2 SETTINGS, and Eviction Sweep
                 if (now_ns - last_sweep_ns >= sweep_interval_ns) {
                     last_sweep_ns = now_ns;
+                    const auto pressure = impl_->evaluate_pressure(now_ns);
+                    std::int64_t effective_idle_ka_ns = idle_ka_ns;
+                    if (impl_->cfg.adaptive_transport) {
+                        if (pressure == ServerPressureLevel::High) {
+                            effective_idle_ka_ns = std::min(idle_ka_ns, std::max<std::int64_t>(1'000'000'000LL, idle_ka_ns / 4));
+                        } else if (pressure == ServerPressureLevel::Elevated) {
+                            effective_idle_ka_ns = std::min(idle_ka_ns, std::max<std::int64_t>(1'000'000'000LL, idle_ka_ns / 2));
+                        }
+                    }
                     std::vector<int> evict_fds;
                     std::vector<int> graceful_h2_fds;
                     for (int cfd : conns.active_fds) {
                         ConnState* cs = conns.find(cfd);
                         if (!cs || cs->is_websocket) continue;
                         if (cs->protocol == ConnProtocol::Http2 && cs->h2) {
-                            const auto& h2 = *cs->h2;
+                            auto& h2 = *cs->h2;
                             if (cs->header_start_ns > 0 && (now_ns - cs->header_start_ns) >= hdr_timeout_ns) {
                                 evict_fds.push_back(cfd);
                             } else if ((!h2.output.empty() || h2.connection.has_stalled_response()) &&
@@ -2232,8 +2347,28 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                        (now_ns - cs->last_activity_ns) >= write_stall_ns) {
                                 evict_fds.push_back(cfd);
                             } else if (!h2.connection.active() && h2.output.empty() && h2.pending_completions.empty() &&
-                                       (now_ns - cs->last_activity_ns) >= idle_ka_ns) {
+                                       (now_ns - cs->last_activity_ns) >= effective_idle_ka_ns) {
                                 graceful_h2_fds.push_back(cfd);
+                            } else if (impl_->cfg.adaptive_transport && !h2.closing && !h2.connection.is_draining() &&
+                                       h2.output.can_accept()) {
+                                bool emitted_settings = false;
+                                const http2::Connection::Sink sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
+                                    return h2.output.push(header, payload, owner);
+                                };
+                                if (!h2.connection.apply_pressure(pressure, sink, now_ns, &emitted_settings)) {
+                                    evict_fds.push_back(cfd);
+                                } else if (emitted_settings) {
+                                    impl_->stat_h2_settings_adjustments.add();
+                                    const http2::OutputQueue::Write writer = [&](auto spans, bool& blocked) {
+                                        return sys::writev_nonblocking(cs->fd, spans, blocked);
+                                    };
+                                    const auto wr = h2.output.flush(writer);
+                                    if (wr == http2::WriteResult::Failed) {
+                                        evict_fds.push_back(cfd);
+                                    } else if (!h2.output.empty()) {
+                                        set_interest(*cs, !h2.closing && !h2.read_eof && h2.output.can_accept(), true);
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -2242,7 +2377,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         } else if (cs->has_active_resp && cs->sendfile_next_ns == 0 && (now_ns - cs->last_activity_ns) >= write_stall_ns) {
                             evict_fds.push_back(cfd);
                         } else if (!cs->has_active_resp && !cs->in_flight_async && cs->header_start_ns == 0 &&
-                                   (now_ns - cs->last_activity_ns) >= idle_ka_ns) {
+                                   (now_ns - cs->last_activity_ns) >= effective_idle_ka_ns) {
                             evict_fds.push_back(cfd);
                         }
                     }
@@ -2413,15 +2548,51 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
 
                     if (evs[ei].readable && !cs.has_active_resp && !cs.in_flight_async) {
-                        bool wb = false;
-                        auto nr = sys::recv_nonblocking(cfd, rbuf, wb);
-                        if (nr <= 0 && !wb) {
-                            close_conn(cfd);
-                            continue;
-                        }
-                        if (nr > 0) {
-                            cs.last_activity_ns = now_ns;
-                            cs.in_buf.insert(cs.in_buf.end(), rbuf.data(), rbuf.data() + nr);
+                        const std::size_t buffered = cs.in_buf.size() - cs.in_consumed;
+                        if (cs.pending_message_size > buffered + rbuf.size()) {
+                            // Large HTTP/1.1 body in flight: read directly into cs.in_buf in adaptive
+                            // 64 KiB chunks (up to 256 KiB per event turn) to skip rbuf copies and cut syscalls.
+                            bool closed_peer = false;
+                            for (unsigned chunk_iter = 0; chunk_iter < 4; ++chunk_iter) {
+                                const std::size_t cur_buffered = cs.in_buf.size() - cs.in_consumed;
+                                if (cs.pending_message_size <= cur_buffered) break;
+                                const std::size_t rem = cs.pending_message_size - cur_buffered;
+                                const std::size_t want = std::min<std::size_t>(rem, 65536);
+                                const std::size_t old_size = cs.in_buf.size();
+                                const std::size_t progressive_cap = cs.in_consumed + std::min<std::size_t>(
+                                    cs.pending_message_size,
+                                    cur_buffered + std::max<std::size_t>(want, cur_buffered * 3));
+                                if (cs.in_buf.capacity() < progressive_cap) {
+                                    cs.in_buf.reserve(progressive_cap);
+                                }
+                                cs.in_buf.resize(old_size + want);
+                                bool wb = false;
+                                auto nr = sys::recv_nonblocking(cfd, std::span(cs.in_buf.data() + old_size, want), wb);
+                                if (nr > 0) {
+                                    cs.in_buf.resize(old_size + static_cast<std::size_t>(nr));
+                                    cs.last_activity_ns = now_ns;
+                                    if (static_cast<std::size_t>(nr) < want) break;
+                                } else {
+                                    cs.in_buf.resize(old_size);
+                                    if (!wb) closed_peer = true;
+                                    break;
+                                }
+                            }
+                            if (closed_peer) {
+                                close_conn(cfd);
+                                continue;
+                            }
+                        } else {
+                            bool wb = false;
+                            auto nr = sys::recv_nonblocking(cfd, rbuf, wb);
+                            if (nr <= 0 && !wb) {
+                                close_conn(cfd);
+                                continue;
+                            }
+                            if (nr > 0) {
+                                cs.last_activity_ns = now_ns;
+                                cs.in_buf.insert(cs.in_buf.end(), rbuf.data(), rbuf.data() + nr);
+                            }
                         }
                     }
 
@@ -2440,7 +2611,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             cs.protocol = ConnProtocol::Http2;
                             cs.header_start_ns = 0;
                             impl_->stat_h2_connections.add();
-                            cs.h2 = std::make_unique<H2ConnState>();
+                            cs.h2 = std::make_unique<H2ConnState>(http2::ConnectionConfig{
+                                .max_concurrent_streams = impl_->cfg.h2_max_concurrent_streams,
+                                .adaptive_bdp = impl_->cfg.adaptive_transport,
+                                .initial_pressure = impl_->current_pressure(),
+                            });
                             if (tail > 0) {
                                 std::memcpy(cs.h2->input.data(), cs.in_buf.data() + http2::ClientPreface.size(), tail);
                                 cs.h2->input_end = tail;

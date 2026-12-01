@@ -344,16 +344,69 @@ and `FSUSBLOG_H2_LOOPBACK_PORT`.
   HTTP/2 WebSockets are not implemented; `/api/v2/inbox/stream` remains HTTP/1.1
   WebSocket Upgrade on the same backend port.
 
-### Same-port paired comparison (integrated pipeline)
+## Closed-loop adaptive HTTP/1.1 & HTTP/2 optimization
 
-On the MacBook ARM64 against the warm PostgreSQL 18 E2E fixture (`1,676`-byte
+Both HTTP/1.1 and HTTP/2 now continuously adapt their framing, flow control,
+concurrency limits, buffer sizing, and idle timeouts to live runtime load
+(`FSUSBLOG_ADAPTIVE_TRANSPORT=1`, enabled by default):
+
+- **HTTP/2 BDP receive-window auto-tuning**: On sustained uploads under
+  `Normal` pressure, half-window `WINDOW_UPDATE` refills opportunistically send
+  a tagged `PING` (`"FSUS"+seq`) to measure RTT (EWMA `srtt_ns`). When inbound
+  transfer fills at least half of the current stream window within one RTT, the
+  server smoothly doubles receive windows up to `4 MiB` (stream, via
+  `SETTINGS_INITIAL_WINDOW_SIZE`) and `8 MiB` (connection, via `WINDOW_UPDATE`),
+  and clamps targets back to `256 KiB` / `1 MiB` if server pressure enters
+  `High`. Unsolicited `PING ACK` frames remain charged against the control-flood
+  budget.
+- **HTTP/2 adaptive outbound DATA framing**: `Connection::recommended_data_frame_cap()`
+  adapts outbound DATA frame payload size dynamically to the count of
+  concurrently ready streams and the peer's `SETTINGS_MAX_FRAME_SIZE`:
+  - `1` ready stream: up to `64 KiB` (4× fewer frames and headers on large
+    single-stream downloads when the peer advertises larger frames).
+  - `2–8` ready streams: up to `16 KiB`.
+  - `9–23` ready streams: up to `8 KiB`.
+  - `>= 24` ready streams: up to `4 KiB` to minimize head-of-line jitter.
+- **Closed-loop `ServerPressureLevel` (`Normal` / `Elevated` / `High`)**:
+  Evaluated lock-free on periodic reactor sweeps from `general_work` /
+  `cold_work` queue depths, shared `BulkExportSendBudgetBytes` RAM usage, and
+  `query_limiter` / `command_limiter` occupancy with hysteresis (`bulk_export_work`
+  stays lane-isolated).
+  - Escalates immediately to tighten HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS`
+    (`ceiling` → `ceiling/2` → `ceiling/4`, default `64` → `32` → `16`), and
+    recovers only after a 2-second cooldown to prevent `SETTINGS` chatter.
+  - Enforces RFC 9113 `SETTINGS ACK` FIFO fencing: streams opened while a
+    tightened `SETTINGS` frame is still in flight are admitted up to the
+    previous limit so peers never suffer spurious `REFUSED_STREAM` errors.
+  - Tightens idle keep-alive deadlines for both HTTP/1.1 and HTTP/2 (`1x` →
+    `1/2x` → `1/4x`, floored at `1s` and never exceeding the configured timeout).
+- **Adaptive HTTP/1.1 & HTTP/2 socket I/O buffering**:
+  - HTTP/1.1 keeps stack-buffered `16 KiB` reads for small requests/headers
+    (preserving zero per-connection heap overhead at 100k+ req/s) and switches
+    to progressive bounded pre-reservation + direct `64 KiB` chunk reads into
+    `cs.in_buf` (up to `256 KiB` per reactor turn) once a large `Content-Length`
+    body is in flight, then reclaims `in_buf` (`> 64 KiB`) and
+    `resp_header_bytes` (`> 8 KiB`) on completion so keep-alive connections
+    never retain multi-MB buffers.
+  - HTTP/2 uses a `64 KiB` bounded per-connection input buffer with an adaptive
+    `32 KiB` recv quantum during active uploads and progressive bounded body
+    pre-reservation (blocking spoofed `Content-Length` memory bombs).
+- **Operator controls & telemetry**: `FSUSBLOG_ADAPTIVE_TRANSPORT` (`1`/`0`),
+  `FSUSBLOG_H2_MAX_STREAMS` (`4`–`64`), `FSUSBLOG_IO_THREADS` (`0`–`32`), and
+  `FSUSBLOG_WORK_THREADS` (`0`–`128`) are validated fail-closed before database
+  connection setup; `HttpServerStats` exposes `h2_bdp_window_grows_total`,
+  `h2_settings_adjustments_total`, and live `pressure_level`.
+
+### Same-port paired comparison (integrated adaptive pipeline)
+
+On the MacBook ARM64 against the warm PostgreSQL 18 E2E fixture (`1,495`-byte
 article AEDS, `FSUSBLOG_E2E_H2_BENCH=1 python3 tools/verify_pg18_e2e.py`, five
 alternating pairs of 96 requests on the same server port):
 
 | Client workload | HTTP/1.1 | Integrated HTTP/2 (`h2c`) |
 | --- | --- | --- |
-| Sequential (`q=1`, 1 TCP connection) | 2,898 req/s; p50/p95 0.117/0.179 ms | 2,866 req/s; p50/p95 0.117/0.207 ms |
-| Eight concurrent (`q=8`) | 3,028 req/s; p50/p95 0.246/1.612 ms; 8 TCP connections | 3,483 req/s; p50/p95 0.228/1.065 ms; 1 TCP connection |
+| Sequential (`q=1`, 1 TCP connection) | 3,531 req/s; p50/p95 0.108/0.152 ms | 3,332 req/s; p50/p95 0.118/0.181 ms |
+| Eight concurrent (`q=8`) | 5,164 req/s; p50/p95 0.194/0.911 ms; 8 TCP connections | 5,215 req/s; p50/p95 0.181/0.758 ms; 1 TCP connection |
 
 Batch timings include curl process overhead and reflect local loopback only,
 not WAN or TLS edge latency. Default `fsusblog-selftest` and `verify_pg18_e2e.py`

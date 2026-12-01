@@ -25,6 +25,8 @@ constexpr std::uint32_t FrameSize = 6, Refused = 7, Cancel = 8, Compression = 9,
 
 constexpr std::uint32_t MaxRapidResetScore = 128;
 constexpr std::uint32_t MaxControlFloodScore = 256;
+constexpr std::int64_t PressureSettingsCooldownNs = 2'000'000'000LL; // 2s hysteresis cooldown
+constexpr std::int64_t BdpProbeMinIntervalNs = 100'000'000LL;        // >= 100ms between probes
 
 std::array<std::uint8_t, 4> be32(std::uint32_t n) noexcept {
     return {static_cast<std::uint8_t>(n >> 24), static_cast<std::uint8_t>(n >> 16),
@@ -98,17 +100,52 @@ bool is_hop_by_hop_or_managed_response_header(std::string_view name) noexcept {
 
 } // namespace
 
+Connection::Connection(Config cfg) noexcept
+    : max_streams_ceiling_(std::clamp<std::uint32_t>(cfg.max_concurrent_streams, 4, static_cast<std::uint32_t>(StreamCap))),
+      advertised_max_streams_(max_streams_ceiling_),
+      acked_max_streams_(max_streams_ceiling_),
+      pressure_(cfg.initial_pressure),
+      adaptive_bdp_(cfg.adaptive_bdp) {
+    advertised_max_streams_ = target_streams_for(pressure_);
+    acked_max_streams_ = advertised_max_streams_;
+}
+
+std::uint32_t Connection::target_streams_for(http::ServerPressureLevel level) const noexcept {
+    switch (level) {
+        case http::ServerPressureLevel::Normal: return max_streams_ceiling_;
+        case http::ServerPressureLevel::Elevated: return std::max<std::uint32_t>(4, max_streams_ceiling_ / 2);
+        case http::ServerPressureLevel::High: return std::max<std::uint32_t>(4, max_streams_ceiling_ / 4);
+    }
+    return max_streams_ceiling_;
+}
+
+std::uint32_t Connection::effective_max_streams() const noexcept {
+    std::uint32_t limit = std::max(advertised_max_streams_, acked_max_streams_);
+    for (const auto& pending : pending_local_settings_) {
+        limit = std::max(limit, pending.max_streams);
+    }
+    return std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(StreamCap));
+}
+
 bool Connection::begin(const Sink& sink) {
     if (begun_ || stopped_) return false;
+    advertised_max_streams_ = target_streams_for(pressure_);
+    acked_max_streams_ = advertised_max_streams_;
+    local_initial_recv_window_ = LocalStreamRecvWindow;
+    target_stream_window_ = LocalStreamRecvWindow;
+    target_conn_window_ = LocalConnRecvWindow;
+
     std::array<std::uint8_t, 24> entries{};
-    put_setting(entries.data() + 0, 3, static_cast<std::uint32_t>(StreamCap));
-    put_setting(entries.data() + 6, 4, LocalStreamRecvWindow);
+    put_setting(entries.data() + 0, 3, advertised_max_streams_);
+    put_setting(entries.data() + 6, 4, local_initial_recv_window_);
     put_setting(entries.data() + 12, 5, DefaultMaxFramePayload);
     put_setting(entries.data() + 18, 6, static_cast<std::uint32_t>(hpack::MaxHeaderListBytes));
     if (!emit(sink, Settings, 0, 0, entries)) {
         stopped_ = true;
         return false;
     }
+    pending_local_settings_.push_back(PendingLocalSettings{advertised_max_streams_, local_initial_recv_window_});
+
     constexpr std::uint32_t initial_conn_bump = LocalConnRecvWindow - 65'535;
     if constexpr (initial_conn_bump > 0) {
         if (!emit(sink, Window, 0, 0, be32(initial_conn_bump))) {
@@ -119,6 +156,57 @@ bool Connection::begin(const Sink& sink) {
     conn_recv_window_ = LocalConnRecvWindow;
     conn_recv_consumed_ = 0;
     begun_ = true;
+    return true;
+}
+
+bool Connection::apply_pressure(http::ServerPressureLevel level, const Sink& sink,
+                                std::int64_t now_ns, bool* emitted_settings) {
+    if (emitted_settings) *emitted_settings = false;
+    if (!begun_ || stopped_ || local_going_away_) return !stopped_;
+
+    const auto prev_pressure = pressure_;
+    pressure_ = level;
+
+    const std::uint32_t desired_streams = target_streams_for(level);
+    const bool tightening = desired_streams < advertised_max_streams_;
+    const bool shrink_window = (level == http::ServerPressureLevel::High && target_stream_window_ > LocalStreamRecvWindow);
+
+    if (desired_streams == advertised_max_streams_ && !shrink_window) return true;
+    // Allow immediate tightening when entering Elevated/High pressure; rate-limit recovery/chatter.
+    if (!tightening && !shrink_window && now_ns > 0 && last_pressure_settings_ns_ > 0 &&
+        (now_ns - last_pressure_settings_ns_) < PressureSettingsCooldownNs) {
+        pressure_ = prev_pressure;
+        return true;
+    }
+    if (pending_local_settings_.size() >= 8) return true;
+
+    std::array<std::uint8_t, 12> entries{};
+    std::size_t len = 0;
+    if (desired_streams != advertised_max_streams_) {
+        put_setting(entries.data() + len, 3, desired_streams);
+        len += 6;
+    }
+    std::uint32_t next_win = local_initial_recv_window_;
+    if (shrink_window) {
+        target_stream_window_ = LocalStreamRecvWindow;
+        target_conn_window_ = LocalConnRecvWindow;
+        next_win = LocalStreamRecvWindow;
+        if (next_win != local_initial_recv_window_) {
+            put_setting(entries.data() + len, 4, next_win);
+            len += 6;
+        }
+    }
+    if (len == 0) return true;
+
+    if (!emit(sink, Settings, 0, 0, std::span(entries).first(len))) {
+        stopped_ = true;
+        return false;
+    }
+    advertised_max_streams_ = desired_streams;
+    local_initial_recv_window_ = next_win;
+    pending_local_settings_.push_back(PendingLocalSettings{advertised_max_streams_, local_initial_recv_window_});
+    if (now_ns > 0) last_pressure_settings_ns_ = now_ns;
+    if (emitted_settings) *emitted_settings = true;
     return true;
 }
 
@@ -182,7 +270,6 @@ void Connection::release(std::size_t slot) noexcept {
     if (stream.response) owned_response_bytes_ -= owned_response_cost(*stream.response);
     stream_ids_[slot] = 0;
     --active_streams_;
-    // Release buffers and RAII-close any sendfile descriptor immediately.
     stream = Stream{};
 }
 
@@ -197,6 +284,111 @@ bool Connection::charge_control_flood(const Sink& sink, std::uint32_t cost) {
         return connection_error(sink, Calm);
     }
     return true;
+}
+
+bool Connection::maybe_launch_bdp_probe(const Sink& sink, std::int64_t now_ns) {
+    if (!adaptive_bdp_ || now_ns <= 0 || ping_probe_in_flight_ || local_going_away_ || stopped_ ||
+        pressure_ != http::ServerPressureLevel::Normal ||
+        target_stream_window_ >= MaxStreamRecvWindow ||
+        buffered_ > MaxRequestBodyCap / 2) {
+        return true;
+    }
+    const std::int64_t cooldown = std::max<std::int64_t>(BdpProbeMinIntervalNs, srtt_ns_ * 2);
+    if (last_bdp_adjust_ns_ > 0 && (now_ns - last_bdp_adjust_ns_) < cooldown) return true;
+
+    const std::uint32_t seq = ++ping_probe_seq_;
+    // Tag probe payload with "FSUS" + monotonic big-endian sequence so it never collides with peer PINGs.
+    ping_probe_payload_ = {
+        'F', 'S', 'U', 'S',
+        static_cast<std::uint8_t>(seq >> 24),
+        static_cast<std::uint8_t>(seq >> 16),
+        static_cast<std::uint8_t>(seq >> 8),
+        static_cast<std::uint8_t>(seq),
+    };
+    if (!emit(sink, Ping, 0, 0, ping_probe_payload_)) return false;
+    ping_probe_in_flight_ = true;
+    probe_sent_ns_ = now_ns;
+    probe_recv_bytes_start_ = total_recv_data_bytes_;
+    return true;
+}
+
+bool Connection::grow_recv_windows(std::uint32_t next_stream_win, const Sink& sink) {
+    next_stream_win = std::clamp(next_stream_win, LocalStreamRecvWindow, MaxStreamRecvWindow);
+    if (next_stream_win <= target_stream_window_) return true;
+    if (pending_local_settings_.size() >= 8) return true;
+
+    const std::uint32_t stream_delta = next_stream_win - target_stream_window_;
+    const std::uint32_t next_conn_win = std::clamp(
+        std::max<std::uint32_t>(next_stream_win * 2u, LocalConnRecvWindow),
+        LocalConnRecvWindow, MaxConnRecvWindow);
+    const std::uint32_t conn_delta = next_conn_win > target_conn_window_ ? (next_conn_win - target_conn_window_) : 0;
+    if (conn_delta > 0 && conn_recv_window_ > MaxStreamId - conn_delta) return true;
+
+    // RFC 9113 §6.9.2: Increasing SETTINGS_INITIAL_WINDOW_SIZE grants +stream_delta
+    // to all currently open streams and sets the new baseline for future streams.
+    std::array<std::uint8_t, 6> entry{};
+    put_setting(entry.data(), 4, next_stream_win);
+    if (!emit(sink, Settings, 0, 0, entry)) return false;
+
+    if (conn_delta > 0) {
+        if (!emit(sink, Window, 0, 0, be32(conn_delta))) return false;
+        conn_recv_window_ += conn_delta;
+    }
+
+    for (std::size_t i = 0; i < streams_.size(); ++i) {
+        if (stream_ids_[i] != 0 && !streams_[i].dispatched) {
+            const std::uint32_t room = MaxStreamId - streams_[i].recv_window;
+            streams_[i].recv_window += std::min(stream_delta, room);
+        }
+    }
+    target_stream_window_ = next_stream_win;
+    target_conn_window_ = next_conn_win;
+    local_initial_recv_window_ = next_stream_win;
+    pending_local_settings_.push_back(PendingLocalSettings{advertised_max_streams_, local_initial_recv_window_});
+    ++bdp_window_grows_;
+    return true;
+}
+
+bool Connection::handle_bdp_ping_ack(const Sink& sink, std::int64_t now_ns) {
+    ping_probe_in_flight_ = false;
+    if (!adaptive_bdp_ || now_ns <= probe_sent_ns_) return true;
+    const std::int64_t rtt = std::clamp<std::int64_t>(now_ns - probe_sent_ns_, 100'000LL, 5'000'000'000LL);
+    srtt_ns_ = (srtt_ns_ == 0) ? rtt : ((srtt_ns_ * 7 + rtt) / 8);
+    last_bdp_adjust_ns_ = now_ns;
+
+    if (pressure_ != http::ServerPressureLevel::Normal || buffered_ > MaxRequestBodyCap / 2) return true;
+    const std::uint64_t bytes_in_rtt = total_recv_data_bytes_ - probe_recv_bytes_start_;
+    // Grow window only when inbound transfer actively utilized >= half of the current stream window in 1 RTT.
+    if (bytes_in_rtt < target_stream_window_ / 2) return true;
+
+    const std::uint64_t target_bdp = std::min<std::uint64_t>(bytes_in_rtt * 2, MaxStreamRecvWindow);
+    const std::uint32_t capped_step = std::min<std::uint32_t>(
+        target_stream_window_ * 2u,
+        static_cast<std::uint32_t>(std::max<std::uint64_t>(target_bdp, target_stream_window_)));
+    // Round up to a clean 64 KiB boundary, capped at MaxStreamRecvWindow (4 MiB).
+    constexpr std::uint32_t gran = 64 * 1024;
+    const std::uint32_t aligned = std::min<std::uint32_t>(
+        MaxStreamRecvWindow, ((capped_step + gran - 1) / gran) * gran);
+    if (aligned > target_stream_window_) {
+        return grow_recv_windows(aligned, sink);
+    }
+    return true;
+}
+
+std::size_t Connection::recommended_data_frame_cap() const noexcept {
+    const std::size_t peer_max = ingress_.peer_settings().max_frame_payload;
+    const int ready_count = std::popcount(send_ready_);
+    if (ready_count <= 1) {
+        // Single active stream: coalesce up to 64 KiB if the peer advertised larger frames.
+        return std::min<std::size_t>(peer_max, MaxAdaptiveDataFrame);
+    }
+    if (ready_count >= 24) {
+        return std::min<std::size_t>(peer_max, 4096);
+    }
+    if (ready_count >= 9) {
+        return std::min<std::size_t>(peer_max, 8192);
+    }
+    return std::min<std::size_t>(peer_max, DefaultMaxFramePayload);
 }
 
 bool Connection::has_receiving_stream() const noexcept {
@@ -301,7 +493,6 @@ bool Connection::finish(std::size_t slot, const Sink& sink, const Dispatch& disp
     stream.dispatched = true;
     auto response = dispatch(id, stream.request);
     if (!response) return true;
-    // Inline dispatch kept stream.request intact, including trace_id and is_https.
     const ResponseMeta meta{stream.request.trace_id, stream.request.is_https};
     return respond(slot, std::move(*response), sink, meta);
 }
@@ -310,7 +501,6 @@ bool Connection::complete(std::uint32_t id, http::Response response, const Sink&
     const auto slot = find_slot(id);
     if (slot >= StreamCap || !streams_[slot].dispatched || streams_[slot].replied || stopped_) {
         if (response.sendfile_fd >= 0) sys::close_fd(response.sendfile_fd);
-        // A late completion cannot reopen a cancelled stream.
         return true;
     }
     return respond(slot, std::move(response), sink, meta);
@@ -337,8 +527,6 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
     const std::size_t owned_cost = (end || is_file) ? 0 : owned_response_cost(response);
 
     if (owned_cost > 0) {
-        // Allow a single large owned response (e.g. bulk export ZIP up to BulkExportSendBudgetBytes)
-        // when no other owned responses are buffered; cap concurrent owned buffering at BufferedBodyCap.
         const bool exceeds_single = owned_cost > http::BulkExportSendBudgetBytes;
         const bool exceeds_multi = owned_response_bytes_ != 0 &&
             (owned_response_bytes_ >= BufferedBodyCap || owned_cost > BufferedBodyCap - owned_response_bytes_);
@@ -469,7 +657,7 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
     return true;
 }
 
-bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch& dispatch) {
+bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch& dispatch, std::int64_t now_ns) {
     if (!begun_ || stopped_) return false;
     HeaderBlockView header;
     const auto event = ingress_.accept(frame, header);
@@ -481,7 +669,19 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
         case IngressEvent::Unusable: return false;
         case IngressEvent::Pending: return true;
         case IngressEvent::SettingsAck:
-        case IngressEvent::PingAck: return charge_control_flood(sink, 1);
+            if (!pending_local_settings_.empty()) {
+                const auto acked = pending_local_settings_.front();
+                pending_local_settings_.pop_front();
+                acked_max_streams_ = acked.max_streams;
+                return true;
+            }
+            return charge_control_flood(sink, 2);
+        case IngressEvent::PingAck:
+            if (ping_probe_in_flight_ && frame.payload.size() == 8 &&
+                std::memcmp(frame.payload.data(), ping_probe_payload_.data(), 8) == 0) {
+                return handle_bdp_ping_ack(sink, now_ns);
+            }
+            return charge_control_flood(sink, 2);
         case IngressEvent::Ping:
             if (!charge_control_flood(sink, 2)) return false;
             return emit(sink, Ping, End, 0, frame.payload);
@@ -508,23 +708,22 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
                 const auto existing = find_slot(header.stream_id);
                 if (existing < StreamCap) {
                     if (streams_[existing].dispatched) {
-                        // RFC 9113 §5.1: HEADERS on half-closed (remote) stream.
                         return stream_error(sink, header.stream_id, Closed);
                     }
-                    // RFC 9113 §8.1: Trailing HEADERS on an open stream MUST end the stream
-                    // and MUST NOT contain pseudo-headers or connection-specific fields.
                     if (!header.end_stream || !is_valid_trailer_block(headers_)) {
                         return stream_error(sink, header.stream_id, Protocol);
                     }
                     return finish(existing, sink, dispatch);
                 }
-                // RFC 9113 §5.1.1: HEADERS on a closed or skipped lower stream ID.
                 return connection_error(sink, Protocol);
             }
             if (local_going_away_ || peer_going_away_) {
                 return stream_error(sink, header.stream_id, Refused);
             }
             last_stream_ = header.stream_id;
+            if (active_streams_ >= effective_max_streams()) {
+                return stream_error(sink, last_stream_, Refused);
+            }
             const auto slot = find_slot(0);
             if (slot >= StreamCap) return stream_error(sink, last_stream_, Refused);
             if (slot >= streams_.size()) streams_.resize(slot + 1);
@@ -542,7 +741,11 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
             stream_ids_[slot] = last_stream_;
             ++active_streams_;
             stream.send_credit = initial_credit_;
-            stream.recv_window = LocalStreamRecvWindow;
+            // Grant at least the highest pending/current local initial receive window to prevent
+            // false FLOW_CONTROL_ERROR during SETTINGS-ACK transitions.
+            std::uint32_t open_win = local_initial_recv_window_;
+            for (const auto& p : pending_local_settings_) open_win = std::max(open_win, p.initial_recv_window);
+            stream.recv_window = open_win;
             stream.recv_consumed = 0;
             return !header.end_stream || finish(slot, sink, dispatch);
         }
@@ -592,7 +795,6 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
         return true;
     }
     if (frame.type == Priority) {
-        // RFC 9113 §6.3: PRIORITY is deprecated but malformed frames remain protocol errors.
         if (id == 0) return connection_error(sink, Protocol);
         if (frame.payload.size() != 5) return connection_error(sink, FrameSize);
         return charge_control_flood(sink, 1);
@@ -608,17 +810,22 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
         payload = payload.subspan(1, payload.size() - 1 - padding);
     }
 
-    // RFC 9113 §6.9.1: Entire DATA frame payload (including padding) consumes flow-control window.
     const auto charge = static_cast<std::uint32_t>(frame.payload.size());
     if (charge > DefaultMaxFramePayload) return connection_error(sink, FrameSize);
     if (charge > conn_recv_window_) return connection_error(sink, Flow);
     conn_recv_window_ -= charge;
     conn_recv_consumed_ += charge;
-    if (conn_recv_consumed_ >= LocalConnRecvWindow / 2) {
-        const auto credit = conn_recv_consumed_;
-        conn_recv_consumed_ = 0;
-        conn_recv_window_ += credit;
-        if (!emit(sink, Window, 0, 0, be32(credit))) return false;
+    total_recv_data_bytes_ += charge;
+
+    // Refill connection receive window once remaining drops below half the active target.
+    if (conn_recv_window_ <= target_conn_window_ / 2 && conn_recv_consumed_ > 0) {
+        const std::uint32_t desired_add = target_conn_window_ > conn_recv_window_
+            ? std::min(conn_recv_consumed_, target_conn_window_ - conn_recv_window_) : 0;
+        if (desired_add > 0) {
+            conn_recv_consumed_ -= desired_add;
+            conn_recv_window_ += desired_add;
+            if (!emit(sink, Window, 0, 0, be32(desired_add))) return false;
+        }
     }
 
     const auto slot = find_slot(id);
@@ -633,17 +840,34 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
     }
     if (payload.size() > MaxRequestBodyCap - buffered_) return stream_error(sink, id, Calm);
     if (!payload.empty()) {
+        if (stream.length && *stream.length <= MaxRequestBodyCap) {
+            // Progressive bounded pre-reservation: blocks spoofed huge Content-Length memory
+            // bombs while cutting allocations for real uploads and preventing overshoot.
+            const std::size_t after = stream.received + payload.size();
+            const std::size_t conn_headroom = stream.received + (MaxRequestBodyCap - buffered_);
+            const std::size_t progressive = std::max<std::size_t>(64 * 1024, after * 4);
+            const std::size_t target_cap = std::min({*stream.length, progressive, conn_headroom});
+            if (stream.request.body.capacity() < target_cap) {
+                stream.request.body.reserve(target_cap);
+            }
+        }
         stream.request.body.insert(stream.request.body.end(), payload.begin(), payload.end());
         buffered_ += payload.size();
         stream.received += payload.size();
     }
     if (stream.length && stream.request.body.size() > *stream.length) return stream_error(sink, id, Protocol);
     if (frame.flags & End) return finish(slot, sink, dispatch);
-    if (stream.recv_consumed >= LocalStreamRecvWindow / 2) {
-        const auto credit = stream.recv_consumed;
-        stream.recv_consumed = 0;
-        stream.recv_window += credit;
-        if (!emit(sink, Window, 0, id, be32(credit))) return false;
+
+    if (stream.recv_window <= target_stream_window_ / 2 && stream.recv_consumed > 0) {
+        const std::uint32_t desired_add = target_stream_window_ > stream.recv_window
+            ? std::min(stream.recv_consumed, target_stream_window_ - stream.recv_window) : 0;
+        if (desired_add > 0) {
+            stream.recv_consumed -= desired_add;
+            stream.recv_window += desired_add;
+            if (!emit(sink, Window, 0, id, be32(desired_add))) return false;
+            // Opportunistically measure RTT + BDP during sustained uploads.
+            if (!maybe_launch_bdp_probe(sink, now_ns)) return false;
+        }
     }
     return true;
 }
@@ -651,8 +875,6 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
 std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_ns, std::size_t max_frames) {
     if (!begun_ || stopped_) return std::nullopt;
     if (max_frames == 0 || send_ready_ == 0 || send_credit_ <= 0) return 0;
-    // A sweep-local credit counter improves dense ARM64 runs. Keep the
-    // existing accounting path on other targets.
 #if defined(__aarch64__) || defined(_M_ARM64)
     constexpr bool local_credit = true;
 #else
@@ -661,18 +883,15 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
     auto remaining_credit = send_credit_;
     auto& credit = local_credit ? remaining_credit : send_credit_;
     const auto start = cursor_;
-    // Snapshot the eligible slots in cyclic order. Each gets at most one
-    // frame in this sweep; idle and flow-controlled slots are never touched.
+    const std::size_t cap = recommended_data_frame_cap();
     auto ready = std::rotr(send_ready_, static_cast<int>(start));
     std::size_t advanced = 0;
     std::size_t emitted_frames = 0;
-    std::array<std::uint8_t, DefaultMaxFramePayload> file_chunk;
 
     while (ready != 0 && emitted_frames < max_frames && (local_credit || credit > 0)) {
         const auto slot = (start + static_cast<unsigned>(std::countr_zero(ready))) % StreamCap;
         ready &= ready - ReadyMask{1};
         auto& stream = streams_[slot];
-        constexpr std::size_t cap = DefaultMaxFramePayload;
 
         if (stream.file.valid()) {
             const bool paced = (stream.file_burst_bytes > 0 && stream.file_pace_bytes_per_sec > 0 &&
@@ -681,7 +900,6 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
                 continue;
             }
             if (stream.file_still_valid && !stream.file_still_valid()) {
-                // Media publication or lease revoked mid-stream -> cancel this stream cleanly.
                 if (!stream_error(sink, stream_ids_[slot], Cancel)) {
                     cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
                     if constexpr (local_credit) send_credit_ = credit;
@@ -697,9 +915,10 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
             if (stream.file_burst_bytes > 0 && stream.sent < stream.file_burst_bytes) {
                 limit = std::min(limit, stream.file_burst_bytes - stream.sent);
             }
+            if (file_scratch_.size() < limit) file_scratch_.resize(limit);
             std::size_t got = 0;
             try {
-                got = stream.file.pread_exact(std::span(file_chunk).first(limit), stream.file_offset + stream.sent);
+                got = stream.file.pread_exact(std::span(file_scratch_).first(limit), stream.file_offset + stream.sent);
             } catch (...) {
                 got = 0;
             }
@@ -714,7 +933,7 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
             }
             const bool last = (limit == remaining);
             if (!emit(sink, Data, last ? End : 0, stream_ids_[slot],
-                      std::span(file_chunk).first(limit))) {
+                      std::span(file_scratch_).first(limit))) {
                 cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
                 if constexpr (local_credit) send_credit_ = credit;
                 return std::nullopt;

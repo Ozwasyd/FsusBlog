@@ -47,11 +47,20 @@ export FSUSBLOG_PUBLIC_ORIGIN="https://blog.example.com"
 
 `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` uses the same range for analysis of changed search documents. Fingerprinting, reuse decisions, and final assembly remain ordered. Search and article prewarming use the CPU budget in separate phases rather than stacking worker pools.
 
-## Native HTTP/2 (`h2c`) transport
+## Native HTTP/1.1 & HTTP/2 (`h2c`) adaptive transport
 
 `fsusblog-server` natively speaks both HTTP/1.1 (including RFC 6455 WebSocket upgrade on `/api/v2/inbox/stream`) and cleartext HTTP/2 prior knowledge (`h2c`) on its main listener port, sharing the same multi-reactor `kqueue`/`epoll` loops, worker lanes, deferred SQL scheduler, file streaming, rate limits, and origin gates.
 
-- Enabled by default (`FSUSBLOG_HTTP2=1`). Set `FSUSBLOG_HTTP2=0` to disable HTTP/2 prior-knowledge detection and accept HTTP/1.1 only.
+- **Closed-loop adaptive transport (enabled by default, `FSUSBLOG_ADAPTIVE_TRANSPORT=1`)**:
+  - **HTTP/2 BDP receive-window auto-tuning**: Opportunistic `PING` RTT/BDP probes smoothly grow active upload receive windows from `256 KiB` / `1 MiB` up to `4 MiB` (stream) / `8 MiB` (connection), clamped immediately under high pressure.
+  - **HTTP/2 adaptive outbound DATA framing**: Coalesces single-stream downloads up to `64 KiB` frames when the peer permits (`SETTINGS_MAX_FRAME_SIZE`), and dynamically steps down to `16 KiB` / `8 KiB` / `4 KiB` as concurrent ready streams scale up to prevent head-of-line jitter.
+  - **Live server pressure feedback (`Normal` / `Elevated` / `High`)**: Continuously evaluates worker queue depth, shared bulk-export RAM budget, and query/command concurrency limiters with hysteresis; dynamically adjusts HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` (`64` → `32` → `16` with RFC 9113 `SETTINGS ACK` FIFO fencing and recovery cooldown) and tightens idle keep-alive deadlines for both HTTP/1.1 and HTTP/2.
+  - **Adaptive HTTP/1.1 & HTTP/2 I/O buffering**: Progressive bounded pre-reservation (safe against spoofed large `Content-Length`), direct 64 KiB chunk reads into `in_buf` for large HTTP/1.1 bodies, 32 KiB adaptive recv quantum for active HTTP/2 uploads, and automatic post-request buffer reclamation on persistent keep-alive connections.
+- **Optional environment controls**:
+  - `FSUSBLOG_HTTP2=1` (default) / `0` to disable HTTP/2 prior-knowledge detection (HTTP/1.1 only).
+  - `FSUSBLOG_ADAPTIVE_TRANSPORT=1` (default) / `0` to disable BDP probing, dynamic `SETTINGS` throttling, and adaptive keep-alive tightening.
+  - `FSUSBLOG_H2_MAX_STREAMS=64` (default; integer `4`–`64`) to cap the HTTP/2 per-connection concurrency ceiling.
+  - `FSUSBLOG_IO_THREADS=0` (default `0` = auto `clamp(cores, 2, 8)`; allowed `0`–`32`) and `FSUSBLOG_WORK_THREADS=0` (default `0` = auto `clamp(cores*2, 8, 32)`; allowed `0`–`128`) for explicit reactor/worker sizing.
 - TLS termination remains at the edge reverse proxy (`Caddyfile`, `nginx.conf.example`); see `deploy/native-http2.md` for protocol boundaries, limits, and proxy notes.
 
 ## PostgreSQL connection budget

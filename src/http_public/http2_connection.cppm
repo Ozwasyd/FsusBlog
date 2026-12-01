@@ -14,9 +14,15 @@ struct ResponseMeta {
     bool is_https = false;
 };
 
+struct ConnectionConfig {
+    std::uint32_t max_concurrent_streams = 64;
+    bool adaptive_bdp = true;
+    http::ServerPressureLevel initial_pressure = http::ServerPressureLevel::Normal;
+};
+
 // Reactor-owned cleartext HTTP/2 (h2c) connection and stream state machine.
-// A sink must copy the header and any unowned payload before returning, or
-// consume them synchronously. In-memory DATA frames retain their response owner.
+// Supports BDP receive-window auto-tuning, dynamic pressure-driven SETTINGS
+// concurrency adjustments, and adaptive outbound DATA frame sizing.
 class Connection {
 public:
     using Owner = std::shared_ptr<const http::Response>;
@@ -25,14 +31,19 @@ public:
     // case the caller may move request storage and later call complete(id).
     using Dispatch = std::function<std::optional<http::Response>(std::uint32_t, http::Request&)>;
     using ResponseMeta = fsus::http2::ResponseMeta;
+    using Config = ConnectionConfig;
 
     static constexpr std::size_t StreamCap = 64;
     static constexpr std::size_t BufferedBodyCap = 8 * 1024 * 1024;
     static constexpr std::size_t MaxRequestBodyCap = http::kMaxHttpBodyBytes;
     static constexpr std::uint32_t LocalStreamRecvWindow = 256 * 1024;
+    static constexpr std::uint32_t MaxStreamRecvWindow = 4 * 1024 * 1024;
     static constexpr std::uint32_t LocalConnRecvWindow = 1024 * 1024;
+    static constexpr std::uint32_t MaxConnRecvWindow = 8 * 1024 * 1024;
+    static constexpr std::size_t MaxAdaptiveDataFrame = 64 * 1024;
 
     Connection() = default;
+    explicit Connection(Config cfg) noexcept;
     ~Connection() = default;
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -40,12 +51,19 @@ public:
     [[nodiscard]] bool begin(const Sink& sink);
     // Initiate graceful shutdown (code == 0 -> NO_ERROR) or fatal GOAWAY.
     [[nodiscard]] bool goaway(const Sink& sink, std::uint32_t code = 0);
+    // Dynamically adjust advertised MAX_CONCURRENT_STREAMS and receive-window target
+    // according to live server pressure, with cooldown and SETTINGS-ACK fencing.
+    // Returns true if connection remains usable; sets *emitted_settings when a SETTINGS frame was sent.
+    [[nodiscard]] bool apply_pressure(http::ServerPressureLevel level, const Sink& sink,
+                                      std::int64_t now_ns, bool* emitted_settings = nullptr);
     void reject_frame_size(const Sink& sink);
-    [[nodiscard]] bool accept(const FrameView& frame, const Sink& sink, const Dispatch& dispatch);
+    [[nodiscard]] bool accept(const FrameView& frame, const Sink& sink, const Dispatch& dispatch,
+                              std::int64_t now_ns = 0);
     [[nodiscard]] bool complete(std::uint32_t id, http::Response response, const Sink& sink, ResponseMeta meta = {});
     // One fair sweep of up to max_frames DATA frames. Return nullopt on sink failure; zero means blocked/idle.
     [[nodiscard]] std::optional<std::size_t> pump(const Sink& sink, std::int64_t now_ns = 0, std::size_t max_frames = StreamCap);
 
+    [[nodiscard]] std::size_t recommended_data_frame_cap() const noexcept;
     [[nodiscard]] bool active() const noexcept { return active_streams_ != 0; }
     [[nodiscard]] std::size_t active_stream_count() const noexcept { return active_streams_; }
     [[nodiscard]] bool has_pending_headers() const noexcept { return ingress_.has_pending_headers(); }
@@ -55,6 +73,14 @@ public:
     [[nodiscard]] bool is_stopped() const noexcept { return stopped_; }
     [[nodiscard]] bool is_draining() const noexcept { return local_going_away_ || peer_going_away_; }
     [[nodiscard]] std::int64_t earliest_pace_ns() const noexcept;
+
+    // Live adaptive telemetry (for stats & tests)
+    [[nodiscard]] std::int64_t srtt_ns() const noexcept { return srtt_ns_; }
+    [[nodiscard]] std::uint32_t target_stream_recv_window() const noexcept { return target_stream_window_; }
+    [[nodiscard]] std::uint32_t target_conn_recv_window() const noexcept { return target_conn_window_; }
+    [[nodiscard]] std::uint32_t advertised_max_streams() const noexcept { return advertised_max_streams_; }
+    [[nodiscard]] std::uint32_t effective_max_streams() const noexcept;
+    [[nodiscard]] std::uint64_t take_bdp_window_grows() noexcept { return std::exchange(bdp_window_grows_, 0); }
 
 private:
     struct Stream {
@@ -84,13 +110,42 @@ private:
         bool replied = false;
     };
 
+    struct PendingLocalSettings {
+        std::uint32_t max_streams = StreamCap;
+        std::uint32_t initial_recv_window = LocalStreamRecvWindow;
+    };
+
     // Keep IDs contiguous and separate from the larger, lazily grown Stream objects.
     std::array<std::uint32_t, StreamCap> stream_ids_{};
     std::vector<Stream> streams_;
+    std::vector<std::uint8_t> file_scratch_;
     Ingress ingress_;
     hpack::Decoder decoder_;
     std::vector<hpack::Header> headers_;
     std::vector<std::uint8_t> encoded_;
+    std::deque<PendingLocalSettings> pending_local_settings_;
+
+    std::uint32_t max_streams_ceiling_ = static_cast<std::uint32_t>(StreamCap);
+    std::uint32_t advertised_max_streams_ = static_cast<std::uint32_t>(StreamCap);
+    std::uint32_t acked_max_streams_ = static_cast<std::uint32_t>(StreamCap);
+    std::uint32_t local_initial_recv_window_ = LocalStreamRecvWindow;
+    std::uint32_t target_stream_window_ = LocalStreamRecvWindow;
+    std::uint32_t target_conn_window_ = LocalConnRecvWindow;
+    http::ServerPressureLevel pressure_ = http::ServerPressureLevel::Normal;
+    bool adaptive_bdp_ = true;
+
+    // Opportunistic PING-based BDP estimator state
+    bool ping_probe_in_flight_ = false;
+    std::array<std::uint8_t, 8> ping_probe_payload_{};
+    std::uint32_t ping_probe_seq_ = 0;
+    std::int64_t probe_sent_ns_ = 0;
+    std::int64_t srtt_ns_ = 0;
+    std::int64_t last_bdp_adjust_ns_ = 0;
+    std::int64_t last_pressure_settings_ns_ = 0;
+    std::uint64_t total_recv_data_bytes_ = 0;
+    std::uint64_t probe_recv_bytes_start_ = 0;
+    std::uint64_t bdp_window_grows_ = 0;
+
     std::uint32_t last_stream_ = 0;
     std::uint32_t goaway_last_stream_ = 0;
     std::uint32_t initial_credit_ = 65'535;
@@ -111,11 +166,15 @@ private:
     bool local_going_away_ = false;
     bool peer_going_away_ = false;
 
+    [[nodiscard]] std::uint32_t target_streams_for(http::ServerPressureLevel level) const noexcept;
     [[nodiscard]] std::size_t find_slot(std::uint32_t id) const noexcept;
     void release(std::size_t slot) noexcept;
     void refresh_send_ready(std::size_t slot) noexcept;
     void note_stream_completed() noexcept;
     [[nodiscard]] bool charge_control_flood(const Sink& sink, std::uint32_t cost = 1);
+    [[nodiscard]] bool maybe_launch_bdp_probe(const Sink& sink, std::int64_t now_ns);
+    [[nodiscard]] bool handle_bdp_ping_ack(const Sink& sink, std::int64_t now_ns);
+    [[nodiscard]] bool grow_recv_windows(std::uint32_t next_stream_win, const Sink& sink);
     [[nodiscard]] bool connection_error(const Sink& sink, std::uint32_t code);
     [[nodiscard]] bool stream_error(const Sink& sink, std::uint32_t id, std::uint32_t code);
     [[nodiscard]] bool finish(std::size_t slot, const Sink& sink, const Dispatch& dispatch);

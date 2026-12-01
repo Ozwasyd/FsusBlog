@@ -13,16 +13,16 @@ bool OutputQueue::can_accept() const noexcept {
     return FrameCap - frames_.size() >= 8 && WireCap - wire_ >= 64 * 1024;
 }
 
-std::size_t OutputQueue::pump_frame_budget() const noexcept {
-    constexpr std::size_t max_data_wire = DefaultMaxFramePayload + FrameHeaderSize;
+std::size_t OutputQueue::pump_frame_budget(std::size_t max_frame_payload) const noexcept {
+    const std::size_t max_data_wire = std::max<std::size_t>(1, max_frame_payload) + FrameHeaderSize;
     if (owned_ >= OwnerCap && owners_.size() > 1) return 0;
     const std::size_t frame_room = FrameCap - frames_.size();
     const std::size_t wire_room = (WireCap - wire_) / max_data_wire;
     return std::min<std::size_t>({frame_room, wire_room, 16});
 }
 
-bool OutputQueue::can_pump() const noexcept {
-    return pump_frame_budget() > 0;
+bool OutputQueue::can_pump(std::size_t max_frame_payload) const noexcept {
+    return pump_frame_budget(max_frame_payload) > 0;
 }
 
 bool OutputQueue::push(std::span<const std::uint8_t> header,

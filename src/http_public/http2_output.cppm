@@ -24,8 +24,8 @@ public:
     // A reactor checks these before accepting a complete input frame or
     // running a Connection::pump sweep. Pressure pauses production.
     [[nodiscard]] bool can_accept() const noexcept;
-    [[nodiscard]] bool can_pump() const noexcept;
-    [[nodiscard]] std::size_t pump_frame_budget() const noexcept;
+    [[nodiscard]] bool can_pump(std::size_t max_frame_payload = DefaultMaxFramePayload) const noexcept;
+    [[nodiscard]] std::size_t pump_frame_budget(std::size_t max_frame_payload = DefaultMaxFramePayload) const noexcept;
 
     [[nodiscard]] bool push(std::span<const std::uint8_t> header,
                             std::span<const std::uint8_t> payload, const Connection::Owner& owner);

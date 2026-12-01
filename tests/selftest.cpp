@@ -1188,6 +1188,289 @@ void test_http2_protocol_hardening() {
     std::cout << "  [PASS] HTTP/2 Protocol Hardening (Static Sec HPACK, Batched Flow Control, Trailers, 413, Sendfile/Pacing/Revoke, 9MiB Stream, GOAWAY, Rapid-Reset)\n";
 }
 
+void test_http2_adaptive_transport() {
+    using namespace http2;
+    struct Emitted {
+        std::uint8_t type = 0;
+        std::uint8_t flags = 0;
+        std::uint32_t id = 0;
+        std::vector<std::uint8_t> payload;
+    };
+    std::vector<Emitted> out;
+    const Connection::Sink sink = [&](std::span<const std::uint8_t> hdr, std::span<const std::uint8_t> pay,
+                                      const Connection::Owner&) {
+        if (hdr.size() != FrameHeaderSize) return false;
+        const std::uint32_t id = ((std::uint32_t{hdr[5]} & 0x7Fu) << 24) | (std::uint32_t{hdr[6]} << 16) |
+                                 (std::uint32_t{hdr[7]} << 8) | hdr[8];
+        out.push_back({hdr[3], hdr[4], id, {pay.begin(), pay.end()}});
+        return true;
+    };
+    auto last_error_code = [&]() -> std::uint32_t {
+        if (out.empty()) return 0xFFFFFFFFu;
+        const auto& p = out.back().payload;
+        if (out.back().type == 3 && p.size() == 4) {
+            return (std::uint32_t{p[0]} << 24) | (std::uint32_t{p[1]} << 16) | (std::uint32_t{p[2]} << 8) | p[3];
+        }
+        if (out.back().type == 7 && p.size() >= 8) {
+            return (std::uint32_t{p[4]} << 24) | (std::uint32_t{p[5]} << 16) | (std::uint32_t{p[6]} << 8) | p[7];
+        }
+        return 0xFFFFFFFFu;
+    };
+    auto read_setting = [](std::span<const std::uint8_t> payload, std::uint16_t key) -> std::optional<std::uint32_t> {
+        for (std::size_t off = 0; off + 6 <= payload.size(); off += 6) {
+            const std::uint16_t k = static_cast<std::uint16_t>((std::uint16_t{payload[off]} << 8) | payload[off + 1]);
+            if (k == key) {
+                return (std::uint32_t{payload[off + 2]} << 24) | (std::uint32_t{payload[off + 3]} << 16) |
+                       (std::uint32_t{payload[off + 4]} << 8) | payload[off + 5];
+            }
+        }
+        return std::nullopt;
+    };
+
+    const auto get_hdr = from_hex("82868441096c6f63616c686f7374").value();
+    const auto post_hdr = from_hex("838684410f7777772e6578616d706c652e636f6d").value();
+    const Connection::Dispatch async_disp = [](std::uint32_t, http::Request&) -> std::optional<http::Response> {
+        return std::nullopt;
+    };
+
+    // 1. Opportunistic PING-based BDP receive-window auto-tuning + EWMA RTT + kill-switch + flood guard
+    {
+        Connection conn(ConnectionConfig{64, true, http::ServerPressureLevel::Normal});
+        out.clear();
+        check(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, async_disp, 1'000'000'000LL) &&
+              conn.accept({{}, 0, 4, 1}, sink, async_disp, 1'000'000'000LL),
+              "Initialize adaptive BDP connection");
+        check(conn.target_stream_recv_window() == Connection::LocalStreamRecvWindow &&
+              conn.target_conn_recv_window() == Connection::LocalConnRecvWindow,
+              "Initial BDP windows start at conservative 256 KiB / 1 MiB baseline");
+
+        // Open POST stream and push 128 KiB to trigger first half-window refill + BDP PING probe
+        check(conn.accept({post_hdr, 1, 1, 4}, sink, async_disp, 1'000'000'000LL), "Open upload stream");
+        out.clear();
+        std::vector<std::uint8_t> chunk(16'384, 0x5Au);
+        const std::int64_t t0 = 1'000'000'000LL;
+        for (int i = 0; i < 8; ++i) {
+            check(conn.accept({chunk, 1, 0, 0}, sink, async_disp, t0), "Feed initial 128 KiB DATA");
+        }
+        std::optional<std::array<std::uint8_t, 8>> probe_payload;
+        for (const auto& f : out) {
+            if (f.type == 6 && f.flags == 0 && f.id == 0 && f.payload.size() == 8 &&
+                f.payload[0] == 'F' && f.payload[1] == 'S' && f.payload[2] == 'U' && f.payload[3] == 'S') {
+                std::array<std::uint8_t, 8> p{};
+                std::memcpy(p.data(), f.payload.data(), 8);
+                probe_payload = p;
+            }
+        }
+        check(probe_payload.has_value(), "Half-window refill launches opportunistic FSUS BDP PING probe");
+
+        // Feed another 256 KiB during RTT (utilizing full initial stream window), then echo PING ACK at t0 + 20ms
+        for (int i = 0; i < 16; ++i) {
+            check(conn.accept({chunk, 1, 0, 0}, sink, async_disp, t0 + 10'000'000LL), "Feed sustained upload during probe RTT");
+        }
+        out.clear();
+        const std::int64_t t1 = t0 + 20'000'000LL;
+        check(conn.accept({*probe_payload, 0, 6, 1}, sink, async_disp, t1), "Accept matching BDP PING ACK");
+        check(conn.srtt_ns() == 20'000'000LL &&
+              conn.target_stream_recv_window() == 512 * 1024 &&
+              conn.target_conn_recv_window() == 1024 * 1024 &&
+              conn.take_bdp_window_grows() == 1,
+              "First BDP RTT sample doubles stream window to 512 KiB cleanly");
+        bool saw_win_setting = false;
+        for (const auto& f : out) {
+            if (f.type == 4 && f.flags == 0 && read_setting(f.payload, 4) == 512 * 1024) saw_win_setting = true;
+        }
+        check(saw_win_setting, "BDP growth emits SETTINGS(INITIAL_WINDOW_SIZE=512 KiB)");
+        check(conn.accept({{}, 0, 4, 1}, sink, async_disp, t1), "Peer ACKs grown SETTINGS");
+
+        // Second probe cycle after 300ms cooldown -> stream 512 KiB -> 1 MiB, conn 1 MiB -> 2 MiB
+        out.clear();
+        const std::int64_t t2 = t1 + 300'000'000LL;
+        for (int i = 0; i < 16; ++i) {
+            check(conn.accept({chunk, 1, 0, 0}, sink, async_disp, t2), "Cross half of 512 KiB window");
+        }
+        std::optional<std::array<std::uint8_t, 8>> probe2;
+        for (const auto& f : out) {
+            if (f.type == 6 && f.flags == 0 && f.id == 0 && f.payload.size() == 8 &&
+                f.payload[0] == 'F' && f.payload[1] == 'S' && f.payload[2] == 'U' && f.payload[3] == 'S') {
+                std::array<std::uint8_t, 8> p{};
+                std::memcpy(p.data(), f.payload.data(), 8);
+                probe2 = p;
+            }
+        }
+        check(probe2.has_value() && *probe2 != *probe_payload, "Second BDP PING probe increments sequence");
+        for (int i = 0; i < 32; ++i) {
+            check(conn.accept({chunk, 1, 0, 0}, sink, async_disp, t2 + 5'000'000LL), "Feed 512 KiB during second RTT");
+        }
+        out.clear();
+        const std::int64_t t3 = t2 + 12'000'000LL; // 12ms RTT
+        check(conn.accept({*probe2, 0, 6, 1}, sink, async_disp, t3), "Accept second BDP PING ACK");
+        // EWMA: (20ms * 7 + 12ms) / 8 = 19ms
+        check(conn.srtt_ns() == 19'000'000LL &&
+              conn.target_stream_recv_window() == 1024 * 1024 &&
+              conn.target_conn_recv_window() == 2 * 1024 * 1024 &&
+              conn.take_bdp_window_grows() == 1,
+              "Second BDP RTT sample smooths EWMA RTT and scales stream/conn windows to 1 MiB / 2 MiB");
+        bool saw_1m_setting = false, saw_conn_wu = false;
+        for (const auto& f : out) {
+            if (f.type == 4 && f.flags == 0 && read_setting(f.payload, 4) == 1024 * 1024) saw_1m_setting = true;
+            if (f.type == 8 && f.id == 0 && f.payload.size() == 4) {
+                const std::uint32_t inc = (std::uint32_t{f.payload[0]} << 24) | (std::uint32_t{f.payload[1]} << 16) |
+                                          (std::uint32_t{f.payload[2]} << 8) | f.payload[3];
+                if (inc == 1024 * 1024) saw_conn_wu = true;
+            }
+        }
+        check(saw_1m_setting && saw_conn_wu, "Second BDP growth emits both SETTINGS(1 MiB) and conn WINDOW_UPDATE(+1 MiB)");
+
+        // High-pressure clamp resets BDP targets back to 256 KiB / 1 MiB and lowers MAX_CONCURRENT_STREAMS -> 16
+        out.clear();
+        bool emitted = false;
+        check(conn.apply_pressure(http::ServerPressureLevel::High, sink, t3 + 1'000'000LL, &emitted) && emitted,
+              "High pressure emits dynamic SETTINGS clamping streams and receive windows");
+        check(conn.target_stream_recv_window() == Connection::LocalStreamRecvWindow &&
+              conn.target_conn_recv_window() == Connection::LocalConnRecvWindow &&
+              conn.advertised_max_streams() == 16 &&
+              conn.effective_max_streams() == 64,
+              "High pressure clamps targets to 256 KiB / 1 MiB while ACK-fencing effective_max_streams at 64");
+
+        // Unsolicited PING ACK flood still triggers GOAWAY(ENHANCE_YOUR_CALM)
+        Connection flood_conn(ConnectionConfig{64, true, http::ServerPressureLevel::Normal});
+        out.clear();
+        check(flood_conn.begin(sink) && flood_conn.accept({{}, 0, 4, 0}, sink, async_disp, t0), "Begin unsolicited PING ACK test");
+        constexpr std::array<std::uint8_t, 8> spoof{'X', 'Y', 'Z', 'W', 0, 0, 0, 1};
+        bool blocked = false;
+        for (int i = 0; i < 200; ++i) {
+            if (!flood_conn.accept({spoof, 0, 6, 1}, sink, async_disp, t0 + i)) {
+                blocked = true;
+                break;
+            }
+        }
+        check(blocked && out.back().type == 7 && last_error_code() == 11,
+              "Unsolicited PING ACK flood still terminates with GOAWAY(ENHANCE_YOUR_CALM)");
+
+        // adaptive_bdp=false kill-switch emits zero FSUS PING probes
+        Connection disabled_bdp(ConnectionConfig{64, false, http::ServerPressureLevel::Normal});
+        out.clear();
+        check(disabled_bdp.begin(sink) && disabled_bdp.accept({{}, 0, 4, 0}, sink, async_disp, t0) &&
+              disabled_bdp.accept({post_hdr, 1, 1, 4}, sink, async_disp, t0), "Begin adaptive_bdp=false fixture");
+        out.clear();
+        for (int i = 0; i < 16; ++i) check(disabled_bdp.accept({chunk, 1, 0, 0}, sink, async_disp, t0), "Feed 256 KiB with BDP off");
+        const bool any_ping = std::ranges::any_of(out, [](const Emitted& f) { return f.type == 6 && f.flags == 0; });
+        check(!any_ping && disabled_bdp.target_stream_recv_window() == Connection::LocalStreamRecvWindow,
+              "adaptive_bdp=false disables BDP PING probes and window growth");
+    }
+
+    // 2. Dynamic SETTINGS_MAX_CONCURRENT_STREAMS + RFC 9113 SETTINGS-ACK FIFO Fencing + Recovery Cooldown
+    {
+        Connection conn(ConnectionConfig{64, true, http::ServerPressureLevel::Normal});
+        out.clear();
+        const std::int64_t t0 = 5'000'000'000LL;
+        check(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, async_disp, t0) &&
+              conn.accept({{}, 0, 4, 1}, sink, async_disp, t0),
+              "Initialize dynamic pressure SETTINGS connection");
+        check(conn.advertised_max_streams() == 64 && conn.effective_max_streams() == 64, "Starts at 64 streams");
+
+        // Escalate immediately to High -> advertises 16, but effective remains 64 until peer ACKs SETTINGS!
+        out.clear();
+        bool emitted = false;
+        check(conn.apply_pressure(http::ServerPressureLevel::High, sink, t0, &emitted) && emitted &&
+              out.size() == 1 && out[0].type == 4 && read_setting(out[0].payload, 3) == 16 &&
+              conn.advertised_max_streams() == 16 && conn.effective_max_streams() == 64,
+              "Escalating to High advertises MAX_CONCURRENT_STREAMS=16 while fencing effective limit at 64");
+
+        // Peer opens 20 concurrent streams BEFORE sending SETTINGS ACK -> all 20 MUST be admitted!
+        out.clear();
+        for (std::uint32_t i = 0; i < 20; ++i) {
+            check(conn.accept({get_hdr, 1 + i * 2, 1, 5}, sink, async_disp, t0 + 1'000'000LL),
+                  "Admit in-flight stream opened prior to SETTINGS ACK");
+        }
+        check(conn.active_stream_count() == 20 && out.empty(),
+              "Zero false REFUSED_STREAM before peer acknowledges tightened SETTINGS");
+
+        // Peer sends SETTINGS ACK -> effective limit tightens to 16 immediately; stream 41 is REFUSED_STREAM!
+        check(conn.accept({{}, 0, 4, 1}, sink, async_disp, t0 + 2'000'000LL) &&
+              conn.effective_max_streams() == 16,
+              "SETTINGS ACK enforces tightened effective_max_streams=16");
+        check(conn.accept({get_hdr, 41, 1, 5}, sink, async_disp, t0 + 3'000'000LL) &&
+              !out.empty() && out.back().type == 3 && out.back().id == 41 && last_error_code() == 7,
+              "Stream exceeding ACKed dynamic limit is rejected with REFUSED_STREAM");
+
+        // Recovery cooldown: returning to Normal after only 500ms must NOT chatter SETTINGS yet
+        out.clear();
+        emitted = false;
+        check(conn.apply_pressure(http::ServerPressureLevel::Normal, sink, t0 + 500'000'000LL, &emitted) &&
+              !emitted && out.empty() && conn.advertised_max_streams() == 16,
+              "Cooldown prevents premature SETTINGS recovery oscillation");
+
+        // After 2.5s cooldown: returning to Normal restores MAX_CONCURRENT_STREAMS=64 and admits stream 43 immediately
+        check(conn.apply_pressure(http::ServerPressureLevel::Normal, sink, t0 + 2'500'000'000LL, &emitted) &&
+              emitted && out.size() == 1 && out[0].type == 4 && read_setting(out[0].payload, 3) == 64 &&
+              conn.advertised_max_streams() == 64 && conn.effective_max_streams() == 64,
+              "Post-cooldown recovery restores MAX_CONCURRENT_STREAMS=64 immediately");
+        out.clear();
+        check(conn.accept({get_hdr, 43, 1, 5}, sink, async_disp, t0 + 2'600'000'000LL) &&
+              conn.active_stream_count() == 21 && out.empty(),
+              "Stream 43 admitted immediately after capacity recovery");
+    }
+
+    // 3. Adaptive Outbound DATA Frame Sizing (64 KiB solo when peer allows, 16/8/4 KiB under multiplexing)
+    {
+        Connection conn;
+        out.clear();
+        const Connection::Dispatch large_disp = [](std::uint32_t, http::Request&) {
+            return http::Response::text(std::string(131'072, 'M'));
+        };
+        check(conn.begin(sink), "Begin adaptive frame-sizing connection");
+        // Peer SETTINGS: INITIAL_WINDOW_SIZE=4 MiB (id=4), MAX_FRAME_SIZE=65536 (id=5)
+        std::array<std::uint8_t, 12> peer_settings{
+            0, 4, 0, 0x40, 0, 0,
+            0, 5, 0, 0x01, 0, 0,
+        };
+        std::array<std::uint8_t, 4> conn_wu{0, 0x40, 0, 0}; // +4 MiB connection send window
+        check(conn.accept({peer_settings, 0, 4, 0}, sink, large_disp) &&
+              conn.accept({conn_wu, 0, 8, 0}, sink, large_disp),
+              "Apply peer 64 KiB MAX_FRAME_SIZE and 4 MiB flow-control windows");
+
+        // 1 active ready stream -> coalesces to 64 KiB DATA frames!
+        out.clear();
+        check(conn.accept({get_hdr, 1, 1, 5}, sink, large_disp), "Open single large download stream");
+        check(conn.recommended_data_frame_cap() == 65'536, "Single active stream selects 64 KiB frame cap");
+        out.clear();
+        check(conn.pump(sink, 0, 1) == 65'536 && out.size() == 1 && out[0].type == 0 && out[0].payload.size() == 65'536,
+              "Single active stream emits full 64 KiB DATA frame (4x fewer frames)");
+        // Drain rest of stream 1
+        check(conn.pump(sink, 0, 1) == 65'536 && !conn.active(), "Second 64 KiB frame completes 128 KiB response");
+
+        // 10 concurrent ready streams -> drops to 8 KiB for low-latency interleaving
+        for (std::uint32_t i = 0; i < 10; ++i) {
+            check(conn.accept({get_hdr, 3 + i * 2, 1, 5}, sink, large_disp), "Open multiplexed stream (10-way)");
+        }
+        check(conn.recommended_data_frame_cap() == 8192, "10 concurrent ready streams select 8 KiB frame cap");
+        out.clear();
+        check(conn.pump(sink, 0, 1) == 8192 && out.size() == 1 && out[0].payload.size() == 8192,
+              "10-way multiplexed pump emits 8 KiB fair-share DATA frame");
+
+        // 28 concurrent ready streams -> drops to 4 KiB to eliminate HOL jitter
+        for (std::uint32_t i = 10; i < 28; ++i) {
+            check(conn.accept({get_hdr, 3 + i * 2, 1, 5}, sink, large_disp), "Open multiplexed stream (28-way)");
+        }
+        check(conn.recommended_data_frame_cap() == 4096, "28 concurrent ready streams select 4 KiB frame cap");
+        out.clear();
+        check(conn.pump(sink, 0, 1) == 4096 && out.size() == 1 && out[0].payload.size() == 4096,
+              "28-way multiplexed pump emits 4 KiB fair-share DATA frame");
+
+        // Peer with default 16 KiB MAX_FRAME_SIZE strictly caps solo stream at 16 KiB
+        Connection default_peer;
+        out.clear();
+        check(default_peer.begin(sink) && default_peer.accept({{}, 0, 4, 0}, sink, large_disp) &&
+              default_peer.accept({get_hdr, 1, 1, 5}, sink, large_disp),
+              "Default peer 16 KiB fixture");
+        check(default_peer.recommended_data_frame_cap() == DefaultMaxFramePayload,
+              "Solo stream respects peer default 16 KiB MAX_FRAME_SIZE");
+    }
+
+    std::cout << "  [PASS] HTTP/2 Adaptive Transport (PING BDP Window Auto-Tuning, Pressure SETTINGS + ACK Fencing + Cooldown, 64/16/8/4 KiB Frame Sizing)\n";
+}
+
 void test_http2_late_completion() {
     using namespace http2;
     Connection connection;
@@ -1496,6 +1779,30 @@ void test_http2_integrated_pipeline() {
     check(h1_res.status == 200 && std::ranges::equal(h1_res.body, as_bytes("hello V3")),
           "HTTP/1.1 continues working on unified HttpServer port");
 
+    // 1b. HTTP/1.1 adaptive large-body direct-recv (512 KiB POST) + keep-alive buffer reclamation + pipelined GET
+    {
+        std::string h1_big(512 * 1024 + 37, '\0');
+        for (std::size_t i = 0; i < h1_big.size(); ++i) {
+            h1_big[i] = static_cast<char>((i * 73 + 19) & 255);
+        }
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 3000);
+        const std::string post_req = std::format(
+            "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            port, h1_big.size());
+        sock.write_all(as_bytes(post_req));
+        sock.write_all(as_bytes(h1_big));
+        auto post_resp = read_loopback_response(sock, "POST");
+        check(post_resp.status == 200 && std::ranges::equal(post_resp.body, as_bytes(h1_big)),
+              "HTTP/1.1 adaptive 64 KiB direct-recv echoes 512 KiB POST bit-exact");
+        // Reuse same keep-alive socket after post-request buffer shrink
+        const std::string follow_get = std::format(
+            "GET /hello?name=V3 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", port);
+        sock.write_all(as_bytes(follow_get));
+        auto get_resp = read_loopback_response(sock, "GET");
+        check(get_resp.status == 200 && std::ranges::equal(get_resp.body, as_bytes("hello V3")),
+              "HTTP/1.1 keep-alive connection stays healthy after large-body buffer shrink");
+    }
+
     const std::vector<std::string> common{"--silent", "--show-error", "--fail", "--noproxy", "*",
         "--http2-prior-knowledge", "--max-time", "6", "--dump-header", "-"};
     auto request = [&](std::string_view path, std::span<const std::string> options = {},
@@ -1613,8 +1920,9 @@ void test_http2_integrated_pipeline() {
 
         // Graceful shutdown emits GOAWAY(NO_ERROR) to connected HTTP/2 peer!
         auto stats = server.stats();
-        check(stats.h2_connections_total >= 1 && stats.h2_streams_total >= 10,
-              "HttpServerStats records HTTP/2 connections and streams");
+        check(stats.h2_connections_total >= 1 && stats.h2_streams_total >= 10 &&
+              stats.pressure_level == http::ServerPressureLevel::Normal,
+              "HttpServerStats records HTTP/2 connections, streams, and live pressure level");
         server.stop();
         bool saw_goaway = false;
         try {
@@ -1645,7 +1953,109 @@ void test_http2_integrated_pipeline() {
         h1_only.stop();
     }
 
-    std::cout << "  [PASS] Integrated HTTP/2 Pipeline (Shared Port h1+h2c, Gzip, 128KB Paced Sendfile, 5MB POST, Cold/Deferred+RST Cancel, Graceful GOAWAY, Kill-Switch)\n";
+    // 3. Live closed-loop pressure adaptation: saturating query_limiter pushes dynamic SETTINGS(16) over wire
+    {
+        http::Router pressure_router;
+        std::atomic<int> in_hold{0};
+        std::promise<void> all_entered;
+        auto all_entered_fut = all_entered.get_future();
+        std::promise<void> release_hold;
+        auto release_fut = release_hold.get_future().share();
+        pressure_router.add(http::Method::Get, "/hold", [&](const http::Request&) {
+            if (in_hold.fetch_add(1, std::memory_order_acq_rel) + 1 == 4) {
+                all_entered.set_value();
+            }
+            release_fut.wait();
+            return http::Response::text("released");
+        }, {http::RatePolicy::Query, false, false, false});
+
+        http::RequestPipelineConfig pcfg;
+        pcfg.query_permits = 4;
+        pcfg.work_threads = 6;
+        pcfg.idle_keepalive_timeout_ms = 200; // 50ms periodic sweep for fast deterministic test
+        pcfg.adaptive_transport = true;
+        http::HttpServer pserver(pressure_router, std::move(pcfg));
+        pserver.bind_and_start("127.0.0.1", 0, 1);
+
+        auto h2_frame = [](std::uint8_t type, std::uint8_t flags, std::uint32_t stream,
+                           std::span<const std::uint8_t> payload = {}) {
+            std::vector<std::uint8_t> out(FrameHeaderSize + payload.size());
+            (void)write_frame_header(std::span<std::uint8_t, FrameHeaderSize>(out.data(), FrameHeaderSize),
+                                     static_cast<std::uint32_t>(payload.size()), type, flags, stream);
+            if (!payload.empty()) std::memcpy(out.data() + FrameHeaderSize, payload.data(), payload.size());
+            return out;
+        };
+
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", pserver.bound_port(), 3000);
+        sock.write_all(as_bytes(ClientPreface));
+        sock.write_all(h2_frame(4, 0, 0)); // Peer empty SETTINGS
+        sock.write_all(h2_frame(4, 1, 0)); // Peer SETTINGS ACK for initial server SETTINGS
+
+        // Drain server's initial SETTINGS + WINDOW_UPDATE + SETTINGS ACK
+        for (int i = 0; i < 3; ++i) {
+            std::array<std::uint8_t, 9> hdr{};
+            sock.read_exact(hdr);
+            const std::size_t len = (std::size_t{hdr[0]} << 16) | (std::size_t{hdr[1]} << 8) | hdr[2];
+            if (len > 0) {
+                std::vector<std::uint8_t> pay(len);
+                sock.read_exact(pay);
+            }
+        }
+
+        // Open 4 concurrent /hold streams to saturate query_limiter (4/4 = 100% -> High pressure)
+        std::vector<std::uint8_t> hold_blk = from_hex("828641096c6f63616c686f7374").value();
+        hold_blk.push_back(0x04);
+        constexpr std::string_view hp = "/hold";
+        hold_blk.push_back(static_cast<std::uint8_t>(hp.size()));
+        for (char c : hp) hold_blk.push_back(static_cast<std::uint8_t>(c));
+        for (std::uint32_t id : {1u, 3u, 5u, 7u}) {
+            sock.write_all(h2_frame(1, 5, id, hold_blk));
+        }
+
+        try {
+            check(all_entered_fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+                  "All 4 /hold streams saturated query_limiter");
+            bool saw_throttled_settings = false;
+            for (int i = 0; i < 8 && !saw_throttled_settings; ++i) {
+                check(sock.poll_readable(1500), "Reactor periodic sweep pushes adaptive SETTINGS under High pressure");
+                std::array<std::uint8_t, 9> hdr{};
+                sock.read_exact(hdr);
+                const std::size_t len = (std::size_t{hdr[0]} << 16) | (std::size_t{hdr[1]} << 8) | hdr[2];
+                std::vector<std::uint8_t> pay(len);
+                if (len > 0) sock.read_exact(pay);
+                if (hdr[3] == 4 && hdr[4] == 0) {
+                    for (std::size_t off = 0; off + 6 <= pay.size(); off += 6) {
+                        const std::uint16_t k = static_cast<std::uint16_t>((std::uint16_t{pay[off]} << 8) | pay[off + 1]);
+                        const std::uint32_t v = (std::uint32_t{pay[off + 2]} << 24) | (std::uint32_t{pay[off + 3]} << 16) |
+                                                (std::uint32_t{pay[off + 4]} << 8) | pay[off + 5];
+                        if (k == 3 && v == 16) saw_throttled_settings = true;
+                    }
+                }
+            }
+            const auto pstats = pserver.stats();
+            check(saw_throttled_settings &&
+                  pstats.pressure_level == http::ServerPressureLevel::High &&
+                  pstats.h2_settings_adjustments_total >= 1,
+                  "Live closed-loop pressure pushes SETTINGS(MAX_CONCURRENT_STREAMS=16) and updates stats");
+        } catch (...) {
+            release_hold.set_value();
+            pserver.stop();
+            throw;
+        }
+        release_hold.set_value();
+        bool recovered = false;
+        for (int i = 0; i < 30; ++i) {
+            if (pserver.stats().pressure_level == http::ServerPressureLevel::Normal) {
+                recovered = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        check(recovered, "Server pressure level recovers smoothly to Normal after saturation clears");
+        pserver.stop();
+    }
+
+    std::cout << "  [PASS] Integrated HTTP/2 Pipeline (Shared Port h1+h2c, 512KB H1 Direct-Recv, Gzip, 128KB Paced Sendfile, 5MB POST, Cold/Deferred+RST Cancel, Live Pressure SETTINGS, Graceful GOAWAY, Kill-Switch)\n";
 }
 
 void test_markdown_summary_prefix() {
@@ -4212,6 +4622,7 @@ int main() {
     test_http2_request_and_response_fields();
     test_http2_data_windows();
     test_http2_protocol_hardening();
+    test_http2_adaptive_transport();
     test_http2_short_write_queue();
     test_http2_inline_control_frames();
     test_http2_output_gather_batch();

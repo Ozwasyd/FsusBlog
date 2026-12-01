@@ -277,6 +277,12 @@ private:
     RouteHandler fallback_;
 };
 
+enum class ServerPressureLevel : std::uint8_t {
+    Normal = 0,
+    Elevated = 1,
+    High = 2,
+};
+
 struct HttpServerStats {
     std::uint64_t requests_total = 0;
     std::uint64_t fast_path_inline_total = 0;
@@ -287,6 +293,9 @@ struct HttpServerStats {
     std::uint64_t slow_clients_evicted_total = 0;
     std::uint64_t h2_connections_total = 0;
     std::uint64_t h2_streams_total = 0;
+    std::uint64_t h2_bdp_window_grows_total = 0;
+    std::uint64_t h2_settings_adjustments_total = 0;
+    ServerPressureLevel pressure_level = ServerPressureLevel::Normal;
 };
 
 struct RequestPipelineConfig {
@@ -300,6 +309,8 @@ struct RequestPipelineConfig {
     std::optional<std::string> admin_origin_authority;
     bool admin_enabled = true;
     bool enable_http2 = true;
+    bool adaptive_transport = true;
+    std::uint32_t h2_max_concurrent_streams = 64;
     std::string web_dist_dir;
     int query_permits = 256;
     int command_permits = 64;

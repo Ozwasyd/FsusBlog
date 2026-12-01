@@ -37,13 +37,38 @@ int main(int argc, char** argv) {
 
         auto caps = server::SiteCapabilities::from_environment();
         auto pg_cfg = pg::PgConnectionConfig::parse(caps.db_connection_string);
-        std::size_t pool_size = 32;
-        if (auto value = sys::getenv_opt("FSUSBLOG_DB_POOL_SIZE")) {
-            auto [end, err] = std::from_chars(value->data(), value->data() + value->size(), pool_size);
-            if (err != std::errc{} || end != value->data() + value->size() || pool_size == 0 || pool_size > 128) {
-                throw std::runtime_error("FSUSBLOG_DB_POOL_SIZE must be an integer from 1 to 128.");
+        auto parse_bool_env = [](const char* name, bool default_val) -> bool {
+            if (auto env = sys::getenv_opt(name); env && !env->empty()) {
+                if (*env == "1" || *env == "true" || *env == "TRUE" || *env == "yes") return true;
+                if (*env == "0" || *env == "false" || *env == "FALSE" || *env == "no") return false;
+                throw std::runtime_error(std::format("Invalid boolean environment variable {}.", name));
             }
+            return default_val;
+        };
+        auto parse_size_env = [](const char* name, std::size_t default_val, std::size_t min_v, std::size_t max_v) -> std::size_t {
+            if (auto env = sys::getenv_opt(name); env && !env->empty()) {
+                std::size_t parsed = 0;
+                auto [end, err] = std::from_chars(env->data(), env->data() + env->size(), parsed);
+                if (err != std::errc{} || end != env->data() + env->size() || parsed < min_v || parsed > max_v) {
+                    throw std::runtime_error(std::format("{} must be an integer from {} to {}.", name, min_v, max_v));
+                }
+                return parsed;
+            }
+            return default_val;
+        };
+
+        const std::size_t pool_size = parse_size_env("FSUSBLOG_DB_POOL_SIZE", 32, 1, 128);
+        const bool enable_http2 = parse_bool_env("FSUSBLOG_HTTP2", true);
+        if (sys::getenv_opt("FSUSBLOG_H2_SHARED_LOOPBACK") == "1" && !enable_http2) {
+            throw std::runtime_error("Conflicting HTTP/2 configuration: FSUSBLOG_H2_SHARED_LOOPBACK=1 requires FSUSBLOG_HTTP2=1.");
         }
+        if (sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PORT")) {
+            throw std::runtime_error("FSUSBLOG_H2_LOOPBACK_PORT is retired; HTTP/2 (h2c) is served natively on the main listener port.");
+        }
+        const bool adaptive_transport = parse_bool_env("FSUSBLOG_ADAPTIVE_TRANSPORT", true);
+        const std::size_t h2_max_streams = parse_size_env("FSUSBLOG_H2_MAX_STREAMS", 64, 4, 64);
+        const std::size_t io_threads = parse_size_env("FSUSBLOG_IO_THREADS", 0, 0, 32);
+        const std::size_t work_threads = parse_size_env("FSUSBLOG_WORK_THREADS", 0, 0, 128);
 
 
         pg::InstanceLease lease(pg_cfg);
@@ -161,36 +186,25 @@ int main(int argc, char** argv) {
             };
         }
 
-        bool enable_http2 = true;
-        if (auto h2_env = sys::getenv_opt("FSUSBLOG_HTTP2"); h2_env && !h2_env->empty()) {
-            if (*h2_env == "1" || *h2_env == "true" || *h2_env == "TRUE" || *h2_env == "yes") {
-                enable_http2 = true;
-            } else if (*h2_env == "0" || *h2_env == "false" || *h2_env == "FALSE" || *h2_env == "no") {
-                enable_http2 = false;
-            } else {
-                throw std::runtime_error("Invalid boolean environment variable FSUSBLOG_HTTP2.");
-            }
-        }
-        if (sys::getenv_opt("FSUSBLOG_H2_SHARED_LOOPBACK") == "1" && !enable_http2) {
-            throw std::runtime_error("Conflicting HTTP/2 configuration: FSUSBLOG_H2_SHARED_LOOPBACK=1 requires FSUSBLOG_HTTP2=1.");
-        }
-        if (sys::getenv_opt("FSUSBLOG_H2_LOOPBACK_PORT")) {
-            throw std::runtime_error("FSUSBLOG_H2_LOOPBACK_PORT is retired; HTTP/2 (h2c) is served natively on the main listener port.");
-        }
         pipe_cfg.enable_http2 = enable_http2;
+        pipe_cfg.adaptive_transport = adaptive_transport;
+        pipe_cfg.h2_max_concurrent_streams = static_cast<std::uint32_t>(h2_max_streams);
+        pipe_cfg.work_threads = work_threads;
 
         server::BackgroundWorkers workers(runtime);
         workers.start();
 
         http::HttpServer http_server(router, std::move(pipe_cfg));
-        http_server.bind_and_start(bind_host, bind_port, 0);
+        http_server.bind_and_start(bind_host, bind_port, io_threads);
 
         auto snap = publications.current();
         std::cout << std::format(
-            "[fsusblog-server] Listening on {}:{} (protocols={}, generation={}, articles={}, tables={})\n",
+            "[fsusblog-server] Listening on {}:{} (protocols={}, adaptive={}, h2_max_streams={}, generation={}, articles={}, tables={})\n",
             bind_host,
             http_server.bound_port(),
             enable_http2 ? "http/1.1+ws+h2c" : "http/1.1+ws",
+            adaptive_transport ? "on" : "off",
+            h2_max_streams,
             snap ? snap->generation : 0,
             snap ? snap->articles.size() : 0,
             schema_report.table_count);
