@@ -70,6 +70,43 @@ int main(int argc, char** argv) {
         const std::size_t io_threads = parse_size_env("FSUSBLOG_IO_THREADS", 0, 0, 32);
         const std::size_t work_threads = parse_size_env("FSUSBLOG_WORK_THREADS", 0, 0, 128);
 
+        // Native HTTP/3 (QUIC v1 + TLS 1.3) configuration — validated fail-closed before DB connect
+        const auto tls_cert_path = sys::getenv_opt("FSUSBLOG_TLS_CERT_PATH");
+        const auto tls_key_path = sys::getenv_opt("FSUSBLOG_TLS_KEY_PATH");
+        const bool has_cert = tls_cert_path && !tls_cert_path->empty();
+        const bool has_key = tls_key_path && !tls_key_path->empty();
+        if (has_cert != has_key) {
+            throw std::runtime_error("FSUSBLOG_TLS_CERT_PATH and FSUSBLOG_TLS_KEY_PATH must both be set.");
+        }
+        const bool enable_http3 = parse_bool_env("FSUSBLOG_HTTP3", has_cert && has_key);
+        const bool advertise_alt_svc = parse_bool_env("FSUSBLOG_ALT_SVC", true);
+        const std::uint16_t http3_port = static_cast<std::uint16_t>(parse_size_env("FSUSBLOG_HTTP3_PORT", 0, 0, 65535));
+        std::shared_ptr<const crypto::TlsIdentity> tls_identity;
+        if (enable_http3) {
+            if (!has_cert || !has_key) {
+                throw std::runtime_error(
+                    "FSUSBLOG_HTTP3=1 requires both FSUSBLOG_TLS_CERT_PATH and FSUSBLOG_TLS_KEY_PATH (P-256 or Ed25519).");
+            }
+            auto read_pem_file = [](const std::string& p, std::size_t cap) -> std::vector<std::uint8_t> {
+                std::ifstream ifs(p, std::ios::binary);
+                if (!ifs) throw std::runtime_error(std::format("Cannot open TLS file: {}", p));
+                std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                if (data.empty() || data.size() > cap) {
+                    throw std::runtime_error(std::format("Invalid TLS file size: {}", p));
+                }
+                return data;
+            };
+            const auto cert_raw = read_pem_file(*tls_cert_path, 512 * 1024);
+            const auto key_raw = read_pem_file(*tls_key_path, 64 * 1024);
+            const std::string_view cert_pem(reinterpret_cast<const char*>(cert_raw.data()), cert_raw.size());
+            auto loaded = crypto::load_tls_identity_pem(cert_pem, key_raw);
+            if (!loaded) {
+                throw std::runtime_error(
+                    "Failed to parse TLS certificate/key (supported private keys: ECDSA P-256 or Ed25519 PEM/DER).");
+            }
+            tls_identity = std::make_shared<crypto::TlsIdentity>(std::move(*loaded));
+        }
+
 
         pg::InstanceLease lease(pg_cfg);
         pg::SchemaAdmission admission{
@@ -187,6 +224,10 @@ int main(int argc, char** argv) {
         }
 
         pipe_cfg.enable_http2 = enable_http2;
+        pipe_cfg.enable_http3 = enable_http3;
+        pipe_cfg.http3_port = http3_port;
+        pipe_cfg.tls_identity = tls_identity;
+        pipe_cfg.advertise_alt_svc = advertise_alt_svc;
         pipe_cfg.adaptive_transport = adaptive_transport;
         pipe_cfg.h2_max_concurrent_streams = static_cast<std::uint32_t>(h2_max_streams);
         pipe_cfg.work_threads = work_threads;
@@ -198,11 +239,14 @@ int main(int argc, char** argv) {
         http_server.bind_and_start(bind_host, bind_port, io_threads);
 
         auto snap = publications.current();
+        std::string protos = enable_http2 ? "http/1.1+ws+h2c" : "http/1.1+ws";
+        if (http_server.bound_http3_port() != 0) protos += "+h3";
         std::cout << std::format(
-            "[fsusblog-server] Listening on {}:{} (protocols={}, adaptive={}, h2_max_streams={}, generation={}, articles={}, tables={})\n",
+            "[fsusblog-server] Listening on {}:{} (protocols={}, h3={}, adaptive={}, h2_max_streams={}, generation={}, articles={}, tables={})\n",
             bind_host,
             http_server.bound_port(),
-            enable_http2 ? "http/1.1+ws+h2c" : "http/1.1+ws",
+            protos,
+            http_server.bound_http3_port() != 0 ? std::format("udp:{}", http_server.bound_http3_port()) : std::string("off"),
             adaptive_transport ? "on" : "off",
             h2_max_streams,
             snap ? snap->generation : 0,

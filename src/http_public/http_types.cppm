@@ -2,6 +2,7 @@ export module fsus.http.types;
 
 import std;
 import fsus.types;
+import fsus.crypto;
 import fsus.aeds;
 import fsus.http2.hpack;
 
@@ -301,6 +302,11 @@ struct HttpServerStats {
     std::uint64_t h2_streams_total = 0;
     std::uint64_t h2_bdp_window_grows_total = 0;
     std::uint64_t h2_settings_adjustments_total = 0;
+    std::uint64_t h3_connections_total = 0;
+    std::uint64_t h3_streams_total = 0;
+    std::uint64_t h3_packets_in_total = 0;
+    std::uint64_t h3_packets_out_total = 0;
+    std::uint64_t h3_bdp_window_grows_total = 0;
     ServerPressureLevel pressure_level = ServerPressureLevel::Normal;
 };
 
@@ -315,6 +321,10 @@ struct RequestPipelineConfig {
     std::optional<std::string> admin_origin_authority;
     bool admin_enabled = true;
     bool enable_http2 = true;
+    bool enable_http3 = false;
+    std::uint16_t http3_port = 0;
+    std::shared_ptr<const crypto::TlsIdentity> tls_identity;
+    bool advertise_alt_svc = true;
     bool adaptive_transport = true;
     std::uint32_t h2_max_concurrent_streams = 64;
     std::string web_dist_dir;

@@ -2,7 +2,7 @@
 
 FsusBlogV3 ships as three zero-dependency native C++23 binaries:
 
-- `fsusblog-server`: Online HTTP/1.1 + HTTP/2 (h2c prior knowledge) + WebSocket + AEDS v2 + V1/V2 fused server (DML-only PostgreSQL 18 role).
+- `fsusblog-server`: Online HTTP/1.1 + HTTP/2 (h2c prior knowledge) + Native HTTP/3 (QUIC v1 / TLS 1.3 / QPACK) + WebSocket + AEDS v2 + V1/V2 fused server (DML-only PostgreSQL 18 role).
 - `fsusblog-cli`: Offline DDL schema bootstrap (`plan`/`apply`/`verify`), secret generation, break-glass `admin-identity`, publication transparency checkpoints, deterministic backup measurement, and legacy SQLite3/MySQL/PG migration (`migrate-legacy`).
 - `fsusblog-plugin-worker`: Sandboxed pure-JS deterministic plugin runner invoked inside OS-level isolation (`sandbox-exec` on macOS, `rlimit` + `PR_SET_NO_NEW_PRIVS` on Linux).
 
@@ -12,7 +12,9 @@ FsusBlogV3 ships as three zero-dependency native C++23 binaries:
 | --- | --- |
 | `Caddyfile` | Unified single-origin HTTPS reverse proxy with strict security headers and WebSocket streaming |
 | `Caddyfile.admin` | Optional split-origin dedicated admin proxy (`FSUSBLOG_ADMIN_ORIGIN`) |
-| `nginx.conf.example` | Production Nginx reverse proxy template with `/api/v2/inbox/stream` WebSocket upgrade |
+| `nginx.conf.example` | Production Nginx 1.25+ HTTP/3 + HTTP/2 reverse proxy template with `Alt-Svc`, `Early-Data`, and WebSocket upgrade |
+| `native-http2.md` | Native HTTP/2 (`h2c`) protocol boundaries, adaptive transport, and proxy guide |
+| `native-http3.md` | Native zero-dependency QUIC v1 / TLS 1.3 / QPACK / HTTP/3 architecture, TLS setup, and interop guide |
 | `fsusblog-daily-checkpoint.service` / `.timer` | Hardened systemd unit + daily UTC timer for transparency log checkpoints |
 | `docker-compose.zero-downtime.yml` | Blue/Green dual-slot deployment stack with PostgreSQL 18 and optional Redis L2 |
 
@@ -61,7 +63,11 @@ export FSUSBLOG_PUBLIC_ORIGIN="https://blog.example.com"
   - `FSUSBLOG_ADAPTIVE_TRANSPORT=1` (default) / `0` to disable BDP probing, dynamic `SETTINGS` throttling, and adaptive keep-alive tightening.
   - `FSUSBLOG_H2_MAX_STREAMS=64` (default; integer `4`–`64`) to cap the HTTP/2 per-connection concurrency ceiling.
   - `FSUSBLOG_IO_THREADS=0` (default `0` = auto `clamp(cores, 2, 8)`; allowed `0`–`32`) and `FSUSBLOG_WORK_THREADS=0` (default `0` = auto `clamp(cores*2, 8, 32)`; allowed `0`–`128`) for explicit reactor/worker sizing.
-- TLS termination remains at the edge reverse proxy (`Caddyfile`, `nginx.conf.example`); see `deploy/native-http2.md` for protocol boundaries, limits, and proxy notes.
+- **Native HTTP/3 (`QUIC v1 + TLS 1.3 + QPACK`, zero external dependencies)**:
+  - Set `FSUSBLOG_TLS_CERT_PATH` and `FSUSBLOG_TLS_KEY_PATH` (ECDSA P-256 or Ed25519 PEM/DER) to serve native HTTP/3 directly over UDP (`FSUSBLOG_HTTP3=1` auto-enabled when both paths are set; optional `FSUSBLOG_HTTP3_PORT` defaults to matching the TCP port; `FSUSBLOG_ALT_SVC=1` advertises `Alt-Svc: h3=":PORT"; ma=86400` on H1/H2/H3).
+  - Enforces RFC 8470 (`Early-Data: 1` on `POST`/`PUT`/`DELETE` → `425 Too Early`) uniformly across HTTP/1.1, HTTP/2, and HTTP/3.
+  - See `deploy/native-http3.md` for architecture, TLS requirements, and real `curl --http3-only` (`ngtcp2`/`nghttp3`) interop notes.
+- Edge TLS termination remains fully supported (`Caddyfile`, `nginx.conf.example`); see `deploy/native-http2.md` for `h2c` boundaries, limits, and proxy notes.
 
 ## PostgreSQL connection budget
 

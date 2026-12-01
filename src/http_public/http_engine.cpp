@@ -12,6 +12,9 @@ import fsus.http2.hpack;
 import fsus.http2.frames;
 import fsus.http2.connection;
 import fsus.http2.output;
+import fsus.quic.wire;
+import fsus.quic.connection;
+import fsus.http3.connection;
 
 namespace fsus::http {
 
@@ -39,6 +42,7 @@ namespace {
         case 415: return "Unsupported Media Type";
         case 422: return "Unprocessable Entity";
         case 423: return "Locked";
+        case 425: return "Too Early";
         case 428: return "Precondition Required";
         case 429: return "Too Many Requests";
         case 500: return "Internal Server Error";
@@ -321,11 +325,19 @@ struct HttpServer::Impl {
     StripedCounter stat_h2_streams;
     StripedCounter stat_h2_bdp_grows;
     StripedCounter stat_h2_settings_adjustments;
+    StripedCounter stat_h3_connections;
+    StripedCounter stat_h3_streams;
+    StripedCounter stat_h3_packets_in;
+    StripedCounter stat_h3_packets_out;
+    StripedCounter stat_h3_bdp_grows;
     alignas(64) std::atomic<std::uint8_t> live_pressure{0};
     alignas(64) std::atomic<std::int64_t> last_pressure_eval_ns{0};
 
     int listener_fd = -1;
     std::uint16_t local_port = 0;
+    int udp_fd = -1;
+    std::uint16_t local_h3_port = 0;
+    std::string alt_svc_header;
     std::atomic<bool> internal_stop{false};
     std::mutex wake_mu;
     std::vector<std::function<void()>> wake_reactors;
@@ -838,8 +850,14 @@ struct HttpServer::Impl {
             }
 
             const bool is_mutation = (req.method == Method::Post || req.method == Method::Put || req.method == Method::Delete);
-            if (is_mutation && !verify_same_origin_mutation(req, admin_only_route)) {
-                return make_pipeline_error(req, 403, "Cross-site mutation rejected.", "csrf_origin_rejected");
+            if (is_mutation) {
+                if (auto ed = req.header("Early-Data"); ed && *ed == "1") {
+                    return make_pipeline_error(
+                        req, 425, "Replay-sensitive mutation rejected in 0-RTT early data.", "early_data_rejected");
+                }
+                if (!verify_same_origin_mutation(req, admin_only_route)) {
+                    return make_pipeline_error(req, 403, "Cross-site mutation rejected.", "csrf_origin_rejected");
+                }
             }
         }
 
@@ -1229,7 +1247,8 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     return ParseStep::Ready;
 }
 
-void serialize_http_headers_into(const Request& req, const Response& resp, bool keep_alive, std::string& out) {
+void serialize_http_headers_into(const Request& req, const Response& resp, bool keep_alive,
+                                 std::string& out, std::string_view alt_svc = {}) {
     static constexpr std::string_view kStaticSecBlock =
         "X-Content-Type-Options: nosniff\r\n"
         "X-Frame-Options: DENY\r\n"
@@ -1277,10 +1296,11 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
         out.append("Connection: close\r\n", 19);
     }
 
-    bool has_trace = false;
+    bool has_trace = false, has_alt_svc = false;
     bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
     for (const auto& h : resp.headers) {
         const std::size_t hlen = h.name.size();
+        if (hlen == 7 && ascii_iequals(h.name, "Alt-Svc")) has_alt_svc = true;
         if (hlen == 10 && ascii_iequals(h.name, "Connection")) continue;
         if (hlen == 12 && ascii_iequals(h.name, "Content-Type")) continue;
         if (hlen == 14 && ascii_iequals(h.name, "Content-Length")) continue;
@@ -1313,6 +1333,11 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
         out.append(h.value.data(), h.value.size());
         out.append("\r\n", 2);
     }
+    if (!has_alt_svc && !alt_svc.empty()) {
+        out.append("Alt-Svc: ", 9);
+        out.append(alt_svc.data(), alt_svc.size());
+        out.append("\r\n", 2);
+    }
     if (resp.use_static_security_headers) {
         if (!has_trace && !req.trace_id.empty()) {
             out += wire::headers::TraceId;
@@ -1342,9 +1367,10 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
     out += "\r\n";
 }
 
-std::string serialize_http_headers(const Request& req, const Response& resp, bool keep_alive) {
+std::string serialize_http_headers(const Request& req, const Response& resp, bool keep_alive,
+                                   std::string_view alt_svc = {}) {
     std::string out;
-    serialize_http_headers_into(req, resp, keep_alive, out);
+    serialize_http_headers_into(req, resp, keep_alive, out, alt_svc);
     return out;
 }
 
@@ -1432,6 +1458,11 @@ HttpServerStats HttpServer::stats() const noexcept {
         .h2_streams_total = impl_->stat_h2_streams.sum(),
         .h2_bdp_window_grows_total = impl_->stat_h2_bdp_grows.sum(),
         .h2_settings_adjustments_total = impl_->stat_h2_settings_adjustments.sum(),
+        .h3_connections_total = impl_->stat_h3_connections.sum(),
+        .h3_streams_total = impl_->stat_h3_streams.sum(),
+        .h3_packets_in_total = impl_->stat_h3_packets_in.sum(),
+        .h3_packets_out_total = impl_->stat_h3_packets_out.sum(),
+        .h3_bdp_window_grows_total = impl_->stat_h3_bdp_grows.sum(),
         .pressure_level = impl_->current_pressure(),
     };
 }
@@ -1439,6 +1470,25 @@ HttpServerStats HttpServer::stats() const noexcept {
 void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::size_t io_threads) {
     impl_->listener_fd = sys::create_nonblocking_listener(host, port, 1024);
     impl_->local_port = sys::socket_local_port(impl_->listener_fd);
+    impl_->local_h3_port = 0;
+    impl_->alt_svc_header.clear();
+    if (impl_->cfg.enable_http3 && impl_->cfg.tls_identity) {
+        const std::uint16_t req_udp_port = impl_->cfg.http3_port;
+        if (req_udp_port == 0) {
+            try {
+                impl_->udp_fd = sys::create_nonblocking_udp_listener(host, impl_->local_port, false);
+            } catch (...) {
+                if (port != 0) throw;
+                impl_->udp_fd = sys::create_nonblocking_udp_listener(host, 0, false);
+            }
+        } else {
+            impl_->udp_fd = sys::create_nonblocking_udp_listener(host, req_udp_port, false);
+        }
+        impl_->local_h3_port = sys::socket_local_port(impl_->udp_fd);
+        if (impl_->cfg.advertise_alt_svc && impl_->local_h3_port != 0) {
+            impl_->alt_svc_header = std::format("h3=\":{}\"; ma=86400", impl_->local_h3_port);
+        }
+    }
     impl_->internal_stop.store(false, std::memory_order_release);
     impl_->start_work_pool();
 
@@ -1702,7 +1752,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return pool.enqueue([this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, already_admitted,
                                      req_ptr, matched_ptr, cancel, lane]() {
                     if (cancel.stop_requested()) return;
-                    auto send = [worker_ctxs, wi, cfd, cid, h2_stream_id, ka, req_ptr, cancel](Response resp) {
+                    auto send = [this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, req_ptr, cancel](Response resp) {
                         if (cancel.stop_requested()) {
                             if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
                             return;
@@ -1711,7 +1761,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         std::string trace;
                         bool is_https = false;
                         if (h2_stream_id == 0) {
-                            hdrs = serialize_http_headers(*req_ptr, resp, ka);
+                            hdrs = serialize_http_headers(*req_ptr, resp, ka, impl_->alt_svc_header);
                             if (req_ptr->method == Method::Head) strip_head_body(resp);
                         } else {
                             trace = req_ptr->trace_id;
@@ -2193,7 +2243,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             break;
                         }
                         impl_->stat_fast_inline.add();
-                        serialize_http_headers_into(req, resp, cs.keep_alive, cs.resp_header_bytes);
+                        serialize_http_headers_into(req, resp, cs.keep_alive, cs.resp_header_bytes, impl_->alt_svc_header);
                         if (req.method == Method::Head) strip_head_body(resp);
                         cs.active_resp = std::move(resp);
                         cs.has_active_resp = true;
@@ -2615,6 +2665,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 .max_concurrent_streams = impl_->cfg.h2_max_concurrent_streams,
                                 .adaptive_bdp = impl_->cfg.adaptive_transport,
                                 .initial_pressure = impl_->current_pressure(),
+                                .alt_svc_header = impl_->alt_svc_header,
                             });
                             if (tail > 0) {
                                 std::memcpy(cs.h2->input.data(), cs.in_buf.data() + http2::ClientPreface.size(), tail);
@@ -2700,10 +2751,430 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             }
         }
     });
+
+    // Dedicated Native QUIC v1 / TLS 1.3 / HTTP/3 UDP Reactor Thread (RFC 9000/9001/9002/9114/9204)
+    if (impl_->udp_fd >= 0 && impl_->cfg.tls_identity) {
+        struct CompletedH3Resp {
+            quic::ConnectionId cid{};
+            std::uint64_t stream_id = 0;
+            std::string trace_id;
+            Response resp;
+        };
+        struct alignas(64) H3ReactorCtx {
+            sys::EventPoller poller;
+            alignas(64) std::atomic<bool> has_completed{false};
+            std::mutex completed_mu;
+            std::vector<CompletedH3Resp> completed;
+        };
+        auto h3_ctx = std::make_shared<H3ReactorCtx>();
+        {
+            std::lock_guard lock(impl_->wake_mu);
+            impl_->wake_reactors.push_back([h3_ctx]() noexcept { h3_ctx->poller.wake(); });
+        }
+
+        impl_->workers.emplace_back([this, h3_ctx]() {
+            sys::set_thread_io_priority();
+            constexpr std::size_t kMaxQuicConnections = 4096;
+            constexpr std::size_t kLocalCidLen = 8;
+            constexpr std::size_t kBatch = 64;
+
+            struct H3PeerState {
+                quic::ConnectionId local_scid{};
+                quic::ConnectionId orig_dcid{};
+                sys::UdpEndpoint peer_ep{};
+                std::string remote_ip;
+                bool is_loopback = false;
+                http3::ServerConnection conn;
+                std::unordered_map<std::uint64_t, std::stop_source> in_flight_cancels;
+
+                H3PeerState(const quic::QuicConnectionConfig& qcfg,
+                            quic::ConnectionId lscid,
+                            quic::ConnectionId odcid,
+                            quic::ConnectionId pscid,
+                            const sys::UdpEndpoint& ep,
+                            std::int64_t now_ns)
+                    : local_scid(lscid),
+                      orig_dcid(odcid),
+                      peer_ep(ep),
+                      remote_ip(ep.to_ip_string()),
+                      is_loopback(ep.is_loopback),
+                      conn(qcfg, lscid, odcid, pscid, now_ns) {}
+            };
+
+            std::unordered_map<quic::ConnectionId, std::shared_ptr<H3PeerState>, quic::ConnectionIdHash> by_cid;
+            std::vector<std::shared_ptr<H3PeerState>> peers;
+            peers.reserve(64);
+
+            h3_ctx->poller.add_or_modify(impl_->udp_fd, 1, true, false);
+            std::array<sys::EventPoller::Event, 8> evs{};
+
+            std::vector<std::array<std::uint8_t, 2048>> rx_storage(kBatch);
+            std::array<std::uint8_t*, kBatch> rx_ptrs{};
+            for (std::size_t i = 0; i < kBatch; ++i) rx_ptrs[i] = rx_storage[i].data();
+            std::array<sys::UdpPacketMeta, kBatch> rx_meta{};
+
+            auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns) {
+                const auto sink = [&](std::span<const std::uint8_t> dg) -> bool {
+                    bool wb = false;
+                    const auto sent = sys::udp_sendto_nonblocking(impl_->udp_fd, dg, peer.peer_ep, wb);
+                    if (sent > 0) {
+                        impl_->stat_h3_packets_out.add();
+                        return true;
+                    }
+                    return false;
+                };
+                for (unsigned burst = 0; burst < 4; ++burst) {
+                    const std::size_t n = peer.conn.poll_transmit(now_ns, sink, 64);
+                    if (n < 64) break;
+                }
+                if (const auto done = peer.conn.take_streams_completed_delta(); done > 0) {
+                    impl_->stat_h3_streams.add(done);
+                }
+                if (const auto grows = peer.conn.take_bdp_window_grows(); grows > 0) {
+                    impl_->stat_h3_bdp_grows.add(grows);
+                }
+            };
+
+            auto offload_h3_stream = [&](H3PeerState& peer, std::uint64_t stream_id, Request& req,
+                                         Router::MatchResult matched, bool already_admitted, WorkerLane lane) -> std::optional<Response> {
+                impl_->stat_worker_pool.add();
+                auto req_ptr = std::make_shared<Request>(std::move(req));
+                auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
+                auto [cit, _] = peer.in_flight_cancels.try_emplace(stream_id);
+                std::stop_token cancel = cit->second.get_token();
+                const quic::ConnectionId cid = peer.local_scid;
+                const bool is_bulk = (lane == WorkerLane::BulkExport);
+                if (is_bulk) {
+                    req_ptr->bulk_export_stop = cancel;
+                    req_ptr->bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
+                }
+
+                auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
+                    : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
+
+                const bool ok = pool.enqueue([this, h3_ctx, cid, stream_id, already_admitted, req_ptr, matched_ptr, cancel, lane]() {
+                    if (cancel.stop_requested()) return;
+                    auto send = [h3_ctx, cid, stream_id, req_ptr, cancel](Response resp) {
+                        if (cancel.stop_requested()) {
+                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
+                            return;
+                        }
+                        {
+                            std::lock_guard lk(h3_ctx->completed_mu);
+                            h3_ctx->completed.push_back(CompletedH3Resp{
+                                cid, stream_id, req_ptr->trace_id, std::move(resp),
+                            });
+                            h3_ctx->has_completed.store(true, std::memory_order_release);
+                        }
+                        h3_ctx->poller.wake();
+                    };
+
+                    std::optional<ImmediateConcurrencyLimiter::Permit> permit;
+                    req_ptr->allow_deferred_response = true;
+                    Response resp = impl_->dispatch_internal(*req_ptr, matched_ptr.get(), false, already_admitted, &permit);
+                    if (!resp.is_deferred()) {
+                        if (cancel.stop_requested()) {
+                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
+                            return;
+                        }
+                        if (lane == WorkerLane::BulkExport && req_ptr->method != Method::Head &&
+                            !impl_->hold_bulk_send_budget(resp)) {
+                            resp = impl_->make_pipeline_error(*req_ptr, 503, "Bulk export sending capacity busy.");
+                        }
+                        send(std::move(resp));
+                        return;
+                    }
+
+                    if (resp.deferred_work) {
+                        try {
+                            struct HeldAdmission {
+                                std::shared_ptr<Impl> impl;
+                                std::optional<ImmediateConcurrencyLimiter::Permit> permit;
+                            };
+                            auto held = std::make_shared<HeldAdmission>(impl_, std::move(permit));
+                            auto* impl = held->impl.get();
+                            const auto meta = matched_ptr->meta;
+                            auto post = [impl, held, cancel](std::function<void()> work) -> bool {
+                                std::lock_guard lock(impl->resume_gate.mu);
+                                if (impl->resume_gate.closed || cancel.stop_requested()) return false;
+                                try {
+                                    return impl->general_work.enqueue([impl, held, cancel, work = std::move(work)] {
+                                        if (!cancel.stop_requested() &&
+                                            !impl->internal_stop.load(std::memory_order_acquire)) work();
+                                    });
+                                } catch (...) { return false; }
+                            };
+                            (*resp.deferred_work)(*req_ptr, cancel,
+                                [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
+                                    std::lock_guard lock(impl->resume_gate.mu);
+                                    if (impl->resume_gate.closed || cancel.stop_requested()) return;
+                                    try {
+                                        if (impl->general_work.enqueue([impl, req_ptr, meta, send, held, cancel,
+                                                                        work = std::move(work)] {
+                                            if (cancel.stop_requested() ||
+                                                impl->internal_stop.load(std::memory_order_acquire)) return;
+                                            auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
+                                                if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
+                                                    throw PublicUnavailableError();
+                                                return work();
+                                            });
+                                            send(std::move(out));
+                                        })) return;
+                                    } catch (...) {}
+                                    send(impl->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated."));
+                                }, std::move(post));
+                        } catch (...) {
+                            send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
+                        }
+                        return;
+                    }
+
+                    try {
+                        auto held = std::make_shared<decltype(permit)>(std::move(permit));
+                        const auto meta = matched_ptr->meta;
+                        (*resp.deferred_registration)([this, req_ptr, meta, send, held, cancel](Response out, std::exception_ptr error) {
+                            if (cancel.stop_requested()) {
+                                if (out.sendfile_fd >= 0) sys::close_fd(out.sendfile_fd);
+                                return;
+                            }
+                            send(impl_->invoke_and_finish(*req_ptr, meta, false, [&] {
+                                if (error) std::rethrow_exception(error);
+                                return std::move(out);
+                            }));
+                        });
+                    } catch (...) {
+                        send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
+                    }
+                }, is_bulk ? cancel : std::stop_token{});
+
+                if (!ok) {
+                    peer.in_flight_cancels.erase(stream_id);
+                    if (req_ptr->trace_id.empty()) fill_trace_id_in_place(req_ptr->trace_id);
+                    req.trace_id = req_ptr->trace_id;
+                    return impl_->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated.");
+                }
+                return std::nullopt;
+            };
+
+            auto make_dispatch = [&](H3PeerState& peer) -> http3::ServerConnection::Dispatch {
+                return [&, peer_ptr = &peer](std::uint64_t stream_id, Request& request) -> std::optional<Response> {
+                    H3PeerState& p = *peer_ptr;
+                    request.remote_ip = p.remote_ip;
+                    request.peer_is_loopback = p.is_loopback;
+                    request.scheme = "https";
+                    request.is_https = true;
+                    auto matched = impl_->router.match(request.method, request.path, request.route_params);
+                    const bool can_try_inline =
+                        (request.method == Method::Get || request.method == Method::Head) &&
+                        request.body.empty() &&
+                        matched.handler != nullptr &&
+                        matched.meta.nonblocking_fast_path;
+                    if (can_try_inline) {
+                        request.on_reactor_thread = true;
+                        Response resp = impl_->dispatch_internal(request, &matched, false, false);
+                        request.on_reactor_thread = false;
+                        if (resp.worker_lane != WorkerLane::None) {
+                            impl_->stat_fast_deferred.add();
+                            return offload_h3_stream(p, stream_id, request, std::move(matched), true, resp.worker_lane);
+                        }
+                        impl_->stat_fast_inline.add();
+                        return resp;
+                    }
+                    return offload_h3_stream(p, stream_id, request, std::move(matched), false, WorkerLane::General);
+                };
+            };
+
+            auto make_on_reset = [](H3PeerState& peer) -> http3::ServerConnection::OnStreamReset {
+                return [&peer](std::uint64_t stream_id) {
+                    if (auto it = peer.in_flight_cancels.find(stream_id); it != peer.in_flight_cancels.end()) {
+                        it->second.request_stop();
+                        peer.in_flight_cancels.erase(it);
+                    }
+                };
+            };
+
+            auto erase_peer = [&](const std::shared_ptr<H3PeerState>& peer) {
+                for (auto& [sid, src] : peer->in_flight_cancels) src.request_stop();
+                peer->in_flight_cancels.clear();
+                by_cid.erase(peer->local_scid);
+                if (auto it = by_cid.find(peer->orig_dcid); it != by_cid.end() && it->second.get() == peer.get()) {
+                    by_cid.erase(it);
+                }
+            };
+
+            std::int64_t last_pressure_push_ns = monotonic_ns();
+
+            while (!impl_->internal_stop.load(std::memory_order_acquire)) {
+                std::int64_t now_ns = monotonic_ns();
+
+                // 1. Drain completed async WorkPool responses
+                if (h3_ctx->has_completed.load(std::memory_order_acquire)) {
+                    std::vector<CompletedH3Resp> done;
+                    {
+                        std::lock_guard lk(h3_ctx->completed_mu);
+                        done.swap(h3_ctx->completed);
+                        h3_ctx->has_completed.store(false, std::memory_order_release);
+                    }
+                    for (auto& item : done) {
+                        auto it = by_cid.find(item.cid);
+                        if (it == by_cid.end()) {
+                            if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
+                            continue;
+                        }
+                        auto& peer = *it->second;
+                        peer.in_flight_cancels.erase(item.stream_id);
+                        (void)peer.conn.complete(item.stream_id, std::move(item.resp),
+                                                 http3::ResponseMeta{item.trace_id, impl_->alt_svc_header});
+                        flush_peer(peer, now_ns);
+                    }
+                }
+
+                // 2. Receive incoming UDP datagrams in batches (recvmmsg on Linux, nonblocking batch on macOS)
+                for (unsigned batch_round = 0; batch_round < 4; ++batch_round) {
+                    bool would_block = false;
+                    const std::size_t cnt = sys::udp_recv_batch(impl_->udp_fd, rx_ptrs, 2048, rx_meta, would_block);
+                    if (cnt == 0) break;
+                    now_ns = monotonic_ns();
+                    for (std::size_t i = 0; i < cnt; ++i) {
+                        const auto dg = std::span<const std::uint8_t>(rx_ptrs[i], rx_meta[i].size);
+                        const auto& from_ep = rx_meta[i].peer;
+                        impl_->stat_h3_packets_in.add();
+
+                        quic::ParsedPacketHeader hdr{};
+                        if (!quic::parse_packet_header(dg, kLocalCidLen, hdr)) continue;
+
+                        if (auto it = by_cid.find(hdr.dcid); it != by_cid.end()) {
+                            auto peer = it->second;
+                            const auto dispatch = make_dispatch(*peer);
+                            const auto on_reset = make_on_reset(*peer);
+                            if (peer->conn.on_datagram(dg, now_ns, dispatch, on_reset)) {
+                                if (!(peer->peer_ep == from_ep)) {
+                                    peer->peer_ep = from_ep;
+                                    peer->remote_ip = from_ep.to_ip_string();
+                                    peer->is_loopback = from_ep.is_loopback;
+                                }
+                                flush_peer(*peer, now_ns);
+                            }
+                            continue;
+                        }
+
+                        // Unknown CID: check Version Negotiation or new RFC 9000 Initial
+                        if (hdr.type != quic::PacketType::OneRtt &&
+                            hdr.version != quic::QuicVersion1 && hdr.version != 0) {
+                            const auto vn = quic::encode_version_negotiation(hdr.scid, hdr.dcid);
+                            bool wb = false;
+                            if (sys::udp_sendto_nonblocking(impl_->udp_fd, vn, from_ep, wb) > 0) {
+                                impl_->stat_h3_packets_out.add();
+                            }
+                            continue;
+                        }
+
+                        if (hdr.type == quic::PacketType::Initial &&
+                            dg.size() >= quic::MinInitialDatagramBytes &&
+                            peers.size() < kMaxQuicConnections) {
+                            quic::ConnectionId lscid{};
+                            lscid.len = kLocalCidLen;
+                            for (int tries = 0; tries < 8; ++tries) {
+                                crypto::fill_random(std::span(lscid.bytes).first(kLocalCidLen));
+                                if (!by_cid.contains(lscid)) break;
+                            }
+                            if (by_cid.contains(lscid)) continue;
+
+                            quic::QuicConnectionConfig qcfg{};
+                            qcfg.role = quic::QuicRole::Server;
+                            qcfg.tls_identity = impl_->cfg.tls_identity;
+                            qcfg.alpn = "h3";
+                            qcfg.max_idle_timeout_ms = static_cast<std::uint64_t>(
+                                std::clamp(impl_->cfg.idle_keepalive_timeout_ms, 5'000, 120'000));
+                            qcfg.max_concurrent_bidi_streams = impl_->cfg.h2_max_concurrent_streams;
+                            qcfg.adaptive_transport = impl_->cfg.adaptive_transport;
+
+                            auto peer = std::make_shared<H3PeerState>(qcfg, lscid, hdr.dcid, hdr.scid, from_ep, now_ns);
+                            peer->conn.set_alt_svc(impl_->alt_svc_header);
+                            peer->conn.apply_pressure(impl_->current_pressure());
+
+                            const auto dispatch = make_dispatch(*peer);
+                            const auto on_reset = make_on_reset(*peer);
+                            if (peer->conn.on_datagram(dg, now_ns, dispatch, on_reset)) {
+                                by_cid.emplace(lscid, peer);
+                                if (!(hdr.dcid == lscid) && !by_cid.contains(hdr.dcid)) {
+                                    by_cid.emplace(hdr.dcid, peer);
+                                }
+                                peers.push_back(peer);
+                                impl_->stat_h3_connections.add();
+                                flush_peer(*peer, now_ns);
+                            }
+                        }
+                    }
+                    if (would_block || cnt < kBatch) break;
+                }
+
+                // 3. Drive timers, pressure feedback, and reap closed connections
+                now_ns = monotonic_ns();
+                const bool push_pressure = (now_ns - last_pressure_push_ns) >= 100'000'000LL;
+                ServerPressureLevel cur_pressure = impl_->current_pressure();
+                if (push_pressure) {
+                    last_pressure_push_ns = now_ns;
+                    cur_pressure = impl_->evaluate_pressure(now_ns);
+                }
+
+                std::int64_t earliest_dl = 0;
+                for (std::size_t i = 0; i < peers.size();) {
+                    auto& peer = *peers[i];
+                    if (push_pressure) peer.conn.apply_pressure(cur_pressure);
+                    const std::int64_t dl = peer.conn.next_deadline_ns();
+                    if (dl > 0 && dl <= now_ns) {
+                        peer.conn.on_timeout(now_ns);
+                        flush_peer(peer, now_ns);
+                    } else if (peer.conn.active_stream_count() > 0) {
+                        flush_peer(peer, now_ns);
+                    }
+                    if (peer.conn.is_closed()) {
+                        erase_peer(peers[i]);
+                        peers[i] = std::move(peers.back());
+                        peers.pop_back();
+                        continue;
+                    }
+                    const std::int64_t next_dl = peer.conn.next_deadline_ns();
+                    if (next_dl > 0 && (earliest_dl == 0 || next_dl < earliest_dl)) {
+                        earliest_dl = next_dl;
+                    }
+                    ++i;
+                }
+
+                int poll_ms = peers.empty() ? 200 : 25;
+                if (earliest_dl > 0) {
+                    const std::int64_t rem_ms = (earliest_dl - now_ns + 999'999LL) / 1'000'000LL;
+                    poll_ms = static_cast<int>(std::clamp<std::int64_t>(rem_ms, 1, poll_ms));
+                }
+                (void)h3_ctx->poller.wait(evs, poll_ms);
+            }
+
+            // Graceful HTTP/3 shutdown: send GOAWAY + CONNECTION_CLOSE(H3_NO_ERROR) and best-effort flush
+            const std::int64_t stop_ns = monotonic_ns();
+            for (auto& peer : peers) {
+                peer->conn.goaway();
+                peer->conn.quic().close(true, http3::h3_error::NoError, "shutdown");
+                flush_peer(*peer, stop_ns);
+                erase_peer(peer);
+            }
+            peers.clear();
+            by_cid.clear();
+            std::lock_guard lk(h3_ctx->completed_mu);
+            for (auto& item : h3_ctx->completed) {
+                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
+            }
+            h3_ctx->completed.clear();
+        });
+    }
 }
 
 std::uint16_t HttpServer::bound_port() const noexcept {
     return impl_ ? impl_->local_port : 0;
+}
+
+std::uint16_t HttpServer::bound_http3_port() const noexcept {
+    return impl_ ? impl_->local_h3_port : 0;
 }
 
 void HttpServer::run_until_stopped(std::atomic<bool>& stop_flag) {
@@ -2725,6 +3196,11 @@ void HttpServer::stop() noexcept {
     if (impl_->listener_fd >= 0) {
         sys::close_fd(impl_->listener_fd);
         impl_->listener_fd = -1;
+    }
+    if (impl_->udp_fd >= 0) {
+        sys::close_fd(impl_->udp_fd);
+        impl_->udp_fd = -1;
+        impl_->local_h3_port = 0;
     }
 }
 

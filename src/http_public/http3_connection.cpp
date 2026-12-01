@@ -564,8 +564,9 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         }
     }
 
-    if (!has_alt_svc && !meta.alt_svc.empty()) {
-        if (!enc.append("alt-svc", meta.alt_svc)) {
+    const std::string_view eff_alt_svc = !meta.alt_svc.empty() ? meta.alt_svc : std::string_view(alt_svc_header_);
+    if (!has_alt_svc && !eff_alt_svc.empty()) {
+        if (!enc.append("alt-svc", eff_alt_svc)) {
             close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);

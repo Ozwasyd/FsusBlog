@@ -111,6 +111,7 @@ public:
 
     // Initiate RFC 9114 §5.2 graceful shutdown via HTTP/3 GOAWAY on the Control stream.
     void goaway();
+    void set_alt_svc(std::string alt_svc) { alt_svc_header_ = std::move(alt_svc); }
     void apply_pressure(http::ServerPressureLevel level) noexcept { quic_.apply_pressure(level); }
 
     [[nodiscard]] bool is_established() const noexcept { return quic_.is_established(); }
@@ -193,6 +194,7 @@ private:
     std::vector<qpack::Header> decoded_headers_;
     std::vector<std::uint8_t> encoded_headers_;
     std::vector<std::uint8_t> file_scratch_;
+    std::string alt_svc_header_;
 
     void ensure_local_uni_streams();
     void close_h3_error(std::uint64_t error_code, std::string_view reason);

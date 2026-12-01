@@ -12,12 +12,14 @@ export namespace fsus::http2 {
 struct ResponseMeta {
     std::string_view trace_id{};
     bool is_https = false;
+    std::string_view alt_svc{};
 };
 
 struct ConnectionConfig {
     std::uint32_t max_concurrent_streams = 64;
     bool adaptive_bdp = true;
     http::ServerPressureLevel initial_pressure = http::ServerPressureLevel::Normal;
+    std::string alt_svc_header;
 };
 
 // Reactor-owned cleartext HTTP/2 (h2c) connection and stream state machine.
@@ -133,6 +135,7 @@ private:
     std::uint32_t target_conn_window_ = LocalConnRecvWindow;
     http::ServerPressureLevel pressure_ = http::ServerPressureLevel::Normal;
     bool adaptive_bdp_ = true;
+    std::string alt_svc_header_;
 
     // Opportunistic PING-based BDP estimator state
     bool ping_probe_in_flight_ = false;

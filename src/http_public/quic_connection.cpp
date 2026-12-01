@@ -752,6 +752,7 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
     bool newly_acked_largest = false;
     std::int64_t largest_sent_ns = 0;
     bool newly_acked_ack_eliciting = false;
+    std::vector<std::uint64_t> acked_stream_ids;
 
     for (auto it = sp.sent_packets.begin(); it != sp.sent_packets.end();) {
         if (ack_contains(f, it->pn)) {
@@ -764,9 +765,22 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
                 newly_acked_bytes += it->bytes;
                 bytes_in_flight_ = (bytes_in_flight_ > it->bytes) ? (bytes_in_flight_ - it->bytes) : 0;
             }
+            if (space == SpaceApp) {
+                for (const auto& sc : it->stream_chunks) {
+                    acked_stream_ids.push_back(sc.stream_id);
+                }
+            }
             it = sp.sent_packets.erase(it);
         } else {
             ++it;
+        }
+    }
+
+    if (space == SpaceApp && !acked_stream_ids.empty()) {
+        std::sort(acked_stream_ids.begin(), acked_stream_ids.end());
+        acked_stream_ids.erase(std::unique(acked_stream_ids.begin(), acked_stream_ids.end()), acked_stream_ids.end());
+        for (std::uint64_t sid : acked_stream_ids) {
+            close_stream_state_if_done(sid);
         }
     }
 
@@ -1202,6 +1216,7 @@ std::size_t QuicConnection::build_space_packet(
                     flen += n;
                     st.tx_reset_queued = false;
                     st.tx_reset_sent = true;
+                    rec.stream_chunks.push_back(SentStreamChunk{sid, st.tx_next_off, 0, true});
                     rec.ack_eliciting = true;
                 }
                 continue;
@@ -1268,7 +1283,23 @@ std::size_t QuicConnection::build_space_packet(
         }
     }
 
-    // 5. PTO probe PING if nothing else filled this probe
+    // 5. Piggyback pending ACK frame on any outgoing packet (eliminates delayed-ACK latency on ping-pong RPCs!)
+    if (flen > 0 && sp.ack_eliciting_rx > 0 && !sp.rx_ranges.empty() && flen + 16 < max_payload) {
+        std::uint64_t delay_enc = 0;
+        if (space == SpaceApp && now_ns > sp.largest_rx_time_ns) {
+            const std::uint64_t delay_us = static_cast<std::uint64_t>((now_ns - sp.largest_rx_time_ns) / 1000LL);
+            delay_enc = delay_us >> local_tp_.ack_delay_exponent;
+        }
+        const std::size_t n = write_ack_frame(rem_span(), sp.rx_ranges, delay_enc);
+        if (n > 0) {
+            flen += n;
+            sp.ack_needed = false;
+            sp.ack_eliciting_rx = 0;
+            sp.ack_deadline_ns = 0;
+        }
+    }
+
+    // 6. PTO probe PING if nothing else filled this probe
     if (probe_packets_[space] > 0) {
         if (!rec.ack_eliciting && flen < max_payload) {
             flen += write_ping_frame(rem_span());
@@ -1346,7 +1377,8 @@ std::size_t QuicConnection::poll_transmit(std::int64_t now_ns, const DatagramSin
             close_pending_ ||
             (!spaces_[SpaceInitial].discarded && (spaces_[SpaceInitial].ack_needed || spaces_[SpaceInitial].tx_crypto_next < spaces_[SpaceInitial].tx_crypto.size() || !spaces_[SpaceInitial].tx_crypto_retransmit.empty() || probe_packets_[SpaceInitial] > 0)) ||
             (!spaces_[SpaceHandshake].discarded && (spaces_[SpaceHandshake].ack_needed || spaces_[SpaceHandshake].tx_crypto_next < spaces_[SpaceHandshake].tx_crypto.size() || !spaces_[SpaceHandshake].tx_crypto_retransmit.empty() || probe_packets_[SpaceHandshake] > 0));
-        const bool app_control_pending = !spaces_[SpaceApp].discarded && (spaces_[SpaceApp].ack_needed || conn_max_data_dirty_);
+        const bool app_control_pending = !spaces_[SpaceApp].discarded &&
+            (spaces_[SpaceApp].ack_needed || conn_max_data_dirty_ || max_streams_bidi_dirty_ || max_streams_uni_dirty_);
 
         if (!has_handshake_work && !app_control_pending && bytes_in_flight_ >= cwnd_) {
             break;
@@ -1534,6 +1566,7 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
         }
     }
     out_fin = st.rx_fin_seen && st.rx_ready.empty();
+    if (out_fin) close_stream_state_if_done(stream_id);
     return take;
 }
 

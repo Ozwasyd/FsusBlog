@@ -105,7 +105,8 @@ Connection::Connection(Config cfg) noexcept
       advertised_max_streams_(max_streams_ceiling_),
       acked_max_streams_(max_streams_ceiling_),
       pressure_(cfg.initial_pressure),
-      adaptive_bdp_(cfg.adaptive_bdp) {
+      adaptive_bdp_(cfg.adaptive_bdp),
+      alt_svc_header_(std::move(cfg.alt_svc_header)) {
     advertised_max_streams_ = target_streams_for(pressure_);
     acked_max_streams_ = advertised_max_streams_;
 }
@@ -554,10 +555,11 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
         }
     }
 
-    bool has_trace = false;
+    bool has_trace = false, has_alt_svc = false;
     bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
     for (const auto& h : response.headers) {
         if (is_hop_by_hop_or_managed_response_header(h.name)) continue;
+        if (h.name.size() == 7 && http::ascii_iequals(h.name, "alt-svc")) has_alt_svc = true;
         if (response.use_static_security_headers) {
             const std::size_t hlen = h.name.size();
             switch (hlen) {
@@ -586,6 +588,14 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
             }
         }
         if (!encoder.append(h.name, h.value)) {
+            close_resp_fd();
+            return stream_error(sink, id, Internal);
+        }
+    }
+
+    const std::string_view eff_alt_svc = !meta.alt_svc.empty() ? meta.alt_svc : std::string_view(alt_svc_header_);
+    if (!has_alt_svc && !eff_alt_svc.empty()) {
+        if (!encoder.append("alt-svc", eff_alt_svc)) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }

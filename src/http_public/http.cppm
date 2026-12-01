@@ -14,6 +14,7 @@ public:
 
     void bind_and_start(std::string_view host, std::uint16_t port, std::size_t io_threads = 0);
     [[nodiscard]] std::uint16_t bound_port() const noexcept;
+    [[nodiscard]] std::uint16_t bound_http3_port() const noexcept;
     void run_until_stopped(std::atomic<bool>& stop_flag);
     void stop() noexcept;
 
