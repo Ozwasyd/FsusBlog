@@ -506,6 +506,12 @@ struct CorpusFreq {
     std::vector<CorpusPosition> positions;
 };
 
+struct EncodedCorpusTerm {
+    std::size_t offset;
+    std::uint32_t hash;
+    std::uint32_t size;
+};
+
 struct AnalyzedDoc {
     std::array<std::uint8_t, 32> fingerprint{};
     PublishedArticleRecord article;
@@ -513,7 +519,8 @@ struct AnalyzedDoc {
     float doc_len = 1.0f;
     std::vector<std::pair<std::uint32_t, float>> term_weights;
     // FSPK corpus stats (computed once per changed document, reused across generations!)
-    std::unordered_map<std::uint32_t, CorpusFreq> corpus_terms;
+    std::vector<EncodedCorpusTerm> corpus_terms;
+    std::vector<std::uint8_t> corpus_posting_payload;
     int corpus_doc_length = 1;
     std::size_t corpus_estimated_bytes = 0;
 };
@@ -528,6 +535,7 @@ struct AnalyzedDoc {
 
     auto ext = markdown::extract_for_search(a.body_markdown);
 
+    std::unordered_map<std::uint32_t, CorpusFreq> corpus_terms;
     std::unordered_map<std::uint32_t, float> wmap;
     wmap.reserve(64);
     int total_toks = 0;
@@ -544,7 +552,7 @@ struct AnalyzedDoc {
         for (const auto& tk : tks) {
             if (!tk.is_stopword) wmap[tk.hash32] += weight;
             if (need_corpus_data && record_corpus) {
-                auto& f = doc->corpus_terms[tk.hash32];
+                auto& f = corpus_terms[tk.hash32];
                 if (wire_field == 1) ++f.title_tf;
                 else if (wire_field == 4) ++f.body_tf;
                 else ++f.meta_tf;
@@ -570,14 +578,31 @@ struct AnalyzedDoc {
     for (const auto& [h, w] : wmap) doc->term_weights.emplace_back(h, w);
 
     if (need_corpus_data) {
-        // Keep canonical positions on the immutable analyzed document so
-        // every shard rebuild can encode them without copying or sorting.
-        for (auto& [hash, freq] : doc->corpus_terms) {
+        // Frequencies and positions do not depend on shard membership. Encode
+        // each document's posting suffix once; only ID deltas are page-local.
+        doc->corpus_terms.reserve(corpus_terms.size());
+        auto& encoded = doc->corpus_posting_payload;
+        encoded.reserve(corpus_terms.size() * 4 + pos_count * 3);
+        for (auto& [hash, freq] : corpus_terms) {
             auto& positions = freq.positions;
             if (positions.size() > 1) {
                 std::sort(positions.begin(), positions.end());
                 positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
             }
+            const auto offset = encoded.size();
+            encoded.push_back(quantize_tf(freq.title_tf));
+            encoded.push_back(quantize_tf(freq.meta_tf));
+            encoded.push_back(quantize_tf(freq.body_tf));
+            write_varint(encoded, static_cast<std::uint32_t>(positions.size()));
+            int prior_off = 0;
+            for (const auto& cp : positions) {
+                write_varint(encoded, static_cast<std::uint32_t>(cp.offset - prior_off));
+                write_varint(encoded, static_cast<std::uint32_t>(cp.width));
+                write_varint(encoded, static_cast<std::uint32_t>(cp.field));
+                prior_off = cp.offset;
+            }
+            // At most 256 positions with three 32-bit varints each.
+            doc->corpus_terms.push_back({offset, hash, static_cast<std::uint32_t>(encoded.size() - offset)});
         }
         doc->corpus_doc_length = std::max(1, std::max(corpus_total_len, max_pos_end));
         std::size_t text_bytes = a.title.size() + a.summary.size() +
@@ -596,7 +621,8 @@ struct AnalyzedDoc {
     using namespace wire;
     struct PostingItem {
         std::int32_t article_id;
-        const CorpusFreq* tf;
+        std::uint32_t size;
+        const std::uint8_t* payload;
     };
     struct TermRun {
         std::uint32_t hash;
@@ -605,8 +631,10 @@ struct AnalyzedDoc {
     // Count before scattering into one allocation. The second pass keeps
     // document order within each term; sorted runs preserve wire order.
     std::unordered_map<std::uint32_t, std::size_t> slots;
+    std::size_t payload_bytes = 0;
     for (const auto* d : docs) {
-        for (const auto& term : d->corpus_terms) ++slots[term.first];
+        payload_bytes += d->corpus_posting_payload.size();
+        for (const auto& term : d->corpus_terms) ++slots[term.hash];
     }
     std::vector<TermRun> runs;
     runs.reserve(slots.size());
@@ -620,8 +648,9 @@ struct AnalyzedDoc {
     }
     std::vector<PostingItem> postings(item_count);
     for (const auto* d : docs) {
-        for (const auto& [h, freq] : d->corpus_terms) {
-            postings[slots.find(h)->second++] = PostingItem{d->article.id, &freq};
+        for (const auto& term : d->corpus_terms) {
+            postings[slots.find(term.hash)->second++] =
+                PostingItem{d->article.id, term.size, d->corpus_posting_payload.data() + term.offset};
         }
     }
 
@@ -635,7 +664,7 @@ struct AnalyzedDoc {
     std::vector<TermRow> term_rows;
     term_rows.reserve(runs.size());
     std::vector<std::uint8_t> posting_bytes;
-    posting_bytes.reserve(runs.size() * 16);
+    posting_bytes.reserve(payload_bytes + item_count * 2 + runs.size());
 
     for (const auto& [hash, begin, count] : runs) {
         const auto plist = std::span(postings).subspan(begin, count);
@@ -646,23 +675,10 @@ struct AnalyzedDoc {
         for (const auto& p : plist) {
             write_varint(posting_bytes, static_cast<std::uint32_t>(p.article_id - prev_id));
             prev_id = p.article_id;
-            posting_bytes.push_back(quantize_tf(p.tf->title_tf));
-            posting_bytes.push_back(quantize_tf(p.tf->meta_tf));
-            posting_bytes.push_back(quantize_tf(p.tf->body_tf));
-            if (p.tf->positions.empty()) {
-                write_varint(posting_bytes, 0);
-            } else {
-                has_pos = true;
-                const auto& positions = p.tf->positions;
-                write_varint(posting_bytes, static_cast<std::uint32_t>(positions.size()));
-                int prior_off = 0;
-                for (const auto& cp : positions) {
-                    write_varint(posting_bytes, static_cast<std::uint32_t>(cp.offset - prior_off));
-                    write_varint(posting_bytes, static_cast<std::uint32_t>(cp.width));
-                    write_varint(posting_bytes, static_cast<std::uint32_t>(cp.field));
-                    prior_off = cp.offset;
-                }
-            }
+            posting_bytes.insert(posting_bytes.end(), p.payload, p.payload + p.size);
+            // The position-count varint starts immediately after the three
+            // frequency bytes. Its first byte is zero only for count zero.
+            has_pos |= p.payload[3] != 0;
         }
         float idf = static_cast<float>(std::log(1.0 + (static_cast<double>(docs.size()) - static_cast<double>(plist.size()) + 0.5) /
                                                       (static_cast<double>(plist.size()) + 0.5)));
