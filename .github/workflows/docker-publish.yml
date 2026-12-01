@@ -1,0 +1,184 @@
+name: FsusBlog V2 Docker
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'tools/docker-smoke.sh'
+      - 'tools/build-release.sh'
+      - 'tools/verify-release.py'
+      - 'global.json'
+      - 'NuGet.Config'
+      - 'Directory.Build.props'
+      - '.github/workflows/docker-publish.yml'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Docker Hub tag to publish (e.g. v2.1.0; defaults to v<Version> when push=true)
+        type: string
+        default: ''
+      push:
+        description: Push multi-arch image (linux/amd64,linux/arm64) to Docker Hub
+        type: boolean
+        default: false
+      publish_latest:
+        description: Also update Docker Hub latest tag when pushing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-docker-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: docker-verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve image version metadata
+        id: meta
+        env:
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          prop_version="$(sed -n 's|.*<Version>\([^<]*\)</Version>.*|\1|p' Directory.Build.props | head -n 1)"
+          test -n "$prop_version"
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            version="${tag#v}"
+          elif [[ -n "$INPUT_IMAGE_TAG" ]]; then
+            tag="$INPUT_IMAGE_TAG"
+            version="${tag#v}"
+          else
+            tag="ci-${GITHUB_SHA:0:12}"
+            version="${prop_version}"
+          fi
+          printf 'tag=%s\nversion=%s\n' "$tag" "$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build linux/amd64 container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: fsusblog-ci:verify
+          build-args: |
+            SOURCE_COMMIT=${{ github.sha }}
+            VERSION=${{ steps.meta.outputs.version }}
+          secrets: |
+            "npm_token=${{ github.token }}"
+      - name: Smoke-test container against isolated PostgreSQL 18
+        env:
+          IMAGE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          bash tools/docker-smoke.sh fsusblog-ci:verify \
+            --platform linux/amd64 \
+            --expected-commit "$GITHUB_SHA" \
+            --expected-version "$IMAGE_VERSION"
+
+  publish:
+    name: docker-publish
+    needs: [verify]
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.push == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate Docker Hub credentials and release tags
+        id: meta
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME || 'ozwasyd' }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+          INPUT_PUBLISH_LATEST: ${{ inputs.publish_latest }}
+        run: |
+          if [[ -z "$DOCKERHUB_TOKEN" ]]; then
+            echo 'Missing repository secret DOCKERHUB_TOKEN; configure Docker Hub credentials before publishing.' >&2
+            exit 1
+          fi
+          if [[ ! "$DOCKERHUB_USERNAME" =~ ^[a-z0-9]{4,30}$ ]]; then
+            echo "Invalid DOCKERHUB_USERNAME: $DOCKERHUB_USERNAME" >&2
+            exit 1
+          fi
+          prop_version="$(sed -n 's|.*<Version>\([^<]*\)</Version>.*|\1|p' Directory.Build.props | head -n 1)"
+          test -n "$prop_version"
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              publish_latest=true
+            else
+              publish_latest=false
+            fi
+          else
+            tag="${INPUT_IMAGE_TAG:-v${prop_version}}"
+            publish_latest="${INPUT_PUBLISH_LATEST:-false}"
+          fi
+          if [[ ! "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ || "$tag" == "latest" ]]; then
+            echo "Invalid release image tag: $tag" >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          repo="docker.io/${DOCKERHUB_USERNAME}/fsusblogserver"
+          primary_tag="${repo}:${tag}"
+          {
+            printf 'username=%s\n' "$DOCKERHUB_USERNAME"
+            printf 'version=%s\n' "$version"
+            printf 'primary_tag=%s\n' "$primary_tag"
+            printf 'tags<<EOF\n%s\n' "$primary_tag"
+            if [[ "$publish_latest" == "true" ]]; then
+              printf '%s:latest\n' "$repo"
+            fi
+            printf 'EOF\n'
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ steps.meta.outputs.username }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push multi-arch image to Docker Hub
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=min
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            SOURCE_COMMIT=${{ github.sha }}
+            VERSION=${{ steps.meta.outputs.version }}
+          secrets: |
+            "npm_token=${{ github.token }}"
+      - name: Verify published multi-arch manifest
+        env:
+          PRIMARY_TAG: ${{ steps.meta.outputs.primary_tag }}
+        run: docker buildx imagetools inspect "$PRIMARY_TAG"

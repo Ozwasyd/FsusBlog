@@ -26,6 +26,65 @@ dotnet /srv/fsusblog/server/FsusBlog.V2.Server.dll --urls http://127.0.0.1:5080
 
 代理模式的健康检查访问 HTTPS 入口的 `/health/ready`。回环地址处于同一操作系统信任边界，部署者须限制本机访问及 TLS 私钥权限。
 
+## Docker 镜像部署与发布
+
+官方多架构容器镜像（`linux/amd64`、`linux/arm64`）发布在 Docker Hub：`ozwasyd/fsusblogserver`（版本标签 `vX.Y.Z` 及稳定版 `latest`）。镜像在构建阶段通过 [`tools/build-release.sh`](../tools/build-release.sh) 与 [`tools/verify-release.py`](../tools/verify-release.py) 密封校验，以非 root 用户（`UID 1654`）运行，默认环境变量为 `ASPNETCORE_URLS=http://0.0.0.0:8080`、`FSUSBLOG_DATA_DIR=/var/lib/fsusblog`、`FSUSBLOG_WEB_DIST=/app/web`。
+
+### 1. 离线建库与初始化
+
+在启动服务端容器前，使用镜像内离线 CLI（覆盖 `--entrypoint dotnet`）完成 DDL 初始化与只读校验（数据库权限仍应遵循离线 DDL 账号与在线 DML-only 账号分离）：
+
+```bash
+docker run --rm --entrypoint dotnet \
+  -e "FSUSBLOG_DB=Host=<pg-host>;Port=5432;Username=<ddl-user>;Password=<ddl-pass>;Database=fsusblog" \
+  ozwasyd/fsusblogserver:latest /app/cli/FsusBlog.V2.Cli.dll plan > plan.json
+
+docker run --rm --entrypoint dotnet \
+  -e "FSUSBLOG_DB=Host=<pg-host>;Port=5432;Username=<ddl-user>;Password=<ddl-pass>;Database=fsusblog" \
+  -v "$PWD/plan.json:/tmp/plan.json:ro" \
+  ozwasyd/fsusblogserver:latest /app/cli/FsusBlog.V2.Cli.dll apply /tmp/plan.json
+
+docker run --rm --entrypoint dotnet \
+  -e "FSUSBLOG_DB=Host=<pg-host>;Port=5432;Username=fsusblog;Password=<dml-pass>;Database=fsusblog" \
+  ozwasyd/fsusblogserver:latest /app/cli/FsusBlog.V2.Cli.dll verify
+```
+
+### 2. 启动服务端容器（配合同机 Nginx / Caddy）
+
+将容器的 `8080` 仅绑定到宿主机回环 `127.0.0.1:5080`，并持久化挂载 `/var/lib/fsusblog`（宿主机目录须对 `UID 1654` 可写，权限 `0700`）：
+
+```bash
+docker run -d --name fsusblog-v2 \
+  --restart unless-stopped \
+  -p 127.0.0.1:5080:8080 \
+  -v /var/lib/fsusblog:/var/lib/fsusblog \
+  -e "FSUSBLOG_DB=Host=<pg-host>;Port=5432;Username=fsusblog;Password=<dml-pass>;Database=fsusblog" \
+  -e "FSUSBLOG_PUBLIC_ORIGIN=https://blog.example.org" \
+  -e "FSUSBLOG_TRUST_LOOPBACK_PROXY=true" \
+  ozwasyd/fsusblogserver:latest
+```
+
+### 3. 本地构建、冒烟与自动发布
+
+根目录 [`Dockerfile`](../Dockerfile) 使用 BuildKit secret（`id=npm_token`）拉取 `@ozwasyd/fsusui`，不将任何凭据写入镜像层；构建后通过 [`tools/docker-smoke.sh`](../tools/docker-smoke.sh) 在隔离 PostgreSQL 18 容器上完成静态、原生库（`libfsus_author_heading.so`、`libSkiaSharp.so`）、CLI 与服务端重启回归：
+
+```bash
+NODE_AUTH_TOKEN="$(gh auth token)" docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  --build-arg "SOURCE_COMMIT=$(git rev-parse HEAD)" \
+  --build-arg "VERSION=2.1.0" \
+  --secret id=npm_token,env=NODE_AUTH_TOKEN \
+  -t ozwasyd/fsusblogserver:v2.1.0 \
+  --load .
+
+bash tools/docker-smoke.sh ozwasyd/fsusblogserver:v2.1.0 \
+  --platform linux/arm64 --platform linux/amd64 \
+  --expected-commit "$(git rev-parse HEAD)" \
+  --expected-version 2.1.0
+```
+
+推送 `v*` 标签或手动触发 [`.github/workflows/docker-publish.yml`](../.github/workflows/docker-publish.yml) 时，仓库须配置 GitHub Actions Secret `DOCKERHUB_TOKEN`（及可选的 `DOCKERHUB_USERNAME`，默认 `ozwasyd`）；详见 [CI 使用与维护](../docs/development/ci.md)。
+
 ## Nginx 单域名部署（推荐）
 
 参考随仓库和发布包分发的 [`deploy/nginx.conf.example`](nginx.conf.example)。将其复制到 `/etc/nginx/conf.d/fsusblog.conf`（或 `sites-available`），替换域名、证书路径和上游端口后执行：
