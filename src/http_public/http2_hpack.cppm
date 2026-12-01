@@ -17,6 +17,9 @@ struct Header {
 
 enum class DecodeStatus : std::uint8_t { Ok, CompressionError, LimitExceeded, Unusable };
 
+// Shared RFC 7541 Appendix B Huffman decoder (also required verbatim by QPACK RFC 9204 §4.1.2).
+[[nodiscard]] DecodeStatus huffman_decode(std::span<const std::uint8_t> encoded, std::string& dst, std::size_t limit);
+
 // One instance for incoming header blocks on one connection, in wire order.
 // A non-Ok result is terminal: it clears output and this instance may not be reused.
 class Decoder {

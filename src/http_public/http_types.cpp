@@ -1081,8 +1081,11 @@ const WebSocketHandler* Router::match_websocket(std::string_view path, bool& out
     return nullptr;
 }
 
-H2RequestStatus prepare_h2c_request(
+namespace {
+
+H2RequestStatus prepare_framed_request(
     std::span<http2::hpack::Header> fields, bool end_stream,
+    std::string_view expected_scheme, bool is_https,
     Request& request, std::optional<std::size_t>& content_length) {
     request.reset_for_reuse();
     content_length.reset();
@@ -1147,9 +1150,7 @@ H2RequestStatus prepare_h2c_request(
     if (!scheme || !target || target->empty() || target->front() != '/' || (!authority && !host)) {
         return H2RequestStatus::Malformed;
     }
-    // This adapter is for the cleartext origin. The trusted proxy pipeline,
-    // not a request pseudo-field, is responsible for changing transport security.
-    if (*scheme != "http") return H2RequestStatus::Unsupported;
+    if (*scheme != expected_scheme) return H2RequestStatus::Unsupported;
     const auto canonical_host = authority ? *authority : *host;
     if (!valid_authority(canonical_host) ||
         (host && (!valid_authority(*host) || !ascii_iequals(canonical_host, *host)))) {
@@ -1165,6 +1166,8 @@ H2RequestStatus prepare_h2c_request(
     }
 
     assign_request_method(*method, request);
+    request.scheme.assign(expected_scheme);
+    request.is_https = is_https;
     request.host.assign(canonical_host);
     request.headers.reserve(regular);
     std::size_t cookie_idx = std::numeric_limits<std::size_t>::max();
@@ -1185,6 +1188,23 @@ H2RequestStatus prepare_h2c_request(
     }
     content_length = declared;
     return H2RequestStatus::Ok;
+}
+
+} // namespace
+
+H2RequestStatus prepare_h2c_request(
+    std::span<http2::hpack::Header> fields, bool end_stream,
+    Request& request, std::optional<std::size_t>& content_length) {
+    // Cleartext origin: the trusted proxy pipeline, not a request pseudo-field,
+    // is responsible for upgrading transport security.
+    return prepare_framed_request(fields, end_stream, "http", false, request, content_length);
+}
+
+H2RequestStatus prepare_h3_request(
+    std::span<http2::hpack::Header> fields, bool end_stream,
+    Request& request, std::optional<std::size_t>& content_length) {
+    // Native HTTP/3 always runs over QUIC v1 + TLS 1.3.
+    return prepare_framed_request(fields, end_stream, "https", true, request, content_length);
 }
 
 } // namespace fsus::http

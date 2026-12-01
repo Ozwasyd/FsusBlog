@@ -112,6 +112,12 @@ enum class H2RequestStatus : std::uint8_t { Ok, Malformed, Unsupported, BodyTooL
     std::span<http2::hpack::Header> fields, bool end_stream, Request& request,
     std::optional<std::size_t>& content_length);
 
+// Converts decoded HTTP/3 QPACK fields for a native TLS 1.3 QUIC origin.
+// Enforces :scheme == "https" fail-closed and sets request.is_https = true.
+[[nodiscard]] H2RequestStatus prepare_h3_request(
+    std::span<http2::hpack::Header> fields, bool end_stream, Request& request,
+    std::optional<std::size_t>& content_length);
+
 enum class WorkerLane : std::uint8_t { None, General, ColdArticle, BulkExport };
 
 class Response {

@@ -24,6 +24,8 @@ import fsus.quic.wire;
 import fsus.quic.crypto;
 import fsus.quic.tls;
 import fsus.quic.connection;
+import fsus.http3.qpack;
+import fsus.http3.connection;
 import fsus.server.context;
 import fsus.server.domains;
 
@@ -1239,6 +1241,297 @@ void test_quic_connection_and_recovery() {
     }
 
     std::cout << "  [PASS] QUIC v1 Connection & RFC 9002 Recovery (1-RTT Handshake, HRR+AES-256, 512KB Flow-Control+BDP, 14% Loss+Reordering Retransmit, RESET_STREAM, Close)\n";
+}
+
+void test_http3_qpack_and_connection() {
+    using namespace http3;
+    using namespace quic;
+
+    // 1. RFC 9204 QPACK Static Table & Stateless Field Section Codec
+    {
+        const auto st = qpack::static_table();
+        check(st.size() == 99 &&
+              st[0].name == ":authority" &&
+              st[17].name == ":method" && st[17].value == "GET" &&
+              st[25].name == ":status" && st[25].value == "200" &&
+              st[61].name == "x-content-type-options" && st[61].value == "nosniff" &&
+              st[70].name == ":status" && st[70].value == "425" &&
+              st[86].name == "early-data" && st[86].value == "1" &&
+              st[97].name == "x-frame-options" && st[97].value == "deny" &&
+              st[98].name == "x-frame-options" && st[98].value == "sameorigin",
+              "QPACK RFC 9204 Appendix A static table indices match spec");
+
+        std::vector<std::uint8_t> block;
+        qpack::ResponseEncoder enc(block);
+        check(enc.begin(200) &&
+              enc.append("content-type", "text/html; charset=utf-8") &&
+              enc.append("content-length", "42") &&
+              enc.append("Set-Cookie", "sid=secret; HttpOnly; Secure") &&
+              enc.append("X-Custom-Header", "hello-h3") &&
+              enc.append_static_security_headers(),
+              "QPACK ResponseEncoder encodes standard, sensitive, custom and pre-encoded security headers");
+
+        std::vector<qpack::Header> decoded;
+        check(qpack::decode_field_section(block, decoded) == qpack::DecodeStatus::Ok,
+              "QPACK decode_field_section round-trips ResponseEncoder output");
+        auto find_hdr = [&](std::string_view name) -> const qpack::Header* {
+            for (const auto& h : decoded) if (h.name == name) return &h;
+            return nullptr;
+        };
+        check(find_hdr(":status") && find_hdr(":status")->value == "200" &&
+              find_hdr("content-type") && find_hdr("content-type")->value == "text/html; charset=utf-8" &&
+              find_hdr("content-length") && find_hdr("content-length")->value == "42" &&
+              find_hdr("set-cookie") && find_hdr("set-cookie")->never_index &&
+              find_hdr("x-custom-header") && find_hdr("x-custom-header")->value == "hello-h3" &&
+              find_hdr("x-content-type-options") && find_hdr("x-content-type-options")->value == "nosniff" &&
+              find_hdr("x-frame-options") && find_hdr("x-frame-options")->value == "DENY" &&
+              find_hdr("referrer-policy") && find_hdr("referrer-policy")->value == "same-origin" &&
+              find_hdr("content-security-policy") && find_hdr("content-security-policy")->value == http::kStaticCspHeader,
+              "QPACK decoded response headers match HTTP/1.1 & HTTP/2 security header parity");
+
+        // Huffman-encoded literal name + value decoding (RFC 9204 §4.5.6: "www.example.com" = f1e3c2e5f23a6ba0ab90f4ff)
+        // Name "x-h": raw len 3; Value Huffman "www.example.com" (12 bytes):
+        const std::vector<std::uint8_t> huff_block{
+            0x00, 0x00,             // RIC=0, DeltaBase=0
+            0x50,                   // 01 | N=0 | T=1 | idx=0 (:authority)
+            0x8C,                   // H=1 | len=12
+            0xF1, 0xE3, 0xC2, 0xE5, 0xF2, 0x3A, 0x6B, 0xA0, 0xAB, 0x90, 0xF4, 0xFF
+        };
+        check(qpack::decode_field_section(huff_block, decoded) == qpack::DecodeStatus::Ok &&
+              decoded.size() == 1 && decoded[0].name == ":authority" && decoded[0].value == "www.example.com",
+              "QPACK decoder decodes RFC 7541 Huffman strings via shared consteval automaton");
+
+        // Reject non-zero Required Insert Count & dynamic table references cleanly
+        const std::vector<std::uint8_t> bad_ric{0x01, 0x00, 0xC0 | 25};
+        check(qpack::decode_field_section(bad_ric, decoded) == qpack::DecodeStatus::DecompressionFailed,
+              "QPACK rejects non-zero Required Insert Count when dynamic table capacity is 0");
+        const std::vector<std::uint8_t> bad_dyn{0x00, 0x00, 0x80}; // T=0 dynamic indexed
+        check(qpack::decode_field_section(bad_dyn, decoded) == qpack::DecodeStatus::DecompressionFailed,
+              "QPACK rejects dynamic indexed references when dynamic table capacity is 0");
+        const std::vector<std::uint8_t> bad_postbase{0x00, 0x00, 0x10};
+        check(qpack::decode_field_section(bad_postbase, decoded) == qpack::DecodeStatus::DecompressionFailed,
+              "QPACK rejects post-base references when dynamic table capacity is 0");
+    }
+
+    // 2. Full End-to-End RFC 9114 HTTP/3 Connection over Native QUIC v1
+    {
+        auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+        std::int64_t now = 3'000'000'000LL;
+        const auto cli_cid = ConnectionId::from_span(as_bytes("h3cli001")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("h3dcid01")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("h3srv001")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        ClientConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        scfg.alpn = "h3";
+        ServerConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        // Prepare temporary 128 KiB file for paced sendfile_fd & mid-stream revocation test
+        const auto tmp_dir = std::filesystem::temp_directory_path() /
+                             std::format("fsus-h3-test-{}", monotonic_ns());
+        std::filesystem::create_directories(tmp_dir);
+        struct DirCleanup {
+            std::filesystem::path p;
+            ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+        } cleanup{tmp_dir};
+        const auto file_path = tmp_dir / "asset.bin";
+        std::vector<std::uint8_t> file_bytes(128 * 1024);
+        for (std::size_t i = 0; i < file_bytes.size(); ++i) file_bytes[i] = static_cast<std::uint8_t>((i * 29 + 7) & 0xFFu);
+        {
+            std::ofstream ofs(file_path, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(file_bytes.data()), static_cast<std::streamsize>(file_bytes.size()));
+        }
+
+        std::atomic<bool> file_valid_flag{true};
+        std::optional<std::uint64_t> deferred_sid;
+
+        ServerConnection::Dispatch dispatch = [&](std::uint64_t sid, http::Request& req) -> std::optional<http::Response> {
+            check(req.is_https && req.scheme == "https", "HTTP/3 requests always carry is_https=true and scheme=https");
+            req.trace_id = "h3-trace-001";
+            if (req.path == "/hello") {
+                const auto name = req.query_bounded("who", 32).value_or("world");
+                const auto ck = req.cookie("session").value_or("none");
+                http::Response r;
+                r.status = 200;
+                r.use_static_security_headers = true;
+                r.content_type = "text/plain; charset=utf-8";
+                const std::string body = std::format("hi:{}:{}", name, ck);
+                r.owned_body.assign(body.begin(), body.end());
+                return r;
+            }
+            if (req.path == "/echo") {
+                http::Response r;
+                r.status = 200;
+                r.content_type = "application/octet-stream";
+                r.owned_body = std::move(req.body);
+                return r;
+            }
+            if (req.path == "/deferred") {
+                deferred_sid = sid;
+                return std::nullopt;
+            }
+            if (req.path == "/asset" || req.path == "/asset-revoke") {
+                const bool revocable = (req.path == "/asset-revoke");
+                auto dir = sys::DirFd::open_dir(tmp_dir.string());
+                int fd = dir.open_readonly_no_follow("asset.bin").release();
+                check(fd >= 0, "Open temporary H3 sendfile asset");
+                http::Response r;
+                r.status = 200;
+                r.content_type = "application/octet-stream";
+                r.sendfile_fd = fd;
+                r.sendfile_offset = 0;
+                r.sendfile_length = file_bytes.size();
+                r.sendfile_burst_bytes = 32 * 1024;
+                r.sendfile_pace_bytes_per_sec = 512 * 1024;
+                if (revocable) {
+                    r.sendfile_still_valid = [&]() { return file_valid_flag.load(std::memory_order_relaxed); };
+                }
+                return r;
+            }
+            http::Response nf;
+            nf.status = 404;
+            nf.content_type = "text/plain";
+            return nf;
+        };
+
+        auto pump = [&](int rounds, std::int64_t step_ns = 5'000'000LL) {
+            for (int r = 0; r < rounds; ++r) {
+                std::vector<std::vector<std::uint8_t>> c2s, s2c;
+                cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 64);
+                now += step_ns;
+                for (const auto& dg : c2s) check(srv.on_datagram(dg, now, dispatch), "H3 server RX");
+                srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 64);
+                now += step_ns;
+                for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "H3 client RX");
+                cli.on_timeout(now);
+                srv.on_timeout(now);
+            }
+        };
+
+        // Handshake + HTTP/3 SETTINGS exchange
+        pump(5);
+        check(cli.is_established() && srv.is_established() && cli.peer_settings_received(),
+              "HTTP/3 client & server establish QUIC v1 and exchange Control SETTINGS");
+
+        // GREASE uni stream + GET with GREASE frame, query, cookies + HEAD + POST with trailers
+        check(cli.send_grease_uni_stream(), "Client sends RFC 9114 §6.2 GREASE unidirectional stream");
+
+        const std::array<std::pair<std::string_view, std::string_view>, 1> get_hdrs{{{"cookie", "session=abc123"}}};
+        const auto s_get = cli.send_request("GET", "localhost", "/hello?who=h3", get_hdrs, {}, {}, true).value();
+        const auto s_head = cli.send_request("HEAD", "localhost", "/hello?who=head").value();
+
+        const std::string post_str = "h3-payload-with-trailers";
+        const std::array<std::pair<std::string_view, std::string_view>, 1> trl{{{"x-checksum", "ok"}}};
+        const auto s_post = cli.send_request("POST", "localhost", "/echo", {}, as_bytes(post_str), trl).value();
+
+        const auto s_def = cli.send_request("GET", "localhost", "/deferred").value();
+
+        // 8 concurrent multiplexed GET streams over the SAME QUIC connection!
+        std::vector<std::uint64_t> mux_sids;
+        for (int i = 0; i < 8; ++i) {
+            const std::string p = std::format("/hello?who=m{}", i);
+            mux_sids.push_back(cli.send_request("GET", "localhost", p).value());
+        }
+
+        // Declared Content-Length > 24 MiB -> early HTTP 413 rejection!
+        const std::array<std::pair<std::string_view, std::string_view>, 1> huge_cl{{{"content-length", "30000000"}}};
+        const auto s_413 = cli.send_request("POST", "localhost", "/echo", huge_cl).value();
+
+        pump(12);
+
+        const auto* r_get = cli.response(s_get);
+        check(r_get && r_get->complete && r_get->status == 200 &&
+              std::string_view(reinterpret_cast<const char*>(r_get->body.data()), r_get->body.size()) == "hi:h3:abc123",
+              "HTTP/3 GET with GREASE frame, query string, and cookie returns 200 with exact body");
+        auto has_resp_hdr = [](const ClientConnection::ResponseView* rv, std::string_view k, std::string_view v) {
+            if (!rv) return false;
+            for (const auto& h : rv->headers) if (h.name == k && h.value == v) return true;
+            return false;
+        };
+        check(has_resp_hdr(r_get, "x-frame-options", "DENY") &&
+              has_resp_hdr(r_get, "x-content-type-options", "nosniff") &&
+              has_resp_hdr(r_get, "strict-transport-security", http::kStaticHstsHeader) &&
+              has_resp_hdr(r_get, "x-fsus-trace-id", "h3-trace-001"),
+              "HTTP/3 responses inject static security headers, HSTS, and X-Fsus-Trace-Id");
+
+        const auto* r_head = cli.response(s_head);
+        check(r_head && r_head->complete && r_head->status == 200 && r_head->body.empty() &&
+              has_resp_hdr(r_head, "content-length", "12"),
+              "HTTP/3 HEAD emits Content-Length with zero body bytes");
+
+        const auto* r_post = cli.response(s_post);
+        check(r_post && r_post->complete && r_post->status == 200 &&
+              std::string_view(reinterpret_cast<const char*>(r_post->body.data()), r_post->body.size()) == post_str,
+              "HTTP/3 POST with DATA + trailing HEADERS echoes body bit-exact");
+
+        const auto* r_413 = cli.response(s_413);
+        check(r_413 && r_413->complete && r_413->status == 413,
+              "HTTP/3 rejects oversize declared Content-Length early with HTTP 413");
+
+        for (int i = 0; i < 8; ++i) {
+            const auto* rm = cli.response(mux_sids[static_cast<std::size_t>(i)]);
+            const std::string exp = std::format("hi:m{}:none", i);
+            check(rm && rm->complete && rm->status == 200 &&
+                  std::string_view(reinterpret_cast<const char*>(rm->body.data()), rm->body.size()) == exp,
+                  "HTTP/3 multiplexes 8 concurrent streams concurrently over 1 QUIC connection");
+        }
+
+        // Complete async deferred stream
+        check(deferred_sid.has_value() && *deferred_sid == s_def, "HTTP/3 offloads deferred request without blocking");
+        {
+            http::Response dr;
+            dr.status = 200;
+            dr.content_type = "text/plain";
+            const std::string db = "async-h3-done";
+            dr.owned_body.assign(db.begin(), db.end());
+            check(srv.complete(s_def, std::move(dr), ResponseMeta{"h3-async", {}}), "Server completes deferred H3 stream");
+        }
+        pump(6);
+        const auto* r_def = cli.response(s_def);
+        check(r_def && r_def->complete && r_def->status == 200 &&
+              std::string_view(reinterpret_cast<const char*>(r_def->body.data()), r_def->body.size()) == "async-h3-done",
+              "Client receives async deferred HTTP/3 response");
+
+        // 256 KiB POST binary upload + echo + 128 KiB paced sendfile_fd + mid-stream revocation
+        std::vector<std::uint8_t> big_post(256 * 1024);
+        for (std::size_t i = 0; i < big_post.size(); ++i) big_post[i] = static_cast<std::uint8_t>((i * 41 + 3) & 0xFFu);
+        const auto s_big = cli.send_request("POST", "localhost", "/echo", {}, big_post).value();
+        const auto s_file = cli.send_request("GET", "localhost", "/asset").value();
+        const auto s_rev = cli.send_request("GET", "localhost", "/asset-revoke").value();
+
+        pump(2, 5'000'000LL);
+        file_valid_flag.store(false, std::memory_order_relaxed); // Revoke mid-transfer!
+        pump(45, 8'000'000LL);
+
+        const auto* r_big = cli.response(s_big);
+        check(r_big && r_big->complete && r_big->status == 200 && r_big->body == big_post,
+              "HTTP/3 256 KiB binary POST upload/echo succeeds bit-exact");
+        const auto* r_file = cli.response(s_file);
+        check(r_file && r_file->complete && r_file->status == 200 && r_file->body == file_bytes,
+              "HTTP/3 128 KiB burst+paced sendfile_fd streams bit-exact");
+        const auto* r_rev = cli.response(s_rev);
+        check(r_rev && r_rev->reset && r_rev->reset_error_code == h3_error::InternalError,
+              "HTTP/3 mid-stream sendfile_still_valid revocation resets stream with H3_INTERNAL_ERROR");
+
+        // RFC 9114 §5.2 GOAWAY: client sees GOAWAY limit and new requests are rejected with H3_REQUEST_REJECTED
+        srv.goaway();
+        pump(4);
+        check(cli.peer_goaway_id().has_value() && *cli.peer_goaway_id() == s_rev + 4,
+              "HTTP/3 server GOAWAY advertises exact next client bidirectional stream ID");
+        const auto s_after = cli.send_request("GET", "localhost", "/hello").value();
+        pump(4);
+        const auto* r_after = cli.response(s_after);
+        check(r_after && r_after->reset && r_after->reset_error_code == h3_error::RequestRejected,
+              "HTTP/3 rejects requests >= GOAWAY stream ID with H3_REQUEST_REJECTED (0x010B)");
+    }
+
+    std::cout << "  [PASS] HTTP/3 & QPACK (RFC 9204 Static/Huffman/Security, RFC 9114 SETTINGS/GREASE/Trailers/413/8-Mux/256KB-POST/Sendfile+Revoke/GOAWAY)\n";
 }
 
 void test_public_article_timestamp_rendering() {
@@ -5383,6 +5676,7 @@ int main() {
     test_quic_wire_and_packet_crypto();
     test_quic_tls13_handshake();
     test_quic_connection_and_recovery();
+    test_http3_qpack_and_connection();
     test_p256_rfc6979_vectors();
     test_utf8_ascii_prefix_boundaries();
     test_pg_incremental_message_reader();

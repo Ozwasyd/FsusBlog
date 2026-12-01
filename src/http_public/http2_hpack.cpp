@@ -279,51 +279,54 @@ struct Cursor {
             dst.assign(reinterpret_cast<const char*>(encoded.data()), len);
             return DecodeStatus::Ok;
         }
-
-        // HPACK's shortest code is five bits. Write into one bounded
-        // string buffer rather than growing it for each decoded symbol.
-        const auto capacity = std::min<std::size_t>(limit, encoded.size() * 8 / 5);
-        DecodeStatus status = DecodeStatus::Ok;
-        dst.resize_and_overwrite(capacity, [&](char* out, std::size_t) noexcept {
-            std::size_t size = 0;
-            std::uint8_t state = 0;
-            auto consume = [&](unsigned nibble) {
-                const auto step = Huffman.steps[static_cast<unsigned>(state) * 16 + nibble];
-                if (step & Invalid) return DecodeStatus::CompressionError;
-                state = static_cast<std::uint8_t>(step);
-                if (step & Emit) {
-                    if (size == capacity) return DecodeStatus::LimitExceeded;
-                    out[size++] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
-                }
-                return DecodeStatus::Ok;
-            };
-            for (std::uint8_t byte : encoded) {
-                if (state < ByteStates && capacity - size >= 2) {
-                    const auto step = HuffmanBytes[static_cast<unsigned>(state) * 256 + byte];
-                    if (!(step & ByteInvalid)) {
-                        state = static_cast<std::uint8_t>(step);
-                        out[size] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
-                        out[size + 1] = static_cast<char>(static_cast<std::uint8_t>(step >> 16));
-                        size += step >> 24;
-                        continue;
-                    }
-                }
-                // Preserve nibble-order results at the output limit or on errors.
-                status = consume(byte >> 4);
-                if (status != DecodeStatus::Ok) return size;
-                status = consume(byte & 15u);
-                if (status != DecodeStatus::Ok) return size;
-            }
-            if (!Huffman.terminal[state]) status = DecodeStatus::CompressionError;
-            return size;
-        });
-        return status;
+        return huffman_decode(encoded, dst, limit);
     }
 };
 
 std::size_t field_size(const Header& h) noexcept { return 32 + h.name.size() + h.value.size(); }
 
 } // namespace
+
+DecodeStatus huffman_decode(std::span<const std::uint8_t> encoded, std::string& dst, std::size_t limit) {
+    // HPACK/QPACK's shortest code is five bits. Write into one bounded
+    // string buffer rather than growing it for each decoded symbol.
+    const auto capacity = std::min<std::size_t>(limit, encoded.size() * 8 / 5);
+    DecodeStatus status = DecodeStatus::Ok;
+    dst.resize_and_overwrite(capacity, [&](char* out, std::size_t) noexcept {
+        std::size_t size = 0;
+        std::uint8_t state = 0;
+        auto consume = [&](unsigned nibble) {
+            const auto step = Huffman.steps[static_cast<unsigned>(state) * 16 + nibble];
+            if (step & Invalid) return DecodeStatus::CompressionError;
+            state = static_cast<std::uint8_t>(step);
+            if (step & Emit) {
+                if (size == capacity) return DecodeStatus::LimitExceeded;
+                out[size++] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
+            }
+            return DecodeStatus::Ok;
+        };
+        for (std::uint8_t byte : encoded) {
+            if (state < ByteStates && capacity - size >= 2) {
+                const auto step = HuffmanBytes[static_cast<unsigned>(state) * 256 + byte];
+                if (!(step & ByteInvalid)) {
+                    state = static_cast<std::uint8_t>(step);
+                    out[size] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
+                    out[size + 1] = static_cast<char>(static_cast<std::uint8_t>(step >> 16));
+                    size += step >> 24;
+                    continue;
+                }
+            }
+            // Preserve nibble-order results at the output limit or on errors.
+            status = consume(byte >> 4);
+            if (status != DecodeStatus::Ok) return size;
+            status = consume(byte & 15u);
+            if (status != DecodeStatus::Ok) return size;
+        }
+        if (!Huffman.terminal[state]) status = DecodeStatus::CompressionError;
+        return size;
+    });
+    return status;
+}
 
 void Decoder::resize_table(std::size_t capacity) noexcept {
     capacity_ = capacity;
