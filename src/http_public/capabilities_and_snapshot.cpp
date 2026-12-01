@@ -1059,7 +1059,7 @@ struct Publications::SnapshotBuildInput {
     std::unordered_map<std::int32_t, std::vector<RawMediaRow>> media_by_article;
 
     std::shared_ptr<PublicSnapshot> snapshot;
-    std::vector<std::pair<std::size_t, std::size_t>> reused_bodies;
+    std::vector<std::pair<std::size_t, std::size_t>> reused_revisions;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
     std::unordered_map<std::int32_t, std::vector<std::int32_t>> tag_ids_by_article;
     std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
@@ -1106,23 +1106,23 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         std::vector<std::int32_t> missing_ids;
         std::vector<std::size_t> missing_slots;
         std::string art_sql = std::format(
-            "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
-            "       ar.title, {}, COALESCE(ar.author_summary, ''), "
+            "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, {}"
             "       a.created_at, a.updated_at, ap.published_at, "
             "       arc.category_id, "
             "       {}, "
             "       {} "
             "FROM public.article_publication ap "
             "JOIN public.article a ON a.id = ap.article_id "
-            "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
+            "{} "
             "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
             "{} "
             "{} "
             "WHERE NOT a.deleted "
             "ORDER BY a.created_at DESC, a.id DESC",
-            use_manifest ? "NULL::text" : "ar.body",
+            use_manifest ? "" : "       ar.title, ar.body, COALESCE(ar.author_summary, ''), ",
             has_views_tbl ? "COALESCE(art.views, 0)::int4" : "0::int4",
             has_pub_cover ? "COALESCE(encode(apm.content_hash, 'hex'), '')" : "''::text",
+            use_manifest ? "" : "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision",
             has_views_tbl ? "LEFT JOIN public.article_read_total art ON art.article_id = a.id" : "",
             has_pub_cover
                 ? "LEFT JOIN public.article_publication_cover apc ON apc.article_id = ap.article_id AND apc.publication_id = ap.publication_id "
@@ -1215,16 +1215,17 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             art_sql,
             {},
             [&](const pg::PgRowView& rv) {
-                if (rv.size() < 13) return;
+                if (rv.size() < (use_manifest ? 10u : 13u)) return;
                 contracts::PublishedArticleRecord rec;
                 rec.id = rv.as_i32(0);
                 rec.revision = rv.as_i64(1);
                 rec.revision_no = static_cast<std::int32_t>(std::min<std::int64_t>(rec.revision, 2'000'000'000LL));
                 rec.published_generation = rv.as_i64(2);
                 rec.publication_no = rv.as_i32(3, 1);
-                rec.title = rv.as_str(4);
                 if (!use_manifest) {
+                    rec.title = rv.as_str(4);
                     rec.body_markdown = rv.as_str(5);
+                    rec.summary = rv.as_str(6);
                     ++snap->body_rows_read;
                     snap->body_bytes_read += rec.body_markdown.size();
                 } else {
@@ -1232,20 +1233,20 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                     if (old != previous->article_index_by_id.end() &&
                         previous->articles[old->second].revision == rec.revision &&
                         previous->articles[old->second].published_generation == rec.published_generation) {
-                        input.reused_bodies.emplace_back(snap->articles.size(), old->second);
+                        input.reused_revisions.emplace_back(snap->articles.size(), old->second);
                     } else {
                         missing_ids.push_back(rec.id);
                         missing_slots.push_back(snap->articles.size());
                     }
                 }
-                rec.summary = rv.as_str(6);
-                rec.created_at_ms = rv.as_unix_ms(7);
-                rec.updated_at_ms = rv.as_unix_ms(8);
-                rec.published_at_ms = rv.as_unix_ms(9);
-                rec.category_id = rv.as_i32(10);
-                input.article_has_category.push_back(!rv.is_null(10));
-                rec.views = rv.as_i32(11);
-                auto cover_hex = rv.as_str_view(12);
+                const std::size_t metadata = use_manifest ? 4 : 7;
+                rec.created_at_ms = rv.as_unix_ms(metadata);
+                rec.updated_at_ms = rv.as_unix_ms(metadata + 1);
+                rec.published_at_ms = rv.as_unix_ms(metadata + 2);
+                rec.category_id = rv.as_i32(metadata + 3);
+                input.article_has_category.push_back(!rv.is_null(metadata + 3));
+                rec.views = rv.as_i32(metadata + 4);
+                auto cover_hex = rv.as_str_view(metadata + 5);
                 if (!cover_hex.empty()) {
                     rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
                 }
@@ -1342,29 +1343,34 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         });
 
         (void)db.execute_pipeline(pipe);
-        // Keep the manifest and body fetch in the same repeatable-read snapshot.
-        // Ordinality maps each returned body back to its already-decoded row.
+        // The publication FK guarantees a revision exists. Its title, body and
+        // author summary are fixed once published; edits create a new revision.
+        // Keep changed revision reads in the same repeatable-read snapshot.
+        // Ordinality maps each result back to its already-decoded manifest row.
         constexpr std::size_t kBodyBatch = 1024;
         for (std::size_t offset = 0; offset < missing_ids.size();) {
             const auto batch = std::span(missing_ids).subspan(offset).first(
                 std::min(kBodyBatch, missing_ids.size() - offset));
             const std::array params{pg::PgParam::i32_array(batch)};
             (void)db.query_each(
-                "SELECT wanted.ord, ar.body FROM unnest($1::int4[]) WITH ORDINALITY AS wanted(id, ord) "
+                "SELECT wanted.ord, ar.title, ar.body, COALESCE(ar.author_summary, '') FROM unnest($1::int4[]) WITH ORDINALITY AS wanted(id, ord) "
                 "JOIN public.article_publication ap ON ap.article_id = wanted.id "
                 "JOIN public.article_revision ar ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision)",
                 params, [&](const pg::PgRowView& rv) {
                     const auto ord = rv.as_i64(0);
-                    if (ord < 1 || static_cast<std::size_t>(ord) > batch.size() || rv.is_null(1)) {
-                        throw ProtocolError("Invalid snapshot body result");
+                    if (rv.size() != 4 || ord < 1 || static_cast<std::size_t>(ord) > batch.size() ||
+                        rv.is_null(1) || rv.is_null(2)) {
+                        throw ProtocolError("Invalid snapshot revision result");
                     }
-                    auto& body = snap->articles[missing_slots[offset + static_cast<std::size_t>(ord) - 1]].body_markdown;
-                    body = rv.as_str(1);
+                    auto& rec = snap->articles[missing_slots[offset + static_cast<std::size_t>(ord) - 1]];
+                    rec.title = rv.as_str(1);
+                    rec.body_markdown = rv.as_str(2);
+                    rec.summary = rv.as_str(3);
                     ++snap->body_rows_read;
-                    snap->body_bytes_read += body.size();
+                    snap->body_bytes_read += rec.body_markdown.size();
                 });
             offset += batch.size();
-            if (snap->body_rows_read != offset) throw ProtocolError("Incomplete snapshot body result");
+            if (snap->body_rows_read != offset) throw ProtocolError("Incomplete snapshot revision result");
         }
         tx.commit();
 
@@ -1379,16 +1385,14 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     auto& snap = input.snapshot;
     auto& db_pages = input.db_pages;
     snap->derived_summaries.resize(snap->articles.size());
-    // Share immutable revision bodies only after returning the database lease.
-    for (const auto& [slot, previous_slot] : input.reused_bodies) {
+    // Reuse immutable revision content only after returning the database lease.
+    for (const auto& [slot, previous_slot] : input.reused_revisions) {
         auto& next = snap->articles[slot];
         const auto& previous = prev_snap->articles[previous_slot];
+        next.title = previous.title;
         next.body_markdown = previous.body_markdown;
-        if (next.summary.empty() && previous_slot < prev_snap->derived_summaries.size() &&
-            prev_snap->derived_summaries[previous_slot]) {
-            next.summary = previous.summary;
-            snap->derived_summaries[slot] = true;
-        }
+        next.summary = previous.summary;
+        snap->derived_summaries[slot] = prev_snap->derived_summaries[previous_slot];
     }
     snap->generation_header = std::to_string(snap->generation);
     {

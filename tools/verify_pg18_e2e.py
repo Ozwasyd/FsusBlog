@@ -1323,6 +1323,12 @@ int main(void) {
         assert st == 200
         cur_rev = struct.unpack_from("<iq", decode_aeds(raw)[1], 0)[1]
 
+        authored_summary = "An explicit snapshot summary, not part of the article body."
+        summary_pay = struct.pack("<iq", art_id, cur_rev) + uuid.uuid4().bytes + aeds_text(authored_summary)
+        st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/summary.aeds", encode_aeds(33016, summary_pay), auth_hdrs)
+        assert st == 200
+        cur_rev = struct.unpack_from("<iq", decode_aeds(raw)[1], 0)[1]
+
         pub_pay = struct.pack("<iq", art_id, cur_rev) + uuid.uuid4().bytes + aeds_text(art_title) + aeds_text(art_body)
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, pub_pay), auth_hdrs)
         assert st == 200
@@ -1428,11 +1434,44 @@ int main(void) {
         pub2 = struct.pack("<iq", art2_id, rev2) + uuid.uuid4().bytes + aeds_text(art2_title) + aeds_text(art2_body)
         st, _, _, raw = http_req(http_port, "POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, pub2), auth_hdrs)
         assert st == 200
+        rev2 = struct.unpack_from("<iq", decode_aeds(raw)[1], 0)[1]
 
         st, corp2_hdrs, _, _ = http_req(http_port, "GET", "/api/v2/public/search-corpus")
         assert st == 200 and corp2_hdrs["etag"] != etag1
         st, _, _, _ = http_req(http_port, "GET", "/api/v2/public/search-corpus", headers={"If-None-Match": corp2_hdrs["etag"]})
         assert st == 304
+
+        # Two warm refreshes must retain an unchanged authored summary as well
+        # as a derived summary. An edited draft must not replace published text.
+        def assert_snapshot_text():
+            for article_id, title, expected_summary in (
+                (art_id, art_title, authored_summary),
+                (art2_id, art2_title, "通过 64-doc"),
+            ):
+                st, _, _, detail = http_req(http_port, "GET", f"/api/binary/article/{article_id}.aeds")
+                assert st == 200
+                frame_type, payload = decode_aeds(detail)
+                assert frame_type == 2
+                record = struct.unpack_from("<I", payload, 12)[0]
+                blob = struct.unpack_from("<I", payload, 36)[0]
+                title_start, title_len = struct.unpack_from("<II", payload, record + 76)
+                summary_start, summary_len = struct.unpack_from("<II", payload, record + 92)
+                assert payload[blob + title_start:blob + title_start + title_len].decode("utf-8") == title
+                summary = payload[blob + summary_start:blob + summary_start + summary_len].decode("utf-8")
+                if article_id == art_id:
+                    assert summary == expected_summary
+                else:
+                    assert expected_summary in summary
+
+        assert_snapshot_text()
+        draft_title = "Unpublished title must stay private"
+        edited = struct.pack("<iq", art2_id, rev2) + uuid.uuid4().bytes + aeds_text(draft_title) + aeds_text(art2_body)
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, edited), auth_hdrs)
+        assert st == 200
+        refresh_tag = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text("Warm snapshot refresh") + aeds_text("")
+        st, _, _, _ = http_req(http_port, "POST", "/api/v2/admin/identity/taxonomy/tags/create.aeds", encode_aeds(33060, refresh_tag), auth_hdrs)
+        assert st == 200
+        assert_snapshot_text()
 
         for path, expected_ftype in [
             ("/api/binary/article/list/home/1/10.aeds", 1),
