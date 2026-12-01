@@ -1,0 +1,71 @@
+# Private Media, Public Article Media, and Multi-Format Document Exports
+
+> **Role**: Functional contract
+> **Audience**: Backend/frontend engineers and site operators
+> **Authority**: Implemented in `src/core/image.cpp{,m}`, `src/core/zip.cpp{,m}`, `src/http_public/public_and_media_endpoints.cpp`, `src/server_domains/media_and_export_endpoints.cpp`, `src/server_domains/v1_plugins_themes_vault_ssr_endpoints.cpp`, `data/pdf-render.py`, and `data/linux-pdf-fonts.conf`.
+
+## 1. Scope & Boundaries
+
+Covers end-to-end image asset ingestion, resumable uploads, draft preview tickets, immutable published article media streaming, synchronous and asynchronous document exports (Markdown, HTML, DOCX, EPUB, PDF), and bulk content ZIP import/export.
+
+## 2. Prerequisites & Configuration
+
+| Variable / File | Default | Effect |
+| --- | --- | --- |
+| `FSUSBLOG_PRIVATE_MEDIA_ROOT` | `<data_dir>/private-media` | Dedicated `0700` directory for uploaded private images |
+| `FSUSBLOG_PUBLIC_MEDIA_ROOT` | `<data_dir>/public-media` | Dedicated directory for content-addressed published media |
+| `FSUSBLOG_PRIVATE_MEDIA_RESUMABLE` | `1` | Enables chunked resumable upload endpoints (`X-Fsus-Private-Media-Resumable: 1`) |
+| `FSUSBLOG_DOCUMENT_EXPORTS` | `1` | Enables async export worker (2 s tick) and requires `author_document_export` table |
+| `FSUSBLOG_PDF_TOOL_ROOT` / `FSUSBLOG_PDF_TOOL_SHA256` | `""` / `""` | Enables OS-sandboxed Python WeasyPrint PDF renderer (`data/pdf-render.py`); falls back to built-in C++ Type1 Helvetica PDF generator if unset |
+| `sql/optional/private-media-import-origin.sql` | Optional | Adds offline/CLI import provenance tables (`private_media_import`, `article_revision_media_import`); no HTTP endpoint exists |
+
+## 3. Behavior Contract
+
+### 3.1 Private Media Normalization, CRUD & Resumable Uploads
+
+- **Pure-C++ Image Validation (`fsus.image`)**: Enforces `MaxImageBytes = 20 MiB` (`20,971,520 B`), `MaxDimension = 8192 px`, and `MaxPixels = 16,000,000`. Decodes, strips metadata, and re-encodes deterministically:
+  - `1 = PNG`: non-interlaced RGBA PNG (rejects APNG `acTL`/`fcTL` and non-TopLeft `eXIf`).
+  - `2 = JPEG`: Q90 baseline JPEG (rejects non-TopLeft EXIF, forces opaque alpha).
+  - `3 = Static WebP (VP8L lossless)`: rejects animated WebP (`ANIM`/`ANMF`/`VP8X` bit `0x02`) and non-TopLeft EXIF; enabled when `private_media` CHECK constraint allows `<= 3` (`X-Fsus-Private-Media-WebP: 1`; toggleable via `fsusblog-cli media-webp schema`).
+- **Core Routes**:
+  - `GET /api/v2/media/list.aeds` (50/page, `before` ticks + `beforeId`; executes via parked `deferred_work` + `PgQueryScheduler` on HTTP/1.1 & HTTP/2).
+  - `POST /api/v2/media/upload.aeds` (requires `Content-Length`, `X-Fsus-Client-Mutation-Id`, `?name=`).
+  - `POST /api/v2/media/{id}/remove.aeds` (`409` if referenced by `article_revision_media` or `article_publication_media`; 2-phase delete `phase 1 -> 2 -> unlink -> 3` with 30 s background orphan GC).
+  - `GET|HEAD /api/v2/media/raw/{id}` (HTTPS or loopback only, rejects `Range`, hides missing/unauthorized errors as `404`, streams via `sendfile`).
+- **Resumable Uploads**:
+  - `POST /api/v2/media/resumable/begin.aeds` (`X-Fsus-Client-Mutation-Id`, `X-Fsus-Private-Media-SHA256`, `partSize` `64 KiB..2 MiB` default `512 KiB`, **1-hour TTL**).
+  - `GET /api/v2/media/resumable/{id}/status.aeds`, `POST|PUT .../parts/{part:int}.aeds` (`part` `0..319`, `<= 2 MiB/part`, SHA-256 verified), `POST .../{finalize,cancel}.aeds`.
+
+### 3.2 Draft Media, Preview Tickets & Immutable Public Article Media
+
+- **Draft Attachment & Covers**: `GET /api/v2/authoring/draft/{id:int}/media.aeds` issues **90-second** 91-char HMAC-SHA256 preview tickets (headers `X-Fsus-Article-Cover`, `X-Fsus-Article-Publish-Images: 1`, `X-Fsus-Article-Publish-Cover: 1`). Mutations: `POST /api/v2/authoring/draft/{media,cover,publish-images}.aeds` (max `32` assets). Preview bytes served at `GET|HEAD /api/v2/media/draft-preview` (Bearer 91-char ticket or `?id=`).
+- **Public Published Media**:
+  - `GET /api/v2/public/articles/{id:int}/{publication:long}/media.aeds` reads ordered manifest directly from `PublicSnapshot` (zero DB queries).
+  - `GET|HEAD /public-media/{id:int}/{publication:long}/{digest}` streams from `FSUSBLOG_PUBLIC_MEDIA_ROOT` via `sendfile` (`pread_exact` on HTTP/2 & HTTP/3) with `Cache-Control: public, max-age=31536000, immutable`, ETag/`304`, **1 MiB** unpaced burst followed by **8 MiB/s** pacing in `64 KiB` chunks, and inter-chunk revocation checks (`lease.is_current() && publications.is_current_raw(expected_snap)`). Offline verification/recovery: `fsusblog-cli article-public-media <verify|rebuild>`.
+
+### 3.3 Document Exports (Synchronous, Asynchronous, PDF Sandbox & Bulk ZIP)
+
+- **Synchronous Exports**: `GET /api/v2/authoring/draft/{id:int}/export.{md,html,docx,epub,pdf}` (`?revision=&sourceRevision=`).
+- **Async Export Tasks**:
+  - `POST /api/v2/authoring/document-exports/create.aeds` (`format`: `1=HTML`, `2=PDF`, `3=DOCX`, `4=EPUB`; **30-minute** expiry; optional `X-Fsus-Export-Attachment` embeds up to `4` private images `<= 512 KiB` each).
+  - `POST /api/v2/authoring/document-exports/{cancel,download}.aeds` (supports raw artifact or `application/vnd.fsus.document-export-receipt{.v2}+json` via `Accept`), `GET .../document-exports/{id:int}/tasks.aeds` (latest `4` unexpired tasks).
+  - Dedicated `export_worker` (`2 s` tick, max `2` jobs/tick, `4 MiB` output cap) performs rendering and hashing outside PostgreSQL leases and fences write-back on `(attempt_timestamp, running_state, expiry)` so cancelled/abandoned workers cannot commit stale results.
+- **Sandboxed WeasyPrint PDF Renderer (`data/pdf-render.py` & `data/linux-pdf-fonts.conf`)**:
+  - Invoked via `${FSUSBLOG_PDF_TOOL_ROOT}/bin/python3 data/pdf-render.py` under `sys::run_sandboxed_subprocess` (`deny_network=true`, `deny_host_files=true`, `RLIMIT_CPU=8 s`, `RLIMIT_AS=512 MiB`, wall timeout `10 s`, max output `4 MiB + 64`, `RatePolicy::PdfExport` = `6/s`, `2` permits).
+  - Verifies loopback network denial, font SHA-256 (`NotoSansCJKsc-Regular.otf`), WeasyPrint `== 66.0`, glyph coverage (`pdf-glyphs`), `MAX_HTML = 384 KiB`, `MAX_IMAGES = 4`, `MAX_IMAGE_BYTES = 512 KiB`, `MAX_IMAGE_PIXELS = 4M`, blocks all external URL fetches, and emits `FSUS-PDF-1\n` + A4 PDF (`1..48` pages, `<= 4 MiB`).
+  - Note: `media_and_export_endpoints.cpp` currently invokes the 3-argument `darwin` CLI form (`font_source`, `expected_font_digest`, `scratch`); Linux mount-namespace deployment uses `data/linux-pdf-fonts.conf` mounted read-only at `/render/fonts.conf`.
+- **V1-Fusion Bulk Export/Import**:
+  - `GET /api/binary/author/content/export` runs on isolated `bulk_export_work` (3 threads, queue 6, shared `256 MiB` `BulkSendBudget`), streaming deterministic ZIP (`application/zip`).
+  - `GET /api/binary/author/articles/{articleId:int}/export` (`text/markdown`) and `POST /api/binary/author/articles/import` (accepts ZIP `PK\x03\x04` or JSON/AEDS).
+
+## 4. Security & Privacy Boundaries
+
+- All filesystem opens use `O_NOFOLLOW` to block symlink traversal; `FSUSBLOG_PRIVATE_MEDIA_ROOT` and `FSUSBLOG_PUBLIC_MEDIA_ROOT` must be distinct directories.
+- Private media raw downloads never leak existence (`404` on auth/missing) and disallow HTTP `Range` probing.
+- ZIP ingestion enforces ZipSlip path sanitization, entry count caps, and uncompressed-byte bomb caps (`fsus.zip`).
+
+## 5. Verification Entry Points
+
+- `python3 tools/build.py --run-selftest` (`test_zip_and_image_and_js`)
+- `python3 tools/verify_pg18_e2e.py` (covers private/resumable/WebP/public media, DOCX/EPUB/PDF async exports, `FSUSBLOG_E2E_PAUSE_EXPORT=1`, `FSUSBLOG_E2E_MEDIA_POOL_CONTENTION=1`, `FSUSBLOG_E2E_H2_BULK_QUEUE=1`)
+- `FSUSBLOG_PGBENCH_PROBE_PUBLIC_MEDIA=1 python3 tools/bench_pg18.py`

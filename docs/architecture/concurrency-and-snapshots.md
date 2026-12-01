@@ -1,0 +1,83 @@
+# Concurrency, RCU Snapshots, and Caching Architecture
+
+> **Role**: Architecture specification
+> **Audience**: Maintainers and performance engineers
+> **Authority**: Implemented in `src/base/types.cppm`, `src/sys/sys.cpp{,m}`, `src/http_public/http_engine.cpp`, `src/http_public/server_context.cppm`, and `src/http_public/capabilities_and_snapshot.cpp`.
+
+FsusBlogV3 achieves zero-database-hit public hot reads and strict tail-latency isolation by separating lock-free reactor read paths from bounded, lane-isolated worker pools and off-reactor memory reclamation.
+
+## 1. Reactor & Worker Lane Isolation
+
+### 1.1 I/O Reactors (`src/http_public/http_engine.cpp`)
+
+- **TCP Reactors** (`FSUSBLOG_IO_THREADS`, default `clamp(cores, 2, 8)`):
+  - Each reactor owns a `sys::EventPoller` (`kqueue` with batched change registration on macOS; `epoll_create1` on Linux), a flat direct-indexed `FlatConnTable` (vector up to `fd < 65536` + overflow map + dense `active_fds`), two wait-free Vyukov `LockFreeMpscQueue`s (`incoming_clients` and `completed`, avoiding mutex priority inversion on live reactors), and a `paced_heap` min-heap for paced `sendfile` timers.
+  - On Linux with `io_threads > 1`, each reactor binds its own `SO_REUSEPORT` listener; on macOS with `io_threads > 1`, an acceptor thread round-robins sockets into `incoming_clients`; with `io_threads == 1`, reactor 0 accepts directly.
+- **UDP HTTP/3 Reactor**: 1 dedicated thread with `LockFreeMpscQueue<CompletedH3Resp>` handling up to `4096` QUIC connections.
+- **Inline Nonblocking Fast Path**: `GET`/`HEAD` requests matching routes with `RouteMetadata::nonblocking_fast_path == true` execute directly on the reactor thread (`req.on_reactor_thread = true`). If a handler encounters a cold cache miss, bulk export, or dynamic gzip payload `>= 8 KiB`, it returns `Response::defer_to_work_pool(lane)` without touching blocking locks or PostgreSQL.
+
+### 1.2 Isolated Worker Lanes & Parked Continuations
+
+| Execution Path | Thread Count | Queue Capacity | Shutdown Policy | Purpose |
+| --- | --- | --- | --- | --- |
+| `general_work` (`WorkerLane::General`) | `FSUSBLOG_WORK_THREADS` (auto `clamp(cores*2, 8, 32)`) | `4096` | Drain (`close(true)`) | Authenticated queries, mutations, DB-backed reads, dynamic gzip `>= 8 KiB`, resumed deferred continuations |
+| `cold_work` (`WorkerLane::ColdArticle`) | Fixed `4` | `clamp(query_permits, 1, 4096)` (default `256`) | Drop (`close(false)`) | Cold article AEDS/HTML misses (1:1 with `ColdArticleCache::render_sem_{4}`) so slow renders cannot starve general workers |
+| `bulk_export_work` (`WorkerLane::BulkExport`) | Fixed `3` | `6` (`prune_cancelled = true`) | Drop (`close(false)`) | Bulk ZIP exports (`/api/binary/author/content/export`), guarded by shared `BulkSendBudget` (`256 MiB`) |
+| `deferred_work` (parked) | `0` workers while waiting | `PgPool` async cap `256` | Cancel on disconnect/stop | Parks HTTP/1.1 & HTTP/2 private media list requests on `PgPool::acquire_idle_async` + `PgQueryScheduler`, holding only `HeldAdmission` permit |
+| `deferred_registration` (parked) | `0` workers while waiting | Bounded by `query_permits` | Cancel on disconnect/stop | Parks cold-article SingleFlight followers on `InFlight::waiters`; leader resumes followers via reactor connection/stream fence |
+
+## 2. Wait-Free Striped RCU & Off-Reactor Reclamation
+
+Defined in `src/base/types.cppm` (`WaitFreeStripedRcu<T, NumStripes, NumSlots>`):
+
+- **Hot Read Paths**: `Publications::snap_rcu_` and `hot_rcu_` use `64` cacheline-aligned stripes and `128` slots (`FilteredListFrameCache`, `proof_key_fingerprint_rcu`, WAF compiled rules, and Aho-Corasick filter snapshots use the same primitive with `16×16`).
+- **Wait-Free O(1) Readers**: Each thread hashes onto a stripe, performs one `fetch_add(1, acquire)` on `stripe.head` (top 8 bits = active slot index, low 56 bits = entry count), loads `slots[idx].ptr`, and completes with one `fetch_add(1, release)` on `stripes[st].exits[idx]`. Zero locks, zero CAS loops.
+- **Off-Reactor `reaper_thread_`**: Runs every `25 ms` (and on shutdown) inside `Publications`, calls `try_reclaim_retired()` on both RCUs, transfers displaced `shared_ptr<const void>` into `retired_objects_`, and destroys entries outside locks only when `use_count() <= 1`. Large `PublicSnapshot` teardowns therefore never stall network reactors.
+
+## 3. Immutable `PublicSnapshot` Lifecycle & Incremental Loading
+
+### 3.1 Generation Formula & Coalesced Refresh
+
+- **Monotonic Generation**: `max(1, 1 + max_pub_id + tax_ep_rev + cfg_rev + pages_rev_sum)`.
+- **Coalesced Refresh (`Publications`)**:
+  - Interactive writes (`publish`, `retract`, manual Vault sync, site config/page publish) call `refresh_coalesced(pool)`: atomically bumps `requested_epoch_` and coalesces concurrent callers onto a single in-flight or follow-up candidate build.
+  - Background triggers (scheduled publishing, automatic 10 s Vault sync) call `request_background_refresh()` to wake `snapshot_worker` asynchronously without holding up background commits (1 s backoff on failure while retaining pending epoch).
+  - Readers continue serving the previous immutable `PublicSnapshot` throughout candidate construction; a candidate is swapped into `snap_rcu_` only after a final `lease_.require_current()` fence.
+
+### 3.2 1-RTT Pipeline & Incremental Body Loading
+
+Inside `load_snapshot_inputs()` (`src/http_public/capabilities_and_snapshot.cpp`):
+
+1. Acquires a pooled DB connection (`DbClass::Background` at startup, `DbClass::PublicRead` on refresh), checks optional table existence once via atomic `table_flags_bits_`, and opens a `REPEATABLE READ READ ONLY` transaction.
+2. Packs up to 10 metadata queries into a **single PostgreSQL v3 pipeline RTT** (`execute_pipeline`).
+3. **Incremental Warm Builds**: When a prior snapshot exists (`previous && !previous->articles.empty()`), the primary article projection omits `JOIN public.article_revision` and omits `title`, `body`, and `author_summary`. Articles whose `(id, revision, published_generation)` match `previous` reuse their immutable `SharedArticleBody` pointers; only new or changed article IDs are fetched inside the same `REPEATABLE READ` transaction in batches of `1024` via `unnest($1::int4[]) WITH ORDINALITY`.
+4. **Lease Released Before CPU Assembly**: The PostgreSQL connection is returned to `PgPool` **before** `assemble_snapshot()` executes any CPU work (Markdown rendering, prewarming, RSS/Atom/JSON Feed/Sitemap assembly, or search indexing).
+
+> **Operational invariant**: Because warm builds reuse immutable revision bodies by `(article_id, revision, published_generation)`, any direct out-of-band maintenance edit to published revision bodies must create a new revision or restart `fsusblog-server`.
+
+## 4. Multi-Tier Caching & Deduplication
+
+| Cache Layer | Structure & Budget | Concurrency & Behavior |
+| --- | --- | --- |
+| **Tier-1 `prewarmed_articles`** | Newest `kArticlePrewarmLimit = 1200` published articles per snapshot | Built in parallel via `sys::run_bounded_cpu_batch` (`FSUSBLOG_SNAPSHOT_PREWARM_WORKERS`, max 4, chunk 4). Reuses `PublishedArticleArtifact` across generations in O(1) when template, appearance, SEO, cover, and SHA-256 artifact fingerprint match. Top 20 also cache rendered `body_html`. |
+| **Tier-2 `ColdArticleCache`** | 16-shard LRU; cgroup-aware cap `clamp(avail_mem / 8, 8 MiB, 96 MiB)` (min `64 KiB`/shard) | Keyed by `(article_id << 1) \| format` (`Aeds` vs `Html` never block each other). Reactor calls `try_get_nonblocking()` (`try_to_lock`); misses offload to `cold_work`. Leader deduplicates concurrent misses via per-key `InFlight` SingleFlight and `counting_semaphore<4>`. Evictions destroy outside shard lock. |
+| **`HotArticlesProjection`** | Separate RCU storing sizes `1..100` + SHA-256 ETags + gzip | Refreshed every `30 s` by copying only `(id, views)` from PG, releasing DB lease, joining titles in memory, and swapping via `store_hot_if_current()` bound to snapshot `weak_ptr` (late refresh cannot clobber a newer snapshot even with matching numeric generation). |
+| **`RelatedReadingLru`** | 256-entry LRU per snapshot (candidate window `121`, max `6` items) | Reactor-safe `try_get_nonblocking()` with precompressed gzip. |
+| **`FilteredListFrameCache`** | 64-slot `WaitFreeStripedRcu<Table, 16, 16>`, max `32 KiB`/frame | 2nd-observation atomic admission filter for hot filtered home/archive/taxonomy AEDS pages. |
+| **`SessionProjection`** | 16-shard LRU, max `65,536` entries | Positive TTL: `15 s` reader, `5 s` admin; negative TTL: `2 s`. Bypassed when `require_permission_header=true` or on explicit invalidation. |
+| **`BoundedSearchFrameCache`** | 512 entries / `8 MiB` max per `PublicSearchEngine` (skips frames `> 4 MiB`) | SingleFlight coalescing for repeated FAS4 / `PublicSearchV2` queries. |
+| **Optional Redis L2 (`TieredL2Cache`)** | 4096-entry L1 + Redis RESP2/3 (`FSUSBLOG_REDIS_URL`, prefix `fsus:v3:`) | Read-through repopulating L1 for `60 s`; Pub/Sub invalidation subscriber on `fsus:v3:invalidate`. |
+
+## 5. Lock-Free Rate Limiting & Admission Control
+
+- **Per-IP GCRA (`ShardedGcraLimiter`)**: `16,384` buckets × `8` ways (`131,072` slots) with a 16-slot thread-local batch lease (`10 ms` window) avoiding atomic contention on hot client IPs. Burst = `max(4, rate_per_sec)`. Excess requests return `429` + `Retry-After: 1`.
+- **Concurrency Bulkheads (`ImmediateConcurrencyLimiter`)**: Lock-free CAS permit counters returning `503` + `Retry-After: 1` when saturated:
+  - `RatePolicy::Query`: `400 req/s`, `256` permits (on reactor thread, skips atomic acquire while `active_approx < limit - 16`).
+  - `RatePolicy::PublicMedia`: `400 req/s`, shares `256` query permits.
+  - `RatePolicy::Command`: `60 req/s`, `64` permits.
+  - `RatePolicy::PdfExport`: `6 req/s`, `2` permits.
+  - `RatePolicy::None`: bypasses rate/concurrency gates (used for health/probes).
+
+## 6. Verification Probes
+
+Opt-in local concurrency regression probes live in `tests/selftest.cpp`, `tests/pg_bench.cpp`, and `tools/verify_pg18_e2e.py` (including `FSUSBLOG_COLD_FLIGHT_CONTENTION_PROBE`, `FSUSBLOG_COLD_LANE_PROBE`, `FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_LEASE`, `FSUSBLOG_PGBENCH_PROBE_BACKGROUND_REFRESH`, `FSUSBLOG_PGBENCH_PROBE_POOL_WAIT`, `FSUSBLOG_E2E_SINGLE_PG_SLOT`, and `FSUSBLOG_E2E_VAULT_ISOLATION`). See [Testing and Benchmarks](../development/testing-and-benchmarks.md).

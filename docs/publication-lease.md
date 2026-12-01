@@ -1,0 +1,68 @@
+# Single-Instance Publication Lease and Handoff
+
+> **Role**: Architecture and consistency contract
+> **Audience**: Maintainers, SREs, and deployment engineers
+> **Authority**: Implemented in `src/pg_storage/lease_and_schema.cpp`, `src/pg_storage/pg.cppm`, and consumed by `src/server_main/server_main.cpp`, `src/http_public/capabilities_and_snapshot.cpp`, and all mutation endpoints.
+
+FsusBlogV3 guards its in-memory `PublicSnapshot` and database write consistency with an **exclusive PostgreSQL 18 advisory lease** (`fsus::pg::InstanceLease`). Only the single server process holding the active session advisory lock may serve ready traffic or commit protected transactions; any lease loss or failover immediately fails closed with HTTP `503`.
+
+## 1. Advisory Lock Keys
+
+Defined in `fsus::pg::locks` (`src/pg_storage/pg.cppm`, `src/pg_storage/lease_and_schema.cpp`):
+
+| Constant | Value | PostgreSQL Lock Type | Purpose |
+| --- | --- | --- | --- |
+| `locks::Ownership` | `0x46535553424C4F47LL` (`"FSUSBLOG"`) | 64-bit session advisory lock (`classid = 0x46535553`, `objid = 0x424C4F47`, `objsubid = 1`) | Exclusive single-instance ownership held on dedicated connection `owner_` |
+| `locks::HandoffClass` / `locks::HandoffObject` | `0x46535553` (`"FSUS"`) / `0x484E4446` (`"HNDF"`) | 2×32-bit transaction advisory lock | Shared (`pg_advisory_xact_lock_shared`) by every protected transaction; exclusive (`pg_advisory_xact_lock`) by a new owner during startup handoff |
+
+## 2. Acquisition, Drain Handoff, and Startup Admission
+
+`InstanceLease::start(SchemaAdmission)` executes before `fsusblog-server` opens its network listeners:
+
+1. Opens a dedicated non-pooled PostgreSQL connection (`application_name = "fsusblog-v3-lease"`, `command_timeout_ms = 2000`).
+2. Attempts nonblocking `pg_try_advisory_lock(locks::Ownership)`. If another live instance holds the lock, startup aborts fail-closed.
+3. Queries `pg_stat_activity` on `owner_` to record `(owner_pid_, owner_backend_start_us_)`.
+4. **Handoff Drain Fence**: Runs an exclusive transaction lock `pg_advisory_xact_lock(HandoffClass, HandoffObject)` so the new instance waits until every in-flight protected transaction of a draining previous owner has committed or rolled back.
+5. **Read-Only Schema Admission**: Executes `verify_current_schema` (`REPEATABLE READ READ ONLY`, `SET LOCAL search_path TO pg_catalog`) checking `session_replication_role = 'origin'`, no `fsus_legacy_candidate` namespace, all expected persistent tables from embedded `sql/01..05` (with `article_summary = true`, `document_exports = caps.document_export_tasks`, `admin_identity = caps.admin_enabled`), zero user triggers/rules/RLS/inheritance, `public.v2_schema` singleton `version = 1`, `article_revision.author_summary`, and `private_media` WebP constraint `<= 3`.
+6. Re-verifies ownership (`pg_locks` joined with `pg_stat_activity` on `pid`, `backend_start`, `classid`, `objid`, `objsubid = 1`), sets `valid_until_ns_ = monotonic_ns() + 1,000,000,000` (`kLeaseDurationNs = 1 s`), and spawns `monitor_thread_`.
+
+```mermaid
+sequenceDiagram
+    participant Old as Draining Instance
+    participant PG as PostgreSQL 18
+    participant New as Starting Instance
+
+    Old->>PG: Close owner_ connection (releases Ownership lock)
+    Note over Old: In-flight tx still holds shared Handoff lock
+    New->>PG: pg_try_advisory_lock(Ownership) -> true
+    New->>PG: BEGIN; pg_advisory_xact_lock(HandoffClass, HandoffObject)
+    Old->>PG: COMMIT (releases shared Handoff lock)
+    PG-->>New: Exclusive Handoff lock granted (zero prior writers active)
+    New->>PG: verify_current_schema (REPEATABLE READ READ ONLY)
+    New->>PG: Re-verify Ownership -> valid_until_ns = now + 1s
+```
+
+## 3. Monotonic Heartbeat and Fail-Closed Expiry
+
+- **`monitor_thread_`**: Probes `verify_ownership_on(*owner_)` every `kHeartbeatIntervalMs = 250 ms`. On success, extends `valid_until_ns_ = probe_start_ns + 1 s` (using the timestamp captured **before** the query so network stalls shrink rather than stretch the safety margin).
+- **Latched Death (`-2`)**: On any probe error, lost ownership, or monotonic expiry (`monotonic_ns() >= deadline`), `valid_until_ns_` is CAS-latched to `-2` (permanently dead for the process lifetime).
+- **Zero-Syscall Read Checks**: `is_current()` performs an atomic load against `monotonic_ns()`, enabling lock-free lease validation on every hot read, paced `sendfile` chunk (`sendfile_still_valid`), `/health/ready`, and `/readyz`.
+
+## 4. 1-RTT Protected Transaction Fencing (`run_protected`)
+
+Every authoritative state mutation executes through `lease.run_protected(...)` or `lease.run_protected_on(conn, ...)`:
+
+1. Pre-check `require_current()` (throws `PublicUnavailableError` / HTTP `503` if expired).
+2. **`begin_and_enter_protected_tx()` (1-RTT 3-item PG pipeline)**:
+   - `BEGIN ISOLATION LEVEL <level>`
+   - `SELECT pg_catalog.pg_advisory_xact_lock_shared(HandoffClass, HandoffObject)`
+   - `SELECT EXISTS(...)` verifying `pg_locks` + `pg_stat_activity` still show `(owner_pid_, owner_backend_start_us_)` holding `Ownership`.
+3. If `!is_current()` or ownership returned `false`, rolls back immediately, latches `valid_until_ns_ = -2`, and throws HTTP `503`.
+4. Executes caller transaction body `fn(db)`.
+5. Re-checks `require_current()` immediately before `COMMIT` and again after `COMMIT`.
+
+## 5. Interaction with Blue/Green Deployments & Read Endpoints
+
+- **Readiness Probes**: `/health/ready` (`204`/`503`) and `/readyz` (`200`/`503`) reflect `lease.is_current() && publications.current() != nullptr`. `/healthz` (`200 "ok"`) reports process liveness only.
+- **Blue/Green Cutover**: Because `Ownership` is an exclusive database-level advisory lock, two `fsusblog-server` instances cannot concurrently own the same PostgreSQL database. In Blue/Green deployments (`deploy/docker-compose.zero-downtime.yml`), use the V1 deployment fence (`/api/ops/deployment/drain` / `toggle-readonly`) and release ownership during cutover, or pair standby slots with distinct read replicas/promotion workflows.
+- **Snapshot Publication Fence**: `Publications::store_snapshot()` verifies `lease_.require_current()` before swapping a newly built `PublicSnapshot` into `snap_rcu_`, and paced public media `sendfile` streams abort mid-transfer (`RST_STREAM(CANCEL)` on HTTP/2/3 or socket close on HTTP/1.1) if the lease drops.

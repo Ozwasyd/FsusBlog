@@ -1,0 +1,97 @@
+# Native HTTP/1.1, WebSocket, and HTTP/2 (`h2c`) Architecture
+
+> **Role**: Architecture specification
+> **Audience**: Maintainers, performance engineers, and site operators
+> **Authority**: Implemented in `src/http_public/http_engine.cpp`, `src/http_public/http2_*.cpp{,m}`, `src/http_public/http_types.cpp{,m}`, and `src/server_main/server_main.cpp`.
+
+`fsusblog-server` natively serves **HTTP/1.1**, **RFC 6455 WebSockets**, and **cleartext HTTP/2 prior knowledge (`h2c`, RFC 9113)** on its primary TCP listener port (`--host` / `--port`, default `127.0.0.1:5080`) with zero external HTTP libraries.
+
+## 1. Shared-Port Protocol Selection
+
+Every accepted TCP connection enters `ConnProtocol::Probing` on its owning `kqueue`/`epoll` reactor (with zero cross-thread handoff) when `FSUSBLOG_HTTP2=1` (default):
+
+- The reactor inspects the opening bytes against the 24-byte RFC 9113 client connection preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`).
+- A partial matching prefix waits for additional bytes rather than misclassifying as HTTP/1.1.
+- An exact match promotes the socket in place to `ConnProtocol::Http2` (`H2ConnState`).
+- Any non-matching prefix falls through immediately to `ConnProtocol::Http1` (HTTP/1.1 + WebSocket upgrade).
+- Setting `FSUSBLOG_HTTP2=0` disables probing and serves HTTP/1.1 + WebSocket exclusively.
+- The former experimental sidecar option `FSUSBLOG_H2_LOOPBACK_PORT` is **retired** and fails closed at startup; `FSUSBLOG_H2_SHARED_LOOPBACK=1` combined with `FSUSBLOG_HTTP2=0` also fails closed at startup.
+
+> **TLS & WebSocket boundaries**: Public HTTPS termination uses either an edge reverse proxy (`deploy/Caddyfile` with `versions h2c 2` or `deploy/nginx.conf.example`) or native UDP HTTP/3 ([Native HTTP/3 Architecture](native-http3.md)). RFC 8441 HTTP/2 WebSockets are not implemented; WebSocket wake endpoints (`/api/v2/notifications/inbox/wake`, `/api/v2/admin/identity/inbox/wake`, `/api/v2/admin/identity/inbox/{id}/wake`) remain HTTP/1.1 Upgrade on the same TCP port.
+
+## 2. HTTP/1.1 & RFC 6455 WebSocket Engine
+
+- **Incremental Parsing & Hard Budgets**:
+  - `kMaxHttpHeaderBytes = 32 KiB`, max `96` headers, `kMaxHttpBodyBytes = 24 MiB` (oversized bodies receive `413`).
+  - Rejects `Transfer-Encoding` and duplicate `Host` or `Content-Length` headers fail-closed with `400`.
+  - Remembers the header delimiter scan offset across fragmented reads and compares byte counts once `Content-Length` is parsed, avoiding quadratic re-parsing.
+- **Adaptive Socket I/O Buffering**:
+  - Small requests and headers use a `16 KiB` stack receive buffer (zero per-connection heap allocation on hot keep-alive traffic).
+  - Large `Content-Length` uploads switch to progressive bounded pre-reservation (preventing memory bombs from spoofed `Content-Length`) and direct `64 KiB` chunk reads into `cs.in_buf` (up to `256 KiB` per reactor turn).
+  - On request completion, buffers exceeding `64 KiB` (`in_buf`) or `8 KiB` (`resp_header_bytes`) are reclaimed so persistent keep-alive connections do not retain multi-MiB buffers.
+- **RFC 6455 WebSockets (`SocketWsConn`)**:
+  - Requires `Sec-WebSocket-Version: 13`, optionally negotiates subprotocol `fsus-inbox-wake.v2`.
+  - Per-connection outbound queue limits: `kMaxPendingFrames = 64` and `kMaxPendingBytes = 512 KiB`; max inbound frame payload `64 KiB`.
+
+## 3. Native HTTP/2 (`h2c`) Architecture
+
+`fsus.http2.frames`, `fsus.http2.hpack`, `fsus.http2.ingress`, `fsus.http2.connection`, and `fsus.http2.output` implement RFC 9113 and RFC 7541 directly on the main reactor loops:
+
+- **Full Execution-Lane Parity**: HTTP/2 shares the exact inline fast-path reactor dispatch (for `GET`/`HEAD` routes with `nonblocking_fast_path == true`), `general_work`, `cold_work` (including SingleFlight `deferred_registration` followers), `bulk_export_work` (shared `256 MiB` `BulkSendBudget` and `RST_STREAM` cancellation), and `deferred_work` (`PgPool::acquire_idle_async` + `PgQueryScheduler`).
+- **Stream & Flow-Control Model**:
+  - Up to `FSUSBLOG_H2_MAX_STREAMS` concurrent streams per connection (default `64`, allowed `4..64`), stored in a contiguous compact stream-ID table with SIMD 4-way lookup.
+  - Default receive windows: `256 KiB` per stream (`LocalStreamRecvWindow`) and `1 MiB` per connection (`LocalConnRecvWindow`), with half-window batched `WINDOW_UPDATE`s and strict `FLOW_CONTROL_ERROR` enforcement.
+  - Round-robin outbound DATA scheduler using a bitmask of ready streams with positive credit.
+- **HPACK Codec (`fsus.http2.hpack`)**:
+  - **Inbound Decoder**: Enforces `32 KiB` compressed block cap, `32 KiB` decoded header list budget (including 32-octet RFC 7541 per-field overhead), `96` fields max, `4 KiB` dynamic table cap, and `64` `CONTINUATION` fragments max. Uses a 31 KiB fused 2-nibble Huffman LUT for shallow states with nibble fallback. Failed decoders are terminal for the connection.
+  - **Outbound Encoder**: Stateless literal + static-table encoder (never grows an outbound dynamic table); cookies and auth headers are marked never-indexed; forbidden hop-by-hop headers are stripped; FsusBlog security headers are pre-encoded into a static HPACK block with `X-Fsus-Trace-Id`, HSTS, and `Alt-Svc` parity.
+- **Bounded Output Queue & Gather Writes (`fsus.http2.output`)**:
+  - Caps: `FrameCap = 128` queued frames, `WireCap = 512 KiB` queued wire bytes, `OwnerCap = 16 MiB` referenced owned response bodies (`BufferedBodyCap = 8 MiB` per connection; immutable `PublicSnapshot` `shared_body` incurs zero per-connection heap charge; single bulk export drains under `BulkExportSendBudgetBytes`).
+  - Inline storage for <= 8-byte control payloads (`PING`, `WINDOW_UPDATE`), shared single reference charge across adjacent DATA frames of the same response, and up to 16 spans per nonblocking `writev` call flushed in the same reactor turn.
+- **Paced Revocable File Streaming (`sendfile_fd`)**:
+  - Public media, private media (`/api/v2/media/raw/{id}`), and `web_dist_dir` static files stream from `FileFd` via `pread_exact` in bounded DATA frames honoring `sendfile_burst_bytes` (`1 MiB`), `sendfile_pace_bytes_per_sec` (`8 MiB/s` via the reactor's `paced_heap`), and mid-stream `sendfile_still_valid()` revocation (`RST_STREAM(CANCEL)`).
+- **DoS & Protocol Hardening**:
+  - Request body cap matches HTTP/1.1 (`24 MiB`); oversized `Content-Length` responds with early HTTP `413` + `RST_STREAM(NO_ERROR)`.
+  - Supports RFC 9113 request trailers and validates `PRIORITY` frames (discarding deprecated metadata).
+  - Rapid-reset (CVE-2023-44487) cutoff at `MaxRapidResetScore = 128` and control-frame flood cutoff at `MaxControlFloodScore = 256` emit `GOAWAY(ENHANCE_YOUR_CALM)` and close.
+  - Enforces Slowloris/stalled-window eviction, header-read (`10 s`), idle keep-alive (`30 s`), and write-stall (`30 s`) timeouts, and emits graceful `GOAWAY(NO_ERROR)` on idle close and `HttpServer::stop()`.
+  - Uniformly enforces RFC 8470 (`Early-Data: 1` on `POST`/`PUT`/`DELETE` -> `425 Too Early`).
+
+## 4. Closed-Loop Adaptive Transport (`FSUSBLOG_ADAPTIVE_TRANSPORT=1`)
+
+Enabled by default, closed-loop adaptation continuously adjusts framing, windows, concurrency, and timeouts based on live runtime load without locks:
+
+### 4.1 `ServerPressureLevel` Hysteresis
+
+Evaluated at most once every `20 ms` (CAS-throttled) from three lock-free signals—`queue_pct = max(general_work %, cold_work %)`, `bulk_send_pct = bulk_send_budget.outstanding / 256 MiB`, and `lim_pct = max(query_limiter %, command_limiter %)` (`bulk_export_work` stays lane-isolated):
+
+| Transition | Condition |
+| --- | --- |
+| Enter `High` | `queue_pct >= 75` OR `bulk_send_pct >= 80` OR `lim_pct >= 85` |
+| Leave `High` | `queue_pct < 60` AND `bulk_send_pct < 65` AND `lim_pct < 70` |
+| Enter `Elevated` | `queue_pct >= 40` OR `bulk_send_pct >= 50` OR `lim_pct >= 60` |
+| Leave `Elevated` -> `Normal` | `queue_pct < 25` AND `bulk_send_pct < 35` AND `lim_pct < 45` |
+
+### 4.2 Adaptive Actions
+
+- **HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` Throttling**:
+  - `Normal`: `ceiling` (default `64`); `Elevated`: `max(4, ceiling / 2)`; `High`: `max(4, ceiling / 4)`.
+  - Tightening applies immediately; relaxation requires a `2 s` cooldown (`PressureSettingsCooldownNs`) to avoid `SETTINGS` oscillation.
+  - Enforces RFC 9113 `SETTINGS ACK` FIFO fencing (`pending_local_settings_` depth 8) so in-flight peer streams opened under the prior limit are never spuriously rejected with `REFUSED_STREAM`.
+- **HTTP/2 BDP Receive-Window Auto-Tuning**:
+  - Under `Normal` pressure during sustained uploads, half-window `WINDOW_UPDATE` refills emit a tagged `PING` (`"FSUS" + seq`, spaced by `>= max(100 ms, 2 * srtt)`) to estimate EWMA RTT.
+  - When inbound bytes fill at least half the active stream window within one RTT, receive windows smoothly grow up to `4 MiB` (stream, 64 KiB aligned) and `8 MiB` (connection).
+  - Entering `High` pressure immediately clamps targets back to `256 KiB` / `1 MiB`. Unsolicited `PING ACK` frames remain charged to the control-flood budget.
+- **Adaptive Outbound DATA Framing**:
+  - Dynamically sizes outbound DATA payloads (clamped by peer `SETTINGS_MAX_FRAME_SIZE`) based on concurrently ready streams:
+    - `1` ready stream: up to `64 KiB` (`MaxAdaptiveDataFrame`)
+    - `2..8` ready streams: up to `16 KiB`
+    - `9..23` ready streams: up to `8 KiB`
+    - `>= 24` ready streams: up to `4 KiB` (minimizes head-of-line jitter)
+- **Adaptive Idle Keep-Alive Deadlines**:
+  - Applies uniformly to HTTP/1.1 and HTTP/2: `Normal` -> `1x` (`30 s`); `Elevated` -> `max(1 s, base / 2)`; `High` -> `max(1 s, base / 4)`.
+
+## 5. Configuration & Verification Entry Points
+
+- **Runtime variables**: `FSUSBLOG_HTTP2`, `FSUSBLOG_ADAPTIVE_TRANSPORT`, `FSUSBLOG_H2_MAX_STREAMS`, `FSUSBLOG_IO_THREADS`, `FSUSBLOG_WORK_THREADS`, `FSUSBLOG_H2_SHARED_LOOPBACK` (compatibility check only). See [Configuration Reference](../reference/configuration.md).
+- **Automated tests**: `fsusblog-selftest` runs 14 dedicated HTTP/1.1 & HTTP/2 unit/pipeline/hardening suites unconditionally; `tools/verify_pg18_e2e.py` exercises integrated HTTP/1.1 + `h2c` on the same port; paired comparisons use `tools/bench_http_protocols.py` or `FSUSBLOG_E2E_H2_BENCH=1 python3 tools/verify_pg18_e2e.py`.
