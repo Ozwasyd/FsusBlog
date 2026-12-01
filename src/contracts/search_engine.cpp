@@ -598,10 +598,30 @@ struct AnalyzedDoc {
         std::int32_t article_id;
         const CorpusFreq* tf;
     };
-    std::map<std::uint32_t, std::vector<PostingItem>> inverted;
+    struct TermRun {
+        std::uint32_t hash;
+        std::size_t begin, count;
+    };
+    // Count before scattering into one allocation. The second pass keeps
+    // document order within each term; sorted runs preserve wire order.
+    std::unordered_map<std::uint32_t, std::size_t> slots;
+    for (const auto* d : docs) {
+        for (const auto& term : d->corpus_terms) ++slots[term.first];
+    }
+    std::vector<TermRun> runs;
+    runs.reserve(slots.size());
+    for (const auto& [hash, count] : slots) runs.push_back({hash, 0, count});
+    std::ranges::sort(runs, {}, &TermRun::hash);
+    std::size_t item_count = 0;
+    for (auto& run : runs) {
+        run.begin = item_count;
+        slots.find(run.hash)->second = item_count;
+        item_count += run.count;
+    }
+    std::vector<PostingItem> postings(item_count);
     for (const auto* d : docs) {
         for (const auto& [h, freq] : d->corpus_terms) {
-            inverted[h].push_back(PostingItem{d->article.id, &freq});
+            postings[slots.find(h)->second++] = PostingItem{d->article.id, &freq};
         }
     }
 
@@ -613,11 +633,12 @@ struct AnalyzedDoc {
         bool has_positions;
     };
     std::vector<TermRow> term_rows;
-    term_rows.reserve(inverted.size());
+    term_rows.reserve(runs.size());
     std::vector<std::uint8_t> posting_bytes;
-    posting_bytes.reserve(inverted.size() * 16);
+    posting_bytes.reserve(runs.size() * 16);
 
-    for (auto& [hash, plist] : inverted) {
+    for (const auto& [hash, begin, count] : runs) {
+        const auto plist = std::span(postings).subspan(begin, count);
         auto start = static_cast<std::int32_t>(posting_bytes.size());
         write_varint(posting_bytes, static_cast<std::uint32_t>(plist.size()));
         std::int32_t prev_id = 0;
