@@ -43,6 +43,7 @@ def cmd_static(args: argparse.Namespace) -> int:
         ("Documentation & code parity", [sys.executable, str(REPO_ROOT / "tools" / "check-docs.py")]),
         ("Wire schema & C++ generation parity", [sys.executable, str(REPO_ROOT / "tools" / "generate_wire.py"), "--check"]),
         ("Embedded resources parity", [sys.executable, str(REPO_ROOT / "tools" / "embed_resources.py"), "--check"]),
+        ("Web Wasm module parity", [sys.executable, str(REPO_ROOT / "tools" / "generate_web_wasm.py"), "--check"]),
         (
             "Test support unit tests",
             [sys.executable, "-m", "unittest", "discover", "-s", "tests/support", "-p", "test_*.py", "-v"],

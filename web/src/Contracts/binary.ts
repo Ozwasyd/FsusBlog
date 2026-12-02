@@ -1,11 +1,45 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
+const HEX_LUT: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const HEX_NIBBLE = (() => {
+  const lut = new Int8Array(128).fill(-1);
+  for (let i = 0; i <= 9; i++) lut[48 + i] = i;
+  for (let i = 0; i < 6; i++) {
+    lut[65 + i] = 10 + i;
+    lut[97 + i] = 10 + i;
+  }
+  return lut;
+})();
+
+const hasNativeIsWellFormed =
+  typeof (String.prototype as unknown as { isWellFormed?: () => boolean }).isWellFormed === 'function';
+
+function isWellFormedUtf16(value: string): boolean {
+  if (hasNativeIsWellFormed) {
+    return (value as unknown as { isWellFormed(): boolean }).isWellFormed();
+  }
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if ((c & 0xf800) === 0xd800) {
+      if (c >= 0xdc00 || i + 1 >= value.length) return false;
+      const next = value.charCodeAt(i + 1);
+      if ((next & 0xfc00) !== 0xdc00) return false;
+      i++;
+    }
+  }
+  return true;
+}
+
 export const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
 export const isNonZeroUuid = (value: string): boolean =>
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) && value.toLowerCase() !== ZERO_UUID;
 export const isValidUnixMs = (value: bigint): boolean => value >= -62_135_596_800_000n && value <= 253_402_300_799_999n;
-export const toHex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+export const toHex = (bytes: Uint8Array): string => {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += HEX_LUT[bytes[i]];
+  return out;
+};
 export const dataView = (bytes: Uint8Array): DataView => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 export class ProtocolError extends Error {
@@ -41,7 +75,11 @@ export class ByteView {
   sub(start: number, end: number): Uint8Array { return this.span(start, end - start, 'range'); }
   record(offset: number, length: number): ByteView { return new ByteView(this.span(offset, length), this.fail); }
   zero(offset: number, length: number): void {
-    if (this.span(offset, length, 'reserved bytes').some(Boolean)) this.fail('reserved bytes');
+    const end = offset + length;
+    this.at(offset, length, 'reserved bytes');
+    for (let i = offset; i < end; i++) {
+      if (this.data[i] !== 0) this.fail('reserved bytes');
+    }
   }
   timestamp(at: number, allowZero = true): number {
     const value = this.i64(at);
@@ -52,18 +90,26 @@ export class ByteView {
 
 export class PodReader {
   private readonly payload: Uint8Array;
+  private readonly dv: DataView;
   private offset = 0;
 
   constructor(payload: Uint8Array) {
     this.payload = payload;
+    this.dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   }
 
   u8(): number {
-    return this.take(1)[0];
+    const start = this.offset;
+    if (start >= this.payload.length) throw new ProtocolError('Truncated AEDS payload');
+    this.offset = start + 1;
+    return this.payload[start];
   }
 
   i32(): number {
-    return this.view(4).getInt32(0, true);
+    const start = this.offset;
+    if (4 > this.payload.length - start) throw new ProtocolError('Truncated AEDS payload');
+    this.offset = start + 4;
+    return this.dv.getInt32(start, true);
   }
 
   i32s(limit: number): number[] {
@@ -76,7 +122,9 @@ export class PodReader {
     const count = this.i32();
     if (count < 0 || count > limit || count > (this.payload.length - this.offset) / minItemBytes)
       throw new ProtocolError('Invalid AEDS collection length');
-    return Array.from({ length: count }, () => readItem(this));
+    const out = new Array<T>(count);
+    for (let i = 0; i < count; i++) out[i] = readItem(this);
+    return out;
   }
 
   optional<T>(read: (reader: PodReader) => T): T | null {
@@ -84,23 +132,37 @@ export class PodReader {
   }
 
   i64(): bigint {
-    return this.view(8).getBigInt64(0, true);
+    const start = this.offset;
+    if (8 > this.payload.length - start) throw new ProtocolError('Truncated AEDS payload');
+    this.offset = start + 8;
+    return this.dv.getBigInt64(start, true);
   }
 
   bool(): boolean {
-    const value = this.take(1)[0];
+    const value = this.u8();
     if (value !== 0 && value !== 1) throw new ProtocolError('Invalid AEDS boolean');
     return value === 1;
   }
 
   uuid(): string {
-    const hex = toHex(this.take(16));
-    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+    const start = this.offset;
+    if (16 > this.payload.length - start) throw new ProtocolError('Truncated AEDS payload');
+    this.offset = start + 16;
+    const p = this.payload;
+    return (
+      HEX_LUT[p[start]] + HEX_LUT[p[start + 1]] + HEX_LUT[p[start + 2]] + HEX_LUT[p[start + 3]] + '-' +
+      HEX_LUT[p[start + 4]] + HEX_LUT[p[start + 5]] + '-' +
+      HEX_LUT[p[start + 6]] + HEX_LUT[p[start + 7]] + '-' +
+      HEX_LUT[p[start + 8]] + HEX_LUT[p[start + 9]] + '-' +
+      HEX_LUT[p[start + 10]] + HEX_LUT[p[start + 11]] + HEX_LUT[p[start + 12]] +
+      HEX_LUT[p[start + 13]] + HEX_LUT[p[start + 14]] + HEX_LUT[p[start + 15]]
+    );
   }
 
   text(limit: number): string {
     const length = this.i32();
     if (length < 0 || length > limit) throw new ProtocolError('Invalid AEDS text length');
+    if (length === 0) return '';
     return decodeUtf8(this.take(length));
   }
 
@@ -119,32 +181,54 @@ export class PodReader {
     if (this.offset !== this.payload.length) throw new ProtocolError('Trailing AEDS payload data');
   }
 
-  private view(length: number): DataView {
-    return dataView(this.take(length));
-  }
-
   private take(length: number): Uint8Array {
     const start = this.offset;
     if (length > this.payload.length - start) throw new ProtocolError('Truncated AEDS payload');
-    this.offset += length;
+    this.offset = start + length;
     return this.payload.subarray(start, this.offset);
   }
 }
 
 export class PodWriter {
-  private readonly parts: Uint8Array[] = [];
+  private buf: Uint8Array<ArrayBuffer>;
+  private dv: DataView;
+  private len: number;
+  private readonly headReserve: number;
+
+  constructor(initialCapacity = 256, headReserve = 0) {
+    const cap = Math.max(initialCapacity, headReserve + 64);
+    this.buf = new Uint8Array(cap);
+    this.dv = new DataView(this.buf.buffer);
+    this.headReserve = headReserve;
+    this.len = headReserve;
+  }
+
+  private ensure(extra: number): void {
+    const required = this.len + extra;
+    if (required <= this.buf.byteLength) return;
+    let nextCap = this.buf.byteLength * 2;
+    while (nextCap < required) nextCap *= 2;
+    const grown = new Uint8Array(nextCap);
+    grown.set(this.buf.subarray(0, this.len), 0);
+    this.buf = grown;
+    this.dv = new DataView(grown.buffer);
+  }
 
   u8(value: number): this {
     if (!Number.isInteger(value) || value < 0 || value > 0xff)
       throw new ProtocolError('Value outside AEDS uint8 range');
-    this.parts.push(Uint8Array.of(value));
+    this.ensure(1);
+    this.buf[this.len++] = value;
     return this;
   }
 
   i32(value: number): this {
     if (!Number.isInteger(value) || value < -0x80000000 || value > 0x7fffffff)
       throw new ProtocolError('Value outside AEDS int32 range');
-    return this.number(4, view => view.setInt32(0, value, true));
+    this.ensure(4);
+    this.dv.setInt32(this.len, value, true);
+    this.len += 4;
+    return this;
   }
 
   i32s(values: readonly number[], limit: number): this {
@@ -154,7 +238,7 @@ export class PodWriter {
   list<T>(values: readonly T[], limit: number, writeItem: (writer: PodWriter, value: T) => void): this {
     if (values.length > limit) throw new ProtocolError('AEDS collection exceeds its item limit');
     this.i32(values.length);
-    for (const value of values) writeItem(this, value);
+    for (let i = 0; i < values.length; i++) writeItem(this, values[i]);
     return this;
   }
 
@@ -166,29 +250,62 @@ export class PodWriter {
 
   i64(value: bigint): this {
     if (BigInt.asIntN(64, value) !== value) throw new ProtocolError('Value outside AEDS int64 range');
-    return this.number(8, view => view.setBigInt64(0, value, true));
+    this.ensure(8);
+    this.dv.setBigInt64(this.len, value, true);
+    this.len += 8;
+    return this;
   }
 
   bool(value: boolean): this {
-    this.parts.push(Uint8Array.of(value ? 1 : 0));
+    this.ensure(1);
+    this.buf[this.len++] = value ? 1 : 0;
     return this;
   }
 
   uuid(value: string): this {
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value))
+    if (
+      value.length !== 36 ||
+      value.charCodeAt(8) !== 45 ||
+      value.charCodeAt(13) !== 45 ||
+      value.charCodeAt(18) !== 45 ||
+      value.charCodeAt(23) !== 45
+    ) {
       throw new ProtocolError('Invalid AEDS UUID');
-    const hex = value.replaceAll('-', '');
-    this.parts.push(Uint8Array.from({ length: 16 }, (_, index) => parseInt(hex.slice(index * 2, index * 2 + 2), 16)));
+    }
+    this.ensure(16);
+    let outIdx = this.len;
+    let i = 0;
+    while (i < 36) {
+      if (i === 8 || i === 13 || i === 18 || i === 23) {
+        i++;
+        continue;
+      }
+      const c1 = value.charCodeAt(i);
+      const c2 = value.charCodeAt(i + 1);
+      const hi = c1 < 128 ? HEX_NIBBLE[c1] : -1;
+      const lo = c2 < 128 ? HEX_NIBBLE[c2] : -1;
+      if (hi < 0 || lo < 0) throw new ProtocolError('Invalid AEDS UUID');
+      this.buf[outIdx++] = (hi << 4) | lo;
+      i += 2;
+    }
+    this.len = outIdx;
     return this;
   }
 
   text(value: string, limit: number): this {
     if (value.length > limit) throw new ProtocolError('AEDS text exceeds its byte limit');
-    const bytes = encoder.encode(value);
-    if (bytes.length > limit) throw new ProtocolError('AEDS text exceeds its byte limit');
-    if (decodeUtf8(bytes) !== value) throw new ProtocolError('Invalid AEDS source text');
-    this.i32(bytes.length);
-    this.parts.push(bytes);
+    if (!isWellFormedUtf16(value)) throw new ProtocolError('Invalid AEDS source text');
+    // Worst-case UTF-8 expansion is 3 bytes per UTF-16 code unit (surrogate pairs = 2 units -> 4 bytes)
+    const maxBytes = Math.min(value.length * 3, limit + 4);
+    this.ensure(4 + maxBytes);
+    const lenPos = this.len;
+    const dst = this.buf.subarray(lenPos + 4);
+    const result = encoder.encodeInto(value, dst);
+    if (result.read < value.length || result.written > limit) {
+      throw new ProtocolError('AEDS text exceeds its byte limit');
+    }
+    this.dv.setInt32(lenPos, result.written, true);
+    this.len = lenPos + 4 + result.written;
     return this;
   }
 
@@ -197,29 +314,24 @@ export class PodWriter {
   }
 
   fixedBytes(value: Uint8Array): this {
-    this.parts.push(value);
+    if (value.byteLength === 0) return this;
+    this.ensure(value.byteLength);
+    this.buf.set(value, this.len);
+    this.len += value.byteLength;
     return this;
   }
 
-  finish(): Uint8Array {
-    const bytes = new Uint8Array(this.parts.reduce((length, part) => length + part.length, 0));
-    let offset = 0;
-    for (const part of this.parts) {
-      bytes.set(part, offset);
-      offset += part.length;
-    }
-    return bytes;
+  finish(): Uint8Array<ArrayBuffer> {
+    return this.buf.slice(this.headReserve, this.len);
   }
 
-  private number(length: number, write: (view: DataView) => void): this {
-    const bytes = new Uint8Array(length);
-    write(new DataView(bytes.buffer));
-    this.parts.push(bytes);
-    return this;
+  /** Returns an exact-sized ArrayBuffer-backed frame buffer including the reserved header prefix. */
+  finishWithHead(): Uint8Array<ArrayBuffer> {
+    return this.len === this.buf.byteLength ? this.buf : this.buf.slice(0, this.len);
   }
 }
 
-export function writePod(write: (writer: PodWriter) => void): Uint8Array {
+export function writePod(write: (writer: PodWriter) => void): Uint8Array<ArrayBuffer> {
   const writer = new PodWriter();
   write(writer);
   return writer.finish();
@@ -241,7 +353,9 @@ export function decodeFixedText(bytes: Uint8Array, onPadding?: () => ProtocolErr
     if (requireNull) throw onPadding ? onPadding() : new ProtocolError('Invalid AEDS text padding');
     return decodeUtf8(bytes);
   }
-  if (bytes.subarray(end).some(Boolean)) throw onPadding ? onPadding() : new ProtocolError('Invalid AEDS text padding');
+  for (let i = end; i < bytes.length; i++) {
+    if (bytes[i] !== 0) throw onPadding ? onPadding() : new ProtocolError('Invalid AEDS text padding');
+  }
   return decodeUtf8(bytes.subarray(0, end));
 }
 

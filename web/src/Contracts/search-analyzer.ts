@@ -1,6 +1,6 @@
-import { dataView } from './binary.ts';
 import lexicon from './search-lexicon.json' with { type: 'json' };
 import scTcMap from './search-sc-tc-map.json' with { type: 'json' };
+import { fnv1a64Wasm, murmur32Wasm } from './wasm-accel.ts';
 import { WireLimits as Limit } from './wire.generated.ts';
 
 export type SearchTokenKind = 'exact' | 'cjkBigram' | 'cjkChar' | 'prefix' | 'subword' | 'scriptAlias';
@@ -81,11 +81,23 @@ export function toSimplifiedCjk(text: string): string {
   return out ? out.join('') : text;
 }
 
+const encodeScratch = new Uint8Array(384);
+
+function encodeTermScratch(term: string): Uint8Array {
+  if (term.length <= 128) {
+    const res = utf8.encodeInto(term, encodeScratch);
+    if (res.read === term.length) return encodeScratch.subarray(0, res.written);
+  }
+  return utf8.encode(term);
+}
+
 export function hashTerm64(term: string): bigint {
-  return hashBytes64(utf8.encode(term));
+  return hashBytes64(encodeTermScratch(term));
 }
 
 function hashBytes64(bytes: Uint8Array): bigint {
+  const wasm = fnv1a64Wasm(bytes);
+  if (wasm !== null) return wasm;
   let h = 14695981039346656037n;
   const prime = 1099511628211n;
   const mask = 0xffffffffffffffffn;
@@ -97,17 +109,22 @@ function hashBytes64(bytes: Uint8Array): bigint {
 }
 
 export function hashTerm32(term: string): number {
-  return hashBytes32(utf8.encode(term));
+  return hashBytes32(encodeTermScratch(term));
 }
 
 function hashBytes32(bytes: Uint8Array): number {
+  if (bytes.length >= 64) {
+    const wasm = murmur32Wasm(bytes);
+    if (wasm !== null) return wasm;
+  }
   let hash = 0;
   let at = 0;
-  const view = dataView(bytes);
   const rotate = (value: number, bits: number) => (value << bits) | (value >>> (32 - bits));
   const mix = (value: number) => Math.imul(rotate(Math.imul(value, 0xcc9e2d51), 15), 0x1b873593);
-  while (bytes.length - at >= 4) {
-    hash ^= mix(view.getUint32(at, true));
+  const limit4 = bytes.length - 3;
+  while (at < limit4) {
+    const word = bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24);
+    hash ^= mix(word);
     hash = (Math.imul(rotate(hash, 13), 5) + 0xe6546b64) | 0;
     at += 4;
   }
@@ -320,7 +337,7 @@ export function analyzeText(
     normEnd: number,
   ) => {
     if (!term || tokens.length >= MAX_TOKENS_PER_FIELD) return;
-    const bytes = utf8.encode(term);
+    const bytes = encodeTermScratch(term);
     tokens.push({
       term,
       key: hashBytes64(bytes),
