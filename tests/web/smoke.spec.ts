@@ -99,10 +99,13 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     const diag = attachDiagnostics(page)
     const resp = await page.goto(`/article/${ARTICLE_ID}`, { waitUntil: 'networkidle' })
     expect(resp?.status()).toBe(200)
+    expect(await resp?.text()).toContain('rel="canonical"')
 
-    await expect(page.locator('#app')).toBeVisible()
-    await expect(page.getByText(ARTICLE_TITLE).first()).toBeVisible()
-    await expect(page.locator('article, main').first()).toBeVisible()
+    const article = page.locator('#app[data-v-app] article')
+    await expect(article.getByRole('heading', { name: ARTICLE_TITLE, exact: true })).toBeVisible()
+    const body = article.locator('[data-fsus-article-read-body]')
+    await expect(body.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
+    await expect(body.getByText(/零外部依赖 C\+\+23 模块引擎实测/).first()).toBeVisible()
 
     await assertNoHorizontalOverflow(page)
     assertCleanDiagnostics(diag)

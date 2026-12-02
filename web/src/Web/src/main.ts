@@ -64,7 +64,10 @@ const router = createRouter({
     { path: '/:missing(.*)*', name: 'missing', component: () => import('./views/NotFound.vue') },
   ],
 })
-router.beforeEach(async to => {
+let initialArticleEntry: Promise<void> | undefined
+router.beforeEach(async (to, from) => {
+  // Fetch the SSR article's data while its lazy route component is loading.
+  if (!from.name && to.name === 'article') initialArticleEntry = preloadPublicEntry(to)
   if (to.path.startsWith('/user/') || to.path.startsWith('/admin') || to.meta.adminSection || to.name === 'subscribe')
     await preloadWorkspaceLocale()
 })
@@ -136,5 +139,5 @@ app.use(router)
 await router.isReady()
 installV3RumTelemetry(router)
 captureInitialSitePage(router.currentRoute.value.name)
-await preloadPublicEntry(router.currentRoute.value)
+await (initialArticleEntry ?? preloadPublicEntry(router.currentRoute.value))
 app.mount('#app')
