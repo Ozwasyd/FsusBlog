@@ -54,19 +54,23 @@ struct PgQueryScheduler::Impl {
     }
 
     void advance(std::uint64_t key, Job& job) noexcept {
-        try {
-            if (job.cancel.stop_requested()) throw PgError("PostgreSQL scheduled query cancelled.");
-            const auto step = (*job.lease)->advance_query();
-            if (step == Step::Complete) {
-                retire(key, {});
-                return;
-            }
-            job.needs_slice = step == Step::Yield;
-            if (!job.needs_slice) {
+        if (job.cancel.stop_requested()) {
+            retire(key, std::make_exception_ptr(PgError("PostgreSQL scheduled query cancelled.")));
+            return;
+        }
+        std::exception_ptr err;
+        const auto step = (*job.lease)->advance_query_nothrow(err);
+        if (err || step == Step::Complete) {
+            retire(key, std::move(err));
+            return;
+        }
+        job.needs_slice = step == Step::Yield;
+        if (!job.needs_slice) {
+            try {
                 poller.add_or_modify(job.fd, key, true, step == Step::NeedReadWrite);
+            } catch (...) {
+                retire(key, std::current_exception());
             }
-        } catch (...) {
-            retire(key, std::current_exception());
         }
     }
 
@@ -78,7 +82,11 @@ struct PgQueryScheduler::Impl {
                 // Insert an empty entry first: if allocation fails, retain
                 // the lease locally so that we can deliver its completion.
                 auto [it, inserted] = active.try_emplace(key);
-                if (!inserted) throw PgError("PostgreSQL scheduler reused an active socket key.");
+                if (!inserted) {
+                    finish(std::move(job), std::make_exception_ptr(
+                        PgError("PostgreSQL scheduler reused an active socket key.")));
+                    return;
+                }
                 it->second = std::move(job);
             } catch (...) {
                 finish(std::move(job), std::current_exception());
@@ -112,7 +120,7 @@ struct PgQueryScheduler::Impl {
                     if (it != active.end()) advance(it->first, *it->second);
                 }
             }
-            throw PgError("PostgreSQL query scheduler stopped.");
+            reason = std::make_exception_ptr(PgError("PostgreSQL query scheduler stopped."));
         } catch (...) {
             reason = std::current_exception();
         }

@@ -30,7 +30,7 @@ public:
     [[nodiscard]] bool push(std::span<const std::uint8_t> header,
                             std::span<const std::uint8_t> payload, const Connection::Owner& owner);
     [[nodiscard]] WriteResult flush(const Write& writer);
-    [[nodiscard]] bool empty() const noexcept { return frames_.empty(); }
+    [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
 
 private:
     struct Charge {
@@ -39,6 +39,7 @@ private:
         std::size_t bytes = 0;
     };
     static constexpr std::size_t InlinePayload = 8;
+    static constexpr std::size_t InlineRingCap = 16;
     struct Frame {
         // Keep a small control payload adjacent to its header for writev.
         std::array<std::uint8_t, FrameHeaderSize + InlinePayload> prefix;
@@ -48,10 +49,18 @@ private:
         Charge* charge = nullptr;
         std::size_t sent = 0;
     };
+    void grow_ring();
+    [[nodiscard]] Frame* ring_data() noexcept { return heap_ring_ ? heap_ring_.get() : inline_ring_.data(); }
+    [[nodiscard]] const Frame* ring_data() const noexcept { return heap_ring_ ? heap_ring_.get() : inline_ring_.data(); }
+
     // Map nodes keep stable addresses across rehash; a node stays live
     // until its last queued frame has been written.
     std::unordered_map<const http::Response*, Charge> owners_;
-    std::deque<Frame> frames_;
+    std::array<Frame, InlineRingCap> inline_ring_{};
+    std::unique_ptr<Frame[]> heap_ring_;
+    std::size_t cap_ = InlineRingCap;
+    std::size_t head_ = 0;
+    std::size_t count_ = 0;
     std::size_t wire_ = 0;
     std::size_t owned_ = 0;
 };

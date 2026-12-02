@@ -243,19 +243,20 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
         "<title>Fsu's Blog</title></head><body><div id=\"app\"><!--fsus-public-content--></div></body></html>";
     std::string raw(kFallbackTemplate);
     if (!caps.web_dist_dir.empty()) {
-        try {
-            auto dir = sys::DirFd::open_dir(caps.web_dist_dir, false, false);
-            auto f = dir.open_readonly_no_follow("index.html");
-            auto st = f.fstat_info();
-            if (st.is_regular && st.size > 0 && st.size <= 512 * 1024) {
-                auto bytes = f.read_all(512 * 1024);
-                std::string candidate(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                if (candidate.find("</head>") != std::string::npos &&
-                    candidate.find("<!--fsus-public-content-->") != std::string::npos) {
-                    raw = std::move(candidate);
-                }
+        if (auto dir = sys::DirFd::try_open_dir(caps.web_dist_dir, false)) {
+            std::size_t file_size = 0;
+            if (auto f = dir->try_open_readonly_no_follow("index.html", &file_size);
+                f && file_size > 0 && file_size <= 512 * 1024) {
+                try {
+                    auto bytes = f->read_all(512 * 1024);
+                    std::string candidate(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    if (candidate.find("</head>") != std::string::npos &&
+                        candidate.find("<!--fsus-public-content-->") != std::string::npos) {
+                        raw = std::move(candidate);
+                    }
+                } catch (...) {}
             }
-        } catch (...) {}
+        }
     }
 
     // Inject static capability markers before </head> (V2 WebPages.PrepareTemplate parity)
@@ -1677,6 +1678,10 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         if (slug == "guidelines") return english ? "Guidelines" : "\xe7\xa4\xbe\xe5\x8c\xba\xe8\xa7\x84\xe8\x8c\x83";
         return english ? "Copyright" : "\xe7\x89\x88\xe6\x9d\x83";
     };
+    std::optional<sys::DirFd> site_pages_dir_fd;
+    if (!caps_.site_pages_dir.empty()) {
+        site_pages_dir_fd = sys::DirFd::try_open_dir(caps_.site_pages_dir, false);
+    }
     for (auto slug : kKnownSlugs) {
         std::string s_slug(slug);
         std::string md_content;
@@ -1686,16 +1691,16 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             configured = true;
             auto raw = contracts::encode_page_content_frame(slug, it->second.first, 0, md_content);
             snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
-        } else if (!caps_.site_pages_dir.empty()) {
-            try {
-                auto dir = sys::DirFd::open_dir(caps_.site_pages_dir, false, false);
-                auto f = dir.open_readonly_no_follow(s_slug + ".md");
-                auto bytes = f.read_all(wire::limits::PageContentBytes);
-                md_content.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                configured = true;
-                auto raw = contracts::encode_page_content_frame(slug, 1, 0, md_content);
-                snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
-            } catch (...) {}
+        } else if (site_pages_dir_fd) {
+            if (auto f = site_pages_dir_fd->try_open_readonly_no_follow(s_slug + ".md")) {
+                try {
+                    auto bytes = f->read_all(wire::limits::PageContentBytes);
+                    md_content.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    configured = true;
+                    auto raw = contracts::encode_page_content_frame(slug, 1, 0, md_content);
+                    snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
+                } catch (...) {}
+            }
         }
         if (!configured) {
             md_content = std::string(kUnconfiguredSitePageMd);

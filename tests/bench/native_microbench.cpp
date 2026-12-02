@@ -5,6 +5,8 @@ import fsus.v1_crypto;
 import fsus.zip;
 import fsus.json;
 import fsus.image;
+import fsus.js;
+import fsus.lua;
 import fsus.redis;
 import fsus.aeds;
 import fsus.contracts;
@@ -432,6 +434,64 @@ void run_microbenchmarks() {
         }
         double l2_ns = static_cast<double>(monotonic_ns() - t0) / l2_iters;
         std::cout << std::format("  TieredL2Cache 16-shard L1   : {:8.1f} ns/op\n", l2_ns);
+
+        // Phase 5: Zero-exception Lua & JS VM microbenchmarks
+        constexpr std::string_view lua_script = R"(
+            local function step(x)
+                if x % 3 == 0 then return x + 1 end
+                return x * 2
+            end
+            local t = {}
+            local acc = 0
+            for i = 1, 200 do
+                t[i] = step(i)
+                acc = acc + t[i]
+                if i == 180 then break end
+            end
+            return acc + #t
+        )";
+        constexpr int vm_iters = 50;
+        t0 = monotonic_ns();
+        for (int i = 0; i < vm_iters; ++i) {
+            auto r = lua::eval_sandboxed_lua(lua_script, 500);
+            sink ^= static_cast<std::uint8_t>(r.result_json.size());
+        }
+        double lua_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * vm_iters);
+        std::cout << std::format("  Lua 5.4 Loop+Table+Ret (180): {:8.2f} us/op\n", lua_us);
+
+        js::JsHookRequest js_req{
+            .plugin_id = "bench-js",
+            .source = R"(export default {
+                id: "bench-js",
+                hooks: {
+                    "comment.submit.before": (ctx) => {
+                        const rx = new RegExp("v3|fast", "i");
+                        const step = (x) => { if (x % 3 === 0) return x + 1; return x * 2; };
+                        let acc = 0;
+                        const s = "  hello V3 fast  ";
+                        for (let i = 1; i <= 100; i++) {
+                            if (i === 50) continue;
+                            acc += step(i);
+                            if (rx.test(s.trim())) acc += 1;
+                            if (i === 90) break;
+                        }
+                        return { acc, u: typeof missingVar };
+                    }
+                }
+            };)",
+            .hook_name = "comment.submit.before",
+            .payload_json = "{}",
+            .config_json = "{}",
+            .capabilities = {},
+            .timeout_ms = 500,
+        };
+        t0 = monotonic_ns();
+        for (int i = 0; i < vm_iters; ++i) {
+            auto r = js::run_v1_plugin_hook(js_req);
+            sink ^= static_cast<std::uint8_t>(r.result_json.size());
+        }
+        double js_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * vm_iters);
+        std::cout << std::format("  JS Loop+Ret+Method+Rx (90)  : {:8.2f} us/op\n", js_us);
     }
 
     if (sink == 0xFF && crc_sink == 0xFFFFFFFFu) std::cout << "";

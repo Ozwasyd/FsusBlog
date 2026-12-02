@@ -475,6 +475,7 @@ public:
                      std::function<void(const PgRowView&)> on_row,
                      std::chrono::steady_clock::time_point deadline, bool binary_results = false);
     [[nodiscard]] QueryStep advance_query();
+    [[nodiscard]] QueryStep advance_query_nothrow(std::exception_ptr& out_error) noexcept;
     [[nodiscard]] int query_socket() const noexcept;
     void cancel_query() noexcept; // An unsynchronized exchange is never returned to the pool.
 

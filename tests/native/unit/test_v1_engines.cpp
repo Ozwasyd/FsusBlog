@@ -1,5 +1,6 @@
 import std;
 import fsus.types;
+import fsus.sys;
 import fsus.crypto;
 import fsus.zip;
 import fsus.image;
@@ -472,6 +473,138 @@ void test_v1_crypto_redis_js_lua() {
           "Sandboxed Lua 5.4 metatable, gsub, loops, sandbox check & V1 hook");
     auto inf_res = lua::eval_sandboxed_lua("while true do end", 50);
     check(!inf_res.ok, "Lua 5.4 instruction/timeout quota halts infinite loops");
+
+    // 7. Phase 5 Zero-Exception JS/Lua Control Flow, Hybrid LuaTable, Direct Methods, Precompiled RegExp & Non-Throwing DirFd
+    {
+        js::JsHookRequest js_cf{
+            .plugin_id = "phase5-js",
+            .source = R"(export default {
+                id: "phase5-js",
+                hooks: {
+                    "comment.submit.before": (ctx) => {
+                        let finCount = 0;
+                        const helper = (limit) => {
+                            let acc = 0;
+                            for (let i = 1; i <= limit; i++) {
+                                try {
+                                    if (i === 2) continue;
+                                    if (i === 5) return acc;
+                                    acc += i;
+                                } finally {
+                                    finCount++;
+                                }
+                            }
+                            return acc;
+                        };
+                        const r1 = helper(10); // i=1 (+1), i=2 (cont), i=3 (+3), i=4 (+4), i=5 (return 8); finCount=5
+                        const uType = typeof neverDeclaredIdent;
+                        const s = "  Hello, V3!  ";
+                        const detachedTrim = s.trim;
+                        const cleaned = detachedTrim().replaceAll("l", "L");
+                        const arr = [1, 2, 3, 4];
+                        arr.push(5);
+                        const evens = arr.filter((x) => x % 2 === 0).map((x) => x * 10);
+                        const rx = new RegExp("v3", "i");
+                        let hits = 0;
+                        for (let k = 0; k < 20; k++) {
+                            if (rx.test(cleaned)) hits++;
+                        }
+                        return { r1, finCount, uType, cleaned, evens, hits };
+                    }
+                }
+            };)",
+            .hook_name = "comment.submit.before",
+            .payload_json = "{}",
+            .config_json = "{}",
+            .capabilities = {},
+            .timeout_ms = 100,
+        };
+        auto jcf_res = js::run_v1_plugin_hook(js_cf);
+        check(jcf_res.ok &&
+              jcf_res.result_json.find("\"r1\":8") != std::string::npos &&
+              jcf_res.result_json.find("\"finCount\":5") != std::string::npos &&
+              jcf_res.result_json.find("\"uType\":\"undefined\"") != std::string::npos &&
+              jcf_res.result_json.find("\"cleaned\":\"HeLLo, V3!\"") != std::string::npos &&
+              jcf_res.result_json.find("[20,40]") != std::string::npos &&
+              jcf_res.result_json.find("\"hits\":20") != std::string::npos,
+              "JS zero-exception ExecFlow (return/continue/finally), typeof, direct+detached methods & precompiled RegExp");
+
+        auto lcf = lua::eval_sandboxed_lua(R"(
+            local function scan(n)
+                local sum = 0
+                for i = 1, n do
+                    if i == 6 then break end
+                    sum = sum + i
+                end
+                return sum
+            end
+            local t = {}
+            t[1] = 10
+            t[2] = 20
+            t[4] = 40
+            local len_before = #t
+            t[3] = 30
+            local len_promoted = #t
+            table.insert(t, 50)
+            local len_after_insert = #t
+            t[3] = nil
+            local len_with_hole = #t
+            t.extra = "ok"
+            local pcount = 0
+            for k, v in pairs(t) do pcount = pcount + 1 end
+            local good_num = tonumber("123.5")
+            local bad_num = tonumber("not_a_number")
+            local ok_pcall, err_pcall = pcall(function() error("boom") end)
+            return {
+                s = scan(20),
+                lb = len_before,
+                lp = len_promoted,
+                li = len_after_insert,
+                lh = len_with_hole,
+                pc = pcount,
+                gn = good_num,
+                bn = bad_num == nil,
+                pok = ok_pcall,
+                perr = err_pcall
+            }
+        )");
+        check(lcf.ok &&
+              lcf.result_json.find("\"s\":15") != std::string::npos &&
+              lcf.result_json.find("\"lb\":2") != std::string::npos &&
+              lcf.result_json.find("\"lp\":4") != std::string::npos &&
+              lcf.result_json.find("\"li\":5") != std::string::npos &&
+              lcf.result_json.find("\"lh\":2") != std::string::npos &&
+              lcf.result_json.find("\"pc\":5") != std::string::npos &&
+              lcf.result_json.find("\"gn\":123.5") != std::string::npos &&
+              lcf.result_json.find("\"bn\":true") != std::string::npos &&
+              lcf.result_json.find("\"pok\":false") != std::string::npos,
+              "Lua zero-exception ExecFlow, hybrid array/hash LuaTable promotion/holes, pairs, tonumber & pcall");
+
+        // Non-throwing DirFd::try_open_dir & try_open_readonly_no_follow
+        const auto tmp = std::filesystem::temp_directory_path() /
+            std::format("fsus_p5_dirfd_{}", monotonic_ns());
+        std::filesystem::create_directories(tmp);
+        {
+            auto d = sys::DirFd::try_open_dir(tmp.string(), false);
+            require(d.has_value(), "DirFd::try_open_dir opens valid directory");
+            const std::string payload = "hello-phase5";
+            d->atomic_write_file("sample.txt", as_bytes(payload));
+            std::size_t sz = 0;
+            auto f_ok = d->try_open_readonly_no_follow("sample.txt", &sz);
+            check(f_ok.has_value() && sz == payload.size(), "try_open_readonly_no_follow opens regular file and returns exact size");
+            check(!d->try_open_readonly_no_follow("does_not_exist.txt", &sz).has_value(),
+                  "try_open_readonly_no_follow returns nullopt on ENOENT without throwing");
+            check(!d->try_open_readonly_no_follow("../escape", &sz).has_value(),
+                  "try_open_readonly_no_follow rejects path traversal without throwing");
+            std::filesystem::create_symlink(tmp / "sample.txt", tmp / "link.txt");
+            check(!d->try_open_readonly_no_follow("link.txt", &sz).has_value(),
+                  "try_open_readonly_no_follow rejects symlink via O_NOFOLLOW");
+        }
+        check(!sys::DirFd::try_open_dir((tmp / "no_such_dir").string(), false).has_value(),
+              "DirFd::try_open_dir returns nullopt on missing directory");
+        std::error_code ec;
+        std::filesystem::remove_all(tmp, ec);
+    }
 
     std::cout << "  [PASS] RFC 9106 Argon2id, RFC 9474 Blind RSA-PSS, BN254 Pairing + Groth16, RESP3/L2, Upgraded JS & Sandboxed Lua 5.4\n";
 }

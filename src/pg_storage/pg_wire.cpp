@@ -1457,47 +1457,62 @@ struct PgConnection::Impl {
         bool parse_succeeded = !need_parse;
         bool described_ok = false;
 
-        while (true) {
-            auto m = read_message_view();
-            if (m.type == 'D') {
-                if constexpr (!std::is_same_v<std::decay_t<RowFn>, NoopRowFn>) {
-                    bool callable = true;
-                    if constexpr (std::is_same_v<std::decay_t<RowFn>, std::function<void(const PgRowView&)>>) {
-                        callable = static_cast<bool>(on_row);
-                    }
-                    if (callable && !callback_err) [[likely]] {
-                        try {
+        bool callable = true;
+        if constexpr (std::is_same_v<std::decay_t<RowFn>, std::function<void(const PgRowView&)>>) {
+            callable = static_cast<bool>(on_row);
+        }
+        bool in_callback = false;
+        auto drain_messages = [&]() {
+            while (true) {
+                auto m = read_message_view();
+                if (m.type == 'D') {
+                    if constexpr (!std::is_same_v<std::decay_t<RowFn>, NoopRowFn>) {
+                        if (callable && !callback_err) [[likely]] {
+                            in_callback = true;
                             dispatch_data_row_view(m.body, active_cols, on_row);
-                        } catch (...) {
-                            callback_err = std::current_exception();
+                            in_callback = false;
                         }
                     }
+                } else if (m.type == '2' || m.type == 'N' || m.type == 'S') {
+                    continue;
+                } else if (m.type == 'C') {
+                    std::size_t nul = 0;
+                    while (nul < m.body.size() && m.body[nul] != 0) ++nul;
+                    std::string_view tag_sv(reinterpret_cast<const char*>(m.body.data()), nul);
+                    affected_rows = parse_command_affected_rows(tag_sv);
+                    if (out_command_tag) out_command_tag->assign(tag_sv);
+                } else if (m.type == 'Z') {
+                    if (!m.body.empty()) tx_status = static_cast<char>(m.body[0]);
+                    return;
+                } else if (m.type == '1') {
+                    parse_succeeded = true;
+                } else if (m.type == 'T') {
+                    cols_owned = parse_row_description(m.body);
+                    active_cols = cols_owned;
+                    described_ok = true;
+                } else if (m.type == 'n') {
+                    cols_owned.clear();
+                    active_cols = {};
+                    described_ok = true;
+                } else if (m.type == 'A') {
+                    pending_notifications.push_back(parse_notification(m.body));
+                } else if (m.type == 'E' && !pending_err) {
+                    pending_err.emplace(decode_error_response(m.body));
                 }
-            } else if (m.type == '2' || m.type == 'N' || m.type == 'S') {
-                continue;
-            } else if (m.type == 'C') {
-                std::size_t nul = 0;
-                while (nul < m.body.size() && m.body[nul] != 0) ++nul;
-                std::string_view tag_sv(reinterpret_cast<const char*>(m.body.data()), nul);
-                affected_rows = parse_command_affected_rows(tag_sv);
-                if (out_command_tag) out_command_tag->assign(tag_sv);
-            } else if (m.type == 'Z') {
-                if (!m.body.empty()) tx_status = static_cast<char>(m.body[0]);
-                break;
-            } else if (m.type == '1') {
-                parse_succeeded = true;
-            } else if (m.type == 'T') {
-                cols_owned = parse_row_description(m.body);
-                active_cols = cols_owned;
-                described_ok = true;
-            } else if (m.type == 'n') {
-                cols_owned.clear();
-                active_cols = {};
-                described_ok = true;
-            } else if (m.type == 'A') {
-                pending_notifications.push_back(parse_notification(m.body));
-            } else if (m.type == 'E' && !pending_err) {
-                pending_err.emplace(decode_error_response(m.body));
+            }
+        };
+
+        if constexpr (std::is_same_v<std::decay_t<RowFn>, NoopRowFn>) {
+            drain_messages();
+        } else {
+            try {
+                drain_messages();
+            } catch (...) {
+                if (!in_callback) throw;
+                in_callback = false;
+                callback_err = std::current_exception();
+                // Drain remaining messages until ReadyForQuery ('Z') so the connection remains synchronized.
+                drain_messages();
             }
         }
 
@@ -1634,9 +1649,11 @@ void PgConnection::cancel_query() noexcept {
     if (impl_ && impl_->inflight) close();
 }
 
-PgConnection::QueryStep PgConnection::advance_query() {
+PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& out_error) noexcept {
+    out_error = nullptr;
     if (!impl_ || !impl_->inflight || impl_->advancing_query) {
-        throw PgError("No ready PostgreSQL stepped query to advance.");
+        out_error = std::make_exception_ptr(PgError("No ready PostgreSQL stepped query to advance."));
+        return QueryStep::Complete;
     }
     auto& conn = *impl_;
     auto& state = *conn.inflight;
@@ -1645,62 +1662,100 @@ PgConnection::QueryStep PgConnection::advance_query() {
         bool& flag;
         ~ClearAdvance() { flag = false; }
     } clear{conn.advancing_query};
-    std::unique_ptr<Impl::InFlightQuery> finished;
-    try {
-        constexpr std::size_t io_chunk = 64 * 1024;
-        for (unsigned budget = 0; budget < 32; ++budget) {
-            if (std::chrono::steady_clock::now() >= state.deadline) throw PgError("PostgreSQL stepped query timed out.");
-            if (!conn.sock.valid()) throw PgError("PostgreSQL stepped query was cancelled.");
-            if (state.written < conn.reusable_pkt.size()) {
-                const auto pending = std::span(conn.reusable_pkt).subspan(state.written);
-                bool blocked = false;
-                const auto sent = conn.sock.try_write(pending.first(std::min(pending.size(), io_chunk)), blocked);
-                if (sent <= 0 && !blocked) throw PgError("PostgreSQL stepped query write failed.");
-                state.written += static_cast<std::size_t>(sent);
-            }
-            Impl::MsgView msg;
-            if (!conn.rx.take(msg)) {
-                const auto room = conn.rx.writable();
-                bool blocked = false;
-                const auto n = conn.sock.try_read(room.first(std::min(room.size(), io_chunk)), blocked);
-                if (blocked) return state.written == conn.reusable_pkt.size() ? QueryStep::NeedRead : QueryStep::NeedReadWrite;
-                if (n <= 0) throw PgError("PostgreSQL stepped query read failed.");
-                conn.rx.commit(static_cast<std::size_t>(n));
-                continue;
-            }
-            switch (msg.type) {
-                case 'D':
-                    if (!state.error && state.on_row && !state.callback_error) {
-                        try { Impl::dispatch_data_row_view(msg.body, state.columns, state.on_row); }
-                        catch (...) { state.callback_error = std::current_exception(); }
-                    }
-                    break;
-                case 'T': state.columns = Impl::parse_row_description(msg.body); break;
-                case 'n': state.columns.clear(); break;
-                case 'A': conn.pending_notifications.push_back(Impl::parse_notification(msg.body)); break;
-                case 'E':
-                    if (!state.error) state.error.emplace(Impl::decode_error_response(msg.body));
-                    break;
-                case 'Z':
-                    if (state.written != conn.reusable_pkt.size() || msg.body.size() != 1)
-                        throw PgError("Invalid ReadyForQuery in PostgreSQL stepped query.");
-                    conn.tx_status = static_cast<char>(msg.body[0]);
-                    finished = std::move(conn.inflight);
-                    break;
-                case 'G': case 'H': case 'W': throw PgError("COPY requires its dedicated PostgreSQL protocol path.");
-                default: break;
-            }
-            if (finished) break;
-        }
-    } catch (...) {
+
+    auto fail = [&](std::string_view msg) noexcept -> QueryStep {
         close();
         conn.inflight.reset();
-        throw;
+        out_error = std::make_exception_ptr(PgError(std::string(msg)));
+        return QueryStep::Complete;
+    };
+
+    std::unique_ptr<Impl::InFlightQuery> finished;
+    constexpr std::size_t io_chunk = 64 * 1024;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= state.deadline) return fail("PostgreSQL stepped query timed out.");
+
+    unsigned budget = 0;
+    while (budget < 32 && !finished) {
+        bool in_callback = false;
+        try {
+            for (; budget < 32; ++budget) {
+                if (budget > 0 && (budget & 7u) == 0 && std::chrono::steady_clock::now() >= state.deadline) {
+                    return fail("PostgreSQL stepped query timed out.");
+                }
+                if (!conn.sock.valid()) return fail("PostgreSQL stepped query was cancelled.");
+                if (state.written < conn.reusable_pkt.size()) {
+                    const auto pending = std::span(conn.reusable_pkt).subspan(state.written);
+                    bool blocked = false;
+                    const auto sent = conn.sock.try_write(pending.first(std::min(pending.size(), io_chunk)), blocked);
+                    if (sent <= 0 && !blocked) return fail("PostgreSQL stepped query write failed.");
+                    if (sent > 0) state.written += static_cast<std::size_t>(sent);
+                }
+                Impl::MsgView msg;
+                if (!conn.rx.take(msg)) {
+                    const auto room = conn.rx.writable();
+                    bool blocked = false;
+                    const auto n = conn.sock.try_read(room.first(std::min(room.size(), io_chunk)), blocked);
+                    if (blocked) {
+                        return state.written == conn.reusable_pkt.size() ? QueryStep::NeedRead : QueryStep::NeedReadWrite;
+                    }
+                    if (n <= 0) return fail("PostgreSQL stepped query read failed.");
+                    conn.rx.commit(static_cast<std::size_t>(n));
+                    continue;
+                }
+                switch (msg.type) {
+                    case 'D':
+                        if (!state.error && state.on_row && !state.callback_error) [[likely]] {
+                            in_callback = true;
+                            Impl::dispatch_data_row_view(msg.body, state.columns, state.on_row);
+                            in_callback = false;
+                        }
+                        break;
+                    case 'T': state.columns = Impl::parse_row_description(msg.body); break;
+                    case 'n': state.columns.clear(); break;
+                    case 'A': conn.pending_notifications.push_back(Impl::parse_notification(msg.body)); break;
+                    case 'E':
+                        if (!state.error) state.error.emplace(Impl::decode_error_response(msg.body));
+                        break;
+                    case 'Z':
+                        if (state.written != conn.reusable_pkt.size() || msg.body.size() != 1) {
+                            return fail("Invalid ReadyForQuery in PostgreSQL stepped query.");
+                        }
+                        conn.tx_status = static_cast<char>(msg.body[0]);
+                        finished = std::move(conn.inflight);
+                        break;
+                    case 'G': case 'H': case 'W':
+                        return fail("COPY requires its dedicated PostgreSQL protocol path.");
+                    default: break;
+                }
+                if (finished) break;
+            }
+        } catch (...) {
+            if (in_callback) {
+                state.callback_error = std::current_exception();
+                ++budget;
+                continue;
+            }
+            close();
+            conn.inflight.reset();
+            out_error = std::current_exception();
+            return QueryStep::Complete;
+        }
     }
     if (!finished) return QueryStep::Yield;
-    if (finished->error) throw *finished->error;
-    if (finished->callback_error) std::rethrow_exception(finished->callback_error);
+    if (finished->error) {
+        out_error = std::make_exception_ptr(std::move(*finished->error));
+    } else if (finished->callback_error) {
+        out_error = std::move(finished->callback_error);
+    }
     return QueryStep::Complete;
+}
+
+PgConnection::QueryStep PgConnection::advance_query() {
+    std::exception_ptr err;
+    const auto step = advance_query_nothrow(err);
+    if (err) std::rethrow_exception(err);
+    return step;
 }
 
 PgResult PgConnection::query(std::string_view sql, std::span<const PgParam> params) {
@@ -1833,58 +1888,68 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
     std::optional<PgError> pending_err;
     std::exception_ptr callback_err;
 
-    while (true) {
-        auto m = impl_->read_message_view(&pending);
-        if (m.type == 'A') {
-            impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
-        } else if (m.type == 'N' || m.type == 'S') {
-            continue;
-        } else if (m.type == 'E') {
-            if (!pending_err) {
-                pending_err.emplace(Impl::decode_error_response(m.body));
-                err_idx = cur_idx;
-            }
-        } else if (m.type == 'Z') {
-            if (!pending.empty()) throw PgError("PostgreSQL replied before pipeline Sync was sent.");
-            sync.reached_ready = true;
-            if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
-            break;
-        } else if (pending_err || cur_idx >= n) {
-            continue;
-        } else if (m.type == '1') {
-            plans[cur_idx].parse_ok = true;
-        } else if (m.type == '2') {
-            continue;
-        } else if (m.type == 'n') {
-            plans[cur_idx].cols_owned.clear();
-            plans[cur_idx].described_ok = true;
-        } else if (m.type == 'T') {
-            plans[cur_idx].cols_owned = Impl::parse_row_description(m.body);
-            plans[cur_idx].described_ok = true;
-        } else if (m.type == 'D') {
-            if (items[cur_idx].on_row && !callback_err) {
-                std::span<const Impl::ColDesc> active_cols;
-                if (!plans[cur_idx].cols_owned.empty()) {
-                    active_cols = plans[cur_idx].cols_owned;
-                } else if (plans[cur_idx].cached != nullptr && plans[cur_idx].cached->cols_known) {
-                    active_cols = plans[cur_idx].cached->cols;
+    bool in_callback = false;
+    auto drain_pipeline = [&]() {
+        while (true) {
+            auto m = impl_->read_message_view(&pending);
+            if (m.type == 'A') {
+                impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
+            } else if (m.type == 'N' || m.type == 'S') {
+                continue;
+            } else if (m.type == 'E') {
+                if (!pending_err) {
+                    pending_err.emplace(Impl::decode_error_response(m.body));
+                    err_idx = cur_idx;
                 }
-                try {
+            } else if (m.type == 'Z') {
+                if (!pending.empty()) throw PgError("PostgreSQL replied before pipeline Sync was sent.");
+                sync.reached_ready = true;
+                if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
+                return;
+            } else if (pending_err || cur_idx >= n) {
+                continue;
+            } else if (m.type == '1') {
+                plans[cur_idx].parse_ok = true;
+            } else if (m.type == '2') {
+                continue;
+            } else if (m.type == 'n') {
+                plans[cur_idx].cols_owned.clear();
+                plans[cur_idx].described_ok = true;
+            } else if (m.type == 'T') {
+                plans[cur_idx].cols_owned = Impl::parse_row_description(m.body);
+                plans[cur_idx].described_ok = true;
+            } else if (m.type == 'D') {
+                if (items[cur_idx].on_row && !callback_err) [[likely]] {
+                    std::span<const Impl::ColDesc> active_cols;
+                    if (!plans[cur_idx].cols_owned.empty()) {
+                        active_cols = plans[cur_idx].cols_owned;
+                    } else if (plans[cur_idx].cached != nullptr && plans[cur_idx].cached->cols_known) {
+                        active_cols = plans[cur_idx].cached->cols;
+                    }
+                    in_callback = true;
                     Impl::dispatch_data_row_view(m.body, active_cols, items[cur_idx].on_row);
-                } catch (...) {
-                    callback_err = std::current_exception();
+                    in_callback = false;
                 }
+            } else if (m.type == 'C') {
+                std::size_t nul = 0;
+                while (nul < m.body.size() && m.body[nul] != 0) ++nul;
+                std::string_view tag_sv(reinterpret_cast<const char*>(m.body.data()), nul);
+                affected[cur_idx] = parse_command_affected_rows(tag_sv);
+                ++cur_idx;
+            } else if (m.type == 'I') {
+                affected[cur_idx] = 0;
+                ++cur_idx;
             }
-        } else if (m.type == 'C') {
-            std::size_t nul = 0;
-            while (nul < m.body.size() && m.body[nul] != 0) ++nul;
-            std::string_view tag_sv(reinterpret_cast<const char*>(m.body.data()), nul);
-            affected[cur_idx] = parse_command_affected_rows(tag_sv);
-            ++cur_idx;
-        } else if (m.type == 'I') {
-            affected[cur_idx] = 0;
-            ++cur_idx;
         }
+    };
+
+    try {
+        drain_pipeline();
+    } catch (...) {
+        if (!in_callback) throw;
+        in_callback = false;
+        callback_err = std::current_exception();
+        drain_pipeline();
     }
 
     if (!pending_err) {

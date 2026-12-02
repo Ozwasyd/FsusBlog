@@ -1197,6 +1197,58 @@ void test_http2_interleaved_output_owners() {
     check(queue.empty(), "All interleaved DATA drained");
 }
 
+void test_http2_output_ring_wraparound() {
+    using namespace http2;
+    OutputQueue queue;
+    std::vector<std::uint8_t> expected;
+    std::vector<std::uint8_t> actual;
+    std::array<std::uint8_t, FrameHeaderSize> header{};
+    auto push_ctrl = [&](std::uint32_t seq) -> bool {
+        std::array<std::uint8_t, 4> payload{
+            static_cast<std::uint8_t>(seq >> 24),
+            static_cast<std::uint8_t>(seq >> 16),
+            static_cast<std::uint8_t>(seq >> 8),
+            static_cast<std::uint8_t>(seq),
+        };
+        if (!write_frame_header(header, payload.size(), 8, 0, seq | 1u)) return false;
+        if (!queue.push(header, payload, {})) return false;
+        expected.insert(expected.end(), header.begin(), header.end());
+        expected.insert(expected.end(), payload.begin(), payload.end());
+        return true;
+    };
+    const OutputQueue::Write collect = [&](auto spans, bool&) -> std::ptrdiff_t {
+        std::ptrdiff_t total = 0;
+        for (const auto& s : spans) {
+            const auto* p = static_cast<const std::uint8_t*>(s.data);
+            actual.insert(actual.end(), p, p + s.size);
+            total += static_cast<std::ptrdiff_t>(s.size);
+        }
+        return total;
+    };
+    // Fill 12 inline frames, flush 10 (head wraps), then push 120 more -> grows 16 -> 32 -> 64 -> 128!
+    for (std::uint32_t i = 0; i < 12; ++i) check(push_ctrl(i), "Push initial 12 frames into inline ring");
+    const OutputQueue::Write take_ten = [&](auto spans, bool&) -> std::ptrdiff_t {
+        std::ptrdiff_t budget = 10 * static_cast<std::ptrdiff_t>(FrameHeaderSize + 4);
+        std::ptrdiff_t written = 0;
+        for (const auto& s : spans) {
+            std::ptrdiff_t take = std::min<std::ptrdiff_t>(budget - written, static_cast<std::ptrdiff_t>(s.size));
+            if (take <= 0) break;
+            const auto* p = static_cast<const std::uint8_t*>(s.data);
+            actual.insert(actual.end(), p, p + take);
+            written += take;
+        }
+        return written;
+    };
+    check(queue.flush(take_ten) == WriteResult::Progress, "Partial flush advances ring head");
+    // Now 2 frames remain at indices 10..11; push 126 more to reach FrameCap=128 (exercises wrap + ring growth!)
+    for (std::uint32_t i = 12; i < 138; ++i) check(push_ctrl(i), "Push 126 frames triggering wrap and ring growth to 128");
+    check(!push_ctrl(999), "OutputQueue enforces FrameCap=128 without overflow");
+    while (!queue.empty()) {
+        check(queue.flush(collect) == WriteResult::Progress, "Flush grown ring in exact FIFO order");
+    }
+    check(actual == expected, "Flat ring buffer preserves exact wire order across wrap and growth");
+}
+
 const fsus::test::Registrar reg_h2_frames{"http2", "frame_codec", fsus::test::Tier::Fast, test_http2_frame_codec};
 const fsus::test::Registrar reg_h2_hpack{"http2", "hpack", fsus::test::Tier::Fast, test_http2_hpack};
 const fsus::test::Registrar reg_h2_ingress{"http2", "connection_ingress", fsus::test::Tier::Fast, test_http2_connection_ingress};
@@ -1210,5 +1262,6 @@ const fsus::test::Registrar reg_h2_short_write{"http2", "short_write_queue", fsu
 const fsus::test::Registrar reg_h2_inline_ctrl{"http2", "inline_control_frames", fsus::test::Tier::Fast, test_http2_inline_control_frames};
 const fsus::test::Registrar reg_h2_gather{"http2", "output_gather_batch", fsus::test::Tier::Fast, test_http2_output_gather_batch};
 const fsus::test::Registrar reg_h2_interleaved{"http2", "interleaved_output_owners", fsus::test::Tier::Fast, test_http2_interleaved_output_owners};
+const fsus::test::Registrar reg_h2_ring{"http2", "output_ring_wraparound", fsus::test::Tier::Fast, test_http2_output_ring_wraparound};
 
 } // namespace
