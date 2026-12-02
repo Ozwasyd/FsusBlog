@@ -53,6 +53,20 @@ void run_microbenchmarks() {
     double sha_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
     std::cout << std::format("  SHA-256 (HW/SW)             : {:8.1f} MB/s\n", 16.0 / sha_s);
 
+    // Sign distinct receipt-sized messages so this includes RFC 6979 nonce generation.
+    std::array<std::uint8_t, 32> signing_scalar;
+    signing_scalar.fill(0x5a);
+    std::array<std::uint8_t, 384> receipt{};
+    constexpr int sign_count = 16;
+    t0 = monotonic_ns();
+    for (int i = 0; i < sign_count; ++i) {
+        receipt[0] = static_cast<std::uint8_t>(i);
+        const auto signature = crypto::p256_sign_p1363(signing_scalar, receipt);
+        sink = static_cast<std::uint8_t>(sink ^ signature[0]);
+    }
+    const double sign_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * sign_count);
+    std::cout << std::format("  P-256 RFC 6979 sign (384 B) : {:8.2f} ms/op\n", sign_ms);
+
     // 2. AES-256-GCM throughput (1 MiB x 8 = 8 MiB)
     std::array<std::uint8_t, 32> key{};
     std::array<std::uint8_t, 12> nonce{};
