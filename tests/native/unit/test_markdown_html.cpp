@@ -33,6 +33,30 @@ void test_utf8_ascii_prefix_boundaries() {
             }
         }
     }
+
+    // Dense multi-byte UTF-8 (2B/3B/4B) crossing every 16B SIMD chunk offset (valid + 1-byte corruptions)
+    std::string dense_utf8;
+    for (int i = 0; i < 40; ++i) dense_utf8 += "é中😀a";
+    check(is_valid_utf8(dense_utf8) && detail::validate_utf8_scalar(as_bytes(dense_utf8)),
+          "SIMD UTF-8 accepts dense mixed 1/2/3/4-byte text across 16B boundaries");
+    for (std::size_t off = 0; off < 32; ++off) {
+        auto sub = std::string_view(dense_utf8).substr(off);
+        check(is_valid_utf8(sub) == detail::validate_utf8_scalar(as_bytes(sub)),
+              "SIMD UTF-8 matches scalar at every sub-chunk start offset");
+        for (std::size_t pos = 0; pos < std::min<std::size_t>(sub.size(), 48); ++pos) {
+            std::string mutated(sub);
+            mutated[pos] = static_cast<char>(static_cast<std::uint8_t>(mutated[pos]) ^ 0x40u);
+            check(is_valid_utf8(mutated) == detail::validate_utf8_scalar(as_bytes(mutated)),
+                  "SIMD UTF-8 matches scalar on single-bit corruptions across chunk boundaries");
+        }
+    }
+    // Adversarial unmatched inline delimiters stay linear and preserve literal text
+    // (single '*', '_', '`', '$' with no second occurrence, plus 512 unmatched '[' / '~')
+    std::string unmatched = "x * _ ` $ ";
+    for (int i = 0; i < 512; ++i) unmatched += "[a ~b ";
+    const auto html_unmatched = markdown::render_safe_html(unmatched);
+    check(html_unmatched == "<p>" + unmatched + "</p>\n",
+          "Unmatched inline delimiters render verbatim in linear time");
 }
 
 void test_markdown_summary_prefix() {

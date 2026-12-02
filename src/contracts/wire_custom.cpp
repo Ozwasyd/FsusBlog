@@ -51,21 +51,22 @@ inline void validate_published_article(const PublishedArticleRecord& a) {
     }
 }
 
-[[nodiscard]] std::vector<std::uint8_t> pack_wire_fields(
+[[nodiscard]] std::vector<std::uint8_t> pack_wire_frame(
     std::size_t length_offset,
     std::size_t reference_offset,
     std::span<const std::span<const std::uint8_t>> fields,
     std::size_t reference_count) {
     std::size_t blob_len = 0;
     for (const auto& f : fields) blob_len += f.size();
-    std::vector<std::uint8_t> payload(length_offset + 4 + blob_len, 0);
-    write_i32_le(payload.data() + length_offset, static_cast<std::int32_t>(blob_len));
-    std::uint8_t* blob = payload.data() + length_offset + 4;
+    std::vector<std::uint8_t> frame(wire::Aeds::HeaderSize + length_offset + 4 + blob_len, 0);
+    std::uint8_t* pay = frame.data() + wire::Aeds::HeaderSize;
+    write_i32_le(pay + length_offset, static_cast<std::int32_t>(blob_len));
+    std::uint8_t* blob = pay + length_offset + 4;
     std::int32_t offset = 0;
     for (std::size_t i = 0; i < fields.size(); ++i) {
         const auto& f = fields[i];
         if (i < reference_count) {
-            std::uint8_t* ref_slot = payload.data() + reference_offset + i * 8;
+            std::uint8_t* ref_slot = pay + reference_offset + i * 8;
             write_i32_le(ref_slot, offset);
             write_i32_le(ref_slot + 4, static_cast<std::int32_t>(f.size()));
         }
@@ -74,7 +75,7 @@ inline void validate_published_article(const PublishedArticleRecord& a) {
             offset += static_cast<std::int32_t>(f.size());
         }
     }
-    return payload;
+    return frame;
 }
 
 } // namespace
@@ -289,10 +290,12 @@ std::vector<std::uint8_t> encode_article_hot_frame_ptrs(
     using namespace wire;
     check_proto(hot_items.size() <= limits::PublicArticleHotMaxSize, "Too many popular articles");
     std::size_t blob_size = 0;
-    std::unordered_set<std::int32_t> ids;
-    for (const auto* ip : hot_items) {
-        const auto& item = *ip;
-        check_proto(item.id > 0 && item.views >= 0 && ids.insert(item.id).second, "Invalid popular article identity or views");
+    for (std::size_t i = 0; i < hot_items.size(); ++i) {
+        const auto& item = *hot_items[i];
+        check_proto(item.id > 0 && item.views >= 0, "Invalid popular article identity or views");
+        for (std::size_t j = 0; j < i; ++j) {
+            check_proto(hot_items[j]->id != item.id, "Invalid popular article identity or views");
+        }
         check_utf8_no_nul(item.title, limits::TitleBytes, "Popular article title exceeds limit");
         blob_size += item.title.size();
     }
@@ -408,10 +411,10 @@ std::vector<std::uint8_t> encode_taxonomy_list_frame(
 }
 
 inline void put_fixed_pod_field(
-    std::vector<std::uint8_t>& payload, std::string_view text,
+    std::uint8_t* payload, std::string_view text,
     std::uint32_t start, std::uint32_t end, std::string_view err_msg) {
     check_utf8_no_nul(text, end - start, err_msg);
-    if (!text.empty()) std::memcpy(payload.data() + start, text.data(), text.size());
+    if (!text.empty()) std::memcpy(payload + start, text.data(), text.size());
 }
 } // namespace
 
@@ -468,11 +471,12 @@ std::vector<std::uint8_t> encode_taxonomy_exact_metadata_frame(
 std::vector<std::uint8_t> encode_seo_config_frame(const PublicSeoSettings& seo) {
     using namespace wire;
     check_utf8_no_nul(seo.description, limits::SiteConfigBlobBytes, "SEO description exceeds limit");
-    std::vector<std::uint8_t> payload(layouts::SeoConfigPodBytes + 4 + seo.description.size(), 0);
-    write_i32_le(payload.data() + layouts::SeoConfigDescriptionOffset + 4, static_cast<std::int32_t>(seo.description.size()));
-    write_i32_le(payload.data() + layouts::SeoConfigPodBytes, static_cast<std::int32_t>(seo.description.size()));
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::SeoConfigPodBytes + 4 + seo.description.size(), 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay + layouts::SeoConfigDescriptionOffset + 4, static_cast<std::int32_t>(seo.description.size()));
+    write_i32_le(pay + layouts::SeoConfigPodBytes, static_cast<std::int32_t>(seo.description.size()));
     if (!seo.description.empty()) {
-        std::memcpy(payload.data() + layouts::SeoConfigBlobOffset, seo.description.data(), seo.description.size());
+        std::memcpy(pay + layouts::SeoConfigBlobOffset, seo.description.data(), seo.description.size());
     }
 
     for (auto [text, start, end] : std::array<std::tuple<std::string_view, std::uint32_t, std::uint32_t>, 23>{{
@@ -499,10 +503,11 @@ std::vector<std::uint8_t> encode_seo_config_frame(const PublicSeoSettings& seo) 
         {seo.admin_collapsed_icon_url, layouts::SeoConfigAdminCollapsedIconUrlOffset, layouts::SeoConfigLoginLogoUrlOffset},
         {seo.login_logo_url, layouts::SeoConfigLoginLogoUrlOffset, layouts::SeoConfigLoginIconUrlOffset},
         {seo.login_icon_url, layouts::SeoConfigLoginIconUrlOffset, layouts::SeoConfigPodBytes}}}) {
-        put_fixed_pod_field(payload, text, start, end, "SEO config field exceeds fixed width");
+        put_fixed_pod_field(pay, text, start, end, "SEO config field exceeds fixed width");
     }
 
-    return Aeds::encode(FrameType::SeoConfig, payload);
+    Aeds::seal_in_place(frame, FrameType::SeoConfig);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_compliance_config_frame(const PublicComplianceSettings& c) {
@@ -511,13 +516,14 @@ std::vector<std::uint8_t> encode_compliance_config_frame(const PublicComplianceS
     check_proto(c.copyright_start_year >= 0 && c.copyright_start_year <= 9999, "Invalid compliance copyright year");
     check_utf8_no_nul(c.copyright_text, limits::SiteConfigBlobBytes, "Compliance copyright text exceeds limit");
 
-    std::vector<std::uint8_t> payload(layouts::SiteCompliancePodBytes + 4 + c.copyright_text.size(), 0);
-    payload[layouts::SiteComplianceEnabledOffset] = c.enabled ? 1 : 0;
-    write_i32_le(payload.data() + layouts::SiteComplianceCopyrightStartYearOffset, c.copyright_start_year);
-    write_i32_le(payload.data() + layouts::SiteComplianceCopyrightTextOffset + 4, static_cast<std::int32_t>(c.copyright_text.size()));
-    write_i32_le(payload.data() + layouts::SiteCompliancePodBytes, static_cast<std::int32_t>(c.copyright_text.size()));
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::SiteCompliancePodBytes + 4 + c.copyright_text.size(), 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    pay[layouts::SiteComplianceEnabledOffset] = c.enabled ? 1 : 0;
+    write_i32_le(pay + layouts::SiteComplianceCopyrightStartYearOffset, c.copyright_start_year);
+    write_i32_le(pay + layouts::SiteComplianceCopyrightTextOffset + 4, static_cast<std::int32_t>(c.copyright_text.size()));
+    write_i32_le(pay + layouts::SiteCompliancePodBytes, static_cast<std::int32_t>(c.copyright_text.size()));
     if (!c.copyright_text.empty()) {
-        std::memcpy(payload.data() + layouts::SiteComplianceBlobOffset, c.copyright_text.data(), c.copyright_text.size());
+        std::memcpy(pay + layouts::SiteComplianceBlobOffset, c.copyright_text.data(), c.copyright_text.size());
     }
 
     for (auto [text, start, end] : std::array<std::tuple<std::string_view, std::uint32_t, std::uint32_t>, 11>{{
@@ -532,10 +538,11 @@ std::vector<std::uint8_t> encode_compliance_config_frame(const PublicComplianceS
         {c.police_badge_icon_url, layouts::SiteCompliancePoliceBadgeIconUrlOffset, layouts::SiteComplianceOperatorNameOffset},
         {c.operator_name, layouts::SiteComplianceOperatorNameOffset, layouts::SiteComplianceContactEmailOffset},
         {c.contact_email, layouts::SiteComplianceContactEmailOffset, layouts::SiteCompliancePodBytes}}}) {
-        put_fixed_pod_field(payload, text, start, end, "Compliance field exceeds fixed width");
+        put_fixed_pod_field(pay, text, start, end, "Compliance field exceeds fixed width");
     }
 
-    return Aeds::encode(FrameType::SiteComplianceConfig, payload);
+    Aeds::seal_in_place(frame, FrameType::SiteComplianceConfig);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_page_content_frame(
@@ -549,14 +556,16 @@ std::vector<std::uint8_t> encode_page_content_frame(
     check_utf8_no_nul(markdown_body, limits::PageContentBytes, "Site page exceeds byte limit");
     check_proto(utf16_length(markdown_body) <= limits::PageContentChars, "Site page exceeds character limit");
 
-    std::vector<std::uint8_t> payload(layouts::PageContentBlobOffset + markdown_body.size(), 0);
-    std::memcpy(payload.data(), slug.data(), slug.size());
-    write_i32_le(payload.data() + layouts::PageContentSlugBytes + 4, static_cast<std::int32_t>(markdown_body.size()));
-    write_i32_le(payload.data() + layouts::PageContentSlugBytes + 8, static_cast<std::int32_t>(markdown_body.size()));
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::PageContentBlobOffset + markdown_body.size(), 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    std::memcpy(pay, slug.data(), slug.size());
+    write_i32_le(pay + layouts::PageContentSlugBytes + 4, static_cast<std::int32_t>(markdown_body.size()));
+    write_i32_le(pay + layouts::PageContentSlugBytes + 8, static_cast<std::int32_t>(markdown_body.size()));
     if (!markdown_body.empty()) {
-        std::memcpy(payload.data() + layouts::PageContentBlobOffset, markdown_body.data(), markdown_body.size());
+        std::memcpy(pay + layouts::PageContentBlobOffset, markdown_body.data(), markdown_body.size());
     }
-    return Aeds::encode(FrameType::PageContent, payload);
+    Aeds::seal_in_place(frame, FrameType::PageContent);
+    return frame;
 }
 
 std::pair<std::string, std::string> decode_page_content_update_frame(std::span<const std::uint8_t> frame) {
@@ -592,32 +601,36 @@ std::vector<std::uint8_t> encode_auth_authenticated_reader_frame(
     std::optional<std::string_view> pending_mfa_token_43) {
     using namespace wire;
     check_proto(account_id > 0, "Account ID must be positive");
-    std::vector<std::uint8_t> payload(layouts::PasskeyAuthLoginFlowSize, 0);
-    write_i32_le(payload.data(), account_id);
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::PasskeyAuthLoginFlowSize, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay, account_id);
     bool has_mfa = pending_mfa_token_43.has_value();
-    payload[4] = has_mfa ? 2 : 1;
-    payload[5] = has_mfa ? 2 : 0;
-    payload[6] = has_mfa ? 1 : 0;
-    payload[7] = 1;
+    pay[4] = has_mfa ? 2 : 1;
+    pay[5] = has_mfa ? 2 : 0;
+    pay[6] = has_mfa ? 1 : 0;
+    pay[7] = 1;
     static constexpr std::string_view kRole = "anonymous_account";
-    std::memcpy(payload.data() + 8, kRole.data(), kRole.size());
+    std::memcpy(pay + 8, kRole.data(), kRole.size());
     if (has_mfa) {
         check_proto(pending_mfa_token_43->size() == 43 && is_base64url_chars(*pending_mfa_token_43),
                     "Invalid pending MFA token");
-        std::memcpy(payload.data() + 104, pending_mfa_token_43->data(), 43);
+        std::memcpy(pay + 104, pending_mfa_token_43->data(), 43);
     }
-    return Aeds::encode(FrameType::AuthLoginFlow, payload);
+    Aeds::seal_in_place(frame, FrameType::AuthLoginFlow);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_auth_authenticated_admin_frame(std::int32_t account_id) {
     using namespace wire;
-    std::vector<std::uint8_t> payload(layouts::PasskeyAuthLoginFlowSize, 0);
-    write_i32_le(payload.data(), account_id > 0 ? account_id : 1);
-    payload[4] = 1;
-    payload[7] = 1;
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::PasskeyAuthLoginFlowSize, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay, account_id > 0 ? account_id : 1);
+    pay[4] = 1;
+    pay[7] = 1;
     static constexpr std::string_view kAdmin = "administrator";
-    std::memcpy(payload.data() + 8, kAdmin.data(), kAdmin.size());
-    return Aeds::encode(FrameType::AuthLoginFlow, payload);
+    std::memcpy(pay + 8, kAdmin.data(), kAdmin.size());
+    Aeds::seal_in_place(frame, FrameType::AuthLoginFlow);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_passkey_login_begin_frame(
@@ -628,14 +641,7 @@ std::vector<std::uint8_t> encode_passkey_login_begin_frame(
     std::span<const std::vector<std::uint8_t>> allowed_credentials) {
     using namespace wire;
     check_proto(state_token_43.size() == 43 && is_base64url_chars(state_token_43), "Invalid passkey state token");
-    std::vector<std::uint8_t> descriptors(allowed_credentials.size() * layouts::PasskeyCredentialDescriptorSize, 0);
-    std::int32_t desc_offset = static_cast<std::int32_t>(rp_id.size() + challenge.size());
-    for (std::size_t i = 0; i < allowed_credentials.size(); ++i) {
-        std::uint8_t* d = descriptors.data() + i * layouts::PasskeyCredentialDescriptorSize;
-        write_i32_le(d + 8, desc_offset);
-        write_i32_le(d + 12, static_cast<std::int32_t>(allowed_credentials[i].size()));
-        desc_offset += static_cast<std::int32_t>(allowed_credentials[i].size());
-    }
+    const std::size_t desc_bytes = allowed_credentials.size() * layouts::PasskeyCredentialDescriptorSize;
 
     std::vector<std::span<const std::uint8_t>> fields;
     fields.reserve(2 + allowed_credentials.size());
@@ -643,18 +649,24 @@ std::vector<std::uint8_t> encode_passkey_login_begin_frame(
     fields.push_back(challenge);
     for (const auto& cred : allowed_credentials) fields.emplace_back(cred);
 
-    auto payload = pack_wire_fields(
-        layouts::PasskeyLoginBeginSize + descriptors.size(),
+    auto frame = pack_wire_frame(
+        layouts::PasskeyLoginBeginSize + desc_bytes,
         layouts::PasskeyLoginBeginTokenOffset + layouts::PasskeyTokenSize,
         fields,
         2);
-    write_u64_le(payload.data(), timeout_ms);
-    write_i32_le(payload.data() + 8, static_cast<std::int32_t>(allowed_credentials.size()));
-    std::memcpy(payload.data() + layouts::PasskeyLoginBeginTokenOffset, state_token_43.data(), 43);
-    if (!descriptors.empty()) {
-        std::memcpy(payload.data() + layouts::PasskeyLoginBeginSize, descriptors.data(), descriptors.size());
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_u64_le(pay, timeout_ms);
+    write_i32_le(pay + 8, static_cast<std::int32_t>(allowed_credentials.size()));
+    std::memcpy(pay + layouts::PasskeyLoginBeginTokenOffset, state_token_43.data(), 43);
+    std::int32_t desc_offset = static_cast<std::int32_t>(rp_id.size() + challenge.size());
+    for (std::size_t i = 0; i < allowed_credentials.size(); ++i) {
+        std::uint8_t* d = pay + layouts::PasskeyLoginBeginSize + i * layouts::PasskeyCredentialDescriptorSize;
+        write_i32_le(d + 8, desc_offset);
+        write_i32_le(d + 12, static_cast<std::int32_t>(allowed_credentials[i].size()));
+        desc_offset += static_cast<std::int32_t>(allowed_credentials[i].size());
     }
-    return Aeds::encode(FrameType::PasskeyLoginBegin, payload);
+    Aeds::seal_in_place(frame, FrameType::PasskeyLoginBegin);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_passkey_register_begin_frame(
@@ -670,20 +682,9 @@ std::vector<std::uint8_t> encode_passkey_register_begin_frame(
     std::span<const std::vector<std::uint8_t>> excluded_credentials) {
     using namespace wire;
     check_proto(state_token_43.size() == 43 && is_base64url_chars(state_token_43), "Invalid passkey state token");
-    std::size_t base_fields_bytes = rp_id.size() + rp_name.size() + user_name.size() +
-                                    user_display_name.size() + user_handle.size() + challenge.size();
-
-    std::vector<std::uint8_t> extra(cose_algs.size() * 8 + excluded_credentials.size() * layouts::PasskeyCredentialDescriptorSize, 0);
-    for (std::size_t i = 0; i < cose_algs.size(); ++i) {
-        write_i32_le(extra.data() + i * 8 + 4, cose_algs[i]);
-    }
-    std::int32_t desc_off = static_cast<std::int32_t>(base_fields_bytes);
-    for (std::size_t i = 0; i < excluded_credentials.size(); ++i) {
-        std::uint8_t* d = extra.data() + cose_algs.size() * 8 + i * layouts::PasskeyCredentialDescriptorSize;
-        write_i32_le(d + 8, desc_off);
-        write_i32_le(d + 12, static_cast<std::int32_t>(excluded_credentials[i].size()));
-        desc_off += static_cast<std::int32_t>(excluded_credentials[i].size());
-    }
+    const std::size_t base_fields_bytes = rp_id.size() + rp_name.size() + user_name.size() +
+                                          user_display_name.size() + user_handle.size() + challenge.size();
+    const std::size_t extra_bytes = cose_algs.size() * 8 + excluded_credentials.size() * layouts::PasskeyCredentialDescriptorSize;
 
     std::vector<std::span<const std::uint8_t>> fields;
     fields.reserve(6 + excluded_credentials.size());
@@ -695,20 +696,30 @@ std::vector<std::uint8_t> encode_passkey_register_begin_frame(
     fields.push_back(challenge);
     for (const auto& ex : excluded_credentials) fields.emplace_back(ex);
 
-    auto payload = pack_wire_fields(
-        layouts::PasskeyRegisterBeginSize + extra.size(),
+    auto frame = pack_wire_frame(
+        layouts::PasskeyRegisterBeginSize + extra_bytes,
         layouts::PasskeyRegisterBeginTokenOffset + layouts::PasskeyTokenSize,
         fields,
         6);
-    write_u64_le(payload.data(), timeout_ms);
-    write_i32_le(payload.data() + 8, static_cast<std::int32_t>(cose_algs.size()));
-    write_i32_le(payload.data() + 12, static_cast<std::int32_t>(excluded_credentials.size()));
-    payload[33] = 1;
-    std::memcpy(payload.data() + layouts::PasskeyRegisterBeginTokenOffset, state_token_43.data(), 43);
-    if (!extra.empty()) {
-        std::memcpy(payload.data() + layouts::PasskeyRegisterBeginSize, extra.data(), extra.size());
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_u64_le(pay, timeout_ms);
+    write_i32_le(pay + 8, static_cast<std::int32_t>(cose_algs.size()));
+    write_i32_le(pay + 12, static_cast<std::int32_t>(excluded_credentials.size()));
+    pay[33] = 1;
+    std::memcpy(pay + layouts::PasskeyRegisterBeginTokenOffset, state_token_43.data(), 43);
+    std::uint8_t* extra = pay + layouts::PasskeyRegisterBeginSize;
+    for (std::size_t i = 0; i < cose_algs.size(); ++i) {
+        write_i32_le(extra + i * 8 + 4, cose_algs[i]);
     }
-    return Aeds::encode(FrameType::PasskeyRegisterBegin, payload);
+    std::int32_t desc_off = static_cast<std::int32_t>(base_fields_bytes);
+    for (std::size_t i = 0; i < excluded_credentials.size(); ++i) {
+        std::uint8_t* d = extra + cose_algs.size() * 8 + i * layouts::PasskeyCredentialDescriptorSize;
+        write_i32_le(d + 8, desc_off);
+        write_i32_le(d + 12, static_cast<std::int32_t>(excluded_credentials[i].size()));
+        desc_off += static_cast<std::int32_t>(excluded_credentials[i].size());
+    }
+    Aeds::seal_in_place(frame, FrameType::PasskeyRegisterBegin);
+    return frame;
 }
 
 namespace {
@@ -839,31 +850,37 @@ std::vector<std::uint8_t> encode_mfa_setup_start_frame(
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(issuer.data()), issuer.size()),
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(account_name.data()), account_name.size()),
     };
-    return Aeds::encode(FrameType::MfaSetupStart, pack_wire_fields(layouts::MfaSetupStartBytes, 4, fields, 4));
+    auto frame = pack_wire_frame(layouts::MfaSetupStartBytes, 4, fields, 4);
+    Aeds::seal_in_place(frame, FrameType::MfaSetupStart);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_mfa_setup_verified_frame(std::span<const std::string> recovery_codes) {
     using namespace wire;
-    std::vector<std::uint8_t> payload(layouts::MfaSetupVerifyBytes + recovery_codes.size() * layouts::MfaFixedCodeBytes, 0);
-    payload[0] = 1;
-    write_i32_le(payload.data() + 4, static_cast<std::int32_t>(recovery_codes.size()));
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::MfaSetupVerifyBytes + recovery_codes.size() * layouts::MfaFixedCodeBytes, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    pay[0] = 1;
+    write_i32_le(pay + 4, static_cast<std::int32_t>(recovery_codes.size()));
     for (std::size_t i = 0; i < recovery_codes.size(); ++i) {
         check_utf8_no_nul(recovery_codes[i], layouts::MfaFixedCodeBytes - 1, "MFA recovery code too long");
-        std::memcpy(payload.data() + layouts::MfaSetupVerifyBytes + i * layouts::MfaFixedCodeBytes,
+        std::memcpy(pay + layouts::MfaSetupVerifyBytes + i * layouts::MfaFixedCodeBytes,
                     recovery_codes[i].data(), recovery_codes[i].size());
     }
-    return Aeds::encode(FrameType::MfaSetupVerify, payload);
+    Aeds::seal_in_place(frame, FrameType::MfaSetupVerify);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_mfa_profile_frame(std::optional<std::int64_t> verified_at_ms) {
     using namespace wire;
-    std::vector<std::uint8_t> payload(layouts::MfaProfileBytes, 0);
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::MfaProfileBytes, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
     if (verified_at_ms.has_value()) {
-        write_i64_le(payload.data(), *verified_at_ms);
-        payload[8] = 1;
-        payload[9] = 1;
+        write_i64_le(pay, *verified_at_ms);
+        pay[8] = 1;
+        pay[9] = 1;
     }
-    return Aeds::encode(FrameType::MfaProfile, payload);
+    Aeds::seal_in_place(frame, FrameType::MfaProfile);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_mfa_challenge_result_frame(
@@ -872,23 +889,25 @@ std::vector<std::uint8_t> encode_mfa_challenge_result_frame(
     std::optional<std::string_view> proof_token,
     std::optional<std::int32_t> account_id) {
     using namespace wire;
-    std::vector<std::uint8_t> payload(layouts::MfaChallengeResultBytes, 0);
-    payload[4] = verified ? 1 : 0;
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::MfaChallengeResultBytes, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    pay[4] = verified ? 1 : 0;
     if (proof_token.has_value()) {
         check_utf8_no_nul(*proof_token, layouts::MfaChallengeResultBytes - layouts::MfaChallengeProofOffset - 1, "MFA proof token too long");
-        payload[5] = 1;
-        std::memcpy(payload.data() + layouts::MfaChallengeProofOffset, proof_token->data(), proof_token->size());
+        pay[5] = 1;
+        std::memcpy(pay + layouts::MfaChallengeProofOffset, proof_token->data(), proof_token->size());
     }
     if (account_id.has_value()) {
-        write_i32_le(payload.data(), *account_id);
-        payload[6] = 1;
-        payload[7] = 1;
+        write_i32_le(pay, *account_id);
+        pay[6] = 1;
+        pay[7] = 1;
         static constexpr std::string_view kRole = "anonymous_account";
-        std::memcpy(payload.data() + 8, kRole.data(), kRole.size());
+        std::memcpy(pay + 8, kRole.data(), kRole.size());
     }
     check_utf8_no_nul(action, 63, "MFA action name too long");
-    std::memcpy(payload.data() + layouts::MfaChallengeActionOffset, action.data(), action.size());
-    return Aeds::encode(FrameType::MfaChallengeResult, payload);
+    std::memcpy(pay + layouts::MfaChallengeActionOffset, action.data(), action.size());
+    Aeds::seal_in_place(frame, FrameType::MfaChallengeResult);
+    return frame;
 }
 
 namespace {
@@ -941,21 +960,24 @@ std::vector<std::uint8_t> encode_pow_challenge_frame(
     check_utf8_no_nul(salt_hex, layouts::PowChallengeSaltBytes, "PoW salt exceeds fixed field");
     check_utf8_no_nul(signature_hex, layouts::PowChallengeBytes - layouts::PowChallengeSignatureOffset,
                       "PoW signature exceeds fixed field");
-    std::array<std::uint8_t, layouts::PowChallengeBytes> body{};
-    std::memcpy(body.data(), salt_hex.data(), salt_hex.size());
-    write_i32_le(body.data() + layouts::PowChallengeSaltBytes, difficulty_bits);
-    write_i64_le(body.data() + layouts::PowChallengeTimestampOffset, issued_at_ms);
-    std::memcpy(body.data() + layouts::PowChallengeSignatureOffset, signature_hex.data(), signature_hex.size());
-    return Aeds::encode(FrameType::PowChallenge, body);
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::PowChallengeBytes, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    std::memcpy(pay, salt_hex.data(), salt_hex.size());
+    write_i32_le(pay + layouts::PowChallengeSaltBytes, difficulty_bits);
+    write_i64_le(pay + layouts::PowChallengeTimestampOffset, issued_at_ms);
+    std::memcpy(pay + layouts::PowChallengeSignatureOffset, signature_hex.data(), signature_hex.size());
+    Aeds::seal_in_place(frame, FrameType::PowChallenge);
+    return frame;
 }
 
 PowProofInput decode_pow_proof_header(std::string_view raw_header) {
     using namespace wire;
-    check_proto(!raw_header.empty() && raw_header.size() <= limits::PowProofHeaderChars, "Invalid FPOW proof encoding");
+    // Canonical padded standard Base64 requires length divisible by 4; base64_decode checks alphabet, padding & trailing zero bits.
+    check_proto(!raw_header.empty() && raw_header.size() <= limits::PowProofHeaderChars && (raw_header.size() & 3uz) == 0,
+                "Invalid FPOW proof encoding");
     auto decoded_opt = base64_decode(raw_header, false, true);
     check_proto(decoded_opt.has_value(), "Invalid FPOW base64");
     const auto& bytes = *decoded_opt;
-    check_proto(base64_encode(bytes, false, true) == raw_header, "Non-canonical FPOW base64");
     check_proto(bytes.size() >= layouts::PowProofHeaderBytes &&
                 bytes[0] == 'F' && bytes[1] == 'P' && bytes[2] == 'O' && bytes[3] == 'W' && bytes[4] == 1,
                 "Invalid FPOW magic");
@@ -985,27 +1007,32 @@ PowProofInput decode_pow_proof_header(std::string_view raw_header) {
 
 namespace {
 
-std::vector<std::uint8_t> encode_comment_author_blob(const CommentAuthorWireView& a) {
-    std::array<std::string_view, 4> strs = {a.display_name, a.display_language, a.author_badge, a.scope_label};
-    std::size_t total_str = 0;
-    for (auto s : strs) total_str += s.size();
-    std::vector<std::uint8_t> out(36 + total_str, 0);
-    out[0] = a.mode;
-    std::int32_t offset = 0;
+[[nodiscard]] inline std::size_t comment_author_blob_size(const CommentAuthorWireView& a) noexcept {
+    return 36 + a.display_name.size() + a.display_language.size() + a.author_badge.size() + a.scope_label.size();
+}
+
+void write_comment_author_blob_direct(wire::Writer& w, const CommentAuthorWireView& a) {
+    const std::array<std::string_view, 4> strs = {a.display_name, a.display_language, a.author_badge, a.scope_label};
+    const std::size_t blob_sz = comment_author_blob_size(a);
+    w.i32(static_cast<std::int32_t>(blob_sz));
+    std::uint8_t hdr[36] = {};
+    hdr[0] = a.mode;
+    std::int32_t off = 0;
     for (std::size_t i = 0; i < 4; ++i) {
-        write_slice(out.data() + 4 + i * 8, out.data() + 36, strs[i], offset);
+        write_i32_le(hdr + 4 + i * 8, off);
+        write_i32_le(hdr + 4 + i * 8 + 4, static_cast<std::int32_t>(strs[i].size()));
+        off += static_cast<std::int32_t>(strs[i].size());
     }
-    return out;
+    w.fixed_bytes(hdr);
+    for (auto s : strs) {
+        if (!s.empty()) w.fixed_bytes(as_bytes(s));
+    }
 }
 
 void write_comment_node(wire::Writer& w, const CommentNodeWireView& node, bool flat_reply = false) {
-    auto author_bytes = encode_comment_author_blob(node.author);
-    std::vector<std::uint8_t> reply_bytes;
-    if (node.reply_to_author.has_value()) {
-        reply_bytes = encode_comment_author_blob(*node.reply_to_author);
-    }
-    const auto content_span = std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(node.content.data()), node.content.size());
+    const std::size_t author_sz = comment_author_blob_size(node.author);
+    const std::size_t reply_sz = node.reply_to_author.has_value() ? comment_author_blob_size(*node.reply_to_author) : 0;
+    const auto content_span = as_bytes(node.content);
 
     w.i64(node.id).i64(node.parent_id.value_or(0)).i64(node.root_id);
     if (flat_reply) w.i32(0);
@@ -1018,10 +1045,14 @@ void write_comment_node(wire::Writer& w, const CommentNodeWireView& node, bool f
      .i64(node.created_at_ms)
      .i32(0)
      .i32(static_cast<std::int32_t>(content_span.size()))
-     .i32(static_cast<std::int32_t>(content_span.size() + author_bytes.size() + reply_bytes.size() + 8))
-     .fixed_bytes(content_span)
-     .bytes(author_bytes)
-     .bytes(reply_bytes);
+     .i32(static_cast<std::int32_t>(content_span.size() + author_sz + reply_sz + 8))
+     .fixed_bytes(content_span);
+    write_comment_author_blob_direct(w, node.author);
+    if (node.reply_to_author.has_value()) {
+        write_comment_author_blob_direct(w, *node.reply_to_author);
+    } else {
+        w.i32(0);
+    }
 }
 
 } // namespace
@@ -1029,14 +1060,14 @@ void write_comment_node(wire::Writer& w, const CommentNodeWireView& node, bool f
 std::vector<std::uint8_t> encode_comment_roots_frame(
     std::span<const CommentRootWireView> roots,
     std::optional<std::int64_t> next_cursor) {
-    wire::Writer w;
+    auto w = wire::Writer::for_aeds_frame(256 + roots.size() * 256);
     w.i64(next_cursor.value_or(0)).boolean(next_cursor.has_value()).i32(static_cast<std::int32_t>(roots.size()));
     for (const auto& r : roots) {
         write_comment_node(w, r.node, false);
         w.i32(static_cast<std::int32_t>(r.children.size()));
         for (const auto& ch : r.children) write_comment_node(w, ch, false);
     }
-    return wire::Aeds::encode(wire::FrameType::CommentTreeRootCursor, w.written());
+    return wire::Aeds::seal_writer(std::move(w), wire::FrameType::CommentTreeRootCursor);
 }
 
 std::vector<std::uint8_t> encode_comment_children_frame(
@@ -1044,11 +1075,11 @@ std::vector<std::uint8_t> encode_comment_children_frame(
     std::int64_t root_id,
     std::span<const CommentNodeWireView> children,
     std::optional<std::int64_t> next_cursor) {
-    wire::Writer w;
+    auto w = wire::Writer::for_aeds_frame(128 + children.size() * 192);
     w.i64(parent_id).i64(root_id).i64(next_cursor.value_or(0))
      .i32(static_cast<std::int32_t>(children.size())).i32(next_cursor.has_value() ? 1 : 0);
     for (const auto& ch : children) write_comment_node(w, ch, false);
-    return wire::Aeds::encode(wire::FrameType::CommentChildCursor, w.written());
+    return wire::Aeds::seal_writer(std::move(w), wire::FrameType::CommentChildCursor);
 }
 
 std::vector<std::uint8_t> encode_comment_context_frame(
@@ -1057,7 +1088,7 @@ std::vector<std::uint8_t> encode_comment_context_frame(
     std::span<const CommentNodeWireView> siblings,
     bool has_previous,
     bool has_next) {
-    wire::Writer w;
+    auto w = wire::Writer::for_aeds_frame(256 + (ancestors.size() + siblings.size()) * 192);
     w.i64(target ? target->id : 0)
      .i64(target ? target->root_id : 0)
      .i32(static_cast<std::int32_t>(ancestors.size()))
@@ -1070,32 +1101,30 @@ std::vector<std::uint8_t> encode_comment_context_frame(
     for (const auto& anc : ancestors) write_comment_node(w, anc, false);
     if (target) write_comment_node(w, *target, false);
     for (const auto& sib : siblings) write_comment_node(w, sib, false);
-    return wire::Aeds::encode(wire::FrameType::CommentPermalinkContext, w.written());
+    return wire::Aeds::seal_writer(std::move(w), wire::FrameType::CommentPermalinkContext);
 }
 
 std::vector<std::uint8_t> encode_comment_thread_frame(
     std::int64_t root_id,
     std::span<const CommentNodeWireView> replies,
     std::optional<std::int64_t> next_cursor) {
-    wire::Writer w;
+    auto w = wire::Writer::for_aeds_frame(128 + replies.size() * 192);
     w.i64(root_id).i64(next_cursor.value_or(0)).boolean(next_cursor.has_value()).i32(static_cast<std::int32_t>(replies.size()));
     for (const auto& r : replies) write_comment_node(w, r, true);
-    return wire::Aeds::encode(wire::FrameType::CommentThreadReplyCursor, w.written());
+    return wire::Aeds::seal_writer(std::move(w), wire::FrameType::CommentThreadReplyCursor);
 }
 
 namespace {
 
 class InboxPodWriter {
 public:
+    InboxPodWriter() : head_(wire::Writer::for_aeds_frame(256)) {}
     InboxPodWriter& i32(std::int32_t v) { head_.i32(v); return *this; }
     InboxPodWriter& i64(std::int64_t v) { head_.i64(v); return *this; }
     InboxPodWriter& boolean(bool v) { head_.boolean(v); return *this; }
-    InboxPodWriter& pad(std::size_t n) {
-        for (std::size_t i = 0; i < n; ++i) head_.u8(0);
-        return *this;
-    }
+    InboxPodWriter& pad(std::size_t n) { head_.pad_zeros(n); return *this; }
     InboxPodWriter& fixed_bytes(std::string_view s) {
-        head_.fixed_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
+        head_.fixed_bytes(as_bytes(s));
         return *this;
     }
     InboxPodWriter& text(std::string_view s, std::size_t limit) {
@@ -1110,7 +1139,8 @@ public:
     }
     std::vector<std::uint8_t> finish(wire::FrameType type) {
         head_.i32(static_cast<std::int32_t>(arena_.size()));
-        return wire::Aeds::encode(type, head_.written(), arena_);
+        if (!arena_.empty()) head_.fixed_bytes(arena_);
+        return wire::Aeds::seal_writer(std::move(head_), type);
     }
 private:
     wire::Writer head_;
@@ -1243,11 +1273,13 @@ std::vector<std::uint8_t> encode_inbox_message_frame(const InboxMessageWireItem&
 std::vector<std::uint8_t> encode_admin_inbox_status_result_frame(std::int32_t previous_status, std::int32_t current_status) {
     check_proto(previous_status >= 0 && previous_status <= 2 && current_status >= 0 && current_status <= 2,
                 "Invalid inbox status");
-    std::array<std::uint8_t, 12> payload{};
-    write_i32_le(payload.data(), previous_status);
-    write_i32_le(payload.data() + 4, current_status);
-    payload[8] = (previous_status == current_status) ? 1 : 0;
-    return wire::Aeds::encode(wire::FrameType::ConversationStatusMutationResult, payload);
+    std::vector<std::uint8_t> frame(wire::Aeds::HeaderSize + 12, 0);
+    std::uint8_t* pay = frame.data() + wire::Aeds::HeaderSize;
+    write_i32_le(pay, previous_status);
+    write_i32_le(pay + 4, current_status);
+    pay[8] = (previous_status == current_status) ? 1 : 0;
+    wire::Aeds::seal_in_place(frame, wire::FrameType::ConversationStatusMutationResult);
+    return frame;
 }
 
 std::vector<std::uint8_t> encode_inbox_replay_frame(
@@ -1260,23 +1292,25 @@ std::vector<std::uint8_t> encode_inbox_replay_frame(
                 (!has_more || !events.empty()) &&
                 (!requires_resync || (!has_more && events.empty())),
                 "Invalid private inbox replay page.");
-    std::vector<std::uint8_t> payload(layouts::InboxReplayHeaderBytes + events.size() * layouts::InboxReplayEventBytes, 0);
-    payload[0] = static_cast<std::uint8_t>(layouts::InboxReplayVersion);
-    payload[1] = static_cast<std::uint8_t>((has_more ? layouts::InboxReplayHasMore : 0) |
-                                           (requires_resync ? layouts::InboxReplayRequiresResync : 0));
-    write_i32_le(payload.data() + 4, static_cast<std::int32_t>(events.size()));
-    write_i64_le(payload.data() + 8, next_sequence);
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + layouts::InboxReplayHeaderBytes + events.size() * layouts::InboxReplayEventBytes, 0);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    pay[0] = static_cast<std::uint8_t>(layouts::InboxReplayVersion);
+    pay[1] = static_cast<std::uint8_t>((has_more ? layouts::InboxReplayHasMore : 0) |
+                                       (requires_resync ? layouts::InboxReplayRequiresResync : 0));
+    write_i32_le(pay + 4, static_cast<std::int32_t>(events.size()));
+    write_i64_le(pay + 8, next_sequence);
 
     for (std::size_t i = 0; i < events.size(); ++i) {
         const auto& ev = events[i];
-        std::uint8_t* dst = payload.data() + layouts::InboxReplayHeaderBytes + i * layouts::InboxReplayEventBytes;
+        std::uint8_t* dst = pay + layouts::InboxReplayHeaderBytes + i * layouts::InboxReplayEventBytes;
         write_i64_le(dst + 0, ev.sequence);
         write_i32_le(dst + 8, ev.kind);
         write_i64_le(dst + 12, ev.conversation_id);
         write_i64_le(dst + 20, ev.message_id);
         write_i64_le(dst + 28, ev.occurred_at_ms);
     }
-    return Aeds::encode(FrameType::InboxReplay, payload);
+    Aeds::seal_in_place(frame, FrameType::InboxReplay);
+    return frame;
 }
 
 std::array<std::uint8_t, 32> compute_article_canonical_sha256(

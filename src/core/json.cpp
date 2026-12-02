@@ -1,3 +1,11 @@
+module;
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 module fsus.json;
 
 import std;
@@ -18,6 +26,42 @@ const Object& Value::as_object() const {
 }
 
 namespace {
+
+// Find first JSON-special byte (< 0x20, '"', or '\\') using 16-byte SIMD scan.
+[[nodiscard]] inline std::size_t find_json_special(const char* data, std::size_t pos, std::size_t n) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t v_ctrl = vdupq_n_u8(0x20u);
+    const uint8x16_t v_quot = vdupq_n_u8('"');
+    const uint8x16_t v_bsl  = vdupq_n_u8('\\');
+    while (pos + 16 <= n) {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + pos));
+        const uint8x16_t hit = vorrq_u8(vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_quot)), vceqq_u8(v, v_bsl));
+        const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
+        if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
+        pos += 16;
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    const __m128i v_quot = _mm_set1_epi8('"');
+    const __m128i v_bsl  = _mm_set1_epi8('\\');
+    const __m128i v_ctrl = _mm_set1_epi8(0x1F);
+    const __m128i zero = _mm_setzero_si128();
+    while (pos + 16 <= n) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
+        // Unsigned byte < 0x20 iff subs_epu8(0x1F, v) > 0? Wait: v <= 0x1F iff subs_epu8(v, 0x1F) == 0!
+        const __m128i is_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl), zero);
+        const __m128i hit = _mm_or_si128(_mm_or_si128(is_ctrl, _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl));
+        const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(hit));
+        if (mask != 0) return pos + static_cast<std::size_t>(std::countr_zero(mask));
+        pos += 16;
+    }
+#endif
+    while (pos < n) {
+        const auto c = static_cast<unsigned char>(data[pos]);
+        if (c < 0x20u || c == '"' || c == '\\') return pos;
+        ++pos;
+    }
+    return n;
+}
 
 void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
     if (cp <= 0x7Fu) {
@@ -90,17 +134,32 @@ private:
     std::optional<std::string> parse_string() {
         if (pos_ >= src_.size() || src_[pos_] != '"') return std::nullopt;
         ++pos_;
+        const std::size_t start = pos_;
+        const std::size_t n = src_.size();
+        const char* data = src_.data();
+
+        // Fast zero-escape path (99% of JSON strings): single SIMD scan + single allocation!
+        const std::size_t first_special = find_json_special(data, pos_, n);
+        if (first_special < n && data[first_special] == '"') {
+            pos_ = first_special + 1;
+            return std::string(data + start, first_special - start);
+        }
+
         std::string out;
-        while (pos_ < src_.size()) {
-            char c = src_[pos_++];
+        if (first_special > start) out.append(data + start, first_special - start);
+        pos_ = first_special;
+        while (pos_ < n) {
+            const std::size_t next_sp = find_json_special(data, pos_, n);
+            if (next_sp > pos_) {
+                out.append(data + pos_, next_sp - pos_);
+                pos_ = next_sp;
+                if (pos_ >= n) return std::nullopt;
+            }
+            const char c = data[pos_++];
             if (c == '"') return out;
             if (static_cast<unsigned char>(c) < 0x20u) return std::nullopt;
-            if (c != '\\') {
-                out.push_back(c);
-                continue;
-            }
-            if (pos_ >= src_.size()) return std::nullopt;
-            char esc = src_[pos_++];
+            if (pos_ >= n) return std::nullopt;
+            const char esc = data[pos_++];
             switch (esc) {
                 case '"': out.push_back('"'); break;
                 case '\\': out.push_back('\\'); break;
@@ -166,10 +225,9 @@ private:
                 return Value(iv);
             }
         }
-        std::string tmp(token);
-        char* endp = nullptr;
-        double dv = std::strtod(tmp.c_str(), &endp);
-        if (!endp || *endp != '\0' || !std::isfinite(dv)) return std::nullopt;
+        double dv = 0.0;
+        auto [fptr, fec] = std::from_chars(token.data(), token.data() + token.size(), dv);
+        if (fec != std::errc{} || fptr != token.data() + token.size() || !std::isfinite(dv)) return std::nullopt;
         return Value(dv);
     }
 
@@ -225,13 +283,22 @@ private:
                 ++pos_;
                 return Value(std::move(obj));
             }
+            std::unordered_set<std::string> large_seen;
             while (true) {
                 skip_ws();
                 auto key = parse_string();
                 if (!key) return std::nullopt;
                 if (opts_.reject_duplicate_keys) {
-                    for (const auto& [existing, _] : obj) {
-                        if (existing == *key) return std::nullopt;
+                    if (obj.size() < 16) {
+                        for (const auto& [existing, _] : obj) {
+                            if (existing == *key) return std::nullopt;
+                        }
+                    } else {
+                        if (large_seen.empty()) {
+                            large_seen.reserve(obj.size() * 2);
+                            for (const auto& [existing, _] : obj) large_seen.insert(existing);
+                        }
+                        if (!large_seen.insert(*key).second) return std::nullopt;
                     }
                 }
                 skip_ws();
@@ -257,7 +324,17 @@ private:
 void write_quoted_into(std::string& out, std::string_view raw) {
     static constexpr char hex[] = "0123456789abcdef";
     out.push_back('"');
-    for (unsigned char ch : raw) {
+    const char* data = raw.data();
+    const std::size_t n = raw.size();
+    std::size_t pos = 0;
+    while (pos < n) {
+        const std::size_t next_sp = find_json_special(data, pos, n);
+        if (next_sp > pos) {
+            out.append(data + pos, next_sp - pos);
+            pos = next_sp;
+            if (pos >= n) break;
+        }
+        const auto ch = static_cast<unsigned char>(data[pos++]);
         switch (ch) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -267,13 +344,9 @@ void write_quoted_into(std::string& out, std::string_view raw) {
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
             default:
-                if (ch < 0x20u) {
-                    out += "\\u00";
-                    out.push_back(hex[ch >> 4]);
-                    out.push_back(hex[ch & 0x0f]);
-                } else {
-                    out.push_back(static_cast<char>(ch));
-                }
+                out += "\\u00";
+                out.push_back(hex[ch >> 4]);
+                out.push_back(hex[ch & 0x0f]);
                 break;
         }
     }
@@ -289,10 +362,18 @@ void stringify_into(std::string& out, const Value& val) {
             } else if constexpr (std::is_same_v<T, bool>) {
                 out += (v ? "true" : "false");
             } else if constexpr (std::is_same_v<T, std::int64_t>) {
-                out += std::to_string(v);
+                char buf[32];
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+                if (ec == std::errc{}) out.append(buf, static_cast<std::size_t>(ptr - buf));
             } else if constexpr (std::is_same_v<T, double>) {
-                if (!std::isfinite(v)) out += "null";
-                else out += std::format("{}", v);
+                if (!std::isfinite(v)) {
+                    out += "null";
+                } else {
+                    char buf[32];
+                    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+                    if (ec == std::errc{}) out.append(buf, static_cast<std::size_t>(ptr - buf));
+                    else out += std::format("{}", v);
+                }
             } else if constexpr (std::is_same_v<T, std::string>) {
                 write_quoted_into(out, v);
             } else if constexpr (std::is_same_v<T, Array>) {

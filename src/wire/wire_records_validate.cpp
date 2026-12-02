@@ -54,8 +54,27 @@ template <typename... Ss>
 inline void check_hex64_opt_all(const Ss&... ds) { (check_hex64_or_empty(ds, true), ...); }
 
 inline void check_unique_pos_ids(std::span<const std::int32_t> ids, std::string_view msg) {
+    const std::size_t n = ids.size();
+    if (n <= 16) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::int32_t id = ids[i];
+            check(id > 0, msg);
+            for (std::size_t j = 0; j < i; ++j) check(ids[j] != id, msg);
+        }
+        return;
+    }
+    if (n <= 128) {
+        std::array<std::int32_t, 128> sorted{};
+        for (std::size_t i = 0; i < n; ++i) {
+            check(ids[i] > 0, msg);
+            sorted[i] = ids[i];
+        }
+        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(n));
+        for (std::size_t i = 1; i < n; ++i) check(sorted[i] != sorted[i - 1], msg);
+        return;
+    }
     std::unordered_set<std::int32_t> seen;
-    seen.reserve(ids.size());
+    seen.reserve(n);
     for (std::int32_t id : ids) check(id > 0 && seen.insert(id).second, msg);
 }
 
@@ -99,20 +118,65 @@ inline void validate_workspace_command_base(const T& v) {
 
 // Validate UTF-16 highlight indices against UTF-8 snippet without splitting surrogate pairs
 inline void validate_snippet_highlights_utf16(std::string_view snippet_utf8, std::span<const PublicSearchHighlight> highlights) {
-    std::vector<bool> valid_utf16_boundary{true};
-    std::size_t u16_pos = 0, i = 0;
-    while (i < snippet_utf8.size()) {
-        auto b = static_cast<std::uint8_t>(snippet_utf8[i]);
-        if (b < 0x80) { ++i; ++u16_pos; valid_utf16_boundary.push_back(true); }
-        else if ((b & 0xE0) == 0xC0) { i += 2; ++u16_pos; valid_utf16_boundary.push_back(true); }
-        else if ((b & 0xF0) == 0xE0) { i += 3; ++u16_pos; valid_utf16_boundary.push_back(true); }
-        else { i += 4; valid_utf16_boundary.push_back(false); valid_utf16_boundary.push_back(true); u16_pos += 2; }
+    if (highlights.empty()) return;
+    // Fast zero-alloc check: scan UTF-8 for any 4-byte sequence (surrogate pair in UTF-16).
+    std::size_t u16_pos = 0;
+    std::size_t i = 0;
+    const std::size_t n = snippet_utf8.size();
+    bool has_surrogate = false;
+    while (i < n) {
+        while (i + 8 <= n) {
+            std::uint64_t w;
+            std::memcpy(&w, snippet_utf8.data() + i, 8);
+            if ((w & 0x8080808080808080ULL) != 0) break;
+            u16_pos += 8;
+            i += 8;
+        }
+        if (i >= n) break;
+        const auto b = static_cast<std::uint8_t>(snippet_utf8[i]);
+        if (b < 0x80) { ++i; ++u16_pos; }
+        else if ((b & 0xE0) == 0xC0) { i += 2; ++u16_pos; }
+        else if ((b & 0xF0) == 0xE0) { i += 3; ++u16_pos; }
+        else { has_surrogate = true; break; }
+    }
+    if (!has_surrogate) {
+        std::int32_t prev_end = 0;
+        const auto total_u16 = static_cast<std::int32_t>(u16_pos);
+        for (const auto& h : highlights) {
+            check(h.start >= prev_end && h.end > h.start && h.end <= total_u16,
+                  "Invalid or overlapping public search highlight range.");
+            prev_end = h.end;
+        }
+        return;
+    }
+
+    // Surrogate pair present: track invalid mid-surrogate offsets (zero-alloc for <= 1024 UTF-16 units)
+    std::array<std::uint8_t, 1025> stack_valid{};
+    std::vector<std::uint8_t> heap_valid;
+    std::uint8_t* valid = stack_valid.data();
+    const std::size_t max_u16 = snippet_utf8.size() + 1;
+    if (max_u16 > stack_valid.size()) {
+        heap_valid.assign(max_u16, 0);
+        valid = heap_valid.data();
+    } else {
+        std::memset(valid, 0, max_u16);
+    }
+    valid[0] = 1;
+    u16_pos = 0;
+    i = 0;
+    while (i < n) {
+        const auto b = static_cast<std::uint8_t>(snippet_utf8[i]);
+        if (b < 0x80) { ++i; valid[++u16_pos] = 1; }
+        else if ((b & 0xE0) == 0xC0) { i += 2; valid[++u16_pos] = 1; }
+        else if ((b & 0xF0) == 0xE0) { i += 3; valid[++u16_pos] = 1; }
+        else { i += 4; valid[++u16_pos] = 0; valid[++u16_pos] = 1; }
     }
     std::int32_t prev_end = 0;
     const auto total_u16 = static_cast<std::int32_t>(u16_pos);
     for (const auto& h : highlights) {
-        check(h.start >= prev_end && h.end > h.start && h.end <= total_u16, "Invalid or overlapping public search highlight range.");
-        check(valid_utf16_boundary[static_cast<std::size_t>(h.start)] && valid_utf16_boundary[static_cast<std::size_t>(h.end)],
+        check(h.start >= prev_end && h.end > h.start && h.end <= total_u16,
+              "Invalid or overlapping public search highlight range.");
+        check(valid[static_cast<std::size_t>(h.start)] != 0 && valid[static_cast<std::size_t>(h.end)] != 0,
               "Public search highlight range splits a UTF-16 surrogate pair.");
         prev_end = h.end;
     }
@@ -495,10 +559,14 @@ void validate_record(const PublicSearchResult& v) {
         check(item.views >= 0 && is_valid_unix_ms(item.published_at_unix_ms) && is_valid_unix_ms(item.created_at_unix_ms),
               "Invalid public search hit metadata.");
         check(item.category_id >= 0 && ((item.category_id == 0) == item.category_name.empty()), "Invalid public search hit category.");
-        std::unordered_set<std::int32_t> seen_tags;
-        for (const auto& tag : item.tags) {
-            check(tag.id > 0 && !tag.name.empty() && !tag.name.contains('\0') && seen_tags.insert(tag.id).second,
+        const std::size_t nt = item.tags.size();
+        for (std::size_t ti = 0; ti < nt; ++ti) {
+            const auto& tag = item.tags[ti];
+            check(tag.id > 0 && !tag.name.empty() && !tag.name.contains('\0'),
                   "Invalid or duplicate public search hit tag.");
+            for (std::size_t tj = 0; tj < ti; ++tj) {
+                check(item.tags[tj].id != tag.id, "Invalid or duplicate public search hit tag.");
+            }
         }
         check(!item.title.empty() && !item.title.contains('\0'), "Invalid public search hit title.");
         if (item.snippet_field == PublicSearchSnippetField::None) {

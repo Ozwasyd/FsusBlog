@@ -165,6 +165,60 @@ void test_low_level_primitives_and_crypto() {
         }
     }
 
+    // Disjoint single-pass stitched AesGcmContext::open + fail-closed dst zeroing on tag mismatch
+    {
+        crypto::AesGcmContext ctx256;
+        ctx256.init_aes256(key);
+        std::array<std::uint8_t, 12> iv{};
+        iv.fill(0x3Au);
+        for (std::size_t plen : {16uz, 63uz, 64uz, 129uz, 513uz, 1024uz}) {
+            auto pt_sub = std::span<const std::uint8_t>(big.data() + 3, plen);
+            auto aad_sub = std::span<const std::uint8_t>(big.data() + 200, 37);
+            std::vector<std::uint8_t> ct(plen), dec(plen, 0xCCu);
+            std::array<std::uint8_t, 16> tag{};
+            ctx256.seal(iv, aad_sub, pt_sub, ct.data(), tag);
+            check(ctx256.open(iv, aad_sub, ct, tag, dec.data()) && crypto::fixed_time_equals(dec, pt_sub),
+                  "AesGcmContext disjoint stitched open matches plaintext");
+
+            std::array<std::uint8_t, 16> bad_tag = tag;
+            bad_tag[7] ^= 0x80u;
+            std::fill(dec.begin(), dec.end(), 0xEEu);
+            check(!ctx256.open(iv, aad_sub, ct, bad_tag, dec.data()),
+                  "AesGcmContext disjoint stitched open rejects tampered tag");
+            bool all_zero = std::all_of(dec.begin(), dec.end(), [](std::uint8_t b) { return b == 0; });
+            check(all_zero, "AesGcmContext disjoint stitched open scrubs dst fail-closed on tag mismatch");
+
+            // In-place overlapping open must leave ciphertext untouched on tag mismatch
+            std::vector<std::uint8_t> ct_copy = ct;
+            check(!ctx256.open(iv, aad_sub, ct_copy, bad_tag, ct_copy.data()) && ct_copy == ct,
+                  "AesGcmContext in-place open leaves buffer untouched on tag mismatch");
+        }
+    }
+
+    // JSON SIMD fast-path parse/stringify, escapes, from_chars/to_chars numbers, and >=16-key duplicate detection
+    {
+        std::string obj_json = "{";
+        for (int i = 0; i < 24; ++i) {
+            if (i > 0) obj_json += ",";
+            obj_json += std::format("\"key_{:02d}\":\"plain-ascii-value-over-32-bytes-{:02d}\\n\\t\\\"quoted\\\"\\\\end\"", i, i);
+        }
+        obj_json += ",\"num_i\":-9007199254740991,\"num_f\":3.141592653589793,\"ctrl\":\"\\u0007bell\"}";
+        auto parsed = json::parse(obj_json);
+        check(parsed.has_value() && parsed->is_object() && parsed->as_object().size() == 27,
+              "JSON SIMD parse handles 27 keys, escapes, int64 and double");
+        auto rt = json::parse(json::stringify(*parsed));
+        check(rt.has_value() && rt->str_or("key_23") == parsed->str_or("key_23") &&
+              rt->i64_or("num_i") == -9007199254740991LL &&
+              std::abs(rt->f64_or("num_f") - 3.141592653589793) < 1e-12 &&
+              rt->str_or("ctrl") == std::string("\x07""bell"),
+              "JSON SIMD stringify/parse roundtrip preserves escapes and numbers");
+
+        std::string dup_json = "{";
+        for (int i = 0; i < 20; ++i) dup_json += std::format("\"k{}\":{},", i, i);
+        dup_json += "\"k5\":999}";
+        check(!json::parse(dup_json).has_value(), "JSON rejects duplicate key in >=16-key object");
+    }
+
     // Hardware CRC-32 (RFC 1952 "123456789" -> 0xCBF43926 + bitwise reference parity across 4-way stripe boundaries!)
     check(zip::crc32(as_bytes("123456789")) == 0xCBF43926u, "Hardware CRC-32 standard check value");
     auto ref_crc32 = [](std::span<const std::uint8_t> d, std::uint32_t seed) noexcept -> std::uint32_t {

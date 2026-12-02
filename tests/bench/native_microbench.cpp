@@ -3,6 +3,8 @@ import fsus.types;
 import fsus.crypto;
 import fsus.v1_crypto;
 import fsus.zip;
+import fsus.json;
+import fsus.image;
 import fsus.aeds;
 import fsus.contracts;
 import fsus.http;
@@ -202,18 +204,45 @@ void run_microbenchmarks() {
     const double g16_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * g16_iters);
     std::cout << std::format("  V1 BN254 Groth16 verify     : {:8.3f} ms/op\n", g16_ms);
 
-    // 2. AES-256-GCM throughput (1 MiB x 8 = 8 MiB)
+    // 2. AES-256-GCM throughput (1 MiB x 8 = 8 MiB seal + disjoint single-pass open)
     std::array<std::uint8_t, 32> key{};
     std::array<std::uint8_t, 12> nonce{};
     std::array<std::uint8_t, 16> tag{};
+    std::vector<std::uint8_t> gcm_ct(buf.size()), gcm_pt(buf.size());
+    crypto::AesGcmContext gcm_ctx;
+    gcm_ctx.init_aes256(key);
     t0 = monotonic_ns();
     for (int i = 0; i < 8; ++i) {
         nonce[0] = static_cast<std::uint8_t>(i);
-        auto ct = crypto::aes256_gcm_seal(key, nonce, buf, {}, tag);
-        sink = static_cast<std::uint8_t>(sink ^ ct[0] ^ tag[0]);
+        gcm_ctx.seal(nonce, {}, buf, gcm_ct.data(), tag);
+        sink = static_cast<std::uint8_t>(sink ^ gcm_ct[0] ^ tag[0]);
     }
     double aes_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
-    std::cout << std::format("  AES-256-GCM (HW/SW)         : {:8.1f} MB/s\n", 8.0 / aes_s);
+    std::cout << std::format("  AES-256-GCM seal (1 MiB)    : {:8.1f} MB/s\n", 8.0 / aes_s);
+
+    t0 = monotonic_ns();
+    for (int i = 0; i < 8; ++i) {
+        bool ok = gcm_ctx.open(nonce, {}, gcm_ct, tag, gcm_pt.data());
+        sink = static_cast<std::uint8_t>(sink ^ gcm_pt[0] ^ static_cast<std::uint8_t>(ok));
+    }
+    double aes_open_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+    std::cout << std::format("  AES-256-GCM open (1 MiB)    : {:8.1f} MB/s\n", 8.0 / aes_open_s);
+
+    // 2b. SIMD UTF-8 validation (64 KiB dense CJK+ASCII x 256 = 16 MiB)
+    std::string utf8_cjk;
+    utf8_cjk.reserve(65536);
+    while (utf8_cjk.size() < 65536) {
+        utf8_cjk += "FsusBlogV3 极致性能优化与 C++23 模块化引擎测试 😀 ";
+    }
+    utf8_cjk.resize(65532); // valid UTF-8 boundary
+    while (!utf8_cjk.empty() && !is_valid_utf8(utf8_cjk)) utf8_cjk.pop_back();
+    t0 = monotonic_ns();
+    for (int i = 0; i < 256; ++i) {
+        utf8_cjk[0] = static_cast<char>('A' + (i & 15));
+        sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(is_valid_utf8(utf8_cjk)));
+    }
+    double utf8_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+    std::cout << std::format("  UTF-8 SIMD (CJK 64 KiB)     : {:8.1f} MB/s\n", (256.0 * static_cast<double>(utf8_cjk.size()) / (1024.0 * 1024.0)) / utf8_s);
 
     // 3. CRC-32 throughput (1 MiB x 64 = 64 MiB; mutate input byte + volatile sink to prevent ThinLTO LICM/DCE!)
     t0 = monotonic_ns();
@@ -225,21 +254,88 @@ void run_microbenchmarks() {
     double crc_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
     std::cout << std::format("  CRC-32 (HW/Slice-8)         : {:8.1f} MB/s\n", 64.0 / crc_s);
 
-    // 3b. DEFLATE level-1 throughput (16 KiB text x 256 = 4 MiB)
+    // 3b. DEFLATE level-1 compress & inflate throughput (16 KiB text x 256 = 4 MiB)
     std::string def_sample;
     def_sample.reserve(16384);
     while (def_sample.size() < 16384) {
         def_sample += "<h2>FsusBlogV3 Machine-Code Performance</h2><p>Pure C++23 named module reactor with zero external dependencies.</p>\n";
     }
     def_sample.resize(16384);
+    std::vector<std::uint8_t> gz_last;
     t0 = monotonic_ns();
     for (int i = 0; i < 256; ++i) {
         def_sample[0] = static_cast<char>('A' + (i & 15));
-        auto gz = zip::gzip_compress(as_bytes(def_sample), 1);
-        sink = static_cast<std::uint8_t>(sink ^ gz.back());
+        gz_last = zip::gzip_compress(as_bytes(def_sample), 1);
+        sink = static_cast<std::uint8_t>(sink ^ gz_last.back());
     }
     double gz_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
     std::cout << std::format("  Gzip Level-1 (16 KiB)       : {:8.1f} MB/s\n", 4.0 / gz_s);
+
+    t0 = monotonic_ns();
+    for (int i = 0; i < 256; ++i) {
+        auto out = zip::gzip_decompress(gz_last);
+        sink = static_cast<std::uint8_t>(sink ^ (*out)[0]);
+    }
+    double gunz_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+    std::cout << std::format("  Gzip Inflate (16 KiB)       : {:8.1f} MB/s\n", 4.0 / gunz_s);
+
+    // 3c. JSON parse + stringify (4 KiB payload) & Markdown HTML render & JPEG Q90 128x128 roundtrip
+    std::string json_sample = "{\"items\":[";
+    for (int i = 0; i < 40; ++i) {
+        if (i > 0) json_sample += ",";
+        json_sample += std::format("{{\"id\":{},\"slug\":\"perf-article-{}\",\"title\":\"Zero-Dependency C++23 Engine Note {}\",\"views\":{},\"score\":98.75}}", i, i, i, 1000 + i * 7);
+    }
+    json_sample += "]}";
+    constexpr int json_iters = 2000;
+    t0 = monotonic_ns();
+    for (int i = 0; i < json_iters; ++i) {
+        auto v = json::parse(json_sample);
+        auto s = json::stringify(*v);
+        sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(s.size()));
+    }
+    double json_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * json_iters);
+    std::cout << std::format("  JSON parse+stringify (5 KiB): {:8.2f} us/op\n", json_us);
+
+    std::string md_html_input;
+    for (int i = 0; i < 32; ++i) {
+        md_html_input += "## Section Title *italic* & `code`\n\n"
+                         "Paragraph with **strong text**, [a link](/article/1), and <literal> chars.\n\n"
+                         "- List item one with ~~strike~~\n- List item two\n\n";
+    }
+    constexpr int md_iters = 1000;
+    t0 = monotonic_ns();
+    for (int i = 0; i < md_iters; ++i) {
+        auto h = markdown::render_safe_html(md_html_input);
+        sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(h.size()));
+    }
+    double md_html_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * md_iters);
+    std::cout << std::format("  Markdown HTML render (6 KiB): {:8.2f} us/op\n", md_html_us);
+
+    image::RgbaBitmap jb{128, 128, std::vector<std::uint8_t>(128 * 128 * 4, 255)};
+    for (int y = 0; y < 128; ++y) {
+        for (int x = 0; x < 128; ++x) {
+            std::size_t off = (static_cast<std::size_t>(y) * 128 + static_cast<std::size_t>(x)) * 4;
+            jb.pixels[off + 0] = static_cast<std::uint8_t>(x * 2);
+            jb.pixels[off + 1] = static_cast<std::uint8_t>(255 - y * 2);
+            jb.pixels[off + 2] = static_cast<std::uint8_t>((x + y) & 255);
+        }
+    }
+    constexpr int jpg_iters = 64;
+    std::vector<std::uint8_t> jpg_enc;
+    t0 = monotonic_ns();
+    for (int i = 0; i < jpg_iters; ++i) {
+        jpg_enc = image::encode_jpeg_q90(jb);
+        sink = static_cast<std::uint8_t>(sink ^ jpg_enc.back());
+    }
+    double jpg_enc_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * jpg_iters);
+    t0 = monotonic_ns();
+    for (int i = 0; i < jpg_iters; ++i) {
+        auto dec = image::decode_jpeg(jpg_enc);
+        sink = static_cast<std::uint8_t>(sink ^ dec->pixels[0]);
+    }
+    double jpg_dec_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * jpg_iters);
+    std::cout << std::format("  JPEG Q90 encode (128x128)   : {:8.3f} ms/op\n", jpg_enc_ms);
+    std::cout << std::format("  JPEG Q90 decode (128x128)   : {:8.3f} ms/op\n", jpg_dec_ms);
 
     // 4. CRC-16/MODBUS latency across frame sizes (16 MiB per size).
     for (const std::size_t size : {64u, 256u, 4096u, 65536u, 1048576u}) {
