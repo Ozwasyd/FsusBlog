@@ -225,10 +225,64 @@ private:
                 return Value(iv);
             }
         }
-        double dv = 0.0;
-        auto [fptr, fec] = std::from_chars(token.data(), token.data() + token.size(), dv);
-        if (fec != std::errc{} || fptr != token.data() + token.size() || !std::isfinite(dv)) return std::nullopt;
-        return Value(dv);
+        // Fast-path exact IEEE-754 double parse (Clinger's theorem: <=15 sig digits & 10^0..10^22 are exact -> single correctly-rounded div)
+        // Falls back to stack-buffered std::strtod (portable across libc++ 19 and macOS 15 where std::from_chars(double) is absent).
+        auto parse_double_fast = [](std::string_view tok) noexcept -> std::optional<double> {
+            static constexpr double kPow10[23] = {
+                1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+            };
+            std::size_t i = 0;
+            const std::size_t n = tok.size();
+            const bool neg = (i < n && tok[i] == '-');
+            if (neg) ++i;
+            std::uint64_t mant = 0;
+            int sig_digits = 0;
+            int frac_digits = 0;
+            bool in_frac = false;
+            bool fast_ok = true;
+            for (; i < n; ++i) {
+                char c = tok[i];
+                if (c >= '0' && c <= '9') {
+                    if (mant != 0 || c != '0') {
+                        if (++sig_digits > 15) { fast_ok = false; break; }
+                    }
+                    mant = mant * 10ULL + static_cast<std::uint64_t>(c - '0');
+                    if (in_frac) {
+                        if (++frac_digits > 22) { fast_ok = false; break; }
+                    }
+                } else if (c == '.' && !in_frac) {
+                    in_frac = true;
+                } else {
+                    fast_ok = false;
+                    break;
+                }
+            }
+            if (fast_ok) {
+                double dv = (frac_digits == 0) ? static_cast<double>(mant)
+                                               : (static_cast<double>(mant) / kPow10[frac_digits]);
+                return neg ? -dv : dv;
+            }
+            char stack_buf[64];
+            std::string heap_buf;
+            const char* cstr = nullptr;
+            if (n < sizeof(stack_buf)) {
+                std::memcpy(stack_buf, tok.data(), n);
+                stack_buf[n] = '\0';
+                cstr = stack_buf;
+            } else {
+                heap_buf.assign(tok);
+                cstr = heap_buf.c_str();
+            }
+            char* endp = nullptr;
+            double dv = std::strtod(cstr, &endp);
+            if (!endp || static_cast<std::size_t>(endp - cstr) != n || !std::isfinite(dv)) return std::nullopt;
+            return dv;
+        };
+        auto dv = parse_double_fast(token);
+        if (!dv) return std::nullopt;
+        return Value(*dv);
     }
 
     std::optional<Value> parse_value(std::size_t depth) {
