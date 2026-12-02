@@ -458,7 +458,96 @@ void test_http2_integrated_pipeline() {
     std::cout << "  [PASS] Integrated HTTP/2 Pipeline (Shared Port h1+h2c, 512KB H1 Direct-Recv, Gzip, 128KB Paced Sendfile, 5MB POST, Cold/Deferred+RST Cancel, Live Pressure SETTINGS, Graceful GOAWAY, Kill-Switch)\n";
 }
 
+void check_web_dist_replacements() {
+    namespace fs = std::filesystem;
+    const auto tmp = fs::canonical(fs::temp_directory_path()) /
+                     std::format("fsus-static-{}-{}", sys::current_pid(), monotonic_ns());
+    require(fs::create_directory(tmp), "Create isolated web dist fixture");
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+    } cleanup{tmp};
+
+    const auto releases = tmp / "releases";
+    const auto root = releases / "dist";
+    fs::create_directories(root / "assets/favicon");
+    fs::create_directory(root / "public");
+    auto write = [](const fs::path& path, std::string_view text) {
+        std::ofstream file(path, std::ios::binary);
+        file << text;
+        file.close();
+        require(file.good(), "Write static asset fixture");
+    };
+    write(root / "index.html", "first index");
+    write(root / "assets/main.js", "first script");
+    write(root / "favicon.ico", "root icon");
+    write(root / "assets/favicon/favicon.ico", "asset icon");
+    write(root / "public/favicon.ico", "public icon");
+
+    http::Router router;
+    http::RequestPipelineConfig cfg;
+    cfg.web_dist_dir = root.string();
+    http::HttpServer server(router, cfg);
+    server.bind_and_start("127.0.0.1", 0, 1);
+    const auto port = server.bound_port();
+    constexpr std::string_view immutable = "public, max-age=31536000, immutable";
+    constexpr std::string_view daily = "public, max-age=86400";
+    auto check_asset = [&](std::string_view path, std::string_view expected, std::string_view mime,
+                           std::optional<std::string_view> cache = {}) {
+        const auto response = http_loopback_request(port, "GET", path);
+        require(response.status == 200 && response.header("Content-Type") == mime &&
+                response.header("Cache-Control") == cache &&
+                response.header("Content-Length") == std::to_string(expected.size()) &&
+                std::ranges::equal(response.body, as_bytes(expected)), std::format("Static GET {}", path));
+    };
+    // A deployment may address the dist through a symlink in its configured parent path.
+    const auto release_link = tmp / "current";
+    fs::create_directory_symlink(releases, release_link);
+    auto through_parent = sys::try_open_static_file((release_link / "dist").string(), "assets/main.js");
+    require(through_parent && through_parent->size == 12 &&
+            std::ranges::equal(through_parent->file.read_all(), as_bytes("first script")),
+            "A trusted configured ancestor can name the current dist");
+    check_asset("/", "first index", "text/html; charset=utf-8");
+    check_asset("/assets/main.js", "first script", "text/javascript; charset=utf-8", immutable);
+    check_asset("/favicon.ico", "root icon", "image/x-icon", daily);
+    fs::remove(root / "favicon.ico");
+    check_asset("/favicon.ico", "asset icon", "image/x-icon", daily);
+    check_asset("/assets/favicon/favicon.ico", "asset icon", "image/x-icon", daily);
+    fs::remove(root / "assets/favicon/favicon.ico");
+    check_asset("/favicon.ico", "public icon", "image/x-icon", daily);
+    fs::remove(root / "public/favicon.ico");
+    for (const auto path : {"/favicon.ico", "/missing", "/assets/missing.js", "/assets", "/assets/favicon/"}) {
+        require(http_loopback_request(port, "GET", path).status == 404, "Missing static asset");
+    }
+
+    http::Request request;
+    request.path = "/assets/main.js";
+    auto previous = server.dispatch_through_pipeline(request);
+    sys::FileFd previous_fd(std::exchange(previous.sendfile_fd, -1));
+    require(previous.status == 200 && previous_fd.valid(), "Static response owns its open file");
+    write(root / "assets/staged.js", "replacement script");
+    fs::rename(root / "assets/staged.js", root / "assets/main.js");
+    check_asset("/assets/main.js", "replacement script", "text/javascript; charset=utf-8", immutable);
+    require(previous.sendfile_length == previous_fd.fstat_info().size &&
+            std::ranges::equal(previous_fd.read_all(), as_bytes("first script")),
+            "Pending response retains its selected version and matching length after a file rename");
+
+    fs::rename(root, tmp / "retired");
+    fs::create_directories(root / "assets");
+    write(root / "assets/main.js", "new release");
+    check_asset("/assets/main.js", "new release", "text/javascript; charset=utf-8", immutable);
+    auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+    socket.write_all(as_bytes("HEAD /assets/main.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    const auto head = read_loopback_response(socket, "HEAD");
+    std::array<std::uint8_t, 1> trailing{};
+    require(head.status == 200 && head.header("Content-Length") == "11" &&
+            head.header("Content-Type") == "text/javascript; charset=utf-8" &&
+            head.header("Cache-Control") == immutable && socket.read_some(trailing) == 0,
+            "Static HEAD serves the new dist metadata and ends before any body bytes");
+}
+
 void test_http_pipeline_router_gzip_and_live_reactor() {
+    check_web_dist_replacements();
     auto caps = server::SiteCapabilities{};
     std::string origin = std::format("{}://127.0.0.1:5080", "http");
     caps.public_origin = origin;
