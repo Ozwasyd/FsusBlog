@@ -19,6 +19,7 @@ Defined in [`web/src/Web/package.json`](../web/src/Web/package.json):
   - `@ozwasyd/fsusui/locale` (`en`, `zhCN`)
   - `@ozwasyd/fsusui/icons`
   - `@ozwasyd/fsusui/markdown` (`FsusMarkdownRenderer`, `FsusMarkdownEditor`, `createMarkdownOutlineModel`, `createMarkdownSourceCoordinateMap`, `renderMarkdownResultWithRuntime`)
+  - `@ozwasyd/fsusui/render-pipeline` (`provideFsusRenderPipelineContext`). Public articles select the synchronous strategy within the Markdown reader so that find, fragment links, assistive technology, and printing can reach the complete document.
   - Never import private internals (`@fsusui/*`) or forge `--el-*` legacy tokens.
 
 ### Fail-Closed Bundled Native Wasm Gate (`web/src/Web/vite.config.ts`)

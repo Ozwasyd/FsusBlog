@@ -43,10 +43,16 @@ def main() -> int:
         prefix="fsusv3_web_e2e_",
         extra_env={"FSUSBLOG_WEB_DIST_DIR": str(dist_dir.resolve())},
     ) as s:
-        art_id, _ = s.ensure_articles()
+        # Use the regular authenticated authoring path for the long reading fixture.
+        paragraph = "The archive preserves the published text and its references for the next reader. "
+        s.art2_body += "\n" + "\n\n".join(
+            f"Reading record {number}. " + (paragraph * 3).rstrip() for number in range(1, 513)
+        ) + "\n\n## Closing references\n\nThe final published paragraph links to [the public archive](/archive)."
+        art_id, long_id = s.ensure_articles()
         env = os.environ.copy()
         env["FSUSBLOG_E2E_ORIGIN"] = s.origin
         env["FSUSBLOG_E2E_ARTICLE_ID"] = str(art_id)
+        env["FSUSBLOG_E2E_LONG_ARTICLE_ID"] = str(long_id)
         env["FSUSBLOG_E2E_ARTICLE_TITLE"] = s.art_title
         node_modules = str((web_dir / "node_modules").resolve())
         env["NODE_PATH"] = f"{node_modules}:{env['NODE_PATH']}" if env.get("NODE_PATH") else node_modules

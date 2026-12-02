@@ -10,6 +10,7 @@ import { fetchPublicArticleMedia, managedArticleCoverDigest, type PublicArticleI
 import { useArticleReadProof } from '../article-read-proof'
 import { readInitialArticle, visibleReadingBlock } from '../publicEntry'
 import ArticleComments from '../components/ArticleComments.vue'
+import ArticleMarkdownScope from '../components/ArticleMarkdownScope.vue'
 import ArticleNeighbors from '../components/ArticleNeighbors.vue'
 
 const route = useRoute()
@@ -211,10 +212,12 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
     <div ref="readBody" class="blog-markdown blog-markdown--article" :class="{ 'article-markdown-handoff': serverReading }"
       v-bind="{ 'data-fsus-article-read-body': '' }">
       <div v-if="serverReading" ref="serverBodyHost" />
-      <FsusMarkdownRenderer v-if="nativeMarkdown" ref="markdown" :key="`${article.id}:${article.publication}`" :content="article.body"
-        :content-version="article.publication.toString()" mode="article" :class="{ 'article-markdown-staged': serverReading }"
-        :inert="serverReading ? true : undefined" :aria-hidden="serverReading ? true : undefined"
-        @placeholders-ready="rendererReady" @render-complete="renderedArticle = article; rendererReady()" />
+      <ArticleMarkdownScope v-if="nativeMarkdown">
+        <FsusMarkdownRenderer ref="markdown" :key="`${article.id}:${article.publication}`" :content="article.body"
+          :content-version="article.publication.toString()" mode="article" :class="{ 'article-markdown-staged': serverReading }"
+          :inert="serverReading ? true : undefined" :aria-hidden="serverReading ? true : undefined"
+          @placeholders-ready="rendererReady" @render-complete="renderedArticle = article; rendererReady()" />
+      </ArticleMarkdownScope>
       <pre v-else class="article-source">{{ article.body }}</pre>
     </div>
     <section v-if="galleryImages?.length && failedImages.size < galleryImages.length" :aria-label="t('reading.images')"
