@@ -16,7 +16,42 @@ using fsus::test::require;
 
 namespace {
 
+void check_snippet_window_boundaries() {
+    std::array<contracts::PublishedArticleRecord, 2> docs{};
+    // The first 128-byte word chunk is immediately followed by "needle".
+    // That match starts at 128 and selects the byte window [48, 368).
+    std::string prefix = std::string(128, 'x') + "needle";
+    prefix.resize(362, ' ');
+    docs[0].id = 1;
+    docs[0].title = "🚀 orbital";
+    docs[0].summary = prefix + "needle needle";
+    docs[0].body_markdown = "Body with no query matches.";
+    docs[1].id = 2;
+    docs[1].title = "Crossing the boundary";
+    docs[1].summary = prefix + "needles needle";
+
+    contracts::PublicSearchEngine engine;
+    engine.build(1, docs, false, false);
+    const auto page = engine.search_page("needle needles", {}, {}, false, 0, 10);
+    require(page.page_hits.size() == docs.size(), "Both window boundaries have matches");
+    for (const auto& hit : page.page_hits) {
+        std::vector<wire::PublicSearchHighlight> expected{{80, 86}};
+        if (hit.article_id == 1) expected.push_back({314, 320});
+        check(hit.snippet_field == wire::PublicSearchSnippetField::Summary &&
+              hit.snippet == docs[0].summary.substr(48, 320) && hit.highlights == expected,
+              "Keep complete matches ending at the window edge and exclude a clipped token with a matching prefix");
+    }
+
+    const auto title = engine.search_page("orbital", {}, {}, false, 0, 1);
+    require(title.page_hits.size() == 1, "Title-only query finds its article");
+    const auto& hit = title.page_hits.front();
+    check(hit.snippet_field == wire::PublicSearchSnippetField::Title && hit.snippet == docs[0].title &&
+          hit.highlights == std::vector<wire::PublicSearchHighlight>{{3, 10}},
+          "A miss in ASCII summary and body falls back to the Unicode title with UTF-16 highlight positions");
+}
+
 void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
+    check_snippet_window_boundaries();
     // Generate 1,500 synthetic bilingual articles (newest-first)
     constexpr std::size_t N = 1500;
     std::vector<contracts::PublishedArticleRecord> docs;
