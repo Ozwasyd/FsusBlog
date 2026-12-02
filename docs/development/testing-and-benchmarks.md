@@ -90,7 +90,7 @@ See [Web Build and End-to-End Validation](../web-validation.md) for visual and i
 
 Benchmarks are strictly separated from pass/fail correctness suites and invoked via `python3 tools/test.py bench --suite <list>`:
 
-- **`micro`** (`tests/bench/native_microbench.cpp` -> `build/bin/fsusblog-bench-native`): Native crypto, AEDS, Markdown, and search microbenchmarks (pass `--search-compare` for 1-vs-4 worker search build comparison).
+- **`micro`** (`tests/bench/native_microbench.cpp` -> `build/bin/fsusblog-bench-native`): Native crypto, AEDS framing and CRC-16 (64 bytes to 1 MiB), Markdown, and search microbenchmarks (pass `--search-compare` for 1-vs-4 worker search build comparison).
 - **`pg-explain`** (`tests/bench/pg_explain_bench.cpp` + `tests/bench/run_pg_bench.py`): Vanilla PostgreSQL 18 `EXPLAIN (ANALYZE, BUFFERS)` query-plan & wire-engine latency proof (pass `--tcp` to benchmark loopback TCP instead of UDS).
 - **`http-protocols`** (`tests/bench/bench_http_protocols.py` via `tests/bench/run_http_bench.py`): Paired HTTP/1.1 vs. HTTP/2 (`h2c`) (and optional `--h3` when invoked directly) byte-equality and throughput comparison at `q=1` and `q=8`.
 - **`mixed-arrivals`** (`tests/bench/bench_http_arrivals.py` via `tests/bench/run_http_bench.py`): Fixed-arrival 50 req/s mixed workload separating client scheduling/queue delay from server service latency across RSS, article detail, private media, publish, and ZIP export.

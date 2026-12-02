@@ -64,7 +64,20 @@ void run_microbenchmarks() {
     double gz_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
     std::cout << std::format("  Gzip Level-1 (16 KiB)       : {:8.1f} MB/s\n", 4.0 / gz_s);
 
-    // 4. In-place AEDS encode_record latency (100,000 ops)
+    // 4. CRC-16/MODBUS latency across frame sizes (16 MiB per size).
+    for (const std::size_t size : {64u, 256u, 4096u, 65536u, 1048576u}) {
+        const auto payload = std::span<const std::uint8_t>(buf).first(size);
+        const auto iterations = 16 * 1024 * 1024 / size;
+        t0 = monotonic_ns();
+        for (std::size_t i = 0; i < iterations; ++i) {
+            buf[0] = static_cast<std::uint8_t>(i);
+            crc_sink = crc_sink ^ wire::Aeds::crc16(payload);
+        }
+        const auto ns = static_cast<double>(monotonic_ns() - t0) / static_cast<double>(iterations);
+        std::cout << std::format("  AEDS CRC-16 ({:7} B)     : {:8.1f} ns/op\n", size, ns);
+    }
+
+    // 4b. In-place AEDS encode_record latency (100,000 ops)
     wire::Draft draft{42, 7, "FsusBlogV3 Benchmark", "Short payload body for AEDS v2 framing.", true};
     t0 = monotonic_ns();
     for (int i = 0; i < 100000; ++i) {
