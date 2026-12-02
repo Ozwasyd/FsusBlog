@@ -115,6 +115,7 @@ def cmd_pg_int(args: argparse.Namespace, *, tier_override: str | None = None, de
 def cmd_e2e(args: argparse.Namespace, *, tier_override: str | None = None, default_fast_link: bool = True) -> int:
     tier = tier_override or getattr(args, "tier", "fast")
     no_lto = _effective_no_lto(args, default_fast_link=default_fast_link)
+    junit_dir = pathlib.Path(args.junit) if getattr(args, "junit", None) else None
 
     ensure_binaries(
         ["fsusblog-server", "fsusblog-cli", "fsusblog-plugin-worker"],
@@ -126,28 +127,27 @@ def cmd_e2e(args: argparse.Namespace, *, tier_override: str | None = None, defau
         source_roots=[REPO_ROOT / "src"],
     )
 
-    if _has_dir_files("tests/e2e", "test_*.py"):
-        env = os.environ.copy()
-        env["FSUSBLOG_TEST_TIER"] = tier
-        cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests/e2e", "-p", "test_*.py", "-v"]
-        if getattr(args, "fail_fast", False):
-            cmd.append("-f")
-        patterns = getattr(args, "filter", []) or []
-        if patterns:
-            cmd = [sys.executable, "-m", "unittest", "-v"]
-            if getattr(args, "fail_fast", False):
-                cmd.append("-f")
-            for pat in patterns:
-                cmd.extend(["-k", pat])
-            cmd.extend(sorted(str(p.relative_to(REPO_ROOT)) for p in (REPO_ROOT / "tests" / "e2e").glob("test_*.py")))
-        return _run(cmd, env=env, label=f"PG 18 E2E suite (tier={tier})")
+    if not _has_dir_files("tests/e2e", "test_*.py"):
+        sys.stderr.write("No E2E test modules found under tests/e2e/\n")
+        return 1
 
-    legacy_e2e = REPO_ROOT / "tools" / "verify_pg18_e2e.py"
-    if legacy_e2e.exists():
-        return _run([sys.executable, str(legacy_e2e)], label="Legacy PG 18 E2E suite (tools/verify_pg18_e2e.py)")
-
-    sys.stderr.write("No E2E test suite found under tests/e2e/ or tools/verify_pg18_e2e.py\n")
-    return 1
+    env = os.environ.copy()
+    env["FSUSBLOG_TEST_TIER"] = tier
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "tests" / "support" / "junit_runner.py"),
+        "--start-dir", "tests/e2e",
+        "--suite-name", "e2e",
+    ]
+    for pat in getattr(args, "filter", []) or []:
+        cmd.extend(["--filter", pat])
+    if getattr(args, "fail_fast", False):
+        cmd.append("--fail-fast")
+    if getattr(args, "strict_skip", False):
+        cmd.append("--strict-skip")
+    if junit_dir is not None:
+        cmd.extend(["--junit", str(junit_dir / "e2e.xml")])
+    return _run(cmd, env=env, label=f"PG 18 E2E suite (tier={tier})")
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
@@ -187,8 +187,30 @@ def cmd_bench(args: argparse.Namespace) -> int:
             rc = _run(cmd, label="PostgreSQL 18 EXPLAIN & wire benchmark")
             if rc != 0:
                 return rc
+        elif suite in ("http-protocols", "mixed-arrivals"):
+            ensure_binaries(
+                ["fsusblog-server", "fsusblog-cli", "fsusblog-plugin-worker"],
+                targets=["prod"],
+                no_build=args.no_build,
+                clean=args.clean,
+                no_lto=no_lto,
+                jobs=args.jobs,
+                source_roots=[REPO_ROOT / "src"],
+            )
+            cmd = [
+                sys.executable,
+                str(REPO_ROOT / "tests" / "bench" / "run_http_bench.py"),
+                "--mode", suite,
+                "--no-build",
+            ]
+            label = "HTTP/1.1 vs HTTP/2 protocol benchmark" if suite == "http-protocols" else "Fixed-arrival mixed workload benchmark"
+            rc = _run(cmd, label=label)
+            if rc != 0:
+                return rc
         else:
-            sys.stderr.write(f"Unknown benchmark suite: {suite!r} (supported: micro, pg-explain)\n")
+            sys.stderr.write(
+                f"Unknown benchmark suite: {suite!r} (supported: micro, pg-explain, http-protocols, mixed-arrivals)\n"
+            )
             return 2
     return 0
 
@@ -230,8 +252,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         print("\nPG 18 E2E modules:")
         for p in sorted((REPO_ROOT / "tests" / "e2e").glob("test_*.py")):
             print(f"  {p.relative_to(REPO_ROOT)}")
-    elif (REPO_ROOT / "tools" / "verify_pg18_e2e.py").exists():
-        print("\nPG 18 E2E: legacy tools/verify_pg18_e2e.py")
+    print("\nBenchmark suites: micro, pg-explain, http-protocols, mixed-arrivals")
     return 0
 
 
@@ -326,7 +347,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bench = sub.add_parser("bench", help="Run standalone performance benchmarks")
     add_common_build_flags(p_bench)
-    p_bench.add_argument("--suite", default="micro,pg-explain", help="Comma-separated suites: micro,pg-explain")
+    p_bench.add_argument(
+        "--suite",
+        default="micro,pg-explain",
+        help="Comma-separated suites: micro,pg-explain,http-protocols,mixed-arrivals",
+    )
     p_bench.add_argument("--tcp", action="store_true", help="Use loopback TCP for PG benchmarks")
     p_bench.add_argument("--search-compare", action="store_true", help="Include 1-vs-4 worker search build comparison in micro bench")
 

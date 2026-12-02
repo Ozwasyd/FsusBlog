@@ -20,9 +20,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify documentation links, structure, and code/config/module/CLI/schema parity
+      - name: Run Static Gate (Docs, Wire/Resources Parity, Support Tests)
         run: |
-          python3 tools/check-docs.py
+          python3 tools/test.py static
 
   linux-x86_64:
     name: Linux x86_64 (Clang + libc++ C++23 Modules + PG18 E2E)
@@ -49,24 +49,13 @@ jobs:
           ls -la /usr/lib/llvm-19/share/libc++/v1/std.cppm
           /usr/lib/postgresql/18/bin/postgres --version
 
-      - name: Build (-O3 ThinLTO) and Run Self-Test + Adversarial Tail-Latency Suite
+      - name: Build (-O3 ThinLTO) and Run Full CI Test Gate (Native + PG18 Integration + EXPLAIN + E2E)
         env:
           CLANGXX: /usr/bin/clang++-19
           STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
-        run: |
-          python3 tools/build.py --clean --run-selftest --pg-bench
-
-      - name: Run Isolated Vanilla PostgreSQL 18 EXPLAIN & Wire-Engine Benchmark Proof
-        env:
           PG_BIN: /usr/lib/postgresql/18/bin
         run: |
-          python3 tools/bench_pg18.py
-
-      - name: Run Isolated PostgreSQL 18 Full E2E Suite
-        env:
-          PG_BIN: /usr/lib/postgresql/18/bin
-        run: |
-          python3 tools/verify_pg18_e2e.py
+          python3 tools/test.py ci --clean --junit build/test-results
 
   macos-arm64:
     name: macOS ARM64 (Apple Silicon LLVM + libc++ C++23 Modules + PG18 E2E)
@@ -85,14 +74,6 @@ jobs:
           ls -la "$(brew --prefix llvm)/share/libc++/v1/std.cppm"
           "$(brew --prefix postgresql@18)/bin/postgres" --version
 
-      - name: Build (-O3 ThinLTO) and Run Self-Test + Adversarial Tail-Latency Suite
+      - name: Build (-O3 ThinLTO) and Run Full CI Test Gate (Native + PG18 Integration + EXPLAIN + E2E)
         run: |
-          python3 tools/build.py --clean --run-selftest --pg-bench
-
-      - name: Run Isolated Vanilla PostgreSQL 18 EXPLAIN & Wire-Engine Benchmark Proof
-        run: |
-          PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/bench_pg18.py
-
-      - name: Run Isolated PostgreSQL 18 Full E2E Suite
-        run: |
-          PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/verify_pg18_e2e.py
+          PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/test.py ci --clean --junit build/test-results
