@@ -24,6 +24,9 @@ const sitePage = () => import('./views/SitePage.vue')
 const router = createRouter({
   history: createWebHistory(),
   scrollBehavior: (to, from) => {
+    // A direct article is already readable before the router's first navigation.
+    if (from === START_LOCATION && to.name === 'article' && document.querySelector('#app > .public-initial > main > article'))
+      return false
     if (to.name === 'archive' && to.path === from.path && (to.hash || from.hash))
       return false // The browser handles the archive's in-page year anchors.
     if (to.hash === '#article-comments-title' && document.querySelector(to.hash))

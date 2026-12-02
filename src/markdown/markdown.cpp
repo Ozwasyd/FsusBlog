@@ -463,6 +463,15 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
     std::unordered_map<std::string, int> slug_counts;
     std::string inline_scratch;
 
+    // Keep the opening blocks eager. Each complete group becomes a single
+    // offscreen layout boundary in the public article stylesheet.
+    constexpr std::size_t group_size = 32;
+    const bool group_prose = opts.group_article_paragraphs && markdown.size() >= 64 * 1024;
+    std::size_t blocks = 0;
+    std::size_t plain_count = 0;
+    std::size_t group_start = 0;
+    std::size_t previous_plain_end = 0;
+
     std::size_t i = 0;
     while (i < lines.size()) {
         std::string_view line = lines[i];
@@ -473,6 +482,8 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
             ++i;
             continue;
         }
+
+        ++blocks;
 
         // Fenced code block
         if (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
@@ -641,7 +652,9 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
         }
 
         // Paragraph (raw HTML tags in markdown are escaped via render_inlines!)
+        const auto paragraph_start = html.size();
         html += "<p>";
+        const auto text_start = html.size();
         bool first_p = true;
         while (i < lines.size()) {
             std::string_view pt = lines[i];
@@ -656,7 +669,22 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
             render_inlines(html, pt, opts);
             ++i;
         }
+        // Any literal '<' emitted inside this paragraph came from the inline
+        // renderer. Keep links, code, emphasized text and media outside groups.
+        const bool plain = group_prose && blocks > group_size && html.find('<', text_start) == std::string::npos;
         html += "</p>\n";
+        if (plain) {
+            if (plain_count == 0 || paragraph_start != previous_plain_end) {
+                group_start = paragraph_start;
+                plain_count = 0;
+            }
+            if (++plain_count == group_size) {
+                html.insert(group_start, "<div class=\"article-prose-group\">");
+                html += "</div>";
+                plain_count = 0;
+            }
+            previous_plain_end = html.size();
+        }
     }
     return html;
 }

@@ -29,6 +29,7 @@ struct SyntaxFeatures {
 struct HtmlRenderOptions {
     bool allow_private_attachment_urls = false;
     bool add_heading_ids = true;
+    bool group_article_paragraphs = false;
 };
 
 [[nodiscard]] std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts = {});

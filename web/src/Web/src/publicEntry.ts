@@ -10,7 +10,12 @@ type InitialListing = PreloadedListing<ListingResult> & { scope: ListingScope; p
 type InitialArticle = {
   value: Awaited<ReturnType<typeof api.publicArticle>>
   images?: readonly PublicArticleImage[]
-  serverReading?: { body: HTMLElement; focused?: HTMLElement }
+  serverReading?: {
+    body: HTMLElement
+    focused?: HTMLElement
+    selected?: [Node, number, Node, number]
+    scrolled?: { element: HTMLElement; top: number }
+  }
 }
 type InitialTaxonomy = PreloadedListing<{ metadata: TaxonomyMetadata; result: ListingResult }> & {
   kind: TaxonomyKind
@@ -119,6 +124,15 @@ export async function preloadPublicRoute(
   await fetchPublicRoute(route, signal)
 }
 
+const readingBlocks = 'p,li,h1,h2,h3,h4,h5,h6,pre,th,td,blockquote'
+export function visibleReadingBlock(body: HTMLElement): HTMLElement | undefined {
+  const rect = body.getBoundingClientRect()
+  if (rect.top >= 0 || rect.bottom <= 0) return
+  const point = document.elementFromPoint(rect.left + rect.width / 2, Math.min(innerHeight / 2, rect.bottom - 1))
+  const block = point?.closest<HTMLElement>(readingBlocks)
+  return block && body.contains(block) ? block : body
+}
+
 export function captureInitialArticleBody(id: unknown) {
   const initial = article
   if (!initial || initial.value.id !== Number(id)) return
@@ -130,7 +144,18 @@ export function captureInitialArticleBody(id: unknown) {
   const active = document.activeElement
   const focused = active instanceof HTMLElement && (body.contains(active) || active === body.closest('main'))
     ? active : undefined
-  initial.serverReading = { body, focused }
+  const retained: NonNullable<InitialArticle['serverReading']> = { body, focused }
+  const selection = document.getSelection()
+  if (selection && !selection.isCollapsed && selection.anchorNode && selection.focusNode &&
+      body.contains(selection.anchorNode) && body.contains(selection.focusNode)) {
+    // A live Range collapses when Vue removes the original app subtree.
+    retained.selected = [selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset]
+  }
+  if (window.scrollY > 0) {
+    const element = visibleReadingBlock(body) ?? body
+    retained.scrolled = { element, top: element.getBoundingClientRect().top }
+  }
+  initial.serverReading = retained
 }
 
 export function readInitialArticle(id: number) {
