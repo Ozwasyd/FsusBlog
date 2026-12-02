@@ -40,6 +40,16 @@ EXPORT_RE = re.compile(r'^\s*export\s+module\s+([A-Za-z0-9_.]+)\s*;', re.MULTILI
 IMPL_MOD_RE = re.compile(r'^\s*module\s+([A-Za-z0-9_.]+)\s*;', re.MULTILINE)
 IMPORT_RE = re.compile(r'^\s*(?:export\s+)?import\s+([A-Za-z0-9_.]+)\s*;', re.MULTILINE)
 
+VALID_TARGETS = {
+    'prod',
+    'native-tests',
+    'pg-tests',
+    'bench',
+    'legacy-selftest',
+    'legacy-pgbench',
+    'all',
+}
+
 
 def run_cmd(cmd: list[str], desc: str):
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -50,6 +60,76 @@ def run_cmd(cmd: list[str], desc: str):
         sys.stderr.write(res.stderr)
 
 
+def topo_sort_modules(modules: dict[str, dict], external_modules: set[str] | None = None) -> list[str]:
+    known_external = external_modules or set()
+    ordered: list[str] = []
+    state: dict[str, int] = {}
+
+    def visit(name: str):
+        if name in known_external:
+            return
+        st = state.get(name, 0)
+        if st == 2:
+            return
+        if st == 1:
+            raise RuntimeError(f'Cyclic module dependency involving {name}')
+        if name not in modules:
+            raise RuntimeError(f'Unknown imported module: {name}')
+        state[name] = 1
+        for dep in modules[name]['imports']:
+            visit(dep)
+        state[name] = 2
+        ordered.append(name)
+
+    for mname in modules:
+        visit(mname)
+    return ordered
+
+
+def discover_modules(paths: list[pathlib.Path]) -> dict[str, dict]:
+    modules: dict[str, dict] = {}
+    for f in sorted(paths):
+        txt = f.read_text(encoding='utf-8')
+        m = EXPORT_RE.search(txt)
+        if not m:
+            raise RuntimeError(f'{f} missing export module declaration')
+        mod_name = m.group(1)
+        imports = [imp for imp in IMPORT_RE.findall(txt) if imp != 'std']
+        modules[mod_name] = {'path': f, 'imports': imports}
+    return modules
+
+
+def needs_link(out_bin: pathlib.Path, inputs: list[pathlib.Path]) -> bool:
+    if not out_bin.exists():
+        return True
+    bin_mtime = out_bin.stat().st_mtime
+    return any(p.stat().st_mtime > bin_mtime for p in inputs)
+
+
+def parse_targets(raw_targets: list[str], args: argparse.Namespace) -> set[str]:
+    selected: set[str] = set()
+    if raw_targets:
+        for item in raw_targets:
+            for tok in item.split(','):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                if tok not in VALID_TARGETS:
+                    raise SystemExit(f'Unknown target: {tok!r} (valid: {", ".join(sorted(VALID_TARGETS))})')
+                if tok == 'all':
+                    selected.update({'prod', 'native-tests', 'pg-tests', 'bench', 'legacy-selftest', 'legacy-pgbench'})
+                else:
+                    selected.add(tok)
+    else:
+        selected.add('prod')
+
+    if args.selftest or args.run_selftest:
+        selected.add('legacy-selftest')
+    if args.pg_bench:
+        selected.add('legacy-pgbench')
+    return selected
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--pcm-only', action='store_true', help='Only generate sources and precompile .cppm -> .pcm')
@@ -58,21 +138,31 @@ def main() -> int:
     ap.add_argument('--native', action='store_true', help='Enable -march=native/-mcpu=native tuning')
     ap.add_argument('--pgo-gen', action='store_true', help='Build with PGO profile generation (-fprofile-instr-generate)')
     ap.add_argument('--pgo-use', type=str, default='', help='Build with PGO profile data (-fprofile-instr-use=...)')
-    ap.add_argument('--selftest', action='store_true', help='Also build (and optionally run) tests/selftest.cpp')
-    ap.add_argument('--run-selftest', action='store_true', help='Build and immediately execute build/bin/fsusblog-selftest')
-    ap.add_argument('--pg-bench', action='store_true', help='Also build tests/pg_bench.cpp -> build/bin/fsusblog-pgbench')
+    ap.add_argument('--selftest', action='store_true', help='Also build legacy tests/selftest.cpp')
+    ap.add_argument('--run-selftest', action='store_true', help='Build and immediately execute legacy build/bin/fsusblog-selftest')
+    ap.add_argument('--pg-bench', action='store_true', help='Also build legacy tests/pg_bench.cpp -> build/bin/fsusblog-pgbench')
+    ap.add_argument(
+        '--targets',
+        action='append',
+        default=[],
+        help='Comma-separated build targets: prod,native-tests,pg-tests,bench,legacy-selftest,legacy-pgbench,all',
+    )
     ap.add_argument('-j', '--jobs', type=int, default=max(1, min(8, os.cpu_count() or 4)), help='Parallel compilation jobs')
     args = ap.parse_args()
+
+    selected_targets = parse_targets(args.targets, args)
 
     repo = pathlib.Path(__file__).resolve().parent.parent
     build_dir = repo / 'build'
     pcm_dir = build_dir / 'pcm'
     obj_dir = build_dir / 'obj'
+    test_pcm_dir = build_dir / 'pcm_test'
+    test_obj_dir = build_dir / 'obj_test'
     bin_dir = build_dir / 'bin'
 
     if args.clean and build_dir.exists():
         shutil.rmtree(build_dir)
-    for d in (pcm_dir, obj_dir, bin_dir):
+    for d in (pcm_dir, obj_dir, test_pcm_dir, test_obj_dir, bin_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     if not (repo / 'src' / 'wire' / 'wire_generated.cppm').exists():
@@ -128,14 +218,13 @@ def main() -> int:
         pcm_obj_flags.append(f'-fprofile-instr-use={args.pgo_use}')
         link_opt_flags.append(f'-fprofile-instr-use={args.pgo_use}')
 
-    # Detect flag changes so switching between O2/O3/LTO/PGO rebuilds cleanly without stale PCM/obj ABI mismatch
+    # Detect flag changes so switching between LTO/no-LTO/PGO rebuilds cleanly without stale PCM/obj ABI mismatch
     flags_stamp = build_dir / 'flags.stamp'
     flags_sig = ' '.join(cxxflags)
     if flags_stamp.exists() and flags_stamp.read_text(encoding='utf-8') != flags_sig:
-        shutil.rmtree(pcm_dir, ignore_errors=True)
-        shutil.rmtree(obj_dir, ignore_errors=True)
-        pcm_dir.mkdir(parents=True, exist_ok=True)
-        obj_dir.mkdir(parents=True, exist_ok=True)
+        for d in (pcm_dir, obj_dir, test_pcm_dir, test_obj_dir, bin_dir):
+            shutil.rmtree(d, ignore_errors=True)
+            d.mkdir(parents=True, exist_ok=True)
     flags_stamp.write_text(flags_sig, encoding='utf-8')
 
     warnflags = ['-Wall', '-Wextra', '-Wpedantic', '-Wno-unused-parameter']
@@ -148,36 +237,9 @@ def main() -> int:
     if not args.pcm_only and (not std_obj.exists() or std_pcm.stat().st_mtime > std_obj.stat().st_mtime):
         run_cmd([clang, *pcm_obj_flags, '-c', str(std_pcm), '-o', str(std_obj)], 'std.pcm.o')
 
-    cppm_files = sorted((repo / 'src').rglob('*.cppm'))
-    modules = {}
-    for f in cppm_files:
-        txt = f.read_text(encoding='utf-8')
-        m = EXPORT_RE.search(txt)
-        if not m:
-            raise RuntimeError(f'{f} missing export module declaration')
-        mod_name = m.group(1)
-        imports = [imp for imp in IMPORT_RE.findall(txt) if imp != 'std']
-        modules[mod_name] = {'path': f, 'imports': imports}
-
-    ordered = []
-    state = {}
-
-    def visit(name: str):
-        st = state.get(name, 0)
-        if st == 2:
-            return
-        if st == 1:
-            raise RuntimeError(f'Cyclic module dependency involving {name}')
-        if name not in modules:
-            raise RuntimeError(f'Unknown imported module: {name}')
-        state[name] = 1
-        for dep in modules[name]['imports']:
-            visit(dep)
-        state[name] = 2
-        ordered.append(name)
-
-    for mname in modules:
-        visit(mname)
+    # 1. Production C++23 named modules under src/
+    modules = discover_modules(list((repo / 'src').rglob('*.cppm')))
+    ordered = topo_sort_modules(modules)
 
     pcm_objs = [std_obj]
     pcm_obj_jobs = []
@@ -205,13 +267,44 @@ def main() -> int:
         print(f'Successfully precompiled {len(ordered)} C++23 modules into {pcm_dir}')
         return 0
 
+    # 2. Test-only C++23 named modules under tests/native/ (kept isolated in build/pcm_test/)
+    want_test_modules = bool(selected_targets & {'native-tests', 'pg-tests', 'bench'})
+    test_modules: dict[str, dict] = {}
+    test_pcm_objs: list[pathlib.Path] = []
+    test_module_flags = [f'-fprebuilt-module-path={pcm_dir}', f'-fprebuilt-module-path={test_pcm_dir}']
+    if want_test_modules and (repo / 'tests' / 'native').exists():
+        test_modules = discover_modules(list((repo / 'tests' / 'native').rglob('*.cppm')))
+        test_ordered = topo_sort_modules(test_modules, external_modules=set(modules.keys()))
+        for mname in test_ordered:
+            src_file = test_modules[mname]['path']
+            pcm_file = test_pcm_dir / f'{mname}.pcm'
+            obj_file = test_obj_dir / f'{mname}.pcm.o'
+            dep_mtimes = [src_file.stat().st_mtime, std_pcm.stat().st_mtime]
+            for dep in test_modules[mname]['imports']:
+                dep_pcm = (pcm_dir / f'{dep}.pcm') if dep in modules else (test_pcm_dir / f'{dep}.pcm')
+                dep_mtimes.append(dep_pcm.stat().st_mtime)
+            newest_input = max(dep_mtimes)
+            if not pcm_file.exists() or newest_input > pcm_file.stat().st_mtime:
+                print(f'  [TEST-PCM] {mname} ({src_file.relative_to(repo)})')
+                run_cmd(
+                    [clang, *cxxflags, *warnflags, *test_module_flags, '--precompile', str(src_file), '-o', str(pcm_file)],
+                    f'test-pcm {mname}',
+                )
+            if not obj_file.exists() or pcm_file.stat().st_mtime > obj_file.stat().st_mtime:
+                pcm_obj_jobs.append(([clang, *pcm_obj_flags, *test_module_flags, '-c', str(pcm_file), '-o', str(obj_file)], f'test-pcm.o {mname}'))
+            test_pcm_objs.append(obj_file)
+
+    # 3. Compile production implementation .cpp files under src/
     cpp_files = sorted((repo / 'src').rglob('*.cpp'))
-    lib_objs = []
-    entry_mains = {}
+    lib_objs: list[pathlib.Path] = []
+    entry_mains: dict[str, pathlib.Path] = {}
     compile_jobs = list(pcm_obj_jobs)
 
     for f in cpp_files:
         rel = f.relative_to(repo / 'src')
+        is_entry = f.name in ('server_main.cpp', 'cli_main.cpp', 'plugin_worker_main.cpp')
+        if is_entry and 'prod' not in selected_targets:
+            continue
         stem_id = '__'.join(rel.parts) + '.o'
         obj_file = obj_dir / stem_id
         txt = f.read_text(encoding='utf-8')
@@ -228,41 +321,78 @@ def main() -> int:
                 [clang, *cxxflags, *warnflags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(f), '-o', str(obj_file)],
                 f'cxx {rel}',
             ))
-        if f.name in ('server_main.cpp', 'cli_main.cpp', 'plugin_worker_main.cpp'):
+        if is_entry:
             entry_mains[f.name] = obj_file
         else:
             lib_objs.append(obj_file)
 
-    build_selftest = args.selftest or args.run_selftest
-    selftest_cpp = repo / 'tests' / 'selftest.cpp'
-    selftest_obj = obj_dir / 'tests__selftest.cpp.o'
-    if build_selftest and selftest_cpp.exists():
-        txt = selftest_cpp.read_text(encoding='utf-8')
-        dep_mtimes = [selftest_cpp.stat().st_mtime, std_pcm.stat().st_mtime]
+    def schedule_test_cpp(src_file: pathlib.Path, out_dir: pathlib.Path, extra_mod_flags: list[str]) -> pathlib.Path:
+        rel = src_file.relative_to(repo)
+        obj_file = out_dir / ('__'.join(rel.parts) + '.o')
+        txt = src_file.read_text(encoding='utf-8')
+        dep_mtimes = [src_file.stat().st_mtime, std_pcm.stat().st_mtime]
+        m_impl = IMPL_MOD_RE.search(txt)
+        if m_impl:
+            mod = m_impl.group(1)
+            if mod in modules:
+                dep_mtimes.append((pcm_dir / f'{mod}.pcm').stat().st_mtime)
+            elif mod in test_modules:
+                dep_mtimes.append((test_pcm_dir / f'{mod}.pcm').stat().st_mtime)
         for imp in IMPORT_RE.findall(txt):
             if imp in modules:
                 dep_mtimes.append((pcm_dir / f'{imp}.pcm').stat().st_mtime)
-        if not selftest_obj.exists() or max(dep_mtimes) > selftest_obj.stat().st_mtime:
-            print('  [CXX] tests/selftest.cpp')
+            elif imp in test_modules:
+                dep_mtimes.append((test_pcm_dir / f'{imp}.pcm').stat().st_mtime)
+        if not obj_file.exists() or max(dep_mtimes) > obj_file.stat().st_mtime:
+            print(f'  [CXX] {rel}')
             compile_jobs.append((
-                [clang, *cxxflags, *warnflags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(selftest_cpp), '-o', str(selftest_obj)],
-                'cxx tests/selftest.cpp',
+                [clang, *cxxflags, *warnflags, *extra_mod_flags, '-c', str(src_file), '-o', str(obj_file)],
+                f'cxx {rel}',
             ))
+        return obj_file
+
+    # 4. Schedule new modular test targets under tests/native/ and tests/bench/
+    test_main_cpp = repo / 'tests' / 'native' / 'harness' / 'test_main.cpp'
+    test_main_obj: pathlib.Path | None = None
+
+    native_test_objs: list[pathlib.Path] = []
+    if 'native-tests' in selected_targets and test_main_cpp.exists():
+        unit_files = sorted((repo / 'tests' / 'native' / 'unit').glob('*.cpp')) if (repo / 'tests' / 'native' / 'unit').exists() else []
+        int_files = sorted((repo / 'tests' / 'native' / 'integration').glob('*.cpp')) if (repo / 'tests' / 'native' / 'integration').exists() else []
+        if unit_files or int_files:
+            test_main_obj = schedule_test_cpp(test_main_cpp, test_obj_dir, test_module_flags)
+            for src_file in (*unit_files, *int_files):
+                native_test_objs.append(schedule_test_cpp(src_file, test_obj_dir, test_module_flags))
+
+    pg_test_objs: list[pathlib.Path] = []
+    if 'pg-tests' in selected_targets and test_main_cpp.exists():
+        pg_files = sorted((repo / 'tests' / 'native' / 'pg').glob('*.cpp')) if (repo / 'tests' / 'native' / 'pg').exists() else []
+        if pg_files:
+            if test_main_obj is None:
+                test_main_obj = schedule_test_cpp(test_main_cpp, test_obj_dir, test_module_flags)
+            for src_file in pg_files:
+                pg_test_objs.append(schedule_test_cpp(src_file, test_obj_dir, test_module_flags))
+
+    bench_bins: list[tuple[str, pathlib.Path]] = []
+    if 'bench' in selected_targets and (repo / 'tests' / 'bench').exists():
+        for src_name, bin_name in (
+            ('native_microbench.cpp', 'fsusblog-bench-native'),
+            ('pg_explain_bench.cpp', 'fsusblog-bench-pg'),
+        ):
+            src_file = repo / 'tests' / 'bench' / src_name
+            if src_file.exists():
+                bench_bins.append((bin_name, schedule_test_cpp(src_file, test_obj_dir, test_module_flags)))
+
+    # 5. Legacy selftest.cpp / pg_bench.cpp targets (kept during migration until Phase 2 removes them)
+    selftest_cpp = repo / 'tests' / 'selftest.cpp'
+    selftest_obj: pathlib.Path | None = None
+    if 'legacy-selftest' in selected_targets and selftest_cpp.exists():
+        selftest_obj = schedule_test_cpp(selftest_cpp, obj_dir, [f'-fprebuilt-module-path={pcm_dir}'])
 
     pgbench_cpp = repo / 'tests' / 'pg_bench.cpp'
-    pgbench_obj = obj_dir / 'tests__pg_bench.cpp.o'
-    if args.pg_bench and pgbench_cpp.exists():
-        txt = pgbench_cpp.read_text(encoding='utf-8')
-        dep_mtimes = [pgbench_cpp.stat().st_mtime, std_pcm.stat().st_mtime]
-        for imp in IMPORT_RE.findall(txt):
-            if imp in modules:
-                dep_mtimes.append((pcm_dir / f'{imp}.pcm').stat().st_mtime)
-        if not pgbench_obj.exists() or max(dep_mtimes) > pgbench_obj.stat().st_mtime:
-            print('  [CXX] tests/pg_bench.cpp')
-            compile_jobs.append((
-                [clang, *cxxflags, *warnflags, f'-fprebuilt-module-path={pcm_dir}', '-c', str(pgbench_cpp), '-o', str(pgbench_obj)],
-                'cxx tests/pg_bench.cpp',
-            ))
+    pgbench_obj: pathlib.Path | None = None
+    if 'legacy-pgbench' in selected_targets and pgbench_cpp.exists():
+        pgbench_obj = schedule_test_cpp(pgbench_cpp, obj_dir, [f'-fprebuilt-module-path={pcm_dir}'])
 
     if compile_jobs:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
@@ -274,36 +404,40 @@ def main() -> int:
     if libcxx_dir:
         ldflags.extend([f'-L{libcxx_dir}', f'-Wl,-rpath,{libcxx_dir}'])
 
-    targets = [
-        ('fsusblog-server', 'server_main.cpp'),
-        ('fsusblog-cli', 'cli_main.cpp'),
-        ('fsusblog-plugin-worker', 'plugin_worker_main.cpp'),
-    ]
     link_jobs = []
-    for bin_name, main_cpp in targets:
-        if main_cpp in entry_mains:
-            out_bin = bin_dir / bin_name
+
+    def schedule_link(bin_name: str, inputs: list[pathlib.Path]):
+        out_bin = bin_dir / bin_name
+        if needs_link(out_bin, inputs):
             print(f'  [LINK] {out_bin.relative_to(repo)}')
             link_jobs.append((
-                [clang, *ldflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(entry_mains[main_cpp]), '-o', str(out_bin)],
+                [clang, *ldflags, *[str(o) for o in inputs], '-o', str(out_bin)],
                 f'link {bin_name}',
             ))
 
-    if build_selftest and selftest_cpp.exists():
-        out_bin = bin_dir / 'fsusblog-selftest'
-        print(f'  [LINK] {out_bin.relative_to(repo)}')
-        link_jobs.append((
-            [clang, *ldflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(selftest_obj), '-o', str(out_bin)],
-            'link fsusblog-selftest',
-        ))
+    if 'prod' in selected_targets:
+        for bin_name, main_cpp in (
+            ('fsusblog-server', 'server_main.cpp'),
+            ('fsusblog-cli', 'cli_main.cpp'),
+            ('fsusblog-plugin-worker', 'plugin_worker_main.cpp'),
+        ):
+            if main_cpp in entry_mains:
+                schedule_link(bin_name, [*pcm_objs, *lib_objs, entry_mains[main_cpp]])
 
-    if args.pg_bench and pgbench_cpp.exists():
-        out_bin = bin_dir / 'fsusblog-pgbench'
-        print(f'  [LINK] {out_bin.relative_to(repo)}')
-        link_jobs.append((
-            [clang, *ldflags, *[str(o) for o in pcm_objs], *[str(o) for o in lib_objs], str(pgbench_obj), '-o', str(out_bin)],
-            'link fsusblog-pgbench',
-        ))
+    if native_test_objs and test_main_obj is not None:
+        schedule_link('fsusblog-test-native', [*pcm_objs, *lib_objs, *test_pcm_objs, test_main_obj, *native_test_objs])
+
+    if pg_test_objs and test_main_obj is not None:
+        schedule_link('fsusblog-test-pg', [*pcm_objs, *lib_objs, *test_pcm_objs, test_main_obj, *pg_test_objs])
+
+    for bin_name, bench_obj in bench_bins:
+        schedule_link(bin_name, [*pcm_objs, *lib_objs, *test_pcm_objs, bench_obj])
+
+    if selftest_obj is not None:
+        schedule_link('fsusblog-selftest', [*pcm_objs, *lib_objs, selftest_obj])
+
+    if pgbench_obj is not None:
+        schedule_link('fsusblog-pgbench', [*pcm_objs, *lib_objs, pgbench_obj])
 
     if link_jobs:
         with ThreadPoolExecutor(max_workers=max(1, min(4, args.jobs))) as pool:

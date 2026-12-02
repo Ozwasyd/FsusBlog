@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Embeds SQL schema and static JSON/Unicode assets into C++23 module fsus.resources."""
 
+import argparse
 import pathlib
 import sys
 
@@ -24,6 +25,10 @@ ASSETS = [
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description='Embed or verify static assets in C++23 module fsus.resources.')
+    ap.add_argument('--check', action='store_true', help='Verify src/base/resources.cppm and resources.cpp match source assets without writing')
+    args = ap.parse_args()
+
     repo = pathlib.Path(__file__).resolve().parent.parent
     mod_path = repo / 'src' / 'base' / 'resources.cppm'
     cpp_path = repo / 'src' / 'base' / 'resources.cpp'
@@ -57,8 +62,28 @@ def main() -> int:
     mod.append('} // namespace fsus::resources\n')
     cpp.append('} // namespace fsus::resources\n')
 
-    mod_path.write_text('\n'.join(mod), encoding='utf-8')
-    cpp_path.write_text('\n'.join(cpp), encoding='utf-8')
+    mod_rendered = '\n'.join(mod)
+    cpp_rendered = '\n'.join(cpp)
+
+    if args.check:
+        errors: list[str] = []
+        for target_path, expected in ((mod_path, mod_rendered), (cpp_path, cpp_rendered)):
+            if not target_path.exists():
+                errors.append(f'Missing embedded resource file: {target_path.relative_to(repo)}')
+            elif target_path.read_text(encoding='utf-8') != expected:
+                errors.append(
+                    f'Out-of-date embedded resource file: {target_path.relative_to(repo)} '
+                    '(run `python3 tools/embed_resources.py`)'
+                )
+        if errors:
+            for err in errors:
+                sys.stderr.write(f'RESOURCE CHECK FAILED: {err}\n')
+            return 1
+        print(f'Resource check passed: {len(ASSETS)} embedded assets match {mod_path.relative_to(repo)} and {cpp_path.relative_to(repo)}.')
+        return 0
+
+    mod_path.write_text(mod_rendered, encoding='utf-8')
+    cpp_path.write_text(cpp_rendered, encoding='utf-8')
     print(f'Embedded {len(ASSETS)} assets into module {mod_path}')
     return 0
 
