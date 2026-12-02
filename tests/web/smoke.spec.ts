@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test, type Page } from '@playwright/test'
 
 const ARTICLE_ID = process.env.FSUSBLOG_E2E_ARTICLE_ID || '1'
+const LONG_ARTICLE_ID = process.env.FSUSBLOG_E2E_LONG_ARTICLE_ID || '2'
 const ARTICLE_TITLE = process.env.FSUSBLOG_E2E_ARTICLE_TITLE || 'FsusBlogV3'
 
 interface PageDiagnostics {
@@ -131,7 +132,7 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
       releaseListing()
     }
 
-    await expect(page.locator('#app[data-v-app]').getByText(ARTICLE_TITLE, { exact: true })).toBeVisible()
+    await expect(page.locator('#app[data-v-app] .article-list').getByRole('link', { name: ARTICLE_TITLE, exact: true })).toBeVisible()
     expect(listingRequests).toBe(1)
   })
 
@@ -148,7 +149,7 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     expect(listingRequests).toBe(1)
     await retry.click()
 
-    await expect(page.locator('#app[data-v-app]').getByText(ARTICLE_TITLE, { exact: true })).toBeVisible()
+    await expect(page.locator('#app[data-v-app] .article-list').getByRole('link', { name: ARTICLE_TITLE, exact: true })).toBeVisible()
     expect(listingRequests).toBe(2)
   })
 
@@ -166,6 +167,25 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
 
     await assertNoHorizontalOverflow(page)
     assertCleanDiagnostics(diag)
+  })
+
+  test('a long published article keeps its final rich paragraph and link reachable from the home list', async ({ page }) => {
+    await page.goto('/')
+    await page.locator(`#app[data-v-app] .article-list a[href="/article/${LONG_ARTICLE_ID}"]`).click()
+    const body = page.locator('[data-fsus-article-read-body] [data-markdown-renderer][aria-busy="false"]')
+    await expect(body.getByText(/^Reading record 1\. /).first()).toBeVisible()
+    await body.evaluate(element => {
+      const bottom = element.getBoundingClientRect().bottom
+      window.scrollBy({ top: bottom - window.innerHeight * 0.8, behavior: 'instant' })
+    })
+    const heading = body.getByRole('heading', { name: 'Closing references', exact: true })
+    await expect(heading).toBeInViewport()
+    const last = body.locator('p').filter({ hasText: 'The final published paragraph' })
+    const link = last.getByRole('link', { name: 'the public archive' })
+    await expect(link).toHaveAttribute('href', /\/archive$/)
+    await link.focus()
+    await expect(link).toBeFocused()
+    await expect(link).toBeInViewport()
   })
 
   test('article keeps verified server text until the safe fallback is ready when Markdown Wasm is unavailable', async ({ page }) => {
