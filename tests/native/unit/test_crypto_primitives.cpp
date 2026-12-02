@@ -1,0 +1,299 @@
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.crypto;
+import fsus.json;
+import fsus.zip;
+import fsus.test;
+import fsus.test.http;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+
+namespace {
+
+void test_p256_rfc6979_vectors() {
+    // RFC 6979 appendix A.2.5: P-256/SHA-256. Preserve the canonical
+    // low-S form used by the server (the "sample" vector supplies high-S).
+    const auto raw = from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721").value();
+    const auto public_key = from_hex(
+        "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
+        "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299").value();
+    const auto pair = crypto::p256_load_pkcs8(raw);
+    check(pair && std::ranges::equal(pair->uncompressed_public, public_key),
+          "RFC 6979 P-256 canonical public key");
+    const auto scalar = crypto::p256_load_private_scalar(pair->pkcs8_der);
+    check(scalar && std::ranges::equal(*scalar, raw), "P-256 scalar-only parser preserves PKCS#8 identity");
+    const std::array<std::uint8_t, 32> zero{};
+    check(!crypto::p256_load_private_scalar(zero), "P-256 scalar-only parser rejects zero");
+    const auto order = from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").value();
+    check(!crypto::p256_load_private_scalar(order), "P-256 scalar-only parser rejects group order");
+    const auto sample = from_hex(
+        "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+        "0834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9").value();
+    const auto other = from_hex(
+        "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367"
+        "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083").value();
+    auto sign_sample = crypto::p256_sign_p1363(*scalar, as_bytes("sample"));
+    const auto sign_other = crypto::p256_sign_p1363(*scalar, as_bytes("test"));
+    check(std::ranges::equal(sign_sample, sample) && std::ranges::equal(sign_other, other),
+          "RFC 6979 deterministic P-256 signatures including low-S normalization");
+    check(crypto::p256_verify_p1363(pair->uncompressed_public, as_bytes("sample"), sign_sample),
+          "RFC 6979 P-256 signature verification");
+    sign_sample.back() ^= 1;
+    check(!crypto::p256_verify_p1363(pair->uncompressed_public, as_bytes("sample"), sign_sample),
+          "P-256 rejects modified signature");
+    std::cout << "  [PASS] RFC 6979 deterministic P-256 key and signature vectors\n";
+}
+
+void test_low_level_primitives_and_crypto() {
+    // Hardware SHA-256 (NIST short + multi-KB streaming)
+    auto h = crypto::Sha256::hash("abc");
+    check(to_lower_hex(h) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 NIST vector");
+    std::vector<std::uint8_t> big(8197);
+    for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<std::uint8_t>((i * 73 + 19) & 0xFFu);
+    crypto::Sha256 st_sha;
+    st_sha.update(std::span<const std::uint8_t>(big.data(), 137));
+    st_sha.update(std::span<const std::uint8_t>(big.data() + 137, 4096));
+    st_sha.update(std::span<const std::uint8_t>(big.data() + 4233, big.size() - 4233));
+    check(st_sha.finalize() == crypto::Sha256::hash(big), "SHA-256 hardware streaming parity");
+
+    // Zero-alloc PBKDF2-HMAC-SHA256 RFC 6070 vector (c=4096)
+    auto pbk = crypto::pbkdf2_hmac_sha256(as_bytes("password"), as_bytes("salt"), 4096);
+    check(to_lower_hex(pbk) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+          "Zero-alloc PBKDF2-HMAC-SHA256 RFC 6070 vector");
+
+    // Official NIST SP 800-38D AES-256-GCM Test Cases 13..16 + OpenSSL 3 cross-verified 137B/73B multi-block vector!
+    auto check_gcm_vec = [&](std::string_view k_hex, std::string_view iv_hex, std::string_view pt_hex,
+                             std::string_view aad_hex, std::string_view exp_ct_hex, std::string_view exp_tag_hex,
+                             std::string_view label) {
+        auto kv = from_hex(k_hex), ivv = from_hex(iv_hex), ptv = from_hex(pt_hex), aadv = from_hex(aad_hex);
+        check(kv && kv->size() == 32 && ivv && ivv->size() == 12 && ptv && aadv, label);
+        std::array<std::uint8_t, 32> k{};
+        std::array<std::uint8_t, 12> iv{};
+        std::memcpy(k.data(), kv->data(), 32);
+        std::memcpy(iv.data(), ivv->data(), 12);
+        std::array<std::uint8_t, 16> out_tag{};
+        auto ct = crypto::aes256_gcm_seal(k, iv, *ptv, *aadv, out_tag);
+        check(to_lower_hex(ct) == exp_ct_hex, label);
+        check(to_lower_hex(out_tag) == exp_tag_hex, label);
+        auto pt_dec = crypto::aes256_gcm_open(k, iv, ct, *aadv, out_tag);
+        check(pt_dec.has_value() && crypto::fixed_time_equals(*pt_dec, *ptv), label);
+    };
+    check_gcm_vec(
+        "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000", "", "",
+        "", "530f8afbc74536b9a963b4f1c4cb738b", "NIST SP 800-38D AES-256-GCM TC13 (empty)");
+    check_gcm_vec(
+        "0000000000000000000000000000000000000000000000000000000000000000", "000000000000000000000000",
+        "00000000000000000000000000000000", "",
+        "cea7403d4d606b6e074ec5d3baf39d18", "d0d1c8a799996bf0265b98b5d48ab919", "NIST SP 800-38D AES-256-GCM TC14 (16B)");
+    check_gcm_vec(
+        "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888",
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255", "",
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad",
+        "b094dac5d93471bdec1a502270e3cc6c", "NIST SP 800-38D AES-256-GCM TC15 (64B 4-way stitched)");
+    check_gcm_vec(
+        "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888",
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+        "76fc6ece0f4e1768cddf8853bb2d551b", "NIST SP 800-38D AES-256-GCM TC16 (60B PT + 20B AAD)");
+    {
+        std::vector<std::uint8_t> pt137(137), aad73(73);
+        for (std::size_t i = 0; i < pt137.size(); ++i) pt137[i] = static_cast<std::uint8_t>((i * 73 + 19) & 0xFFu);
+        for (std::size_t i = 0; i < aad73.size(); ++i) aad73[i] = static_cast<std::uint8_t>((i * 37 + 5) & 0xFFu);
+        check_gcm_vec(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "112233445566778899aabbcc",
+            to_lower_hex(pt137), to_lower_hex(aad73),
+            "ee1cf47637b97c8d57fcd60ef9de483558c30d0453b8fa53b2734e302f180798c1442ac26a4be522b97364330e215a0d89980fcb2350d06c57b93db9dacf1f31f08966295d983b2f9d33c9fecb7d20ce2127fd4bd219bbf743324da27ae4a3f1e1a89f8bc3ca0c72d74ecc63960f72cc9a9bde9eb05363aa083bd07379439431bc91d285ed06eaf996",
+            "cb6a3f7eb780cef082cad0d424b26cb7", "OpenSSL 3 AES-256-GCM 137B PT + 73B AAD (2x4-way + tail)");
+    }
+
+    // Hardware AES-256-GCM + 4-way stitched CTR/GHASH across all block/unaligned/AAD boundaries
+    std::array<std::uint8_t, 32> key{};
+    crypto::fill_random(key);
+    std::array<std::uint8_t, 4> aad = {1, 2, 3, 4};
+    auto sealed = crypto::seal_envelope(key, big, aad);
+    check(sealed.size() == 12 + big.size() + 16, "AES-256-GCM 8KB envelope length");
+    auto opened = crypto::open_envelope(key, sealed, aad);
+    check(opened.has_value() && crypto::fixed_time_equals(*opened, big), "AES-256-GCM + PMULL 8KB open");
+    sealed[4000] ^= 0x80;
+    check(!crypto::open_envelope(key, sealed, aad).has_value(), "AES-256-GCM tamper rejection");
+
+    // Exhaustive AES-256-GCM length & AAD boundary matrix (0..257 B, hitting 0, 16B, 64B, partial tails)
+    constexpr std::array<std::size_t, 12> kGcmLens = {0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 257};
+    constexpr std::array<std::size_t, 5> kAadLens = {0, 1, 16, 64, 65};
+    for (std::size_t plen : kGcmLens) {
+        for (std::size_t alen : kAadLens) {
+            auto pt_sub = std::span<const std::uint8_t>(big.data(), plen);
+            auto aad_sub = std::span<const std::uint8_t>(big.data() + 512, alen);
+            auto env = crypto::seal_envelope(key, pt_sub, aad_sub);
+            auto dec = crypto::open_envelope(key, env, aad_sub);
+            check(dec.has_value() && crypto::fixed_time_equals(*dec, pt_sub), "AES-256-GCM boundary roundtrip");
+            env.back() ^= 0x01; // flip 1 tag bit
+            check(!crypto::open_envelope(key, env, aad_sub).has_value(), "AES-256-GCM tag tamper rejection");
+        }
+    }
+
+    // Hardware CRC-32 (RFC 1952 "123456789" -> 0xCBF43926 + bitwise reference parity across 4-way stripe boundaries!)
+    check(zip::crc32(as_bytes("123456789")) == 0xCBF43926u, "Hardware CRC-32 standard check value");
+    auto ref_crc32 = [](std::span<const std::uint8_t> d, std::uint32_t seed) noexcept -> std::uint32_t {
+        std::uint32_t c = ~seed;
+        for (std::uint8_t b : d) {
+            c ^= b;
+            for (int bit = 0; bit < 8; ++bit) c = (c >> 1) ^ ((c & 1u) ? 0xEDB88320u : 0u);
+        }
+        return ~c;
+    };
+    auto ref_adler32 = [](std::span<const std::uint8_t> d) noexcept -> std::uint32_t {
+        std::uint32_t s1 = 1, s2 = 0;
+        for (std::uint8_t b : d) {
+            s1 = (s1 + b) % 65521u;
+            s2 = (s2 + s1) % 65521u;
+        }
+        return (s2 << 16) | s1;
+    };
+    constexpr std::array<std::size_t, 16> kCrcLens = {
+        0, 1, 7, 8, 15, 16, 63, 64, 65, 511, 512, 513, 4095, 4096, 4097, 8197
+    };
+    for (std::size_t clen : kCrcLens) {
+        auto sub = std::span<const std::uint8_t>(big.data(), clen);
+        check(zip::crc32(sub, 0u) == ref_crc32(sub, 0u), "Parallel CRC-32 exact bitwise parity (seed=0)");
+        check(zip::crc32(sub, 0x13579BDFu) == ref_crc32(sub, 0x13579BDFu), "Parallel CRC-32 exact bitwise parity (seed!=0)");
+        check(zip::adler32(sub) == ref_adler32(sub), "SIMD Adler-32 exact scalar parity");
+    }
+    for (std::size_t offset = 0; offset < 16; ++offset) {
+        auto tail = std::span<const std::uint8_t>(big).subspan(offset);
+        for (std::size_t len = 0; len <= 520; ++len) {
+            const auto bytes = tail.first(len);
+            check(zip::crc32(bytes, 0x13579BDFu) == ref_crc32(bytes, 0x13579BDFu),
+                  "CRC32 exact parity across short stripes, seeds and pointer alignments");
+        }
+        for (const std::size_t len : {4093, 4096, 4099, 4351, 4352, 4607, 4608, 8179}) {
+            const auto bytes = tail.first(len);
+            check(zip::crc32(bytes, 0) == ref_crc32(bytes, 0), "CRC32 large stripe with residual parity");
+        }
+    }
+    std::vector<std::uint8_t> adler_max(65536 + 16, 0xffu);
+    for (std::size_t offset = 0; offset < 16; ++offset) {
+        const auto random_bytes = std::span<const std::uint8_t>(big).subspan(offset);
+        const auto max_bytes = std::span<const std::uint8_t>(adler_max).subspan(offset);
+        for (const std::size_t size : {63, 64, 65, 127, 128, 129, 4079, 4080, 4081, 5551, 5552, 5553, 8179}) {
+            check(zip::adler32(random_bytes.first(size)) == ref_adler32(random_bytes.first(size)) &&
+                  zip::adler32(max_bytes.first(size)) == ref_adler32(max_bytes.first(size)),
+                  "Adler32 vector batches preserve unaligned tails and worst-case sums");
+        }
+        check(zip::adler32(max_bytes.first(65536)) == ref_adler32(max_bytes.first(65536)),
+              "Adler32 long all-255 input stays exact across many vector batches");
+    }
+    std::uint32_t c_full = zip::crc32(big);
+    std::uint32_t c_part = zip::crc32(std::span<const std::uint8_t>(big.data(), 1003));
+    c_part = zip::crc32(std::span<const std::uint8_t>(big.data() + 1003, big.size() - 1003), c_part);
+    check(c_full == c_part, "Hardware CRC-32 incremental seed parity");
+
+    // Branchless LUT Hex & Base64/Base64Url exhaustive edge lengths (0..67)
+    for (std::size_t blen = 0; blen <= 67; ++blen) {
+        auto sub = std::span<const std::uint8_t>(big.data() + 17, blen);
+        auto hx = to_lower_hex(sub);
+        check(is_lower_hex(hx, blen * 2), "LUT is_lower_hex valid");
+        auto hdec = from_hex(hx, true);
+        check(hdec.has_value() && crypto::fixed_time_equals(*hdec, sub), "LUT hex roundtrip");
+        auto b64 = base64_encode(sub, false, true);
+        auto b64d = base64_decode(b64, false, true);
+        check(b64d.has_value() && crypto::fixed_time_equals(*b64d, sub), "LUT base64 std roundtrip");
+        auto b64u = base64url_encode(sub);
+        check(is_base64url_chars(b64u), "LUT is_base64url_chars valid");
+        auto b64ud = base64url_decode(b64u);
+        check(b64ud.has_value() && crypto::fixed_time_equals(*b64ud, sub), "LUT base64url roundtrip");
+    }
+    check(!from_hex("zz", false).has_value() && !from_hex("AB", true).has_value(), "LUT from_hex rejects invalid");
+    check(!base64_decode("@@@@").has_value() && !base64url_decode("abc+").has_value(), "LUT base64_decode rejects invalid");
+
+    // ECDSA P-256 + Ed25519 + TOTP
+    auto kp = crypto::p256_generate_keypair();
+    auto reloaded = crypto::p256_load_pkcs8(kp.pkcs8_der);
+    check(reloaded.has_value() && reloaded->uncompressed_public == kp.uncompressed_public, "P-256 PKCS#8 roundtrip");
+    auto spki_pub = crypto::p256_parse_spki_public(kp.spki_der);
+    check(spki_pub.has_value() && *spki_pub == kp.uncompressed_public, "P-256 SPKI parse");
+    auto sig_p1363 = crypto::p256_sign_p1363(kp.private_scalar, as_bytes("FsusBlogV3"));
+    check(crypto::p256_verify_p1363(kp.uncompressed_public, as_bytes("FsusBlogV3"), sig_p1363), "P-256 P1363 verify");
+    auto sig_der = crypto::p256_sign_der(kp.private_scalar, as_bytes("FsusBlogV3"));
+    check(crypto::p256_verify_der(kp.uncompressed_public, as_bytes("FsusBlogV3"), sig_der), "P-256 DER verify");
+
+    std::array<std::uint8_t, 32> ed_seed{};
+    crypto::fill_random(ed_seed);
+    auto ed_pub = crypto::ed25519_public_from_seed(ed_seed);
+    auto ed_sig = crypto::ed25519_sign(ed_seed, as_bytes("FsusBlogV3"));
+    check(crypto::ed25519_verify(ed_pub, as_bytes("FsusBlogV3"), ed_sig), "Ed25519 sign/verify");
+
+    auto totp_seed = crypto::random_bytes(20);
+    auto code_num = crypto::totp_compute(totp_seed, 1700000000);
+    check(crypto::totp_verify(totp_seed, std::format("{:06}", code_num), 1700000010, 1), "TOTP verify");
+
+    // SWAR UTF-8 fast-path (pure ASCII + mixed CJK + 4-byte emoji + invalid)
+    std::string ascii_long(257, 'A');
+    check(is_valid_utf8(ascii_long) && utf16_length(ascii_long) == 257 && utf8_codepoints(ascii_long) == 257,
+          "SWAR UTF-8 pure ASCII");
+    std::string mixed = "HelloWorld123456 繁简检索 \xF0\x9F\x9A\x80 End!";
+    check(is_valid_utf8(mixed), "SWAR UTF-8 mixed valid");
+    check(utf8_codepoints(mixed) == 17 + 4 + 1 + 1 + 5, "SWAR utf8_codepoints mixed");
+    check(utf16_length(mixed) == 17 + 4 + 1 + 2 + 5, "SWAR utf16_length surrogate pair");
+    std::string bad_utf8 = "abcdefg\xFFhijkl";
+    check(!is_valid_utf8(bad_utf8), "SWAR UTF-8 invalid byte rejection");
+
+    // StripedCounter concurrent stress (8 threads x 50,000 increments)
+    StripedCounter sc;
+    {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&sc]() {
+                for (int i = 0; i < 50000; ++i) sc.add(1);
+            });
+        }
+    }
+    check(sc.sum() == 400000ULL, "StripedCounter 8-thread exact sum");
+
+    // IpCidrTable merged-interval O(log N) lookup
+    IpCidrTable cidr;
+    check(cidr.add_cidr_v4("10.0.0.0/8"), "CIDR 10/8");
+    check(cidr.add_cidr_v4("10.12.0.0/16"), "CIDR nested 10.12/16");
+    check(cidr.add_cidr_v4("192.168.1.0/24"), "CIDR 192.168.1/24");
+    check(cidr.add_cidr_v4("192.168.2.0/24"), "CIDR adjacent 192.168.2/24");
+    cidr.finalize();
+    check(cidr.interval_count() == 2, "IpCidrTable merges nested & adjacent intervals");
+    check(cidr.contains_ip("10.255.255.254") && cidr.contains_ip("192.168.1.42") && cidr.contains_ip("192.168.2.99"),
+          "IpCidrTable positive matches");
+    check(!cidr.contains_ip("11.0.0.1") && !cidr.contains_ip("192.168.3.1"), "IpCidrTable negative matches");
+
+    // FlatAcAutomaton single-pass DFA scan
+    FlatAcAutomaton ac;
+    std::array<std::string_view, 3> pats = {"script", "onerror", "javascript:"};
+    ac.build(pats, true);
+    check(ac.contains_any("<img ONERROR=alert(1)>"), "FlatAcAutomaton case-insensitive hit");
+    check(!ac.contains_any("clean markdown content"), "FlatAcAutomaton clean text");
+    std::size_t hits = 0;
+    std::uint32_t seen_mask = 0;
+    ac.scan("Try JavaScript: with <SCRIPT> and onError", [&](const FlatAcAutomaton::Match& m) {
+        ++hits;
+        seen_mask |= (1u << m.pattern_id);
+        return true;
+    });
+    // "JavaScript:" matches both suffix "script" (via dict_link) and "javascript:", plus "<SCRIPT>" and "onError" = 4 hits, all 3 pattern IDs
+    check(hits == 4 && seen_mask == 0b111u, "FlatAcAutomaton scan finds all 4 overlapping matches across all 3 patterns");
+
+    // OS memory budget + unlinked temp file + mmap
+    check(sys::available_memory_bytes() >= 64ULL * 1024 * 1024, "available_memory_bytes valid");
+    auto tmpf = sys::FileFd::create_unlinked_temp();
+    tmpf.write_all(as_bytes("FsusBlogV3-Mmap-Spool"));
+    auto mv = sys::MmapView::map_readonly(tmpf);
+    check(mv.valid() && crypto::fixed_time_equals(mv.bytes(), as_bytes("FsusBlogV3-Mmap-Spool")),
+          "Unlinked temp file + MmapView roundtrip");
+
+    std::cout << "  [PASS] Hardware Crypto (SHA-256/AES-GCM/PMULL/CRC32), SWAR UTF-8, StripedCounter, IpCidrTable, FlatAcAutomaton\n";
+}
+
+const fsus::test::Registrar reg_p256{"crypto", "p256_rfc6979_vectors", fsus::test::Tier::Fast, test_p256_rfc6979_vectors};
+const fsus::test::Registrar reg_primitives{"crypto", "low_level_primitives", fsus::test::Tier::Fast, test_low_level_primitives_and_crypto};
+
+} // namespace

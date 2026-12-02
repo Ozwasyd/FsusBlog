@@ -1,0 +1,740 @@
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.crypto;
+import fsus.zip;
+import fsus.markdown;
+import fsus.aeds;
+import fsus.contracts;
+import fsus.pg;
+import fsus.http;
+import fsus.http2.frames;
+import fsus.http2.hpack;
+import fsus.http2.connection;
+import fsus.server.context;
+import fsus.server.domains;
+import fsus.test;
+import fsus.test.http;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+using fsus::test::ascii_iequals;
+using fsus::test::resp_body_span;
+using fsus::test::resp_header;
+using fsus::test::RawHttpResult;
+using fsus::test::read_loopback_response;
+using fsus::test::http_loopback_request;
+
+namespace {
+
+void test_http1_fragmented_body_pipeline() {
+    http::Router router;
+    router.add(http::Method::Post, "/frag", [](const http::Request& req) {
+        check(req.cookie("session") == "test" && req.query_bounded("a", 32) == "A B",
+              "Fragmented HTTP/1.1 retains decoded headers and query");
+        return http::Response::bytes_owned(req.body, "application/octet-stream");
+    });
+    router.add(http::Method::Get, "/after", [](const http::Request&) { return http::Response::text("next"); });
+    router.add(http::Method::Get, "/path/{value}", [](const http::Request& req) {
+        return http::Response::text(std::format("{}|{}", req.path, req.query_bounded("q", 32).value_or("")));
+    });
+    http::HttpServer server(router,{});
+    server.bind_and_start("127.0.0.1",0,1);
+    auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1",server.bound_port(),3000);
+    socket.write_all(as_bytes("POST /frag?a=A+B HTTP/1.1\r\nHost: localhost\r\nCookie: session=test\r\nContent-Length: 9\r\n\r"));
+    check(!socket.poll_readable(20), "An incomplete header delimiter is not rejected");
+    socket.write_all(as_bytes("\nabc"));
+    check(!socket.poll_readable(20), "An incomplete body does not dispatch");
+    socket.write_all(as_bytes("def"));
+    check(!socket.poll_readable(20), "A second fragment still does not dispatch early");
+    socket.write_all(as_bytes("ghiGET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    auto one = read_loopback_response(socket, "POST");
+    auto two = read_loopback_response(socket, "GET");
+    check(one.status == 200 && std::ranges::equal(one.body, as_bytes("abcdefghi")) &&
+          two.status == 200 && std::ranges::equal(two.body, as_bytes("next")),
+          "HTTP/1.1 resumes body offsets and resets its scan for the pipelined request");
+    for (const auto& [target, expected] : std::array{
+        std::pair{"/path/a", "/path/a|"},
+        std::pair{"/path/ab", "/path/ab|"},
+        std::pair{"/path/abc", "/path/abc|"},
+        std::pair{"/path/abcdefghijk", "/path/abcdefghijk|"},
+        std::pair{"/path/file.aeds?q=a+b", "/path/file.aeds|a b"},
+        std::pair{"/path/中文", "/path/中文|"},
+        std::pair{"/path/%E4%B8%AD%E6%96%87", "/path/中文|"},
+    }) {
+        auto client = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+        client.write_all(as_bytes(std::format("GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", target)));
+        const auto result = read_loopback_response(client, "GET");
+        check(result.status == 200 && std::ranges::equal(result.body, as_bytes(expected)),
+              "HTTP/1.1 target fast path retains decoded UTF-8, dotted paths and queries");
+    }
+    server.stop();
+}
+
+void test_http2_integrated_pipeline() {
+    using namespace http2;
+    http::Router router;
+    router.add(http::Method::Get, "/hello", [](const http::Request& req) {
+        return http::Response::text(req.query_bounded("name", 32) == "V3" ? "hello V3" : "hello");
+    });
+    router.add(http::Method::Get, "/large", [](const http::Request&) {
+        return http::Response::text(std::string(110'000, 'Z'));
+    });
+    router.add(http::Method::Get, "/gzip-test", [](const http::Request&) {
+        auto r = http::Response::text(std::string(4096, 'G'), 200, "text/plain; charset=utf-8");
+        r.allow_dynamic_gzip = true;
+        return r;
+    }, {http::RatePolicy::None, false, false, true});
+    router.add(http::Method::Post, "/echo", [](const http::Request& req) {
+        return http::Response::bytes_owned(req.body, "application/octet-stream");
+    });
+
+    std::string sf_payload(128 * 1024, '\0');
+    for (std::size_t i = 0; i < sf_payload.size(); ++i) sf_payload[i] = static_cast<char>('A' + (i % 26));
+    router.add(http::Method::Get, "/sendfile", [sf_payload](const http::Request&) {
+        auto f = sys::FileFd::create_unlinked_temp();
+        f.write_all(as_bytes(sf_payload));
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.sendfile_fd = f.release();
+        r.sendfile_offset = 0;
+        r.sendfile_length = sf_payload.size();
+        r.sendfile_burst_bytes = 64 * 1024;
+        r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        return r;
+    }, {http::RatePolicy::None, false, false, false});
+
+    std::promise<void> started;
+    auto started_ack = started.get_future();
+    std::promise<void> unblock;
+    auto gate = unblock.get_future().share();
+    router.add(http::Method::Get, "/paused", [&](const http::Request&) {
+        started.set_value();
+        gate.wait();
+        return http::Response::text("resumed");
+    });
+
+    std::promise<void> deferred_entered;
+    auto deferred_entered_fut = deferred_entered.get_future();
+    std::promise<void> deferred_cancelled;
+    auto deferred_cancelled_fut = deferred_cancelled.get_future();
+    router.add(http::Method::Get, "/deferred-cancel", [&](const http::Request& req) {
+        check(req.allow_deferred_response, "HTTP/2 worker dispatch enables deferred responses");
+        http::Response pending;
+        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+            [&](const http::Request&, std::stop_token cancel, http::Response::DeferredResume, http::Response::DeferredPost) {
+                deferred_entered.set_value();
+                std::jthread([cancel, &deferred_cancelled] {
+                    for (int i = 0; i < 200 && !cancel.stop_requested(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    if (cancel.stop_requested()) deferred_cancelled.set_value();
+                }).detach();
+            });
+        return pending;
+    }, {http::RatePolicy::None, false, false, false, true});
+
+    constexpr http::RouteMetadata inline_read{http::RatePolicy::Query, false, false, true};
+    std::atomic<unsigned> shield_visits{0}, inline_visits{0}, worker_visits{0};
+    router.add(http::Method::Get, "/fast-read", [](const http::Request& req) {
+        return http::Response::text(req.on_reactor_thread ? "inline" : "worker");
+    }, inline_read);
+    router.add(http::Method::Get, "/cold-read/{id:int}", [&](const http::Request& req) {
+        if (req.on_reactor_thread) {
+            ++inline_visits;
+            return http::Response::defer_to_work_pool(http::WorkerLane::ColdArticle);
+        }
+        ++worker_visits;
+        return http::Response::text(req.route_i32("id") == 7 && req.allow_deferred_response ? "resumed once" : "missing");
+    }, inline_read);
+
+    http::RequestPipelineConfig cfg;
+    cfg.lease_is_current = []() { return true; };
+    cfg.work_threads = 4;
+    cfg.pre_route_shield = [&](const http::Request& req) -> std::optional<http::Response> {
+        if (req.path == "/cold-read/7") ++shield_visits;
+        return std::nullopt;
+    };
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    const auto port = server.bound_port();
+
+    // 1. Both HTTP/1.1 and HTTP/2 prior knowledge share the exact same HttpServer port
+    auto h1_res = http_loopback_request(port, "GET", "/hello?name=V3");
+    check(h1_res.status == 200 && std::ranges::equal(h1_res.body, as_bytes("hello V3")),
+          "HTTP/1.1 continues working on unified HttpServer port");
+
+    // 1b. HTTP/1.1 adaptive large-body direct-recv (512 KiB POST) + keep-alive buffer reclamation + pipelined GET
+    {
+        std::string h1_big(512 * 1024 + 37, '\0');
+        for (std::size_t i = 0; i < h1_big.size(); ++i) {
+            h1_big[i] = static_cast<char>((i * 73 + 19) & 255);
+        }
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 3000);
+        const std::string post_req = std::format(
+            "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            port, h1_big.size());
+        sock.write_all(as_bytes(post_req));
+        sock.write_all(as_bytes(h1_big));
+        auto post_resp = read_loopback_response(sock, "POST");
+        check(post_resp.status == 200 && std::ranges::equal(post_resp.body, as_bytes(h1_big)),
+              "HTTP/1.1 adaptive 64 KiB direct-recv echoes 512 KiB POST bit-exact");
+        // Reuse same keep-alive socket after post-request buffer shrink
+        const std::string follow_get = std::format(
+            "GET /hello?name=V3 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", port);
+        sock.write_all(as_bytes(follow_get));
+        auto get_resp = read_loopback_response(sock, "GET");
+        check(get_resp.status == 200 && std::ranges::equal(get_resp.body, as_bytes("hello V3")),
+              "HTTP/1.1 keep-alive connection stays healthy after large-body buffer shrink");
+    }
+
+    const std::vector<std::string> common{"--silent", "--show-error", "--fail", "--noproxy", "*",
+        "--http2-prior-knowledge", "--max-time", "6", "--dump-header", "-"};
+    auto request = [&](std::string_view path, std::span<const std::string> options = {},
+                       std::span<const std::uint8_t> stdin_bytes = {}, std::size_t max_out = 256 * 1024) {
+        auto args = common;
+        args.insert(args.end(), options.begin(), options.end());
+        args.push_back(std::format("http://127.0.0.1:{}{}", port, path));
+        auto result = sys::run_subprocess("/usr/bin/curl", args, {}, stdin_bytes, 7000, max_out);
+        const std::string text(result.stdout_bytes.begin(), result.stdout_bytes.end());
+        check(result.exit_code == 0 && !result.timed_out && text.starts_with("HTTP/2 200"),
+              std::format("curl HTTP/2 request failed for {}", path));
+        return text;
+    };
+
+    check(request("/hello?name=V3").ends_with("\r\n\r\nhello V3"), "Integrated HTTP/2 GET reaches the router");
+    const std::array<std::string, 1> head{"--head"};
+    const auto headers = request("/hello", head);
+    check(headers.ends_with("\r\n\r\n") && headers.contains("content-length: 5\r\n") &&
+          headers.contains("x-content-type-options: nosniff\r\n") &&
+          headers.contains("x-fsus-trace-id: "),
+          "Integrated HTTP/2 HEAD sends security/trace headers and no DATA");
+    check(request("/large").ends_with(std::string(110'000, 'Z')), "Integrated HTTP/2 GET crosses the initial window");
+
+    // Gzip negotiation over integrated HTTP/2
+    {
+        const std::array<std::string, 2> gz_hdr{"-H", "Accept-Encoding: gzip"};
+        const auto resp = request("/gzip-test", gz_hdr);
+        const auto sep = resp.find("\r\n\r\n");
+        check(sep != std::string::npos && resp.substr(0, sep).contains("content-encoding: gzip"),
+              "Integrated HTTP/2 dynamic gzip header emitted");
+        const auto body_bytes = as_bytes(std::string_view(resp).substr(sep + 4));
+        auto ungz = zip::gzip_decompress(body_bytes);
+        check(ungz.has_value() && ungz->size() == 4096 && (*ungz)[0] == 'G',
+              "Integrated HTTP/2 dynamic gzip payload decompresses bit-exact");
+    }
+
+    // Progressive paced sendfile_fd delivery over integrated HTTP/2!
+    check(request("/sendfile").ends_with(sf_payload),
+          "Integrated HTTP/2 delivers paced 128 KiB sendfile_fd byte-for-byte");
+
+    // 190 KB binary POST + 5 MB POST exceeding the old 4 MiB cap
+    const std::array<std::string, 2> post{"--data-binary", "@-"};
+    std::string upload(190'001, '\0');
+    for (std::size_t i = 0; i < upload.size(); ++i) {
+        upload[i] = static_cast<char>((i * 131 + i / 251) & 255);
+    }
+    check(request("/echo", post, as_bytes(upload)).ends_with(upload),
+          "Integrated HTTP/2 binary POST crosses receive-buffer and flow-control boundaries byte-for-byte");
+
+    std::string big_upload(5 * 1024 * 1024 + 17, 'Q');
+    check(request("/echo", post, as_bytes(big_upload), 6 * 1024 * 1024).ends_with(big_upload),
+          "Integrated HTTP/2 supports >4 MiB uploads and downloads matching HTTP/1.1 budget");
+
+    // Paused blocking route on WorkPool does not block unrelated HTTP/2 or HTTP/1.1 requests
+    auto paused = std::async(std::launch::async, [&] { return request("/paused"); });
+    try {
+        check(started_ack.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+              "Integrated HTTP/2 worker enters gated route");
+        check(request("/hello?name=V3").ends_with("\r\n\r\nhello V3"),
+              "A paused HTTP/2 handler does not block unrelated HTTP/2 I/O");
+    } catch (...) {
+        unblock.set_value();
+        paused.wait();
+        throw;
+    }
+    unblock.set_value();
+    check(paused.get().ends_with("\r\n\r\nresumed"), "Integrated HTTP/2 gated route completes after release");
+
+    // Inline fast-path vs ColdArticle offload retaining single shield check
+    check(request("/fast-read").ends_with("\r\n\r\ninline"), "Integrated HTTP/2 nonblocking route runs inline on I/O reactor");
+    check(request("/cold-read/7").ends_with("\r\n\r\nresumed once") &&
+          shield_visits == 1 && inline_visits == 1 && worker_visits == 1,
+          "Integrated HTTP/2 cold lane retains admission without a second shield check");
+
+    // Raw HTTP/2 wire check: fragmented preface + deferred_work RST_STREAM cancellation + PING ACK
+    {
+        auto h2_frame = [](std::uint8_t type, std::uint8_t flags, std::uint32_t stream,
+                           std::span<const std::uint8_t> payload = {}) {
+            std::vector<std::uint8_t> out(FrameHeaderSize + payload.size());
+            (void)write_frame_header(std::span<std::uint8_t, FrameHeaderSize>(out.data(), FrameHeaderSize),
+                                     static_cast<std::uint32_t>(payload.size()), type, flags, stream);
+            if (!payload.empty()) std::memcpy(out.data() + FrameHeaderSize, payload.data(), payload.size());
+            return out;
+        };
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 3000);
+        sock.write_all(as_bytes("PRI * HTTP/"));
+        check(!sock.poll_readable(20), "Fragmented HTTP/2 preface on shared port waits without premature response");
+        sock.write_all(as_bytes("2.0\r\n\r\nSM\r\n\r\n"));
+        sock.write_all(h2_frame(4, 0, 0)); // Empty peer SETTINGS
+        // Build HEADERS for GET /deferred-cancel
+        std::vector<std::uint8_t> blk = from_hex("828641096c6f63616c686f7374").value();
+        blk.push_back(0x04); // static :path
+        constexpr std::string_view p = "/deferred-cancel";
+        blk.push_back(static_cast<std::uint8_t>(p.size()));
+        for (char c : p) blk.push_back(static_cast<std::uint8_t>(c));
+        sock.write_all(h2_frame(1, 5, 1, blk));
+        check(deferred_entered_fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+              "HTTP/2 deferred_work entered on shared worker pool");
+        constexpr std::array<std::uint8_t, 4> cancel_code{0, 0, 0, 8};
+        constexpr std::array<std::uint8_t, 8> ping_data{'p', 'i', 'n', 'g', '1', '2', '3', '4'};
+        sock.write_all(h2_frame(3, 0, 1, cancel_code));
+        sock.write_all(h2_frame(6, 0, 0, ping_data));
+        check(deferred_cancelled_fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+              "HTTP/2 RST_STREAM triggers stop_token for parked deferred_work");
+        bool saw_ping_ack = false;
+        for (int i = 0; i < 8 && !saw_ping_ack; ++i) {
+            std::array<std::uint8_t, 9> hdr{};
+            sock.read_exact(hdr);
+            const std::size_t len = (std::size_t{hdr[0]} << 16) | (std::size_t{hdr[1]} << 8) | hdr[2];
+            std::vector<std::uint8_t> pay(len);
+            if (len > 0) sock.read_exact(pay);
+            if (hdr[3] == 6 && (hdr[4] & 1) != 0 && std::ranges::equal(pay, ping_data)) saw_ping_ack = true;
+        }
+        check(saw_ping_ack, "HTTP/2 connection stays healthy after RST_STREAM cancellation");
+
+        // Graceful shutdown emits GOAWAY(NO_ERROR) to connected HTTP/2 peer!
+        auto stats = server.stats();
+        check(stats.h2_connections_total >= 1 && stats.h2_streams_total >= 10 &&
+              stats.pressure_level == http::ServerPressureLevel::Normal,
+              "HttpServerStats records HTTP/2 connections, streams, and live pressure level");
+        server.stop();
+        bool saw_goaway = false;
+        try {
+            for (int i = 0; i < 4 && !saw_goaway; ++i) {
+                std::array<std::uint8_t, 9> hdr{};
+                sock.read_exact(hdr);
+                const std::size_t len = (std::size_t{hdr[0]} << 16) | (std::size_t{hdr[1]} << 8) | hdr[2];
+                std::vector<std::uint8_t> pay(len);
+                if (len > 0) sock.read_exact(pay);
+                if (hdr[3] == 7 && len >= 8 && pay[4] == 0 && pay[5] == 0 && pay[6] == 0 && pay[7] == 0) {
+                    saw_goaway = true;
+                }
+            }
+        } catch (...) {}
+        check(saw_goaway, "HttpServer::stop() emits graceful GOAWAY(NO_ERROR) on live HTTP/2 connections");
+    }
+
+    // 2. Kill-switch: enable_http2 = false rejects HTTP/2 prior-knowledge preface as bad HTTP/1.1
+    {
+        http::RequestPipelineConfig no_h2_cfg;
+        no_h2_cfg.enable_http2 = false;
+        http::HttpServer h1_only(router, std::move(no_h2_cfg));
+        h1_only.bind_and_start("127.0.0.1", 0, 1);
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", h1_only.bound_port(), 2000);
+        sock.write_all(as_bytes(ClientPreface));
+        auto resp = read_loopback_response(sock, "PRI");
+        check(resp.status == 400, "enable_http2=false rejects h2c preface cleanly with HTTP/1.1 400");
+        h1_only.stop();
+    }
+
+    // 3. Live closed-loop pressure adaptation: saturating query_limiter pushes dynamic SETTINGS(16) over wire
+    {
+        http::Router pressure_router;
+        std::atomic<int> in_hold{0};
+        std::promise<void> all_entered;
+        auto all_entered_fut = all_entered.get_future();
+        std::promise<void> release_hold;
+        auto release_fut = release_hold.get_future().share();
+        pressure_router.add(http::Method::Get, "/hold", [&](const http::Request&) {
+            if (in_hold.fetch_add(1, std::memory_order_acq_rel) + 1 == 4) {
+                all_entered.set_value();
+            }
+            release_fut.wait();
+            return http::Response::text("released");
+        }, {http::RatePolicy::Query, false, false, false});
+
+        http::RequestPipelineConfig pcfg;
+        pcfg.query_permits = 4;
+        pcfg.work_threads = 6;
+        pcfg.idle_keepalive_timeout_ms = 200; // 50ms periodic sweep for fast deterministic test
+        pcfg.adaptive_transport = true;
+        http::HttpServer pserver(pressure_router, std::move(pcfg));
+        pserver.bind_and_start("127.0.0.1", 0, 1);
+
+        auto h2_frame = [](std::uint8_t type, std::uint8_t flags, std::uint32_t stream,
+                           std::span<const std::uint8_t> payload = {}) {
+            std::vector<std::uint8_t> out(FrameHeaderSize + payload.size());
+            (void)write_frame_header(std::span<std::uint8_t, FrameHeaderSize>(out.data(), FrameHeaderSize),
+                                     static_cast<std::uint32_t>(payload.size()), type, flags, stream);
+            if (!payload.empty()) std::memcpy(out.data() + FrameHeaderSize, payload.data(), payload.size());
+            return out;
+        };
+
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", pserver.bound_port(), 3000);
+        sock.write_all(as_bytes(ClientPreface));
+        sock.write_all(h2_frame(4, 0, 0)); // Peer empty SETTINGS
+        sock.write_all(h2_frame(4, 1, 0)); // Peer SETTINGS ACK for initial server SETTINGS
+
+        // Drain server's initial SETTINGS + WINDOW_UPDATE + SETTINGS ACK
+        for (int i = 0; i < 3; ++i) {
+            std::array<std::uint8_t, 9> hdr{};
+            sock.read_exact(hdr);
+            const std::size_t len = (std::size_t{hdr[0]} << 16) | (std::size_t{hdr[1]} << 8) | hdr[2];
+            if (len > 0) {
+                std::vector<std::uint8_t> pay(len);
+                sock.read_exact(pay);
+            }
+        }
+
+        // Open 4 concurrent /hold streams to saturate query_limiter (4/4 = 100% -> High pressure)
+        std::vector<std::uint8_t> hold_blk = from_hex("828641096c6f63616c686f7374").value();
+        hold_blk.push_back(0x04);
+        constexpr std::string_view hp = "/hold";
+        hold_blk.push_back(static_cast<std::uint8_t>(hp.size()));
+        for (char c : hp) hold_blk.push_back(static_cast<std::uint8_t>(c));
+        for (std::uint32_t id : {1u, 3u, 5u, 7u}) {
+            sock.write_all(h2_frame(1, 5, id, hold_blk));
+        }
+
+        try {
+            check(all_entered_fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+                  "All 4 /hold streams saturated query_limiter");
+            bool saw_throttled_settings = false;
+            for (int i = 0; i < 8 && !saw_throttled_settings; ++i) {
+                check(sock.poll_readable(1500), "Reactor periodic sweep pushes adaptive SETTINGS under High pressure");
+                std::array<std::uint8_t, 9> hdr{};
+                sock.read_exact(hdr);
+                const std::size_t len = (std::size_t{hdr[0]} << 16) | (std::size_t{hdr[1]} << 8) | hdr[2];
+                std::vector<std::uint8_t> pay(len);
+                if (len > 0) sock.read_exact(pay);
+                if (hdr[3] == 4 && hdr[4] == 0) {
+                    for (std::size_t off = 0; off + 6 <= pay.size(); off += 6) {
+                        const std::uint16_t k = static_cast<std::uint16_t>((std::uint16_t{pay[off]} << 8) | pay[off + 1]);
+                        const std::uint32_t v = (std::uint32_t{pay[off + 2]} << 24) | (std::uint32_t{pay[off + 3]} << 16) |
+                                                (std::uint32_t{pay[off + 4]} << 8) | pay[off + 5];
+                        if (k == 3 && v == 16) saw_throttled_settings = true;
+                    }
+                }
+            }
+            const auto pstats = pserver.stats();
+            check(saw_throttled_settings &&
+                  pstats.pressure_level == http::ServerPressureLevel::High &&
+                  pstats.h2_settings_adjustments_total >= 1,
+                  "Live closed-loop pressure pushes SETTINGS(MAX_CONCURRENT_STREAMS=16) and updates stats");
+        } catch (...) {
+            release_hold.set_value();
+            pserver.stop();
+            throw;
+        }
+        release_hold.set_value();
+        bool recovered = false;
+        for (int i = 0; i < 30; ++i) {
+            if (pserver.stats().pressure_level == http::ServerPressureLevel::Normal) {
+                recovered = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        check(recovered, "Server pressure level recovers smoothly to Normal after saturation clears");
+        pserver.stop();
+    }
+
+    std::cout << "  [PASS] Integrated HTTP/2 Pipeline (Shared Port h1+h2c, 512KB H1 Direct-Recv, Gzip, 128KB Paced Sendfile, 5MB POST, Cold/Deferred+RST Cancel, Live Pressure SETTINGS, Graceful GOAWAY, Kill-Switch)\n";
+}
+
+void test_http_pipeline_router_gzip_and_live_reactor() {
+    auto caps = server::SiteCapabilities{};
+    std::string origin = std::format("{}://127.0.0.1:5080", "http");
+    caps.public_origin = origin;
+    caps.public_scheme = "http";
+    caps.public_authority = "127.0.0.1:5080";
+    caps.admin_enabled = true;
+    caps.local_search_corpus = true;
+    caps.wide_search_corpus = true;
+    caps.public_hot_articles = true;
+
+    auto kp = crypto::p256_generate_keypair();
+    caps.current_signing_key_id = "k-2026";
+    caps.integrity_keys.push_back(server::IntegrityKeyConfig{
+        "k-2026",
+        base64url_encode(kp.spki_der),
+        "ECDSA_P256_SHA256",
+        1,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+    });
+
+    pg::PgConnectionConfig dummy_pg;
+    pg::InstanceLease lease(dummy_pg);
+    pg::PgPool pool(dummy_pg, 4);
+    server::Publications publications(caps, lease);
+
+    auto snap = std::make_shared<server::PublicSnapshot>();
+    snap->generation = 3;
+    snap->generation_header = "3";
+    snap->seo.title = "FsusBlog V3";
+    snap->seo.base_url = origin;
+
+    contracts::PublishedArticleRecord art;
+    art.id = 1;
+    art.revision = 2;
+    art.revision_no = 2;
+    art.published_generation = 10;
+    art.publication_no = 1;
+    art.views = 128;
+    art.created_at_ms = 1730000000000LL;
+    art.published_at_ms = 1730000000000LL;
+    art.updated_at_ms = 1730000000000LL;
+    art.category_id = 1;
+    art.category_name = "系统架构";
+    art.title = "FsusBlogV3 纯标准库 C++23 模块化特殊化引擎";
+    art.summary = "零外部依赖下探 AEDS v2、InstanceLease 与 BM25 检索。";
+    art.body_markdown = "## 核心设计\n\n采用 C++23 `export module` 与繁简折叠检索（軟體 / 软件）实现极致吞吐。\n"
+                        "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
+                        "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
+                        "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n";
+    art.body_html = markdown::render_safe_html(art.body_markdown);
+    art.tags.push_back({1, "C++23", "Modules"});
+
+    snap->articles.push_back(art);
+    snap->article_index_by_id[1] = 0;
+    snap->categories.push_back({1, "系统架构", "", 1});
+    snap->category_index_by_id[1] = 0;
+    snap->tags.push_back({1, "C++23", "Modules"});
+    snap->tag_counts.push_back(1);
+    snap->tag_index_by_id[1] = 0;
+    snap->tag_index_by_name["c++23"] = 0;
+
+    auto art_blob = std::make_shared<server::PublishedArticleArtifact>();
+    art_blob->detail_aeds = contracts::encode_article_detail_frame(snap->generation, art);
+    art_blob->detail_aeds_gzip = zip::gzip_compress(art_blob->detail_aeds, 1);
+    art_blob->page_html = std::vector<std::uint8_t>(art.body_html.begin(), art.body_html.end());
+    art_blob->page_html_gzip = zip::gzip_compress(art_blob->page_html, 1);
+    snap->prewarmed_articles[1] = art_blob;
+
+    snap->preencoded_categories_aeds = contracts::encode_category_list_frame(snap->generation, snap->categories);
+    snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
+    snap->preencoded_seo_aeds = contracts::encode_seo_config_frame(snap->seo);
+    snap->preencoded_compliance_aeds = contracts::encode_compliance_config_frame(snap->compliance);
+    snap->preencoded_hot_top10_aeds = contracts::encode_article_hot_frame(snap->generation, snap->articles);
+    snap->preencoded_rss_xml = {'<', 'r', 's', 's', '/', '>'};
+    snap->preencoded_atom_xml = {'<', 'f', 'e', 'e', 'd', '/', '>'};
+    snap->preencoded_feed_json = {'{', '}'};
+    snap->preencoded_sitemap_xml = {'<', 'u', '/', '>'};
+    snap->preencoded_robots_txt = {'O', 'K'};
+    snap->preencoded_manifest_json = {'{', '}'};
+    snap->preencoded_index_shell_html = {'<', 'h', 't', 'm', 'l', '/', '>'};
+    snap->search_engine.build(snap->generation, snap->articles, true, true);
+    publications.store_snapshot(snap);
+
+    server::InboxStreamHub hub;
+    server::ServerRuntimeContext runtime{
+        .capabilities = caps,
+        .lease = lease,
+        .pool = pool,
+        .publications = publications,
+        .inbox_hub = hub,
+    };
+    crypto::fill_random(runtime.cursor_key);
+    crypto::fill_random(runtime.pow_hmac_key);
+
+    http::Router router;
+    server::map_public_and_media_endpoints(router, runtime);
+    router.set_fallback([](const http::Request& req) {
+        if (req.path.starts_with("/api/")) return http::Response::aeds_error(404, "Unknown API route.", {}, req.trace_id);
+        return http::Response::text("Not found.", 404);
+    });
+
+    // Verify Radix Router nonblocking_fast_path classification & Work Pool offload
+    check(router.is_nonblocking_fast_path(http::Method::Get, "/api/binary/article/1.aeds"),
+          "Radix Router classifies ArticleDetail as nonblocking_fast_path");
+    check(router.is_nonblocking_fast_path(http::Method::Get, "/api/v2/public/search-corpus"),
+          "Radix Router classifies PublicSearchCorpus as nonblocking_fast_path");
+    check(router.is_nonblocking_fast_path(http::Method::Get, "/api/binary/article/hot/10.aeds"),
+          "Radix Router classifies PublicArticleHot as nonblocking_fast_path");
+    check(!router.is_nonblocking_fast_path(http::Method::Get, "/api/v2/public/search.aeds"),
+          "Radix Router offloads dynamic search to Work Thread Pool");
+    check(!router.is_nonblocking_fast_path(http::Method::Post, "/api/v2/media/upload.aeds"),
+          "Radix Router offloads media upload to Work Thread Pool");
+
+    http::RequestPipelineConfig pcfg;
+    pcfg.lease_is_current = []() { return true; };
+    pcfg.public_origin_scheme = "http";
+    pcfg.public_origin_authority = "127.0.0.1:5080";
+    pcfg.admin_enabled = true;
+
+    http::HttpServer srv(router, pcfg);
+
+    auto dispatch = [&](http::Method m, std::string path, std::string query = {}, std::vector<http::HeaderPair> hdrs = {}) {
+        http::Request req;
+        req.method = m;
+        req.raw_method = (m == http::Method::Get) ? "GET" : (m == http::Method::Head ? "HEAD" : "POST");
+        req.scheme = "http";
+        req.host = "127.0.0.1:5080";
+        req.path = std::move(path);
+        req.raw_query = std::move(query);
+        req.peer_is_loopback = true;
+        req.headers = std::move(hdrs);
+        if (!req.raw_query.empty()) {
+            std::string_view q = req.raw_query;
+            while (!q.empty()) {
+                auto amp = q.find('&');
+                auto part = (amp == std::string_view::npos) ? q : q.substr(0, amp);
+                auto eq = part.find('=');
+                if (eq != std::string_view::npos) {
+                    req.query_params.emplace_back(
+                        http::url_decode(part.substr(0, eq)).value_or(""),
+                        http::url_decode(part.substr(eq + 1)).value_or(""));
+                }
+                if (amp == std::string_view::npos) break;
+                q.remove_prefix(amp + 1);
+            }
+        }
+        return srv.dispatch_through_pipeline(req);
+    };
+
+    // 1. ARD5 ArticleDetail (raw + precompressed gzip negotiation)
+    auto r_det = dispatch(http::Method::Get, "/api/binary/article/1.aeds");
+    check(r_det.status == 200 && !r_det.shared_body.empty(), "ARD5 zero-copy shared_body");
+    auto det_pay = wire::Aeds::decode(r_det.shared_body, wire::FrameType::ArticleDetail);
+    check(read_u32_le(det_pay.data()) == wire::layouts::ArticleDetailV5Magic, "ARD5 magic verified");
+
+    auto r_det_gz = dispatch(http::Method::Get, "/api/binary/article/1.aeds", "", {{"Accept-Encoding", "br, gzip"}});
+    check(r_det_gz.status == 200 && resp_header(r_det_gz, "Content-Encoding") == "gzip",
+          "Precompressed Gzip negotiation on ArticleDetail");
+    auto det_ungz = zip::gzip_decompress(resp_body_span(r_det_gz));
+    check(det_ungz.has_value() && crypto::fixed_time_equals(*det_ungz, r_det.shared_body),
+          "Precompressed Gzip body decompresses bit-exact to raw ARD5 frame");
+
+    // 2. SC/TC Folding Search (cached zero-copy shared_body)
+    auto r_v2 = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件");
+    check(r_v2.status == 200 && !r_v2.shared_body.empty(), "PublicSearchV2 200 zero-copy cached frame");
+    auto sr = wire::Aeds::decode_record<wire::PublicSearchResult>(resp_body_span(r_v2));
+    check(sr.total_count == 1 && sr.items.size() == 1 && sr.items[0].id == 1 && !sr.items[0].highlights.empty(),
+          "BM25 SC/TC search + UTF-16 highlight verified");
+
+    // 3. FSPK v4 Local Search Corpus + ETag + 304 + HEAD 204
+    auto r_corp = dispatch(http::Method::Get, "/api/v2/public/search-corpus");
+    check(r_corp.status == 200 && !r_corp.shared_body.empty(), "FSPK v4 corpus 200");
+    auto corp_etag = resp_header(r_corp, "ETag");
+    check(corp_etag.has_value() && !corp_etag->empty(), "FSPK v4 ETag present");
+    auto r_304 = dispatch(http::Method::Get, "/api/v2/public/search-corpus", "", {{"If-None-Match", std::string(*corp_etag)}});
+    check(r_304.status == 304, "FSPK v4 If-None-Match 304");
+    auto r_head = dispatch(http::Method::Head, "/api/v2/public/search-corpus", "generation=3");
+    check(r_head.status == 204, "FSPK v4 HEAD 204");
+
+    // 4. Wide Search Corpus Manifest (33004), FHS2 v4 Shard & InstanceLease 503 Fence
+    auto wman = snap->search_engine.wide_manifest_frame();
+    auto wman_pay = wire::Aeds::decode(wman, wire::FrameType::PublicSearchWideManifest);
+    check(wman_pay.size() >= wire::layouts::SearchWideManifestHeaderSize, "Wide manifest 33004 frame valid");
+    auto wpage0 = snap->search_engine.wide_shard_page(0);
+    check(wpage0.has_value() && wpage0->size() >= wire::layouts::SearchShardHeaderSize, "Wide shard page 0 present");
+    check(read_u32_le(wpage0->data()) == wire::layouts::SearchPackageMagic &&
+          read_u32_le(wpage0->data() + wire::layouts::SearchPackagePayloadOffset) == wire::layouts::SearchShardMagic,
+          "Wide shard FSPK v4 + FHS2 v4 magic verified");
+    check(to_lower_hex(crypto::Sha256::hash(*wpage0)) == snap->search_engine.wide_shard_page_sha256(0),
+          "Wide shard SHA-256 verified");
+
+    std::string wide_dig(snap->search_engine.wide_manifest_digest());
+    auto r_wide_unleased = dispatch(http::Method::Get, "/api/v2/public/search-corpus/wide/v1/pages/1",
+                                    std::format("generation=3&digest={}", wide_dig));
+    check(r_wide_unleased.status == 503, "InstanceLease monotonic fence 503 verified");
+
+    auto cfg_kv = pg::PgConnectionConfig::parse("Host=127.0.0.1;Port=5433;Database=fsus_v3;Username=app;Password=sec");
+    check(cfg_kv.host == "127.0.0.1" && cfg_kv.port == 5433 && cfg_kv.database == "fsus_v3" && cfg_kv.username == "app",
+          "PgConnectionConfig Npgsql parser verified");
+
+    // 5. Security Guards: /legacy-media -> 404, Cross-origin POST -> 403
+    auto r_leg = dispatch(http::Method::Get, "/legacy-media/test.png");
+    check(r_leg.status == 404, "/legacy-media hard 404");
+    std::string bad_orig = std::format("{}://evil.invalid", "https");
+    auto r_csrf = dispatch(http::Method::Post, "/api/v2/media/upload.aeds", "", {{"Origin", bad_orig}});
+    check(r_csrf.status == 403, "Cross-origin POST CSRF 403");
+
+    // 6. Live TCP Loopback Reactor Test: Hybrid Fast-Path vs Work Thread Pool Isolation + Dynamic Gzip + sendfile
+    http::Router live_router;
+    std::string gzip_sample(4096, 'Z');
+    live_router.add(http::Method::Get, "/fast", [gzip_sample](const http::Request&) {
+        auto r = http::Response::text(gzip_sample, 200, "text/plain; charset=utf-8");
+        r.allow_dynamic_gzip = true;
+        return r;
+    }, {http::RatePolicy::None, false, false, true});
+
+    live_router.add(http::Method::Get, "/slow-blocking", [](const http::Request&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+        return http::Response::text("slow-ok", 200);
+    }, {http::RatePolicy::None, false, false, false});
+
+    // Progressive sendfile test backed by an unlinked temp file
+    std::string sf_payload(128 * 1024, 'M');
+    live_router.add(http::Method::Get, "/sendfile-test", [sf_payload](const http::Request&) {
+        auto f = sys::FileFd::create_unlinked_temp();
+        f.write_all(as_bytes(sf_payload));
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.sendfile_fd = f.release();
+        r.sendfile_offset = 0;
+        r.sendfile_length = sf_payload.size();
+        r.sendfile_burst_bytes = 64 * 1024;
+        r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        return r;
+    }, {http::RatePolicy::None, false, false, true});
+
+    http::RequestPipelineConfig live_cfg;
+    live_cfg.lease_is_current = []() { return true; };
+    live_cfg.work_threads = 4;
+
+    http::HttpServer live_srv(live_router, live_cfg);
+    // Use 1 I/O reactor thread intentionally to PROVE that a 160ms blocking route on the Work Pool
+    // NEVER blocks inline fast-path requests on the single kqueue/epoll reactor!
+    live_srv.bind_and_start("127.0.0.1", 0, 1);
+    const std::uint16_t port = live_srv.bound_port();
+
+    std::atomic<bool> slow_ok{false};
+    std::jthread slow_client([&]() {
+        auto res = http_loopback_request(port, "GET", "/slow-blocking");
+        slow_ok.store(res.status == 200 && res.body.size() == 7, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Fire 10 inline fast-path requests with Accept-Encoding: gzip while /slow-blocking is sleeping!
+    const auto t0 = monotonic_ns();
+    for (int i = 0; i < 10; ++i) {
+        auto res = http_loopback_request(port, "GET", "/fast", "Accept-Encoding: gzip\r\n");
+        check(res.status == 200 && res.header("Content-Encoding") == "gzip", "Live TCP dynamic Gzip 200");
+        auto ungz = zip::gzip_decompress(res.body);
+        check(ungz.has_value() && ungz->size() == gzip_sample.size(), "Live TCP Gzip payload intact");
+    }
+    const double fast_ms = static_cast<double>(monotonic_ns() - t0) / 1'000'000.0;
+    check(fast_ms < 100.0, "10 fast-path requests completed on 1 reactor thread while 160ms slow request ran on Work Pool");
+
+    // Verify progressive sendfile over live TCP
+    auto sf_res = http_loopback_request(port, "GET", "/sendfile-test");
+    check(sf_res.status == 200 && sf_res.body.size() == sf_payload.size() && sf_res.body[0] == 'M' && sf_res.body.back() == 'M',
+          "Live TCP progressive sendfile 128 KiB verified");
+
+    slow_client.join();
+    check(slow_ok.load(std::memory_order_acquire), "Slow work-pool request completed cleanly");
+    auto stats = live_srv.stats();
+    check(stats.fast_path_inline_total >= 11 && stats.worker_pool_total >= 1 && stats.gzip_responses_total >= 10,
+          "StripedCounter HttpServer telemetry accurate");
+    live_srv.stop();
+
+    std::cout << std::format(
+        "  [PASS] Radix Router, Hybrid Reactor/WorkPool Isolation ({:.1f} ms for 10 fast reqs during 160ms block), Gzip & Sendfile\n",
+        fast_ms);
+}
+
+// Opt-in topology probe, not an absolute latency gate or a production load test.
+
+const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsus::test::Tier::Fast, test_http1_fragmented_body_pipeline};
+const fsus::test::Registrar reg_h2_live{"http2", "integrated_pipeline", fsus::test::Tier::Fast, test_http2_integrated_pipeline};
+const fsus::test::Registrar reg_h1_live{"http1", "pipeline_router_gzip_reactor", fsus::test::Tier::Fast, test_http_pipeline_router_gzip_and_live_reactor};
+
+} // namespace

@@ -1,0 +1,169 @@
+import std;
+import fsus.types;
+import fsus.markdown;
+import fsus.contracts;
+import fsus.server.context;
+import fsus.test;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+
+namespace {
+
+void test_utf8_ascii_prefix_boundaries() {
+    constexpr std::array<std::uint8_t, 2> valid{0xC2, 0xA2}, invalid{0xC0, 0x80};
+    static_assert(is_valid_utf8(valid) && !is_valid_utf8(invalid));
+    const std::array samples{
+        std::string_view("é"), std::string_view("中"), std::string_view("😀"),
+        std::string_view("\xE0\x80\xAF"), std::string_view("\xED\xA0\x80"),
+        std::string_view("\xF4\x90\x80\x80"), std::string_view("\x80"), std::string_view("\xF0\x9F"),
+    };
+    for (std::size_t alignment = 0; alignment < 16; ++alignment) {
+        for (std::size_t prefix = 24; prefix <= 70; ++prefix) {
+            for (const auto sample : samples) {
+                std::string input(alignment + prefix, 'A');
+                input += sample;
+                for (std::size_t tail : {0, 73}) {
+                    input.resize(alignment + prefix + sample.size() + tail, 'z');
+                    auto bytes = as_bytes(std::string_view(input).substr(alignment));
+                    check(is_valid_utf8(bytes) == detail::validate_utf8_scalar(bytes),
+                          "UTF-8 prefix preserves multibyte and invalid-sequence results at unaligned boundaries");
+                }
+            }
+        }
+    }
+}
+
+void test_markdown_summary_prefix() {
+    const auto indexed = markdown::extract_for_search(
+        "# Title\r\n> Plain \r\n~~~cpp\r\nint x = 1;\r\n~~~\r\n## Tail\n~~~\nignored");
+    check(indexed.body_text == "Title\nPlain\nint x = 1;\n\nTail\n" &&
+          indexed.headings == std::vector<std::string>{"Title", "Tail"} &&
+          indexed.code_blocks == std::vector<std::string>{"int x = 1;\n"},
+          "Search extraction still emits complete headings, body and closed code blocks");
+    const auto parity = [](std::string_view input) {
+        const auto full = markdown::extract_for_search(input);
+        auto cut = std::min<std::size_t>(240, full.body_text.size());
+        while (cut > 0 && cut < full.body_text.size() &&
+               (static_cast<std::uint8_t>(full.body_text[cut]) & 0xC0u) == 0x80u) --cut;
+        check(markdown::extract_summary(input) == full.body_text.substr(0, cut),
+              "Bounded Markdown summary equals the full extraction's UTF-8 prefix");
+    };
+    for (const auto size : {0, 1, 236, 237, 238, 239, 240, 241, 4096}) {
+        const std::string pad(static_cast<std::size_t>(size), 'a');
+        const std::string body = pad + "长🙂 [link](path)\r\n";
+        parity(body);
+        parity("  ### " + body + "> quote\n");
+        parity("~~~~cpp\r\n" + body + "~~~\r\n  ~~~~\r\n" + body);
+        parity("prefix\n~~~cpp\n" + body + "unclosed");
+        parity("  ```lang\n\n```\n" + body + body);
+    }
+    std::uint32_t seed = 0x6d4a12c3u;
+    constexpr std::string_view pieces[] = {
+        "普通🙂 line *em* [text](https://localhost/)\n", "  ### heading\r\n", "~~~~\r\n",
+        "```cpp\n", "   ~~~~~ tail\r\n", "> quote\n", "- list entry\r\n", "\n", "  \t\r\n",
+    };
+    for (int trial = 0; trial < 1024; ++trial) {
+        std::string text;
+        for (unsigned j = 0; j < static_cast<unsigned>(trial % 48); ++j) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            text.append(pieces[seed % std::size(pieces)]);
+        }
+        parity(text);
+    }
+}
+
+void test_markdown_inline_run_boundaries() {
+    using Pair = std::pair<std::string_view, std::string_view>;
+    constexpr std::array cases{
+        Pair{"&<>\"'", "&amp;&lt;&gt;&quot;&#39;"},
+        Pair{R"(\*&)", "*&amp;"},
+        Pair{"`a<&`", "<code>a&lt;&amp;</code>"},
+        Pair{"$x+y$", "<span class=\"fsus-math-inline\">x+y</span>"},
+        Pair{"[ok](/docs)", "<a href=\"/docs\" rel=\"noopener noreferrer\">ok</a>"},
+        Pair{"![图](/image)", "<img src=\"/image\" alt=\"图\" loading=\"lazy\" />"},
+        Pair{"**bold** _em_ ~~old~~", "<strong>bold</strong> <em>em</em> <del>old</del>"},
+        Pair{"unclosed [ and ` and ~", "unclosed [ and ` and ~"},
+    };
+    for (std::size_t n = 0; n <= 40; ++n) {
+        const std::string prefix(n, 'x');
+        for (const auto& [input, output] : cases) {
+            std::string line = prefix;
+            line += input;
+            line += " UTF-8 段落";
+            std::string expected = "<p>" + prefix;
+            expected += output;
+            expected += " UTF-8 段落</p>\n";
+            check(markdown::render_safe_html(line) == expected, "Markdown plain runs stop at inline syntax and escaping");
+        }
+    }
+}
+
+void test_public_article_timestamp_rendering() {
+    using namespace std::chrono;
+    auto utc_ms = [](sys_days day) {
+        return duration_cast<milliseconds>(day.time_since_epoch()).count();
+    };
+    const std::array<std::int64_t, 10> times{
+        utc_ms(year{0}/January/1) - 1, utc_ms(year{0}/January/1),
+        -1001, -1, 0, 1,
+        utc_ms(year{2000}/February/29) + 86'399'999,
+        utc_ms(year{2100}/March/1),
+        utc_ms(year{10000}/January/1) - 1, utc_ms(year{10000}/January/1),
+    };
+    server::PublicSnapshot snap;
+    snap.web_template_html = "<html lang=\"en\"><head><title>Fsu's Blog</title></head>"
+                             "<body><!--fsus-public-content--></body></html>";
+    for (const auto ms : times) {
+        auto& a = snap.articles.emplace_back();
+        a.id = static_cast<std::int32_t>(snap.articles.size());
+        a.title = "UTC timestamp check";
+        a.published_at_ms = ms;
+        snap.article_index_by_id[a.id] = snap.articles.size() - 1;
+        const auto artifact = snap.resolve_article_artifact(a.id, server::ArticleArtifactFormat::Html);
+        const std::string_view html{reinterpret_cast<const char*>(artifact->page_html.data()), artifact->page_html.size()};
+        const auto stamp = format_iso8601_utc(ms);
+        const auto expected = std::format("<time datetime=\"{}\">{}</time>", stamp, stamp);
+        check(html.contains(expected), "Public article timestamp preserves UTC millisecond formatting");
+    }
+}
+
+void test_public_article_shell_splice() {
+    server::PublicSnapshot snap;
+    snap.base_url = "https://example.test/?q=one&n=2";
+    snap.appearance_active = true;
+    snap.seo.title = "Example & \"site\"";
+    snap.seo.description = "<summary>";
+    snap.seo.author = "Editor's note";
+    snap.web_template_html = "<html lang=\"en\"><head><title>Fsu's Blog</title></head><body>"
+                             "<!--fsus-public-content--><aside><!--fsus-public-content--></aside></body></html>";
+    auto& a = snap.articles.emplace_back();
+    a.id = 7;
+    a.title = "An <article>";
+    a.body_html = "<p>Stored body</p>";
+    a.body_markdown = "Not selected";
+    snap.article_index_by_id[a.id] = 0;
+    const auto artifact = snap.resolve_article_artifact(a.id, server::ArticleArtifactFormat::Html);
+    const std::string_view html{reinterpret_cast<const char*>(artifact->page_html.data()), artifact->page_html.size()};
+    check(html.starts_with("<html lang=\"zh-CN\"><head><title>An &lt;article&gt; · Example &amp; &quot;site&quot;</title>") &&
+          html.contains("<meta name=\"description\" content=\"&lt;summary&gt;\">") &&
+          html.contains("<meta name=\"author\" content=\"Editor&#39;s note\">") &&
+          html.contains("<link rel=\"canonical\" href=\"https://example.test/?q=one&amp;n=2/article/7\">") &&
+          html.contains("<link rel=\"stylesheet\" href=\"/site-appearance/current.css\">") &&
+          html.contains("favicon.svg") &&
+          !html.contains("fsus-public-origin") &&
+          html.contains("data-fsus-surface=\"reading\"") &&
+          html.contains("<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body><p>Stored body</p></div>") &&
+          html.ends_with("<aside><!--fsus-public-content--></aside></body></html>") &&
+          !html.contains("Not selected"),
+          "Article shell preserves escaping, SEO metadata, cached HTML and first-marker semantics");
+}
+
+const fsus::test::Registrar reg_utf8{"markdown", "utf8_ascii_prefix_boundaries", fsus::test::Tier::Fast, test_utf8_ascii_prefix_boundaries};
+const fsus::test::Registrar reg_summary{"markdown", "summary_prefix", fsus::test::Tier::Fast, test_markdown_summary_prefix};
+const fsus::test::Registrar reg_inline_runs{"markdown", "inline_run_boundaries", fsus::test::Tier::Fast, test_markdown_inline_run_boundaries};
+const fsus::test::Registrar reg_timestamp{"markdown", "article_timestamp_rendering", fsus::test::Tier::Fast, test_public_article_timestamp_rendering};
+const fsus::test::Registrar reg_shell_splice{"markdown", "article_shell_splice", fsus::test::Tier::Fast, test_public_article_shell_splice};
+
+} // namespace

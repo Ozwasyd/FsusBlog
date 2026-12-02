@@ -45,8 +45,6 @@ VALID_TARGETS = {
     'native-tests',
     'pg-tests',
     'bench',
-    'legacy-selftest',
-    'legacy-pgbench',
     'all',
 }
 
@@ -117,16 +115,16 @@ def parse_targets(raw_targets: list[str], args: argparse.Namespace) -> set[str]:
                 if tok not in VALID_TARGETS:
                     raise SystemExit(f'Unknown target: {tok!r} (valid: {", ".join(sorted(VALID_TARGETS))})')
                 if tok == 'all':
-                    selected.update({'prod', 'native-tests', 'pg-tests', 'bench', 'legacy-selftest', 'legacy-pgbench'})
+                    selected.update({'prod', 'native-tests', 'pg-tests', 'bench'})
                 else:
                     selected.add(tok)
     else:
         selected.add('prod')
 
     if args.selftest or args.run_selftest:
-        selected.add('legacy-selftest')
+        selected.add('native-tests')
     if args.pg_bench:
-        selected.add('legacy-pgbench')
+        selected.update({'pg-tests', 'bench'})
     return selected
 
 
@@ -138,14 +136,14 @@ def main() -> int:
     ap.add_argument('--native', action='store_true', help='Enable -march=native/-mcpu=native tuning')
     ap.add_argument('--pgo-gen', action='store_true', help='Build with PGO profile generation (-fprofile-instr-generate)')
     ap.add_argument('--pgo-use', type=str, default='', help='Build with PGO profile data (-fprofile-instr-use=...)')
-    ap.add_argument('--selftest', action='store_true', help='Also build legacy tests/selftest.cpp')
-    ap.add_argument('--run-selftest', action='store_true', help='Build and immediately execute legacy build/bin/fsusblog-selftest')
-    ap.add_argument('--pg-bench', action='store_true', help='Also build legacy tests/pg_bench.cpp -> build/bin/fsusblog-pgbench')
+    ap.add_argument('--selftest', action='store_true', help='Also build modular tests/native/ -> build/bin/fsusblog-test-native')
+    ap.add_argument('--run-selftest', action='store_true', help='Build and immediately execute build/bin/fsusblog-test-native')
+    ap.add_argument('--pg-bench', action='store_true', help='Also build PG integration tests and benchmark binaries')
     ap.add_argument(
         '--targets',
         action='append',
         default=[],
-        help='Comma-separated build targets: prod,native-tests,pg-tests,bench,legacy-selftest,legacy-pgbench,all',
+        help='Comma-separated build targets: prod,native-tests,pg-tests,bench,all',
     )
     ap.add_argument('-j', '--jobs', type=int, default=max(1, min(8, os.cpu_count() or 4)), help='Parallel compilation jobs')
     args = ap.parse_args()
@@ -383,17 +381,6 @@ def main() -> int:
             if src_file.exists():
                 bench_bins.append((bin_name, schedule_test_cpp(src_file, test_obj_dir, test_module_flags)))
 
-    # 5. Legacy selftest.cpp / pg_bench.cpp targets (kept during migration until Phase 2 removes them)
-    selftest_cpp = repo / 'tests' / 'selftest.cpp'
-    selftest_obj: pathlib.Path | None = None
-    if 'legacy-selftest' in selected_targets and selftest_cpp.exists():
-        selftest_obj = schedule_test_cpp(selftest_cpp, obj_dir, [f'-fprebuilt-module-path={pcm_dir}'])
-
-    pgbench_cpp = repo / 'tests' / 'pg_bench.cpp'
-    pgbench_obj: pathlib.Path | None = None
-    if 'legacy-pgbench' in selected_targets and pgbench_cpp.exists():
-        pgbench_obj = schedule_test_cpp(pgbench_cpp, obj_dir, [f'-fprebuilt-module-path={pcm_dir}'])
-
     if compile_jobs:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             futs = [pool.submit(run_cmd, cmd, desc) for cmd, desc in compile_jobs]
@@ -433,12 +420,6 @@ def main() -> int:
     for bin_name, bench_obj in bench_bins:
         schedule_link(bin_name, [*pcm_objs, *lib_objs, *test_pcm_objs, bench_obj])
 
-    if selftest_obj is not None:
-        schedule_link('fsusblog-selftest', [*pcm_objs, *lib_objs, selftest_obj])
-
-    if pgbench_obj is not None:
-        schedule_link('fsusblog-pgbench', [*pcm_objs, *lib_objs, pgbench_obj])
-
     if link_jobs:
         with ThreadPoolExecutor(max_workers=max(1, min(4, args.jobs))) as pool:
             futs = [pool.submit(run_cmd, cmd, desc) for cmd, desc in link_jobs]
@@ -446,7 +427,7 @@ def main() -> int:
                 fut.result()
 
     if args.run_selftest:
-        res = subprocess.run([str(bin_dir / 'fsusblog-selftest')])
+        res = subprocess.run([str(bin_dir / 'fsusblog-test-native')])
         return res.returncode
 
     return 0

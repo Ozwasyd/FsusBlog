@@ -1,0 +1,448 @@
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.crypto;
+import fsus.http;
+import fsus.quic.wire;
+import fsus.quic.crypto;
+import fsus.quic.tls;
+import fsus.quic.connection;
+import fsus.http3.qpack;
+import fsus.http3.connection;
+import fsus.test;
+import fsus.test.http;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+using fsus::test::http_loopback_request;
+
+namespace {
+
+void test_http3_integrated_pipeline() {
+    using namespace http3;
+    using namespace quic;
+
+    auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+
+    // Prepare temp directory with 128 KiB asset + 2 MiB POST payload + PEM CA cert for strict curl --cacert verification
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         std::format("fsus-h3-live-{}", monotonic_ns());
+    std::filesystem::create_directories(tmp_dir);
+    struct DirCleanup {
+        std::filesystem::path p;
+        ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+    } cleanup{tmp_dir};
+
+    const auto cert_pem_path = tmp_dir / "ca.pem";
+    {
+        const std::string pem = crypto::encode_der_cert_to_pem(id->cert_chain_der[0]);
+        std::ofstream ofs(cert_pem_path, std::ios::binary);
+        ofs.write(pem.data(), static_cast<std::streamsize>(pem.size()));
+    }
+
+    std::vector<std::uint8_t> asset_bytes(128 * 1024);
+    for (std::size_t i = 0; i < asset_bytes.size(); ++i) {
+        asset_bytes[i] = static_cast<std::uint8_t>((i * 67 + 13) & 0xFFu);
+    }
+    {
+        std::ofstream ofs(tmp_dir / "asset.bin", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(asset_bytes.data()), static_cast<std::streamsize>(asset_bytes.size()));
+    }
+
+    const std::string big_text = [] {
+        std::string s;
+        s.reserve(24 * 1024);
+        for (int i = 0; i < 600; ++i) s += "FsusBlogV3-Native-QUIC-TLS13-HTTP3-Gzip-Line-0123456789\n";
+        return s;
+    }();
+
+    http::Router router;
+    router.add(http::Method::Get, "/hello", [](const http::Request& req) {
+        const auto who = req.query_bounded("who", 32).value_or("world");
+        auto r = http::Response::text(std::format("h3-ok:{}:{}", who, req.is_https ? "https" : "http"), 200);
+        return r;
+    }, http::RouteMetadata{.nonblocking_fast_path = true});
+
+    router.add(http::Method::Get, "/bigtext", [&big_text](const http::Request&) {
+        auto r = http::Response::text(big_text, 200);
+        r.allow_dynamic_gzip = true;
+        return r;
+    }, http::RouteMetadata{.nonblocking_fast_path = true});
+
+    router.add(http::Method::Post, "/echo", [](const http::Request& req) {
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.owned_body = req.body;
+        return r;
+    });
+
+    router.add(http::Method::Get, "/asset", [&tmp_dir, &asset_bytes](const http::Request&) {
+        auto dir = sys::DirFd::open_dir(tmp_dir.string());
+        int fd = dir.open_readonly_no_follow("asset.bin").release();
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.sendfile_fd = fd;
+        r.sendfile_offset = 0;
+        r.sendfile_length = asset_bytes.size();
+        r.sendfile_burst_bytes = 32 * 1024;
+        r.sendfile_pace_bytes_per_sec = 4 * 1024 * 1024;
+        return r;
+    });
+
+    router.add(http::Method::Get, "/worker", [](const http::Request& req) {
+        return http::Response::text(std::format("worker-ok:{}", req.is_https ? "https" : "http"), 200);
+    }, http::RouteMetadata{.nonblocking_fast_path = false});
+
+    http::RequestPipelineConfig cfg{};
+    cfg.enable_http2 = true;
+    cfg.enable_http3 = true;
+    cfg.tls_identity = id;
+    cfg.advertise_alt_svc = true;
+    cfg.adaptive_transport = true;
+    cfg.query_rate_per_sec = 5000;
+
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 2);
+    const std::uint16_t tcp_port = server.bound_port();
+    const std::uint16_t h3_port = server.bound_http3_port();
+    check(tcp_port > 0 && h3_port > 0, "HttpServer binds both TCP (H1/H2) and UDP (HTTP/3) listeners");
+
+    // 1. Verify TCP HTTP/1.1 advertises Alt-Svc: h3=":PORT"; ma=86400
+    {
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", tcp_port, 2000);
+        const std::string req = std::format("GET /hello?who=h1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", tcp_port);
+        sock.write_all(as_bytes(req));
+        std::string resp;
+        std::array<std::uint8_t, 4096> buf{};
+        for (;;) {
+            const auto n = sock.read_some(buf);
+            if (n == 0) break;
+            resp.append(reinterpret_cast<const char*>(buf.data()), n);
+        }
+        const std::string expected_alt = std::format("Alt-Svc: h3=\":{}\"; ma=86400\r\n", h3_port);
+        check(resp.contains("HTTP/1.1 200 OK\r\n") && resp.contains(expected_alt) && resp.contains("h3-ok:h1:http"),
+              "HTTP/1.1 advertises live HTTP/3 Alt-Svc header on shared server");
+    }
+
+    // 2. Native UDP Loopback HTTP/3 Client vs Live HttpServer (runs unconditionally on ALL platforms/CI!)
+    {
+        int cfd = sys::create_nonblocking_udp_client(false);
+        check(cfd >= 0, "Create nonblocking UDP loopback client socket");
+        struct FdGuard { int fd; ~FdGuard() { if (fd >= 0) sys::close_fd(fd); } } guard{cfd};
+        const auto srv_ep = sys::udp_endpoint_from_ip("127.0.0.1", h3_port).value();
+
+        const auto cli_cid = ConnectionId::from_span(as_bytes("loopcli1")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("loopdcid")).value();
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        ccfg.client_sni = "localhost";
+        ClientConnection cli(ccfg, cli_cid, init_dcid, monotonic_ns());
+
+        std::array<std::uint8_t, 2048> rx{};
+        auto pump_udp = [&](int wait_ms) {
+            const std::int64_t now = monotonic_ns();
+            cli.poll_transmit(now, [&](std::span<const std::uint8_t> dg) {
+                bool wb = false;
+                return sys::udp_sendto_nonblocking(cfd, dg, srv_ep, wb) > 0;
+            }, 64);
+            const std::int64_t deadline = monotonic_ns() + static_cast<std::int64_t>(wait_ms) * 1'000'000LL;
+            while (monotonic_ns() < deadline) {
+                bool wb = false;
+                sys::UdpEndpoint from{};
+                const auto nr = sys::udp_recvfrom_nonblocking(cfd, rx, from, wb);
+                if (nr > 0) {
+                    check(cli.on_datagram(std::span(rx).first(static_cast<std::size_t>(nr)), monotonic_ns()),
+                          "Live UDP HTTP/3 client RX");
+                    cli.poll_transmit(monotonic_ns(), [&](std::span<const std::uint8_t> dg) {
+                        bool swb = false;
+                        return sys::udp_sendto_nonblocking(cfd, dg, srv_ep, swb) > 0;
+                    }, 64);
+                    continue;
+                }
+                cli.on_timeout(monotonic_ns());
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+
+        for (int tries = 0; tries < 40 && !(cli.is_established() && cli.peer_settings_received()); ++tries) {
+            pump_udp(10);
+        }
+        check(cli.is_established() && cli.peer_settings_received(),
+              "Live UDP loopback HTTP/3 client completes QUIC v1 + TLS 1.3 handshake with HttpServer");
+
+        const std::string auth = std::format("127.0.0.1:{}", h3_port);
+        const auto s_fast = cli.send_request("GET", auth, "/hello?who=udp").value();
+        const auto s_work = cli.send_request("GET", auth, "/worker").value();
+        const auto s_head = cli.send_request("HEAD", auth, "/hello?who=head").value();
+        const auto s_asset = cli.send_request("GET", auth, "/asset").value();
+        const std::array<std::pair<std::string_view, std::string_view>, 1> ed_hdr{{{"early-data", "1"}}};
+        const auto s_425 = cli.send_request("POST", auth, "/echo", ed_hdr, as_bytes("0rtt-mutation")).value();
+
+        std::vector<std::uint8_t> post_bin(256 * 1024);
+        for (std::size_t i = 0; i < post_bin.size(); ++i) post_bin[i] = static_cast<std::uint8_t>((i * 19 + 5) & 0xFFu);
+        const auto s_post = cli.send_request("POST", auth, "/echo", {}, post_bin).value();
+
+        std::vector<std::uint64_t> mux;
+        for (int i = 0; i < 8; ++i) {
+            mux.push_back(cli.send_request("GET", auth, std::format("/hello?who=u{}", i)).value());
+        }
+
+        auto all_done = [&]() {
+            auto ok_s = [&](std::uint64_t sid) {
+                const auto* rv = cli.response(sid);
+                return rv && rv->complete;
+            };
+            if (!ok_s(s_fast) || !ok_s(s_work) || !ok_s(s_head) || !ok_s(s_asset) || !ok_s(s_425) || !ok_s(s_post)) return false;
+            for (auto sid : mux) if (!ok_s(sid)) return false;
+            return true;
+        };
+        for (int tries = 0; tries < 150 && !all_done(); ++tries) pump_udp(10);
+        check(all_done(), "Live UDP HTTP/3 pipeline completes fast-path, worker, HEAD, sendfile, 256KB POST, 8-mux and 425 Early-Data");
+
+        const auto* r_fast = cli.response(s_fast);
+        check(r_fast->status == 200 &&
+              std::string_view(reinterpret_cast<const char*>(r_fast->body.data()), r_fast->body.size()) == "h3-ok:udp:https",
+              "Live UDP HTTP/3 fast-path GET returns exact HTTPS response");
+        const auto* r_work = cli.response(s_work);
+        check(r_work->status == 200 &&
+              std::string_view(reinterpret_cast<const char*>(r_work->body.data()), r_work->body.size()) == "worker-ok:https",
+              "Live UDP HTTP/3 offloads non-fast-path route cleanly through WorkPool");
+        check(cli.response(s_head)->status == 200 && cli.response(s_head)->body.empty(),
+              "Live UDP HTTP/3 HEAD returns empty body");
+        check(cli.response(s_asset)->status == 200 && cli.response(s_asset)->body == asset_bytes,
+              "Live UDP HTTP/3 streams 128 KiB paced sendfile_fd bit-exact");
+        check(cli.response(s_post)->status == 200 && cli.response(s_post)->body == post_bin,
+              "Live UDP HTTP/3 echoes 256 KiB binary POST bit-exact");
+        check(cli.response(s_425)->status == 425,
+              "RFC 8470 Early-Data: 1 on POST returns 425 Too Early over live HTTP/3");
+    }
+
+    const auto st = server.stats();
+    check(st.h3_connections_total >= 1 && st.h3_streams_total >= 5 &&
+          st.h3_packets_in_total > 0 && st.h3_packets_out_total > 0,
+          "HttpServer telemetry tracks live HTTP/3 connections, streams, and UDP packets");
+
+    server.stop();
+}
+
+void test_http3_curl_interop() {
+    auto probe_curl = [](const std::string& bin) -> bool {
+        if (bin.empty()) return false;
+        const std::array<std::string, 1> args{"--version"};
+        const auto res = sys::run_subprocess(bin, args, {}, {}, 3000);
+        if (res.exit_code != 0) return false;
+        const std::string_view out(reinterpret_cast<const char*>(res.stdout_bytes.data()), res.stdout_bytes.size());
+        return out.contains("HTTP3");
+    };
+
+    std::string h3_curl;
+    if (auto env_c = sys::getenv_opt("FSUSBLOG_H3_CURL"); env_c && probe_curl(*env_c)) {
+        h3_curl = *env_c;
+    } else if (probe_curl("/opt/homebrew/opt/curl/bin/curl")) {
+        h3_curl = "/opt/homebrew/opt/curl/bin/curl";
+    } else if (probe_curl("curl")) {
+        h3_curl = "curl";
+    }
+
+    if (h3_curl.empty()) {
+        if (fsus::test::require_h3_interop()) {
+            require(false, "HTTP/3-capable curl not found under --require-h3-interop (set FSUSBLOG_H3_CURL)");
+        }
+        fsus::test::skip("No HTTP/3-capable curl installed (set FSUSBLOG_H3_CURL or install Homebrew curl)");
+    }
+
+    auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         std::format("fsus-h3-curl-{}", monotonic_ns());
+    std::filesystem::create_directories(tmp_dir);
+    struct DirCleanup {
+        std::filesystem::path p;
+        ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+    } cleanup{tmp_dir};
+
+    const auto cert_pem_path = tmp_dir / "ca.pem";
+    {
+        const std::string pem = crypto::encode_der_cert_to_pem(id->cert_chain_der[0]);
+        std::ofstream ofs(cert_pem_path, std::ios::binary);
+        ofs.write(pem.data(), static_cast<std::streamsize>(pem.size()));
+    }
+
+    std::vector<std::uint8_t> asset_bytes(128 * 1024);
+    for (std::size_t i = 0; i < asset_bytes.size(); ++i) {
+        asset_bytes[i] = static_cast<std::uint8_t>((i * 67 + 13) & 0xFFu);
+    }
+    {
+        std::ofstream ofs(tmp_dir / "asset.bin", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(asset_bytes.data()), static_cast<std::streamsize>(asset_bytes.size()));
+    }
+
+    const std::string big_text = [] {
+        std::string s;
+        s.reserve(24 * 1024);
+        for (int i = 0; i < 600; ++i) s += "FsusBlogV3-Native-QUIC-TLS13-HTTP3-Gzip-Line-0123456789\n";
+        return s;
+    }();
+
+    http::Router router;
+    router.add(http::Method::Get, "/hello", [](const http::Request& req) {
+        const auto who = req.query_bounded("who", 32).value_or("world");
+        return http::Response::text(std::format("h3-ok:{}:{}", who, req.is_https ? "https" : "http"), 200);
+    }, http::RouteMetadata{.nonblocking_fast_path = true});
+    router.add(http::Method::Get, "/bigtext", [&big_text](const http::Request&) {
+        auto r = http::Response::text(big_text, 200);
+        r.allow_dynamic_gzip = true;
+        return r;
+    }, http::RouteMetadata{.nonblocking_fast_path = true});
+    router.add(http::Method::Post, "/echo", [](const http::Request& req) {
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.owned_body = req.body;
+        return r;
+    });
+    router.add(http::Method::Get, "/asset", [&tmp_dir, &asset_bytes](const http::Request&) {
+        auto dir = sys::DirFd::open_dir(tmp_dir.string());
+        int fd = dir.open_readonly_no_follow("asset.bin").release();
+        http::Response r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.sendfile_fd = fd;
+        r.sendfile_offset = 0;
+        r.sendfile_length = asset_bytes.size();
+        r.sendfile_burst_bytes = 32 * 1024;
+        r.sendfile_pace_bytes_per_sec = 4 * 1024 * 1024;
+        return r;
+    });
+
+    http::RequestPipelineConfig cfg{};
+    cfg.enable_http2 = true;
+    cfg.enable_http3 = true;
+    cfg.tls_identity = id;
+    cfg.advertise_alt_svc = true;
+    cfg.adaptive_transport = true;
+    cfg.query_rate_per_sec = 5000;
+
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 2);
+    const std::string base = std::format("https://127.0.0.1:{}", server.bound_http3_port());
+
+    {
+        const std::vector<std::string> args{
+            "-q", "--silent", "--show-error", "--http3-only", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(),
+            "-i", "--write-out", "\n__META__ %{http_version} %{http_code}",
+            base + "/hello?who=ngtcp2"
+        };
+        const auto res = sys::run_subprocess(h3_curl, args, {}, {}, 10'000);
+        const std::string_view out(reinterpret_cast<const char*>(res.stdout_bytes.data()), res.stdout_bytes.size());
+        const std::string_view err(reinterpret_cast<const char*>(res.stderr_bytes.data()), res.stderr_bytes.size());
+        check(res.exit_code == 0 && out.contains("h3-ok:ngtcp2:https") &&
+              out.contains("__META__ 3 200") &&
+              out.contains("strict-transport-security:") &&
+              out.contains("x-frame-options: DENY") &&
+              out.contains("x-content-type-options: nosniff"),
+              std::format("Real curl --http3-only GET interop failed (rc={}, err={})", res.exit_code, err));
+    }
+
+    {
+        const std::vector<std::string> args{
+            "-q", "--silent", "--show-error", "--http3-only", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(), "--compressed",
+            base + "/bigtext"
+        };
+        const auto res = sys::run_subprocess(h3_curl, args, {}, {}, 10'000);
+        const std::string_view out(reinterpret_cast<const char*>(res.stdout_bytes.data()), res.stdout_bytes.size());
+        check(res.exit_code == 0 && out == big_text,
+              "Real curl --http3-only --compressed receives dynamic gzip response bit-exact");
+    }
+    {
+        const std::vector<std::string> args{
+            "-q", "--silent", "--show-error", "--http3-only", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(),
+            base + "/asset"
+        };
+        const auto res = sys::run_subprocess(h3_curl, args, {}, {}, 10'000);
+        check(res.exit_code == 0 && res.stdout_bytes == asset_bytes,
+              "Real curl --http3-only downloads 128 KiB paced sendfile_fd bit-exact");
+    }
+
+    {
+        const auto post_path = tmp_dir / "post2m.bin";
+        std::vector<std::uint8_t> post2m(2 * 1024 * 1024);
+        for (std::size_t i = 0; i < post2m.size(); ++i) post2m[i] = static_cast<std::uint8_t>((i * 89 + 11) & 0xFFu);
+        {
+            std::ofstream ofs(post_path, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(post2m.data()), static_cast<std::streamsize>(post2m.size()));
+        }
+        const std::vector<std::string> args{
+            "-q", "--silent", "--show-error", "--http3-only", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(),
+            "-X", "POST", "--data-binary", "@" + post_path.string(),
+            base + "/echo"
+        };
+        const auto res = sys::run_subprocess(h3_curl, args, {}, {}, 20'000);
+        check(res.exit_code == 0 && res.stdout_bytes == post2m,
+              "Real curl --http3-only uploads and echoes 2 MiB binary body bit-exact");
+    }
+
+    {
+        std::vector<std::string> args{
+            "-q", "--silent", "--show-error", "--http3-only", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(),
+            "--parallel", "--parallel-max", "8",
+            "--write-out", "%{http_version} %{http_code} %{num_connects}\n"
+        };
+        for (int i = 0; i < 16; ++i) {
+            args.push_back("--url");
+            args.push_back(std::format("{}/hello?who=p{}", base, i));
+            args.push_back("--output");
+            args.push_back("/dev/null");
+        }
+        const auto res = sys::run_subprocess(h3_curl, args, {}, {}, 15'000);
+        const std::string_view out(reinterpret_cast<const char*>(res.stdout_bytes.data()), res.stdout_bytes.size());
+        std::size_t ok_lines = 0;
+        std::size_t total_connects = 0;
+        std::size_t pos = 0;
+        while (pos < out.size()) {
+            const auto nl = out.find('\n', pos);
+            const auto line = out.substr(pos, nl == std::string_view::npos ? out.size() - pos : nl - pos);
+            pos = (nl == std::string_view::npos) ? out.size() : nl + 1;
+            if (line.starts_with("3 200 ")) {
+                ++ok_lines;
+                int c = 0;
+                (void)std::from_chars(line.data() + 6, line.data() + line.size(), c);
+                total_connects += static_cast<std::size_t>(std::max(0, c));
+            }
+        }
+        check(res.exit_code == 0 && ok_lines == 16 && total_connects == 1,
+              std::format("Real curl --http3-only --parallel multiplexes 16 requests over 1 QUIC connection (ok={}, connects={})", ok_lines, total_connects));
+    }
+
+    {
+        const std::vector<std::string> args{
+            "-q", "--silent", "--show-error", "--http3-only", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(),
+            "-X", "POST", "-H", "Early-Data: 1", "--data", "x",
+            "-o", "/dev/null", "--write-out", "%{http_version} %{http_code}",
+            base + "/echo"
+        };
+        const auto res = sys::run_subprocess(h3_curl, args, {}, {}, 10'000);
+        const std::string_view out(reinterpret_cast<const char*>(res.stdout_bytes.data()), res.stdout_bytes.size());
+        check(res.exit_code == 0 && out == "3 425",
+              std::format("Real curl --http3-only Early-Data: 1 POST returns 3 425 (got '{}')", out));
+    }
+
+    const auto st = server.stats();
+    check(st.h3_connections_total >= 1 && st.h3_streams_total >= 16,
+          "HttpServer telemetry tracks curl HTTP/3 interop streams");
+    server.stop();
+}
+
+const fsus::test::Registrar reg_h3_live{"http3", "integrated_pipeline", fsus::test::Tier::Fast, test_http3_integrated_pipeline};
+const fsus::test::Registrar reg_h3_curl{"http3", "curl_interop", fsus::test::Tier::Fast, test_http3_curl_interop};
+
+} // namespace

@@ -1,0 +1,307 @@
+import std;
+import fsus.types;
+import fsus.crypto;
+import fsus.zip;
+import fsus.image;
+import fsus.js;
+import fsus.lua;
+import fsus.v1_crypto;
+import fsus.redis;
+import fsus.test;
+import fsus.test.http;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+
+namespace {
+
+void test_zip_and_image_and_js() {
+    std::string sample;
+    for (int i = 0; i < 200; ++i) sample += "FsusBlogV3-FastDEFLATE-Level1-And-Level6-Test! ";
+    auto sb = as_bytes(sample);
+    auto gz1 = zip::gzip_compress(sb, 1);
+    auto ungz1 = zip::gzip_decompress(gz1);
+    check(ungz1.has_value() && crypto::fixed_time_equals(*ungz1, sb), "Fast level-1 Gzip roundtrip");
+    auto gz6 = zip::gzip_compress(sb, 6);
+    auto ungz6 = zip::gzip_decompress(gz6);
+    check(ungz6.has_value() && crypto::fixed_time_equals(*ungz6, sb), "Level-6 Gzip roundtrip");
+
+    const std::array<zip::ZipEntry, 4> entries = {{
+        {"mimetype", std::vector<std::uint8_t>(sb.begin(), sb.end()), true},
+        {"正文.txt", std::vector<std::uint8_t>(sb.begin(), sb.end()), false},
+        {"tiny.bin", {0, 69, 255}, false},
+        {"empty", {}, false},
+    }};
+    constexpr std::array<bool, 4> stored_at_level_1{true, false, true, true};
+    for (int level : {0, 1}) {
+        auto archive = zip::build_zip_archive(entries, level);
+        auto unpacked = zip::read_zip_archive(archive);
+        check(unpacked.has_value() && unpacked->size() == entries.size(), "ZIP archive roundtrip");
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            check((*unpacked)[i].path == entries[i].path && (*unpacked)[i].data == entries[i].data &&
+                  (*unpacked)[i].store_uncompressed == (level == 0 || stored_at_level_1[i]),
+                  "ZIP preserves file order, names, bytes and storage method");
+        }
+    }
+
+    auto generated_entries = entries;
+    generated_entries[0].store_uncompressed = false;
+    const std::array<std::string, 4> paths{
+        entries[0].path, entries[1].path, entries[2].path, entries[3].path};
+    for (int level : {0, 1}) {
+        std::size_t next = 0;
+        auto generated = zip::build_zip_archive_generated(paths, [&](std::size_t i, auto& scratch) -> std::span<const std::uint8_t> {
+            check(i == next++ && scratch.empty(), "Generated ZIP visits ordered, cleared entries");
+            const auto& bytes = generated_entries[i].data;
+            if (i + 1 == paths.size()) return bytes;
+            scratch.insert(scratch.end(), bytes.begin(), bytes.end());
+            return scratch;
+        }, level);
+        check(next == paths.size() && generated == zip::build_zip_archive(generated_entries, level),
+              "Generated ZIP is byte-identical to materialized ZIP");
+    }
+
+    std::stop_source stop_archive;
+    std::size_t generated_count = 0;
+    auto cancelled = zip::build_zip_archive_generated(paths, [&](std::size_t i, auto&) -> std::span<const std::uint8_t> {
+        if (++generated_count == 1) stop_archive.request_stop();
+        return generated_entries[i].data;
+    }, 1, 0, stop_archive.get_token());
+    check(cancelled.empty() && generated_count == 1, "Cancelled ZIP skips later entries and returns no archive");
+
+    std::size_t inspected = 0;
+    auto over_budget = zip::build_zip_archive_generated(paths, [&](std::size_t i, auto&) -> std::span<const std::uint8_t> {
+        ++inspected;
+        return generated_entries[i].data;
+    }, 1, 0, {}, [](std::size_t bytes) { return bytes <= 22; });
+    check(over_budget.empty() && inspected == 1, "ZIP budget stops before later entries or sending partial bytes");
+
+    image::RgbaBitmap bmp;
+    bmp.width = 4;
+    bmp.height = 4;
+    bmp.pixels.resize(4 * 4 * 4, 255);
+    for (std::size_t i = 0; i < 16; ++i) {
+        bmp.pixels[i * 4 + 0] = static_cast<std::uint8_t>(i * 12);
+        bmp.pixels[i * 4 + 1] = static_cast<std::uint8_t>(200 - i * 8);
+        bmp.pixels[i * 4 + 2] = 90;
+        bmp.pixels[i * 4 + 3] = 255;
+    }
+    auto png_bytes = image::encode_png(bmp);
+    auto norm_png = image::normalize_media_image("test.png", image::MediaFormat::Png, png_bytes);
+    check(norm_png.width == 4 && norm_png.height == 4 && image::matches_published_magic(norm_png.bytes, image::MediaFormat::Png), "PNG normalize");
+
+    auto jpg_bytes = image::encode_jpeg_q90(bmp);
+    auto norm_jpg = image::normalize_media_image("photo.jpg", image::MediaFormat::Jpeg, jpg_bytes);
+    check(norm_jpg.width == 4 && norm_jpg.height == 4 && image::matches_published_magic(norm_jpg.bytes, image::MediaFormat::Jpeg), "JPEG Q90 normalize");
+
+    auto webp_bytes = image::encode_lossless_webp(bmp);
+    auto dec_webp = image::decode_static_webp(webp_bytes);
+    check(dec_webp.has_value() && dec_webp->width == 4 && dec_webp->height == 4 && dec_webp->pixels == bmp.pixels, "Lossless VP8L WebP roundtrip");
+
+    js::PurePluginRequest jreq{
+        .id = "callout",
+        .source = "export default { id: \"callout\", activate(ctx) { ctx.hooks.on(\"markdown.render.before\", (h) => h.next(h.payload.trim() + \"\\n\\nVerified!\")); } };",
+        .markdown = "  # Title  ",
+        .timeout_ms = 50,
+    };
+    auto jout = js::run_pure_plugin(jreq);
+    check(jout.has_value() && *jout == "# Title\n\nVerified!", "ES Module activate + hooks.on");
+
+    js::PurePluginRequest rand_req{
+        .id = "nondet",
+        .source = "export default { id: \"nondet\", hooks: { \"markdown.render.before\": (h) => String(Math.random()) } };",
+        .markdown = "x",
+        .timeout_ms = 50,
+    };
+    check(!js::run_pure_plugin(rand_req).has_value(), "Math.random deterministic block");
+    std::cout << "  [PASS] Fast Level-1/6 DEFLATE/ZIP, PNG/JPEG/VP8L WebP Codecs & Deterministic ES Module JS Sandbox\n";
+}
+
+void test_fixed_huffman_packing_parity() {
+    std::string input;
+    for (int i = 0; i < 18; ++i) input += "abc abc abc 技术 1234567890 -- ";
+    const std::array<std::string_view, 2> expected{
+        "1f8b08000000000000034b4c4a5680e1675d0dcfe6ac5730343236313533b7b03450d0d5854b8e2a180d07a2d20300edb6476d52020000",
+        "1f8b08000000000000034b4c4a5680e1675d0dcfe6ac5730343236313533b7b03450d0d5854b8e2a185540940200edb6476d52020000",
+    };
+    check(to_lower_hex(zip::gzip_compress(as_bytes(input), 1)) == expected[0] &&
+          to_lower_hex(zip::gzip_compress(as_bytes(input), 6)) == expected[1],
+          "Packed DEFLATE matches preserve the previous byte stream at both compression levels");
+
+    // Reuse one thread's hash table across unrelated inputs and a sliding-window wrap.
+    std::string other;
+    for (unsigned i = 0; i < 3000; ++i) other += std::format("abc {:#08x} -- ", i * 2654435761u);
+    const auto other_gzip = zip::gzip_compress(as_bytes(other), 1);
+    const auto decoded = zip::gzip_decompress(other_gzip);
+    check(decoded && std::ranges::equal(*decoded, as_bytes(other)) &&
+          to_lower_hex(zip::gzip_compress(as_bytes(input), 1)) == expected[0] &&
+          zip::gzip_compress(as_bytes(other), 1) == other_gzip,
+          "DEFLATE dictionary generations remain independent across calls");
+}
+
+void test_v1_crypto_redis_js_lua() {
+    // 1. Official RFC 9106 Section 5.3 Argon2id Test Vector!
+    // p=4, T=32, m=32, t=3, v=19, pass=0x01*32, salt=0x02*16, secret=0x03*8, ad=0x04*12
+    std::vector<std::uint8_t> pass(32, 0x01), salt(16, 0x02), secret(8, 0x03), ad(12, 0x04);
+    v1_crypto::Argon2Params ap{.time_cost = 3, .memory_kib = 32, .parallelism = 4, .tag_len = 32};
+    auto tag = v1_crypto::argon2id_hash(pass, salt, ap, secret, ad);
+    check(to_lower_hex(tag) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+          "Argon2id matches official RFC 9106 Section 5.3 test vector byte-for-byte");
+
+    // 2. RFC 9474 Blind RSA-PSS Roundtrip & Tamper Rejection
+    auto rkp = v1_crypto::blind_rsa_generate_key(1024);
+    auto msg = as_bytes("fsus.anonymous.comment.v5:credential-leaf:v1:epoch=1");
+    auto bst = v1_crypto::blind_rsa_blind(rkp.pub, msg);
+    check(bst.has_value(), "Blind RSA-PSS blind succeeded");
+    auto bsig = v1_crypto::blind_rsa_sign(rkp, bst->blinded_msg);
+    check(bsig.has_value(), "Blind RSA-PSS sign succeeded");
+    auto sig = v1_crypto::blind_rsa_finalize(rkp.pub, *bst, *bsig);
+    check(sig.has_value() && v1_crypto::blind_rsa_verify(rkp.pub, msg, *sig),
+          "Blind RSA-PSS finalize & verify succeeded");
+    check(!v1_crypto::blind_rsa_verify(rkp.pub, as_bytes("tampered-message"), *sig),
+          "Blind RSA-PSS rejects tampered message");
+
+    // 3. BN254 Optimal Ate Pairing Bilinearity + Real Groth16 Verification + Tamper Rejection
+    auto g1 = v1_crypto::Bn254G1::generator();
+    auto g2 = v1_crypto::Bn254G2::generator();
+    check(g1.is_on_curve() && g2.is_on_curve(), "BN254 G1 & G2 generators on curve");
+
+    auto s_a = v1_crypto::Bn254Scalar::from_u64(0x123456789abcdefULL);
+    auto s_b = v1_crypto::Bn254Scalar::from_u64(0xfedcba987654321ULL);
+    auto s_ab = v1_crypto::Bn254Scalar::mul(s_a, s_b);
+    std::array<std::pair<v1_crypto::Bn254G1, v1_crypto::Bn254G2>, 2> bilin = {{
+        {v1_crypto::Bn254G1::mul(g1, s_a), v1_crypto::Bn254G2::mul(g2, s_b)},
+        {v1_crypto::Bn254G1::neg(v1_crypto::Bn254G1::mul(g1, s_ab)), g2},
+    }};
+    check(v1_crypto::bn254_pairing_check(bilin), "BN254 Optimal Ate pairing bilinearity e(aG1,bG2) == e(abG1,G2)");
+
+    // Construct genuine Groth16 VK & valid Proof for 2 public inputs (x1=7, x2=13)
+    auto alpha = v1_crypto::Bn254Scalar::from_u64(101);
+    auto beta  = v1_crypto::Bn254Scalar::from_u64(203);
+    auto delta = v1_crypto::Bn254Scalar::from_u64(307);
+    auto k_g   = v1_crypto::Bn254Scalar::from_u64(19);
+    auto gamma = v1_crypto::Bn254Scalar::mul(k_g, delta);
+    auto ic0 = v1_crypto::Bn254Scalar::from_u64(11);
+    auto ic1 = v1_crypto::Bn254Scalar::from_u64(23);
+    auto ic2 = v1_crypto::Bn254Scalar::from_u64(37);
+    auto x1  = v1_crypto::Bn254Scalar::from_u64(7);
+    auto x2  = v1_crypto::Bn254Scalar::from_u64(13);
+    auto r_p = v1_crypto::Bn254Scalar::from_u64(509);
+    auto s_p = v1_crypto::Bn254Scalar::from_u64(613);
+
+    auto vk_x_s = v1_crypto::Bn254Scalar::add(ic0, v1_crypto::Bn254Scalar::add(
+        v1_crypto::Bn254Scalar::mul(ic1, x1), v1_crypto::Bn254Scalar::mul(ic2, x2)));
+    // A = (alpha + r*delta)*G1, B = (beta + s*delta)*G2
+    auto a_s = v1_crypto::Bn254Scalar::add(alpha, v1_crypto::Bn254Scalar::mul(r_p, delta));
+    auto b_s = v1_crypto::Bn254Scalar::add(beta, v1_crypto::Bn254Scalar::mul(s_p, delta));
+    // C = (s*alpha + r*beta + r*s*delta - vk_x_s * k_g) * G1
+    auto pos_c = v1_crypto::Bn254Scalar::add(
+        v1_crypto::Bn254Scalar::mul(s_p, alpha),
+        v1_crypto::Bn254Scalar::add(
+            v1_crypto::Bn254Scalar::mul(r_p, beta),
+            v1_crypto::Bn254Scalar::mul(v1_crypto::Bn254Scalar::mul(r_p, s_p), delta)));
+    auto neg_vk = v1_crypto::Bn254G1::neg(v1_crypto::Bn254G1::mul(g1, v1_crypto::Bn254Scalar::mul(vk_x_s, k_g)));
+    auto c_pt = v1_crypto::Bn254G1::add(v1_crypto::Bn254G1::mul(g1, pos_c), neg_vk);
+
+    v1_crypto::Groth16VerifyingKey vk{
+        v1_crypto::Bn254G1::mul(g1, alpha),
+        v1_crypto::Bn254G2::mul(g2, beta),
+        v1_crypto::Bn254G2::mul(g2, gamma),
+        v1_crypto::Bn254G2::mul(g2, delta),
+        {v1_crypto::Bn254G1::mul(g1, ic0), v1_crypto::Bn254G1::mul(g1, ic1), v1_crypto::Bn254G1::mul(g1, ic2)},
+    };
+    v1_crypto::Groth16Proof proof{
+        v1_crypto::Bn254G1::mul(g1, a_s),
+        v1_crypto::Bn254G2::mul(g2, b_s),
+        c_pt,
+    };
+    std::array<v1_crypto::Bn254Scalar, 2> pub_in = {x1, x2};
+    check(v1_crypto::groth16_verify(vk, proof, pub_in), "BN254 Groth16 valid proof verifies");
+    std::array<v1_crypto::Bn254Scalar, 2> bad_in = {x1, v1_crypto::Bn254Scalar::from_u64(14)};
+    check(!v1_crypto::groth16_verify(vk, proof, bad_in), "BN254 Groth16 rejects tampered public input");
+
+    // 4. RESP3 Wire Framing & TieredL2Cache
+    std::array<std::string_view, 3> rcmd = {"SET", "k:1", "val"};
+    auto enc = redis::RedisClient::encode_resp_array(rcmd);
+    auto dec = redis::RedisClient::parse_resp_frame(enc);
+    check(dec.has_value() && dec->first.kind == redis::RedisValue::Kind::Array && dec->first.arr_val.size() == 3 &&
+          dec->first.arr_val[2].str_val == "val", "RESP3 array encode/decode roundtrip");
+    auto dec_null = redis::RedisClient::parse_resp_frame("_\r\n");
+    check(dec_null.has_value() && dec_null->first.is_null(), "RESP3 null parse");
+    redis::TieredL2Cache l2(128, nullptr);
+    l2.put("article:1", "cached-body", 60);
+    check(l2.get("article:1") == "cached-body", "TieredL2Cache L1 hit");
+    l2.invalidate("article:1", false);
+    check(!l2.get("article:1").has_value(), "TieredL2Cache invalidate");
+
+    // 5. Upgraded JS Engine (template literals, classic for, try/catch, ?., JSON, RegExp, Math)
+    js::JsHookRequest jhr{
+        .plugin_id = "v1-js-test",
+        .source = R"(export default {
+            id: "v1-js-test",
+            hooks: {
+                "comment.submit.before": (ctx) => {
+                    let sum = 0;
+                    for (let i = 1; i <= 5; i++) {
+                        if (i === 3) continue;
+                        sum += i;
+                    }
+                    let caught = "";
+                    try { throw new Error("boom"); } catch (e) { caught = e.message; }
+                    const rx = new RegExp("hello", "i");
+                    const ok = rx.test(ctx.payload?.text ?? "");
+                    return { msg: `sum=${Math.floor(sum)},ok=${ok},err=${caught}` };
+                }
+            }
+        };)",
+        .hook_name = "comment.submit.before",
+        .payload_json = R"({"text":"Hello V3"})",
+        .config_json = "{}",
+        .capabilities = {},
+        .timeout_ms = 100,
+    };
+    auto jr = js::run_v1_plugin_hook(jhr);
+    check(jr.ok && jr.result_json.find("sum=12,ok=true,err=boom") != std::string::npos,
+          "Upgraded JS template literals, classic for, try/catch, ?., RegExp & V1 hook");
+
+    // 6. Pure-Std Sandboxed Lua 5.4 Runtime (closures, tables, metatables, loops, json, sandbox & quota!)
+    check(lua::v1_plugin_hooks().size() == 29 && lua::v1_plugin_capabilities().size() == 17,
+          "V1 29 hooks & 17 capabilities catalog");
+    lua::LuaHookRequest lhr{
+        .plugin_id = "v1-lua-test",
+        .source = R"(
+            local M = { hooks = {} }
+            local base = { tag = "v3" }
+            local mt = { __index = base }
+            M.hooks["comment.submit.before"] = function(ctx)
+                local t = setmetatable({ n = 0 }, mt)
+                for i = 1, 4 do t.n = t.n + i end
+                local cleaned = string.gsub(ctx.payload.body, "bad", "***")
+                assert(os == nil and io == nil, "sandbox must hide os/io")
+                return { body = cleaned .. ":" .. t.tag .. ":" .. tostring(t.n) }
+            end
+            return M
+        )",
+        .hook_name = "comment.submit.before",
+        .payload_json = R"({"body":"no bad words"})",
+        .config_json = "{}",
+        .capabilities = {},
+        .timeout_ms = 100,
+    };
+    auto lr = lua::run_lua_plugin_hook(lhr);
+    check(lr.ok && lr.result_json.find("no *** words:v3:10") != std::string::npos,
+          "Sandboxed Lua 5.4 metatable, gsub, loops, sandbox check & V1 hook");
+    auto inf_res = lua::eval_sandboxed_lua("while true do end", 50);
+    check(!inf_res.ok, "Lua 5.4 instruction/timeout quota halts infinite loops");
+
+    std::cout << "  [PASS] RFC 9106 Argon2id, RFC 9474 Blind RSA-PSS, BN254 Pairing + Groth16, RESP3/L2, Upgraded JS & Sandboxed Lua 5.4\n";
+}
+
+// Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
+
+const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
+const fsus::test::Registrar reg_huffman{"engines", "fixed_huffman_parity", fsus::test::Tier::Fast, test_fixed_huffman_packing_parity};
+const fsus::test::Registrar reg_v1_stack{"engines", "v1_crypto_redis_js_lua", fsus::test::Tier::Fast, test_v1_crypto_redis_js_lua};
+
+} // namespace
