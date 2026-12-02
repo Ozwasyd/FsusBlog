@@ -10,7 +10,7 @@ import './blog.css'
 import './reading-typography.css'
 import App from './App.vue'
 import { adminWorkspacePages } from './adminWorkspaceRoutes'
-import { preloadPublicEntry } from './publicEntry'
+import { captureInitialArticleBody, preloadPublicEntry } from './publicEntry'
 import { installRouteTransitions } from './routeTransition'
 import { siteTitle } from './siteBrand'
 import { preloadWorkspaceLocale, siteLocale, t, type MessageKey } from './siteLocale'
@@ -140,4 +140,5 @@ await router.isReady()
 installV3RumTelemetry(router)
 captureInitialSitePage(router.currentRoute.value.name)
 await (initialArticleEntry ?? preloadPublicEntry(router.currentRoute.value))
+if (router.currentRoute.value.name === 'article') captureInitialArticleBody(router.currentRoute.value.params.id)
 app.mount('#app')

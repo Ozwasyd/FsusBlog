@@ -111,13 +111,26 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     assertCleanDiagnostics(diag)
   })
 
-  test('article detail shows the safe text fallback when Markdown Wasm is unavailable', async ({ page }) => {
-    await page.route(/\/assets\/markdown_(?:basic|simd)-[^/]+\.wasm$/, route => route.abort())
-    const response = await page.goto(`/article/${ARTICLE_ID}`)
-    expect(response?.status()).toBe(200)
-
+  test('article keeps verified server text until the safe fallback is ready when Markdown Wasm is unavailable', async ({ page }) => {
+    let releaseWasm!: () => void
+    const heldWasm = new Promise<void>(resolve => { releaseWasm = resolve })
+    await page.route(/\/assets\/markdown_(?:basic|simd)-[^/]+\.wasm$/, async route => {
+      await heldWasm
+      await route.abort()
+    })
     const body = page.locator('#app[data-v-app] [data-fsus-article-read-body]')
+    const retained = body.locator('[data-fsus-server-reading]')
+    try {
+      const response = await page.goto(`/article/${ARTICLE_ID}`, { waitUntil: 'commit' })
+      expect(response?.status()).toBe(200)
+      await expect(retained.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
+      await expect(body.getByRole('heading', { name: '架构下探', exact: true })).toHaveCount(1)
+    } finally {
+      releaseWasm()
+    }
+
     await expect(body.locator('pre code')).toContainText('零外部依赖 C++23 模块引擎实测')
+    await expect(retained).toHaveCount(0)
     await expect(page.locator('[data-fsus-article-read-body]')).toHaveCount(1)
   })
 

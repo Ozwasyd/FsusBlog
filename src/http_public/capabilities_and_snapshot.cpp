@@ -417,8 +417,8 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
         std::string inner_content = std::format(
             "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
             "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
-            "<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body>{}</div></article></main></div>",
-            xml_escape(a.title), published_at, published_at, body_html);
+            "<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body data-fsus-article-version=\"{}:{}:{}\">{}</div></article></main></div>",
+            xml_escape(a.title), published_at, published_at, a.id, a.published_generation, a.revision, body_html);
         std::string page_html = render_v2_shell_html(
             web_template, appearance_active, seo, base, inner_content, a.title, a.summary, "zh-CN", false, false,
             std::format("/article/{}", a.id));
