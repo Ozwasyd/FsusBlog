@@ -182,6 +182,56 @@ void test_v1_biguint_division() {
     check(mod_rejects_zero, "V1 BigUint remainder rejects a zero divisor");
 }
 
+// Independently signed and verified with OpenSSL using SHA-256, PSS and
+// a 32-byte salt. Only public components and signatures are retained.
+struct PublicPssVector { std::size_t bits; std::string_view n; std::string_view signature; };
+constexpr std::string_view kPssMessage = "fsusblog v3 public verification regression";
+constexpr std::array<PublicPssVector, 2> kPssVectors{{
+        { 1024,
+            "b8111764f02d4c5866bb43c82b7899d2da607b2a47015ff98e6430fd376c8d56"
+            "f926058c71edff561ce9d6d32a11072e809f9c43032f1e17825c8e0ce12836d5"
+            "562297f7e58ad09cf881b8324b121a0627e1193788d14b5e673f57f592ed763f"
+            "098d45e7bc1883ba62a771ea240bc347b84eea60b365d653a7fc5607f50c2845",
+            "b4e169afa760f463a980792f655605bb0502e067654a91946b5a6c08c45bb3f5"
+            "0e8acddbae7bc5bf0a46634d0a43e4c89037080d9a147b534aa522ff600c9add"
+            "03f19b8867b857b1b3af69c2cc0a82828b5e7a765948920f50675912c88ebb2e"
+            "5474064a801718a1f18e795fb6ab237dbdcde2f1c6c2c5c348d5e1a90ce9fc13" },
+        { 2048,
+            "a68c12d4a2ee00dd4752a05df5d0f1882f7e609469a51277176e8cac7c4a4e92"
+            "5b9145c484ce28fb787b14ca75462c29943858f3568985292ba7c95f2f0b544d"
+            "6c0744ad56314938360075a5f66addfbfef7698ff91379e5f1d227fe6254b9e5"
+            "415416b12e86dbe54a4fa0d745b67c8054cde4b99f1788f91ec2efe8c686c928"
+            "766864b5c9fe2186187d067718eb4f2091363fcc57c575af385a8cdb38e1bb44"
+            "c2e2d4b7959ae1a65954770af90a18a27755c7bdcffc2cb65d5011d86fc86acc"
+            "ab7a33ecd6f9da8e378c083387966ea44a8c1bc118489b4bfbd446ff6b4079b1"
+            "636efd10f38b9a7ffc957b3ad1478a24191ee024c3fe1de309d9b2528c78ed3f",
+            "8a30870b56056c7c0ab4ae6cd6a61b0c0fe590a9a3157b7175a1d557359addf1"
+            "45728b99ab20bc410a2f325009caccdae0b069c0076efa9e50f0b4f625fccd0f"
+            "c87b5a9c3642b3a5c492a25a55649c8e63acf0444200f6cb91cca90eb05a314a"
+            "4644f01df4d92ee816762c671f35d7e0ea2e66442addb31982db80bfab6a8e53"
+            "a471b4c3d3e4058e649b2debd9679e6700791879e22ac69b91ed6ac8e1672e42"
+            "16946eda64701f7ff66aa4da97bcf2788dbfea3792103781ccd17ce472e22fda"
+            "4f893f704abb45b5b000fc48eebef1902e864d4b79c529ac3805ca89c5b4bd79"
+            "8815b0bf16d701efe942aac013feba45fb91a9c34d8cc9f928426e788a82f1a2" },
+}};
+
+void test_v1_public_rsa_pss() {
+    using namespace v1_crypto;
+    for (const auto& fixture : kPssVectors) {
+        const BlindRsaPublicKey pub{BigUint::from_hex(fixture.n).value(), BigUint(65537), fixture.bits / 8};
+        const auto sig = from_hex(fixture.signature).value();
+        check(blind_rsa_verify(pub, as_bytes(kPssMessage), sig), "OpenSSL RSA-PSS signature verifies");
+        check(!blind_rsa_verify(pub, as_bytes("different message"), sig), "Modified RSA-PSS message is rejected");
+        auto bad = sig;
+        bad.front() ^= 0x01;
+        check(!blind_rsa_verify(pub, as_bytes(kPssMessage), bad), "Modified RSA-PSS signature is rejected");
+        check(!blind_rsa_verify(pub, as_bytes(kPssMessage), std::span(sig).first(sig.size() - 1)),
+              "Truncated RSA-PSS signature is rejected");
+        check(!blind_rsa_verify(pub, as_bytes(kPssMessage), pub.n.to_be_bytes(pub.mod_bytes)),
+              "RSA-PSS signature equal to modulus is rejected");
+    }
+}
+
 void test_v1_crypto_redis_js_lua() {
     // 1. Official RFC 9106 Section 5.3 Argon2id Test Vector!
     // p=4, T=32, m=32, t=3, v=19, pass=0x01*32, salt=0x02*16, secret=0x03*8, ad=0x04*12
@@ -198,6 +248,9 @@ void test_v1_crypto_redis_js_lua() {
     check(bst.has_value(), "Blind RSA-PSS blind succeeded");
     auto bsig = v1_crypto::blind_rsa_sign(rkp, bst->blinded_msg);
     check(bsig.has_value(), "Blind RSA-PSS sign succeeded");
+    const std::vector<std::uint8_t> invalid_response(bsig->size(), 0);
+    check(!v1_crypto::blind_rsa_finalize(rkp.pub, *bst, invalid_response).has_value(),
+          "Blind RSA-PSS does not release an invalid unblinded signature");
     auto sig = v1_crypto::blind_rsa_finalize(rkp.pub, *bst, *bsig);
     check(sig.has_value() && v1_crypto::blind_rsa_verify(rkp.pub, msg, *sig),
           "Blind RSA-PSS finalize & verify succeeded");
@@ -345,6 +398,7 @@ void test_v1_crypto_redis_js_lua() {
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
 const fsus::test::Registrar reg_huffman{"engines", "fixed_huffman_parity", fsus::test::Tier::Fast, test_fixed_huffman_packing_parity};
 const fsus::test::Registrar reg_v1_biguint{"engines", "v1_biguint_division", fsus::test::Tier::Fast, test_v1_biguint_division};
+const fsus::test::Registrar reg_v1_public_pss{"engines", "v1_public_rsa_pss", fsus::test::Tier::Fast, test_v1_public_rsa_pss};
 const fsus::test::Registrar reg_v1_stack{"engines", "v1_crypto_redis_js_lua", fsus::test::Tier::Fast, test_v1_crypto_redis_js_lua};
 
 } // namespace
