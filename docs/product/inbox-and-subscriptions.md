@@ -64,4 +64,4 @@ Covers authenticated private user-to-admin messaging (support tickets, system re
 
 ## 5. Verification Entry Points
 
-- `python3 tools/verify_pg18_e2e.py` (covers reader & admin inbox conversations, PoW, replay cursor, system notices, WebSocket wake upgrade & `NOTIFY` delivery, and subscription enroll/CLI cancel-proof/cancel)
+- `python3 tools/test.py e2e --filter test_01_security_auth --filter test_04_media_exports` (covers reader & admin inbox conversations, PoW, replay cursor, system notices, WebSocket wake upgrade & `NOTIFY` delivery, and subscription enroll/CLI cancel-proof/cancel)

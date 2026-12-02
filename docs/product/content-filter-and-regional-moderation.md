@@ -55,4 +55,4 @@ Evaluated in strict priority order:
 
 ## 5. Verification Entry Points
 
-- `python3 tools/verify_pg18_e2e.py` (covers public policy query, dictionary reload/enable/disable/rollback, anti-spam model scoring & replay preview, regional legal modes, and article/thread lock policies)
+- `python3 tools/test.py e2e --filter test_06_v1_moderation_zk` (covers public policy query, dictionary reload/enable/disable/rollback, anti-spam model scoring & replay preview, regional legal modes, and article/thread lock policies)

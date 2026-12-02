@@ -61,5 +61,5 @@ Covers both **zero-database-query public search** (built inside `PublicSnapshot`
 
 ## 5. Verification Entry Points
 
-- `python3 tools/build.py --run-selftest` (`test_wand_lsm_fspt_and_disk_spooled_wide_search`; opt-in `FSUSBLOG_SEARCH_BENCH_COMPARE=1`, `FSUSBLOG_SEARCH_OVER_CAP_SELFTEST=1`)
-- `python3 tools/verify_pg18_e2e.py` (opt-in `FSUSBLOG_E2E_AUTHOR_TEXT_BATCH=1`, `FSUSBLOG_E2E_PROPERTY_TEXT_BATCH=1`)
+- `python3 tools/test.py native --tier full --filter 'search.*'` (`search.wand_lsm_fspt_wide`, `search.disk_spool_over_cap`) and `python3 tools/test.py bench --suite micro --search-compare`
+- `python3 tools/test.py e2e --tier full --filter test_02_public_content --filter test_09_concurrency_faults` (covers LSM incremental corpus rebuild and multi-batch author/property posting index rebuilds)

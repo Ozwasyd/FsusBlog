@@ -130,9 +130,9 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
   - `TMPDIR`: directory for `FileFd::create_unlinked_temp()` disk-spooled wide search corpus (default `"/tmp"`, `src/sys/sys.cpp`).
 - **Build & Tooling**:
   - `CLANGXX`, `STD_CPPM`, `LIBCXX_DIR`: override compiler/libc++ discovery in `tools/build.py`.
-  - `PG_BIN`: override PostgreSQL 18 `bin/` discovery in `tools/bench_pg18.py` and `tools/verify_pg18_e2e.py`.
+  - `PG_BIN`: override PostgreSQL 18 `bin/` discovery in `tests/support/pg_cluster.py` (used by `tools/test.py`).
   - `FSUSBLOG_CLI_BIN`: override `fsusblog-cli` path in `tools/ops-backup.sh`.
-  - `FSUSBLOG_H3_CURL`: override HTTP/3-capable `curl` binary path in `tests/selftest.cpp`.
+  - `FSUSBLOG_H3_CURL`: override HTTP/3-capable `curl` binary path in `tests/native/integration/test_http3_live.cpp`.
 - **Frontend Dev (`web/src/Web/vite.config.ts`)**:
   - `FSUS_SERVER_URL` (default `http://127.0.0.1:5080`), `FSUS_WEB_PORT` (default `5173`).
-- **Opt-In Test & Benchmark Probes**: Documented in [Testing and Benchmarks](../development/testing-and-benchmarks.md) (`FSUSBLOG_E2E_*`, `FSUSBLOG_PGBENCH_*`, `FSUSBLOG_COLD_*`, `FSUSBLOG_SEARCH_*`).
+- **Test Runner & Tiers**: Managed via `tools/test.py` (`--tier fast|full|soak|all`, `--filter`, `bench --suite ...`); see [Testing and Benchmarks](../development/testing-and-benchmarks.md).

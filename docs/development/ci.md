@@ -2,51 +2,56 @@
 
 > **Role**: Development and CI operations guide
 > **Audience**: Contributors and maintainers
-> **Authority**: Defined in `.github/workflows/ci.yml` and `tools/ops-verify-release.sh`.
+> **Authority**: Defined in `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`, and `tools/ops-verify-release.sh`.
 
-FsusBlogV3 enforces continuous integration via GitHub Actions on every push to `main`, every Pull Request targeting `main`, and manual `workflow_dispatch` triggers (with per-ref concurrency cancellation).
+FsusBlogV3 enforces continuous integration via GitHub Actions on every push to `main`, every Pull Request targeting `main`, and manual `workflow_dispatch` triggers (with per-ref concurrency cancellation), complemented by a scheduled Nightly full-regression workflow.
 
-## 1. CI Job Matrix (`.github/workflows/ci.yml`)
+## 1. PR & Main CI Job Matrix (`.github/workflows/ci.yml`)
 
 | Job ID | Runner | Toolchain & Runtime | Checks Executed |
 | --- | --- | --- | --- |
-| `docs` | `ubuntu-latest` | Python 3 (stdlib only) | `python3 tools/check-docs.py` — validates links, `docs/` root hygiene, `.DS_Store` cleanliness, index coverage, metadata headers, and 100% `FSUSBLOG_*` / C++23 module / CLI / SQL parity |
-| `linux-x86_64` | `ubuntu-24.04` (20 min timeout) | Clang 19 + `lld-19` + `libc++-19-dev` + PGDG PostgreSQL 18 | 1. `python3 tools/build.py --clean --run-selftest --pg-bench`<br>2. `PG_BIN=/usr/lib/postgresql/18/bin python3 tools/bench_pg18.py`<br>3. `PG_BIN=/usr/lib/postgresql/18/bin python3 tools/verify_pg18_e2e.py` |
-| `macos-arm64` | `macos-15` (25 min timeout) | Homebrew LLVM + `libc++` + Homebrew `postgresql@18` | 1. `python3 tools/build.py --clean --run-selftest --pg-bench`<br>2. `PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/bench_pg18.py`<br>3. `PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/verify_pg18_e2e.py` |
+| `static` | `ubuntu-latest` (5 min timeout) | Python 3 (stdlib only) | `python3 tools/test.py static` — documentation links/hygiene/code parity (`check-docs.py`), wire schema parity (`generate_wire.py --check`), embedded resource parity (`embed_resources.py --check`), and `tests/support` unit tests |
+| `web` | `ubuntu-24.04` (10 min timeout) | Node 24 + `pnpm@10.33.0` (`packages: read` for `@ozwasyd/fsusui`) | `pnpm install --frozen-lockfile` + `python3 tools/test.py web --skip-playwright` (`vue-tsc --noEmit` + `vite build` with bundled Wasm fail-closed verification) |
+| `linux-x86_64` | `ubuntu-24.04` (25 min timeout) | Clang 19 + `lld-19` + `libc++-19-dev` + PGDG PostgreSQL 18 | `python3 tools/test.py ci --clean --junit build/test-results` (static gate, clean `-O3` ThinLTO build, native tests, PG18 integration, PG18 EXPLAIN proof, modular PG18 E2E) + JUnit XML upload |
+| `macos-arm64` | `macos-15` (25 min timeout) | Homebrew LLVM + `libc++` + Homebrew `postgresql@18` | `PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/test.py ci --clean --junit build/test-results` + JUnit XML upload |
 
-## 2. Reproducing CI Locally
+## 2. Nightly Full-Regression Workflow (`.github/workflows/nightly.yml`)
 
-### Full Linux / macOS Backend Gate
+Runs daily (`0 20 * * *` UTC) and on `workflow_dispatch`:
 
-```sh
-# 1. Documentation & factual parity gate
-python3 tools/check-docs.py
+| Job ID | Runner | Checks Executed |
+| --- | --- | --- |
+| `linux-full` | `ubuntu-24.04` (40 min timeout) | `python3 tools/test.py full --clean --junit build/test-results` (includes all `full`-tier concurrency, fault-injection, 1-slot PG contention, and paused-export tests) + `python3 tools/test.py bench --suite micro,http-protocols,mixed-arrivals --no-build` |
+| `macos-full` | `macos-15` (45 min timeout) | Same full regression + benchmark suite on Apple Silicon macOS 15 |
+| `web-playwright` | `ubuntu-24.04` (30 min timeout) | Installs Playwright Chromium, builds `prod` backend binaries, and runs `python3 tools/test.py web --no-build --junit build/test-results` across `desktop-light`, `desktop-dark`, `mobile-light`, and `mobile-dark` against an isolated PG 18 + `fsusblog-server` |
 
-# 2. Clean -O3 ThinLTO build + 42 native self-test suites + pgbench binary
-python3 tools/build.py --clean --run-selftest --pg-bench
-
-# 3. Isolated vanilla PostgreSQL 18 EXPLAIN & wire-engine benchmark proof
-python3 tools/bench_pg18.py
-
-# 4. Isolated PostgreSQL 18 full V1+V2+V3 end-to-end suite
-python3 tools/verify_pg18_e2e.py
-```
-
-Alternatively, run [`tools/ops-verify-release.sh`](../../tools/ops-verify-release.sh) to execute steps 2 and 4 sequentially.
-
-### Frontend Local Gate (`web/`)
+## 3. Reproducing CI Locally
 
 ```sh
-pnpm --dir web/src/Web install --frozen-lockfile
-pnpm --dir web/src/Web typecheck
-pnpm --dir web/src/Web build
+# 1. Exact PR CI gate (clean -O3 ThinLTO + static + native + pg-int + pg-explain + e2e)
+python3 tools/test.py ci --clean --junit build/test-results
+
+# 2. Full regression gate (matches Nightly + release verification)
+python3 tools/test.py full --clean --junit build/test-results
+# Or via the release wrapper script:
+./tools/ops-verify-release.sh
+
+# 3. Frontend typecheck, Vite production build, and Playwright 4-quadrant smoke
+python3 tools/test.py web --junit build/test-results
 ```
 
-*(Frontend `typecheck`, `build`, and Playwright browser E2E are tracked as release-exit gates in [Release Readiness Matrix](../releases/readiness.md) and are not yet wired into `.github/workflows/ci.yml`.)*
+For fast local inner-loop iteration (disables ThinLTO):
 
-## 3. Common CI Failure Triage
+```sh
+python3 tools/test.py fast
+python3 tools/test.py native --filter 'http2.*'
+python3 tools/test.py e2e --filter test_06_v1_moderation_zk
+```
+
+## 4. Common CI Failure Triage
 
 - **Clang / `libc++` module errors**: Verify `CLANGXX` and `STD_CPPM` match the exact same LLVM major version (`19` or `20`). On Linux Clang 19, `tools/build.py` automatically appends `-fexperimental-library` for `std::jthread`.
-- **`fsus.resources` or `fsus.wire.generated` mismatch**: After editing `sql/`, `contracts/`, or `data/`, regenerate with `python3 tools/generate_wire.py` and `python3 tools/embed_resources.py` before committing.
-- **PostgreSQL 18 binary lookup**: Ensure `PG_BIN` points to vanilla PostgreSQL 18 (`initdb`, `pg_ctl`, `postgres`). Both `bench_pg18.py` and `verify_pg18_e2e.py` spawn ephemeral isolated clusters inside temporary directories and tear them down automatically on exit.
-- **Documentation parity failure**: `python3 tools/check-docs.py` prints exact file, line, or missing symbol (env var, `fsus.*` module, CLI command, or SQL file) to `stderr`.
+- **`fsus.resources` or `fsus.wire.generated` mismatch**: After editing `sql/`, `contracts/`, or `data/`, regenerate with `python3 tools/generate_wire.py` and `python3 tools/embed_resources.py` before committing. Both are verified fail-closed in `tools/test.py static`.
+- **PostgreSQL 18 binary lookup**: Ensure `PG_BIN` points to vanilla PostgreSQL 18 (`initdb`, `pg_ctl`, `postgres`). All `pg-int`, `e2e`, `web`, and `bench` runs spawn ephemeral isolated clusters via `tests/support/pg_cluster.py` and tear them down automatically on exit.
+- **GitHub Packages `@ozwasyd/fsusui` authentication (`web` job)**: Requires `permissions: { packages: read }` with `NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}` matching `web/src/Web/.npmrc`.
+- **Documentation parity failure**: `python3 tools/check-docs.py` prints the exact file, line, or missing symbol (env var, `fsus.*` module, CLI command, or SQL file) to `stderr`.

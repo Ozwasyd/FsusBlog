@@ -96,5 +96,5 @@ All five V1-Fusion domain files under `src/server_domains/v1_*.cpp` and their Ty
 ## 6. Verification Entry Points
 
 - Regenerate C++23 wire module: `python3 tools/generate_wire.py`
-- Native AEDS framing, CRC-16 ARM64 PMULL/scalar parity, and record validation self-tests: `python3 tools/build.py --run-selftest` (`test_aeds_and_wire`, `test_aeds_crc16_fold_boundaries`).
+- Native AEDS framing, CRC-16 ARM64 PMULL/scalar parity, and record validation tests: `python3 tools/test.py native --filter 'aeds.*'` (`aeds.wire_records`, `aeds.crc16_fold_boundaries`).
 - TypeScript contract typecheck: `pnpm --dir web/src/Web typecheck`.

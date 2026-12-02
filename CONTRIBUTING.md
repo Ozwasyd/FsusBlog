@@ -13,22 +13,29 @@ Contributions to FsusBlogV3 are welcome. Before submitting changes, verify your 
   - **macOS (Apple Silicon / Intel)**: Homebrew LLVM (`brew install llvm`, auto-detected at `/opt/homebrew/opt/llvm/bin/clang++`).
   - Override auto-detection via `CLANGXX`, `STD_CPPM`, and optional `LIBCXX_DIR`.
 - **PostgreSQL 18**: Vanilla PostgreSQL 18 server binaries (`initdb`, `pg_ctl`, `postgres`, `psql`, `pg_dump`). Override auto-detection with `PG_BIN`. Always run tests against isolated disposable databases—never target V1 or production data.
-- **Python 3**: Used by `tools/build.py`, `tools/generate_wire.py`, `tools/embed_resources.py`, `tools/check-docs.py`, `tools/bench_pg18.py`, and `tools/verify_pg18_e2e.py` (standard library only; zero pip dependencies).
+- **Python 3**: Used by `tools/build.py`, `tools/test.py`, `tools/generate_wire.py`, `tools/embed_resources.py`, `tools/check-docs.py`, and the modular `tests/` suites (standard library only; zero pip dependencies).
 - **Web Frontend (`web/`)**: Node 24 + `pnpm@10.33.0` (consuming `@ozwasyd/fsusui@2.0.0` with its bundled native Wasm assets; see [FsusUI Frontend Integration](docs/fsusui.md)).
-- **Optional Interop Tools**: HTTP/3-capable `curl` (`ngtcp2` + `nghttp3` + OpenSSL 3.x, overridable via `FSUSBLOG_H3_CURL`) for live loopback HTTP/3 interop inside `fsusblog-selftest`.
+- **Optional Interop Tools**: HTTP/3-capable `curl` (`ngtcp2` + `nghttp3` + OpenSSL 3.x, overridable via `FSUSBLOG_H3_CURL`) for live loopback HTTP/3 interop inside `fsusblog-test-native` (`http3.curl_interop`).
 
 ## 2. Build and Local Development Workflow
 
 ```sh
-# Fast incremental build (disables ThinLTO for quicker edit-compile-test loops)
-python3 tools/build.py --no-lto --run-selftest
+# Fast incremental native unit/loopback loop (disables ThinLTO)
+python3 tools/test.py native
 
-# Full production ThinLTO build + selftest + pgbench binary
-python3 tools/build.py --clean --run-selftest --pg-bench
+# Targeted single-domain or single-case run
+python3 tools/test.py native --filter 'http2.*'
+python3 tools/test.py pg-int --tier full --filter 'pg.query_scheduler'
+python3 tools/test.py e2e --filter test_06_v1_moderation_zk
 
-# Optional: run full isolated PostgreSQL 18 benchmark & E2E suites
-python3 tools/bench_pg18.py
-python3 tools/verify_pg18_e2e.py
+# Full local fast gate (static + native + pg-int + e2e)
+python3 tools/test.py fast
+
+# Clean -O3 ThinLTO CI gate (matches GitHub Actions)
+python3 tools/test.py ci --clean
+
+# Full regression gate (includes concurrency, fault-injection & 1-slot contention suites)
+python3 tools/test.py full --clean
 ```
 
 For frontend development against a running local `fsusblog-server` (`127.0.0.1:5080`):
@@ -49,15 +56,15 @@ pnpm --dir web/src/Web dev
 
 | Scope of Change | Required Local Checks |
 | --- | --- |
-| C++23 core, transport, storage, or server domains | `python3 tools/build.py --clean --run-selftest --pg-bench`<br>`python3 tools/bench_pg18.py`<br>`python3 tools/verify_pg18_e2e.py` |
-| Wire protocol (`contracts/wire.schema.json`) | `python3 tools/generate_wire.py` + C++ build/selftest + PG18 E2E; keep `web/src/Contracts/` synchronized |
-| Embedded SQL/JSON/Unicode assets | `python3 tools/embed_resources.py` + C++ build/selftest + `python3 tools/verify_pg18_e2e.py` + `python3 tools/check-docs.py` |
-| Concurrency, HTTP/2, HTTP/3, PG scheduling | Above checks plus targeted opt-in probes in [Testing and Benchmarks](docs/development/testing-and-benchmarks.md) |
-| Web frontend (`web/`) | `pnpm --dir web/src/Web typecheck && pnpm --dir web/src/Web build` + browser verification per [Web Validation](docs/web-validation.md) |
-| Documentation, config, CI, or governance tools | `python3 tools/check-docs.py` |
+| C++23 core, transport, storage, or server domains | `python3 tools/test.py ci --clean` |
+| Wire protocol (`contracts/wire.schema.json`) | `python3 tools/generate_wire.py` + `python3 tools/test.py ci --clean`; keep `web/src/Contracts/` synchronized |
+| Embedded SQL/JSON/Unicode assets | `python3 tools/embed_resources.py` + `python3 tools/test.py ci --clean` |
+| Concurrency, HTTP/2, HTTP/3, PG scheduling | `python3 tools/test.py full --clean` + relevant suites in `python3 tools/test.py bench` |
+| Web frontend (`web/`) | `python3 tools/test.py web` + browser verification per [Web Validation](docs/web-validation.md) |
+| Documentation, config, CI, or governance tools | `python3 tools/test.py static` |
 
 ## 5. Branch, Commit, and Pull Request Workflow
 
 1. Create a task-scoped branch from up-to-date `origin/main` (`feat/...`, `fix/...`, `docs/...`, `chore/...`).
 2. Keep commits small, focused, and atomic; stage only files belonging to the task.
-3. Open a Pull Request targeting `main` and wait for all required CI jobs (`linux-x86_64`, `macos-arm64`, `docs`) to pass before merging.
+3. Open a Pull Request targeting `main` and wait for all required CI jobs (`static`, `web`, `linux-x86_64`, `macos-arm64`) to pass before merging.

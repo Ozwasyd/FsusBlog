@@ -27,19 +27,22 @@ FsusBlogV3 is a zero-dependency, deployment-oriented content platform built on *
 | `src/cli_worker/` | Offline `fsusblog-cli` (21 top-level commands, including pure-C++ SQLite3/MySQL/PG `migrate-legacy`) and OS-sandboxed `fsusblog-plugin-worker` |
 | `sql/` | Authoritative PostgreSQL 18 schema: `01-core.sql` (55), `02-authoring.sql` (41), `03-community.sql` (39), `04-operations.sql` (14), `05-v1-fusion.sql` (33), plus `optional/private-media-import-origin.sql` (2) |
 | `web/` | TypeScript AEDS/V3 contracts (`web/src/Contracts/`) and Vue 3.5 + `@ozwasyd/fsusui@2.0.0` frontend (`web/src/Web/`) |
-| `deploy/`, `tools/`, `tests/` | Caddy/Nginx/Docker Compose/systemd templates, C++23 module DAG build/codegen/verification/benchmark tooling, native selftest & PG18 benchmarks |
+| `deploy/`, `tools/`, `tests/` | Caddy/Nginx/Docker Compose/systemd templates, C++23 module DAG build/codegen/unified test runner (`tools/test.py`), modular C++23 native/PG18/Python E2E/Playwright tests and benchmarks |
 
 See [System Architecture Overview](docs/architecture/overview.md) and [C++23 Modules and Build System](docs/architecture/modules-and-build.md) for full architectural details.
 
 ## Quick Start
 
-### 1. Build & Run Native Self-Tests
+### 1. Build & Run Native Tests
 
 Prerequisites: **Clang 19 or 20** with `libc++` `std.cppm` (on macOS: `brew install llvm postgresql@18`; on Ubuntu 24.04: `clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18`) and **Python 3**.
 
 ```sh
-# Clean -O3 ThinLTO build of all 3 binaries + selftest + pgbench, then execute 42 selftest suites
-python3 tools/build.py --clean --run-selftest --pg-bench
+# Fast local edit-compile-test loop (skips ThinLTO; builds & runs native C++23 unit/loopback suites)
+python3 tools/test.py native
+
+# Clean -O3 ThinLTO production + test build and full CI gate
+python3 tools/test.py ci --clean
 ```
 
 Built binaries land in `build/bin/`:
@@ -80,21 +83,32 @@ pnpm --dir web/src/Web typecheck && pnpm --dir web/src/Web build
 
 ## Verification Suite
 
+All verification tiers, filters, and benchmarks share a single stdlib entry point (`tools/test.py`):
+
 ```sh
-# Native ThinLTO build + 42 C++23 module self-test suites
-python3 tools/build.py --clean --run-selftest --pg-bench
+# List all native C++23, PG 18 integration, E2E modules, and benchmark suites
+python3 tools/test.py list
 
-# Isolated vanilla PostgreSQL 18 EXPLAIN & wire-engine benchmark proof
-python3 tools/bench_pg18.py
+# Static gate: docs/code parity, wire/resource generation parity, and test harness unit tests
+python3 tools/test.py static
 
-# Isolated PostgreSQL 18 full V1+V2+V3 end-to-end verification
-python3 tools/verify_pg18_e2e.py
+# Fast local gate (no-LTO incremental build + static + native + pg-int + e2e)
+python3 tools/test.py fast
 
-# Documentation integrity, link health, and code/config/module/CLI/schema parity
-python3 tools/check-docs.py
+# Full CI gate (clean -O3 ThinLTO + static + native + pg-int + pg-explain + e2e)
+python3 tools/test.py ci --clean
+
+# Full regression gate (includes all concurrency, fault-injection, and 1-slot pool contention suites)
+python3 tools/test.py full --clean
+
+# Standalone frontend gate (vue-tsc + Vite build + Playwright 4-quadrant smoke against isolated PG18/server)
+python3 tools/test.py web
+
+# Standalone performance benchmarks (micro, pg-explain, http-protocols, mixed-arrivals)
+python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arrivals
 ```
 
-Full test matrix, opt-in concurrency/performance probes, and CI jobs are documented in [Testing and Benchmarks](docs/development/testing-and-benchmarks.md) and [CI Guide](docs/development/ci.md).
+Full test matrix, tiering, filters, JUnit reporting, and CI/Nightly jobs are documented in [Testing and Benchmarks](docs/development/testing-and-benchmarks.md) and [CI Guide](docs/development/ci.md).
 
 ## Documentation Navigation
 

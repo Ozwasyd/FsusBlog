@@ -60,5 +60,5 @@ Covers all unauthenticated public reading surfaces served from the lock-free imm
 
 ## 5. Verification Entry Points
 
-- `python3 tools/build.py --run-selftest` (`test_public_article_timestamp_rendering`, `test_public_article_shell_splice`, `test_filtered_list_frame_cache`, `test_tiered_caches_and_projections`)
-- `python3 tools/verify_pg18_e2e.py` (covers home/archive/detail/RSS/Atom/JSON Feed/Sitemap, read-proof dwell, hot articles, site pages, site config overrides, and traffic aggregation)
+- `python3 tools/test.py native --filter 'markdown.*' --filter 'cache.*'` (`markdown.article_timestamp_rendering`, `markdown.article_shell_splice`, `cache.filtered_list_frame`, `cache.tiered_and_projections`)
+- `python3 tools/test.py e2e --filter test_02_public_content` (covers home/archive/detail/RSS/Atom/JSON Feed/Sitemap, read-proof dwell, hot articles, site pages, site config overrides, and traffic aggregation)

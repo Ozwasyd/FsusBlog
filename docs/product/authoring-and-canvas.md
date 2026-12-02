@@ -69,4 +69,4 @@ All high-impact admin mutations are protected by dedicated **45-second one-time 
 
 ## 5. Verification Entry Points
 
-- `python3 tools/verify_pg18_e2e.py` (covers drafts, revisions, scheduled publishing, `FSUSBLOG_E2E_SCHEDULED_HEAD_BATCH=1`, `FSUSBLOG_E2E_PUBLISH_CONTENTION=1`, rollback/archive/trash purge, 8-type properties, saved views, Canvas bundles, templates, and pins)
+- `python3 tools/test.py e2e --tier full --filter test_04_media_exports --filter test_08_v1_ops_plugins --filter test_09_concurrency_faults` (covers drafts, revisions, scheduled publishing, scheduled head batch & concurrent publish contention, rollback/archive/trash purge, 8-type properties, saved views, Canvas bundles, templates, and pins)

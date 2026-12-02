@@ -7,7 +7,7 @@ FsusBlogV3 is a zero-dependency, deployment-oriented content platform built on *
 - Check `git status` before editing. Respect existing working-tree changes; never overwrite, revert, reformat, or commit unrelated files. Review or planning requests do not automatically authorize implementation.
 - Close the loop within the requested scope: implement, verify, fix regressions introduced here, and update matching active documents. Do not invent process for small edits.
 - **Pre-release development posture**: FsusBlogV3 is in pre-release rapid iteration with no online production schema-migration obligation. Evolve the authoritative schema directly in `sql/01..05*.sql` and `sql/optional/`, refresh embedded resources with `python3 tools/embed_resources.py`, and rebuild disposable databases via `fsusblog-cli plan` and `apply`. Retain `fsusblog-cli migrate-legacy` strictly for importing historical V1 SQLite3/MySQL/PostgreSQL data; do not add dev-era incremental single-table SQL patch commands. Treat sibling `../FsusBlog`, `../FsusBlogV1`, and `../FsusUI` strictly as read-only references.
-- **Branch-and-PR delivery workflow**: Never commit or push directly to `main`. Before editing on a clean tree, sync with `origin/main` and create a task-scoped branch (`fix/...`, `feat/...`, `docs/...`, `chore/...`). After completing and verifying each distinct phase, stage only task files, create atomic commits (every commit builds and passes its verification tier), push to `origin`, and open a Pull Request against `main` (prefer `gh`). Wait until all required GitHub Actions CI checks (`linux-x86_64`, `macos-arm64`, `docs`) pass green before merging, deleting the merged branch, and fast-forwarding local `main`. Never force-push, rewrite published history, or merge with failing/incomplete CI checks.
+- **Branch-and-PR delivery workflow**: Never commit or push directly to `main`. Before editing on a clean tree, sync with `origin/main` and create a task-scoped branch (`fix/...`, `feat/...`, `docs/...`, `chore/...`). After completing and verifying each distinct phase, stage only task files, create atomic commits (every commit builds and passes its verification tier), push to `origin`, and open a Pull Request against `main` (prefer `gh`). Wait until all required GitHub Actions CI checks (`static`, `web`, `linux-x86_64`, `macos-arm64`) pass green before merging, deleting the merged branch, and fast-forwarding local `main`. Never force-push, rewrite published history, or merge with failing/incomplete CI checks.
 
 ## Load Context on Demand
 
@@ -43,11 +43,10 @@ Run checks proportional to the blast radius before committing:
 
 - **C++23 / `src/` / `contracts/` / `sql/` changes**:
   - Regenerate when applicable: `python3 tools/generate_wire.py` and `python3 tools/embed_resources.py`.
-  - Clean or incremental release build + 42 native self-tests: `python3 tools/build.py --run-selftest --pg-bench` (use `--clean` before release/PR submission).
-  - Isolated vanilla PostgreSQL 18 EXPLAIN & wire benchmark: `python3 tools/bench_pg18.py`.
-  - Isolated PostgreSQL 18 full V1+V2+V3 E2E suite: `python3 tools/verify_pg18_e2e.py` (widen with opt-in `FSUSBLOG_E2E_*` / `FSUSBLOG_PGBENCH_*` probes when touching concurrency, HTTP/2, HTTP/3, exports, or PG scheduling).
-- **Frontend / `web/` changes**: `pnpm --dir web/src/Web typecheck && pnpm --dir web/src/Web build`, plus real rendered browser verification across desktop + mobile and light + dark themes per [`docs/web-validation.md`](docs/web-validation.md).
-- **Docs / configuration / CI / governance changes**: `python3 tools/check-docs.py`.
+  - Fast incremental local loop: `python3 tools/test.py fast` (or targeted `--filter <glob>` with `native`, `pg-int`, or `e2e`).
+  - Pre-PR / release CI gate (clean `-O3` ThinLTO): `python3 tools/test.py ci --clean` (widen to `python3 tools/test.py full --clean` when touching concurrency, HTTP/2, HTTP/3, exports, or PG scheduling; run `python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arrivals` for performance work).
+- **Frontend / `web/` changes**: `python3 tools/test.py web` (`vue-tsc` + Vite build + Playwright 4-quadrant smoke across desktop/mobile × light/dark against isolated PG 18 + `fsusblog-server`), plus visual review per [`docs/web-validation.md`](docs/web-validation.md).
+- **Docs / configuration / CI / governance changes**: `python3 tools/test.py static` (runs `check-docs.py`, `generate_wire.py --check`, `embed_resources.py --check`, and `tests/support` unit tests).
 
 Always run PostgreSQL and browser checks against isolated, disposable databases and directories with guaranteed cleanup; never target V1 or production data. Never weaken tests or thresholds to force a pass, and never claim compilation or static checks as runtime/E2E acceptance.
 

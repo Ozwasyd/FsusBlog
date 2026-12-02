@@ -1,0 +1,154 @@
+name: FsusBlogV3 Nightly Full Regression
+
+on:
+  schedule:
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-full:
+    name: Nightly Linux x86_64 (Full Tier + Benchmarks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
+            postgresql-18
+          sudo systemctl stop postgresql || true
+
+      - name: Run Full Regression Gate (Clean ThinLTO + Concurrency & Fault Suites)
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/test.py full --clean --junit build/test-results
+
+      - name: Run Native & HTTP Benchmarks
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/test.py bench --suite micro,http-protocols,mixed-arrivals --no-build
+
+      - name: Upload Nightly JUnit Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-junit-linux-x86_64
+          path: build/test-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 30
+
+  macos-full:
+    name: Nightly macOS ARM64 (Full Tier + Benchmarks)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Homebrew LLVM and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          brew update
+          brew install llvm postgresql@18
+
+      - name: Run Full Regression Gate (Clean ThinLTO + Concurrency & Fault Suites)
+        run: |
+          PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/test.py full --clean --junit build/test-results
+
+      - name: Run Native & HTTP Benchmarks
+        run: |
+          PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/test.py bench --suite micro,http-protocols,mixed-arrivals --no-build
+
+      - name: Upload Nightly JUnit Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-junit-macos-arm64
+          path: build/test-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 30
+
+  web-playwright:
+    name: Nightly Web Playwright Smoke (Desktop + Mobile x Light + Dark)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
+            postgresql-18
+          sudo systemctl stop postgresql || true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - name: Setup Node.js 24 with GitHub Packages scope
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: "@ozwasyd"
+
+      - name: Install frontend dependencies and Playwright Chromium
+        working-directory: web/src/Web
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+
+      - name: Build production backend binaries
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+        run: |
+          python3 tools/build.py --targets prod --no-lto
+
+      - name: Run Web Typecheck, Vite Build, and Playwright 4-Quadrant Smoke Suite
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/test.py web --no-build --junit build/test-results
+
+      - name: Upload Playwright JUnit Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-junit-web-playwright
+          path: build/test-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 30

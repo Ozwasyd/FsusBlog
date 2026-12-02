@@ -74,5 +74,5 @@ Issued via `POST /api/binary/security/challenge`, verified via `.../verify`, and
 
 ## 5. Verification Entry Points
 
-- `python3 tools/verify_pg18_e2e.py` (covers WAF rules, CIDR allow/block, crawler spoofing, all 8 security challenge providers, CSP reports, and hash-chained audit verification & checkpoints)
-- `FSUSBLOG_PGBENCH_PROBE_AUDIT_ORDER=1 python3 tools/bench_pg18.py` (verifies cross-transaction audit lock ordering, rollback integrity, and 1-slot pool audit reuse)
+- `python3 tools/test.py e2e --filter test_07_v1_shield_audit` (covers WAF rules, CIDR allow/block, crawler spoofing, all 8 security challenge providers, CSP reports, and hash-chained audit verification & checkpoints)
+- `python3 tools/test.py pg-int --filter 'pg.audit_log*'` (verifies cross-transaction audit lock ordering, rollback integrity, and 1-slot pool audit reuse)

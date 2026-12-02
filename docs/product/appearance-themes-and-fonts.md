@@ -59,4 +59,4 @@ All routes require admin authentication (`admin_only_origin = true`) and accept 
 
 ## 5. Verification Entry Points
 
-- `python3 tools/verify_pg18_e2e.py` (covers V2 `.fstheme`/`.fsfont` Ed25519 inspection, activation & immutable serving, plus V1-Fusion theme/font registries and customization profile publish)
+- `python3 tools/test.py e2e --filter test_05_integrity_theme_cli --filter test_08_v1_ops_plugins` (covers V2 `.fstheme`/`.fsfont` Ed25519 inspection, activation & immutable serving, plus V1-Fusion theme/font registries and customization profile publish)

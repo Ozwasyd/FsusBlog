@@ -74,5 +74,5 @@ Provides cryptographic provenance and independent public verifiability for every
 
 ## 5. Verification Entry Points
 
-- `python3 tools/build.py --run-selftest` (`test_p256_rfc6979_vectors`)
-- `python3 tools/verify_pg18_e2e.py` (covers key enable, publish proofs, transparency log verify, daily checkpoints, `FSUSBLOG_E2E_PUBLISH_CONTENTION=1`, `FSUSBLOG_E2E_SCHEDULED_HEAD_BATCH=1`)
+- `python3 tools/test.py native --filter 'crypto.p256*'` (`crypto.p256_rfc6979_vectors`)
+- `python3 tools/test.py e2e --tier full --filter test_05_integrity_theme_cli --filter test_09_concurrency_faults` (covers key enable, publish proofs, transparency log verify, daily checkpoints, 8-way concurrent publish head contention & rollback, and scheduled head batching)

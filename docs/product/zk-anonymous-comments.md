@@ -73,5 +73,5 @@ sequenceDiagram
 
 ## 5. Verification Entry Points
 
-- `python3 tools/build.py --run-selftest` (`test_v1_crypto_redis_js_lua` — tests BN254 pairing, Groth16, RFC 9474 Blind RSA-PSS, BLAKE2b, Argon2id)
-- `python3 tools/verify_pg18_e2e.py` (covers blind issuance, credential-free rejection of cookies, ticket minting, anonymous comment posting, Ed25519 management edit/delete/appeal, nullifier block, revocation accumulator, and `410 Gone` witness retirement)
+- `python3 tools/test.py native --filter 'engines.v1_crypto_redis_js_lua'` (tests BN254 pairing, Groth16, RFC 9474 Blind RSA-PSS, BLAKE2b, Argon2id)
+- `python3 tools/test.py e2e --filter test_06_v1_moderation_zk` (covers blind issuance, credential-free rejection of cookies, ticket minting, anonymous comment posting, Ed25519 management edit/delete/appeal, nullifier block, revocation accumulator, and `410 Gone` witness retirement)

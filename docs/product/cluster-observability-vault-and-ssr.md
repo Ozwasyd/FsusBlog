@@ -66,5 +66,5 @@ Covers V1-Fusion operational telemetry, multi-slot deployment fencing, Redis L2 
 
 ## 5. Verification Entry Points
 
-- `python3 tools/build.py --run-selftest` (`test_v1_crypto_redis_js_lua`)
-- `python3 tools/verify_pg18_e2e.py` (covers cluster heartbeats, deployment fence activate/drain/readonly, RUM beacons, stats, integrity fix, Vault sync + `FSUSBLOG_E2E_VAULT_ISOLATION=1`, `FSUSBLOG_E2E_SINGLE_PG_SLOT=1`, and AOT SSR manifest/health)
+- `python3 tools/test.py native --filter 'engines.v1_crypto_redis_js_lua'`
+- `python3 tools/test.py e2e --tier full --filter test_08_v1_ops_plugins --filter test_09_concurrency_faults` (covers cluster heartbeats, deployment fence activate/drain/readonly, RUM beacons, stats, integrity fix, Vault sync & isolation, 1-slot PG pool contention, and AOT SSR manifest/health)

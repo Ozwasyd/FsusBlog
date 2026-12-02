@@ -89,9 +89,10 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
 | `--native` | Enables host-specific `-mcpu=native` / `-march=native` codegen |
 | `--pgo-gen` | Compiles and links with `-fprofile-instr-generate` |
 | `--pgo-use <PROFDATA>` | Compiles and links with `-fprofile-instr-use=<PROFDATA>` |
-| `--selftest` | Also builds `build/bin/fsusblog-selftest` from `tests/selftest.cpp` |
-| `--run-selftest` | Builds and immediately runs `build/bin/fsusblog-selftest` |
-| `--pg-bench` | Also builds `build/bin/fsusblog-pgbench` from `tests/pg_bench.cpp` |
+| `--targets <LIST>` | Comma-separated target groups to compile/link: `prod`, `native-tests`, `pg-tests`, `bench`, `all` (default `prod`) |
+| `--native-tests` | Shorthand to add `native-tests` (`build/bin/fsusblog-test-native`) |
+| `--pg-tests` | Shorthand to add `pg-tests` (`build/bin/fsusblog-test-pg`) |
+| `--bench` | Shorthand to add `bench` (`build/bin/fsusblog-bench-native`, `build/bin/fsusblog-bench-pg`) |
 | `-j <N>` / `--jobs <N>` | Parallel compilation worker count (default `clamp(cpu_count, 1, 8)`) |
 
 ### Output Artifacts (`build/bin/`)
@@ -99,8 +100,12 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
 - `build/bin/fsusblog-server` (`src/server_main/server_main.cpp`)
 - `build/bin/fsusblog-cli` (`src/cli_worker/cli_main.cpp`)
 - `build/bin/fsusblog-plugin-worker` (`src/cli_worker/plugin_worker_main.cpp`)
-- `build/bin/fsusblog-selftest` (when `--selftest` or `--run-selftest`)
-- `build/bin/fsusblog-pgbench` (when `--pg-bench`)
+- `build/bin/fsusblog-test-native` (`tests/native/harness/`, `unit/`, `integration/`)
+- `build/bin/fsusblog-test-pg` (`tests/native/pg/`)
+- `build/bin/fsusblog-bench-native` (`tests/bench/native_microbench.cpp`)
+- `build/bin/fsusblog-bench-pg` (`tests/bench/pg_explain_bench.cpp`)
+
+Test and benchmark PCMs/objects compile under isolated `build/pcm_test/` and `build/obj_test/` directories so they never invalidate production `build/pcm/` caches. See [Testing and Benchmarks](../development/testing-and-benchmarks.md) for the unified `tools/test.py` runner.
 
 ## 4. Zero-Dependency Core Engine Highlights
 
