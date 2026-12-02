@@ -218,26 +218,38 @@ void test_lock_free_primitives_and_hot_paths() {
         WaitFreeStripedRcu<Box, 16, 16> rcu;
         rcu.store(std::make_shared<Box>(0, &reclaimed));
         std::atomic<bool> stop{false};
-        std::atomic<std::uint64_t> reads{0};
+        constexpr int kReaders = 6;
+        constexpr int kWrites = 250;
+        std::latch initial_guards{kReaders};
         std::vector<std::jthread> readers;
-        for (int t = 0; t < 6; ++t) {
+        for (int t = 0; t < kReaders; ++t) {
             readers.emplace_back([&]() {
+                const auto initial = rcu.read_guard();
+                check(initial && initial->gen == 0, "Compact RCU reader sees the initial generation");
                 int last = 0;
+                initial_guards.count_down();
                 while (!stop.load(std::memory_order_acquire)) {
                     auto g = rcu.read_guard();
                     check(g && g->gen >= last, "Compact RCU monotonic visibility");
                     last = g->gen;
-                    reads.fetch_add(1, std::memory_order_relaxed);
                 }
+                const auto final = rcu.read_guard();
+                check(final && final->gen == kWrites && final->gen >= last,
+                      "Compact RCU reader sees the final generation after swaps");
+                check(initial->gen == 0, "Compact RCU initial guard remains valid across swaps");
             });
         }
-        for (int i = 1; i <= 250; ++i) {
+        // Every reader holds generation zero through all 250 replacements.
+        initial_guards.wait();
+        for (int i = 1; i <= kWrites; ++i) {
             rcu.store(std::make_shared<Box>(i, &reclaimed));
         }
         stop.store(true, std::memory_order_release);
         readers.clear();
         rcu.reset_all([](std::shared_ptr<const Box>) noexcept {});
-        check(reads.load() > 0 && reclaimed.load() == 251, "Compact WaitFreeStripedRcu reclaimed all 251 generations");
+        const auto reclaimed_count = reclaimed.load();
+        check(reclaimed_count == kWrites + 1,
+              std::format("Compact RCU reclaimed {} of {} generations", reclaimed_count, kWrites + 1));
     }
 
     // 3. Lock-free SiteTrafficAggregator: 8 threads x 20,000 hits across static + dynamic regions
