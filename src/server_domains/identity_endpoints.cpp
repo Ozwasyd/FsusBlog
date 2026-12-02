@@ -37,8 +37,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     }, {RatePolicy::Command});
 
     router.add(Method::Get, wire::routes::Session, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto reader = runtime.optional_reader(conn.get(), req);
+        auto reader = runtime.optional_reader_pooled(req, pg::DbClass::AuthSession);
         if (reader) {
             const bool can_author = reader->is_admin && runtime.capabilities.admin_enabled;
             wire::Session s;
@@ -73,7 +72,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         throw BusinessError(Rejection::Unauthorized, "Authentication required.");
     }, {RatePolicy::Query});
 
-    add_admin_route(router, runtime, Method::Get, wire::routes::AuthoringSession, [](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
+    add_admin_cached_route(router, runtime, Method::Get, wire::routes::AuthoringSession, [](const AuthenticatedActor& admin, const http::Request&) {
         wire::Session s{admin.handle_or_name, admin.generation, true};
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(s));
         resp.set_no_store();
@@ -84,19 +83,21 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     });
 
     router.add(Method::Post, wire::routes::SignOut, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        if (auto reader = runtime.optional_reader(conn.get(), req)) {
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                db.execute_args(
-                    "WITH retired AS (DELETE FROM public.user_session WHERE digest = $1 RETURNING user_id, sign_in_id) "
-                    "UPDATE public.admin_sign_in si "
-                    "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
-                    "FROM retired WHERE retired.sign_in_id IS NOT NULL "
-                    "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
-                    reader->token_sha256);
-            });
-            if (runtime.session_cache) {
-                runtime.session_cache->invalidate_digest(reader->token_sha256);
+        if (req.cookie(runtime.capabilities.session_cookie_name()).has_value()) {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            if (auto reader = runtime.optional_reader(conn.get(), req)) {
+                runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                    db.execute_args(
+                        "WITH retired AS (DELETE FROM public.user_session WHERE digest = $1 RETURNING user_id, sign_in_id) "
+                        "UPDATE public.admin_sign_in si "
+                        "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+                        "FROM retired WHERE retired.sign_in_id IS NOT NULL "
+                        "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
+                        reader->token_sha256);
+                });
+                if (runtime.session_cache) {
+                    runtime.session_cache->invalidate_digest(reader->token_sha256);
+                }
             }
         }
         auto resp = http::Response::aeds_empty_success();
@@ -761,7 +762,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     }, {RatePolicy::Query});
 
     // 4. Administrator Session, Operations, Risk Readiness, Cluster Status & Sign-In History
-    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSession, [&runtime](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
+    add_admin_cached_route(router, runtime, Method::Get, wire::routes::AdminSession, [&runtime](const AuthenticatedActor& admin, const http::Request&) {
         wire::AdminSessionSnapshot snap{admin.handle_or_name, admin.generation, admin.expires_at_ms};
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(snap));
         resp.set_no_store();
@@ -787,7 +788,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         return aeds_no_store(st, admin.permission_session);
     });
 
-    add_admin_route(router, runtime, Method::Get, wire::routes::AdminRiskReadiness, [&runtime](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
+    add_admin_cached_route(router, runtime, Method::Get, wire::routes::AdminRiskReadiness, [&runtime](const AuthenticatedActor& admin, const http::Request&) {
         wire::AdminRiskReadiness rr{
             runtime.capabilities.public_comment_submissions ? 1 : 0,
             runtime.capabilities.signed_in_comment_replies ? 1 : 0,
@@ -805,7 +806,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         return resp;
     });
 
-    add_admin_route(router, runtime, Method::Get, wire::routes::AdminClusterStatus, [&runtime](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
+    add_admin_cached_route(router, runtime, Method::Get, wire::routes::AdminClusterStatus, [&runtime](const AuthenticatedActor& admin, const http::Request&) {
         wire::AdminClusterStatus cs;
         cs.mode = 1;
         cs.node_id = runtime.capabilities.node_id;

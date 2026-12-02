@@ -610,7 +610,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         return aeds_no_store(st, admin.permission_session);
     });
 
-    add_admin_route(router, runtime, Method::Get, wire::routes::AdminAppearanceCatalog, [&runtime](pg::PgConnection&, const AuthenticatedActor& admin, const http::Request&) {
+    add_admin_cached_route(router, runtime, Method::Get, wire::routes::AdminAppearanceCatalog, [&runtime](const AuthenticatedActor& admin, const http::Request&) {
         auto pkgs = scan_appearance_catalog(runtime);
         wire::Writer w;
         w.i32(static_cast<std::int32_t>(pkgs.size()));
@@ -788,8 +788,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Post, "/api/v2/authoring/draft/{id:int}/plugin-preview.md", [&runtime, consent_store](const http::Request& req) {
         std::int32_t art_id = req.route_i32("id").value_or(0);
         if (art_id <= 0) throw BusinessError(Rejection::NotFound, "Draft not found.");
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+        runtime.precheck_admin_request(req);
 
         auto rev_q = req.query_bounded("revision", 19);
         std::optional<std::int64_t> req_rev;
@@ -798,22 +797,37 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
             if (!req_rev || *req_rev <= 0) throw BusinessError(Rejection::Invalid, "Invalid plugin preview revision.");
         }
 
+        AuthenticatedActor admin{};
         std::string markdown_body;
         std::int64_t effective_rev = 0;
-        if (req_rev) {
-            auto rrows = conn.get().query_args("SELECT r.revision, r.body FROM public.article a "
-                "JOIN public.article_revision r ON r.article_id = a.id AND r.revision = $3 "
-                "WHERE a.id = $1 AND a.owner_id = $2 AND NOT a.deleted",
-                art_id, admin.uuid, *req_rev);
-            if (rrows.empty()) throw BusinessError(Rejection::NotFound, "Draft revision not found.");
-            effective_rev = rrows[0][0].as_i64();
-            markdown_body = rrows[0][1].as_str();
-        } else {
-            auto arows = conn.get().query_args("SELECT revision, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted",
-                art_id, admin.uuid);
-            if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
-            effective_rev = arows[0][0].as_i64();
-            markdown_body = arows[0][1].as_str();
+        {
+            // Release PgPool::Lease immediately after fetching draft text — never pin a DB slot across disk I/O or 4s plugin subprocess!
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            admin = runtime.require_admin(conn.get(), req, false);
+            bool found = false;
+            if (req_rev) {
+                (void)conn.get().query_each_args("SELECT r.revision, r.body FROM public.article a "
+                    "JOIN public.article_revision r ON r.article_id = a.id AND r.revision = $3 "
+                    "WHERE a.id = $1 AND a.owner_id = $2 AND NOT a.deleted",
+                    [&](const pg::PgRowView& rv) {
+                        if (found) return;
+                        effective_rev = rv.as_i64(0);
+                        markdown_body = rv.as_str(1);
+                        found = true;
+                    },
+                    art_id, admin.uuid, *req_rev);
+                if (!found) throw BusinessError(Rejection::NotFound, "Draft revision not found.");
+            } else {
+                (void)conn.get().query_each_args("SELECT revision, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted",
+                    [&](const pg::PgRowView& rv) {
+                        if (found) return;
+                        effective_rev = rv.as_i64(0);
+                        markdown_body = rv.as_str(1);
+                        found = true;
+                    },
+                    art_id, admin.uuid);
+                if (!found) throw BusinessError(Rejection::NotFound, "Draft not found.");
+            }
         }
 
         std::string plugin_id = std::string(req.query_bounded("pluginId", 128).value_or(runtime.capabilities.author_plugin_preview_id));

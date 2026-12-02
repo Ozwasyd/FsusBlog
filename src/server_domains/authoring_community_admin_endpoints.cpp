@@ -281,43 +281,47 @@ namespace {
     std::int64_t conv_id,
     bool include_internal) {
     std::array<pg::PgParam, 1> p = {pg::PgParam::i64(conv_id)};
-    auto crows = db.query(
+    contracts::InboxDetailWireItem detail;
+    std::optional<std::int64_t> read_through;
+    std::string reader_name;
+    bool found = false;
+    (void)db.query_each(
         "SELECT c.id, c.subject, c.status, c.is_system, c.read_through, c.last_message_at, u.name "
         "FROM public.inbox_conversation c "
         "JOIN public.blog_user u ON u.id = c.account_id "
         "WHERE c.id = $1",
-        p);
-    if (crows.empty()) throw BusinessError(Rejection::NotFound, "Conversation not found.");
-    const auto& cr = crows[0];
-    contracts::InboxDetailWireItem detail;
-    detail.id = cr[0].as_i64();
-    detail.subject = cr[1].as_str();
-    detail.status = cr[2].as_i32();
-    detail.is_system = cr[3].as_bool();
-    std::optional<std::int64_t> read_through;
-    if (!cr[4].is_null) read_through = cr[4].as_i64();
-    detail.previous_read = read_through;
-    detail.last_message_at_ms = cr[5].as_unix_ms();
-    detail.can_reply = (detail.status != 2);
-    std::string reader_name = cr[6].as_str();
+        p,
+        [&](const pg::PgRowView& cr) {
+            if (found) return;
+            detail.id = cr.as_i64(0);
+            detail.subject = cr.as_str(1);
+            detail.status = cr.as_i32(2);
+            detail.is_system = cr.as_bool(3);
+            if (!cr.is_null(4)) read_through = cr.as_i64(4);
+            detail.previous_read = read_through;
+            detail.last_message_at_ms = cr.as_unix_ms(5);
+            detail.can_reply = (detail.status != 2);
+            reader_name = cr.as_str(6);
+            found = true;
+        });
+    if (!found) throw BusinessError(Rejection::NotFound, "Conversation not found.");
 
-    std::string msql = include_internal
+    std::string_view msql = include_internal
         ? "SELECT id, sender, body, sent_at FROM public.inbox_message WHERE conversation_id = $1 ORDER BY id ASC LIMIT 50"
         : "SELECT id, sender, body, sent_at FROM public.inbox_message WHERE conversation_id = $1 AND NOT is_internal ORDER BY id ASC LIMIT 50";
-    auto mrows = db.query(msql, p);
     std::int32_t unread = 0;
-    for (const auto& mr : mrows.rows) {
+    (void)db.query_each(msql, p, [&](const pg::PgRowView& mr) {
         contracts::InboxMessageWireItem m;
-        m.id = mr[0].as_i64();
+        m.id = mr.as_i64(0);
         m.conversation_id = detail.id;
-        m.sender = mr[1].as_i32();
-        m.body = mr[2].as_str();
-        m.created_at_ms = mr[3].as_unix_ms();
+        m.sender = mr.as_i32(1);
+        m.body = mr.as_str(2);
+        m.created_at_ms = mr.as_unix_ms(3);
         m.name = (m.sender == 0) ? reader_name : "FsusBlog";
         if (m.sender != 0 && (!read_through || m.id > *read_through)) ++unread;
         detail.read_snapshot = std::max(detail.read_snapshot, m.id);
         detail.messages.push_back(std::move(m));
-    }
+    });
     detail.unread_count = unread;
     return detail;
 }
@@ -336,26 +340,34 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     router.add(Method::Get, wire::routes::Draft, [&runtime](const http::Request& req) {
         std::int32_t id = req.route_i32("id").value_or(0);
         if (id <= 0) throw BusinessError(Rejection::NotFound, "Draft not found.");
+        runtime.precheck_admin_request(req);
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query_args("SELECT a.id, a.revision, a.title, a.body, a.published_revision IS NOT NULL, "
+        wire::Draft d;
+        std::string cover = "none";
+        bool found = false;
+        (void)conn.get().query_each_args("SELECT a.id, a.revision, a.title, a.body, a.published_revision IS NOT NULL, "
             "       arc.asset_id::text "
             "FROM public.article a "
             "LEFT JOIN public.article_revision_cover arc ON arc.article_id = a.id AND arc.revision = a.revision "
             "WHERE a.id = $1 AND a.owner_id = $2 AND NOT a.deleted",
+            [&](const pg::PgRowView& rv) {
+                if (found) return;
+                d.id = rv.as_i32(0);
+                d.revision = rv.as_i64(1);
+                d.title = rv.as_str(2);
+                d.body = rv.as_str(3);
+                d.published = rv.as_bool(4);
+                if (!rv.is_null(5)) cover = rv.as_str(5);
+                found = true;
+            },
             id, admin.uuid);
-        if (rows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
-        wire::Draft d;
-        d.id = rows[0][0].as_i32();
-        d.revision = rows[0][1].as_i64();
-        d.title = rows[0][2].as_str();
-        d.body = rows[0][3].as_str();
-        d.published = rows[0][4].as_bool();
+        if (!found) throw BusinessError(Rejection::NotFound, "Draft not found.");
         auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(d));
         resp.set_no_store();
         resp.set_header(wire::headers::ArticlePublishImagesEnabled, "1");
         resp.set_header(wire::headers::ArticlePublishCoverEnabled, "1");
-        resp.set_header(wire::headers::ArticleCover, rows[0][5].is_null ? "none" : rows[0][5].as_str());
+        resp.set_header(wire::headers::ArticleCover, cover);
         return resp;
     }, {RatePolicy::Query});
 

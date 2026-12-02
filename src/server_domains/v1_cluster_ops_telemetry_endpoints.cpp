@@ -56,8 +56,40 @@ struct ClusterTelemetryState {
     std::atomic<std::uint64_t> otlp_exports_err{0};
     std::atomic<std::uint64_t> rum_ingested{0};
     std::string active_node_id;
+    mutable std::mutex release_mu;
     std::string active_release = "v3-main";
     std::atomic<bool> draining{false};
+
+    // Dedicated async OTLP push worker (never stalls BackgroundWorkers::loop on 800ms network timeouts)
+    struct OtlpSnapshot {
+        std::size_t articles_published = 0;
+        std::uint64_t cache_l1_hits = 0;
+        std::uint64_t rum_beacons = 0;
+    };
+    std::mutex otlp_mu;
+    std::condition_variable otlp_cv;
+    std::optional<OtlpSnapshot> otlp_pending;
+    bool otlp_stopping = false;
+    std::jthread otlp_worker;
+
+    ~ClusterTelemetryState() {
+        {
+            std::lock_guard lk(otlp_mu);
+            otlp_stopping = true;
+        }
+        otlp_cv.notify_one();
+        if (otlp_worker.joinable()) otlp_worker.join();
+    }
+
+    [[nodiscard]] std::string get_active_release() const {
+        std::lock_guard lk(release_mu);
+        return active_release;
+    }
+
+    void set_active_release(std::string rel) {
+        std::lock_guard lk(release_mu);
+        active_release = std::move(rel);
+    }
 
     void ensure_init(ServerRuntimeContext& runtime) {
         std::call_once(init_once, [&]() {
@@ -65,7 +97,7 @@ struct ClusterTelemetryState {
                 ? runtime.instance_id.to_string()
                 : runtime.capabilities.node_id;
             if (auto rel = sys::getenv_opt("FSUSBLOG_RELEASE_ID"); rel && !rel->empty()) {
-                active_release = *rel;
+                set_active_release(*rel);
             }
             if (auto rurl = sys::getenv_opt("FSUSBLOG_REDIS_URL"); rurl && !rurl->empty()) {
                 auto cfg = redis::RedisConfig::parse(*rurl);
@@ -88,14 +120,45 @@ struct ClusterTelemetryState {
             if (auto ourl = sys::getenv_opt("FSUSBLOG_OTLP_ENDPOINT"); ourl && !ourl->empty()) {
                 otlp = parse_otlp_url(*ourl);
             }
+            if (otlp.enabled) {
+                otlp_worker = std::jthread([this] { run_otlp_worker(); });
+            }
         });
     }
 
-    void flush_otlp_metrics(const ServerRuntimeContext& runtime) {
+    void schedule_otlp_flush(const ServerRuntimeContext& runtime) {
         if (!otlp.enabled) return;
+        auto snap = runtime.publications.current();
+        auto cstats = l2_cache ? l2_cache->stats() : redis::TieredL2Cache::Stats{};
+        OtlpSnapshot payload{
+            snap ? snap->articles.size() : 0,
+            cstats.l1_hits,
+            rum_ingested.load(std::memory_order_relaxed),
+        };
+        {
+            std::lock_guard lk(otlp_mu);
+            if (otlp_stopping) return;
+            otlp_pending = payload;
+        }
+        otlp_cv.notify_one();
+    }
+
+    void run_otlp_worker() {
+        for (;;) {
+            OtlpSnapshot payload{};
+            {
+                std::unique_lock lk(otlp_mu);
+                otlp_cv.wait(lk, [this] { return otlp_stopping || otlp_pending.has_value(); });
+                if (otlp_stopping) return;
+                payload = *otlp_pending;
+                otlp_pending.reset();
+            }
+            push_otlp_metrics(payload);
+        }
+    }
+
+    void push_otlp_metrics(const OtlpSnapshot& payload) {
         try {
-            auto snap = runtime.publications.current();
-            auto cstats = l2_cache ? l2_cache->stats() : redis::TieredL2Cache::Stats{};
             const std::uint64_t now_ns = static_cast<std::uint64_t>(unix_ms_now()) * 1'000'000ULL;
             std::string body = std::format(
                 "{{\"resourceMetrics\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"fsusblog-v3\"}}}},"
@@ -105,8 +168,8 @@ struct ClusterTelemetryState {
                 "{{\"name\":\"fsus.cache.l1_hits\",\"sum\":{{\"isMonotonic\":true,\"aggregationTemporality\":2,\"dataPoints\":[{{\"timeUnixNano\":\"{}\",\"asInt\":\"{}\"}}]}}}},"
                 "{{\"name\":\"fsus.rum.beacons\",\"sum\":{{\"isMonotonic\":true,\"aggregationTemporality\":2,\"dataPoints\":[{{\"timeUnixNano\":\"{}\",\"asInt\":\"{}\"}}]}}}}"
                 "]}}]}}]}}",
-                active_node_id, now_ns, snap ? snap->articles.size() : 0,
-                now_ns, cstats.l1_hits, now_ns, rum_ingested.load(std::memory_order_relaxed));
+                active_node_id, now_ns, payload.articles_published,
+                now_ns, payload.cache_l1_hits, now_ns, payload.rum_beacons);
 
             auto sock = sys::BlockingSocket::connect_tcp(otlp.host, otlp.port, 500);
             sock.set_timeout_ms(500);
@@ -132,11 +195,12 @@ ClusterTelemetryState& ct_state() {
 
 void upsert_current_cluster_node(pg::PgConnection& db, ClusterTelemetryState& st) {
     std::string status = st.draining.load(std::memory_order_acquire) ? "draining" : "healthy";
+    std::string rel = st.get_active_release();
     db.execute_args("INSERT INTO public.v1_cluster_node (node_id, role, hostname, status, active_release, load_score, last_heartbeat_at) "
         "VALUES ($1, $2, $1, $3, $4, 0.1, pg_catalog.clock_timestamp()) "
         "ON CONFLICT (node_id) DO UPDATE SET status = EXCLUDED.status, active_release = EXCLUDED.active_release, "
         "last_heartbeat_at = pg_catalog.clock_timestamp()",
-        st.active_node_id, "primary", status, st.active_release);
+        st.active_node_id, "primary", status, rel);
 }
 
 } // namespace
@@ -148,13 +212,15 @@ void run_v1_cluster_and_telemetry_tick(ServerRuntimeContext& runtime) {
         auto conn = runtime.pool.acquire(pg::DbClass::Background);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             upsert_current_cluster_node(db, st);
-            auto fence = db.query("SELECT read_only_mode, active_release_id FROM public.v1_deployment_fence WHERE singleton");
-            if (!fence.empty()) {
-                set_v1_read_only_circuit_breaker(fence[0][0].as_bool());
-            }
+            (void)db.query_each(
+                "SELECT read_only_mode FROM public.v1_deployment_fence WHERE singleton",
+                {},
+                [](const pg::PgRowView& rv) {
+                    set_v1_read_only_circuit_breaker(rv.as_bool(0));
+                });
         });
     } catch (...) {}
-    st.flush_otlp_metrics(runtime);
+    st.schedule_otlp_flush(runtime);
 }
 
 void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
@@ -167,34 +233,47 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     // A. Cluster Membership & Zero-Downtime Deployment Fence
     // =========================================================================
     router.add(Method::Get, "/api/binary/author/ops/cluster/nodes", [&runtime](const http::Request& req) {
+        runtime.precheck_admin_request(req);
         auto& st = ct_state();
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             upsert_current_cluster_node(db, st);
         });
-        auto rows = conn.get().query(
-            "SELECT node_id, role, hostname, status, active_release, load_score, last_heartbeat_at "
-            "FROM public.v1_cluster_node ORDER BY last_heartbeat_at DESC");
         json::Array arr;
-        for (const auto& r : rows.rows) {
-            arr.emplace_back(json::obj(
-                "nodeId", r[0].as_str(),
-                "role", r[1].as_str(),
-                "hostname", r[2].as_str(),
-                "status", r[3].as_str(),
-                "activeRelease", r[4].as_str(),
-                "loadScore", r[5].as_f64(0.0),
-                "lastHeartbeatUtc", format_iso8601_utc(r[6].as_unix_ms())));
-        }
+        (void)conn.get().query_each(
+            "SELECT node_id, role, hostname, status, active_release, load_score, last_heartbeat_at "
+            "FROM public.v1_cluster_node ORDER BY last_heartbeat_at DESC",
+            {},
+            [&](const pg::PgRowView& r) {
+                arr.emplace_back(json::obj(
+                    "nodeId", r.as_str(0),
+                    "role", r.as_str(1),
+                    "hostname", r.as_str(2),
+                    "status", r.as_str(3),
+                    "activeRelease", r.as_str(4),
+                    "loadScore", r.as_f64(5, 0.0),
+                    "lastHeartbeatUtc", format_iso8601_utc(r.as_unix_ms(6))));
+            });
         return aeds_json_resp(json::obj("selfNodeId", st.active_node_id, "nodes", std::move(arr)));
     }, {RatePolicy::Query, true});
 
     router.add(Method::Get, "/api/binary/author/ops/cluster/status", [&runtime](const http::Request& req) {
+        runtime.precheck_admin_request(req);
         auto& st = ct_state();
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        auto fence = conn.get().query("SELECT active_release_id, fence_epoch, read_only_mode FROM public.v1_deployment_fence WHERE singleton");
+        std::string active_rel = st.get_active_release();
+        std::int64_t fence_epoch = 1;
+        bool read_only = false;
+        (void)conn.get().query_each(
+            "SELECT active_release_id, fence_epoch, read_only_mode FROM public.v1_deployment_fence WHERE singleton",
+            {},
+            [&](const pg::PgRowView& rv) {
+                active_rel = rv.as_str(0);
+                fence_epoch = rv.as_i64(1);
+                read_only = rv.as_bool(2);
+            });
         auto ncnt = conn.get().scalar("SELECT COUNT(*) FROM public.v1_cluster_node")->as_i64(0);
         return aeds_json_resp(json::obj(
             "nodeId", st.active_node_id,
@@ -202,12 +281,13 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
             "leaseCurrent", runtime.lease.is_current(),
             "redisEnabled", st.redis_client && st.redis_client->enabled(),
             "nodeCount", ncnt,
-            "activeReleaseId", fence.empty() ? st.active_release : fence[0][0].as_str(),
-            "fenceEpoch", fence.empty() ? std::int64_t{1} : fence[0][1].as_i64(),
-            "readOnlyMode", fence.empty() ? false : fence[0][2].as_bool()));
+            "activeReleaseId", active_rel,
+            "fenceEpoch", fence_epoch,
+            "readOnlyMode", read_only));
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, "/api/binary/author/ops/cluster/drain", [&runtime](const http::Request& req) {
+        runtime.precheck_admin_request(req);
         auto& st = ct_state();
         auto doc = decode_json_or_aeds_body(req);
         std::string target = std::string(doc.str_or("nodeId", st.active_node_id));
@@ -225,23 +305,36 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     }, {RatePolicy::Command, true});
 
     auto deployment_status_handler = [&runtime](const http::Request& req) {
+        runtime.precheck_admin_request(req);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        auto fence = conn.get().query("SELECT active_release_id, fence_epoch, read_only_mode, updated_at FROM public.v1_deployment_fence WHERE singleton");
-        auto rels = conn.get().query("SELECT release_id, version, git_sha, status, created_at FROM public.v1_deployment_release ORDER BY created_at DESC LIMIT 20");
+        std::string active_rel = "v3-initial";
+        std::int64_t fence_epoch = 1;
+        bool read_only = false;
+        (void)conn.get().query_each(
+            "SELECT active_release_id, fence_epoch, read_only_mode FROM public.v1_deployment_fence WHERE singleton",
+            {},
+            [&](const pg::PgRowView& rv) {
+                active_rel = rv.as_str(0);
+                fence_epoch = rv.as_i64(1);
+                read_only = rv.as_bool(2);
+            });
         json::Array rarr;
-        for (const auto& r : rels.rows) {
-            rarr.emplace_back(json::obj(
-                "releaseId", r[0].as_str(),
-                "version", r[1].as_str(),
-                "gitSha", r[2].as_str(),
-                "status", r[3].as_str(),
-                "createdAtUtc", format_iso8601_utc(r[4].as_unix_ms())));
-        }
+        (void)conn.get().query_each(
+            "SELECT release_id, version, git_sha, status, created_at FROM public.v1_deployment_release ORDER BY created_at DESC LIMIT 20",
+            {},
+            [&](const pg::PgRowView& r) {
+                rarr.emplace_back(json::obj(
+                    "releaseId", r.as_str(0),
+                    "version", r.as_str(1),
+                    "gitSha", r.as_str(2),
+                    "status", r.as_str(3),
+                    "createdAtUtc", format_iso8601_utc(r.as_unix_ms(4))));
+            });
         return aeds_json_resp(json::obj(
-            "activeReleaseId", fence.empty() ? "v3-initial" : fence[0][0].as_str(),
-            "fenceEpoch", fence.empty() ? std::int64_t{1} : fence[0][1].as_i64(),
-            "readOnlyMode", fence.empty() ? false : fence[0][2].as_bool(),
+            "activeReleaseId", active_rel,
+            "fenceEpoch", fence_epoch,
+            "readOnlyMode", read_only,
             "circuitBreakerActive", is_v1_read_only_circuit_breaker(),
             "releases", std::move(rarr)));
     };
@@ -249,6 +342,7 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Get, "/api/ops/deployment/fence/status", deployment_status_handler, {RatePolicy::Query, true});
 
     router.add(Method::Post, "/api/ops/deployment/activate", [&runtime](const http::Request& req) {
+        runtime.precheck_admin_request(req);
         auto doc = decode_json_or_aeds_body(req);
         std::string rel_id = std::string(doc.str_or("releaseId"));
         std::string ver = std::string(doc.str_or("version", rel_id));
@@ -269,13 +363,14 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
                 rel_id)->as_i64(1);
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "deployment.activate", "release", rel_id, "ok");
         });
-        ct_state().active_release = rel_id;
+        ct_state().set_active_release(rel_id);
         return aeds_json_resp(json::obj("activated", true, "releaseId", rel_id, "fenceEpoch", next_epoch));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, "/api/ops/deployment/drain", [&runtime](const http::Request& req) {
+        runtime.precheck_admin_request(req);
         auto doc = decode_json_or_aeds_body(req);
-        std::string rel_id = doc.find("releaseId") ? std::string(doc.find("releaseId")->as_str()) : ct_state().active_release;
+        std::string rel_id = doc.find("releaseId") ? std::string(doc.find("releaseId")->as_str()) : ct_state().get_active_release();
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -407,7 +502,7 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
             "latestAuditTipSha256", cp.empty() ? "" : cp[0][2].as_str());
     });
 
-    add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/dangerous-operations/policy", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
+    add_admin_cached_route(router, runtime, Method::Get, "/api/binary/author/ops/dangerous-operations/policy", [](const AuthenticatedActor&, const http::Request&) {
         return json::obj(
             "requirePasskeyStepUp", true,
             "requireDualControlModeration", true,

@@ -2234,6 +2234,37 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     return found;
 }
 
+void ServerRuntimeContext::precheck_admin_request(const http::Request& req) const {
+    if (!capabilities.admin_enabled) {
+        throw BusinessError(Rejection::NotFound, "Not found.");
+    }
+    auto tok = req.cookie(capabilities.session_cookie_name());
+    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    if (!dig_opt) {
+        throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
+    }
+    if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
+        const std::string expected_perm = admin_permission_binding(*dig_opt);
+        if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
+            throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
+        }
+    }
+}
+
+std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader_pooled(
+    const http::Request& req,
+    pg::DbClass cls) const {
+    auto tok = req.cookie(capabilities.session_cookie_name());
+    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    if (!dig_opt) return std::nullopt;
+    if (session_cache) {
+        auto cached = session_cache->lookup(*dig_opt);
+        if (cached.hit) return cached.actor;
+    }
+    auto conn = pool.acquire(cls);
+    return optional_reader(conn.get(), req);
+}
+
 AuthenticatedActor ServerRuntimeContext::require_reader(
     pg::PgConnection& db,
     const http::Request& req) const {
@@ -2418,10 +2449,11 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     }
     const auto digest = *dig_opt;
 
-    const std::string expected_perm = admin_permission_binding(digest);
+    std::string expected_perm;
     // In V2, X-Fsus-Admin-Permission-Session is a server-to-client response header asserted by the client.
     // Validate fail-closed if a client explicitly sends it, without blocking V2 frontend requests that omit it.
     if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
+        expected_perm = admin_permission_binding(digest);
         if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
             throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
         }
@@ -2438,6 +2470,8 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
             return *cached.actor;
         }
     }
+
+    if (expected_perm.empty()) expected_perm = admin_permission_binding(digest);
 
     std::optional<AuthenticatedActor> found;
     (void)db.query_each_args(
@@ -2474,6 +2508,38 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     }
     if (session_cache) session_cache->store_positive(digest, *found, 5000);
     return std::move(*found);
+}
+
+AuthenticatedActor ServerRuntimeContext::require_admin_pooled(
+    const http::Request& req,
+    bool require_permission_header,
+    pg::DbClass cls) const {
+    if (!capabilities.admin_enabled) {
+        throw BusinessError(Rejection::NotFound, "Not found.");
+    }
+    auto tok = req.cookie(capabilities.session_cookie_name());
+    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    if (!dig_opt) {
+        throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
+    }
+    const auto digest = *dig_opt;
+    if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
+        const std::string expected_perm = admin_permission_binding(digest);
+        if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
+            throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
+        }
+    }
+    if (!require_permission_header && session_cache) {
+        auto cached = session_cache->lookup(digest);
+        if (cached.hit) {
+            if (!cached.actor.has_value() || !cached.actor->is_admin) {
+                throw BusinessError(Rejection::Unauthorized, "Administrator session invalid or expired.");
+            }
+            return *cached.actor;
+        }
+    }
+    auto conn = pool.acquire(cls);
+    return require_admin(conn.get(), req, require_permission_header);
 }
 
 http::Response ServerRuntimeContext::issue_scoped_pow(

@@ -61,6 +61,7 @@ public:
     [[nodiscard]] std::span<std::uint8_t> writable() noexcept;
     void commit(std::size_t bytes);
     void reset() noexcept;
+    void shrink_idle_buffers() noexcept;
     [[nodiscard]] bool has_buffered() const noexcept { return begin_ != end_ || needed_ != 0; }
 
 private:
@@ -462,6 +463,7 @@ public:
     [[nodiscard]] bool is_healthy() const noexcept;
     [[nodiscard]] bool in_transaction() const noexcept;
     void set_command_timeout_ms(int timeout_ms);
+    void shrink_idle_buffers() noexcept;
     void close() noexcept;
 
     void execute_batch_sql(std::string_view multi_sql);
@@ -606,6 +608,7 @@ public:
     ~PgPool();
 
     [[nodiscard]] Lease acquire(DbClass cls = DbClass::PublicRead);
+    [[nodiscard]] Lease acquire(DbClass cls, std::chrono::milliseconds timeout);
     // Never waits for a slot; establishing a connection can still block.
     [[nodiscard]] std::optional<Lease> try_acquire_available(DbClass cls);
     enum class AsyncStatus { Granted, TimedOut, Cancelled };
@@ -626,6 +629,7 @@ public:
     [[nodiscard]] const PgConnectionConfig& config() const noexcept { return cfg_; }
 
 private:
+    void notify_sync_waiters_locked() noexcept;
     void release(std::unique_ptr<PgConnection> conn, DbClass cls, std::int64_t held_ns) noexcept;
     PgConnectionConfig cfg_;
     std::size_t max_size_;

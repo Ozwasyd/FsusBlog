@@ -228,10 +228,107 @@ void test_pg_pipeline_duplex() {
             "Drained duplex pipeline leaves the connection synchronized and reusable");
 }
 
+void test_pg_phase7_prepared_async_and_pool_recovery() {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    using Step = pg::PgConnection::QueryStep;
+
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+
+    auto run_stepped = [&](std::string_view sql, std::span<const pg::PgParam> params,
+                           bool binary_results, std::function<void(const pg::PgRowView&)> on_row) {
+        db.start_query(sql, params, std::move(on_row), Clock::now() + 5s, binary_results);
+        sys::EventPoller poller;
+        std::array<sys::EventPoller::Event, 4> ready{};
+        const int fd = db.query_socket();
+        auto step = db.advance_query();
+        while (step != Step::Complete) {
+            if (step != Step::Yield) {
+                poller.add_or_modify(fd, static_cast<std::uint64_t>(fd), true, step == Step::NeedReadWrite);
+                (void)poller.wait(ready, 50);
+            }
+            step = db.advance_query();
+        }
+    };
+
+    // 1. Stepped query prepared-statement caching across default + binary_results modes
+    const auto hits0 = db.prepared_cache_hits();
+    const auto misses0 = db.prepared_cache_misses();
+    const std::array p1{pg::PgParam::i32(42), pg::PgParam::text("phase7-hello")};
+    std::int32_t out_i = 0;
+    std::string out_s;
+    run_stepped("SELECT $1::int4, $2::text", p1, true, [&](const pg::PgRowView& rv) {
+        out_i = rv.as_i32(0);
+        out_s = rv.as_str(1);
+    });
+    require(out_i == 42 && out_s == "phase7-hello" && db.prepared_cache_misses() == misses0 + 1,
+            "First stepped binary query parses and populates prepared cache");
+
+    const std::array p2{pg::PgParam::i32(99), pg::PgParam::text("phase7-cached")};
+    run_stepped("SELECT $1::int4, $2::text", p2, true, [&](const pg::PgRowView& rv) {
+        out_i = rv.as_i32(0);
+        out_s = rv.as_str(1);
+    });
+    require(out_i == 99 && out_s == "phase7-cached" && db.prepared_cache_hits() == hits0 + 1,
+            "Second stepped binary query hits prepared cache without Parse/Describe");
+
+    run_stepped("SELECT $1::int4, $2::text", p1, false, [&](const pg::PgRowView& rv) {
+        out_i = rv.as_i32(0);
+        out_s = rv.as_str(1);
+    });
+    require(out_i == 42 && out_s == "phase7-hello" && db.prepared_cache_hits() == hits0 + 2,
+            "Mixed-mode stepped query shares the same prepared statement cache entry");
+
+    // 2. Large overflow payload (>256 KiB) followed by shrink_idle_buffers() and reuse
+    const auto big = db.scalar("SELECT repeat('x', 300000)");
+    require(big && big->as_str_view().size() == 300000, "Large overflow row decoded");
+    db.shrink_idle_buffers();
+    const auto after_shrink = db.scalar("SELECT 123::int4");
+    require(after_shrink && after_shrink->as_i32() == 123 && db.is_healthy(),
+            "Connection remains healthy after shrink_idle_buffers");
+
+    // 3. PgPool bounded acquire timeout & dead-connection async waiter recovery
+    pg::PgPool pool(cfg, 1);
+    pool.prewarm(1);
+    {
+        auto held = pool.acquire(pg::DbClass::Background);
+        bool timed_out = false;
+        try {
+            (void)pool.acquire(pg::DbClass::PublicRead, 40ms);
+        } catch (const pg::PgError&) {
+            timed_out = true;
+        }
+        require(timed_out, "Bounded PgPool::acquire times out cleanly instead of deadlocking");
+
+        // Park an async waiter, then drop the sole held connection as unhealthy:
+        // dispatch_async_waiters must spawn a replacement connection instead of starving!
+        std::promise<std::pair<pg::PgPool::AsyncStatus, std::int32_t>> recovered;
+        auto fut = recovered.get_future();
+        require(pool.acquire_idle_async(pg::DbClass::PublicRead, Clock::now() + 3s, {},
+                    [&](pg::PgPool::AsyncStatus st, std::optional<pg::PgPool::Lease> l) {
+                        std::int32_t val = 0;
+                        if (st == pg::PgPool::AsyncStatus::Granted && l) {
+                            auto r = (*l)->scalar("SELECT 77::int4");
+                            if (r) val = r->as_i32();
+                        }
+                        recovered.set_value({st, val});
+                    }),
+                "Register async waiter before closing sole connection");
+        held->close(); // Returns unhealthy -> active_total_ drops to 0, idle_ stays empty!
+        { auto drop = std::move(held); }
+        require(fut.wait_for(3s) == std::future_status::ready, "Async waiter recovered after dead connection drop");
+        const auto [st, val] = fut.get();
+        require(st == pg::PgPool::AsyncStatus::Granted && val == 77,
+                "Async waiter received spawned replacement connection and executed SQL");
+    }
+}
+
 const fsus::test::Registrar reg_arr{"pg", "int4_array_pipeline", fsus::test::Tier::Fast, test_pg_int4_array_pipeline};
 const fsus::test::Registrar reg_gucs{"pg", "vanilla_gucs_and_extensions", fsus::test::Tier::Fast, test_pg_vanilla_gucs_and_extensions};
 const fsus::test::Registrar reg_step{"pg", "stepped_query", fsus::test::Tier::Full, test_pg_stepped_query};
 const fsus::test::Registrar reg_sched{"pg", "query_scheduler", fsus::test::Tier::Full, test_pg_query_scheduler};
 const fsus::test::Registrar reg_duplex{"pg", "pipeline_duplex", fsus::test::Tier::Full, test_pg_pipeline_duplex};
+const fsus::test::Registrar reg_phase7{"pg", "phase7_prepared_async_and_pool_recovery", fsus::test::Tier::Full, test_pg_phase7_prepared_async_and_pool_recovery};
 
 } // namespace
