@@ -551,7 +551,7 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
         return stream_error(sink, id, Internal);
     }
     if (!no_content) {
-        if (!response.content_type.empty() && !encoder.append("content-type", response.content_type)) {
+        if (const auto type = response.content_type(); !type.empty() && !encoder.append("content-type", type)) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }

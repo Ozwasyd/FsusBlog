@@ -627,7 +627,7 @@ void test_http2_file_prefetch() {
         }
         http::Response r;
         r.status = id == 3 ? 206 : 200;
-        r.content_type = "application/octet-stream";
+        r.set_content_type("application/octet-stream");
         r.sendfile_fd = f.release();
         r.sendfile_offset = offset;
         r.sendfile_length = pattern.size();

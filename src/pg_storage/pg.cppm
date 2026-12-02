@@ -65,7 +65,8 @@ public:
 
 private:
     std::array<std::uint8_t, BufferCapacity> buffer_{};
-    std::vector<std::uint8_t> overflow_;
+    std::unique_ptr<std::uint8_t[]> overflow_;
+    std::size_t overflow_capacity_ = 0;
     std::size_t begin_ = 0;
     std::size_t end_ = 0;
     std::size_t needed_ = 0;

@@ -210,7 +210,8 @@ watch([isSearch, isHome, taxonomy, taxonomyId, page, cursor, query, searchSort, 
     }
     let result: Awaited<ReturnType<typeof api.publicList>>
     if (kind) {
-      const initial = !token ? readInitialTaxonomy(kind, categoryOrTagId, ordinal) : undefined
+      const initial = !token ? await readInitialTaxonomy(kind, categoryOrTagId, ordinal, request.signal) : undefined
+      if (request.signal.aborted) return
       if (initial) {
         filter.value = initial.metadata
         document.title = `${initial.metadata.name} · ${siteTitle.value}`
@@ -226,8 +227,9 @@ watch([isSearch, isHome, taxonomy, taxonomyId, page, cursor, query, searchSort, 
         result = page
       }
     } else {
-      result = (!token ? readInitialListing(ordinal, home ? 'home' : 'archive') : undefined)
-        ?? await api.publicList(ordinal, pageSize, request.signal, { archive: !home, cursor: currentCursor })
+      const initial = !token ? await readInitialListing(ordinal, home ? 'home' : 'archive', request.signal) : undefined
+      if (request.signal.aborted) return
+      result = initial ?? await api.publicList(ordinal, pageSize, request.signal, { archive: !home, cursor: currentCursor })
     }
     if (!request.signal.aborted) {
       articles.value = result.items

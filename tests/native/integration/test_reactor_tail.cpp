@@ -495,7 +495,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
         f.write_all(as_bytes(paced_buf));
         http::Response r;
         r.status = 200;
-        r.content_type = "application/octet-stream";
+        r.set_content_type("application/octet-stream");
         r.sendfile_fd = f.release();
         r.sendfile_offset = 0;
         r.sendfile_length = paced_buf.size();

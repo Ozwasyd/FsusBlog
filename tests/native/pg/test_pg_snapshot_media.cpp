@@ -16,6 +16,82 @@ using fsus::test::require;
 
 namespace {
 
+void check_indexed_article_lists(server::ServerRuntimeContext& runtime) {
+    const auto snapshot = runtime.publications.current();
+    http::Router router;
+    server::map_public_and_media_endpoints(router, runtime);
+    http::RequestPipelineConfig config;
+    config.lease_is_current = [&] { return runtime.lease.is_current(); };
+    http::HttpServer server(router, config);
+    const auto dispatch = [&](std::string_view target, bool reactor = true) {
+        http::Request request;
+        request.on_reactor_thread = reactor;
+        require(http::assign_request_target(target, request), "Valid list request target");
+        return server.dispatch_through_pipeline(request);
+    };
+    using Rows = std::vector<const contracts::PublishedArticleRecord*>;
+    const auto check_page = [&](const http::Response& response, const Rows& matches, std::size_t offset) {
+        require(response.status == 200 && response.worker_lane == http::WorkerLane::None, "List page is ready");
+        const auto frame = fsus::test::resp_body_span(response);
+        const auto payload = wire::Aeds::decode(frame, wire::FrameType::ArticleList);
+        require(payload.size() >= wire::layouts::ArticleListCursorOffset, "List contains pagination header");
+        const auto length = read_u32_le(payload.data() + wire::layouts::ArticleListCursorLengthOffset);
+        const auto cursor_bytes = payload.subspan(wire::layouts::ArticleListCursorOffset);
+        require(length <= cursor_bytes.size(), "List cursor fits in payload");
+        const std::string cursor(reinterpret_cast<const char*>(cursor_bytes.data()), length);
+        const auto remaining = std::span(matches).subspan(std::min(offset, matches.size()));
+        const auto page = remaining.first(std::min(2uz, remaining.size()));
+        require(cursor.empty() == (page.size() == remaining.size()), "Only nonterminal pages carry a cursor");
+        const auto expected = contracts::encode_article_list_frame_ptrs(
+            snapshot->generation, static_cast<std::int32_t>(matches.size()), page, cursor);
+        require(std::ranges::equal(frame, expected), "List total, selected records and order match a full scan");
+        return cursor;
+    };
+
+    for (const auto scope : {std::string_view("category"), std::string_view("tag")}) {
+        Rows rows;
+        for (const auto& article : snapshot->articles) {
+            const bool include = scope == "category" ? article.category_id == 1 :
+                std::ranges::any_of(article.tags, [](const auto& tag) { return tag.id == 1; });
+            if (include) rows.push_back(&article);
+        }
+        require(rows.size() > 4, "Taxonomy fixture spans multiple pages");
+        const auto prefix = std::format("/api/binary/article/list/{}/1/", scope);
+        const auto first = prefix + "1/2.aeds";
+        const auto cursor = check_page(dispatch(first), rows, 0);
+        require(dispatch(first).worker_lane == http::WorkerLane::General, "Repeat miss admits on worker");
+        const auto admitted = dispatch(first, false);
+        const auto cached = dispatch(first);
+        require(!admitted.shared_body.empty() && cached.shared_body.data() == admitted.shared_body.data(),
+                "Subsequent reactor lookup reuses the admitted frame");
+        check_page(cached, rows, 0);
+        check_page(dispatch(first + "?cursor=" + cursor), rows, 2);
+        require(dispatch(first + "?sort=oldest&cursor=" + cursor).status == 400, "Cursor binds sort order");
+        std::ranges::reverse(rows);
+        check_page(dispatch(prefix + "2/2.aeds?sort=oldest"), rows, 2);
+        const auto keyword = first + "?sort=oldest&keyword=PostgreSQL";
+        require(dispatch(keyword).worker_lane == http::WorkerLane::General, "Keyword scan uses a worker");
+        const auto scan = dispatch(keyword, false);
+        require(!scan.owned_body.empty(), "Replaying on worker counts as one client observation");
+        check_page(scan, rows, 0);
+        require(dispatch(keyword).worker_lane == http::WorkerLane::General, "Repeated scan admits on worker");
+        const auto repeat_scan = dispatch(keyword, false);
+        const auto cached_scan = dispatch(keyword);
+        require(!repeat_scan.shared_body.empty() && cached_scan.shared_body.data() == repeat_scan.shared_body.data(),
+                "Repeated scan is served from the cache on the reactor");
+        check_page(cached_scan, rows, 0);
+        std::ranges::sort(rows, [](const auto* a, const auto* b) {
+            return std::tie(a->views, a->id) > std::tie(b->views, b->id);
+        });
+        require(dispatch(first + "?sort=popular").worker_lane == http::WorkerLane::General,
+                "Popularity-filtered taxonomy uses a worker");
+        check_page(dispatch(first + "?sort=popular", false), rows, 0);
+    }
+    check_page(dispatch("/api/binary/article/list/tag/999999/1/2.aeds"), {}, 0);
+    require(dispatch("/api/binary/article/list/archive/1/100.aeds").worker_lane == http::WorkerLane::General,
+            "Large indexed page defers encoding even without gzip negotiation");
+}
+
 void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, bool mixed_summaries) {
     using Class = pg::DbClass;
     const auto cfg = fsus::test::require_pg_config();
@@ -42,6 +118,12 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     require(initial && initial->articles.size() == static_cast<std::size_t>(num_articles) &&
             initial->body_rows_read == static_cast<std::size_t>(num_articles) && initial->body_bytes_read > 0,
             "Cold rebuild_from_db loads every article body");
+
+    server::InboxStreamHub inbox;
+    server::ServerRuntimeContext runtime{
+        .capabilities = caps, .lease = lease, .pool = pool, .publications = pubs, .inbox_hub = inbox
+    };
+    check_indexed_article_lists(runtime);
 
     const auto id = initial->articles.front().id;
     const std::array key{pg::PgParam::i32(id)};

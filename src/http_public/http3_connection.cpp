@@ -508,7 +508,7 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         return true;
     }
     if (!no_content) {
-        if (!response.content_type.empty() && !enc.append("content-type", response.content_type)) {
+        if (const auto type = response.content_type(); !type.empty() && !enc.append("content-type", type)) {
             close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);

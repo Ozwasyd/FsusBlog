@@ -550,22 +550,21 @@ void test_filtered_list_frame_cache() {
     Cache before;
     Cache after;
     const Cache::Key key{"archive|popular|fixture|0|0", 0, 20, {}, {}};
-    bool admit = false;
-    check(!before.lookup(key, admit) && !admit, "single list query does not populate the cache");
-    check(!before.lookup(key, admit) && admit, "repeat list query may populate the cache");
+    check(!before.find(key) && !before.observe_miss(key), "single list query does not populate the cache");
+    check(!before.find(key) && before.observe_miss(key), "repeat list query may populate the cache");
     const auto frame = before.add(key, {1});
-    check(before.lookup(key, admit) == frame, "cached list frame shares ownership");
+    check(before.find(key) == frame, "cached list frame shares ownership");
     auto other = key;
     other.offset = 20;
-    check(!before.lookup(other, admit), "different list offset misses");
+    check(!before.find(other), "different list offset misses");
     other = key;
     other.size = 10;
-    check(!before.lookup(other, admit), "different page size misses");
+    check(!before.find(other), "different page size misses");
     other = key;
     other.scope = "archive|popular|other|0|0";
-    check(!before.lookup(other, admit), "different filter misses");
-    check(!after.lookup(key, admit) && !admit, "rebuilt snapshot starts with an empty list cache");
-    check(before.lookup(key, admit) == frame, "in-flight old snapshot retains its own frame");
+    check(!before.find(other), "different filter misses");
+    check(!after.find(key) && !after.observe_miss(key), "rebuilt snapshot starts with an empty list cache");
+    check(before.find(key) == frame, "in-flight old snapshot retains its own frame");
     std::cout << "  [PASS] Filtered list reuse, exact keys and snapshot isolation\n";
 }
 

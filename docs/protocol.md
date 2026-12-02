@@ -23,7 +23,7 @@ Defined in `contracts/wire.schema.json` (`header`) and enforced statically via `
 ### CRC-16/MODBUS & Zero-Copy Framing
 
 - **Polynomial**: Reflected `0xA001` with initial state `0xFFFF` (`CrcInitial = 0xFFFF`, `CrcPolynomial = 0xA001`).
-- **Acceleration**: Default 64-byte-aligned `8 × 256` compile-time slice-by-8 lookup table (`Crc16Table`); on little-endian ARM64 Clang with Crypto Extensions (`__ARM_FEATURE_CRYPTO`), payloads `>= 64 B` use 4-way 512-bit NEON PMULL (`vmull_p64`/`vmull_high_p64`) folding (`src/wire/aeds.cpp`).
+- **Acceleration**: Payloads of at least 64 bytes use four-way carry-less multiplication on Clang targets with little-endian ARM64 Crypto Extensions (PMULL) or x86_64 PCLMULQDQ. The x86_64 accumulator stays in reflected wire order. Shorter payloads and other targets use the 64-byte-aligned `8 × 256` compile-time slice-by-8 table (`Crc16Table`).
 - **Single-Instruction Prefix Validation**: Bytes `0..7` (`Magic`, `Version`, `HeaderSize`, zero `Flags`) are validated and written as a single 64-bit little-endian integer (`FixedHeaderPrefixLe`).
 - **In-Place Sealing**: `Writer::for_aeds_frame()` pre-reserves 16 header bytes inside a 512-byte inline stack buffer (spilling to heap on overflow) and stamps the header via `Aeds::seal_writer()` / `Aeds::seal_in_place()`.
 
@@ -96,5 +96,5 @@ All five V1-Fusion domain files under `src/server_domains/v1_*.cpp` and their Ty
 ## 6. Verification Entry Points
 
 - Regenerate C++23 wire module: `python3 tools/generate_wire.py`
-- Native AEDS framing, CRC-16 ARM64 PMULL/scalar parity, and record validation tests: `python3 tools/test.py native --filter 'aeds.*'` (`aeds.wire_records`, `aeds.crc16_fold_boundaries`).
+- Native AEDS framing, CRC-16 parity against a bitwise reference, and record validation tests: `python3 tools/test.py native --filter 'aeds.*'` (`aeds.wire_records`, `aeds.crc16_fold_boundaries`).
 - TypeScript contract typecheck: `pnpm --dir web/src/Web typecheck`.

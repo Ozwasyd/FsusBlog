@@ -351,7 +351,6 @@ void Response::set_no_store() {
 Response Response::aeds_owned(std::vector<std::uint8_t> frame, int status_code) {
     Response r;
     r.status = status_code;
-    r.content_type = std::string(wire::Aeds::ContentType);
     r.owned_body = std::move(frame);
     return r;
 }
@@ -359,7 +358,6 @@ Response Response::aeds_owned(std::vector<std::uint8_t> frame, int status_code) 
 Response Response::aeds_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> frame, int status_code) {
     Response r;
     r.status = status_code;
-    r.content_type = std::string(wire::Aeds::ContentType);
     r.lifetime_guard = std::move(guard);
     r.shared_body = frame;
     return r;
@@ -372,7 +370,6 @@ Response Response::aeds_shared_gz(
     int status_code) {
     Response r;
     r.status = status_code;
-    r.content_type = std::string(wire::Aeds::ContentType);
     r.lifetime_guard = std::move(guard);
     r.shared_body = frame;
     r.precompressed_gzip_body = gzip_frame;
@@ -392,7 +389,7 @@ Response Response::aeds_error(int status_code, std::string_view message, std::st
 Response Response::text(std::string body_text, int status_code, std::string_view media_type) {
     Response r;
     r.status = status_code;
-    r.content_type = std::string(media_type);
+    r.set_content_type(media_type);
     r.owned_body.assign(reinterpret_cast<const std::uint8_t*>(body_text.data()),
                         reinterpret_cast<const std::uint8_t*>(body_text.data()) + body_text.size());
     return r;
@@ -401,7 +398,7 @@ Response Response::text(std::string body_text, int status_code, std::string_view
 Response Response::html_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, int status_code) {
     Response r;
     r.status = status_code;
-    r.content_type = "text/html; charset=utf-8";
+    r.set_content_type("text/html; charset=utf-8");
     r.lifetime_guard = std::move(guard);
     r.shared_body = html_utf8;
     return r;
@@ -414,7 +411,7 @@ Response Response::html_shared_gz(
     int status_code) {
     Response r;
     r.status = status_code;
-    r.content_type = "text/html; charset=utf-8";
+    r.set_content_type("text/html; charset=utf-8");
     r.lifetime_guard = std::move(guard);
     r.shared_body = html_utf8;
     r.precompressed_gzip_body = gzip_html;
@@ -424,7 +421,7 @@ Response Response::html_shared_gz(
 Response Response::bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code) {
     Response r;
     r.status = status_code;
-    r.content_type = std::string(media_type);
+    r.set_content_type(media_type);
     r.owned_body = std::move(data);
     return r;
 }

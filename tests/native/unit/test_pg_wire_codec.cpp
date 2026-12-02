@@ -20,7 +20,7 @@ void test_pg_incremental_message_reader() {
         std::vector<std::uint8_t> bytes(5 + size);
         bytes[0] = static_cast<std::uint8_t>(type);
         write_u32_be(bytes.data() + 1, static_cast<std::uint32_t>(4 + size));
-        for (std::size_t i = 0; i < size; ++i) bytes[5 + i] = static_cast<std::uint8_t>(i * 37);
+        for (std::size_t i = 0; i < size; ++i) bytes[5 + i] = static_cast<std::uint8_t>(i * 37 + type);
         return bytes;
     };
     auto feed = [&](std::span<const std::uint8_t> bytes) {
@@ -50,23 +50,37 @@ void test_pg_incremental_message_reader() {
     check(rx.take(out) && out.type == 'I' && out.body.empty() && !rx.has_buffered(),
           "Coalesced zero-body PG message preserves order");
 
-    for (const auto size : {MessageReader::BufferCapacity, MessageReader::BufferCapacity + 77}) {
-        const auto large = frame('D', size);
+    const auto discarded = frame('N', MessageReader::BufferCapacity + 256);
+    feed(std::span(discarded).first(517));
+    check(!rx.take(out), "Partial overflow PG body waits for more bytes");
+    rx.reset();
+    check(!rx.has_buffered() && !rx.take(out), "Reset discards a partial overflow PG body");
+
+    char type = 'D';
+    for (const auto size : {MessageReader::BufferCapacity, MessageReader::BufferCapacity + 77,
+                            MessageReader::BufferCapacity * 3, MessageReader::BufferCapacity + 125,
+                            MessageReader::BufferCapacity * 2}) {
+        const auto large = frame(type, size);
         std::size_t pos = 0;
         for (;;) {
             const bool ready = rx.take(out);
             if (ready) break;
             check(pos < large.size(), "A completed PG body never asks for extra bytes");
-            const auto count = std::min({rx.writable().size(), large.size() - pos, std::size_t{4093}});
+            const auto space = rx.writable().size();
+            if (size > MessageReader::BufferCapacity && pos >= 5) {
+                check(space == large.size() - pos, "Overflow writable span stops at the current PG body boundary");
+            }
+            const auto count = std::min({space, large.size() - pos, std::size_t{4093}});
             check(count > 0, "PG decoder always offers progress on incomplete inputs");
             feed(std::span(large).subspan(pos, count));
             pos += count;
         }
-        check(pos == large.size() && out.type == 'D' && std::ranges::equal(out.body, std::span(large).subspan(5)),
+        check(pos == large.size() && out.type == type && std::ranges::equal(out.body, std::span(large).subspan(5)),
               "PG buffer compaction and overflow keep exact data");
         check(!rx.take(out), "PG overflow state resets after delivery");
         feed(empty);
         check(rx.take(out) && out.type == 'I' && !rx.has_buffered(), "PG decoder resumes with next message");
+        ++type;
     }
 }
 

@@ -293,11 +293,10 @@ void test_lock_free_primitives_and_hot_paths() {
                     const int k = (i + t * 7) & 63;
                     std::string scope = "cat|" + std::to_string(k);
                     Cache::Key key{scope, static_cast<std::size_t>(k * 10), 20, k, std::nullopt};
-                    bool admit = false;
-                    auto f = cache.lookup(key, admit);
+                    auto f = cache.find(key);
                     if (f) {
                         check(f->size() == 1 && (*f)[0] == static_cast<std::uint8_t>(k), "FilteredListFrameCache exact hit value");
-                    } else if (admit) {
+                    } else if (cache.observe_miss(key)) {
                         auto stored = cache.add(key, {static_cast<std::uint8_t>(k)});
                         check(stored && stored->size() == 1 && (*stored)[0] == static_cast<std::uint8_t>(k),
                               "FilteredListFrameCache admitted value matches");

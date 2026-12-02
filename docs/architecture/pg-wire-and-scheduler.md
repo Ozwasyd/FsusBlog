@@ -27,7 +27,7 @@ FsusBlogV3 implements a **zero-dependency native PostgreSQL 18 v3 wire protocol 
 - **Small-Buffer Optimization**: Both `PgParam` and `PgCell` store values up to `32` bytes (`InlineCap = 32`) inline without heap allocation.
 - **Prepared Statement Binary Cache**: Each `PgConnection` caches up to `kMaxPreparedCache = 2048` prepared statements (`s1`, `s2`, ...) keyed by `sql + '\0' + param_oids` alongside their `RowDescription`, requesting binary wire format (`fmt = 1`) for `Bool`, `Int2`, `Int4`, `Int8`, `Oid`, `Float4`, `Float8`, `Bytea`, `Uuid`, `Timestamp`, `Timestamptz`, `Int4Array`, and `Int8Array`. Cached plans auto-evict on SQLSTATE `0A000` (cached plan change).
 - **Resumable Message Framer (`wire_detail::MessageReader`)**:
-  - Uses a `64 KiB` fixed receive buffer (`BufferCapacity = 65,536`) with a bounded dynamic `overflow_` buffer capped at `256 MiB` (larger messages throw `PgError`).
+  - Uses a `64 KiB` fixed receive buffer (`BufferCapacity = 65,536`) and reusable overflow storage. The overflow allocation is writable without a zero-fill pass and a message is exposed after all of its bytes are committed. Wire lengths above `256 MiB` throw `PgError`.
   - `take()` returns zero-copy `MessageView` slices directly into the RX buffer; `dispatch_data_row_view` decodes up to `32` columns into stack-allocated `CellSlice` arrays without copying cell bytes.
 
 ### 1.3 Full-Duplex Pipelining, Binary `COPY`, and `LISTEN`/`NOTIFY`

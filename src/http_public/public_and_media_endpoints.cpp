@@ -145,16 +145,14 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
         }
     }
 
-    // Dynamic O(N) list scan/filter/sort/cursor must never stall the network reactor on large corpora!
-    if (req.on_reactor_thread && snap->articles.size() > 64) {
-        return http::Response::defer_to_work_pool();
-    }
-
-    // 2. Zero-copy Pointer Filtering using pre-built taxonomy & popularity indices (NO PublishedArticleRecord copies!)
-    std::vector<const contracts::PublishedArticleRecord*> filtered;
     const bool has_kw = keyword.has_value() && !keyword->empty();
-    const bool direct = !has_kw && !filter_cat && !filter_tag &&
-        (sort_mode != "popular" || snap->popular_article_order.size() == snap->articles.size());
+    const bool popular = sort_mode == "popular";
+    const bool oldest = sort_mode == "oldest";
+    const bool single_taxonomy = filter_cat.has_value() != filter_tag.has_value();
+    const bool direct_taxonomy = !has_kw && !popular && single_taxonomy;
+    const bool direct = direct_taxonomy || (!has_kw && !filter_cat && !filter_tag &&
+        (!popular || snap->popular_article_order.size() == snap->articles.size()));
+    const bool large_reactor_list = req.on_reactor_thread && snap->articles.size() > 64;
 
     std::string full_scope = std::format("{}|{}|{}|{}|{}",
         scope_tag, sort_mode, keyword.value_or(""),
@@ -173,38 +171,39 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         return resp;
     };
-    const bool reuse = !req.on_reactor_thread && snap->articles.size() > 64 &&
+    const bool reuse = snap->articles.size() > 64 &&
         (has_kw || filter_cat || filter_tag);
     const FilteredListFrameCache::Key cache_key{full_scope, start_idx, size, filter_cat, filter_tag};
-    bool admit = false;
     if (reuse) {
-        if (auto frame = snap->filtered_list_frames.lookup(cache_key, admit)) {
+        if (auto frame = snap->filtered_list_frames.find(cache_key)) {
             return finish(http::Response::aeds_shared(frame, *frame));
         }
     }
 
+    if (large_reactor_list && !direct) return http::Response::defer_to_work_pool();
+
+    std::span<const std::uint32_t> order;
+    if (single_taxonomy && !popular) {
+        const auto& positions = filter_cat ? snap->articles_by_category : snap->articles_by_tag;
+        const auto id = filter_cat ? *filter_cat : *filter_tag;
+        if (auto it = positions.find(id); it != positions.end()) order = it->second;
+    } else if (direct && popular) {
+        order = snap->popular_article_order;
+    }
+
+    std::vector<const contracts::PublishedArticleRecord*> filtered;
     if (!direct) {
         auto matches_kw = [&](const contracts::PublishedArticleRecord& a) noexcept {
             return !has_kw || a.title.contains(*keyword) || a.summary.contains(*keyword);
         };
 
-        if (filter_cat && !filter_tag && sort_mode != "popular") {
-            if (auto it = snap->articles_by_category.find(*filter_cat); it != snap->articles_by_category.end()) {
-                filtered.reserve(it->second.size());
-                for (std::uint32_t idx : it->second) {
-                    const auto& a = snap->articles[idx];
-                    if (matches_kw(a)) filtered.push_back(&a);
-                }
+        if (single_taxonomy && !popular) {
+            filtered.reserve(order.size());
+            for (const auto idx : order) {
+                const auto& article = snap->articles[idx];
+                if (matches_kw(article)) filtered.push_back(&article);
             }
-        } else if (filter_tag && !filter_cat && sort_mode != "popular") {
-            if (auto it = snap->articles_by_tag.find(*filter_tag); it != snap->articles_by_tag.end()) {
-                filtered.reserve(it->second.size());
-                for (std::uint32_t idx : it->second) {
-                    const auto& a = snap->articles[idx];
-                    if (matches_kw(a)) filtered.push_back(&a);
-                }
-            }
-        } else if (sort_mode == "popular" && !snap->popular_article_order.empty()) {
+        } else if (popular && !snap->popular_article_order.empty()) {
             filtered.reserve(snap->popular_article_order.size());
             for (std::uint32_t idx : snap->popular_article_order) {
                 const auto& a = snap->articles[idx];
@@ -227,7 +226,7 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
                 }
                 if (matches_kw(a)) filtered.push_back(&a);
             }
-            if (sort_mode == "popular") {
+            if (popular) {
                 std::sort(filtered.begin(), filtered.end(), [](const auto* x, const auto* y) {
                     if (x->views != y->views) return x->views > y->views;
                     return x->id > y->id;
@@ -235,23 +234,33 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
             }
         }
 
-        if (sort_mode == "oldest") {
+        if (oldest) {
             std::reverse(filtered.begin(), filtered.end());
         }
     }
 
-    const std::size_t total = direct ? snap->articles.size() : filtered.size();
+    const std::size_t direct_total = direct_taxonomy ? order.size() : snap->articles.size();
+    const std::size_t total = direct ? direct_total : filtered.size();
     std::array<const contracts::PublishedArticleRecord*, 100> page_ptrs;
     std::span<const contracts::PublishedArticleRecord* const> slice{};
     std::string next_cursor;
     if (start_idx < total) {
         const std::size_t count = std::min<std::size_t>(static_cast<std::size_t>(size), total - start_idx);
         if (direct) {
+            // Leave room for the list envelope and cursor below the reactor gzip cutoff.
+            constexpr std::size_t kInlineRecordBytes = 7 * 1024;
+            std::size_t record_bytes = 0;
             for (std::size_t i = 0; i < count; ++i) {
                 auto idx = start_idx + i;
-                if (sort_mode == "oldest") idx = total - 1 - idx;
-                else if (sort_mode == "popular") idx = snap->popular_article_order[idx];
-                page_ptrs[i] = &snap->articles[idx];
+                if (oldest) idx = total - 1 - idx;
+                const auto& article = snap->articles[order.empty() ? idx : order[idx]];
+                page_ptrs[i] = &article;
+                if (large_reactor_list) {
+                    record_bytes += wire::layouts::ArticleListRecordSizeCurrent + article.title.size() + article.summary.size();
+                    if (article.category_id > 0) record_bytes += article.category_name.size();
+                    for (const auto& tag : article.tags) record_bytes += wire::layouts::ArticleTagRecordSize + tag.name.size();
+                    if (record_bytes > kInlineRecordBytes) return http::Response::defer_to_work_pool();
+                }
             }
             slice = std::span(page_ptrs).first(count);
         } else {
@@ -263,6 +272,10 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
                 static_cast<std::int32_t>(start_idx + count));
         }
     }
+
+    // Record a miss only after determining where the page can be encoded.
+    const bool admit = reuse && snap->filtered_list_frames.observe_miss(cache_key);
+    if (admit && large_reactor_list) return http::Response::defer_to_work_pool();
 
     auto frame = contracts::encode_article_list_frame_ptrs(
         snap->generation, static_cast<std::int32_t>(total), slice, next_cursor);
@@ -984,7 +997,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                         if (auto v2p = snap->search_engine.local_fspk_v2_patch_for(pidx, *base_gen, *inm_hdr)) {
                             http::Response resp;
                             resp.status = 200;
-                            resp.content_type = "application/vnd.fsus.search-patch";
+                            resp.set_content_type("application/vnd.fsus.search-patch");
                             resp.lifetime_guard = snap;
                             resp.shared_body = v2p->bytes;
                             resp.set_no_store();
@@ -1141,7 +1154,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/rss+xml; charset=utf-8";
+        r.set_content_type("application/rss+xml; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1158,7 +1171,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/atom+xml; charset=utf-8";
+        r.set_content_type("application/atom+xml; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1174,7 +1187,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/feed+json; charset=utf-8";
+        r.set_content_type("application/feed+json; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1190,7 +1203,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/xml; charset=utf-8";
+        r.set_content_type("application/xml; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1209,7 +1222,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/xml; charset=utf-8";
+        r.set_content_type("application/xml; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1223,7 +1236,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "text/plain; charset=utf-8";
+        r.set_content_type("text/plain; charset=utf-8");
         r.set_no_store();
         r.lifetime_guard = snap;
         r.shared_body = snap->preencoded_robots_txt;
@@ -1235,7 +1248,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/manifest+json; charset=utf-8";
+        r.set_content_type("application/manifest+json; charset=utf-8");
         r.lifetime_guard = snap;
         r.shared_body = snap->preencoded_manifest_json;
         return r;
@@ -1519,7 +1532,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             runtime.publications.require_same(snap);
             http::Response resp;
             resp.status = 200;
-            resp.content_type = std::string(image::content_type_for(fmt));
+            resp.set_content_type(image::content_type_for(fmt));
             resp.set_header("ETag", etag);
             resp.set_header("Cache-Control", "public, max-age=31536000, immutable");
             resp.set_header("Incremental", "?1");
@@ -1723,7 +1736,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto hidden_404 = []() {
             http::Response r;
             r.status = 404;
-            r.content_type.clear();
+            r.set_content_type({});
             r.set_header("Cache-Control", "private,no-store");
             r.set_header("Pragma", "no-cache");
             r.set_header("Referrer-Policy", "no-referrer");
@@ -1751,7 +1764,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
             http::Response resp;
             resp.status = 200;
-            resp.content_type = std::string(image::content_type_for(fmt));
+            resp.set_content_type(image::content_type_for(fmt));
             resp.set_header("Cache-Control", "private,no-store");
             resp.set_header("Pragma", "no-cache");
             resp.set_header("Referrer-Policy", "no-referrer");

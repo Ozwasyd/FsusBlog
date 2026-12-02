@@ -4,37 +4,63 @@ import { taxonomyArticles, taxonomyMetadata, type TaxonomyKind, type TaxonomyMet
 import { isSitePageSlug, preloadSitePage } from './sitePageEntry'
 
 type ListingScope = 'home' | 'archive'
-type InitialListing = { scope: ListingScope; page: number; value: Awaited<ReturnType<typeof api.publicList>> }
+type ListingResult = Awaited<ReturnType<typeof api.publicList>>
+type PreloadedListing<T> = { value: Promise<T | undefined>; lifetime?: AbortController }
+type InitialListing = PreloadedListing<ListingResult> & { scope: ListingScope; page: number }
 type InitialArticle = {
   value: Awaited<ReturnType<typeof api.publicArticle>>
   images?: readonly PublicArticleImage[]
   serverReading?: { body: HTMLElement; focused?: HTMLElement }
 }
-type InitialTaxonomy = {
+type InitialTaxonomy = PreloadedListing<{ metadata: TaxonomyMetadata; result: ListingResult }> & {
   kind: TaxonomyKind
   id: number
   page: number
-  metadata: TaxonomyMetadata
-  result: Awaited<ReturnType<typeof api.publicList>>
 }
 
 let listing: InitialListing | undefined
 let article: InitialArticle | undefined
 let taxonomy: InitialTaxonomy | undefined
+let initialListingLifetime: AbortController | undefined
 
 export function pageNumber(input: unknown): number {
   const value = typeof input === 'string' ? Number(input) : 1
   return Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647 ? value : 1
 }
 
-async function fetchPublicRoute(route: { name: unknown; params: Record<string, unknown>; query: Record<string, unknown> }, signal: AbortSignal) {
+function preloadedValue<T>(request: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  return request.then(value => signal.aborted ? undefined : value, () => undefined)
+}
+
+export function cancelInitialPublicListing() {
+  initialListingLifetime?.abort()
+  initialListingLifetime = undefined
+}
+
+function consumeListing<T>({ value, lifetime }: PreloadedListing<T>, signal: AbortSignal) {
+  if (!lifetime) return value
+  // The view owns cancellation once it claims the request started by the router.
+  if (initialListingLifetime === lifetime) initialListingLifetime = undefined
+  const abort = () => lifetime.abort(signal.reason)
+  if (signal.aborted) abort()
+  else signal.addEventListener('abort', abort, { once: true })
+  return value.finally(() => signal.removeEventListener('abort', abort))
+}
+
+async function fetchPublicRoute(
+  route: { name: unknown; params: Record<string, unknown>; query: Record<string, unknown> },
+  signal: AbortSignal,
+  lifetime?: AbortController,
+) {
   listing = undefined
   article = undefined
   taxonomy = undefined
   try {
     if ((route.name === 'home' || route.name === 'archive') && pageNumber(route.query.page) === 1 && !route.query.cursor) {
-      const value = await api.publicList(1, 10, signal, { archive: route.name === 'archive' })
-      if (!signal.aborted) listing = { scope: route.name, page: 1, value }
+      const request = api.publicList(1, 10, signal, { archive: route.name === 'archive' })
+      const value = lifetime ? request : preloadedValue(request, signal)
+      listing = { scope: route.name, page: 1, value, lifetime }
+      await value
     } else if (route.name === 'article') {
       const id = Number(route.params.id)
       const value = await api.publicArticle(id, signal)
@@ -48,11 +74,13 @@ async function fetchPublicRoute(route: { name: unknown; params: Record<string, u
     } else if ((route.name === 'category' || route.name === 'tag') && pageNumber(route.query.page) === 1 && !route.query.cursor) {
       const id = Number(route.params.id)
       const kind = route.name
-      const [metadata, result] = await Promise.all([
+      const request = Promise.all([
         taxonomyMetadata(kind, id, signal),
         taxonomyArticles(kind, id, 1, 10, signal),
-      ])
-      if (!signal.aborted) taxonomy = { kind, id, page: 1, metadata, result }
+      ]).then(([metadata, result]) => ({ metadata, result }))
+      const value = lifetime ? request : preloadedValue(request, signal)
+      taxonomy = { kind, id, page: 1, value, lifetime }
+      await value
     } else if (isSitePageSlug(route.name)) {
       await preloadSitePage(route.name, signal)
     }
@@ -62,10 +90,18 @@ async function fetchPublicRoute(route: { name: unknown; params: Record<string, u
 }
 
 export async function preloadPublicEntry(route: { name: unknown; params: Record<string, unknown>; query: Record<string, unknown> }) {
+  cancelInitialPublicListing()
+  const isListing = route.name === 'home' || route.name === 'archive' || route.name === 'category' || route.name === 'tag'
+  if (isListing) {
+    if (pageNumber(route.query.page) !== 1 || route.query.cursor) return
+    const lifetime = new AbortController()
+    initialListingLifetime = lifetime
+    return fetchPublicRoute(route, lifetime.signal, lifetime)
+  }
+  if (route.name !== 'article') return
   const entry = document.querySelector('#app')
   if (!entry?.firstElementChild) return
-  if (isSitePageSlug(route.name)) return
-  const serverBody = route.name === 'article' && entry.querySelector('.public-initial [data-fsus-article-read-body]')
+  const serverBody = entry.querySelector('.public-initial [data-fsus-article-read-body]')
   if (serverBody) {
     // Give the server article a frame to paint before warming the shared runtime.
     requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -103,14 +139,14 @@ export function readInitialArticle(id: number) {
   return value?.value.id === id ? value : undefined
 }
 
-export function readInitialListing(page: number, scope: ListingScope) {
+export function readInitialListing(page: number, scope: ListingScope, signal: AbortSignal) {
   const value = listing
   listing = undefined
-  return value?.page === page && value.scope === scope ? value.value : undefined
+  return value?.page === page && value.scope === scope ? consumeListing(value, signal) : undefined
 }
 
-export function readInitialTaxonomy(kind: TaxonomyKind, id: number, page: number) {
+export function readInitialTaxonomy(kind: TaxonomyKind, id: number, page: number, signal: AbortSignal) {
   const value = taxonomy
   taxonomy = undefined
-  return value?.kind === kind && value.id === id && value.page === page ? value : undefined
+  return value?.kind === kind && value.id === id && value.page === page ? consumeListing(value, signal) : undefined
 }

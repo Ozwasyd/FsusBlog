@@ -232,7 +232,7 @@ private:
     ShardedLruCache<std::int32_t, Entry, 1> cache_{MaxEntries};
 };
 
-// Bounded worker-only reuse for filtered list pages. The snapshot instance, not
+// Bounded reuse with worker-only admission for filtered list pages. The snapshot instance, not
 // just its generation, owns these entries: view counts can change on rebuild.
 // Wait-free O(1) lookup via compact striped RCU + atomic repeat-observation filter;
 // writer_mu_ is touched only on rare cache admission after repeat observation.
@@ -257,19 +257,21 @@ public:
         }
     };
 
-    [[nodiscard]] Frame lookup(const Key& key, bool& admit) {
+    [[nodiscard]] Frame find(const Key& key) const {
         const auto h = key.hash();
         const std::size_t idx = h & (kNumSlots - 1);
         if (auto guard = table_rcu_.read_guard(); guard) {
             if (const auto& entry = (*guard.get())[idx]; entry && matches(*entry, key)) {
-                admit = false;
                 return entry->frame;
             }
         }
-        const std::size_t obs_tag = h | 1ULL;
-        const std::size_t prev = observed_[idx].exchange(obs_tag, std::memory_order_relaxed);
-        admit = (prev == obs_tag);
         return {};
+    }
+
+    [[nodiscard]] bool observe_miss(const Key& key) noexcept {
+        const auto h = key.hash();
+        const auto tag = h | 1ULL;
+        return observed_[h & (kNumSlots - 1)].exchange(tag, std::memory_order_relaxed) == tag;
     }
 
     [[nodiscard]] Frame add(const Key& key, std::vector<std::uint8_t>&& bytes) {

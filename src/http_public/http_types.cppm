@@ -124,7 +124,27 @@ enum class WorkerLane : std::uint8_t { None, General, ColdArticle, BulkExport };
 class Response {
 public:
     int status = 200;
-    std::string content_type = "application/octet-stream";
+
+private:
+    // Share the default binary media type and own custom values, including an explicit empty value.
+    bool use_default_content_type_ = true;
+    std::string custom_content_type_;
+
+public:
+    [[nodiscard]] std::string_view content_type() const noexcept {
+        return use_default_content_type_ ? wire::Aeds::ContentType : std::string_view(custom_content_type_);
+    }
+
+    void set_content_type(std::string_view type) {
+        if (type == wire::Aeds::ContentType) {
+            custom_content_type_.clear();
+            use_default_content_type_ = true;
+        } else {
+            custom_content_type_.assign(type);
+            use_default_content_type_ = false;
+        }
+    }
+
     std::vector<HeaderPair> headers;
 
     std::shared_ptr<const void> lifetime_guard;

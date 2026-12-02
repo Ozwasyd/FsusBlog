@@ -1374,9 +1374,9 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
     }
 
     if (resp.status != 204 && resp.status != 304) [[likely]] {
-        if (!resp.content_type.empty()) {
+        if (const auto type = resp.content_type(); !type.empty()) {
             out.append("Content-Type: ", 14);
-            out.append(resp.content_type.data(), resp.content_type.size());
+            out.append(type);
             out.append("\r\n", 2);
         }
         out.append("Content-Length: ", 16);
@@ -1503,7 +1503,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                         if (st.is_regular) {
                             Response r;
                             r.status = 200;
-                            r.content_type = std::string(guess_static_mime(rel_path));
+                            r.set_content_type(guess_static_mime(rel_path));
                             r.sendfile_fd = f.release();
                             r.sendfile_offset = 0;
                             r.sendfile_length = static_cast<std::size_t>(st.size);
@@ -1518,7 +1518,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                             auto f = sub.open_readonly_no_follow(rel_path.substr(slash + 1));
                             Response r;
                             r.status = 200;
-                            r.content_type = std::string(guess_static_mime(rel_path));
+                            r.set_content_type(guess_static_mime(rel_path));
                             r.sendfile_fd = f.release();
                             r.sendfile_offset = 0;
                             r.sendfile_length = static_cast<std::size_t>(st.size);
@@ -1538,7 +1538,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
             if (ascii_iequals(req.path, "/favicon.ico")) {
                 for (std::string_view cand : {"favicon.ico", "assets/favicon/favicon.ico", "public/favicon.ico"}) {
                     if (auto r = serve_rel(cand, "public, max-age=86400")) {
-                        r->content_type = "image/x-icon";
+                        r->set_content_type("image/x-icon");
                         return std::move(*r);
                     }
                 }

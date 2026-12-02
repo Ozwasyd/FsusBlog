@@ -26,11 +26,11 @@ Every `export module fsus.*` file under `src/` and its exact direct module impor
 | `fsus.json` | `src/core/json.cppm` | `fsus.types` | Strict RFC 8259 JSON parser (`max_depth=32`, duplicate-key rejection, surrogate/UTF-8 validation) and serializer |
 | `fsus.lua` | `src/core/lua.cppm` | `fsus.types` | Pure-std sandboxed Lua 5.4 subset AST interpreter, 29 canonical V1 hooks, 17 canonical V1 capability gates |
 | `fsus.zip` | `src/core/zip.cppm` | `fsus.types` | Hardware CRC-32 (`__crc32d` + PMULL), SIMD Adler-32, RFC 1951 DEFLATE/INFLATE, Zlib, Gzip, deterministic ZIP reader/writer (ZipSlip & bomb checks) |
-| `fsus.markdown` | `src/markdown/markdown.cppm` | `fsus.types` | ATX heading & syntax analyzer, safe HTML renderer (NEON/SSSE3 nibble scan), search text extractor, UTF-8 summary extractor |
+| `fsus.markdown` | `src/markdown/markdown.cppm` | `fsus.types` | ATX heading & syntax analyzer, safe HTML, search text, and UTF-8 summaries with NEON/SSSE3 inline run scanning |
 | `fsus.pg` | `src/pg_storage/pg.cppm` | `fsus.types` | Native PostgreSQL 18 v3 wire protocol, SCRAM-SHA-256, duplex pipeline, resumable framer, binary `COPY`, `LISTEN`, 4-class `PgPool`, `PgQueryScheduler`, exclusive advisory lease, read-only schema verification |
 | `fsus.quic.wire` | `src/http_public/quic_wire.cppm` | `fsus.types` | RFC 9000 QUIC v1 variable-length ints, packet headers, transport parameters, and frame codecs |
 | `fsus.redis` | `src/core/redis_resp.cppm` | `fsus.types`, `fsus.sys` | Native RESP2/RESP3 TCP client, pooled commands, Pub/Sub subscriber thread, `TieredL2Cache` |
-| `fsus.aeds` | `src/wire/aeds.cppm` | `fsus.types`, `fsus.wire.generated` | AEDS v2 framing, ARM64 PMULL / slice-by-8 CRC-16/MODBUS, `EmptySuccess` / `ApiError` codecs, symmetric record validation |
+| `fsus.aeds` | `src/wire/aeds.cppm` | `fsus.types`, `fsus.wire.generated` | AEDS v2 framing, ARM64 PMULL / x86_64 PCLMULQDQ / slice-by-8 CRC-16/MODBUS, `EmptySuccess` / `ApiError` codecs, symmetric record validation |
 | `fsus.http2.ingress` | `src/http_public/http2_ingress.cppm` | `fsus.http2.frames`, `fsus.http2.hpack` | Bounded HTTP/2 SETTINGS/PING/HEADERS/CONTINUATION ingress state machine |
 | `fsus.http3.qpack` | `src/http_public/http3_qpack.cppm` | `fsus.http2.hpack` | RFC 9204 QPACK stateless encoder/decoder (99-entry static table, zero dynamic table, zero-HOL) |
 | `fsus.quic.crypto` | `src/http_public/quic_crypto.cppm` | `fsus.types`, `fsus.crypto`, `fsus.quic.wire` | RFC 9001 QUIC Initial/Handshake/1-RTT packet & AES-ECB header protection, Key Phase rotation |
@@ -110,6 +110,6 @@ Test and benchmark PCMs/objects compile under isolated `build/pcm_test/` and `bu
 ## 4. Zero-Dependency Core Engine Highlights
 
 - **Cryptography (`fsus.crypto`, `fsus.v1_crypto`)**: Hardware-accelerated SHA-256 (ARM64 SHA2 / x86_64 SHA-NI), hardware AES-128/256-GCM (ARM64 Crypto Extensions 4-block stitched CTR + 4-way Karatsuba PMULL / x86_64 AES-NI + PCLMULQDQ), constant-time X25519 (radix-$2^{51}$), ECDSA P-256 (RFC 6979), Ed25519, RSA-PKCS1v1.5, RFC 9474 Blind RSA-PSS, BLAKE2b, Argon2id, and BN254 Groth16 pairing verification with explicit $G_2$ subgroup check.
-- **Compression & Checksums (`fsus.zip`, `fsus.aeds`)**: ARM64 PMULL 4-way CRC-16/MODBUS, ARM64 `__crc32d` + PMULL / x86_64 `pclmulqdq` CRC-32, NEON/SSSE3 Adler-32, thread-local hash-chain DEFLATE/INFLATE/Gzip/Zlib, deterministic ZIP reader/writer.
+- **Compression & Checksums (`fsus.zip`, `fsus.aeds`)**: 4-way CRC-16/MODBUS folding on ARM64 PMULL and x86_64 PCLMULQDQ, with slice-by-8 for short payloads or targets without carry-less multiplication. CRC-32 uses ARM64 `__crc32d` + PMULL or x86_64 `pclmulqdq`. The module pair also implements NEON/SSSE3 Adler-32, thread-local hash-chain DEFLATE/INFLATE/Gzip/Zlib, and a deterministic ZIP reader/writer.
 - **Sandboxed Interpreters (`fsus.js`, `fsus.lua`)**: Pure-std AST interpreters with strict statement/instruction, memory (8 MiB), recursion, and timeout limits and zero access to host I/O, network, clocks, or RNG.
-- **Media & Text (`fsus.image`, `fsus.markdown`, `fsus.json`)**: Pure-std PNG/JPEG/static-VP8L-WebP decoding & metadata-stripped re-encoding, SIMD-accelerated safe Markdown inline renderer, strict RFC 8259 JSON parser.
+- **Media & Text (`fsus.image`, `fsus.markdown`, `fsus.json`)**: Pure-std PNG/JPEG/static-VP8L-WebP decoding & metadata-stripped re-encoding, SIMD-accelerated safe Markdown rendering and text extraction, strict RFC 8259 JSON parser.

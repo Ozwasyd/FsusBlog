@@ -73,7 +73,7 @@ void test_http3_integrated_pipeline() {
     router.add(http::Method::Post, "/echo", [](const http::Request& req) {
         http::Response r;
         r.status = 200;
-        r.content_type = "application/octet-stream";
+        r.set_content_type("application/octet-stream");
         r.owned_body = req.body;
         return r;
     });
@@ -83,7 +83,7 @@ void test_http3_integrated_pipeline() {
         int fd = dir.open_readonly_no_follow("asset.bin").release();
         http::Response r;
         r.status = 200;
-        r.content_type = "application/octet-stream";
+        r.set_content_type("application/octet-stream");
         r.sendfile_fd = fd;
         r.sendfile_offset = 0;
         r.sendfile_length = asset_bytes.size();
@@ -300,7 +300,7 @@ void test_http3_curl_interop() {
     router.add(http::Method::Post, "/echo", [](const http::Request& req) {
         http::Response r;
         r.status = 200;
-        r.content_type = "application/octet-stream";
+        r.set_content_type("application/octet-stream");
         r.owned_body = req.body;
         return r;
     });
@@ -309,7 +309,7 @@ void test_http3_curl_interop() {
         int fd = dir.open_readonly_no_follow("asset.bin").release();
         http::Response r;
         r.status = 200;
-        r.content_type = "application/octet-stream";
+        r.set_content_type("application/octet-stream");
         r.sendfile_fd = fd;
         r.sendfile_offset = 0;
         r.sendfile_length = asset_bytes.size();
