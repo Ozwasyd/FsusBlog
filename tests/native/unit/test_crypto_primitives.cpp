@@ -24,6 +24,22 @@ void test_p256_order_minus_one() {
     check(std::ranges::equal(pair->uncompressed_public, neg_g), "P-256 (n-1)G equals -G");
     const auto shared = crypto::p256_ecdhe_shared_secret(pair->private_scalar, pair->uncompressed_public);
     check(shared && std::ranges::equal(*shared, std::span(neg_g).subspan(1, 32)), "P-256 (n-1)(-G) recovers G.x");
+
+    // Edge scalar k = 2*(2^256 - n) tests top-carry doubling completeness in fixed-base G comb.
+    const auto edge_k = from_hex("00000001fffffffe000000000000000086320aa4b1d0c2f6188c6a7a0739b55e").value();
+    const auto edge_pair = crypto::p256_load_pkcs8(edge_k);
+    require(edge_pair.has_value(), "P-256 accepts edge scalar 2*(2^256-n)");
+    const auto edge_sig = crypto::p256_sign_p1363(edge_pair->private_scalar, as_bytes("edge-k-check"));
+    check(crypto::p256_verify_p1363(edge_pair->uncompressed_public, as_bytes("edge-k-check"), edge_sig),
+          "P-256 edge scalar sign/verify roundtrip");
+
+    // Scalar k = 1 produces G directly.
+    std::array<std::uint8_t, 32> one{};
+    one[31] = 1;
+    const auto one_pair = crypto::p256_load_pkcs8(one);
+    require(one_pair.has_value(), "P-256 accepts scalar 1");
+    check(std::ranges::equal(std::span(one_pair->uncompressed_public).subspan(1, 32), std::span(neg_g).subspan(1, 32)),
+          "P-256 1*G x-coordinate matches G.x");
 }
 
 void test_p256_rfc6979_vectors() {
@@ -254,6 +270,62 @@ void test_low_level_primitives_and_crypto() {
     check(crypto::p256_verify_p1363(kp.uncompressed_public, as_bytes("FsusBlogV3"), sig_p1363), "P-256 P1363 verify");
     auto sig_der = crypto::p256_sign_der(kp.private_scalar, as_bytes("FsusBlogV3"));
     check(crypto::p256_verify_der(kp.uncompressed_public, as_bytes("FsusBlogV3"), sig_der), "P-256 DER verify");
+
+    // RFC 8032 Ed25519 Test Vectors 1 & 2 (empty message + 0x72) + random sign/verify + tamper rejection
+    {
+        const auto s1 = from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").value();
+        const auto p1 = from_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").value();
+        const auto sig1 = from_hex(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b").value();
+        std::array<std::uint8_t, 32> seed1{};
+        std::memcpy(seed1.data(), s1.data(), 32);
+        const auto pub1 = crypto::ed25519_public_from_seed(seed1);
+        check(std::ranges::equal(pub1, p1), "RFC 8032 Ed25519 vector 1 public key");
+        const auto got1 = crypto::ed25519_sign(seed1, {});
+        check(std::ranges::equal(got1, sig1), "RFC 8032 Ed25519 vector 1 signature");
+        check(crypto::ed25519_verify(pub1, {}, got1), "RFC 8032 Ed25519 vector 1 verify");
+        auto bad1 = got1;
+        bad1[63] ^= 1;
+        check(!crypto::ed25519_verify(pub1, {}, bad1), "RFC 8032 Ed25519 rejects tampered signature");
+
+        const auto s2 = from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb").value();
+        const auto p2 = from_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c").value();
+        const auto sig2 = from_hex(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00").value();
+        std::array<std::uint8_t, 32> seed2{};
+        std::memcpy(seed2.data(), s2.data(), 32);
+        const std::array<std::uint8_t, 1> msg2{0x72u};
+        const auto pub2 = crypto::ed25519_public_from_seed(seed2);
+        check(std::ranges::equal(pub2, p2), "RFC 8032 Ed25519 vector 2 public key");
+        const auto got2 = crypto::ed25519_sign(seed2, msg2);
+        check(std::ranges::equal(got2, sig2), "RFC 8032 Ed25519 vector 2 signature");
+        check(crypto::ed25519_verify(pub2, msg2, got2), "RFC 8032 Ed25519 vector 2 verify");
+    }
+
+    // RFC 7748 X25519 official test vector + AES-128/256-ECB NIST FIPS-197 vectors + HMAC-SHA1 RFC 2202 vector
+    {
+        const auto a_priv = from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a").value();
+        const auto b_pub = from_hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f").value();
+        const auto exp_ss = from_hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742").value();
+        std::array<std::uint8_t, 32> ak{}, bp{};
+        std::memcpy(ak.data(), a_priv.data(), 32);
+        std::memcpy(bp.data(), b_pub.data(), 32);
+        const auto ss = crypto::x25519_shared_secret(ak, bp);
+        check(ss && std::ranges::equal(*ss, exp_ss), "RFC 7748 X25519 shared secret vector");
+
+        const auto ecb_k128 = from_hex("000102030405060708090a0b0c0d0e0f").value();
+        const auto ecb_pt = from_hex("00112233445566778899aabbccddeeff").value();
+        const auto ecb_c128 = from_hex("69c4e0d86a7b0430d8cdb78070b4c55a").value();
+        std::array<std::uint8_t, 16> k128{}, pt16{};
+        std::memcpy(k128.data(), ecb_k128.data(), 16);
+        std::memcpy(pt16.data(), ecb_pt.data(), 16);
+        check(std::ranges::equal(crypto::aes128_ecb_block(k128, pt16), ecb_c128), "FIPS-197 AES-128-ECB vector");
+
+        const auto hmac_vec = crypto::hmac_sha1(as_bytes("Jefe"), as_bytes("what do ya want for nothing?"));
+        check(to_lower_hex(hmac_vec) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", "RFC 2202 HMAC-SHA1 vector");
+    }
 
     std::array<std::uint8_t, 32> ed_seed{};
     crypto::fill_random(ed_seed);

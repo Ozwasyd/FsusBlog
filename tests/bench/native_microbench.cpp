@@ -54,19 +54,50 @@ void run_microbenchmarks() {
     double sha_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
     std::cout << std::format("  SHA-256 (HW/SW)             : {:8.1f} MB/s\n", 16.0 / sha_s);
 
-    // Sign distinct receipt-sized messages so this includes RFC 6979 nonce generation.
+    // Sign & verify distinct receipt-sized messages (includes RFC 6979 nonce generation).
     std::array<std::uint8_t, 32> signing_scalar;
     signing_scalar.fill(0x5a);
+    const auto p256_kp = crypto::p256_load_pkcs8(signing_scalar).value();
     std::array<std::uint8_t, 384> receipt{};
-    constexpr int sign_count = 16;
+    constexpr int sign_count = 64;
+    std::array<std::uint8_t, 64> last_sig{};
     t0 = monotonic_ns();
     for (int i = 0; i < sign_count; ++i) {
         receipt[0] = static_cast<std::uint8_t>(i);
-        const auto signature = crypto::p256_sign_p1363(signing_scalar, receipt);
-        sink = static_cast<std::uint8_t>(sink ^ signature[0]);
+        last_sig = crypto::p256_sign_p1363(signing_scalar, receipt);
+        sink = static_cast<std::uint8_t>(sink ^ last_sig[0]);
     }
     const double sign_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * sign_count);
-    std::cout << std::format("  P-256 RFC 6979 sign (384 B) : {:8.2f} ms/op\n", sign_ms);
+    std::cout << std::format("  P-256 RFC 6979 sign (384 B) : {:8.3f} ms/op\n", sign_ms);
+
+    t0 = monotonic_ns();
+    for (int i = 0; i < sign_count; ++i) {
+        const bool ok = crypto::p256_verify_p1363(p256_kp.uncompressed_public, receipt, last_sig);
+        sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(ok));
+    }
+    const double p256_vfy_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * sign_count);
+    std::cout << std::format("  P-256 ECDSA verify (384 B)  : {:8.3f} ms/op\n", p256_vfy_ms);
+
+    std::array<std::uint8_t, 32> ed_seed{};
+    ed_seed.fill(0x3c);
+    const auto ed_pub = crypto::ed25519_public_from_seed(ed_seed);
+    std::array<std::uint8_t, 64> last_ed_sig{};
+    t0 = monotonic_ns();
+    for (int i = 0; i < sign_count; ++i) {
+        receipt[0] = static_cast<std::uint8_t>(i);
+        last_ed_sig = crypto::ed25519_sign(ed_seed, receipt);
+        sink = static_cast<std::uint8_t>(sink ^ last_ed_sig[0]);
+    }
+    const double ed_sign_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * sign_count);
+    std::cout << std::format("  Ed25519 sign (384 B)        : {:8.3f} ms/op\n", ed_sign_ms);
+
+    t0 = monotonic_ns();
+    for (int i = 0; i < sign_count; ++i) {
+        const bool ok = crypto::ed25519_verify(ed_pub, receipt, last_ed_sig);
+        sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(ok));
+    }
+    const double ed_vfy_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * sign_count);
+    std::cout << std::format("  Ed25519 verify (384 B)      : {:8.3f} ms/op\n", ed_vfy_ms);
 
     std::array<std::uint8_t, 64> rsa_bytes;
     rsa_bytes.fill(0xdb);
