@@ -653,7 +653,7 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
     } else if (is_file) {
         buffered_ -= stream.received;
         stream.received = 0;
-        stream.request = {};
+        stream.request.reset_for_reuse();
         auto fd = sys::FileFd(std::exchange(response.sendfile_fd, -1));
         stream.file = std::make_unique<FileStream>();
         stream.file->fd = std::make_shared<sys::FileFd>(std::move(fd));
@@ -668,7 +668,7 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
         owned_response_bytes_ += owned_cost;
         buffered_ -= stream.received;
         stream.received = 0;
-        stream.request = {};
+        stream.request.reset_for_reuse();
         stream.response = std::make_shared<http::Response>(std::move(response));
         stream.replied = true;
         refresh_send_ready(slot);
@@ -957,8 +957,14 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
                 continue;
             }
             const bool last = (limit == remaining);
+            if (!file.chunk_owner) {
+                auto pin = std::make_shared<http::Response>();
+                pin->shared_body = std::span<const std::uint8_t>(file.read->bytes.get(), file.read->received);
+                pin->lifetime_guard = file.read;
+                file.chunk_owner = std::move(pin);
+            }
             if (!emit(sink, Data, last ? End : 0, stream_ids_[slot],
-                      std::span(file.read->bytes.get() + file.read_sent, limit))) {
+                      std::span(file.read->bytes.get() + file.read_sent, limit), file.chunk_owner)) {
                 cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
                 if constexpr (local_credit) send_credit_ = credit;
                 return std::nullopt;
@@ -976,6 +982,7 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
                 file.read_sent += limit;
                 if (file.read_sent == file.read->length) {
                     file.read.reset();
+                    file.chunk_owner.reset();
                     file.read_sent = 0;
                     file.read_ready = false;
                 }

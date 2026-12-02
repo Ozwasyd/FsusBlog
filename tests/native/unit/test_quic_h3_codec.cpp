@@ -1078,10 +1078,81 @@ void test_http3_qpack_and_connection() {
     std::cout << "  [PASS] HTTP/3 & QPACK (RFC 9204 Static/Huffman/Security, RFC 9114 SETTINGS/GREASE/Trailers/413/8-Mux/256KB-POST/Sendfile+Revoke/GOAWAY)\n";
 }
 
+void test_phase6_platform_io_and_request_headers() {
+    // 1. Request O(1) indexed fast header slots (hit, miss, first-wins, reset_for_reuse, and unindexed fallback)
+    http::Request req;
+    req.add_header_sv("Host", "example.test");
+    req.add_header_sv("user-agent", "FsusBench/3.0");
+    req.add_header_sv("Accept-Encoding", "gzip, br");
+    req.add_header_sv("X-Fsus-Client-Mutation-Id", "mut-1");
+    req.add_header_sv("X-Fsus-Client-Mutation-Id", "mut-2");
+    req.add_header_sv("X-Custom-Header", "custom-val");
+    req.mark_headers_indexed();
+
+    check(req.header("host") == "example.test" &&
+          req.header("User-Agent") == "FsusBench/3.0" &&
+          req.header("accept-encoding") == "gzip, br" &&
+          req.header("X-Fsus-Client-Mutation-Id") == "mut-1" &&
+          req.header("x-custom-header") == "custom-val" &&
+          !req.header("If-None-Match").has_value() &&
+          !req.header("Early-Data").has_value() &&
+          !req.header("Range").has_value(),
+          "Indexed Request::header handles hits, misses, case-insensitivity, and first-wins");
+
+    req.reset_for_reuse();
+    req.headers.emplace_back("User-Agent", "ManualUnindexed");
+    check(req.header("user-agent") == "ManualUnindexed",
+          "Request::header falls back seamlessly when headers are populated manually without indexing");
+
+    // 2. UDP batch TX (sendmmsg on Linux / loop on macOS) + batch RX > 32 datagrams (48-packet batch)
+    int srv_fd = sys::create_nonblocking_udp_listener("127.0.0.1", 0, false);
+    int cli_fd = sys::create_nonblocking_udp_client(false);
+    const std::uint16_t srv_port = sys::socket_local_port(srv_fd);
+    const auto dst_ep = sys::udp_endpoint_from_ip("127.0.0.1", srv_port).value();
+    constexpr std::size_t kCount = 48;
+    std::array<std::array<std::uint8_t, 32>, kCount> payloads{};
+    std::array<sys::UdpTxDatagram, kCount> tx{};
+    for (std::size_t i = 0; i < kCount; ++i) {
+        payloads[i].fill(static_cast<std::uint8_t>(i + 1));
+        tx[i] = sys::UdpTxDatagram{payloads[i].data(), payloads[i].size(), dst_ep};
+    }
+    bool wb = false;
+    const std::size_t sent = sys::udp_send_batch(cli_fd, tx, wb);
+    check(sent == kCount && !wb, "udp_send_batch transmits 48-datagram batch");
+
+    std::array<std::array<std::uint8_t, 64>, 64> rx_bufs{};
+    std::array<std::uint8_t*, 64> rx_ptrs{};
+    for (std::size_t i = 0; i < 64; ++i) rx_ptrs[i] = rx_bufs[i].data();
+    std::array<sys::UdpPacketMeta, 64> rx_meta{};
+    std::size_t total_rx = 0;
+    for (int tries = 0; tries < 20 && total_rx < kCount; ++tries) {
+        bool rwb = false;
+        std::size_t got = sys::udp_recv_batch(srv_fd, rx_ptrs, 64, rx_meta, rwb);
+        total_rx += got;
+        if (got == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(total_rx == kCount, "udp_recv_batch receives full 48-datagram batch (> 32 cap)");
+
+    // 3. Tracked EventPoller add_or_modify / queue_modify / queue_remove + wake()
+    {
+        sys::EventPoller poller;
+        poller.add_or_modify(srv_fd, static_cast<std::uint64_t>(srv_fd), true, false);
+        poller.add_or_modify(srv_fd, static_cast<std::uint64_t>(srv_fd), true, false); // no-op tracked hit
+        poller.queue_modify(srv_fd, static_cast<std::uint64_t>(srv_fd), true, true);
+        poller.queue_remove(srv_fd);
+        poller.wake();
+        std::array<sys::EventPoller::Event, 4> evs{};
+        (void)poller.wait(evs, 5);
+    }
+    sys::close_fd(cli_fd);
+    sys::close_fd(srv_fd);
+}
+
 const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives", fsus::test::Tier::Fast, test_quic_tls_crypto_and_udp_primitives};
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
+const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};
 
 } // namespace

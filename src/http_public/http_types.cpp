@@ -224,7 +224,86 @@ std::string html_escape(std::string_view raw) {
     return out;
 }
 
+namespace {
+
+[[nodiscard]] inline int classify_fast_header(std::string_view name) noexcept {
+    switch (name.size()) {
+        case 4:
+            if (ascii_iequals(name, "Host")) return 0;
+            return -1;
+        case 5:
+            if (ascii_iequals(name, "Range")) return 1;
+            return -1;
+        case 6:
+            if (ascii_iequals(name, "Cookie")) return 2;
+            if (ascii_iequals(name, "Origin")) return 3;
+            return -1;
+        case 7:
+            if (ascii_iequals(name, "Referer")) return 4;
+            return -1;
+        case 10:
+            if (ascii_iequals(name, "User-Agent")) return 5;
+            if (ascii_iequals(name, "Early-Data")) return 6;
+            return -1;
+        case 12:
+            if (ascii_iequals(name, "Content-Type")) return 7;
+            return -1;
+        case 13:
+            if (ascii_iequals(name, "If-None-Match")) return 8;
+            if (ascii_iequals(name, "Authorization")) return 9;
+            return -1;
+        case 14:
+            if (ascii_iequals(name, "Content-Length")) return 10;
+            return -1;
+        case 15:
+            if (ascii_iequals(name, "Accept-Encoding")) return 11;
+            if (ascii_iequals(name, "Accept-Language")) return 12;
+            if (ascii_iequals(name, "X-Forwarded-For")) return 13;
+            return -1;
+        case 17:
+            if (ascii_iequals(name, "X-Forwarded-Proto")) return 14;
+            return -1;
+        case 25:
+            if (ascii_iequals(name, "X-Fsus-Client-Mutation-Id")) return 15;
+            return -1;
+        default:
+            return -1;
+    }
+}
+
+} // namespace
+
+void Request::index_header_slot(std::string_view name, std::size_t idx) noexcept {
+    if (idx >= 32767) return;
+    const int slot = classify_fast_header(name);
+    if (slot >= 0 && fast_hdr_idx_[static_cast<std::size_t>(slot)] < 0) {
+        fast_hdr_idx_[static_cast<std::size_t>(slot)] = static_cast<std::int16_t>(idx);
+    }
+}
+
+void Request::add_header(std::string&& name, std::string&& value) {
+    const std::size_t idx = headers.size();
+    index_header_slot(name, idx);
+    headers.emplace_back(std::move(name), std::move(value));
+}
+
+void Request::add_header_sv(std::string_view name, std::string_view value) {
+    const std::size_t idx = headers.size();
+    index_header_slot(name, idx);
+    headers.emplace_back(std::string(name), std::string(value));
+}
+
 std::optional<std::string_view> Request::header(std::string_view name) const noexcept {
+    if (fast_hdr_indexed_) [[likely]] {
+        const int slot = classify_fast_header(name);
+        if (slot >= 0) {
+            const std::int16_t idx = fast_hdr_idx_[static_cast<std::size_t>(slot)];
+            if (idx >= 0 && static_cast<std::size_t>(idx) < headers.size()) {
+                return headers[static_cast<std::size_t>(idx)].value;
+            }
+            return std::nullopt;
+        }
+    }
     for (const auto& h : headers) {
         if (ascii_iequals(h.name, name)) return h.value;
     }
@@ -1253,8 +1332,9 @@ H2RequestStatus prepare_framed_request(
             }
             cookie_idx = request.headers.size();
         }
-        request.headers.emplace_back(std::move(f.name), std::move(f.value));
+        request.add_header(std::move(f.name), std::move(f.value));
     }
+    request.mark_headers_indexed();
     if (cookie_idx != std::numeric_limits<std::size_t>::max()) {
         parse_cookies(request.headers[cookie_idx].value, request.cookies);
     }

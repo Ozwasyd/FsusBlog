@@ -91,17 +91,21 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
     return true;
 }
 
-WriteResult OutputQueue::flush(const Write& writer) {
-    if (count_ == 0) return WriteResult::Empty;
+namespace {
+
+template <typename WriteFn>
+WriteResult flush_impl(
+    auto* ring, std::size_t cap, std::size_t& head, std::size_t& count,
+    std::size_t& wire, std::size_t& owned, auto& owners, WriteFn&& write_fn) {
+    if (count == 0) return WriteResult::Empty;
     // Match the OS wrapper's iovec bound. Frames remain ordered on the
     // wire, even when one syscall ends halfway through a later frame.
     std::array<sys::IoSpan, 16> spans;
     std::size_t offered = 0;
     std::size_t span_count = 0;
-    Frame* ring = ring_data();
-    const std::size_t mask = cap_ - 1;
-    for (std::size_t i = 0; i < count_; ++i) {
-        const auto& frame = ring[(head_ + i) & mask];
+    const std::size_t mask = cap - 1;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& frame = ring[(head + i) & mask];
         const auto prefix_skip = std::min<std::size_t>(frame.sent, frame.prefix_size);
         const auto prefix = std::span(frame.prefix).first(frame.prefix_size).subspan(prefix_skip);
         const auto rest = frame.data.subspan(frame.sent - prefix_skip);
@@ -112,12 +116,12 @@ WriteResult OutputQueue::flush(const Write& writer) {
         offered += prefix.size() + rest.size();
     }
     bool blocked = false;
-    const auto n = writer(std::span(spans).first(span_count), blocked);
+    const auto n = write_fn(std::span<const sys::IoSpan>(spans.data(), span_count), blocked);
     if (n <= 0) return blocked ? WriteResult::Blocked : WriteResult::Failed;
     auto written = static_cast<std::size_t>(n);
     if (written > offered) return WriteResult::Failed;
     while (written != 0) {
-        auto& frame = ring[head_];
+        auto& frame = ring[head];
         const auto size = frame.prefix_size + frame.data.size();
         const auto advance = std::min(written, size - frame.sent);
         frame.sent += advance;
@@ -125,21 +129,34 @@ WriteResult OutputQueue::flush(const Write& writer) {
         if (frame.sent != size) break;
 
         // Charge complete queued frames until their buffers are released.
-        wire_ -= size;
+        wire -= size;
         if (auto* charge = frame.charge; charge && --charge->frames == 0) {
-            owned_ -= charge->bytes;
-            owners_.erase(charge->owner.get());
+            owned -= charge->bytes;
+            owners.erase(charge->owner.get());
         }
         frame.copied.reset();
         frame.data = {};
         frame.charge = nullptr;
         frame.sent = 0;
         frame.prefix_size = FrameHeaderSize;
-        head_ = (head_ + 1) & mask;
-        --count_;
+        head = (head + 1) & mask;
+        --count;
     }
-    if (count_ == 0) head_ = 0;
+    if (count == 0) head = 0;
     return WriteResult::Progress;
+}
+
+} // namespace
+
+WriteResult OutputQueue::flush(const Write& writer) {
+    return flush_impl(ring_data(), cap_, head_, count_, wire_, owned_, owners_, writer);
+}
+
+WriteResult OutputQueue::flush_fd(int fd) noexcept {
+    return flush_impl(ring_data(), cap_, head_, count_, wire_, owned_, owners_,
+                      [fd](std::span<const sys::IoSpan> spans, bool& blocked) noexcept {
+                          return sys::writev_nonblocking(fd, spans, blocked);
+                      });
 }
 
 } // namespace fsus::http2

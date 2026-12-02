@@ -33,6 +33,7 @@ module;
 #include <sys/syscall.h>
 #endif
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
@@ -1063,6 +1064,7 @@ bool BlockingSocket::poll_readable(int timeout_ms) const {
 }
 
 EventPoller::EventPoller() {
+#if defined(__APPLE__)
     int pipefds[2]{-1, -1};
     if (::pipe(pipefds) != 0) throw std::runtime_error("pipe failed");
     wake_read_fd_ = pipefds[0];
@@ -1070,7 +1072,6 @@ EventPoller::EventPoller() {
     set_cloexec_nonblock(wake_read_fd_, true);
     set_cloexec_nonblock(wake_write_fd_, true);
 
-#if defined(__APPLE__)
     poll_fd_ = ::kqueue();
     if (poll_fd_ < 0) {
         ::close(wake_read_fd_);
@@ -1082,10 +1083,14 @@ EventPoller::EventPoller() {
     EV_SET(&kev, wake_read_fd_, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
     ::kevent(poll_fd_, &kev, 1, nullptr, 0, nullptr);
 #elif defined(__linux__)
+    wake_read_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake_read_fd_ < 0) throw std::runtime_error("eventfd failed");
+    wake_write_fd_ = -1;
+
     poll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
     if (poll_fd_ < 0) {
         ::close(wake_read_fd_);
-        ::close(wake_write_fd_);
+        wake_read_fd_ = -1;
         throw std::runtime_error("epoll_create1 failed");
     }
     struct epoll_event ev{};
@@ -1103,27 +1108,66 @@ EventPoller::~EventPoller() {
 }
 
 void EventPoller::add_or_modify(int fd, std::uint64_t user_data, bool want_read, bool want_write) {
+    if (fd < 0) return;
+    const std::uint8_t new_mask =
+        static_cast<std::uint8_t>((want_read ? 1u : 0u) | (want_write ? 2u : 0u));
+    TrackedFd* tr = nullptr;
+    if (fd < 65536) {
+        if (static_cast<std::size_t>(fd) >= tracked_.size()) {
+            tracked_.resize(static_cast<std::size_t>(fd) + 64);
+        }
+        tr = &tracked_[static_cast<std::size_t>(fd)];
+        if (tr->registered && tr->user_data == user_data && tr->mask == new_mask) {
+            return;
+        }
+    }
 #if defined(__APPLE__)
-    // Single-syscall batched kqueue filter update (EV_ADD | EV_DISABLE avoids ENOENT and cuts syscalls in half)
     struct kevent changes[2]{};
-    EV_SET(&changes[0], fd, EVFILT_READ,
-           want_read ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
-           0, 0, reinterpret_cast<void*>(user_data));
-    EV_SET(&changes[1], fd, EVFILT_WRITE,
-           want_write ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
-           0, 0, reinterpret_cast<void*>(user_data));
-    ::kevent(poll_fd_, changes, 2, nullptr, 0, nullptr);
+    int cnt = 0;
+    const bool prev_reg = tr && tr->registered;
+    const bool same_udata = prev_reg && tr->user_data == user_data;
+    if (!same_udata || ((tr->mask & 1u) != 0) != want_read) {
+        EV_SET(&changes[cnt++], fd, EVFILT_READ,
+               want_read ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
+               0, 0, reinterpret_cast<void*>(user_data));
+    }
+    if (!same_udata || ((tr->mask & 2u) != 0) != want_write) {
+        EV_SET(&changes[cnt++], fd, EVFILT_WRITE,
+               want_write ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
+               0, 0, reinterpret_cast<void*>(user_data));
+    }
+    if (cnt > 0) {
+        ::kevent(poll_fd_, changes, cnt, nullptr, 0, nullptr);
+    }
 #elif defined(__linux__)
     struct epoll_event ev{};
     ev.events = (want_read ? EPOLLIN : 0) | (want_write ? EPOLLOUT : 0);
     ev.data.u64 = user_data;
-    if (::epoll_ctl(poll_fd_, EPOLL_CTL_MOD, fd, &ev) != 0 && errno == ENOENT) {
-        ::epoll_ctl(poll_fd_, EPOLL_CTL_ADD, fd, &ev);
+    if (tr && tr->registered) {
+        if (::epoll_ctl(poll_fd_, EPOLL_CTL_MOD, fd, &ev) != 0 && errno == ENOENT) {
+            ::epoll_ctl(poll_fd_, EPOLL_CTL_ADD, fd, &ev);
+        }
+    } else {
+        if (::epoll_ctl(poll_fd_, EPOLL_CTL_ADD, fd, &ev) != 0 && errno == EEXIST) {
+            ::epoll_ctl(poll_fd_, EPOLL_CTL_MOD, fd, &ev);
+        }
     }
 #endif
+    if (tr) {
+        tr->user_data = user_data;
+        tr->mask = new_mask;
+        tr->registered = true;
+    }
 }
 
 void EventPoller::remove(int fd) noexcept {
+    if (fd < 0) return;
+    bool was_registered = true;
+    if (static_cast<std::size_t>(fd) < tracked_.size()) {
+        was_registered = tracked_[static_cast<std::size_t>(fd)].registered;
+        tracked_[static_cast<std::size_t>(fd)] = TrackedFd{};
+    }
+    if (!was_registered) return;
 #if defined(__APPLE__)
     struct kevent changes[2]{};
     EV_SET(&changes[0], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
@@ -1135,28 +1179,66 @@ void EventPoller::remove(int fd) noexcept {
 }
 
 void EventPoller::queue_modify(int fd, std::uint64_t user_data, bool want_read, bool want_write) {
+    if (fd < 0) return;
 #if defined(__APPLE__)
-    const std::size_t off = pending_changes_.size();
-    pending_changes_.resize(off + 2 * sizeof(struct kevent));
-    auto* ch = reinterpret_cast<struct kevent*>(pending_changes_.data() + off);
-    EV_SET(&ch[0], fd, EVFILT_READ,
-           want_read ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
-           0, 0, reinterpret_cast<void*>(user_data));
-    EV_SET(&ch[1], fd, EVFILT_WRITE,
-           want_write ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
-           0, 0, reinterpret_cast<void*>(user_data));
+    const std::uint8_t new_mask =
+        static_cast<std::uint8_t>((want_read ? 1u : 0u) | (want_write ? 2u : 0u));
+    TrackedFd* tr = nullptr;
+    if (fd < 65536) {
+        if (static_cast<std::size_t>(fd) >= tracked_.size()) {
+            tracked_.resize(static_cast<std::size_t>(fd) + 64);
+        }
+        tr = &tracked_[static_cast<std::size_t>(fd)];
+        if (tr->registered && tr->user_data == user_data && tr->mask == new_mask) {
+            return;
+        }
+    }
+    const bool prev_reg = tr && tr->registered;
+    const bool same_udata = prev_reg && tr->user_data == user_data;
+    const bool emit_r = !same_udata || (((tr->mask & 1u) != 0) != want_read);
+    const bool emit_w = !same_udata || (((tr->mask & 2u) != 0) != want_write);
+    const std::size_t add_cnt = static_cast<std::size_t>(emit_r) + static_cast<std::size_t>(emit_w);
+    if (add_cnt > 0) {
+        const std::size_t off = pending_changes_.size();
+        pending_changes_.resize(off + add_cnt * sizeof(struct kevent));
+        auto* ch = reinterpret_cast<struct kevent*>(pending_changes_.data() + off);
+        std::size_t idx = 0;
+        if (emit_r) {
+            EV_SET(&ch[idx++], fd, EVFILT_READ,
+                   want_read ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
+                   0, 0, reinterpret_cast<void*>(user_data));
+        }
+        if (emit_w) {
+            EV_SET(&ch[idx++], fd, EVFILT_WRITE,
+                   want_write ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
+                   0, 0, reinterpret_cast<void*>(user_data));
+        }
+    }
+    if (tr) {
+        tr->user_data = user_data;
+        tr->mask = new_mask;
+        tr->registered = true;
+    }
 #else
     add_or_modify(fd, user_data, want_read, want_write);
 #endif
 }
 
 void EventPoller::queue_remove(int fd) noexcept {
+    if (fd < 0) return;
 #if defined(__APPLE__)
-    // Flush any queued changes for this fd or append EV_DELETE before close_fd()
+    // Strip any stale queued changelist entries for this fd without forcing a flush of other fds.
     if (!pending_changes_.empty()) {
-        int cnt = static_cast<int>(pending_changes_.size() / sizeof(struct kevent));
-        ::kevent(poll_fd_, reinterpret_cast<const struct kevent*>(pending_changes_.data()), cnt, nullptr, 0, nullptr);
-        pending_changes_.clear();
+        auto* ch = reinterpret_cast<struct kevent*>(pending_changes_.data());
+        const std::size_t cnt = pending_changes_.size() / sizeof(struct kevent);
+        std::size_t keep = 0;
+        for (std::size_t i = 0; i < cnt; ++i) {
+            if (static_cast<int>(ch[i].ident) != fd) {
+                if (keep != i) ch[keep] = ch[i];
+                ++keep;
+            }
+        }
+        pending_changes_.resize(keep * sizeof(struct kevent));
     }
     remove(fd);
 #else
@@ -1168,8 +1250,13 @@ void EventPoller::wake() noexcept {
     // Full fence ensures producer's queued item is globally visible before wake_signaled_ test
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wake_signaled_.exchange(true, std::memory_order_seq_cst)) {
+#if defined(__linux__)
+        std::uint64_t val = 1;
+        (void)::write(wake_read_fd_, &val, sizeof(val));
+#else
         std::uint8_t byte = 1;
         (void)::write(wake_write_fd_, &byte, 1);
+#endif
     }
 }
 
@@ -1226,9 +1313,9 @@ std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
         if (evs[i].data.u64 == std::numeric_limits<std::uint64_t>::max()) {
-            // CRITICAL: Drain pipe FIRST, THEN clear wake_signaled_ (eliminates lost-wakeup race!)
-            std::uint8_t drain[64];
-            while (::read(wake_read_fd_, drain, sizeof(drain)) > 0) {}
+            // CRITICAL: Drain eventfd FIRST, THEN clear wake_signaled_ (eliminates lost-wakeup race!)
+            std::uint64_t drain = 0;
+            while (::read(wake_read_fd_, &drain, sizeof(drain)) > 0) {}
             wake_signaled_.store(false, std::memory_order_seq_cst);
             continue;
         }
@@ -1300,9 +1387,15 @@ std::uint16_t socket_local_port(int fd) {
 std::optional<AcceptedClient> accept_nonblocking(int listener_fd) {
     struct sockaddr_storage ss{};
     socklen_t slen = sizeof(ss);
+#if defined(__linux__)
+    int cfd = ::accept4(listener_fd, reinterpret_cast<struct sockaddr*>(&ss), &slen,
+                        SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (cfd < 0) return std::nullopt;
+#else
     int cfd = ::accept(listener_fd, reinterpret_cast<struct sockaddr*>(&ss), &slen);
     if (cfd < 0) return std::nullopt;
     set_cloexec_nonblock(cfd, true);
+#endif
     configure_socket_common(cfd);
 
     AcceptedClient client{};
@@ -1623,12 +1716,12 @@ std::size_t udp_recv_batch(
     std::span<UdpPacketMeta> out_meta,
     bool& would_block) noexcept {
     would_block = false;
-    const std::size_t max_n = std::min({bufs.size(), out_meta.size(), std::size_t{32}});
+    const std::size_t max_n = std::min({bufs.size(), out_meta.size(), std::size_t{64}});
     if (max_n == 0 || buf_cap == 0) return 0;
 #if defined(__linux__) && defined(MSG_WAITFORONE)
-    std::array<struct mmsghdr, 32> msgs{};
-    std::array<struct iovec, 32> iovs{};
-    std::array<struct sockaddr_storage, 32> addrs{};
+    std::array<struct mmsghdr, 64> msgs{};
+    std::array<struct iovec, 64> iovs{};
+    std::array<struct sockaddr_storage, 64> addrs{};
     for (std::size_t i = 0; i < max_n; ++i) {
         iovs[i].iov_base = bufs[i];
         iovs[i].iov_len = buf_cap;
@@ -1667,6 +1760,53 @@ std::size_t udp_recv_batch(
         ++count;
     }
     return count;
+#endif
+}
+
+std::size_t udp_send_batch(
+    int fd,
+    std::span<const UdpTxDatagram> datagrams,
+    bool& would_block) noexcept {
+    would_block = false;
+    const std::size_t max_n = std::min<std::size_t>(datagrams.size(), 64);
+    if (max_n == 0) return 0;
+#if defined(__linux__) && defined(MSG_WAITFORONE)
+    std::array<struct mmsghdr, 64> msgs{};
+    std::array<struct iovec, 64> iovs{};
+    std::array<struct sockaddr_storage, 64> addrs{};
+    for (std::size_t i = 0; i < max_n; ++i) {
+        iovs[i].iov_base = const_cast<std::uint8_t*>(datagrams[i].data);
+        iovs[i].iov_len = datagrams[i].size;
+        const socklen_t slen = udp_endpoint_to_sockaddr(datagrams[i].peer, addrs[i]);
+        msgs[i].msg_hdr.msg_name = &addrs[i];
+        msgs[i].msg_hdr.msg_namelen = slen;
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+    while (true) {
+        int rc = ::sendmmsg(fd, msgs.data(), static_cast<unsigned int>(max_n), MSG_DONTWAIT);
+        if (rc >= 0) return static_cast<std::size_t>(rc);
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            would_block = true;
+            return 0;
+        }
+        return 0;
+    }
+#else
+    std::size_t sent_cnt = 0;
+    for (std::size_t i = 0; i < max_n; ++i) {
+        bool wb = false;
+        const auto n = udp_sendto_nonblocking(
+            fd, std::span<const std::uint8_t>(datagrams[i].data, datagrams[i].size), datagrams[i].peer, wb);
+        if (n < 0) break;
+        if (wb) {
+            would_block = (sent_cnt == 0);
+            break;
+        }
+        ++sent_cnt;
+    }
+    return sent_cnt;
 #endif
 }
 

@@ -232,12 +232,19 @@ public:
     [[nodiscard]] std::size_t wait(std::span<Event> out_events, int timeout_ms);
 
 private:
+    struct TrackedFd {
+        std::uint64_t user_data = 0;
+        std::uint8_t mask = 0; // bit 0: read, bit 1: write
+        bool registered = false;
+    };
+
     int poll_fd_ = -1;
     int wake_read_fd_ = -1;
     int wake_write_fd_ = -1;
     std::atomic<bool> wake_signaled_{false};
     std::vector<std::uint8_t> scratch_events_;
     std::vector<std::uint8_t> pending_changes_;
+    std::vector<TrackedFd> tracked_;
 };
 
 [[nodiscard]] int create_nonblocking_listener(std::string_view bind_host, std::uint16_t port, int backlog = 1024);
@@ -282,6 +289,17 @@ struct UdpPacketMeta {
     std::span<std::uint8_t*> bufs,
     std::size_t buf_cap,
     std::span<UdpPacketMeta> out_meta,
+    bool& would_block) noexcept;
+
+struct UdpTxDatagram {
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    UdpEndpoint peer{};
+};
+
+[[nodiscard]] std::size_t udp_send_batch(
+    int fd,
+    std::span<const UdpTxDatagram> datagrams,
     bool& would_block) noexcept;
 
 // Subprocess execution with stdin/stdout capture and hard wall-clock timeout (for PDF toolchain & PluginWorker)
