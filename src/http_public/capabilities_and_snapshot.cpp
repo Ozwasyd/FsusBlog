@@ -410,7 +410,7 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
         std::string generated_body;
         std::string_view body_html = a.body_html;
         if (body_html.empty()) {
-            generated_body = markdown::render_safe_html(a.body_markdown);
+            generated_body = markdown::render_safe_html(a.body_markdown, {.group_article_paragraphs = true});
             body_html = generated_body;
         }
         const auto published_at = format_rfc3339(a.published_at_ms);
@@ -1499,7 +1499,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                         rec.body_html = prev_snap->articles[pit->second].body_html;
                     }
                 }
-                if (rec.body_html.empty()) rec.body_html = markdown::render_safe_html(rec.body_markdown);
+                if (rec.body_html.empty()) {
+                    rec.body_html = markdown::render_safe_html(rec.body_markdown, {.group_article_paragraphs = true});
+                }
             }
             snap->article_index_by_id[rec.id] = pos_idx;
             if (auto media = input.media_by_article.find(rec.id); media != input.media_by_article.end()) {

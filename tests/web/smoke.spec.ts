@@ -169,6 +169,12 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
   })
 
   test('article keeps verified server text until the safe fallback is ready when Markdown Wasm is unavailable', async ({ page }) => {
+    let releaseEntry!: () => void
+    const heldEntry = new Promise<void>(resolve => { releaseEntry = resolve })
+    await page.route(/\/assets\/index-[^/]+\.js$/, async route => {
+      await heldEntry
+      await route.continue()
+    })
     let releaseWasm!: () => void
     const heldWasm = new Promise<void>(resolve => { releaseWasm = resolve })
     await page.route(/\/assets\/markdown_(?:basic|simd)-[^/]+\.wasm$/, async route => {
@@ -180,13 +186,22 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     try {
       const response = await page.goto(`/article/${ARTICLE_ID}`, { waitUntil: 'commit' })
       expect(response?.status()).toBe(200)
+      const initial = page.locator('.public-initial').getByRole('heading', { name: '架构下探', exact: true })
+      await initial.evaluate(heading => window.getSelection()?.selectAllChildren(heading))
+      releaseEntry()
       await expect(retained.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
       await expect(body.getByRole('heading', { name: '架构下探', exact: true })).toHaveCount(1)
+      // A slow module must leave the first paint readable through the entire wait.
+      await page.waitForTimeout(2_700)
+      await expect(retained.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
     } finally {
+      releaseEntry()
       releaseWasm()
     }
 
-    await expect(body.locator('pre code')).toContainText('零外部依赖 C++23 模块引擎实测')
+    await expect(body.locator('[inert] pre code')).toContainText('零外部依赖 C++23 模块引擎实测')
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe('架构下探')
+    await page.evaluate(() => window.getSelection()?.removeAllRanges())
     await expect(retained).toHaveCount(0)
     await expect(page.locator('[data-fsus-article-read-body]')).toHaveCount(1)
   })

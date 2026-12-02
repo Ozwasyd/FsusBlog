@@ -49,3 +49,24 @@
 .blog-markdown table { display: block; inline-size: max-content; max-inline-size: 100%; overflow-x: auto; margin: 3.5rem auto; border-collapse: collapse; font-size: .875rem; line-height: 1.6; }
 .blog-markdown :is(th, td) { padding: .65em .85em; border: 1px solid var(--fsus-border); text-align: start; }
 .blog-markdown th { background: var(--fsus-color-fill-light); }
+
+/* Long server-rendered articles stay readable before and during Vue takeover.
+   Keep the opening blocks fully laid out and let the browser defer plain prose
+   below them until it approaches the viewport. */
+@media screen {
+  :where(.public-initial [data-fsus-article-read-body], [data-fsus-server-reading]) > .article-prose-group {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto calc(32 * (3lh + .6em));
+  }
+
+  :where(.public-initial [data-fsus-article-read-body], [data-fsus-server-reading]) > p:nth-child(n + 33):not(:has(> *)) {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 3lh;
+  }
+}
+
+@media print {
+  :where(.public-initial [data-fsus-article-read-body], [data-fsus-server-reading]) > .article-prose-group {
+    display: contents;
+  }
+}

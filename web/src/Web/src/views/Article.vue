@@ -8,7 +8,7 @@ import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { api, ApiError, ProtocolError } from '../../../Contracts/client'
 import { fetchPublicArticleMedia, managedArticleCoverDigest, type PublicArticleImage } from '../../../Contracts/published-media'
 import { useArticleReadProof } from '../article-read-proof'
-import { readInitialArticle } from '../publicEntry'
+import { readInitialArticle, visibleReadingBlock } from '../publicEntry'
 import ArticleComments from '../components/ArticleComments.vue'
 import ArticleNeighbors from '../components/ArticleNeighbors.vue'
 
@@ -38,30 +38,89 @@ function matchingLinks(root: HTMLElement | null, source: HTMLAnchorElement): HTM
     .filter(link => link.href === source.href && link.textContent?.trim() === source.textContent?.trim())
 }
 
+let replacementReady = false
 async function releaseServerBody() {
-  if (!serverReading.value) return
-  const active = document.activeElement
-  const link = active instanceof HTMLAnchorElement && serverBodyHost.value?.contains(active) ? active : undefined
-  const linkIndex = link ? matchingLinks(serverBodyHost.value, link).indexOf(link) : -1
+  const server = serverReading.value
+  if (!server || !replacementReady) return
+  const selected = document.getSelection()
+  if (selected?.rangeCount && !selected.isCollapsed && selected.getRangeAt(0).intersectsNode(server.body)) return
+
   const current = article.value
+  const richBody = readBody.value?.querySelector<HTMLElement>('.article-markdown-staged') ?? null
+  const block = window.scrollY > 0 ? visibleReadingBlock(server.body) : undefined
+  let nextBlock: HTMLElement | undefined
+  let top = 0
+  if (block) {
+    // A virtualized renderer may not have mounted the reader's paragraph yet.
+    if (block === server.body) return
+    const text = block.textContent?.trim()
+    if (!text) return
+    const matches = (node: Element) => (!block.id || node.id === block.id) && node.textContent?.trim() === text
+    const candidates = Array.from(richBody?.getElementsByTagName(block.localName) ?? []).filter(matches)
+    if (candidates.length !== 1 || !(candidates[0] instanceof HTMLElement)) return
+    if (!block.id && Array.from(server.body.getElementsByTagName(block.localName)).some(node => node !== block && matches(node))) return
+    nextBlock = candidates[0]
+    top = block.getBoundingClientRect().top
+  }
+
+  const active = document.activeElement
+  const link = active instanceof HTMLAnchorElement && server.body.contains(active) ? active : undefined
+  const nextLink = link ? matchingLinks(richBody, link)[matchingLinks(server.body, link).indexOf(link)] : undefined
+  if (link && !nextLink) return
   serverReading.value = undefined
-  if (!link) return
+  if (!link && !nextBlock) return
   await nextTick()
-  if (article.value !== current || document.activeElement !== document.body) return
-  const replacement = matchingLinks(readBody.value, link)[linkIndex] ?? readBody.value?.closest<HTMLElement>('#page-content')
-  replacement?.focus({ preventScroll: true })
+  if (article.value !== current) return
+  if (nextBlock?.isConnected)
+    window.scrollBy({ top: nextBlock.getBoundingClientRect().top - top, behavior: 'instant' })
+  if (nextLink?.isConnected && document.activeElement === document.body)
+    nextLink.focus({ preventScroll: true })
+}
+
+async function rendererReady() {
+  replacementReady = true
+  await nextTick()
+  void releaseServerBody()
 }
 
 watch(serverBodyHost, (host, _, cleanup) => {
   const server = serverReading.value
   if (!host || !server) return
-  while (server.body.firstChild) host.appendChild(server.body.firstChild)
+  server.body.removeAttribute('data-fsus-article-read-body')
+  server.body.classList.remove('blog-markdown', 'blog-markdown--article')
+  server.body.dataset.fsusServerReading = ''
+  host.appendChild(server.body)
   if (server.focused && document.activeElement === document.body) {
     const target = host.contains(server.focused) ? server.focused : host.closest<HTMLElement>('#page-content')
     target?.focus({ preventScroll: true })
   }
-  const timeout = window.setTimeout(releaseServerBody, 2_500)
-  cleanup(() => window.clearTimeout(timeout))
+  if (server.selected) document.getSelection()?.setBaseAndExtent(...server.selected)
+  if (server.scrolled) {
+    window.scrollBy({ top: server.scrolled.element.getBoundingClientRect().top - server.scrolled.top, behavior: 'instant' })
+  } else if (route.hash && !server.selected) {
+    const target = document.getElementById(route.hash.slice(1))
+    if (target && server.body.contains(target)) target.scrollIntoView({ behavior: 'instant' })
+  }
+
+  let frame = 0
+  const retryWhenReadingChanges = () => {
+    if (!replacementReady || frame) return
+    frame = requestAnimationFrame(() => { frame = 0; void releaseServerBody() })
+  }
+  const viewportScrolled = () => {
+    // The renderer watches the scrolling element; viewport scroll events target the document.
+    document.scrollingElement?.dispatchEvent(new Event('scroll'))
+    retryWhenReadingChanges()
+  }
+  host.addEventListener('focusout', retryWhenReadingChanges)
+  document.addEventListener('selectionchange', retryWhenReadingChanges)
+  document.addEventListener('scroll', viewportScrolled, { passive: true })
+  cleanup(() => {
+    cancelAnimationFrame(frame)
+    host.removeEventListener('focusout', retryWhenReadingChanges)
+    document.removeEventListener('selectionchange', retryWhenReadingChanges)
+    document.removeEventListener('scroll', viewportScrolled)
+  })
 }, { flush: 'post' })
 
 useArticleReadProof(readBody, () => {
@@ -69,8 +128,8 @@ useArticleReadProof(readBody, () => {
   return current?.id === Number(route.params.id) && (!nativeMarkdown || renderedArticle.value === current) ? current : undefined
 })
 
-watch([() => route.hash, renderedArticle, markdown], ([hash, rendered, renderer], _, cleanup) => {
-  if (!renderer || !rendered || rendered !== article.value || rendered.id !== Number(route.params.id) ||
+watch([() => route.hash, renderedArticle, markdown, serverReading], ([hash, rendered, renderer, retained], _, cleanup) => {
+  if (retained || !renderer || !rendered || rendered !== article.value || rendered.id !== Number(route.params.id) ||
       !hash || hash === '#page-content' || hash === '#article-comments-title' || /^#comment-[1-9][0-9]{0,18}$/.test(hash)) return
 
   // Let route scrolling settle before revealing the block from the rendered article.
@@ -91,6 +150,7 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
   cleanup(() => request.abort())
   article.value = undefined
   renderedArticle.value = undefined
+  replacementReady = false
   serverReading.value = undefined
   images.value = undefined
   failedImages.value = new Set()
@@ -150,11 +210,11 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
     <FsusAlert v-if="!nativeMarkdown" :title="t('reading.formatUnavailable')" tone="info" :closable="false" :show-icon="false" />
     <div ref="readBody" class="blog-markdown blog-markdown--article" :class="{ 'article-markdown-handoff': serverReading }"
       v-bind="{ 'data-fsus-article-read-body': '' }">
-      <div v-if="serverReading" ref="serverBodyHost" v-bind="{ 'data-fsus-server-reading': '' }" />
+      <div v-if="serverReading" ref="serverBodyHost" />
       <FsusMarkdownRenderer v-if="nativeMarkdown" ref="markdown" :key="`${article.id}:${article.publication}`" :content="article.body"
         :content-version="article.publication.toString()" mode="article" :class="{ 'article-markdown-staged': serverReading }"
         :inert="serverReading ? true : undefined" :aria-hidden="serverReading ? true : undefined"
-        @placeholders-ready="releaseServerBody" @render-complete="renderedArticle = article" />
+        @placeholders-ready="rendererReady" @render-complete="renderedArticle = article; rendererReady()" />
       <pre v-else class="article-source">{{ article.body }}</pre>
     </div>
     <section v-if="galleryImages?.length && failedImages.size < galleryImages.length" :aria-label="t('reading.images')"

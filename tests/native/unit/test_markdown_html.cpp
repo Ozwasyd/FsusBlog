@@ -123,6 +123,75 @@ void test_markdown_inline_run_boundaries() {
     }
 }
 
+void test_article_prose_groups() {
+    constexpr markdown::HtmlRenderOptions options{.group_article_paragraphs = true};
+    constexpr std::string_view open = "<div class=\"article-prose-group\">";
+    const auto paragraphs = [](std::string_view label, int count) {
+        std::string text;
+        for (int i = 0; i < count; ++i) {
+            text += std::format("{} {} <literal> & 中文\n\n", label, i);
+        }
+        return text;
+    };
+
+    auto sized = paragraphs("Threshold", 64);
+    sized.resize(64 * 1024 - 1, ' '); // Trailing blank line does not add a block.
+    check(markdown::render_safe_html(sized, options) == markdown::render_safe_html(sized),
+          "Articles below the grouping threshold retain identical HTML");
+    sized.push_back(' ');
+    check(!markdown::render_safe_html(sized).contains(open) &&
+          markdown::render_safe_html(sized, options).contains(open),
+          "Only public article HTML opts in at the size threshold");
+
+    std::string source, expected;
+    const auto section = [&](std::string text, bool group = false) {
+        source += text;
+        source += "\n\n";
+        if (group) expected += open;
+        expected += markdown::render_safe_html(text);
+        if (group) expected += "</div>";
+    };
+    // The heading and 31 paragraphs occupy the ungrouped opening.
+    section("# Opening");
+    section(paragraphs("Opening", 30));
+    section(std::string(64 * 1024, 'x'));
+    section(paragraphs("First group", 32), true);
+    section(paragraphs("Short run", 31));
+    section("## Reading anchor");
+    section(paragraphs("Before link", 31));
+    section("[Go to heading](#reading-anchor)");
+    section(paragraphs("Before emphasis", 31));
+    section("Text with *emphasis*.");
+    section(paragraphs("Before list", 31));
+    section("- First item\n- Second item");
+    section(paragraphs("Before quote", 31));
+    section("> Nested paragraph");
+    section(paragraphs("Before code", 31));
+    section("```text\n<p>code</p>\n```");
+    section(paragraphs("Full run", 32), true);
+    section(paragraphs("Full run two", 32), true);
+    section("One remaining paragraph");
+    section("## Last heading");
+    section(paragraphs("Last full run", 32), true);
+    section("Last remaining paragraph");
+
+    auto result = markdown::render_safe_html(source, options);
+    // Ignore inter-element line breaks only. Preserve text, escaping, attributes,
+    // nesting and the exact boundaries of all four groups.
+    const auto normalize_intertag_breaks = [](std::string_view html) {
+        std::string normalized;
+        normalized.reserve(html.size());
+        for (std::size_t i = 0; i < html.size(); ++i) {
+            if (html[i] == '\n' && i > 0 && html[i - 1] == '>' &&
+                (i + 1 == html.size() || html[i + 1] == '<')) continue;
+            normalized += html[i];
+        }
+        return normalized;
+    };
+    check(normalize_intertag_breaks(result) == normalize_intertag_breaks(expected),
+          "Article groups contain exactly 32 consecutive top-level plain paragraphs after the opening");
+}
+
 void test_public_article_timestamp_rendering() {
     using namespace std::chrono;
     auto utc_ms = [](sys_days day) {
@@ -189,6 +258,7 @@ void test_public_article_shell_splice() {
 const fsus::test::Registrar reg_utf8{"markdown", "utf8_ascii_prefix_boundaries", fsus::test::Tier::Fast, test_utf8_ascii_prefix_boundaries};
 const fsus::test::Registrar reg_summary{"markdown", "summary_prefix", fsus::test::Tier::Fast, test_markdown_summary_prefix};
 const fsus::test::Registrar reg_inline_runs{"markdown", "inline_run_boundaries", fsus::test::Tier::Fast, test_markdown_inline_run_boundaries};
+const fsus::test::Registrar reg_groups{"markdown", "article_prose_groups", fsus::test::Tier::Fast, test_article_prose_groups};
 const fsus::test::Registrar reg_timestamp{"markdown", "article_timestamp_rendering", fsus::test::Tier::Fast, test_public_article_timestamp_rendering};
 const fsus::test::Registrar reg_shell_splice{"markdown", "article_shell_splice", fsus::test::Tier::Fast, test_public_article_shell_splice};
 
