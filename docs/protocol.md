@@ -23,7 +23,7 @@ Defined in `contracts/wire.schema.json` (`header`) and enforced statically via `
 ### CRC-16/MODBUS & Zero-Copy Framing
 
 - **Polynomial**: Reflected `0xA001` with initial state `0xFFFF` (`CrcInitial = 0xFFFF`, `CrcPolynomial = 0xA001`).
-- **Acceleration**: Payloads of at least 64 bytes use four-way carry-less multiplication on Clang targets with little-endian ARM64 Crypto Extensions (PMULL) or x86_64 PCLMULQDQ. The x86_64 accumulator stays in reflected wire order. Shorter payloads and other targets use the 64-byte-aligned `8 × 256` compile-time slice-by-8 table (`Crc16Table`).
+- **Acceleration**: Payloads of at least 64 bytes use four-way carry-less multiplication on Clang targets with little-endian ARM64 Crypto Extensions (PMULL) or x86_64 PCLMULQDQ. The x86_64 accumulator stays in reflected wire order. Shorter payloads and other targets use the 64-byte-aligned `8 × 256` compile-time slice-by-8 table (`Crc16Table`). The browser encoder and decoder use a 4 KiB slice-by-8 table on the supplied byte view, including unaligned views.
 - **Single-Instruction Prefix Validation**: Bytes `0..7` (`Magic`, `Version`, `HeaderSize`, zero `Flags`) are validated and written as a single 64-bit little-endian integer (`FixedHeaderPrefixLe`).
 - **In-Place Sealing**: `Writer::for_aeds_frame()` pre-reserves 16 header bytes inside a 512-byte inline stack buffer (spilling to heap on overflow) and stamps the header via `Aeds::seal_writer()` / `Aeds::seal_in_place()`.
 
