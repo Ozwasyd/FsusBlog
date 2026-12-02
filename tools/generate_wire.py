@@ -2,6 +2,7 @@
 """Generates C++23 module src/wire/wire_generated.cppm from contracts/wire.schema.json."""
 from __future__ import annotations
 
+import argparse
 import json
 import pathlib
 import sys
@@ -20,8 +21,13 @@ def snake_case(name: str) -> str:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description='Generate or verify src/wire/wire_generated.cppm from contracts/wire.schema.json.')
+    ap.add_argument('--check', action='store_true', help='Verify generated C++ wire module and web wire.schema.json parity without writing files')
+    args = ap.parse_args()
+
     repo = pathlib.Path(__file__).resolve().parent.parent
     schema_path = repo / 'contracts' / 'wire.schema.json'
+    web_schema_path = repo / 'web' / 'src' / 'Contracts' / 'wire.schema.json'
     out_path = repo / 'src' / 'wire' / 'wire_generated.cppm'
 
     schema = json.loads(schema_path.read_text(encoding='utf-8'))
@@ -324,7 +330,35 @@ def main() -> int:
 
     lines.append('\n} // namespace fsus::wire')
 
-    out_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    rendered = '\n'.join(lines) + '\n'
+    if args.check:
+        errors: list[str] = []
+        if not out_path.exists():
+            errors.append(f'Missing generated wire module: {out_path.relative_to(repo)}')
+        elif out_path.read_text(encoding='utf-8') != rendered:
+            errors.append(
+                f'Out-of-date generated wire module: {out_path.relative_to(repo)} '
+                '(run `python3 tools/generate_wire.py`)'
+            )
+        if not web_schema_path.exists():
+            errors.append(f'Missing frontend wire schema copy: {web_schema_path.relative_to(repo)}')
+        elif web_schema_path.read_bytes() != schema_path.read_bytes():
+            errors.append(
+                f'Frontend wire schema drifted from {schema_path.relative_to(repo)}: '
+                f'{web_schema_path.relative_to(repo)}'
+            )
+        if errors:
+            for err in errors:
+                sys.stderr.write(f'WIRE CHECK FAILED: {err}\n')
+            return 1
+        print(
+            f'Wire check passed: {out_path.relative_to(repo)} '
+            f'({len(compiled_records)} records, {len(frame_types)} frame types, {len(routes)} routes) '
+            f'and {web_schema_path.relative_to(repo)} are up to date.'
+        )
+        return 0
+
+    out_path.write_text(rendered, encoding='utf-8')
     print(f'Generated module {out_path} ({len(compiled_records)} records, {len(frame_types)} frame types, {len(routes)} routes, {len(lines)} lines)')
     return 0
 
