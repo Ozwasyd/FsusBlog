@@ -99,13 +99,39 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     const diag = attachDiagnostics(page)
     const resp = await page.goto(`/article/${ARTICLE_ID}`, { waitUntil: 'networkidle' })
     expect(resp?.status()).toBe(200)
+    expect(await resp?.text()).toContain('rel="canonical"')
 
-    await expect(page.locator('#app')).toBeVisible()
-    await expect(page.getByText(ARTICLE_TITLE).first()).toBeVisible()
-    await expect(page.locator('article, main').first()).toBeVisible()
+    const article = page.locator('#app[data-v-app] article')
+    await expect(article.getByRole('heading', { name: ARTICLE_TITLE, exact: true })).toBeVisible()
+    const body = article.locator('[data-fsus-article-read-body]')
+    await expect(body.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
+    await expect(body.getByText(/零外部依赖 C\+\+23 模块引擎实测/).first()).toBeVisible()
 
     await assertNoHorizontalOverflow(page)
     assertCleanDiagnostics(diag)
+  })
+
+  test('article keeps verified server text until the safe fallback is ready when Markdown Wasm is unavailable', async ({ page }) => {
+    let releaseWasm!: () => void
+    const heldWasm = new Promise<void>(resolve => { releaseWasm = resolve })
+    await page.route(/\/assets\/markdown_(?:basic|simd)-[^/]+\.wasm$/, async route => {
+      await heldWasm
+      await route.abort()
+    })
+    const body = page.locator('#app[data-v-app] [data-fsus-article-read-body]')
+    const retained = body.locator('[data-fsus-server-reading]')
+    try {
+      const response = await page.goto(`/article/${ARTICLE_ID}`, { waitUntil: 'commit' })
+      expect(response?.status()).toBe(200)
+      await expect(retained.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
+      await expect(body.getByRole('heading', { name: '架构下探', exact: true })).toHaveCount(1)
+    } finally {
+      releaseWasm()
+    }
+
+    await expect(body.locator('pre code')).toContainText('零外部依赖 C++23 模块引擎实测')
+    await expect(retained).toHaveCount(0)
+    await expect(page.locator('[data-fsus-article-read-body]')).toHaveCount(1)
   })
 
   test('archive, search, and policy pages navigate cleanly without console errors or overflow', async ({ page }) => {

@@ -8,6 +8,7 @@ type InitialListing = { scope: ListingScope; page: number; value: Awaited<Return
 type InitialArticle = {
   value: Awaited<ReturnType<typeof api.publicArticle>>
   images?: readonly PublicArticleImage[]
+  serverReading?: { body: HTMLElement; focused?: HTMLElement }
 }
 type InitialTaxonomy = {
   kind: TaxonomyKind
@@ -64,6 +65,14 @@ export async function preloadPublicEntry(route: { name: unknown; params: Record<
   const entry = document.querySelector('#app')
   if (!entry?.firstElementChild) return
   if (isSitePageSlug(route.name)) return
+  const serverBody = route.name === 'article' && entry.querySelector('.public-initial [data-fsus-article-read-body]')
+  if (serverBody) {
+    // Give the server article a frame to paint before warming the shared runtime.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (serverBody.isConnected)
+        void import('@ozwasyd/fsusui/wasm').then(({ initMarkdownRuntime }) => initMarkdownRuntime()).catch(() => {})
+    }))
+  }
   await fetchPublicRoute(route, AbortSignal.timeout(2_500))
 }
 
@@ -72,6 +81,20 @@ export async function preloadPublicRoute(
   signal: AbortSignal,
 ) {
   await fetchPublicRoute(route, signal)
+}
+
+export function captureInitialArticleBody(id: unknown) {
+  const initial = article
+  if (!initial || initial.value.id !== Number(id)) return
+  const { value } = initial
+  const body = document.querySelector<HTMLElement>('#app > .public-initial > main > article > [data-fsus-article-read-body]')
+  if (body?.dataset.fsusArticleVersion !== `${value.id}:${value.publication}:${value.revision}`) return
+
+  // Keep the already parsed server DOM only for the publication accepted by AEDS.
+  const active = document.activeElement
+  const focused = active instanceof HTMLElement && (body.contains(active) || active === body.closest('main'))
+    ? active : undefined
+  initial.serverReading = { body, focused }
 }
 
 export function readInitialArticle(id: number) {

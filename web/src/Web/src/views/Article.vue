@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { siteTitle } from '../siteBrand'
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { FsusAlert, FsusButton } from '@ozwasyd/fsusui'
 import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
@@ -15,6 +15,8 @@ import ArticleNeighbors from '../components/ArticleNeighbors.vue'
 const route = useRoute()
 const article = shallowRef<Awaited<ReturnType<typeof api.publicArticle>>>()
 const readBody = ref<HTMLElement | null>(null)
+const serverBodyHost = ref<HTMLElement | null>(null)
+const serverReading = shallowRef<NonNullable<ReturnType<typeof readInitialArticle>>['serverReading']>()
 const markdown = ref<InstanceType<typeof FsusMarkdownRenderer>>()
 const renderedArticle = shallowRef<typeof article.value>()
 const images = shallowRef<readonly PublicArticleImage[]>()
@@ -30,6 +32,37 @@ const busy = ref(true)
 const retry = ref(0)
 const nativeMarkdown = import.meta.env.FSUS_MARKDOWN_NATIVE
 const date = (value: number) => new Date(value).toISOString().slice(0, 10)
+
+function matchingLinks(root: HTMLElement | null, source: HTMLAnchorElement): HTMLAnchorElement[] {
+  return [...(root?.querySelectorAll<HTMLAnchorElement>('a[href]') ?? [])]
+    .filter(link => link.href === source.href && link.textContent?.trim() === source.textContent?.trim())
+}
+
+async function releaseServerBody() {
+  if (!serverReading.value) return
+  const active = document.activeElement
+  const link = active instanceof HTMLAnchorElement && serverBodyHost.value?.contains(active) ? active : undefined
+  const linkIndex = link ? matchingLinks(serverBodyHost.value, link).indexOf(link) : -1
+  const current = article.value
+  serverReading.value = undefined
+  if (!link) return
+  await nextTick()
+  if (article.value !== current || document.activeElement !== document.body) return
+  const replacement = matchingLinks(readBody.value, link)[linkIndex] ?? readBody.value?.closest<HTMLElement>('#page-content')
+  replacement?.focus({ preventScroll: true })
+}
+
+watch(serverBodyHost, (host, _, cleanup) => {
+  const server = serverReading.value
+  if (!host || !server) return
+  while (server.body.firstChild) host.appendChild(server.body.firstChild)
+  if (server.focused && document.activeElement === document.body) {
+    const target = host.contains(server.focused) ? server.focused : host.closest<HTMLElement>('#page-content')
+    target?.focus({ preventScroll: true })
+  }
+  const timeout = window.setTimeout(releaseServerBody, 2_500)
+  cleanup(() => window.clearTimeout(timeout))
+}, { flush: 'post' })
 
 useArticleReadProof(readBody, () => {
   const current = article.value
@@ -58,6 +91,7 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
   cleanup(() => request.abort())
   article.value = undefined
   renderedArticle.value = undefined
+  serverReading.value = undefined
   images.value = undefined
   failedImages.value = new Set()
   imageLoadFailed.value = false
@@ -72,6 +106,7 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
     if (!current()) return
     if (value.id !== articleId) throw new ProtocolError('Unexpected article coordinates.')
     images.value = initial?.images
+    if (nativeMarkdown) serverReading.value = initial?.serverReading
     article.value = value
     document.title = `${value.title} · ${siteTitle.value}`
   } catch (cause) {
@@ -113,9 +148,13 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
       </div>
     </header>
     <FsusAlert v-if="!nativeMarkdown" :title="t('reading.formatUnavailable')" tone="info" :closable="false" :show-icon="false" />
-    <div ref="readBody" class="blog-markdown blog-markdown--article" v-bind="{ 'data-fsus-article-read-body': '' }">
+    <div ref="readBody" class="blog-markdown blog-markdown--article" :class="{ 'article-markdown-handoff': serverReading }"
+      v-bind="{ 'data-fsus-article-read-body': '' }">
+      <div v-if="serverReading" ref="serverBodyHost" v-bind="{ 'data-fsus-server-reading': '' }" />
       <FsusMarkdownRenderer v-if="nativeMarkdown" ref="markdown" :key="`${article.id}:${article.publication}`" :content="article.body"
-        :content-version="article.publication.toString()" mode="article" @render-complete="renderedArticle = article" />
+        :content-version="article.publication.toString()" mode="article" :class="{ 'article-markdown-staged': serverReading }"
+        :inert="serverReading ? true : undefined" :aria-hidden="serverReading ? true : undefined"
+        @placeholders-ready="releaseServerBody" @render-complete="renderedArticle = article" />
       <pre v-else class="article-source">{{ article.body }}</pre>
     </div>
     <section v-if="galleryImages?.length && failedImages.size < galleryImages.length" :aria-label="t('reading.images')"
@@ -135,5 +174,7 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
 </template>
 
 <style scoped>
+.article-markdown-handoff { position: relative; }
+.article-markdown-staged { position: absolute; inset: 0 0 auto; opacity: 0; }
 .article-image-error { margin-block: 2rem; }
 </style>

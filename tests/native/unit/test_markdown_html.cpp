@@ -140,6 +140,8 @@ void test_public_article_shell_splice() {
                              "<!--fsus-public-content--><aside><!--fsus-public-content--></aside></body></html>";
     auto& a = snap.articles.emplace_back();
     a.id = 7;
+    a.published_generation = 23;
+    a.revision = 41;
     a.title = "An <article>";
     a.body_html = "<p>Stored body</p>";
     a.body_markdown = "Not selected";
@@ -154,10 +156,11 @@ void test_public_article_shell_splice() {
           html.contains("favicon.svg") &&
           !html.contains("fsus-public-origin") &&
           html.contains("data-fsus-surface=\"reading\"") &&
-          html.contains("<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body><p>Stored body</p></div>") &&
+          html.contains("<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body "
+                        "data-fsus-article-version=\"7:23:41\"><p>Stored body</p></div>") &&
           html.ends_with("<aside><!--fsus-public-content--></aside></body></html>") &&
           !html.contains("Not selected"),
-          "Article shell preserves escaping, SEO metadata, cached HTML and first-marker semantics");
+          "Article shell preserves escaping, SEO metadata, versioned cached HTML and first-marker semantics");
 }
 
 const fsus::test::Registrar reg_utf8{"markdown", "utf8_ascii_prefix_boundaries", fsus::test::Tier::Fast, test_utf8_ascii_prefix_boundaries};

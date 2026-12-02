@@ -26,6 +26,7 @@ constexpr std::uint32_t FrameSize = 6, Refused = 7, Cancel = 8, Compression = 9,
 constexpr std::uint32_t MaxRapidResetScore = 128;
 constexpr std::uint32_t MaxControlFloodScore = 256;
 constexpr std::int64_t PressureSettingsCooldownNs = 2'000'000'000LL; // 2s hysteresis cooldown
+constexpr std::int64_t FileReadRetryNs = 5'000'000LL;
 constexpr std::int64_t BdpProbeMinIntervalNs = 100'000'000LL;        // >= 100ms between probes
 
 std::array<std::uint8_t, 4> be32(std::uint32_t n) noexcept {
@@ -400,10 +401,13 @@ bool Connection::has_receiving_stream() const noexcept {
     return false;
 }
 
-bool Connection::has_stalled_response() const noexcept {
+bool Connection::has_stalled_response(std::int64_t now_ns) const noexcept {
     if (active_streams_ == 0) return false;
     for (std::size_t i = 0; i < streams_.size(); ++i) {
-        if (stream_ids_[i] != 0 && streams_[i].replied && streams_[i].next_pace_ns == 0) return true;
+        const auto& stream = streams_[i];
+        if (stream_ids_[i] != 0 && stream.replied && (!stream.file || stream.file->next_pace_ns <= now_ns)) {
+            return true;
+        }
     }
     return false;
 }
@@ -415,21 +419,25 @@ bool Connection::has_ready_data_now(std::int64_t now_ns) const noexcept {
         const auto slot = static_cast<std::size_t>(std::countr_zero(ready));
         ready &= ready - ReadyMask{1};
         const auto& stream = streams_[slot];
-        if (!stream.file.valid()) return true;
-        const bool paced = (stream.file_burst_bytes > 0 && stream.file_pace_bytes_per_sec > 0 &&
-                            stream.sent >= stream.file_burst_bytes);
-        if (!paced || now_ns <= 0 || stream.next_pace_ns <= now_ns) return true;
+        if (!stream.file) return true;
+        const auto& file = *stream.file;
+        if ((!file.read && file_retry_ns_ <= now_ns) ||
+            (file.read_ready && file.next_pace_ns <= now_ns)) return true;
     }
     return false;
 }
 
-std::int64_t Connection::earliest_pace_ns() const noexcept {
-    if (active_streams_ == 0) return 0;
+std::int64_t Connection::next_send_wake_ns(std::int64_t now_ns) const noexcept {
+    if (send_credit_ <= 0) return 0;
     std::int64_t earliest = 0;
-    for (std::size_t i = 0; i < streams_.size(); ++i) {
-        if (stream_ids_[i] == 0) continue;
-        const auto due = streams_[i].next_pace_ns;
-        if (due > 0 && (earliest == 0 || due < earliest)) earliest = due;
+    ReadyMask ready = send_ready_;
+    while (ready != 0) {
+        const auto slot = static_cast<std::size_t>(std::countr_zero(ready));
+        ready &= ready - ReadyMask{1};
+        const auto& file = streams_[slot].file;
+        if (!file || (file->read && !file->read_ready)) continue;
+        const auto due = file->read ? file->next_pace_ns : file_retry_ns_;
+        if (due > now_ns && (earliest == 0 || due < earliest)) earliest = due;
     }
     return earliest;
 }
@@ -646,13 +654,14 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
         buffered_ -= stream.received;
         stream.received = 0;
         stream.request = {};
-        stream.file = sys::FileFd(std::exchange(response.sendfile_fd, -1));
-        stream.file_offset = response.sendfile_offset;
-        stream.file_length = response.sendfile_length;
-        stream.file_burst_bytes = response.sendfile_burst_bytes;
-        stream.file_pace_bytes_per_sec = response.sendfile_pace_bytes_per_sec;
-        stream.file_still_valid = std::move(response.sendfile_still_valid);
-        stream.next_pace_ns = 0;
+        auto fd = sys::FileFd(std::exchange(response.sendfile_fd, -1));
+        stream.file = std::make_unique<FileStream>();
+        stream.file->fd = std::make_shared<sys::FileFd>(std::move(fd));
+        stream.file->offset = response.sendfile_offset;
+        stream.file->length = response.sendfile_length;
+        stream.file->burst_bytes = response.sendfile_burst_bytes;
+        stream.file->pace_bytes_per_sec = response.sendfile_pace_bytes_per_sec;
+        stream.file->still_valid = std::move(response.sendfile_still_valid);
         stream.replied = true;
         refresh_send_ready(slot);
     } else {
@@ -882,7 +891,17 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
     return true;
 }
 
-std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_ns, std::size_t max_frames) {
+bool Connection::complete_file_read(std::uint32_t id, const std::shared_ptr<FileRead>& read) noexcept {
+    const auto slot = find_slot(id);
+    if (slot >= StreamCap) return false;
+    auto& file = streams_[slot].file;
+    if (!file || file->read != read) return false;
+    file->read_ready = true;
+    return true;
+}
+
+std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_ns, std::size_t max_frames,
+                                            const FileReader& read_file) {
     if (!begun_ || stopped_) return std::nullopt;
     if (max_frames == 0 || send_ready_ == 0 || send_credit_ <= 0) return 0;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -903,13 +922,10 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
         ready &= ready - ReadyMask{1};
         auto& stream = streams_[slot];
 
-        if (stream.file.valid()) {
-            const bool paced = (stream.file_burst_bytes > 0 && stream.file_pace_bytes_per_sec > 0 &&
-                                stream.sent >= stream.file_burst_bytes);
-            if (paced && now_ns > 0 && stream.next_pace_ns > now_ns) {
-                continue;
-            }
-            if (stream.file_still_valid && !stream.file_still_valid()) {
+        if (stream.file) {
+            auto& file = *stream.file;
+            if (file.read ? (!file.read_ready || file.next_pace_ns > now_ns) : file_retry_ns_ > now_ns) continue;
+            if (file.still_valid && !file.still_valid()) {
                 if (!stream_error(sink, stream_ids_[slot], Cancel)) {
                     cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
                     if constexpr (local_credit) send_credit_ = credit;
@@ -918,21 +934,20 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
                 ++emitted_frames;
                 continue;
             }
-            const std::size_t remaining = stream.file_length - stream.sent;
-            std::size_t limit = std::min({remaining, cap,
-                                          static_cast<std::size_t>(credit),
-                                          static_cast<std::size_t>(stream.send_credit)});
-            if (stream.file_burst_bytes > 0 && stream.sent < stream.file_burst_bytes) {
-                limit = std::min(limit, stream.file_burst_bytes - stream.sent);
+            const std::size_t remaining = file.length - stream.sent;
+            auto available = std::min({remaining, static_cast<std::size_t>(credit),
+                                       static_cast<std::size_t>(stream.send_credit)});
+            if (file.burst_bytes > stream.sent) available = std::min(available, file.burst_bytes - stream.sent);
+
+            if (!file.read && read_file) {
+                // Start the next read during the pace interval when current flow credit permits it.
+                file.read = read_file(stream_ids_[slot], file.fd, file.offset + stream.sent,
+                                      std::min(available, MaxAdaptiveDataFrame));
+                if (!file.read) file_retry_ns_ = now_ns + FileReadRetryNs;
+                continue;
             }
-            if (file_scratch_.size() < limit) file_scratch_.resize(limit);
-            std::size_t got = 0;
-            try {
-                got = stream.file.pread_exact(std::span(file_scratch_).first(limit), stream.file_offset + stream.sent);
-            } catch (...) {
-                got = 0;
-            }
-            if (got != limit) {
+            const auto limit = file.read ? std::min({available, cap, file.read->length - file.read_sent}) : 0;
+            if (limit == 0 || limit > file.read->received - file.read_sent) {
                 if (!stream_error(sink, stream_ids_[slot], Internal)) {
                     cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
                     if constexpr (local_credit) send_credit_ = credit;
@@ -943,11 +958,12 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
             }
             const bool last = (limit == remaining);
             if (!emit(sink, Data, last ? End : 0, stream_ids_[slot],
-                      std::span(file_scratch_).first(limit))) {
+                      std::span(file.read->bytes.get() + file.read_sent, limit))) {
                 cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
                 if constexpr (local_credit) send_credit_ = credit;
                 return std::nullopt;
             }
+            const bool paced = file.burst_bytes > 0 && file.pace_bytes_per_sec > 0 && stream.sent >= file.burst_bytes;
             stream.sent += limit;
             credit -= static_cast<std::int64_t>(limit);
             stream.send_credit -= static_cast<std::int64_t>(limit);
@@ -957,14 +973,20 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
                 note_stream_completed();
                 release(slot);
             } else {
+                file.read_sent += limit;
+                if (file.read_sent == file.read->length) {
+                    file.read.reset();
+                    file.read_sent = 0;
+                    file.read_ready = false;
+                }
                 if (stream.send_credit == 0) send_ready_ &= ~(ReadyMask{1} << slot);
                 if (paced && now_ns > 0) {
                     const std::int64_t delay_ns =
                         (static_cast<std::int64_t>(limit) * 1'000'000'000LL) /
-                        static_cast<std::int64_t>(stream.file_pace_bytes_per_sec);
-                    stream.next_pace_ns = now_ns + std::max<std::int64_t>(delay_ns, 1'000'000LL);
+                        static_cast<std::int64_t>(file.pace_bytes_per_sec);
+                    file.next_pace_ns = now_ns + std::max<std::int64_t>(delay_ns, 1'000'000LL);
                 } else {
-                    stream.next_pace_ns = 0;
+                    file.next_pace_ns = 0;
                 }
             }
         } else {

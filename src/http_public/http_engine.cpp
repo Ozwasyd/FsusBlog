@@ -537,6 +537,22 @@ struct HttpServer::Impl {
     WorkPool general_work{4096};
     WorkPool cold_work;
     WorkPool bulk_export_work{6, true};
+    static constexpr std::ptrdiff_t H2FileReadCap = 128;
+    using H2FileSlots = std::counting_semaphore<H2FileReadCap>;
+    struct H2FileRead : http2::Connection::FileRead {
+        explicit H2FileRead(H2FileSlots& slots) : slots(slots) {}
+        ~H2FileRead() {
+            if (charged) {
+                bytes.reset();
+                slots.release();
+            }
+        }
+
+        H2FileSlots& slots;
+        bool charged = false;
+    };
+    H2FileSlots h2_file_slots{H2FileReadCap};
+    WorkPool h2_file_work{H2FileReadCap};
 
     Impl(Router& r, RequestPipelineConfig pcfg)
         : router(r),
@@ -559,6 +575,7 @@ struct HttpServer::Impl {
         general_work.start(n);
         cold_work.start(4);
         bulk_export_work.start(3);
+        if (cfg.enable_http2) h2_file_work.start(4);
     }
 
     void wake_all_reactors() noexcept {
@@ -582,9 +599,11 @@ struct HttpServer::Impl {
         general_work.close(true);
         cold_work.close(false); // Queued reads have no effects; the reactor is closing their sockets.
         bulk_export_work.close(false);
+        h2_file_work.close(false);
         general_work.join();
         cold_work.join();
         bulk_export_work.join();
+        h2_file_work.join();
     }
 
     bool check_ip_rate(std::string_view ip, std::size_t policy_slot, int limit_per_sec) {
@@ -1143,7 +1162,8 @@ struct H2ConnState {
     http2::OutputQueue output;
     std::unordered_map<std::uint32_t, std::stop_source> in_flight_cancels;
     std::deque<H2PendingCompletion> pending_completions;
-    std::int64_t next_pace_ns = 0;
+    std::int64_t next_send_wake_ns = 0;
+    bool file_read_ready_for_drive = false;
     bool read_eof = false;
     bool closing = false;
 };
@@ -1602,6 +1622,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         Response resp;
     };
 
+    struct CompletedH2FileRead {
+        int fd;
+        std::uint64_t conn_id;
+        std::uint32_t stream_id;
+        std::shared_ptr<http2::Connection::FileRead> read;
+    };
+
     static constexpr std::uint64_t kListenerEventTag = std::numeric_limits<std::uint64_t>::max() - 1ULL;
 
     struct alignas(64) WorkerCtx {
@@ -1609,6 +1636,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         int own_listener_fd = -1; // Per-reactor direct accept FD (io_threads==1 or Linux SO_REUSEPORT)
         LockFreeMpscQueue<sys::AcceptedClient> incoming_clients;
         LockFreeMpscQueue<CompletedResp> completed;
+        LockFreeMpscQueue<CompletedH2FileRead> completed_h2_file_reads;
     };
     auto worker_ctxs = std::make_shared<std::vector<std::unique_ptr<WorkerCtx>>>();
     for (std::size_t i = 0; i < io_threads; ++i) {
@@ -1713,7 +1741,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
             } conns;
 
-            // Min-heap of ONLY active paced-sendfile timers (shared by HTTP/1.1 and HTTP/2!)
+            // Min-heap of active file send timers, including HTTP/2 read-admission retries.
             struct PacedEntry {
                 std::int64_t due_ns = 0;
                 int fd = -1;
@@ -2051,6 +2079,32 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     lane == WorkerLane::BulkExport ? "Bulk export capacity busy." : "Server execution queue saturated.");
             };
 
+            auto submit_h2_file_read = [&](const ConnState& cs, std::uint32_t stream_id,
+                                           const std::shared_ptr<const sys::FileFd>& file,
+                                           std::uint64_t offset, std::size_t length)
+                -> std::shared_ptr<http2::Connection::FileRead> {
+                auto read = std::make_shared<Impl::H2FileRead>(impl_->h2_file_slots);
+                if (!impl_->h2_file_slots.try_acquire()) return {};
+                read->charged = true;
+                read->length = length;
+                auto cancel = read->cancel.get_token();
+                if (!impl_->h2_file_work.enqueue(
+                        [worker_ctxs, wi, fd = cs.fd, conn_id = cs.conn_id, stream_id, read, file, offset, length, cancel] {
+                            try {
+                                read->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
+                                if (cancel.stop_requested()) return;
+                                read->received = file->pread_exact({read->bytes.get(), length}, offset);
+                            } catch (...) {
+                                read->received = 0;
+                            }
+                            if (cancel.stop_requested()) return;
+                            auto& dst = *(*worker_ctxs)[wi];
+                            dst.completed_h2_file_reads.push({fd, conn_id, stream_id, read});
+                            dst.poller.wake();
+                        }, cancel)) return {};
+                return read;
+                };
+
             auto drive_h2 = [&](ConnState& cs, bool readable, bool writable, std::int64_t now_ns) -> bool {
                 auto& h2 = *cs.h2;
                 const int fd = cs.fd;
@@ -2059,6 +2113,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
                 const http2::OutputQueue::Write writer = [&](auto spans, bool& blocked) {
                     return sys::writev_nonblocking(fd, spans, blocked);
+                };
+                const http2::Connection::FileReader read_file = [&cs, &submit_h2_file_read](
+                    std::uint32_t stream_id, const std::shared_ptr<const sys::FileFd>& file,
+                    std::uint64_t offset, std::size_t length) {
+                    return submit_h2_file_read(cs, stream_id, file, offset, length);
                 };
                 const http2::Connection::Dispatch dispatch = [&](std::uint32_t stream_id, Request& request) -> std::optional<Response> {
                     impl_->stat_h2_streams.add();
@@ -2199,7 +2258,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         const auto frame_cap = h2.connection.recommended_data_frame_cap();
                         const auto budget = h2.output.pump_frame_budget(frame_cap);
                         if (budget == 0) break;
-                        const auto n = h2.connection.pump(sink, now_ns, budget);
+                        const auto n = h2.connection.pump(sink, now_ns, budget, read_file);
                         if (!n) { h2.closing = true; break; }
                         if (*n == 0) break;
                         progressed = true;
@@ -2226,11 +2285,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     cs.header_start_ns = 0;
                 }
 
-                // Schedule paced file streaming wakeup if any active file stream is waiting on its pacing timer
-                const std::int64_t next_pace = h2.connection.earliest_pace_ns();
-                if (next_pace > now_ns && next_pace != h2.next_pace_ns) {
-                    h2.next_pace_ns = next_pace;
-                    paced_heap.push(PacedEntry{next_pace, cs.fd, cs.conn_id});
+                // Waiting reads wake via their completion queue. Pacing and admission retries use timers.
+                const std::int64_t next_wake = h2.closing ? 0 : h2.connection.next_send_wake_ns(now_ns);
+                if (next_wake != h2.next_send_wake_ns) {
+                    h2.next_send_wake_ns = next_wake;
+                    if (next_wake > 0) paced_heap.push(PacedEntry{next_wake, cs.fd, cs.conn_id});
                 }
 
                 // Finish draining connections once all active streams & queued completions finish
@@ -2460,15 +2519,39 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     });
                 }
 
-                // 3. O(log P) Min-Heap Flush for active paced-sendfile timers (HTTP/1.1 + HTTP/2)
+                if (wctx.completed_h2_file_reads.has_ready()) {
+                    // Apply a batch before driving any connection, so pumping cannot extend this drain.
+                    std::array<ConnState*, Impl::H2FileReadCap> ready;
+                    std::size_t count = 0;
+                    wctx.completed_h2_file_reads.try_drain([&](CompletedH2FileRead& item) {
+                        ConnState* cs = conns.find(item.fd);
+                        if (!cs || cs->conn_id != item.conn_id || !cs->h2 || cs->h2->closing) return;
+                        auto& h2 = *cs->h2;
+                        if (h2.connection.complete_file_read(item.stream_id, item.read) && !h2.file_read_ready_for_drive) {
+                            h2.file_read_ready_for_drive = true;
+                            ready[count++] = cs;
+                        }
+                    });
+                    for (auto* cs : std::span(ready).first(count)) {
+                        cs->h2->file_read_ready_for_drive = false;
+                        const auto fd = cs->fd;
+                        try {
+                            if (!drive_h2(*cs, false, false, now_ns)) close_conn(fd);
+                        } catch (...) {
+                            close_conn(fd);
+                        }
+                    }
+                }
+
+                // 3. O(log P) Min-Heap Flush for active file send timers (HTTP/1.1 + HTTP/2)
                 while (!paced_heap.empty() && paced_heap.top().due_ns <= now_ns) {
                     PacedEntry pe = paced_heap.top();
                     paced_heap.pop();
                     ConnState* cs = conns.find(pe.fd);
                     if (!cs || cs->conn_id != pe.conn_id) continue;
                     if (cs->protocol == ConnProtocol::Http2 && cs->h2) {
-                        if (cs->h2->next_pace_ns != pe.due_ns) continue;
-                        cs->h2->next_pace_ns = 0;
+                        if (cs->h2->next_send_wake_ns != pe.due_ns) continue;
+                        cs->h2->next_send_wake_ns = 0;
                         try {
                             if (!drive_h2(*cs, false, false, now_ns)) close_conn(pe.fd);
                         } catch (...) {
@@ -2506,8 +2589,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             auto& h2 = *cs->h2;
                             if (cs->header_start_ns > 0 && (now_ns - cs->header_start_ns) >= hdr_timeout_ns) {
                                 evict_fds.push_back(cfd);
-                            } else if ((!h2.output.empty() || h2.connection.has_stalled_response()) &&
-                                       h2.next_pace_ns == 0 && (now_ns - cs->last_activity_ns) >= write_stall_ns) {
+                            } else if ((!h2.output.empty() || h2.connection.has_stalled_response(now_ns)) &&
+                                       (now_ns - cs->last_activity_ns) >= write_stall_ns) {
                                 evict_fds.push_back(cfd);
                             } else if (h2.connection.has_receiving_stream() &&
                                        (now_ns - cs->last_activity_ns) >= write_stall_ns) {
@@ -2847,6 +2930,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             wctx.completed.drain([](CompletedResp& item) {
                 if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
             });
+            wctx.completed_h2_file_reads.drain([](CompletedH2FileRead&) {});
         });
     }
 
