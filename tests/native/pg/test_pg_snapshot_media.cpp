@@ -1,6 +1,8 @@
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.crypto;
+import fsus.zip;
 import fsus.aeds;
 import fsus.contracts;
 import fsus.pg;
@@ -508,6 +510,7 @@ void test_pg_hot_articles_refresh_parity() {
     pg::InstanceLease lease(cfg);
     require(lease.start().ok, "InstanceLease::start schema verification");
     auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    caps.public_hot_articles = true;
     pg::PgPool snapshot_pool(cfg, 1);
     snapshot_pool.prewarm(1);
     server::Publications pubs(caps, lease);
@@ -527,10 +530,75 @@ void test_pg_hot_articles_refresh_parity() {
 
     pubs.refresh_hot_articles_from_db(snapshot_pool, pg::DbClass::Background);
     const auto hot = pubs.current_hot();
+    const auto* first = hot ? hot->find(1) : nullptr;
     require(hot && hot->bound_snapshot.lock().get() == before.get() &&
-            hot->frames_by_size.size() > 1 && hot->frames_by_size[1].raw == frame &&
+            hot->slices_by_size.size() == before->articles.size() + 1 && first && first->frame.raw == frame &&
             snapshot_pool.p99_lease_us(pg::DbClass::Background) > 0,
             "Hot refresh on a one-slot pool returns its lease and preserves ranking and exact bytes");
+
+    server::InboxStreamHub hub;
+    server::ServerRuntimeContext runtime{
+        .capabilities = caps, .lease = lease, .pool = snapshot_pool, .publications = pubs, .inbox_hub = hub,
+    };
+    http::Router router;
+    server::map_public_and_media_endpoints(router, runtime);
+    http::RequestPipelineConfig pipe;
+    pipe.lease_is_current = [&] { return lease.is_current(); };
+    http::HttpServer srv(router, pipe);
+    srv.bind_and_start("127.0.0.1", 0, 1);
+
+    const auto check_http = [&](std::size_t size, std::string_view generation,
+                                const std::vector<std::uint8_t>& raw) {
+        const auto route = std::format("/api/binary/article/hot/{}.aeds", size);
+        const auto etag = std::format("\"{}\"", to_lower_hex(crypto::Sha256::hash(raw)));
+        const auto port = srv.bound_port();
+        const auto plain = test::http_loopback_request(port, "GET", route);
+        require(plain.status == 200 && plain.body == raw && plain.header("ETag") == etag &&
+                plain.header(wire::headers::SearchIndexGeneration) == generation,
+                "Hot GET keeps the exact AEDS bytes, ETag and generation");
+
+        const auto negotiated = test::http_loopback_request(port, "GET", route, "Accept-Encoding: gzip\r\n");
+        require(negotiated.status == 200 && negotiated.header("ETag") == etag, "Hot GET negotiates the same ETag");
+        if (raw.size() >= 1024) {
+            const auto packed = zip::gzip_compress(raw, 1);
+            require(packed.size() + 64 < raw.size() && negotiated.header("Content-Encoding") == "gzip" &&
+                    negotiated.body == packed, "Compressible rankings keep the exact gzip bytes");
+        } else {
+            require(!negotiated.header("Content-Encoding") && negotiated.body == raw, "Small rankings keep their raw bytes");
+        }
+
+        const auto guarded = test::http_loopback_request(
+            port, "HEAD", route + "?generation=" + std::string(generation));
+        require(guarded.status == 204 && guarded.body.empty() && guarded.header("ETag") == etag,
+                "Generation-guarded HEAD uses the same ETag");
+        const auto conditional = test::http_loopback_request(
+            port, "GET", route, "If-None-Match: " + etag + "\r\n");
+        require(conditional.status == 304 && conditional.body.empty() && conditional.header("ETag") == etag,
+                "If-None-Match on the same ranking returns 304");
+    };
+    check_http(1, before->generation_header, frame);
+    std::vector<const contracts::PublishedArticleRecord*> all;
+    all.reserve(before->articles.size());
+    for (const auto& article : before->articles) all.push_back(article.id == first_id ? &expected : &article);
+    std::ranges::sort(all, [](const auto* lhs, const auto* rhs) {
+        return std::tie(lhs->views, lhs->id) > std::tie(rhs->views, rhs->id);
+    });
+    const auto terminal = contracts::encode_article_hot_frame_ptrs(before->generation, all);
+    check_http(all.size(), before->generation_header, terminal);
+    check_http(wire::limits::PublicArticleHotMaxSize, before->generation_header, terminal);
+
+    opts.num_articles = 0;
+    (void)fsus::test::seed_dataset(db, opts);
+    (void)pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+    pubs.refresh_hot_articles_from_db(snapshot_pool, pg::DbClass::Background);
+    const auto empty = pubs.current();
+    const auto empty_hot = pubs.current_hot();
+    require(empty && empty->articles.empty() && empty_hot && empty_hot->slices_by_size.size() == 2,
+            "An empty site stores one pre-encoded ranking");
+    const auto empty_frame = contracts::encode_article_hot_frame_ptrs(empty->generation, {});
+    check_http(1, empty->generation_header, empty_frame);
+    check_http(wire::limits::PublicArticleHotMaxSize, empty->generation_header, empty_frame);
+    srv.stop();
     lease.stop();
 }
 
