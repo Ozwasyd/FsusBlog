@@ -1,6 +1,7 @@
 import std;
 import fsus.types;
 import fsus.crypto;
+import fsus.v1_crypto;
 import fsus.zip;
 import fsus.aeds;
 import fsus.contracts;
@@ -66,6 +67,20 @@ void run_microbenchmarks() {
     }
     const double sign_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * sign_count);
     std::cout << std::format("  P-256 RFC 6979 sign (384 B) : {:8.2f} ms/op\n", sign_ms);
+
+    std::array<std::uint8_t, 64> rsa_bytes;
+    rsa_bytes.fill(0xdb);
+    const auto rsa_modulus = v1_crypto::BigUint::from_be_bytes(rsa_bytes);
+    rsa_bytes.fill(0xa5);
+    const auto rsa_exponent = v1_crypto::BigUint::from_be_bytes(rsa_bytes);
+    constexpr int rsa_power_count = 8;
+    t0 = monotonic_ns();
+    for (int i = 0; i < rsa_power_count; ++i) {
+        const auto result = v1_crypto::BigUint::mod_pow(v1_crypto::BigUint(3 + i), rsa_exponent, rsa_modulus);
+        sink = static_cast<std::uint8_t>(sink ^ result.get_bit(i));
+    }
+    const double rsa_power_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * rsa_power_count);
+    std::cout << std::format("  V1 RSA mod_pow (512-bit) : {:8.2f} ms/op\n", rsa_power_ms);
 
     // 2. AES-256-GCM throughput (1 MiB x 8 = 8 MiB)
     std::array<std::uint8_t, 32> key{};

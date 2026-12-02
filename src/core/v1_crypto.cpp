@@ -900,19 +900,27 @@ BigUint BigUint::add(const BigUint& a, const BigUint& b) {
     return r;
 }
 
-BigUint BigUint::sub(const BigUint& a, const BigUint& b) {
-    if (cmp(a, b) <= 0) return BigUint(0);
-    BigUint r;
-    r.limbs.resize(a.limbs.size(), 0);
+namespace {
+
+// The caller ensures value is at least subtrahend.
+void subtract_in_place(BigUint& value, const BigUint& subtrahend) noexcept {
     std::uint64_t borrow = 0;
-    for (std::size_t i = 0; i < a.limbs.size(); ++i) {
-        std::uint64_t bv = i < b.limbs.size() ? b.limbs[i] : 0ULL;
-        u128 d = static_cast<u128>(a.limbs[i]) - bv - borrow;
-        r.limbs[i] = static_cast<std::uint64_t>(d);
-        borrow = (d >> 127) ? 1 : 0;
+    for (std::size_t i = 0; i < value.limbs.size(); ++i) {
+        const auto limb = i < subtrahend.limbs.size() ? subtrahend.limbs[i] : 0;
+        const auto difference = static_cast<u128>(value.limbs[i]) - limb - borrow;
+        value.limbs[i] = static_cast<std::uint64_t>(difference);
+        borrow = static_cast<std::uint64_t>(difference >> 127);
     }
-    r.trim();
-    return r;
+    value.trim();
+}
+
+} // namespace
+
+BigUint BigUint::sub(const BigUint& a, const BigUint& b) {
+    if (cmp(a, b) <= 0) return {};
+    BigUint result = a;
+    subtract_in_place(result, b);
+    return result;
 }
 
 BigUint BigUint::mul(const BigUint& a, const BigUint& b) {
@@ -932,35 +940,51 @@ BigUint BigUint::mul(const BigUint& a, const BigUint& b) {
     return r;
 }
 
-std::pair<BigUint, BigUint> BigUint::divmod(const BigUint& a, const BigUint& b) {
-    if (b.is_zero()) throw std::runtime_error("BigUint division by zero");
-    int c = cmp(a, b);
-    if (c < 0) return {BigUint(0), a};
-    if (c == 0) return {BigUint(1), BigUint(0)};
+namespace {
 
-    BigUint q, rem;
-    std::size_t nbits = a.bit_length();
-    q.limbs.assign((nbits + 63) / 64, 0);
-    for (std::size_t i = nbits; i-- > 0;) {
-        // rem = (rem << 1) | bit
-        std::uint64_t carry = a.get_bit(i) ? 1ULL : 0ULL;
-        for (auto& limb : rem.limbs) {
-            std::uint64_t next_c = limb >> 63;
+BigUint divide_remainder(const BigUint& dividend, const BigUint& divisor, BigUint* quotient) {
+    if (divisor.is_zero()) throw std::runtime_error("BigUint division by zero");
+    const int order = BigUint::cmp(dividend, divisor);
+    if (order < 0) return dividend;
+    if (order == 0) {
+        if (quotient) quotient->limbs.push_back(1);
+        return {};
+    }
+
+    // The highest n - 1 limbs already fit below an n-limb divisor. With a
+    // seeded remainder, each remaining limb contributes all 64 bits.
+    const auto prefix_limbs = divisor.limbs.size() - 1;
+    const auto bits = prefix_limbs == 0 ? dividend.bit_length() : (dividend.limbs.size() - prefix_limbs) * 64;
+    BigUint remainder;
+    remainder.limbs.reserve(divisor.limbs.size() + 1);
+    remainder.limbs.assign(dividend.limbs.end() - prefix_limbs, dividend.limbs.end());
+    if (quotient) quotient->limbs.resize((bits + 63) / 64);
+    for (std::size_t i = bits; i-- > 0;) {
+        std::uint64_t carry = dividend.get_bit(i);
+        for (auto& limb : remainder.limbs) {
+            const auto next = limb >> 63;
             limb = (limb << 1) | carry;
-            carry = next_c;
+            carry = next;
         }
-        if (carry) rem.limbs.push_back(carry);
-        if (cmp(rem, b) >= 0) {
-            rem = sub(rem, b);
-            q.limbs[i / 64] |= (1ULL << (i % 64));
+        if (carry) remainder.limbs.push_back(carry);
+        if (BigUint::cmp(remainder, divisor) >= 0) {
+            subtract_in_place(remainder, divisor);
+            if (quotient) quotient->limbs[i / 64] |= (1ULL << (i % 64));
         }
     }
-    q.trim();
-    rem.trim();
-    return {std::move(q), std::move(rem)};
+    return remainder;
 }
 
-BigUint BigUint::mod(const BigUint& a, const BigUint& m) { return divmod(a, m).second; }
+} // namespace
+
+std::pair<BigUint, BigUint> BigUint::divmod(const BigUint& a, const BigUint& b) {
+    BigUint quotient;
+    auto remainder = divide_remainder(a, b, &quotient);
+    quotient.trim();
+    return {std::move(quotient), std::move(remainder)};
+}
+
+BigUint BigUint::mod(const BigUint& a, const BigUint& m) { return divide_remainder(a, m, nullptr); }
 BigUint BigUint::mod_mul(const BigUint& a, const BigUint& b, const BigUint& m) { return mod(mul(a, b), m); }
 
 BigUint BigUint::mod_pow(const BigUint& base, const BigUint& exp, const BigUint& m) {
