@@ -452,16 +452,20 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
     proj->generation_header = snap->generation_header;
     proj->bound_snapshot = snap;
     const std::size_t max_sz = std::min<std::size_t>(wire::limits::PublicArticleHotMaxSize, ranked_ptrs.size());
-    // An empty ranking still has one canonical frame and ETag.
-    const std::size_t terminal_size = std::max<std::size_t>(1, max_sz);
-    proj->slices_by_size.resize(terminal_size + 1);
-    for (std::size_t sz = 1; sz <= terminal_size; ++sz) {
-        const std::size_t take = std::min(sz, max_sz);
+    proj->frames_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
+    proj->etags_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
+    for (std::size_t sz = 1; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
+        std::size_t take = std::min(sz, max_sz);
+        if (sz > max_sz && max_sz > 0) {
+            // Identical to max_sz slice — copy once
+            proj->frames_by_size[sz] = proj->frames_by_size[max_sz];
+            proj->etags_by_size[sz] = proj->etags_by_size[max_sz];
+            continue;
+        }
         auto frame = contracts::encode_article_hot_frame_ptrs(snap->generation, ranked_ptrs.first(take));
         auto dig = crypto::Sha256::hash(frame);
-        auto& slice = proj->slices_by_size[sz];
-        slice.etag = std::format("\"{}\"", to_lower_hex(dig));
-        slice.frame = make_precompressed(std::move(frame));
+        proj->etags_by_size[sz] = std::format("\"{}\"", to_lower_hex(dig));
+        proj->frames_by_size[sz] = make_precompressed(std::move(frame));
     }
     return proj;
 }
@@ -1620,7 +1624,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     snap->preencoded_seo_aeds = contracts::encode_seo_config_frame(snap->seo);
     snap->preencoded_compliance_aeds = contracts::encode_compliance_config_frame(snap->compliance);
 
-    // Pre-encode distinct hot article prefixes with SHA-256 ETags and gzip.
+    // Pre-encode ALL Hot Articles slices (1..PublicArticleHotMaxSize) + SHA-256 ETags + Gzip
     std::shared_ptr<HotArticlesProjection> hot_proj;
     {
         const std::size_t hot_n = std::min<std::size_t>(wire::limits::PublicArticleHotMaxSize, snap->popular_article_order.size());
@@ -1628,8 +1632,8 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         hot_ptrs.reserve(hot_n);
         for (std::size_t i = 0; i < hot_n; ++i) hot_ptrs.push_back(&snap->articles[snap->popular_article_order[i]]);
         hot_proj = build_hot_projection_from_ptrs(snap, hot_ptrs);
-        if constexpr (wire::limits::PublicArticleHotMaxSize >= 10) {
-            if (const auto* top10 = hot_proj->find(10)) snap->preencoded_hot_top10_aeds = top10->frame.raw;
+        if (wire::limits::PublicArticleHotMaxSize >= 10) {
+            snap->preencoded_hot_top10_aeds = hot_proj->frames_by_size[10].raw;
         }
     }
 

@@ -492,10 +492,9 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             // O(1) lock-free pre-encoded hot projection for ALL sizes 1..PublicArticleHotMaxSize (0 sort, 0 SHA-256!)
             auto hot = runtime.publications.current_hot();
             const std::size_t sz = static_cast<std::size_t>(*count);
-            const auto* slice = hot && hot->generation == snap->generation ? hot->find(sz) : nullptr;
-            if (slice) {
-                const auto& frame = slice->frame;
-                const auto& etag = slice->etag;
+            if (hot && hot->generation == snap->generation &&
+                sz < hot->frames_by_size.size() && !hot->frames_by_size[sz].raw.empty()) {
+                const std::string& etag = hot->etags_by_size[sz];
                 runtime.publications.require_same(snap);
                 if (!is_head && if_none_match_matches(req, etag)) {
                     http::Response not_mod;
@@ -506,14 +505,14 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 }
                 http::Response resp = is_head
                     ? http::Response{}
-                    : http::Response::aeds_shared_gz(hot, frame.raw, frame.gzip);
+                    : http::Response::aeds_shared_gz(hot, hot->frames_by_size[sz].raw, hot->frames_by_size[sz].gzip);
                 if (is_head) resp.status = 204;
                 resp.set_header("ETag", etag);
                 resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
                 return resp;
             }
 
-            // Missing cached data falls back to the current snapshot.
+            // Fallback when unit test built PublicSnapshot manually without HotArticlesProjection
             if (req.on_reactor_thread && snap->articles.size() > 64) {
                 return http::Response::defer_to_work_pool();
             }

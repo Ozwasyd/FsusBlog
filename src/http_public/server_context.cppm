@@ -152,24 +152,14 @@ struct PublishedMediaKeyHash {
     }
 };
 
-// Pre-encoded prefixes serving hot article requests for sizes 1..PublicArticleHotMaxSize.
+// Pre-encoded Hot Articles Projection for all sizes 1..PublicArticleHotMaxSize (V2 PublicHotArticles parity)
 struct HotArticlesProjection {
-    struct Slice {
-        PrecompressedBlob frame;
-        std::string etag;
-    };
-
     std::int64_t generation = 1;
     std::string generation_header = "1";
     std::weak_ptr<const struct PublicSnapshot> bound_snapshot;
-    // Index zero is unused. The last prefix also serves requests for larger sizes.
-    std::vector<Slice> slices_by_size;
-
-    [[nodiscard]] const Slice* find(std::size_t size) const noexcept {
-        if (slices_by_size.size() <= 1) return nullptr;
-        const auto& slice = slices_by_size[std::min(size, slices_by_size.size() - 1)];
-        return slice.frame.raw.empty() ? nullptr : &slice;
-    }
+    // Index [size] for size in 1..max_size (index 0 unused)
+    std::vector<PrecompressedBlob> frames_by_size;
+    std::vector<std::string> etags_by_size;
 };
 
 // Sharded Tiered Cold Article LRU + SingleFlight Cache (16-shard wait-free reactor probe + bounded work-pool build)
