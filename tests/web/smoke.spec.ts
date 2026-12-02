@@ -111,6 +111,16 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     assertCleanDiagnostics(diag)
   })
 
+  test('article detail shows the safe text fallback when Markdown Wasm is unavailable', async ({ page }) => {
+    await page.route(/\/assets\/markdown_(?:basic|simd)-[^/]+\.wasm$/, route => route.abort())
+    const response = await page.goto(`/article/${ARTICLE_ID}`)
+    expect(response?.status()).toBe(200)
+
+    const body = page.locator('#app[data-v-app] [data-fsus-article-read-body]')
+    await expect(body.locator('pre code')).toContainText('零外部依赖 C++23 模块引擎实测')
+    await expect(page.locator('[data-fsus-article-read-body]')).toHaveCount(1)
+  })
+
   test('archive, search, and policy pages navigate cleanly without console errors or overflow', async ({ page }) => {
     const diag = attachDiagnostics(page)
     for (const route of ['/archive', '/search', '/about']) {

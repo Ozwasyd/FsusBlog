@@ -64,6 +64,14 @@ export async function preloadPublicEntry(route: { name: unknown; params: Record<
   const entry = document.querySelector('#app')
   if (!entry?.firstElementChild) return
   if (isSitePageSlug(route.name)) return
+  const serverBody = route.name === 'article' && entry.querySelector('.public-initial [data-fsus-article-read-body]')
+  if (serverBody) {
+    // Give the server article a frame to paint before warming the shared runtime.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (serverBody.isConnected)
+        void import('@ozwasyd/fsusui/wasm').then(({ initMarkdownRuntime }) => initMarkdownRuntime()).catch(() => {})
+    }))
+  }
   await fetchPublicRoute(route, AbortSignal.timeout(2_500))
 }
 
