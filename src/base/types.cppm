@@ -236,34 +236,17 @@ namespace detail {
     return true;
 }
 
-#if defined(__aarch64__) && defined(__clang__)
-[[nodiscard, gnu::noinline]] inline bool validate_utf8_after_prefix(std::span<const std::uint8_t> data) noexcept {
-    return validate_utf8_scalar(data);
-}
-
-[[nodiscard]] inline bool validate_utf8_arm_prefix(std::span<const std::uint8_t> data) noexcept {
-    using ByteVec = std::uint8_t __attribute__((ext_vector_type(16)));
-    auto remaining = data.size();
-    const auto* ptr = data.data();
-    while (remaining >= 32) {
-        ByteVec a, b;
-        std::memcpy(&a, ptr, 16);
-        std::memcpy(&b, ptr + 16, 16);
-        if (__builtin_reduce_max(a | b) >= 0x80) break;
-        ptr += 32;
-        remaining -= 32;
-    }
-    // On the first non-ASCII block use the unchanged scalar validator from the block start.
-    return remaining == 0 || validate_utf8_after_prefix({ptr, remaining});
-}
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+[[nodiscard]] bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept;
+void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexcept;
 #endif
 
 } // namespace detail
 
 [[nodiscard]] constexpr bool is_valid_utf8(std::span<const std::uint8_t> data) noexcept {
-#if defined(__aarch64__) && defined(__clang__)
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
     if !consteval {
-        if (data.size() >= 32) return detail::validate_utf8_arm_prefix(data);
+        if (data.size() >= 16) return detail::validate_utf8_simd(data);
     }
 #endif
     return detail::validate_utf8_scalar(data);
@@ -454,6 +437,12 @@ alignas(64) inline constexpr auto B64DecodeUrl = build_b64_decode_lut(true);
     char* dst = out.data();
     const std::uint8_t* src = data.data();
     const std::size_t n = data.size();
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+    if (n >= 16) {
+        detail::to_lower_hex_simd(dst, src, n);
+        return out;
+    }
+#endif
     for (std::size_t i = 0; i < n; ++i) {
         std::uint16_t pair = detail::HexPairLut[src[i]];
         std::memcpy(dst + i * 2, &pair, 2);
@@ -1452,6 +1441,15 @@ public:
         return *this;
     }
 
+    Writer& pad_zeros(std::size_t n) {
+        if (n > 0) {
+            ensure(n);
+            std::memset(raw_data() + pos_, 0, n);
+            pos_ += n;
+        }
+        return *this;
+    }
+
     Writer& bytes(std::span<const std::uint8_t> data) {
         ensure(4 + data.size());
         std::uint8_t* dst = raw_data() + pos_;
@@ -1545,7 +1543,22 @@ public:
     }
 
     [[nodiscard]] std::vector<std::int32_t> i32s(std::uint32_t limit) {
-        return list<std::int32_t>(limit, 4, [](Reader& r) { return r.i32(); });
+        const std::int32_t count = i32();
+        if (count < 0 || static_cast<std::uint32_t>(count) > limit ||
+            static_cast<std::size_t>(count) > rem_.size() / 4) [[unlikely]] {
+            throw ProtocolError("Invalid AEDS collection length");
+        }
+        const std::size_t n = static_cast<std::size_t>(count);
+        std::vector<std::int32_t> out(n);
+        if (n > 0) {
+            auto s = take(n * 4);
+            if constexpr (std::endian::native == std::endian::little) {
+                std::memcpy(out.data(), s.data(), n * 4);
+            } else {
+                for (std::size_t i = 0; i < n; ++i) out[i] = read_i32_le(s.data() + i * 4);
+            }
+        }
+        return out;
     }
 
     template <typename T, typename Fn>

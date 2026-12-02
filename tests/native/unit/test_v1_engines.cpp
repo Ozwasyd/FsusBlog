@@ -95,6 +95,51 @@ void test_zip_and_image_and_js() {
     auto norm_jpg = image::normalize_media_image("photo.jpg", image::MediaFormat::Jpeg, jpg_bytes);
     check(norm_jpg.width == 4 && norm_jpg.height == 4 && image::matches_published_magic(norm_jpg.bytes, image::MediaFormat::Jpeg), "JPEG Q90 normalize");
 
+    // 64x64 smooth gradient + multi-block JPEG Q90 (integer Loeffler-LLM DCT + 9-bit Huff LUT) and PNG roundtrip
+    {
+        image::RgbaBitmap big_bmp{64, 64, std::vector<std::uint8_t>(64 * 64 * 4, 255)};
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                std::size_t off = (static_cast<std::size_t>(y) * 64 + static_cast<std::size_t>(x)) * 4;
+                big_bmp.pixels[off + 0] = static_cast<std::uint8_t>(16 + x * 3);
+                big_bmp.pixels[off + 1] = static_cast<std::uint8_t>(220 - y * 3);
+                big_bmp.pixels[off + 2] = static_cast<std::uint8_t>(64 + ((x + y) & 127));
+                big_bmp.pixels[off + 3] = 255;
+            }
+        }
+        auto big_png = image::encode_png(big_bmp);
+        auto dec_png = image::decode_png(big_png);
+        check(dec_png.has_value() && dec_png->width == 64 && dec_png->height == 64 && dec_png->pixels == big_bmp.pixels,
+              "64x64 PNG lossless roundtrip");
+        auto big_jpg = image::encode_jpeg_q90(big_bmp);
+        auto dec_jpg = image::decode_jpeg(big_jpg);
+        require(dec_jpg.has_value() && dec_jpg->width == 64 && dec_jpg->height == 64, "64x64 JPEG Q90 decode");
+        int max_channel_diff = 0;
+        for (std::size_t i = 0; i < big_bmp.pixels.size(); ++i) {
+            max_channel_diff = std::max(max_channel_diff,
+                std::abs(static_cast<int>(big_bmp.pixels[i]) - static_cast<int>(dec_jpg->pixels[i])));
+        }
+        check(max_channel_diff <= 14, "64x64 JPEG Q90 integer Loeffler-LLM DCT roundtrip accuracy");
+    }
+
+    // DEFLATE inflate wide-copy edge cases (dist==1 RLE, dist==2/3 overlap, dist>=len)
+    {
+        std::vector<std::uint8_t> lz_cases;
+        lz_cases.insert(lz_cases.end(), 2048, 0x41u); // dist == 1
+        for (int i = 0; i < 600; ++i) { lz_cases.push_back(0x12u); lz_cases.push_back(0x34u); } // dist == 2
+        for (int i = 0; i < 500; ++i) { lz_cases.push_back('a'); lz_cases.push_back('b'); lz_cases.push_back('c'); } // dist == 3
+        for (int i = 0; i < 400; ++i) {
+            const char pat[13] = {'F','s','u','s','B','l','o','g','V','3','L','Z','!'};
+            lz_cases.insert(lz_cases.end(), pat, pat + 13);
+        }
+        auto gz_lz = zip::gzip_compress(lz_cases, 6);
+        auto ungz_lz = zip::gzip_decompress(gz_lz);
+        check(ungz_lz.has_value() && *ungz_lz == lz_cases, "DEFLATE wide-copy inflate roundtrip (dist 1/2/3/13)");
+        auto zl_lz = zip::zlib_compress(lz_cases, 1);
+        auto unzl_lz = zip::zlib_decompress(zl_lz);
+        check(unzl_lz.has_value() && *unzl_lz == lz_cases, "Zlib wide-copy inflate roundtrip");
+    }
+
     auto webp_bytes = image::encode_lossless_webp(bmp);
     auto dec_webp = image::decode_static_webp(webp_bytes);
     check(dec_webp.has_value() && dec_webp->width == 4 && dec_webp->height == 4 && dec_webp->pixels == bmp.pixels, "Lossless VP8L WebP roundtrip");
@@ -265,7 +310,7 @@ void test_v1_crypto_redis_js_lua() {
     auto bsig = v1_crypto::blind_rsa_sign(rkp, bst->blinded_msg);
     check(bsig.has_value(), "Blind RSA-PSS sign succeeded");
     // Verify CRT signing matches non-CRT private exponentiation byte-for-byte
-    v1_crypto::BlindRsaKeyPair rkp_no_crt{rkp.pub, rkp.d};
+    v1_crypto::BlindRsaKeyPair rkp_no_crt{rkp.pub, rkp.d, {}, {}, {}, {}, {}};
     auto bsig_no_crt = v1_crypto::blind_rsa_sign(rkp_no_crt, bst->blinded_msg);
     check(bsig_no_crt.has_value() && *bsig == *bsig_no_crt,
           "Blind RSA-PSS CRT sign matches full mod_pow byte-for-byte");

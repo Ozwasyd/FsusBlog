@@ -204,88 +204,119 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
         const std::uint8_t* src = raw->data() + static_cast<std::size_t>(y) * (1 + stride);
         std::uint8_t filter = src[0];
         const std::uint8_t* fdata = src + 1;
+        std::uint8_t* cur = cur_row.data();
+        const std::uint8_t* prev = prev_row.data();
 
-        for (std::size_t x = 0; x < stride; ++x) {
-            int a = (x >= bpp) ? cur_row[x - bpp] : 0;
-            int b = prev_row[x];
-            int c = (x >= bpp) ? prev_row[x - bpp] : 0;
-            std::uint8_t recon = 0;
-            switch (filter) {
-                case 0: recon = fdata[x]; break;
-                case 1: recon = static_cast<std::uint8_t>(fdata[x] + a); break;
-                case 2: recon = static_cast<std::uint8_t>(fdata[x] + b); break;
-                case 3: recon = static_cast<std::uint8_t>(fdata[x] + ((a + b) >> 1)); break;
-                case 4: recon = static_cast<std::uint8_t>(fdata[x] + paeth_predictor(a, b, c)); break;
-                default: return std::nullopt;
-            }
-            cur_row[x] = recon;
+        switch (filter) {
+            case 0:
+                std::memcpy(cur, fdata, stride);
+                break;
+            case 1:
+                for (std::size_t x = 0; x < bpp && x < stride; ++x) {
+                    cur[x] = fdata[x];
+                }
+                for (std::size_t x = bpp; x < stride; ++x) {
+                    cur[x] = static_cast<std::uint8_t>(fdata[x] + cur[x - bpp]);
+                }
+                break;
+            case 2:
+                for (std::size_t x = 0; x < stride; ++x) {
+                    cur[x] = static_cast<std::uint8_t>(fdata[x] + prev[x]);
+                }
+                break;
+            case 3:
+                for (std::size_t x = 0; x < bpp && x < stride; ++x) {
+                    cur[x] = static_cast<std::uint8_t>(fdata[x] + (prev[x] >> 1));
+                }
+                for (std::size_t x = bpp; x < stride; ++x) {
+                    cur[x] = static_cast<std::uint8_t>(fdata[x] + ((static_cast<int>(cur[x - bpp]) + static_cast<int>(prev[x])) >> 1));
+                }
+                break;
+            case 4:
+                for (std::size_t x = 0; x < bpp && x < stride; ++x) {
+                    cur[x] = static_cast<std::uint8_t>(fdata[x] + prev[x]);
+                }
+                for (std::size_t x = bpp; x < stride; ++x) {
+                    cur[x] = static_cast<std::uint8_t>(fdata[x] + paeth_predictor(cur[x - bpp], prev[x], prev[x - bpp]));
+                }
+                break;
+            default:
+                return std::nullopt;
         }
 
         std::uint8_t* dst = bmp.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4;
-        for (int x = 0; x < width; ++x) {
-            std::uint8_t r = 0, g = 0, b = 0, a = 255;
-            if (bit_depth == 8) {
-                if (color_type == 6) {
-                    r = cur_row[static_cast<std::size_t>(x) * 4 + 0];
-                    g = cur_row[static_cast<std::size_t>(x) * 4 + 1];
-                    b = cur_row[static_cast<std::size_t>(x) * 4 + 2];
-                    a = cur_row[static_cast<std::size_t>(x) * 4 + 3];
-                } else if (color_type == 2) {
-                    r = cur_row[static_cast<std::size_t>(x) * 3 + 0];
-                    g = cur_row[static_cast<std::size_t>(x) * 3 + 1];
-                    b = cur_row[static_cast<std::size_t>(x) * 3 + 2];
-                    if (trns.size() == 6 && r == trns[1] && g == trns[3] && b == trns[5]) a = 0;
-                } else if (color_type == 0) {
-                    r = g = b = cur_row[static_cast<std::size_t>(x)];
-                    if (trns.size() == 2 && r == trns[1]) a = 0;
-                } else if (color_type == 4) {
-                    r = g = b = cur_row[static_cast<std::size_t>(x) * 2 + 0];
-                    a = cur_row[static_cast<std::size_t>(x) * 2 + 1];
-                } else if (color_type == 3) {
-                    std::size_t idx = cur_row[static_cast<std::size_t>(x)];
-                    if (idx * 3 + 2 >= plte.size()) return std::nullopt;
-                    r = plte[idx * 3 + 0];
-                    g = plte[idx * 3 + 1];
-                    b = plte[idx * 3 + 2];
-                    if (idx < trns.size()) a = trns[idx];
-                }
-            } else if (bit_depth == 16) {
-                // Downsample 16-bit big-endian channel MSB to 8-bit RGBA8888
-                if (color_type == 6) {
-                    r = cur_row[static_cast<std::size_t>(x) * 8 + 0];
-                    g = cur_row[static_cast<std::size_t>(x) * 8 + 2];
-                    b = cur_row[static_cast<std::size_t>(x) * 8 + 4];
-                    a = cur_row[static_cast<std::size_t>(x) * 8 + 6];
-                } else if (color_type == 2) {
-                    r = cur_row[static_cast<std::size_t>(x) * 6 + 0];
-                    g = cur_row[static_cast<std::size_t>(x) * 6 + 2];
-                    b = cur_row[static_cast<std::size_t>(x) * 6 + 4];
-                } else if (color_type == 4) {
-                    r = g = b = cur_row[static_cast<std::size_t>(x) * 4 + 0];
-                    a = cur_row[static_cast<std::size_t>(x) * 4 + 2];
-                } else {
-                    r = g = b = cur_row[static_cast<std::size_t>(x) * 2 + 0];
-                }
-            } else {
-                // Sub-byte bit depths (1, 2, 4)
-                int per_byte = 8 / bit_depth;
-                int shift = (per_byte - 1 - (x % per_byte)) * bit_depth;
-                int mask = (1 << bit_depth) - 1;
-                int sample = (cur_row[static_cast<std::size_t>(x / per_byte)] >> shift) & mask;
-                if (color_type == 3) {
-                    if (static_cast<std::size_t>(sample) * 3 + 2 >= plte.size()) return std::nullopt;
-                    r = plte[static_cast<std::size_t>(sample) * 3 + 0];
-                    g = plte[static_cast<std::size_t>(sample) * 3 + 1];
-                    b = plte[static_cast<std::size_t>(sample) * 3 + 2];
-                    if (static_cast<std::size_t>(sample) < trns.size()) a = trns[static_cast<std::size_t>(sample)];
-                } else {
-                    r = g = b = static_cast<std::uint8_t>((sample * 255) / mask);
-                }
+        if (bit_depth == 8 && color_type == 6) {
+            std::memcpy(dst, cur, static_cast<std::size_t>(width) * 4);
+        } else if (bit_depth == 8 && color_type == 2 && trns.size() != 6) {
+            for (int x = 0; x < width; ++x) {
+                std::size_t si = static_cast<std::size_t>(x) * 3;
+                std::size_t di = static_cast<std::size_t>(x) * 4;
+                dst[di + 0] = cur[si + 0];
+                dst[di + 1] = cur[si + 1];
+                dst[di + 2] = cur[si + 2];
+                dst[di + 3] = 255;
             }
-            dst[x * 4 + 0] = r;
-            dst[x * 4 + 1] = g;
-            dst[x * 4 + 2] = b;
-            dst[x * 4 + 3] = a;
+        } else {
+            for (int x = 0; x < width; ++x) {
+                std::uint8_t r = 0, g = 0, b = 0, a = 255;
+                if (bit_depth == 8) {
+                    if (color_type == 2) {
+                        r = cur[static_cast<std::size_t>(x) * 3 + 0];
+                        g = cur[static_cast<std::size_t>(x) * 3 + 1];
+                        b = cur[static_cast<std::size_t>(x) * 3 + 2];
+                        if (trns.size() == 6 && r == trns[1] && g == trns[3] && b == trns[5]) a = 0;
+                    } else if (color_type == 0) {
+                        r = g = b = cur[static_cast<std::size_t>(x)];
+                        if (trns.size() == 2 && r == trns[1]) a = 0;
+                    } else if (color_type == 4) {
+                        r = g = b = cur[static_cast<std::size_t>(x) * 2 + 0];
+                        a = cur[static_cast<std::size_t>(x) * 2 + 1];
+                    } else if (color_type == 3) {
+                        std::size_t idx = cur[static_cast<std::size_t>(x)];
+                        if (idx * 3 + 2 >= plte.size()) return std::nullopt;
+                        r = plte[idx * 3 + 0];
+                        g = plte[idx * 3 + 1];
+                        b = plte[idx * 3 + 2];
+                        if (idx < trns.size()) a = trns[idx];
+                    }
+                } else if (bit_depth == 16) {
+                    // Downsample 16-bit big-endian channel MSB to 8-bit RGBA8888
+                    if (color_type == 6) {
+                        r = cur[static_cast<std::size_t>(x) * 8 + 0];
+                        g = cur[static_cast<std::size_t>(x) * 8 + 2];
+                        b = cur[static_cast<std::size_t>(x) * 8 + 4];
+                        a = cur[static_cast<std::size_t>(x) * 8 + 6];
+                    } else if (color_type == 2) {
+                        r = cur[static_cast<std::size_t>(x) * 6 + 0];
+                        g = cur[static_cast<std::size_t>(x) * 6 + 2];
+                        b = cur[static_cast<std::size_t>(x) * 6 + 4];
+                    } else if (color_type == 4) {
+                        r = g = b = cur[static_cast<std::size_t>(x) * 4 + 0];
+                        a = cur[static_cast<std::size_t>(x) * 4 + 2];
+                    } else {
+                        r = g = b = cur[static_cast<std::size_t>(x) * 2 + 0];
+                    }
+                } else {
+                    // Sub-byte bit depths (1, 2, 4)
+                    int per_byte = 8 / bit_depth;
+                    int shift = (per_byte - 1 - (x % per_byte)) * bit_depth;
+                    int mask = (1 << bit_depth) - 1;
+                    int sample = (cur[static_cast<std::size_t>(x / per_byte)] >> shift) & mask;
+                    if (color_type == 3) {
+                        if (static_cast<std::size_t>(sample) * 3 + 2 >= plte.size()) return std::nullopt;
+                        r = plte[static_cast<std::size_t>(sample) * 3 + 0];
+                        g = plte[static_cast<std::size_t>(sample) * 3 + 1];
+                        b = plte[static_cast<std::size_t>(sample) * 3 + 2];
+                        if (static_cast<std::size_t>(sample) < trns.size()) a = trns[static_cast<std::size_t>(sample)];
+                    } else {
+                        r = g = b = static_cast<std::uint8_t>((sample * 255) / mask);
+                    }
+                }
+                dst[x * 4 + 0] = r;
+                dst[x * 4 + 1] = g;
+                dst[x * 4 + 2] = b;
+                dst[x * 4 + 3] = a;
+            }
         }
         std::swap(cur_row, prev_row);
     }
@@ -317,15 +348,19 @@ std::vector<std::uint8_t> encode_png(const RgbaBitmap& bmp) {
     write_chunk("IHDR", ihdr);
 
     const std::size_t row_bytes = static_cast<std::size_t>(bmp.width) * 4;
-    std::vector<std::uint8_t> raw;
-    raw.reserve(static_cast<std::size_t>(bmp.height) * (1 + row_bytes));
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(bmp.height) * (1 + row_bytes));
+    std::uint8_t* dst_raw = raw.data();
     for (int y = 0; y < bmp.height; ++y) {
-        raw.push_back(1); // Sub filter for crisp compression
+        *dst_raw++ = 1; // Sub filter for crisp compression
         const std::uint8_t* row = bmp.pixels.data() + static_cast<std::size_t>(y) * row_bytes;
-        for (std::size_t x = 0; x < row_bytes; ++x) {
-            std::uint8_t left = (x >= 4) ? row[x - 4] : 0;
-            raw.push_back(static_cast<std::uint8_t>(row[x] - left));
+        const std::size_t prefix = std::min<std::size_t>(4, row_bytes);
+        for (std::size_t x = 0; x < prefix; ++x) {
+            dst_raw[x] = row[x];
         }
+        for (std::size_t x = prefix; x < row_bytes; ++x) {
+            dst_raw[x] = static_cast<std::uint8_t>(row[x] - row[x - 4]);
+        }
+        dst_raw += row_bytes;
     }
     auto compressed = zip::zlib_compress(raw, 6);
     write_chunk("IDAT", compressed);
@@ -350,88 +385,260 @@ constexpr std::array<int, 64> ZigZag = {
 };
 
 struct JpegHuffTable {
+    static constexpr int FastBits = 9;
+    static constexpr int FastSize = 1 << FastBits;
     bool present = false;
     std::array<int, 17> min_code{};
     std::array<int, 17> max_code{};
     std::array<int, 17> val_ptr{};
+    std::array<std::uint8_t, FastSize> fast_sym{};
+    std::array<std::uint8_t, FastSize> fast_len{};
     std::vector<std::uint8_t> vals;
 };
 
-void idct_8x8(const std::array<int, 64>& coef, std::array<std::uint8_t, 64>& out) noexcept {
-    static const auto cos_tbl = [] {
-        std::array<std::array<double, 8>, 8> t{};
-        constexpr double pi = 3.14159265358979323846;
-        for (int x = 0; x < 8; ++x) {
-            for (int u = 0; u < 8; ++u) {
-                double cu = (u == 0) ? (1.0 / std::sqrt(2.0)) : 1.0;
-                t[static_cast<std::size_t>(x)][static_cast<std::size_t>(u)] =
-                    cu * std::cos(((2.0 * x + 1.0) * u * pi) / 16.0);
-            }
-        }
-        return t;
-    }();
+constexpr std::int64_t dct_descale(std::int64_t x, int n) noexcept {
+    return (x + (std::int64_t{1} << (n - 1))) >> n;
+}
 
-    double tmp[64];
+// 13-bit integer Loeffler-Ligtenberg-Moschytz (LLM) 8x8 IDCT (IJG jidctint scaling).
+// Uses 64-bit intermediates to prevent overflow on extreme crafted quantization tables.
+void idct_8x8(const std::array<int, 64>& coef, std::array<std::uint8_t, 64>& out) noexcept {
+    constexpr int ConstBits = 13;
+    constexpr int Pass1Bits = 2;
+    constexpr std::int64_t F_0_298 =  2446;
+    constexpr std::int64_t F_0_390 =  3196;
+    constexpr std::int64_t F_0_541 =  4433;
+    constexpr std::int64_t F_0_765 =  6270;
+    constexpr std::int64_t F_0_899 =  7373;
+    constexpr std::int64_t F_1_175 =  9633;
+    constexpr std::int64_t F_1_501 = 12299;
+    constexpr std::int64_t F_1_847 = 15137;
+    constexpr std::int64_t F_1_961 = 16069;
+    constexpr std::int64_t F_2_053 = 16819;
+    constexpr std::int64_t F_2_562 = 20995;
+    constexpr std::int64_t F_3_072 = 25172;
+
+    std::int64_t ws[64];
+
+    // Pass 1: rows
     for (int y = 0; y < 8; ++y) {
-        for (int x = 0; x < 8; ++x) {
-            double sum = 0.0;
-            for (int u = 0; u < 8; ++u) {
-                sum += coef[static_cast<std::size_t>(y * 8 + u)] *
-                       cos_tbl[static_cast<std::size_t>(x)][static_cast<std::size_t>(u)];
-            }
-            tmp[y * 8 + x] = sum * 0.5;
+        const int* c = coef.data() + y * 8;
+        std::int64_t* w = ws + y * 8;
+        if ((c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7]) == 0) {
+            const std::int64_t dc = static_cast<std::int64_t>(c[0]) << Pass1Bits;
+            w[0] = dc; w[1] = dc; w[2] = dc; w[3] = dc;
+            w[4] = dc; w[5] = dc; w[6] = dc; w[7] = dc;
+            continue;
         }
+        std::int64_t z2 = c[2], z3 = c[6];
+        std::int64_t z1 = (z2 + z3) * F_0_541;
+        std::int64_t tmp2 = z1 + z3 * (-F_1_847);
+        std::int64_t tmp3 = z1 + z2 * F_0_765;
+
+        z2 = c[0]; z3 = c[4];
+        std::int64_t tmp0 = (z2 + z3) << ConstBits;
+        std::int64_t tmp1 = (z2 - z3) << ConstBits;
+        std::int64_t tmp10 = tmp0 + tmp3;
+        std::int64_t tmp13 = tmp0 - tmp3;
+        std::int64_t tmp11 = tmp1 + tmp2;
+        std::int64_t tmp12 = tmp1 - tmp2;
+
+        tmp0 = c[7]; tmp1 = c[5]; tmp2 = c[3]; tmp3 = c[1];
+        z1 = tmp0 + tmp3; z2 = tmp1 + tmp2; z3 = tmp0 + tmp2;
+        std::int64_t z4 = tmp1 + tmp3;
+        std::int64_t z5 = (z3 + z4) * F_1_175;
+        tmp0 *= F_0_298;
+        tmp1 *= F_2_053;
+        tmp2 *= F_3_072;
+        tmp3 *= F_1_501;
+        z1 *= -F_0_899;
+        z2 *= -F_2_562;
+        z3 *= -F_1_961;
+        z4 *= -F_0_390;
+        z3 += z5;
+        z4 += z5;
+        tmp0 += z1 + z3;
+        tmp1 += z2 + z4;
+        tmp2 += z2 + z3;
+        tmp3 += z1 + z4;
+
+        w[0] = dct_descale(tmp10 + tmp3, ConstBits - Pass1Bits);
+        w[7] = dct_descale(tmp10 - tmp3, ConstBits - Pass1Bits);
+        w[1] = dct_descale(tmp11 + tmp2, ConstBits - Pass1Bits);
+        w[6] = dct_descale(tmp11 - tmp2, ConstBits - Pass1Bits);
+        w[2] = dct_descale(tmp12 + tmp1, ConstBits - Pass1Bits);
+        w[5] = dct_descale(tmp12 - tmp1, ConstBits - Pass1Bits);
+        w[3] = dct_descale(tmp13 + tmp0, ConstBits - Pass1Bits);
+        w[4] = dct_descale(tmp13 - tmp0, ConstBits - Pass1Bits);
     }
+
+    // Pass 2: columns
     for (int x = 0; x < 8; ++x) {
-        for (int y = 0; y < 8; ++y) {
-            double sum = 0.0;
-            for (int v = 0; v < 8; ++v) {
-                sum += tmp[v * 8 + x] * cos_tbl[static_cast<std::size_t>(y)][static_cast<std::size_t>(v)];
-            }
-            int sample = static_cast<int>(std::lround(sum * 0.5)) + 128;
-            out[static_cast<std::size_t>(y * 8 + x)] = clamp_u8(sample);
+        const std::int64_t* w = ws + x;
+        if ((w[8] | w[16] | w[24] | w[32] | w[40] | w[48] | w[56]) == 0) {
+            const std::uint8_t dc = clamp_u8(static_cast<int>(dct_descale(w[0], Pass1Bits + 3)) + 128);
+            out[static_cast<std::size_t>(0 * 8 + x)] = dc;
+            out[static_cast<std::size_t>(1 * 8 + x)] = dc;
+            out[static_cast<std::size_t>(2 * 8 + x)] = dc;
+            out[static_cast<std::size_t>(3 * 8 + x)] = dc;
+            out[static_cast<std::size_t>(4 * 8 + x)] = dc;
+            out[static_cast<std::size_t>(5 * 8 + x)] = dc;
+            out[static_cast<std::size_t>(6 * 8 + x)] = dc;
+            out[static_cast<std::size_t>(7 * 8 + x)] = dc;
+            continue;
         }
+        std::int64_t z2 = w[16], z3 = w[48];
+        std::int64_t z1 = (z2 + z3) * F_0_541;
+        std::int64_t tmp2 = z1 + z3 * (-F_1_847);
+        std::int64_t tmp3 = z1 + z2 * F_0_765;
+
+        std::int64_t tmp0 = (w[0] + w[32]) << ConstBits;
+        std::int64_t tmp1 = (w[0] - w[32]) << ConstBits;
+        std::int64_t tmp10 = tmp0 + tmp3;
+        std::int64_t tmp13 = tmp0 - tmp3;
+        std::int64_t tmp11 = tmp1 + tmp2;
+        std::int64_t tmp12 = tmp1 - tmp2;
+
+        tmp0 = w[56]; tmp1 = w[40]; tmp2 = w[24]; tmp3 = w[8];
+        z1 = tmp0 + tmp3; z2 = tmp1 + tmp2; z3 = tmp0 + tmp2;
+        std::int64_t z4 = tmp1 + tmp3;
+        std::int64_t z5 = (z3 + z4) * F_1_175;
+        tmp0 *= F_0_298;
+        tmp1 *= F_2_053;
+        tmp2 *= F_3_072;
+        tmp3 *= F_1_501;
+        z1 *= -F_0_899;
+        z2 *= -F_2_562;
+        z3 *= -F_1_961;
+        z4 *= -F_0_390;
+        z3 += z5;
+        z4 += z5;
+        tmp0 += z1 + z3;
+        tmp1 += z2 + z4;
+        tmp2 += z2 + z3;
+        tmp3 += z1 + z4;
+
+        constexpr int FinalShift = ConstBits + Pass1Bits + 3;
+        out[static_cast<std::size_t>(0 * 8 + x)] = clamp_u8(static_cast<int>(dct_descale(tmp10 + tmp3, FinalShift)) + 128);
+        out[static_cast<std::size_t>(7 * 8 + x)] = clamp_u8(static_cast<int>(dct_descale(tmp10 - tmp3, FinalShift)) + 128);
+        out[static_cast<std::size_t>(1 * 8 + x)] = clamp_u8(static_cast<int>(dct_descale(tmp11 + tmp2, FinalShift)) + 128);
+        out[static_cast<std::size_t>(6 * 8 + x)] = clamp_u8(static_cast<int>(dct_descale(tmp11 - tmp2, FinalShift)) + 128);
+        out[static_cast<std::size_t>(2 * 8 + x)] = clamp_u8(static_cast<int>(dct_descale(tmp12 + tmp1, FinalShift)) + 128);
+        out[static_cast<std::size_t>(5 * 8 + x)] = clamp_u8(static_cast<int>(dct_descale(tmp12 - tmp1, FinalShift)) + 128);
+        out[static_cast<std::size_t>(3 * 8 + x)] = clamp_u8(static_cast<int>(dct_descale(tmp13 + tmp0, FinalShift)) + 128);
+        out[static_cast<std::size_t>(4 * 8 + x)] = clamp_u8(static_cast<int>(dct_descale(tmp13 - tmp0, FinalShift)) + 128);
     }
 }
 
-void fdct_8x8(const std::array<double, 64>& blk, const std::array<int, 64>& qtbl, std::array<int, 64>& out_zz) noexcept {
-    static const auto cos_tbl = [] {
-        std::array<std::array<double, 8>, 8> t{};
-        constexpr double pi = 3.14159265358979323846;
-        for (int u = 0; u < 8; ++u) {
-            double cu = (u == 0) ? (1.0 / std::sqrt(2.0)) : 1.0;
-            for (int x = 0; x < 8; ++x) {
-                t[static_cast<std::size_t>(u)][static_cast<std::size_t>(x)] =
-                    cu * std::cos(((2.0 * x + 1.0) * u * pi) / 16.0);
-            }
-        }
-        return t;
-    }();
+// 13-bit integer Loeffler-LLM 8x8 FDCT (IJG jfdctint scaling; output scaled by 8).
+void fdct_8x8(const std::array<int, 64>& blk, const std::array<int, 64>& qtbl, std::array<int, 64>& out_zz) noexcept {
+    constexpr int ConstBits = 13;
+    constexpr int Pass1Bits = 2;
+    constexpr std::int64_t F_0_298 =  2446;
+    constexpr std::int64_t F_0_390 =  3196;
+    constexpr std::int64_t F_0_541 =  4433;
+    constexpr std::int64_t F_0_765 =  6270;
+    constexpr std::int64_t F_0_899 =  7373;
+    constexpr std::int64_t F_1_175 =  9633;
+    constexpr std::int64_t F_1_501 = 12299;
+    constexpr std::int64_t F_1_847 = 15137;
+    constexpr std::int64_t F_1_961 = 16069;
+    constexpr std::int64_t F_2_053 = 16819;
+    constexpr std::int64_t F_2_562 = 20995;
+    constexpr std::int64_t F_3_072 = 25172;
 
-    double tmp[64];
+    std::int64_t ws[64];
+
+    // Pass 1: rows
     for (int y = 0; y < 8; ++y) {
-        for (int u = 0; u < 8; ++u) {
-            double sum = 0.0;
-            for (int x = 0; x < 8; ++x) {
-                sum += blk[static_cast<std::size_t>(y * 8 + x)] *
-                       cos_tbl[static_cast<std::size_t>(u)][static_cast<std::size_t>(x)];
-            }
-            tmp[y * 8 + u] = sum * 0.5;
-        }
+        const int* d = blk.data() + y * 8;
+        std::int64_t* w = ws + y * 8;
+        std::int64_t tmp0 = d[0] + d[7], tmp7 = d[0] - d[7];
+        std::int64_t tmp1 = d[1] + d[6], tmp6 = d[1] - d[6];
+        std::int64_t tmp2 = d[2] + d[5], tmp5 = d[2] - d[5];
+        std::int64_t tmp3 = d[3] + d[4], tmp4 = d[3] - d[4];
+
+        std::int64_t tmp10 = tmp0 + tmp3;
+        std::int64_t tmp13 = tmp0 - tmp3;
+        std::int64_t tmp11 = tmp1 + tmp2;
+        std::int64_t tmp12 = tmp1 - tmp2;
+
+        w[0] = (tmp10 + tmp11) << Pass1Bits;
+        w[4] = (tmp10 - tmp11) << Pass1Bits;
+
+        std::int64_t z1 = (tmp12 + tmp13) * F_0_541;
+        w[2] = dct_descale(z1 + tmp13 * F_0_765, ConstBits - Pass1Bits);
+        w[6] = dct_descale(z1 + tmp12 * (-F_1_847), ConstBits - Pass1Bits);
+
+        z1 = tmp4 + tmp7;
+        std::int64_t z2 = tmp5 + tmp6;
+        std::int64_t z3 = tmp4 + tmp6;
+        std::int64_t z4 = tmp5 + tmp7;
+        std::int64_t z5 = (z3 + z4) * F_1_175;
+        tmp4 *= F_0_298;
+        tmp5 *= F_2_053;
+        tmp6 *= F_3_072;
+        tmp7 *= F_1_501;
+        z1 *= -F_0_899;
+        z2 *= -F_2_562;
+        z3 *= -F_1_961;
+        z4 *= -F_0_390;
+        z3 += z5;
+        z4 += z5;
+        w[7] = dct_descale(tmp4 + z1 + z3, ConstBits - Pass1Bits);
+        w[5] = dct_descale(tmp5 + z2 + z4, ConstBits - Pass1Bits);
+        w[3] = dct_descale(tmp6 + z2 + z3, ConstBits - Pass1Bits);
+        w[1] = dct_descale(tmp7 + z1 + z4, ConstBits - Pass1Bits);
     }
-    double dct[64];
-    for (int u = 0; u < 8; ++u) {
-        for (int v = 0; v < 8; ++v) {
-            double sum = 0.0;
-            for (int y = 0; y < 8; ++y) {
-                sum += tmp[y * 8 + u] * cos_tbl[static_cast<std::size_t>(v)][static_cast<std::size_t>(y)];
-            }
-            dct[v * 8 + u] = sum * 0.5;
-        }
+
+    // Pass 2: columns
+    int dct[64];
+    for (int x = 0; x < 8; ++x) {
+        const std::int64_t* w = ws + x;
+        std::int64_t tmp0 = w[0]  + w[56], tmp7 = w[0]  - w[56];
+        std::int64_t tmp1 = w[8]  + w[48], tmp6 = w[8]  - w[48];
+        std::int64_t tmp2 = w[16] + w[40], tmp5 = w[16] - w[40];
+        std::int64_t tmp3 = w[24] + w[32], tmp4 = w[24] - w[32];
+
+        std::int64_t tmp10 = tmp0 + tmp3;
+        std::int64_t tmp13 = tmp0 - tmp3;
+        std::int64_t tmp11 = tmp1 + tmp2;
+        std::int64_t tmp12 = tmp1 - tmp2;
+
+        dct[0 * 8 + x] = static_cast<int>(dct_descale(tmp10 + tmp11, Pass1Bits));
+        dct[4 * 8 + x] = static_cast<int>(dct_descale(tmp10 - tmp11, Pass1Bits));
+
+        std::int64_t z1 = (tmp12 + tmp13) * F_0_541;
+        dct[2 * 8 + x] = static_cast<int>(dct_descale(z1 + tmp13 * F_0_765, ConstBits + Pass1Bits));
+        dct[6 * 8 + x] = static_cast<int>(dct_descale(z1 + tmp12 * (-F_1_847), ConstBits + Pass1Bits));
+
+        z1 = tmp4 + tmp7;
+        std::int64_t z2 = tmp5 + tmp6;
+        std::int64_t z3 = tmp4 + tmp6;
+        std::int64_t z4 = tmp5 + tmp7;
+        std::int64_t z5 = (z3 + z4) * F_1_175;
+        tmp4 *= F_0_298;
+        tmp5 *= F_2_053;
+        tmp6 *= F_3_072;
+        tmp7 *= F_1_501;
+        z1 *= -F_0_899;
+        z2 *= -F_2_562;
+        z3 *= -F_1_961;
+        z4 *= -F_0_390;
+        z3 += z5;
+        z4 += z5;
+        dct[7 * 8 + x] = static_cast<int>(dct_descale(tmp4 + z1 + z3, ConstBits + Pass1Bits));
+        dct[5 * 8 + x] = static_cast<int>(dct_descale(tmp5 + z2 + z4, ConstBits + Pass1Bits));
+        dct[3 * 8 + x] = static_cast<int>(dct_descale(tmp6 + z2 + z3, ConstBits + Pass1Bits));
+        dct[1 * 8 + x] = static_cast<int>(dct_descale(tmp7 + z1 + z4, ConstBits + Pass1Bits));
     }
+
     for (std::size_t i = 0; i < 64; ++i) {
-        int idx = ZigZag[i];
-        out_zz[i] = static_cast<int>(std::lround(dct[idx] / static_cast<double>(qtbl[idx])));
+        const int idx = ZigZag[i];
+        const int v = dct[idx];
+        const int q8 = qtbl[static_cast<std::size_t>(idx)] * 8;
+        const int q4 = q8 >> 1;
+        out_zz[i] = (v >= 0) ? ((v + q4) / q8) : -((-v + q4) / q8);
     }
 }
 
@@ -539,14 +746,27 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                 o += static_cast<std::size_t>(total_syms);
                 int code = 0, k = 0;
                 for (int i = 1; i <= 16; ++i) {
-                    if (bits[static_cast<std::size_t>(i)] == 0) {
+                    const int count = bits[static_cast<std::size_t>(i)];
+                    if (count == 0) {
                         ht.max_code[static_cast<std::size_t>(i)] = -1;
                     } else {
                         ht.val_ptr[static_cast<std::size_t>(i)] = k;
                         ht.min_code[static_cast<std::size_t>(i)] = code;
-                        code += bits[static_cast<std::size_t>(i)] - 1;
+                        if (i <= JpegHuffTable::FastBits) {
+                            const int shift = JpegHuffTable::FastBits - i;
+                            const int span = 1 << shift;
+                            for (int j = 0; j < count; ++j) {
+                                const int base = (code + j) << shift;
+                                const std::uint8_t sym = ht.vals[static_cast<std::size_t>(k + j)];
+                                for (int s = 0; s < span; ++s) {
+                                    ht.fast_sym[static_cast<std::size_t>(base + s)] = sym;
+                                    ht.fast_len[static_cast<std::size_t>(base + s)] = static_cast<std::uint8_t>(i);
+                                }
+                            }
+                        }
+                        code += count - 1;
                         ht.max_code[static_cast<std::size_t>(i)] = code;
-                        k += bits[static_cast<std::size_t>(i)];
+                        k += count;
                         code += 1;
                     }
                     code <<= 1;
@@ -604,39 +824,77 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                 if (!matched) return std::nullopt;
             }
 
-            // Bitstream reader handling 0xFF 0x00 byte stuffing and RSTn markers
-            std::uint32_t bit_buf = 0;
+            // 64-bit buffered bitstream reader with 9-bit Huffman LUT and exact unread-byte rewind
+            std::uint64_t bit_buf = 0;
             int bit_cnt = 0;
-            auto next_bit = [&]() -> std::optional<int> {
-                if (bit_cnt == 0) {
-                    if (pos >= bytes.size()) return std::nullopt;
-                    std::uint8_t b = bytes[pos++];
-                    if (b == 0xFF) {
-                        if (pos >= bytes.size()) return std::nullopt;
-                        std::uint8_t b2 = bytes[pos++];
-                        if (b2 != 0x00) return std::nullopt;
+            std::uint8_t stuff_bits = 0; // bit 0 = newest buffered byte was 0xFF 0x00 (2 source bytes)
+            bool hit_marker = false;
+            const std::uint8_t* const bdata = bytes.data();
+            const std::size_t bsize = bytes.size();
+
+            auto refill = [&]() noexcept {
+                while (bit_cnt <= 56 && !hit_marker && pos < bsize) {
+                    std::uint8_t b = bdata[pos];
+                    if (b != 0xFFu) [[likely]] {
+                        ++pos;
+                        bit_buf = (bit_buf << 8) | b;
+                        bit_cnt += 8;
+                        stuff_bits = static_cast<std::uint8_t>(stuff_bits << 1);
+                    } else {
+                        if (pos + 1 >= bsize) {
+                            hit_marker = true;
+                            break;
+                        }
+                        if (bdata[pos + 1] == 0x00u) {
+                            pos += 2;
+                            bit_buf = (bit_buf << 8) | 0xFFu;
+                            bit_cnt += 8;
+                            stuff_bits = static_cast<std::uint8_t>((stuff_bits << 1) | 1u);
+                        } else {
+                            hit_marker = true;
+                            break;
+                        }
                     }
-                    bit_buf = b;
-                    bit_cnt = 8;
                 }
-                --bit_cnt;
-                return static_cast<int>((bit_buf >> bit_cnt) & 1u);
             };
-            auto read_bits = [&](int n) -> std::optional<int> {
-                int v = 0;
-                for (int i = 0; i < n; ++i) {
-                    auto b = next_bit();
-                    if (!b) return std::nullopt;
-                    v = (v << 1) | *b;
+            auto reset_and_rewind = [&]() noexcept {
+                const int extra_bytes = bit_cnt >> 3;
+                for (int i = 0; i < extra_bytes; ++i) {
+                    pos -= ((stuff_bits >> i) & 1u) ? 2uz : 1uz;
                 }
-                return v;
+                bit_buf = 0;
+                bit_cnt = 0;
+                stuff_bits = 0;
+                hit_marker = false;
             };
-            auto decode_huff = [&](const JpegHuffTable& ht) -> std::optional<std::uint8_t> {
+            auto read_bits = [&](int n) noexcept -> std::optional<int> {
+                if (n == 0) return 0;
+                if (bit_cnt < n) {
+                    refill();
+                    if (bit_cnt < n) return std::nullopt;
+                }
+                bit_cnt -= n;
+                return static_cast<int>((bit_buf >> bit_cnt) & ((1ULL << n) - 1ULL));
+            };
+            auto decode_huff = [&](const JpegHuffTable& ht) noexcept -> std::optional<std::uint8_t> {
+                if (bit_cnt < 16) refill();
+                if (bit_cnt >= JpegHuffTable::FastBits) [[likely]] {
+                    const std::size_t peek = static_cast<std::size_t>(
+                        (bit_buf >> (bit_cnt - JpegHuffTable::FastBits)) & (JpegHuffTable::FastSize - 1));
+                    const std::uint8_t flen = ht.fast_len[peek];
+                    if (flen != 0) [[likely]] {
+                        bit_cnt -= flen;
+                        return ht.fast_sym[peek];
+                    }
+                }
                 int code = 0;
                 for (int l = 1; l <= 16; ++l) {
-                    auto b = next_bit();
-                    if (!b) return std::nullopt;
-                    code = (code << 1) | *b;
+                    if (bit_cnt == 0) {
+                        refill();
+                        if (bit_cnt == 0) return std::nullopt;
+                    }
+                    --bit_cnt;
+                    code = (code << 1) | static_cast<int>((bit_buf >> bit_cnt) & 1u);
                     if (code <= ht.max_code[static_cast<std::size_t>(l)]) {
                         int idx = ht.val_ptr[static_cast<std::size_t>(l)] + (code - ht.min_code[static_cast<std::size_t>(l)]);
                         return ht.vals[static_cast<std::size_t>(idx)];
@@ -655,11 +913,17 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
             const int mcus_y = (height + mcu_h - 1) / mcu_h;
             bmp = RgbaBitmap{width, height, std::vector<std::uint8_t>(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4, 255)};
 
+            const bool is_444 = (comps.size() == 3 && max_h == 1 && max_v == 1);
+            const bool is_420 = (comps.size() == 3 && max_h == 2 && max_v == 2 &&
+                                 comps[0].h == 2 && comps[0].v == 2 &&
+                                 comps[1].h == 1 && comps[1].v == 1 &&
+                                 comps[2].h == 1 && comps[2].v == 1);
+
             int mcu_counter = 0;
             for (int my = 0; my < mcus_y; ++my) {
                 for (int mx = 0; mx < mcus_x; ++mx) {
                     if (restart_interval > 0 && mcu_counter > 0 && (mcu_counter % restart_interval) == 0) {
-                        bit_cnt = 0;
+                        reset_and_rewind();
                         if (pos + 2 > bytes.size() || bytes[pos] != 0xFF || (bytes[pos + 1] & 0xF8u) != 0xD0u) {
                             return std::nullopt;
                         }
@@ -673,19 +937,22 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                     for (std::size_t ci = 0; ci < comps.size(); ++ci) {
                         auto& c = comps[ci];
                         int bidx = 0;
+                        const auto& dch = dc_huff[static_cast<std::size_t>(c.dc_id)];
+                        const auto& ach = ac_huff[static_cast<std::size_t>(c.ac_id)];
+                        const auto& qtbl = qtables[static_cast<std::size_t>(c.qid)];
                         for (int bv = 0; bv < c.v; ++bv) {
                             for (int bh = 0; bh < c.h; ++bh) {
                                 std::array<int, 64> coef{};
-                                auto s_dc = decode_huff(dc_huff[static_cast<std::size_t>(c.dc_id)]);
+                                auto s_dc = decode_huff(dch);
                                 if (!s_dc || *s_dc > 11) return std::nullopt;
                                 auto diff_bits = read_bits(*s_dc);
                                 if (!diff_bits) return std::nullopt;
                                 c.dc_pred += extend_val(*diff_bits, *s_dc);
-                                coef[0] = c.dc_pred * qtables[static_cast<std::size_t>(c.qid)][0];
+                                coef[0] = c.dc_pred * qtbl[0];
 
                                 int k = 1;
                                 while (k < 64) {
-                                    auto rs = decode_huff(ac_huff[static_cast<std::size_t>(c.ac_id)]);
+                                    auto rs = decode_huff(ach);
                                     if (!rs) return std::nullopt;
                                     int r = *rs >> 4;
                                     int s = *rs & 0x0F;
@@ -699,7 +966,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                     if (!ac_bits) return std::nullopt;
                                     int zz = ZigZag[static_cast<std::size_t>(k)];
                                     coef[static_cast<std::size_t>(zz)] =
-                                        extend_val(*ac_bits, s) * qtables[static_cast<std::size_t>(c.qid)][static_cast<std::size_t>(zz)];
+                                        extend_val(*ac_bits, s) * qtbl[static_cast<std::size_t>(zz)];
                                     ++k;
                                 }
                                 idct_8x8(coef, comp_blocks[ci][static_cast<std::size_t>(bidx++)]);
@@ -707,39 +974,83 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                         }
                     }
 
-                    for (int py = 0; py < mcu_h; ++py) {
-                        int iy = my * mcu_h + py;
-                        if (iy >= height) break;
-                        for (int px = 0; px < mcu_w; ++px) {
-                            int ix = mx * mcu_w + px;
-                            if (ix >= width) break;
-                            auto sample_comp = [&](std::size_t ci) noexcept -> int {
-                                const auto& c = comps[ci];
-                                int cx = (px * c.h) / max_h;
-                                int cy = (py * c.v) / max_v;
-                                int bx = cx / 8, by = cy / 8;
-                                return comp_blocks[ci][static_cast<std::size_t>(by * c.h + bx)][static_cast<std::size_t>((cy % 8) * 8 + (cx % 8))];
-                            };
-                            std::uint8_t r = 0, g = 0, b = 0;
-                            if (comps.size() == 1) {
-                                r = g = b = static_cast<std::uint8_t>(sample_comp(0));
-                            } else {
-                                double y_val = sample_comp(0);
-                                double cb = sample_comp(1) - 128.0;
-                                double cr = sample_comp(2) - 128.0;
-                                r = clamp_u8(static_cast<int>(std::lround(y_val + 1.402 * cr)));
-                                g = clamp_u8(static_cast<int>(std::lround(y_val - 0.344136 * cb - 0.714136 * cr)));
-                                b = clamp_u8(static_cast<int>(std::lround(y_val + 1.772 * cb)));
+                    const int y_lim = std::min(mcu_h, height - my * mcu_h);
+                    const int x_lim = std::min(mcu_w, width - mx * mcu_w);
+                    if (is_444) {
+                        const auto& yblk = comp_blocks[0][0];
+                        const auto& cbblk = comp_blocks[1][0];
+                        const auto& crblk = comp_blocks[2][0];
+                        for (int py = 0; py < y_lim; ++py) {
+                            const int iy = my * 8 + py;
+                            std::uint8_t* row = bmp.pixels.data() +
+                                (static_cast<std::size_t>(iy) * static_cast<std::size_t>(width) + static_cast<std::size_t>(mx * 8)) * 4;
+                            const std::size_t r8 = static_cast<std::size_t>(py * 8);
+                            for (int px = 0; px < x_lim; ++px) {
+                                const std::size_t idx = r8 + static_cast<std::size_t>(px);
+                                const int y_val = yblk[idx];
+                                const int cb = static_cast<int>(cbblk[idx]) - 128;
+                                const int cr = static_cast<int>(crblk[idx]) - 128;
+                                row[px * 4 + 0] = clamp_u8(y_val + ((91881 * cr + 32768) >> 16));
+                                row[px * 4 + 1] = clamp_u8(y_val + ((-22554 * cb - 46802 * cr + 32768) >> 16));
+                                row[px * 4 + 2] = clamp_u8(y_val + ((116130 * cb + 32768) >> 16));
+                                row[px * 4 + 3] = 255;
                             }
-                            std::size_t off = (static_cast<std::size_t>(iy) * static_cast<std::size_t>(width) + static_cast<std::size_t>(ix)) * 4;
-                            bmp.pixels[off + 0] = r;
-                            bmp.pixels[off + 1] = g;
-                            bmp.pixels[off + 2] = b;
-                            bmp.pixels[off + 3] = 255;
+                        }
+                    } else if (is_420) {
+                        const auto& cbblk = comp_blocks[1][0];
+                        const auto& crblk = comp_blocks[2][0];
+                        for (int py = 0; py < y_lim; ++py) {
+                            const int iy = my * 16 + py;
+                            std::uint8_t* row = bmp.pixels.data() +
+                                (static_cast<std::size_t>(iy) * static_cast<std::size_t>(width) + static_cast<std::size_t>(mx * 16)) * 4;
+                            const int by_off = (py >> 3) * 2;
+                            const int ly8 = (py & 7) * 8;
+                            const int cy8 = (py >> 1) * 8;
+                            for (int px = 0; px < x_lim; ++px) {
+                                const int y_val = comp_blocks[0][static_cast<std::size_t>(by_off + (px >> 3))][static_cast<std::size_t>(ly8 + (px & 7))];
+                                const std::size_t cidx = static_cast<std::size_t>(cy8 + (px >> 1));
+                                const int cb = static_cast<int>(cbblk[cidx]) - 128;
+                                const int cr = static_cast<int>(crblk[cidx]) - 128;
+                                row[px * 4 + 0] = clamp_u8(y_val + ((91881 * cr + 32768) >> 16));
+                                row[px * 4 + 1] = clamp_u8(y_val + ((-22554 * cb - 46802 * cr + 32768) >> 16));
+                                row[px * 4 + 2] = clamp_u8(y_val + ((116130 * cb + 32768) >> 16));
+                                row[px * 4 + 3] = 255;
+                            }
+                        }
+                    } else {
+                        for (int py = 0; py < y_lim; ++py) {
+                            const int iy = my * mcu_h + py;
+                            for (int px = 0; px < x_lim; ++px) {
+                                const int ix = mx * mcu_w + px;
+                                auto sample_comp = [&](std::size_t ci) noexcept -> int {
+                                    const auto& c = comps[ci];
+                                    int cx = (px * c.h) / max_h;
+                                    int cy = (py * c.v) / max_v;
+                                    int bx = cx / 8, by = cy / 8;
+                                    return comp_blocks[ci][static_cast<std::size_t>(by * c.h + bx)][static_cast<std::size_t>((cy % 8) * 8 + (cx % 8))];
+                                };
+                                std::uint8_t r = 0, g = 0, b = 0;
+                                if (comps.size() == 1) {
+                                    r = g = b = static_cast<std::uint8_t>(sample_comp(0));
+                                } else {
+                                    const int y_val = sample_comp(0);
+                                    const int cb = sample_comp(1) - 128;
+                                    const int cr = sample_comp(2) - 128;
+                                    r = clamp_u8(y_val + ((91881 * cr + 32768) >> 16));
+                                    g = clamp_u8(y_val + ((-22554 * cb - 46802 * cr + 32768) >> 16));
+                                    b = clamp_u8(y_val + ((116130 * cb + 32768) >> 16));
+                                }
+                                std::size_t off = (static_cast<std::size_t>(iy) * static_cast<std::size_t>(width) + static_cast<std::size_t>(ix)) * 4;
+                                bmp.pixels[off + 0] = r;
+                                bmp.pixels[off + 1] = g;
+                                bmp.pixels[off + 2] = b;
+                                bmp.pixels[off + 3] = 255;
+                            }
                         }
                     }
                 }
             }
+            reset_and_rewind();
             decoded_pixels = true;
         }
     }
@@ -858,17 +1169,16 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
     out.push_back(3); out.push_back(0x11);
     out.push_back(0); out.push_back(63); out.push_back(0);
 
-    std::uint32_t bit_buf = 0;
+    std::uint64_t bit_buf = 0;
     int bit_cnt = 0;
-    auto put_bits = [&](std::uint16_t val, int nbits) {
-        for (int i = nbits - 1; i >= 0; --i) {
-            bit_buf = (bit_buf << 1) | ((val >> i) & 1u);
-            if (++bit_cnt == 8) {
-                std::uint8_t b = static_cast<std::uint8_t>(bit_buf & 0xFFu);
-                out.push_back(b);
-                if (b == 0xFF) out.push_back(0x00);
-                bit_cnt = 0;
-            }
+    auto put_bits = [&](std::uint32_t val, int nbits) {
+        bit_buf = (bit_buf << nbits) | (static_cast<std::uint64_t>(val) & ((1ULL << nbits) - 1ULL));
+        bit_cnt += nbits;
+        while (bit_cnt >= 8) {
+            bit_cnt -= 8;
+            std::uint8_t b = static_cast<std::uint8_t>((bit_buf >> bit_cnt) & 0xFFu);
+            out.push_back(b);
+            if (b == 0xFFu) [[unlikely]] out.push_back(0x00u);
         }
     };
     auto encode_block = [&](const std::array<int, 64>& zz, int& prev_dc, const EncHuff& dc_h, const EncHuff& ac_h) {
@@ -906,17 +1216,18 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
     int dc_y = 0, dc_cb = 0, dc_cr = 0;
     for (int by = 0; by < bmp.height; by += 8) {
         for (int bx = 0; bx < bmp.width; bx += 8) {
-            std::array<double, 64> blk_y{}, blk_cb{}, blk_cr{};
+            std::array<int, 64> blk_y{}, blk_cb{}, blk_cr{};
             for (int y = 0; y < 8; ++y) {
-                int sy = std::min(by + y, bmp.height - 1);
+                const int sy = std::min(by + y, bmp.height - 1);
+                const std::uint8_t* row_p = bmp.pixels.data() + static_cast<std::size_t>(sy) * static_cast<std::size_t>(bmp.width) * 4;
                 for (int x = 0; x < 8; ++x) {
-                    int sx = std::min(bx + x, bmp.width - 1);
-                    const std::uint8_t* p = bmp.pixels.data() + (static_cast<std::size_t>(sy) * static_cast<std::size_t>(bmp.width) + static_cast<std::size_t>(sx)) * 4;
-                    double r = p[0], g = p[1], b = p[2];
-                    std::size_t i = static_cast<std::size_t>(y * 8 + x);
-                    blk_y[i]  = ( 0.299 * r + 0.587 * g + 0.114 * b) - 128.0;
-                    blk_cb[i] = (-0.168736 * r - 0.331264 * g + 0.5 * b);
-                    blk_cr[i] = ( 0.5 * r - 0.418688 * g - 0.081312 * b);
+                    const int sx = std::min(bx + x, bmp.width - 1);
+                    const std::uint8_t* p = row_p + static_cast<std::size_t>(sx) * 4;
+                    const int r = p[0], g = p[1], b = p[2];
+                    const std::size_t i = static_cast<std::size_t>(y * 8 + x);
+                    blk_y[i]  = ((19595 * r + 38470 * g +  7471 * b + 32768) >> 16) - 128;
+                    blk_cb[i] = ((-11059 * r - 21709 * g + 32768 * b + 32768) >> 16);
+                    blk_cr[i] = (( 32768 * r - 27439 * g -  5329 * b + 32768) >> 16);
                 }
             }
             std::array<int, 64> zz_y{}, zz_cb{}, zz_cr{};

@@ -132,9 +132,11 @@ inline std::uint32_t crc32_slice8_raw(std::uint32_t c, const std::uint8_t* p, st
 }
 #endif
 
-// Buffer little-endian bits and flush full words between tokens.
+// Buffer little-endian bits and flush full words between tokens directly into target buffer.
 class BitWriter {
 public:
+    explicit BitWriter(std::vector<std::uint8_t>& out) noexcept : out_(out) {}
+
     inline void write_bits(std::uint64_t bits, int count) {
 #if defined(__aarch64__) || defined(_M_ARM64)
         // Wider writes were consistently faster on ARM64, but not on every x64 fixture.
@@ -154,9 +156,9 @@ public:
         bit_buf_ |= bits << bit_cnt_;
         bit_cnt_ += count;
         if (bit_cnt_ >= 32) {
-            std::uint8_t tmp[4];
-            write_u32_le(tmp, static_cast<std::uint32_t>(bit_buf_));
-            out_.insert(out_.end(), tmp, tmp + 4);
+            const auto offset = out_.size();
+            out_.resize(offset + 4);
+            write_u32_le(out_.data() + offset, static_cast<std::uint32_t>(bit_buf_));
             bit_buf_ >>= 32;
             bit_cnt_ -= 32;
         }
@@ -179,7 +181,7 @@ public:
     std::vector<std::uint8_t>& buffer() noexcept { return out_; }
 
 private:
-    std::vector<std::uint8_t> out_;
+    std::vector<std::uint8_t>& out_;
     std::uint64_t bit_buf_ = 0;
     int bit_cnt_ = 0;
 };
@@ -188,11 +190,22 @@ class BitReader {
 public:
     explicit BitReader(std::span<const std::uint8_t> src) noexcept : src_(src) {}
 
-    bool ensure(int n) noexcept {
-        while (bit_cnt_ < n && pos_ < src_.size()) {
+    inline void refill() noexcept {
+        if (pos_ + 8 <= src_.size()) [[likely]] {
+            bit_buf_ |= read_u64_le(src_.data() + pos_) << bit_cnt_;
+            const int consumed_bytes = (63 - bit_cnt_) >> 3;
+            pos_ += static_cast<std::size_t>(consumed_bytes);
+            bit_cnt_ += consumed_bytes << 3;
+            return;
+        }
+        while (bit_cnt_ <= 56 && pos_ < src_.size()) {
             bit_buf_ |= (static_cast<std::uint64_t>(src_[pos_++]) << bit_cnt_);
             bit_cnt_ += 8;
         }
+    }
+
+    inline bool ensure(int n) noexcept {
+        if (bit_cnt_ < n) refill();
         return bit_cnt_ >= n;
     }
 
@@ -205,12 +218,14 @@ public:
         return v;
     }
 
-    std::uint32_t peek_bits(int n) noexcept {
-        ensure(n);
+    inline std::uint32_t peek_bits(int n) noexcept {
+        if (bit_cnt_ < n) refill();
         return static_cast<std::uint32_t>(bit_buf_ & ((1ULL << n) - 1ULL));
     }
 
-    void drop_bits(int n) noexcept {
+    [[nodiscard]] inline int avail_bits() const noexcept { return bit_cnt_; }
+
+    inline void drop_bits(int n) noexcept {
         bit_buf_ >>= n;
         bit_cnt_ -= n;
     }
@@ -243,8 +258,10 @@ private:
 
 struct HuffTree {
     static constexpr int MaxBits = 15;
-    std::array<std::uint16_t, 1 << 9> fast_sym{};
-    std::array<std::uint8_t, 1 << 9> fast_len{};
+    static constexpr int FastBits = 10;
+    static constexpr int FastSize = 1 << FastBits;
+    std::array<std::uint16_t, FastSize> fast_sym{};
+    std::array<std::uint8_t, FastSize> fast_len{};
     std::array<int, MaxBits + 1> counts{};
     std::array<std::uint16_t, 320> symbols{};
 
@@ -281,10 +298,10 @@ struct HuffTree {
             if (l == 0) continue;
             symbols[static_cast<std::size_t>(offs[l]++)] = static_cast<std::uint16_t>(sym);
             int c = next_code[l]++;
-            if (l <= 9) {
+            if (l <= FastBits) {
                 int rev = 0;
                 for (int i = 0; i < l; ++i) rev |= (((c >> (l - 1 - i)) & 1) << i);
-                for (int fill = rev; fill < (1 << 9); fill += (1 << l)) {
+                for (int fill = rev; fill < FastSize; fill += (1 << l)) {
                     fast_sym[static_cast<std::size_t>(fill)] = static_cast<std::uint16_t>(sym);
                     fast_len[static_cast<std::size_t>(fill)] = static_cast<std::uint8_t>(l);
                 }
@@ -293,10 +310,10 @@ struct HuffTree {
         return true;
     }
 
-    std::optional<std::uint16_t> decode(BitReader& br) const noexcept {
-        std::uint32_t look = br.peek_bits(9);
-        std::uint8_t fl = fast_len[look];
-        if (fl != 0) {
+    inline std::optional<std::uint16_t> decode(BitReader& br) const noexcept {
+        const std::uint32_t look = br.peek_bits(FastBits);
+        const std::uint8_t fl = fast_len[look];
+        if (fl != 0 && br.avail_bits() >= fl) [[likely]] {
             br.drop_bits(fl);
             return fast_sym[look];
         }
@@ -319,6 +336,27 @@ struct HuffTree {
         return std::nullopt;
     }
 };
+
+struct FixedHuffPair {
+    HuffTree lit{};
+    HuffTree dist{};
+    FixedHuffPair() noexcept {
+        std::array<std::uint8_t, 288> ll{};
+        for (int i = 0; i <= 143; ++i) ll[static_cast<std::size_t>(i)] = 8;
+        for (int i = 144; i <= 255; ++i) ll[static_cast<std::size_t>(i)] = 9;
+        for (int i = 256; i <= 279; ++i) ll[static_cast<std::size_t>(i)] = 7;
+        for (int i = 280; i <= 287; ++i) ll[static_cast<std::size_t>(i)] = 8;
+        std::array<std::uint8_t, 32> dl{};
+        dl.fill(5);
+        (void)lit.build(ll);
+        (void)dist.build(dl);
+    }
+};
+
+const FixedHuffPair& fixed_huff_trees() noexcept {
+    static const FixedHuffPair kFixed{};
+    return kFixed;
+}
 
 constexpr std::array<std::uint16_t, 29> LenBase = {
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -778,8 +816,10 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
     return (s2 << 16) | s1;
 }
 
-std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int level) {
-    BitWriter bw;
+namespace {
+
+void deflate_raw_into(std::vector<std::uint8_t>& out, std::span<const std::uint8_t> input, int level) {
+    BitWriter bw(out);
     if (level <= 0 || input.empty()) {
         std::size_t off = 0;
         do {
@@ -788,7 +828,6 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
             bw.write_bits(last ? 1u : 0u, 1);
             bw.write_bits(0u, 2); // stored block
             bw.flush_byte_align();
-            auto& out = bw.buffer();
             std::uint8_t hdr[4];
             write_u16_le(hdr, static_cast<std::uint16_t>(chunk));
             write_u16_le(hdr + 2, static_cast<std::uint16_t>(~chunk));
@@ -799,12 +838,12 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
             }
             off += chunk;
         } while (off < input.size());
-        return std::move(bw.buffer());
+        return;
     }
 
     // Fast LZ77 32 KiB sliding-window hash-chain matcher + RFC 1951 Fixed Huffman block
     // Zero-alloc generation-stamped thread-local hash/prev tables (eliminates 128 KiB alloc + memset per call!)
-    bw.buffer().reserve(input.size() / 2 + 64);
+    out.reserve(out.size() + input.size() / 2 + 64);
     bw.write_bits(1u, 1); // BFINAL = 1
     bw.write_bits(1u, 2); // BTYPE = 01 (Fixed Huffman)
 
@@ -901,7 +940,14 @@ std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int l
     }
     emit_fixed_lit(bw, 256); // End-of-block
     bw.flush_byte_align();
-    return std::move(bw.buffer());
+}
+
+} // namespace
+
+std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int level) {
+    std::vector<std::uint8_t> out;
+    deflate_raw_into(out, input, level);
+    return out;
 }
 
 std::optional<std::vector<std::uint8_t>> inflate_raw(
@@ -929,16 +975,13 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
             if (!blk) return std::nullopt;
             out.insert(out.end(), blk->begin(), blk->end());
         } else if (*btype == 1u || *btype == 2u) {
-            HuffTree lit_tree{}, dist_tree{};
+            HuffTree dyn_lit{}, dyn_dist{};
+            const HuffTree* lit_ptr = nullptr;
+            const HuffTree* dist_ptr = nullptr;
             if (*btype == 1u) {
-                std::array<std::uint8_t, 288> ll{};
-                for (int i = 0; i <= 143; ++i) ll[static_cast<std::size_t>(i)] = 8;
-                for (int i = 144; i <= 255; ++i) ll[static_cast<std::size_t>(i)] = 9;
-                for (int i = 256; i <= 279; ++i) ll[static_cast<std::size_t>(i)] = 7;
-                for (int i = 280; i <= 287; ++i) ll[static_cast<std::size_t>(i)] = 8;
-                std::array<std::uint8_t, 32> dl{};
-                dl.fill(5);
-                if (!lit_tree.build(ll) || !dist_tree.build(dl)) return std::nullopt;
+                const auto& fp = fixed_huff_trees();
+                lit_ptr = &fp.lit;
+                dist_ptr = &fp.dist;
             } else {
                 auto hlit = br.read_bits(5);
                 auto hdist = br.read_bits(5);
@@ -961,38 +1004,51 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                 HuffTree code_tree{};
                 if (!code_tree.build(clens)) return std::nullopt;
 
-                std::vector<std::uint8_t> all_lens;
-                all_lens.reserve(num_lit + num_dist);
-                while (all_lens.size() < num_lit + num_dist) {
+                std::array<std::uint8_t, 320> all_lens{};
+                std::size_t lens_n = 0;
+                const std::size_t total_lens = num_lit + num_dist;
+                while (lens_n < total_lens) {
                     auto sym = code_tree.decode(br);
                     if (!sym) return std::nullopt;
                     if (*sym < 16) {
-                        all_lens.push_back(static_cast<std::uint8_t>(*sym));
+                        all_lens[lens_n++] = static_cast<std::uint8_t>(*sym);
                     } else if (*sym == 16) {
-                        if (all_lens.empty()) return std::nullopt;
+                        if (lens_n == 0) return std::nullopt;
                         auto rep = br.read_bits(2);
                         if (!rep) return std::nullopt;
-                        all_lens.insert(all_lens.end(), *rep + 3, all_lens.back());
+                        const std::size_t cnt = *rep + 3;
+                        if (lens_n + cnt > total_lens) return std::nullopt;
+                        std::memset(all_lens.data() + lens_n, all_lens[lens_n - 1], cnt);
+                        lens_n += cnt;
                     } else if (*sym == 17) {
                         auto rep = br.read_bits(3);
                         if (!rep) return std::nullopt;
-                        all_lens.insert(all_lens.end(), *rep + 3, 0);
+                        const std::size_t cnt = *rep + 3;
+                        if (lens_n + cnt > total_lens) return std::nullopt;
+                        std::memset(all_lens.data() + lens_n, 0, cnt);
+                        lens_n += cnt;
                     } else if (*sym == 18) {
                         auto rep = br.read_bits(7);
                         if (!rep) return std::nullopt;
-                        all_lens.insert(all_lens.end(), *rep + 11, 0);
+                        const std::size_t cnt = *rep + 11;
+                        if (lens_n + cnt > total_lens) return std::nullopt;
+                        std::memset(all_lens.data() + lens_n, 0, cnt);
+                        lens_n += cnt;
                     } else {
                         return std::nullopt;
                     }
-                    if (all_lens.size() > num_lit + num_dist) return std::nullopt;
                 }
-                std::span<const std::uint8_t> s_all(all_lens);
-                if (!lit_tree.build(s_all.first(num_lit)) ||
-                    !dist_tree.build(s_all.subspan(num_lit, num_dist))) {
+                std::span<const std::uint8_t> s_all(all_lens.data(), total_lens);
+                if (!dyn_lit.build(s_all.first(num_lit)) ||
+                    !dyn_dist.build(s_all.subspan(num_lit, num_dist))) {
                     return std::nullopt;
                 }
+                lit_ptr = &dyn_lit;
+                dist_ptr = &dyn_dist;
             }
 
+            const HuffTree& lit_tree = *lit_ptr;
+            const HuffTree& dist_tree = *dist_ptr;
             while (true) {
                 auto sym = lit_tree.decode(br);
                 if (!sym) return std::nullopt;
@@ -1002,23 +1058,37 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                 } else if (*sym == 256) {
                     break;
                 } else {
-                    std::size_t lidx = *sym - 257;
+                    const std::size_t lidx = *sym - 257;
                     if (lidx >= LenBase.size()) return std::nullopt;
                     auto lex = br.read_bits(LenExtra[lidx]);
                     if (!lex) return std::nullopt;
-                    std::size_t length = LenBase[lidx] + *lex;
+                    const std::size_t length = LenBase[lidx] + *lex;
 
                     auto dsym = dist_tree.decode(br);
                     if (!dsym || *dsym >= DistBase.size()) return std::nullopt;
                     auto dex = br.read_bits(DistExtra[*dsym]);
                     if (!dex) return std::nullopt;
-                    std::size_t dist = DistBase[*dsym] + *dex;
+                    const std::size_t dist = DistBase[*dsym] + *dex;
                     if (dist == 0 || dist > out.size()) return std::nullopt;
                     if (out.size() + length > max_output_bytes) return std::nullopt;
 
-                    std::size_t src_idx = out.size() - dist;
-                    for (std::size_t k = 0; k < length; ++k) {
-                        out.push_back(out[src_idx + k]);
+                    // Wide LZ77 copy: single resize + memset / memcpy / doubling overlap copy
+                    const std::size_t dst_off = out.size();
+                    out.resize(dst_off + length);
+                    std::uint8_t* dst = out.data() + dst_off;
+                    const std::uint8_t* src = dst - dist;
+                    if (dist >= length) {
+                        std::memcpy(dst, src, length);
+                    } else if (dist == 1) {
+                        std::memset(dst, src[0], length);
+                    } else {
+                        std::memcpy(dst, src, dist);
+                        std::size_t copied = dist;
+                        while (copied < length) {
+                            const std::size_t step = std::min(copied, length - copied);
+                            std::memcpy(dst + copied, dst, step);
+                            copied += step;
+                        }
                     }
                 }
             }
@@ -1030,15 +1100,14 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
 }
 
 std::vector<std::uint8_t> zlib_compress(std::span<const std::uint8_t> input, int level) {
-    auto def = deflate_raw(input, level);
     std::vector<std::uint8_t> out;
-    out.reserve(def.size() + 6);
+    out.reserve(input.size() / 2 + 70);
     out.push_back(0x78); // CM=8 (Deflate), CINFO=7 (32K window)
     out.push_back(0x9C); // FCHECK so 0x789C % 31 == 0
-    out.insert(out.end(), def.begin(), def.end());
-    std::uint8_t adl[4];
-    write_u32_be(adl, adler32(input));
-    out.insert(out.end(), adl, adl + 4);
+    deflate_raw_into(out, input, level);
+    const std::size_t trl_off = out.size();
+    out.resize(trl_off + 4);
+    write_u32_be(out.data() + trl_off, adler32(input));
     return out;
 }
 
@@ -1060,16 +1129,15 @@ std::optional<std::vector<std::uint8_t>> zlib_decompress(
 }
 
 std::vector<std::uint8_t> gzip_compress(std::span<const std::uint8_t> input, int level) {
-    auto def = deflate_raw(input, level);
     std::vector<std::uint8_t> out;
-    out.reserve(def.size() + 18);
+    out.reserve(input.size() / 2 + 82);
     static constexpr std::uint8_t hdr[10] = {0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03};
     out.insert(out.end(), hdr, hdr + 10);
-    out.insert(out.end(), def.begin(), def.end());
-    std::uint8_t trl[8];
-    write_u32_le(trl, crc32(input));
-    write_u32_le(trl + 4, static_cast<std::uint32_t>(input.size()));
-    out.insert(out.end(), trl, trl + 8);
+    deflate_raw_into(out, input, level);
+    const std::size_t trl_off = out.size();
+    out.resize(trl_off + 8);
+    write_u32_le(out.data() + trl_off, crc32(input));
+    write_u32_le(out.data() + trl_off + 4, static_cast<std::uint32_t>(input.size()));
     return out;
 }
 
