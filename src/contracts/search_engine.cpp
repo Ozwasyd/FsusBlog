@@ -1502,24 +1502,23 @@ void PublicSearchEngine::build_incremental(
         }
         std::erase_if(carried, [](const LiveSegmentRef& ref) { return ref.live_count == 0; });
 
-        std::size_t total_slots = pending.size();
+        if (!pending.empty()) {
+            std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
+            new_delta_docs.reserve(pending.size());
+            for (const auto slot : pending) new_delta_docs.push_back(all_live_docs[slot]);
+            carried.push_back(build_live_segment(std::move(new_delta_docs), next->avgdl));
+        }
+
+        // Compact if there are more than six segments, more than 25% dead
+        // slots, or more than 20% drift in the average document length.
+        std::size_t total_slots = 0;
         std::size_t dead_slots = 0;
         for (const auto& ref : carried) {
             total_slots += ref.seg->docs.size();
             dead_slots += ref.seg->docs.size() - ref.live_count;
         }
-
-        // Decide before building the delta postings. Compaction builds the
-        // final segment directly from the analyzed documents in input order.
-        const auto segment_count = carried.size() + !pending.empty();
         const float drift = std::abs(carried.front().seg->built_avgdl - next->avgdl) / std::max(1.0f, next->avgdl);
-        if (segment_count <= 6 && dead_slots * 4 <= total_slots && drift <= 0.20f) {
-            if (!pending.empty()) {
-                std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
-                new_delta_docs.reserve(pending.size());
-                for (const auto slot : pending) new_delta_docs.push_back(all_live_docs[slot]);
-                carried.push_back(build_live_segment(std::move(new_delta_docs), next->avgdl));
-            }
+        if (carried.size() <= 6 && dead_slots * 4 <= total_slots && drift <= 0.20f) {
             next->segments = std::move(carried);
         }
     }
