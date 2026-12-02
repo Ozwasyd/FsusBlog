@@ -5,6 +5,7 @@ import fsus.v1_crypto;
 import fsus.zip;
 import fsus.json;
 import fsus.image;
+import fsus.redis;
 import fsus.aeds;
 import fsus.contracts;
 import fsus.http;
@@ -406,6 +407,32 @@ void run_microbenchmarks() {
     double lsm_ms = static_cast<double>(monotonic_ns() - t0) / 1e6;
     std::cout << std::format("  LSM 1-Doc Incremental Index : {:8.3f} ms (1500 docs, {} reused)\n",
                              lsm_ms, e2.build_stats().reused_docs);
+
+    // 7. LockFreeMpscQueue steady-state handoff latency & TieredL2Cache 16-shard L1 lookup
+    {
+        LockFreeMpscQueue<std::uint64_t> q;
+        constexpr int q_iters = 500000;
+        std::uint64_t q_sum = 0;
+        t0 = monotonic_ns();
+        for (int i = 0; i < q_iters; ++i) {
+            q.emplace(static_cast<std::uint64_t>(i));
+            q.try_drain([&](std::uint64_t& v) noexcept { q_sum += v; });
+        }
+        double q_ns = static_cast<double>(monotonic_ns() - t0) / q_iters;
+        std::cout << std::format("  LockFreeMpscQueue push+pop  : {:8.1f} ns/op\n", q_ns);
+        sink ^= static_cast<std::uint8_t>(q_sum);
+
+        redis::TieredL2Cache l2(1024, nullptr);
+        l2.put("hot-key-alpha", "cached-payload-value", 300);
+        constexpr int l2_iters = 200000;
+        t0 = monotonic_ns();
+        for (int i = 0; i < l2_iters; ++i) {
+            auto v = l2.get("hot-key-alpha");
+            sink ^= static_cast<std::uint8_t>(v ? v->size() : 0);
+        }
+        double l2_ns = static_cast<double>(monotonic_ns() - t0) / l2_iters;
+        std::cout << std::format("  TieredL2Cache 16-shard L1   : {:8.1f} ns/op\n", l2_ns);
+    }
 
     if (sink == 0xFF && crc_sink == 0xFFFFFFFFu) std::cout << "";
 }

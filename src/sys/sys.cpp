@@ -179,6 +179,148 @@ void set_thread_worker_priority() noexcept {
 #endif
 }
 
+namespace detail {
+namespace {
+
+thread_local bool g_in_cpu_batch_worker = false;
+
+class PersistentCpuBatchPool {
+public:
+    PersistentCpuBatchPool() noexcept = default;
+    ~PersistentCpuBatchPool() noexcept {
+        {
+            std::lock_guard lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void run(std::size_t count, std::size_t worker_count, void (*thunk)(void*, std::size_t), void* ctx) {
+        if (worker_count <= 1 || g_in_cpu_batch_worker) {
+            for (std::size_t i = 0; i < count; ++i) thunk(ctx, i);
+            return;
+        }
+        std::unique_lock caller_lk(caller_mu_, std::try_to_lock);
+        if (!caller_lk.owns_lock()) {
+            // Another thread currently owns the shared helper pool; finish inline without blocking.
+            for (std::size_t i = 0; i < count; ++i) thunk(ctx, i);
+            return;
+        }
+
+        const std::size_t want_helpers = std::min(worker_count, kMaxBatchWorkers) - 1;
+        while (workers_.size() < want_helpers) {
+            const std::size_t wid = workers_.size() + 1;
+            try {
+                workers_.emplace_back([this, wid]() { worker_loop(wid); });
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+        const std::size_t active_helpers = std::min(want_helpers, workers_.size());
+        if (active_helpers == 0) {
+            for (std::size_t i = 0; i < count; ++i) thunk(ctx, i);
+            return;
+        }
+
+        {
+            std::lock_guard lk(mu_);
+            active_thunk_ = thunk;
+            active_ctx_ = ctx;
+            active_count_ = count;
+            active_helpers_ = active_helpers;
+            next_idx_.store(0, std::memory_order_relaxed);
+            remaining_helpers_.store(active_helpers, std::memory_order_relaxed);
+            errors_.fill(nullptr);
+            ++gen_;
+        }
+        cv_.notify_all();
+
+        drain_work(0, thunk, ctx, count);
+
+        {
+            std::unique_lock lk(mu_);
+            done_cv_.wait(lk, [this]() {
+                return remaining_helpers_.load(std::memory_order_acquire) == 0;
+            });
+        }
+
+        for (std::size_t i = 0; i <= active_helpers; ++i) {
+            if (errors_[i]) std::rethrow_exception(errors_[i]);
+        }
+    }
+
+private:
+    void drain_work(std::size_t wid, void (*thunk)(void*, std::size_t), void* ctx, std::size_t count) noexcept {
+        try {
+            constexpr std::size_t chunk = 4;
+            for (;;) {
+                const auto first = next_idx_.fetch_add(chunk, std::memory_order_relaxed);
+                if (first >= count) break;
+                const auto end = std::min(count, first + chunk);
+                for (std::size_t i = first; i < end; ++i) thunk(ctx, i);
+            }
+        } catch (...) {
+            errors_[wid] = std::current_exception();
+        }
+    }
+
+    void worker_loop(std::size_t wid) noexcept {
+        g_in_cpu_batch_worker = true;
+        set_thread_worker_priority();
+        std::uint64_t my_gen = 0;
+        for (;;) {
+            void (*thunk)(void*, std::size_t) = nullptr;
+            void* ctx = nullptr;
+            std::size_t count = 0;
+            {
+                std::unique_lock lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
+                if (stop_) return;
+                my_gen = gen_;
+                if (wid > active_helpers_) continue;
+                thunk = active_thunk_;
+                ctx = active_ctx_;
+                count = active_count_;
+            }
+            drain_work(wid, thunk, ctx, count);
+            if (remaining_helpers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard lk(mu_);
+                done_cv_.notify_one();
+            }
+        }
+    }
+
+    std::mutex caller_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+    std::uint64_t gen_ = 0;
+    void (*active_thunk_)(void*, std::size_t) = nullptr;
+    void* active_ctx_ = nullptr;
+    std::size_t active_count_ = 0;
+    std::size_t active_helpers_ = 0;
+    std::atomic<std::size_t> next_idx_{0};
+    std::atomic<std::size_t> remaining_helpers_{0};
+    std::array<std::exception_ptr, kMaxBatchWorkers> errors_{};
+};
+
+} // namespace
+
+void run_cpu_batch_pooled(
+    std::size_t count,
+    std::size_t worker_count,
+    void (*thunk)(void*, std::size_t),
+    void* ctx) {
+    static PersistentCpuBatchPool pool;
+    pool.run(count, worker_count, thunk, ctx);
+}
+} // namespace detail
+
 FileFd::~FileFd() { close(); }
 
 FileFd& FileFd::operator=(FileFd&& other) noexcept {

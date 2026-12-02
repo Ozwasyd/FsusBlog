@@ -229,7 +229,8 @@ private:
         std::shared_ptr<const std::vector<std::uint8_t>> frame;
         std::shared_ptr<const std::vector<std::uint8_t>> gzip;
     };
-    ShardedLruCache<std::int32_t, Entry, 1> cache_{MaxEntries};
+    static constexpr std::size_t NumShards = 16;
+    ShardedLruCache<std::int32_t, Entry, NumShards> cache_{MaxEntries / NumShards};
 };
 
 // Bounded reuse with worker-only admission for filtered list pages. The snapshot instance, not
