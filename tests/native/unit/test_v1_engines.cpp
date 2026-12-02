@@ -140,6 +140,48 @@ void test_fixed_huffman_packing_parity() {
           "DEFLATE dictionary generations remain independent across calls");
 }
 
+void test_v1_biguint_division() {
+    using v1_crypto::BigUint;
+    constexpr std::array cases{
+        std::array{"0000", "001", "0", "0"},
+        std::array{"0001", "0000001", "1", "0"},
+        std::array{"0001", "2", "0", "1"},
+        std::array{"000000017", "00017", "1", "0"},
+        std::array{"000000017", "07", "3", "2"},
+        std::array{"10000000000000001", "10000000000000000", "1", "1"},
+        std::array{"ffffffffffffffffffffffffffffffffffffffffffffffff", "80000000000000000000000000000001",
+                   "1ffffffffffffffff", "7ffffffffffffffe0000000000000000"},
+        std::array{"ffffffffffffffffffffffffffffffffffffffffffffffff", "ffffffffffffffff",
+                   "100000000000000010000000000000001", "0"},
+        std::array{"1000000000000000000000000000000000000000000000000", "100000000000000000000000000000001",
+                   "ffffffffffffffff", "ffffffffffffffff0000000000000001"},
+        std::array{"100000000000000000000000000000000", "ffffffffffffffffffffffffffffffff", "1", "1"},
+    };
+    for (const auto& [dividend, divisor, quotient, remainder] : cases) {
+        const auto a = BigUint::from_hex(dividend).value();
+        const auto b = BigUint::from_hex(divisor).value();
+        const auto [q, r] = BigUint::divmod(a, b);
+        check(q.to_hex() == quotient && r.to_hex() == remainder, "V1 BigUint division preserves quotient and remainder");
+        check(BigUint::mod(a, b).to_hex() == remainder, "V1 BigUint remainder-only path agrees with division");
+    }
+
+    bool divmod_rejects_zero = false;
+    try {
+        (void)BigUint::divmod(BigUint(1), {});
+    } catch (const std::runtime_error&) {
+        divmod_rejects_zero = true;
+    }
+    check(divmod_rejects_zero, "V1 BigUint division rejects a zero divisor");
+
+    bool mod_rejects_zero = false;
+    try {
+        (void)BigUint::mod({}, {});
+    } catch (const std::runtime_error&) {
+        mod_rejects_zero = true;
+    }
+    check(mod_rejects_zero, "V1 BigUint remainder rejects a zero divisor");
+}
+
 void test_v1_crypto_redis_js_lua() {
     // 1. Official RFC 9106 Section 5.3 Argon2id Test Vector!
     // p=4, T=32, m=32, t=3, v=19, pass=0x01*32, salt=0x02*16, secret=0x03*8, ad=0x04*12
@@ -302,6 +344,7 @@ void test_v1_crypto_redis_js_lua() {
 
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
 const fsus::test::Registrar reg_huffman{"engines", "fixed_huffman_parity", fsus::test::Tier::Fast, test_fixed_huffman_packing_parity};
+const fsus::test::Registrar reg_v1_biguint{"engines", "v1_biguint_division", fsus::test::Tier::Fast, test_v1_biguint_division};
 const fsus::test::Registrar reg_v1_stack{"engines", "v1_crypto_redis_js_lua", fsus::test::Tier::Fast, test_v1_crypto_redis_js_lua};
 
 } // namespace
