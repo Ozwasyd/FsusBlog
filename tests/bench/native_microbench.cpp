@@ -5,11 +5,39 @@ import fsus.zip;
 import fsus.aeds;
 import fsus.contracts;
 import fsus.http;
+import fsus.markdown;
 import fsus.test.http;
 
 using namespace fsus;
 
 namespace {
+
+void run_markdown_microbenchmarks() {
+    std::string prose;
+    std::string mixed;
+    for (int i = 0; i < 64; ++i) {
+        prose += "The design describes background processing and indexing. After a publication the reactor can "
+                 "continue receiving requests while the worker prepares the read snapshot. Readers can navigate immediately.\n";
+        mixed += "## Publication title with *an emphasis*\n\n"
+                 "- A `worker runs` and [reads a snapshot](/read/route) before the change is fetched.\n"
+                 "> **Important**: there is a ~~deprecated~~ value and an ![image](/image).\n"
+                 "~~~cpp\nif (value > 0) { run(); }\n~~~\n\n";
+    }
+    constexpr int iterations = 12000;
+    for (const auto& [label, input] : std::array{
+             std::pair{"prose", std::string_view(prose)},
+             std::pair{"mixed", std::string_view(mixed)},
+         }) {
+        volatile std::size_t sink = 0;
+        const auto start = monotonic_ns();
+        for (int i = 0; i < iterations; ++i) {
+            const auto extracted = markdown::extract_for_search(input);
+            sink = sink + extracted.body_text.size();
+        }
+        const double micros = static_cast<double>(monotonic_ns() - start) / (iterations * 1000.0);
+        std::cout << std::format("  Markdown search ({:5s})    : {:8.2f} us/op\n", label, micros);
+    }
+}
 
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
@@ -175,6 +203,7 @@ int main(int argc, char** argv) {
         if (std::string_view(argv[i]) == "--search-compare") compare_search = true;
     }
     run_microbenchmarks();
+    run_markdown_microbenchmarks();
     if (compare_search) run_search_worker_compare();
     return 0;
 }

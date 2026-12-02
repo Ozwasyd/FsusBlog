@@ -61,56 +61,6 @@ bool is_safe_url(std::string_view url, bool allow_private_attachment) noexcept {
     return colon == std::string_view::npos || (slash != std::string_view::npos && slash < colon);
 }
 
-std::string strip_inline_markdown_to_text(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    std::size_t i = 0;
-    while (i < s.size()) {
-        if (s[i] == '`') {
-            ++i;
-            while (i < s.size() && s[i] != '`') out.push_back(s[i++]);
-            if (i < s.size()) ++i;
-        } else if (s[i] == '!' && i + 1 < s.size() && s[i + 1] == '[') {
-            i += 2;
-            while (i < s.size() && s[i] != ']') out.push_back(s[i++]);
-            if (i < s.size() && s[i] == ']') ++i;
-            if (i < s.size() && s[i] == '(') {
-                int depth = 1;
-                ++i;
-                while (i < s.size() && depth > 0) {
-                    if (s[i] == '(') ++depth;
-                    else if (s[i] == ')') --depth;
-                    ++i;
-                }
-            }
-        } else if (s[i] == '[') {
-            ++i;
-            while (i < s.size() && s[i] != ']') out.push_back(s[i++]);
-            if (i < s.size() && s[i] == ']') ++i;
-            if (i < s.size() && s[i] == '(') {
-                int depth = 1;
-                ++i;
-                while (i < s.size() && depth > 0) {
-                    if (s[i] == '(') ++depth;
-                    else if (s[i] == ')') --depth;
-                    ++i;
-                }
-            }
-        } else if (s[i] == '*' || s[i] == '_' || s[i] == '~') {
-            ++i;
-        } else if (s[i] == '\\' && i + 1 < s.size()) {
-            out.push_back(s[i + 1]);
-            i += 2;
-        } else {
-            out.push_back(s[i++]);
-        }
-    }
-    std::size_t a = 0, b = out.size();
-    while (a < b && (out[a] == ' ' || out[a] == '\t')) ++a;
-    while (b > a && (out[b - 1] == ' ' || out[b - 1] == '\t')) --b;
-    return out.substr(a, b - a);
-}
-
 std::string make_slug(std::string_view text, std::unordered_map<std::string, int>& used_counts) {
     std::string base;
     bool prev_dash = false;
@@ -136,28 +86,35 @@ std::string make_slug(std::string_view text, std::unordered_map<std::string, int
     return std::format("{}-{}", base, cnt - 1);
 }
 
-// Inline parser delimiters plus the five HTML-escaped characters.
-constexpr std::string_view InlineSpecial = "\\`$![*_~&<>\"'";
-constexpr auto InlineSpecialByte = [] {
+struct InlineByteClass {
     std::array<bool, 256> flags{};
-    for (unsigned char c : InlineSpecial) flags[c] = true;
-    return flags;
-}();
 #if defined(__aarch64__) || defined(__SSSE3__)
-// A byte is special iff its low-nibble row contains the bit for its high nibble.
-constexpr auto InlineLowMasks = [] {
-    std::array<std::uint8_t, 16> masks{};
-    for (unsigned char c : InlineSpecial) masks[c & 15u] |= 1u << (c >> 4);
-    return masks;
-}();
+    std::array<std::uint8_t, 16> low_masks{};
+#endif
+
+    constexpr explicit InlineByteClass(std::string_view bytes) {
+        for (unsigned char c : bytes) {
+            flags[c] = true;
+#if defined(__aarch64__) || defined(__SSSE3__)
+            // A byte matches if its low-nibble row contains the bit for its high nibble.
+            low_masks[c & 15u] |= 1u << (c >> 4);
+#endif
+        }
+    }
+};
+
+constexpr InlineByteClass TextInlineSyntax{"\\`![*_~"};
+constexpr InlineByteClass HtmlInlineSyntax{"\\`$![*_~&<>\"'"};
+#if defined(__aarch64__) || defined(__SSSE3__)
 constexpr std::array<std::uint8_t, 16> InlineHighMasks{1, 2, 4, 8, 16, 32, 64, 128};
 #endif
 
+template <const InlineByteClass& syntax>
 [[nodiscard]] std::size_t plain_inline_end(std::string_view line, std::size_t pos) noexcept {
-    if (InlineSpecialByte[static_cast<unsigned char>(line[pos])]) return pos;
+    if (pos == line.size() || syntax.flags[static_cast<unsigned char>(line[pos])]) return pos;
 
 #if defined(__aarch64__)
-    const auto low_masks = vld1q_u8(InlineLowMasks.data());
+    const auto low_masks = vld1q_u8(syntax.low_masks.data());
     const auto high_masks = vld1q_u8(InlineHighMasks.data());
     for (; line.size() - pos >= 16; pos += 16) {
         const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t*>(line.data() + pos));
@@ -166,7 +123,7 @@ constexpr std::array<std::uint8_t, 16> InlineHighMasks{1, 2, 4, 8, 16, 32, 64, 1
         if (vmaxvq_u8(vandq_u8(lo, hi)) != 0) break;
     }
 #elif defined(__SSSE3__)
-    const auto low_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineLowMasks.data()));
+    const auto low_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(syntax.low_masks.data()));
     const auto high_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineHighMasks.data()));
     const auto nibble = _mm_set1_epi8(15);
     for (; line.size() - pos >= 16; pos += 16) {
@@ -179,15 +136,66 @@ constexpr std::array<std::uint8_t, 16> InlineHighMasks{1, 2, 4, 8, 16, 32, 64, 1
     }
 #endif
 
-    while (pos < line.size() && !InlineSpecialByte[static_cast<unsigned char>(line[pos])]) ++pos;
+    while (pos < line.size() && !syntax.flags[static_cast<unsigned char>(line[pos])]) ++pos;
     return pos;
+}
+
+std::string_view trim_inline_text(std::string_view text) noexcept {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+    return text;
+}
+
+std::string_view strip_inline_markdown_to_text(std::string_view line, std::string& scratch) {
+    std::size_t pos = plain_inline_end<TextInlineSyntax>(line, 0);
+    if (pos == line.size()) return trim_inline_text(line);
+
+    scratch.assign(line.substr(0, pos));
+    while (pos < line.size()) {
+        const char c = line[pos];
+        if (c == '`') {
+            ++pos;
+            const auto end = std::min(line.find('`', pos), line.size());
+            scratch.append(line.substr(pos, end - pos));
+            pos = end < line.size() ? end + 1 : end;
+        } else if (c == '[' || (c == '!' && pos + 1 < line.size() && line[pos + 1] == '[')) {
+            pos += c == '[' ? 1 : 2;
+            const auto end = std::min(line.find(']', pos), line.size());
+            scratch.append(line.substr(pos, end - pos));
+            pos = end < line.size() ? end + 1 : end;
+            if (pos < line.size() && line[pos] == '(') {
+                int depth = 1;
+                ++pos;
+                while (pos < line.size() && depth > 0) {
+                    if (line[pos] == '(') ++depth;
+                    else if (line[pos] == ')') --depth;
+                    ++pos;
+                }
+            }
+        } else if (c == '*' || c == '_' || c == '~') {
+            ++pos;
+        } else if (c == '\\' && pos + 1 < line.size()) {
+            scratch.push_back(line[pos + 1]);
+            pos += 2;
+        } else {
+            // A lone '!' or final backslash survives as a literal.
+            const auto end = plain_inline_end<TextInlineSyntax>(line, pos + 1);
+            scratch.append(line.substr(pos, end - pos));
+            pos = end;
+            continue;
+        }
+        const auto end = plain_inline_end<TextInlineSyntax>(line, pos);
+        scratch.append(line.substr(pos, end - pos));
+        pos = end;
+    }
+    return trim_inline_text(scratch);
 }
 
 void render_inlines(std::string& out, std::string_view line, const HtmlRenderOptions& opts, bool* saw_math = nullptr) {
     std::size_t i = 0;
     const std::size_t n = line.size();
     while (i < n) {
-        const auto plain_end = plain_inline_end(line, i);
+        const auto plain_end = plain_inline_end<HtmlInlineSyntax>(line, i);
         if (plain_end != i) {
             out.append(line.data() + i, plain_end - i);
             i = plain_end;
@@ -335,6 +343,7 @@ SyntaxFeatures analyze_markdown(std::string_view markdown, bool enforce_author_b
     }
     SyntaxFeatures feat{};
     std::unordered_map<std::string, int> slug_counts;
+    std::string inline_scratch;
     std::size_t work = 0;
 
     bool in_fence = false;
@@ -406,14 +415,14 @@ SyntaxFeatures analyze_markdown(std::string_view markdown, bool enforce_author_b
                     if (enforce_author_budget && feat.headings.size() >= MaxHeadingsCount) {
                         throw AuthorHeadingBudgetError();
                     }
-                    std::string clean = strip_inline_markdown_to_text(htext);
+                    const auto clean = strip_inline_markdown_to_text(htext, inline_scratch);
                     std::string slug = make_slug(clean, slug_counts);
                     feat.headings.push_back(HeadingItem{
                         .level = lvl,
                         .line_number = line_no,
                         .byte_offset = static_cast<std::uint32_t>(pos),
                         .byte_length = static_cast<std::uint32_t>(raw_line.size()),
-                        .text = std::move(clean),
+                        .text = std::string(clean),
                         .slug = std::move(slug),
                     });
                 }
@@ -452,6 +461,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
     std::string html;
     html.reserve(markdown.size() + 256);
     std::unordered_map<std::string, int> slug_counts;
+    std::string inline_scratch;
 
     std::size_t i = 0;
     while (i < lines.size()) {
@@ -516,7 +526,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
                 while (!htext.empty() && htext.back() == '#') htext.remove_suffix(1);
                 while (!htext.empty() && htext.back() == ' ') htext.remove_suffix(1);
 
-                std::string clean = strip_inline_markdown_to_text(htext);
+                const auto clean = strip_inline_markdown_to_text(htext, inline_scratch);
                 std::string slug = make_slug(clean, slug_counts);
                 html += std::format("<h{}", lvl);
                 if (opts.add_heading_ids) {
@@ -672,6 +682,7 @@ ExtractedSearchDocument extract_text(std::string_view markdown) {
     char fence_char = 0;
     std::size_t fence_len = 0;
     std::string cur_code;
+    std::string inline_scratch;
 
     std::size_t pos = 0;
     while (pos <= markdown.size()) {
@@ -712,16 +723,16 @@ ExtractedSearchDocument extract_text(std::string_view markdown) {
         } else if (!trimmed.empty() && trimmed.front() == '#') {
             int lvl = 0;
             while (static_cast<std::size_t>(lvl) < trimmed.size() && lvl < 7 && trimmed[static_cast<std::size_t>(lvl)] == '#') ++lvl;
-            std::string clean = strip_inline_markdown_to_text(trimmed.substr(static_cast<std::size_t>(lvl)));
+            const auto clean = strip_inline_markdown_to_text(trimmed.substr(static_cast<std::size_t>(lvl)), inline_scratch);
             if (!clean.empty()) {
-                if constexpr (!summary_only) doc.headings.push_back(clean);
+                if constexpr (!summary_only) doc.headings.emplace_back(clean);
                 append(doc.body_text, clean);
                 append(doc.body_text, "\n");
             }
         } else if (!trimmed.empty()) {
             if (trimmed.front() == '>') trimmed.remove_prefix(1);
             else if (trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ")) trimmed.remove_prefix(2);
-            std::string clean = strip_inline_markdown_to_text(trimmed);
+            const auto clean = strip_inline_markdown_to_text(trimmed, inline_scratch);
             if (!clean.empty()) {
                 append(doc.body_text, clean);
                 append(doc.body_text, "\n");

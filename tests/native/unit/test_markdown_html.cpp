@@ -42,6 +42,29 @@ void test_markdown_summary_prefix() {
           indexed.headings == std::vector<std::string>{"Title", "Tail"} &&
           indexed.code_blocks == std::vector<std::string>{"int x = 1;\n"},
           "Search extraction still emits complete headings, body and closed code blocks");
+
+    using Pair = std::pair<std::string_view, std::string_view>;
+    constexpr std::array inline_cases{
+        Pair{R"( & 'literal' [kept](/a(b)c)  )", " & 'literal' kept"},
+        Pair{R"(\[literal\] \*keep\* !\! \~x\~ `raw *[code]`)", "[literal] *keep* !! ~x~ raw *[code]"},
+        Pair{R"(![alt](one(two)three) [left](unterminated)", "alt left"},
+        Pair{R"(broken [label * _ ~ \ !)", R"(broken label * _ ~ \ !)"},
+        Pair{R"(raw `unterminated _[code])", "raw unterminated _[code]"},
+        Pair{R"(a\    )", "a"},
+        Pair{R"(end!\)", R"(end!\)"},
+    };
+    for (std::size_t offset = 1; offset <= 48; ++offset) {
+        const auto prefix = std::string(offset, 'x') + "思🙂";
+        for (const auto& [input, output] : inline_cases) {
+            const auto source = prefix + std::string(input);
+            const auto cleaned = prefix + std::string(output);
+            const auto result = markdown::extract_for_search("## " + source + "\r\n" + source);
+            check(result.body_text == cleaned + '\n' + cleaned + '\n' &&
+                  result.headings == std::vector<std::string>{cleaned},
+                  "Bulk Markdown text extraction preserves inline syntax at every scan alignment");
+        }
+    }
+
     const auto parity = [](std::string_view input) {
         const auto full = markdown::extract_for_search(input);
         auto cut = std::min<std::size_t>(240, full.body_text.size());
