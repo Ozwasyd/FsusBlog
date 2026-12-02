@@ -498,6 +498,50 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     check(after_compact.total_matches == 1 && after_compact.page_hits[0].article_id == 1501,
           "Post-compaction search accuracy preserved");
 
+    {
+        auto corpus = std::vector<contracts::PublishedArticleRecord>(96);
+        for (std::size_t i = 0; i < corpus.size(); ++i) {
+            corpus[i].id = static_cast<std::int32_t>(i + 1);
+            corpus[i].title = "Quantum engineering";
+        }
+        contracts::PublicSearchEngine base;
+        base.build_incremental(1, corpus, nullptr, true, true, 1, 1);
+        for (const auto edited : {32uz, 33uz}) {
+            auto changed = corpus;
+            // Include slots on both sides of the bitmap word boundary.
+            for (auto& article : std::span(changed).subspan(48, edited)) {
+                article.title = "Hypernova engineering";
+            }
+            contracts::PublicSearchEngine warm;
+            warm.build_incremental(2, changed, &base, true, true, 1, 1);
+            check(warm.build_stats().segment_count == (edited == 32 ? 2uz : 1uz),
+                  "Compaction triggers strictly above 25 percent tombstones");
+            const auto quantum = warm.search_page("quantum", {}, {}, false, 0, 10);
+            const auto hypernova = warm.search_page("hypernova", {}, {}, false, 0, 10);
+            check(std::cmp_equal(quantum.total_matches, corpus.size() - edited) &&
+                  std::cmp_equal(hypernova.total_matches, edited),
+                  "Each term matches its live documents across the compaction boundary");
+            if (edited == 33) {
+                contracts::PublicSearchEngine cold;
+                cold.build_incremental(2, changed, nullptr, true, true, 1, 1);
+                check_worker_parity(cold, warm, changed, 2);
+            }
+        }
+    }
+
+    {
+        std::array repeated_id{docs[0], docs[0]};
+        repeated_id[0].title = "Quasar";
+        repeated_id[1].title = "Pulsar";
+        contracts::PublicSearchEngine base, warm;
+        base.build_incremental(1, repeated_id, nullptr, false, false, 1, 1);
+        warm.build_incremental(2, std::span(repeated_id).last(1), &base, false, false, 1, 1);
+        check(warm.build_stats().reused_docs == 1 &&
+              warm.search_page("quasar", {}, {}, false, 0, 10).total_matches == 1 &&
+              warm.search_page("pulsar", {}, {}, false, 0, 10).total_matches == 1,
+              "Reusing a repeated ID retains all its prior live slots");
+    }
+
     std::cout << "  [PASS] Block-Max WAND (1500 docs), LSM Incremental + Compaction, FSPT v4 Delta & Disk-Spooled Wide Search\n";
 }
 
