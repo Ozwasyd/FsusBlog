@@ -1,0 +1,201 @@
+"""E2E Domain 07: 8-provider security challenges, pre-route WAF shield, anti-spoof crawler, CSP & hash-chained audit log."""
+from __future__ import annotations
+
+import hashlib
+import json
+import unittest
+
+from tests.e2e.base import shared_stack
+from tests.support.aeds_client import decode_aeds, encode_aeds
+
+
+class V1ShieldChallengesAndAuditE2ETest(unittest.TestCase):
+    def test_01_eight_provider_security_challenges(self) -> None:
+        s = shared_stack()
+        _, _, auth = s.ensure_admin()
+
+        # pow_sha256 issue -> solve -> verify -> replay rejected (409)
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge",
+            encode_aeds(240, json.dumps({"provider": "pow_sha256", "scope": "e2e", "difficulty": 8}).encode()), s.base_mut,
+        )
+        self.assertEqual(st, 200)
+        pow_c = json.loads(decode_aeds(raw)[1])
+        pow_nonce = 0
+        while True:
+            if hashlib.sha256(f"{pow_c['salt']}:{pow_nonce}".encode()).digest()[0] == 0:
+                break
+            pow_nonce += 1
+        verify_body = encode_aeds(240, json.dumps({"challengeId": pow_c["challengeId"], "nonce": str(pow_nonce)}).encode())
+        st, _, _, raw = s.req("POST", "/api/binary/security/challenge/verify", verify_body, s.base_mut)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(decode_aeds(raw)[1])["verified"])
+        st, _, _, _ = s.req("POST", "/api/binary/security/challenge/verify", verify_body, s.base_mut)
+        self.assertEqual(st, 409)
+
+        # pospace_argon2id_v1
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge",
+            encode_aeds(240, json.dumps({"provider": "pospace_argon2id_v1"}).encode()), s.base_mut,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(decode_aeds(raw)[1])["memoryKiB"], 32)
+
+        # human_read_proof_v1 (fail fast dwell -> pass full dwell)
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge",
+            encode_aeds(240, json.dumps({"provider": "human_read_proof_v1"}).encode()), s.base_mut,
+        )
+        self.assertEqual(st, 200)
+        hr_id = json.loads(decode_aeds(raw)[1])["challengeId"]
+        st, _, _, _ = s.req(
+            "POST", "/api/binary/security/challenge/verify",
+            encode_aeds(240, json.dumps({"challengeId": hr_id, "dwellMs": 100, "scrollRatio": 0.05}).encode()), s.base_mut,
+        )
+        self.assertEqual(st, 401)
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge/verify",
+            encode_aeds(240, json.dumps({"challengeId": hr_id, "dwellMs": 1500, "scrollRatio": 0.6}).encode()), s.base_mut,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(decode_aeds(raw)[1])["verified"])
+
+        # perception_micro_interaction_v2
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge",
+            encode_aeds(240, json.dumps({"provider": "perception_micro_interaction_v2"}).encode()), s.base_mut,
+        )
+        self.assertEqual(st, 200)
+        mi = json.loads(decode_aeds(raw)[1])
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge/verify",
+            encode_aeds(240, json.dumps({"challengeId": mi["challengeId"], "offsetPx": mi["targetOffsetPx"], "durationMs": 320}).encode()),
+            s.base_mut,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(decode_aeds(raw)[1])["verified"])
+
+        # perception_localization_v2 (ensure targets never leak in response)
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge",
+            encode_aeds(240, json.dumps({"provider": "perception_localization_v2"}).encode()), s.base_mut,
+        )
+        self.assertEqual(st, 200)
+        loc = json.loads(decode_aeds(raw)[1])
+        self.assertIn("<svg", loc["svg"])
+        self.assertNotIn("_targetX", loc)
+        self.assertNotIn("_targetY", loc)
+
+        # perception_character_v3 (+ WAV audio + cancel)
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge",
+            encode_aeds(240, json.dumps({"provider": "perception_character_v3"}).encode()), s.base_mut,
+        )
+        self.assertEqual(st, 200)
+        ch3 = json.loads(decode_aeds(raw)[1])
+        self.assertIn("<svg", ch3["svg"])
+        self.assertTrue(ch3["audioWavBase64"].startswith("UklGR"))
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge/cancel",
+            encode_aeds(240, json.dumps({"challengeId": ch3["challengeId"]}).encode()), s.base_mut,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(decode_aeds(raw)[1])["cancelled"])
+
+        # admin_passkey_step_up_v1
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge",
+            encode_aeds(240, json.dumps({"provider": "admin_passkey_step_up_v1"}).encode()), auth,
+        )
+        self.assertEqual(st, 200)
+        su_cid = json.loads(decode_aeds(raw)[1])["challengeId"]
+        st, _, _, raw = s.req(
+            "POST", "/api/binary/security/challenge/verify",
+            encode_aeds(240, json.dumps({"challengeId": su_cid}).encode()), auth,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(decode_aeds(raw)[1])["verified"])
+
+    def test_02_waf_shield_anti_spoof_csp_and_hash_chained_audit(self) -> None:
+        s = shared_stack()
+        _, _, auth = s.ensure_admin()
+        s.ensure_articles()
+
+        st, _, _, _ = s.req(
+            "POST", "/api/security/csp-report",
+            b'{"csp-report":{"violated-directive":"script-src"}}',
+            {**s.base_mut, "Content-Type": "application/csp-report"},
+        )
+        self.assertEqual(st, 204)
+
+        st, _, _, raw = s.req("POST", "/api/binary/admin/security/anti-crawler/crawler-ranges/sync", encode_aeds(240, b"{}"), auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(decode_aeds(raw)[1])["count"], 5)
+
+        waf_rule_req = encode_aeds(
+            240,
+            json.dumps({
+                "id": "block-evil-ua", "name": "Block EvilScraper", "priority": 10, "action": "block", "enabled": True,
+                "match": {"pathPrefix": "/api/binary/article", "uaContains": "evilscraper"},
+            }).encode(),
+        )
+        st, _, _, raw = s.req("POST", "/api/binary/admin/security/anti-crawler/rules", waf_rule_req, auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(decode_aeds(raw)[1])["saved"])
+
+        try:
+            st, hdrs_waf, _, _ = s.req("GET", "/api/binary/article/hot/10.aeds", headers={"User-Agent": "EvilScraper/2.0"})
+            self.assertEqual(st, 403)
+            self.assertEqual(hdrs_waf.get("x-fsus-waf-rule"), "block-evil-ua")
+            st, _, _, _ = s.req("GET", "/api/binary/article/hot/10.aeds", headers={"User-Agent": "Mozilla/5.0"})
+            self.assertEqual(st, 200)
+
+            # Anti-spoof simulation: fake Googlebot blocked, real Googlebot 66.249.66.1 allowed
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/admin/security/anti-crawler/simulate",
+                encode_aeds(240, json.dumps({"path": "/api/binary/article/hot/10.aeds", "ip": "203.0.113.5", "userAgent": "Googlebot/2.1"}).encode()),
+                auth,
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(decode_aeds(raw)[1])["blocked"])
+
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/admin/security/anti-crawler/simulate",
+                encode_aeds(240, json.dumps({"path": "/api/binary/article/hot/10.aeds", "ip": "66.249.66.1", "userAgent": "Googlebot/2.1"}).encode()),
+                auth,
+            )
+            self.assertEqual(st, 200)
+            self.assertFalse(json.loads(decode_aeds(raw)[1])["blocked"])
+        finally:
+            st, _, _, raw = s.req("DELETE", "/api/binary/admin/security/anti-crawler/rules/block-evil-ua", headers=auth)
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(decode_aeds(raw)[1])["deleted"])
+
+        st, _, _, _ = s.req("GET", "/api/binary/article/hot/10.aeds", headers={"User-Agent": "EvilScraper/2.0"})
+        self.assertEqual(st, 200)
+
+        st, _, _, raw = s.req("GET", "/api/binary/admin/security/overview", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertGreaterEqual(json.loads(decode_aeds(raw)[1])["requestsBlocked"], 1)
+
+        # Tamper-evident hash-chained + HMAC audit log & checkpoint
+        st, _, _, raw = s.req("GET", "/api/binary/author/audit/summary", headers=auth)
+        self.assertEqual(st, 200)
+        aud_sum = json.loads(decode_aeds(raw)[1])
+        self.assertGreaterEqual(aud_sum["totalEntries"], 2)
+        self.assertGreaterEqual(aud_sum["latestSeq"], 2)
+        self.assertEqual(len(aud_sum["tipSha256"]), 64)
+
+        st, _, _, raw = s.req("GET", f"/api/binary/author/audit/{aud_sum['latestSeq']}/verify", headers=auth)
+        self.assertEqual(st, 200)
+        aud_ver = json.loads(decode_aeds(raw)[1])
+        self.assertTrue(aud_ver["verified"] and aud_ver["chainValid"] and aud_ver["hmacValid"])
+        self.assertEqual(aud_ver["brokenAtSeq"], 0)
+
+        st, _, _, raw = s.req("POST", "/api/binary/author/audit/checkpoint", encode_aeds(240, b"{}"), auth)
+        self.assertEqual(st, 200)
+        self.assertGreaterEqual(json.loads(decode_aeds(raw)[1])["checkpointId"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
