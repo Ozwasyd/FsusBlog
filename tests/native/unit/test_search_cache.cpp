@@ -50,6 +50,106 @@ void check_snippet_window_boundaries() {
           "A miss in ASCII summary and body falls back to the Unicode title with UTF-16 highlight positions");
 }
 
+void test_live_search_ranked_blocks() {
+    using contracts::PublicSearchEngine;
+    using contracts::PublishedArticleRecord;
+    using wire::PublicSearchTotalRelation;
+    const auto hit_ids = [](const contracts::SearchPageResult& page) {
+        std::vector<std::int32_t> ids;
+        for (const auto& hit : page.page_hits) ids.push_back(hit.article_id);
+        return ids;
+    };
+
+    constexpr std::int32_t count = 640;
+    std::vector<PublishedArticleRecord> docs;
+    for (std::int32_t id = count; id > 0; --id) {
+        auto& doc = docs.emplace_back();
+        doc.id = id;
+        doc.revision = 1;
+        doc.published_at_ms = id / 8;
+        doc.category_id = id % 2 + 1;
+        doc.tags.push_back({id % 3 + 1, "Engineering", ""});
+        doc.title = id > count - 128 ? "reactor reactor reactor" : "reactor storage scheduler";
+    }
+
+    PublicSearchEngine base;
+    base.build(1, docs, false, false);
+    const auto relevance = base.search_page("reactor", {}, {}, false, 1, 2);
+    check(hit_ids(relevance) == std::vector<std::int32_t>{639, 638} && relevance.has_more &&
+          relevance.total_relation == PublicSearchTotalRelation::LowerBound &&
+          relevance.total_matches == 128 && relevance.primary_count == 128 && relevance.relaxed_count == 0,
+          "Only strictly weaker WAND blocks reduce the relevance count; equal scores retain all live matches");
+
+    const auto exact = base.search_page("reactor absentunindexedterm", {}, {}, false, 1, 2);
+    check(hit_ids(exact) == std::vector<std::int32_t>{639, 638} && exact.has_more &&
+          exact.total_relation == PublicSearchTotalRelation::Exact &&
+          exact.total_matches == count && exact.primary_count == 0 && exact.relaxed_count == count,
+          "Rank-only skips still count relaxed matches exactly when the query contains an unknown word");
+
+    auto updated = docs;
+    updated.erase(updated.begin() + 1);
+    auto& republished = updated[128];
+    republished.revision = 2;
+    republished.published_at_ms = count;
+    const auto republished_id = republished.id;
+    PublicSearchEngine next;
+    next.build_incremental(2, updated, &base, false, false);
+    require(next.build_stats().segment_count == 2, "Retain the base segment and append the republished article");
+    const auto latest = next.search_page("reactor absentunindexedterm", {}, {}, true, 0, 3);
+    check(hit_ids(latest) == std::vector<std::int32_t>{republished_id, 640, 638} && latest.has_more &&
+          latest.total_relation == PublicSearchTotalRelation::Exact &&
+          latest.total_matches == count - 1 && latest.primary_count == 0 && latest.relaxed_count == count - 1,
+          "Latest search merges live prefixes, counts a republished article once and excludes a deletion");
+    const auto shifted = next.search_page("reactor", {}, {}, true, 1, 2);
+    check(hit_ids(shifted) == std::vector<std::int32_t>{640, 638} &&
+          shifted.total_matches == count - 1 && shifted.primary_count == count - 1,
+          "Latest offsets apply after merging both segments");
+    const auto filtered = next.search_page("reactor", 1, 1, true, 0, 2);
+    check(hit_ids(filtered) == std::vector<std::int32_t>{636, 630} &&
+          filtered.total_matches == count / 6 && filtered.primary_count == count / 6,
+          "Latest search preserves category and tag filtering instead of applying unfiltered DF");
+
+    // Publication order can differ from input order, for example after a delayed publication.
+    std::ranges::rotate(docs, docs.begin() + 32);
+    for (auto& doc : docs) doc.title = "reactor reactor reactor";
+    PublicSearchEngine unordered;
+    unordered.build(3, docs, false, false);
+    for (const bool sort_latest : {false, true}) {
+        const auto result = unordered.search_page("reactor", {}, {}, sort_latest, 0, 2);
+        check(hit_ids(result) == std::vector<std::int32_t>{640, 639} &&
+              result.total_relation == PublicSearchTotalRelation::Exact && result.total_matches == count,
+              "An unordered segment keeps newer matches near the physical tail in both sort modes");
+    }
+
+    // The incremental API preserves duplicate live slots. DF can exceed the input row count,
+    // making IDF negative and turning the highest TF into a lower score.
+    docs.clear();
+    for (std::int32_t id = 130; id > 0; --id) {
+        auto& doc = docs.emplace_back();
+        doc.id = id;
+        doc.published_at_ms = id;
+        doc.title = id == 48 ? "reactor worker process" : "reactor reactor reactor";
+    }
+    const auto duplicate = docs[10];
+    docs.insert(docs.begin() + 10, duplicate);
+    PublicSearchEngine duplicates, carried;
+    duplicates.build(4, docs, false, false);
+    docs.erase(docs.begin() + 10);
+    ++docs.back().revision;
+    docs.back().title = "Reactor reactor reactor";
+    carried.build_incremental(5, docs, &duplicates, false, false);
+    require(carried.build_stats().segment_count == 2, "A revision appends to the segment with duplicate live slots");
+    const auto negative = carried.search_page("reactor", {}, {}, false, 0, 1);
+    check(hit_ids(negative) == std::vector<std::int32_t>{48} && negative.page_hits[0].score < 0.0 &&
+          negative.total_relation == PublicSearchTotalRelation::Exact && negative.total_matches == 131 &&
+          negative.primary_count == 131 && negative.relaxed_count == 0,
+          "Negative IDF preserves the winning lower-TF document in a later block");
+    const auto duplicate_latest = carried.search_page("reactor", {}, {}, true, 10, 3);
+    check(hit_ids(duplicate_latest) == std::vector<std::int32_t>{120, 120, 119} &&
+          duplicate_latest.total_relation == PublicSearchTotalRelation::Exact && duplicate_latest.total_matches == 131,
+          "Latest search counts retained duplicate slots and preserves their pagination order");
+}
+
 void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     check_snippet_window_boundaries();
     // Generate 1,500 synthetic bilingual articles (newest-first)
@@ -791,6 +891,7 @@ void test_search_disk_spool_over_cap() {
 }
 
 const fsus::test::Registrar reg_wand_lsm{"search", "wand_lsm_fspt_wide", fsus::test::Tier::Fast, test_wand_lsm_fspt_and_disk_spooled_wide_search};
+const fsus::test::Registrar reg_ranked_blocks{"search", "ranked_blocks", fsus::test::Tier::Fast, test_live_search_ranked_blocks};
 const fsus::test::Registrar reg_over_cap{"search", "disk_spool_over_cap", fsus::test::Tier::Full, test_search_disk_spool_over_cap};
 const fsus::test::Registrar reg_filtered_cache{"cache", "filtered_list_frame", fsus::test::Tier::Fast, test_filtered_list_frame_cache};
 const fsus::test::Registrar reg_tiered_cache{"cache", "tiered_and_projections", fsus::test::Tier::Fast, test_tiered_caches_and_projections};
