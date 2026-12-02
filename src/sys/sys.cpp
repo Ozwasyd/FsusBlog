@@ -28,6 +28,10 @@ module;
 #include <sys/qos.h>
 #include <sys/sysctl.h>
 #elif defined(__linux__)
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#include <sys/syscall.h>
+#endif
 #include <sys/epoll.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
@@ -436,6 +440,48 @@ DirFd DirFd::open_dir(std::string_view abs_path, bool create_0700, bool require_
         throw std::runtime_error("Directory permissions must disallow group/other access (0700): " + p);
     }
     return dir;
+}
+
+std::optional<RegularFile> try_open_static_file(std::string_view root, std::string_view relative) {
+    if (root.empty() || root.front() != '/' || root.contains('\0') ||
+        relative.empty() || relative.front() == '/' || relative.back() == '/' ||
+        relative.contains("..") || std::ranges::any_of(relative, [](unsigned char c) { return c < 0x20 || c == '\\'; })) {
+        return std::nullopt;
+    }
+    while (root.size() > 1 && root.back() == '/') root.remove_suffix(1);
+    const auto path = std::format("{}/{}", root, relative);
+    constexpr int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    FileFd file;
+#if defined(__APPLE__) && defined(O_NOFOLLOW_ANY)
+    file = FileFd(::open(path.c_str(), flags | O_NOFOLLOW_ANY));
+    if (!file.valid() && errno != ELOOP && errno != EINVAL) return std::nullopt;
+#elif defined(__linux__) && defined(SYS_openat2) && defined(RESOLVE_NO_SYMLINKS)
+    const struct open_how how{.flags = flags, .mode = 0, .resolve = RESOLVE_NO_SYMLINKS};
+    file = FileFd(static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how))));
+    if (!file.valid() && errno != ELOOP && errno != ENOSYS && errno != EPERM) return std::nullopt;
+#endif
+    if (!file.valid()) {
+        // Older kernels and trusted symlink ancestors of the configured root use an anchored walk.
+        // This name-based check rejects misses cheaply; only fstat below authorizes the response.
+        struct stat hint{};
+        if (::lstat(path.c_str(), &hint) != 0 || !S_ISREG(hint.st_mode)) return std::nullopt;
+        constexpr int directory_flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
+        DirFd dir(::open(std::string(root).c_str(), directory_flags));
+        if (!dir.valid()) return std::nullopt;
+        for (auto slash = relative.find('/'); slash != std::string_view::npos; slash = relative.find('/')) {
+            const auto component = relative.substr(0, slash);
+            relative.remove_prefix(slash + 1);
+            if (component.empty() || component == ".") continue;
+            dir = DirFd(::openat(dir.native(), std::string(component).c_str(), directory_flags));
+            if (!dir.valid()) return std::nullopt;
+        }
+        file = FileFd(::openat(dir.native(), std::string(relative).c_str(), flags | O_NOFOLLOW));
+    }
+    struct stat st{};
+    if (!file.valid() || ::fstat(file.native(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        return std::nullopt;
+    }
+    return RegularFile{std::move(file), static_cast<std::size_t>(st.st_size)};
 }
 
 FileFd DirFd::open_readonly_no_follow(std::string_view rel_name) const {
