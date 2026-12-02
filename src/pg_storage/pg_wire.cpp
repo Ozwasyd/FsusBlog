@@ -845,33 +845,43 @@ struct TransparentStrEq {
 
 bool wire_detail::MessageReader::take(MessageView& out) {
     if (needed_ == 0) {
+        constexpr std::int32_t max_length = 256 * 1024 * 1024;
         if (end_ - begin_ < 5) return false;
         const auto type = static_cast<char>(buffer_[begin_]);
         const auto length = read_i32_be(buffer_.data() + begin_ + 1);
-        if (length < 4 || length > 256 * 1024 * 1024) {
+        if (length < 4 || length > max_length) {
             throw PgError("Invalid PostgreSQL wire message length.");
         }
         const auto size = static_cast<std::size_t>(length - 4);
-        begin_ += 5;
-        if (size <= end_ - begin_) {
-            out = {type, std::span(buffer_).subspan(begin_, size)};
-            begin_ += size;
+        const auto body_start = begin_ + 5;
+        const auto available = end_ - body_start;
+        if (size <= available) {
+            out = {type, std::span(buffer_).subspan(body_start, size)};
+            begin_ = body_start + size;
             return true;
+        }
+        if (size > BufferCapacity) {
+            if (size > overflow_capacity_ || !overflow_) {
+                const auto capacity = std::min(static_cast<std::size_t>(max_length - 4),
+                                               std::max(size, overflow_capacity_ * 2));
+                // This frame overwrites every byte before take() can return it.
+                overflow_ = std::make_unique_for_overwrite<std::uint8_t[]>(capacity);
+                overflow_capacity_ = capacity;
+            }
+            overflow_filled_ = available;
+            if (available != 0) {
+                std::memcpy(overflow_.get(), buffer_.data() + body_start, available);
+            }
+            begin_ = end_ = 0;
+        } else {
+            begin_ = body_start;
         }
         pending_type_ = type;
         needed_ = size;
-        if (size > BufferCapacity) {
-            overflow_.resize(size);
-            overflow_filled_ = end_ - begin_;
-            if (overflow_filled_ != 0) {
-                std::memcpy(overflow_.data(), buffer_.data() + begin_, overflow_filled_);
-            }
-            begin_ = end_ = 0;
-        }
     }
     if (needed_ > BufferCapacity) {
         if (overflow_filled_ < needed_) return false;
-        out = {pending_type_, std::span(overflow_).first(needed_)};
+        out = {pending_type_, {overflow_.get(), needed_}};
         overflow_filled_ = 0;
     } else {
         if (end_ - begin_ < needed_) return false;
@@ -883,7 +893,7 @@ bool wire_detail::MessageReader::take(MessageView& out) {
 }
 
 std::span<std::uint8_t> wire_detail::MessageReader::writable() noexcept {
-    if (needed_ > BufferCapacity) return std::span(overflow_).subspan(overflow_filled_, needed_ - overflow_filled_);
+    if (needed_ > BufferCapacity) return {overflow_.get() + overflow_filled_, needed_ - overflow_filled_};
     if (begin_ == end_) {
         begin_ = end_ = 0;
     } else if (BufferCapacity - begin_ < (needed_ != 0 ? needed_ : 5)) {
@@ -907,7 +917,6 @@ void wire_detail::MessageReader::commit(std::size_t bytes) {
 
 void wire_detail::MessageReader::reset() noexcept {
     begin_ = end_ = needed_ = overflow_filled_ = 0;
-    overflow_.clear();
 }
 
 struct PgConnection::Impl {
