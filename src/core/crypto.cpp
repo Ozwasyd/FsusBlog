@@ -512,9 +512,15 @@ std::array<std::uint8_t, 48> Sha384::hash(std::span<const std::uint8_t> data) no
     return h.finalize();
 }
 
-std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data) noexcept {
+namespace {
+
+struct Sha1State {
     std::uint32_t h0 = 0x67452301u, h1 = 0xEFCDAB89u, h2 = 0x98BADCFEu, h3 = 0x10325476u, h4 = 0xC3D2E1F0u;
-    auto compress = [&](const std::uint8_t* blk) {
+    std::array<std::uint8_t, 64> buf{};
+    std::size_t buf_len = 0;
+    std::uint64_t total_bytes = 0;
+
+    void compress(const std::uint8_t* blk) noexcept {
         std::uint32_t w[80];
         for (int i = 0; i < 16; ++i) w[i] = read_u32_be(blk + i * 4);
         for (int i = 16; i < 80; ++i) w[i] = std::rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
@@ -529,28 +535,60 @@ std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data) noexcept {
             e = d; d = c; c = std::rotl(b, 30); b = a; a = t;
         }
         h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
-    };
-    std::size_t off = 0;
-    while (off + 64 <= data.size()) {
-        compress(data.data() + off);
-        off += 64;
     }
-    std::uint8_t tail[128]{};
-    std::size_t rem = data.size() - off;
-    if (rem > 0) std::memcpy(tail, data.data() + off, rem);
-    tail[rem] = 0x80u;
-    std::size_t total_blk = (rem >= 56) ? 128 : 64;
-    write_u64_be(tail + total_blk - 8, static_cast<std::uint64_t>(data.size()) * 8ULL);
-    compress(tail);
-    if (total_blk == 128) compress(tail + 64);
 
-    std::array<std::uint8_t, 20> out{};
-    write_u32_be(out.data() + 0, h0);
-    write_u32_be(out.data() + 4, h1);
-    write_u32_be(out.data() + 8, h2);
-    write_u32_be(out.data() + 12, h3);
-    write_u32_be(out.data() + 16, h4);
-    return out;
+    void update(std::span<const std::uint8_t> data) noexcept {
+        total_bytes += data.size();
+        const std::uint8_t* p = data.data();
+        std::size_t len = data.size();
+        if (buf_len > 0) {
+            const std::size_t take = std::min(len, 64 - buf_len);
+            std::memcpy(buf.data() + buf_len, p, take);
+            buf_len += take;
+            p += take;
+            len -= take;
+            if (buf_len == 64) {
+                compress(buf.data());
+                buf_len = 0;
+            }
+        }
+        while (len >= 64) {
+            compress(p);
+            p += 64;
+            len -= 64;
+        }
+        if (len > 0) {
+            std::memcpy(buf.data(), p, len);
+            buf_len = len;
+        }
+    }
+
+    [[nodiscard]] std::array<std::uint8_t, 20> finalize() noexcept {
+        buf[buf_len++] = 0x80u;
+        if (buf_len > 56) {
+            std::memset(buf.data() + buf_len, 0, 64 - buf_len);
+            compress(buf.data());
+            buf_len = 0;
+        }
+        std::memset(buf.data() + buf_len, 0, 56 - buf_len);
+        write_u64_be(buf.data() + 56, total_bytes * 8ULL);
+        compress(buf.data());
+        std::array<std::uint8_t, 20> out{};
+        write_u32_be(out.data() + 0, h0);
+        write_u32_be(out.data() + 4, h1);
+        write_u32_be(out.data() + 8, h2);
+        write_u32_be(out.data() + 12, h3);
+        write_u32_be(out.data() + 16, h4);
+        return out;
+    }
+};
+
+} // namespace
+
+std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data) noexcept {
+    Sha1State st;
+    st.update(data);
+    return st.finalize();
 }
 
 std::array<std::uint8_t, 20> hmac_sha1(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept {
@@ -561,13 +599,16 @@ std::array<std::uint8_t, 20> hmac_sha1(std::span<const std::uint8_t> key, std::s
     } else if (!key.empty()) {
         std::memcpy(kpad.data(), key.data(), key.size());
     }
-    std::vector<std::uint8_t> inner(64 + msg.size());
-    for (int i = 0; i < 64; ++i) inner[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(kpad[static_cast<std::size_t>(i)] ^ 0x36u);
-    if (!msg.empty()) std::memcpy(inner.data() + 64, msg.data(), msg.size());
-    auto ih = sha1(inner);
-
+    std::array<std::uint8_t, 64> ipad{};
     std::array<std::uint8_t, 84> outer{};
-    for (int i = 0; i < 64; ++i) outer[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(kpad[static_cast<std::size_t>(i)] ^ 0x5Cu);
+    for (std::size_t i = 0; i < 64; ++i) {
+        ipad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x36u);
+        outer[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x5Cu);
+    }
+    Sha1State inner_st;
+    inner_st.update(ipad);
+    if (!msg.empty()) inner_st.update(msg);
+    auto ih = inner_st.finalize();
     std::memcpy(outer.data() + 64, ih.data(), 20);
     return sha1(outer);
 }
@@ -995,7 +1036,7 @@ struct alignas(16) AesGcmArm64 {
         h4x = karatsuba_xor(h4);
     }
 
-    void init_aes128(std::span<const std::uint8_t, 16> key) noexcept {
+    void init_aes128(std::span<const std::uint8_t, 16> key, bool with_ghash = true) noexcept {
         rounds = 10;
         alignas(16) std::uint32_t w[44]{};
         std::memcpy(w, key.data(), 16);
@@ -1011,10 +1052,10 @@ struct alignas(16) AesGcmArm64 {
         for (std::size_t r = 0; r <= 10; ++r) {
             rk[r] = vld1q_u8(reinterpret_cast<const std::uint8_t*>(w + r * 4));
         }
-        precompute_ghash();
+        if (with_ghash) precompute_ghash();
     }
 
-    void init_aes256(std::span<const std::uint8_t, 32> key) noexcept {
+    void init_aes256(std::span<const std::uint8_t, 32> key, bool with_ghash = true) noexcept {
         rounds = 14;
         alignas(16) std::uint32_t w[60]{};
         std::memcpy(w, key.data(), 32);
@@ -1032,7 +1073,7 @@ struct alignas(16) AesGcmArm64 {
         for (std::size_t r = 0; r < 15; ++r) {
             rk[r] = vld1q_u8(reinterpret_cast<const std::uint8_t*>(w + r * 4));
         }
-        precompute_ghash();
+        if (with_ghash) precompute_ghash();
     }
 
     void store_to(std::array<std::uint8_t, 240>& rk_out, std::array<std::uint8_t, 128>& h_out) const noexcept {
@@ -1301,7 +1342,7 @@ struct alignas(16) AesGcmX86 {
         h4x = karatsuba_xor(h4);
     }
 
-    void init_aes128(std::span<const std::uint8_t, 16> key) noexcept {
+    void init_aes128(std::span<const std::uint8_t, 16> key, bool with_ghash = true) noexcept {
         rounds = 10;
         __m128i t1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data()));
         rk[0] = t1;
@@ -1315,10 +1356,10 @@ struct alignas(16) AesGcmX86 {
         keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x80)); rk[8] = t1;
         keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x1B)); rk[9] = t1;
         keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x36)); rk[10] = t1;
-        precompute_ghash();
+        if (with_ghash) precompute_ghash();
     }
 
-    void init_aes256(std::span<const std::uint8_t, 32> key) noexcept {
+    void init_aes256(std::span<const std::uint8_t, 32> key, bool with_ghash = true) noexcept {
         rounds = 14;
         __m128i t1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data()));
         __m128i t3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data() + 16));
@@ -1337,7 +1378,7 @@ struct alignas(16) AesGcmX86 {
         keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x20)); rk[12] = t1;
         keygen_assist2(t1, t3);                                  rk[13] = t3;
         keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x40)); rk[14] = t1;
-        precompute_ghash();
+        if (with_ghash) precompute_ghash();
     }
 
     void store_to(std::array<std::uint8_t, 240>& rk_out, std::array<std::uint8_t, 128>& h_out) const noexcept {
@@ -1799,17 +1840,43 @@ bool AesGcmContext::open(
 std::array<std::uint8_t, 16> aes128_ecb_block(
     std::span<const std::uint8_t, 16> key,
     std::span<const std::uint8_t, 16> in) noexcept {
-    AesGcmContext ctx;
-    ctx.init_aes128(key);
-    return ctx.encrypt_block(in);
+    std::array<std::uint8_t, 16> out{};
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+    AesGcmArm64 gcm;
+    gcm.init_aes128(key, false);
+    vst1q_u8(out.data(), gcm.encrypt_block_vec(vld1q_u8(in.data())));
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
+    AesGcmX86 gcm;
+    gcm.init_aes128(key, false);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()),
+                     gcm.encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data()))));
+#else
+    AesScheduleScalar ks;
+    ks.init_aes128(key);
+    out = ks.encrypt_block(in);
+#endif
+    return out;
 }
 
 std::array<std::uint8_t, 16> aes256_ecb_block(
     std::span<const std::uint8_t, 32> key,
     std::span<const std::uint8_t, 16> in) noexcept {
-    AesGcmContext ctx;
-    ctx.init_aes256(key);
-    return ctx.encrypt_block(in);
+    std::array<std::uint8_t, 16> out{};
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+    AesGcmArm64 gcm;
+    gcm.init_aes256(key, false);
+    vst1q_u8(out.data(), gcm.encrypt_block_vec(vld1q_u8(in.data())));
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
+    AesGcmX86 gcm;
+    gcm.init_aes256(key, false);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()),
+                     gcm.encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data()))));
+#else
+    AesScheduleScalar ks;
+    ks.init_aes256(key);
+    out = ks.encrypt_block(in);
+#endif
+    return out;
 }
 
 std::vector<std::uint8_t> aes128_gcm_seal(
@@ -1897,8 +1964,6 @@ std::optional<std::vector<std::uint8_t>> open_envelope(
 namespace {
 
 // Arbitrary-precision unsigned integer (little-endian 32-bit limbs)
-struct P256Prime;
-
 struct BigUint {
     std::vector<std::uint32_t> limbs; // normalized: no trailing zero limbs
 
@@ -2048,8 +2113,6 @@ struct BigUint {
         return mul(o).mod(m);
     }
 
-    [[nodiscard]] BigUint mul_mod(const BigUint& o, const P256Prime&) const;
-
     template<class Modulus>
     [[nodiscard]] BigUint pow_mod(const BigUint& exp, const Modulus& m) const {
         BigUint result = from_u32(1);
@@ -2068,192 +2131,1101 @@ struct BigUint {
     }
 };
 
-// In radix B=2^32, p = B^8 - B^7 + B^6 + B^3 - 1.
-constexpr std::array<std::uint32_t, 8> P256Modulus{
-    0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 1, 0xffffffff,
-};
+// ============================================================================
+// Stack 256-bit Montgomery Field Arithmetic (ARM64 & x86_64 Inline Assembly)
+// ============================================================================
+using U256 = std::array<std::uint64_t, 4>;
 
-struct P256Prime : BigUint {
-    P256Prime() { limbs.assign(P256Modulus.begin(), P256Modulus.end()); }
-};
+constexpr U256 kP256P = {
+    0xffffffffffffffffULL, 0x00000000ffffffffULL, 0x0000000000000000ULL, 0xffffffff00000001ULL};
+constexpr U256 kP256OneMont = {
+    0x0000000000000001ULL, 0xffffffff00000000ULL, 0xffffffffffffffffULL, 0x00000000fffffffeULL};
+constexpr U256 kP256R2Mont = {
+    0x0000000000000003ULL, 0xfffffffbffffffffULL, 0xfffffffffffffffeULL, 0x00000004fffffffdULL};
+constexpr U256 kP256BMont = {
+    0xd89cdf6229c4bddfULL, 0xacf005cd78843090ULL, 0xe5a220abf7212ed6ULL, 0xdc30061d04874834ULL};
+constexpr U256 kP256GxMont = {
+    0x79e730d418a9143cULL, 0x75ba95fc5fedb601ULL, 0x79fb732b77622510ULL, 0x18905f76a53755c6ULL};
+constexpr U256 kP256GyMont = {
+    0xddf25357ce95560aULL, 0x8b4ab8e4ba19e45cULL, 0xd2e88688dd21f325ULL, 0x8571ff1825885d85ULL};
 
-[[nodiscard]] constexpr std::array<std::uint32_t, 8> p256_reduce(const std::array<std::uint32_t, 16>& product) noexcept {
-    std::array<std::int64_t, 16> words;
-    std::copy(product.begin(), product.end(), words.begin());
-    // Replace B^i with four signed terms using B^8 = B^7 - B^6 - B^3 + 1 mod p.
-    for (int i = 15; i >= 8; --i) {
-        const auto high = words[i];
-        words[i - 1] += high;
-        words[i - 2] -= high;
-        words[i - 5] -= high;
-        words[i - 8] += high;
-    }
+constexpr U256 kP256N = {
+    0xf3b9cac2fc632551ULL, 0xbce6faada7179e84ULL, 0xffffffffffffffffULL, 0xffffffff00000000ULL};
+constexpr U256 kP256NHalf = {
+    0x79dce5617e3192a8ULL, 0xde737d56d38bcf42ULL, 0x7fffffffffffffffULL, 0x7fffffff80000000ULL};
+constexpr U256 kP256NOneMont = {
+    0x0c46353d039cdaafULL, 0x4319055258e8617bULL, 0x0000000000000000ULL, 0x00000000ffffffffULL};
+constexpr U256 kP256NR2Mont = {
+    0x83244c95be79eea2ULL, 0x4699799c49bd6fa6ULL, 0x2845b2392b6bec59ULL, 0x66e12d94f3d95620ULL};
+constexpr std::uint64_t kP256N0Inv = 0xccd1c8aaee00bc4fULL;
 
-    // Each round adds or subtracts the high word once per affected lane, so
-    // after eight rounds |words[i]| <= 256(B-1). For R = B^8 the weighted
-    // sum X has |X| <= 256(R-1). Since p > R/2, 0 <= X + 512p < 768R.
-    std::int64_t carry = 0;
-    for (std::size_t i = 0; i < 8; ++i) {
-        const auto value = words[i] + 512LL * P256Modulus[i] + carry;
-        words[i] = static_cast<std::uint32_t>(value);
-        carry = value >> 32;
-    }
-    words[7] += carry;
-    words[6] -= carry;
-    words[3] -= carry;
-    words[0] += carry;
+constexpr U256 kEdL = {
+    0x5812631a5cf5d3edULL, 0x14def9dea2f79cd6ULL, 0x0000000000000000ULL, 0x1000000000000000ULL};
+constexpr U256 kEdLR2Mont = {
+    0xa40611e3449c0f01ULL, 0xd00e1ba768859347ULL, 0xceec73d217f5be65ULL, 0x0399411b7c309a3dULL};
+constexpr U256 kEdLR3Mont = {
+    0x2a9e49687b83a2dbULL, 0x278324e6aef7f3ecULL, 0x8065dc6c04ec5b65ULL, 0x0e530b773599cec7ULL};
+constexpr std::uint64_t kEdL0Inv = 0xd2b51da312547e1bULL;
 
-    // The folded value is low + carry*(R-p), with carry <= 767 and
-    // 0 < R-p < R/B. Therefore the value is nonnegative and below 2p.
-    // Normalize value - p, whose top carry is either -1 or 0. Add p
-    // back through a mask if and only if the subtraction underflowed.
-    std::array<std::uint32_t, 8> result;
-    carry = 0;
-    for (std::size_t i = 0; i < 8; ++i) {
-        const auto value = words[i] - P256Modulus[i] + carry;
-        result[i] = static_cast<std::uint32_t>(value);
-        carry = value >> 32;
-    }
-    const auto mask = static_cast<std::uint32_t>(carry);
-    std::uint64_t add_carry = 0;
-    for (std::size_t i = 0; i < 8; ++i) {
-        const auto value = static_cast<std::uint64_t>(result[i]) + (P256Modulus[i] & mask) + add_carry;
-        result[i] = static_cast<std::uint32_t>(value);
-        add_carry = value >> 32;
-    }
-    return result;
+[[nodiscard]] inline U256 u256_from_be(std::span<const std::uint8_t, 32> be) noexcept {
+    return {
+        read_u64_be(be.data() + 24),
+        read_u64_be(be.data() + 16),
+        read_u64_be(be.data() + 8),
+        read_u64_be(be.data() + 0),
+    };
 }
 
-static_assert([] {
-    std::array<std::uint32_t, 16> wide{};
-    constexpr std::array<std::uint32_t, 8> zero{};
-    if (p256_reduce(wide) != zero) return false;
-    std::copy(P256Modulus.begin(), P256Modulus.end(), wide.begin());
-    if (p256_reduce(wide) != zero) return false;
-    auto below = P256Modulus;
-    --below[0];
-    --wide[0];
-    if (p256_reduce(wide) != below) return false;
-    // (2^512 - 1) mod p in little-endian radix-2^32 limbs.
-    wide.fill(0xffffffff);
-    return p256_reduce(wide) == std::array<std::uint32_t, 8>{
-        2, 0, 0xffffffff, 0xfffffffb, 0xfffffffe, 0xffffffff, 0xfffffffd, 4};
-}());
-
-BigUint BigUint::mul_mod(const BigUint& o, const P256Prime& prime) const {
-    if (limbs.size() > 8 || o.limbs.size() > 8) return mul(o).mod(prime);
-    std::array<std::uint32_t, 16> product{};
-    multiply_into(o, product);
-    const auto reduced = p256_reduce(product);
-    BigUint result;
-    result.limbs.assign(reduced.begin(), reduced.end());
-    result.trim();
-    return result;
+[[nodiscard]] inline U256 u256_from_le(std::span<const std::uint8_t, 32> le) noexcept {
+    return {
+        read_u64_le(le.data() + 0),
+        read_u64_le(le.data() + 8),
+        read_u64_le(le.data() + 16),
+        read_u64_le(le.data() + 24),
+    };
 }
 
-// NIST P-256 constants
-struct P256Curve {
-    P256Prime p;
-    BigUint a, b, n, gx, gy;
+[[nodiscard]] inline std::array<std::uint8_t, 32> u256_to_be(const U256& a) noexcept {
+    std::array<std::uint8_t, 32> out{};
+    write_u64_be(out.data() + 0, a[3]);
+    write_u64_be(out.data() + 8, a[2]);
+    write_u64_be(out.data() + 16, a[1]);
+    write_u64_be(out.data() + 24, a[0]);
+    return out;
+}
 
-    static const P256Curve& instance() {
-        static const P256Curve c = [] {
-            P256Curve out{};
-            out.a = out.p.sub(BigUint::from_u32(3));
-            out.b = BigUint::from_be_bytes(*from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"));
-            out.n = BigUint::from_be_bytes(*from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
-            out.gx = BigUint::from_be_bytes(*from_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"));
-            out.gy = BigUint::from_be_bytes(*from_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"));
+[[nodiscard]] inline std::array<std::uint8_t, 32> u256_to_le(const U256& a) noexcept {
+    std::array<std::uint8_t, 32> out{};
+    write_u64_le(out.data() + 0, a[0]);
+    write_u64_le(out.data() + 8, a[1]);
+    write_u64_le(out.data() + 16, a[2]);
+    write_u64_le(out.data() + 24, a[3]);
+    return out;
+}
+
+[[nodiscard]] inline bool u256_is_zero(const U256& a) noexcept {
+    return (a[0] | a[1] | a[2] | a[3]) == 0ULL;
+}
+
+[[nodiscard]] inline int u256_cmp(const U256& a, const U256& b) noexcept {
+    for (int i = 3; i >= 0; --i) {
+        const auto idx = static_cast<std::size_t>(i);
+        if (a[idx] != b[idx]) return a[idx] < b[idx] ? -1 : 1;
+    }
+    return 0;
+}
+
+inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
+    const std::uint64_t mask = 0ULL - (cond & 1ULL);
+    dst[0] ^= mask & (dst[0] ^ src[0]);
+    dst[1] ^= mask & (dst[1] ^ src[1]);
+    dst[2] ^= mask & (dst[2] ^ src[2]);
+    dst[3] ^= mask & (dst[3] ^ src[3]);
+}
+
+[[nodiscard]] inline U256 u256_add_mod(const U256& a, const U256& b, const U256& mod) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    u128 s = u128(a[0]) + b[0];
+    const std::uint64_t r0 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128(a[1]) + b[1];
+    const std::uint64_t r1 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128(a[2]) + b[2];
+    const std::uint64_t r2 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128(a[3]) + b[3];
+    const std::uint64_t r3 = static_cast<std::uint64_t>(s);
+    const std::uint64_t carry = static_cast<std::uint64_t>(s >> 64);
+
+    // Subtract mod and select branchlessly
+    u128 d = u128(r0) - mod[0];
+    const std::uint64_t d0 = static_cast<std::uint64_t>(d);
+    std::uint64_t bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(r1) - mod[1] - bw;
+    const std::uint64_t d1 = static_cast<std::uint64_t>(d);
+    bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(r2) - mod[2] - bw;
+    const std::uint64_t d2 = static_cast<std::uint64_t>(d);
+    bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(r3) - mod[3] - bw;
+    const std::uint64_t d3 = static_cast<std::uint64_t>(d);
+    bw = static_cast<std::uint64_t>(d >> 127);
+
+    const std::uint64_t use_d = 0ULL - ((carry | (bw ^ 1ULL)) & 1ULL);
+    return {
+        (r0 & ~use_d) | (d0 & use_d),
+        (r1 & ~use_d) | (d1 & use_d),
+        (r2 & ~use_d) | (d2 & use_d),
+        (r3 & ~use_d) | (d3 & use_d),
+    };
+}
+
+[[nodiscard]] inline U256 u256_sub_mod(const U256& a, const U256& b, const U256& mod) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    u128 d = u128(a[0]) - b[0];
+    const std::uint64_t r0 = static_cast<std::uint64_t>(d);
+    std::uint64_t bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(a[1]) - b[1] - bw;
+    const std::uint64_t r1 = static_cast<std::uint64_t>(d);
+    bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(a[2]) - b[2] - bw;
+    const std::uint64_t r2 = static_cast<std::uint64_t>(d);
+    bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(a[3]) - b[3] - bw;
+    const std::uint64_t r3 = static_cast<std::uint64_t>(d);
+    bw = static_cast<std::uint64_t>(d >> 127);
+
+    const std::uint64_t mask = 0ULL - bw;
+    u128 s = u128(r0) + (mod[0] & mask);
+    const std::uint64_t o0 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128(r1) + (mod[1] & mask);
+    const std::uint64_t o1 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128(r2) + (mod[2] & mask);
+    const std::uint64_t o2 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128(r3) + (mod[3] & mask);
+    const std::uint64_t o3 = static_cast<std::uint64_t>(s);
+    return {o0, o1, o2, o3};
+}
+
+// Generic 4-limb CIOS Montgomery multiplication mod odd 256-bit M (works for a < 2^256, b < M)
+[[nodiscard]] inline U256 u256_mont_mul_mod(const U256& a, const U256& b, const U256& mod, std::uint64_t m0_inv) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    std::uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::uint64_t ai = a[i];
+        u128 c = u128(ai) * b[0] + t0;
+        t0 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += u128(ai) * b[1] + t1;
+        t1 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += u128(ai) * b[2] + t2;
+        t2 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += u128(ai) * b[3] + t3;
+        t3 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += t4;
+        t4 = static_cast<std::uint64_t>(c);
+        std::uint64_t t5 = static_cast<std::uint64_t>(c >> 64);
+
+        const std::uint64_t m = t0 * m0_inv;
+        c = u128(m) * mod[0] + t0;
+        c >>= 64;
+        c += u128(m) * mod[1] + t1;
+        t0 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += u128(m) * mod[2] + t2;
+        t1 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += u128(m) * mod[3] + t3;
+        t2 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += t4;
+        t3 = static_cast<std::uint64_t>(c);
+        t4 = t5 + static_cast<std::uint64_t>(c >> 64);
+    }
+    // Branchless conditional subtraction of mod (value is < 2*mod)
+    u128 d = u128(t0) - mod[0];
+    const std::uint64_t d0 = static_cast<std::uint64_t>(d);
+    std::uint64_t bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(t1) - mod[1] - bw;
+    const std::uint64_t d1 = static_cast<std::uint64_t>(d);
+    bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(t2) - mod[2] - bw;
+    const std::uint64_t d2 = static_cast<std::uint64_t>(d);
+    bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(t3) - mod[3] - bw;
+    const std::uint64_t d3 = static_cast<std::uint64_t>(d);
+    bw = static_cast<std::uint64_t>(d >> 127);
+    const std::uint64_t use_d = 0ULL - ((t4 | (bw ^ 1ULL)) & 1ULL);
+    return {
+        (t0 & ~use_d) | (d0 & use_d),
+        (t1 & ~use_d) | (d1 & use_d),
+        (t2 & ~use_d) | (d2 & use_d),
+        (t3 & ~use_d) | (d3 & use_d),
+    };
+}
+
+// ============================================================================
+// NIST P-256 Specialized Shift-Only Montgomery Field + Inline Assembly
+// ============================================================================
+[[nodiscard]] inline U256 p256_add(const U256& a, const U256& b) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t d0, d1, d2, d3, carry;
+    __asm__ (
+        "adds %[r0], %[r0], %[b0]\n\t"
+        "adcs %[r1], %[r1], %[b1]\n\t"
+        "adcs %[r2], %[r2], %[b2]\n\t"
+        "adcs %[r3], %[r3], %[b3]\n\t"
+        "adc  %[carry], xzr, xzr\n\t"
+        "subs %[d0], %[r0], %[p0]\n\t"
+        "sbcs %[d1], %[r1], %[p1]\n\t"
+        "sbcs %[d2], %[r2], xzr\n\t"
+        "sbcs %[d3], %[r3], %[p3]\n\t"
+        "sbcs xzr, %[carry], xzr\n\t"
+        "csel %[r0], %[d0], %[r0], cs\n\t"
+        "csel %[r1], %[d1], %[r1], cs\n\t"
+        "csel %[r2], %[d2], %[r2], cs\n\t"
+        "csel %[r3], %[d3], %[r3], cs\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [d0] "=&r" (d0), [d1] "=&r" (d1), [d2] "=&r" (d2), [d3] "=&r" (d3),
+          [carry] "=&r" (carry)
+        : [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3]),
+          [p0] "r" (kP256P[0]), [p1] "r" (kP256P[1]), [p3] "r" (kP256P[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#elif defined(__x86_64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t d0, d1, d2, d3, carry = 0;
+    const std::uint64_t p1 = kP256P[1];
+    const std::uint64_t p3 = kP256P[3];
+    __asm__ (
+        "addq %[b0], %[r0]\n\t"
+        "adcq %[b1], %[r1]\n\t"
+        "adcq %[b2], %[r2]\n\t"
+        "adcq %[b3], %[r3]\n\t"
+        "adcq $0, %[carry]\n\t"
+        "movq %[r0], %[d0]\n\t"
+        "movq %[r1], %[d1]\n\t"
+        "movq %[r2], %[d2]\n\t"
+        "movq %[r3], %[d3]\n\t"
+        "subq $-1, %[d0]\n\t"
+        "sbbq %[p1], %[d1]\n\t"
+        "sbbq $0, %[d2]\n\t"
+        "sbbq %[p3], %[d3]\n\t"
+        "sbbq $0, %[carry]\n\t"
+        "cmovncq %[d0], %[r0]\n\t"
+        "cmovncq %[d1], %[r1]\n\t"
+        "cmovncq %[d2], %[r2]\n\t"
+        "cmovncq %[d3], %[r3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [carry] "+&r" (carry),
+          [d0] "=&r" (d0), [d1] "=&r" (d1), [d2] "=&r" (d2), [d3] "=&r" (d3)
+        : [b0] "rm" (b[0]), [b1] "rm" (b[1]), [b2] "rm" (b[2]), [b3] "rm" (b[3]),
+          [p1] "rm" (p1), [p3] "rm" (p3)
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#else
+    return u256_add_mod(a, b, kP256P);
+#endif
+}
+
+[[nodiscard]] inline U256 p256_sub(const U256& a, const U256& b) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t m, t1, t3;
+    __asm__ (
+        "subs %[r0], %[r0], %[b0]\n\t"
+        "sbcs %[r1], %[r1], %[b1]\n\t"
+        "sbcs %[r2], %[r2], %[b2]\n\t"
+        "sbcs %[r3], %[r3], %[b3]\n\t"
+        "sbc  %[m], xzr, xzr\n\t"
+        "and  %[t1], %[p1], %[m]\n\t"
+        "and  %[t3], %[p3], %[m]\n\t"
+        "adds %[r0], %[r0], %[m]\n\t"
+        "adcs %[r1], %[r1], %[t1]\n\t"
+        "adcs %[r2], %[r2], xzr\n\t"
+        "adc  %[r3], %[r3], %[t3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [m] "=&r" (m), [t1] "=&r" (t1), [t3] "=&r" (t3)
+        : [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3]),
+          [p1] "r" (kP256P[1]), [p3] "r" (kP256P[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#elif defined(__x86_64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t m = 0, t1, t3;
+    const std::uint64_t p1 = kP256P[1];
+    const std::uint64_t p3 = kP256P[3];
+    __asm__ (
+        "subq %[b0], %[r0]\n\t"
+        "sbbq %[b1], %[r1]\n\t"
+        "sbbq %[b2], %[r2]\n\t"
+        "sbbq %[b3], %[r3]\n\t"
+        "sbbq $0, %[m]\n\t"
+        "movq %[p1], %[t1]\n\t"
+        "andq %[m], %[t1]\n\t"
+        "movq %[p3], %[t3]\n\t"
+        "andq %[m], %[t3]\n\t"
+        "addq %[m], %[r0]\n\t"
+        "adcq %[t1], %[r1]\n\t"
+        "adcq $0, %[r2]\n\t"
+        "adcq %[t3], %[r3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [m] "+&r" (m), [t1] "=&r" (t1), [t3] "=&r" (t3)
+        : [b0] "rm" (b[0]), [b1] "rm" (b[1]), [b2] "rm" (b[2]), [b3] "rm" (b[3]),
+          [p1] "rm" (p1), [p3] "rm" (p3)
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#else
+    return u256_sub_mod(a, b, kP256P);
+#endif
+}
+
+[[nodiscard]] inline U256 p256_neg(const U256& a) noexcept {
+    return p256_sub(U256{0, 0, 0, 0}, a);
+}
+
+[[nodiscard]] inline U256 p256_dbl(const U256& a) noexcept {
+    return p256_add(a, a);
+}
+
+[[nodiscard]] inline U256 p256_mont_reduce(
+    std::uint64_t r0, std::uint64_t r1, std::uint64_t r2, std::uint64_t r3,
+    std::uint64_t t4, std::uint64_t t5, std::uint64_t t6, std::uint64_t t7) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t s0, s1, lo, hi, carry;
+    __asm__ (
+        // Round 0: reduce r0 (since -p^-1 mod 2^64 == 1, m = r0; 8 shift/add ops, zero muls)
+        "lsl  %[s0], %[r0], #32\n\t"
+        "lsr  %[s1], %[r0], #32\n\t"
+        "subs %[lo], %[r0], %[s0]\n\t"
+        "sbc  %[hi], %[r0], %[s1]\n\t"
+        "adds %[r1], %[r1], %[s0]\n\t"
+        "adcs %[r2], %[r2], %[s1]\n\t"
+        "adcs %[r3], %[r3], %[lo]\n\t"
+        "adc  %[r0], %[hi], xzr\n\t"
+        // Round 1
+        "lsl  %[s0], %[r1], #32\n\t"
+        "lsr  %[s1], %[r1], #32\n\t"
+        "subs %[lo], %[r1], %[s0]\n\t"
+        "sbc  %[hi], %[r1], %[s1]\n\t"
+        "adds %[r2], %[r2], %[s0]\n\t"
+        "adcs %[r3], %[r3], %[s1]\n\t"
+        "adcs %[r0], %[r0], %[lo]\n\t"
+        "adc  %[r1], %[hi], xzr\n\t"
+        // Round 2
+        "lsl  %[s0], %[r2], #32\n\t"
+        "lsr  %[s1], %[r2], #32\n\t"
+        "subs %[lo], %[r2], %[s0]\n\t"
+        "sbc  %[hi], %[r2], %[s1]\n\t"
+        "adds %[r3], %[r3], %[s0]\n\t"
+        "adcs %[r0], %[r0], %[s1]\n\t"
+        "adcs %[r1], %[r1], %[lo]\n\t"
+        "adc  %[r2], %[hi], xzr\n\t"
+        // Round 3
+        "lsl  %[s0], %[r3], #32\n\t"
+        "lsr  %[s1], %[r3], #32\n\t"
+        "subs %[lo], %[r3], %[s0]\n\t"
+        "sbc  %[hi], %[r3], %[s1]\n\t"
+        "adds %[r0], %[r0], %[s0]\n\t"
+        "adcs %[r1], %[r1], %[s1]\n\t"
+        "adcs %[r2], %[r2], %[lo]\n\t"
+        "adc  %[r3], %[hi], xzr\n\t"
+        // Add upper 256 bits and branchlessly subtract P if >= P
+        "adds %[r0], %[r0], %[t4]\n\t"
+        "adcs %[r1], %[r1], %[t5]\n\t"
+        "adcs %[r2], %[r2], %[t6]\n\t"
+        "adcs %[r3], %[r3], %[t7]\n\t"
+        "adc  %[carry], xzr, xzr\n\t"
+        "subs %[s0], %[r0], %[p0]\n\t"
+        "sbcs %[s1], %[r1], %[p1]\n\t"
+        "sbcs %[lo], %[r2], xzr\n\t"
+        "sbcs %[hi], %[r3], %[p3]\n\t"
+        "sbcs xzr, %[carry], xzr\n\t"
+        "csel %[r0], %[s0], %[r0], cs\n\t"
+        "csel %[r1], %[s1], %[r1], cs\n\t"
+        "csel %[r2], %[lo], %[r2], cs\n\t"
+        "csel %[r3], %[hi], %[r3], cs\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [s0] "=&r" (s0), [s1] "=&r" (s1), [lo] "=&r" (lo), [hi] "=&r" (hi),
+          [carry] "=&r" (carry)
+        : [t4] "r" (t4), [t5] "r" (t5), [t6] "r" (t6), [t7] "r" (t7),
+          [p0] "r" (kP256P[0]), [p1] "r" (kP256P[1]), [p3] "r" (kP256P[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#elif defined(__x86_64__)
+    std::uint64_t s0, s1, lo, hi;
+    __asm__ (
+        "movq %[r0], %[s0]\n\t"
+        "movq %[r0], %[s1]\n\t"
+        "shlq $32, %[s0]\n\t"
+        "shrq $32, %[s1]\n\t"
+        "movq %[r0], %[lo]\n\t"
+        "movq %[r0], %[hi]\n\t"
+        "subq %[s0], %[lo]\n\t"
+        "sbbq %[s1], %[hi]\n\t"
+        "addq %[s0], %[r1]\n\t"
+        "adcq %[s1], %[r2]\n\t"
+        "adcq %[lo], %[r3]\n\t"
+        "adcq $0, %[hi]\n\t"
+        "movq %[hi], %[r0]\n\t"
+        "movq %[r1], %[s0]\n\t"
+        "movq %[r1], %[s1]\n\t"
+        "shlq $32, %[s0]\n\t"
+        "shrq $32, %[s1]\n\t"
+        "movq %[r1], %[lo]\n\t"
+        "movq %[r1], %[hi]\n\t"
+        "subq %[s0], %[lo]\n\t"
+        "sbbq %[s1], %[hi]\n\t"
+        "addq %[s0], %[r2]\n\t"
+        "adcq %[s1], %[r3]\n\t"
+        "adcq %[lo], %[r0]\n\t"
+        "adcq $0, %[hi]\n\t"
+        "movq %[hi], %[r1]\n\t"
+        "movq %[r2], %[s0]\n\t"
+        "movq %[r2], %[s1]\n\t"
+        "shlq $32, %[s0]\n\t"
+        "shrq $32, %[s1]\n\t"
+        "movq %[r2], %[lo]\n\t"
+        "movq %[r2], %[hi]\n\t"
+        "subq %[s0], %[lo]\n\t"
+        "sbbq %[s1], %[hi]\n\t"
+        "addq %[s0], %[r3]\n\t"
+        "adcq %[s1], %[r0]\n\t"
+        "adcq %[lo], %[r1]\n\t"
+        "adcq $0, %[hi]\n\t"
+        "movq %[hi], %[r2]\n\t"
+        "movq %[r3], %[s0]\n\t"
+        "movq %[r3], %[s1]\n\t"
+        "shlq $32, %[s0]\n\t"
+        "shrq $32, %[s1]\n\t"
+        "movq %[r3], %[lo]\n\t"
+        "movq %[r3], %[hi]\n\t"
+        "subq %[s0], %[lo]\n\t"
+        "sbbq %[s1], %[hi]\n\t"
+        "addq %[s0], %[r0]\n\t"
+        "adcq %[s1], %[r1]\n\t"
+        "adcq %[lo], %[r2]\n\t"
+        "adcq $0, %[hi]\n\t"
+        "movq %[hi], %[r3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [s0] "=&r" (s0), [s1] "=&r" (s1), [lo] "=&r" (lo), [hi] "=&r" (hi)
+        :
+        : "cc"
+    );
+    std::uint64_t carry = 0;
+    const std::uint64_t p1 = kP256P[1];
+    const std::uint64_t p3 = kP256P[3];
+    __asm__ (
+        "addq %[t4], %[r0]\n\t"
+        "adcq %[t5], %[r1]\n\t"
+        "adcq %[t6], %[r2]\n\t"
+        "adcq %[t7], %[r3]\n\t"
+        "adcq $0, %[carry]\n\t"
+        "movq %[r0], %[s0]\n\t"
+        "movq %[r1], %[s1]\n\t"
+        "movq %[r2], %[lo]\n\t"
+        "movq %[r3], %[hi]\n\t"
+        "subq $-1, %[s0]\n\t"
+        "sbbq %[p1], %[s1]\n\t"
+        "sbbq $0, %[lo]\n\t"
+        "sbbq %[p3], %[hi]\n\t"
+        "sbbq $0, %[carry]\n\t"
+        "cmovncq %[s0], %[r0]\n\t"
+        "cmovncq %[s1], %[r1]\n\t"
+        "cmovncq %[lo], %[r2]\n\t"
+        "cmovncq %[hi], %[r3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [carry] "+&r" (carry),
+          [s0] "=&r" (s0), [s1] "=&r" (s1), [lo] "=&r" (lo), [hi] "=&r" (hi)
+        : [t4] "rm" (t4), [t5] "rm" (t5), [t6] "rm" (t6), [t7] "rm" (t7),
+          [p1] "rm" (p1), [p3] "rm" (p3)
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#else
+    __extension__ using u128 = unsigned __int128;
+    for (int i = 0; i < 4; ++i) {
+        const std::uint64_t s0 = r0 << 32;
+        const std::uint64_t s1 = r0 >> 32;
+        const std::uint64_t bw = (r0 < s0) ? 1ULL : 0ULL;
+        const std::uint64_t lo = r0 - s0;
+        const std::uint64_t hi = r0 - s1 - bw;
+        u128 c = u128(r1) + s0;
+        const std::uint64_t n0 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += u128(r2) + s1;
+        const std::uint64_t n1 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += u128(r3) + lo;
+        const std::uint64_t n2 = static_cast<std::uint64_t>(c); c >>= 64;
+        const std::uint64_t n3 = hi + static_cast<std::uint64_t>(c);
+        r0 = n0; r1 = n1; r2 = n2; r3 = n3;
+    }
+    return u256_add_mod(U256{r0, r1, r2, r3}, U256{t4, t5, t6, t7}, kP256P);
+#endif
+}
+
+[[nodiscard]] inline U256 p256_mont_mul(const U256& a, const U256& b) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    std::uint64_t t0, t1, t2, t3, t4, t5, t6, t7;
+    u128 c = u128(a[0]) * b[0]; t0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * b[1];     t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * b[2];     t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * b[3];     t3 = static_cast<std::uint64_t>(c); t4 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[1]) * b[0] + t1; t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * b[1] + t2; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * b[2] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * b[3] + t4; t4 = static_cast<std::uint64_t>(c); t5 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[2]) * b[0] + t2; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[2]) * b[1] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[2]) * b[2] + t4; t4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[2]) * b[3] + t5; t5 = static_cast<std::uint64_t>(c); t6 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[3]) * b[0] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[3]) * b[1] + t4; t4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[3]) * b[2] + t5; t5 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[3]) * b[3] + t6; t6 = static_cast<std::uint64_t>(c); t7 = static_cast<std::uint64_t>(c >> 64);
+
+    return p256_mont_reduce(t0, t1, t2, t3, t4, t5, t6, t7);
+}
+
+// Dedicated 10-mul 4-limb squaring + shift-only P-256 Montgomery reduction
+[[nodiscard]] inline U256 p256_mont_sqr(const U256& a) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    // 6 off-diagonal products
+    u128 c = u128(a[0]) * a[1];
+    std::uint64_t r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * a[2];
+    std::uint64_t r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * a[3];
+    std::uint64_t r3 = static_cast<std::uint64_t>(c);
+    std::uint64_t r4 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[1]) * a[2] + r3;
+    r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * a[3] + r4;
+    r4 = static_cast<std::uint64_t>(c);
+    std::uint64_t r5 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[2]) * a[3] + r5;
+    r5 = static_cast<std::uint64_t>(c);
+    std::uint64_t r6 = static_cast<std::uint64_t>(c >> 64);
+
+    // Double off-diagonal sum
+    std::uint64_t r7 = r6 >> 63;
+    r6 = (r6 << 1) | (r5 >> 63);
+    r5 = (r5 << 1) | (r4 >> 63);
+    r4 = (r4 << 1) | (r3 >> 63);
+    r3 = (r3 << 1) | (r2 >> 63);
+    r2 = (r2 << 1) | (r1 >> 63);
+    r1 = r1 << 1;
+
+    // Add 4 diagonal squares
+    c = u128(a[0]) * a[0];
+    const std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r1; r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * a[1] + r2; r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r3; r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[2]) * a[2] + r4; r4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r5; r5 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[3]) * a[3] + r6; r6 = static_cast<std::uint64_t>(c); c >>= 64;
+    r7 += static_cast<std::uint64_t>(c);
+
+    return p256_mont_reduce(r0, r1, r2, r3, r4, r5, r6, r7);
+}
+
+[[nodiscard]] inline U256 p256_to_mont(const U256& a) noexcept {
+    return p256_mont_mul(a, kP256R2Mont);
+}
+
+[[nodiscard]] inline U256 p256_from_mont(const U256& a) noexcept {
+    return p256_mont_reduce(a[0], a[1], a[2], a[3], 0, 0, 0, 0);
+}
+
+[[nodiscard]] inline U256 p256_mont_sqrn(U256 a, int count) noexcept {
+    for (int i = 0; i < count; ++i) a = p256_mont_sqr(a);
+    return a;
+}
+
+// Optimal addition chain for P-256 inversion: a^(p-2) mod p (255S + 12M, constant-time)
+[[nodiscard]] inline U256 p256_mont_inv(const U256& a) noexcept {
+    const U256 f2 = p256_mont_mul(p256_mont_sqr(a), a);
+    const U256 f3 = p256_mont_mul(p256_mont_sqr(f2), a);
+    const U256 f6 = p256_mont_mul(p256_mont_sqrn(f3, 3), f3);
+    const U256 f12 = p256_mont_mul(p256_mont_sqrn(f6, 6), f6);
+    const U256 f15 = p256_mont_mul(p256_mont_sqrn(f12, 3), f3);
+    const U256 f30 = p256_mont_mul(p256_mont_sqrn(f15, 15), f15);
+    const U256 f32 = p256_mont_mul(p256_mont_sqrn(f30, 2), f2);
+    U256 t = p256_mont_mul(p256_mont_sqrn(f32, 32), a);
+    t = p256_mont_mul(p256_mont_sqrn(t, 128), f32);
+    t = p256_mont_mul(p256_mont_sqrn(t, 32), f32);
+    t = p256_mont_mul(p256_mont_sqrn(t, 30), f30);
+    return p256_mont_mul(p256_mont_sqrn(t, 2), a);
+}
+
+// P-256 scalar field (mod n) Montgomery arithmetic
+[[nodiscard]] inline U256 p256_n_mul(const U256& a, const U256& b) noexcept {
+    return u256_mont_mul_mod(a, b, kP256N, kP256N0Inv);
+}
+
+[[nodiscard]] inline U256 p256_n_to_mont(const U256& a) noexcept {
+    return p256_n_mul(a, kP256NR2Mont);
+}
+
+[[nodiscard]] inline U256 p256_n_from_mont(const U256& a) noexcept {
+    return p256_n_mul(a, U256{1, 0, 0, 0});
+}
+
+[[nodiscard]] inline U256 p256_n_reduce(const U256& a) noexcept {
+    // a < 2^256 < 2*n -> at most one subtraction of n!
+    return u256_add_mod(a, U256{0, 0, 0, 0}, kP256N);
+}
+
+[[nodiscard]] inline U256 p256_n_sqrn(U256 a, int count) noexcept {
+    for (int i = 0; i < count; ++i) a = p256_n_mul(a, a);
+    return a;
+}
+
+// Fast constant-time inversion mod n (public exponent n-2: high-128 chain + low-128 4-bit window)
+[[nodiscard]] inline U256 p256_n_mont_inv(const U256& a_mont) noexcept {
+    std::array<U256, 16> tbl{};
+    tbl[0] = kP256NOneMont;
+    tbl[1] = a_mont;
+    for (std::size_t i = 2; i < 16; ++i) tbl[i] = p256_n_mul(tbl[i - 1], a_mont);
+    const U256 f4 = tbl[15];
+    const U256 f8 = p256_n_mul(p256_n_sqrn(f4, 4), f4);
+    const U256 f16 = p256_n_mul(p256_n_sqrn(f8, 8), f8);
+    const U256 f32 = p256_n_mul(p256_n_sqrn(f16, 16), f16);
+    const U256 f64 = p256_n_mul(p256_n_sqrn(f32, 32), f32);
+    U256 t = p256_n_mul(p256_n_sqrn(f32, 96), f64);
+    // Low 128 bits of n - 2: {kP256N[0] - 2, kP256N[1]}
+    const std::uint64_t lo_words[2] = {kP256N[0] - 2ULL, kP256N[1]};
+    for (int w = 1; w >= 0; --w) {
+        const std::uint64_t word = lo_words[w];
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            t = p256_n_sqrn(t, 4);
+            const std::size_t nib = static_cast<std::size_t>((word >> shift) & 0xFULL);
+            if (nib != 0) t = p256_n_mul(t, tbl[nib]);
+        }
+    }
+    return t;
+}
+
+// ============================================================================
+// NIST P-256 Curve Points: RCB Complete Projective (Constant-Time) & Jacobian (Verify)
+// ============================================================================
+struct P256Affine {
+    U256 x, y; // Montgomery form
+};
+
+struct P256Proj {
+    U256 X, Y, Z; // Projective (X/Z, Y/Z) in Montgomery form; O = (0, 1*R, 0)
+    static constexpr P256Proj infinity() noexcept {
+        return P256Proj{U256{0, 0, 0, 0}, kP256OneMont, U256{0, 0, 0, 0}};
+    }
+};
+
+struct P256Jac {
+    U256 X, Y, Z; // Jacobian (X/Z^2, Y/Z^3) in Montgomery form; O has Z == 0
+    static constexpr P256Jac infinity() noexcept {
+        return P256Jac{U256{0, 0, 0, 0}, kP256OneMont, U256{0, 0, 0, 0}};
+    }
+};
+
+// Renes-Costello-Batina (2015) Alg 4: 100% complete projective addition for a = -3 (12M, branchless)
+[[nodiscard]] inline P256Proj p256_rcb_add(const P256Proj& P, const P256Proj& Q) noexcept {
+    U256 t0 = p256_mont_mul(P.X, Q.X);
+    U256 t1 = p256_mont_mul(P.Y, Q.Y);
+    U256 t2 = p256_mont_mul(P.Z, Q.Z);
+    U256 t3 = p256_add(P.X, P.Y);
+    U256 t4 = p256_add(Q.X, Q.Y);
+    t3 = p256_mont_mul(t3, t4);
+    t4 = p256_add(t0, t1);
+    t3 = p256_sub(t3, t4);
+    t4 = p256_add(P.Y, P.Z);
+    U256 X3 = p256_add(Q.Y, Q.Z);
+    t4 = p256_mont_mul(t4, X3);
+    X3 = p256_add(t1, t2);
+    t4 = p256_sub(t4, X3);
+    X3 = p256_add(P.X, P.Z);
+    U256 Y3 = p256_add(Q.X, Q.Z);
+    X3 = p256_mont_mul(X3, Y3);
+    Y3 = p256_add(t0, t2);
+    Y3 = p256_sub(X3, Y3);
+    U256 Z3 = p256_mont_mul(kP256BMont, t2);
+    X3 = p256_sub(Y3, Z3);
+    Z3 = p256_dbl(X3);
+    X3 = p256_add(X3, Z3);
+    Z3 = p256_sub(t1, X3);
+    X3 = p256_add(t1, X3);
+    Y3 = p256_mont_mul(kP256BMont, Y3);
+    t1 = p256_dbl(t2);
+    t2 = p256_add(t1, t2);
+    Y3 = p256_sub(Y3, t2);
+    Y3 = p256_sub(Y3, t0);
+    t1 = p256_dbl(Y3);
+    Y3 = p256_add(t1, Y3);
+    t1 = p256_dbl(t0);
+    t0 = p256_add(t1, t0);
+    t0 = p256_sub(t0, t2);
+    t1 = p256_mont_mul(t4, Y3);
+    t2 = p256_mont_mul(t0, Y3);
+    Y3 = p256_mont_mul(X3, Z3);
+    Y3 = p256_add(Y3, t2);
+    X3 = p256_mont_mul(t3, X3);
+    X3 = p256_sub(X3, t1);
+    Z3 = p256_mont_mul(t4, Z3);
+    t1 = p256_mont_mul(t3, t0);
+    Z3 = p256_add(Z3, t1);
+    return {X3, Y3, Z3};
+}
+
+// Renes-Costello-Batina (2015) Alg 5: 100% complete mixed addition for a = -3 (11M, branchless, requires Q != O)
+[[nodiscard]] inline P256Proj p256_rcb_madd(const P256Proj& P, const P256Affine& Q) noexcept {
+    U256 t0 = p256_mont_mul(P.X, Q.x);
+    U256 t1 = p256_mont_mul(P.Y, Q.y);
+    U256 t3 = p256_add(Q.x, Q.y);
+    U256 t4 = p256_add(P.X, P.Y);
+    t3 = p256_mont_mul(t3, t4);
+    t4 = p256_add(t0, t1);
+    t3 = p256_sub(t3, t4);
+    t4 = p256_mont_mul(Q.y, P.Z);
+    t4 = p256_add(t4, P.Y);
+    U256 Y3 = p256_mont_mul(Q.x, P.Z);
+    Y3 = p256_add(Y3, P.X);
+    U256 Z3 = p256_mont_mul(kP256BMont, P.Z);
+    U256 X3 = p256_sub(Y3, Z3);
+    Z3 = p256_dbl(X3);
+    X3 = p256_add(X3, Z3);
+    Z3 = p256_sub(t1, X3);
+    X3 = p256_add(t1, X3);
+    Y3 = p256_mont_mul(kP256BMont, Y3);
+    t1 = p256_dbl(P.Z);
+    U256 t2 = p256_add(t1, P.Z);
+    Y3 = p256_sub(Y3, t2);
+    Y3 = p256_sub(Y3, t0);
+    t1 = p256_dbl(Y3);
+    Y3 = p256_add(t1, Y3);
+    t1 = p256_dbl(t0);
+    t0 = p256_add(t1, t0);
+    t0 = p256_sub(t0, t2);
+    t1 = p256_mont_mul(t4, Y3);
+    t2 = p256_mont_mul(t0, Y3);
+    Y3 = p256_mont_mul(X3, Z3);
+    Y3 = p256_add(Y3, t2);
+    X3 = p256_mont_mul(t3, X3);
+    X3 = p256_sub(X3, t1);
+    Z3 = p256_mont_mul(t4, Z3);
+    t1 = p256_mont_mul(t3, t0);
+    Z3 = p256_add(Z3, t1);
+    return {X3, Y3, Z3};
+}
+
+// Renes-Costello-Batina (2015) Alg 6: 100% complete projective doubling for a = -3 (8M + 3S, branchless)
+[[nodiscard]] inline P256Proj p256_rcb_dbl(const P256Proj& P) noexcept {
+    U256 t0 = p256_mont_sqr(P.X);
+    U256 t1 = p256_mont_sqr(P.Y);
+    U256 t2 = p256_mont_sqr(P.Z);
+    U256 t3 = p256_mont_mul(P.X, P.Y);
+    t3 = p256_dbl(t3);
+    U256 Z3 = p256_mont_mul(P.X, P.Z);
+    Z3 = p256_dbl(Z3);
+    U256 Y3 = p256_mont_mul(kP256BMont, t2);
+    Y3 = p256_sub(Y3, Z3);
+    U256 X3 = p256_dbl(Y3);
+    Y3 = p256_add(X3, Y3);
+    X3 = p256_sub(t1, Y3);
+    Y3 = p256_add(t1, Y3);
+    Y3 = p256_mont_mul(X3, Y3);
+    X3 = p256_mont_mul(X3, t3);
+    t3 = p256_dbl(t2);
+    t2 = p256_add(t2, t3);
+    Z3 = p256_mont_mul(kP256BMont, Z3);
+    Z3 = p256_sub(Z3, t2);
+    Z3 = p256_sub(Z3, t0);
+    t3 = p256_dbl(Z3);
+    Z3 = p256_add(Z3, t3);
+    t3 = p256_dbl(t0);
+    t0 = p256_add(t3, t0);
+    t0 = p256_sub(t0, t2);
+    t0 = p256_mont_mul(t0, Z3);
+    Y3 = p256_add(Y3, t0);
+    t0 = p256_mont_mul(P.Y, P.Z);
+    t0 = p256_dbl(t0);
+    Z3 = p256_mont_mul(t0, Z3);
+    X3 = p256_sub(X3, Z3);
+    Z3 = p256_mont_mul(t0, t1);
+    Z3 = p256_dbl(Z3);
+    Z3 = p256_dbl(Z3);
+    return {X3, Y3, Z3};
+}
+
+// Fast Jacobian arithmetic (used for public-input ECDSA verification)
+[[nodiscard]] inline P256Jac p256_jac_dbl(const P256Jac& P) noexcept {
+    if (u256_is_zero(P.Z) || u256_is_zero(P.Y)) return P256Jac::infinity();
+    const U256 delta = p256_mont_sqr(P.Z);
+    const U256 gamma = p256_mont_sqr(P.Y);
+    const U256 beta = p256_mont_mul(P.X, gamma);
+    U256 alpha = p256_mont_mul(p256_sub(P.X, delta), p256_add(P.X, delta));
+    alpha = p256_add(p256_dbl(alpha), alpha); // 3 * (X - Z^2) * (X + Z^2)
+    const U256 beta4 = p256_dbl(p256_dbl(beta));
+    const U256 beta8 = p256_dbl(beta4);
+    const U256 X3 = p256_sub(p256_mont_sqr(alpha), beta8);
+    const U256 Z3 = p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Y, P.Z)), gamma), delta);
+    const U256 g2 = p256_mont_sqr(gamma);
+    const U256 g2_8 = p256_dbl(p256_dbl(p256_dbl(g2)));
+    const U256 Y3 = p256_sub(p256_mont_mul(alpha, p256_sub(beta4, X3)), g2_8);
+    return {X3, Y3, Z3};
+}
+
+[[nodiscard]] inline P256Jac p256_jac_madd(const P256Jac& P, const P256Affine& Q) noexcept {
+    if (u256_is_zero(P.Z)) return {Q.x, Q.y, kP256OneMont};
+    const U256 z1z1 = p256_mont_sqr(P.Z);
+    const U256 u2 = p256_mont_mul(Q.x, z1z1);
+    const U256 s2 = p256_mont_mul(Q.y, p256_mont_mul(P.Z, z1z1));
+    const U256 h = p256_sub(u2, P.X);
+    const U256 diff_y = p256_sub(s2, P.Y);
+    if (u256_is_zero(h)) {
+        if (u256_is_zero(diff_y)) return p256_jac_dbl(P);
+        return P256Jac::infinity();
+    }
+    const U256 r = p256_dbl(diff_y);
+    const U256 hh = p256_mont_sqr(h);
+    const U256 i = p256_dbl(p256_dbl(hh));
+    const U256 j = p256_mont_mul(h, i);
+    const U256 v = p256_mont_mul(P.X, i);
+    const U256 X3 = p256_sub(p256_sub(p256_mont_sqr(r), j), p256_dbl(v));
+    const U256 Y3 = p256_sub(p256_mont_mul(r, p256_sub(v, X3)), p256_dbl(p256_mont_mul(P.Y, j)));
+    const U256 Z3 = p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Z, h)), z1z1), hh);
+    return {X3, Y3, Z3};
+}
+
+[[nodiscard]] inline P256Jac p256_jac_add(const P256Jac& P, const P256Jac& Q) noexcept {
+    if (u256_is_zero(P.Z)) return Q;
+    if (u256_is_zero(Q.Z)) return P;
+    const U256 z1z1 = p256_mont_sqr(P.Z);
+    const U256 z2z2 = p256_mont_sqr(Q.Z);
+    const U256 u1 = p256_mont_mul(P.X, z2z2);
+    const U256 u2 = p256_mont_mul(Q.X, z1z1);
+    const U256 s1 = p256_mont_mul(P.Y, p256_mont_mul(Q.Z, z2z2));
+    const U256 s2 = p256_mont_mul(Q.Y, p256_mont_mul(P.Z, z1z1));
+    const U256 h = p256_sub(u2, u1);
+    const U256 diff_y = p256_sub(s2, s1);
+    if (u256_is_zero(h)) {
+        if (u256_is_zero(diff_y)) return p256_jac_dbl(P);
+        return P256Jac::infinity();
+    }
+    const U256 r = p256_dbl(diff_y);
+    const U256 i = p256_mont_sqr(p256_dbl(h));
+    const U256 j = p256_mont_mul(h, i);
+    const U256 v = p256_mont_mul(u1, i);
+    const U256 X3 = p256_sub(p256_sub(p256_mont_sqr(r), j), p256_dbl(v));
+    const U256 Y3 = p256_sub(p256_mont_mul(r, p256_sub(v, X3)), p256_dbl(p256_mont_mul(s1, j)));
+    const U256 Z3 = p256_mont_mul(p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Z, Q.Z)), z1z1), z2z2), h);
+    return {X3, Y3, Z3};
+}
+
+// L1-resident precomputed fixed-base G table: 64 windows x 8 affine points + 2^256*G + odd multiples for wNAF verify
+struct P256BaseTable {
+    std::array<std::array<P256Affine, 8>, 64> win{}; // win[i][j-1] = j * 16^i * G (affine Montgomery)
+    P256Affine top_carry{};                          // 2^256 * G (affine Montgomery)
+    std::array<P256Affine, 8> wnaf_g{};              // [1, 3, 5, 7, 9, 11, 13, 15] * G (affine Montgomery)
+
+    static const P256BaseTable& instance() noexcept {
+        static const P256BaseTable tbl = [] {
+            P256BaseTable out{};
+            // Accumulate 513 projective points, then convert all to affine with 1 Montgomery batch inversion!
+            constexpr std::size_t kTotal = 64 * 8 + 1 + 8;
+            std::array<P256Proj, kTotal> pts{};
+            P256Proj base{kP256GxMont, kP256GyMont, kP256OneMont};
+            std::size_t idx = 0;
+            for (std::size_t w = 0; w < 64; ++w) {
+                P256Proj acc = base;
+                for (std::size_t j = 0; j < 8; ++j) {
+                    pts[idx++] = acc;
+                    if (j + 1 < 8) acc = p256_rcb_add(acc, base);
+                }
+                for (int d = 0; d < 4; ++d) base = p256_rcb_dbl(base);
+            }
+            pts[idx++] = base; // 2^256 * G
+            // [1, 3, 5, 7, 9, 11, 13, 15] * G
+            P256Proj g1{kP256GxMont, kP256GyMont, kP256OneMont};
+            P256Proj g2 = p256_rcb_dbl(g1);
+            P256Proj gcur = g1;
+            for (std::size_t j = 0; j < 8; ++j) {
+                pts[idx++] = gcur;
+                if (j + 1 < 8) gcur = p256_rcb_add(gcur, g2);
+            }
+            // Montgomery batch inversion on pts[0..kTotal-1].Z
+            std::array<U256, kTotal> prefix{};
+            prefix[0] = pts[0].Z;
+            for (std::size_t i = 1; i < kTotal; ++i) {
+                prefix[i] = p256_mont_mul(prefix[i - 1], pts[i].Z);
+            }
+            U256 inv_all = p256_mont_inv(prefix[kTotal - 1]);
+            std::array<P256Affine, kTotal> aff{};
+            for (std::size_t i = kTotal; i-- > 0;) {
+                const U256 z_inv = (i == 0) ? inv_all : p256_mont_mul(inv_all, prefix[i - 1]);
+                inv_all = p256_mont_mul(inv_all, pts[i].Z);
+                aff[i] = {p256_mont_mul(pts[i].X, z_inv), p256_mont_mul(pts[i].Y, z_inv)};
+            }
+            idx = 0;
+            for (std::size_t w = 0; w < 64; ++w) {
+                for (std::size_t j = 0; j < 8; ++j) out.win[w][j] = aff[idx++];
+            }
+            out.top_carry = aff[idx++];
+            for (std::size_t j = 0; j < 8; ++j) out.wnaf_g[j] = aff[idx++];
             return out;
         }();
-        return c;
+        return tbl;
     }
 };
 
-struct P256Point {
-    BigUint X, Y, Z; // Jacobian: x = X/Z^2, y = Y/Z^3; infinity when Z == 0
-
-    [[nodiscard]] bool is_infinity() const noexcept { return Z.is_zero(); }
-
-    static P256Point infinity() { return P256Point{}; }
-    static P256Point from_affine(const BigUint& x, const BigUint& y) {
-        return P256Point{x, y, BigUint::from_u32(1)};
+// Constant-time fixed-base scalar multiplication k * G (0 doublings, 64 complete mixed adds)
+[[nodiscard]] inline P256Proj p256_scalar_mul_g_ct(const U256& k) noexcept {
+    const auto& tbl = P256BaseTable::instance();
+    P256Proj acc = P256Proj::infinity();
+    std::uint32_t carry = 0;
+    for (std::size_t w = 0; w < 64; ++w) {
+        const std::uint32_t raw_nib = static_cast<std::uint32_t>((k[w >> 4] >> ((w & 15u) * 4u)) & 0xFULL);
+        const std::uint32_t nib = raw_nib + carry;
+        const std::uint32_t neg = (nib > 8u) ? 1u : 0u;
+        carry = neg;
+        const std::uint32_t abs_d = neg ? (16u - nib) : nib; // in [0..8]
+        // Constant-time scan of all 8 affine entries in win[w]
+        P256Affine sel = tbl.win[w][0];
+        for (std::size_t j = 1; j < 8; ++j) {
+            const std::uint64_t eq = (abs_d == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;
+            u256_cmov(sel.x, tbl.win[w][j].x, eq);
+            u256_cmov(sel.y, tbl.win[w][j].y, eq);
+        }
+        const U256 neg_y = p256_neg(sel.y);
+        u256_cmov(sel.y, neg_y, neg);
+        const P256Proj added = p256_rcb_madd(acc, sel);
+        const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
+        u256_cmov(acc.X, added.X, nz);
+        u256_cmov(acc.Y, added.Y, nz);
+        u256_cmov(acc.Z, added.Z, nz);
     }
-};
-
-P256Point p256_double(const P256Point& P) {
-    if (P.is_infinity() || P.Y.is_zero()) return P256Point::infinity();
-    const auto& p = P256Curve::instance().p;
-    BigUint z2 = P.Z.mul_mod(P.Z, p);
-    BigUint m = P.X.sub_mod(z2, p).mul_mod(P.X.add_mod(z2, p), p);
-    m = m.add_mod(m, p).add_mod(m, p); // 3*(X - Z^2)*(X + Z^2) since a = -3
-    BigUint y2 = P.Y.mul_mod(P.Y, p);
-    BigUint s = P.X.mul_mod(y2, p);
-    s = s.add_mod(s, p);
-    s = s.add_mod(s, p); // 4*X*Y^2
-    BigUint x3 = m.mul_mod(m, p).sub_mod(s.add_mod(s, p), p);
-    BigUint y4 = y2.mul_mod(y2, p);
-    BigUint eight_y4 = y4.add_mod(y4, p);
-    eight_y4 = eight_y4.add_mod(eight_y4, p);
-    eight_y4 = eight_y4.add_mod(eight_y4, p);
-    BigUint y3 = m.mul_mod(s.sub_mod(x3, p), p).sub_mod(eight_y4, p);
-    BigUint z3 = P.Y.mul_mod(P.Z, p);
-    z3 = z3.add_mod(z3, p);
-    return P256Point{x3, y3, z3};
+    const P256Proj top_added = p256_rcb_madd(acc, tbl.top_carry);
+    u256_cmov(acc.X, top_added.X, carry);
+    u256_cmov(acc.Y, top_added.Y, carry);
+    u256_cmov(acc.Z, top_added.Z, carry);
+    return acc;
 }
 
-P256Point p256_add(const P256Point& P, const P256Point& Q) {
-    if (P.is_infinity()) return Q;
-    if (Q.is_infinity()) return P;
-    const auto& p = P256Curve::instance().p;
-    BigUint z1z1 = P.Z.mul_mod(P.Z, p);
-    BigUint z2z2 = Q.Z.mul_mod(Q.Z, p);
-    BigUint u1 = P.X.mul_mod(z2z2, p);
-    BigUint u2 = Q.X.mul_mod(z1z1, p);
-    BigUint s1 = P.Y.mul_mod(Q.Z, p).mul_mod(z2z2, p);
-    BigUint s2 = Q.Y.mul_mod(P.Z, p).mul_mod(z1z1, p);
-    if (u1.cmp(u2) == 0) {
-        if (s1.cmp(s2) != 0) return P256Point::infinity();
-        return p256_double(P);
+// Constant-time arbitrary-base scalar multiplication k * P (4-bit signed Booth + RCB complete formulas)
+[[nodiscard]] inline P256Proj p256_scalar_mul_ct(const U256& k, const P256Affine& P) noexcept {
+    // Precompute [1..8] * P in projective coordinates
+    std::array<P256Proj, 8> tbl{};
+    tbl[0] = P256Proj{P.x, P.y, kP256OneMont};
+    tbl[1] = p256_rcb_dbl(tbl[0]);
+    for (std::size_t j = 2; j < 8; ++j) {
+        tbl[j] = p256_rcb_madd(tbl[j - 1], P);
     }
-    BigUint h = u2.sub_mod(u1, p);
-    BigUint r = s2.sub_mod(s1, p);
-    BigUint hh = h.mul_mod(h, p);
-    BigUint hhh = h.mul_mod(hh, p);
-    BigUint v = u1.mul_mod(hh, p);
-    BigUint x3 = r.mul_mod(r, p).sub_mod(hhh, p).sub_mod(v.add_mod(v, p), p);
-    BigUint y3 = r.mul_mod(v.sub_mod(x3, p), p).sub_mod(s1.mul_mod(hhh, p), p);
-    BigUint z3 = P.Z.mul_mod(Q.Z, p).mul_mod(h, p);
-    return P256Point{x3, y3, z3};
+    // Recode k into 64 signed 4-bit digits in [-8..+8] + top carry in {0, 1}
+    std::array<std::int8_t, 64> digits{};
+    std::uint32_t carry = 0;
+    for (std::size_t w = 0; w < 64; ++w) {
+        const std::uint32_t nib = static_cast<std::uint32_t>((k[w >> 4] >> ((w & 15u) * 4u)) & 0xFULL) + carry;
+        const std::uint32_t neg = (nib > 8u) ? 1u : 0u;
+        carry = neg;
+        digits[w] = static_cast<std::int8_t>(neg ? (static_cast<int>(nib) - 16) : static_cast<int>(nib));
+    }
+    P256Proj acc = P256Proj::infinity();
+    u256_cmov(acc.X, tbl[0].X, carry);
+    u256_cmov(acc.Y, tbl[0].Y, carry);
+    u256_cmov(acc.Z, tbl[0].Z, carry);
+
+    for (std::size_t w = 64; w-- > 0;) {
+        acc = p256_rcb_dbl(acc);
+        acc = p256_rcb_dbl(acc);
+        acc = p256_rcb_dbl(acc);
+        acc = p256_rcb_dbl(acc);
+        const int d = digits[w];
+        const std::uint64_t neg = (d < 0) ? 1ULL : 0ULL;
+        const std::uint32_t abs_d = static_cast<std::uint32_t>(d < 0 ? -d : d);
+        P256Proj sel = P256Proj::infinity();
+        for (std::size_t j = 0; j < 8; ++j) {
+            const std::uint64_t eq = (abs_d == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;
+            u256_cmov(sel.X, tbl[j].X, eq);
+            u256_cmov(sel.Y, tbl[j].Y, eq);
+            u256_cmov(sel.Z, tbl[j].Z, eq);
+        }
+        const U256 neg_y = p256_neg(sel.Y);
+        u256_cmov(sel.Y, neg_y, neg);
+        acc = p256_rcb_add(acc, sel);
+    }
+    return acc;
 }
 
-P256Point p256_scalar_mul(const BigUint& k, const P256Point& base) {
-    P256Point R = P256Point::infinity();
-    P256Point addend = base;
-    std::size_t bits = k.bit_length();
-    for (std::size_t i = 0; i < bits; ++i) {
-        if (k.test_bit(i)) R = p256_add(R, addend);
-        if (i + 1 < bits) addend = p256_double(addend);
+inline void u256_wnaf5(const U256& u, std::array<std::int8_t, 257>& naf) noexcept {
+    std::uint64_t w[5] = {u[0], u[1], u[2], u[3], 0};
+    for (std::size_t i = 0; i <= 256; ++i) {
+        if ((w[0] & 1ULL) != 0ULL) {
+            int digit = static_cast<int>(w[0] & 31ULL);
+            if (digit >= 16) {
+                digit -= 32;
+                std::uint64_t add = static_cast<std::uint64_t>(-digit);
+                for (int k = 0; k < 5 && add != 0ULL; ++k) {
+                    const std::uint64_t prev = w[k];
+                    w[k] += add;
+                    add = (w[k] < prev) ? 1ULL : 0ULL;
+                }
+            } else {
+                w[0] -= static_cast<std::uint64_t>(digit);
+            }
+            naf[i] = static_cast<std::int8_t>(digit);
+        } else {
+            naf[i] = 0;
+        }
+        w[0] = (w[0] >> 1) | (w[1] << 63);
+        w[1] = (w[1] >> 1) | (w[2] << 63);
+        w[2] = (w[2] >> 1) | (w[3] << 63);
+        w[3] = (w[3] >> 1) | (w[4] << 63);
+        w[4] >>= 1;
+    }
+}
+
+// Public-input Shamir w=5 wNAF double scalar multiplication u1*G + u2*Q in Jacobian coordinates
+[[nodiscard]] inline P256Jac p256_shamir_mul_vartime(const U256& u1, const U256& u2, const P256Affine& Q) noexcept {
+    const auto& tbl = P256BaseTable::instance();
+    std::array<P256Jac, 8> q_odd{};
+    q_odd[0] = P256Jac{Q.x, Q.y, kP256OneMont};
+    const P256Jac q2 = p256_jac_dbl(q_odd[0]);
+    for (std::size_t j = 1; j < 8; ++j) q_odd[j] = p256_jac_add(q_odd[j - 1], q2);
+
+    std::array<std::int8_t, 257> naf1{}, naf2{};
+    u256_wnaf5(u1, naf1);
+    u256_wnaf5(u2, naf2);
+
+    int top = 256;
+    while (top >= 0 && naf1[static_cast<std::size_t>(top)] == 0 && naf2[static_cast<std::size_t>(top)] == 0) --top;
+
+    P256Jac R = P256Jac::infinity();
+    for (int i = top; i >= 0; --i) {
+        if (!u256_is_zero(R.Z)) R = p256_jac_dbl(R);
+        const int d1 = naf1[static_cast<std::size_t>(i)];
+        if (d1 != 0) {
+            P256Affine pt = tbl.wnaf_g[static_cast<std::size_t>((d1 > 0 ? d1 : -d1) >> 1)];
+            if (d1 < 0) pt.y = p256_neg(pt.y);
+            R = p256_jac_madd(R, pt);
+        }
+        const int d2 = naf2[static_cast<std::size_t>(i)];
+        if (d2 != 0) {
+            P256Jac pt = q_odd[static_cast<std::size_t>((d2 > 0 ? d2 : -d2) >> 1)];
+            if (d2 < 0) pt.Y = p256_neg(pt.Y);
+            R = p256_jac_add(R, pt);
+        }
     }
     return R;
 }
 
-std::optional<std::pair<BigUint, BigUint>> p256_to_affine(const P256Point& P) {
-    if (P.is_infinity()) return std::nullopt;
-    const auto& p = P256Curve::instance().p;
-    BigUint z_inv = P.Z.inv_mod_prime(p);
-    BigUint z_inv2 = z_inv.mul_mod(z_inv, p);
-    BigUint z_inv3 = z_inv2.mul_mod(z_inv, p);
-    return std::make_pair(P.X.mul_mod(z_inv2, p), P.Y.mul_mod(z_inv3, p));
+[[nodiscard]] inline std::optional<std::pair<U256, U256>> p256_proj_to_affine_norm(const P256Proj& P) noexcept {
+    if (u256_is_zero(P.Z)) return std::nullopt;
+    const U256 z_inv = p256_mont_inv(P.Z);
+    return std::make_pair(p256_from_mont(p256_mont_mul(P.X, z_inv)),
+                          p256_from_mont(p256_mont_mul(P.Y, z_inv)));
 }
 
-bool p256_is_on_curve(const BigUint& x, const BigUint& y) {
-    const auto& c = P256Curve::instance();
-    if (x.cmp(c.p) >= 0 || y.cmp(c.p) >= 0) return false;
-    BigUint lhs = y.mul_mod(y, c.p);
-    BigUint x2 = x.mul_mod(x, c.p);
-    BigUint rhs = x2.mul_mod(x, c.p).add_mod(c.a.mul_mod(x, c.p), c.p).add_mod(c.b, c.p);
-    return lhs.cmp(rhs) == 0;
+[[nodiscard]] inline bool p256_is_on_curve_u256(const U256& x, const U256& y) noexcept {
+    if (u256_cmp(x, kP256P) >= 0 || u256_cmp(y, kP256P) >= 0) return false;
+    const U256 xm = p256_to_mont(x);
+    const U256 ym = p256_to_mont(y);
+    const U256 lhs = p256_mont_sqr(ym);
+    const U256 x2 = p256_mont_sqr(xm);
+    const U256 x3 = p256_mont_mul(x2, xm);
+    const U256 three_x = p256_add(p256_dbl(xm), xm);
+    const U256 rhs = p256_add(p256_sub(x3, three_x), kP256BMont);
+    return lhs == rhs;
+}
+
+[[nodiscard]] inline bool p256_is_on_curve_be(
+    std::span<const std::uint8_t> xb, std::span<const std::uint8_t> yb) noexcept {
+    if (xb.size() != 32 || yb.size() != 32) return false;
+    return p256_is_on_curve_u256(
+        u256_from_be(std::span<const std::uint8_t, 32>(xb.data(), 32)),
+        u256_from_be(std::span<const std::uint8_t, 32>(yb.data(), 32)));
 }
 
 // SPKI DER prefix for uncompressed EC P-256 public key (26 bytes + 65 bytes = 91 bytes)
@@ -2262,17 +3234,18 @@ constexpr std::array<std::uint8_t, 26> P256SpkiPrefix = {
     0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00
 };
 
-// PKCS#8 v1 DER prefix for EC P-256 private scalar (36 bytes + 32 bytes scalar)
+// PKCS#8 v1 DER prefix for EC P-256 private scalar (35-byte prefix + 32 bytes scalar)
 constexpr std::array<std::uint8_t, 36> P256Pkcs8Prefix = {
     0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
     0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x04, 0x27, 0x30, 0x25, 0x02, 0x01,
-    0x01, 0x04, 0x20, 0x00 // last byte overwritten: actually 35-byte prefix!
+    0x01, 0x04, 0x20, 0x00
 };
 
 std::vector<std::uint8_t> der_encode_int32_bytes(std::span<const std::uint8_t, 32> be32) {
     std::size_t start = 0;
     while (start + 1 < 32 && be32[start] == 0) ++start;
     std::vector<std::uint8_t> out;
+    out.reserve(35);
     out.push_back(0x02);
     bool need_pad = (be32[start] & 0x80u) != 0;
     out.push_back(static_cast<std::uint8_t>((32 - start) + (need_pad ? 1 : 0)));
@@ -2321,18 +3294,18 @@ std::optional<std::array<std::uint8_t, 64>> der_decode_ecdsa_sig(std::span<const
 } // namespace
 
 P256KeyPair p256_generate_keypair() {
-    const auto& c = P256Curve::instance();
     while (true) {
         std::array<std::uint8_t, 32> raw{};
         fill_random(raw);
-        BigUint d = BigUint::from_be_bytes(raw);
-        if (d.is_zero() || d.cmp(c.n) >= 0) continue;
+        const U256 d = u256_from_be(raw);
+        if (u256_is_zero(d) || u256_cmp(d, kP256N) >= 0) continue;
         if (auto kp = p256_load_pkcs8(raw)) return *kp;
     }
 }
 
 std::optional<std::array<std::uint8_t, 32>> p256_load_private_scalar(std::span<const std::uint8_t> pkcs8_or_pem) {
-    std::vector<std::uint8_t> der;
+    std::vector<std::uint8_t> der_buf;
+    std::span<const std::uint8_t> der = pkcs8_or_pem;
     std::string_view sv(reinterpret_cast<const char*>(pkcs8_or_pem.data()), pkcs8_or_pem.size());
     if (sv.find("-----BEGIN") != std::string_view::npos) {
         std::string b64;
@@ -2347,9 +3320,8 @@ std::optional<std::array<std::uint8_t, 32>> p256_load_private_scalar(std::span<c
         }
         auto dec = base64_decode(b64, false, true);
         if (!dec) return std::nullopt;
-        der = std::move(*dec);
-    } else {
-        der.assign(pkcs8_or_pem.begin(), pkcs8_or_pem.end());
+        der_buf = std::move(*dec);
+        der = der_buf;
     }
 
     std::array<std::uint8_t, 32> scalar_bytes{};
@@ -2370,31 +3342,28 @@ std::optional<std::array<std::uint8_t, 32>> p256_load_private_scalar(std::span<c
     }
     if (!found) return std::nullopt;
 
-    const auto& c = P256Curve::instance();
-    BigUint d = BigUint::from_be_bytes(scalar_bytes);
-    if (d.is_zero() || d.cmp(c.n) >= 0) return std::nullopt;
-
+    const U256 d = u256_from_be(scalar_bytes);
+    if (u256_is_zero(d) || u256_cmp(d, kP256N) >= 0) return std::nullopt;
     return scalar_bytes;
 }
 
 std::optional<P256KeyPair> p256_load_pkcs8(std::span<const std::uint8_t> pkcs8_or_pem) {
     auto scalar_bytes = p256_load_private_scalar(pkcs8_or_pem);
     if (!scalar_bytes) return std::nullopt;
-    const auto& c = P256Curve::instance();
-    const auto d = BigUint::from_be_bytes(*scalar_bytes);
-    auto pub_pt = p256_scalar_mul(d, P256Point::from_affine(c.gx, c.gy));
-    auto aff = p256_to_affine(pub_pt);
+    const U256 d = u256_from_be(*scalar_bytes);
+    const auto aff = p256_proj_to_affine_norm(p256_scalar_mul_g_ct(d));
     if (!aff) return std::nullopt;
 
     P256KeyPair kp{};
     kp.private_scalar = *scalar_bytes;
     kp.uncompressed_public[0] = 0x04;
-    auto xb = aff->first.to_be_bytes(32);
-    auto yb = aff->second.to_be_bytes(32);
+    const auto xb = u256_to_be(aff->first);
+    const auto yb = u256_to_be(aff->second);
     std::memcpy(kp.uncompressed_public.data() + 1, xb.data(), 32);
     std::memcpy(kp.uncompressed_public.data() + 33, yb.data(), 32);
     kp.spki_der = p256_encode_spki(kp.uncompressed_public);
 
+    kp.pkcs8_der.reserve(35 + 32);
     kp.pkcs8_der.assign(P256Pkcs8Prefix.begin(), P256Pkcs8Prefix.begin() + 35);
     kp.pkcs8_der.insert(kp.pkcs8_der.end(), scalar_bytes->begin(), scalar_bytes->end());
     return kp;
@@ -2411,16 +3380,16 @@ std::optional<std::array<std::uint8_t, 65>> p256_parse_spki_public(std::span<con
     } else {
         return std::nullopt;
     }
-    BigUint x = BigUint::from_be_bytes(pt_bytes.subspan(1, 32));
-    BigUint y = BigUint::from_be_bytes(pt_bytes.subspan(33, 32));
-    if (!p256_is_on_curve(x, y)) return std::nullopt;
+    if (!p256_is_on_curve_be(pt_bytes.subspan(1, 32), pt_bytes.subspan(33, 32))) return std::nullopt;
     std::array<std::uint8_t, 65> out{};
     std::memcpy(out.data(), pt_bytes.data(), 65);
     return out;
 }
 
 std::vector<std::uint8_t> p256_encode_spki(std::span<const std::uint8_t, 65> uncompressed_public) {
-    std::vector<std::uint8_t> out(P256SpkiPrefix.begin(), P256SpkiPrefix.end());
+    std::vector<std::uint8_t> out;
+    out.reserve(P256SpkiPrefix.size() + 65);
+    out.assign(P256SpkiPrefix.begin(), P256SpkiPrefix.end());
     out.insert(out.end(), uncompressed_public.begin(), uncompressed_public.end());
     return out;
 }
@@ -2428,10 +3397,10 @@ std::vector<std::uint8_t> p256_encode_spki(std::span<const std::uint8_t, 65> unc
 std::array<std::uint8_t, 64> p256_sign_p1363(
     std::span<const std::uint8_t, 32> private_scalar,
     std::span<const std::uint8_t> message) {
-    const auto& c = P256Curve::instance();
-    BigUint d = BigUint::from_be_bytes(private_scalar);
-    auto h1 = Sha256::hash(message);
-    BigUint z = BigUint::from_be_bytes(h1).mod(c.n);
+    const U256 d_mont = p256_n_to_mont(p256_n_reduce(u256_from_be(private_scalar)));
+    const auto h1 = Sha256::hash(message);
+    const U256 z = p256_n_reduce(u256_from_be(h1));
+    const U256 z_mont = p256_n_to_mont(z);
 
     // RFC 6979 deterministic k generation over HMAC-SHA256
     std::array<std::uint8_t, 32> v{};
@@ -2439,7 +3408,7 @@ std::array<std::uint8_t, 64> p256_sign_p1363(
     std::array<std::uint8_t, 32> k_hmac{};
     k_hmac.fill(0x00);
 
-    auto zb = z.to_be_bytes(32);
+    const auto zb = u256_to_be(z);
     std::array<std::uint8_t, 97> seed_msg{};
     std::memcpy(seed_msg.data(), v.data(), 32);
     seed_msg[32] = 0x00;
@@ -2454,21 +3423,24 @@ std::array<std::uint8_t, 64> p256_sign_p1363(
 
     while (true) {
         v = hmac_sha256(k_hmac, v);
-        BigUint k = BigUint::from_be_bytes(v);
-        if (!k.is_zero() && k.cmp(c.n) < 0) {
-            auto R = p256_to_affine(p256_scalar_mul(k, P256Point::from_affine(c.gx, c.gy)));
-            if (R) {
-                BigUint r = R->first.mod(c.n);
-                if (!r.is_zero()) {
-                    BigUint k_inv = k.inv_mod_prime(c.n);
-                    BigUint s = k_inv.mul_mod(z.add_mod(r.mul_mod(d, c.n), c.n), c.n);
-                    if (!s.is_zero()) {
-                        // Canonical low-S normalization
-                        BigUint half_n = c.n;
-                        if (s.add(s).cmp(c.n) > 0) s = c.n.sub(s);
+        const U256 k = u256_from_be(v);
+        if (!u256_is_zero(k) && u256_cmp(k, kP256N) < 0) {
+            const P256Proj R = p256_scalar_mul_g_ct(k);
+            if (!u256_is_zero(R.Z)) {
+                const U256 rx = p256_from_mont(p256_mont_mul(R.X, p256_mont_inv(R.Z)));
+                const U256 r = p256_n_reduce(rx);
+                if (!u256_is_zero(r)) {
+                    const U256 k_inv_m = p256_n_mont_inv(p256_n_to_mont(k));
+                    const U256 r_m = p256_n_to_mont(r);
+                    const U256 rd_m = p256_n_mul(r_m, d_mont);
+                    const U256 z_plus_rd_m = u256_add_mod(z_mont, rd_m, kP256N);
+                    U256 s = p256_n_from_mont(p256_n_mul(k_inv_m, z_plus_rd_m));
+                    if (!u256_is_zero(s)) {
+                        // Canonical low-S normalization (if s > n/2, s = n - s)
+                        if (u256_cmp(s, kP256NHalf) > 0) s = u256_sub_mod(kP256N, s, kP256N);
                         std::array<std::uint8_t, 64> sig{};
-                        auto rb = r.to_be_bytes(32);
-                        auto sb = s.to_be_bytes(32);
+                        const auto rb = u256_to_be(r);
+                        const auto sb = u256_to_be(s);
                         std::memcpy(sig.data(), rb.data(), 32);
                         std::memcpy(sig.data() + 32, sb.data(), 32);
                         return sig;
@@ -2491,6 +3463,7 @@ std::vector<std::uint8_t> p256_sign_der(
     auto r_der = der_encode_int32_bytes(std::span<const std::uint8_t, 32>(rs.data(), 32));
     auto s_der = der_encode_int32_bytes(std::span<const std::uint8_t, 32>(rs.data() + 32, 32));
     std::vector<std::uint8_t> out;
+    out.reserve(2 + r_der.size() + s_der.size());
     out.push_back(0x30);
     out.push_back(static_cast<std::uint8_t>(r_der.size() + s_der.size()));
     out.insert(out.end(), r_der.begin(), r_der.end());
@@ -2503,27 +3476,42 @@ bool p256_verify_p1363(
     std::span<const std::uint8_t> message,
     std::span<const std::uint8_t, 64> sig_r_s) {
     if (uncompressed_public[0] != 0x04) return false;
-    const auto& c = P256Curve::instance();
-    BigUint qx = BigUint::from_be_bytes(uncompressed_public.subspan(1, 32));
-    BigUint qy = BigUint::from_be_bytes(uncompressed_public.subspan(33, 32));
-    if (!p256_is_on_curve(qx, qy)) return false;
+    const U256 qx = u256_from_be(std::span<const std::uint8_t, 32>(uncompressed_public.data() + 1, 32));
+    const U256 qy = u256_from_be(std::span<const std::uint8_t, 32>(uncompressed_public.data() + 33, 32));
+    if (!p256_is_on_curve_u256(qx, qy)) return false;
 
-    BigUint r = BigUint::from_be_bytes(sig_r_s.subspan(0, 32));
-    BigUint s = BigUint::from_be_bytes(sig_r_s.subspan(32, 32));
-    if (r.is_zero() || r.cmp(c.n) >= 0 || s.is_zero() || s.cmp(c.n) >= 0) return false;
+    const U256 r = u256_from_be(std::span<const std::uint8_t, 32>(sig_r_s.data(), 32));
+    const U256 s = u256_from_be(std::span<const std::uint8_t, 32>(sig_r_s.data() + 32, 32));
+    if (u256_is_zero(r) || u256_cmp(r, kP256N) >= 0 || u256_is_zero(s) || u256_cmp(s, kP256N) >= 0) return false;
 
-    auto digest = Sha256::hash(message);
-    BigUint z = BigUint::from_be_bytes(digest).mod(c.n);
-    BigUint w = s.inv_mod_prime(c.n);
-    BigUint u1 = z.mul_mod(w, c.n);
-    BigUint u2 = r.mul_mod(w, c.n);
+    const auto digest = Sha256::hash(message);
+    const U256 z_m = p256_n_to_mont(p256_n_reduce(u256_from_be(digest)));
+    const U256 w_m = p256_n_mont_inv(p256_n_to_mont(s));
+    const U256 u1 = p256_n_from_mont(p256_n_mul(z_m, w_m));
+    const U256 u2 = p256_n_from_mont(p256_n_mul(p256_n_to_mont(r), w_m));
 
-    auto G = P256Point::from_affine(c.gx, c.gy);
-    auto Q = P256Point::from_affine(qx, qy);
-    auto R = p256_add(p256_scalar_mul(u1, G), p256_scalar_mul(u2, Q));
-    auto aff = p256_to_affine(R);
-    if (!aff) return false;
-    return aff->first.mod(c.n).cmp(r) == 0;
+    const P256Affine Q{p256_to_mont(qx), p256_to_mont(qy)};
+    const P256Jac R = p256_shamir_mul_vartime(u1, u2, Q);
+    if (u256_is_zero(R.Z)) return false;
+
+    // Zero-inversion Jacobian verification: X == r * Z^2 (mod p), or if r + n < p, X == (r + n) * Z^2 (mod p)
+    const U256 z2 = p256_mont_sqr(R.Z);
+    if (R.X == p256_mont_mul(p256_to_mont(r), z2)) return true;
+
+    __extension__ using u128 = unsigned __int128;
+    u128 sum = u128(r[0]) + kP256N[0];
+    const std::uint64_t rn0 = static_cast<std::uint64_t>(sum); sum >>= 64;
+    sum += u128(r[1]) + kP256N[1];
+    const std::uint64_t rn1 = static_cast<std::uint64_t>(sum); sum >>= 64;
+    sum += u128(r[2]) + kP256N[2];
+    const std::uint64_t rn2 = static_cast<std::uint64_t>(sum); sum >>= 64;
+    sum += u128(r[3]) + kP256N[3];
+    const std::uint64_t rn3 = static_cast<std::uint64_t>(sum);
+    if ((sum >> 64) == 0) {
+        const U256 rn{rn0, rn1, rn2, rn3};
+        if (u256_cmp(rn, kP256P) < 0 && R.X == p256_mont_mul(p256_to_mont(rn), z2)) return true;
+    }
+    return false;
 }
 
 bool p256_verify_der(
@@ -2536,203 +3524,26 @@ bool p256_verify_der(
 }
 
 // ============================================================================
-// Ed25519 (RFC 8032)
-// ============================================================================
-namespace {
-
-struct Ed25519Domain {
-    BigUint p, d, l, bx, by;
-
-    static const Ed25519Domain& instance() {
-        static const Ed25519Domain dom = [] {
-            Ed25519Domain out{};
-            out.p = BigUint::from_be_bytes(*from_hex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"));
-            out.d = BigUint::from_be_bytes(*from_hex("52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3"));
-            out.l = BigUint::from_be_bytes(*from_hex("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"));
-            out.bx = BigUint::from_be_bytes(*from_hex("216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a"));
-            out.by = BigUint::from_be_bytes(*from_hex("6666666666666666666666666666666666666666666666666666666666666658"));
-            return out;
-        }();
-        return dom;
-    }
-};
-
-struct EdPoint {
-    BigUint X, Y, Z, T; // Extended homogeneous: x=X/Z, y=Y/Z, x*y=T/Z
-};
-
-EdPoint ed_add(const EdPoint& P, const EdPoint& Q) {
-    const auto& dom = Ed25519Domain::instance();
-    const auto& p = dom.p;
-    BigUint A = P.Y.sub_mod(P.X, p).mul_mod(Q.Y.sub_mod(Q.X, p), p);
-    BigUint B = P.Y.add_mod(P.X, p).mul_mod(Q.Y.add_mod(Q.X, p), p);
-    BigUint two_d = dom.d.add_mod(dom.d, p);
-    BigUint C = P.T.mul_mod(two_d, p).mul_mod(Q.T, p);
-    BigUint D = P.Z.add_mod(P.Z, p).mul_mod(Q.Z, p);
-    BigUint E = B.sub_mod(A, p);
-    BigUint F = D.sub_mod(C, p);
-    BigUint G = D.add_mod(C, p);
-    BigUint H = B.add_mod(A, p);
-    return EdPoint{E.mul_mod(F, p), G.mul_mod(H, p), F.mul_mod(G, p), E.mul_mod(H, p)};
-}
-
-EdPoint ed_scalar_mul(const BigUint& s, EdPoint base) {
-    const auto& p = Ed25519Domain::instance().p;
-    EdPoint R{BigUint{}, BigUint::from_u32(1), BigUint::from_u32(1), BigUint{}};
-    std::size_t bits = s.bit_length();
-    for (std::size_t i = 0; i < bits; ++i) {
-        if (s.test_bit(i)) R = ed_add(R, base);
-        if (i + 1 < bits) base = ed_add(base, base);
-    }
-    (void)p;
-    return R;
-}
-
-BigUint from_le_bytes(std::span<const std::uint8_t> le) {
-    std::vector<std::uint8_t> be(le.rbegin(), le.rend());
-    return BigUint::from_be_bytes(be);
-}
-
-std::array<std::uint8_t, 32> ed_encode_point(const EdPoint& P) {
-    const auto& p = Ed25519Domain::instance().p;
-    BigUint z_inv = P.Z.inv_mod_prime(p);
-    BigUint x = P.X.mul_mod(z_inv, p);
-    BigUint y = P.Y.mul_mod(z_inv, p);
-    auto y_be = y.to_be_bytes(32);
-    std::array<std::uint8_t, 32> out{};
-    for (std::size_t i = 0; i < 32; ++i) out[i] = y_be[31 - i];
-    if (x.test_bit(0)) out[31] |= 0x80u;
-    return out;
-}
-
-std::optional<EdPoint> ed_decode_point(std::span<const std::uint8_t, 32> enc) {
-    const auto& dom = Ed25519Domain::instance();
-    const auto& p = dom.p;
-    std::array<std::uint8_t, 32> y_le{};
-    std::memcpy(y_le.data(), enc.data(), 32);
-    bool x_sign = (y_le[31] & 0x80u) != 0;
-    y_le[31] &= 0x7Fu;
-    BigUint y = from_le_bytes(y_le);
-    if (y.cmp(p) >= 0) return std::nullopt;
-
-    BigUint y2 = y.mul_mod(y, p);
-    BigUint u = y2.sub_mod(BigUint::from_u32(1), p);
-    BigUint v = dom.d.mul_mod(y2, p).add_mod(BigUint::from_u32(1), p);
-    // Candidate root x = u * v^3 * (u * v^7)^((p - 5)/8) mod p
-    BigUint v3 = v.mul_mod(v, p).mul_mod(v, p);
-    BigUint v7 = v3.mul_mod(v3, p).mul_mod(v, p);
-    BigUint exp = p.sub(BigUint::from_u32(5));
-    // Divide exp by 8:
-    BigUint exp_div8;
-    {
-        auto eb = exp.to_be_bytes(32);
-        std::uint8_t carry = 0;
-        for (auto& b : eb) {
-            std::uint8_t next = static_cast<std::uint8_t>(b & 0x07u);
-            b = static_cast<std::uint8_t>((b >> 3) | (carry << 5));
-            carry = next;
-        }
-        exp_div8 = BigUint::from_be_bytes(eb);
-    }
-    BigUint x = u.mul_mod(v3, p).mul_mod(u.mul_mod(v7, p).pow_mod(exp_div8, p), p);
-    BigUint vx2 = v.mul_mod(x.mul_mod(x, p), p);
-    if (vx2.cmp(u) != 0) {
-        if (vx2.cmp(p.sub_mod(u, p)) != 0) return std::nullopt;
-        // Multiply by sqrt(-1) = 2^((p-1)/4) mod p
-        BigUint exp_m1_div4;
-        auto eb = p.sub(BigUint::from_u32(1)).to_be_bytes(32);
-        std::uint8_t carry = 0;
-        for (auto& b : eb) {
-            std::uint8_t next = static_cast<std::uint8_t>(b & 0x03u);
-            b = static_cast<std::uint8_t>((b >> 2) | (carry << 6));
-            carry = next;
-        }
-        exp_m1_div4 = BigUint::from_be_bytes(eb);
-        BigUint sqrt_m1 = BigUint::from_u32(2).pow_mod(exp_m1_div4, p);
-        x = x.mul_mod(sqrt_m1, p);
-    }
-    if (x.is_zero() && x_sign) return std::nullopt;
-    if (x.test_bit(0) != x_sign) x = p.sub(x);
-    return EdPoint{x, y, BigUint::from_u32(1), x.mul_mod(y, p)};
-}
-
-} // namespace
-
-std::array<std::uint8_t, 32> ed25519_public_from_seed(std::span<const std::uint8_t, 32> seed) {
-    const auto& dom = Ed25519Domain::instance();
-    auto h = Sha512::hash(seed);
-    h[0] &= 248u;
-    h[31] &= 127u;
-    h[31] |= 64u;
-    BigUint s = from_le_bytes(std::span<const std::uint8_t>(h.data(), 32));
-    EdPoint B{dom.bx, dom.by, BigUint::from_u32(1), dom.bx.mul_mod(dom.by, dom.p)};
-    return ed_encode_point(ed_scalar_mul(s, B));
-}
-
-std::array<std::uint8_t, 64> ed25519_sign(
-    std::span<const std::uint8_t, 32> seed,
-    std::span<const std::uint8_t> message) {
-    const auto& dom = Ed25519Domain::instance();
-    auto h = Sha512::hash(seed);
-    h[0] &= 248u;
-    h[31] &= 127u;
-    h[31] |= 64u;
-    BigUint a = from_le_bytes(std::span<const std::uint8_t>(h.data(), 32));
-    EdPoint B{dom.bx, dom.by, BigUint::from_u32(1), dom.bx.mul_mod(dom.by, dom.p)};
-    auto A_enc = ed_encode_point(ed_scalar_mul(a, B));
-
-    Sha512 rh;
-    rh.update(std::span<const std::uint8_t>(h.data() + 32, 32));
-    rh.update(message);
-    auto r_digest = rh.finalize();
-    BigUint r = from_le_bytes(r_digest).mod(dom.l);
-    auto R_enc = ed_encode_point(ed_scalar_mul(r, B));
-
-    Sha512 kh;
-    kh.update(R_enc);
-    kh.update(A_enc);
-    kh.update(message);
-    BigUint k = from_le_bytes(kh.finalize()).mod(dom.l);
-    BigUint S = r.add_mod(k.mul_mod(a, dom.l), dom.l);
-
-    auto s_be = S.to_be_bytes(32);
-    std::array<std::uint8_t, 64> sig{};
-    std::memcpy(sig.data(), R_enc.data(), 32);
-    for (std::size_t i = 0; i < 32; ++i) sig[32 + i] = s_be[31 - i];
-    return sig;
-}
-
-bool ed25519_verify(
-    std::span<const std::uint8_t, 32> public_key,
-    std::span<const std::uint8_t> message,
-    std::span<const std::uint8_t, 64> signature) {
-    const auto& dom = Ed25519Domain::instance();
-    BigUint S = from_le_bytes(signature.subspan(32, 32));
-    if (S.cmp(dom.l) >= 0) return false;
-
-    auto A = ed_decode_point(public_key);
-    auto R = ed_decode_point(std::span<const std::uint8_t, 32>(signature.data(), 32));
-    if (!A || !R) return false;
-
-    Sha512 kh;
-    kh.update(signature.subspan(0, 32));
-    kh.update(public_key);
-    kh.update(message);
-    BigUint k = from_le_bytes(kh.finalize()).mod(dom.l);
-
-    EdPoint B{dom.bx, dom.by, BigUint::from_u32(1), dom.bx.mul_mod(dom.by, dom.p)};
-    auto lhs = ed_encode_point(ed_scalar_mul(S, B));
-    auto rhs = ed_encode_point(ed_add(*R, ed_scalar_mul(k, *A)));
-    return fixed_time_equals(lhs, rhs);
-}
-
-// ============================================================================
-// Constant-Time X25519 (RFC 7748, radix-2^51 Montgomery ladder) & P-256 ECDHE
+// Constant-Time GF(2^255 - 19) Field Arithmetic (Shared by Ed25519 & X25519)
 // ============================================================================
 namespace {
 
 using Fe25519 = std::array<std::uint64_t, 5>;
 constexpr std::uint64_t kMask51 = (1ULL << 51) - 1ULL;
+constexpr Fe25519 kFeZero{0, 0, 0, 0, 0};
+constexpr Fe25519 kFeOne{1, 0, 0, 0, 0};
+constexpr Fe25519 kEdD{
+    0x34dca135978a3ULL, 0x1a8283b156ebdULL, 0x5e7a26001c029ULL, 0x739c663a03cbbULL, 0x52036cee2b6ffULL};
+constexpr Fe25519 kEd2D{
+    0x69b9426b2f159ULL, 0x35050762add7aULL, 0x3cf44c0038052ULL, 0x6738cc7407977ULL, 0x2406d9dc56dffULL};
+constexpr Fe25519 kEdSqrtM1{
+    0x61b274a0ea0b0ULL, 0x0d5a5fc8f189dULL, 0x7ef5e9cbd0c60ULL, 0x78595a6804c9eULL, 0x2b8324804fc1dULL};
+constexpr Fe25519 kEdBx{
+    0x62d608f25d51aULL, 0x412a4b4f6592aULL, 0x75b7171a4b31dULL, 0x1ff60527118feULL, 0x216936d3cd6e5ULL};
+constexpr Fe25519 kEdBy{
+    0x6666666666658ULL, 0x4ccccccccccccULL, 0x1999999999999ULL, 0x3333333333333ULL, 0x6666666666666ULL};
+constexpr Fe25519 kEdBt{
+    0x68ab3a5b7dda3ULL, 0x00eea2a5eadbbULL, 0x2af8df483c27eULL, 0x332b375274732ULL, 0x67875f0fd78b7ULL};
 
 inline void fe_carry(Fe25519& h) noexcept {
     h[1] += h[0] >> 51; h[0] &= kMask51;
@@ -2743,23 +3554,35 @@ inline void fe_carry(Fe25519& h) noexcept {
     h[1] += h[0] >> 51; h[0] &= kMask51;
 }
 
-inline void fe_add(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
+inline void fe_add_nc(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
     for (std::size_t i = 0; i < 5; ++i) out[i] = a[i] + b[i];
-    fe_carry(out);
 }
 
-inline void fe_sub(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
-    // Add 4*p = 4*(2^255 - 19) bias so unsigned subtraction never underflows even for unreduced limbs < 2^52.
+inline void fe_sub_nc(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
+    // Add 4*p bias so unsigned subtraction never underflows even for unreduced limbs < 2^52.
     out[0] = (a[0] + ((1ULL << 53) - 76ULL)) - b[0];
     out[1] = (a[1] + ((1ULL << 53) - 4ULL)) - b[1];
     out[2] = (a[2] + ((1ULL << 53) - 4ULL)) - b[2];
     out[3] = (a[3] + ((1ULL << 53) - 4ULL)) - b[3];
     out[4] = (a[4] + ((1ULL << 53) - 4ULL)) - b[4];
+}
+
+inline void fe_add(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
+    fe_add_nc(out, a, b);
     fe_carry(out);
 }
 
+inline void fe_sub(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
+    fe_sub_nc(out, a, b);
+    fe_carry(out);
+}
+
+inline void fe_neg(Fe25519& out, const Fe25519& a) noexcept {
+    fe_sub(out, kFeZero, a);
+}
+
 inline void fe_mul(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
-    using u128 = unsigned __int128;
+    __extension__ using u128 = unsigned __int128;
     const std::uint64_t b1_19 = b[1] * 19ULL;
     const std::uint64_t b2_19 = b[2] * 19ULL;
     const std::uint64_t b3_19 = b[3] * 19ULL;
@@ -2780,12 +3603,61 @@ inline void fe_mul(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
     out[1] += out[0] >> 51; out[0] &= kMask51;
 }
 
+// Dedicated 15-mul squaring (40% fewer 64x64->128 multiplications than fe_mul)
 inline void fe_sq(Fe25519& out, const Fe25519& a) noexcept {
-    fe_mul(out, a, a);
+    __extension__ using u128 = unsigned __int128;
+    const std::uint64_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4];
+    const std::uint64_t a0_2 = a0 * 2ULL;
+    const std::uint64_t a1_2 = a1 * 2ULL;
+    const std::uint64_t a1_38 = a1 * 38ULL;
+    const std::uint64_t a2_38 = a2 * 38ULL;
+    const std::uint64_t a3_19 = a3 * 19ULL;
+    const std::uint64_t a3_38 = a3 * 38ULL;
+    const std::uint64_t a4_19 = a4 * 19ULL;
+
+    u128 t0 = u128{a0} * a0   + u128{a1_38} * a4 + u128{a2_38} * a3;
+    u128 t1 = u128{a0_2} * a1 + u128{a2_38} * a4 + u128{a3_19} * a3;
+    u128 t2 = u128{a0_2} * a2 + u128{a1} * a1    + u128{a3_38} * a4;
+    u128 t3 = u128{a0_2} * a3 + u128{a1_2} * a2  + u128{a4_19} * a4;
+    u128 t4 = u128{a0_2} * a4 + u128{a1_2} * a3  + u128{a2} * a2;
+
+    t1 += t0 >> 51; out[0] = static_cast<std::uint64_t>(t0) & kMask51;
+    t2 += t1 >> 51; out[1] = static_cast<std::uint64_t>(t1) & kMask51;
+    t3 += t2 >> 51; out[2] = static_cast<std::uint64_t>(t2) & kMask51;
+    t4 += t3 >> 51; out[3] = static_cast<std::uint64_t>(t3) & kMask51;
+    out[0] += static_cast<std::uint64_t>(t4 >> 51) * 19ULL;
+    out[4] = static_cast<std::uint64_t>(t4) & kMask51;
+    out[1] += out[0] >> 51; out[0] &= kMask51;
+}
+
+inline void fe_sq2(Fe25519& out, const Fe25519& a) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    const std::uint64_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4];
+    const std::uint64_t a0_2 = a0 * 2ULL;
+    const std::uint64_t a1_2 = a1 * 2ULL;
+    const std::uint64_t a1_38 = a1 * 38ULL;
+    const std::uint64_t a2_38 = a2 * 38ULL;
+    const std::uint64_t a3_19 = a3 * 19ULL;
+    const std::uint64_t a3_38 = a3 * 38ULL;
+    const std::uint64_t a4_19 = a4 * 19ULL;
+
+    u128 t0 = (u128{a0} * a0   + u128{a1_38} * a4 + u128{a2_38} * a3) * 2U;
+    u128 t1 = (u128{a0_2} * a1 + u128{a2_38} * a4 + u128{a3_19} * a3) * 2U;
+    u128 t2 = (u128{a0_2} * a2 + u128{a1} * a1    + u128{a3_38} * a4) * 2U;
+    u128 t3 = (u128{a0_2} * a3 + u128{a1_2} * a2  + u128{a4_19} * a4) * 2U;
+    u128 t4 = (u128{a0_2} * a4 + u128{a1_2} * a3  + u128{a2} * a2)    * 2U;
+
+    t1 += t0 >> 51; out[0] = static_cast<std::uint64_t>(t0) & kMask51;
+    t2 += t1 >> 51; out[1] = static_cast<std::uint64_t>(t1) & kMask51;
+    t3 += t2 >> 51; out[2] = static_cast<std::uint64_t>(t2) & kMask51;
+    t4 += t3 >> 51; out[3] = static_cast<std::uint64_t>(t3) & kMask51;
+    out[0] += static_cast<std::uint64_t>(t4 >> 51) * 19ULL;
+    out[4] = static_cast<std::uint64_t>(t4) & kMask51;
+    out[1] += out[0] >> 51; out[0] &= kMask51;
 }
 
 inline void fe_mul_a24(Fe25519& out, const Fe25519& a) noexcept {
-    using u128 = unsigned __int128;
+    __extension__ using u128 = unsigned __int128;
     constexpr std::uint64_t kA24 = 121665ULL;
     u128 t0 = u128{a[0]} * kA24;
     u128 t1 = u128{a[1]} * kA24;
@@ -2808,6 +3680,11 @@ inline void fe_cswap(Fe25519& a, Fe25519& b, std::uint64_t swap) noexcept {
         a[i] ^= t;
         b[i] ^= t;
     }
+}
+
+inline void fe_cmov(Fe25519& dst, const Fe25519& src, std::uint64_t cond) noexcept {
+    const std::uint64_t mask = 0ULL - (cond & 1ULL);
+    for (std::size_t i = 0; i < 5; ++i) dst[i] ^= mask & (dst[i] ^ src[i]);
 }
 
 inline void fe_invert(Fe25519& out, const Fe25519& z) noexcept {
@@ -2845,11 +3722,37 @@ inline void fe_invert(Fe25519& out, const Fe25519& z) noexcept {
     fe_mul(out, t2, z11);          // 2^255 - 21 = p - 2
 }
 
+inline void fe_pow22523(Fe25519& out, const Fe25519& z) noexcept {
+    Fe25519 z2{}, z9{}, z11{}, t0{}, t1{}, t2{}, t3{}, t4{};
+    fe_sq(z2, z);
+    fe_sq(t0, z2); fe_sq(t0, t0);
+    fe_mul(z9, t0, z);
+    fe_mul(z11, z9, z2);
+    fe_sq(t0, z11);
+    fe_mul(t0, t0, z9);            // 2^5 - 1
+    fe_sq(t1, t0); for (int i = 1; i < 5; ++i) fe_sq(t1, t1);
+    fe_mul(t1, t1, t0);            // 2^10 - 1
+    fe_sq(t2, t1); for (int i = 1; i < 10; ++i) fe_sq(t2, t2);
+    fe_mul(t2, t2, t1);            // 2^20 - 1
+    fe_sq(t3, t2); for (int i = 1; i < 20; ++i) fe_sq(t3, t3);
+    fe_mul(t2, t3, t2);            // 2^40 - 1
+    fe_sq(t2, t2); for (int i = 1; i < 10; ++i) fe_sq(t2, t2);
+    fe_mul(t1, t2, t1);            // 2^50 - 1
+    fe_sq(t2, t1); for (int i = 1; i < 50; ++i) fe_sq(t2, t2);
+    fe_mul(t2, t2, t1);            // 2^100 - 1
+    fe_sq(t3, t2); for (int i = 1; i < 100; ++i) fe_sq(t3, t3);
+    fe_mul(t4, t3, t2);            // 2^200 - 1
+    fe_sq(t4, t4); for (int i = 1; i < 50; ++i) fe_sq(t4, t4);
+    fe_mul(t4, t4, t1);            // 2^250 - 1
+    fe_sq(t4, t4); fe_sq(t4, t4);
+    fe_mul(out, t4, z);            // 2^252 - 3 = (p - 5) / 8
+}
+
 inline Fe25519 fe_from_bytes(std::span<const std::uint8_t, 32> in) noexcept {
     const std::uint64_t w0 = read_u64_le(in.data() + 0);
     const std::uint64_t w1 = read_u64_le(in.data() + 8);
     const std::uint64_t w2 = read_u64_le(in.data() + 16);
-    const std::uint64_t w3 = read_u64_le(in.data() + 24) & ((1ULL << 63) - 1ULL); // RFC 7748 §5: clear MSB
+    const std::uint64_t w3 = read_u64_le(in.data() + 24) & ((1ULL << 63) - 1ULL); // RFC 7748 §5 / RFC 8032: clear MSB
     return Fe25519{
         w0 & kMask51,
         ((w0 >> 51) | (w1 << 13)) & kMask51,
@@ -2886,6 +3789,443 @@ inline std::array<std::uint8_t, 32> fe_to_bytes(Fe25519 h) noexcept {
     return out;
 }
 
+// ============================================================================
+// Constant-Time Stack Ed25519 (RFC 8032, Ref10 Extended Coordinates + Radix-16 Comb)
+// ============================================================================
+struct GeP2 { Fe25519 X, Y, Z; };
+struct GeP3 { Fe25519 X, Y, Z, T; };
+struct GeP1P1 { Fe25519 X, Y, Z, T; };
+struct GePrecomp { Fe25519 yplusx, yminusx, xy2d; };
+struct GeCached { Fe25519 YplusX, YminusX, Z, T2d; };
+
+inline void ge_p1p1_to_p2(GeP2& r, const GeP1P1& p) noexcept {
+    fe_mul(r.X, p.X, p.T);
+    fe_mul(r.Y, p.Y, p.Z);
+    fe_mul(r.Z, p.Z, p.T);
+}
+
+inline void ge_p1p1_to_p3(GeP3& r, const GeP1P1& p) noexcept {
+    fe_mul(r.X, p.X, p.T);
+    fe_mul(r.Y, p.Y, p.Z);
+    fe_mul(r.Z, p.Z, p.T);
+    fe_mul(r.T, p.X, p.Y);
+}
+
+inline void ge_p3_to_cached(GeCached& r, const GeP3& p) noexcept {
+    fe_add(r.YplusX, p.Y, p.X);
+    fe_sub(r.YminusX, p.Y, p.X);
+    r.Z = p.Z;
+    fe_mul(r.T2d, p.T, kEd2D);
+}
+
+inline void ge_p2_dbl(GeP1P1& r, const GeP2& p) noexcept {
+    Fe25519 XX{}, YY{}, B{}, A{}, AA{};
+    fe_sq(XX, p.X);
+    fe_sq(YY, p.Y);
+    fe_sq2(B, p.Z);
+    fe_add_nc(A, p.X, p.Y);
+    fe_sq(AA, A);
+    fe_add(r.Y, YY, XX);
+    fe_sub(r.Z, YY, XX);
+    fe_sub_nc(r.X, AA, r.Y);
+    fe_sub_nc(r.T, B, r.Z);
+}
+
+inline void ge_madd(GeP1P1& r, const GeP3& p, const GePrecomp& q) noexcept {
+    Fe25519 t0{}, t1{}, A{}, B{}, C{}, D{};
+    fe_add_nc(t0, p.Y, p.X);
+    fe_sub_nc(t1, p.Y, p.X);
+    fe_mul(A, t0, q.yplusx);
+    fe_mul(B, t1, q.yminusx);
+    fe_mul(C, q.xy2d, p.T);
+    fe_add_nc(D, p.Z, p.Z);
+    fe_sub_nc(r.X, A, B);
+    fe_add_nc(r.Y, A, B);
+    fe_add_nc(r.Z, D, C);
+    fe_sub_nc(r.T, D, C);
+}
+
+inline void ge_msub(GeP1P1& r, const GeP3& p, const GePrecomp& q) noexcept {
+    Fe25519 t0{}, t1{}, A{}, B{}, C{}, D{};
+    fe_add_nc(t0, p.Y, p.X);
+    fe_sub_nc(t1, p.Y, p.X);
+    fe_mul(A, t0, q.yminusx);
+    fe_mul(B, t1, q.yplusx);
+    fe_mul(C, q.xy2d, p.T);
+    fe_add_nc(D, p.Z, p.Z);
+    fe_sub_nc(r.X, A, B);
+    fe_add_nc(r.Y, A, B);
+    fe_sub_nc(r.Z, D, C);
+    fe_add_nc(r.T, D, C);
+}
+
+inline void ge_add(GeP1P1& r, const GeP3& p, const GeCached& q) noexcept {
+    Fe25519 t0{}, t1{}, A{}, B{}, C{}, D{};
+    fe_add_nc(t0, p.Y, p.X);
+    fe_sub_nc(t1, p.Y, p.X);
+    fe_mul(A, t0, q.YplusX);
+    fe_mul(B, t1, q.YminusX);
+    fe_mul(C, q.T2d, p.T);
+    fe_mul(D, p.Z, q.Z);
+    fe_add_nc(D, D, D);
+    fe_sub_nc(r.X, A, B);
+    fe_add_nc(r.Y, A, B);
+    fe_add_nc(r.Z, D, C);
+    fe_sub_nc(r.T, D, C);
+}
+
+inline void ge_sub(GeP1P1& r, const GeP3& p, const GeCached& q) noexcept {
+    Fe25519 t0{}, t1{}, A{}, B{}, C{}, D{};
+    fe_add_nc(t0, p.Y, p.X);
+    fe_sub_nc(t1, p.Y, p.X);
+    fe_mul(A, t0, q.YminusX);
+    fe_mul(B, t1, q.YplusX);
+    fe_mul(C, q.T2d, p.T);
+    fe_mul(D, p.Z, q.Z);
+    fe_add_nc(D, D, D);
+    fe_sub_nc(r.X, A, B);
+    fe_add_nc(r.Y, A, B);
+    fe_sub_nc(r.Z, D, C);
+    fe_add_nc(r.T, D, C);
+}
+
+struct Ed25519BaseTable {
+    std::array<std::array<GePrecomp, 8>, 32> win{}; // win[i][j-1] = j * 16^(2*i) * B
+    std::array<GePrecomp, 8> wnaf_b{};              // [1, 3, 5, 7, 9, 11, 13, 15] * B
+
+    static const Ed25519BaseTable& instance() noexcept {
+        static const Ed25519BaseTable tbl = [] {
+            Ed25519BaseTable out{};
+            constexpr std::size_t kTotal = 32 * 8 + 8;
+            std::array<GeP3, kTotal> pts{};
+            GeP3 base{kEdBx, kEdBy, kFeOne, kEdBt};
+            std::size_t idx = 0;
+            for (std::size_t i = 0; i < 32; ++i) {
+                GeCached base_c{};
+                ge_p3_to_cached(base_c, base);
+                GeP3 acc = base;
+                for (std::size_t j = 0; j < 8; ++j) {
+                    pts[idx++] = acc;
+                    if (j + 1 < 8) {
+                        GeP1P1 t{};
+                        ge_add(t, acc, base_c);
+                        ge_p1p1_to_p3(acc, t);
+                    }
+                }
+                for (int d = 0; d < 8; ++d) {
+                    GeP1P1 t{};
+                    ge_p2_dbl(t, GeP2{base.X, base.Y, base.Z});
+                    ge_p1p1_to_p3(base, t);
+                }
+            }
+            GeP3 b1{kEdBx, kEdBy, kFeOne, kEdBt};
+            GeP1P1 t2{};
+            ge_p2_dbl(t2, GeP2{b1.X, b1.Y, b1.Z});
+            GeP3 b2{};
+            ge_p1p1_to_p3(b2, t2);
+            GeCached b2_c{};
+            ge_p3_to_cached(b2_c, b2);
+            GeP3 cur = b1;
+            for (std::size_t j = 0; j < 8; ++j) {
+                pts[idx++] = cur;
+                if (j + 1 < 8) {
+                    GeP1P1 t{};
+                    ge_add(t, cur, b2_c);
+                    ge_p1p1_to_p3(cur, t);
+                }
+            }
+            // Montgomery batch inversion on pts[0..kTotal-1].Z
+            std::array<Fe25519, kTotal> prefix{};
+            prefix[0] = pts[0].Z;
+            for (std::size_t i = 1; i < kTotal; ++i) fe_mul(prefix[i], prefix[i - 1], pts[i].Z);
+            Fe25519 inv_all{};
+            fe_invert(inv_all, prefix[kTotal - 1]);
+            std::array<GePrecomp, kTotal> pre{};
+            for (std::size_t i = kTotal; i-- > 0;) {
+                Fe25519 z_inv{};
+                if (i == 0) z_inv = inv_all;
+                else fe_mul(z_inv, inv_all, prefix[i - 1]);
+                fe_mul(inv_all, inv_all, pts[i].Z);
+                Fe25519 x{}, y{}, xy{};
+                fe_mul(x, pts[i].X, z_inv);
+                fe_mul(y, pts[i].Y, z_inv);
+                fe_add(pre[i].yplusx, y, x);
+                fe_sub(pre[i].yminusx, y, x);
+                fe_mul(xy, x, y);
+                fe_mul(pre[i].xy2d, xy, kEd2D);
+            }
+            idx = 0;
+            for (std::size_t i = 0; i < 32; ++i) {
+                for (std::size_t j = 0; j < 8; ++j) out.win[i][j] = pre[idx++];
+            }
+            for (std::size_t j = 0; j < 8; ++j) out.wnaf_b[j] = pre[idx++];
+            return out;
+        }();
+        return tbl;
+    }
+};
+
+// Constant-time fixed-base scalar mul s * B (requires s < 2^255; satisfied by clamped seed & reduced scalars < L)
+[[nodiscard]] inline GeP3 ed_scalarmult_base_ct(std::span<const std::uint8_t, 32> s_le) noexcept {
+    const auto& tbl = Ed25519BaseTable::instance();
+    std::array<std::int8_t, 64> e{};
+    std::int32_t carry = 0;
+    for (std::size_t i = 0; i < 32; ++i) {
+        std::int32_t lo = static_cast<std::int32_t>(s_le[i] & 0x0Fu) + carry;
+        carry = (lo > 8) ? 1 : 0;
+        e[2 * i] = static_cast<std::int8_t>(lo - (carry << 4));
+        std::int32_t hi = static_cast<std::int32_t>(s_le[i] >> 4) + carry;
+        carry = (hi > 8) ? 1 : 0;
+        e[2 * i + 1] = static_cast<std::int8_t>(hi - (carry << 4));
+    }
+
+    auto select_ct = [&](std::size_t pos, std::int8_t b) noexcept -> GePrecomp {
+        const std::uint64_t neg = static_cast<std::uint64_t>(b < 0 ? 1 : 0);
+        const std::uint32_t abs_b = static_cast<std::uint32_t>(b < 0 ? -b : b);
+        GePrecomp q{kFeOne, kFeOne, kFeZero};
+        for (std::size_t j = 0; j < 8; ++j) {
+            const std::uint64_t eq = (abs_b == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;
+            fe_cmov(q.yplusx, tbl.win[pos][j].yplusx, eq);
+            fe_cmov(q.yminusx, tbl.win[pos][j].yminusx, eq);
+            fe_cmov(q.xy2d, tbl.win[pos][j].xy2d, eq);
+        }
+        fe_cswap(q.yplusx, q.yminusx, neg);
+        Fe25519 neg_xy2d{};
+        fe_neg(neg_xy2d, q.xy2d);
+        fe_cmov(q.xy2d, neg_xy2d, neg);
+        return q;
+    };
+
+    GeP3 h{kFeZero, kFeOne, kFeOne, kFeZero};
+    GeP1P1 r{};
+    for (std::size_t i = 1; i < 64; i += 2) {
+        const GePrecomp q = select_ct(i >> 1, e[i]);
+        ge_madd(r, h, q);
+        ge_p1p1_to_p3(h, r);
+    }
+    GeP2 p2{h.X, h.Y, h.Z};
+    ge_p2_dbl(r, p2); ge_p1p1_to_p2(p2, r);
+    ge_p2_dbl(r, p2); ge_p1p1_to_p2(p2, r);
+    ge_p2_dbl(r, p2); ge_p1p1_to_p2(p2, r);
+    ge_p2_dbl(r, p2); ge_p1p1_to_p3(h, r);
+    for (std::size_t i = 0; i < 64; i += 2) {
+        const GePrecomp q = select_ct(i >> 1, e[i]);
+        ge_madd(r, h, q);
+        ge_p1p1_to_p3(h, r);
+    }
+    return h;
+}
+
+[[nodiscard]] inline std::array<std::uint8_t, 32> ed_encode_point(const GeP3& P) noexcept {
+    Fe25519 z_inv{}, x{}, y{};
+    fe_invert(z_inv, P.Z);
+    fe_mul(x, P.X, z_inv);
+    fe_mul(y, P.Y, z_inv);
+    auto out = fe_to_bytes(y);
+    const auto xb = fe_to_bytes(x);
+    out[31] |= static_cast<std::uint8_t>((xb[0] & 1u) << 7);
+    return out;
+}
+
+[[nodiscard]] inline std::optional<GeP3> ed_decode_point(std::span<const std::uint8_t, 32> enc) noexcept {
+    // Strict RFC 8032 canonical y < 2^255 - 19 check
+    std::array<std::uint8_t, 32> y_le{};
+    std::memcpy(y_le.data(), enc.data(), 32);
+    const bool x_sign = (y_le[31] & 0x80u) != 0;
+    y_le[31] &= 0x7Fu;
+    constexpr U256 kP25519 = {
+        0xffffffffffffffedULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL, 0x7fffffffffffffffULL};
+    if (u256_cmp(u256_from_le(y_le), kP25519) >= 0) return std::nullopt;
+
+    const Fe25519 y = fe_from_bytes(y_le);
+    Fe25519 y2{}, u{}, v{}, v3{}, v7{}, uv7{}, pow_r{}, x{}, vx2{}, check{};
+    fe_sq(y2, y);
+    fe_sub(u, y2, kFeOne);         // u = y^2 - 1
+    fe_mul(v, y2, kEdD);
+    fe_add(v, v, kFeOne);          // v = d*y^2 + 1
+    fe_sq(v3, v);
+    fe_mul(v3, v3, v);             // v^3
+    fe_sq(v7, v3);
+    fe_mul(v7, v7, v);             // v^7
+    fe_mul(uv7, u, v7);
+    fe_pow22523(pow_r, uv7);       // (u * v^7)^((p - 5) / 8)
+    fe_mul(x, u, v3);
+    fe_mul(x, x, pow_r);           // candidate x = u * v^3 * (u * v^7)^((p-5)/8)
+
+    fe_sq(vx2, x);
+    fe_mul(vx2, vx2, v);           // v * x^2
+    fe_sub(check, vx2, u);
+    const auto c1 = fe_to_bytes(check);
+    std::uint8_t nz1 = 0;
+    for (std::uint8_t b : c1) nz1 |= b;
+    if (nz1 != 0) {
+        fe_add(check, vx2, u);
+        const auto c2 = fe_to_bytes(check);
+        std::uint8_t nz2 = 0;
+        for (std::uint8_t b : c2) nz2 |= b;
+        if (nz2 != 0) return std::nullopt;
+        fe_mul(x, x, kEdSqrtM1);
+    }
+
+    const auto xb = fe_to_bytes(x);
+    std::uint8_t x_nz = 0;
+    for (std::uint8_t b : xb) x_nz |= b;
+    if (x_nz == 0 && x_sign) return std::nullopt;
+    if (((xb[0] & 1u) != 0) != x_sign) fe_neg(x, x);
+
+    GeP3 out{};
+    out.X = x;
+    out.Y = y;
+    out.Z = kFeOne;
+    fe_mul(out.T, x, y);
+    return out;
+}
+
+// Fast 512-bit LE -> 256-bit mod L reduction via 2 Montgomery multiplications
+[[nodiscard]] inline U256 ed_sc_reduce_512(std::span<const std::uint8_t, 64> bytes_le) noexcept {
+    const U256 lo = u256_from_le(std::span<const std::uint8_t, 32>(bytes_le.data(), 32));
+    const U256 hi = u256_from_le(std::span<const std::uint8_t, 32>(bytes_le.data() + 32, 32));
+    const U256 t1 = u256_mont_mul_mod(lo, kEdLR2Mont, kEdL, kEdL0Inv);
+    const U256 t2 = u256_mont_mul_mod(hi, kEdLR3Mont, kEdL, kEdL0Inv);
+    const U256 sum = u256_add_mod(t1, t2, kEdL);
+    return u256_mont_mul_mod(sum, U256{1, 0, 0, 0}, kEdL, kEdL0Inv);
+}
+
+// Public-input Shamir w=5 wNAF double scalar mult: s*B - k*A
+[[nodiscard]] inline GeP2 ed_double_scalarmult_sub_vartime(
+    const U256& s, const U256& k, const GeP3& A) noexcept {
+    const auto& tbl = Ed25519BaseTable::instance();
+    // Precompute [1, 3, 5, 7, 9, 11, 13, 15] * A in GeCached
+    std::array<GeCached, 8> a_odd{};
+    ge_p3_to_cached(a_odd[0], A);
+    GeP1P1 t{};
+    ge_p2_dbl(t, GeP2{A.X, A.Y, A.Z});
+    GeP3 a2{};
+    ge_p1p1_to_p3(a2, t);
+    GeCached a2_c{};
+    ge_p3_to_cached(a2_c, a2);
+    GeP3 cur = A;
+    for (std::size_t j = 1; j < 8; ++j) {
+        ge_add(t, cur, a2_c);
+        ge_p1p1_to_p3(cur, t);
+        ge_p3_to_cached(a_odd[j], cur);
+    }
+
+    std::array<std::int8_t, 257> nafs{}, nafk{};
+    u256_wnaf5(s, nafs);
+    u256_wnaf5(k, nafk);
+    int top = 256;
+    while (top >= 0 && nafs[static_cast<std::size_t>(top)] == 0 && nafk[static_cast<std::size_t>(top)] == 0) --top;
+
+    GeP2 R{kFeZero, kFeOne, kFeOne};
+    for (int i = top; i >= 0; --i) {
+        ge_p2_dbl(t, R);
+        const int ds = nafs[static_cast<std::size_t>(i)];
+        const int dk = nafk[static_cast<std::size_t>(i)];
+        if (ds == 0 && dk == 0) {
+            ge_p1p1_to_p2(R, t);
+            continue;
+        }
+        GeP3 R3{};
+        ge_p1p1_to_p3(R3, t);
+        if (ds != 0) {
+            if (ds > 0) ge_madd(t, R3, tbl.wnaf_b[static_cast<std::size_t>(ds >> 1)]);
+            else        ge_msub(t, R3, tbl.wnaf_b[static_cast<std::size_t>((-ds) >> 1)]);
+            if (dk != 0) ge_p1p1_to_p3(R3, t);
+        }
+        if (dk != 0) {
+            // Subtract k*A: positive dk -> ge_sub, negative dk -> ge_add
+            if (dk > 0) ge_sub(t, R3, a_odd[static_cast<std::size_t>(dk >> 1)]);
+            else        ge_add(t, R3, a_odd[static_cast<std::size_t>((-dk) >> 1)]);
+        }
+        ge_p1p1_to_p2(R, t);
+    }
+    return R;
+}
+
+} // namespace
+
+std::array<std::uint8_t, 32> ed25519_public_from_seed(std::span<const std::uint8_t, 32> seed) {
+    auto h = Sha512::hash(seed);
+    h[0] &= 248u;
+    h[31] &= 127u;
+    h[31] |= 64u;
+    return ed_encode_point(ed_scalarmult_base_ct(std::span<const std::uint8_t, 32>(h.data(), 32)));
+}
+
+std::array<std::uint8_t, 64> ed25519_sign(
+    std::span<const std::uint8_t, 32> seed,
+    std::span<const std::uint8_t> message) {
+    auto h = Sha512::hash(seed);
+    h[0] &= 248u;
+    h[31] &= 127u;
+    h[31] |= 64u;
+    const auto a_span = std::span<const std::uint8_t, 32>(h.data(), 32);
+    const auto A_enc = ed_encode_point(ed_scalarmult_base_ct(a_span));
+
+    Sha512 rh;
+    rh.update(std::span<const std::uint8_t>(h.data() + 32, 32));
+    rh.update(message);
+    const auto r_digest = rh.finalize();
+    const U256 r = ed_sc_reduce_512(r_digest);
+    const auto r_le = u256_to_le(r);
+    const auto R_enc = ed_encode_point(ed_scalarmult_base_ct(r_le));
+
+    Sha512 kh;
+    kh.update(R_enc);
+    kh.update(A_enc);
+    kh.update(message);
+    const U256 k = ed_sc_reduce_512(kh.finalize());
+
+    // S = (r + k * a) mod L using stack Montgomery mod L (a < 2^255 < 2^256, k < L)
+    const U256 a_u256 = u256_from_le(a_span);
+    const U256 a_m = u256_mont_mul_mod(a_u256, kEdLR2Mont, kEdL, kEdL0Inv);
+    const U256 ka = u256_mont_mul_mod(k, a_m, kEdL, kEdL0Inv);
+    const U256 S = u256_add_mod(r, ka, kEdL);
+
+    const auto s_le = u256_to_le(S);
+    std::array<std::uint8_t, 64> sig{};
+    std::memcpy(sig.data(), R_enc.data(), 32);
+    std::memcpy(sig.data() + 32, s_le.data(), 32);
+    return sig;
+}
+
+bool ed25519_verify(
+    std::span<const std::uint8_t, 32> public_key,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t, 64> signature) {
+    const U256 S = u256_from_le(std::span<const std::uint8_t, 32>(signature.data() + 32, 32));
+    if (u256_cmp(S, kEdL) >= 0) return false;
+
+    const auto A = ed_decode_point(public_key);
+    const auto R = ed_decode_point(std::span<const std::uint8_t, 32>(signature.data(), 32));
+    if (!A || !R) return false;
+
+    Sha512 kh;
+    kh.update(signature.subspan(0, 32));
+    kh.update(public_key);
+    kh.update(message);
+    const U256 k = ed_sc_reduce_512(kh.finalize());
+
+    // Zero-inversion projective check: P = S*B - k*A equals R (where R.Z == 1) iff P.X == R.X * P.Z && P.Y == R.Y * P.Z
+    const GeP2 P = ed_double_scalarmult_sub_vartime(S, k, *A);
+    Fe25519 rx_pz{}, ry_pz{}, dx{}, dy{};
+    fe_mul(rx_pz, R->X, P.Z);
+    fe_mul(ry_pz, R->Y, P.Z);
+    fe_sub(dx, P.X, rx_pz);
+    fe_sub(dy, P.Y, ry_pz);
+    const auto dxb = fe_to_bytes(dx);
+    const auto dyb = fe_to_bytes(dy);
+    std::uint8_t diff = 0;
+    for (std::size_t i = 0; i < 32; ++i) diff |= static_cast<std::uint8_t>(dxb[i] | dyb[i]);
+    return diff == 0;
+}
+
+// ============================================================================
+// Constant-Time X25519 (RFC 7748, radix-2^51 Montgomery ladder) & P-256 ECDHE
+// ============================================================================
+namespace {
+
 std::array<std::uint8_t, 32> x25519_scalarmult(
     std::span<const std::uint8_t, 32> scalar_in,
     std::span<const std::uint8_t, 32> u_in) noexcept {
@@ -2910,23 +4250,23 @@ std::array<std::uint8_t, 32> x25519_scalarmult(
         fe_cswap(z2, z3, swap);
         swap = kt;
 
-        fe_add(a, x2, z2);
+        fe_add_nc(a, x2, z2);
         fe_sq(aa, a);
-        fe_sub(b, x2, z2);
+        fe_sub_nc(b, x2, z2);
         fe_sq(bb, b);
-        fe_sub(e, aa, bb);
-        fe_add(c, x3, z3);
-        fe_sub(d, x3, z3);
+        fe_sub_nc(e, aa, bb);
+        fe_add_nc(c, x3, z3);
+        fe_sub_nc(d, x3, z3);
         fe_mul(da, d, a);
         fe_mul(cb, c, b);
-        fe_add(t0, da, cb);
+        fe_add_nc(t0, da, cb);
         fe_sq(x3, t0);
-        fe_sub(t1, da, cb);
+        fe_sub_nc(t1, da, cb);
         fe_sq(t1, t1);
         fe_mul(z3, x1, t1);
         fe_mul(x2, aa, bb);
         fe_mul_a24(t0, e);
-        fe_add(t0, aa, t0);
+        fe_add_nc(t0, aa, t0);
         fe_mul(z2, e, t0);
     }
     fe_cswap(x2, x3, swap);
@@ -2989,19 +4329,16 @@ std::optional<std::array<std::uint8_t, 32>> p256_ecdhe_shared_secret(
     std::span<const std::uint8_t, 32> private_scalar,
     std::span<const std::uint8_t, 65> peer_uncompressed_public) {
     if (peer_uncompressed_public[0] != 0x04) return std::nullopt;
-    const auto& c = P256Curve::instance();
-    const BigUint d = BigUint::from_be_bytes(private_scalar);
-    if (d.is_zero() || d.cmp(c.n) >= 0) return std::nullopt;
-    const BigUint px = BigUint::from_be_bytes(peer_uncompressed_public.subspan(1, 32));
-    const BigUint py = BigUint::from_be_bytes(peer_uncompressed_public.subspan(33, 32));
-    if (px.cmp(c.p) >= 0 || py.cmp(c.p) >= 0 || !p256_is_on_curve(px, py)) return std::nullopt;
-    auto shared_pt = p256_scalar_mul(d, P256Point::from_affine(px, py));
-    auto aff = p256_to_affine(shared_pt);
-    if (!aff) return std::nullopt;
-    auto x_be = aff->first.to_be_bytes(32);
-    std::array<std::uint8_t, 32> out{};
-    std::memcpy(out.data(), x_be.data(), 32);
-    return out;
+    const U256 d = u256_from_be(private_scalar);
+    if (u256_is_zero(d) || u256_cmp(d, kP256N) >= 0) return std::nullopt;
+    const U256 px = u256_from_be(std::span<const std::uint8_t, 32>(peer_uncompressed_public.data() + 1, 32));
+    const U256 py = u256_from_be(std::span<const std::uint8_t, 32>(peer_uncompressed_public.data() + 33, 32));
+    if (!p256_is_on_curve_u256(px, py)) return std::nullopt;
+    const P256Affine P{p256_to_mont(px), p256_to_mont(py)};
+    const P256Proj shared = p256_scalar_mul_ct(d, P);
+    if (u256_is_zero(shared.Z)) return std::nullopt;
+    const U256 x_norm = p256_from_mont(p256_mont_mul(shared.X, p256_mont_inv(shared.Z)));
+    return u256_to_be(x_norm);
 }
 
 std::optional<std::vector<std::vector<std::uint8_t>>> load_pem_certificates(std::string_view pem) {
@@ -3534,7 +4871,7 @@ std::optional<WebAuthnAttestationResult> verify_webauthn_registration(
         const auto* x = cose_key->find_int_key(-2);
         const auto* y = cose_key->find_int_key(-3);
         if (!x || !y || x->bytes_val.size() != 32 || y->bytes_val.size() != 32) return std::nullopt;
-        if (!p256_is_on_curve(BigUint::from_be_bytes(x->bytes_val), BigUint::from_be_bytes(y->bytes_val))) {
+        if (!p256_is_on_curve_be(x->bytes_val, y->bytes_val)) {
             return std::nullopt;
         }
     } else if (alg->int_val == -8) {
