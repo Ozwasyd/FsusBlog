@@ -546,6 +546,45 @@ void check_web_dist_replacements() {
             "Static HEAD serves the new dist metadata and ends before any body bytes");
 }
 
+void check_related_reading_order(server::Publications& publications, const auto& dispatch) {
+    auto snapshot = std::make_shared<server::PublicSnapshot>();
+    snapshot->generation = 4;
+    snapshot->generation_header = "4";
+    // The date order deliberately differs from the ID tie-break order.
+    for (int id : {30, 60, 80, 40, 90, 10, 70, 20, 100, 50}) {
+        const auto pos = static_cast<std::uint32_t>(snapshot->articles.size());
+        auto& article = snapshot->articles.emplace_back();
+        article.id = id;
+        article.title = std::format("Article {}", id);
+        article.created_at_ms = 1000 - pos;
+        article.published_generation = 1;
+        article.category_id = 1;
+        article.category_name = id == 70 ? "" : "Systems";
+        if (id == 40 || id == 10 || id == 20) article.tags.push_back({1, "Network", {}});
+        if (id == 40 || id == 10 || id == 30) article.tags.push_back({2, "Storage", {}});
+        snapshot->article_index_by_id[id] = pos;
+        snapshot->related_cat_window[1].push_back(pos);
+        for (const auto& tag : article.tags) snapshot->related_tag_window[tag.id].push_back(pos);
+    }
+    publications.store_snapshot(snapshot);
+
+    const auto entry = [&](int id, std::string reason) {
+        const auto& article = snapshot->articles.at(snapshot->article_index_by_id.at(id));
+        return contracts::RelatedReadingEntry{id, article.created_at_ms, article.title, article.summary, std::move(reason)};
+    };
+    const auto verify = [&](int source, int older, int newer, std::initializer_list<contracts::RelatedReadingEntry> related) {
+        const auto response = dispatch(http::Method::Get, std::format("/api/binary/article/{}/related.aeds", source), "publication=1");
+        const auto expected = contracts::encode_related_reading_frame(snapshot->generation,
+            entry(older, "chronological"), entry(newer, "chronological"), related);
+        require(response.status == 200 && std::ranges::equal(resp_body_span(response), expected),
+                "Related reading returns the ranked six, their reasons and chronological neighbors");
+    };
+    verify(40, 90, 80, {entry(10, "Storage"), entry(30, "Storage"), entry(20, "Network"),
+                        entry(100, "Systems"), entry(90, "Systems"), entry(80, "Systems")});
+    verify(70, 20, 10, {entry(100, "category"), entry(90, "category"), entry(80, "category"),
+                        entry(60, "category"), entry(50, "category"), entry(40, "category")});
+}
+
 void test_http_pipeline_router_gzip_and_live_reactor() {
     check_web_dist_replacements();
     auto caps = server::SiteCapabilities{};
@@ -757,6 +796,8 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     std::string bad_orig = std::format("{}://evil.invalid", "https");
     auto r_csrf = dispatch(http::Method::Post, "/api/v2/media/upload.aeds", "", {{"Origin", bad_orig}});
     check(r_csrf.status == 403, "Cross-origin POST CSRF 403");
+
+    check_related_reading_order(publications, dispatch);
 
     // 6. Live TCP Loopback Reactor Test: Hybrid Fast-Path vs Work Thread Pool Isolation + Dynamic Gzip + sendfile
     http::Router live_router;

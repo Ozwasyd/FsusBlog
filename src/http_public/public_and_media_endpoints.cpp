@@ -581,18 +581,19 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 next_entry = contracts::RelatedReadingEntry{n.id, n.created_at_ms, n.title, n.summary, "chronological"};
             }
 
-            // Window-capped (121) candidate scoring (V2 RelatedReadingProjection parity: O(121) instead of O(N)!)
-            struct CandScore { int score = 0; std::string reason; };
+            // Each category and tag contributes at most one window of candidates.
+            struct CandScore { int score = 0; std::string_view reason; };
             std::unordered_map<std::uint32_t, CandScore> cand_scores;
             cand_scores.reserve(64);
             if (target.category_id > 0) {
                 if (auto cit = snap->related_cat_window.find(target.category_id); cit != snap->related_cat_window.end()) {
-                    std::string cat_rsn = target.category_name.empty() ? "category" : target.category_name;
+                    const auto category_reason = target.category_name.empty()
+                        ? std::string_view{"category"} : std::string_view{target.category_name};
                     for (std::uint32_t ci : cit->second) {
                         if (ci == idx) continue;
                         auto& cs = cand_scores[ci];
                         cs.score += 10;
-                        if (cs.reason.empty()) cs.reason = cat_rsn;
+                        if (cs.reason.empty()) cs.reason = category_reason;
                     }
                 }
             }
@@ -607,22 +608,20 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 }
             }
 
-            struct Candidate { int score; std::size_t pos; std::string reason; };
-            std::vector<Candidate> cands;
-            cands.reserve(cand_scores.size());
-            for (auto& [ci, cs] : cand_scores) {
-                cands.push_back(Candidate{cs.score, ci, std::move(cs.reason)});
-            }
-            std::sort(cands.begin(), cands.end(), [&](const Candidate& a, const Candidate& b) {
-                if (a.score != b.score) return a.score > b.score;
-                return snap->articles[a.pos].id > snap->articles[b.pos].id;
-            });
+            using RankedCandidate = std::pair<std::uint32_t, CandScore>;
+            std::array<RankedCandidate, wire::limits::RelatedReadingMaxItems> best;
+            const auto end = std::partial_sort_copy(
+                cand_scores.begin(), cand_scores.end(), best.begin(), best.end(),
+                [&](const auto& a, const auto& b) {
+                    if (a.second.score != b.second.score) return a.second.score > b.second.score;
+                    return snap->articles[a.first].id > snap->articles[b.first].id;
+                });
             std::vector<contracts::RelatedReadingEntry> rel;
-            const std::size_t cap = std::min<std::size_t>(wire::limits::RelatedReadingMaxItems, cands.size());
-            rel.reserve(cap);
-            for (std::size_t i = 0; i < cap; ++i) {
-                const auto& c = snap->articles[cands[i].pos];
-                rel.push_back(contracts::RelatedReadingEntry{c.id, c.created_at_ms, c.title, c.summary, cands[i].reason});
+            rel.reserve(static_cast<std::size_t>(end - best.begin()));
+            for (auto it = best.begin(); it != end; ++it) {
+                const auto& c = snap->articles[it->first];
+                rel.push_back(contracts::RelatedReadingEntry{
+                    c.id, c.created_at_ms, c.title, c.summary, std::string{it->second.reason}});
             }
             cached_frame = std::make_shared<std::vector<std::uint8_t>>(
                 contracts::encode_related_reading_frame(snap->generation, prev_entry, next_entry, rel));
