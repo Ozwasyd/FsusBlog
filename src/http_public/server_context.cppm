@@ -379,15 +379,10 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_tags_gzip;
     std::vector<std::uint8_t> preencoded_seo_aeds;
     std::vector<std::uint8_t> preencoded_compliance_aeds;
-    std::vector<std::uint8_t> preencoded_hot_top10_aeds;
     PrecompressedBlob preencoded_rss;
     PrecompressedBlob preencoded_atom;
     PrecompressedBlob preencoded_feed_json_blob;
     PrecompressedBlob preencoded_sitemap;
-    std::vector<std::uint8_t> preencoded_rss_xml;
-    std::vector<std::uint8_t> preencoded_atom_xml;
-    std::vector<std::uint8_t> preencoded_feed_json;
-    std::vector<std::uint8_t> preencoded_sitemap_xml;
     std::vector<PrecompressedBlob> preencoded_sitemap_pages;
     std::vector<std::uint8_t> preencoded_robots_txt;
     std::vector<std::uint8_t> preencoded_manifest_json;
@@ -399,7 +394,6 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_index_shell_en_gzip;
     std::vector<std::uint8_t> preencoded_admin_shell_html;
     std::vector<std::uint8_t> preencoded_admin_shell_gzip;
-    std::unordered_map<std::string, std::vector<std::uint8_t>> preencoded_site_pages_aeds;
     std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_blobs;
     std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_html;
     std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_en_html;

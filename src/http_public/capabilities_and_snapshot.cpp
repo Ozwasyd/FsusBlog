@@ -1632,9 +1632,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         hot_ptrs.reserve(hot_n);
         for (std::size_t i = 0; i < hot_n; ++i) hot_ptrs.push_back(&snap->articles[snap->popular_article_order[i]]);
         hot_proj = build_hot_projection_from_ptrs(snap, hot_ptrs);
-        if (wire::limits::PublicArticleHotMaxSize >= 10) {
-            snap->preencoded_hot_top10_aeds = hot_proj->frames_by_size[10].raw;
-        }
     }
 
     static constexpr std::array<std::string_view, 4> kKnownSlugs = {"about", "privacy", "guidelines", "copyright"};
@@ -1653,7 +1650,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             md_content = it->second.second;
             configured = true;
             auto raw = contracts::encode_page_content_frame(slug, it->second.first, 0, md_content);
-            snap->preencoded_site_pages_aeds[s_slug] = raw;
             snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
         } else if (!caps_.site_pages_dir.empty()) {
             try {
@@ -1663,14 +1659,12 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 md_content.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
                 configured = true;
                 auto raw = contracts::encode_page_content_frame(slug, 1, 0, md_content);
-                snap->preencoded_site_pages_aeds[s_slug] = raw;
                 snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
             } catch (...) {}
         }
         if (!configured) {
             md_content = std::string(kUnconfiguredSitePageMd);
             auto raw = contracts::encode_page_content_frame(slug, 0, 0, md_content);
-            snap->preencoded_site_pages_aeds[s_slug] = raw;
             snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
         }
         snap->site_page_configured[s_slug] = configured;
@@ -1714,7 +1708,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         }
         rss += "</channel></rss>\n";
         snap->preencoded_rss = make_precompressed(to_bytes(rss));
-        snap->preencoded_rss_xml = snap->preencoded_rss.raw;
     }
 
     {
@@ -1736,7 +1729,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         }
         atom += "</feed>\n";
         snap->preencoded_atom = make_precompressed(to_bytes(atom));
-        snap->preencoded_atom_xml = snap->preencoded_atom.raw;
     }
 
     {
@@ -1760,62 +1752,65 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         feed.emplace_back("description", snap->seo.description);
         feed.emplace_back("items", std::move(items));
         snap->preencoded_feed_json_blob = make_precompressed(to_bytes(json::stringify(json::Value(std::move(feed)))));
-        snap->preencoded_feed_json = snap->preencoded_feed_json_blob.raw;
     }
 
     {
-        const std::string sm_ns = std::format("{}://{}", "http", "www.sitemaps.org/schemas/sitemap/0.9");
-        std::string esc_base = xml_escape(base);
-        struct SmLoc { std::string path; std::int64_t mod_ms; };
-        std::vector<SmLoc> locs;
-        locs.reserve(snap->articles.size() + snap->categories.size() + snap->tags.size() + 8);
-        locs.push_back({"/", latest_ms});
-        locs.push_back({"/archive", latest_ms});
-        for (const auto& [slug, _] : snap->preencoded_site_pages_aeds) {
-            locs.push_back({"/" + slug, 0});
-        }
-        for (const auto& a : snap->articles) {
-            locs.push_back({std::format("/article/{}", a.id), std::max(a.updated_at_ms, a.published_at_ms)});
-        }
-        for (const auto& c : snap->categories) {
-            locs.push_back({std::format("/category/{}", c.id), latest_ms});
-        }
-        for (const auto& t : snap->tags) {
-            locs.push_back({std::format("/tag/{}", t.id), latest_ms});
-        }
-
-        SitemapDates dates;
-        auto build_urlset = [&](std::span<const SmLoc> slice) {
-            std::string sm;
-            sm.reserve(128 + slice.size() * 96);
-            sm += std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"{}\">", sm_ns);
-            for (const auto& loc : slice) {
-                sm += "<url><loc>"; sm += esc_base; sm += loc.path; sm += "</loc>";
-                if (loc.mod_ms > 0) {
-                    sm += "<lastmod>";
-                    dates.append(sm, loc.mod_ms);
-                    sm += "</lastmod>";
-                }
-                sm += "</url>";
-            }
-            sm += "</urlset>\n";
-            return make_precompressed(to_bytes(sm));
-        };
-
         constexpr std::size_t kSitemapPageSize = 45000;
-        if (locs.size() <= kSitemapPageSize) {
-            snap->preencoded_sitemap = build_urlset(locs);
-            snap->preencoded_sitemap_xml = snap->preencoded_sitemap.raw;
-        } else {
-            std::string idx_xml = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"{}\">", sm_ns);
-            for (std::size_t off = 0, pno = 1; off < locs.size(); off += kSitemapPageSize, ++pno) {
-                std::size_t cnt = std::min(kSitemapPageSize, locs.size() - off);
-                snap->preencoded_sitemap_pages.push_back(build_urlset(std::span<const SmLoc>(locs.data() + off, cnt)));
-                idx_xml += std::format("<sitemap><loc>{}/sitemap/{}.xml</loc></sitemap>", esc_base, pno);
+        constexpr std::string_view ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
+        const std::string esc_base = xml_escape(base);
+        const std::string header = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"{}\">", ns);
+        const auto url_count = 2 + snap->preencoded_site_pages_blobs.size() + snap->articles.size()
+                                 + snap->categories.size() + snap->tags.size();
+        std::string page;
+        page.reserve(128 + std::min(kSitemapPageSize, url_count) * 96);
+        page = header;
+        std::size_t page_urls = 0;
+        SitemapDates dates;
+        auto finish_page = [&] {
+            page += "</urlset>\n";
+            return make_precompressed(to_bytes(page));
+        };
+        auto append_url = [&](std::string_view prefix, std::string_view suffix, std::int64_t mod_ms) {
+            if (page_urls == kSitemapPageSize) {
+                snap->preencoded_sitemap_pages.push_back(finish_page());
+                page = header;
+                page_urls = 0;
             }
-            idx_xml += "</sitemapindex>\n";
-            snap->preencoded_sitemap = make_precompressed(to_bytes(idx_xml));
-            snap->preencoded_sitemap_xml = snap->preencoded_sitemap.raw;
+            page += "<url><loc>";
+            page += esc_base;
+            page += prefix;
+            page += suffix;
+            page += "</loc>";
+            if (mod_ms > 0) {
+                page += "<lastmod>";
+                dates.append(page, mod_ms);
+                page += "</lastmod>";
+            }
+            page += "</url>";
+            ++page_urls;
+        };
+        auto append_id = [&](std::string_view prefix, std::int32_t id, std::int64_t mod_ms) {
+            char digits[12]; // A signed int32 needs at most 11 characters.
+            const auto end = std::to_chars(std::begin(digits), std::end(digits), id).ptr;
+            append_url(prefix, std::string_view(digits, end), mod_ms);
+        };
+        append_url("/", {}, latest_ms);
+        append_url("/archive", {}, latest_ms);
+        for (const auto& [slug, _] : snap->preencoded_site_pages_blobs) append_url("/", slug, 0);
+        for (const auto& a : snap->articles) append_id("/article/", a.id, std::max(a.updated_at_ms, a.published_at_ms));
+        for (const auto& c : snap->categories) append_id("/category/", c.id, latest_ms);
+        for (const auto& t : snap->tags) append_id("/tag/", t.id, latest_ms);
+
+        if (snap->preencoded_sitemap_pages.empty()) {
+            snap->preencoded_sitemap = finish_page();
+        } else {
+            snap->preencoded_sitemap_pages.push_back(finish_page());
+            std::string index = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"{}\">", ns);
+            for (std::size_t i = 0; i < snap->preencoded_sitemap_pages.size(); ++i) {
+                std::format_to(std::back_inserter(index), "<sitemap><loc>{}/sitemap/{}.xml</loc></sitemap>", esc_base, i + 1);
+            }
+            index += "</sitemapindex>\n";
+            snap->preencoded_sitemap = make_precompressed(to_bytes(index));
         }
     }
 

@@ -619,6 +619,51 @@ void test_pg_snapshot_incremental_read_and_taxonomy() {
     run_snapshot_incremental_read_suite(120, false, true);
 }
 
+void test_pg_sitemap_page_boundary() {
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{.num_admins = 1, .num_users = 0, .num_cats = 1, .num_tags = 3, .num_articles = 1};
+    (void)fsus::test::seed_dataset(db, opts);
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "Acquire snapshot test lease");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool pool(cfg, 1);
+    server::Publications pubs(caps, lease);
+    const auto xml = [](const server::PrecompressedBlob& blob) {
+        return std::string_view(reinterpret_cast<const char*>(blob.raw.data()), blob.raw.size());
+    };
+    const auto count = [](std::string_view doc, std::string_view element) {
+        return std::ranges::distance(std::views::split(doc, element)) - 1;
+    };
+    auto extend = [&](int first_tag, int last_tag) {
+        (void)db.execute_args("INSERT INTO public.tag (id, name) SELECT i, i::text "
+                              "FROM generate_series($1::int, $2::int) AS i", first_tag, last_tag);
+        return pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    };
+
+    // Six site routes, one article and one category precede all tags.
+    const auto single = extend(4, 44'992);
+    const auto root = xml(single->preencoded_sitemap);
+    require(single->preencoded_sitemap_pages.empty() && root.contains("<urlset ") &&
+            count(root, "<url>") == 45'000 && root.contains("/tag/44992</loc>"),
+            "Exactly 45,000 URLs fit in the root sitemap");
+    for (const auto [first_tag, last_tag] : {std::pair{44'993, 44'993}, std::pair{44'994, 89'992}}) {
+        const auto split = extend(first_tag, last_tag);
+        const auto& pages = split->preencoded_sitemap_pages;
+        const auto index = xml(split->preencoded_sitemap);
+        const auto links = std::format("<sitemap><loc>{0}/sitemap/1.xml</loc></sitemap>"
+                                       "<sitemap><loc>{0}/sitemap/2.xml</loc></sitemap>", split->base_url);
+        require(pages.size() == 2 && index.contains("<sitemapindex ") && count(index, "<sitemap>") == 2 &&
+                index.contains(links) && xml(pages[0]) == root,
+                "The index links both pages and the first page retains its original bytes");
+        const auto last = xml(pages[1]);
+        require(last.contains("<urlset ") && count(last, "<url>") == last_tag - 44'992 &&
+                last.contains("/tag/44993</loc>") && last.contains(std::format("/tag/{}</loc>", last_tag)),
+                "The second page contains the remaining URLs at both the first overflow and an exact multiple");
+    }
+    lease.stop();
+}
+
 void test_pg_snapshot_read_10k_soak() {
     run_snapshot_incremental_read_suite(10'000, true, true);
 }
@@ -628,6 +673,7 @@ const fsus::test::Registrar reg_hot_ref{"pg", "hot_articles_refresh_parity", fsu
 const fsus::test::Registrar reg_cold_fmt{"pg", "cold_artifact_format_parity", fsus::test::Tier::Fast, test_pg_cold_artifact_format_parity};
 const fsus::test::Registrar reg_snap_inc{"pg", "snapshot_incremental_read_and_taxonomy", fsus::test::Tier::Fast, test_pg_snapshot_incremental_read_and_taxonomy};
 const fsus::test::Registrar reg_prewarm{"pg", "prewarm_parallel_parity", fsus::test::Tier::Full, test_pg_prewarm_parallel_parity};
+const fsus::test::Registrar reg_sitemap{"pg", "sitemap_page_boundary", fsus::test::Tier::Full, test_pg_sitemap_page_boundary};
 const fsus::test::Registrar reg_snap_10k{"pg", "snapshot_read_10k_soak", fsus::test::Tier::Soak, test_pg_snapshot_read_10k_soak};
 
 } // namespace

@@ -769,18 +769,12 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
         auto snap = require_snapshot(runtime.publications);
         std::string key(*slug);
-        if (auto bit = snap->preencoded_site_pages_blobs.find(key); bit != snap->preencoded_site_pages_blobs.end()) {
-            runtime.publications.require_same(snap);
-            return http::Response::aeds_shared_gz(snap, bit->second.raw, bit->second.gzip);
-        }
-        auto it = snap->preencoded_site_pages_aeds.find(key);
+        const auto it = snap->preencoded_site_pages_blobs.find(key);
         runtime.publications.require_same(snap);
-        if (it == snap->preencoded_site_pages_aeds.end()) {
+        if (it == snap->preencoded_site_pages_blobs.end()) {
             return http::Response::aeds_error(404, "Page not found.", {}, req.trace_id);
         }
-        auto r = http::Response::aeds_shared(snap, it->second);
-        r.allow_dynamic_gzip = !req.on_reactor_thread;
-        return r;
+        return http::Response::aeds_shared_gz(snap, it->second.raw, it->second.gzip);
     }, kFastQuery);
 
     // 5. Public Search (Block-Max WAND + Bounded LRU/SingleFlight + Lazy Snippets + FSPT Delta + Spooled Wide)
@@ -1157,7 +1151,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
-        r.shared_body = !snap->preencoded_rss.raw.empty() ? std::span<const std::uint8_t>(snap->preencoded_rss.raw) : std::span<const std::uint8_t>(snap->preencoded_rss_xml);
+        r.shared_body = snap->preencoded_rss.raw;
         r.precompressed_gzip_body = snap->preencoded_rss.gzip;
         return r;
     };
@@ -1174,7 +1168,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
-        r.shared_body = !snap->preencoded_atom.raw.empty() ? std::span<const std::uint8_t>(snap->preencoded_atom.raw) : std::span<const std::uint8_t>(snap->preencoded_atom_xml);
+        r.shared_body = snap->preencoded_atom.raw;
         r.precompressed_gzip_body = snap->preencoded_atom.gzip;
         return r;
     };
@@ -1190,7 +1184,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
-        r.shared_body = !snap->preencoded_feed_json_blob.raw.empty() ? std::span<const std::uint8_t>(snap->preencoded_feed_json_blob.raw) : std::span<const std::uint8_t>(snap->preencoded_feed_json);
+        r.shared_body = snap->preencoded_feed_json_blob.raw;
         r.precompressed_gzip_body = snap->preencoded_feed_json_blob.gzip;
         return r;
     };
@@ -1206,7 +1200,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
-        r.shared_body = !snap->preencoded_sitemap.raw.empty() ? std::span<const std::uint8_t>(snap->preencoded_sitemap.raw) : std::span<const std::uint8_t>(snap->preencoded_sitemap_xml);
+        r.shared_body = snap->preencoded_sitemap.raw;
         r.precompressed_gzip_body = snap->preencoded_sitemap.gzip;
         return r;
     }, kFastQuery);

@@ -57,6 +57,8 @@ Inside `load_snapshot_inputs()` (`src/http_public/capabilities_and_snapshot.cpp`
 
 ## 4. Multi-Tier Caching & Deduplication
 
+The snapshot owns one raw representation and, when compression is beneficial, one gzip representation of each feed, sitemap and public site-page frame. Sitemap assembly writes site routes, articles and taxonomy URLs directly into pages of up to 45,000 entries, preserving the snapshot order within each group. A single page is served at `/sitemap.xml`. Larger sets expose a sitemap index and numbered pages.
+
 | Cache Layer | Structure & Budget | Concurrency & Behavior |
 | --- | --- | --- |
 | **Tier-1 `prewarmed_articles`** | Newest `kArticlePrewarmLimit = 1200` published articles per snapshot | Built in parallel via `sys::run_bounded_cpu_batch` (`FSUSBLOG_SNAPSHOT_PREWARM_WORKERS`, max 4, chunk 4). Reuses `PublishedArticleArtifact` across generations when the template, appearance, SEO, cover, and SHA-256 metadata fingerprint match and the Markdown bodies are equal. Shared immutable bodies compare by storage identity without scanning their bytes. Bodies in separate allocations compare by contents. Top 20 also cache rendered `body_html`. |
