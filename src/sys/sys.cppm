@@ -110,6 +110,14 @@ private:
     int fd_ = -1;
 };
 
+struct RegularFile {
+    FileFd file;
+    std::size_t size;
+};
+
+// Re-resolve the configured root per request. The returned size describes the owned descriptor.
+[[nodiscard]] std::optional<RegularFile> try_open_static_file(std::string_view root, std::string_view relative);
+
 // Zero-copy read-only mmap view (covers V1 MemoryMappedFile lexicon/shard mapping)
 class MmapView {
 public:

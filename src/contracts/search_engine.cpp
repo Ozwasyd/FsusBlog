@@ -1038,6 +1038,8 @@ struct SnippetResult {
     const PublishedArticleRecord& a,
     std::string_view plain_body,
     std::span<const std::uint32_t> query_hashes) {
+    constexpr std::size_t window_bytes = 320;
+    const auto window_start = [](std::size_t first) { return first > 80 ? first - 80 : 0; };
     auto try_field = [&](std::string_view src, wire::PublicSearchSnippetField fkind) -> std::optional<SnippetResult> {
         if (src.empty()) return std::nullopt;
 
@@ -1058,12 +1060,13 @@ struct SnippetResult {
         };
 
         if (ascii_src) [[likely]] {
-            // Zero-allocation in-place ASCII word scan directly against query_hashes!
+            // ASCII words arrive in byte order, so the first match fixes the snippet window.
             char word_buf[128];
             const auto* p = reinterpret_cast<const std::uint8_t*>(src.data());
             const std::size_t n = src.size();
             std::size_t i = 0;
-            while (i < n) {
+            std::size_t scan_end = n;
+            while (i < scan_end) {
                 if (AsciiWordFoldLut[p[i]] == 0) { ++i; continue; }
                 std::size_t start = i;
                 std::size_t wlen = 0;
@@ -1074,6 +1077,7 @@ struct SnippetResult {
                     ++i;
                 }
                 if (wlen > 0 && query_hashes_contains(query_hashes, hash_term(std::string_view(word_buf, wlen)))) {
+                    if (match_n == 0) scan_end = std::min(n, window_start(start) + window_bytes);
                     record_match(start, i);
                 }
             }
@@ -1095,11 +1099,11 @@ struct SnippetResult {
             std::sort(matched.begin(), matched.end());
         }
 
-        std::size_t win_start = matched[0].first > 80 ? matched[0].first - 80 : 0;
+        std::size_t win_start = window_start(matched[0].first);
         if (!ascii_src) {
             while (win_start > 0 && (static_cast<std::uint8_t>(src[win_start]) & 0xC0u) == 0x80u) --win_start;
         }
-        std::size_t win_end = std::min(src.size(), win_start + 320);
+        std::size_t win_end = std::min(src.size(), win_start + window_bytes);
         if (!ascii_src) {
             while (win_end > win_start && win_end < src.size() && (static_cast<std::uint8_t>(src[win_end]) & 0xC0u) == 0x80u) --win_end;
         }

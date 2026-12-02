@@ -13,6 +13,19 @@ using fsus::test::require;
 
 namespace {
 
+void test_p256_order_minus_one() {
+    // (n-1)G = -G = (G.x, p-G.y).
+    const auto raw = from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550").value();
+    const auto pair = crypto::p256_load_pkcs8(raw);
+    require(pair.has_value(), "P-256 accepts scalar n-1");
+    const auto neg_g = from_hex(
+        "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+        "b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a").value();
+    check(std::ranges::equal(pair->uncompressed_public, neg_g), "P-256 (n-1)G equals -G");
+    const auto shared = crypto::p256_ecdhe_shared_secret(pair->private_scalar, pair->uncompressed_public);
+    check(shared && std::ranges::equal(*shared, std::span(neg_g).subspan(1, 32)), "P-256 (n-1)(-G) recovers G.x");
+}
+
 void test_p256_rfc6979_vectors() {
     // RFC 6979 appendix A.2.5: P-256/SHA-256. Preserve the canonical
     // low-S form used by the server (the "sample" vector supplies high-S).
@@ -314,6 +327,7 @@ void test_low_level_primitives_and_crypto() {
     std::cout << "  [PASS] Hardware Crypto (SHA-256/AES-GCM/PMULL/CRC32), SWAR UTF-8, StripedCounter, IpCidrTable, FlatAcAutomaton\n";
 }
 
+const fsus::test::Registrar reg_p256_boundary{"crypto", "p256_order_minus_one", fsus::test::Tier::Fast, test_p256_order_minus_one};
 const fsus::test::Registrar reg_p256{"crypto", "p256_rfc6979_vectors", fsus::test::Tier::Fast, test_p256_rfc6979_vectors};
 const fsus::test::Registrar reg_primitives{"crypto", "low_level_primitives", fsus::test::Tier::Fast, test_low_level_primitives_and_crypto};
 

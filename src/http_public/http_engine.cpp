@@ -1494,58 +1494,27 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                 return Response::text("Not found.", 404, "text/plain; charset=utf-8");
             }
             auto serve_rel = [&](std::string_view rel_path, std::optional<std::string_view> explicit_cache) -> std::optional<Response> {
-                try {
-                    auto slash = rel_path.rfind('/');
-                    if (slash == std::string_view::npos) {
-                        auto dir = sys::DirFd::open_dir(dist_root, false, false);
-                        auto f = dir.open_readonly_no_follow(rel_path);
-                        auto st = f.fstat_info();
-                        if (st.is_regular) {
-                            Response r;
-                            r.status = 200;
-                            r.set_content_type(guess_static_mime(rel_path));
-                            r.sendfile_fd = f.release();
-                            r.sendfile_offset = 0;
-                            r.sendfile_length = static_cast<std::size_t>(st.size);
-                            if (explicit_cache) r.set_header("Cache-Control", *explicit_cache);
-                            return r;
-                        }
-                    } else {
-                        std::string full = std::format("{}/{}", dist_root, rel_path);
-                        auto st = sys::stat_path(full, false);
-                        if (st.exists && st.is_regular) {
-                            auto sub = sys::DirFd::open_dir(std::format("{}/{}", dist_root, rel_path.substr(0, slash)), false, false);
-                            auto f = sub.open_readonly_no_follow(rel_path.substr(slash + 1));
-                            Response r;
-                            r.status = 200;
-                            r.set_content_type(guess_static_mime(rel_path));
-                            r.sendfile_fd = f.release();
-                            r.sendfile_offset = 0;
-                            r.sendfile_length = static_cast<std::size_t>(st.size);
-                            if (explicit_cache) {
-                                r.set_header("Cache-Control", *explicit_cache);
-                            } else if (rel_path.starts_with("assets/favicon/")) {
-                                r.set_header("Cache-Control", "public, max-age=86400");
-                            } else if (rel_path.starts_with("assets/")) {
-                                r.set_header("Cache-Control", "public, max-age=31536000, immutable");
-                            }
-                            return r;
-                        }
-                    }
-                } catch (...) {}
-                return std::nullopt;
+                auto name = rel_path;
+                while (name.starts_with('/')) name.remove_prefix(1);
+                auto opened = sys::try_open_static_file(dist_root, name);
+                if (!opened) return std::nullopt;
+                Response r;
+                r.set_content_type(guess_static_mime(rel_path));
+                if (explicit_cache) r.set_header("Cache-Control", *explicit_cache);
+                else if (rel_path.starts_with("assets/favicon/")) r.set_header("Cache-Control", "public, max-age=86400");
+                else if (rel_path.starts_with("assets/")) r.set_header("Cache-Control", "public, max-age=31536000, immutable");
+                r.sendfile_length = opened->size;
+                r.sendfile_fd = opened->file.release();
+                return r;
             };
             if (ascii_iequals(req.path, "/favicon.ico")) {
                 for (std::string_view cand : {"favicon.ico", "assets/favicon/favicon.ico", "public/favicon.ico"}) {
-                    if (auto r = serve_rel(cand, "public, max-age=86400")) {
-                        r->set_content_type("image/x-icon");
-                        return std::move(*r);
-                    }
+                    if (auto r = serve_rel(cand, "public, max-age=86400")) return std::move(*r);
                 }
                 return Response::text("Not found.", 404);
             }
-            std::string rel = (req.path == "/" || req.path.empty()) ? "index.html" : std::string(req.path.substr(1));
-            if (rel.contains("..") || rel.contains('\\')) return Response::text("Not found.", 404);
+            const std::string_view path = req.path;
+            const auto rel = path.empty() || path == "/" ? std::string_view("index.html") : path.substr(1);
             if (auto r = serve_rel(rel, std::nullopt)) return std::move(*r);
             return Response::text("Not found.", 404);
         });

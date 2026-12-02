@@ -1897,6 +1897,8 @@ std::optional<std::vector<std::uint8_t>> open_envelope(
 namespace {
 
 // Arbitrary-precision unsigned integer (little-endian 32-bit limbs)
+struct P256Prime;
+
 struct BigUint {
     std::vector<std::uint32_t> limbs; // normalized: no trailing zero limbs
 
@@ -1987,19 +1989,23 @@ struct BigUint {
         return result;
     }
 
-    [[nodiscard]] BigUint mul(const BigUint& o) const {
-        if (is_zero() || o.is_zero()) return BigUint{};
-        BigUint r;
-        r.limbs.assign(limbs.size() + o.limbs.size(), 0);
+    void multiply_into(const BigUint& o, std::span<std::uint32_t> out) const {
         for (std::size_t i = 0; i < limbs.size(); ++i) {
             std::uint64_t carry = 0;
             for (std::size_t j = 0; j < o.limbs.size(); ++j) {
-                std::uint64_t cur = r.limbs[i + j] + static_cast<std::uint64_t>(limbs[i]) * o.limbs[j] + carry;
-                r.limbs[i + j] = static_cast<std::uint32_t>(cur & 0xFFFFFFFFULL);
+                std::uint64_t cur = out[i + j] + static_cast<std::uint64_t>(limbs[i]) * o.limbs[j] + carry;
+                out[i + j] = static_cast<std::uint32_t>(cur & 0xFFFFFFFFULL);
                 carry = cur >> 32;
             }
-            r.limbs[i + o.limbs.size()] += static_cast<std::uint32_t>(carry);
+            out[i + o.limbs.size()] += static_cast<std::uint32_t>(carry);
         }
+    }
+
+    [[nodiscard]] BigUint mul(const BigUint& o) const {
+        if (is_zero() || o.is_zero()) return {};
+        BigUint r;
+        r.limbs.resize(limbs.size() + o.limbs.size());
+        multiply_into(o, r.limbs);
         r.trim();
         return r;
     }
@@ -2042,7 +2048,10 @@ struct BigUint {
         return mul(o).mod(m);
     }
 
-    [[nodiscard]] BigUint pow_mod(const BigUint& exp, const BigUint& m) const {
+    [[nodiscard]] BigUint mul_mod(const BigUint& o, const P256Prime&) const;
+
+    template<class Modulus>
+    [[nodiscard]] BigUint pow_mod(const BigUint& exp, const Modulus& m) const {
         BigUint result = from_u32(1);
         BigUint base = mod(m);
         std::size_t bits = exp.bit_length();
@@ -2053,19 +2062,103 @@ struct BigUint {
         return result;
     }
 
-    [[nodiscard]] BigUint inv_mod_prime(const BigUint& p) const {
+    template<class Modulus>
+    [[nodiscard]] BigUint inv_mod_prime(const Modulus& p) const {
         return pow_mod(p.sub(from_u32(2)), p);
     }
 };
 
+// In radix B=2^32, p = B^8 - B^7 + B^6 + B^3 - 1.
+constexpr std::array<std::uint32_t, 8> P256Modulus{
+    0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 1, 0xffffffff,
+};
+
+struct P256Prime : BigUint {
+    P256Prime() { limbs.assign(P256Modulus.begin(), P256Modulus.end()); }
+};
+
+[[nodiscard]] constexpr std::array<std::uint32_t, 8> p256_reduce(const std::array<std::uint32_t, 16>& product) noexcept {
+    std::array<std::int64_t, 16> words;
+    std::copy(product.begin(), product.end(), words.begin());
+    // Replace B^i with four signed terms using B^8 = B^7 - B^6 - B^3 + 1 mod p.
+    for (int i = 15; i >= 8; --i) {
+        const auto high = words[i];
+        words[i - 1] += high;
+        words[i - 2] -= high;
+        words[i - 5] -= high;
+        words[i - 8] += high;
+    }
+
+    // Each round adds or subtracts the high word once per affected lane, so
+    // after eight rounds |words[i]| <= 256(B-1). For R = B^8 the weighted
+    // sum X has |X| <= 256(R-1). Since p > R/2, 0 <= X + 512p < 768R.
+    std::int64_t carry = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto value = words[i] + 512LL * P256Modulus[i] + carry;
+        words[i] = static_cast<std::uint32_t>(value);
+        carry = value >> 32;
+    }
+    words[7] += carry;
+    words[6] -= carry;
+    words[3] -= carry;
+    words[0] += carry;
+
+    // The folded value is low + carry*(R-p), with carry <= 767 and
+    // 0 < R-p < R/B. Therefore the value is nonnegative and below 2p.
+    // Normalize value - p, whose top carry is either -1 or 0. Add p
+    // back through a mask if and only if the subtraction underflowed.
+    std::array<std::uint32_t, 8> result;
+    carry = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto value = words[i] - P256Modulus[i] + carry;
+        result[i] = static_cast<std::uint32_t>(value);
+        carry = value >> 32;
+    }
+    const auto mask = static_cast<std::uint32_t>(carry);
+    std::uint64_t add_carry = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto value = static_cast<std::uint64_t>(result[i]) + (P256Modulus[i] & mask) + add_carry;
+        result[i] = static_cast<std::uint32_t>(value);
+        add_carry = value >> 32;
+    }
+    return result;
+}
+
+static_assert([] {
+    std::array<std::uint32_t, 16> wide{};
+    constexpr std::array<std::uint32_t, 8> zero{};
+    if (p256_reduce(wide) != zero) return false;
+    std::copy(P256Modulus.begin(), P256Modulus.end(), wide.begin());
+    if (p256_reduce(wide) != zero) return false;
+    auto below = P256Modulus;
+    --below[0];
+    --wide[0];
+    if (p256_reduce(wide) != below) return false;
+    // (2^512 - 1) mod p in little-endian radix-2^32 limbs.
+    wide.fill(0xffffffff);
+    return p256_reduce(wide) == std::array<std::uint32_t, 8>{
+        2, 0, 0xffffffff, 0xfffffffb, 0xfffffffe, 0xffffffff, 0xfffffffd, 4};
+}());
+
+BigUint BigUint::mul_mod(const BigUint& o, const P256Prime& prime) const {
+    if (limbs.size() > 8 || o.limbs.size() > 8) return mul(o).mod(prime);
+    std::array<std::uint32_t, 16> product{};
+    multiply_into(o, product);
+    const auto reduced = p256_reduce(product);
+    BigUint result;
+    result.limbs.assign(reduced.begin(), reduced.end());
+    result.trim();
+    return result;
+}
+
 // NIST P-256 constants
 struct P256Curve {
-    BigUint p, a, b, n, gx, gy;
+    P256Prime p;
+    BigUint a, b, n, gx, gy;
 
     static const P256Curve& instance() {
         static const P256Curve c = [] {
             P256Curve out{};
-            out.p = BigUint::from_be_bytes(*from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
             out.a = out.p.sub(BigUint::from_u32(3));
             out.b = BigUint::from_be_bytes(*from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"));
             out.n = BigUint::from_be_bytes(*from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
