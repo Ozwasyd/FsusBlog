@@ -1,3 +1,12 @@
+module;
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 module fsus.contracts;
 
 import std;
@@ -104,6 +113,159 @@ inline void append_utf8_cp(std::string& out, char32_t cp) {
 }
 
 // =============================================================================
+// Compact Flat Open-Addressed Hash Map for 32-bit Keys (zero per-node allocs,
+// L1/L2 cache-friendly linear probing, single-memcpy clone for LSM snapshots).
+// =============================================================================
+template <typename V>
+class FlatU32Map {
+public:
+    struct Slot {
+        std::uint32_t key = 0;
+        std::uint8_t state = 0; // 0 = empty, 1 = occupied, 2 = tombstone
+        V val{};
+    };
+
+    FlatU32Map() = default;
+
+    void reserve(std::size_t expected) {
+        if (expected == 0) return;
+        const std::size_t min_cap = std::max<std::size_t>(16, std::bit_ceil((expected * 10) / 6 + 1));
+        if (min_cap > slots_.size()) rehash(min_cap);
+    }
+
+    [[nodiscard]] const V* find(std::uint32_t key) const noexcept {
+        if (slots_.empty()) return nullptr;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t i = hash_idx(key, mask);
+        for (;;) {
+            const Slot& s = slots_[i];
+            if (s.state == 0) return nullptr;
+            if (s.state == 1 && s.key == key) return &s.val;
+            i = (i + 1) & mask;
+        }
+    }
+
+    [[nodiscard]] V* find_mut(std::uint32_t key) noexcept {
+        if (slots_.empty()) return nullptr;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t i = hash_idx(key, mask);
+        for (;;) {
+            Slot& s = slots_[i];
+            if (s.state == 0) return nullptr;
+            if (s.state == 1 && s.key == key) return &s.val;
+            i = (i + 1) & mask;
+        }
+    }
+
+    V& emplace_or_get(std::uint32_t key, V default_val = {}) {
+        ensure_for_insert();
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t i = hash_idx(key, mask);
+        std::size_t first_tomb = slots_.size();
+        for (;;) {
+            Slot& s = slots_[i];
+            if (s.state == 0) {
+                std::size_t target = (first_tomb != slots_.size()) ? first_tomb : i;
+                Slot& dst = slots_[target];
+                if (dst.state == 0) ++used_;
+                dst.key = key;
+                dst.state = 1;
+                dst.val = std::move(default_val);
+                ++size_;
+                return dst.val;
+            }
+            if (s.state == 1 && s.key == key) return s.val;
+            if (s.state == 2 && first_tomb == slots_.size()) first_tomb = i;
+            i = (i + 1) & mask;
+        }
+    }
+
+    void insert_or_assign(std::uint32_t key, V val) {
+        ensure_for_insert();
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t i = hash_idx(key, mask);
+        std::size_t first_tomb = slots_.size();
+        for (;;) {
+            Slot& s = slots_[i];
+            if (s.state == 0) {
+                std::size_t target = (first_tomb != slots_.size()) ? first_tomb : i;
+                Slot& dst = slots_[target];
+                if (dst.state == 0) ++used_;
+                dst.key = key;
+                dst.state = 1;
+                dst.val = std::move(val);
+                ++size_;
+                return;
+            }
+            if (s.state == 1 && s.key == key) {
+                s.val = std::move(val);
+                return;
+            }
+            if (s.state == 2 && first_tomb == slots_.size()) first_tomb = i;
+            i = (i + 1) & mask;
+        }
+    }
+
+    bool erase(std::uint32_t key) noexcept {
+        if (slots_.empty()) return false;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t i = hash_idx(key, mask);
+        for (;;) {
+            Slot& s = slots_[i];
+            if (s.state == 0) return false;
+            if (s.state == 1 && s.key == key) {
+                s.state = 2;
+                --size_;
+                return true;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        for (const Slot& s : slots_) {
+            if (s.state == 1) fn(s.key, s.val);
+        }
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+
+private:
+    static inline std::size_t hash_idx(std::uint32_t key, std::size_t mask) noexcept {
+        const std::uint32_t x = key * 0x9E3779B1u;
+        return static_cast<std::size_t>(x ^ (x >> 16)) & mask;
+    }
+
+    void ensure_for_insert() {
+        if (slots_.empty()) {
+            rehash(16);
+        } else if ((used_ + 1) * 10 >= slots_.size() * 7) {
+            const std::size_t next_cap = (size_ * 2 >= slots_.size()) ? (slots_.size() * 2) : slots_.size();
+            rehash(next_cap);
+        }
+    }
+
+    void rehash(std::size_t new_cap) {
+        std::vector<Slot> grown(new_cap);
+        const std::size_t mask = new_cap - 1;
+        for (Slot& s : slots_) {
+            if (s.state != 1) continue;
+            std::size_t i = hash_idx(s.key, mask);
+            while (grown[i].state != 0) i = (i + 1) & mask;
+            grown[i] = std::move(s);
+        }
+        slots_.swap(grown);
+        used_ = size_;
+    }
+
+    std::vector<Slot> slots_;
+    std::size_t size_ = 0;
+    std::size_t used_ = 0;
+};
+
+// =============================================================================
 // 65,536-entry Flat BMP Normalization Table (fuses V1 TextNormalizer single-array
 // O(1) lookup for fullwidth ASCII + Unicode 17 case folding + SC/TC CJK folding!)
 // =============================================================================
@@ -116,7 +278,30 @@ struct AnalyzerTables {
     std::vector<std::u32string> multi_folds;
     std::unordered_map<char32_t, std::u32string> supp_case_fold;
     std::unordered_map<char32_t, char32_t> supp_tc_to_sc;
-    std::unordered_set<std::uint32_t> stopword_hashes;
+    alignas(64) std::array<std::uint32_t, 16> stopword_hashes{};
+
+    [[nodiscard]] inline bool is_stopword(std::uint32_t h) const noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+        const uint32x4_t target = vdupq_n_u32(h);
+        const uint32x4_t m0 = vceqq_u32(vld1q_u32(stopword_hashes.data() + 0), target);
+        const uint32x4_t m1 = vceqq_u32(vld1q_u32(stopword_hashes.data() + 4), target);
+        const uint32x4_t m2 = vceqq_u32(vld1q_u32(stopword_hashes.data() + 8), target);
+        const uint32x4_t m3 = vceqq_u32(vld1q_u32(stopword_hashes.data() + 12), target);
+        return vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) != 0u;
+#elif defined(__x86_64__) || defined(_M_X64)
+        const __m128i target = _mm_set1_epi32(static_cast<int>(h));
+        const __m128i m0 = _mm_cmpeq_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(stopword_hashes.data() + 0)), target);
+        const __m128i m1 = _mm_cmpeq_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(stopword_hashes.data() + 4)), target);
+        const __m128i m2 = _mm_cmpeq_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(stopword_hashes.data() + 8)), target);
+        const __m128i m3 = _mm_cmpeq_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(stopword_hashes.data() + 12)), target);
+        return _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3))) != 0;
+#else
+        for (std::uint32_t sw : stopword_hashes) {
+            if (sw == h) return true;
+        }
+        return false;
+#endif
+    }
 
     static const AnalyzerTables& instance() {
         static const AnalyzerTables tbl = build();
@@ -233,7 +418,10 @@ struct AnalyzerTables {
         static constexpr std::array<std::string_view, 15> kStopwords = {
             "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "的", "了", "和", "是", "在"
         };
-        for (auto sw : kStopwords) t.stopword_hashes.insert(hash_term(sw));
+        for (std::size_t i = 0; i < kStopwords.size(); ++i) {
+            t.stopword_hashes[i] = hash_term(kStopwords[i]);
+        }
+        t.stopword_hashes[15] = t.stopword_hashes[0]; // pad lane 15 with valid stopword for branchless 16-lane SIMD
         return t;
     }
 
@@ -320,107 +508,148 @@ alignas(64) constexpr auto AsciiWordFoldLut = build_ascii_word_fold_lut();
             if (wlen > 0) {
                 std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
                 tokens.push_back(TokenSpan{
-                    h, io_pos++, 1, start, i, tables.stopword_hashes.contains(h)
+                    h, io_pos++, 1, start, i, tables.is_stopword(h)
                 });
             }
         }
         return tokens;
     }
 
+    // Streaming non-ASCII / CJK tokenizer (zero full-document MappedChar vector allocation!)
     struct MappedChar {
         char32_t cp;
         std::size_t byte_start;
         std::size_t byte_end;
     };
-    std::vector<MappedChar> chars;
-    chars.reserve(text.size());
+
+    std::vector<TokenSpan> tokens;
+    tokens.reserve(text.size() / 4 + 8);
+
+    std::string word_scratch;
+    word_scratch.reserve(128);
+    bool in_word = false;
+    std::size_t word_byte_start = 0;
+    std::size_t word_byte_end = 0;
+
+    std::array<MappedChar, 64> cjk_stack{};
+    std::size_t cjk_n = 0;
+    std::vector<MappedChar> cjk_overflow;
+    std::string cjk_scratch;
+    cjk_scratch.reserve(16);
+
+    auto flush_word = [&]() {
+        if (!in_word) return;
+        in_word = false;
+        if (!word_scratch.empty() && tokens.size() < 32768) {
+            std::uint32_t h = hash_term(word_scratch);
+            tokens.push_back(TokenSpan{
+                h, io_pos++, 1, word_byte_start, word_byte_end, tables.is_stopword(h)
+            });
+        }
+        word_scratch.clear();
+    };
+
+    auto flush_cjk = [&]() {
+        const std::size_t run_len = cjk_overflow.empty() ? cjk_n : cjk_overflow.size();
+        if (run_len == 0) return;
+        const MappedChar* run = cjk_overflow.empty() ? cjk_stack.data() : cjk_overflow.data();
+        if (tokens.size() < 32768) {
+            if (run_len == 1) {
+                cjk_scratch.clear();
+                append_utf8_cp(cjk_scratch, run[0].cp);
+                std::uint32_t h = hash_term(cjk_scratch);
+                tokens.push_back(TokenSpan{
+                    h, io_pos++, 1, run[0].byte_start, run[0].byte_end, tables.is_stopword(h)
+                });
+            } else {
+                for (std::size_t k = 0; k < run_len; ++k) {
+                    if (!is_query) {
+                        cjk_scratch.clear();
+                        append_utf8_cp(cjk_scratch, run[k].cp);
+                        std::uint32_t uh = hash_term(cjk_scratch);
+                        tokens.push_back(TokenSpan{
+                            uh, io_pos + static_cast<int>(k), 1,
+                            run[k].byte_start, run[k].byte_end, tables.is_stopword(uh)
+                        });
+                    }
+                    if (k + 1 < run_len) {
+                        cjk_scratch.clear();
+                        append_utf8_cp(cjk_scratch, run[k].cp);
+                        append_utf8_cp(cjk_scratch, run[k + 1].cp);
+                        std::uint32_t bh = hash_term(cjk_scratch);
+                        tokens.push_back(TokenSpan{
+                            bh, io_pos + static_cast<int>(k), 2,
+                            run[k].byte_start, run[k + 1].byte_end, false
+                        });
+                    }
+                }
+                io_pos += static_cast<int>(run_len);
+            }
+        }
+        cjk_n = 0;
+        cjk_overflow.clear();
+    };
+
+    auto consume_cp = [&](char32_t cp, std::size_t start_b, std::size_t end_b) {
+        if (is_word_cp(cp)) {
+            if (cjk_n > 0 || !cjk_overflow.empty()) flush_cjk();
+            if (!in_word) {
+                in_word = true;
+                word_byte_start = start_b;
+                word_byte_end = end_b;
+                word_scratch.clear();
+                append_utf8_cp(word_scratch, cp);
+            } else if (word_scratch.size() < 128) {
+                append_utf8_cp(word_scratch, cp);
+                word_byte_end = end_b;
+            } else {
+                // Exact parity with original: word run caps at 128 bytes and splits into a new token
+                flush_word();
+                in_word = true;
+                word_byte_start = start_b;
+                word_byte_end = end_b;
+                append_utf8_cp(word_scratch, cp);
+            }
+        } else if (is_cjk_cp(cp)) {
+            if (in_word) flush_word();
+            if (cjk_overflow.empty()) {
+                if (cjk_n < cjk_stack.size()) {
+                    cjk_stack[cjk_n++] = {cp, start_b, end_b};
+                } else {
+                    cjk_overflow.assign(cjk_stack.begin(), cjk_stack.end());
+                    cjk_overflow.push_back({cp, start_b, end_b});
+                }
+            } else {
+                cjk_overflow.push_back({cp, start_b, end_b});
+            }
+        } else {
+            if (in_word) flush_word();
+            if (cjk_n > 0 || !cjk_overflow.empty()) flush_cjk();
+        }
+    };
 
     std::size_t idx = 0;
     std::u32string folded_buf;
     folded_buf.reserve(4);
-    while (idx < text.size()) {
+    while (idx < text.size() && tokens.size() < 32768) {
         std::size_t start_b = idx;
         char32_t raw_cp = next_utf8_cp(text, idx);
         std::size_t end_b = idx;
         if (raw_cp < 65536) {
             std::uint32_t entry = tables.bmp_map[static_cast<std::size_t>(raw_cp)];
             if ((entry & AnalyzerTables::kMultiFlag) == 0) {
-                chars.push_back({static_cast<char32_t>(entry), start_b, end_b});
+                consume_cp(static_cast<char32_t>(entry), start_b, end_b);
                 continue;
             }
         }
         folded_buf.clear();
         tables.fold_append(raw_cp, folded_buf);
         for (char32_t fcp : folded_buf) {
-            chars.push_back({fcp, start_b, end_b});
+            consume_cp(fcp, start_b, end_b);
         }
     }
-
-    std::vector<TokenSpan> tokens;
-    tokens.reserve(chars.size() / 2 + 8);
-    std::string scratch;
-    scratch.reserve(128);
-    std::size_t i = 0;
-    while (i < chars.size() && tokens.size() < 32768) {
-        char32_t c = chars[i].cp;
-        if (is_word_cp(c)) {
-            std::size_t run_start = i;
-            scratch.clear();
-            while (i < chars.size() && is_word_cp(chars[i].cp) && scratch.size() < 128) {
-                append_utf8_cp(scratch, chars[i].cp);
-                ++i;
-            }
-            if (!scratch.empty()) {
-                std::uint32_t h = hash_term(scratch);
-                tokens.push_back(TokenSpan{
-                    h, io_pos++, 1,
-                    chars[run_start].byte_start, chars[i - 1].byte_end,
-                    tables.stopword_hashes.contains(h)
-                });
-            }
-        } else if (is_cjk_cp(c)) {
-            std::size_t run_start = i;
-            while (i < chars.size() && is_cjk_cp(chars[i].cp)) ++i;
-            const std::size_t run_len = i - run_start;
-            if (run_len == 1) {
-                scratch.clear();
-                append_utf8_cp(scratch, chars[run_start].cp);
-                std::uint32_t h = hash_term(scratch);
-                tokens.push_back(TokenSpan{
-                    h, io_pos++, 1,
-                    chars[run_start].byte_start, chars[run_start].byte_end,
-                    tables.stopword_hashes.contains(h)
-                });
-            } else {
-                for (std::size_t k = 0; k < run_len; ++k) {
-                    if (!is_query) {
-                        scratch.clear();
-                        append_utf8_cp(scratch, chars[run_start + k].cp);
-                        std::uint32_t uh = hash_term(scratch);
-                        tokens.push_back(TokenSpan{
-                            uh, io_pos + static_cast<int>(k), 1,
-                            chars[run_start + k].byte_start, chars[run_start + k].byte_end,
-                            tables.stopword_hashes.contains(uh)
-                        });
-                    }
-                    if (k + 1 < run_len) {
-                        scratch.clear();
-                        append_utf8_cp(scratch, chars[run_start + k].cp);
-                        append_utf8_cp(scratch, chars[run_start + k + 1].cp);
-                        std::uint32_t bh = hash_term(scratch);
-                        tokens.push_back(TokenSpan{
-                            bh, io_pos + static_cast<int>(k), 2,
-                            chars[run_start + k].byte_start, chars[run_start + k + 1].byte_end,
-                            false
-                        });
-                    }
-                }
-                io_pos += static_cast<int>(run_len);
-            }
-        } else {
-            ++i;
-        }
-    }
+    flush_word();
+    flush_cjk();
     return tokens;
 }
 
@@ -536,7 +765,7 @@ struct AnalyzedDoc {
     auto ext = markdown::extract_for_search(a.body_markdown);
 
     std::unordered_map<std::uint32_t, CorpusFreq> corpus_terms;
-    std::unordered_map<std::uint32_t, float> wmap;
+    FlatU32Map<float> wmap;
     wmap.reserve(64);
     int total_toks = 0;
     int corpus_total_len = 0;
@@ -550,7 +779,7 @@ struct AnalyzedDoc {
         total_toks += pos;
         if (need_corpus_data && record_corpus) corpus_total_len += pos;
         for (const auto& tk : tks) {
-            if (!tk.is_stopword) wmap[tk.hash32] += weight;
+            if (!tk.is_stopword) wmap.emplace_or_get(tk.hash32, 0.0f) += weight;
             if (need_corpus_data && record_corpus) {
                 auto& f = corpus_terms[tk.hash32];
                 if (wire_field == 1) ++f.title_tf;
@@ -575,7 +804,9 @@ struct AnalyzedDoc {
 
     doc->doc_len = static_cast<float>(std::max(1, total_toks));
     doc->term_weights.reserve(wmap.size());
-    for (const auto& [h, w] : wmap) doc->term_weights.emplace_back(h, w);
+    wmap.for_each([&](std::uint32_t h, float w) {
+        doc->term_weights.emplace_back(h, w);
+    });
 
     if (need_corpus_data) {
         // Frequencies and positions do not depend on shard membership. Encode
@@ -901,15 +1132,15 @@ struct BlockMeta {
 };
 
 struct TermPostingsBlock {
-    std::size_t posting_offset = 0;
-    std::size_t posting_count = 0;
-    std::size_t block_offset = 0;
+    std::uint32_t posting_offset = 0;
+    std::uint32_t posting_count = 0;
+    std::uint32_t block_offset = 0;
     float max_tf_norm = 0.0f;
 };
 
 struct SearchSegment {
     std::vector<std::shared_ptr<const AnalyzedDoc>> docs;
-    std::unordered_map<std::uint32_t, TermPostingsBlock> postings;
+    FlatU32Map<TermPostingsBlock> postings;
     std::vector<SegmentPosting> posting_storage;
     std::vector<BlockMeta> block_storage;
     float built_avgdl = 1.0f;
@@ -975,13 +1206,13 @@ struct LiveSegmentRef {
         }
     }
 
-    std::size_t posting_offset = 0;
-    std::size_t block_offset = 0;
+    std::uint32_t posting_offset = 0;
+    std::uint32_t block_offset = 0;
     for (auto& [term, _] : terms) {
         term.posting_offset = posting_offset;
         term.block_offset = block_offset;
         posting_offset += term.posting_count;
-        block_offset += (term.posting_count + kBlockDocs - 1) / kBlockDocs;
+        block_offset += static_cast<std::uint32_t>((term.posting_count + kBlockDocs - 1) / kBlockDocs);
     }
     seg->posting_storage.resize(total_postings);
     seg->block_storage.resize(block_offset);
@@ -1013,7 +1244,7 @@ struct LiveSegmentRef {
             if (block_max > term.max_tf_norm) term.max_tf_norm = block_max;
             *block++ = {postings[end - 1].local_doc, block_max};
         }
-        seg->postings.emplace(hash, term);
+        seg->postings.insert_or_assign(hash, term);
     }
     return seg;
 }
@@ -1185,11 +1416,15 @@ struct SnippetResult {
 }
 
 // =============================================================================
-// Bounded LRU + SingleFlight Public Search Result Cache (512 entries / 8 MiB)
+// 16-Shard Bounded LRU + SingleFlight Public Search Result Cache (512 entries / 8 MiB)
+// with zero-allocation transparent string_view lookup across index & pending maps.
 // =============================================================================
 struct BoundedSearchFrameCache {
+    static constexpr std::size_t NumShards = 16;
     static constexpr std::size_t MaxEntries = 512;
     static constexpr std::size_t MaxBytes = 8 * 1024 * 1024;
+    static constexpr std::size_t MaxEntriesPerShard = MaxEntries / NumShards;
+    static constexpr std::size_t MaxBytesPerShard = MaxBytes / NumShards;
 
     struct LruNode {
         std::string key;
@@ -1204,30 +1439,33 @@ struct BoundedSearchFrameCache {
         std::exception_ptr err;
     };
 
-    std::mutex mu;
-    std::list<LruNode> lru;
-    std::unordered_map<std::string_view, std::list<LruNode>::iterator> index;
-    std::unordered_map<std::string, std::shared_ptr<InFlight>> pending;
-    std::size_t total_bytes = 0;
+    struct alignas(64) Shard {
+        std::mutex mu;
+        std::list<LruNode> lru;
+        std::unordered_map<std::string_view, std::list<LruNode>::iterator> index;
+        std::unordered_map<std::string, std::shared_ptr<InFlight>, TransparentStringHash, std::equal_to<>> pending;
+        std::size_t total_bytes = 0;
+    };
+
+    std::array<Shard, NumShards> shards_{};
 
     std::shared_ptr<const std::vector<std::uint8_t>> get_or_compute(
         std::string_view key,
         const std::function<std::vector<std::uint8_t>()>& compute_fn) {
+        Shard& sh = shards_[std::hash<std::string_view>{}(key) & (NumShards - 1)];
         std::shared_ptr<InFlight> flight;
         bool is_leader = false;
         {
-            std::lock_guard lk(mu);
-            if (auto it = index.find(key); it != index.end()) {
-                lru.splice(lru.begin(), lru, it->second);
+            std::lock_guard lk(sh.mu);
+            if (auto it = sh.index.find(key); it != sh.index.end()) {
+                sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
                 return it->second->value;
             }
-            std::string skey(key);
-            auto pit = pending.find(skey);
-            if (pit != pending.end()) {
+            if (auto pit = sh.pending.find(key); pit != sh.pending.end()) {
                 flight = pit->second;
             } else {
                 flight = std::make_shared<InFlight>();
-                pending.emplace(std::move(skey), flight);
+                sh.pending.emplace(std::string(key), flight);
                 is_leader = true;
             }
         }
@@ -1248,19 +1486,21 @@ struct BoundedSearchFrameCache {
         }
 
         {
-            std::lock_guard lk(mu);
-            pending.erase(std::string(key));
-            if (produced && produced->size() <= MaxBytes / 2) {
-                if (auto it = index.find(key); it == index.end()) {
-                    while ((lru.size() >= MaxEntries || total_bytes + produced->size() > MaxBytes) && !lru.empty()) {
-                        auto& victim = lru.back();
-                        total_bytes -= victim.value->size();
-                        index.erase(victim.key);
-                        lru.pop_back();
+            std::lock_guard lk(sh.mu);
+            if (auto pit = sh.pending.find(key); pit != sh.pending.end()) {
+                sh.pending.erase(pit);
+            }
+            if (produced && produced->size() <= MaxBytesPerShard) {
+                if (auto it = sh.index.find(key); it == sh.index.end()) {
+                    while ((sh.lru.size() >= MaxEntriesPerShard || sh.total_bytes + produced->size() > MaxBytesPerShard) && !sh.lru.empty()) {
+                        auto& victim = sh.lru.back();
+                        sh.total_bytes -= victim.value->size();
+                        sh.index.erase(victim.key);
+                        sh.lru.pop_back();
                     }
-                    total_bytes += produced->size();
-                    lru.push_front(LruNode{std::string(key), produced});
-                    index.emplace(std::string_view(lru.front().key), lru.begin());
+                    sh.total_bytes += produced->size();
+                    sh.lru.push_front(LruNode{std::string(key), produced});
+                    sh.index.emplace(std::string_view(sh.lru.front().key), sh.lru.begin());
                 }
             }
         }
@@ -1370,10 +1610,10 @@ struct PublicSearchEngine::Impl {
     float avgdl = 1.0f;
     std::size_t live_doc_count = 0;
 
-    // LSM Segmented Inverted Index + O(1) Doc Lookup
+    // LSM Segmented Inverted Index + O(1) Flat Open-Addressed Lookups
     std::vector<LiveSegmentRef> segments;
-    std::unordered_map<std::int32_t, std::pair<std::size_t, std::uint32_t>> doc_loc_by_id; // article_id -> (seg_idx, local_doc)
-    std::unordered_map<std::uint32_t, std::uint32_t> global_df; // term_hash -> live global df across all segments
+    FlatU32Map<std::pair<std::uint32_t, std::uint32_t>> doc_loc_by_id; // uint32_t(article_id) -> (seg_idx, local_doc)
+    FlatU32Map<std::uint32_t> global_df; // term_hash -> live global df across all segments
 
     // Local FSPK v4 Corpus (shared zero-copy buffers) + FSPT v4 Delta Patch from previous generation
     // Unfinalized SHA-256 states for the ordered concatenation through each
@@ -1404,9 +1644,9 @@ struct PublicSearchEngine::Impl {
     SearchBuildStats stats{};
 
     [[nodiscard]] const AnalyzedDoc* find_doc(std::int32_t article_id) const noexcept {
-        auto it = doc_loc_by_id.find(article_id);
-        if (it == doc_loc_by_id.end()) return nullptr;
-        const auto& [si, li] = it->second;
+        const auto* loc = doc_loc_by_id.find(static_cast<std::uint32_t>(article_id));
+        if (!loc) return nullptr;
+        const auto [si, li] = *loc;
         if (si >= segments.size() || li >= segments[si].seg->docs.size()) return nullptr;
         return segments[si].seg->docs[li].get();
     }
@@ -1462,9 +1702,8 @@ void PublicSearchEngine::build_incremental(
     for (std::size_t i = 0; i < articles.size(); ++i) {
         const auto& a = articles[i];
         if (prev_impl) {
-            const auto it = prev_impl->doc_loc_by_id.find(a.id);
-            if (it != prev_impl->doc_loc_by_id.end()) {
-                const auto [psi, pli] = it->second;
+            if (const auto* loc = prev_impl->doc_loc_by_id.find(static_cast<std::uint32_t>(a.id))) {
+                const auto [psi, pli] = *loc;
                 const auto& prev_doc = prev_impl->segments[psi].seg->docs[pli];
                 if ((!need_corpus || !prev_doc->corpus_terms.empty() || a.title.empty()) &&
                     same_search_doc(a, prev_doc->article)) {
@@ -1497,6 +1736,7 @@ void PublicSearchEngine::build_incremental(
     next->avgdl = all_live_docs.empty() ? 1.0f : static_cast<float>(total_len / static_cast<double>(all_live_docs.size()));
 
     // 2. LSM Segmented Index Update: keep immutable segments with 64-bit tombstone bitsets; compact when needed
+    bool used_incremental_delta = false;
     if (reused_cnt > 0) {
         if (duplicate_previous_ids) {
             for (std::size_t si = 0; si < carried.size(); ++si) {
@@ -1509,54 +1749,122 @@ void PublicSearchEngine::build_incremental(
                 }
             }
         }
-        std::erase_if(carried, [](const LiveSegmentRef& ref) { return ref.live_count == 0; });
 
-        if (!pending.empty()) {
-            std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
-            new_delta_docs.reserve(pending.size());
-            for (const auto slot : pending) new_delta_docs.push_back(all_live_docs[slot]);
-            carried.push_back(build_live_segment(std::move(new_delta_docs), next->avgdl));
-        }
-
-        // Compact if there are more than six segments, more than 25% dead
-        // slots, or more than 20% drift in the average document length.
-        std::size_t total_slots = 0;
+        // Evaluate compaction criteria before compacting empty carried segments so we can bit-diff alive_bits directly
+        std::size_t live_carried_segs = 0;
+        std::size_t total_slots = pending.size();
         std::size_t dead_slots = 0;
+        float first_live_avgdl = next->avgdl;
+        bool found_first_live = false;
         for (const auto& ref : carried) {
+            if (ref.live_count == 0) continue;
+            if (!found_first_live) {
+                first_live_avgdl = ref.seg->built_avgdl;
+                found_first_live = true;
+            }
+            ++live_carried_segs;
             total_slots += ref.seg->docs.size();
             dead_slots += ref.seg->docs.size() - ref.live_count;
         }
-        const float drift = std::abs(carried.front().seg->built_avgdl - next->avgdl) / std::max(1.0f, next->avgdl);
-        if (carried.size() <= 6 && dead_slots * 4 <= total_slots && drift <= 0.20f) {
-            next->segments = std::move(carried);
-        }
-    }
+        const std::size_t final_seg_count = live_carried_segs + (pending.empty() ? 0uz : 1uz);
+        const float drift = std::abs(first_live_avgdl - next->avgdl) / std::max(1.0f, next->avgdl);
 
-    if (next->segments.empty() && !all_live_docs.empty()) {
-        // Fresh or compacted single clean segment
-        next->segments.push_back(build_live_segment(all_live_docs, next->avgdl));
-    }
+        if (final_seg_count <= 6 && dead_slots * 4 <= total_slots && drift <= 0.20f) {
+            used_incremental_delta = true;
+            const bool erased_any_carried = (live_carried_segs != carried.size());
+            const bool can_delta_doc_loc = !erased_any_carried && !duplicate_previous_ids;
 
-    // Build O(1) article_id -> (seg_idx, local_doc) & live global term df table
-    next->doc_loc_by_id.reserve(next->live_doc_count);
-    for (std::size_t si = 0; si < next->segments.size(); ++si) {
-        const auto& sref = next->segments[si];
-        for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(sref.seg->docs.size()); ++li) {
-            if (!sref.is_alive(li)) continue;
-            next->doc_loc_by_id[sref.seg->docs[li]->article.id] = {si, li};
-        }
-        // Accumulate live df per term across segments
-        const bool all_alive = (sref.live_count == sref.seg->docs.size());
-        for (const auto& [term_h, tp] : sref.seg->postings) {
-            if (all_alive) {
-                next->global_df[term_h] += static_cast<std::uint32_t>(tp.posting_count);
-            } else {
-                std::uint32_t live_in_seg = 0;
-                for (const auto& sp : sref.seg->term_postings(tp)) {
-                    if (sref.is_alive(sp.local_doc)) ++live_in_seg;
-                }
-                if (live_in_seg > 0) next->global_df[term_h] += live_in_seg;
+            // O(words + changed_docs) incremental global_df (and doc_loc_by_id) via 64-bit tombstone bitset diff!
+            next->global_df = prev_impl->global_df;
+            if (can_delta_doc_loc) {
+                next->doc_loc_by_id = prev_impl->doc_loc_by_id;
             }
+            for (std::size_t si = 0; si < prev_impl->segments.size(); ++si) {
+                const auto& prev_seg = prev_impl->segments[si];
+                const auto& cur_bits = carried[si].alive_bits;
+                const auto& sdocs = prev_seg.seg->docs;
+                const std::size_t nwords = prev_seg.alive_bits.size();
+                for (std::size_t w = 0; w < nwords; ++w) {
+                    std::uint64_t died = prev_seg.alive_bits[w] & ~cur_bits[w];
+                    while (died != 0ULL) {
+                        const std::uint32_t bit = static_cast<std::uint32_t>(std::countr_zero(died));
+                        died &= (died - 1ULL);
+                        const std::uint32_t li = static_cast<std::uint32_t>((w << 6) | bit);
+                        if (li >= sdocs.size()) continue;
+                        const auto& dead_doc = *sdocs[li];
+                        if (can_delta_doc_loc) {
+                            next->doc_loc_by_id.erase(static_cast<std::uint32_t>(dead_doc.article.id));
+                        }
+                        for (const auto& [term_h, _] : dead_doc.term_weights) {
+                            if (auto* dfp = next->global_df.find_mut(term_h); dfp && *dfp > 0) {
+                                if (--(*dfp) == 0) next->global_df.erase(term_h);
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::erase_if(carried, [](const LiveSegmentRef& ref) { return ref.live_count == 0; });
+
+            if (!pending.empty()) {
+                std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
+                new_delta_docs.reserve(pending.size());
+                for (const auto slot : pending) new_delta_docs.push_back(all_live_docs[slot]);
+                const std::uint32_t delta_si = static_cast<std::uint32_t>(carried.size());
+                for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(new_delta_docs.size()); ++li) {
+                    const auto& new_doc = *new_delta_docs[li];
+                    if (can_delta_doc_loc) {
+                        next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(new_doc.article.id), {delta_si, li});
+                    }
+                    for (const auto& [term_h, _] : new_doc.term_weights) {
+                        ++next->global_df.emplace_or_get(term_h, 0u);
+                    }
+                }
+                carried.push_back(build_live_segment(std::move(new_delta_docs), next->avgdl));
+            }
+            next->segments = std::move(carried);
+
+            if (!can_delta_doc_loc) {
+                next->doc_loc_by_id.reserve(next->live_doc_count);
+                for (std::uint32_t si = 0; si < static_cast<std::uint32_t>(next->segments.size()); ++si) {
+                    const auto& sref = next->segments[si];
+                    for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(sref.seg->docs.size()); ++li) {
+                        if (!sref.is_alive(li)) continue;
+                        next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(sref.seg->docs[li]->article.id), {si, li});
+                    }
+                }
+            }
+        }
+    }
+
+    if (!used_incremental_delta) {
+        if (!all_live_docs.empty()) {
+            // Fresh or compacted single clean segment
+            next->segments.push_back(build_live_segment(all_live_docs, next->avgdl));
+        }
+
+        // Build O(1) article_id -> (seg_idx, local_doc) & live global term df table
+        next->doc_loc_by_id.reserve(next->live_doc_count);
+        for (std::uint32_t si = 0; si < static_cast<std::uint32_t>(next->segments.size()); ++si) {
+            const auto& sref = next->segments[si];
+            for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(sref.seg->docs.size()); ++li) {
+                if (!sref.is_alive(li)) continue;
+                next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(sref.seg->docs[li]->article.id), {si, li});
+            }
+            // Accumulate live df per term across segments
+            const bool all_alive = (sref.live_count == sref.seg->docs.size());
+            next->global_df.reserve(sref.seg->postings.size());
+            sref.seg->postings.for_each([&](std::uint32_t term_h, const TermPostingsBlock& tp) {
+                if (all_alive) {
+                    next->global_df.emplace_or_get(term_h, 0u) += tp.posting_count;
+                } else {
+                    std::uint32_t live_in_seg = 0;
+                    for (const auto& sp : sref.seg->term_postings(tp)) {
+                        if (sref.is_alive(sp.local_doc)) ++live_in_seg;
+                    }
+                    if (live_in_seg > 0) next->global_df.emplace_or_get(term_h, 0u) += live_in_seg;
+                }
+            });
         }
     }
 
@@ -1922,7 +2230,7 @@ SearchPageResult PublicSearchEngine::search_page(
             if (wlen > 0) {
                 std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
                 if (all_ascii_n < all_ascii_h.size()) all_ascii_h[all_ascii_n++] = h;
-                if (!tables.stopword_hashes.contains(h)) add_unique_hash(h);
+                if (!tables.is_stopword(h)) add_unique_hash(h);
             }
         }
         if (qhash_n == 0 && overflow_qhashes.empty()) {
@@ -1956,11 +2264,11 @@ SearchPageResult PublicSearchEngine::search_page(
     std::size_t qterm_n = 0;
     std::vector<QueryTerm> overflow_qterms;
     for (std::uint32_t h : unique_hashes) {
-        auto it = impl_->global_df.find(h);
-        if (it == impl_->global_df.end() || it->second == 0) continue;
-        double df = static_cast<double>(it->second);
+        const auto* dfp = impl_->global_df.find(h);
+        if (!dfp || *dfp == 0) continue;
+        double df = static_cast<double>(*dfp);
         double idf = std::log(1.0 + (N - df + 0.5) / (df + 0.5));
-        QueryTerm qt{h, idf, it->second};
+        QueryTerm qt{h, idf, *dfp};
         if (qterm_n < stack_qterms.size() && overflow_qterms.empty()) {
             stack_qterms[qterm_n++] = qt;
         } else {
@@ -2080,8 +2388,24 @@ SearchPageResult PublicSearchEngine::search_page(
 
         inline void advance_to(std::uint32_t target) noexcept {
             if (cur_doc >= target) return;
-            while (blk < n_bs && bs[blk].max_doc < target) {
+            // Fast next-block check + exponential galloping search over 64-doc skip blocks
+            if (bs[blk].max_doc < target) {
                 ++blk;
+                if (blk < n_bs && bs[blk].max_doc < target) {
+                    std::size_t step = 1;
+                    while (blk + step < n_bs && bs[blk + step].max_doc < target) {
+                        blk += step;
+                        step <<= 1;
+                    }
+                    std::size_t lo_b = blk + 1;
+                    std::size_t hi_b = std::min(n_bs, blk + step + 1);
+                    while (lo_b < hi_b) {
+                        std::size_t mid = lo_b + ((hi_b - lo_b) >> 1);
+                        if (bs[mid].max_doc < target) lo_b = mid + 1;
+                        else hi_b = mid;
+                    }
+                    blk = lo_b;
+                }
             }
             if (blk >= n_bs) {
                 pos = n_ps;
@@ -2090,10 +2414,13 @@ SearchPageResult PublicSearchEngine::search_page(
             }
             std::size_t lo = std::max(pos + 1, blk << 6);
             std::size_t hi = std::min(n_ps, (blk + 1) << 6);
-            while (lo < hi) {
-                std::size_t mid = lo + ((hi - lo) >> 1);
-                if (ps[mid].local_doc < target) lo = mid + 1;
-                else hi = mid;
+            if (lo < hi && ps[lo].local_doc < target) {
+                ++lo;
+                while (lo < hi) {
+                    std::size_t mid = lo + ((hi - lo) >> 1);
+                    if (ps[mid].local_doc < target) lo = mid + 1;
+                    else hi = mid;
+                }
             }
             pos = lo;
             if (pos < n_ps) {
@@ -2114,9 +2441,9 @@ SearchPageResult PublicSearchEngine::search_page(
         std::size_t active_n = 0;
         std::vector<SegTermCursor> overflow_cursors;
         for (const auto& qt : qterms) {
-            auto pit = seg.postings.find(qt.hash);
-            if (pit == seg.postings.end()) continue;
-            const auto& tpb = pit->second;
+            const auto* tpb_ptr = seg.postings.find(qt.hash);
+            if (!tpb_ptr) continue;
+            const auto& tpb = *tpb_ptr;
             const auto postings = seg.term_postings(tpb);
             const auto blocks = seg.term_blocks(tpb);
             SegTermCursor cur{
@@ -2474,19 +2801,19 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
     std::int32_t exact_relaxed_count) const {
     using namespace wire;
 
-    PublicSearchResult rec{};
-    rec.generation = generation;
-    rec.profile_version = static_cast<std::int32_t>(limits::SearchFas4Profile);
-    rec.analyzer_version = static_cast<std::int32_t>(limits::SearchAnalyzerVersion);
-    rec.total_count = total_matches;
-    rec.total_relation = total_relation;
-    rec.has_more = !next_cursor.empty();
-    rec.next_cursor = std::string(next_cursor);
-    rec.items.reserve(page_hits.size());
+    // Resolve matched article pointers with zero string/vector copies
+    struct ResolvedHit {
+        const SearchHit* hit;
+        const PublishedArticleRecord* article;
+    };
+    std::array<ResolvedHit, 32> stack_resolved{};
+    std::size_t resolved_n = 0;
+    std::vector<ResolvedHit> overflow_resolved;
 
     std::unordered_map<std::int32_t, const PublishedArticleRecord*> fallback_map;
     std::int32_t prim = 0;
     std::int32_t relx = 0;
+    std::size_t est_bytes = 64 + next_cursor.size();
     for (const auto& h : page_hits) {
         const PublishedArticleRecord* ap = nullptr;
         if (impl_) {
@@ -2500,46 +2827,118 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
             if (auto it = fallback_map.find(h.article_id); it != fallback_map.end()) ap = it->second;
         }
         if (!ap) continue;
-        const auto& a = *ap;
         if (h.match_tier == PublicSearchMatchTier::Primary) ++prim;
         else ++relx;
-
-        PublicSearchHit wh{};
-        wh.id = a.id;
-        wh.revision = a.revision;
-        wh.revision_no = a.revision_no > 0 ? a.revision_no : static_cast<std::int32_t>(a.revision);
-        wh.publication = a.published_generation;
-        wh.publication_no = a.publication_no > 0 ? a.publication_no : 1;
-        wh.published_at_unix_ms = a.published_at_ms;
-        wh.created_at_unix_ms = a.created_at_ms;
-        wh.views = a.views;
-        wh.category_id = a.category_id;
-        wh.category_name = (a.category_id > 0) ? a.category_name : std::string{};
-        wh.tags.reserve(a.tags.size());
-        for (const auto& t : a.tags) {
-            wh.tags.push_back(PublicSearchTag{t.id, t.name});
+        est_bytes += 96 + ap->category_name.size() + ap->title.size() + ap->summary.size() +
+                     h.snippet.size() + ap->tags.size() * 20 + h.highlights.size() * 8;
+        ResolvedHit rh{&h, ap};
+        if (resolved_n < stack_resolved.size() && overflow_resolved.empty()) {
+            stack_resolved[resolved_n++] = rh;
+        } else {
+            if (overflow_resolved.empty()) overflow_resolved.assign(stack_resolved.begin(), stack_resolved.end());
+            overflow_resolved.push_back(rh);
+            resolved_n = overflow_resolved.size();
         }
-        wh.title = a.title;
-        wh.summary = a.summary;
-        wh.match_tier = h.match_tier;
-        wh.snippet_field = h.snippet_field;
-        wh.snippet = h.snippet;
-        wh.highlights = h.highlights;
-        rec.items.push_back(std::move(wh));
     }
+    std::span<const ResolvedHit> resolved = overflow_resolved.empty()
+        ? std::span<const ResolvedHit>(stack_resolved.data(), resolved_n)
+        : std::span<const ResolvedHit>(overflow_resolved);
 
+    std::int32_t primary_count = 0;
+    std::int32_t relaxed_count = 0;
     if (exact_primary_count >= 0 && exact_relaxed_count >= 0 &&
         exact_primary_count + exact_relaxed_count == total_matches) {
-        rec.primary_count = exact_primary_count;
-        rec.relaxed_count = exact_relaxed_count;
+        primary_count = exact_primary_count;
+        relaxed_count = exact_relaxed_count;
     } else if (total_matches >= prim + relx) {
-        rec.primary_count = prim + (total_matches - (prim + relx));
-        rec.relaxed_count = relx;
+        primary_count = prim + (total_matches - (prim + relx));
+        relaxed_count = relx;
     } else {
-        rec.primary_count = total_matches;
-        rec.relaxed_count = 0;
+        primary_count = total_matches;
+        relaxed_count = 0;
     }
-    return Aeds::encode_record(rec);
+
+    // Preserve exact PublicSearchResult validation invariants before direct single-buffer streaming
+    if (generation < 0 || total_matches < 0 || primary_count < 0 || relaxed_count < 0) {
+        throw ProtocolError("Invalid public search counts.");
+    }
+    if (!next_cursor.empty() && !is_base64url_chars(next_cursor)) {
+        throw ProtocolError("Invalid public search cursor encoding.");
+    }
+    if (total_matches < static_cast<std::int32_t>(resolved.size())) {
+        throw ProtocolError("Public search total count is smaller than returned page.");
+    }
+    const std::int64_t tier_sum = static_cast<std::int64_t>(primary_count) + static_cast<std::int64_t>(relaxed_count);
+    if (total_relation == PublicSearchTotalRelation::Exact ? (tier_sum != total_matches) : (tier_sum > total_matches)) {
+        throw ProtocolError("Public search tier counts disagree with total.");
+    }
+    if (resolved.size() > limits::PublicSearchMaxPageSize) {
+        throw ProtocolError("AEDS collection exceeds its item limit");
+    }
+
+    Writer w = Writer::for_aeds_frame(est_bytes);
+    w.i64(generation)
+     .i32(static_cast<std::int32_t>(limits::SearchFas4Profile))
+     .i32(static_cast<std::int32_t>(limits::SearchAnalyzerVersion))
+     .i32(total_matches)
+     .u8(static_cast<std::uint8_t>(total_relation))
+     .i32(primary_count)
+     .i32(relaxed_count)
+     .boolean(!next_cursor.empty())
+     .text(next_cursor, limits::PublicSearchCursorMaxBytes)
+     .i32(static_cast<std::int32_t>(resolved.size()));
+
+    for (const auto& [hp, ap] : resolved) {
+        const auto& h = *hp;
+        const auto& a = *ap;
+        const std::int32_t rev_no = a.revision_no > 0 ? a.revision_no : static_cast<std::int32_t>(a.revision);
+        const std::int32_t pub_no = a.publication_no > 0 ? a.publication_no : 1;
+        const std::string_view cat_name = (a.category_id > 0) ? std::string_view(a.category_name) : std::string_view{};
+        if (a.id <= 0 || a.revision <= 0 || rev_no <= 0 || a.published_generation <= 0 || pub_no <= 0) {
+            throw ProtocolError("Invalid public search hit coordinates.");
+        }
+        if (a.views < 0 || a.category_id < 0 || ((a.category_id == 0) != cat_name.empty()) ||
+            a.title.empty() || a.title.contains('\0')) {
+            throw ProtocolError("Invalid public search hit metadata.");
+        }
+        if (a.tags.size() > limits::TaxonomyTagCount || h.highlights.size() > limits::PublicSearchMaxHighlights) {
+            throw ProtocolError("AEDS collection exceeds its item limit");
+        }
+        if (h.snippet_field == PublicSearchSnippetField::None && (!h.snippet.empty() || !h.highlights.empty())) {
+            throw ProtocolError("Public search hit with SnippetField.None must not carry snippet or highlights.");
+        }
+        w.i32(a.id)
+         .i64(a.revision)
+         .i32(rev_no)
+         .i64(a.published_generation)
+         .i32(pub_no)
+         .i64(a.published_at_ms)
+         .i64(a.created_at_ms)
+         .i32(a.views)
+         .i32(a.category_id)
+         .text(cat_name, limits::TaxonomyNameBytes)
+         .i32(static_cast<std::int32_t>(a.tags.size()));
+        for (std::size_t ti = 0; ti < a.tags.size(); ++ti) {
+            const auto& t = a.tags[ti];
+            if (t.id <= 0 || t.name.empty() || t.name.contains('\0')) {
+                throw ProtocolError("Invalid or duplicate public search hit tag.");
+            }
+            for (std::size_t tj = 0; tj < ti; ++tj) {
+                if (a.tags[tj].id == t.id) throw ProtocolError("Invalid or duplicate public search hit tag.");
+            }
+            w.i32(t.id).text(t.name, limits::TaxonomyNameBytes);
+        }
+        w.text(a.title, limits::TitleBytes)
+         .text(a.summary, limits::PublicSearchSummaryBytes)
+         .u8(static_cast<std::uint8_t>(h.match_tier))
+         .u8(static_cast<std::uint8_t>(h.snippet_field))
+         .text(h.snippet, limits::PublicSearchSnippetMaxBytes)
+         .i32(static_cast<std::int32_t>(h.highlights.size()));
+        for (const auto& hl : h.highlights) {
+            w.i32(hl.start).i32(hl.end);
+        }
+    }
+    return Aeds::seal_writer(std::move(w), FrameType::PublicSearchResult);
 }
 
 std::span<const std::uint8_t> PublicSearchEngine::local_fspk_package() const noexcept {

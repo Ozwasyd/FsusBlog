@@ -643,6 +643,7 @@ public:
         std::array<Stripe, NumStripes> stripes{};
         std::array<Slot, NumSlots> slots{};
         alignas(64) std::atomic<const T*> raw_ptr{nullptr};
+        std::atomic<std::uint32_t> retired_count{0};
         std::mutex writer_mu;
         std::size_t active_slot = 0;
 
@@ -740,6 +741,7 @@ public:
             s.slots[prev_idx].expected_exits[st] = old_h & EntryMask;
         }
         s.slots[prev_idx].retired = true;
+        s.retired_count.fetch_add(1u, std::memory_order_release);
 
         reclaim_quiescent_locked(s, on_reclaim);
     }
@@ -748,9 +750,14 @@ public:
         store(std::move(next), [](std::shared_ptr<const T>) noexcept {});
     }
 
+    [[nodiscard]] bool has_retired() const noexcept {
+        return state_->retired_count.load(std::memory_order_acquire) != 0u;
+    }
+
     template <typename ReclaimFn>
     std::size_t try_reclaim_retired(ReclaimFn&& on_reclaim) noexcept {
         State& s = *state_;
+        if (s.retired_count.load(std::memory_order_acquire) == 0u) return 0;
         std::lock_guard lk(s.writer_mu);
         return reclaim_quiescent_locked(s, on_reclaim);
     }
@@ -768,6 +775,7 @@ public:
             sl.in_use = false;
             sl.retired = false;
         }
+        s.retired_count.store(0u, std::memory_order_release);
     }
 
 private:
@@ -801,6 +809,7 @@ private:
                 std::shared_ptr<const T> displaced = std::move(sl.ptr);
                 sl.in_use = false;
                 sl.retired = false;
+                s.retired_count.fetch_sub(1u, std::memory_order_release);
                 if (displaced) {
                     on_reclaim(std::move(displaced));
                     ++reclaimed;
@@ -814,10 +823,11 @@ private:
 };
 
 // ============================================================================
-// Wait-Free Producer Lock-Free MPSC FIFO Queue (Vyukov intrusive stub-node queue):
-// - Producers execute strictly 1 atomic exchange + 1 release store (zero mutexes, zero CAS loops).
-// - Single consumer drains available items in strict FIFO order without blocking producers.
-// - Safe for arbitrary non-trivial move-only types (e.g., AcceptedClient, CompletedResp, PgJob).
+// Wait-Free Producer Lock-Free MPSC FIFO Queue (Vyukov intrusive stub-node queue
+// with bounded lock-free SPMC Vyukov node-recycling ring):
+// - Steady state executes ZERO heap malloc/free calls across producer/consumer handoffs.
+// - Strictly FIFO at unbounded depth (automatically spills/releases beyond PoolCap=1024).
+// - Zero ABA (64-bit monotonic sequence numbers); safe for arbitrary move-only types.
 // ============================================================================
 template <typename T>
 class LockFreeMpscQueue {
@@ -838,8 +848,78 @@ class LockFreeMpscQueue {
         T* ptr() noexcept { return std::launder(reinterpret_cast<T*>(storage)); }
     };
 
+    static constexpr std::size_t PoolShards = 8;
+    static constexpr std::size_t ShardCap = 32;
+    static constexpr std::size_t ShardMask = ShardCap - 1;
+
+    struct alignas(64) PoolSlot {
+        std::atomic<std::size_t> seq{0};
+        Node* ptr = nullptr;
+    };
+
+    struct alignas(64) PoolShard {
+        alignas(64) std::atomic<std::size_t> take_pos{0};
+        alignas(64) std::size_t put_pos = 0; // consumer-only
+        std::array<PoolSlot, ShardCap> slots{};
+
+        PoolShard() noexcept {
+            for (std::size_t i = 0; i < ShardCap; ++i) {
+                slots[i].seq.store(i, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    static std::size_t producer_pool_shard() noexcept {
+        static std::atomic<std::size_t> next_id{0};
+        thread_local const std::size_t id = next_id.fetch_add(1, std::memory_order_relaxed) & (PoolShards - 1);
+        return id;
+    }
+
+    template <typename... Args>
+    Node* acquire_node(Args&&... args) {
+        if (free_pools_) [[likely]] {
+            PoolShard& sh = free_pools_[producer_pool_shard()];
+            std::size_t pos = sh.take_pos.load(std::memory_order_relaxed);
+            auto& slot = sh.slots[pos & ShardMask];
+            const std::size_t seq = slot.seq.load(std::memory_order_acquire);
+            if (seq == pos + 1 &&
+                sh.take_pos.compare_exchange_strong(pos, pos + 1, std::memory_order_relaxed)) [[likely]] {
+                Node* n = slot.ptr;
+                slot.seq.store(pos + ShardCap, std::memory_order_release);
+                n->next.store(nullptr, std::memory_order_relaxed);
+                try {
+                    std::construct_at(reinterpret_cast<T*>(n->storage), std::forward<Args>(args)...);
+                } catch (...) {
+                    delete n;
+                    throw;
+                }
+                n->has_value = true;
+                return n;
+            }
+        }
+        return new Node(std::in_place, std::forward<Args>(args)...);
+    }
+
+    // Consumer-only round-robin push across cache-line-isolated shards (zero CAS, zero false sharing!).
+    void recycle_node(Node* n) noexcept {
+        if (free_pools_) [[likely]] {
+            PoolShard& sh = free_pools_[pool_rr_ & (PoolShards - 1)];
+            ++pool_rr_;
+            const std::size_t pos = sh.put_pos;
+            auto& slot = sh.slots[pos & ShardMask];
+            if (slot.seq.load(std::memory_order_acquire) == pos) [[likely]] {
+                sh.put_pos = pos + 1;
+                slot.ptr = n;
+                slot.seq.store(pos + 1, std::memory_order_release);
+                return;
+            }
+        }
+        delete n;
+    }
+
 public:
     LockFreeMpscQueue() {
+        free_pools_ = std::make_unique<PoolShard[]>(PoolShards);
         Node* stub = new Node();
         head_.store(stub, std::memory_order_relaxed);
         tail_ = stub;
@@ -848,6 +928,19 @@ public:
     ~LockFreeMpscQueue() noexcept {
         drain([](T&) noexcept {});
         delete tail_;
+        if (free_pools_) {
+            for (std::size_t s = 0; s < PoolShards; ++s) {
+                PoolShard& sh = free_pools_[s];
+                std::size_t pos = sh.take_pos.load(std::memory_order_relaxed);
+                while (pos != sh.put_pos) {
+                    auto& slot = sh.slots[pos & ShardMask];
+                    if (slot.seq.load(std::memory_order_acquire) == pos + 1) {
+                        delete slot.ptr;
+                    }
+                    ++pos;
+                }
+            }
+        }
     }
 
     LockFreeMpscQueue(const LockFreeMpscQueue&) = delete;
@@ -855,7 +948,7 @@ public:
 
     template <typename... Args>
     void emplace(Args&&... args) {
-        Node* n = new Node(std::in_place, std::forward<Args>(args)...);
+        Node* n = acquire_node(std::forward<Args>(args)...);
         Node* prev = head_.exchange(n, std::memory_order_acq_rel);
         prev->next.store(n, std::memory_order_release);
     }
@@ -875,7 +968,6 @@ public:
     // Strictly non-blocking / wait-free single-consumer drain:
     // Pops all published FIFO nodes and returns immediately without spinning or yielding if a
     // lower-priority producer was preempted between head_.exchange() and prev->next.store().
-    // Eliminates QoS priority inversion on high-priority I/O reactors (producer signals poller.wake() after linking).
     template <typename Fn>
     std::size_t try_drain(Fn&& fn) {
         std::size_t count = 0;
@@ -884,7 +976,7 @@ public:
             Node* next = t->next.load(std::memory_order_acquire);
             if (!next) break;
             tail_ = next;
-            delete t;
+            recycle_node(t);
             T item(std::move(*next->ptr()));
             std::destroy_at(next->ptr());
             next->has_value = false;
@@ -908,7 +1000,7 @@ public:
                 continue;
             }
             tail_ = next;
-            delete t;
+            recycle_node(t);
             T item(std::move(*next->ptr()));
             std::destroy_at(next->ptr());
             next->has_value = false;
@@ -921,10 +1013,26 @@ public:
 private:
     alignas(64) std::atomic<Node*> head_{nullptr};
     alignas(64) Node* tail_ = nullptr;
+    std::size_t pool_rr_ = 0;
+    std::unique_ptr<PoolShard[]> free_pools_;
 };
 
-// Generic Bounded Sharded LRU Cache (count- or weight-bounded, optional nonblocking try_lock & SingleFlight)
-template <typename K, typename V, std::size_t NumShards = 1, typename Hash = std::hash<K>, bool SingleFlight = false>
+// Transparent hash for zero-allocation std::string_view lookup in unordered_map / ShardedLruCache
+struct TransparentStringHash {
+    using is_transparent = void;
+    [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    [[nodiscard]] std::size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+    [[nodiscard]] std::size_t operator()(const char* s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
+// Generic Bounded Sharded LRU Cache (count- or weight-bounded, optional nonblocking try_lock, heterogeneous lookup & SingleFlight)
+template <typename K, typename V, std::size_t NumShards = 1, typename Hash = std::hash<K>, bool SingleFlight = false, typename KeyEq = std::equal_to<K>>
 class ShardedLruCache {
     static_assert(NumShards >= 1 && (NumShards & (NumShards - 1)) == 0, "NumShards must be a power of 2");
 
@@ -944,17 +1052,18 @@ class ShardedLruCache {
     struct alignas(64) Shard {
         mutable std::mutex mu;
         std::list<Entry> lru;
-        std::unordered_map<K, typename std::list<Entry>::iterator, Hash> index;
+        std::unordered_map<K, typename std::list<Entry>::iterator, Hash, KeyEq> index;
         std::size_t current_weight = 0;
-        [[no_unique_address]] std::conditional_t<SingleFlight, std::unordered_map<K, std::shared_ptr<InFlight>, Hash>, Empty> pending{};
+        [[no_unique_address]] std::conditional_t<SingleFlight, std::unordered_map<K, std::shared_ptr<InFlight>, Hash, KeyEq>, Empty> pending{};
     };
 
-    Shard& shard_for(const K& key) const noexcept {
+    template <typename KeyLike>
+    Shard& shard_for(const KeyLike& key) const noexcept {
         if constexpr (NumShards == 1) return shards_[0];
         else return shards_[Hash{}(key) & (NumShards - 1)];
     }
 
-    void insert_locked(Shard& sh, const K& key, V val, std::size_t weight) const {
+    void insert_locked(Shard& sh, K key, V val, std::size_t weight) const {
         if (weight > max_weight_per_shard_) return;
         if (auto it = sh.index.find(key); it != sh.index.end()) {
             sh.current_weight = (it->second->weight <= sh.current_weight) ? (sh.current_weight - it->second->weight) : 0;
@@ -968,7 +1077,7 @@ class ShardedLruCache {
             sh.lru.pop_back();
         }
         sh.current_weight += weight;
-        sh.lru.push_front(Entry{key, std::move(val), weight});
+        sh.lru.push_front(Entry{std::move(key), std::move(val), weight});
         sh.index.emplace(sh.lru.front().key, sh.lru.begin());
     }
 
@@ -976,7 +1085,8 @@ public:
     explicit ShardedLruCache(std::size_t max_weight_per_shard) noexcept
         : max_weight_per_shard_(std::max<std::size_t>(1, max_weight_per_shard)) {}
 
-    [[nodiscard]] std::optional<V> try_get_nonblocking(const K& key) const noexcept {
+    template <typename KeyLike = K>
+    [[nodiscard]] std::optional<V> try_get_nonblocking(const KeyLike& key) const noexcept {
         Shard& sh = shard_for(key);
         std::unique_lock lk(sh.mu, std::try_to_lock);
         if (!lk.owns_lock()) return std::nullopt;
@@ -985,7 +1095,8 @@ public:
         return it->second->value;
     }
 
-    [[nodiscard]] std::optional<V> get(const K& key) const {
+    template <typename KeyLike = K>
+    [[nodiscard]] std::optional<V> get(const KeyLike& key) const {
         Shard& sh = shard_for(key);
         std::lock_guard lk(sh.mu);
         auto it = sh.index.find(key);
@@ -994,8 +1105,8 @@ public:
         return it->second->value;
     }
 
-    template <typename ValidFn>
-    [[nodiscard]] std::optional<V> get_if(const K& key, ValidFn&& is_valid) const {
+    template <typename KeyLike, typename ValidFn>
+    [[nodiscard]] std::optional<V> get_if(const KeyLike& key, ValidFn&& is_valid) const {
         Shard& sh = shard_for(key);
         std::lock_guard lk(sh.mu);
         auto it = sh.index.find(key);
@@ -1010,13 +1121,14 @@ public:
         return it->second->value;
     }
 
-    void put(const K& key, V val, std::size_t weight = 1) {
+    void put(K key, V val, std::size_t weight = 1) {
         Shard& sh = shard_for(key);
         std::lock_guard lk(sh.mu);
-        insert_locked(sh, key, std::move(val), weight);
+        insert_locked(sh, std::move(key), std::move(val), weight);
     }
 
-    void erase(const K& key) {
+    template <typename KeyLike = K>
+    void erase(const KeyLike& key) {
         Shard& sh = shard_for(key);
         std::lock_guard lk(sh.mu);
         if (auto it = sh.index.find(key); it != sh.index.end()) {

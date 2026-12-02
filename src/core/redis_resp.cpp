@@ -121,13 +121,22 @@ RedisConfig RedisConfig::parse(std::string_view url_or_hostport) {
 }
 
 std::string RedisClient::encode_resp_array(std::span<const std::string_view> args) {
+    std::size_t total = 16;
+    for (auto a : args) total += a.size() + 16;
     std::string out;
-    out.reserve(args.size() * 16 + 16);
-    out += std::format("*{}\r\n", args.size());
+    out.reserve(total);
+    char num_buf[24];
+    auto append_uint = [&](char prefix, std::size_t v) {
+        out.push_back(prefix);
+        auto [p, ec] = std::to_chars(num_buf, num_buf + sizeof(num_buf), v);
+        out.append(num_buf, static_cast<std::size_t>(p - num_buf));
+        out.append("\r\n", 2);
+    };
+    append_uint('*', args.size());
     for (auto a : args) {
-        out += std::format("${}\r\n", a.size());
+        append_uint('$', a.size());
         out.append(a);
-        out += "\r\n";
+        out.append("\r\n", 2);
     }
     return out;
 }
@@ -176,9 +185,19 @@ std::unique_ptr<RedisClient::ConnSlot> RedisClient::open_connection() {
 std::optional<RedisValue> RedisClient::read_reply(ConnSlot& slot) {
     std::array<std::uint8_t, 4096> tmp{};
     while (true) {
-        if (auto parsed = parse_resp_frame(slot.rx_buf)) {
-            slot.rx_buf.erase(0, parsed->second);
-            return std::move(parsed->first);
+        if (slot.rx_off < slot.rx_buf.size()) {
+            std::string_view view(slot.rx_buf.data() + slot.rx_off, slot.rx_buf.size() - slot.rx_off);
+            if (auto parsed = parse_resp_frame(view)) {
+                slot.rx_off += parsed->second;
+                if (slot.rx_off >= slot.rx_buf.size()) {
+                    slot.rx_buf.clear();
+                    slot.rx_off = 0;
+                } else if (slot.rx_off >= 4096 && slot.rx_off * 2 >= slot.rx_buf.size()) {
+                    slot.rx_buf.erase(0, slot.rx_off);
+                    slot.rx_off = 0;
+                }
+                return std::move(parsed->first);
+            }
         }
         if (!slot.sock.poll_readable(cfg_.io_timeout_ms)) {
             slot.healthy = false;
@@ -191,8 +210,12 @@ std::optional<RedisValue> RedisClient::read_reply(ConnSlot& slot) {
             slot.healthy = false;
             return std::nullopt;
         }
+        if (slot.rx_off > 0 && slot.rx_off >= 4096) {
+            slot.rx_buf.erase(0, slot.rx_off);
+            slot.rx_off = 0;
+        }
         slot.rx_buf.append(reinterpret_cast<const char*>(tmp.data()), static_cast<std::size_t>(n));
-        if (slot.rx_buf.size() > 16 * 1024 * 1024) {
+        if (slot.rx_buf.size() - slot.rx_off > 16 * 1024 * 1024) {
             slot.healthy = false;
             return std::nullopt;
         }
@@ -251,7 +274,9 @@ std::optional<std::string> RedisClient::get(std::string_view key) {
 }
 
 bool RedisClient::set_ex(std::string_view key, std::string_view value, std::int64_t ttl_seconds) {
-    std::string ttl_s = std::to_string(std::max<std::int64_t>(1, ttl_seconds));
+    char ttl_buf[24];
+    auto [p, ec] = std::to_chars(ttl_buf, ttl_buf + sizeof(ttl_buf), std::max<std::int64_t>(1, ttl_seconds));
+    std::string_view ttl_s(ttl_buf, static_cast<std::size_t>(p - ttl_buf));
     std::array<std::string_view, 5> cmd = {"SET", key, value, "EX", ttl_s};
     auto r = command(cmd);
     return r && r->is_ok();
@@ -268,7 +293,9 @@ std::int64_t RedisClient::incr_ex(std::string_view key, std::int64_t ttl_seconds
     auto r = command(cmd);
     if (!r || r->kind != RedisValue::Kind::Integer) return 0;
     if (r->int_val == 1) {
-        std::string ttl_s = std::to_string(std::max<std::int64_t>(1, ttl_seconds));
+        char ttl_buf[24];
+        auto [p, ec] = std::to_chars(ttl_buf, ttl_buf + sizeof(ttl_buf), std::max<std::int64_t>(1, ttl_seconds));
+        std::string_view ttl_s(ttl_buf, static_cast<std::size_t>(p - ttl_buf));
         std::array<std::string_view, 3> ex = {"EXPIRE", key, ttl_s};
         (void)command(ex);
     }
@@ -333,24 +360,28 @@ void RedisClient::stop_subscriber() noexcept {
 }
 
 // =============================================================================
-// TieredL2Cache Implementation (backed by ShardedLruCache)
+// TieredL2Cache Implementation (backed by 16-shard transparent ShardedLruCache)
 // =============================================================================
 TieredL2Cache::TieredL2Cache(std::size_t l1_max_entries, std::shared_ptr<RedisClient> redis, std::string key_prefix)
     : redis_(std::move(redis)),
       prefix_(std::move(key_prefix)),
-      l1_(std::max<std::size_t>(64, l1_max_entries)) {}
+      l1_(std::max<std::size_t>(4, (std::max<std::size_t>(64, l1_max_entries) + kL1Shards - 1) / kL1Shards)) {}
 
 std::optional<std::string> TieredL2Cache::get(std::string_view key) {
     const std::int64_t now = unix_ms_now();
-    std::string k(key);
-    if (auto e = l1_.get_if(k, [now](const L1Entry& v) noexcept { return v.expires_ms > now; })) {
+    if (auto e = l1_.get_if(key, [now](const L1Entry& v) noexcept { return v.expires_ms > now; })) {
         l1_hits_.fetch_add(1, std::memory_order_relaxed);
         return std::move(e->value);
     }
     if (redis_ && redis_->enabled()) {
-        if (auto v = redis_->get(prefix_ + k)) {
+        std::string full_key;
+        full_key.reserve(prefix_.size() + key.size());
+        full_key.append(prefix_);
+        full_key.append(key);
+        if (auto v = redis_->get(full_key)) {
             l2_hits_.fetch_add(1, std::memory_order_relaxed);
-            put(key, *v, 60);
+            // Backfill L1 only — do NOT issue a redundant Redis SETEX or overwrite L2's TTL!
+            l1_.put(std::string(key), L1Entry{*v, now + 60'000LL});
             return v;
         }
     }
@@ -359,25 +390,33 @@ std::optional<std::string> TieredL2Cache::get(std::string_view key) {
 }
 
 void TieredL2Cache::put(std::string_view key, std::string value, std::int64_t ttl_seconds) {
-    const std::int64_t exp = unix_ms_now() + std::max<std::int64_t>(1, ttl_seconds) * 1000LL;
-    std::string k(key);
-    l1_.put(k, L1Entry{value, exp});
+    const std::int64_t clamped_ttl = std::max<std::int64_t>(1, ttl_seconds);
+    const std::int64_t exp = unix_ms_now() + clamped_ttl * 1000LL;
     if (redis_ && redis_->enabled()) {
-        (void)redis_->set_ex(prefix_ + k, value, ttl_seconds);
+        std::string full_key;
+        full_key.reserve(prefix_.size() + key.size());
+        full_key.append(prefix_);
+        full_key.append(key);
+        (void)redis_->set_ex(full_key, value, clamped_ttl);
     }
+    l1_.put(std::string(key), L1Entry{std::move(value), exp});
 }
 
 void TieredL2Cache::invalidate(std::string_view key, bool broadcast) {
     invalidate_local_only(key);
     if (redis_ && redis_->enabled()) {
-        (void)redis_->del(prefix_ + std::string(key));
+        std::string full_key;
+        full_key.reserve(prefix_.size() + key.size());
+        full_key.append(prefix_);
+        full_key.append(key);
+        (void)redis_->del(full_key);
         if (broadcast) (void)redis_->publish("fsus:v3:cache:inv", key);
     }
 }
 
 void TieredL2Cache::invalidate_local_only(std::string_view key) {
     invalidations_.fetch_add(1, std::memory_order_relaxed);
-    l1_.erase(std::string(key));
+    l1_.erase(key);
 }
 
 void TieredL2Cache::clear_local() {

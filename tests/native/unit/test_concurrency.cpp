@@ -375,7 +375,37 @@ void test_lock_free_primitives_and_hot_paths() {
               "Lock-free GCRA preserves tight concurrent burst bound across 8 threads");
     }
 
-    std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA)\n";
+    // 5. PersistentCpuBatchPool: repeated batches, nested re-entrancy & worker exception propagation
+    {
+        for (int round = 0; round < 5; ++round) {
+            std::array<std::uint64_t, 128> out{};
+            sys::run_bounded_cpu_batch(out.size(), 4, [&](std::size_t idx) {
+                if (idx == 0) {
+                    // Nested re-entrant call must execute inline without deadlocking the pool
+                    std::array<int, 32> nested{};
+                    sys::run_bounded_cpu_batch(nested.size(), 4, [&](std::size_t j) { nested[j] = static_cast<int>(j * 3); });
+                    out[idx] = static_cast<std::uint64_t>(nested[31]);
+                } else {
+                    out[idx] = static_cast<std::uint64_t>(idx * idx + static_cast<std::size_t>(round));
+                }
+            });
+            check(out[0] == 93, "PersistentCpuBatchPool nested re-entrant call succeeds");
+            for (std::size_t i = 1; i < out.size(); ++i) {
+                check(out[i] == i * i + static_cast<std::size_t>(round), "PersistentCpuBatchPool exact parallel results");
+            }
+        }
+        bool threw = false;
+        try {
+            sys::run_bounded_cpu_batch(128, 4, [](std::size_t idx) {
+                if (idx == 77) throw std::runtime_error("worker-boom");
+            });
+        } catch (const std::runtime_error& e) {
+            threw = std::string_view(e.what()) == "worker-boom";
+        }
+        check(threw, "PersistentCpuBatchPool propagates worker exceptions to caller");
+    }
+
+    std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool)\n";
 }
 
 const fsus::test::Registrar reg_reaper{"concurrency", "publication_reaper_lifetimes", fsus::test::Tier::Fast, test_publication_reaper_lifetimes};

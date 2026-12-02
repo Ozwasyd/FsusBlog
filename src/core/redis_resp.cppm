@@ -63,6 +63,7 @@ private:
     struct ConnSlot {
         sys::BlockingSocket sock;
         std::string rx_buf;
+        std::size_t rx_off = 0;
         bool healthy = false;
     };
 
@@ -102,9 +103,10 @@ private:
         std::string value;
         std::int64_t expires_ms = 0;
     };
+    static constexpr std::size_t kL1Shards = 16;
     std::shared_ptr<RedisClient> redis_;
     std::string prefix_;
-    ShardedLruCache<std::string, L1Entry, 1> l1_;
+    ShardedLruCache<std::string, L1Entry, kL1Shards, TransparentStringHash, false, std::equal_to<>> l1_;
     std::atomic<std::uint64_t> l1_hits_{0};
     std::atomic<std::uint64_t> l2_hits_{0};
     std::atomic<std::uint64_t> misses_{0};

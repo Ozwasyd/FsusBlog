@@ -843,36 +843,60 @@ Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& leas
         sys::set_thread_worker_priority();
         while (true) {
             // Reclaim any quiescent retired WaitFreeStripedRcu slots and route displaced owners to retired_objects_
-            snap_rcu_.try_reclaim_retired([this](std::shared_ptr<const PublicSnapshot> old) noexcept {
-                retire_off_reactor(std::move(old));
-            });
-            hot_rcu_.try_reclaim_retired([this](std::shared_ptr<const HotArticlesProjection> old) noexcept {
-                retire_off_reactor(std::move(old));
-            });
+            if (snap_rcu_.has_retired()) {
+                snap_rcu_.try_reclaim_retired([this](std::shared_ptr<const PublicSnapshot> old) noexcept {
+                    retire_off_reactor(std::move(old));
+                });
+            }
+            if (hot_rcu_.has_retired()) {
+                hot_rcu_.try_reclaim_retired([this](std::shared_ptr<const HotArticlesProjection> old) noexcept {
+                    retire_off_reactor(std::move(old));
+                });
+            }
 
             std::vector<std::shared_ptr<const void>> to_destroy;
             bool stopping = false;
             {
                 std::unique_lock lk(retired_mu_);
-                retired_cv_.wait_for(lk, std::chrono::milliseconds(25), [this]() {
-                    return reaper_stop_;
-                });
-                stopping = reaper_stop_;
-                if (stopping) {
-                    // Callers have stopped using the publisher. Drop its ownership;
-                    // external shared_ptrs can safely outlive it.
-                    to_destroy.swap(retired_objects_);
-                } else if (!retired_objects_.empty()) {
-                    std::vector<std::shared_ptr<const void>> still_busy;
-                    still_busy.reserve(retired_objects_.size());
-                    for (auto& obj : retired_objects_) {
-                        if (obj.use_count() <= 1) {
-                            to_destroy.push_back(std::move(obj));
-                        } else {
-                            still_busy.push_back(std::move(obj));
-                        }
+                auto drain_ready_locked = [&]() {
+                    if (reaper_stop_) {
+                        to_destroy.swap(retired_objects_);
+                        return;
                     }
-                    retired_objects_.swap(still_busy);
+                    if (!retired_objects_.empty()) {
+                        std::vector<std::shared_ptr<const void>> still_busy;
+                        still_busy.reserve(retired_objects_.size());
+                        for (auto& obj : retired_objects_) {
+                            if (obj.use_count() <= 1) {
+                                to_destroy.push_back(std::move(obj));
+                            } else {
+                                still_busy.push_back(std::move(obj));
+                            }
+                        }
+                        retired_objects_.swap(still_busy);
+                    }
+                };
+
+                drain_ready_locked();
+                stopping = reaper_stop_;
+                if (!stopping && to_destroy.empty()) {
+                    const bool has_pending = !retired_objects_.empty() ||
+                                             snap_rcu_.has_retired() ||
+                                             hot_rcu_.has_retired();
+                    if (!has_pending) {
+                        // Completely idle: zero periodic CPU wakeups until next retirement or shutdown!
+                        retired_cv_.wait(lk, [this]() {
+                            return reaper_stop_ || !retired_objects_.empty() ||
+                                   snap_rcu_.has_retired() || hot_rcu_.has_retired();
+                        });
+                    } else {
+                        // Active readers still holding retired snapshots/RCU slots: short bounded poll.
+                        retired_cv_.wait_for(lk, std::chrono::milliseconds(10), [this]() {
+                            return reaper_stop_;
+                        });
+                    }
+                    drain_ready_locked();
+                    stopping = reaper_stop_;
                 }
             }
             // Free unowned snapshots on this thread, outside the queue mutex.
@@ -902,8 +926,11 @@ Publications::~Publications() {
 void Publications::retire_off_reactor(std::shared_ptr<const void> obj) noexcept {
     if (!obj) return;
     try {
-        std::lock_guard lk(retired_mu_);
-        retired_objects_.push_back(std::move(obj));
+        {
+            std::lock_guard lk(retired_mu_);
+            retired_objects_.push_back(std::move(obj));
+        }
+        retired_cv_.notify_one();
     } catch (...) {}
 }
 
@@ -1015,6 +1042,10 @@ void Publications::store_hot_unlocked(std::shared_ptr<const HotArticlesProjectio
     hot_rcu_.store(std::move(next), [this](std::shared_ptr<const HotArticlesProjection> old) noexcept {
         retire_off_reactor(std::move(old));
     });
+    if (hot_rcu_.has_retired()) {
+        std::lock_guard lk(retired_mu_);
+        retired_cv_.notify_one();
+    }
 }
 
 void Publications::store_snapshot(std::shared_ptr<const PublicSnapshot> next,
@@ -1023,6 +1054,10 @@ void Publications::store_snapshot(std::shared_ptr<const PublicSnapshot> next,
     snap_rcu_.store(std::move(next), [this](std::shared_ptr<const PublicSnapshot> old) noexcept {
         retire_off_reactor(std::move(old));
     });
+    if (snap_rcu_.has_retired()) {
+        std::lock_guard rlk(retired_mu_);
+        retired_cv_.notify_one();
+    }
     if (initial_hot) store_hot_unlocked(std::move(initial_hot));
 }
 

@@ -29,8 +29,17 @@ void set_thread_worker_priority() noexcept;
 
 inline constexpr std::size_t kMaxBatchWorkers = 4;
 
+namespace detail {
+void run_cpu_batch_pooled(
+    std::size_t count,
+    std::size_t worker_count,
+    void (*thunk)(void*, std::size_t),
+    void* ctx);
+} // namespace detail
+
 // Each index must be independent. Workers claim chunks without sharing result
 // state; the caller may inspect results or publish them only after this returns.
+// Backed by a lazily-initialized persistent worker pool (zero pthread_create/join churn).
 template <typename Fn>
 void run_bounded_cpu_batch(std::size_t count, std::size_t requested_workers, Fn&& fn) {
     const auto budget = requested_workers == 0
@@ -41,40 +50,11 @@ void run_bounded_cpu_batch(std::size_t count, std::size_t requested_workers, Fn&
         for (std::size_t i = 0; i < count; ++i) fn(i);
         return;
     }
-
-    std::array<std::exception_ptr, kMaxBatchWorkers> errors{};
-    std::atomic<std::size_t> next{0};
-    auto drain = [&](std::size_t worker) noexcept {
-        try {
-            constexpr std::size_t chunk = 4;
-            for (;;) {
-                const auto first = next.fetch_add(chunk, std::memory_order_relaxed);
-                if (first >= count) break;
-                for (auto i = first; i < count && i - first < chunk; ++i) fn(i);
-            }
-        } catch (...) {
-            errors[worker] = std::current_exception();
-        }
+    using FnType = std::remove_reference_t<Fn>;
+    auto thunk = [](void* raw, std::size_t idx) {
+        (*static_cast<FnType*>(raw))(idx);
     };
-    {
-        std::vector<std::jthread> helpers;
-        helpers.reserve(worker_count - 1);
-        for (std::size_t worker = 1; worker < worker_count; ++worker) {
-            try {
-                helpers.emplace_back([&, worker] {
-                    set_thread_worker_priority();
-                    drain(worker);
-                });
-            } catch (const std::system_error&) {
-                // Runtime thread limit: the caller and any existing helpers finish the batch.
-                break;
-            }
-        }
-        drain(0);
-    }
-    for (const auto& error : errors) {
-        if (error) std::rethrow_exception(error);
-    }
+    detail::run_cpu_batch_pooled(count, worker_count, thunk, const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
 }
 
 

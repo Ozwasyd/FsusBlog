@@ -209,6 +209,18 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     check(!page.page_hits[0].snippet.empty() && !page.page_hits[0].highlights.empty(),
           "Lazy snippet & UTF-16 highlights populated on returned page");
 
+    // Verify direct-streamed encode_public_search_v2_frame decodes cleanly via wire::Aeds::decode_record<PublicSearchResult>
+    {
+        auto v2_frame = eng1.encode_public_search_v2_frame(1, page.total_matches, page.page_hits, docs, "cursorABC",
+                                                           page.total_relation, page.primary_count, page.relaxed_count);
+        auto decoded = wire::Aeds::decode_record<wire::PublicSearchResult>(v2_frame);
+        check(decoded.generation == 1 && decoded.total_count == page.total_matches &&
+              decoded.has_more && decoded.next_cursor == "cursorABC" &&
+              decoded.items.size() == page.page_hits.size() &&
+              decoded.items[0].id == 777 && !decoded.items[0].snippet.empty() && !decoded.items[0].highlights.empty(),
+              "Direct-streamed PublicSearchResult frame decodes identically via wire::Aeds::decode_record");
+    }
+
     // Single-term high-frequency query over 1,500 docs -> verify WAND Top-K + cache SingleFlight
     auto broad = eng1.search_page("engineering", std::nullopt, std::nullopt, false, 0, 10);
     check(broad.page_hits.size() == 10 && broad.total_matches >= 1400 && broad.has_more,
