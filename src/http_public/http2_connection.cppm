@@ -32,6 +32,15 @@ public:
     // A null response transfers dispatch to an asynchronous owner. In that
     // case the caller may move request storage and later call complete(id).
     using Dispatch = std::function<std::optional<http::Response>(std::uint32_t, http::Request&)>;
+    struct FileRead {
+        std::stop_source cancel;
+        std::unique_ptr<std::uint8_t[]> bytes;
+        std::size_t length = 0;
+        std::size_t received = 0;
+    };
+    // Returning an empty handle defers admission when the read budget is full.
+    using FileReader = std::function<std::shared_ptr<FileRead>(
+        std::uint32_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
     using ResponseMeta = fsus::http2::ResponseMeta;
     using Config = ConnectionConfig;
 
@@ -63,18 +72,21 @@ public:
                               std::int64_t now_ns = 0);
     [[nodiscard]] bool complete(std::uint32_t id, http::Response response, const Sink& sink, ResponseMeta meta = {});
     // One fair sweep of up to max_frames DATA frames. Return nullopt on sink failure; zero means blocked/idle.
-    [[nodiscard]] std::optional<std::size_t> pump(const Sink& sink, std::int64_t now_ns = 0, std::size_t max_frames = StreamCap);
+    [[nodiscard]] std::optional<std::size_t> pump(const Sink& sink, std::int64_t now_ns = 0,
+                                                  std::size_t max_frames = StreamCap,
+                                                  const FileReader& read_file = {});
+    [[nodiscard]] bool complete_file_read(std::uint32_t id, const std::shared_ptr<FileRead>& read) noexcept;
 
     [[nodiscard]] std::size_t recommended_data_frame_cap() const noexcept;
     [[nodiscard]] bool active() const noexcept { return active_streams_ != 0; }
     [[nodiscard]] std::size_t active_stream_count() const noexcept { return active_streams_; }
     [[nodiscard]] bool has_pending_headers() const noexcept { return ingress_.has_pending_headers(); }
     [[nodiscard]] bool has_receiving_stream() const noexcept;
-    [[nodiscard]] bool has_stalled_response() const noexcept;
+    [[nodiscard]] bool has_stalled_response(std::int64_t now_ns) const noexcept;
     [[nodiscard]] bool has_ready_data_now(std::int64_t now_ns) const noexcept;
     [[nodiscard]] bool is_stopped() const noexcept { return stopped_; }
     [[nodiscard]] bool is_draining() const noexcept { return local_going_away_ || peer_going_away_; }
-    [[nodiscard]] std::int64_t earliest_pace_ns() const noexcept;
+    [[nodiscard]] std::int64_t next_send_wake_ns(std::int64_t now_ns) const noexcept;
 
     // Live adaptive telemetry (for stats & tests)
     [[nodiscard]] std::int64_t srtt_ns() const noexcept { return srtt_ns_; }
@@ -85,6 +97,23 @@ public:
     [[nodiscard]] std::uint64_t take_bdp_window_grows() noexcept { return std::exchange(bdp_window_grows_, 0); }
 
 private:
+    struct FileStream {
+        ~FileStream() {
+            if (read) read->cancel.request_stop();
+        }
+
+        std::shared_ptr<const sys::FileFd> fd;
+        std::uint64_t offset = 0;
+        std::size_t length = 0;
+        std::size_t burst_bytes = 0;
+        std::size_t pace_bytes_per_sec = 0;
+        std::int64_t next_pace_ns = 0;
+        std::function<bool()> still_valid;
+        std::shared_ptr<FileRead> read;
+        std::size_t read_sent = 0;
+        bool read_ready = false;
+    };
+
     struct Stream {
         Stream() = default;
         Stream(Stream&&) noexcept = default;
@@ -95,13 +124,7 @@ private:
         http::Request request;
         std::optional<std::size_t> length;
         Owner response;
-        sys::FileFd file;
-        std::uint64_t file_offset = 0;
-        std::size_t file_length = 0;
-        std::size_t file_burst_bytes = 0;
-        std::size_t file_pace_bytes_per_sec = 0;
-        std::int64_t next_pace_ns = 0;
-        std::function<bool()> file_still_valid;
+        std::unique_ptr<FileStream> file;
         std::int64_t send_credit = 65'535;
         std::uint32_t recv_window = LocalStreamRecvWindow;
         std::uint32_t recv_consumed = 0;
@@ -120,7 +143,6 @@ private:
     // Keep IDs contiguous and separate from the larger, lazily grown Stream objects.
     std::array<std::uint32_t, StreamCap> stream_ids_{};
     std::vector<Stream> streams_;
-    std::vector<std::uint8_t> file_scratch_;
     Ingress ingress_;
     hpack::Decoder decoder_;
     std::vector<hpack::Header> headers_;
@@ -161,6 +183,7 @@ private:
     using ReadyMask = std::uint64_t;
     static_assert(StreamCap == std::numeric_limits<ReadyMask>::digits);
     ReadyMask send_ready_ = 0;
+    std::int64_t file_retry_ns_ = 0;
     unsigned cursor_ = 0;
     std::uint32_t rapid_reset_score_ = 0;
     std::uint32_t control_flood_score_ = 0;

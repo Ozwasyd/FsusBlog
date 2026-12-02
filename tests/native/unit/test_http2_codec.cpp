@@ -495,91 +495,7 @@ void test_http2_protocol_hardening() {
               "Oversized HTTP/2 request receives status 413");
     }
 
-    // 4. File-backed (sendfile_fd) streaming, HEAD without DATA, pacing, and mid-stream revocation
-    {
-        auto tmp = sys::FileFd::create_unlinked_temp();
-        std::vector<std::uint8_t> pattern(96 * 1024);
-        for (std::size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<std::uint8_t>((i * 73 + 19) & 255);
-        tmp.write_all(pattern);
-
-        std::atomic<bool> valid_flag{true};
-        auto make_file_resp = [&](bool head_method, bool with_pacing, bool with_revoke) {
-            auto f = sys::FileFd::create_unlinked_temp();
-            f.write_all(pattern);
-            http::Response r;
-            r.status = 200;
-            r.content_type = "application/octet-stream";
-            r.sendfile_fd = f.release();
-            r.sendfile_offset = 0;
-            r.sendfile_length = pattern.size();
-            if (with_pacing) {
-                r.sendfile_burst_bytes = 32 * 1024;
-                r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
-            }
-            if (with_revoke) {
-                r.sendfile_still_valid = [&valid_flag]() noexcept { return valid_flag.load(std::memory_order_acquire); };
-            }
-            (void)head_method;
-            return r;
-        };
-
-        Connection conn;
-        out.clear();
-        const Connection::Dispatch disp = [&](std::uint32_t id, http::Request& r) {
-            if (r.method == http::Method::Head) return make_file_resp(true, false, false);
-            if (id == 3) return make_file_resp(false, true, false);
-            return make_file_resp(false, false, true);
-        };
-        constexpr std::array<std::uint8_t, 6> big_win{0, 4, 0, 0x08, 0, 0}; // 512 KiB stream window
-        constexpr std::array<std::uint8_t, 4> big_conn{0, 0x08, 0, 0};
-        check(conn.begin(sink) && conn.accept({big_win, 0, 4, 0}, sink, disp) &&
-              conn.accept({big_conn, 0, 8, 0}, sink, disp), "Begin file streaming fixture");
-
-        // HEAD / -> content-length: 98304, END_STREAM, 0 DATA
-        std::vector<std::uint8_t> head_req = from_hex("020448454144868441096c6f63616c686f7374").value();
-        check(conn.accept({head_req, 1, 1, 5}, sink, disp) &&
-              out.back().type == 1 && (out.back().flags & 1) != 0 && !conn.active(),
-              "HTTP/2 HEAD on sendfile_fd sends END_STREAM with no DATA and releases fd");
-
-        // Paced GET on stream 3 (burst 32 KiB, total 96 KiB)
-        const auto get_req = from_hex("82868441096c6f63616c686f7374").value();
-        check(conn.accept({get_req, 3, 1, 5}, sink, disp), "Start paced sendfile HTTP/2 stream");
-        std::vector<std::uint8_t> received;
-        std::int64_t now_ns = 1'000'000'000LL;
-        auto collect = [&]() {
-            for (const auto& e : out) {
-                if (e.type == 0 && e.id == 3) received.insert(received.end(), e.payload.begin(), e.payload.end());
-            }
-            out.clear();
-        };
-        out.clear();
-        // Burst 32 KiB (2 frames of 16 KiB) + 1st paced chunk (16 KiB) = 48 KiB before timer pauses
-        for (int i = 0; i < 4; ++i) (void)conn.pump(sink, now_ns);
-        collect();
-        check(received.size() == 48 * 1024 && conn.earliest_pace_ns() > now_ns &&
-              conn.pump(sink, now_ns) == 0,
-              "HTTP/2 paced sendfile pauses cleanly after burst + first paced frame");
-        while (conn.active()) {
-            const auto due = conn.earliest_pace_ns();
-            if (due > now_ns) now_ns = due;
-            const auto n = conn.pump(sink, now_ns);
-            check(n.has_value(), "HTTP/2 paced sendfile makes progress");
-            collect();
-        }
-        check(received == pattern, "HTTP/2 paced sendfile delivers exact 96 KiB bytes");
-
-        // Revoked file stream 5 -> RST_STREAM(CANCEL)
-        out.clear();
-        check(conn.accept({get_req, 5, 1, 5}, sink, disp), "Start revocable sendfile stream");
-        check(conn.pump(sink, now_ns, 1) == 16'384, "Send first 16 KiB chunk before revocation");
-        valid_flag.store(false, std::memory_order_release);
-        out.clear();
-        check(conn.pump(sink, now_ns, 1) == 0 && !out.empty() &&
-              out.back().type == 3 && out.back().id == 5 && last_error_code() == 8 && !conn.active(),
-              "Mid-stream sendfile revocation emits RST_STREAM(CANCEL) cleanly");
-    }
-
-    // 5. Large (> 8 MiB) owned response streams through OutputQueue without hitting multi-stream cap
+    // 4. Large (> 8 MiB) owned response streams through OutputQueue without hitting multi-stream cap
     {
         Connection conn;
         OutputQueue queue;
@@ -618,7 +534,7 @@ void test_http2_protocol_hardening() {
               "9 MiB owned response drains completely through bounded OutputQueue");
     }
 
-    // 6. GOAWAY graceful shutdown
+    // 5. GOAWAY graceful shutdown
     {
         Connection conn;
         out.clear();
@@ -640,7 +556,7 @@ void test_http2_protocol_hardening() {
               "In-flight stream before GOAWAY completes cleanly");
     }
 
-    // 7. Rapid Reset (CVE-2023-44487) and PING flood defense -> GOAWAY(ENHANCE_YOUR_CALM)
+    // 6. Rapid Reset (CVE-2023-44487) and PING flood defense -> GOAWAY(ENHANCE_YOUR_CALM)
     {
         Connection rr;
         out.clear();
@@ -676,7 +592,156 @@ void test_http2_protocol_hardening() {
               "Control-frame PING flood terminates with GOAWAY(ENHANCE_YOUR_CALM)");
     }
 
-    std::cout << "  [PASS] HTTP/2 Protocol Hardening (Static Sec HPACK, Batched Flow Control, Trailers, 413, Sendfile/Pacing/Revoke, 9MiB Stream, GOAWAY, Rapid-Reset)\n";
+    std::cout << "  [PASS] HTTP/2 Protocol Hardening (Static Sec HPACK, Batched Flow Control, Trailers, 413, 9MiB Stream, GOAWAY, Rapid-Reset)\n";
+}
+
+void test_http2_file_prefetch() {
+    using namespace http2;
+    struct Frame {
+        std::uint8_t type, flags;
+        std::uint32_t id;
+        std::vector<std::uint8_t> payload;
+    };
+    std::vector<Frame> out;
+    const Connection::Sink sink = [&](auto header, auto payload, const Connection::Owner&) {
+        std::uint32_t id = 0;
+        for (auto v : header.subspan(5, 4)) id = (id << 8) | v;
+        out.push_back({header[3], header[4], id, {payload.begin(), payload.end()}});
+        return true;
+    };
+
+    constexpr std::size_t offset = 31;
+    constexpr std::uint32_t burst = 32 * 1024;
+    std::vector<std::uint8_t> pattern(96 * 1024);
+    for (std::size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<std::uint8_t>((i * 73 + 19) & 255);
+
+    Connection conn;
+    bool valid = true;
+    const Connection::Dispatch disp = [&](std::uint32_t id, http::Request&) {
+        if (id == 5) return http::Response::text("hot");
+        auto f = sys::FileFd::create_unlinked_temp();
+        if (id != 11) {
+            f.write_all(std::array<std::uint8_t, offset>{});
+            f.write_all(pattern);
+            f.write_all(std::array<std::uint8_t, 8>{});
+        }
+        http::Response r;
+        r.status = id == 3 ? 206 : 200;
+        r.content_type = "application/octet-stream";
+        r.sendfile_fd = f.release();
+        r.sendfile_offset = offset;
+        r.sendfile_length = pattern.size();
+        if (id == 3) {
+            r.sendfile_burst_bytes = burst;
+            r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        }
+        if (id == 7) r.sendfile_still_valid = [&valid] { return valid; };
+        return r;
+    };
+
+    struct PendingRead {
+        std::uint32_t id;
+        std::shared_ptr<const sys::FileFd> fd;
+        std::uint64_t offset;
+        std::shared_ptr<Connection::FileRead> result;
+    };
+    std::optional<PendingRead> pending;
+    bool admit_read = true;
+    unsigned submissions = 0;
+    const Connection::FileReader read_file = [&](auto id, const auto& fd, auto read_offset, auto length)
+        -> std::shared_ptr<Connection::FileRead> {
+        ++submissions;
+        if (!admit_read) return {};
+        check(!pending && length > 0 && length <= Connection::MaxAdaptiveDataFrame, "At most one bounded file read");
+        auto result = std::make_shared<Connection::FileRead>();
+        result->length = length;
+        pending.emplace(PendingRead{id, fd, read_offset, result});
+        return result;
+    };
+    const auto finish_read = [&] {
+        check(pending.has_value(), "File read was scheduled");
+        auto [id, fd, read_offset, result] = std::move(*pending);
+        pending.reset();
+        result->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(result->length);
+        result->received = fd->pread_exact({result->bytes.get(), result->length}, read_offset);
+        check(conn.complete_file_read(id, result), "Apply read completion to its stream");
+    };
+
+    constexpr std::array<std::uint8_t, 6> no_window{0, 4, 0, 0, 0, 0};
+    constexpr std::array<std::uint8_t, 6> big_window{0, 4, 0, 0x08, 0, 0};
+    constexpr std::array<std::uint8_t, 4> conn_increment{0, 0x08, 0, 0};
+    const auto head_req = from_hex("020448454144868441096c6f63616c686f7374").value();
+    const auto get_req = from_hex("82868441096c6f63616c686f7374").value();
+    std::int64_t now_ns = 1'000'000'000LL;
+    const auto pump = [&] { return conn.pump(sink, now_ns, Connection::StreamCap, read_file).value(); };
+
+    out.clear();
+    check(conn.begin(sink) && conn.accept({no_window, 0, 4, 0}, sink, disp) &&
+          conn.accept({conn_increment, 0, 8, 0}, sink, disp), "Begin file streaming fixture");
+    check(conn.accept({head_req, 1, 1, 5}, sink, disp) &&
+          out.back().type == 1 && (out.back().flags & 1) != 0 && !conn.active() && pump() == 0 && submissions == 0,
+          "File HEAD ends on the headers without scheduling a read");
+
+    check(conn.accept({get_req, 3, 1, 5}, sink, disp) && pump() == 0 && submissions == 0,
+          "File reads wait for stream flow credit");
+    check(conn.accept({big_window, 0, 4, 0}, sink, disp), "Grant stream credit");
+    admit_read = false;
+    check(pump() == 0 && submissions == 1 && !conn.has_ready_data_now(now_ns) &&
+          conn.next_send_wake_ns(now_ns) > now_ns && pump() == 0 && submissions == 1,
+          "File-read saturation backs off until the admission retry");
+    now_ns = conn.next_send_wake_ns(now_ns);
+    admit_read = true;
+    check(pump() == 0 && pending && pending->offset == offset && pending->result->length == burst &&
+          !conn.has_ready_data_now(now_ns) && conn.next_send_wake_ns(now_ns) == 0,
+          "Read starts at the requested offset, stops at the burst boundary, and waits for completion");
+    check(conn.accept({get_req, 5, 1, 5}, sink, disp) && pump() == 3 &&
+          out.back().type == 0 && out.back().id == 5,
+          "Same-connection hot DATA is delivered while a file read is pending");
+
+    finish_read();
+    check(conn.accept({no_window, 0, 4, 0}, sink, disp) && pump() == 0,
+          "Completed prefetch cannot send after peer withdraws stream credit");
+    check(conn.accept({big_window, 0, 4, 0}, sink, disp), "Reopen stream credit");
+    out.clear();
+    check(pump() == 16'384 && pump() == 16'384 && pump() == 0 && pending &&
+          pending->offset == offset + burst && pending->result->length == 64 * 1024,
+          "Paced body prefetch coalesces reads without changing DATA framing");
+    finish_read();
+    check(pump() == 16'384 && conn.next_send_wake_ns(now_ns) > now_ns && pump() == 0,
+          "Buffered bytes still wait for the next pacing tick");
+    for (int i = 0; i < 3; ++i) {
+        now_ns = conn.next_send_wake_ns(now_ns);
+        check(pump() == 16'384, "Paced DATA advances at its deadline");
+    }
+    std::vector<std::uint8_t> received;
+    for (const auto& e : out) {
+        if (e.type == 0 && e.id == 3) received.insert(received.end(), e.payload.begin(), e.payload.end());
+    }
+    check(!conn.active() && received == pattern && (out.back().flags & 1) != 0,
+          "File response delivers precisely the requested bytes in order");
+
+    check(conn.accept({get_req, 7, 1, 5}, sink, disp) && pump() == 0, "Start revocable file read");
+    finish_read();
+    check(pump() == 16'384, "Deliver the first frame from a prefetched chunk");
+    valid = false;
+    out.clear();
+    check(pump() == 0 && !out.empty() && out.back().type == 3 && out.back().id == 7 &&
+          out.back().payload == std::vector<std::uint8_t>{0, 0, 0, 8} && !conn.active(),
+          "Revocation cancels even when additional bytes are buffered");
+
+    check(conn.accept({get_req, 9, 1, 5}, sink, disp) && pump() == 0 && pending.has_value(),
+          "Start file read before peer reset");
+    auto cancelled = std::exchange(pending, std::nullopt);
+    constexpr std::array<std::uint8_t, 4> reset_cancel{0, 0, 0, 8};
+    check(conn.accept({reset_cancel, 9, 3, 0}, sink, disp) && cancelled->result->cancel.stop_requested(),
+          "Peer reset cancels the outstanding file read");
+    check(conn.accept({get_req, 11, 1, 5}, sink, disp) &&
+          !conn.complete_file_read(9, cancelled->result) && pump() == 0,
+          "Late file completion cannot attach to a reused stream slot");
+    finish_read();
+    check(pump() == 0 && out.back().type == 3 && out.back().id == 11 &&
+          out.back().payload == std::vector<std::uint8_t>{0, 0, 0, 2} && !conn.active(),
+          "Truncated file still resets the stream with INTERNAL_ERROR");
 }
 
 void test_http2_adaptive_transport() {
@@ -1138,6 +1203,7 @@ const fsus::test::Registrar reg_h2_ingress{"http2", "connection_ingress", fsus::
 const fsus::test::Registrar reg_h2_fields{"http2", "request_response_fields", fsus::test::Tier::Fast, test_http2_request_and_response_fields};
 const fsus::test::Registrar reg_h2_windows{"http2", "data_windows", fsus::test::Tier::Fast, test_http2_data_windows};
 const fsus::test::Registrar reg_h2_hardening{"http2", "protocol_hardening", fsus::test::Tier::Fast, test_http2_protocol_hardening};
+const fsus::test::Registrar reg_h2_file_prefetch{"http2", "file_prefetch", fsus::test::Tier::Fast, test_http2_file_prefetch};
 const fsus::test::Registrar reg_h2_adaptive{"http2", "adaptive_transport", fsus::test::Tier::Fast, test_http2_adaptive_transport};
 const fsus::test::Registrar reg_h2_late{"http2", "late_completion", fsus::test::Tier::Fast, test_http2_late_completion};
 const fsus::test::Registrar reg_h2_short_write{"http2", "short_write_queue", fsus::test::Tier::Fast, test_http2_short_write_queue};
