@@ -662,11 +662,10 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
     snap->preencoded_seo_aeds = contracts::encode_seo_config_frame(snap->seo);
     snap->preencoded_compliance_aeds = contracts::encode_compliance_config_frame(snap->compliance);
-    snap->preencoded_hot_top10_aeds = contracts::encode_article_hot_frame(snap->generation, snap->articles);
-    snap->preencoded_rss_xml = {'<', 'r', 's', 's', '/', '>'};
-    snap->preencoded_atom_xml = {'<', 'f', 'e', 'e', 'd', '/', '>'};
-    snap->preencoded_feed_json = {'{', '}'};
-    snap->preencoded_sitemap_xml = {'<', 'u', '/', '>'};
+    snap->preencoded_rss.raw = {'<', 'r', 's', 's', '/', '>'};
+    snap->preencoded_atom.raw = {'<', 'f', 'e', 'e', 'd', '/', '>'};
+    snap->preencoded_feed_json_blob.raw = {'{', '}'};
+    snap->preencoded_sitemap.raw = {'<', 'u', '/', '>'};
     snap->preencoded_robots_txt = {'O', 'K'};
     snap->preencoded_manifest_json = {'{', '}'};
     snap->preencoded_index_shell_html = {'<', 'h', 't', 'm', 'l', '/', '>'};
