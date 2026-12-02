@@ -1,0 +1,524 @@
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.aeds;
+import fsus.contracts;
+import fsus.pg;
+import fsus.http;
+import fsus.server.context;
+import fsus.server.domains;
+import fsus.test;
+import fsus.test.http;
+import fsus.test.pg;
+
+using namespace fsus;
+using fsus::test::require;
+
+namespace {
+
+void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, bool mixed_summaries) {
+    using Class = pg::DbClass;
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_admins = 20;
+    opts.num_users = 50;
+    opts.num_cats = 12;
+    opts.num_tags = 25;
+    opts.num_articles = num_articles;
+    opts.long_bodies = long_bodies;
+    opts.include_tombstone_term = true;
+    opts.mixed_summaries = mixed_summaries;
+    (void)fsus::test::seed_dataset(db, opts);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool pool(cfg, 1);
+    pool.prewarm(1);
+    server::Publications pubs(caps, lease);
+
+    const auto initial = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(initial && initial->articles.size() == static_cast<std::size_t>(num_articles) &&
+            initial->body_rows_read == static_cast<std::size_t>(num_articles) && initial->body_bytes_read > 0,
+            "Cold rebuild_from_db loads every article body");
+
+    const auto id = initial->articles.front().id;
+    const std::array key{pg::PgParam::i32(id)};
+    auto rebuild = [&](bool changed) {
+        const auto previous = pubs.current();
+        pg::PgPool single_pool(cfg, 1);
+        single_pool.prewarm(1);
+        const auto next = pubs.rebuild_from_db(single_pool, Class::PublicRead);
+        const auto lease_us = single_pool.p99_lease_us(Class::PublicRead);
+        require(next && next->articles.size() == previous->articles.size() && lease_us > 0 &&
+                single_pool.p99_slot_wait_us(Class::PublicRead) == 0, "Isolate one snapshot DB lease");
+        std::size_t changed_bytes = 0;
+        std::size_t changed_bodies = 0;
+        for (const auto& article : next->articles) {
+            const auto& old = previous->articles[previous->article_index_by_id.at(article.id)];
+            if (article.body_markdown == old.body_markdown) {
+                if (article.revision == old.revision && article.published_generation == old.published_generation &&
+                    article.body_markdown.size() > 0) {
+                    require(std::string_view(article.body_markdown).data() == std::string_view(old.body_markdown).data(),
+                            "Unchanged revisions share their immutable body storage");
+                }
+                continue;
+            }
+            require(article.id == id && article.revision == old.revision + 1 &&
+                    article.published_generation > old.published_generation,
+                    "Only the fixture publication changes its body");
+            const auto new_body = std::string_view(article.body_markdown);
+            const auto old_body = std::string_view(old.body_markdown);
+            constexpr std::string_view edit = "Baseline edit. ";
+            require(new_body.starts_with(edit) && new_body.substr(edit.size()) == old_body,
+                    "A retained snapshot still has the preceding revision's exact body");
+            changed_bytes += article.body_markdown.size();
+            ++changed_bodies;
+        }
+        require(changed_bodies == static_cast<std::size_t>(changed) &&
+                next->body_rows_read == changed_bodies && next->body_bytes_read == changed_bytes,
+                "Warm snapshot reads only the changed body from PostgreSQL");
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        rebuild(false);
+        {
+            pg::PgTransaction tx(db);
+            (void)db.execute(
+                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                "SELECT ar.article_id, ar.revision+1, ar.title, 'Baseline edit. ' || ar.body, now(), ar.author_summary "
+                "FROM public.article_publication ap JOIN public.article_revision ar "
+                "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE ap.article_id=$1", key);
+            (void)db.execute(
+                "UPDATE public.article_publication SET revision=revision+1, publication_no=publication_no+1, "
+                "publication_id=(SELECT MAX(publication_id)+1 FROM public.article_publication), published_at=now() "
+                "WHERE article_id=$1", key);
+            (void)db.execute(
+                "UPDATE public.article a SET revision=ap.revision, published_revision=ap.revision, "
+                "publication_count=ap.publication_no, body=ar.body, updated_at=now() "
+                "FROM public.article_publication ap JOIN public.article_revision ar "
+                "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE a.id=ap.article_id AND a.id=$1", key);
+            tx.commit();
+        }
+        rebuild(true);
+    }
+
+    const auto previous = pubs.current();
+    const auto& with_category = previous->articles[1];
+    const auto& rights_only = previous->articles[2];
+    const auto category_id = with_category.category_id;
+    const auto rights_id = rights_only.id;
+    require(rights_only.category_id != category_id, "Rights-only fixture is outside the renamed category");
+    const auto keep_id = with_category.id;
+    const auto& removed = previous->articles.back();
+    const auto remove_id = removed.id;
+    constexpr std::string_view deleted_term = "tombstonefixtureterm";
+    require(!removed.tags.empty(), "Deleted fixture must have published tag edges");
+    const auto deleted_tag = removed.tags.front().id;
+    const auto finds_removed = [&](const auto& snap) {
+        const auto hits = snap->search_engine.search(deleted_term, std::nullopt, deleted_tag);
+        return std::ranges::any_of(hits, [&](const auto& hit) { return hit.article_id == remove_id; });
+    };
+    require(finds_removed(previous), "Deleted fixture is searchable through its tag before deletion");
+    (void)db.execute_args("UPDATE public.category SET name='Snapshot baseline renamed category' WHERE id=$1", category_id);
+    (void)db.execute_args("UPDATE public.article_revision_rights SET max_excerpt_chars=17, allow_code_copy=false "
+                          "WHERE article_id=$1 AND revision=$2", rights_id, rights_only.revision);
+    (void)db.execute_args("UPDATE public.article SET deleted=true WHERE id=$1", remove_id);
+
+    const auto changed_scope = pubs.rebuild_from_db(pool, Class::PublicRead);
+    const auto& kept = changed_scope->articles[changed_scope->article_index_by_id.at(keep_id)];
+    const auto& updated_rights = changed_scope->articles[changed_scope->article_index_by_id.at(rights_id)].rights;
+    require(updated_rights && updated_rights->max_excerpt_chars == 17 && !updated_rights->allow_code_copy &&
+            changed_scope->prewarmed_articles.at(rights_id)->detail_aeds !=
+                previous->prewarmed_articles.at(rights_id)->detail_aeds,
+            "A rights-only change invalidates the cached public AEDS bytes");
+    require(changed_scope->body_rows_read == 0 && changed_scope->body_bytes_read == 0 &&
+            changed_scope->articles.size() + 1 == previous->articles.size() &&
+            !changed_scope->article_index_by_id.contains(remove_id) &&
+            kept.category_name == "Snapshot baseline renamed category" &&
+            kept.body_markdown == with_category.body_markdown,
+            "A category rename and deletion are visible without refetching retained bodies");
+    require(db.scalar("SELECT 1 FROM public.article_publication WHERE article_id=$1",
+                      std::array{pg::PgParam::i32(remove_id)}).has_value() &&
+            !finds_removed(changed_scope),
+            "A retained publication row cannot make a deleted article searchable");
+    for (const auto& tag : removed.tags) {
+        const auto count = [&](const auto& snap) { return snap->tag_counts.at(snap->tag_index_by_id.at(tag.id)); };
+        const auto no_deleted_posts = [&](const auto& indices) {
+            const auto& slots = indices.at(tag.id);
+            return std::ranges::none_of(slots, [&](const auto slot) {
+                return changed_scope->articles.at(slot).id == remove_id;
+            });
+        };
+        require(count(changed_scope) + 1 == count(previous) &&
+                no_deleted_posts(changed_scope->articles_by_tag) &&
+                no_deleted_posts(changed_scope->related_tag_window),
+                "Retained tag edges do not leak into counts, lists or related candidates");
+    }
+
+    server::Publications full(caps, lease);
+    const auto cold = full.rebuild_from_db(pool, Class::PublicRead);
+    require(cold->body_rows_read == changed_scope->articles.size() && cold->generation == changed_scope->generation &&
+            cold->preencoded_home_10.raw == changed_scope->preencoded_home_10.raw &&
+            cold->preencoded_rss.raw == changed_scope->preencoded_rss.raw,
+            "Warm and full reads produce the same home and RSS bytes");
+    require(cold->preencoded_tags_aeds == changed_scope->preencoded_tags_aeds &&
+            cold->articles_by_tag == changed_scope->articles_by_tag &&
+            cold->related_tag_window == changed_scope->related_tag_window && !finds_removed(cold),
+            "Cold and warm tag projections both exclude the deleted publication");
+    for (const auto& article : cold->articles) {
+        const auto& warm = changed_scope->articles[changed_scope->article_index_by_id.at(article.id)];
+        require(warm.summary == article.summary, "Every generated and authored summary matches cold build");
+    }
+    for (const auto& [article, artifact] : cold->prewarmed_articles) {
+        const auto& warm = changed_scope->prewarmed_articles.at(article);
+        require(artifact->detail_aeds == warm->detail_aeds && artifact->page_html == warm->page_html,
+                "Warm and full reads produce the same prewarmed AEDS and HTML bytes");
+    }
+
+    if (mixed_summaries) {
+        constexpr int blank_id = 2;
+        const auto& blank = cold->articles[cold->article_index_by_id.at(blank_id)];
+        require(blank.summary.empty(), "An unclosed code fence contributes no fallback text");
+        require(initial->articles.front().summary != previous->articles.front().summary &&
+                previous->articles.front().summary.starts_with("Baseline edit"),
+                "The changed publication generates a fresh fallback summary");
+
+        // Published revision text & author_summary are immutable once published (commit 9c0557d);
+        // summary edits publish a new revision and refresh only that 1 changed row.
+        auto publish_summary_revision = [&](std::optional<std::string_view> new_summary) {
+            pg::PgTransaction tx(db);
+            const std::array p_ins{
+                pg::PgParam::i32(id),
+                new_summary ? pg::PgParam::text(*new_summary) : pg::PgParam::null(pg::oid::Text),
+            };
+            (void)db.execute(
+                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                "SELECT ar.article_id, ar.revision+1, ar.title, ar.body, now(), $2 "
+                "FROM public.article_publication ap JOIN public.article_revision ar "
+                "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE ap.article_id=$1", p_ins);
+            (void)db.execute(
+                "UPDATE public.article_publication SET revision=revision+1, publication_no=publication_no+1, "
+                "publication_id=(SELECT MAX(publication_id)+1 FROM public.article_publication), published_at=now() "
+                "WHERE article_id=$1", key);
+            (void)db.execute(
+                "UPDATE public.article a SET revision=ap.revision, published_revision=ap.revision, "
+                "publication_count=ap.publication_no, updated_at=now() "
+                "FROM public.article_publication ap WHERE a.id=ap.article_id AND a.id=$1", key);
+            tx.commit();
+        };
+
+        publish_summary_revision("Authored override");
+        const auto explicit_snapshot = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(explicit_snapshot->body_rows_read == 1 && explicit_snapshot->articles.front().summary == "Authored override",
+                "Publishing a new revision with an authored summary fetches only that revision and takes priority");
+        const auto explicit_warm = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(explicit_warm->body_rows_read == 0 && explicit_warm->articles.front().summary == "Authored override",
+                "Unchanged warm rebuild retains the authored summary with zero body reads");
+
+        publish_summary_revision(std::nullopt);
+        const auto cleared = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(cleared->body_rows_read == 1 && cleared->articles.front().summary == previous->articles.front().summary,
+                "Publishing a revision with NULL author_summary clears the override and regenerates fallback text");
+        const auto cleared_warm = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(cleared_warm->body_rows_read == 0 && cleared_warm->articles.front().summary == previous->articles.front().summary,
+                "Unchanged warm rebuild retains the regenerated fallback summary with zero body reads");
+    }
+
+    const auto before_tags = pubs.current();
+    const auto link_it = std::ranges::find_if(before_tags->articles, [](const auto& a) {
+        return a.tags.size() >= 2;
+    });
+    require(link_it != before_tags->articles.end(), "Tag fixture has at least two links");
+    const auto& linked = *link_it;
+    const auto renamed_id = linked.tags.front().id;
+    const auto unlink_id = linked.tags.back().id;
+    (void)db.execute_args("UPDATE public.tag SET description='Fixture tag description' WHERE id=$1", renamed_id);
+    const auto description_only = pubs.rebuild_from_db(pool, Class::PublicRead);
+    auto metadata_frame = [&](const auto& snap) {
+        const auto pos = snap->tag_index_by_id.at(renamed_id);
+        const auto& tag = snap->tags.at(pos);
+        return contracts::encode_taxonomy_exact_metadata_frame(
+            snap->generation, tag.id, true, tag.name, tag.description, snap->tag_counts.at(pos));
+    };
+    const auto& description_tags =
+        description_only->articles.at(description_only->article_index_by_id.at(linked.id)).tags;
+    require(description_only->body_rows_read == 0 && description_tags.front().description == "Fixture tag description" &&
+            metadata_frame(description_only) != metadata_frame(before_tags) &&
+            description_only->preencoded_tags_aeds == before_tags->preencoded_tags_aeds &&
+            description_only->search_engine.build_stats().analyzed_docs == 0,
+            "A tag description refresh changes exact metadata, not the tag list or analyzed documents");
+
+    (void)db.execute_args("UPDATE public.tag SET name='Fixture renamed tag' WHERE id=$1", renamed_id);
+    (void)db.execute_args("DELETE FROM public.article_revision_tag WHERE article_id=$1 AND revision=$2 AND tag_id=$3",
+                          linked.id, linked.revision, unlink_id);
+    const auto edited_tags = pubs.rebuild_from_db(pool, Class::PublicRead);
+    const auto& kept_tags = edited_tags->articles.at(edited_tags->article_index_by_id.at(linked.id)).tags;
+    require(edited_tags->body_rows_read == 0 && kept_tags.size() == linked.tags.size() - 1 &&
+            kept_tags.front().name == "Fixture renamed tag" &&
+            std::ranges::is_sorted(kept_tags, {}, &contracts::TagItem::id) &&
+            std::ranges::none_of(kept_tags, [&](const auto& tag) { return tag.id == unlink_id; }),
+            "Tag name, sorted order and unlink are reflected without rereading bodies");
+    require(edited_tags->tag_counts.at(edited_tags->tag_index_by_id.at(unlink_id)) + 1 ==
+            before_tags->tag_counts.at(before_tags->tag_index_by_id.at(unlink_id)),
+            "Removing one link decreases its taxonomy article count");
+
+    server::Publications tag_reference(caps, lease);
+    const auto cold_tags = tag_reference.rebuild_from_db(pool, Class::PublicRead);
+    require(edited_tags->preencoded_tags_aeds == cold_tags->preencoded_tags_aeds &&
+            edited_tags->preencoded_home_10.raw == cold_tags->preencoded_home_10.raw &&
+            edited_tags->search_engine.local_fspk_etag() == cold_tags->search_engine.local_fspk_etag(),
+            "Warm and cold tag projection preserves taxonomy, home and local search bytes");
+
+    require(with_category.category_id > 0 && rights_only.category_id > 0, "Fixture starts with two category links");
+    {
+        pg::PgTransaction tx(db);
+        (void)db.execute_args("UPDATE public.article_revision_category SET category_id=$3 "
+                              "WHERE article_id=$1 AND revision=$2", with_category.id, with_category.revision, rights_only.category_id);
+        (void)db.execute_args("DELETE FROM public.article_revision_category "
+                              "WHERE article_id=$1 AND revision=$2", rights_only.id, rights_only.revision);
+        tx.commit();
+    }
+    const auto category_edges = pubs.rebuild_from_db(pool, Class::PublicRead);
+    const auto& reassigned = category_edges->articles.at(category_edges->article_index_by_id.at(with_category.id));
+    const auto& absent = category_edges->articles.at(category_edges->article_index_by_id.at(rights_only.id));
+    require(category_edges->body_rows_read == 0 &&
+            reassigned.category_id == rights_only.category_id && reassigned.category_name == rights_only.category_name &&
+            absent.category_id == 0 && absent.category_name.empty(),
+            "Category hydration distinguishes reassigned and missing links without rereading bodies");
+    {
+        pg::PgTransaction tx(db);
+        (void)db.execute_args("UPDATE public.article_revision_category SET category_id=$3 "
+                              "WHERE article_id=$1 AND revision=$2", with_category.id, with_category.revision, with_category.category_id);
+        (void)db.execute_args("INSERT INTO public.article_revision_category (article_id, revision, category_id) VALUES ($1,$2,$3)",
+                              rights_only.id, rights_only.revision, rights_only.category_id);
+        tx.commit();
+    }
+
+    const auto before_seo_snapshot = pubs.rebuild_from_db(pool, Class::PublicRead);
+    constexpr std::string_view seo_author = "Snapshot fixture author";
+    (void)db.execute_args("UPDATE public.site_config_override SET revision=1, seo_json=$1, compliance_json='{}' "
+                          "WHERE singleton AND revision=0", R"({"author":"Snapshot fixture author"})");
+    const auto seo_warm = pubs.rebuild_from_db(pool, Class::PublicRead);
+    const auto art_id = seo_warm->articles.front().id;
+    const auto& before_seo = before_seo_snapshot->prewarmed_articles.at(art_id);
+    const auto& after_seo = seo_warm->prewarmed_articles.at(art_id);
+    const std::string rendered(after_seo->page_html.begin(), after_seo->page_html.end());
+    require(seo_warm->seo.author == seo_author && seo_warm->body_rows_read == 0 &&
+            before_seo->detail_aeds == after_seo->detail_aeds && before_seo->page_html != after_seo->page_html &&
+            rendered.find("<meta name=\"author\" content=\"Snapshot fixture author\">") != std::string::npos,
+            "Changing only SEO author refreshes prewarmed HTML but not article AEDS");
+    server::Publications seo_reference(caps, lease);
+    const auto seo_cold = seo_reference.rebuild_from_db(pool, Class::PublicRead);
+    const auto& seo_cold_article = seo_cold->prewarmed_articles.at(art_id);
+    require(seo_cold_article->page_html == after_seo->page_html &&
+            seo_cold_article->page_html_gzip == after_seo->page_html_gzip,
+            "SEO-only update matches independently prepared HTML and gzip bytes");
+    (void)db.execute("UPDATE public.site_config_override SET revision=0, seo_json=NULL, compliance_json=NULL WHERE singleton");
+    lease.stop();
+}
+
+void test_pg_public_media_projection() {
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_articles = 20;
+    (void)fsus::test::seed_dataset(db, opts);
+    fsus::test::seed_public_media_projection(db);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool pool(cfg, 1);
+    pool.prewarm(1);
+    server::Publications pubs(caps, lease);
+    (void)pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+
+    server::InboxStreamHub inbox;
+    server::ServerRuntimeContext runtime{
+        .capabilities = caps, .lease = lease, .pool = pool, .publications = pubs, .inbox_hub = inbox
+    };
+    http::Router router;
+    server::map_media_and_export_endpoints(router, runtime);
+    http::RequestPipelineConfig config;
+    config.work_threads = 1;
+    config.lease_is_current = [&] { return lease.is_current(); };
+    http::HttpServer srv(router, config);
+    srv.bind_and_start("127.0.0.1", 0, 1);
+
+    auto read = [port = srv.bound_port()](std::string_view path) {
+        auto client = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
+        const auto request = std::format("GET {} HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n", path, port);
+        client.write_all(as_bytes(request));
+        std::string reply;
+        std::array<std::uint8_t, 512> chunk{};
+        while (const auto size = client.read_some(chunk)) {
+            reply.append(reinterpret_cast<const char*>(chunk.data()), size);
+        }
+        return reply;
+    };
+
+    auto hold = pool.acquire(pg::DbClass::Background);
+    for (const int art : {1, 2}) {
+        const auto pub = pubs.current();
+        const auto id = pub->articles.at(pub->article_index_by_id.at(art)).published_generation;
+        const std::array p{pg::PgParam::i32(art), pg::PgParam::i64(id)};
+        auto rows = db.query("SELECT content_hash, format, length, width, height FROM public.article_publication_media "
+                             "WHERE article_id=$1 AND publication_id=$2 ORDER BY ordinal LIMIT 32", p);
+        require(rows.row_count() == (art == 1 ? 2u : 0u), "Fixture has both populated and empty lists");
+        wire::Writer w;
+        w.i32(art).i64(id).i32(static_cast<std::int32_t>(rows.row_count()));
+        for (const auto& r : rows.rows) {
+            w.fixed_bytes(r[0].as_bytes()).i32(r[1].as_i16()).i32(r[2].as_i32()).i32(r[3].as_i32()).i32(r[4].as_i32());
+        }
+        const auto expected = wire::Aeds::encode(wire::FrameType::PublicArticleMedia, w.written());
+        const auto reply = read(std::format("/api/v2/public/articles/{}/{}/media.aeds", art, id));
+        const auto split = reply.find("\r\n\r\n");
+        require(reply.starts_with("HTTP/1.1 200") && split != std::string::npos &&
+                reply.substr(0, split).find("no-store") != std::string::npos &&
+                std::string_view(reply).substr(split + 4) == std::string_view(reinterpret_cast<const char*>(expected.data()), expected.size()),
+                "Live media projection returns former SQL bytes with no-store while its sole pooled connection is pinned");
+        require(read(std::format("/api/v2/public/articles/{}/{}/media.aeds", art, id + 1)).starts_with("HTTP/1.1 404"),
+                "Media projection still rejects publication mismatch");
+    }
+    const auto stats = srv.stats();
+    require(stats.fast_path_inline_total == 4 && stats.worker_pool_total == 0,
+            "All media projection requests completed on the reactor without occupying a worker");
+    srv.stop();
+    lease.stop();
+}
+
+void test_pg_hot_articles_refresh_parity() {
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_articles = 40;
+    (void)fsus::test::seed_dataset(db, opts);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool snapshot_pool(cfg, 1);
+    snapshot_pool.prewarm(1);
+    server::Publications pubs(caps, lease);
+    (void)pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+
+    constexpr std::int32_t first_id = 1;
+    constexpr std::int32_t views = 9'000'000;
+    const std::array p = {pg::PgParam::i32(first_id), pg::PgParam::i32(views)};
+    (void)db.execute("UPDATE public.article_read_total SET views=$2 WHERE article_id=$1", p);
+
+    const auto before = pubs.current();
+    require(before && before->article_index_by_id.contains(first_id), "Known hot article exists in snapshot");
+    auto expected = before->articles[before->article_index_by_id.at(first_id)];
+    expected.views = views;
+    const std::array<const contracts::PublishedArticleRecord*, 1> first_rank = {&expected};
+    const auto frame = contracts::encode_article_hot_frame_ptrs(before->generation, first_rank);
+
+    pubs.refresh_hot_articles_from_db(snapshot_pool, pg::DbClass::Background);
+    const auto hot = pubs.current_hot();
+    require(hot && hot->bound_snapshot.lock().get() == before.get() &&
+            hot->frames_by_size.size() > 1 && hot->frames_by_size[1].raw == frame &&
+            snapshot_pool.p99_lease_us(pg::DbClass::Background) > 0,
+            "Hot refresh on a one-slot pool returns its lease and preserves ranking and exact bytes");
+    lease.stop();
+}
+
+void test_pg_cold_artifact_format_parity() {
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_articles = 20;
+    (void)fsus::test::seed_dataset(db, opts);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool snapshot_pool(cfg, 1);
+    snapshot_pool.prewarm(1);
+    server::Publications pubs(caps, lease);
+    const auto snap1 = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+
+    const auto& src = snap1->articles.front();
+    const auto warm = snap1->prewarmed_articles.at(src.id);
+    server::PublicSnapshot cold;
+    cold.generation = snap1->generation;
+    cold.seo = snap1->seo;
+    cold.base_url = snap1->base_url;
+    cold.web_template_html = snap1->web_template_html;
+    cold.appearance_active = snap1->appearance_active;
+    cold.articles_with_published_media = snap1->articles_with_published_media;
+    cold.articles.push_back(src);
+    cold.articles.front().body_html.clear();
+    cold.article_index_by_id.emplace(src.id, 0);
+    cold.cold_article_cache = std::make_unique<server::ColdArticleCache>();
+
+    using Format = server::ArticleArtifactFormat;
+    const auto aeds = cold.resolve_article_artifact(src.id, Format::Aeds);
+    require(aeds && aeds->detail_aeds == warm->detail_aeds && aeds->detail_aeds_gzip == warm->detail_aeds_gzip &&
+            aeds->page_html.empty() && aeds->page_html_gzip.empty() && aeds->has_cover == warm->has_cover &&
+            !cold.try_resolve_article_artifact_nonblocking(src.id, Format::Html),
+            "Cold AEDS matches prewarm bytes without doing HTML work");
+    const auto html = cold.resolve_article_artifact(src.id, Format::Html);
+    require(html && html->page_html == warm->page_html && html->page_html_gzip == warm->page_html_gzip &&
+            html->detail_aeds.empty() && html->detail_aeds_gzip.empty() &&
+            cold.try_resolve_article_artifact_nonblocking(src.id, Format::Aeds) == aeds,
+            "Cold HTML matches prewarm bytes without doing AEDS work or displacing the cached AEDS");
+    lease.stop();
+}
+
+void test_pg_prewarm_parallel_parity() {
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_articles = 240;
+    (void)fsus::test::seed_dataset(db, opts);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool snapshot_pool(cfg, 1);
+    snapshot_pool.prewarm(1);
+    server::Publications ref_pubs(caps, lease);
+    const auto reference = ref_pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+
+    for (const std::size_t workers : {1uz, 4uz}) {
+        caps.snapshot_prewarm_workers = workers;
+        server::Publications candidate(caps, lease);
+        const auto result = candidate.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+        require(result && result->articles.size() == static_cast<std::size_t>(opts.num_articles) &&
+                result->prewarmed_articles.size() == std::min<std::size_t>(opts.num_articles, server::PublicSnapshot::kArticlePrewarmLimit),
+                "Both worker modes must build the full expected prewarm set");
+        require(reference->generation == result->generation, "Prewarm snapshot generation parity");
+        for (const auto& [id, expected] : reference->prewarmed_articles) {
+            const auto actual = result->prewarmed_articles.find(id);
+            require(actual != result->prewarmed_articles.end() && expected && actual->second &&
+                    expected->has_cover == actual->second->has_cover &&
+                    expected->fingerprint == actual->second->fingerprint &&
+                    expected->detail_aeds == actual->second->detail_aeds &&
+                    expected->detail_aeds_gzip == actual->second->detail_aeds_gzip &&
+                    expected->page_html == actual->second->page_html &&
+                    expected->page_html_gzip == actual->second->page_html_gzip,
+                    "Serial and parallel prewarm artifacts must be byte-identical");
+        }
+    }
+    lease.stop();
+}
+
+void test_pg_snapshot_incremental_read_and_taxonomy() {
+    run_snapshot_incremental_read_suite(120, false, true);
+}
+
+void test_pg_snapshot_read_10k_soak() {
+    run_snapshot_incremental_read_suite(10'000, true, true);
+}
+
+const fsus::test::Registrar reg_pub_media{"pg", "public_media_projection", fsus::test::Tier::Fast, test_pg_public_media_projection};
+const fsus::test::Registrar reg_hot_ref{"pg", "hot_articles_refresh_parity", fsus::test::Tier::Fast, test_pg_hot_articles_refresh_parity};
+const fsus::test::Registrar reg_cold_fmt{"pg", "cold_artifact_format_parity", fsus::test::Tier::Fast, test_pg_cold_artifact_format_parity};
+const fsus::test::Registrar reg_snap_inc{"pg", "snapshot_incremental_read_and_taxonomy", fsus::test::Tier::Fast, test_pg_snapshot_incremental_read_and_taxonomy};
+const fsus::test::Registrar reg_prewarm{"pg", "prewarm_parallel_parity", fsus::test::Tier::Full, test_pg_prewarm_parallel_parity};
+const fsus::test::Registrar reg_snap_10k{"pg", "snapshot_read_10k_soak", fsus::test::Tier::Soak, test_pg_snapshot_read_10k_soak};
+
+} // namespace

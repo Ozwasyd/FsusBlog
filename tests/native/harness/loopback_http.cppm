@@ -7,10 +7,6 @@ import fsus.test;
 
 export namespace fsus::test {
 
-[[nodiscard]] inline std::span<const std::uint8_t> as_bytes(std::string_view s) noexcept {
-    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
-}
-
 [[nodiscard]] inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
     for (std::size_t i = 0; i < a.size(); ++i) {

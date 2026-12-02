@@ -1,0 +1,1087 @@
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.crypto;
+import fsus.http;
+import fsus.quic.wire;
+import fsus.quic.crypto;
+import fsus.quic.tls;
+import fsus.quic.connection;
+import fsus.http3.qpack;
+import fsus.http3.connection;
+import fsus.test;
+import fsus.test.http;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+using fsus::test::resp_body_span;
+using fsus::test::resp_header;
+
+namespace {
+
+void test_quic_tls_crypto_and_udp_primitives() {
+    auto hex_arr32 = [](std::string_view hex) {
+        auto v = from_hex(hex).value();
+        check(v.size() == 32, "Expected 32-byte hex vector");
+        std::array<std::uint8_t, 32> out{};
+        std::memcpy(out.data(), v.data(), 32);
+        return out;
+    };
+    auto hex_arr16 = [](std::string_view hex) {
+        auto v = from_hex(hex).value();
+        check(v.size() == 16, "Expected 16-byte hex vector");
+        std::array<std::uint8_t, 16> out{};
+        std::memcpy(out.data(), v.data(), 16);
+        return out;
+    };
+    auto hex_arr12 = [](std::string_view hex) {
+        auto v = from_hex(hex).value();
+        check(v.size() == 12, "Expected 12-byte hex vector");
+        std::array<std::uint8_t, 12> out{};
+        std::memcpy(out.data(), v.data(), 12);
+        return out;
+    };
+
+    // 1. FIPS 180-4 SHA-384 + HMAC-SHA384 + HKDF-SHA384
+    {
+        auto d384 = crypto::Sha384::hash(as_bytes("abc"));
+        check(to_lower_hex(d384) ==
+              "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+              "SHA-384('abc') matches FIPS 180-4 vector");
+        auto prk384 = crypto::hkdf_extract_sha384(as_bytes("salt"), as_bytes("ikm"));
+        std::array<std::uint8_t, 32> key384{};
+        crypto::hkdf_expand_label_sha384(prk384, "quic key", {}, key384);
+        check(key384 != std::array<std::uint8_t, 32>{}, "HKDF-SHA384 Expand-Label produces non-zero key");
+    }
+
+    // 2. RFC 7748 §6.1 X25519 Official Diffie-Hellman Test Vector + low-order rejection
+    {
+        const auto a_priv = hex_arr32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        const auto a_pub = crypto::x25519_public_from_private(a_priv);
+        check(to_lower_hex(a_pub) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+              "RFC 7748 X25519 Alice public key exact match");
+
+        const auto b_priv = hex_arr32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        const auto b_pub = crypto::x25519_public_from_private(b_priv);
+        check(to_lower_hex(b_pub) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+              "RFC 7748 X25519 Bob public key exact match");
+
+        const auto shared_ab = crypto::x25519_shared_secret(a_priv, b_pub);
+        const auto shared_ba = crypto::x25519_shared_secret(b_priv, a_pub);
+        check(shared_ab.has_value() && shared_ba.has_value() && *shared_ab == *shared_ba &&
+              to_lower_hex(*shared_ab) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+              "RFC 7748 X25519 shared secret exact match");
+
+        // Low-order peer point (all zeros) must be rejected per RFC 7748 §6.1
+        constexpr std::array<std::uint8_t, 32> zero_pub{};
+        check(!crypto::x25519_shared_secret(a_priv, zero_pub).has_value(),
+              "X25519 rejects all-zero low-order peer public key");
+    }
+
+    // 3. P-256 ECDHE agreement + off-curve rejection
+    {
+        auto kp1 = crypto::p256_generate_keypair();
+        auto kp2 = crypto::p256_generate_keypair();
+        auto s12 = crypto::p256_ecdhe_shared_secret(kp1.private_scalar, kp2.uncompressed_public);
+        auto s21 = crypto::p256_ecdhe_shared_secret(kp2.private_scalar, kp1.uncompressed_public);
+        check(s12.has_value() && s21.has_value() && *s12 == *s21, "P-256 ECDHE shared secrets agree");
+        auto bad_pub = kp2.uncompressed_public;
+        bad_pub[64] ^= 0x01u;
+        check(!crypto::p256_ecdhe_shared_secret(kp1.private_scalar, bad_pub).has_value(),
+              "P-256 ECDHE rejects off-curve peer public key");
+    }
+
+    // 4. NIST SP 800-38D AES-128-GCM official Test Case 4 (60B PT + 20B AAD) & in-place AesGcmContext
+    {
+        const auto k = hex_arr16("feffe9928665731c6d6a8f9467308308");
+        const auto iv = hex_arr12("cafebabefacedbaddecaf888");
+        const auto pt = from_hex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39").value();
+        const auto aad = from_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2").value();
+        std::array<std::uint8_t, 16> tag{};
+        auto ct = crypto::aes128_gcm_seal(k, iv, pt, aad, tag);
+        check(to_lower_hex(ct) ==
+              "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+              "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091" &&
+              to_lower_hex(tag) == "5bc94fbc3221a5db94fae95ae7121a47",
+              "AES-128-GCM matches NIST SP 800-38D Test Case 4 bit-exact");
+
+        // In-place AesGcmContext seal + open + tamper check (AES-128 & AES-256)
+        crypto::AesGcmContext ctx128;
+        ctx128.init_aes128(k);
+        std::vector<std::uint8_t> buf = pt;
+        std::array<std::uint8_t, 16> tag2{};
+        ctx128.seal(iv, aad, buf, buf.data(), tag2);
+        check(buf == ct && tag2 == tag, "In-place AesGcmContext AES-128 seal matches NIST vector");
+        std::array<std::uint8_t, 16> bad_tag = tag2;
+        bad_tag[0] ^= 0x80u;
+        check(!ctx128.open(iv, aad, buf, bad_tag, buf.data()) && buf == ct,
+              "In-place AesGcmContext open rejects tampered tag without modifying ciphertext");
+        check(ctx128.open(iv, aad, buf, tag2, buf.data()) && buf == pt,
+              "In-place AesGcmContext open decrypts bit-exact");
+
+        // Multi-block (>64B stitched 4-way loop) AES-128-GCM round-trip
+        std::vector<std::uint8_t> big(1234, 0xA5u);
+        for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<std::uint8_t>(i * 31 + 7);
+        std::vector<std::uint8_t> big_buf = big;
+        ctx128.seal(iv, aad, big_buf, big_buf.data(), tag2);
+        check(big_buf != big && ctx128.open(iv, aad, big_buf, tag2, big_buf.data()) && big_buf == big,
+              "4-way stitched AES-128-GCM handles 1234-byte QUIC payload in place");
+    }
+
+    // 5. RFC 9001 Appendix A.1 QUIC v1 Initial Secrets + Header Protection Keys Exact Vectors
+    {
+        const auto dcid = from_hex("8394c8f03e515708").value();
+        const auto salt = from_hex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a").value();
+        const auto initial_secret = crypto::hkdf_extract_sha256(salt, dcid);
+        check(to_lower_hex(initial_secret) == "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44",
+              "RFC 9001 A.1 initial_secret exact match");
+
+        std::array<std::uint8_t, 32> client_sec{}, server_sec{};
+        crypto::hkdf_expand_label_sha256(initial_secret, "client in", {}, client_sec);
+        crypto::hkdf_expand_label_sha256(initial_secret, "server in", {}, server_sec);
+        check(to_lower_hex(client_sec) == "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea" &&
+              to_lower_hex(server_sec) == "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b",
+              "RFC 9001 A.1 client/server initial secrets exact match");
+
+        std::array<std::uint8_t, 16> c_key{}, c_hp{}, s_key{}, s_hp{};
+        std::array<std::uint8_t, 12> c_iv{}, s_iv{};
+        crypto::hkdf_expand_label_sha256(client_sec, "quic key", {}, c_key);
+        crypto::hkdf_expand_label_sha256(client_sec, "quic iv", {}, c_iv);
+        crypto::hkdf_expand_label_sha256(client_sec, "quic hp", {}, c_hp);
+        crypto::hkdf_expand_label_sha256(server_sec, "quic key", {}, s_key);
+        crypto::hkdf_expand_label_sha256(server_sec, "quic iv", {}, s_iv);
+        crypto::hkdf_expand_label_sha256(server_sec, "quic hp", {}, s_hp);
+        check(to_lower_hex(c_key) == "1f369613dd76d5467730efcbe3b1a22d" &&
+              to_lower_hex(c_iv)  == "fa044b2f42a3fd3b46fb255c" &&
+              to_lower_hex(c_hp)  == "9f50449e04a0e810283a1e9933adedd2" &&
+              to_lower_hex(s_key) == "cf3a5331653c364c88f0f379b6067e37" &&
+              to_lower_hex(s_iv)  == "0ac1493ca1905853b0bba03e" &&
+              to_lower_hex(s_hp)  == "c206b8d9b9f0f37644430b490eeaa314",
+              "RFC 9001 A.1 client/server quic key, iv, hp exact match");
+
+        // RFC 9001 Appendix A.2 header protection mask check on sample
+        const auto sample = hex_arr16("d1b1c98dd7689fb8ec11d242b123dc9b");
+        const auto mask = crypto::aes128_ecb_block(c_hp, sample);
+        check(to_lower_hex(std::span<const std::uint8_t>(mask.data(), 5)) == "437b9aec36",
+              "RFC 9001 A.2 AES-128-ECB header protection mask exact match");
+    }
+
+    // 6. Self-signed X.509 v3 P-256 cert + PEM round-trip + Ed25519 PKCS#8 loader
+    {
+        auto id = crypto::generate_self_signed_p256_identity("localhost");
+        check(id.key_type == crypto::TlsKeyType::P256 && id.cert_chain_der.size() == 1 && id.cert_chain_der[0][0] == 0x30,
+              "Generated self-signed X.509 v3 P-256 identity");
+        const std::string cert_pem = crypto::encode_der_cert_to_pem(id.cert_chain_der[0]);
+        auto kp = crypto::p256_load_pkcs8(id.private_key);
+        check(kp.has_value(), "Reload P-256 PKCS#8");
+        auto reloaded = crypto::load_tls_identity_pem(cert_pem, kp->pkcs8_der);
+        check(reloaded.has_value() && reloaded->key_type == crypto::TlsKeyType::P256 &&
+              reloaded->private_key == id.private_key && reloaded->cert_chain_der == id.cert_chain_der,
+              "TLS identity PEM/PKCS#8 round-trip matches bit-exact");
+
+        // Ed25519 PKCS#8 DER parse check (RFC 8410)
+        std::vector<std::uint8_t> ed_pkcs8{
+            0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70,
+            0x04, 0x22, 0x04, 0x20,
+        };
+        std::array<std::uint8_t, 32> ed_seed{};
+        for (std::size_t i = 0; i < 32; ++i) { ed_seed[i] = static_cast<std::uint8_t>(i + 1); ed_pkcs8.push_back(ed_seed[i]); }
+        crypto::TlsKeyType kt = crypto::TlsKeyType::P256;
+        auto parsed_ed = crypto::load_tls_private_key(ed_pkcs8, kt);
+        check(parsed_ed.has_value() && kt == crypto::TlsKeyType::Ed25519 && *parsed_ed == ed_seed,
+              "Ed25519 PKCS#8 private key loader extracts exact 32-byte seed");
+    }
+
+    // 7. Non-blocking UDP loopback send/recv + batch recv
+    {
+        int srv_fd = sys::create_nonblocking_udp_listener("127.0.0.1", 0, false);
+        int cli_fd = sys::create_nonblocking_udp_client(false);
+        const std::uint16_t port = sys::socket_local_port(srv_fd);
+        check(port != 0, "UDP listener bound ephemeral loopback port");
+        auto dst = sys::udp_endpoint_from_ip("127.0.0.1", port);
+        check(dst.has_value() && dst->is_loopback && dst->to_ip_string() == "127.0.0.1", "Parsed IPv4 loopback UdpEndpoint");
+
+        bool wb = false;
+        std::array<std::uint8_t, 64> rx{};
+        sys::UdpEndpoint peer{};
+        check(sys::udp_recvfrom_nonblocking(srv_fd, rx, peer, wb) == 0 && wb, "Empty UDP recv returns would_block");
+
+        const auto msg1 = as_bytes("fsus-quic-udp-1");
+        const auto msg2 = as_bytes("fsus-quic-udp-22");
+        check(sys::udp_sendto_nonblocking(cli_fd, msg1, *dst, wb) == static_cast<std::ptrdiff_t>(msg1.size()) && !wb,
+              "UDP client sends datagram 1");
+        check(sys::udp_sendto_nonblocking(cli_fd, msg2, *dst, wb) == static_cast<std::ptrdiff_t>(msg2.size()) && !wb,
+              "UDP client sends datagram 2");
+
+        std::array<std::array<std::uint8_t, 64>, 4> batch_bufs{};
+        std::array<std::uint8_t*, 4> ptrs{batch_bufs[0].data(), batch_bufs[1].data(), batch_bufs[2].data(), batch_bufs[3].data()};
+        std::array<sys::UdpPacketMeta, 4> meta{};
+        std::size_t got = 0;
+        for (int retry = 0; retry < 20 && got < 2; ++retry) {
+            std::size_t n = sys::udp_recv_batch(srv_fd, std::span(ptrs).subspan(got), 64, std::span(meta).subspan(got), wb);
+            got += n;
+            if (got < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(got == 2 && meta[0].size == msg1.size() && meta[1].size == msg2.size() &&
+              std::ranges::equal(std::span(batch_bufs[0].data(), meta[0].size), msg1) &&
+              std::ranges::equal(std::span(batch_bufs[1].data(), meta[1].size), msg2) &&
+              meta[0].peer.is_loopback && meta[0].peer.port != 0,
+              "UDP batch recv receives both datagrams bit-exact with loopback peer address");
+
+        sys::close_fd(cli_fd);
+        sys::close_fd(srv_fd);
+    }
+
+    std::cout << "  [PASS] QUIC/TLS 1.3 Crypto & UDP Primitives (SHA-384, RFC 7748 X25519, P-256 ECDHE, NIST AES-128-GCM, RFC 9001 A.1/A.2, X.509 v3, Nonblocking UDP)\n";
+}
+
+void test_quic_wire_and_packet_crypto() {
+    using namespace quic;
+
+    // 1. RFC 9000 §A.1 VarInt exact vectors
+    {
+        const std::pair<std::uint64_t, std::string_view> vectors[] = {
+            {37ULL, "25"},
+            {15293ULL, "7bbd"},
+            {494878333ULL, "9d7f3e7d"},
+            {151288809941952652ULL, "c2197c5eff14e88c"},
+        };
+        for (const auto& [val, hex] : vectors) {
+            std::vector<std::uint8_t> enc;
+            append_varint(enc, val);
+            check(to_lower_hex(enc) == hex, "QUIC varint encoding matches RFC 9000 A.1");
+            std::size_t pos = 0;
+            std::uint64_t dec = 0;
+            check(read_varint(enc, pos, dec) && pos == enc.size() && dec == val, "QUIC varint decoding matches RFC 9000 A.1");
+        }
+        // RFC 9000 §16: non-minimal 2-byte encoding of 37 (`40 25`) must still decode to 37 cleanly
+        const auto non_min = from_hex("4025").value();
+        std::size_t pos = 0;
+        std::uint64_t val = 0;
+        check(read_varint(non_min, pos, val) && pos == 2 && val == 37, "QUIC varint accepts non-minimal encodings");
+    }
+
+    // 2. RFC 9000 Appendix A.3 Packet Number Reconstruction exact vector
+    {
+        check(decode_packet_number(0xa82f30eaULL, 0x9b32u, 16) == 0xa82f9b32ULL,
+              "RFC 9000 A.3 packet number reconstruction exact match");
+        check(packet_number_length(0, std::nullopt) == 1 &&
+              packet_number_length(200, 0ULL) == 2 &&
+              packet_number_length(40000, 0ULL) == 3,
+              "RFC 9000 A.2 packet number encoding lengths");
+    }
+
+    // 3. QUIC Frame Codec (all frame types round-trip + multi-range ACK + malformed rejection)
+    {
+        std::array<std::uint8_t, 512> buf{};
+        std::size_t len = 0;
+        len += write_ping_frame(std::span(buf).subspan(len));
+        const std::array<AckRange, 3> ranges{{{100, 105}, {90, 95}, {10, 12}}};
+        len += write_ack_frame(std::span(buf).subspan(len), ranges, 42);
+        len += write_crypto_frame(std::span(buf).subspan(len), 16, as_bytes("client-hello-frag"));
+        len += write_stream_frame(std::span(buf).subspan(len), 4, 128, as_bytes("http3-body"), true, true);
+        len += write_max_data_frame(std::span(buf).subspan(len), 4 * 1024 * 1024);
+        len += write_max_stream_data_frame(std::span(buf).subspan(len), 4, 512 * 1024);
+        len += write_max_streams_frame(std::span(buf).subspan(len), true, 64);
+        len += write_reset_stream_frame(std::span(buf).subspan(len), 8, 0x010C, 2048);
+        len += write_stop_sending_frame(std::span(buf).subspan(len), 12, 0x010C);
+        constexpr std::array<std::uint8_t, 8> pchal{1, 2, 3, 4, 5, 6, 7, 8};
+        len += write_path_challenge_frame(std::span(buf).subspan(len), pchal);
+        len += write_path_response_frame(std::span(buf).subspan(len), pchal);
+        constexpr std::array<std::uint8_t, 16> rtok{0xAA};
+        const auto ncid = ConnectionId::from_span(as_bytes("cid12345")).value();
+        len += write_new_connection_id_frame(std::span(buf).subspan(len), 2, 1, ncid, rtok);
+        len += write_handshake_done_frame(std::span(buf).subspan(len));
+        len += write_connection_close_frame(std::span(buf).subspan(len), false, transport_error::ProtocolViolation, 0x06, "bad");
+        // Trailing padding
+        buf[len++] = 0; buf[len++] = 0; buf[len++] = 0;
+
+        std::size_t pos = 0;
+        ParsedFrame f{};
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Ping, "Parse PING");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Ack &&
+              f.largest_acked == 105 && f.ack_delay == 42 && f.ack_range_count == 3 &&
+              f.ack_ranges[0].smallest == 100 && f.ack_ranges[1].largest == 95 && f.ack_ranges[1].smallest == 90 &&
+              f.ack_ranges[2].largest == 12 && f.ack_ranges[2].smallest == 10, "Parse multi-range ACK");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Crypto &&
+              f.offset == 16 && std::ranges::equal(f.data, as_bytes("client-hello-frag")), "Parse CRYPTO");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Stream &&
+              f.stream_id == 4 && f.offset == 128 && f.fin && std::ranges::equal(f.data, as_bytes("http3-body")), "Parse STREAM");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::MaxData && f.value == 4 * 1024 * 1024, "Parse MAX_DATA");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::MaxStreamData && f.stream_id == 4 && f.value == 512 * 1024, "Parse MAX_STREAM_DATA");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::MaxStreamsBidi && f.value == 64, "Parse MAX_STREAMS");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::ResetStream && f.stream_id == 8 && f.value == 0x010C && f.value2 == 2048, "Parse RESET_STREAM");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::StopSending && f.stream_id == 12 && f.value == 0x010C, "Parse STOP_SENDING");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::PathChallenge && f.path_data == pchal, "Parse PATH_CHALLENGE");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::PathResponse && f.path_data == pchal, "Parse PATH_RESPONSE");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::NewConnectionId && f.value == 2 && f.value2 == 1 && f.new_cid == ncid && f.reset_token == rtok, "Parse NEW_CONNECTION_ID");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::HandshakeDone, "Parse HANDSHAKE_DONE");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::ConnectionCloseTransport &&
+              f.value == transport_error::ProtocolViolation && f.value2 == 0x06 && std::ranges::equal(f.data, as_bytes("bad")), "Parse CONNECTION_CLOSE");
+        check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Padding && pos == len, "Parse coalesced PADDING");
+
+        // Reject unknown frame type
+        constexpr std::array<std::uint8_t, 2> bad_frame{0x3F, 0x00};
+        std::size_t bpos = 0;
+        check(!parse_frame(bad_frame, bpos, f), "Reject unknown QUIC frame type");
+    }
+
+    // 4. QUIC Transport Parameters round-trip + GREASE skip + invalid rejection
+    {
+        TransportParameters tp{};
+        tp.original_destination_connection_id = ConnectionId::from_span(as_bytes("origdcid")).value();
+        tp.initial_source_connection_id = ConnectionId::from_span(as_bytes("initscid")).value();
+        tp.max_idle_timeout_ms = 30'000;
+        tp.initial_max_data = 2 * 1024 * 1024;
+        tp.initial_max_stream_data_bidi_remote = 512 * 1024;
+        tp.initial_max_streams_bidi = 64;
+        tp.disable_active_migration = true;
+        auto encoded = encode_transport_parameters(tp);
+        // Append an unknown GREASE transport parameter (id = 0x1B07, 2 bytes)
+        append_varint(encoded, 0x1B07ULL);
+        append_varint(encoded, 2);
+        encoded.push_back(0xDE); encoded.push_back(0xAD);
+
+        TransportParameters decoded{};
+        check(decode_transport_parameters(encoded, decoded) &&
+              decoded.original_destination_connection_id == tp.original_destination_connection_id &&
+              decoded.initial_source_connection_id == tp.initial_source_connection_id &&
+              decoded.max_idle_timeout_ms == 30'000 &&
+              decoded.initial_max_data == 2 * 1024 * 1024 &&
+              decoded.initial_max_stream_data_bidi_remote == 512 * 1024 &&
+              decoded.initial_max_streams_bidi == 64 &&
+              decoded.disable_active_migration,
+              "QUIC TransportParameters round-trip preserves all values and ignores GREASE");
+
+        // Reject max_udp_payload_size < 1200 (RFC 9000 §18.2)
+        std::vector<std::uint8_t> bad_tp;
+        append_varint(bad_tp, 0x03);
+        append_varint(bad_tp, 2);
+        append_varint(bad_tp, 1000);
+        check(!decode_transport_parameters(bad_tp, decoded), "Reject max_udp_payload_size < 1200");
+    }
+
+    // 5. QUIC Packet Protection (Initial + Handshake + Coalesced + 1-RTT AES-128 & AES-256 + Key Phase Rotation)
+    {
+        const auto dcid_raw = from_hex("8394c8f03e515708").value();
+        const auto dcid = ConnectionId::from_span(dcid_raw).value();
+        const auto scid = ConnectionId::from_span(as_bytes("srv12345")).value();
+        const auto init_keys = derive_initial_keys(dcid.span());
+
+        // Cross-check RFC 9001 A.2 header mask via PacketKeys directly
+        const auto sample_vec = from_hex("d1b1c98dd7689fb8ec11d242b123dc9b").value();
+        std::array<std::uint8_t, 16> sample{};
+        std::memcpy(sample.data(), sample_vec.data(), 16);
+        check(to_lower_hex(init_keys.client.header_mask(sample)) == "437b9aec36",
+              "PacketKeys::header_mask matches RFC 9001 Appendix A.2 exact bytes");
+
+        // Build coalesced datagram: [Client Initial (pn=2)] + [Handshake (pn=0)]
+        std::array<std::uint8_t, 512> dgram{};
+        std::size_t p1_pn_off = 0;
+        const std::string p1_payload = "CRYPTO_CLIENT_HELLO_PAYLOAD_0123456789";
+        const std::size_t p1_hdr = write_long_header(dgram, PacketType::Initial, dcid, scid, {}, 2, 2, p1_payload.size(), p1_pn_off);
+        std::memcpy(dgram.data() + p1_hdr, p1_payload.data(), p1_payload.size());
+        const std::size_t p1_total = p1_hdr + p1_payload.size() + AeadTagSize;
+        check(protect_packet(init_keys.client, std::span(dgram).first(p1_total), p1_hdr, p1_pn_off, 2, 2, p1_payload.size()),
+              "Protect Client Initial packet in place");
+
+        // Second coalesced packet: Handshake with AES-256-GCM-SHA384
+        PacketKeys hs_keys{};
+        std::array<std::uint8_t, 48> hs_sec{};
+        for (std::size_t i = 0; i < 48; ++i) hs_sec[i] = static_cast<std::uint8_t>(i * 7 + 3);
+        hs_keys.init_from_secret(CipherSuite::Aes256GcmSha384, hs_sec);
+        const std::string p2_payload = "HANDSHAKE_FINISHED_PAYLOAD_ABCDEF";
+        std::size_t p2_pn_off = 0;
+        const std::size_t p2_hdr = write_long_header(std::span(dgram).subspan(p1_total), PacketType::Handshake, dcid, scid, {}, 0, 1, p2_payload.size(), p2_pn_off);
+        std::memcpy(dgram.data() + p1_total + p2_hdr, p2_payload.data(), p2_payload.size());
+        const std::size_t p2_total = p2_hdr + p2_payload.size() + AeadTagSize;
+        check(protect_packet(hs_keys, std::span(dgram).subspan(p1_total, p2_total), p2_hdr, p2_pn_off, 1, 0, p2_payload.size()),
+              "Protect coalesced Handshake AES-256-GCM packet in place");
+
+        // Parse & decrypt both coalesced packets cleanly
+        const std::size_t dgram_len = p1_total + p2_total;
+        ParsedPacketHeader h1{};
+        check(parse_packet_header(std::span(dgram).first(dgram_len), scid.len, h1) &&
+              h1.type == PacketType::Initial && h1.dcid == dcid && h1.scid == scid && h1.payload_end == p1_total,
+              "Parse first coalesced Initial packet boundary");
+        std::uint64_t pn1 = 999;
+        std::size_t off1 = 0, len1 = 0;
+        check(unprotect_packet(init_keys.client, std::span(dgram).first(h1.payload_end), h1.pn_offset, 0, pn1, off1, len1) &&
+              pn1 == 2 && len1 == p1_payload.size() &&
+              std::ranges::equal(std::span(dgram).subspan(off1, len1), as_bytes(p1_payload)),
+              "Unprotect Client Initial packet recovers exact PN and payload");
+
+        ParsedPacketHeader h2{};
+        auto tail = std::span(dgram).subspan(h1.payload_end, dgram_len - h1.payload_end);
+        check(parse_packet_header(tail, scid.len, h2) && h2.type == PacketType::Handshake && h2.payload_end == p2_total,
+              "Parse second coalesced Handshake packet boundary");
+        std::uint64_t pn2 = 999;
+        std::size_t off2 = 0, len2 = 0;
+        check(unprotect_packet(hs_keys, tail.first(h2.payload_end), h2.pn_offset, 0, pn2, off2, len2) &&
+              pn2 == 0 && len2 == p2_payload.size() &&
+              std::ranges::equal(tail.subspan(off2, len2), as_bytes(p2_payload)),
+              "Unprotect Handshake AES-256-GCM packet recovers exact PN and payload");
+
+        // 1-RTT Short Header + Key Phase 0 -> 1 Rotation (RFC 9001 §6)
+        PacketKeys app0 = init_keys.server;
+        PacketKeys app1 = derive_next_key_phase(app0);
+        std::array<std::uint8_t, 128> pkt1{};
+        const std::string app_msg = "HTTP3_STREAM_FRAME_DATA_KEY_PHASE_1";
+        std::size_t s_pn_off = 0;
+        const std::size_t s_hdr = write_short_header(pkt1, scid, true, 42, 2, s_pn_off);
+        std::memcpy(pkt1.data() + s_hdr, app_msg.data(), app_msg.size());
+        const std::size_t s_total = s_hdr + app_msg.size() + AeadTagSize;
+        check(protect_packet(app1, std::span(pkt1).first(s_total), s_hdr, s_pn_off, 2, 42, app_msg.size()),
+              "Protect 1-RTT packet with rotated Key Phase 1");
+
+        ParsedPacketHeader hs{};
+        check(parse_packet_header(std::span(pkt1).first(s_total), scid.len, hs) && hs.type == PacketType::OneRtt && hs.dcid == scid,
+              "Parse 1-RTT short header");
+        UnprotectedHeaderInfo uinfo{};
+        // Note: Header protection uses app0.hp (unchanged across key updates per RFC 9001 §6.1!)
+        check(remove_header_protection(app0, std::span(pkt1).first(s_total), hs.pn_offset, 40, uinfo) &&
+              uinfo.packet_number == 42 && uinfo.key_phase == true,
+              "1-RTT header protection key remains valid across Key Phase 0 -> 1 update");
+        std::size_t app_len = 0;
+        check(!decrypt_packet_payload(app0, std::span(pkt1).first(s_total), uinfo, app_len),
+              "Old key phase 0 rejects key phase 1 ciphertext");
+        check(decrypt_packet_payload(app1, std::span(pkt1).first(s_total), uinfo, app_len) &&
+              app_len == app_msg.size() &&
+              std::ranges::equal(std::span(pkt1).subspan(uinfo.header_len, app_len), as_bytes(app_msg)),
+              "Rotated key phase 1 decrypts 1-RTT payload bit-exact");
+    }
+
+    std::cout << "  [PASS] QUIC v1 Wire, Frames, Transport Parameters & Packet Crypto (RFC 9000 A.1/A.3, RFC 9001 A.2/Key-Phase, Coalesced AES-128/256-GCM)\n";
+}
+
+void test_quic_tls13_handshake() {
+    using namespace quic;
+    auto p256_id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+
+    // Build an Ed25519 identity fixture to verify Ed25519 CertificateVerify signing path
+    auto ed_id = std::make_shared<crypto::TlsIdentity>(*p256_id);
+    ed_id->key_type = crypto::TlsKeyType::Ed25519;
+    crypto::fill_random(ed_id->private_key);
+
+    auto run_handshake = [&](const std::shared_ptr<const crypto::TlsIdentity>& id,
+                             CipherSuite pref_cs, std::uint16_t share_group, bool expect_hrr) {
+        TlsServerConfig scfg{};
+        scfg.identity = id;
+        scfg.alpn = "h3";
+        scfg.local_transport_params.initial_max_data = 2 * 1024 * 1024;
+        scfg.local_transport_params.initial_source_connection_id = ConnectionId::from_span(as_bytes("srv00001")).value();
+        scfg.local_transport_params.original_destination_connection_id = ConnectionId::from_span(as_bytes("origdcid")).value();
+
+        TlsClientConfig ccfg{};
+        ccfg.sni = "localhost";
+        ccfg.alpn = "h3";
+        ccfg.preferred_cipher = pref_cs;
+        ccfg.key_share_group = share_group;
+        ccfg.local_transport_params.initial_max_data = 1024 * 1024;
+        ccfg.local_transport_params.initial_source_connection_id = ConnectionId::from_span(as_bytes("cli00001")).value();
+
+        Tls13QuicServer srv(scfg);
+        Tls13QuicClient cli(ccfg);
+        TlsClientOutput cout{};
+        check(cli.start(cout) && !cout.initial_crypto.empty(), "TLS 1.3 client emits ClientHello");
+
+        TlsHandshakeOutput sout{};
+        check(srv.on_crypto_data(EncryptionLevel::Initial, cout.initial_crypto, sout),
+              "TLS 1.3 server accepts ClientHello");
+        check(sout.sent_hello_retry_request == expect_hrr, "HelloRetryRequest expectation matches");
+
+        if (expect_hrr) {
+            TlsClientOutput cout2{};
+            check(cli.on_crypto_data(EncryptionLevel::Initial, sout.initial_crypto, cout2) &&
+                  !cout2.initial_crypto.empty(), "TLS 1.3 client responds to HelloRetryRequest with CH2");
+            sout = TlsHandshakeOutput{};
+            check(srv.on_crypto_data(EncryptionLevel::Initial, cout2.initial_crypto, sout) &&
+                  !sout.sent_hello_retry_request, "TLS 1.3 server completes ServerHello flight after HRR");
+        }
+
+        check(sout.client_handshake_keys && sout.server_handshake_keys &&
+              sout.client_app_keys && sout.server_app_keys &&
+              !sout.initial_crypto.empty() && !sout.handshake_crypto.empty(),
+              "TLS 1.3 server derives Handshake + 1-RTT keys and emits EE/Cert/CV/Finished");
+
+        TlsClientOutput cout3{};
+        check(cli.on_crypto_data(EncryptionLevel::Initial, sout.initial_crypto, cout3) &&
+              cout3.client_handshake_keys && cout3.server_handshake_keys,
+              "TLS 1.3 client processes ServerHello and derives Handshake keys");
+        check(cli.on_crypto_data(EncryptionLevel::Handshake, sout.handshake_crypto, cout3) &&
+              cout3.handshake_complete && cout3.client_app_keys && cout3.server_app_keys &&
+              !cout3.handshake_crypto.empty(),
+              "TLS 1.3 client verifies Server Finished and derives 1-RTT keys");
+
+        TlsHandshakeOutput sout2{};
+        check(srv.on_crypto_data(EncryptionLevel::Handshake, cout3.handshake_crypto, sout2) &&
+              sout2.handshake_complete && srv.is_complete(),
+              "TLS 1.3 server verifies Client Finished and completes handshake");
+        check(srv.selected_cipher() == pref_cs && cli.negotiated_cipher() == pref_cs &&
+              srv.negotiated_alpn() == "h3" && cli.negotiated_alpn() == "h3" &&
+              srv.client_sni() == "localhost" &&
+              srv.peer_transport_params().initial_max_data == 1024 * 1024 &&
+              cli.peer_transport_params().initial_max_data == 2 * 1024 * 1024,
+              "Negotiated cipher, ALPN, SNI, and bidirectional QUIC transport parameters match");
+
+        // Cross-check 1-RTT packet protection key parity: server seals -> client opens!
+        const auto dcid = ConnectionId::from_span(as_bytes("cli00001")).value();
+        std::array<std::uint8_t, 128> pkt{};
+        const std::string payload = "HELLO_HTTP3_OVER_TLS13_1RTT";
+        std::size_t pn_off = 0;
+        const std::size_t hlen = write_short_header(pkt, dcid, false, 7, 1, pn_off);
+        std::memcpy(pkt.data() + hlen, payload.data(), payload.size());
+        const std::size_t total = hlen + payload.size() + AeadTagSize;
+        check(protect_packet(*sout.server_app_keys, std::span(pkt).first(total), hlen, pn_off, 1, 7, payload.size()),
+              "Server seals 1-RTT packet with derived application traffic key");
+        std::uint64_t pn = 0;
+        std::size_t poff = 0, plen = 0;
+        check(unprotect_packet(*cout3.server_app_keys, std::span(pkt).first(total), pn_off, 0, pn, poff, plen) &&
+              pn == 7 && plen == payload.size() &&
+              std::ranges::equal(std::span(pkt).subspan(poff, plen), as_bytes(payload)),
+              "Client opens server 1-RTT packet bit-exact (confirms full TLS 1.3 key schedule parity)");
+    };
+
+    // 1. X25519 + TLS_AES_128_GCM_SHA256 + ECDSA P-256
+    run_handshake(p256_id, CipherSuite::Aes128GcmSha256, 0x001D, false);
+    // 2. P-256 ECDHE + TLS_AES_256_GCM_SHA384 + ECDSA P-256
+    run_handshake(p256_id, CipherSuite::Aes256GcmSha384, 0x0017, false);
+    // 3. Empty key_share -> HelloRetryRequest -> X25519 + Ed25519 CertificateVerify
+    run_handshake(ed_id, CipherSuite::Aes128GcmSha256, 0, true);
+
+    // 4. Fail-closed checks: ALPN mismatch & tampered Client Finished
+    {
+        TlsServerConfig scfg{};
+        scfg.identity = p256_id;
+        scfg.alpn = "h3";
+        TlsClientConfig ccfg{};
+        ccfg.alpn = "h2"; // Wrong ALPN!
+        Tls13QuicServer srv(scfg);
+        Tls13QuicClient cli(ccfg);
+        TlsClientOutput cout{};
+        check(cli.start(cout), "Start wrong-ALPN client");
+        TlsHandshakeOutput sout{};
+        check(!srv.on_crypto_data(EncryptionLevel::Initial, cout.initial_crypto, sout) &&
+              srv.quic_error_code() == transport_error::CryptoErrorBase + tls_alert::NoApplicationProtocol,
+              "ALPN mismatch fails closed with no_application_protocol alert");
+    }
+    {
+        TlsServerConfig scfg{};
+        scfg.identity = p256_id;
+        TlsClientConfig ccfg{};
+        Tls13QuicServer srv(scfg);
+        Tls13QuicClient cli(ccfg);
+        TlsClientOutput cout{};
+        check(cli.start(cout), "Start tamper-Finished client");
+        TlsHandshakeOutput sout{};
+        check(srv.on_crypto_data(EncryptionLevel::Initial, cout.initial_crypto, sout), "ServerHello succeeds");
+        TlsClientOutput cout2{};
+        check(cli.on_crypto_data(EncryptionLevel::Initial, sout.initial_crypto, cout2) &&
+              cli.on_crypto_data(EncryptionLevel::Handshake, sout.handshake_crypto, cout2), "Client produces Finished");
+        cout2.handshake_crypto.back() ^= 0xFFu; // Tamper client Finished MAC
+        TlsHandshakeOutput sout2{};
+        check(!srv.on_crypto_data(EncryptionLevel::Handshake, cout2.handshake_crypto, sout2) &&
+              srv.quic_error_code() == transport_error::CryptoErrorBase + tls_alert::DecryptError,
+              "Tampered Client Finished fails closed with decrypt_error alert");
+    }
+
+    std::cout << "  [PASS] Native TLS 1.3 QUIC Handshake (X25519/P-256, AES-128/256-GCM, ECDSA/Ed25519, HelloRetryRequest, 1-RTT Key Parity, Fail-Closed Alerts)\n";
+}
+
+void test_quic_connection_and_recovery() {
+    using namespace quic;
+    auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+
+    // 1. End-to-end 1-RTT QUIC v1 Handshake + 512 KiB Bidirectional Stream + Flow Control + BDP Auto-Tuning
+    {
+        std::int64_t now = 1'000'000'000LL;
+        const auto cli_cid = ConnectionId::from_span(as_bytes("cli00001")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("initdcid")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("srv00001")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        QuicConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        scfg.alpn = "h3";
+        QuicConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        auto pump_pair = [&](int rounds, std::int64_t rtt_half_ns, bool drop_every_7th = false, bool reorder = false) {
+            std::uint64_t seq = 0;
+            for (int r = 0; r < rounds; ++r) {
+                std::vector<std::vector<std::uint8_t>> c2s, s2c;
+                cli.poll_transmit(now, [&](auto dg) {
+                    if (drop_every_7th && (++seq % 7 == 0)) return true;
+                    c2s.emplace_back(dg.begin(), dg.end());
+                    return true;
+                }, 128);
+                if (reorder && c2s.size() >= 2) std::swap(c2s[0], c2s[1]);
+                now += rtt_half_ns;
+                for (const auto& dg : c2s) check(srv.on_datagram(dg, now), "Server processes client datagram");
+
+                srv.poll_transmit(now, [&](auto dg) {
+                    if (drop_every_7th && (++seq % 7 == 0)) return true;
+                    s2c.emplace_back(dg.begin(), dg.end());
+                    return true;
+                }, 128);
+                if (reorder && s2c.size() >= 2) std::swap(s2c[0], s2c[1]);
+                now += rtt_half_ns;
+                for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "Client processes server datagram");
+
+                cli.on_timeout(now);
+                srv.on_timeout(now);
+            }
+        };
+
+        // Complete 1-RTT QUIC v1 + TLS 1.3 handshake (with 10ms simulated RTT)
+        pump_pair(4, 5'000'000LL);
+        check(cli.is_established() && srv.is_established(),
+              "QUIC v1 client and server establish 1-RTT connection seamlessly");
+        check(srv.stats().smoothed_rtt_ns > 0 && cli.stats().smoothed_rtt_ns > 0,
+              "RFC 9002 RTT estimator measures live RTT during handshake");
+
+        // Open client bidirectional stream 0, upload 512 KiB (>2x initial 256 KiB stream window), echo back 512 KiB!
+        auto sid_opt = cli.open_local_bidi_stream();
+        check(sid_opt.has_value() && *sid_opt == 0, "Client opens bidirectional stream 0");
+        const std::uint64_t sid = *sid_opt;
+        std::vector<std::uint8_t> payload(512 * 1024);
+        for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>((i * 131 + 17) & 0xFFu);
+
+        std::size_t cli_written = cli.write_stream(sid, payload, true);
+        check(cli_written == payload.size(), "Client queues full 512 KiB upload on stream 0");
+
+        std::vector<std::uint8_t> srv_got;
+        bool srv_fin = false;
+        std::vector<std::uint8_t> cli_got;
+        bool cli_fin = false;
+        bool srv_replied = false;
+
+        for (int iter = 0; iter < 120 && !cli_fin; ++iter) {
+            pump_pair(1, 5'000'000LL);
+            if (!srv_fin) {
+                bool fin = false;
+                (void)srv.read_stream(sid, srv_got, 65536, fin);
+                if (fin) {
+                    srv_fin = true;
+                    check(srv_got == payload, "Server receives 512 KiB QUIC upload bit-exact across flow-control updates");
+                    check(srv.write_stream(sid, srv_got, true) == srv_got.size(), "Server queues 512 KiB echo response");
+                    srv_replied = true;
+                }
+            }
+            if (srv_replied && !cli_fin) {
+                bool fin = false;
+                (void)cli.read_stream(sid, cli_got, 65536, fin);
+                if (fin) cli_fin = true;
+            }
+        }
+        check(srv_fin && cli_fin && cli_got == payload,
+              "Full-duplex 512 KiB QUIC stream crosses MAX_STREAM_DATA / MAX_DATA windows bit-exact");
+        check(srv.target_stream_recv_window() > QuicConnection::InitialStreamRecvWindow &&
+              srv.stats().bdp_window_grows >= 1,
+              "QUIC adaptive BDP receive window auto-tunes upward on sustained upload");
+
+        // High-pressure clamp resets BDP receive window target back to conservative 256 KiB / 1 MiB
+        srv.apply_pressure(http::ServerPressureLevel::High);
+        check(srv.target_stream_recv_window() == QuicConnection::InitialStreamRecvWindow &&
+              srv.target_conn_recv_window() == QuicConnection::InitialConnRecvWindow,
+              "QUIC ServerPressureLevel::High clamps BDP receive windows");
+
+        // Graceful CONNECTION_CLOSE transitions peer to Draining
+        cli.close(true, 0x0100, "graceful");
+        pump_pair(2, 5'000'000LL);
+        check(srv.is_draining() || srv.is_closed(), "Graceful CONNECTION_CLOSE drains server cleanly");
+    }
+
+    // 2. Simulated 14% Packet Loss + Reordering + RFC 9002 Loss Recovery & Retransmission + RESET_STREAM
+    {
+        std::int64_t now = 2'000'000'000LL;
+        const auto cli_cid = ConnectionId::from_span(as_bytes("losscli1")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("lossdcid")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("losssrv1")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.client_preferred_cipher = CipherSuite::Aes256GcmSha384;
+        ccfg.client_key_share_group = 0; // Also exercise HelloRetryRequest over full QUIC Initial transport!
+        QuicConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        QuicConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        // Complete HRR + AES-256-GCM handshake cleanly first
+        for (int r = 0; r < 6 && !(cli.is_established() && srv.is_established()); ++r) {
+            std::vector<std::vector<std::uint8_t>> c2s, s2c;
+            cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+            now += 5'000'000LL;
+            for (const auto& dg : c2s) check(srv.on_datagram(dg, now), "HRR server RX");
+            srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+            now += 5'000'000LL;
+            for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "HRR client RX");
+        }
+        check(cli.is_established() && srv.is_established(),
+              "QUIC v1 completes HelloRetryRequest + AES-256-GCM handshake seamlessly");
+
+        // Now send 128 KiB over a lossy (every 7th datagram dropped) & reordered channel!
+        const std::uint64_t sid = cli.open_local_bidi_stream().value();
+        std::vector<std::uint8_t> lossy_data(128 * 1024);
+        for (std::size_t i = 0; i < lossy_data.size(); ++i) lossy_data[i] = static_cast<std::uint8_t>((i * 53 + 9) & 0xFFu);
+        check(cli.write_stream(sid, lossy_data, true) == lossy_data.size(), "Queue 128 KiB over lossy channel");
+
+        std::vector<std::uint8_t> srv_got;
+        bool srv_fin = false;
+        std::uint64_t drop_counter = 0;
+        for (int iter = 0; iter < 180 && !srv_fin; ++iter) {
+            std::vector<std::vector<std::uint8_t>> c2s, s2c;
+            cli.poll_transmit(now, [&](auto dg) {
+                if ((++drop_counter % 7) == 3) return true; // Drop ~14% of client datagrams!
+                c2s.emplace_back(dg.begin(), dg.end());
+                return true;
+            }, 8);
+            if (c2s.size() >= 2) std::swap(c2s[0], c2s[1]); // Out-of-order delivery!
+            now += 10'000'000LL;
+            for (const auto& dg : c2s) check(srv.on_datagram(dg, now), "Lossy server RX");
+
+            srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+            now += 10'000'000LL;
+            for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "Lossy client RX");
+
+            // Advance PTO / loss timers when idle
+            const auto dl = cli.next_deadline_ns();
+            if (dl > now && c2s.empty()) now = dl;
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+
+            bool fin = false;
+            (void)srv.read_stream(sid, srv_got, 65536, fin);
+            if (fin) srv_fin = true;
+        }
+        check(srv_fin && srv_got == lossy_data && cli.stats().packets_lost >= 1,
+              "RFC 9002 loss detection + PTO recovery delivers 128 KiB bit-exact under 14% packet loss and reordering");
+
+        // Verify RESET_STREAM event propagation
+        const std::uint64_t sid2 = cli.open_local_bidi_stream().value();
+        (void)cli.write_stream(sid2, as_bytes("partial"), false);
+        cli.reset_stream(sid2, 0x010C);
+        bool saw_reset = false;
+        for (int r = 0; r < 6 && !saw_reset; ++r) {
+            std::vector<std::vector<std::uint8_t>> c2s;
+            cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+            now += 5'000'000LL;
+            for (const auto& dg : c2s) check(srv.on_datagram(dg, now), "Server RX reset");
+            for (const auto& ev : srv.take_stream_events()) {
+                if (ev.stream_id == sid2 && ev.reset_by_peer && ev.peer_error_code == 0x010C) saw_reset = true;
+            }
+        }
+        check(saw_reset, "RESET_STREAM propagates exact application error code to peer");
+    }
+
+    std::cout << "  [PASS] QUIC v1 Connection & RFC 9002 Recovery (1-RTT Handshake, HRR+AES-256, 512KB Flow-Control+BDP, 14% Loss+Reordering Retransmit, RESET_STREAM, Close)\n";
+}
+
+void test_http3_qpack_and_connection() {
+    using namespace http3;
+    using namespace quic;
+
+    // 1. RFC 9204 QPACK Static Table & Stateless Field Section Codec
+    {
+        const auto st = qpack::static_table();
+        check(st.size() == 99 &&
+              st[0].name == ":authority" &&
+              st[17].name == ":method" && st[17].value == "GET" &&
+              st[25].name == ":status" && st[25].value == "200" &&
+              st[61].name == "x-content-type-options" && st[61].value == "nosniff" &&
+              st[70].name == ":status" && st[70].value == "425" &&
+              st[86].name == "early-data" && st[86].value == "1" &&
+              st[97].name == "x-frame-options" && st[97].value == "deny" &&
+              st[98].name == "x-frame-options" && st[98].value == "sameorigin",
+              "QPACK RFC 9204 Appendix A static table indices match spec");
+
+        std::vector<std::uint8_t> block;
+        qpack::ResponseEncoder enc(block);
+        check(enc.begin(200) &&
+              enc.append("content-type", "text/html; charset=utf-8") &&
+              enc.append("content-length", "42") &&
+              enc.append("Set-Cookie", "sid=secret; HttpOnly; Secure") &&
+              enc.append("X-Custom-Header", "hello-h3") &&
+              enc.append_static_security_headers(),
+              "QPACK ResponseEncoder encodes standard, sensitive, custom and pre-encoded security headers");
+
+        std::vector<qpack::Header> decoded;
+        check(qpack::decode_field_section(block, decoded) == qpack::DecodeStatus::Ok,
+              "QPACK decode_field_section round-trips ResponseEncoder output");
+        auto find_hdr = [&](std::string_view name) -> const qpack::Header* {
+            for (const auto& h : decoded) if (h.name == name) return &h;
+            return nullptr;
+        };
+        check(find_hdr(":status") && find_hdr(":status")->value == "200" &&
+              find_hdr("content-type") && find_hdr("content-type")->value == "text/html; charset=utf-8" &&
+              find_hdr("content-length") && find_hdr("content-length")->value == "42" &&
+              find_hdr("set-cookie") && find_hdr("set-cookie")->never_index &&
+              find_hdr("x-custom-header") && find_hdr("x-custom-header")->value == "hello-h3" &&
+              find_hdr("x-content-type-options") && find_hdr("x-content-type-options")->value == "nosniff" &&
+              find_hdr("x-frame-options") && find_hdr("x-frame-options")->value == "DENY" &&
+              find_hdr("referrer-policy") && find_hdr("referrer-policy")->value == "same-origin" &&
+              find_hdr("content-security-policy") && find_hdr("content-security-policy")->value == http::kStaticCspHeader,
+              "QPACK decoded response headers match HTTP/1.1 & HTTP/2 security header parity");
+
+        // Huffman-encoded literal name + value decoding (RFC 9204 §4.5.6: "www.example.com" = f1e3c2e5f23a6ba0ab90f4ff)
+        // Name "x-h": raw len 3; Value Huffman "www.example.com" (12 bytes):
+        const std::vector<std::uint8_t> huff_block{
+            0x00, 0x00,             // RIC=0, DeltaBase=0
+            0x50,                   // 01 | N=0 | T=1 | idx=0 (:authority)
+            0x8C,                   // H=1 | len=12
+            0xF1, 0xE3, 0xC2, 0xE5, 0xF2, 0x3A, 0x6B, 0xA0, 0xAB, 0x90, 0xF4, 0xFF
+        };
+        check(qpack::decode_field_section(huff_block, decoded) == qpack::DecodeStatus::Ok &&
+              decoded.size() == 1 && decoded[0].name == ":authority" && decoded[0].value == "www.example.com",
+              "QPACK decoder decodes RFC 7541 Huffman strings via shared consteval automaton");
+
+        // Reject non-zero Required Insert Count & dynamic table references cleanly
+        const std::vector<std::uint8_t> bad_ric{0x01, 0x00, 0xC0 | 25};
+        check(qpack::decode_field_section(bad_ric, decoded) == qpack::DecodeStatus::DecompressionFailed,
+              "QPACK rejects non-zero Required Insert Count when dynamic table capacity is 0");
+        const std::vector<std::uint8_t> bad_dyn{0x00, 0x00, 0x80}; // T=0 dynamic indexed
+        check(qpack::decode_field_section(bad_dyn, decoded) == qpack::DecodeStatus::DecompressionFailed,
+              "QPACK rejects dynamic indexed references when dynamic table capacity is 0");
+        const std::vector<std::uint8_t> bad_postbase{0x00, 0x00, 0x10};
+        check(qpack::decode_field_section(bad_postbase, decoded) == qpack::DecodeStatus::DecompressionFailed,
+              "QPACK rejects post-base references when dynamic table capacity is 0");
+    }
+
+    // 2. Full End-to-End RFC 9114 HTTP/3 Connection over Native QUIC v1
+    {
+        auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+        std::int64_t now = 3'000'000'000LL;
+        const auto cli_cid = ConnectionId::from_span(as_bytes("h3cli001")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("h3dcid01")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("h3srv001")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        ClientConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        scfg.alpn = "h3";
+        ServerConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        // Prepare temporary 128 KiB file for paced sendfile_fd & mid-stream revocation test
+        const auto tmp_dir = std::filesystem::temp_directory_path() /
+                             std::format("fsus-h3-test-{}", monotonic_ns());
+        std::filesystem::create_directories(tmp_dir);
+        struct DirCleanup {
+            std::filesystem::path p;
+            ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+        } cleanup{tmp_dir};
+        const auto file_path = tmp_dir / "asset.bin";
+        std::vector<std::uint8_t> file_bytes(128 * 1024);
+        for (std::size_t i = 0; i < file_bytes.size(); ++i) file_bytes[i] = static_cast<std::uint8_t>((i * 29 + 7) & 0xFFu);
+        {
+            std::ofstream ofs(file_path, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(file_bytes.data()), static_cast<std::streamsize>(file_bytes.size()));
+        }
+
+        std::atomic<bool> file_valid_flag{true};
+        std::optional<std::uint64_t> deferred_sid;
+
+        ServerConnection::Dispatch dispatch = [&](std::uint64_t sid, http::Request& req) -> std::optional<http::Response> {
+            check(req.is_https && req.scheme == "https", "HTTP/3 requests always carry is_https=true and scheme=https");
+            req.trace_id = "h3-trace-001";
+            if (req.path == "/hello") {
+                const auto name = req.query_bounded("who", 32).value_or("world");
+                const auto ck = req.cookie("session").value_or("none");
+                http::Response r;
+                r.status = 200;
+                r.use_static_security_headers = true;
+                r.content_type = "text/plain; charset=utf-8";
+                const std::string body = std::format("hi:{}:{}", name, ck);
+                r.owned_body.assign(body.begin(), body.end());
+                return r;
+            }
+            if (req.path == "/echo") {
+                http::Response r;
+                r.status = 200;
+                r.content_type = "application/octet-stream";
+                r.owned_body = std::move(req.body);
+                return r;
+            }
+            if (req.path == "/deferred") {
+                deferred_sid = sid;
+                return std::nullopt;
+            }
+            if (req.path == "/asset" || req.path == "/asset-revoke") {
+                const bool revocable = (req.path == "/asset-revoke");
+                auto dir = sys::DirFd::open_dir(tmp_dir.string());
+                int fd = dir.open_readonly_no_follow("asset.bin").release();
+                check(fd >= 0, "Open temporary H3 sendfile asset");
+                http::Response r;
+                r.status = 200;
+                r.content_type = "application/octet-stream";
+                r.sendfile_fd = fd;
+                r.sendfile_offset = 0;
+                r.sendfile_length = file_bytes.size();
+                r.sendfile_burst_bytes = 32 * 1024;
+                r.sendfile_pace_bytes_per_sec = 512 * 1024;
+                if (revocable) {
+                    r.sendfile_still_valid = [&]() { return file_valid_flag.load(std::memory_order_relaxed); };
+                }
+                return r;
+            }
+            http::Response nf;
+            nf.status = 404;
+            nf.content_type = "text/plain";
+            return nf;
+        };
+
+        auto pump = [&](int rounds, std::int64_t step_ns = 5'000'000LL) {
+            for (int r = 0; r < rounds; ++r) {
+                std::vector<std::vector<std::uint8_t>> c2s, s2c;
+                cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 64);
+                now += step_ns;
+                for (const auto& dg : c2s) check(srv.on_datagram(dg, now, dispatch), "H3 server RX");
+                srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 64);
+                now += step_ns;
+                for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "H3 client RX");
+                cli.on_timeout(now);
+                srv.on_timeout(now);
+            }
+        };
+
+        // Handshake + HTTP/3 SETTINGS exchange
+        pump(5);
+        check(cli.is_established() && srv.is_established() && cli.peer_settings_received(),
+              "HTTP/3 client & server establish QUIC v1 and exchange Control SETTINGS");
+
+        // GREASE uni stream + GET with GREASE frame, query, cookies + HEAD + POST with trailers
+        check(cli.send_grease_uni_stream(), "Client sends RFC 9114 §6.2 GREASE unidirectional stream");
+
+        const std::array<std::pair<std::string_view, std::string_view>, 1> get_hdrs{{{"cookie", "session=abc123"}}};
+        const auto s_get = cli.send_request("GET", "localhost", "/hello?who=h3", get_hdrs, {}, {}, true).value();
+        const auto s_head = cli.send_request("HEAD", "localhost", "/hello?who=head").value();
+
+        const std::string post_str = "h3-payload-with-trailers";
+        const std::array<std::pair<std::string_view, std::string_view>, 1> trl{{{"x-checksum", "ok"}}};
+        const auto s_post = cli.send_request("POST", "localhost", "/echo", {}, as_bytes(post_str), trl).value();
+
+        const auto s_def = cli.send_request("GET", "localhost", "/deferred").value();
+
+        // 8 concurrent multiplexed GET streams over the SAME QUIC connection!
+        std::vector<std::uint64_t> mux_sids;
+        for (int i = 0; i < 8; ++i) {
+            const std::string p = std::format("/hello?who=m{}", i);
+            mux_sids.push_back(cli.send_request("GET", "localhost", p).value());
+        }
+
+        // Declared Content-Length > 24 MiB -> early HTTP 413 rejection!
+        const std::array<std::pair<std::string_view, std::string_view>, 1> huge_cl{{{"content-length", "30000000"}}};
+        const auto s_413 = cli.send_request("POST", "localhost", "/echo", huge_cl).value();
+
+        pump(12);
+
+        const auto* r_get = cli.response(s_get);
+        check(r_get && r_get->complete && r_get->status == 200 &&
+              std::string_view(reinterpret_cast<const char*>(r_get->body.data()), r_get->body.size()) == "hi:h3:abc123",
+              "HTTP/3 GET with GREASE frame, query string, and cookie returns 200 with exact body");
+        auto has_resp_hdr = [](const ClientConnection::ResponseView* rv, std::string_view k, std::string_view v) {
+            if (!rv) return false;
+            for (const auto& h : rv->headers) if (h.name == k && h.value == v) return true;
+            return false;
+        };
+        check(has_resp_hdr(r_get, "x-frame-options", "DENY") &&
+              has_resp_hdr(r_get, "x-content-type-options", "nosniff") &&
+              has_resp_hdr(r_get, "strict-transport-security", http::kStaticHstsHeader) &&
+              has_resp_hdr(r_get, "x-fsus-trace-id", "h3-trace-001"),
+              "HTTP/3 responses inject static security headers, HSTS, and X-Fsus-Trace-Id");
+
+        const auto* r_head = cli.response(s_head);
+        check(r_head && r_head->complete && r_head->status == 200 && r_head->body.empty() &&
+              has_resp_hdr(r_head, "content-length", "12"),
+              "HTTP/3 HEAD emits Content-Length with zero body bytes");
+
+        const auto* r_post = cli.response(s_post);
+        check(r_post && r_post->complete && r_post->status == 200 &&
+              std::string_view(reinterpret_cast<const char*>(r_post->body.data()), r_post->body.size()) == post_str,
+              "HTTP/3 POST with DATA + trailing HEADERS echoes body bit-exact");
+
+        const auto* r_413 = cli.response(s_413);
+        check(r_413 && r_413->complete && r_413->status == 413,
+              "HTTP/3 rejects oversize declared Content-Length early with HTTP 413");
+
+        for (int i = 0; i < 8; ++i) {
+            const auto* rm = cli.response(mux_sids[static_cast<std::size_t>(i)]);
+            const std::string exp = std::format("hi:m{}:none", i);
+            check(rm && rm->complete && rm->status == 200 &&
+                  std::string_view(reinterpret_cast<const char*>(rm->body.data()), rm->body.size()) == exp,
+                  "HTTP/3 multiplexes 8 concurrent streams concurrently over 1 QUIC connection");
+        }
+
+        // Complete async deferred stream
+        check(deferred_sid.has_value() && *deferred_sid == s_def, "HTTP/3 offloads deferred request without blocking");
+        {
+            http::Response dr;
+            dr.status = 200;
+            dr.content_type = "text/plain";
+            const std::string db = "async-h3-done";
+            dr.owned_body.assign(db.begin(), db.end());
+            check(srv.complete(s_def, std::move(dr), ResponseMeta{"h3-async", {}}), "Server completes deferred H3 stream");
+        }
+        pump(6);
+        const auto* r_def = cli.response(s_def);
+        check(r_def && r_def->complete && r_def->status == 200 &&
+              std::string_view(reinterpret_cast<const char*>(r_def->body.data()), r_def->body.size()) == "async-h3-done",
+              "Client receives async deferred HTTP/3 response");
+
+        // 256 KiB POST binary upload + echo + 128 KiB paced sendfile_fd + mid-stream revocation
+        std::vector<std::uint8_t> big_post(256 * 1024);
+        for (std::size_t i = 0; i < big_post.size(); ++i) big_post[i] = static_cast<std::uint8_t>((i * 41 + 3) & 0xFFu);
+        const auto s_big = cli.send_request("POST", "localhost", "/echo", {}, big_post).value();
+        const auto s_file = cli.send_request("GET", "localhost", "/asset").value();
+        const auto s_rev = cli.send_request("GET", "localhost", "/asset-revoke").value();
+
+        pump(2, 5'000'000LL);
+        file_valid_flag.store(false, std::memory_order_relaxed); // Revoke mid-transfer!
+        pump(45, 8'000'000LL);
+
+        const auto* r_big = cli.response(s_big);
+        check(r_big && r_big->complete && r_big->status == 200 && r_big->body == big_post,
+              "HTTP/3 256 KiB binary POST upload/echo succeeds bit-exact");
+        const auto* r_file = cli.response(s_file);
+        check(r_file && r_file->complete && r_file->status == 200 && r_file->body == file_bytes,
+              "HTTP/3 128 KiB burst+paced sendfile_fd streams bit-exact");
+        const auto* r_rev = cli.response(s_rev);
+        check(r_rev && r_rev->reset && r_rev->reset_error_code == h3_error::InternalError,
+              "HTTP/3 mid-stream sendfile_still_valid revocation resets stream with H3_INTERNAL_ERROR");
+
+        // RFC 9114 §5.2 GOAWAY: client sees GOAWAY limit and new requests are rejected with H3_REQUEST_REJECTED
+        srv.goaway();
+        pump(4);
+        check(cli.peer_goaway_id().has_value() && *cli.peer_goaway_id() == s_rev + 4,
+              "HTTP/3 server GOAWAY advertises exact next client bidirectional stream ID");
+        const auto s_after = cli.send_request("GET", "localhost", "/hello").value();
+        pump(4);
+        const auto* r_after = cli.response(s_after);
+        check(r_after && r_after->reset && r_after->reset_error_code == h3_error::RequestRejected,
+              "HTTP/3 rejects requests >= GOAWAY stream ID with H3_REQUEST_REJECTED (0x010B)");
+    }
+
+    std::cout << "  [PASS] HTTP/3 & QPACK (RFC 9204 Static/Huffman/Security, RFC 9114 SETTINGS/GREASE/Trailers/413/8-Mux/256KB-POST/Sendfile+Revoke/GOAWAY)\n";
+}
+
+const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives", fsus::test::Tier::Fast, test_quic_tls_crypto_and_udp_primitives};
+const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
+const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
+const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
+const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
+
+} // namespace

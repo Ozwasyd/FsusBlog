@@ -1,0 +1,171 @@
+import std;
+import fsus.types;
+import fsus.crypto;
+import fsus.json;
+import fsus.pg;
+import fsus.test;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+
+namespace {
+
+void test_pg_incremental_message_reader() {
+    using pg::wire_detail::MessageReader;
+    using pg::wire_detail::MessageView;
+    MessageReader rx;
+    MessageView out;
+    auto frame = [](char type, std::size_t size) {
+        std::vector<std::uint8_t> bytes(5 + size);
+        bytes[0] = static_cast<std::uint8_t>(type);
+        write_u32_be(bytes.data() + 1, static_cast<std::uint32_t>(4 + size));
+        for (std::size_t i = 0; i < size; ++i) bytes[5 + i] = static_cast<std::uint8_t>(i * 37);
+        return bytes;
+    };
+    auto feed = [&](std::span<const std::uint8_t> bytes) {
+        const auto space = rx.writable();
+        check(bytes.size() <= space.size(), "Fragment fits offered PG buffer");
+        std::ranges::copy(bytes, space.begin());
+        rx.commit(bytes.size());
+    };
+
+    const auto small = frame('D', 9);
+    check(!rx.take(out), "Empty PG decoder has no message");
+    feed(std::span(small).first(2));
+    check(!rx.take(out), "PG decoder retains a partial header");
+    feed(std::span(small).subspan(2, 5));
+    check(!rx.take(out) && rx.has_buffered(), "PG decoder retains a partial body");
+    feed(std::span(small).subspan(7));
+    check(rx.take(out) && out.type == 'D' && std::ranges::equal(out.body, std::span(small).subspan(5)),
+          "Fragmented PostgreSQL message yields the exact body");
+    check(!rx.has_buffered() && !rx.take(out), "PG message consumed exactly once");
+
+    const auto empty = frame('I', 0);
+    std::vector<std::uint8_t> pair(small);
+    pair.insert(pair.end(), empty.begin(), empty.end());
+    const auto* initial = rx.writable().data();
+    feed(pair);
+    check(rx.take(out) && out.body.data() == initial + 5, "Buffered PG row is borrowed without a copy");
+    check(rx.take(out) && out.type == 'I' && out.body.empty() && !rx.has_buffered(),
+          "Coalesced zero-body PG message preserves order");
+
+    for (const auto size : {MessageReader::BufferCapacity, MessageReader::BufferCapacity + 77}) {
+        const auto large = frame('D', size);
+        std::size_t pos = 0;
+        for (;;) {
+            const bool ready = rx.take(out);
+            if (ready) break;
+            check(pos < large.size(), "A completed PG body never asks for extra bytes");
+            const auto count = std::min({rx.writable().size(), large.size() - pos, std::size_t{4093}});
+            check(count > 0, "PG decoder always offers progress on incomplete inputs");
+            feed(std::span(large).subspan(pos, count));
+            pos += count;
+        }
+        check(pos == large.size() && out.type == 'D' && std::ranges::equal(out.body, std::span(large).subspan(5)),
+              "PG buffer compaction and overflow keep exact data");
+        check(!rx.take(out), "PG overflow state resets after delivery");
+        feed(empty);
+        check(rx.take(out) && out.type == 'I' && !rx.has_buffered(), "PG decoder resumes with next message");
+    }
+}
+
+void test_pg_wire_sbo_binary_arrays_and_rowview() {
+    // 1. Verify 32-byte SBO PgParam performs ZERO heap allocations for scalars, UUIDs, SHA-256 digests, short text, and empty arrays
+    auto p_bool = pg::PgParam::boolean(true);
+    auto p_i16 = pg::PgParam::i16(-1234);
+    auto p_i32 = pg::PgParam::i32(424242);
+    auto p_i64 = pg::PgParam::i64(9'000'000'000'123LL);
+    auto p_f64 = pg::PgParam::f64(3.1415926535);
+    Uuid u{};
+    for (std::size_t i = 0; i < 16; ++i) u.bytes[i] = static_cast<std::uint8_t>(0xA0 + i);
+    auto p_uuid = pg::PgParam::uuid(u);
+    auto p_ts = pg::PgParam::timestamptz_ms(1'730'000'000'500LL);
+    std::array<std::uint8_t, 32> dig{};
+    for (std::size_t i = 0; i < 32; ++i) dig[i] = static_cast<std::uint8_t>(i * 7);
+    auto p_dig = pg::PgParam::bytea(dig);
+    auto p_txt = pg::PgParam::text("hello-pg18-sbo");
+    auto p_empty_arr = pg::PgParam::i32_array({});
+
+    check(!p_bool.use_heap && p_bool.data_span().size() == 1 && p_bool.data_span()[0] == 1, "PgParam::boolean SBO");
+    check(!p_i16.use_heap && p_i16.data_span().size() == 2, "PgParam::i16 SBO");
+    check(!p_i32.use_heap && p_i32.data_span().size() == 4, "PgParam::i32 SBO");
+    check(!p_i64.use_heap && p_i64.data_span().size() == 8, "PgParam::i64 SBO");
+    check(!p_f64.use_heap && p_f64.data_span().size() == 8, "PgParam::f64 SBO");
+    check(!p_uuid.use_heap && p_uuid.data_span().size() == 16, "PgParam::uuid SBO");
+    check(!p_ts.use_heap && p_ts.data_span().size() == 8, "PgParam::timestamptz_ms SBO");
+    check(!p_dig.use_heap && p_dig.data_span().size() == 32, "PgParam::bytea 32-byte SHA-256 digest fits inline SBO");
+    check(!p_txt.use_heap && p_txt.data_span().size() == 14, "PgParam::text short SBO");
+    check(!p_empty_arr.use_heap && p_empty_arr.is_binary && p_empty_arr.data_span().size() == 12, "PgParam empty binary array SBO");
+
+    // 2. Verify native PostgreSQL binary array encode -> PgCell binary decode roundtrip
+    std::array<std::int32_t, 4> i32s = {-7, 0, 42, 1'000'001};
+    auto pa32 = pg::PgParam::i32_array(i32s);
+    check(pa32.is_binary && pa32.type_oid == pg::oid::Int4Array, "PgParam::i32_array binary wire");
+    pg::PgCell c32;
+    c32.type_oid = pg::oid::Int4Array;
+    c32.is_binary = true;
+    c32.assign_bytes(pa32.data_span().data(), pa32.data_span().size());
+    auto dec32 = c32.as_i32_array();
+    check(dec32.size() == 4 && dec32[0] == -7 && dec32[2] == 42 && dec32[3] == 1'000'001, "PgCell binary int4[] decode");
+    check(c32.as_str() == "{-7,0,42,1000001}", "PgCell binary int4[] as_str fallback");
+
+    std::array<std::int64_t, 3> i64s = {-9'000'000'000LL, 0LL, 9'000'000'000LL};
+    auto pa64 = pg::PgParam::i64_array(i64s);
+    pg::PgCell c64;
+    c64.type_oid = pg::oid::Int8Array;
+    c64.is_binary = true;
+    c64.assign_bytes(pa64.data_span().data(), pa64.data_span().size());
+    auto dec64 = c64.as_i64_array();
+    check(dec64.size() == 3 && dec64[0] == -9'000'000'000LL && dec64[2] == 9'000'000'000LL, "PgCell binary int8[] decode");
+
+    std::array<std::string, 3> txts = {"alpha", "beta,with,commas", "gamma\"quote"};
+    auto patxt = pg::PgParam::text_array(txts);
+    pg::PgCell ctxt;
+    ctxt.type_oid = pg::oid::TextArray;
+    ctxt.is_binary = true;
+    ctxt.assign_bytes(patxt.data_span().data(), patxt.data_span().size());
+    auto dectxt = ctxt.as_text_array();
+    check(dectxt.size() == 3 && dectxt[0] == "alpha" && dectxt[1] == "beta,with,commas" && dectxt[2] == "gamma\"quote",
+          "PgCell binary text[] decode preserves commas and quotes without escaping");
+
+    // 3. Verify zero-copy PgRowView direct decoding over wire buffers
+    std::array<pg::PgRowView::CellSlice, 6> slices = {{
+        {p_bool.data_span().data(), p_bool.data_span().size(), pg::oid::Bool, false, true},
+        {p_i32.data_span().data(), p_i32.data_span().size(), pg::oid::Int4, false, true},
+        {p_i64.data_span().data(), p_i64.data_span().size(), pg::oid::Int8, false, true},
+        {p_uuid.data_span().data(), p_uuid.data_span().size(), pg::oid::Uuid, false, true},
+        {p_ts.data_span().data(), p_ts.data_span().size(), pg::oid::Timestamptz, false, true},
+        {p_txt.data_span().data(), p_txt.data_span().size(), pg::oid::Text, false, false},
+    }};
+    pg::PgRowView rv(slices.data(), slices.size());
+    auto [ub, ui32, ui64, uu, uts, usv] = rv.unpack<bool, std::int32_t, std::int64_t, Uuid, pg::PgUnixMs, std::string_view>();
+    check(ub == true && ui32 == 424242 && ui64 == 9'000'000'000'123LL &&
+          uu == u && uts == 1'730'000'000'500LL && usv == "hello-pg18-sbo",
+          "PgRowView zero-copy unpack<> binary + text field decoding");
+
+    // 4. Verify C++23 generic helpers: parse_int, SignedCursor, json::obj/assign_if
+    check(parse_int<std::int32_t>("42", true) == 42 && !parse_int<std::int32_t>("042", true).has_value() &&
+          !parse_int<std::int32_t>("+1", true).has_value() && parse_int<std::int64_t>("-99", true) == -99,
+          "parse_int strict mode semantics");
+    std::array<std::uint8_t, 32> ckey{};
+    ckey[0] = 0x5A; ckey[31] = 0xA5;
+    using TestCur = crypto::SignedCursor<16, std::int64_t, std::int32_t>;
+    std::string ctok = TestCur::encode_scoped(ckey, "home|latest", std::int64_t{77}, 20);
+    auto cdec = TestCur::decode_scoped(ckey, ctok, "home|latest");
+    check(cdec.has_value() && std::get<0>(*cdec) == 77 && std::get<1>(*cdec) == 20 &&
+          !TestCur::decode_scoped(ckey, ctok, "wrong").has_value(),
+          "SignedCursor encode_scoped / decode_scoped tamper & scope check");
+    auto jobj = json::obj("name", "fsus", "n", 7, "ok", true);
+    std::string jname; std::int32_t jn = 0; bool jok = false;
+    jobj.assign_if("name", jname, true); jobj.assign_if("n", jn); jobj.assign_if("ok", jok);
+    check(jname == "fsus" && jn == 7 && jok && jobj.str_or("missing", "def") == "def",
+          "json::obj / assign_if / str_or verified");
+
+    std::cout << "  [PASS] PostgreSQL v3 Wire 32B-SBO, Native Binary Arrays & Zero-Copy PgRowView\n";
+}
+
+const fsus::test::Registrar reg_pg_reader{"pg_codec", "incremental_message_reader", fsus::test::Tier::Fast, test_pg_incremental_message_reader};
+const fsus::test::Registrar reg_pg_sbo{"pg_codec", "wire_sbo_arrays_rowview", fsus::test::Tier::Fast, test_pg_wire_sbo_binary_arrays_and_rowview};
+
+} // namespace

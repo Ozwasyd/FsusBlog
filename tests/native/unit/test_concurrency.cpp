@@ -1,0 +1,374 @@
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.pg;
+import fsus.http;
+import fsus.server.context;
+import fsus.test;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+
+namespace {
+
+void test_publication_reaper_lifetimes() {
+    server::SiteCapabilities caps{};
+    pg::InstanceLease lease(pg::PgConnectionConfig{});
+    auto publisher = std::make_unique<server::Publications>(caps, lease);
+    const auto test_thread = std::this_thread::get_id();
+    std::promise<std::thread::id> reclaimed;
+    auto reclaimed_future = reclaimed.get_future();
+    auto disposable = std::shared_ptr<server::PublicSnapshot>(
+        new server::PublicSnapshot, [&](auto* ptr) {
+            delete ptr;
+            reclaimed.set_value(std::this_thread::get_id());
+        });
+
+    publisher->store_snapshot(disposable);
+    auto old = std::make_shared<server::PublicSnapshot>();
+    old->generation = 41;
+    publisher->store_snapshot(old);
+    disposable.reset();
+    check(reclaimed_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
+          reclaimed_future.get() != test_thread, "Live publisher reclaims displaced snapshots off the caller thread");
+
+    auto live = std::make_shared<server::PublicSnapshot>();
+    live->generation = 42;
+    publisher->store_snapshot(live);
+    auto hot = std::make_shared<server::HotArticlesProjection>();
+    hot->bound_snapshot = live;
+    check(publisher->store_hot_if_current(hot), "Current hot ranking is accepted");
+
+    auto superseded = std::make_shared<server::HotArticlesProjection>();
+    superseded->generation = hot->generation;
+    superseded->bound_snapshot = old;
+    check(!publisher->store_hot_if_current(superseded) && publisher->current_hot().get() == hot.get(),
+          "Old snapshot hot ranking cannot replace current ranking, even at the same generation number");
+    std::weak_ptr<const server::PublicSnapshot> old_weak = old, live_weak = live;
+    std::weak_ptr<const server::HotArticlesProjection> hot_weak = hot;
+
+    std::promise<void> stopped;
+    auto stopped_future = stopped.get_future();
+    std::jthread closer([pub = std::move(publisher), &stopped]() mutable {
+        pub.reset();
+        stopped.set_value();
+    });
+    const bool stopped_without_readers = stopped_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (stopped_without_readers) {
+        check(old->generation == 41 && live->generation == 42 && hot.use_count() == 1,
+              "Outstanding snapshot and projection owners remain valid after publisher destruction");
+    }
+    // Release before joining so this regression also reports failure on the old code.
+    old.reset();
+    live.reset();
+    hot.reset();
+    closer.join();
+    check(stopped_without_readers && old_weak.expired() && live_weak.expired() && hot_weak.expired(),
+          "Publisher exits before outside readers release snapshots, without leaking ownership");
+    std::cout << "  [PASS] Publication reaper keeps live off-thread reclamation and bounded shutdown\n";
+}
+
+void test_wait_free_striped_rcu() {
+    struct TrackedGen {
+        std::int64_t gen = 0;
+        std::atomic<std::int64_t>* destroyed = nullptr;
+        std::atomic<bool>* alive_flag = nullptr;
+        TrackedGen(std::int64_t g, std::atomic<std::int64_t>* d, std::atomic<bool>* a) noexcept
+            : gen(g), destroyed(d), alive_flag(a) {}
+        TrackedGen(const TrackedGen&) = delete;
+        TrackedGen& operator=(const TrackedGen&) = delete;
+        ~TrackedGen() {
+            if (alive_flag) alive_flag->store(false, std::memory_order_release);
+            if (destroyed) destroyed->fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    std::atomic<std::int64_t> destroyed{0};
+    std::atomic<bool> gen1_alive{true};
+    WaitFreeStripedRcu<TrackedGen> rcu;
+    rcu.store(std::make_shared<TrackedGen>(1, &destroyed, &gen1_alive));
+
+    // Thread 1 simulates a preempted/paused reader holding a ReadGuard on gen 1 for 25ms
+    // while 500 rapid generations are published and 4 active readers execute wait-free reads!
+    std::atomic<bool> guard_pinned{false};
+    std::atomic<bool> release_guard{false};
+    std::atomic<bool> paused_saw_live{false};
+    std::jthread paused_reader([&]() {
+        auto g = rcu.read_guard();
+        guard_pinned.store(true, std::memory_order_release);
+        while (!release_guard.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        // Gen 1 MUST still be alive and readable while ReadGuard is held!
+        paused_saw_live.store(g && g->gen == 1 && gen1_alive.load(std::memory_order_acquire), std::memory_order_release);
+    });
+    while (!guard_pinned.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    std::atomic<bool> stop_readers{false};
+    std::atomic<std::uint64_t> active_reads{0};
+    std::atomic<bool> invalid_gen{false};
+    std::vector<std::jthread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&]() {
+            std::int64_t last_seen = 0;
+            while (!stop_readers.load(std::memory_order_acquire)) {
+                auto sp = rcu.load();
+                auto rg = rcu.read_guard();
+                if (!sp || !rg || sp->gen < 1 || sp->gen > 501 || rg->gen < 1 || rg->gen > 501 || sp->gen < last_seen) {
+                    invalid_gen.store(true, std::memory_order_release);
+                    break;
+                }
+                last_seen = sp->gen;
+                active_reads.fetch_add(2, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    // Publish 500 rapid generations while paused_reader holds gen 1!
+    for (std::int64_t g = 2; g <= 501; ++g) {
+        rcu.store(std::make_shared<TrackedGen>(g, &destroyed, nullptr));
+    }
+    check(gen1_alive.load(std::memory_order_acquire),
+          "WaitFreeStripedRcu: gen 1 MUST NOT be destroyed while paused ReadGuard is active");
+
+    release_guard.store(true, std::memory_order_release);
+    paused_reader.join();
+    check(paused_saw_live.load(std::memory_order_acquire),
+          "WaitFreeStripedRcu: paused reader observed intact gen 1 across 500 concurrent swaps");
+
+    stop_readers.store(true, std::memory_order_release);
+    readers.clear();
+    check(!invalid_gen.load(std::memory_order_acquire) && active_reads.load() > 1000,
+          "WaitFreeStripedRcu: 4 concurrent readers saw monotonic valid generations without blocking");
+
+    rcu.try_reclaim_retired([](std::shared_ptr<const TrackedGen>) noexcept {});
+    rcu.reset_all([](std::shared_ptr<const TrackedGen>) noexcept {});
+    check(destroyed.load() == 501 && !gen1_alive.load(std::memory_order_acquire),
+          "WaitFreeStripedRcu: all 501 generations reclaimed with zero memory leaks");
+    std::cout << std::format(
+        "  [PASS] Strictly Wait-Free Striped RCU (paused-reader safety across 500 swaps, {} concurrent reads, 501/501 reclaimed)\n",
+        active_reads.load());
+}
+
+void test_lock_free_primitives_and_hot_paths() {
+    // 1. LockFreeMpscQueue: 8 producers x 50,000 items = 400,000 concurrent FIFO handoffs + move-only destruction
+    {
+        struct Msg {
+            std::uint32_t producer = 0;
+            std::uint32_t seq = 0;
+            std::unique_ptr<std::uint64_t> payload;
+        };
+        constexpr std::uint32_t kProducers = 8;
+        constexpr std::uint32_t kPerProducer = 50000;
+        LockFreeMpscQueue<Msg> q;
+        std::atomic<std::uint32_t> done_producers{0};
+        std::vector<std::jthread> producers;
+        producers.reserve(kProducers);
+        for (std::uint32_t p = 0; p < kProducers; ++p) {
+            producers.emplace_back([&, p]() {
+                for (std::uint32_t s = 0; s < kPerProducer; ++s) {
+                    q.emplace(p, s, std::make_unique<std::uint64_t>((std::uint64_t{p} << 32) | s));
+                }
+                done_producers.fetch_add(1, std::memory_order_release);
+            });
+        }
+        std::array<std::uint32_t, kProducers> next_expected{};
+        std::uint64_t total_received = 0;
+        while (total_received < static_cast<std::uint64_t>(kProducers) * kPerProducer) {
+            std::size_t n = q.has_ready() ? q.try_drain([&](Msg& m) {
+                check(m.producer < kProducers, "MPSC producer id in range");
+                check(m.seq == next_expected[m.producer], "MPSC preserves per-producer strict FIFO order");
+                check(m.payload && *m.payload == ((std::uint64_t{m.producer} << 32) | m.seq), "MPSC move-only payload intact");
+                ++next_expected[m.producer];
+                ++total_received;
+            }) : 0;
+            if (n == 0) std::this_thread::yield();
+        }
+        producers.clear();
+        check(!q.has_ready() && q.empty_approx(), "MPSC queue empty after full drain");
+        // Verify destructor safely destroys remaining move-only items
+        std::atomic<int> destroyed{0};
+        struct Tracked {
+            std::atomic<int>* d = nullptr;
+            Tracked(std::atomic<int>* p) : d(p) {}
+            Tracked(Tracked&& o) noexcept : d(std::exchange(o.d, nullptr)) {}
+            ~Tracked() { if (d) d->fetch_add(1, std::memory_order_relaxed); }
+        };
+        {
+            LockFreeMpscQueue<Tracked> dq;
+            for (int i = 0; i < 16; ++i) dq.emplace(&destroyed);
+        }
+        check(destroyed.load() == 16, "MPSC destructor cleanly destroys unread items");
+    }
+
+    // 2. Compact WaitFreeStripedRcu<T, 16, 16> concurrent swap & reclamation
+    {
+        struct Box {
+            int gen = 0;
+            std::atomic<int>* reclaimed = nullptr;
+            Box(int g, std::atomic<int>* r) noexcept : gen(g), reclaimed(r) {}
+            Box(const Box&) = delete;
+            Box& operator=(const Box&) = delete;
+            ~Box() { if (reclaimed) reclaimed->fetch_add(1, std::memory_order_relaxed); }
+        };
+        std::atomic<int> reclaimed{0};
+        WaitFreeStripedRcu<Box, 16, 16> rcu;
+        rcu.store(std::make_shared<Box>(0, &reclaimed));
+        std::atomic<bool> stop{false};
+        std::atomic<std::uint64_t> reads{0};
+        std::vector<std::jthread> readers;
+        for (int t = 0; t < 6; ++t) {
+            readers.emplace_back([&]() {
+                int last = 0;
+                while (!stop.load(std::memory_order_acquire)) {
+                    auto g = rcu.read_guard();
+                    check(g && g->gen >= last, "Compact RCU monotonic visibility");
+                    last = g->gen;
+                    reads.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (int i = 1; i <= 250; ++i) {
+            rcu.store(std::make_shared<Box>(i, &reclaimed));
+        }
+        stop.store(true, std::memory_order_release);
+        readers.clear();
+        rcu.reset_all([](std::shared_ptr<const Box>) noexcept {});
+        check(reads.load() > 0 && reclaimed.load() == 251, "Compact WaitFreeStripedRcu reclaimed all 251 generations");
+    }
+
+    // 3. Lock-free SiteTrafficAggregator: 8 threads x 20,000 hits across static + dynamic regions
+    {
+        server::SiteTrafficAggregator agg;
+        const std::size_t idx_us = agg.register_region("US");
+        const std::size_t idx_jp = agg.register_region("JP");
+        const std::size_t idx_cn = agg.register_region("CN");
+        check(idx_us > 0 && idx_jp > 0 && idx_cn > 0 && idx_us != idx_jp && idx_jp != idx_cn,
+              "SiteTrafficAggregator distinct region slots");
+        check(agg.register_region("US") == idx_us, "SiteTrafficAggregator idempotent region registration");
+        check(agg.register_region("unknown") == 0, "SiteTrafficAggregator reserves slot 0 for unknown");
+
+        constexpr int kThreads = 8;
+        constexpr int kIters = 5000;
+        {
+            std::vector<std::jthread> workers;
+            for (int t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&]() {
+                    for (int i = 0; i < kIters; ++i) {
+                        agg.record_hit_indexed(0);
+                        agg.record_hit_indexed(idx_us);
+                        agg.record_hit("JP");
+                        agg.record_hit("DE"); // dynamically claimed under concurrency
+                    }
+                });
+            }
+        }
+        std::vector<std::string> days, regions;
+        std::vector<std::int64_t> counts;
+        const std::size_t n = agg.drain_pending(days, regions, counts);
+        check(n == 4, "SiteTrafficAggregator drained 4 distinct regions");
+        std::unordered_map<std::string, std::int64_t> by_reg;
+        for (std::size_t i = 0; i < n; ++i) {
+            check(days[i].size() == 10 && days[i][4] == '-' && days[i][7] == '-', "UTC ISO date formatted");
+            by_reg[regions[i]] += counts[i];
+        }
+        const std::int64_t expected = static_cast<std::int64_t>(kThreads) * kIters;
+        check(by_reg["unknown"] == expected && by_reg["US"] == expected &&
+              by_reg["JP"] == expected && by_reg["DE"] == expected,
+              "SiteTrafficAggregator zero lost hits under 8-thread concurrency");
+        check(agg.drain_pending(days, regions, counts) == 0, "SiteTrafficAggregator empty after drain");
+    }
+
+    // 4. Wait-free FilteredListFrameCache concurrent readers + writers
+    {
+        using Cache = server::FilteredListFrameCache;
+        Cache cache;
+        std::vector<std::jthread> workers;
+        for (int t = 0; t < 8; ++t) {
+            workers.emplace_back([&, t]() {
+                for (int i = 0; i < 2000; ++i) {
+                    const int k = (i + t * 7) & 63;
+                    std::string scope = "cat|" + std::to_string(k);
+                    Cache::Key key{scope, static_cast<std::size_t>(k * 10), 20, k, std::nullopt};
+                    bool admit = false;
+                    auto f = cache.lookup(key, admit);
+                    if (f) {
+                        check(f->size() == 1 && (*f)[0] == static_cast<std::uint8_t>(k), "FilteredListFrameCache exact hit value");
+                    } else if (admit) {
+                        auto stored = cache.add(key, {static_cast<std::uint8_t>(k)});
+                        check(stored && stored->size() == 1 && (*stored)[0] == static_cast<std::uint8_t>(k),
+                              "FilteredListFrameCache admitted value matches");
+                    }
+                }
+            });
+        }
+    }
+
+    // 5. Lock-free GCRA Rate Limiter: strict burst + 429 enforcement & multi-IP isolation via HttpServer pipeline
+    {
+        http::Router router;
+        router.add(http::Method::Get, "/api/v2/gcra-test", [](const http::Request&) {
+            return http::Response::text("ok", 200);
+        }, {http::RatePolicy::Query, false, false, true});
+        http::RequestPipelineConfig cfg;
+        cfg.query_rate_per_sec = 10; // burst = 10 tokens (11 allowed immediately: tat starts at now+e, allows up to +10*e)
+        http::HttpServer srv(router, cfg);
+
+        int allowed = 0;
+        int limited = 0;
+        for (int i = 0; i < 30; ++i) {
+            http::Request r;
+            r.method = http::Method::Get;
+            r.path = "/api/v2/gcra-test";
+            r.remote_ip = "203.0.113.10";
+            auto resp = srv.dispatch_through_pipeline(r);
+            if (resp.status == 200) ++allowed;
+            else if (resp.status == 429) ++limited;
+            else check(false, "unexpected status from GCRA test");
+        }
+        check(allowed >= 10 && allowed <= 12 && limited >= 18, "Lock-free GCRA enforces strict burst + 429");
+
+        // Distinct IP must remain completely unthrottled (multi-IP isolation under 512 distinct IPs)
+        for (int ip = 1; ip <= 512; ++ip) {
+            http::Request r;
+            r.method = http::Method::Get;
+            r.path = "/api/v2/gcra-test";
+            r.remote_ip = std::format("198.51.{}.{}", (ip >> 8) & 255, ip & 255);
+            auto resp = srv.dispatch_through_pipeline(r);
+            check(resp.status == 200, "Lock-free GCRA isolates distinct IPs cleanly");
+        }
+
+        // Concurrent multi-thread hammer on the same IP under lock-free GCRA
+        std::atomic<int> conc_ok{0};
+        std::atomic<int> conc_429{0};
+        {
+            std::vector<std::jthread> ths;
+            for (int t = 0; t < 8; ++t) {
+                ths.emplace_back([&]() {
+                    for (int i = 0; i < 20; ++i) {
+                        http::Request r;
+                        r.method = http::Method::Get;
+                        r.path = "/api/v2/gcra-test";
+                        r.remote_ip = "203.0.113.99";
+                        auto resp = srv.dispatch_through_pipeline(r);
+                        if (resp.status == 200) conc_ok.fetch_add(1, std::memory_order_relaxed);
+                        else if (resp.status == 429) conc_429.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+        }
+        check(conc_ok.load() + conc_429.load() == 160 && conc_ok.load() <= 14 && conc_429.load() >= 146,
+              "Lock-free GCRA preserves tight concurrent burst bound across 8 threads");
+    }
+
+    std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA)\n";
+}
+
+const fsus::test::Registrar reg_reaper{"concurrency", "publication_reaper_lifetimes", fsus::test::Tier::Fast, test_publication_reaper_lifetimes};
+const fsus::test::Registrar reg_rcu{"concurrency", "wait_free_striped_rcu", fsus::test::Tier::Fast, test_wait_free_striped_rcu};
+const fsus::test::Registrar reg_lockfree{"concurrency", "lock_free_primitives", fsus::test::Tier::Fast, test_lock_free_primitives_and_hot_paths};
+
+} // namespace

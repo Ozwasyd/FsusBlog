@@ -1,0 +1,720 @@
+import std;
+import fsus.types;
+import fsus.sys;
+import fsus.crypto;
+import fsus.zip;
+import fsus.aeds;
+import fsus.contracts;
+import fsus.http;
+import fsus.server.context;
+import fsus.test;
+import fsus.test.http;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+
+namespace {
+
+void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
+    // Generate 1,500 synthetic bilingual articles (newest-first)
+    constexpr std::size_t N = 1500;
+    std::vector<contracts::PublishedArticleRecord> docs;
+    docs.reserve(N);
+    for (std::size_t i = 0; i < N; ++i) {
+        contracts::PublishedArticleRecord r;
+        r.id = static_cast<std::int32_t>(N - i);
+        r.revision = 1;
+        r.revision_no = 1;
+        r.published_generation = static_cast<std::int64_t>(r.id);
+        r.publication_no = 1;
+        r.views = static_cast<std::int32_t>((i * 37) % 1000);
+        r.created_at_ms = 1730000000000LL - static_cast<std::int64_t>(i) * 60000LL;
+        r.published_at_ms = r.created_at_ms;
+        r.updated_at_ms = r.created_at_ms;
+        r.category_id = static_cast<std::int32_t>((i % 5) + 1);
+        r.category_name = std::format("Cat{}", r.category_id);
+        if (r.id == 777) {
+            r.title = "Quantum BlockMax WAND 繁體軟體架構";
+            r.summary = "深度剖析 Block-Max WAND 與增量 LSM 檢索索引。";
+            r.body_markdown = "使用硬件加速 SHA256 與 64-doc 區塊剪枝，達成毫秒級全站檢索。";
+        } else if (r.id == 333) {
+            r.title = "Quantum Compiler Optimization Guide";
+            r.summary = "ThinLTO and PGO for native engines.";
+            r.body_markdown = "Regular engineering article discussing compiler pipelines and software performance.";
+        } else {
+            r.title = std::format("Engineering Article #{} Systems Architecture", r.id);
+            r.summary = std::format("Summary notes for module {} with C++23 runtime telemetry.", r.id);
+            r.body_markdown = std::format(
+                "Paragraph body for document {}. Covers storage engines, HTTP reactor loops, "
+                "and PostgreSQL binary wire format batch {}.", r.id, r.id % 17);
+        }
+        r.tags.push_back({static_cast<std::int32_t>((i % 8) + 1), std::format("Tag{}", (i % 8) + 1), ""});
+        docs.push_back(std::move(r));
+    }
+
+    // 1. Build generation 1 with tight wide_ram_cap_bytes (32 KiB) to exercise disk-spooled wide corpus!
+    contracts::PublicSearchEngine eng1;
+    eng1.build_incremental(1, docs, nullptr, true, true, 32 * 1024);
+    auto st1 = eng1.build_stats();
+    check(st1.total_docs == N && st1.analyzed_docs == N && st1.reused_docs == 0, "Initial full LSM build stats");
+    check(st1.wide_spooled_to_disk, "Wide corpus auto-spools to unlinked temp file above RAM cap");
+    check(eng1.wide_shard_page_count() >= 1, "Wide shard page count >= 1");
+    for (std::size_t p = 0; p < eng1.wide_shard_page_count(); ++p) {
+        auto bytes = eng1.read_wide_shard_page_bytes(p);
+        check(bytes.has_value() && !bytes->empty(), "Disk-spooled wide shard pread succeeds");
+        check(to_lower_hex(crypto::Sha256::hash(*bytes)) == eng1.wide_shard_page_sha256(p),
+              "Disk-spooled wide shard SHA-256 bit-exact");
+    }
+
+    // 2. Block-Max WAND multi-term + SC/TC search ("软体" matches Traditional "軟體" via BMP table!) + lazy snippet extraction
+    auto page = eng1.search_page("quantum 软体", std::nullopt, std::nullopt, false, 0, 10);
+    check(!page.page_hits.empty() && page.page_hits[0].article_id == 777,
+          "Block-Max WAND ranks multi-term SC/TC hit #777 first");
+    check(!page.page_hits[0].snippet.empty() && !page.page_hits[0].highlights.empty(),
+          "Lazy snippet & UTF-16 highlights populated on returned page");
+
+    // Single-term high-frequency query over 1,500 docs -> verify WAND Top-K + cache SingleFlight
+    auto broad = eng1.search_page("engineering", std::nullopt, std::nullopt, false, 0, 10);
+    check(broad.page_hits.size() == 10 && broad.total_matches >= 1400 && broad.has_more,
+          "Block-Max WAND broad 1500-doc query returns top 10 with has_more");
+
+    std::atomic<int> compute_calls{0};
+    {
+        std::vector<std::jthread> workers;
+        for (int t = 0; t < 8; ++t) {
+            workers.emplace_back([&]() {
+                auto f = eng1.get_or_compute_cached_frame("v2|q=quantum|p=0", [&]() {
+                    compute_calls.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    return eng1.encode_public_search_v2_frame(1, page.total_matches, page.page_hits, docs);
+                });
+                check(f && !f->empty(), "PublicSearchCache returns valid frame");
+            });
+        }
+    }
+    check(compute_calls.load() == 1, "PublicSearchCache SingleFlight deduplicated 8 concurrent callers to 1");
+
+    // 3. LSM Incremental Rebuild: modify 1 doc (#777) + add 1 new doc (#1501) + delete 1 doc (#333)
+    auto docs2 = docs;
+    std::erase_if(docs2, [](const auto& a) { return a.id == 333; });
+    for (auto& a : docs2) {
+        if (a.id == 777) {
+            a.revision = 2;
+            a.title = "Quantum BlockMax WAND Updated V2";
+        }
+    }
+    contracts::PublishedArticleRecord added = docs2.front();
+    added.id = 1501;
+    added.published_generation = 1501;
+    added.title = "Freshly Published Hypernova Engine";
+    added.body_markdown = "Unique hypernova keyword for incremental LSM test.";
+    docs2.insert(docs2.begin(), std::move(added));
+
+    contracts::PublicSearchEngine eng2;
+    eng2.build_incremental(2, docs2, &eng1, true, true, 32 * 1024 * 1024);
+    auto st2 = eng2.build_stats();
+    check(st2.total_docs == N && st2.reused_docs == N - 2 && st2.analyzed_docs == 2,
+          "LSM incremental build reuses N-2 unchanged docs and analyzes only 2");
+    check(st2.segment_count == 2, "LSM incremental build appends delta segment");
+
+    auto hit_added = eng2.search_page("hypernova", std::nullopt, std::nullopt, false, 0, 10);
+    check(hit_added.total_matches == 1 && hit_added.page_hits[0].article_id == 1501, "New doc searchable in delta segment");
+    auto hit_deleted = eng2.search_page("compiler", std::nullopt, std::nullopt, false, 0, 10);
+    for (const auto& h : hit_deleted.page_hits) {
+        check(h.article_id != 333, "Deleted doc masked out by 64-bit tombstone bitset");
+    }
+
+    // 4. FSPT v4 Binary Delta Patch roundtrip (gen 1 -> gen 2)
+    auto delta = eng2.local_fspk_delta_for(eng1.local_fspk_etag());
+    check(delta.has_value() && !delta->empty(), "FSPT v4 delta patch generated for previous ETag");
+    auto reconstructed = contracts::apply_fspk_delta_patch(eng1.local_fspk_package(), *delta);
+    check(reconstructed.has_value() && crypto::fixed_time_equals(*reconstructed, eng2.local_fspk_package()),
+          "FSPT v4 delta patch reconstructs gen 2 FSPK corpus bit-for-bit");
+
+    auto check_worker_parity = [&](const auto& serial, const auto& parallel, const auto& corpus, std::int64_t gen,
+                                  bool compare_ranking = true) {
+        check(std::ranges::equal(serial.local_fspk_package(), parallel.local_fspk_package()) &&
+              serial.local_fspk_etag() == parallel.local_fspk_etag(),
+              "Serial and parallel search builds emit identical local corpus bytes");
+        check(serial.local_fspk_page_count() == parallel.local_fspk_page_count(), "Local shard count matches");
+        for (std::size_t p = 0; p < serial.local_fspk_page_count(); ++p) {
+            check(std::ranges::equal(serial.local_fspk_page(p), parallel.local_fspk_page(p)) &&
+                  std::ranges::equal(serial.local_fspk_page_gzip(p), parallel.local_fspk_page_gzip(p)),
+                  "Serial and parallel local shard bytes match");
+        }
+        check(std::ranges::equal(serial.wide_manifest_frame(), parallel.wide_manifest_frame()) &&
+              serial.wide_manifest_digest() == parallel.wide_manifest_digest() &&
+              serial.wide_shard_page_count() == parallel.wide_shard_page_count(),
+              "Serial and parallel search builds emit identical wide manifest and page count");
+        for (std::size_t p = 0; p < serial.wide_shard_page_count(); ++p) {
+            auto serial_page = serial.read_wide_shard_page_bytes(p);
+            auto parallel_page = parallel.read_wide_shard_page_bytes(p);
+            check(serial_page.has_value() && parallel_page.has_value() && serial_page == parallel_page &&
+                  serial.wide_shard_page_sha256(p) == parallel.wide_shard_page_sha256(p),
+                  "Serial and parallel wide shard bytes and digest match");
+        }
+        if (!compare_ranking) return;
+        for (std::string_view query : {"quantum 软体", "engineering", "hypernova"}) {
+            for (bool latest : {false, true}) {
+                const auto x = serial.search_page(query, std::nullopt, std::nullopt, latest, 0, 10);
+                const auto y = parallel.search_page(query, std::nullopt, std::nullopt, latest, 0, 10);
+                check(x.has_more == y.has_more &&
+                      serial.encode_public_search_v2_frame(gen, x.total_matches, x.page_hits, corpus, {},
+                          x.total_relation, x.primary_count, x.relaxed_count) ==
+                      parallel.encode_public_search_v2_frame(gen, y.total_matches, y.page_hits, corpus, {},
+                          y.total_relation, y.primary_count, y.relaxed_count),
+                      "Serial and parallel search ranking, highlights and encoded results match");
+            }
+        }
+    };
+
+    contracts::PublicSearchEngine serial_cold;
+    contracts::PublicSearchEngine parallel_cold;
+    serial_cold.build_incremental(1, docs, nullptr, true, true, 32 * 1024, 1);
+    parallel_cold.build_incremental(1, docs, nullptr, true, true, 32 * 1024, 4);
+    check_worker_parity(serial_cold, parallel_cold, docs, 1);
+
+    auto edited = docs;
+    for (std::size_t i = 0; i < 64; ++i) {
+        ++edited[i].revision;
+        edited[i].body_markdown = std::string(std::string_view(edited[i].body_markdown)) +
+            " Updated architecture hypernova.";
+    }
+    contracts::PublicSearchEngine serial_delta;
+    contracts::PublicSearchEngine parallel_delta;
+    serial_delta.build_incremental(2, edited, &serial_cold, true, true, 32 * 1024, 1);
+    parallel_delta.build_incremental(2, edited, &parallel_cold, true, true, 32 * 1024, 4);
+    check(serial_delta.build_stats().analyzed_docs == 64 && parallel_delta.build_stats().analyzed_docs == 64 &&
+          parallel_delta.build_stats().reused_docs == N - 64, "Parallel incremental build analyzes only changed documents");
+    check_worker_parity(serial_delta, parallel_delta, edited, 2);
+    auto serial_patch = serial_delta.local_fspk_delta_for(serial_cold.local_fspk_etag());
+    auto parallel_patch = parallel_delta.local_fspk_delta_for(parallel_cold.local_fspk_etag());
+    check(serial_patch.has_value() == parallel_patch.has_value() &&
+          (!serial_patch || std::ranges::equal(*serial_patch, *parallel_patch)),
+          "Serial and parallel incremental builds emit identical FSPT patches");
+
+    {
+        // More than 32 uncached shards exercises actual shard worker fanout
+        // on both the cold build and a warm update with a small reused tail.
+        constexpr std::size_t kPages = 34;
+        constexpr std::size_t kChangedPages = 32;
+        constexpr auto kDocsPerPage = wire::limits::SearchIndexPageSize;
+        std::vector<contracts::PublishedArticleRecord> sharded(kPages * kDocsPerPage, docs.front());
+        for (std::size_t i = 0; i < sharded.size(); ++i) {
+            sharded[i].id = static_cast<std::int32_t>(i + 1);
+        }
+        contracts::PublicSearchEngine serial, parallel;
+        serial.build_incremental(1, sharded, nullptr, true, true, 1, 1);
+        parallel.build_incremental(1, sharded, nullptr, true, true, 1, 4);
+        check(serial.local_fspk_page_count() == kPages &&
+              serial.build_stats().wide_spooled_to_disk && parallel.build_stats().wide_spooled_to_disk,
+              "Parallel shard regression fixture fans out and spools wide pages");
+        check_worker_parity(serial, parallel, sharded, 1);
+        check(!serial.wide_manifest_frame_gzip().empty() &&
+              std::ranges::equal(serial.wide_manifest_frame_gzip(), parallel.wide_manifest_frame_gzip()) &&
+              !serial.local_fspk_page_gzip(0).empty(),
+              "Compressed wide manifest and local shard are exercised");
+
+        for (std::size_t p = 0; p < kChangedPages; ++p) ++sharded[p * kDocsPerPage].revision;
+        contracts::PublicSearchEngine serial_next, parallel_next;
+        serial_next.build_incremental(2, sharded, &serial, true, true, 1, 1);
+        parallel_next.build_incremental(2, sharded, &parallel, true, true, 1, 4);
+        check(serial_next.build_stats().reused_fspk_pages == kPages - kChangedPages &&
+              parallel_next.build_stats().reused_fspk_pages == kPages - kChangedPages &&
+              parallel_next.build_stats().wide_spooled_to_disk,
+              "Warm shard build preserves unchanged pages and spools wide corpus");
+        check_worker_parity(serial_next, parallel_next, sharded, 2);
+        const auto sp = serial_next.local_fspk_delta_for(serial.local_fspk_etag());
+        const auto pp = parallel_next.local_fspk_delta_for(parallel.local_fspk_etag());
+        check(sp && pp && std::ranges::equal(*sp, *pp),
+              "Parallel encoding emits identical first-page FSPT patch");
+        for (std::size_t p = 1; p < kPages; ++p) {
+            const auto sv = serial_next.local_fspk_v2_patch_for(p, 1, serial.local_fspk_page_etag(p));
+            const auto pv = parallel_next.local_fspk_v2_patch_for(p, 1, parallel.local_fspk_page_etag(p));
+            check(sv.has_value() == (p < kChangedPages) && sv.has_value() == pv.has_value() &&
+                  (!sv || (sv->target_digest_hex == pv->target_digest_hex &&
+                           std::ranges::equal(sv->bytes, pv->bytes))),
+                  "Parallel encoding emits identical continuation patches only for changed pages");
+        }
+    }
+
+    {
+        // Warm reuse after no edit, a tail edit, a front edit and tail
+        // removal must still hash the exact ordered raw page concatenation.
+        std::vector<contracts::PublishedArticleRecord> corpus(docs.begin(), docs.end());
+        contracts::PublicSearchEngine previous;
+        previous.build_incremental(1, corpus, nullptr, true, false, 1, 1);
+        auto check_etag = [&](std::int64_t gen) {
+            contracts::PublicSearchEngine warm, cold;
+            warm.build_incremental(gen, corpus, &previous, true, false, 1, 1);
+            cold.build_incremental(gen, corpus, nullptr, true, false, 1, 1);
+            std::vector<std::uint8_t> raw_corpus;
+            for (std::size_t p = 0; p < cold.local_fspk_page_count(); ++p) {
+                const auto bytes = cold.local_fspk_page(p);
+                check(std::ranges::equal(bytes, warm.local_fspk_page(p)),
+                      "Warm and cold builds emit the same raw page bytes");
+                raw_corpus.insert(raw_corpus.end(), bytes.begin(), bytes.end());
+            }
+            const auto expected = std::format("\"{}\"", to_lower_hex(crypto::Sha256::hash(raw_corpus)));
+            check(warm.local_fspk_page_count() == cold.local_fspk_page_count() &&
+                  warm.local_fspk_etag() == expected && cold.local_fspk_etag() == expected,
+                  "Whole-corpus ETag is SHA-256 of the ordered raw page bytes");
+            previous = std::move(warm);
+        };
+        check_etag(2);
+        ++corpus.back().revision;
+        check_etag(3);
+        ++corpus.front().revision;
+        check_etag(4);
+        corpus.resize(1200);
+        check_etag(5);
+        corpus.clear();
+        check_etag(6);
+        check_etag(7);
+    }
+
+    {
+        // Pin the legacy corpus bytes with overlapping title/body positions,
+        // repeated terms, Unicode folds, and an incremental dirty-shard update.
+        constexpr std::size_t kPages = 40;
+        constexpr auto kPerPage = wire::limits::SearchIndexPageSize;
+        std::vector<contracts::PublishedArticleRecord> corpus(kPages * kPerPage, docs.front());
+        for (std::size_t i = 0; i < corpus.size(); ++i) {
+            corpus[i].id = static_cast<std::int32_t>(i + 1);
+            if (i % 4 == 0) {
+                corpus[i].title = "ABC ABC 中文ＡＢＣ 世界";
+                corpus[i].body_markdown = "ABC *ABC* 中文ABC 世界 世界 ABC. Straße ﬃ";
+            }
+        }
+        contracts::PublicSearchEngine base, updated;
+        base.build_incremental(1, corpus, nullptr, true, true, 1, 4);
+        check(base.local_fspk_page_count() == kPages, "Posting fixture page geometry");
+        for (std::size_t p = 0; p < kPages; ++p) ++corpus[p * kPerPage].revision;
+        updated.build_incremental(2, corpus, &base, true, true, 1, 4);
+        check(updated.build_stats().analyzed_docs == kPages &&
+              updated.build_stats().reused_fspk_pages == 0,
+              "Posting fixture rebuilds every shard with retained document analysis");
+        crypto::Sha256 gzip_hash, patch_hash;
+        const auto head = updated.local_fspk_delta_for(base.local_fspk_etag());
+        check(head.has_value(), "Posting fixture produces its first-page patch");
+        patch_hash.update(*head);
+        for (std::size_t p = 0; p < kPages; ++p) {
+            gzip_hash.update(updated.local_fspk_page_gzip(p));
+            if (p == 0) continue;
+            const auto part = updated.local_fspk_v2_patch_for(p, 1, base.local_fspk_page_etag(p));
+            check(part.has_value(), "Posting fixture produces each continuation patch");
+            patch_hash.update(part->bytes);
+        }
+        check(updated.local_fspk_etag() == "\"d3dd8e3bb5c3e78951ab734527dfcb2bd26030b82dd9af112d58a6b79adc3c3d\"" &&
+              updated.wide_manifest_digest() == "5b5b72753d7049c71848f42c2cde24c7677192e0f2cf1265f67d82fbd6942256" &&
+              to_lower_hex(gzip_hash.finalize()) == "8ebfe49192674620febb2fc79ce6eee5ad05c9525330b606f58ebaac429e597e" &&
+              to_lower_hex(patch_hash.finalize()) == "c7bf2d521f19c3b900730fb9fa1f92699b39ceeb256a2af56924deb4701e18ae",
+              "Canonical posting positions preserve legacy raw, wide, gzip and patch bytes");
+    }
+
+    {
+        // Tiny budget forces the production spool path without a large fixture.
+        auto corpus = std::span(docs).first(400);
+        contracts::PublicSearchEngine original, same, edited_index, ram, spilled, wide_only;
+        original.build_incremental(10, corpus, nullptr, true, true, 1, 1);
+        same.build_incremental(11, corpus, &original, true, true, 1, 1);
+        const auto start_slice = original.wide_shard_spool_slice(0);
+        const auto same_slice = same.wide_shard_spool_slice(0);
+        const auto old_bytes = original.read_wide_shard_page_bytes(0);
+        check(start_slice && same_slice && old_bytes && start_slice->fd == same_slice->fd &&
+              same_slice->offset == start_slice->offset && same_slice->length == start_slice->length &&
+              same.wide_manifest_digest() == original.wide_manifest_digest() &&
+              !std::ranges::equal(same.wide_manifest_frame(), original.wide_manifest_frame()),
+              "Unchanged bytes share a file but versioned manifest differs");
+        for (std::size_t p = 0; p < same.wide_shard_page_count(); ++p) {
+            auto src = original.read_wide_shard_page_bytes(p);
+            auto dst = same.read_wide_shard_page_bytes(p);
+            check(src && dst && src == dst, "Shared spool returns all original shard bytes");
+        }
+
+        auto changed = std::vector(corpus.begin(), corpus.end());
+        ++changed.back().revision; // Lowest ID is on the first corpus page.
+        edited_index.build_incremental(12, changed, &same, true, true, 1, 1);
+        const auto new_slice = edited_index.wide_shard_spool_slice(0);
+        const auto new_bytes = edited_index.read_wide_shard_page_bytes(0);
+        check(new_slice && new_bytes && new_slice->fd != same_slice->fd && new_bytes != old_bytes &&
+              original.read_wide_shard_page_bytes(0) == old_bytes,
+              "Changed bytes use a distinct file without disturbing old readers");
+        original = contracts::PublicSearchEngine{};
+        check(same.read_wide_shard_page_bytes(0) == old_bytes &&
+              edited_index.read_wide_shard_page_bytes(0) == new_bytes,
+              "Old file remains readable through its remaining snapshot owner");
+
+        ram.build_incremental(13, corpus, nullptr, true, true, 32 * 1024 * 1024, 1);
+        spilled.build_incremental(14, corpus, &ram, true, true, 1, 1);
+        check(!ram.wide_shard_spool_slice(0) && spilled.wide_shard_spool_slice(0) &&
+              spilled.read_wide_shard_page_bytes(0) == old_bytes,
+              "RAM to disk transition creates a compatible spool");
+        wide_only.build_incremental(15, corpus, &same, false, true, 1, 1);
+        contracts::PublicSearchEngine wide_only_next;
+        wide_only_next.build_incremental(16, corpus, &wide_only, false, true, 1, 1);
+        const auto wide_slice = wide_only.wide_shard_spool_slice(0);
+        const auto wide_next_slice = wide_only_next.wide_shard_spool_slice(0);
+        check(wide_slice && wide_next_slice && wide_slice->fd == wide_next_slice->fd &&
+              wide_only_next.local_fspk_page_count() == 0 &&
+              wide_only_next.read_wide_shard_page_bytes(0) == old_bytes,
+              "Wide-only unchanged rebuild preserves identical file reuse");
+        check(wide_only_next.build_stats().reused_fspk_pages == wide_only_next.wide_shard_page_count(),
+              "Wide-only unchanged rebuild skips encoding every spooled page");
+
+        const auto expect_wide_equal = [](const auto& fast, const auto& fresh) {
+            check(fast.wide_shard_page_count() == fresh.wide_shard_page_count() &&
+                  fast.wide_manifest_digest() == fresh.wide_manifest_digest() &&
+                  std::ranges::equal(fast.wide_manifest_frame(), fresh.wide_manifest_frame()) &&
+                  std::ranges::equal(fast.wide_manifest_frame_gzip(), fresh.wide_manifest_frame_gzip()),
+                  "Wide manifest bytes and digest equal a fresh rebuild");
+            for (std::size_t i = 0; i < fresh.wide_shard_page_count(); ++i) {
+                auto reference = fresh.read_wide_shard_page_bytes(i);
+                check(reference && fast.read_wide_shard_page_bytes(i) == reference,
+                      "Each wide shard matches a fresh rebuild");
+            }
+        };
+        contracts::PublicSearchEngine fresh, changed_wide, removed_wide, back_in_ram, restored_local;
+        fresh.build_incremental(16, corpus, nullptr, false, true, 1, 1);
+        expect_wide_equal(wide_only_next, fresh);
+        wide_only = contracts::PublicSearchEngine{};
+        check(wide_only_next.read_wide_shard_page_bytes(0) == old_bytes,
+              "An unchanged wide-only reader owns its shared descriptor");
+        changed_wide.build_incremental(17, changed, &wide_only_next, false, true, 1, 1);
+        fresh.build_incremental(17, changed, nullptr, false, true, 1, 1);
+        expect_wide_equal(changed_wide, fresh);
+        const auto changed_slice = changed_wide.wide_shard_spool_slice(0);
+        check(changed_slice && changed_slice->fd != wide_next_slice->fd,
+              "An edited wide-only page does not reuse the old file");
+        changed.pop_back();
+        removed_wide.build_incremental(18, changed, &wide_only_next, false, true, 1, 1);
+        fresh.build_incremental(18, changed, nullptr, false, true, 1, 1);
+        expect_wide_equal(removed_wide, fresh);
+        constexpr std::size_t ram_cap = 32 * 1024 * 1024;
+        back_in_ram.build_incremental(19, corpus, &wide_only_next, false, true, ram_cap, 1);
+        fresh.build_incremental(19, corpus, nullptr, false, true, ram_cap, 1);
+        expect_wide_equal(back_in_ram, fresh);
+        check(!back_in_ram.wide_shard_spool_slice(0) && back_in_ram.wide_shard_page(0),
+              "A larger RAM budget restores resident wide pages");
+        restored_local.build_incremental(20, corpus, &wide_only_next, true, true, 1, 1);
+        fresh.build_incremental(20, corpus, nullptr, true, true, 1, 1);
+        expect_wide_equal(restored_local, fresh);
+        check(restored_local.local_fspk_page_count() == fresh.local_fspk_page_count() &&
+              restored_local.local_fspk_page_count() > 0 &&
+              restored_local.local_fspk_etag() == fresh.local_fspk_etag(),
+              "Enabling local again rebuilds its resident pages and aggregate digest");
+        for (std::size_t i = 0; i < fresh.local_fspk_page_count(); ++i) {
+            check(std::ranges::equal(restored_local.local_fspk_page_gzip(i), fresh.local_fspk_page_gzip(i)),
+                  "Restored local gzip pages match a fresh build");
+        }
+
+        contracts::PublicSearchEngine local_from_ram;
+        local_from_ram.build_incremental(20, corpus, &back_in_ram, true, true, ram_cap, 1);
+        expect_wide_equal(local_from_ram, fresh);
+        check(local_from_ram.build_stats().reused_fspk_pages == fresh.local_fspk_page_count() &&
+              local_from_ram.local_fspk_etag() == fresh.local_fspk_etag(),
+              "Restoring local after wide-only in RAM reuses raw pages and their digests");
+        bool found_gzip = false;
+        for (std::size_t i = 0; i < fresh.local_fspk_page_count(); ++i) {
+            found_gzip |= !fresh.local_fspk_page_gzip(i).empty();
+            check(std::ranges::equal(local_from_ram.local_fspk_page_gzip(i), fresh.local_fspk_page_gzip(i)),
+                  "Restoring local after wide-only in RAM produces the canonical gzip");
+        }
+        check(found_gzip, "Wide-only RAM transition exercises a compressible page");
+    }
+
+    // Every indexed input invalidates independently, even when revision is
+    // unchanged. Same-length body edits must compare contents, not size.
+    std::array fields{docs[0], docs[1]};
+    contracts::PublicSearchEngine fields_baseline;
+    fields_baseline.build_incremental(1, fields, nullptr, true, true, 32 * 1024, 1);
+    auto expect_search_reuse = [&](auto modify, bool expect_reuse) {
+        auto changed = fields;
+        modify(changed[0]);
+        contracts::PublicSearchEngine warm, cold;
+        warm.build_incremental(2, changed, &fields_baseline, true, true, 32 * 1024, 1);
+        cold.build_incremental(2, changed, nullptr, true, true, 32 * 1024, 1);
+        check(warm.build_stats().reused_docs == (expect_reuse ? 2uz : 1uz),
+              "Search reuse tracks the exact indexed fields");
+        // Compare serialized corpus bytes across layouts. Ranking parity
+        // above compares serial and parallel runs with the same history.
+        check_worker_parity(cold, warm, changed, 2, expect_reuse);
+    };
+    expect_search_reuse([](auto& a) { a.id += 10000; }, false);
+    expect_search_reuse([](auto& a) { ++a.revision; }, false);
+    expect_search_reuse([](auto& a) { ++a.published_generation; }, false);
+    expect_search_reuse([](auto& a) { ++a.published_at_ms; }, false);
+    expect_search_reuse([](auto& a) { ++a.category_id; }, false);
+    expect_search_reuse([](auto& a) { a.category_name += " renamed"; }, false);
+    expect_search_reuse([](auto& a) { a.title += " edited"; }, false);
+    expect_search_reuse([](auto& a) { a.summary += " edited"; }, false);
+    expect_search_reuse([](auto& a) {
+        const auto body = std::string_view(a.body_markdown);
+        a.body_markdown = std::string(body);
+        check(!body.empty() && std::string_view(a.body_markdown).data() != body.data(),
+              "Equal-body fixture uses independent immutable storage");
+    }, true);
+    expect_search_reuse([](auto& a) {
+        auto body = std::string(std::string_view(a.body_markdown));
+        body.front() = 'Z';
+        a.body_markdown = std::move(body);
+    }, false);
+    {
+        contracts::PublishedArticleRecord retained;
+        {
+            contracts::PublishedArticleRecord original;
+            original.body_markdown = "Original article body owned by two snapshots.";
+            retained = original;
+            check(std::string_view(retained.body_markdown).data() ==
+                    std::string_view(original.body_markdown).data(), "Identical article copies share body storage");
+            original.body_markdown = "Replacement article body.";
+        }
+        check(std::string_view(retained.body_markdown) == "Original article body owned by two snapshots.",
+                "Retained article body survives replacement and destruction of the original");
+    }
+    expect_search_reuse([](auto& a) { ++a.tags.front().id; }, false);
+    expect_search_reuse([](auto& a) { a.tags.front().name += " renamed"; }, false);
+    expect_search_reuse([](auto& a) { a.tags.push_back({42, "new tag", ""}); }, false);
+    expect_search_reuse([](auto& a) { a.tags.front().description = "not indexed"; }, true);
+
+    std::cout << "  [PASS] Serial/parallel search parity (1500 docs cold, 64 changes incremental)\n";
+
+    // 5. LSM bounded compaction trigger (>6 live segments by editing 7 distinct docs across generations)
+    contracts::PublicSearchEngine prev_eng = std::move(eng2);
+    auto cur_docs = docs2;
+    bool saw_compaction = false;
+    for (int g = 3; g <= 10; ++g) {
+        const std::size_t target_idx = static_cast<std::size_t>(g);
+        cur_docs[target_idx].revision = 2;
+        cur_docs[target_idx].title = std::format("Compaction Edited Doc Gen {}", g);
+        contracts::PublicSearchEngine next_eng;
+        next_eng.build_incremental(g, cur_docs, &prev_eng, false, false);
+        if (next_eng.build_stats().segment_count == 1) saw_compaction = true;
+        prev_eng = std::move(next_eng);
+    }
+    check(saw_compaction, "LSM bounded physical compaction coalesces segments back to 1");
+    auto after_compact = prev_eng.search_page("hypernova", std::nullopt, std::nullopt, false, 0, 10);
+    check(after_compact.total_matches == 1 && after_compact.page_hits[0].article_id == 1501,
+          "Post-compaction search accuracy preserved");
+
+    std::cout << "  [PASS] Block-Max WAND (1500 docs), LSM Incremental + Compaction, FSPT v4 Delta & Disk-Spooled Wide Search\n";
+}
+
+void test_filtered_list_frame_cache() {
+    using Cache = server::FilteredListFrameCache;
+    Cache before;
+    Cache after;
+    const Cache::Key key{"archive|popular|fixture|0|0", 0, 20, {}, {}};
+    bool admit = false;
+    check(!before.lookup(key, admit) && !admit, "single list query does not populate the cache");
+    check(!before.lookup(key, admit) && admit, "repeat list query may populate the cache");
+    const auto frame = before.add(key, {1});
+    check(before.lookup(key, admit) == frame, "cached list frame shares ownership");
+    auto other = key;
+    other.offset = 20;
+    check(!before.lookup(other, admit), "different list offset misses");
+    other = key;
+    other.size = 10;
+    check(!before.lookup(other, admit), "different page size misses");
+    other = key;
+    other.scope = "archive|popular|other|0|0";
+    check(!before.lookup(other, admit), "different filter misses");
+    check(!after.lookup(key, admit) && !admit, "rebuilt snapshot starts with an empty list cache");
+    check(before.lookup(key, admit) == frame, "in-flight old snapshot retains its own frame");
+    std::cout << "  [PASS] Filtered list reuse, exact keys and snapshot isolation\n";
+}
+
+void test_tiered_caches_and_projections() {
+    // 1. ColdArticleCache LRU + SingleFlight dedup
+    server::ColdArticleCache cold(1024 * 1024);
+    std::atomic<int> render_calls{0};
+    {
+        std::vector<std::jthread> ths;
+        for (int i = 0; i < 8; ++i) {
+            ths.emplace_back([&]() {
+                auto art = cold.get_or_render(42, server::ArticleArtifactFormat::Aeds, [&]() {
+                    render_calls.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    auto a = std::make_shared<server::PublishedArticleArtifact>();
+                    a->detail_aeds = {1, 2, 3, 4};
+                    return a;
+                });
+                check(art && art->detail_aeds.size() == 4, "ColdArticleCache returned artifact");
+            });
+        }
+    }
+    check(render_calls.load() == 1, "ColdArticleCache SingleFlight collapsed 8 threads to 1 render");
+    using Format = server::ArticleArtifactFormat;
+    check(!cold.try_get_nonblocking(42, Format::Html), "AEDS hit does not populate the HTML entry");
+    std::binary_semaphore aeds_started(0), release_aeds(0);
+    std::jthread aeds([&] {
+        (void)cold.get_or_render(43, Format::Aeds, [&] {
+            aeds_started.release();
+            release_aeds.acquire();
+            auto result = std::make_shared<server::PublishedArticleArtifact>();
+            result->detail_aeds = {1};
+            return result;
+        });
+    });
+    aeds_started.acquire();
+    std::promise<bool> html_ready;
+    auto html_result = html_ready.get_future();
+    std::jthread html([&] {
+        auto out = cold.get_or_render(43, Format::Html, [] {
+            auto result = std::make_shared<server::PublishedArticleArtifact>();
+            result->page_html = {2};
+            return result;
+        });
+        html_ready.set_value(out && out->page_html == std::vector<std::uint8_t>{2});
+    });
+    const bool html_finished_independently = html_result.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    release_aeds.release();
+    aeds.join();
+    html.join();
+    check(html_finished_independently && html_result.get() &&
+          cold.try_get_nonblocking(43, Format::Aeds) && cold.try_get_nonblocking(43, Format::Html),
+          "Cold HTML can finish while same-article AEDS is in flight; both are cached independently");
+
+
+    // A render failure is not cached, and a subsequent attempt can publish normally.
+    bool saw_render_failure = false;
+    try {
+        (void)cold.get_or_render(44, Format::Html, []() -> std::shared_ptr<const server::PublishedArticleArtifact> {
+            throw std::runtime_error("cold fixture render failed");
+        });
+    } catch (const std::runtime_error& err) {
+        saw_render_failure = std::string_view(err.what()) == "cold fixture render failed";
+    }
+    check(saw_render_failure && !cold.try_get_nonblocking(44, Format::Html),
+          "Cold render failure reaches its caller without caching a result");
+
+    server::ColdArticleCache tiny(1024 * 1024); // 64 KiB per shard
+    auto render_sized = [](std::size_t bytes) {
+        auto result = std::make_shared<server::PublishedArticleArtifact>();
+        result->page_html.resize(bytes);
+        return result;
+    };
+    auto first = tiny.get_or_render(44, Format::Html, [&] { return render_sized(20 * 1024); });
+    (void)tiny.get_or_render(60, Format::Html, [&] { return render_sized(20 * 1024); });
+    auto pinned = tiny.get_or_render(76, Format::Html, [&] { return render_sized(20 * 1024); });
+    auto uncached = tiny.get_or_render(92, Format::Html, [&] { return render_sized(64 * 1024); });
+    check(uncached && !tiny.try_get_nonblocking(92, Format::Html) &&
+          tiny.try_get_nonblocking(44, Format::Html) == first,
+          "Oversized cold render is served without clearing the shard");
+    auto newest = tiny.get_or_render(108, Format::Html, [&] { return render_sized(40 * 1024); });
+    check(newest && tiny.try_get_nonblocking(108, Format::Html) == newest &&
+          !tiny.try_get_nonblocking(44, Format::Html) && !tiny.try_get_nonblocking(60, Format::Html) &&
+          tiny.try_get_nonblocking(76, Format::Html) == pinned && first->page_html.size() == 20 * 1024,
+          "Cold eviction honors the shard byte cap while existing response owners retain their buffers");
+
+    const auto retried = cold.get_or_render(44, Format::Html, [&] { return render_sized(4); });
+    check(retried && cold.try_get_nonblocking(44, Format::Html) == retried,
+          "A failed cold render can be retried and cached");
+
+
+    // 2. RelatedReadingLru bounded eviction (MaxEntries = 256)
+    server::RelatedReadingLru rlru;
+    for (int i = 1; i <= 300; ++i) {
+        rlru.put(i, std::make_shared<std::vector<std::uint8_t>>(16, static_cast<std::uint8_t>(i & 0xFF)));
+    }
+    check(rlru.get(1) == nullptr, "RelatedReadingLru evicted oldest entry past 256 cap");
+    check(rlru.get(300) != nullptr, "RelatedReadingLru retained newest entry");
+
+    // 3. SessionProjection positive, negative, explicit digest & actor revocation
+    server::SessionProjection sc;
+    std::array<std::uint8_t, 32> d1{}, d2{}, d3{};
+    d1[0] = 1; d2[0] = 2; d3[0] = 3;
+    Uuid u1{}; u1.bytes[0] = 0xAA;
+    server::AuthenticatedActor actor{};
+    actor.uuid = u1;
+    actor.handle_or_name = "alice";
+    actor.expires_at_ms = unix_ms_now() + 60'000;
+    actor.token_sha256 = d1;
+
+    sc.store_positive(d1, actor, 15'000);
+    auto r1 = sc.lookup(d1);
+    check(r1.hit && r1.actor.has_value() && r1.actor->handle_or_name == "alice", "SessionProjection positive hit");
+
+    sc.store_negative(d2, 5'000);
+    auto r2 = sc.lookup(d2);
+    check(r2.hit && !r2.actor.has_value(), "SessionProjection negative hit");
+
+    sc.invalidate_digest(d1);
+    check(!sc.lookup(d1).hit, "SessionProjection invalidate_digest immediate eviction");
+
+    actor.token_sha256 = d3;
+    sc.store_positive(d3, actor, 15'000);
+    sc.invalidate_actor(u1, false);
+    check(!sc.lookup(d3).hit, "SessionProjection invalidate_actor evicts all actor sessions");
+
+    // 4. WebSocket shared pre-framed RFC 6455 binary frame builder
+    auto ws_frame = http::WebSocketConnection::encode_binary_frame(wire::Aeds::empty_success_frame_view());
+    check(ws_frame && ws_frame->size() == 2 + 20 && (*ws_frame)[0] == 0x82 && (*ws_frame)[1] == 20,
+          "WebSocket encode_binary_frame RFC 6455 framing");
+
+    std::cout << "  [PASS] Tiered ColdArticleCache SingleFlight, RelatedReadingLru, SessionProjection & Shared WS Frame\n";
+}
+
+void test_search_disk_spool_over_cap() {
+    constexpr std::size_t wide_cap = 32uz * 1024 * 1024;
+    contracts::PublishedArticleRecord seed{};
+    seed.id = 1;
+    seed.revision = 1;
+    seed.published_generation = 1;
+    seed.published_at_ms = 1730000000000LL;
+    seed.category_id = 1;
+    seed.category_name = "Systems";
+    seed.tags = {{1, "cpp23", ""}};
+    seed.title = "Over-Capacity Disk Spool Fixture";
+    seed.summary = "Exercises 64 MiB local and 32 MiB wide spool budgets.";
+
+    std::vector<contracts::PublishedArticleRecord> corpus(9000, seed);
+    std::string body;
+    for (int i = 0; i < 2400; ++i) body += std::format("token{} ", i % 96);
+    for (std::size_t i = 0; i < corpus.size(); ++i) {
+        corpus[i].id = static_cast<std::int32_t>(i + 1);
+        corpus[i].published_generation = static_cast<std::int64_t>(i + 1);
+        corpus[i].body_markdown = body;
+    }
+
+    contracts::PublicSearchEngine base, unchanged;
+    base.build_incremental(21, corpus, nullptr, true, true, wide_cap, 4);
+    unchanged.build_incremental(22, corpus, &base, true, true, wide_cap, 4);
+    check(base.local_fspk_page_count() == 0 && unchanged.local_fspk_page_count() == 0 &&
+          unchanged.wide_shard_page_count() == base.wide_shard_page_count() &&
+          unchanged.build_stats().reused_fspk_pages == unchanged.wide_shard_page_count() &&
+          unchanged.wide_manifest_digest() == base.wide_manifest_digest() &&
+          !std::ranges::equal(unchanged.wide_manifest_frame(), base.wide_manifest_frame()),
+          "Default over-capacity rebuild skips all shard encoding but renews its manifest");
+    std::size_t bytes = 0;
+    for (std::size_t j = 0; j < base.wide_shard_page_count(); ++j) {
+        const auto a = base.wide_shard_spool_slice(j);
+        const auto b = unchanged.wide_shard_spool_slice(j);
+        check(a && b && a->fd == b->fd && a->offset == b->offset && a->length == b->length &&
+              unchanged.read_wide_shard_page_bytes(j) == base.read_wide_shard_page_bytes(j),
+              "Default over-capacity rebuild keeps each file slice unchanged");
+        bytes += a->length;
+    }
+    check(bytes > wire::limits::SearchCorpusTotalBytes, "Fixture exceeds local artifact byte cap");
+    base = contracts::PublicSearchEngine{};
+
+    auto stays_under_cap = std::span(corpus).first(8000);
+    contracts::PublicSearchEngine smaller;
+    smaller.build_incremental(23, stays_under_cap, &unchanged, true, true, wide_cap, 4);
+    check(smaller.local_fspk_page_count() > 0 && smaller.wide_shard_spool_slice(0) &&
+          smaller.wide_manifest_digest() != unchanged.wide_manifest_digest(),
+          "Deleting enough docs restores local artifacts without dropping wide disk backing");
+    for (std::size_t j = 0; j < smaller.local_fspk_page_count(); ++j) {
+        auto from_disk = smaller.read_wide_shard_page_bytes(j);
+        check(from_disk && std::ranges::equal(smaller.local_fspk_page(j), *from_disk),
+              "Restored local pages agree byte-for-byte with wide pages");
+    }
+}
+
+const fsus::test::Registrar reg_wand_lsm{"search", "wand_lsm_fspt_wide", fsus::test::Tier::Fast, test_wand_lsm_fspt_and_disk_spooled_wide_search};
+const fsus::test::Registrar reg_over_cap{"search", "disk_spool_over_cap", fsus::test::Tier::Full, test_search_disk_spool_over_cap};
+const fsus::test::Registrar reg_filtered_cache{"cache", "filtered_list_frame", fsus::test::Tier::Fast, test_filtered_list_frame_cache};
+const fsus::test::Registrar reg_tiered_cache{"cache", "tiered_and_projections", fsus::test::Tier::Fast, test_tiered_caches_and_projections};
+
+} // namespace

@@ -63,49 +63,28 @@ def cmd_native(args: argparse.Namespace, *, tier_override: str | None = None, de
     no_lto = _effective_no_lto(args, default_fast_link=default_fast_link)
     junit_dir = pathlib.Path(args.junit) if getattr(args, "junit", None) else None
 
-    targets: list[str] = []
-    if _has_dir_files("tests/native/unit", "*.cpp") or _has_dir_files("tests/native/integration", "*.cpp"):
-        targets.append("native-tests")
-    has_legacy = (REPO_ROOT / "tests" / "selftest.cpp").exists()
-    if has_legacy and getattr(args, "include_legacy", True) and not getattr(args, "filter", None):
-        targets.append("legacy-selftest")
+    if not getattr(args, "no_build", False):
+        build_targets(["native-tests"], clean=getattr(args, "clean", False), no_lto=no_lto, jobs=getattr(args, "jobs", None))
 
-    if not getattr(args, "no_build", False) and targets:
-        build_targets(targets, clean=getattr(args, "clean", False), no_lto=no_lto, jobs=getattr(args, "jobs", None))
-
-    if "native-tests" in targets:
-        native_bin = bin_path("fsusblog-test-native")
-        cmd = [str(native_bin), "--tier", tier]
-        for pat in getattr(args, "filter", []) or []:
-            cmd.extend(["--filter", pat])
-        if getattr(args, "fail_fast", False):
-            cmd.append("--fail-fast")
-        if getattr(args, "strict_skip", False):
-            cmd.append("--strict-skip")
-        if getattr(args, "require_h3_interop", False):
-            cmd.append("--require-h3-interop")
-        if junit_dir is not None:
-            cmd.extend(["--junit", str(junit_dir / "native-tests.xml")])
-        rc = _run(cmd, label=f"Native C++23 tests (tier={tier})")
-        if rc != 0:
-            return rc
-
-    if "legacy-selftest" in targets:
-        rc = _run([str(bin_path("fsusblog-selftest"))], label="Legacy C++23 selftest suite")
-        if rc != 0:
-            return rc
-
-    return 0
+    native_bin = bin_path("fsusblog-test-native")
+    cmd = [str(native_bin), "--tier", tier]
+    for pat in getattr(args, "filter", []) or []:
+        cmd.extend(["--filter", pat])
+    if getattr(args, "fail_fast", False):
+        cmd.append("--fail-fast")
+    if getattr(args, "strict_skip", False):
+        cmd.append("--strict-skip")
+    if getattr(args, "require_h3_interop", False):
+        cmd.append("--require-h3-interop")
+    if junit_dir is not None:
+        cmd.extend(["--junit", str(junit_dir / "native-tests.xml")])
+    return _run(cmd, label=f"Native C++23 tests (tier={tier})")
 
 
 def cmd_pg_int(args: argparse.Namespace, *, tier_override: str | None = None, default_fast_link: bool = True) -> int:
     tier = tier_override or getattr(args, "tier", "fast")
     no_lto = _effective_no_lto(args, default_fast_link=default_fast_link)
     junit_dir = pathlib.Path(args.junit) if getattr(args, "junit", None) else None
-
-    if not _has_dir_files("tests/native/pg", "*.cpp"):
-        print("\n==> PG 18 native integration suite: no tests registered yet under tests/native/pg/ (pending Phase 2).")
-        return 0
 
     ensure_binaries(
         ["fsusblog-cli", "fsusblog-test-pg"],
@@ -117,9 +96,10 @@ def cmd_pg_int(args: argparse.Namespace, *, tier_override: str | None = None, de
         source_roots=[REPO_ROOT / "src", REPO_ROOT / "tests" / "native"],
     )
 
+    use_tcp = not getattr(args, "uds", False)
     with TempPgCluster(prefix="fsus_pgint_", db_name="fsus_pgint", auth_mode="trust") as pg:
         pg.apply_schema()
-        dsn = pg.conn_uri(tcp=getattr(args, "tcp", False))
+        dsn = pg.conn_uri(tcp=use_tcp)
         cmd = [str(bin_path("fsusblog-test-pg")), "--tier", tier, "--pg-conn", dsn]
         for pat in getattr(args, "filter", []) or []:
             cmd.extend(["--filter", pat])
@@ -129,7 +109,7 @@ def cmd_pg_int(args: argparse.Namespace, *, tier_override: str | None = None, de
             cmd.append("--strict-skip")
         if junit_dir is not None:
             cmd.extend(["--junit", str(junit_dir / "pg-integration.xml")])
-        return _run(cmd, label=f"PG 18 native integration tests (tier={tier})")
+        return _run(cmd, label=f"PG 18 native integration tests (tier={tier}, {'TCP' if use_tcp else 'UDS'})")
 
 
 def cmd_e2e(args: argparse.Namespace, *, tier_override: str | None = None, default_fast_link: bool = True) -> int:
@@ -176,48 +156,37 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
     for suite in suites:
         if suite == "micro":
-            if (REPO_ROOT / "tests" / "bench" / "native_microbench.cpp").exists():
-                ensure_binaries(
-                    ["fsusblog-bench-native"],
-                    targets=["bench"],
-                    no_build=args.no_build,
-                    clean=args.clean,
-                    no_lto=no_lto,
-                    jobs=args.jobs,
-                    source_roots=[REPO_ROOT / "src", REPO_ROOT / "tests" / "bench"],
-                )
-                rc = _run([str(bin_path("fsusblog-bench-native"))], label="Native C++23 microbenchmarks")
-                if rc != 0:
-                    return rc
-            else:
-                print("\n==> micro benchmark is currently embedded in legacy tests/selftest.cpp (splits in Phase 2).")
+            ensure_binaries(
+                ["fsusblog-bench-native"],
+                targets=["bench"],
+                no_build=args.no_build,
+                clean=args.clean,
+                no_lto=no_lto,
+                jobs=args.jobs,
+                source_roots=[REPO_ROOT / "src", REPO_ROOT / "tests" / "bench"],
+            )
+            cmd = [str(bin_path("fsusblog-bench-native"))]
+            if getattr(args, "search_compare", False):
+                cmd.append("--search-compare")
+            rc = _run(cmd, label="Native C++23 microbenchmarks")
+            if rc != 0:
+                return rc
         elif suite == "pg-explain":
-            new_runner = REPO_ROOT / "tests" / "bench" / "run_pg_bench.py"
-            if new_runner.exists():
-                cmd = [sys.executable, str(new_runner)]
-                if args.tcp:
-                    cmd.append("--tcp")
-                if args.no_build:
-                    cmd.append("--no-build")
-                rc = _run(cmd, label="PostgreSQL 18 EXPLAIN & wire benchmark")
-                if rc != 0:
-                    return rc
-            else:
-                ensure_binaries(
-                    ["fsusblog-cli", "fsusblog-pgbench"],
-                    targets=["prod", "legacy-pgbench"],
-                    no_build=args.no_build,
-                    clean=args.clean,
-                    no_lto=no_lto,
-                    jobs=args.jobs,
-                    source_roots=[REPO_ROOT / "src", REPO_ROOT / "tests" / "pg_bench.cpp"],
-                )
-                cmd = [sys.executable, str(REPO_ROOT / "tools" / "bench_pg18.py")]
-                if args.tcp:
-                    cmd.append("--tcp")
-                rc = _run(cmd, label="Legacy PostgreSQL 18 EXPLAIN & wire benchmark")
-                if rc != 0:
-                    return rc
+            ensure_binaries(
+                ["fsusblog-cli", "fsusblog-bench-pg"],
+                targets=["prod", "bench"],
+                no_build=args.no_build,
+                clean=args.clean,
+                no_lto=no_lto,
+                jobs=args.jobs,
+                source_roots=[REPO_ROOT / "src", REPO_ROOT / "tests" / "bench", REPO_ROOT / "tests" / "native" / "pg"],
+            )
+            cmd = [sys.executable, str(REPO_ROOT / "tests" / "bench" / "run_pg_bench.py"), "--no-build"]
+            if args.tcp:
+                cmd.append("--tcp")
+            rc = _run(cmd, label="PostgreSQL 18 EXPLAIN & wire benchmark")
+            if rc != 0:
+                return rc
         else:
             sys.stderr.write(f"Unknown benchmark suite: {suite!r} (supported: micro, pg-explain)\n")
             return 2
@@ -278,16 +247,9 @@ def cmd_aggregate(args: argparse.Namespace, *, mode: str) -> int:
 
     # Build once upfront so subsequent phases reuse fresh binaries without redundant links.
     if not args.no_build:
-        targets = ["prod", "native-tests"]
-        if _has_dir_files("tests/native/pg", "*.cpp"):
-            targets.append("pg-tests")
-        if (REPO_ROOT / "tests" / "selftest.cpp").exists():
-            targets.append("legacy-selftest")
+        targets = ["prod", "native-tests", "pg-tests"]
         if mode in ("full", "ci"):
-            if (REPO_ROOT / "tests" / "bench" / "pg_explain_bench.cpp").exists():
-                targets.append("bench")
-            elif (REPO_ROOT / "tests" / "pg_bench.cpp").exists():
-                targets.append("legacy-pgbench")
+            targets.append("bench")
         build_targets(targets, clean=args.clean, no_lto=no_lto, jobs=args.jobs)
 
     # Reuse built binaries across all subsequent steps
@@ -356,7 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pg = sub.add_parser("pg-int", help="Run C++ PostgreSQL 18 integration tests against an isolated cluster")
     add_common_build_flags(p_pg)
     add_common_filter_flags(p_pg)
-    p_pg.add_argument("--tcp", action="store_true", help="Use loopback TCP instead of Unix domain socket")
+    p_pg.add_argument("--uds", action="store_true", help="Use Unix domain socket instead of loopback TCP")
 
     p_e2e = sub.add_parser("e2e", help="Run full-stack PostgreSQL 18 E2E suite")
     add_common_build_flags(p_e2e)
@@ -366,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_build_flags(p_bench)
     p_bench.add_argument("--suite", default="micro,pg-explain", help="Comma-separated suites: micro,pg-explain")
     p_bench.add_argument("--tcp", action="store_true", help="Use loopback TCP for PG benchmarks")
+    p_bench.add_argument("--search-compare", action="store_true", help="Include 1-vs-4 worker search build comparison in micro bench")
 
     p_web = sub.add_parser("web", help="Run frontend typecheck, Vite build, and Playwright smoke tests")
     p_web.add_argument("--skip-playwright", action="store_true", help="Only run typecheck and Vite build")
