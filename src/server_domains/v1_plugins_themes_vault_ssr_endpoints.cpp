@@ -166,23 +166,33 @@ std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_vie
 
     auto dir = sys::DirFd::open_dir(vault_dir, false, false);
     auto entries = dir.list_entries();
-    std::vector<ParsedFrontmatter> changed;
-
+    std::unordered_map<std::string, std::pair<std::int64_t, std::uint64_t>> seen_snapshot;
     {
         std::lock_guard lk(vault_state().mu);
-        for (const auto& name : entries) {
-            if (!name.ends_with(".md") || name.starts_with('.')) continue;
-            auto fi = dir.stat_no_follow(name);
-            if (!fi.exists || !fi.is_regular || fi.size > 4 * 1024 * 1024) continue;
-            auto it = vault_state().seen_files.find(name);
-            if (it != vault_state().seen_files.end() && it->second.first == fi.mtime_unix_ms && it->second.second == fi.size) {
-                continue;
-            }
-            auto fd = dir.open_readonly_no_follow(name);
-            auto bytes = fd.read_all(4 * 1024 * 1024);
-            const std::string_view content(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-            changed.push_back(parse_markdown_frontmatter(content, std::string_view(name).substr(0, name.size() - 3)));
-            vault_state().seen_files[name] = {fi.mtime_unix_ms, fi.size};
+        seen_snapshot = vault_state().seen_files;
+    }
+
+    std::vector<ParsedFrontmatter> changed;
+    std::vector<std::pair<std::string, std::pair<std::int64_t, std::uint64_t>>> updated_seen;
+    for (const auto& name : entries) {
+        if (!name.ends_with(".md") || name.starts_with('.')) continue;
+        auto fi = dir.stat_no_follow(name);
+        if (!fi.exists || !fi.is_regular || fi.size > 4 * 1024 * 1024) continue;
+        auto it = seen_snapshot.find(name);
+        if (it != seen_snapshot.end() && it->second.first == fi.mtime_unix_ms && it->second.second == fi.size) {
+            continue;
+        }
+        auto fd_opt = dir.try_open_readonly_no_follow(name);
+        if (!fd_opt) continue;
+        auto bytes = fd_opt->read_all(4 * 1024 * 1024);
+        const std::string_view content(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        changed.push_back(parse_markdown_frontmatter(content, std::string_view(name).substr(0, name.size() - 3)));
+        updated_seen.emplace_back(name, std::pair<std::int64_t, std::uint64_t>{fi.mtime_unix_ms, fi.size});
+    }
+    if (!updated_seen.empty()) {
+        std::lock_guard lk(vault_state().mu);
+        for (auto& [k, v] : updated_seen) {
+            vault_state().seen_files[std::move(k)] = v;
         }
     }
     if (changed.empty()) return 0;
@@ -228,27 +238,28 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     // A. JS + Lua 5.4 Plugin Platform (29 V1 Hooks, 17 Capability Gates)
     // =========================================================================
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/plugins", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
-        auto rows = db.query(
-            "SELECT id, runtime, name, version, hooks::text, capabilities::text, config_json, status, quarantined, error_count, updated_at "
-            "FROM public.v1_plugin ORDER BY id ASC");
         json::Array arr;
-        for (const auto& r : rows.rows) {
-            json::Object o;
-            o.emplace_back("id", r[0].as_str());
-            o.emplace_back("runtime", r[1].as_str());
-            o.emplace_back("name", r[2].as_str());
-            o.emplace_back("version", r[3].as_str());
-            json::Array h_arr; for (auto& h : parse_pg_text_array(r[4].as_str())) h_arr.emplace_back(std::move(h));
-            json::Array c_arr; for (auto& c : parse_pg_text_array(r[5].as_str())) c_arr.emplace_back(std::move(c));
-            o.emplace_back("hooks", std::move(h_arr));
-            o.emplace_back("capabilities", std::move(c_arr));
-            o.emplace_back("configJson", r[6].as_str());
-            o.emplace_back("status", r[7].as_str());
-            o.emplace_back("quarantined", r[8].as_bool());
-            o.emplace_back("errorCount", static_cast<std::int64_t>(r[9].as_i32()));
-            o.emplace_back("updatedAtUtc", format_iso8601_utc(r[10].as_unix_ms()));
-            arr.emplace_back(std::move(o));
-        }
+        (void)db.query_each(
+            "SELECT id, runtime, name, version, hooks::text, capabilities::text, config_json, status, quarantined, error_count, updated_at "
+            "FROM public.v1_plugin ORDER BY id ASC",
+            {},
+            [&](const pg::PgRowView& r) {
+                json::Object o;
+                o.emplace_back("id", r.as_str(0));
+                o.emplace_back("runtime", r.as_str(1));
+                o.emplace_back("name", r.as_str(2));
+                o.emplace_back("version", r.as_str(3));
+                json::Array h_arr; for (auto& h : parse_pg_text_array(r.as_str_view(4))) h_arr.emplace_back(std::move(h));
+                json::Array c_arr; for (auto& c : parse_pg_text_array(r.as_str_view(5))) c_arr.emplace_back(std::move(c));
+                o.emplace_back("hooks", std::move(h_arr));
+                o.emplace_back("capabilities", std::move(c_arr));
+                o.emplace_back("configJson", r.as_str(6));
+                o.emplace_back("status", r.as_str(7));
+                o.emplace_back("quarantined", r.as_bool(8));
+                o.emplace_back("errorCount", static_cast<std::int64_t>(r.as_i32(9)));
+                o.emplace_back("updatedAtUtc", format_iso8601_utc(r.as_unix_ms(10)));
+                arr.emplace_back(std::move(o));
+            });
         json::Array sup_hooks;
         for (auto sv : lua::v1_plugin_hooks()) sup_hooks.emplace_back(std::string(sv));
         json::Array sup_caps;
@@ -1039,7 +1050,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         return http::Response::text(json::stringify(json::Value(std::move(o))), 200, "application/json; charset=utf-8");
     }, {RatePolicy::Query});
 
-    add_admin_route(router, runtime, Method::Post, "/internal/public-aot/render", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request& req) {
+    add_admin_cached_route(router, runtime, Method::Post, "/internal/public-aot/render", [](const AuthenticatedActor&, const http::Request& req) {
         auto script = sys::getenv_opt("FSUSBLOG_AOT_SSR_SCRIPT").value_or("");
         if (script.empty() || !sys::stat_path(script).exists) {
             throw BusinessError(503, "FSUSBLOG_AOT_SSR_SCRIPT is not configured.");

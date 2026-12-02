@@ -1577,6 +1577,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             }
             return resp;
         };
+        runtime.precheck_admin_request(req);
         constexpr auto cls = pg::DbClass::PublicRead;
         if (!req.allow_deferred_response || !runtime.query_scheduler) {
             auto conn = runtime.pool.acquire(cls);
@@ -1662,14 +1663,19 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
         Uuid asset_id = crypto::make_uuid_v4();
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto existing = db.query_args("SELECT id, request_hash FROM public.private_media WHERE owner_id = $1 AND command_id = $2",
+            bool found_existing = false;
+            (void)db.query_each_args(
+                "SELECT id, request_hash FROM public.private_media WHERE owner_id = $1 AND command_id = $2",
+                [&](const pg::PgRowView& rv) {
+                    if (found_existing) return;
+                    if (!crypto::fixed_time_equals(rv.as_bytes_view(1), norm.request_hash)) {
+                        throw BusinessError(Rejection::Conflict, "Idempotency key reused with different image payload.");
+                    }
+                    asset_id = rv.as_uuid(0);
+                    found_existing = true;
+                },
                 actor.uuid, *cmd_uuid);
-            if (!existing.empty()) {
-                if (!crypto::fixed_time_equals(existing[0][1].as_bytes(), norm.request_hash)) {
-                    throw BusinessError(Rejection::Conflict, "Idempotency key reused with different image payload.");
-                }
-                asset_id = existing[0][0].as_uuid();
-            } else {
+            if (!found_existing) {
                 auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, true, true);
                 root.atomic_write_file(asset_id.to_string(), norm.bytes);
 
@@ -1745,13 +1751,24 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (!asset_uuid || asset_uuid->is_empty()) return hidden_404();
 
         try {
-            auto conn = runtime.pool.acquire();
-            auto actor = runtime.require_admin(conn.get(), req, false);
-            auto rows = conn.get().query_args("SELECT format, length FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1",
-                *asset_uuid, actor.uuid);
-            if (rows.empty()) return hidden_404();
-            auto fmt = static_cast<image::MediaFormat>(rows[0][0].as_i16());
-            auto len = static_cast<std::size_t>(rows[0][1].as_i32());
+            runtime.precheck_admin_request(req);
+            bool found = false;
+            image::MediaFormat fmt{};
+            std::size_t len = 0;
+            {
+                auto conn = runtime.pool.acquire();
+                auto actor = runtime.require_admin(conn.get(), req, false);
+                (void)conn.get().query_each_args(
+                    "SELECT format, length FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1",
+                    [&](const pg::PgRowView& rv) {
+                        if (found) return;
+                        fmt = static_cast<image::MediaFormat>(rv.as_i16(0));
+                        len = static_cast<std::size_t>(rv.as_i32(1));
+                        found = true;
+                    },
+                    *asset_uuid, actor.uuid);
+            }
+            if (!found) return hidden_404();
 
             auto root = sys::DirFd::try_open_dir(runtime.capabilities.private_media_root, false);
             if (!root) return hidden_404();

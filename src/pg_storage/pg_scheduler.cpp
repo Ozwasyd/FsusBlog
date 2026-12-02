@@ -27,12 +27,23 @@ struct PgQueryScheduler::Impl {
     LockFreeMpscQueue<std::unique_ptr<Job>> pending_;
 
     // Everything below is confined to the readiness thread.
-    std::unordered_map<std::uint64_t, std::unique_ptr<Job>> active;
-    std::uint32_t serial = 0;
+    struct Slot {
+        std::unique_ptr<Job> job;
+        std::uint64_t key = 0;
+        std::size_t dense_pos = 0;
+    };
+    std::vector<Slot> slots;
+    std::array<std::uint8_t, 128> free_slots{};
+    std::size_t free_count = 0;
+    std::array<std::uint8_t, 128> active_slots{};
+    std::size_t active_count = 0;
+    std::uint64_t serial = 0;
     std::jthread worker;
 
-    explicit Impl(std::size_t cap) : capacity(std::clamp<std::size_t>(cap, 1, 128)) {
-        active.reserve(capacity);
+    explicit Impl(std::size_t cap) : capacity(std::clamp<std::size_t>(cap, 1, 128)), slots(capacity) {
+        for (std::size_t i = 0; i < capacity; ++i) {
+            free_slots[free_count++] = static_cast<std::uint8_t>(capacity - 1 - i);
+        }
         worker = std::jthread([this](std::stop_token stop) { run(stop); });
     }
 
@@ -44,53 +55,62 @@ struct PgQueryScheduler::Impl {
         try { job->done(std::move(error)); } catch (...) {}
     }
 
-    void retire(std::uint64_t key, std::exception_ptr error) noexcept {
-        auto it = active.find(key);
-        if (it == active.end()) return;
-        auto job = std::move(it->second);
-        active.erase(it);
-        poller.remove(job->fd);
+    void retire_slot(std::uint8_t idx, std::exception_ptr error) noexcept {
+        Slot& sl = slots[idx];
+        if (!sl.job) return;
+        auto job = std::move(sl.job);
+        sl.key = 0;
+        const std::size_t pos = sl.dense_pos;
+        const std::size_t last = --active_count;
+        if (pos != last) {
+            const std::uint8_t moved_idx = active_slots[last];
+            active_slots[pos] = moved_idx;
+            slots[moved_idx].dense_pos = pos;
+        }
+        free_slots[free_count++] = idx;
+        poller.queue_remove(job->fd);
         finish(std::move(job), std::move(error));
     }
 
-    void advance(std::uint64_t key, Job& job) noexcept {
+    void advance_slot(std::uint8_t idx) noexcept {
+        Slot& sl = slots[idx];
+        if (!sl.job) return;
+        Job& job = *sl.job;
         if (job.cancel.stop_requested()) {
-            retire(key, std::make_exception_ptr(PgError("PostgreSQL scheduled query cancelled.")));
+            retire_slot(idx, std::make_exception_ptr(PgError("PostgreSQL scheduled query cancelled.")));
             return;
         }
         std::exception_ptr err;
         const auto step = (*job.lease)->advance_query_nothrow(err);
         if (err || step == Step::Complete) {
-            retire(key, std::move(err));
+            retire_slot(idx, std::move(err));
             return;
         }
         job.needs_slice = step == Step::Yield;
         if (!job.needs_slice) {
             try {
-                poller.add_or_modify(job.fd, key, true, step == Step::NeedReadWrite);
+                poller.queue_modify(job.fd, sl.key, true, step == Step::NeedReadWrite);
             } catch (...) {
-                retire(key, std::current_exception());
+                retire_slot(idx, std::current_exception());
             }
         }
     }
 
-    void accept_pending() {
+    void accept_pending() noexcept {
         if (!pending_.has_ready()) return;
         pending_.try_drain([&](std::unique_ptr<Job>& job) {
-            const auto key = (std::uint64_t{++serial} << 32) | static_cast<std::uint32_t>(job->fd);
-            try {
-                // Insert an empty entry first: if allocation fails, retain
-                // the lease locally so that we can deliver its completion.
-                auto [it, inserted] = active.try_emplace(key);
-                if (!inserted) {
-                    finish(std::move(job), std::make_exception_ptr(
-                        PgError("PostgreSQL scheduler reused an active socket key.")));
-                    return;
-                }
-                it->second = std::move(job);
-            } catch (...) {
-                finish(std::move(job), std::current_exception());
+            if (free_count == 0) {
+                finish(std::move(job), std::make_exception_ptr(
+                    PgError("PostgreSQL scheduler slot table exhausted.")));
+                return;
             }
+            const std::uint8_t idx = free_slots[--free_count];
+            const std::uint64_t key = (++serial << 8) | static_cast<std::uint64_t>(idx);
+            Slot& sl = slots[idx];
+            sl.job = std::move(job);
+            sl.key = key;
+            sl.dense_pos = active_count;
+            active_slots[active_count++] = idx;
         });
     }
 
@@ -100,24 +120,42 @@ struct PgQueryScheduler::Impl {
             std::array<sys::EventPoller::Event, 64> events{};
             while (!stop.stop_requested()) {
                 accept_pending();
-                for (auto it = active.begin(); it != active.end();) {
-                    auto& [key, job] = *it++;
-                    if (job->needs_slice || job->cancel.stop_requested() || Clock::now() >= job->deadline) {
-                        advance(key, *job);
+                if (active_count > 0) {
+                    auto now = Clock::now();
+                    bool advanced_any = false;
+                    // Iterate backwards so swap-with-last removal in retire_slot never skips an element!
+                    for (std::size_t i = active_count; i > 0; --i) {
+                        const std::uint8_t idx = active_slots[i - 1];
+                        const Job& job = *slots[idx].job;
+                        if (job.needs_slice || job.cancel.stop_requested() || now >= job.deadline) {
+                            advance_slot(idx);
+                            advanced_any = true;
+                        }
                     }
-                }
-                int timeout_ms = -1;
-                const auto now = Clock::now();
-                for (const auto& [_, job] : active) {
-                    const auto delay = job->needs_slice ? 0 : std::chrono::ceil<std::chrono::milliseconds>(job->deadline - now).count();
-                    const int wait = static_cast<int>(std::clamp<std::int64_t>(delay, 0, 60'000));
-                    timeout_ms = timeout_ms < 0 ? wait : std::min(timeout_ms, wait);
-                }
-                const auto count = poller.wait(events, timeout_ms);
-                if (stop.stop_requested()) break;
-                for (const auto& event : std::span(events).first(count)) {
-                    auto it = active.find(event.user_data);
-                    if (it != active.end()) advance(it->first, *it->second);
+                    int timeout_ms = -1;
+                    if (active_count > 0) {
+                        if (advanced_any) now = Clock::now();
+                        for (std::size_t i = 0; i < active_count; ++i) {
+                            const Job& job = *slots[active_slots[i]].job;
+                            if (job.needs_slice) {
+                                timeout_ms = 0;
+                                break;
+                            }
+                            const auto delay = std::chrono::ceil<std::chrono::milliseconds>(job.deadline - now).count();
+                            const int wait = static_cast<int>(std::clamp<std::int64_t>(delay, 0, 60'000));
+                            timeout_ms = timeout_ms < 0 ? wait : std::min(timeout_ms, wait);
+                        }
+                    }
+                    const auto count = poller.wait(events, timeout_ms);
+                    if (stop.stop_requested()) break;
+                    for (const auto& event : std::span(events).first(count)) {
+                        const auto idx = static_cast<std::uint8_t>(event.user_data & 0x7Fu);
+                        if (idx < capacity && slots[idx].job && slots[idx].key == event.user_data) {
+                            advance_slot(idx);
+                        }
+                    }
+                } else {
+                    (void)poller.wait(events, -1);
                 }
             }
             reason = std::make_exception_ptr(PgError("PostgreSQL query scheduler stopped."));
@@ -126,7 +164,7 @@ struct PgQueryScheduler::Impl {
         }
 
         state_.fetch_or(kClosedBit, std::memory_order_acq_rel);
-        while (!active.empty()) retire(active.begin()->first, reason);
+        while (active_count > 0) retire_slot(active_slots[active_count - 1], reason);
         // Drain every pending job, including any concurrent submit() that reserved a slot
         // right before kClosedBit was published (bounded wait until kCountMask reaches 0).
         while ((state_.load(std::memory_order_acquire) & kCountMask) > 0) {

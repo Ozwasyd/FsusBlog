@@ -671,9 +671,14 @@ struct ServerRuntimeContext {
 
     pg::PgQueryScheduler* query_scheduler = nullptr;
 
+    void precheck_admin_request(const http::Request& req) const;
     [[nodiscard]] AuthenticatedActor require_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader(pg::PgConnection& db, const http::Request& req) const;
+    [[nodiscard]] std::optional<AuthenticatedActor> optional_reader_pooled(
+        const http::Request& req, pg::DbClass cls = pg::DbClass::AuthSession) const;
     [[nodiscard]] AuthenticatedActor require_admin(pg::PgConnection& db, const http::Request& req, bool require_permission_header = false) const;
+    [[nodiscard]] AuthenticatedActor require_admin_pooled(
+        const http::Request& req, bool require_permission_header = false, pg::DbClass cls = pg::DbClass::AuthSession) const;
     [[nodiscard]] static std::string admin_permission_binding(std::span<const std::uint8_t, 32> session_digest) noexcept;
     [[nodiscard]] static std::string_view admin_step_up_table(AdminStepUpAction action);
     [[nodiscard]] std::vector<std::uint8_t> begin_admin_step_up(
