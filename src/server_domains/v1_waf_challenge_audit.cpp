@@ -31,6 +31,32 @@ namespace {
     return false;
 }
 
+[[nodiscard]] bool icase_prefix_eq(const char* p, std::string_view lower_lit) noexcept {
+    for (std::size_t j = 0; j < lower_lit.size(); ++j) {
+        unsigned char c = static_cast<unsigned char>(p[j]);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + 32u);
+        if (static_cast<char>(c) != lower_lit[j]) return false;
+    }
+    return true;
+}
+
+// Single-pass scan for "googlebot", "bingbot", or "baiduspider" (eliminates 3 full UA scans per request)
+[[nodiscard]] bool ua_claims_search_crawler(std::string_view ua) noexcept {
+    const std::size_t n = ua.size();
+    if (n < 7) return false;
+    const char* p = ua.data();
+    for (std::size_t i = 0; i + 7 <= n; ++i) {
+        const char ch = p[i];
+        if (ch == 'b' || ch == 'B') {
+            if (icase_prefix_eq(p + i + 1, "ingbot")) return true;
+            if (i + 11 <= n && icase_prefix_eq(p + i + 1, "aiduspider")) return true;
+        } else if (ch == 'g' || ch == 'G') {
+            if (i + 9 <= n && icase_prefix_eq(p + i + 1, "ooglebot")) return true;
+        }
+    }
+    return false;
+}
+
 // =============================================================================
 // 1. Compiled 64-Slot Replicated Lock-Free WAF Shield + Adaptive PoW Governor
 // =============================================================================
@@ -293,13 +319,10 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
     if (ip4 && s->block_cidrs.contains_v4(*ip4)) return make_action_resp("block", "ip_blocklist");
     if (ip4 && s->challenge_cidrs.contains_v4(*ip4)) return make_action_resp("challenge", "ip_challengelist");
 
-    // 2. Zero-alloc Verified Search-Engine Crawler Anti-Spoofing Check
+    // 2. Zero-alloc Verified Search-Engine Crawler Anti-Spoofing Check (single-pass UA scan)
     std::string_view ua = req.header("User-Agent").value_or("");
     if (s->block_spoofed_crawlers && !ua.empty()) {
-        bool claims_crawler = icase_contains(ua, "googlebot") ||
-                              icase_contains(ua, "bingbot") ||
-                              icase_contains(ua, "baiduspider");
-        if (claims_crawler) {
+        if (ua_claims_search_crawler(ua)) [[unlikely]] {
             if (!ip4) ip4 = IpCidrTable::parse_ipv4(req.remote_ip);
             if (ip4 && s->verified_crawlers.contains_v4(*ip4)) return std::nullopt; // verified crawler
             if (!req.peer_is_loopback || s->verified_crawlers.interval_count() > 0) {

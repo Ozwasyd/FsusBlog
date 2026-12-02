@@ -1006,7 +1006,9 @@ public:
     static constexpr std::size_t kMaxPendingFrames = 64;
     static constexpr std::size_t kMaxPendingBytes = 512 * 1024;
 
-    SocketWsConn(int fd, sys::EventPoller& poller) : fd_(fd), poller_(poller) {}
+    SocketWsConn(int fd, std::uint64_t conn_id, sys::EventPoller& poller,
+                 LockFreeMpscQueue<std::pair<int, std::uint64_t>>& wake_queue)
+        : fd_(fd), conn_id_(conn_id), poller_(poller), wake_queue_(wake_queue) {}
 
     bool send_binary(std::span<const std::uint8_t> payload) override {
         return send_preframed(WebSocketConnection::encode_binary_frame(payload));
@@ -1061,18 +1063,27 @@ public:
     void mark_closed() noexcept { open_.store(false, std::memory_order_release); }
 
     bool flush_pending() {
-        std::lock_guard lk(mu_);
-        while (!queue_.empty()) {
+        while (true) {
+            std::array<PendingChunk, 16> batch{};
             std::array<sys::IoSpan, 16> spans{};
             std::size_t cnt = 0;
-            for (const auto& item : queue_) {
-                if (cnt >= spans.size()) break;
-                spans[cnt++] = sys::IoSpan{item.buf->data() + item.off, item.buf->size() - item.off};
+            {
+                std::lock_guard lk(mu_);
+                for (const auto& item : queue_) {
+                    if (cnt >= batch.size()) break;
+                    batch[cnt] = item;
+                    spans[cnt] = sys::IoSpan{item.buf->data() + item.off, item.buf->size() - item.off};
+                    ++cnt;
+                }
             }
+            if (cnt == 0) return false;
+
+            // Execute kernel writev completely outside mu_ so producers never block on socket I/O!
             bool wb = false;
             auto n = sys::writev_nonblocking(fd_, std::span<const sys::IoSpan>(spans.data(), cnt), wb);
             if (n > 0) {
                 std::size_t rem = static_cast<std::size_t>(n);
+                std::lock_guard lk(mu_);
                 pending_bytes_ = (rem <= pending_bytes_) ? (pending_bytes_ - rem) : 0;
                 while (rem > 0 && !queue_.empty()) {
                     auto& front = queue_.front();
@@ -1085,16 +1096,17 @@ public:
                         queue_.pop_front();
                     }
                 }
+                if (queue_.empty()) return false;
             } else if (wb) {
                 return true;
             } else {
                 open_.store(false, std::memory_order_release);
+                std::lock_guard lk(mu_);
                 queue_.clear();
                 pending_bytes_ = 0;
                 return false;
             }
         }
-        return false;
     }
 
     bool enqueue_raw(std::span<const std::uint8_t> raw) {
@@ -1110,22 +1122,27 @@ private:
 
     bool enqueue_shared(std::shared_ptr<const std::vector<std::uint8_t>> buf, bool allow_when_closing) {
         if (!allow_when_closing && !is_open()) return false;
-        std::lock_guard lk(mu_);
-        if (!allow_when_closing &&
-            (queue_.size() >= kMaxPendingFrames || pending_bytes_ + buf->size() > kMaxPendingBytes)) {
-            open_.store(false, std::memory_order_release);
-            poller_.wake();
-            return false;
+        bool ok = false;
+        {
+            std::lock_guard lk(mu_);
+            if (!allow_when_closing &&
+                (queue_.size() >= kMaxPendingFrames || pending_bytes_ + buf->size() > kMaxPendingBytes)) {
+                open_.store(false, std::memory_order_release);
+            } else {
+                pending_bytes_ += buf->size();
+                queue_.push_back(PendingChunk{std::move(buf), 0});
+                wake_queue_.push({fd_, conn_id_});
+                ok = true;
+            }
         }
-        pending_bytes_ += buf->size();
-        queue_.push_back(PendingChunk{std::move(buf), 0});
-        poller_.add_or_modify(fd_, static_cast<std::uint64_t>(fd_), true, true);
         poller_.wake();
-        return true;
+        return ok;
     }
 
     int fd_;
+    std::uint64_t conn_id_;
     sys::EventPoller& poller_;
+    LockFreeMpscQueue<std::pair<int, std::uint64_t>>& wake_queue_;
     std::atomic<bool> open_{true};
     std::mutex mu_;
     std::deque<PendingChunk> queue_;
@@ -1241,7 +1258,11 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     if (ver != "HTTP/1.1" && ver != "HTTP/1.0") return ParseStep::BadRequest;
     if (target.empty() || target[0] != '/') return ParseStep::BadRequest;
 
+    // Recycle existing std::string capacities from previous keep-alive request headers
+    std::vector<HeaderPair> recycled_headers;
+    recycled_headers.swap(out_req.headers);
     out_req.reset_for_reuse();
+    out_req.headers.reserve(std::max<std::size_t>(recycled_headers.size(), 16));
     out_req.remote_ip.assign(cs.remote_ip);
     out_req.peer_is_loopback = cs.is_loopback;
     assign_request_method(m_str, out_req);
@@ -1252,6 +1273,7 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     cs.keep_alive = (ver == "HTTP/1.1");
 
     std::size_t pos = (line_end == std::string_view::npos) ? hdr_block.size() : line_end + 2;
+    std::size_t recycle_i = 0;
     while (pos < hdr_block.size()) {
         std::size_t nl = hdr_block.find("\r\n", pos);
         std::string_view line = (nl == std::string_view::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, nl - pos);
@@ -1297,9 +1319,17 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
             default:
                 break;
         }
-        out_req.headers.emplace_back(std::string(hname), std::string(hval));
+        if (recycle_i < recycled_headers.size()) {
+            auto& slot = recycled_headers[recycle_i++];
+            slot.name.assign(hname);
+            slot.value.assign(hval);
+            out_req.add_header(std::move(slot.name), std::move(slot.value));
+        } else {
+            out_req.add_header_sv(hname, hval);
+        }
         if (out_req.headers.size() > 96) [[unlikely]] return ParseStep::BadRequest;
     }
+    out_req.mark_headers_indexed();
 
     if (ver == "HTTP/1.1" && out_req.host.empty()) return ParseStep::BadRequest;
 
@@ -1606,6 +1636,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         LockFreeMpscQueue<sys::AcceptedClient> incoming_clients;
         LockFreeMpscQueue<CompletedResp> completed;
         LockFreeMpscQueue<CompletedH2FileRead> completed_h2_file_reads;
+        LockFreeMpscQueue<std::pair<int, std::uint64_t>> ws_flush_wakes;
     };
     auto worker_ctxs = std::make_shared<std::vector<std::unique_ptr<WorkerCtx>>>();
     for (std::size_t i = 0; i < io_threads; ++i) {
@@ -2080,9 +2111,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 const http2::Connection::Sink sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                     return h2.output.push(header, payload, owner);
                 };
-                const http2::OutputQueue::Write writer = [&](auto spans, bool& blocked) {
-                    return sys::writev_nonblocking(fd, spans, blocked);
-                };
                 const http2::Connection::FileReader read_file = [&cs, &submit_h2_file_read](
                     std::uint32_t stream_id, const std::shared_ptr<const sys::FileFd>& file,
                     std::uint64_t offset, std::size_t length) {
@@ -2115,7 +2143,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto flush_output = [&]() -> http2::WriteResult {
                     http2::WriteResult last = http2::WriteResult::Empty;
                     for (unsigned i = 0; i < 32 && !h2.output.empty(); ++i) {
-                        last = h2.output.flush(writer);
+                        last = h2.output.flush_fd(fd);
                         if (last == http2::WriteResult::Failed) return last;
                         if (last == http2::WriteResult::Progress) cs.last_activity_ns = now_ns;
                         else break;
@@ -2360,10 +2388,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                         cs.is_websocket = true;
                         cs.ws_handler = wsh;
-                        cs.ws_conn = std::make_shared<SocketWsConn>(cs.fd, wctx.poller);
+                        cs.ws_conn = std::make_shared<SocketWsConn>(cs.fd, cs.conn_id, wctx.poller, wctx.ws_flush_wakes);
                         cs.ws_conn->enqueue_raw(std::span<const std::uint8_t>(
                             reinterpret_cast<const std::uint8_t*>(hs.data()), hs.size()));
-                        cs.ws_conn->flush_pending();
+                        bool still_ws = cs.ws_conn->flush_pending();
+                        set_interest(cs, true, still_ws);
                         if (wsh->on_open) {
                             try { wsh->on_open(cs.ws_conn, req); } catch (...) {}
                         }
@@ -2488,6 +2517,19 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     });
                 }
 
+                if (wctx.ws_flush_wakes.has_ready()) {
+                    wctx.ws_flush_wakes.try_drain([&](std::pair<int, std::uint64_t>& item) {
+                        ConnState* cs = conns.find(item.first);
+                        if (!cs || cs->conn_id != item.second || !cs->is_websocket || !cs->ws_conn) return;
+                        bool still_pending = cs->ws_conn->flush_pending();
+                        if (!cs->ws_conn->is_open() && !still_pending) {
+                            close_conn(cs->fd);
+                        } else {
+                            set_interest(*cs, true, still_pending);
+                        }
+                    });
+                }
+
                 if (wctx.completed_h2_file_reads.has_ready()) {
                     // Apply a batch before driving any connection, so pumping cannot extend this drain.
                     std::array<ConnState*, Impl::H2FileReadCap> ready;
@@ -2577,10 +2619,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     evict_fds.push_back(cfd);
                                 } else if (emitted_settings) {
                                     impl_->stat_h2_settings_adjustments.add();
-                                    const http2::OutputQueue::Write writer = [&](auto spans, bool& blocked) {
-                                        return sys::writev_nonblocking(cs->fd, spans, blocked);
-                                    };
-                                    const auto wr = h2.output.flush(writer);
+                                    const auto wr = h2.output.flush_fd(cs->fd);
                                     if (wr == http2::WriteResult::Failed) {
                                         evict_fds.push_back(cfd);
                                     } else if (!h2.output.empty()) {
@@ -2611,10 +2650,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             };
                             (void)h2.connection.goaway(sink, 0);
                             h2.closing = true;
-                            const http2::OutputQueue::Write writer = [&](auto spans, bool& blocked) {
-                                return sys::writev_nonblocking(cs->fd, spans, blocked);
-                            };
-                            (void)h2.output.flush(writer);
+                            (void)h2.output.flush_fd(cs->fd);
                             if (h2.output.empty()) {
                                 impl_->stat_slow_clients_evicted.add();
                                 close_conn(dfd);
@@ -2881,11 +2917,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         return h2.output.push(header, payload, owner);
                     };
                     (void)h2.connection.goaway(sink, 0);
-                    const http2::OutputQueue::Write writer = [&](auto spans, bool& blocked) {
-                        return sys::writev_nonblocking(cs->fd, spans, blocked);
-                    };
                     for (unsigned i = 0; i < 4 && !h2.output.empty(); ++i) {
-                        if (h2.output.flush(writer) != http2::WriteResult::Progress) break;
+                        if (h2.output.flush_fd(cs->fd) != http2::WriteResult::Progress) break;
                     }
                 }
                 close_conn(cfd);
@@ -2900,6 +2933,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
             });
             wctx.completed_h2_file_reads.drain([](CompletedH2FileRead&) {});
+            wctx.ws_flush_wakes.drain([](std::pair<int, std::uint64_t>&) {});
         });
     }
 
@@ -2988,19 +3022,28 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             for (std::size_t i = 0; i < kBatch; ++i) rx_ptrs[i] = rx_storage[i].data();
             std::array<sys::UdpPacketMeta, kBatch> rx_meta{};
 
+            std::vector<std::array<std::uint8_t, quic::MaxUdpDatagramBytes>> tx_storage(kBatch);
+            std::array<sys::UdpTxDatagram, kBatch> tx_batch{};
+
             auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns) {
-                const auto sink = [&](std::span<const std::uint8_t> dg) -> bool {
-                    bool wb = false;
-                    const auto sent = sys::udp_sendto_nonblocking(impl_->udp_fd, dg, peer.peer_ep, wb);
-                    if (sent > 0) {
-                        impl_->stat_h3_packets_out.add();
-                        return true;
-                    }
-                    return false;
-                };
                 for (unsigned burst = 0; burst < 4; ++burst) {
-                    const std::size_t n = peer.conn.poll_transmit(now_ns, sink, 64);
-                    if (n < 64) break;
+                    std::size_t queued = 0;
+                    const auto sink = [&](std::span<const std::uint8_t> dg) -> bool {
+                        if (queued >= kBatch || dg.size() > tx_storage[queued].size()) return false;
+                        std::memcpy(tx_storage[queued].data(), dg.data(), dg.size());
+                        tx_batch[queued] = sys::UdpTxDatagram{tx_storage[queued].data(), dg.size(), peer.peer_ep};
+                        ++queued;
+                        return true;
+                    };
+                    const std::size_t n = peer.conn.poll_transmit(now_ns, sink, kBatch);
+                    if (queued > 0) {
+                        bool wb = false;
+                        const std::size_t sent_cnt = sys::udp_send_batch(
+                            impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), queued), wb);
+                        if (sent_cnt > 0) impl_->stat_h3_packets_out.add(sent_cnt);
+                        if (sent_cnt < queued || wb) break;
+                    }
+                    if (n < kBatch) break;
                 }
                 if (const auto done = peer.conn.take_streams_completed_delta(); done > 0) {
                     impl_->stat_h3_streams.add(done);
@@ -3198,6 +3241,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     const std::size_t cnt = sys::udp_recv_batch(impl_->udp_fd, rx_ptrs, 2048, rx_meta, would_block);
                     if (cnt == 0) break;
                     now_ns = monotonic_ns();
+                    std::array<H3PeerState*, kBatch> dirty_peers{};
+                    std::size_t dirty_cnt = 0;
+                    auto mark_dirty = [&](H3PeerState* p) {
+                        for (std::size_t di = 0; di < dirty_cnt; ++di) {
+                            if (dirty_peers[di] == p) return;
+                        }
+                        if (dirty_cnt < kBatch) dirty_peers[dirty_cnt++] = p;
+                    };
                     for (std::size_t i = 0; i < cnt; ++i) {
                         const auto dg = std::span<const std::uint8_t>(rx_ptrs[i], rx_meta[i].size);
                         const auto& from_ep = rx_meta[i].peer;
@@ -3216,7 +3267,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     peer->remote_ip = from_ep.to_ip_string();
                                     peer->is_loopback = from_ep.is_loopback;
                                 }
-                                flush_peer(*peer, now_ns);
+                                mark_dirty(peer.get());
                             }
                             continue;
                         }
@@ -3265,9 +3316,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 }
                                 peers.push_back(peer);
                                 impl_->stat_h3_connections.add();
-                                flush_peer(*peer, now_ns);
+                                mark_dirty(peer.get());
                             }
                         }
+                    }
+                    for (std::size_t di = 0; di < dirty_cnt; ++di) {
+                        flush_peer(*dirty_peers[di], now_ns);
                     }
                     if (would_block || cnt < kBatch) break;
                 }

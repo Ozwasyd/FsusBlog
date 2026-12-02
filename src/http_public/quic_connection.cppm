@@ -143,6 +143,79 @@ private:
         bool fin = false;
     };
 
+    template <typename T, std::size_t InlineCap>
+    struct SmallList {
+        std::array<T, InlineCap> inline_buf{};
+        std::uint8_t inline_n = 0;
+        std::vector<T> overflow;
+
+        void push_back(const T& v) {
+            if (inline_n < InlineCap) {
+                inline_buf[inline_n++] = v;
+            } else {
+                overflow.push_back(v);
+            }
+        }
+
+        template <typename Fn>
+        void for_each(Fn&& fn) const {
+            for (std::uint8_t i = 0; i < inline_n; ++i) fn(inline_buf[i]);
+            for (const auto& v : overflow) fn(v);
+        }
+    };
+
+    struct ByteQueue {
+        std::vector<std::uint8_t> buf;
+        std::size_t head = 0;
+
+        [[nodiscard]] std::size_t size() const noexcept { return buf.size() - head; }
+        [[nodiscard]] bool empty() const noexcept { return head == buf.size(); }
+        void clear() noexcept { buf.clear(); head = 0; }
+
+        void append(std::span<const std::uint8_t> data) {
+            if (data.empty()) return;
+            if (head > 0 && head == buf.size()) {
+                buf.clear();
+                head = 0;
+            } else if (head >= 8192 && buf.size() + data.size() > buf.capacity()) {
+                const std::size_t rem = buf.size() - head;
+                std::memmove(buf.data(), buf.data() + head, rem);
+                buf.resize(rem);
+                head = 0;
+            }
+            const std::size_t off = buf.size();
+            buf.resize(off + data.size());
+            std::memcpy(buf.data() + off, data.data(), data.size());
+        }
+
+        void consume_prefix(std::size_t n) noexcept {
+            if (n >= buf.size() - head) {
+                buf.clear();
+                head = 0;
+                return;
+            }
+            head += n;
+            if (head >= 8192 && head * 2 >= buf.size()) {
+                const std::size_t rem = buf.size() - head;
+                std::memmove(buf.data(), buf.data() + head, rem);
+                buf.resize(rem);
+                head = 0;
+            }
+        }
+
+        [[nodiscard]] std::span<const std::uint8_t> slice(std::size_t off, std::size_t len) const noexcept {
+            return std::span<const std::uint8_t>(buf.data() + head + off, len);
+        }
+
+        void read_into(std::vector<std::uint8_t>& out, std::size_t take) {
+            if (take == 0) return;
+            const std::size_t dst_off = out.size();
+            out.resize(dst_off + take);
+            std::memcpy(out.data() + dst_off, buf.data() + head, take);
+            consume_prefix(take);
+        }
+    };
+
     struct SentPacket {
         std::uint64_t pn = 0;
         std::int64_t sent_ns = 0;
@@ -150,8 +223,8 @@ private:
         bool ack_eliciting = false;
         bool in_flight = false;
         bool has_handshake_done = false;
-        std::vector<ByteRange> crypto_ranges;
-        std::vector<SentStreamChunk> stream_chunks;
+        SmallList<ByteRange, 2> crypto_ranges;
+        SmallList<SentStreamChunk, 2> stream_chunks;
     };
 
     struct SpaceState {
@@ -184,7 +257,7 @@ private:
         std::uint64_t id = 0;
         // Receive side
         std::map<std::uint64_t, std::vector<std::uint8_t>> rx_reasm;
-        std::deque<std::uint8_t> rx_ready;
+        ByteQueue rx_ready;
         std::uint64_t rx_next_off = 0;
         std::uint64_t rx_highest_off = 0;
         std::uint64_t rx_consumed = 0;
@@ -197,7 +270,7 @@ private:
         std::uint64_t stop_sending_error = 0;
 
         // Send side
-        std::vector<std::uint8_t> tx_buf; // Holds unacknowledged bytes from tx_ack_base_off onward
+        ByteQueue tx_buf; // Holds unacknowledged bytes from tx_ack_base_off onward
         std::uint64_t tx_ack_base_off = 0;
         std::uint64_t tx_next_off = 0;    // Next fresh stream offset to transmit
         std::deque<ByteRange> tx_retransmit;

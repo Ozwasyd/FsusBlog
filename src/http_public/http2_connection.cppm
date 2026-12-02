@@ -110,6 +110,7 @@ private:
         std::int64_t next_pace_ns = 0;
         std::function<bool()> still_valid;
         std::shared_ptr<FileRead> read;
+        Owner chunk_owner; // Zero-copy pin keeping FileRead::bytes alive in OutputQueue until writev finishes
         std::size_t read_sent = 0;
         bool read_ready = false;
     };

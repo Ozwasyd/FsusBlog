@@ -952,9 +952,10 @@ std::size_t ServerConnection::pump(std::int64_t now_ns) {
             }
             const bool is_final = (st.body_sent + actual >= st.file_length);
 
-            std::vector<std::uint8_t> fh;
-            append_h3_frame_header(fh, frame_type::Data, actual);
-            (void)quic_.write_stream(sid, fh, false);
+            std::array<std::uint8_t, 16> fh_buf{};
+            const std::size_t tlen = quic::write_varint(fh_buf.data(), fh_buf.size(), frame_type::Data);
+            const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, actual);
+            (void)quic_.write_stream(sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), false);
             (void)quic_.write_stream(sid, std::span(file_scratch_).first(actual), is_final);
             st.body_sent += actual;
             ++frames_written;
@@ -981,9 +982,10 @@ std::size_t ServerConnection::pump(std::int64_t now_ns) {
             if (chunk == 0) continue;
             const bool is_final = (st.body_sent + chunk >= mem.size());
 
-            std::vector<std::uint8_t> fh;
-            append_h3_frame_header(fh, frame_type::Data, chunk);
-            (void)quic_.write_stream(sid, fh, false);
+            std::array<std::uint8_t, 16> fh_buf{};
+            const std::size_t tlen = quic::write_varint(fh_buf.data(), fh_buf.size(), frame_type::Data);
+            const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, chunk);
+            (void)quic_.write_stream(sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), false);
             (void)quic_.write_stream(sid, mem.subspan(st.body_sent, chunk), is_final);
             st.body_sent += chunk;
             ++frames_written;

@@ -70,6 +70,17 @@ public:
     std::vector<std::pair<std::string, std::string>> route_params;
     std::vector<std::uint8_t> body;
 
+    // O(1) indexed lookup slots for the 16 hottest HTTP headers (falls back to linear scan if unindexed)
+    static constexpr std::size_t kFastHdrSlots = 16;
+    std::array<std::int16_t, kFastHdrSlots> fast_hdr_idx_{
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    bool fast_hdr_indexed_ = false;
+
+    void index_header_slot(std::string_view name, std::size_t idx) noexcept;
+    void add_header(std::string&& name, std::string&& value);
+    void add_header_sv(std::string_view name, std::string_view value);
+    void mark_headers_indexed() noexcept { fast_hdr_indexed_ = true; }
+
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept;
     [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const noexcept;
@@ -101,6 +112,8 @@ public:
         cookies.clear();
         route_params.clear();
         body.clear();
+        fast_hdr_idx_.fill(-1);
+        fast_hdr_indexed_ = false;
     }
 };
 

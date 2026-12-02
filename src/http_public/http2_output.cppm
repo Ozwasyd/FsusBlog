@@ -30,6 +30,7 @@ public:
     [[nodiscard]] bool push(std::span<const std::uint8_t> header,
                             std::span<const std::uint8_t> payload, const Connection::Owner& owner);
     [[nodiscard]] WriteResult flush(const Write& writer);
+    [[nodiscard]] WriteResult flush_fd(int fd) noexcept;
     [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
 
 private:
