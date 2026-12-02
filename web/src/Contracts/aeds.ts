@@ -1,4 +1,5 @@
-import { dataView, decodeFixedText, PodWriter, ProtocolError, writePod } from './binary.ts';
+import { dataView, decodeFixedText, PodWriter, ProtocolError } from './binary.ts';
+import { crc16Wasm } from './wasm-accel.ts';
 import { FrameType, WireHeader, WireLayouts, WireLimits } from './wire.generated.ts';
 
 export { ProtocolError } from './binary.ts';
@@ -22,6 +23,10 @@ const crcTable = (() => {
 })();
 
 function crc16(payload: Uint8Array): number {
+  if (payload.length >= 1024) {
+    const w = crc16Wasm(payload);
+    if (w !== null) return w;
+  }
   let crc: number = WireHeader.CrcInitial;
   let i = 0;
   for (; i + 8 <= payload.length; i += 8) {
@@ -42,24 +47,36 @@ function isKnownType(value: number): value is FrameType {
   return knownTypes.has(value);
 }
 
+function writeAedsHeader(frame: Uint8Array<ArrayBuffer>, type: FrameType, payloadLen: number, checksum: number): void {
+  const view = new DataView(frame.buffer, frame.byteOffset, WireHeader.HeaderSize);
+  view.setUint32(0, WireHeader.Magic, true);
+  view.setUint8(WireHeader.VersionOffset, WireHeader.Version);
+  view.setUint8(WireHeader.LengthOffset, WireHeader.HeaderSize);
+  view.setUint16(WireHeader.TypeOffset, type, true);
+  view.setUint32(WireHeader.PayloadLengthOffset, payloadLen, true);
+  view.setUint16(WireHeader.CrcOffset, checksum, true);
+}
+
 export function encodeFrame(type: FrameType, payload: Uint8Array): Uint8Array<ArrayBuffer> {
   if (!isKnownType(type) || payload.length > WireLimits.MaxPayloadBytes)
     throw new ProtocolError('Unsupported AEDS type or payload size');
 
   const frame = new Uint8Array(WireHeader.HeaderSize + payload.length);
-  const view = new DataView(frame.buffer);
-  view.setUint32(0, WireHeader.Magic, true);
-  view.setUint8(WireHeader.VersionOffset, WireHeader.Version);
-  view.setUint8(WireHeader.LengthOffset, WireHeader.HeaderSize);
-  view.setUint16(WireHeader.TypeOffset, type, true);
-  view.setUint32(WireHeader.PayloadLengthOffset, payload.length, true);
-  view.setUint16(WireHeader.CrcOffset, crc16(payload), true);
+  writeAedsHeader(frame, type, payload.length, crc16(payload));
   frame.set(payload, WireHeader.HeaderSize);
   return frame;
 }
 
 export function encodePod(type: FrameType, write: (writer: PodWriter) => void): Uint8Array<ArrayBuffer> {
-  return encodeFrame(type, writePod(write));
+  if (!isKnownType(type)) throw new ProtocolError('Unsupported AEDS type or payload size');
+  const writer = new PodWriter(256, WireHeader.HeaderSize);
+  write(writer);
+  const frame = writer.finishWithHead();
+  const payload = frame.subarray(WireHeader.HeaderSize);
+  if (payload.length > WireLimits.MaxPayloadBytes)
+    throw new ProtocolError('Unsupported AEDS type or payload size');
+  writeAedsHeader(frame, type, payload.length, crc16(payload));
+  return frame;
 }
 
 export function decodeFrame(
