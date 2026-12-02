@@ -1969,23 +1969,22 @@ struct BigUint {
         return r;
     }
 
-    // Assumes *this >= o
-    [[nodiscard]] BigUint sub(const BigUint& o) const {
-        BigUint r;
-        r.limbs.resize(limbs.size(), 0);
-        std::int64_t borrow = 0;
+    // Assumes *this >= o.
+    void subtract_in_place(const BigUint& o) {
+        std::uint64_t borrow = 0;
         for (std::size_t i = 0; i < limbs.size(); ++i) {
-            std::int64_t d = static_cast<std::int64_t>(limbs[i]) - (i < o.limbs.size() ? o.limbs[i] : 0LL) - borrow;
-            if (d < 0) {
-                d += (1LL << 32);
-                borrow = 1;
-            } else {
-                borrow = 0;
-            }
-            r.limbs[i] = static_cast<std::uint32_t>(d);
+            const auto rhs = i < o.limbs.size() ? o.limbs[i] : 0u;
+            const auto difference = static_cast<std::uint64_t>(limbs[i]) - rhs - borrow;
+            limbs[i] = static_cast<std::uint32_t>(difference);
+            borrow = difference >> 63;
         }
-        r.trim();
-        return r;
+        trim();
+    }
+
+    [[nodiscard]] BigUint sub(const BigUint& o) const {
+        auto result = *this;
+        result.subtract_in_place(o);
+        return result;
     }
 
     [[nodiscard]] BigUint mul(const BigUint& o) const {
@@ -2016,11 +2015,15 @@ struct BigUint {
     }
 
     [[nodiscard]] BigUint mod(const BigUint& m) const {
-        if (cmp(m) < 0) return *this;
+        if (m.is_zero() || cmp(m) < 0) return *this;
+        // The highest n-1 limbs already fit below an n-limb modulus.
+        const auto lower_limbs = limbs.size() - (m.limbs.size() - 1);
         BigUint rem{};
-        for (std::size_t b = bit_length(); b > 0; --b) {
+        rem.limbs.reserve(m.limbs.size() + 1);
+        rem.limbs.assign(limbs.begin() + lower_limbs, limbs.end());
+        for (std::size_t b = lower_limbs * 32; b > 0; --b) {
             rem.shl1_add_bit(test_bit(b - 1));
-            if (rem.cmp(m) >= 0) rem = rem.sub(m);
+            if (rem.cmp(m) >= 0) rem.subtract_in_place(m);
         }
         return rem;
     }

@@ -210,6 +210,27 @@ void test_low_level_primitives_and_crypto() {
     check(!from_hex("zz", false).has_value() && !from_hex("AB", true).has_value(), "LUT from_hex rejects invalid");
     check(!base64_decode("@@@@").has_value() && !base64url_decode("abc+").has_value(), "LUT base64_decode rejects invalid");
 
+    // An independently signed RSA-2048 message also exercises multi-limb reduction.
+    const auto rsa_modulus = from_hex(
+        "9247238d709a43f4d019d29383782af04c01c07102ab1d6a14a073572c37b0a1a08335e735f657c893f27f1a9bffc011"
+        "2fd5366fa45e04cebea1c965b8f4259a1460b6fd405966db6e7d36c139702f2f6cdd2b5564c28f75ab945068fd7bd1e0"
+        "07dcc14bd107900c5683ca60b6cc0be11e7150ac652ac394a39d6f1ef3038bf1e345803e0e53feb02ee568c6e27074ca"
+        "e76698a4ffde59fdc8002e85bf618953f606a46cdeaeb8343b4d0e86d265acb78c9f5e533f3a3fd2252c9c12ad1da6e1"
+        "295ec7d13ac768bace62c5df09ef2c2eca69545d96bb4bde1dd34391ca4e1d27894dc29bd19a4033fdb6448d697ca8d7"
+        "54df52e08c01dc7fcba720c8132414ef").value();
+    const auto rsa_signature = from_hex(
+        "10d026f5634359728c225e52fcd368abed7fa5c33ef9ed3a5f6122f9bd7b92bb3483dae1dbc10c77d8e3a19959086375"
+        "6e5a1c26216748e34d8801dab3eccd658e6a0d7d3f2d5a49dbc4517488e9f53e43e80b15cb9c8867596b36945e559c2e"
+        "86efa3a7f0120b0fd0755c816569ec2285b776436755ecba89bf2947ab6f617de36777c8015cb348aefcaa9584f65177"
+        "098d635963dceb0a9ad01fa8939245597af9abe5439d88f27c4232feb52356ba6daa7bddcf06a79f6336d91d2f1871cb"
+        "0b72ecbbf0849b8da46242f2c3591e353ed302fe9884611dfd8a02bd59b4d1397e049d492b83e37e68f4cf1f6cf6b2da"
+        "2ddc32eceaa0ad6b66fa08b92a1d6feb").value();
+    constexpr std::array<std::uint8_t, 3> rsa_exponent{1, 0, 1};
+    check(crypto::rsa_pkcs1_sha256_verify(rsa_modulus, rsa_exponent, as_bytes("FsusBlogV3 modular reduction fixture"), rsa_signature),
+          "RSA-2048 verifies the PKCS#1 SHA-256 fixture");
+    check(!crypto::rsa_pkcs1_sha256_verify(rsa_modulus, rsa_exponent, as_bytes("changed fixture"), rsa_signature),
+          "RSA-2048 binds the message digest");
+
     // ECDSA P-256 + Ed25519 + TOTP
     auto kp = crypto::p256_generate_keypair();
     auto reloaded = crypto::p256_load_pkcs8(kp.pkcs8_der);
