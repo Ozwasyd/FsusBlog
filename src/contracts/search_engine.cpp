@@ -913,6 +913,7 @@ struct SearchSegment {
     std::vector<SegmentPosting> posting_storage;
     std::vector<BlockMeta> block_storage;
     float built_avgdl = 1.0f;
+    bool docs_in_latest_order = false;
 
     [[nodiscard]] std::span<const SegmentPosting> term_postings(const TermPostingsBlock& term) const noexcept {
         return std::span(posting_storage).subspan(term.posting_offset, term.posting_count);
@@ -948,6 +949,10 @@ struct LiveSegmentRef {
     auto seg = std::make_shared<SearchSegment>();
     seg->docs = std::move(docs);
     seg->built_avgdl = std::max(1.0f, global_avgdl);
+    // Local document IDs follow input order, which may differ from publication order.
+    seg->docs_in_latest_order = std::ranges::is_sorted(seg->docs, std::greater<>{}, [](const auto& doc) {
+        return std::pair(doc->article.published_at_ms, doc->article.id);
+    });
 
     std::size_t total_postings = 0;
     for (const auto& doc : seg->docs) total_postings += doc->term_weights.size();
@@ -1976,6 +1981,7 @@ SearchPageResult PublicSearchEngine::search_page(
     }
 
     const bool has_filter = category_id.has_value() || tag_id.has_value();
+    const bool exact_single_latest = sort_latest && !has_filter && qterms.size() == 1;
     auto passes_filter = [&](const PublishedArticleRecord& a) noexcept -> bool {
         if (category_id.has_value() && a.category_id != *category_id) return false;
         if (tag_id.has_value()) {
@@ -2142,6 +2148,22 @@ SearchPageResult PublicSearchEngine::search_page(
             const auto tier = (1 >= required_primary)
                                   ? wire::PublicSearchMatchTier::Primary
                                   : wire::PublicSearchMatchTier::Relaxed;
+            if (exact_single_latest && seg.docs_in_latest_order) {
+                // The segment cannot contribute another Top-K result after its first K live matches.
+                std::size_t selected = 0;
+                for (const auto& posting : std::span(cur.ps, cur.n_ps)) {
+                    if (!sref.is_alive(posting.local_doc)) continue;
+                    push_top_k(seg_docs[posting.local_doc].get(),
+                               static_cast<double>(posting.tf_norm_factor) * idf, tier);
+                    if (++selected == top_k) break;
+                }
+                continue;
+            }
+
+            auto& tier_count = tier == wire::PublicSearchMatchTier::Primary ? primary_matched : relaxed_matched;
+            const bool can_count_ranked_blocks =
+                !sort_latest && !has_filter && idf > 0.0 && seg.docs_in_latest_order;
+            const bool all_alive = sref.live_count == seg.docs.size();
             const std::size_t nblocks = cur.n_bs;
             for (std::size_t b = 0; b < nblocks; ++b) {
                 double thresh = current_primary_threshold();
@@ -2152,14 +2174,30 @@ SearchPageResult PublicSearchEngine::search_page(
                 }
                 std::size_t s = b << 6;
                 std::size_t e = std::min(cur.n_ps, s + kBlockDocs);
+                if (can_count_ranked_blocks && heap_sz == top_k && tier == heap_ptr[0].tier &&
+                    static_cast<double>(cur.bs[b].max_tf_norm) * idf == heap_ptr[0].score) {
+                    const auto& newest = seg_docs[cur.ps[s].local_doc]->article;
+                    const auto& cutoff = heap_ptr[0];
+                    if (std::tie(newest.published_at_ms, newest.id) <=
+                        std::tie(cutoff.published_at_ms, cutoff.article_id)) {
+                        // The block cannot improve the heap, but its live matches still count.
+                        std::int32_t count = static_cast<std::int32_t>(e - s);
+                        if (!all_alive) {
+                            count = 0;
+                            for (std::size_t k = s; k < e; ++k) count += sref.is_alive(cur.ps[k].local_doc);
+                        }
+                        total_matched += count;
+                        tier_count += count;
+                        continue;
+                    }
+                }
                 for (std::size_t k = s; k < e; ++k) {
                     const auto& sp = cur.ps[k];
                     if (!sref.is_alive(sp.local_doc)) continue;
                     const AnalyzedDoc* d = seg_docs[sp.local_doc].get();
                     if (has_filter && !passes_filter(d->article)) continue;
                     ++total_matched;
-                    if (tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
-                    else ++relaxed_matched;
+                    ++tier_count;
                     push_top_k(d, static_cast<double>(sp.tf_norm_factor) * idf, tier);
                 }
             }
@@ -2287,6 +2325,12 @@ SearchPageResult PublicSearchEngine::search_page(
     // Sort only the tiny Top-K heap (<= offset + page_size + 1) — never the full corpus!
     std::sort(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
 
+    if (exact_single_latest) {
+        // One posting per matching document. The live DF already accounts for tombstones.
+        total_matched = static_cast<std::int32_t>(qterms.front().global_df);
+        primary_matched = required_primary == 1 ? total_matched : 0;
+        relaxed_matched = total_matched - primary_matched;
+    }
     out.total_matches = total_matched;
     out.primary_count = primary_matched;
     out.relaxed_count = relaxed_matched;
