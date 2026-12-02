@@ -54,5 +54,5 @@ FsusBlogV3 provides **two** zero-dependency plugin execution surfaces, both back
 
 ## 5. Verification Entry Points
 
-- `python3 tools/build.py --run-selftest` (`test_zip_and_image_and_js`, `test_v1_crypto_redis_js_lua`)
-- `python3 tools/verify_pg18_e2e.py` (covers V2 author plugin preview consent & execution, CLI `extension` / `platform-plugin`, and V1-Fusion JS/Lua plugin install, hook test, and auto-quarantine)
+- `python3 tools/test.py native --filter 'engines.*'` (`engines.zip_image_js`, `engines.v1_crypto_redis_js_lua`)
+- `python3 tools/test.py e2e --filter test_05_integrity_theme_cli --filter test_08_v1_ops_plugins` (covers V2 author plugin preview consent & execution, CLI `extension` / `platform-plugin`, and V1-Fusion JS/Lua plugin install, hook test, and auto-quarantine)

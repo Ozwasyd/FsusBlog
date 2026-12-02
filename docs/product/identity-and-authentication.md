@@ -78,4 +78,4 @@ All 15 actions: `ModerateComment`, `PublishSitePage`, `PublishArticleRollback`, 
 
 ## 5. Verification Entry Points
 
-- `python3 tools/verify_pg18_e2e.py` (exercises unified `admin-identity bootstrap|promote|demote`, Passkey register/login, TOTP MFA, Recovery Key, persistent refresh rotation & compromise revocation, reader self-registration, handle rename, reader governance, and Passkey Step-Up)
+- `python3 tools/test.py e2e --filter test_01_security_auth --filter test_04_media_exports` (exercises unified `admin-identity bootstrap|promote|demote`, Passkey register/login, TOTP MFA, Recovery Key, persistent refresh rotation & compromise revocation, reader self-registration, handle rename, reader governance, and Passkey Step-Up)

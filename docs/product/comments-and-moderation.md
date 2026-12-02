@@ -67,4 +67,4 @@ Comments intentionally query PostgreSQL live (never cached inside `PublicSnapsho
 
 ## 5. Verification Entry Points
 
-- `python3 tools/verify_pg18_e2e.py` (covers public tree/context/children/thread, Scoped PoW, admin exemption & official badges, author edit/delete/appeal, single & batch moderation, dual-control appeal 403 enforcement, root PoW policy, and reports)
+- `python3 tools/test.py e2e --filter test_03_comments_visibility` (covers public tree/context/children/thread, Scoped PoW, admin exemption & official badges, author edit/delete/appeal, single & batch moderation, dual-control appeal 403 enforcement, root PoW policy, and reports)

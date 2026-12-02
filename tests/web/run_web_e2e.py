@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Run Playwright browser smoke tests against an isolated PG18 + fsusblog-server serving web/src/Web/dist."""
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import subprocess
+import sys
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.e2e.base import isolated_stack
+from tests.support.binaries import ensure_binaries
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--no-build", action="store_true", help="Do not rebuild native binaries or Vite bundle")
+    ap.add_argument("--junit", type=str, default=None, help="Optional JUnit XML output path")
+    ap.add_argument("--project", action="append", default=[], help="Optional Playwright project filter(s)")
+    args = ap.parse_args()
+
+    web_dir = REPO_ROOT / "web" / "src" / "Web"
+    dist_dir = web_dir / "dist"
+    if not (dist_dir / "index.html").exists():
+        if args.no_build:
+            sys.stderr.write(f"Missing built frontend bundle at {dist_dir / 'index.html'}\n")
+            return 1
+        subprocess.run(["pnpm", "build"], cwd=str(web_dir), check=True)
+
+    ensure_binaries(
+        ["fsusblog-server", "fsusblog-cli", "fsusblog-plugin-worker"],
+        targets=["prod"],
+        no_build=args.no_build,
+        no_lto=True,
+        source_roots=[REPO_ROOT / "src"],
+    )
+
+    with isolated_stack(
+        prefix="fsusv3_web_e2e_",
+        extra_env={"FSUSBLOG_WEB_DIST_DIR": str(dist_dir.resolve())},
+    ) as s:
+        art_id, _ = s.ensure_articles()
+        env = os.environ.copy()
+        env["FSUSBLOG_E2E_ORIGIN"] = s.origin
+        env["FSUSBLOG_E2E_ARTICLE_ID"] = str(art_id)
+        env["FSUSBLOG_E2E_ARTICLE_TITLE"] = s.art_title
+        node_modules = str((web_dir / "node_modules").resolve())
+        env["NODE_PATH"] = f"{node_modules}:{env['NODE_PATH']}" if env.get("NODE_PATH") else node_modules
+        if args.junit:
+            env["FSUSBLOG_WEB_JUNIT"] = str(pathlib.Path(args.junit).resolve())
+
+        cmd = ["pnpm", "run", "test:e2e"]
+        if args.project:
+            cmd.append("--")
+            for proj in args.project:
+                cmd.extend(["--project", proj])
+        res = subprocess.run(cmd, cwd=str(web_dir), env=env)
+        return res.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

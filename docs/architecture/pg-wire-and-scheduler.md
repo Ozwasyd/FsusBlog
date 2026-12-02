@@ -73,4 +73,4 @@ Implemented in `pg_wire.cpp` (`start_query`/`advance_query`/`cancel_query`) and 
 ## 4. Exclusive Lease, Protected Transactions & Verification
 
 - For advisory lock keys (`0x46535553424C4F47`, `HandoffClass`/`HandoffObject`), 1-RTT protected transaction fencing, and read-only schema admission, see [Publication Lease and Handoff](../publication-lease.md).
-- For vanilla PostgreSQL 18 `EXPLAIN (ANALYZE, BUFFERS)` verification and wire/scheduler probes (`FSUSBLOG_PGBENCH_PROBE_PIPELINE_DUPLEX`, `FSUSBLOG_PGBENCH_PROBE_STEPPED_QUERY`, `FSUSBLOG_PGBENCH_PROBE_QUERY_SCHEDULER`), see [Testing and Benchmarks](../development/testing-and-benchmarks.md).
+- For vanilla PostgreSQL 18 `EXPLAIN (ANALYZE, BUFFERS)` verification (`python3 tools/test.py bench --suite pg-explain`) and native wire/scheduler integration tests (`python3 tools/test.py pg-int --tier full --filter 'pg.pipeline_duplex' --filter 'pg.stepped_query' --filter 'pg.query_scheduler'`), see [Testing and Benchmarks](../development/testing-and-benchmarks.md).

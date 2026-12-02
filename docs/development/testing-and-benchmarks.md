@@ -1,91 +1,96 @@
-# Testing, Concurrency Probes, and Benchmarks
+# Testing, Concurrency Suites, and Benchmarks
 
 > **Role**: Testing and benchmarking guide
 > **Audience**: Contributors, performance engineers, and release verifiers
-> **Authority**: Implemented in `tests/selftest.cpp`, `tests/pg_bench.cpp`, `tools/bench_pg18.py`, `tools/verify_pg18_e2e.py`, `tools/bench_http_protocols.py`, `tools/bench_http_arrivals.py`, and `tools/ops-verify-release.sh`.
+> **Authority**: Implemented in `tools/test.py`, `tests/native/`, `tests/e2e/`, `tests/web/`, `tests/support/`, `tests/bench/`, and `tools/ops-verify-release.sh`.
 
-FsusBlogV3 validates correctness and concurrency invariants across four isolated verification layers—every database test uses a disposable temporary PostgreSQL 18 cluster with guaranteed cleanup.
+FsusBlogV3 organizes all automated verification and performance benchmarking behind a single standard-library CLI (`tools/test.py`) across five clean layers. Every PostgreSQL 18 and browser suite runs against isolated disposable clusters and directories with guaranteed cleanup (`TempPgCluster` / `ServerFixture`).
 
-## 1. Native C++23 Self-Test Suite (`build/bin/fsusblog-selftest`)
-
-Built and executed via `python3 tools/build.py --run-selftest` (runs **42** test suites covering every native module):
-
-- **AEDS, Wire & Checksums**: `test_aeds_and_wire`, `test_aeds_crc16_fold_boundaries`, `test_utf8_ascii_prefix_boundaries`, `test_fixed_huffman_packing_parity`.
-- **Cryptography & V1 Primitives**: `test_p256_rfc6979_vectors`, `test_low_level_primitives_and_crypto`, `test_zip_and_image_and_js`, `test_v1_crypto_redis_js_lua`.
-- **QUIC v1 / TLS 1.3 / QPACK / HTTP/3**: `test_quic_tls_crypto_and_udp_primitives`, `test_quic_wire_and_packet_crypto`, `test_quic_tls13_handshake`, `test_quic_connection_and_recovery`, `test_http3_qpack_and_connection`, `test_http3_integrated_pipeline` (auto-runs external `curl --http3-only` `ngtcp2`/`nghttp3` interop when available via `FSUSBLOG_H3_CURL`, `/opt/homebrew/opt/curl/bin/curl`, or `PATH`).
-- **HTTP/1.1 & HTTP/2 (`h2c`)**: `test_http2_frame_codec`, `test_http2_hpack`, `test_http2_connection_ingress`, `test_http2_request_and_response_fields`, `test_http2_data_windows`, `test_http2_protocol_hardening`, `test_http2_adaptive_transport`, `test_http2_late_completion`, `test_http2_short_write_queue`, `test_http2_inline_control_frames`, `test_http2_output_gather_batch`, `test_http2_interleaved_output_owners`, `test_http1_fragmented_body_pipeline`, `test_http2_integrated_pipeline`, `test_http_pipeline_router_gzip_and_live_reactor`.
-- **Markdown, Search & Snapshots**: `test_public_article_timestamp_rendering`, `test_public_article_shell_splice`, `test_markdown_summary_prefix`, `test_markdown_inline_run_boundaries`, `test_wand_lsm_fspt_and_disk_spooled_wide_search`, `test_filtered_list_frame_cache`, `test_tiered_caches_and_projections`.
-- **Concurrency & PG Wire**: `test_publication_reaper_lifetimes`, `test_wait_free_striped_rcu`, `test_adversarial_tail_latency_and_reactor_isolation`, `test_pg_incremental_message_reader`, `test_pg_wire_sbo_binary_arrays_and_rowview`, `test_lock_free_primitives_and_hot_paths`.
-
-### Opt-In Selftest Probes
-
-| Environment Variable | Purpose |
-| --- | --- |
-| `FSUSBLOG_H3_CURL=/path/to/curl` | Forces a specific HTTP/3-capable `curl` binary for live QUIC/HTTP/3 interop |
-| `FSUSBLOG_COLD_FIRST_HIT_PROBE=1` | Measures P50/P95 cold HTML/AEDS generation vs. loopback HTTP (`q=1` & `q=8`) |
-| `FSUSBLOG_COLD_FLIGHT_CONTENTION_PROBE=1` | Verifies SingleFlight deferred follower frees worker slots without starving unrelated routes |
-| `FSUSBLOG_COLD_LANE_PROBE=1` | Verifies isolated 4-worker `cold_work` lane and `503` overflow bound |
-| `FSUSBLOG_SEARCH_BENCH_COMPARE=1` | Compares 1-worker vs. 4-worker cold synthetic search index rebuild medians |
-| `FSUSBLOG_SEARCH_OVER_CAP_SELFTEST=1` | Exercises over-cap disk-spooled search corpus edge conditions |
-
-## 2. Isolated Vanilla PostgreSQL 18 Benchmark & Wire Probes (`tools/bench_pg18.py`)
-
-Requires `build/bin/fsusblog-pgbench` (`python3 tools/build.py --pg-bench`) and PostgreSQL 18 (`PG_BIN` optional). Spins up a clean vanilla PostgreSQL 18 cluster (Unix socket by default, or TCP with `--tcp`), verifies `EXPLAIN (ANALYZE, BUFFERS)` query plans, and runs native wire/scheduler tests:
+## 1. Unified Test Runner (`tools/test.py`)
 
 ```sh
-python3 tools/bench_pg18.py
-python3 tools/bench_pg18.py --tcp
+# Discover all native, PG 18 integration, E2E, and benchmark suites
+python3 tools/test.py list
+
+# Static gate (docs parity, wire codegen parity, embedded resource parity, tests/support unit tests)
+python3 tools/test.py static
+
+# Fast local development loop (no-LTO incremental build; fast tier across static + native + pg-int + e2e)
+python3 tools/test.py fast
+
+# Exact CI gate (clean -O3 ThinLTO + static + native + pg-int + pg-explain + e2e)
+python3 tools/test.py ci --clean --junit build/test-results
+
+# Full regression gate (clean -O3 ThinLTO + concurrency, fault-injection & 1-slot contention suites)
+python3 tools/test.py full --clean --junit build/test-results
+
+# Frontend gate (vue-tsc + Vite production build + Playwright 4-quadrant smoke)
+python3 tools/test.py web
+
+# Standalone performance benchmarks
+python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arrivals
 ```
 
-### Opt-In `FSUSBLOG_PGBENCH_*` Probes (`tests/pg_bench.cpp`)
+### Common Runner Flags
 
-| Environment Variable | What It Verifies |
-| --- | --- |
-| `FSUSBLOG_PGBENCH_COMPARE_PREWARM=1` | Serial vs. 4-worker snapshot prewarm byte-for-byte parity & timing |
-| `FSUSBLOG_PGBENCH_SNAPSHOT_10K=1` | 10,000-article incremental body loading (~20 MiB corpus) + rights-only & category-rename parity |
-| `FSUSBLOG_PGBENCH_MIXED_SUMMARIES=1` | Authored vs. generated summary reuse provenance across warm rebuilds |
-| `FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_READ=1` | Measures `body_rows_read` / `body_bytes_read` and lease hold time on warm vs. changed rebuilds |
-| `FSUSBLOG_PGBENCH_PROBE_SNAPSHOT_LEASE=1` | Confirms DB lease is released before snapshot CPU assembly on a 1-slot pool |
-| `FSUSBLOG_PGBENCH_PROBE_BACKGROUND_REFRESH=1` | Holds sole PG slot while issuing 16 background refreshes, verifying coalesced publish |
-| `FSUSBLOG_PGBENCH_PROBE_POOL_WAIT=1` | Measures contended slot wait vs. lease hold and async admission on a 1-slot pool |
-| `FSUSBLOG_PGBENCH_PROBE_PUBLIC_MEDIA=1` | Pins sole PG connection and verifies zero-DB, zero-handoff public media manifests |
-| `FSUSBLOG_PGBENCH_PROBE_HOT_REFRESH=1` | Verifies hot ranking refresh parity & stale-snapshot generation rejection |
-| `FSUSBLOG_PGBENCH_PROBE_COLD_FORMAT=1` | Verifies cold HTML/AEDS byte-for-byte parity against prewarmed output |
-| `FSUSBLOG_PGBENCH_PROBE_AUDIT_ORDER=1` | Verifies cross-transaction advisory lock ordering & rollback integrity for `v1_audit_log` |
-| `FSUSBLOG_PGBENCH_PROBE_PIPELINE_DUPLEX=1` | Exercises 24-command 1.1 MiB / 2.3 MiB full-duplex TCP PG pipeline (`--tcp`) |
-| `FSUSBLOG_PGBENCH_PROBE_STEPPED_QUERY=1` | Exercises nonblocking stepped SQL state machine behind a transaction lock (`--tcp`) |
-| `FSUSBLOG_PGBENCH_PROBE_QUERY_SCHEDULER=1` | Exercises `PgQueryScheduler` capacity, cancellation, deadline expiry & shutdown (`--tcp`) |
+- `--tier fast|full|soak|all`: Selects registered case depth across `native`, `pg-int`, and `e2e`.
+- `--filter <glob>`: Repeatable case or module filter (e.g., `--filter 'http2.*'`, `--filter 'pg.query_scheduler'`, `--filter test_06_v1_moderation_zk`).
+- `--fail-fast`: Stops on the first failing test.
+- `--strict-skip`: Fails the run if any test reports `SKIP`.
+- `--require-h3-interop`: Causes `http3.curl_interop` to fail instead of `SKIP` when an HTTP/3-capable `curl` is unavailable.
+- `--junit <dir>`: Emits JUnit XML reports (`native-tests.xml`, `pg-integration.xml`, `e2e.xml`, `web-playwright.xml`).
+- `--clean`, `--no-build`, `--no-lto`, `--lto`, `-j N`: Controls `tools/build.py` target builds cleanly without touching `build/pcm/` production caches (test PCMs and objects compile under isolated `build/pcm_test/` and `build/obj_test/`).
 
-## 3. Isolated PostgreSQL 18 Full E2E Suite (`tools/verify_pg18_e2e.py`)
+## 2. Native C++23 Unit & Loopback Suite (`build/bin/fsusblog-test-native`)
 
-Runs full end-to-end verification across `fsusblog-cli`, `fsusblog-server`, `fsusblog-plugin-worker`, and PostgreSQL 18 covering schema `plan`/`apply`/`verify`, unified `admin-identity`, Passkey/MFA/Recovery/Refresh/Step-Up, authoring/Canvas/properties/media/exports, comments/appeals/inbox/WebSockets/subscriptions, integrity proofs/checkpoints/appearance, and all 5 V1-Fusion domains over integrated HTTP/1.1 + HTTP/2 (`h2c`):
+Built from domain-scoped files under `tests/native/harness/` (`fsus.test`, `fsus.test.http`), `tests/native/unit/` (10 files), and `tests/native/integration/` (3 files). Registers **50** cases with zero external C/C++ dependencies:
 
-```sh
-python3 tools/verify_pg18_e2e.py
-```
+- **AEDS, Wire & Checksums (`test_aeds_wire.cpp`)**: `aeds.wire_records`, `aeds.crc16_fold_boundaries`.
+- **Cryptography & V1 Engines (`test_crypto_primitives.cpp`, `test_v1_engines.cpp`)**: `crypto.p256_rfc6979_vectors`, `crypto.low_level_primitives`, `engines.fixed_huffman_parity`, `engines.zip_image_js`, `engines.v1_crypto_redis_js_lua`.
+- **HTTP/1.1, HTTP/2 (`h2c`), QUIC v1, TLS 1.3, QPACK & HTTP/3 (`test_http2_codec.cpp`, `test_quic_h3_codec.cpp`, `test_http1_http2_live.cpp`, `test_http3_live.cpp`)**: 15 HTTP/1.1 & HTTP/2 codec/hardening/loopback suites plus 6 QUIC/TLS 1.3/QPACK/HTTP/3 suites (`http3.curl_interop` uses `FSUSBLOG_H3_CURL`, `/opt/homebrew/opt/curl/bin/curl`, or `PATH` and reports an explicit `SKIP` when unavailable unless `--require-h3-interop` is passed).
+- **Markdown, Search & Caches (`test_markdown_html.cpp`, `test_search_cache.cpp`)**: Timestamp/shell/summary/inline Markdown suites, UTF-8 ASCII prefix boundaries, WAND/LSM/FSPT search, filtered list frame & tiered caches, plus `search.disk_spool_over_cap` (`tier=full`).
+- **Concurrency, Reactor & PG Wire Codecs (`test_concurrency.cpp`, `test_pg_wire_codec.cpp`, `test_reactor_tail.cpp`)**: Publication reaper lifetimes, wait-free striped RCU, lock-free primitives, PG incremental reader & binary array codecs, adversarial tail latency, plus `reactor.cold_flight_contention` and `reactor.cold_render_isolation` (`tier=full`) and `reactor.cold_first_hit_probe` (`tier=soak`).
+- **Harness Self-Tests (`test_harness_self.cpp`)**: Glob matching, tier parsing, and `std::source_location` diagnostics.
 
-### Opt-In `FSUSBLOG_E2E_*` Probes
+## 3. Native PostgreSQL 18 Integration Suite (`build/bin/fsusblog-test-pg`)
 
-| Environment Variable | What It Verifies |
-| --- | --- |
-| `FSUSBLOG_E2E_H2_BENCH=1` | Same-port paired HTTP/1.1 vs. integrated HTTP/2 (`h2c`) loopback comparison |
-| `FSUSBLOG_E2E_H2_BULK_QUEUE=1` | Exercises HTTP/2 bulk ZIP export queueing & `RST_STREAM` cancellation |
-| `FSUSBLOG_E2E_MEDIA_POOL_CONTENTION=1` | 1-slot pool contention verifying parked async private media listing + `503` timeout while RSS stays live |
-| `FSUSBLOG_E2E_SINGLE_PG_SLOT=1` | Restarts server with `FSUSBLOG_DB_POOL_SIZE=1` and exercises cache warm, integrity fix & published import |
-| `FSUSBLOG_E2E_BACKGROUND_REFRESH=1` | Verifies scheduled revision and automatic Vault import reach public routes without manual refresh |
-| `FSUSBLOG_E2E_PAUSE_EXPORT=1` | Pauses local export fixture to verify maintenance progress, running cancellation & fenced write-back rejection |
-| `FSUSBLOG_E2E_PUBLISH_CONTENTION=1` | 8 concurrent barrier-synchronized draft publishes verifying gap-free transparency chain & rollback |
-| `FSUSBLOG_E2E_SCHEDULED_HEAD_BATCH=1` | 5 due scheduled drafts verifying coalesced batch transparency head & fault rollback |
-| `FSUSBLOG_E2E_AUTHOR_TEXT_BATCH=1` / `FSUSBLOG_E2E_PROPERTY_TEXT_BATCH=1` | Multi-batch author text & property posting index rebuild verification |
-| `FSUSBLOG_E2E_VAULT_ISOLATION=1` | Pauses automatic Vault import and confirms scheduled articles still publish independently |
-| `FSUSBLOG_E2E_MIXED_ARRIVALS=1` | Fixed-arrival 50 req/s mixed workload smoke (`tools/bench_http_arrivals.py`) covering RSS, articles, private media, publishes & ZIP exports |
+Built from `tests/native/pg/` (`pg_test_common.cppm` exporting `fsus.test.pg` plus 4 domain `.cpp` files) and orchestrated by `tools/test.py pg-int` against an isolated `TempPgCluster` (`--uds` switches from loopback TCP to Unix domain sockets). Registers **16** real-database tests:
 
-## 4. Standalone Protocol & Arrival Benchmarks
+- **`fast` tier (6 cases)**: `pg.vanilla_gucs_and_extensions`, `pg.int4_array_pipeline`, `pg.public_media_projection`, `pg.hot_articles_refresh_parity`, `pg.cold_artifact_format_parity`, `pg.audit_log_advisory_order_and_rollback`.
+- **`full` tier (9 cases)**: `pg.pipeline_duplex`, `pg.stepped_query`, `pg.query_scheduler`, `pg.snapshot_lease_release`, `pg.background_refresh_coalesce`, `pg.pool_async_wait_and_cancel`, `pg.pool_wait_worker_contention`, `pg.prewarm_parallel_parity`, `pg.snapshot_incremental_read_and_taxonomy`.
+- **`soak` tier (1 case)**: `pg.snapshot_read_10k_soak` (10,000-article incremental body loading ~20 MiB corpus + rights-only & category-rename parity).
 
-- **Paired HTTP/1.1 vs. HTTP/2 (`h2c`) vs. HTTP/3 (`tools/bench_http_protocols.py`)**:
-  ```sh
-  python3 tools/bench_http_protocols.py http://127.0.0.1:5080 /feed/rss.xml \
-    --h3 https://127.0.0.1:5080 --cacert /path/to/cert.pem
-  ```
-  Verifies byte-for-byte response equality first, then alternates 96-request batches across protocols at `q=1` and `q=8`.
-- **Fixed-Arrival Workload (`tools/bench_http_arrivals.py`)**: Separates client scheduling/queue delay from server response duration and reports HTTP errors, timeouts, and drops separately (local diagnostic tool, not a CI latency gate).
+## 4. Modular PostgreSQL 18 Full-Stack E2E Suite (`tests/e2e/`)
+
+Pure-stdlib Python `unittest` suites reusing shared helpers in `tests/support/` (`pg_cluster.py`, `server_fixture.py`, `webauthn.py`, `aeds_client.py`, `http_client.py`, `junit_runner.py`). Every module can run standalone via `--filter` (lazy idempotent prerequisites in `tests/e2e/base.py`) or together in a shared stack:
+
+| Module | Tier | Coverage |
+| --- | --- | --- |
+| `test_01_security_auth.py` | `fast` | Invalid env fail-closed, security gates, Passkey provision/login/signout, handle rename Step-Up, reader registration/refresh rotation, subscriptions |
+| `test_02_public_content.py` | `fast` | RSS/Atom/JSON Feed/Sitemap/robots, gzip, integrated HTTP/2 (`h2c`) 8-stream multiplex, LSM search corpus & warm summary retention |
+| `test_03_comments_visibility.py` | `fast` | Bounded roots & cursors, reader moderation/Step-Up/reports/author lifecycle, PoW policy & admin direct comment exemption |
+| `test_04_media_exports.py` | `fast` | Private media HTTP/2 parity & 409 guard, Canvas workspace, async exports & crash recovery, admin governance & permanent trash purge |
+| `test_05_integrity_theme_cli.py` | `fast` | Publication proofs v2 & daily Merkle checkpoints, signed `.fstheme`/`.fsfont` appearance, sandboxed plugin preview, offline CLI & SQLite legacy migration |
+| `test_06_v1_moderation_zk.py` | `fast` | Aho-Corasick/TC-SC/logistic content filter, regional policy, ZK anonymous comments (Groth16 + Blind RSA + Ed25519 governance) |
+| `test_07_v1_shield_audit.py` | `fast` | 8 security challenge providers, pre-route WAF shield, anti-spoof/CSP, hash-chained audit verification |
+| `test_08_v1_ops_plugins.py` | `fast` | Cluster/circuit breaker/RUM/stats, JS+Lua plugins, themes/fonts/customization, bulk ZIP H2 parity, import/Vault/AOT SSR/shells/burst |
+| `test_09_concurrency_faults.py` | `full` | Author/property text batches, shared H1/H2 bulk export queue & reset, 8-way publish transparency head contention & key-permission rollback, scheduled head batch & manual interleave, 1-slot PG pool media contention, paused PDF export cancellation/fencing, background refresh & Vault isolation |
+
+## 5. Web Frontend & Playwright Smoke Suite (`tests/web/`)
+
+Executed via `python3 tools/test.py web` (or `tests/web/run_web_e2e.py`):
+
+1. `vue-tsc --noEmit` strict TypeScript/SFC typecheck.
+2. `vite build` production Rollup bundle with fail-closed verification of all 7 `@ozwasyd/fsusui@2.0.0` bundled Wasm assets.
+3. Playwright (`tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts`) running against an isolated `TempPgCluster` + `fsusblog-server` serving `web/src/Web/dist` across 4 projects: `desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`.
+
+See [Web Build and End-to-End Validation](../web-validation.md) for visual and interactive acceptance criteria.
+
+## 6. Standalone Performance Benchmarks (`tests/bench/`)
+
+Benchmarks are strictly separated from pass/fail correctness suites and invoked via `python3 tools/test.py bench --suite <list>`:
+
+- **`micro`** (`tests/bench/native_microbench.cpp` -> `build/bin/fsusblog-bench-native`): Native crypto, AEDS, Markdown, and search microbenchmarks (pass `--search-compare` for 1-vs-4 worker search build comparison).
+- **`pg-explain`** (`tests/bench/pg_explain_bench.cpp` + `tests/bench/run_pg_bench.py`): Vanilla PostgreSQL 18 `EXPLAIN (ANALYZE, BUFFERS)` query-plan & wire-engine latency proof (pass `--tcp` to benchmark loopback TCP instead of UDS).
+- **`http-protocols`** (`tests/bench/bench_http_protocols.py` via `tests/bench/run_http_bench.py`): Paired HTTP/1.1 vs. HTTP/2 (`h2c`) (and optional `--h3` when invoked directly) byte-equality and throughput comparison at `q=1` and `q=8`.
+- **`mixed-arrivals`** (`tests/bench/bench_http_arrivals.py` via `tests/bench/run_http_bench.py`): Fixed-arrival 50 req/s mixed workload separating client scheduling/queue delay from server service latency across RSS, article detail, private media, publish, and ZIP export.

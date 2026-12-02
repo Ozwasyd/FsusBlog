@@ -49,10 +49,12 @@ def cmd_static(args: argparse.Namespace) -> int:
         ),
     ]
     if getattr(args, "with_web", False):
-        steps.append(("Web TypeScript typecheck", ["pnpm", "--dir", "web/src/Web", "typecheck"]))
+        steps.append(("Web TypeScript typecheck", ["pnpm", "typecheck"], REPO_ROOT / "web" / "src" / "Web"))
 
-    for label, cmd in steps:
-        rc = _run(cmd, label=label)
+    for item in steps:
+        label, cmd = item[0], item[1]
+        cwd = item[2] if len(item) > 2 else REPO_ROOT
+        rc = _run(cmd, cwd=cwd, label=label)
         if rc != 0:
             return rc
     return 0
@@ -216,16 +218,22 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_web(args: argparse.Namespace) -> int:
+    web_dir = REPO_ROOT / "web" / "src" / "Web"
     for label, cmd in (
-        ("Web TypeScript typecheck", ["pnpm", "--dir", "web/src/Web", "typecheck"]),
-        ("Web production Vite build", ["pnpm", "--dir", "web/src/Web", "build"]),
+        ("Web TypeScript typecheck", ["pnpm", "typecheck"]),
+        ("Web production Vite build", ["pnpm", "build"]),
     ):
-        rc = _run(cmd, label=label)
+        rc = _run(cmd, cwd=web_dir, label=label)
         if rc != 0:
             return rc
-    pw_cfg = REPO_ROOT / "tests" / "web" / "playwright.config.ts"
-    if pw_cfg.exists() and not getattr(args, "skip_playwright", False):
-        return _run(["pnpm", "--dir", "web/src/Web", "run", "test:e2e"], label="Web Playwright smoke suite")
+    pw_runner = REPO_ROOT / "tests" / "web" / "run_web_e2e.py"
+    if pw_runner.exists() and not getattr(args, "skip_playwright", False):
+        cmd = [sys.executable, str(pw_runner)]
+        if getattr(args, "no_build", False):
+            cmd.append("--no-build")
+        if getattr(args, "junit", None):
+            cmd.extend(["--junit", str(pathlib.Path(args.junit) / "web-playwright.xml")])
+        return _run(cmd, label="Web Playwright smoke suite (desktop/mobile x light/dark)")
     return 0
 
 
@@ -357,6 +365,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_web = sub.add_parser("web", help="Run frontend typecheck, Vite build, and Playwright smoke tests")
     p_web.add_argument("--skip-playwright", action="store_true", help="Only run typecheck and Vite build")
+    p_web.add_argument("--no-build", action="store_true", help="Do not rebuild native backend binaries for Playwright")
+    p_web.add_argument("--junit", type=str, default=None, help="Directory for JUnit XML test reports")
 
     for mode, help_txt in (
         ("fast", "Run fast local gate (static + native + pg-int + e2e)"),

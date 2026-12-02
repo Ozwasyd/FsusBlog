@@ -15,7 +15,7 @@
 - **Key Exchange & Signatures**:
   - Constant-time radix-$2^{51}$ **X25519** (RFC 7748, rejecting low-order points) and **P-256 (`secp256r1`) ECDHE**.
   - **ECDSA P-256** (deterministic RFC 6979) and **Ed25519** (RFC 8032) for TLS 1.3 `CertificateVerify`.
-  - PEM/DER X.509 certificate chain and private key loaders (`crypto::load_tls_identity_pem`), plus an RFC 5280 self-signed P-256 X.509 v3 generator for isolated selftests.
+  - PEM/DER X.509 certificate chain and private key loaders (`crypto::load_tls_identity_pem`), plus an RFC 5280 self-signed P-256 X.509 v3 generator for isolated loopback tests.
 
 ### 1.2 QUIC v1 Transport & TLS 1.3 Handshake (`fsus.quic.*`)
 
@@ -84,6 +84,6 @@ Startup banner confirms active protocols:
 
 ## 4. Interoperability & Verification
 
-- **Unconditional CI Coverage**: `fsusblog-selftest` runs 6 native QUIC/TLS 1.3/QPACK/HTTP/3 test suites (`test_quic_tls_crypto_and_udp_primitives` through `test_http3_integrated_pipeline`) on both Linux x86_64 and macOS ARM64.
-- **External `ngtcp2`/`nghttp3` Interop**: When an HTTP/3-capable `curl` is detected (via `FSUSBLOG_H3_CURL`, `/opt/homebrew/opt/curl/bin/curl`, or `PATH`), `fsusblog-selftest` automatically runs strict `--cacert --http3-only` end-to-end checks verifying `GET`, `HEAD`, `--compressed` dynamic gzip, 128 KiB paced `sendfile_fd`, 2 MiB binary `POST` echo, 16 multiplexed streams over 1 QUIC connection, and RFC 8470 `Early-Data: 1` -> `425 Too Early`.
-- **Paired Protocol Benchmark**: Run `python3 tools/bench_http_protocols.py --h3 https://127.0.0.1:<PORT> --cacert <CERT.pem>` to compare HTTP/1.1, HTTP/2 (`h2c`), and HTTP/3 against a live loopback server.
+- **Unconditional CI Coverage**: `python3 tools/test.py native --filter 'quic.*' --filter 'http3.*'` (`fsusblog-test-native`) runs 6 native QUIC/TLS 1.3/QPACK/HTTP/3 test cases (`quic.tls_crypto_udp_primitives` through `http3.integrated_pipeline`) on both Linux x86_64 and macOS ARM64.
+- **External `ngtcp2`/`nghttp3` Interop**: `http3.curl_interop` detects an HTTP/3-capable `curl` (via `FSUSBLOG_H3_CURL`, `/opt/homebrew/opt/curl/bin/curl`, or `PATH`) and runs strict `--cacert --http3-only` end-to-end checks verifying `GET`, `HEAD`, `--compressed` dynamic gzip, 128 KiB paced `sendfile_fd`, 2 MiB binary `POST` echo, 16 multiplexed streams over 1 QUIC connection, and RFC 8470 `Early-Data: 1` -> `425 Too Early` (reports explicit `SKIP` when unavailable unless `--require-h3-interop` is passed).
+- **Paired Protocol Benchmark**: Run `python3 tests/bench/bench_http_protocols.py http://127.0.0.1:<H1> http://127.0.0.1:<H2> /feed/rss.xml --h3 https://127.0.0.1:<H3> --cacert <CERT.pem>` to compare HTTP/1.1, HTTP/2 (`h2c`), and HTTP/3 against a live loopback server.

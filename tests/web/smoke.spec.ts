@@ -1,0 +1,135 @@
+import { expect, test, type Page } from '@playwright/test'
+
+const ARTICLE_ID = process.env.FSUSBLOG_E2E_ARTICLE_ID || '1'
+const ARTICLE_TITLE = process.env.FSUSBLOG_E2E_ARTICLE_TITLE || 'FsusBlogV3'
+
+interface PageDiagnostics {
+  pageErrors: string[]
+  consoleErrors: string[]
+  failedRequests: string[]
+  badResponses: string[]
+}
+
+function isExpectedAnonymousSessionProbe(url: string): boolean {
+  return url.includes('/session') || url.includes('/identity/') || url.includes('/auth/')
+}
+
+function attachDiagnostics(page: Page, allowUnauthorizedAdmin = false): PageDiagnostics {
+  const diag: PageDiagnostics = {
+    pageErrors: [],
+    consoleErrors: [],
+    failedRequests: [],
+    badResponses: [],
+  }
+  page.on('pageerror', err => {
+    diag.pageErrors.push(err.message)
+  })
+  page.on('console', msg => {
+    if (msg.type() === 'error') {
+      const text = msg.text()
+      const locUrl = msg.location()?.url || ''
+      if (text.startsWith('Failed to load resource:') && text.includes('status of 401') && isExpectedAnonymousSessionProbe(locUrl)) {
+        return
+      }
+      if (allowUnauthorizedAdmin && text.startsWith('Failed to load resource:') && /status of 40[13]/.test(text)) {
+        return
+      }
+      diag.consoleErrors.push(text)
+    }
+  })
+  page.on('requestfailed', req => {
+    const reason = req.failure()?.errorText || 'unknown'
+    // Ignore benign cancellations triggered by route transitions or sendBeacon teardown
+    if (/ERR_ABORTED|NS_BINDING_ABORTED/.test(reason)) return
+    diag.failedRequests.push(`${req.method()} ${req.url()} (${reason})`)
+  })
+  page.on('response', resp => {
+    const status = resp.status()
+    if (status < 400) return
+    const url = resp.url()
+    // Unauthenticated session probe or admin page check may legitimately return 401/403
+    if ((status === 401 || status === 403) && (allowUnauthorizedAdmin || isExpectedAnonymousSessionProbe(url))) {
+      return
+    }
+    diag.badResponses.push(`${status} ${resp.request().method()} ${url}`)
+  })
+  return diag
+}
+
+function assertCleanDiagnostics(diag: PageDiagnostics): void {
+  expect(diag.pageErrors, `Uncaught page errors: ${diag.pageErrors.join('; ')}`).toEqual([])
+  expect(diag.consoleErrors, `Console errors: ${diag.consoleErrors.join('; ')}`).toEqual([])
+  expect(diag.failedRequests, `Failed network requests: ${diag.failedRequests.join('; ')}`).toEqual([])
+  expect(diag.badResponses, `Unexpected HTTP >=400 responses: ${diag.badResponses.join('; ')}`).toEqual([])
+}
+
+async function assertNoHorizontalOverflow(page: Page): Promise<void> {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }))
+  expect(
+    metrics.scrollWidth,
+    `Horizontal overflow detected: scrollWidth=${metrics.scrollWidth} > innerWidth=${metrics.innerWidth}`,
+  ).toBeLessThanOrEqual(metrics.innerWidth + 1)
+}
+
+test.describe('FsusBlogV3 Web Smoke Suite', () => {
+  test('home page hydrates with published article, clean assets, theme, and no horizontal overflow', async ({ page }, testInfo) => {
+    const diag = attachDiagnostics(page)
+    const resp = await page.goto('/', { waitUntil: 'networkidle' })
+    expect(resp?.status()).toBe(200)
+
+    await expect(page.locator('#app')).toBeVisible()
+    await expect(page.getByText(ARTICLE_TITLE).first()).toBeVisible()
+
+    // Verify theme scheme matches project configuration
+    const prefersDark = testInfo.project.name.endsWith('-dark')
+    const mediaMatches = await page.evaluate(
+      dark => window.matchMedia(`(prefers-color-scheme: ${dark ? 'dark' : 'light'})`).matches,
+      prefersDark,
+    )
+    expect(mediaMatches).toBe(true)
+
+    await assertNoHorizontalOverflow(page)
+    assertCleanDiagnostics(diag)
+  })
+
+  test('article detail page renders SSR metadata, Markdown content, and zero broken resources', async ({ page }) => {
+    const diag = attachDiagnostics(page)
+    const resp = await page.goto(`/article/${ARTICLE_ID}`, { waitUntil: 'networkidle' })
+    expect(resp?.status()).toBe(200)
+
+    await expect(page.locator('#app')).toBeVisible()
+    await expect(page.getByText(ARTICLE_TITLE).first()).toBeVisible()
+    await expect(page.locator('article, main').first()).toBeVisible()
+
+    await assertNoHorizontalOverflow(page)
+    assertCleanDiagnostics(diag)
+  })
+
+  test('archive, search, and policy pages navigate cleanly without console errors or overflow', async ({ page }) => {
+    const diag = attachDiagnostics(page)
+    for (const route of ['/archive', '/search', '/about']) {
+      const resp = await page.goto(route, { waitUntil: 'networkidle' })
+      expect(resp?.status(), `Route ${route}`).toBe(200)
+      await expect(page.locator('#app')).toBeVisible()
+      const textLen = await page.evaluate(() => document.body.innerText.trim().length)
+      expect(textLen, `Rendered text on ${route} must not be empty`).toBeGreaterThan(10)
+      await assertNoHorizontalOverflow(page)
+    }
+    assertCleanDiagnostics(diag)
+  })
+
+  test('V3 admin SPA shells (/admin/shield, /admin/ops) mount cleanly with noindex and zero page crashes', async ({ page }) => {
+    const diag = attachDiagnostics(page, true)
+    for (const route of ['/admin/shield', '/admin/ops']) {
+      const resp = await page.goto(route, { waitUntil: 'networkidle' })
+      expect(resp?.status(), `Admin shell ${route}`).toBe(200)
+      expect(resp?.headers()['x-robots-tag'] || '').toContain('noindex')
+      await expect(page.locator('#app')).toBeVisible()
+      await assertNoHorizontalOverflow(page)
+    }
+    assertCleanDiagnostics(diag)
+  })
+})

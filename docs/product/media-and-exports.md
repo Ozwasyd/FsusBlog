@@ -66,6 +66,6 @@ Covers end-to-end image asset ingestion, resumable uploads, draft preview ticket
 
 ## 5. Verification Entry Points
 
-- `python3 tools/build.py --run-selftest` (`test_zip_and_image_and_js`)
-- `python3 tools/verify_pg18_e2e.py` (covers private/resumable/WebP/public media, DOCX/EPUB/PDF async exports, `FSUSBLOG_E2E_PAUSE_EXPORT=1`, `FSUSBLOG_E2E_MEDIA_POOL_CONTENTION=1`, `FSUSBLOG_E2E_H2_BULK_QUEUE=1`)
-- `FSUSBLOG_PGBENCH_PROBE_PUBLIC_MEDIA=1 python3 tools/bench_pg18.py`
+- `python3 tools/test.py native --filter 'engines.zip_image_js'`
+- `python3 tools/test.py e2e --tier full --filter test_04_media_exports --filter test_09_concurrency_faults` (covers private/resumable/WebP/public media, DOCX/EPUB/PDF async exports, paused-export cancellation & fencing, 1-slot pool media contention, and shared H1/H2 bulk ZIP export queueing)
+- `python3 tools/test.py pg-int --filter 'pg.public_media_projection'`
