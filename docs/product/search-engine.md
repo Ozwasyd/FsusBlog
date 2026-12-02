@@ -32,7 +32,7 @@ Covers both **zero-database-query public search** (built inside `PublicSnapshot`
 
 - **Field Weights**: `title = 4.5`, `category = 3.0`, `tags = 3.0`, `headings = 2.5`, `summary = 2.2`, `code = 1.4`, `body = 1.0`. BM25 parameters: `k1 = 1.2`, `b = 0.75`.
 - **Block-Max WAND**: Each immutable `SearchSegment` stores 64-document skip blocks (`BlockMeta{max_doc, max_tf_norm}`). Enabled when `!sort_latest && total_df_work > 512 && top_k <= 256`; switches `PublicSearchTotalRelation` from `Exact` (`0`) to `LowerBound` (`1`) whenever a block is pruned. Match tiers rank `Primary` (`0`, all query terms matched) strictly above `Relaxed` (`1`, partial match).
-- **Snippets & Highlights**: Computed lazily only for the returned slice (`Summary -> Body -> Title`, `[-80, +320]` UTF-8 window, max `16` highlights) with UTF-16 code-unit bounds verified never to split surrogate pairs.
+- **Snippets & Highlights**: For each returned hit, the engine checks the summary, body, then title. It takes a 320-byte window starting up to 80 bytes before the first match, aligned to UTF-8 boundaries, and returns up to 16 highlights in UTF-16 code units. In pure ASCII fields, the first match bounds the remaining token scan to that window. A token crossing the right edge is excluded from the highlights.
 - **Incremental LSM Rebuilds**: Diffs documents against the prior snapshot, analyzes only changed documents in parallel, carries forward immutable segments with 64-bit tombstone bitsets, appends a delta segment, and compacts into one clean segment when `segments > 6`, tombstones `> 25%`, or `avgdl` drifts `> 20%`.
 - **Caching**: `BoundedSearchFrameCache` (512 entries / `8 MiB` cap, skips frames `> 4 MiB`) with SingleFlight deduplication.
 - **Routes**:
