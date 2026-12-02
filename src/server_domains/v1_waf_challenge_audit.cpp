@@ -596,7 +596,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         } catch (...) {}
         http::Response r;
         r.status = 204;
-        r.content_type.clear();
+        r.set_content_type({});
         return r;
     }, {RatePolicy::Command});
 

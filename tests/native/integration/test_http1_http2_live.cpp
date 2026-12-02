@@ -89,6 +89,9 @@ void test_http2_integrated_pipeline() {
     router.add(http::Method::Post, "/echo", [](const http::Request& req) {
         return http::Response::bytes_owned(req.body, "application/octet-stream");
     });
+    router.add(http::Method::Get, "/no-content-type", [](const http::Request&) {
+        return http::Response::text("untyped", 200, {});
+    });
 
     std::string sf_payload(128 * 1024, '\0');
     for (std::size_t i = 0; i < sf_payload.size(); ++i) sf_payload[i] = static_cast<char>('A' + (i % 26));
@@ -97,7 +100,7 @@ void test_http2_integrated_pipeline() {
         f.write_all(as_bytes(sf_payload));
         http::Response r;
         r.status = 200;
-        r.content_type = "application/octet-stream";
+        r.set_content_type("application/octet-stream");
         r.sendfile_fd = f.release();
         r.sendfile_offset = 0;
         r.sendfile_length = sf_payload.size();
@@ -163,8 +166,13 @@ void test_http2_integrated_pipeline() {
 
     // 1. Both HTTP/1.1 and HTTP/2 prior knowledge share the exact same HttpServer port
     auto h1_res = http_loopback_request(port, "GET", "/hello?name=V3");
-    check(h1_res.status == 200 && std::ranges::equal(h1_res.body, as_bytes("hello V3")),
+    check(h1_res.status == 200 && h1_res.header("Content-Type") == "text/plain; charset=utf-8" &&
+          std::ranges::equal(h1_res.body, as_bytes("hello V3")),
           "HTTP/1.1 continues working on unified HttpServer port");
+    const auto h1_untyped = http_loopback_request(port, "GET", "/no-content-type");
+    check(h1_untyped.status == 200 && !h1_untyped.header("Content-Type") &&
+          std::ranges::equal(h1_untyped.body, as_bytes("untyped")),
+          "HTTP/1.1 omits an explicitly empty media type");
 
     // 1b. HTTP/1.1 adaptive large-body direct-recv (512 KiB POST) + keep-alive buffer reclamation + pipelined GET
     {
@@ -208,9 +216,13 @@ void test_http2_integrated_pipeline() {
     const std::array<std::string, 1> head{"--head"};
     const auto headers = request("/hello", head);
     check(headers.ends_with("\r\n\r\n") && headers.contains("content-length: 5\r\n") &&
+          headers.contains("content-type: text/plain; charset=utf-8\r\n") &&
           headers.contains("x-content-type-options: nosniff\r\n") &&
           headers.contains("x-fsus-trace-id: "),
           "Integrated HTTP/2 HEAD sends security/trace headers and no DATA");
+    const auto h2_untyped = request("/no-content-type");
+    check(!h2_untyped.contains("\r\ncontent-type:") && h2_untyped.ends_with("\r\n\r\nuntyped"),
+          "HTTP/2 omits an explicitly empty media type");
     check(request("/large").ends_with(std::string(110'000, 'Z')), "Integrated HTTP/2 GET crosses the initial window");
 
     // Gzip negotiation over integrated HTTP/2
@@ -227,7 +239,8 @@ void test_http2_integrated_pipeline() {
     }
 
     // Progressive paced sendfile_fd delivery over integrated HTTP/2!
-    check(request("/sendfile").ends_with(sf_payload),
+    const auto h2_file = request("/sendfile");
+    check(h2_file.contains("\r\ncontent-type: application/octet-stream\r\n") && h2_file.ends_with(sf_payload),
           "Integrated HTTP/2 delivers paced 128 KiB sendfile_fd byte-for-byte");
 
     // 190 KB binary POST + 5 MB POST exceeding the old 4 MiB cap
@@ -677,7 +690,7 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
         f.write_all(as_bytes(sf_payload));
         http::Response r;
         r.status = 200;
-        r.content_type = "application/octet-stream";
+        r.set_content_type("application/octet-stream");
         r.sendfile_fd = f.release();
         r.sendfile_offset = 0;
         r.sendfile_length = sf_payload.size();
@@ -716,7 +729,8 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
 
     // Verify progressive sendfile over live TCP
     auto sf_res = http_loopback_request(port, "GET", "/sendfile-test");
-    check(sf_res.status == 200 && sf_res.body.size() == sf_payload.size() && sf_res.body[0] == 'M' && sf_res.body.back() == 'M',
+    check(sf_res.status == 200 && sf_res.header("Content-Type") == "application/octet-stream" &&
+          sf_res.body.size() == sf_payload.size() && sf_res.body[0] == 'M' && sf_res.body.back() == 'M',
           "Live TCP progressive sendfile 128 KiB verified");
 
     slow_client.join();

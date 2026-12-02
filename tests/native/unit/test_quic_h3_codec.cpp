@@ -904,7 +904,7 @@ void test_http3_qpack_and_connection() {
                 http::Response r;
                 r.status = 200;
                 r.use_static_security_headers = true;
-                r.content_type = "text/plain; charset=utf-8";
+                r.set_content_type("text/plain; charset=utf-8");
                 const std::string body = std::format("hi:{}:{}", name, ck);
                 r.owned_body.assign(body.begin(), body.end());
                 return r;
@@ -912,7 +912,7 @@ void test_http3_qpack_and_connection() {
             if (req.path == "/echo") {
                 http::Response r;
                 r.status = 200;
-                r.content_type = "application/octet-stream";
+                r.set_content_type("application/octet-stream");
                 r.owned_body = std::move(req.body);
                 return r;
             }
@@ -927,7 +927,7 @@ void test_http3_qpack_and_connection() {
                 check(fd >= 0, "Open temporary H3 sendfile asset");
                 http::Response r;
                 r.status = 200;
-                r.content_type = "application/octet-stream";
+                r.set_content_type("application/octet-stream");
                 r.sendfile_fd = fd;
                 r.sendfile_offset = 0;
                 r.sendfile_length = file_bytes.size();
@@ -940,7 +940,7 @@ void test_http3_qpack_and_connection() {
             }
             http::Response nf;
             nf.status = 404;
-            nf.content_type = "text/plain";
+            nf.set_content_type("text/plain");
             return nf;
         };
 
@@ -1031,7 +1031,7 @@ void test_http3_qpack_and_connection() {
         {
             http::Response dr;
             dr.status = 200;
-            dr.content_type = "text/plain";
+            dr.set_content_type("text/plain");
             const std::string db = "async-h3-done";
             dr.owned_body.assign(db.begin(), db.end());
             check(srv.complete(s_def, std::move(dr), ResponseMeta{"h3-async", {}}), "Server completes deferred H3 stream");

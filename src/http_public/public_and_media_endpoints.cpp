@@ -984,7 +984,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                         if (auto v2p = snap->search_engine.local_fspk_v2_patch_for(pidx, *base_gen, *inm_hdr)) {
                             http::Response resp;
                             resp.status = 200;
-                            resp.content_type = "application/vnd.fsus.search-patch";
+                            resp.set_content_type("application/vnd.fsus.search-patch");
                             resp.lifetime_guard = snap;
                             resp.shared_body = v2p->bytes;
                             resp.set_no_store();
@@ -1141,7 +1141,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/rss+xml; charset=utf-8";
+        r.set_content_type("application/rss+xml; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1158,7 +1158,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/atom+xml; charset=utf-8";
+        r.set_content_type("application/atom+xml; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1174,7 +1174,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/feed+json; charset=utf-8";
+        r.set_content_type("application/feed+json; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1190,7 +1190,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/xml; charset=utf-8";
+        r.set_content_type("application/xml; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1209,7 +1209,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/xml; charset=utf-8";
+        r.set_content_type("application/xml; charset=utf-8");
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
@@ -1223,7 +1223,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "text/plain; charset=utf-8";
+        r.set_content_type("text/plain; charset=utf-8");
         r.set_no_store();
         r.lifetime_guard = snap;
         r.shared_body = snap->preencoded_robots_txt;
@@ -1235,7 +1235,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
-        r.content_type = "application/manifest+json; charset=utf-8";
+        r.set_content_type("application/manifest+json; charset=utf-8");
         r.lifetime_guard = snap;
         r.shared_body = snap->preencoded_manifest_json;
         return r;
@@ -1519,7 +1519,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             runtime.publications.require_same(snap);
             http::Response resp;
             resp.status = 200;
-            resp.content_type = std::string(image::content_type_for(fmt));
+            resp.set_content_type(image::content_type_for(fmt));
             resp.set_header("ETag", etag);
             resp.set_header("Cache-Control", "public, max-age=31536000, immutable");
             resp.set_header("Incremental", "?1");
@@ -1723,7 +1723,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto hidden_404 = []() {
             http::Response r;
             r.status = 404;
-            r.content_type.clear();
+            r.set_content_type({});
             r.set_header("Cache-Control", "private,no-store");
             r.set_header("Pragma", "no-cache");
             r.set_header("Referrer-Policy", "no-referrer");
@@ -1751,7 +1751,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
             http::Response resp;
             resp.status = 200;
-            resp.content_type = std::string(image::content_type_for(fmt));
+            resp.set_content_type(image::content_type_for(fmt));
             resp.set_header("Cache-Control", "private,no-store");
             resp.set_header("Pragma", "no-cache");
             resp.set_header("Referrer-Policy", "no-referrer");

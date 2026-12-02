@@ -83,7 +83,7 @@ Every incoming HTTP/1.1, HTTP/2, or HTTP/3 request traverses a single uniform pi
 5. **Same-Origin Mutation Guard**: Requires HTTPS or loopback peer, `Sec-Fetch-Site: same-origin` (if present), and matching `Origin` on state-changing requests (`403 csrf_origin_rejected`).
 6. **Rate & Concurrency Admission**: Per-IP lock-free sharded GCRA limiter (`429`) and lock-free `ImmediateConcurrencyLimiter` per `RatePolicy` (`503`).
 7. **Execution Dispatch**: Nonblocking `GET`/`HEAD` fast-path routes run inline on the reactor thread against the RCU `PublicSnapshot`; blocking or cold-miss routes offload to `general_work`, `cold_work`, `bulk_export_work`, or parked deferred continuations (`PgQueryScheduler` / SingleFlight).
-8. **Response Finalization**: Applies precompressed or dynamic level-1 gzip, `X-Fsus-Trace-Id`, static security headers (`CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `HSTS` on HTTPS), and `Alt-Svc` (when native HTTP/3 is active).
+8. **Response Finalization**: Applies precompressed or dynamic level-1 gzip, `X-Fsus-Trace-Id`, static security headers (`CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `HSTS` on HTTPS), and `Alt-Svc` (when native HTTP/3 is active). All three transports share the default `application/octet-stream` media type without allocating a per-response string. An explicitly empty media type omits `Content-Type`.
 
 ## 7. Related Architecture Documents
 
