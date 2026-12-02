@@ -56,14 +56,17 @@ extern "C" void handle_term_signal(int) {
     }
 }
 
-void validate_rel_name(std::string_view rel) {
-    if (rel.empty() || rel.size() > 255 || rel == "." || rel == "..") {
-        throw BusinessError(Rejection::Invalid, "Invalid relative path segment.");
-    }
+[[nodiscard]] bool is_valid_rel_name(std::string_view rel) noexcept {
+    if (rel.empty() || rel.size() > 255 || rel == "." || rel == "..") return false;
     for (char c : rel) {
-        if (c == '/' || c == '\\' || c == '\0' || static_cast<unsigned char>(c) < 0x20) {
-            throw BusinessError(Rejection::Invalid, "Invalid character in relative path segment.");
-        }
+        if (c == '/' || c == '\\' || c == '\0' || static_cast<unsigned char>(c) < 0x20) return false;
+    }
+    return true;
+}
+
+void validate_rel_name(std::string_view rel) {
+    if (!is_valid_rel_name(rel)) {
+        throw BusinessError(Rejection::Invalid, "Invalid relative path segment.");
     }
 }
 
@@ -584,6 +587,23 @@ DirFd DirFd::open_dir(std::string_view abs_path, bool create_0700, bool require_
     return dir;
 }
 
+std::optional<DirFd> DirFd::try_open_dir(std::string_view abs_path, bool require_0700) noexcept {
+    if (abs_path.empty() || abs_path.front() != '/' || abs_path.size() >= 4096 ||
+        std::memchr(abs_path.data(), '\0', abs_path.size()) != nullptr) {
+        return std::nullopt;
+    }
+    char path_buf[4096];
+    std::memcpy(path_buf, abs_path.data(), abs_path.size());
+    path_buf[abs_path.size()] = '\0';
+    int fd = ::open(path_buf, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return std::nullopt;
+    DirFd dir(fd);
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) return std::nullopt;
+    if (require_0700 && (st.st_mode & 0077) != 0) return std::nullopt;
+    return dir;
+}
+
 std::optional<RegularFile> try_open_static_file(std::string_view root, std::string_view relative) {
     if (root.empty() || root.front() != '/' || root.contains('\0') ||
         relative.empty() || relative.front() == '/' || relative.back() == '/' ||
@@ -628,8 +648,10 @@ std::optional<RegularFile> try_open_static_file(std::string_view root, std::stri
 
 FileFd DirFd::open_readonly_no_follow(std::string_view rel_name) const {
     validate_rel_name(rel_name);
-    std::string name(rel_name);
-    int fd = ::openat(fd_, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    char name_buf[256];
+    std::memcpy(name_buf, rel_name.data(), rel_name.size());
+    name_buf[rel_name.size()] = '\0';
+    int fd = ::openat(fd_, name_buf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         if (errno == ENOENT) throw BusinessError(Rejection::NotFound, "Object not found.");
         throw std::runtime_error("openat readonly failed");
@@ -638,6 +660,21 @@ FileFd DirFd::open_readonly_no_follow(std::string_view rel_name) const {
     if (!out.fstat_info().is_regular) {
         throw BusinessError(Rejection::Invalid, "Target is not a regular file.");
     }
+    return out;
+}
+
+std::optional<FileFd> DirFd::try_open_readonly_no_follow(
+    std::string_view rel_name, std::size_t* out_size) const noexcept {
+    if (fd_ < 0 || !is_valid_rel_name(rel_name)) return std::nullopt;
+    char name_buf[256];
+    std::memcpy(name_buf, rel_name.data(), rel_name.size());
+    name_buf[rel_name.size()] = '\0';
+    int fd = ::openat(fd_, name_buf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return std::nullopt;
+    FileFd out(fd);
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return std::nullopt;
+    if (out_size) *out_size = static_cast<std::size_t>(st.st_size);
     return out;
 }
 

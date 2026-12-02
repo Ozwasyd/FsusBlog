@@ -25,17 +25,16 @@ namespace {
 // Reads private media file supporting both V2 naming ({uuid_no_hyphens}.media) and V3 canonical ({uuid_hyphenated})
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> read_private_media_bytes(
     const ServerRuntimeContext& runtime, const Uuid& asset_id, std::size_t max_bytes = image::MaxImageBytes) {
-    try {
-        auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, false, false);
-        std::string n1 = uuid_no_hyphens(asset_id) + ".media";
-        if (root.stat_no_follow(n1).exists) {
-            return root.open_readonly_no_follow(n1).read_all(max_bytes);
-        }
-        std::string n2 = asset_id.to_string();
-        if (root.stat_no_follow(n2).exists) {
-            return root.open_readonly_no_follow(n2).read_all(max_bytes);
-        }
-    } catch (...) {}
+    auto root = sys::DirFd::try_open_dir(runtime.capabilities.private_media_root, false);
+    if (!root) return std::nullopt;
+    std::string n1 = uuid_no_hyphens(asset_id) + ".media";
+    if (auto f = root->try_open_readonly_no_follow(n1)) {
+        try { return f->read_all(max_bytes); } catch (...) { return std::nullopt; }
+    }
+    std::string n2 = asset_id.to_string();
+    if (auto f = root->try_open_readonly_no_follow(n2)) {
+        try { return f->read_all(max_bytes); } catch (...) { return std::nullopt; }
+    }
     return std::nullopt;
 }
 

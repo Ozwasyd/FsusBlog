@@ -133,12 +133,15 @@ public:
     DirFd& operator=(DirFd&& other) noexcept;
 
     [[nodiscard]] static DirFd open_dir(std::string_view abs_path, bool create_0700 = false, bool require_0700 = false);
+    [[nodiscard]] static std::optional<DirFd> try_open_dir(std::string_view abs_path, bool require_0700 = false) noexcept;
 
     [[nodiscard]] int native() const noexcept { return fd_; }
     [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
     void close() noexcept;
 
     [[nodiscard]] FileFd open_readonly_no_follow(std::string_view rel_name) const;
+    [[nodiscard]] std::optional<FileFd> try_open_readonly_no_follow(
+        std::string_view rel_name, std::size_t* out_size = nullptr) const noexcept;
     [[nodiscard]] FileFd create_exclusive_0600(std::string_view rel_name) const;
     [[nodiscard]] FileFd open_readwrite_no_follow(std::string_view rel_name, bool create_0600 = false) const;
     [[nodiscard]] DirFd open_subdir_no_follow(std::string_view rel_name, bool create_0700 = false) const;

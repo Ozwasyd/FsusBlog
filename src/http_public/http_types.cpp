@@ -574,6 +574,101 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     return ec == std::errc{} && p == sv.data() + n;
 }
 
+[[nodiscard]] inline bool url_decode_noexcept_check_and_buf(
+    std::string_view encoded,
+    std::span<char> dst,
+    std::size_t& out_len) noexcept {
+    auto hex = [](char c) noexcept -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out_len = 0;
+    const bool fit = encoded.size() <= dst.size();
+    // Streaming RFC 3629 UTF-8 state when input exceeds stack buffer
+    std::uint8_t utf8_buf[4]{};
+    std::size_t utf8_have = 0;
+    std::size_t utf8_need = 0;
+
+    for (std::size_t i = 0; i < encoded.size(); ++i) {
+        char c = encoded[i];
+        char decoded = c;
+        if (c == '%') {
+            if (i + 2 >= encoded.size()) return false;
+            int hi = hex(encoded[i + 1]);
+            int lo = hex(encoded[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            decoded = static_cast<char>((hi << 4) | lo);
+            i += 2;
+        }
+        if (decoded == '\0') return false;
+        if (fit) {
+            dst[out_len++] = decoded;
+        } else {
+            ++out_len;
+            const auto b = static_cast<std::uint8_t>(decoded);
+            if (utf8_need == 0) {
+                if (b < 0x80) continue;
+                if (b >= 0xC2 && b <= 0xDF) { utf8_buf[0] = b; utf8_have = 1; utf8_need = 2; }
+                else if (b >= 0xE0 && b <= 0xEF) { utf8_buf[0] = b; utf8_have = 1; utf8_need = 3; }
+                else if (b >= 0xF0 && b <= 0xF4) { utf8_buf[0] = b; utf8_have = 1; utf8_need = 4; }
+                else return false;
+            } else {
+                if ((b & 0xC0) != 0x80) return false;
+                utf8_buf[utf8_have++] = b;
+                if (utf8_have == utf8_need) {
+                    if (!is_valid_utf8(std::span<const std::uint8_t>(utf8_buf, utf8_need))) return false;
+                    utf8_have = 0;
+                    utf8_need = 0;
+                }
+            }
+        }
+    }
+    if (fit) {
+        return out_len > 0 && is_valid_utf8(std::string_view(dst.data(), out_len));
+    }
+    return out_len > 0 && utf8_need == 0;
+}
+
+[[nodiscard]] inline bool match_segment_noexcept(
+    const RouteSegSpec& spec,
+    std::string_view actual) noexcept {
+    if (!spec.is_param) {
+        return actual == spec.literal;
+    }
+    const std::size_t pre_len = spec.prefix.size();
+    const std::size_t suf_len = spec.suffix.size();
+    if (actual.size() <= pre_len + suf_len) return false;
+    if (pre_len > 0 && std::memcmp(actual.data(), spec.prefix.data(), pre_len) != 0) return false;
+    if (suf_len > 0 && std::memcmp(actual.data() + actual.size() - suf_len, spec.suffix.data(), suf_len) != 0) return false;
+
+    std::string_view mid = actual.substr(pre_len, actual.size() - pre_len - suf_len);
+    std::string_view val_sv = mid;
+    std::array<char, 1024> stack_buf{};
+    if (std::memchr(mid.data(), '%', mid.size()) != nullptr) [[unlikely]] {
+        std::size_t dec_len = 0;
+        if (!url_decode_noexcept_check_and_buf(mid, stack_buf, dec_len)) return false;
+        if (mid.size() <= stack_buf.size()) {
+            val_sv = std::string_view(stack_buf.data(), dec_len);
+        } else {
+            // Decoded segment is > 341 bytes (since encoded > 1024); cannot satisfy Int32/Int64/Guid
+            return spec.constraint == RouteParamConstraint::Any;
+        }
+    }
+
+    if (spec.constraint == RouteParamConstraint::Int32) {
+        return validate_int32_sv(val_sv);
+    }
+    if (spec.constraint == RouteParamConstraint::Int64) {
+        return validate_int64_sv(val_sv);
+    }
+    if (spec.constraint == RouteParamConstraint::Guid) {
+        return Uuid::parse(val_sv).has_value();
+    }
+    return true;
+}
+
 inline bool match_segment_view(
     const RouteSegSpec& spec,
     std::string_view actual,
@@ -611,17 +706,6 @@ inline bool match_segment_view(
         if (!Uuid::parse(val_sv).has_value()) return false;
     }
     if (out_view) *out_view = val_sv;
-    return true;
-}
-
-inline bool match_segment(const RouteSegSpec& spec, std::string_view actual, std::string* out_val) {
-    std::string_view sv;
-    std::string dec;
-    if (!match_segment_view(spec, actual, &sv, &dec)) return false;
-    if (out_val) {
-        if (!dec.empty()) *out_val = std::move(dec);
-        else out_val->assign(sv.data(), sv.size());
-    }
     return true;
 }
 
@@ -1031,11 +1115,7 @@ bool Router::is_nonblocking_fast_path(Method method, std::string_view path) cons
             if (r >= 0) return r;
         }
         for (const auto& pc : node.param_children) {
-            try {
-                if (!match_segment_view(pc.spec, segs[depth], nullptr, nullptr)) continue;
-            } catch (...) {
-                return 0;
-            }
+            if (!match_segment_noexcept(pc.spec, segs[depth])) continue;
             int r = self(self, *pc.child, depth + 1);
             if (r >= 0) return r;
         }
@@ -1059,12 +1139,7 @@ const WebSocketHandler* Router::match_websocket(std::string_view path, bool& out
         if (r.segs.size() == nseg) {
             bool ok = true;
             for (std::size_t i = 0; i < nseg; ++i) {
-                try {
-                    if (!match_segment(r.segs[i], actual_segs[i], nullptr)) {
-                        ok = false;
-                        break;
-                    }
-                } catch (...) {
+                if (!match_segment_noexcept(r.segs[i], actual_segs[i])) {
                     ok = false;
                     break;
                 }

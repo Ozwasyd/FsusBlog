@@ -1496,57 +1496,59 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             return http::Response::defer_to_work_pool();
         }
 
-        try {
-            struct CachedPublicMediaDir {
-                struct Entry {
-                    std::string path;
-                    sys::DirFd dir;
-                };
-                WaitFreeStripedRcu<Entry, 16, 16> rcu;
-                std::mutex writer_mu;
-
-                std::shared_ptr<const Entry> get(const std::string& p) {
-                    if (auto cur = rcu.load(); cur && cur->dir.valid() && cur->path == p) {
-                        return cur;
-                    }
-                    std::lock_guard lk(writer_mu);
-                    if (auto cur = rcu.load(); cur && cur->dir.valid() && cur->path == p) {
-                        return cur;
-                    }
-                    auto next = std::make_shared<Entry>(Entry{p, sys::DirFd::open_dir(p, false, false)});
-                    rcu.store(next);
-                    return next;
-                }
+        struct CachedPublicMediaDir {
+            struct Entry {
+                std::string path;
+                sys::DirFd dir;
             };
-            static CachedPublicMediaDir cached_root;
-            auto root = cached_root.get(runtime.capabilities.public_media_root);
-            auto f = root->dir.open_readonly_no_follow(std::string(*dig_sv));
-            if (f.fstat_info().size != expected_len) return http::Response::text("Not found.", 404);
-            runtime.publications.require_same(snap);
-            http::Response resp;
-            resp.status = 200;
-            resp.set_content_type(image::content_type_for(fmt));
-            resp.set_header("ETag", etag);
-            resp.set_header("Cache-Control", "public, max-age=31536000, immutable");
-            resp.set_header("Incremental", "?1");
-            if (req.method != Method::Head) {
-                resp.sendfile_fd = f.release();
-                resp.sendfile_offset = 0;
-                resp.sendfile_length = expected_len;
-                // Progressive burst (1 MiB) + paced 8 MiB/s streaming + lock-free inter-chunk revocation check
-                resp.sendfile_burst_bytes = 1024 * 1024;
-                resp.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
-                const PublicSnapshot* expected_snap = snap.get();
-                auto* pubs_ptr = &runtime.publications;
-                auto* lease_ptr = &runtime.lease;
-                resp.sendfile_still_valid = [pubs_ptr, lease_ptr, expected_snap]() noexcept {
-                    return lease_ptr->is_current() && pubs_ptr->is_current_raw(expected_snap);
-                };
+            WaitFreeStripedRcu<Entry, 16, 16> rcu;
+            std::mutex writer_mu;
+
+            std::shared_ptr<const Entry> get(const std::string& p) {
+                if (auto cur = rcu.load(); cur && cur->dir.valid() && cur->path == p) {
+                    return cur;
+                }
+                std::lock_guard lk(writer_mu);
+                if (auto cur = rcu.load(); cur && cur->dir.valid() && cur->path == p) {
+                    return cur;
+                }
+                auto opened = sys::DirFd::try_open_dir(p, false);
+                if (!opened) return nullptr;
+                auto next = std::make_shared<Entry>(Entry{p, std::move(*opened)});
+                rcu.store(next);
+                return next;
             }
-            return resp;
-        } catch (...) {
+        };
+        static CachedPublicMediaDir cached_root;
+        auto root = cached_root.get(runtime.capabilities.public_media_root);
+        if (!root) return http::Response::text("Not found.", 404);
+        std::size_t file_size = 0;
+        auto f = root->dir.try_open_readonly_no_follow(*dig_sv, &file_size);
+        if (!f || file_size != expected_len) return http::Response::text("Not found.", 404);
+        if (!runtime.publications.is_current_raw(snap.get())) {
             return http::Response::text("Not found.", 404);
         }
+        http::Response resp;
+        resp.status = 200;
+        resp.set_content_type(image::content_type_for(fmt));
+        resp.set_header("ETag", etag);
+        resp.set_header("Cache-Control", "public, max-age=31536000, immutable");
+        resp.set_header("Incremental", "?1");
+        if (req.method != Method::Head) {
+            resp.sendfile_fd = f->release();
+            resp.sendfile_offset = 0;
+            resp.sendfile_length = expected_len;
+            // Progressive burst (1 MiB) + paced 8 MiB/s streaming + lock-free inter-chunk revocation check
+            resp.sendfile_burst_bytes = 1024 * 1024;
+            resp.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+            const PublicSnapshot* expected_snap = snap.get();
+            auto* pubs_ptr = &runtime.publications;
+            auto* lease_ptr = &runtime.lease;
+            resp.sendfile_still_valid = [pubs_ptr, lease_ptr, expected_snap]() noexcept {
+                return lease_ptr->is_current() && pubs_ptr->is_current_raw(expected_snap);
+            };
+        }
+        return resp;
     }, kFastMedia);
 
     router.add(Method::Get, wire::routes::PrivateMediaList, [&runtime](const http::Request& req) {
@@ -1751,9 +1753,11 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             auto fmt = static_cast<image::MediaFormat>(rows[0][0].as_i16());
             auto len = static_cast<std::size_t>(rows[0][1].as_i32());
 
-            auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, false, false);
-            auto f = root.open_readonly_no_follow(asset_uuid->to_string());
-            if (f.fstat_info().size != len) return hidden_404();
+            auto root = sys::DirFd::try_open_dir(runtime.capabilities.private_media_root, false);
+            if (!root) return hidden_404();
+            std::size_t file_size = 0;
+            auto f = root->try_open_readonly_no_follow(asset_uuid->to_string(), &file_size);
+            if (!f || file_size != len) return hidden_404();
 
             http::Response resp;
             resp.status = 200;
@@ -1762,7 +1766,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             resp.set_header("Pragma", "no-cache");
             resp.set_header("Referrer-Policy", "no-referrer");
             if (req.method != Method::Head) {
-                resp.sendfile_fd = f.release();
+                resp.sendfile_fd = f->release();
                 resp.sendfile_offset = 0;
                 resp.sendfile_length = len;
             }
