@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test, type Page } from '@playwright/test'
 
 const ARTICLE_ID = process.env.FSUSBLOG_E2E_ARTICLE_ID || '1'
@@ -93,6 +94,62 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
 
     await assertNoHorizontalOverflow(page)
     assertCleanDiagnostics(diag)
+  })
+
+  test('home overlaps its route and listing loads without restarting a slow request', async ({ page }) => {
+    let releaseChunk!: () => void
+    let releaseListing!: () => void
+    const heldChunk = new Promise<void>(resolve => { releaseChunk = resolve })
+    const heldListing = new Promise<void>(resolve => { releaseListing = resolve })
+    const listingPath = '/api/binary/article/list/home/1/10.aeds'
+    let listingRequests = 0
+    await page.route(`**${listingPath}`, async route => {
+      listingRequests++
+      await heldListing
+      await route.continue()
+    })
+    const listingChunk = /\/assets\/PublicListing-[^/]+\.js$/
+    await page.route(listingChunk, async route => {
+      await heldChunk
+      await route.continue()
+    })
+    try {
+      const [document] = await Promise.all([
+        page.goto('/', { waitUntil: 'commit' }),
+        page.waitForRequest(`**${listingPath}`),
+        page.waitForRequest(listingChunk),
+      ])
+      expect(document?.ok()).toBe(true)
+      await expect(page.locator('#app[data-v-app]')).toHaveCount(0)
+      releaseChunk()
+      await expect(page.locator('#app[data-v-app]')).toBeVisible()
+      // The article entry budget is 2.5 seconds. A listing may still be loading then.
+      await delay(2_750)
+      expect(listingRequests).toBe(1)
+    } finally {
+      releaseChunk()
+      releaseListing()
+    }
+
+    await expect(page.locator('#app[data-v-app]').getByText(ARTICLE_TITLE, { exact: true })).toBeVisible()
+    expect(listingRequests).toBe(1)
+  })
+
+  test('home displays the first listing error and retries only on request', async ({ page }) => {
+    let listingRequests = 0
+    await page.route('**/api/binary/article/list/home/1/10.aeds', async route => {
+      listingRequests++
+      if (listingRequests === 1) await route.fulfill({ status: 503 })
+      else await route.continue()
+    })
+    expect((await page.goto('/'))?.ok()).toBe(true)
+    const retry = page.locator('#page-content button.retry')
+    await expect(retry).toBeVisible()
+    expect(listingRequests).toBe(1)
+    await retry.click()
+
+    await expect(page.locator('#app[data-v-app]').getByText(ARTICLE_TITLE, { exact: true })).toBeVisible()
+    expect(listingRequests).toBe(2)
   })
 
   test('article detail page renders SSR metadata, Markdown content, and zero broken resources', async ({ page }) => {

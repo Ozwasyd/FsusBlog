@@ -1,5 +1,5 @@
 import { createApp, watch } from 'vue'
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHistory, START_LOCATION } from 'vue-router'
 import '@fontsource/google-sans/latin-400.css'
 import '@fontsource/google-sans/latin-500.css'
 import '@fontsource/google-sans/latin-700.css'
@@ -10,7 +10,7 @@ import './blog.css'
 import './reading-typography.css'
 import App from './App.vue'
 import { adminWorkspacePages } from './adminWorkspaceRoutes'
-import { captureInitialArticleBody, preloadPublicEntry } from './publicEntry'
+import { cancelInitialPublicListing, captureInitialArticleBody, preloadPublicEntry } from './publicEntry'
 import { installRouteTransitions } from './routeTransition'
 import { siteTitle } from './siteBrand'
 import { preloadWorkspaceLocale, siteLocale, t, type MessageKey } from './siteLocale'
@@ -64,13 +64,14 @@ const router = createRouter({
     { path: '/:missing(.*)*', name: 'missing', component: () => import('./views/NotFound.vue') },
   ],
 })
-let initialArticleEntry: Promise<void> | undefined
+let initialPublicEntry: Promise<void> | undefined
 router.beforeEach(async (to, from) => {
-  // Fetch the SSR article's data while its lazy route component is loading.
-  if (!from.name && to.name === 'article') initialArticleEntry = preloadPublicEntry(to)
+  // Start article and listing reads while their lazy route components load.
+  if (from === START_LOCATION) initialPublicEntry = preloadPublicEntry(to)
   if (to.path.startsWith('/user/') || to.path.startsWith('/admin') || to.meta.adminSection || to.name === 'subscribe')
     await preloadWorkspaceLocale()
 })
+router.onError(cancelInitialPublicListing)
 router.afterEach((to, from) => {
   // Canonical metadata belongs to the verified HTML response for its original route.
   if (from.name && to.path !== from.path) document.head.querySelector('link[rel="canonical"]')?.remove()
@@ -139,6 +140,8 @@ app.use(router)
 await router.isReady()
 installV3RumTelemetry(router)
 captureInitialSitePage(router.currentRoute.value.name)
-await (initialArticleEntry ?? preloadPublicEntry(router.currentRoute.value))
-if (router.currentRoute.value.name === 'article') captureInitialArticleBody(router.currentRoute.value.params.id)
+if (router.currentRoute.value.name === 'article') {
+  await initialPublicEntry
+  captureInitialArticleBody(router.currentRoute.value.params.id)
+}
 app.mount('#app')
