@@ -932,12 +932,12 @@ struct LiveSegmentRef {
         return ((alive_bits[local_doc >> 6] >> (local_doc & 63u)) & 1ULL) != 0ULL;
     }
 
-    void mark_dead(std::uint32_t local_doc) noexcept {
+    void mark_alive(std::uint32_t local_doc) noexcept {
         std::uint64_t& w = alive_bits[local_doc >> 6];
         std::uint64_t mask = 1ULL << (local_doc & 63u);
-        if ((w & mask) != 0ULL) {
-            w &= ~mask;
-            if (live_count > 0) --live_count;
+        if ((w & mask) == 0ULL) {
+            w |= mask;
+            ++live_count;
         }
     }
 };
@@ -1011,6 +1011,14 @@ struct LiveSegmentRef {
         seg->postings.emplace(hash, term);
     }
     return seg;
+}
+
+[[nodiscard]] LiveSegmentRef build_live_segment(
+    std::vector<std::shared_ptr<const AnalyzedDoc>> docs,
+    float avgdl) {
+    auto seg = build_immutable_segment(std::move(docs), avgdl);
+    const auto count = seg->docs.size();
+    return {std::move(seg), std::vector<std::uint64_t>((count + 63) / 64, ~0ULL), count};
 }
 
 struct SnippetResult {
@@ -1425,8 +1433,21 @@ void PublicSearchEngine::build_incremental(
     // 1. Classify in input order; only new or changed documents need tokenization.
     std::vector<std::shared_ptr<const AnalyzedDoc>> all_live_docs(articles.size());
     std::vector<std::size_t> pending;
+    std::vector<LiveSegmentRef> carried;
+    std::size_t previous_live_slots = 0;
+    if (prev_impl) {
+        carried.reserve(prev_impl->segments.size() + 1);
+        for (const auto& segment : prev_impl->segments) {
+            carried.push_back({segment.seg, std::vector<std::uint64_t>(segment.alive_bits.size()), 0});
+            previous_live_slots += segment.live_count;
+        }
+    }
+
+    // A lookup names one slot. With duplicate IDs, preserve every live slot
+    // whose ID was reused, including slots the lookup does not name.
+    const bool duplicate_previous_ids = prev_impl && previous_live_slots != prev_impl->doc_loc_by_id.size();
     std::unordered_set<std::int32_t> reused_ids;
-    reused_ids.reserve(articles.size());
+    if (duplicate_previous_ids) reused_ids.reserve(articles.size());
     std::size_t reused_cnt = 0;
 
     for (std::size_t i = 0; i < articles.size(); ++i) {
@@ -1439,7 +1460,8 @@ void PublicSearchEngine::build_incremental(
                 if ((!need_corpus || !prev_doc->corpus_terms.empty() || a.title.empty()) &&
                     same_search_doc(a, prev_doc->article)) {
                     all_live_docs[i] = prev_doc;
-                    reused_ids.insert(a.id);
+                    if (duplicate_previous_ids) reused_ids.insert(a.id);
+                    else carried[psi].mark_alive(pli);
                     ++reused_cnt;
                     continue;
                 }
@@ -1460,70 +1482,51 @@ void PublicSearchEngine::build_incremental(
     // Keep input order for the floating-point reduction, LSM and corpus assembly.
     double total_len = 0.0;
     for (const auto& doc : all_live_docs) total_len += doc->doc_len;
-    std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
-    new_delta_docs.reserve(pending.size());
-    for (const auto slot : pending) new_delta_docs.push_back(all_live_docs[slot]);
     const auto analyzed_cnt = pending.size();
 
     next->live_doc_count = all_live_docs.size();
     next->avgdl = all_live_docs.empty() ? 1.0f : static_cast<float>(total_len / static_cast<double>(all_live_docs.size()));
 
     // 2. LSM Segmented Index Update: keep immutable segments with 64-bit tombstone bitsets; compact when needed
-    bool can_carry_segments = (prev_impl != nullptr && !prev_impl->segments.empty() && reused_cnt > 0);
-    if (can_carry_segments) {
-        std::size_t total_slots = 0;
-        std::size_t total_live = 0;
-        std::vector<LiveSegmentRef> carried;
-        carried.reserve(prev_impl->segments.size() + 1);
-
-        for (const auto& pseg : prev_impl->segments) {
-            LiveSegmentRef ref = pseg; // copy only lightweight shared_ptr + bitset
-            for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(ref.seg->docs.size()); ++li) {
-                if (!ref.is_alive(li)) continue;
-                std::int32_t aid = ref.seg->docs[li]->article.id;
-                if (!reused_ids.contains(aid)) {
-                    ref.mark_dead(li);
+    if (reused_cnt > 0) {
+        if (duplicate_previous_ids) {
+            for (std::size_t si = 0; si < carried.size(); ++si) {
+                const auto& previous_segment = prev_impl->segments[si];
+                auto& ref = carried[si];
+                for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(ref.seg->docs.size()); ++li) {
+                    if (previous_segment.is_alive(li) && reused_ids.contains(ref.seg->docs[li]->article.id)) {
+                        ref.mark_alive(li);
+                    }
                 }
             }
-            if (ref.live_count > 0) {
-                total_slots += ref.seg->docs.size();
-                total_live += ref.live_count;
-                carried.push_back(std::move(ref));
+        }
+        std::erase_if(carried, [](const LiveSegmentRef& ref) { return ref.live_count == 0; });
+
+        std::size_t total_slots = pending.size();
+        std::size_t dead_slots = 0;
+        for (const auto& ref : carried) {
+            total_slots += ref.seg->docs.size();
+            dead_slots += ref.seg->docs.size() - ref.live_count;
+        }
+
+        // Decide before building the delta postings. Compaction builds the
+        // final segment directly from the analyzed documents in input order.
+        const auto segment_count = carried.size() + !pending.empty();
+        const float drift = std::abs(carried.front().seg->built_avgdl - next->avgdl) / std::max(1.0f, next->avgdl);
+        if (segment_count <= 6 && dead_slots * 4 <= total_slots && drift <= 0.20f) {
+            if (!pending.empty()) {
+                std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
+                new_delta_docs.reserve(pending.size());
+                for (const auto slot : pending) new_delta_docs.push_back(all_live_docs[slot]);
+                carried.push_back(build_live_segment(std::move(new_delta_docs), next->avgdl));
             }
-        }
-
-        if (!new_delta_docs.empty()) {
-            auto dseg = build_immutable_segment(std::move(new_delta_docs), next->avgdl);
-            LiveSegmentRef dref;
-            dref.live_count = dseg->docs.size();
-            dref.alive_bits.assign((dseg->docs.size() + 63) / 64, ~0ULL);
-            dref.seg = std::move(dseg);
-            total_slots += dref.seg->docs.size();
-            total_live += dref.live_count;
-            carried.push_back(std::move(dref));
-        }
-
-        // Bounded compaction: compact if > 6 segments or > 25% dead tombstones or avgdl drifted > 20%
-        bool need_compact = (carried.size() > 6) ||
-                            (total_slots > 0 && (total_slots - total_live) * 4 > total_slots);
-        if (!need_compact && !carried.empty()) {
-            float drift = std::abs(carried[0].seg->built_avgdl - next->avgdl) / std::max(1.0f, next->avgdl);
-            if (drift > 0.20f) need_compact = true;
-        }
-
-        if (!need_compact) {
             next->segments = std::move(carried);
         }
     }
 
     if (next->segments.empty() && !all_live_docs.empty()) {
         // Fresh or compacted single clean segment
-        auto seg = build_immutable_segment(all_live_docs, next->avgdl);
-        LiveSegmentRef ref;
-        ref.live_count = seg->docs.size();
-        ref.alive_bits.assign((seg->docs.size() + 63) / 64, ~0ULL);
-        ref.seg = std::move(seg);
-        next->segments.push_back(std::move(ref));
+        next->segments.push_back(build_live_segment(all_live_docs, next->avgdl));
     }
 
     // Build O(1) article_id -> (seg_idx, local_doc) & live global term df table
