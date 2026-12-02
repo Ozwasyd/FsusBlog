@@ -43,10 +43,10 @@ python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arriva
 
 ## 2. Native C++23 Unit & Loopback Suite (`build/bin/fsusblog-test-native`)
 
-Built from domain-scoped files under `tests/native/harness/` (`fsus.test`, `fsus.test.http`), `tests/native/unit/` (10 files), and `tests/native/integration/` (3 files). Registers **51** cases with zero external C/C++ dependencies:
+Built from domain-scoped files under `tests/native/harness/` (`fsus.test`, `fsus.test.http`), `tests/native/unit/` (10 files), and `tests/native/integration/` (3 files). Registers **52** cases with zero external C/C++ dependencies:
 
 - **AEDS, Wire & Checksums (`test_aeds_wire.cpp`)**: `aeds.wire_records`, `aeds.crc16_fold_boundaries`.
-- **Cryptography & V1 Engines (`test_crypto_primitives.cpp`, `test_v1_engines.cpp`)**: `crypto.p256_rfc6979_vectors`, `crypto.low_level_primitives`, `engines.fixed_huffman_parity`, `engines.zip_image_js`, `engines.v1_crypto_redis_js_lua`.
+- **Cryptography & V1 Engines (`test_crypto_primitives.cpp`, `test_v1_engines.cpp`)**: `crypto.p256_rfc6979_vectors`, `crypto.p256_order_minus_one`, `crypto.low_level_primitives`, `engines.fixed_huffman_parity`, `engines.zip_image_js`, `engines.v1_crypto_redis_js_lua`.
 - **HTTP/1.1, HTTP/2 (`h2c`), QUIC v1, TLS 1.3, QPACK & HTTP/3 (`test_http2_codec.cpp`, `test_quic_h3_codec.cpp`, `test_http1_http2_live.cpp`, `test_http3_live.cpp`)**: 16 HTTP/1.1 & HTTP/2 codec/hardening/loopback suites plus 6 QUIC/TLS 1.3/QPACK/HTTP/3 suites (`http3.curl_interop` uses `FSUSBLOG_H3_CURL`, `/opt/homebrew/opt/curl/bin/curl`, or `PATH` and reports an explicit `SKIP` when unavailable unless `--require-h3-interop` is passed).
 - **Markdown, Search & Caches (`test_markdown_html.cpp`, `test_search_cache.cpp`)**: Timestamp/shell/summary/inline Markdown suites, UTF-8 ASCII prefix boundaries, WAND/LSM/FSPT search, filtered list frame & tiered caches, plus `search.disk_spool_over_cap` (`tier=full`).
 - **Concurrency, Reactor & PG Wire Codecs (`test_concurrency.cpp`, `test_pg_wire_codec.cpp`, `test_reactor_tail.cpp`)**: Publication reaper lifetimes, wait-free striped RCU, lock-free primitives, PG incremental reader & binary array codecs, adversarial tail latency, plus `reactor.cold_flight_contention` and `reactor.cold_render_isolation` (`tier=full`) and `reactor.cold_first_hit_probe` (`tier=soak`).
