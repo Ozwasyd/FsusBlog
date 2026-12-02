@@ -4,16 +4,37 @@ import { FrameType, WireHeader, WireLayouts, WireLimits } from './wire.generated
 export { ProtocolError } from './binary.ts';
 
 const knownTypes: ReadonlySet<number> = new Set(Object.values(FrameType));
-const crcTable = Uint16Array.from({ length: 256 }, (_, index) => {
-  for (let bit = 0; bit < 8; bit++) {
-    index = (index >> 1) ^ ((index & 1) === 0 ? 0 : WireHeader.CrcPolynomial);
+const crcTable = (() => {
+  const table = new Uint16Array(8 * 256);
+  for (let byte = 0; byte < 256; byte++) {
+    let crc = byte;
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc >>> 1) ^ ((crc & 1) === 0 ? 0 : WireHeader.CrcPolynomial);
+    }
+    table[byte] = crc;
   }
-  return index;
-});
+  // Each successive slice advances the previous remainder by one zero byte.
+  for (let i = 256; i < table.length; i++) {
+    const previous = table[i - 256];
+    table[i] = (previous >>> 8) ^ table[previous & 255];
+  }
+  return table;
+})();
 
 function crc16(payload: Uint8Array): number {
   let crc: number = WireHeader.CrcInitial;
-  for (const byte of payload) crc = (crc >> 8) ^ crcTable[(crc ^ byte) & 255];
+  let i = 0;
+  for (; i + 8 <= payload.length; i += 8) {
+    crc = crcTable[7 * 256 + ((crc ^ payload[i]) & 255)]
+      ^ crcTable[6 * 256 + ((crc >>> 8) ^ payload[i + 1])]
+      ^ crcTable[5 * 256 + payload[i + 2]]
+      ^ crcTable[4 * 256 + payload[i + 3]]
+      ^ crcTable[3 * 256 + payload[i + 4]]
+      ^ crcTable[2 * 256 + payload[i + 5]]
+      ^ crcTable[256 + payload[i + 6]]
+      ^ crcTable[payload[i + 7]];
+  }
+  for (; i < payload.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ payload[i]) & 255];
   return crc;
 }
 
