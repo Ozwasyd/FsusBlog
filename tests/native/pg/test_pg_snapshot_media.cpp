@@ -106,6 +106,16 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     opts.include_tombstone_term = true;
     opts.mixed_summaries = mixed_summaries;
     (void)fsus::test::seed_dataset(db, opts);
+    if (long_bodies) {
+        (void)db.execute(
+            "WITH extended AS ("
+            "  UPDATE public.article_revision ar SET body = body || "
+            "    repeat(chr(10) || chr(10) || 'A long published Markdown fixture paragraph for prewarm reuse.', 2048) "
+            "  WHERE revision = 1 AND article_id IN ("
+            "    SELECT id FROM public.article ORDER BY created_at DESC, id DESC LIMIT 3"
+            "  ) RETURNING article_id, body"
+            ") UPDATE public.article a SET body = ex.body FROM extended ex WHERE a.id = ex.article_id");
+    }
 
     pg::InstanceLease lease(cfg);
     require(lease.start().ok, "InstanceLease::start schema verification");
@@ -126,6 +136,13 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     check_indexed_article_lists(runtime);
 
     const auto id = initial->articles.front().id;
+    const auto retained_id = initial->articles[1].id;
+    if (long_bodies) {
+        require(initial->articles[0].body_markdown.size() > 120 * 1024 &&
+                initial->articles[1].body_markdown.size() > 120 * 1024 &&
+                initial->articles[2].body_markdown.size() > 120 * 1024,
+                "The changed, retained and rights-only fixtures exercise long prewarmed bodies");
+    }
     const std::array key{pg::PgParam::i32(id)};
     auto rebuild = [&](bool changed) {
         const auto previous = pubs.current();
@@ -161,6 +178,16 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
         require(changed_bodies == static_cast<std::size_t>(changed) &&
                 next->body_rows_read == changed_bodies && next->body_bytes_read == changed_bytes,
                 "Warm snapshot reads only the changed body from PostgreSQL");
+        require(next->prewarmed_articles.at(retained_id) == previous->prewarmed_articles.at(retained_id),
+                "The unchanged article reuses its prewarmed artifact");
+        const auto& before = previous->prewarmed_articles.at(id);
+        const auto& after = next->prewarmed_articles.at(id);
+        if (changed) {
+            require(before != after && before->detail_aeds != after->detail_aeds && before->page_html != after->page_html,
+                    "A new publication emits fresh prewarmed AEDS and HTML");
+        } else {
+            require(before == after, "An unchanged publication retains its prewarmed artifact");
+        }
     };
 
     for (int i = 0; i < 3; ++i) {

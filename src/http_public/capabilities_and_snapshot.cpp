@@ -187,7 +187,7 @@ private:
     return b;
 }
 
-[[nodiscard]] std::array<std::uint8_t, 32> compute_article_artifact_fingerprint(
+[[nodiscard]] std::array<std::uint8_t, 32> compute_article_artifact_metadata_fingerprint(
     const contracts::PublishedArticleRecord& a,
     std::string_view site_title,
     std::string_view base_url) noexcept {
@@ -208,7 +208,6 @@ private:
     feed_str(a.category_name);
     feed_str(a.title);
     feed_str(a.summary);
-    feed_str(a.body_markdown);
     feed_str(a.cover_url);
     feed_str(site_title);
     feed_str(base_url);
@@ -1564,12 +1563,18 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     auto prepare_article = [&](std::size_t i) -> std::shared_ptr<const PublishedArticleArtifact> {
         const auto& a = source.articles[i];
         const bool has_pm = source.articles_with_published_media.contains(a.id);
-        const auto fp = compute_article_artifact_fingerprint(a, source.seo.title, base);
+        const auto fp = compute_article_artifact_metadata_fingerprint(a, source.seo.title, base);
         if (can_reuse) {
             if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                 pit != prev_snap->prewarmed_articles.end() && pit->second &&
                 pit->second->fingerprint == fp && pit->second->has_cover == (has_pm || !a.cover_url.empty())) {
-                return pit->second;
+                // Published revisions normally share the same immutable body
+                // storage. Equality also compares the bytes for distinct owners.
+                const auto previous = prev_snap->article_index_by_id.find(a.id);
+                if (previous != prev_snap->article_index_by_id.end() &&
+                    a.body_markdown == prev_snap->articles[previous->second].body_markdown) {
+                    return pit->second;
+                }
             }
         }
         return render_article_artifact(
