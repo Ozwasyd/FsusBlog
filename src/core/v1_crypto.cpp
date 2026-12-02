@@ -987,6 +987,108 @@ std::pair<BigUint, BigUint> BigUint::divmod(const BigUint& a, const BigUint& b) 
 BigUint BigUint::mod(const BigUint& a, const BigUint& m) { return divide_remainder(a, m, nullptr); }
 BigUint BigUint::mod_mul(const BigUint& a, const BigUint& b, const BigUint& m) { return mod(mul(a, b), m); }
 
+namespace {
+
+[[nodiscard]] inline std::uint64_t hide_mask_from_optimizer(std::uint64_t mask) noexcept {
+    // Preserve the value while preventing the compiler from replacing the mask selection with a branch.
+    asm volatile("" : "+r"(mask));
+    return mask;
+}
+
+// Verification-only arithmetic on public values. Key generation, blinding
+// and private signing continue to use the existing BigUint arithmetic.
+class PublicMontgomery1024 {
+    static constexpr std::size_t N = 16;
+public:
+    using Limbs = std::array<std::uint64_t, N>;
+
+    explicit PublicMontgomery1024(const BigUint& modulus) {
+        std::copy_n(modulus.limbs.begin(), N, modulus_.begin());
+        // Newton iteration doubles the correct bits of the inverse of the odd low limb.
+        std::uint64_t inverse = 1;
+        for (int i = 0; i < 6; ++i) inverse *= 2 - modulus_[0] * inverse;
+        inverse_ = 0 - inverse;
+        BigUint radix_squared;
+        radix_squared.limbs.assign(2 * N + 1, 0);
+        radix_squared.limbs.back() = 1;
+        r_squared_ = import(BigUint::mod(radix_squared, modulus));
+    }
+
+    [[nodiscard]] static bool supports(const BigUint& modulus) noexcept {
+        return modulus.limbs.size() == N && modulus.limbs.back() != 0 && modulus.is_odd();
+    }
+
+    [[nodiscard]] static Limbs import(const BigUint& reduced) noexcept {
+        Limbs limbs{};
+        std::copy(reduced.limbs.begin(), reduced.limbs.end(), limbs.begin());
+        return limbs;
+    }
+
+    [[nodiscard]] static BigUint export_standard(const Limbs& limbs) {
+        BigUint value;
+        value.limbs.assign(limbs.begin(), limbs.end());
+        value.trim();
+        return value;
+    }
+
+    [[nodiscard]] Limbs multiply(const Limbs& a, const Limbs& b) const noexcept {
+        std::array<std::uint64_t, 2 * N + 1> wide{};
+        for (std::size_t i = 0; i < N; ++i) {
+            u128 carry = 0;
+            for (std::size_t j = 0; j < N; ++j) {
+                carry += static_cast<u128>(a[i]) * b[j] + wide[i + j];
+                wide[i + j] = static_cast<std::uint64_t>(carry);
+                carry >>= 64;
+            }
+            wide[i + N] = static_cast<std::uint64_t>(carry);
+        }
+        for (std::size_t i = 0; i < N; ++i) {
+            const std::uint64_t q = wide[i] * inverse_;
+            u128 carry = 0;
+            for (std::size_t j = 0; j < N; ++j) {
+                carry += static_cast<u128>(q) * modulus_[j] + wide[i + j];
+                wide[i + j] = static_cast<std::uint64_t>(carry);
+                carry >>= 64;
+            }
+            for (std::size_t j = i + N; j < wide.size(); ++j) {
+                carry += wide[j];
+                wide[j] = static_cast<std::uint64_t>(carry);
+                carry >>= 64;
+            }
+        }
+
+        // The REDC output is below twice the modulus. The extra limb is 0 or 1.
+        Limbs difference{};
+        std::uint64_t borrow = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            const auto d = static_cast<u128>(wide[i + N]) - modulus_[i] - borrow;
+            difference[i] = static_cast<std::uint64_t>(d);
+            borrow = static_cast<std::uint64_t>(d >> 127);
+        }
+        const std::uint64_t mask = hide_mask_from_optimizer(0 - (wide.back() | (1 - borrow)));
+        Limbs reduced{};
+        for (std::size_t i = 0; i < N; ++i) {
+            reduced[i] = (difference[i] & mask) | (wide[i + N] & ~mask);
+        }
+        return reduced;
+    }
+
+    [[nodiscard]] BigUint power_65537(const BigUint& reduced_base) const {
+        constexpr Limbs one{1};
+        const auto base = multiply(import(reduced_base), r_squared_);
+        auto squares = base;
+        for (int i = 0; i < 16; ++i) squares = multiply(squares, squares);
+        return export_standard(multiply(multiply(squares, base), one));
+    }
+
+private:
+    Limbs modulus_{};
+    Limbs r_squared_{};
+    std::uint64_t inverse_ = 0;
+};
+
+} // namespace
+
 BigUint BigUint::mod_pow(const BigUint& base, const BigUint& exp, const BigUint& m) {
     if (m.limbs.size() == 1 && m.limbs[0] == 1) return BigUint(0);
     BigUint r(1);
@@ -1172,6 +1274,31 @@ std::optional<std::vector<std::uint8_t>> blind_rsa_sign(
     return z.to_be_bytes(k);
 }
 
+namespace {
+
+bool verify_rsa_pss(
+    const BlindRsaPublicKey& pub,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t> signature,
+    bool allow_public_fast_path) {
+    std::size_t n_bits = pub.n.bit_length();
+    std::size_t k = pub.mod_bytes ? pub.mod_bytes : (n_bits + 7) / 8;
+    if (signature.size() != k || n_bits < 512) return false;
+    BigUint s = BigUint::from_be_bytes(signature);
+    if (BigUint::cmp(s, pub.n) >= 0) return false;
+    // s is already checked to be below n. Specialize only the public
+    // 1024-bit issuer representation and the service's standard exponent.
+    const bool fast = allow_public_fast_path && n_bits == 1024 && PublicMontgomery1024::supports(pub.n)
+        && pub.e.limbs.size() == 1 && pub.e.limbs[0] == 65537;
+    BigUint m = fast ? PublicMontgomery1024(pub.n).power_65537(s)
+                     : BigUint::mod_pow(s, pub.e, pub.n);
+    std::size_t em_len = (n_bits - 1 + 7) / 8;
+    auto em = m.to_be_bytes(em_len);
+    return emsa_pss_verify_sha256(message, em, n_bits - 1);
+}
+
+} // namespace
+
 std::optional<std::vector<std::uint8_t>> blind_rsa_finalize(
     const BlindRsaPublicKey& pub,
     const BlindState& state,
@@ -1182,7 +1309,8 @@ std::optional<std::vector<std::uint8_t>> blind_rsa_finalize(
     if (BigUint::cmp(z, pub.n) >= 0) return std::nullopt;
     BigUint s = BigUint::mod_mul(z, state.inv_r, pub.n);
     auto sig = s.to_be_bytes(k);
-    if (!blind_rsa_verify(pub, state.prepared_msg, sig)) return std::nullopt;
+    // Verify before releasing the unblinded signature with the original arithmetic.
+    if (!verify_rsa_pss(pub, state.prepared_msg, sig, false)) return std::nullopt;
     return sig;
 }
 
@@ -1190,15 +1318,7 @@ bool blind_rsa_verify(
     const BlindRsaPublicKey& pub,
     std::span<const std::uint8_t> message,
     std::span<const std::uint8_t> signature) {
-    std::size_t n_bits = pub.n.bit_length();
-    std::size_t k = pub.mod_bytes ? pub.mod_bytes : (n_bits + 7) / 8;
-    if (signature.size() != k || n_bits < 512) return false;
-    BigUint s = BigUint::from_be_bytes(signature);
-    if (BigUint::cmp(s, pub.n) >= 0) return false;
-    BigUint m = BigUint::mod_pow(s, pub.e, pub.n);
-    std::size_t em_len = (n_bits - 1 + 7) / 8;
-    auto em = m.to_be_bytes(em_len);
-    return emsa_pss_verify_sha256(message, em, n_bits - 1);
+    return verify_rsa_pss(pub, message, signature, true);
 }
 
 // =============================================================================
