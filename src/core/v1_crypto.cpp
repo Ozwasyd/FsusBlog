@@ -1,3 +1,12 @@
+module;
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 module fsus.v1_crypto;
 
 import std;
@@ -9,27 +18,24 @@ namespace fsus::v1_crypto {
 
 namespace {
 
-using u128 = unsigned __int128;
+__extension__ using u128 = unsigned __int128;
 
-[[nodiscard]] std::uint64_t read_le64(const std::uint8_t* p) noexcept {
+[[nodiscard]] inline std::uint64_t read_le64(const std::uint8_t* p) noexcept {
     std::uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
+    std::memcpy(&v, p, 8);
     return v;
 }
 
-void write_le64(std::uint8_t* p, std::uint64_t v) noexcept {
-    for (int i = 0; i < 8; ++i) p[i] = static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu);
+inline void write_le64(std::uint8_t* p, std::uint64_t v) noexcept {
+    std::memcpy(p, &v, 8);
 }
 
-void write_le32(std::uint8_t* p, std::uint32_t v) noexcept {
-    p[0] = static_cast<std::uint8_t>(v & 0xFFu);
-    p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
-    p[2] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
-    p[3] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+inline void write_le32(std::uint8_t* p, std::uint32_t v) noexcept {
+    std::memcpy(p, &v, 4);
 }
 
 // =============================================================================
-// BLAKE2b (RFC 7693)
+// BLAKE2b (RFC 7693) — SIMD Accelerated (ARM64 NEON / x86_64 SSSE3)
 // =============================================================================
 constexpr std::array<std::uint64_t, 8> kBlake2bIv = {
     0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
@@ -51,9 +57,194 @@ constexpr std::uint8_t kBlake2bSigma[12][16] = {
     {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
 };
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+[[nodiscard]] inline uint64x2_t neon_rotr32(uint64x2_t x) noexcept {
+    return vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(x)));
+}
+[[nodiscard]] inline uint64x2_t neon_rotr24(uint64x2_t x) noexcept {
+    return vsriq_n_u64(vshlq_n_u64(x, 40), x, 24);
+}
+[[nodiscard]] inline uint64x2_t neon_rotr16(uint64x2_t x) noexcept {
+    return vsriq_n_u64(vshlq_n_u64(x, 48), x, 16);
+}
+[[nodiscard]] inline uint64x2_t neon_rotr63(uint64x2_t x) noexcept {
+    return vsriq_n_u64(vshlq_n_u64(x, 1), x, 63);
+}
+[[nodiscard]] inline uint64x2_t neon_blamka(uint64x2_t a, uint64x2_t b) noexcept {
+    const uint64x2_t prod = vmull_u32(vmovn_u64(a), vmovn_u64(b));
+    return vaddq_u64(vaddq_u64(a, b), vshlq_n_u64(prod, 1));
+}
+inline void neon_gb(uint64x2_t& a, uint64x2_t& b, uint64x2_t& c, uint64x2_t& d) noexcept {
+    a = neon_blamka(a, b);
+    d = neon_rotr32(veorq_u64(d, a));
+    c = neon_blamka(c, d);
+    b = neon_rotr24(veorq_u64(b, c));
+    a = neon_blamka(a, b);
+    d = neon_rotr16(veorq_u64(d, a));
+    c = neon_blamka(c, d);
+    b = neon_rotr63(veorq_u64(b, c));
+}
+inline void neon_blake2b_g(uint64x2_t& a, uint64x2_t& b, uint64x2_t& c, uint64x2_t& d,
+                           uint64x2_t x, uint64x2_t y) noexcept {
+    a = vaddq_u64(vaddq_u64(a, b), x);
+    d = neon_rotr32(veorq_u64(d, a));
+    c = vaddq_u64(c, d);
+    b = neon_rotr24(veorq_u64(b, c));
+    a = vaddq_u64(vaddq_u64(a, b), y);
+    d = neon_rotr16(veorq_u64(d, a));
+    c = vaddq_u64(c, d);
+    b = neon_rotr63(veorq_u64(b, c));
+}
+inline void neon_diagonalize(uint64x2_t& r1l, uint64x2_t& r1h,
+                             uint64x2_t& r2l, uint64x2_t& r2h,
+                             uint64x2_t& r3l, uint64x2_t& r3h) noexcept {
+    uint64x2_t t1 = vextq_u64(r1l, r1h, 1);
+    r1h = vextq_u64(r1h, r1l, 1);
+    r1l = t1;
+    std::swap(r2l, r2h);
+    uint64x2_t t3 = vextq_u64(r3h, r3l, 1);
+    r3h = vextq_u64(r3l, r3h, 1);
+    r3l = t3;
+}
+inline void neon_undiagonalize(uint64x2_t& r1l, uint64x2_t& r1h,
+                               uint64x2_t& r2l, uint64x2_t& r2h,
+                               uint64x2_t& r3l, uint64x2_t& r3h) noexcept {
+    uint64x2_t t1 = vextq_u64(r1h, r1l, 1);
+    r1h = vextq_u64(r1l, r1h, 1);
+    r1l = t1;
+    std::swap(r2l, r2h);
+    uint64x2_t t3 = vextq_u64(r3l, r3h, 1);
+    r3h = vextq_u64(r3h, r3l, 1);
+    r3l = t3;
+}
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+[[nodiscard]] inline __m128i sse_rotr32(__m128i x) noexcept {
+    return _mm_shuffle_epi32(x, _MM_SHUFFLE(2, 3, 0, 1));
+}
+[[nodiscard]] inline __m128i sse_rotr24(__m128i x) noexcept {
+    const __m128i m = _mm_set_epi8(10, 9, 8, 15, 14, 13, 12, 11, 2, 1, 0, 7, 6, 5, 4, 3);
+    return _mm_shuffle_epi8(x, m);
+}
+[[nodiscard]] inline __m128i sse_rotr16(__m128i x) noexcept {
+    const __m128i m = _mm_set_epi8(9, 8, 15, 14, 13, 12, 11, 10, 1, 0, 7, 6, 5, 4, 3, 2);
+    return _mm_shuffle_epi8(x, m);
+}
+[[nodiscard]] inline __m128i sse_rotr63(__m128i x) noexcept {
+    return _mm_xor_si128(_mm_add_epi64(x, x), _mm_srli_epi64(x, 63));
+}
+[[nodiscard]] inline __m128i sse_blamka(__m128i a, __m128i b) noexcept {
+    const __m128i prod = _mm_mul_epu32(a, b);
+    return _mm_add_epi64(_mm_add_epi64(a, b), _mm_slli_epi64(prod, 1));
+}
+inline void sse_gb(__m128i& a, __m128i& b, __m128i& c, __m128i& d) noexcept {
+    a = sse_blamka(a, b);
+    d = sse_rotr32(_mm_xor_si128(d, a));
+    c = sse_blamka(c, d);
+    b = sse_rotr24(_mm_xor_si128(b, c));
+    a = sse_blamka(a, b);
+    d = sse_rotr16(_mm_xor_si128(d, a));
+    c = sse_blamka(c, d);
+    b = sse_rotr63(_mm_xor_si128(b, c));
+}
+inline void sse_blake2b_g(__m128i& a, __m128i& b, __m128i& c, __m128i& d,
+                          __m128i x, __m128i y) noexcept {
+    a = _mm_add_epi64(_mm_add_epi64(a, b), x);
+    d = sse_rotr32(_mm_xor_si128(d, a));
+    c = _mm_add_epi64(c, d);
+    b = sse_rotr24(_mm_xor_si128(b, c));
+    a = _mm_add_epi64(_mm_add_epi64(a, b), y);
+    d = sse_rotr16(_mm_xor_si128(d, a));
+    c = _mm_add_epi64(c, d);
+    b = sse_rotr63(_mm_xor_si128(b, c));
+}
+inline void sse_diagonalize(__m128i& r1l, __m128i& r1h,
+                            __m128i& r2l, __m128i& r2h,
+                            __m128i& r3l, __m128i& r3h) noexcept {
+    __m128i t1 = _mm_alignr_epi8(r1h, r1l, 8);
+    r1h = _mm_alignr_epi8(r1l, r1h, 8);
+    r1l = t1;
+    std::swap(r2l, r2h);
+    __m128i t3 = _mm_alignr_epi8(r3l, r3h, 8);
+    r3h = _mm_alignr_epi8(r3h, r3l, 8);
+    r3l = t3;
+}
+inline void sse_undiagonalize(__m128i& r1l, __m128i& r1h,
+                              __m128i& r2l, __m128i& r2h,
+                              __m128i& r3l, __m128i& r3h) noexcept {
+    __m128i t1 = _mm_alignr_epi8(r1l, r1h, 8);
+    r1h = _mm_alignr_epi8(r1h, r1l, 8);
+    r1l = t1;
+    std::swap(r2l, r2h);
+    __m128i t3 = _mm_alignr_epi8(r3h, r3l, 8);
+    r3h = _mm_alignr_epi8(r3l, r3h, 8);
+    r3l = t3;
+}
+#endif
+
 void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[128], u128 t, bool last) noexcept {
     std::array<std::uint64_t, 16> m{};
-    for (int i = 0; i < 16; ++i) m[i] = read_le64(block + i * 8);
+    std::memcpy(m.data(), block, 128);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    uint64x2_t r0l = vld1q_u64(&h[0]);
+    uint64x2_t r0h = vld1q_u64(&h[2]);
+    uint64x2_t r1l = vld1q_u64(&h[4]);
+    uint64x2_t r1h = vld1q_u64(&h[6]);
+    uint64x2_t r2l = vld1q_u64(&kBlake2bIv[0]);
+    uint64x2_t r2h = vld1q_u64(&kBlake2bIv[2]);
+    const std::uint64_t v12 = kBlake2bIv[4] ^ static_cast<std::uint64_t>(t);
+    const std::uint64_t v13 = kBlake2bIv[5] ^ static_cast<std::uint64_t>(t >> 64);
+    const std::uint64_t v14 = last ? ~kBlake2bIv[6] : kBlake2bIv[6];
+    const std::uint64_t v15 = kBlake2bIv[7];
+    uint64x2_t r3l = vcombine_u64(vcreate_u64(v12), vcreate_u64(v13));
+    uint64x2_t r3h = vcombine_u64(vcreate_u64(v14), vcreate_u64(v15));
+    auto pair_u64 = [&](std::uint8_t i0, std::uint8_t i1) noexcept -> uint64x2_t {
+        return vcombine_u64(vcreate_u64(m[i0]), vcreate_u64(m[i1]));
+    };
+    for (int r = 0; r < 12; ++r) {
+        const auto* s = kBlake2bSigma[r];
+        neon_blake2b_g(r0l, r1l, r2l, r3l, pair_u64(s[0], s[2]), pair_u64(s[1], s[3]));
+        neon_blake2b_g(r0h, r1h, r2h, r3h, pair_u64(s[4], s[6]), pair_u64(s[5], s[7]));
+        neon_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+        neon_blake2b_g(r0l, r1l, r2l, r3l, pair_u64(s[8], s[10]), pair_u64(s[9], s[11]));
+        neon_blake2b_g(r0h, r1h, r2h, r3h, pair_u64(s[12], s[14]), pair_u64(s[13], s[15]));
+        neon_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+    }
+    vst1q_u64(&h[0], veorq_u64(vld1q_u64(&h[0]), veorq_u64(r0l, r2l)));
+    vst1q_u64(&h[2], veorq_u64(vld1q_u64(&h[2]), veorq_u64(r0h, r2h)));
+    vst1q_u64(&h[4], veorq_u64(vld1q_u64(&h[4]), veorq_u64(r1l, r3l)));
+    vst1q_u64(&h[6], veorq_u64(vld1q_u64(&h[6]), veorq_u64(r1h, r3h)));
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    __m128i r0l = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[0]));
+    __m128i r0h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[2]));
+    __m128i r1l = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[4]));
+    __m128i r1h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[6]));
+    __m128i r2l = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&kBlake2bIv[0]));
+    __m128i r2h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&kBlake2bIv[2]));
+    const std::uint64_t v12 = kBlake2bIv[4] ^ static_cast<std::uint64_t>(t);
+    const std::uint64_t v13 = kBlake2bIv[5] ^ static_cast<std::uint64_t>(t >> 64);
+    const std::uint64_t v14 = last ? ~kBlake2bIv[6] : kBlake2bIv[6];
+    const std::uint64_t v15 = kBlake2bIv[7];
+    __m128i r3l = _mm_set_epi64x(static_cast<long long>(v13), static_cast<long long>(v12));
+    __m128i r3h = _mm_set_epi64x(static_cast<long long>(v15), static_cast<long long>(v14));
+    auto pair_u64 = [&](std::uint8_t i0, std::uint8_t i1) noexcept -> __m128i {
+        return _mm_set_epi64x(static_cast<long long>(m[i1]), static_cast<long long>(m[i0]));
+    };
+    for (int r = 0; r < 12; ++r) {
+        const auto* s = kBlake2bSigma[r];
+        sse_blake2b_g(r0l, r1l, r2l, r3l, pair_u64(s[0], s[2]), pair_u64(s[1], s[3]));
+        sse_blake2b_g(r0h, r1h, r2h, r3h, pair_u64(s[4], s[6]), pair_u64(s[5], s[7]));
+        sse_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+        sse_blake2b_g(r0l, r1l, r2l, r3l, pair_u64(s[8], s[10]), pair_u64(s[9], s[11]));
+        sse_blake2b_g(r0h, r1h, r2h, r3h, pair_u64(s[12], s[14]), pair_u64(s[13], s[15]));
+        sse_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+    }
+    auto xor_store = [&](std::size_t off, __m128i a, __m128i b) noexcept {
+        __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[off]));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&h[off]), _mm_xor_si128(prev, _mm_xor_si128(a, b)));
+    };
+    xor_store(0, r0l, r2l); xor_store(2, r0h, r2h);
+    xor_store(4, r1l, r3l); xor_store(6, r1h, r3h);
+#else
     std::array<std::uint64_t, 16> v{};
     for (int i = 0; i < 8; ++i) {
         v[i] = h[i];
@@ -62,7 +253,6 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
     v[12] ^= static_cast<std::uint64_t>(t);
     v[13] ^= static_cast<std::uint64_t>(t >> 64);
     if (last) v[14] = ~v[14];
-
     auto G = [&](int a, int b, int c, int d, std::uint64_t x, std::uint64_t y) {
         v[a] = v[a] + v[b] + x;
         v[d] = std::rotr(v[d] ^ v[a], 32);
@@ -73,96 +263,252 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
         v[c] = v[c] + v[d];
         v[b] = std::rotr(v[b] ^ v[c], 63);
     };
-
     for (int r = 0; r < 12; ++r) {
         const auto* s = kBlake2bSigma[r];
-        G(0, 4, 8, 12, m[s[0]], m[s[1]]);
-        G(1, 5, 9, 13, m[s[2]], m[s[3]]);
-        G(2, 6, 10, 14, m[s[4]], m[s[5]]);
-        G(3, 7, 11, 15, m[s[6]], m[s[7]]);
-        G(0, 5, 10, 15, m[s[8]], m[s[9]]);
-        G(1, 6, 11, 12, m[s[10]], m[s[11]]);
-        G(2, 7, 8, 13, m[s[12]], m[s[13]]);
-        G(3, 4, 9, 14, m[s[14]], m[s[15]]);
+        G(0, 4, 8, 12, m[s[0]], m[s[1]]);   G(1, 5, 9, 13, m[s[2]], m[s[3]]);
+        G(2, 6, 10, 14, m[s[4]], m[s[5]]);  G(3, 7, 11, 15, m[s[6]], m[s[7]]);
+        G(0, 5, 10, 15, m[s[8]], m[s[9]]);  G(1, 6, 11, 12, m[s[10]], m[s[11]]);
+        G(2, 7, 8, 13, m[s[12]], m[s[13]]); G(3, 4, 9, 14, m[s[14]], m[s[15]]);
     }
     for (int i = 0; i < 8; ++i) h[i] ^= v[i] ^ v[i + 8];
+#endif
 }
 
-// Argon2id helpers (RFC 9106)
-struct Argon2Block {
+// Argon2id helpers (RFC 9106) — In-Place SIMD BlaMka
+struct alignas(16) Argon2Block {
     std::array<std::uint64_t, 128> v{};
 };
 
+#if !(defined(__aarch64__) || defined(__ARM_NEON)) && !((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
 [[nodiscard]] inline std::uint64_t f_blamka(std::uint64_t x, std::uint64_t y) noexcept {
     std::uint64_t xl = static_cast<std::uint32_t>(x);
     std::uint64_t yl = static_cast<std::uint32_t>(y);
     return x + y + 2ULL * xl * yl;
 }
-
 inline void gb_round(std::uint64_t& a, std::uint64_t& b, std::uint64_t& c, std::uint64_t& d) noexcept {
-    a = f_blamka(a, b);
-    d = std::rotr(d ^ a, 32);
-    c = f_blamka(c, d);
-    b = std::rotr(b ^ c, 24);
-    a = f_blamka(a, b);
-    d = std::rotr(d ^ a, 16);
-    c = f_blamka(c, d);
-    b = std::rotr(b ^ c, 63);
+    a = f_blamka(a, b); d = std::rotr(d ^ a, 32);
+    c = f_blamka(c, d); b = std::rotr(b ^ c, 24);
+    a = f_blamka(a, b); d = std::rotr(d ^ a, 16);
+    c = f_blamka(c, d); b = std::rotr(b ^ c, 63);
 }
-
-inline void blake2_p16(std::uint64_t* v[16]) noexcept {
-    gb_round(*v[0], *v[4], *v[8], *v[12]);
-    gb_round(*v[1], *v[5], *v[9], *v[13]);
-    gb_round(*v[2], *v[6], *v[10], *v[14]);
-    gb_round(*v[3], *v[7], *v[11], *v[15]);
-    gb_round(*v[0], *v[5], *v[10], *v[15]);
-    gb_round(*v[1], *v[6], *v[11], *v[12]);
-    gb_round(*v[2], *v[7], *v[8], *v[13]);
-    gb_round(*v[3], *v[4], *v[9], *v[14]);
+inline void blake2_p16_scalar(std::uint64_t* v[16]) noexcept {
+    gb_round(*v[0], *v[4], *v[8], *v[12]);  gb_round(*v[1], *v[5], *v[9], *v[13]);
+    gb_round(*v[2], *v[6], *v[10], *v[14]); gb_round(*v[3], *v[7], *v[11], *v[15]);
+    gb_round(*v[0], *v[5], *v[10], *v[15]); gb_round(*v[1], *v[6], *v[11], *v[12]);
+    gb_round(*v[2], *v[7], *v[8], *v[13]);  gb_round(*v[3], *v[4], *v[9], *v[14]);
 }
+#endif
 
-[[nodiscard]] Argon2Block argon2_g(const Argon2Block& x, const Argon2Block& y) noexcept {
-    Argon2Block r{};
-    for (int i = 0; i < 128; ++i) r.v[i] = x.v[i] ^ y.v[i];
-    Argon2Block z = r;
-    // Row-wise P
+inline void argon2_g_into(Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst) noexcept {
+    Argon2Block r;
+    Argon2Block z;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    for (std::size_t i = 0; i < 128; i += 2) {
+        const uint64x2_t v = veorq_u64(vld1q_u64(&x.v[i]), vld1q_u64(&y.v[i]));
+        vst1q_u64(&r.v[i], v);
+        vst1q_u64(&z.v[i], v);
+    }
+    auto p16_neon = [](uint64x2_t& r0l, uint64x2_t& r0h, uint64x2_t& r1l, uint64x2_t& r1h,
+                       uint64x2_t& r2l, uint64x2_t& r2h, uint64x2_t& r3l, uint64x2_t& r3h) noexcept {
+        neon_gb(r0l, r1l, r2l, r3l);
+        neon_gb(r0h, r1h, r2h, r3h);
+        neon_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+        neon_gb(r0l, r1l, r2l, r3l);
+        neon_gb(r0h, r1h, r2h, r3h);
+        neon_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+    };
+    // Row-wise P (8 contiguous 128-byte rows)
+    for (std::size_t row = 0; row < 8; ++row) {
+        std::uint64_t* base = &z.v[row * 16];
+        uint64x2_t r0l = vld1q_u64(base + 0),  r0h = vld1q_u64(base + 2);
+        uint64x2_t r1l = vld1q_u64(base + 4),  r1h = vld1q_u64(base + 6);
+        uint64x2_t r2l = vld1q_u64(base + 8),  r2h = vld1q_u64(base + 10);
+        uint64x2_t r3l = vld1q_u64(base + 12), r3h = vld1q_u64(base + 14);
+        p16_neon(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
+        vst1q_u64(base + 0, r0l);  vst1q_u64(base + 2, r0h);
+        vst1q_u64(base + 4, r1l);  vst1q_u64(base + 6, r1h);
+        vst1q_u64(base + 8, r2l);  vst1q_u64(base + 10, r2h);
+        vst1q_u64(base + 12, r3l); vst1q_u64(base + 14, r3h);
+    }
+    // Column-wise P (each row's 2-word pair at 2*col is contiguous 16B aligned!)
+    for (std::size_t col = 0; col < 8; ++col) {
+        std::uint64_t* base = &z.v[2 * col];
+        uint64x2_t r0l = vld1q_u64(base + 0 * 16), r0h = vld1q_u64(base + 1 * 16);
+        uint64x2_t r1l = vld1q_u64(base + 2 * 16), r1h = vld1q_u64(base + 3 * 16);
+        uint64x2_t r2l = vld1q_u64(base + 4 * 16), r2h = vld1q_u64(base + 5 * 16);
+        uint64x2_t r3l = vld1q_u64(base + 6 * 16), r3h = vld1q_u64(base + 7 * 16);
+        p16_neon(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
+        vst1q_u64(base + 0 * 16, r0l); vst1q_u64(base + 1 * 16, r0h);
+        vst1q_u64(base + 2 * 16, r1l); vst1q_u64(base + 3 * 16, r1h);
+        vst1q_u64(base + 4 * 16, r2l); vst1q_u64(base + 5 * 16, r2h);
+        vst1q_u64(base + 6 * 16, r3l); vst1q_u64(base + 7 * 16, r3h);
+    }
+    if (xor_dst) {
+        for (std::size_t i = 0; i < 128; i += 2) {
+            uint64x2_t out = veorq_u64(vld1q_u64(&dst.v[i]), veorq_u64(vld1q_u64(&z.v[i]), vld1q_u64(&r.v[i])));
+            vst1q_u64(&dst.v[i], out);
+        }
+    } else {
+        for (std::size_t i = 0; i < 128; i += 2) {
+            vst1q_u64(&dst.v[i], veorq_u64(vld1q_u64(&z.v[i]), vld1q_u64(&r.v[i])));
+        }
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    for (std::size_t i = 0; i < 128; i += 2) {
+        const __m128i v = _mm_xor_si128(
+            _mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[i])),
+            _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[i])));
+        _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[i]), v);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[i]), v);
+    }
+    auto p16_sse = [](__m128i& r0l, __m128i& r0h, __m128i& r1l, __m128i& r1h,
+                      __m128i& r2l, __m128i& r2h, __m128i& r3l, __m128i& r3h) noexcept {
+        sse_gb(r0l, r1l, r2l, r3l);
+        sse_gb(r0h, r1h, r2h, r3h);
+        sse_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+        sse_gb(r0l, r1l, r2l, r3l);
+        sse_gb(r0h, r1h, r2h, r3h);
+        sse_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+    };
+    for (std::size_t row = 0; row < 8; ++row) {
+        __m128i* base = reinterpret_cast<__m128i*>(&z.v[row * 16]);
+        __m128i r0l = _mm_load_si128(base + 0), r0h = _mm_load_si128(base + 1);
+        __m128i r1l = _mm_load_si128(base + 2), r1h = _mm_load_si128(base + 3);
+        __m128i r2l = _mm_load_si128(base + 4), r2h = _mm_load_si128(base + 5);
+        __m128i r3l = _mm_load_si128(base + 6), r3h = _mm_load_si128(base + 7);
+        p16_sse(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
+        _mm_store_si128(base + 0, r0l); _mm_store_si128(base + 1, r0h);
+        _mm_store_si128(base + 2, r1l); _mm_store_si128(base + 3, r1h);
+        _mm_store_si128(base + 4, r2l); _mm_store_si128(base + 5, r2h);
+        _mm_store_si128(base + 6, r3l); _mm_store_si128(base + 7, r3h);
+    }
+    for (std::size_t col = 0; col < 8; ++col) {
+        __m128i* base = reinterpret_cast<__m128i*>(&z.v[2 * col]);
+        __m128i r0l = _mm_load_si128(base + 0 * 8), r0h = _mm_load_si128(base + 1 * 8);
+        __m128i r1l = _mm_load_si128(base + 2 * 8), r1h = _mm_load_si128(base + 3 * 8);
+        __m128i r2l = _mm_load_si128(base + 4 * 8), r2h = _mm_load_si128(base + 5 * 8);
+        __m128i r3l = _mm_load_si128(base + 6 * 8), r3h = _mm_load_si128(base + 7 * 8);
+        p16_sse(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
+        _mm_store_si128(base + 0 * 8, r0l); _mm_store_si128(base + 1 * 8, r0h);
+        _mm_store_si128(base + 2 * 8, r1l); _mm_store_si128(base + 3 * 8, r1h);
+        _mm_store_si128(base + 4 * 8, r2l); _mm_store_si128(base + 5 * 8, r2h);
+        _mm_store_si128(base + 6 * 8, r3l); _mm_store_si128(base + 7 * 8, r3h);
+    }
+    if (xor_dst) {
+        for (std::size_t i = 0; i < 128; i += 2) {
+            __m128i out = _mm_xor_si128(
+                _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[i])),
+                _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[i])),
+                              _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[i]))));
+            _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[i]), out);
+        }
+    } else {
+        for (std::size_t i = 0; i < 128; i += 2) {
+            _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[i]),
+                            _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[i])),
+                                          _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[i]))));
+        }
+    }
+#else
+    for (int i = 0; i < 128; ++i) { r.v[i] = x.v[i] ^ y.v[i]; z.v[i] = r.v[i]; }
     for (int row = 0; row < 8; ++row) {
         std::uint64_t* ptrs[16];
         for (int i = 0; i < 16; ++i) ptrs[i] = &z.v[row * 16 + i];
-        blake2_p16(ptrs);
+        blake2_p16_scalar(ptrs);
     }
-    // Column-wise P
     for (int col = 0; col < 8; ++col) {
         std::uint64_t* ptrs[16];
         for (int row = 0; row < 8; ++row) {
             ptrs[2 * row] = &z.v[row * 16 + 2 * col];
             ptrs[2 * row + 1] = &z.v[row * 16 + 2 * col + 1];
         }
-        blake2_p16(ptrs);
+        blake2_p16_scalar(ptrs);
     }
-    for (int i = 0; i < 128; ++i) z.v[i] ^= r.v[i];
-    return z;
+    if (xor_dst) {
+        for (int i = 0; i < 128; ++i) dst.v[i] ^= z.v[i] ^ r.v[i];
+    } else {
+        for (int i = 0; i < 128; ++i) dst.v[i] = z.v[i] ^ r.v[i];
+    }
+#endif
 }
 
-[[nodiscard]] std::vector<std::uint8_t> argon2_h_prime(std::uint32_t out_len, std::span<const std::uint8_t> input) {
-    std::vector<std::uint8_t> buf(4 + input.size());
-    write_le32(buf.data(), out_len);
-    if (!input.empty()) std::memcpy(buf.data() + 4, input.data(), input.size());
-    if (out_len <= 64) return blake2b(buf, out_len);
-
-    std::vector<std::uint8_t> out;
-    out.reserve(out_len);
-    std::uint32_t r = (out_len + 31u) / 32u - 2u;
-    auto vi = blake2b(buf, 64);
-    out.insert(out.end(), vi.begin(), vi.begin() + 32);
-    for (std::uint32_t i = 2; i <= r; ++i) {
-        vi = blake2b(vi, 64);
-        out.insert(out.end(), vi.begin(), vi.begin() + 32);
+// Stack-only internal BLAKE2b digest into caller buffer (zero heap allocations for Argon2id H')
+void blake2b_into(std::uint8_t* out, std::size_t out_len,
+                  std::span<const std::uint8_t> data,
+                  std::span<const std::uint8_t> key = {}) noexcept {
+    std::array<std::uint64_t, 8> h = kBlake2bIv;
+    h[0] ^= 0x01010000ULL ^ (static_cast<std::uint64_t>(key.size()) << 8) ^ static_cast<std::uint64_t>(out_len);
+    std::uint8_t buf[128] = {};
+    std::size_t buf_len = 0;
+    u128 t = 0;
+    auto feed = [&](std::span<const std::uint8_t> chunk) noexcept {
+        std::size_t off = 0;
+        if (buf_len > 0 && buf_len < 128) {
+            const std::size_t take = std::min<std::size_t>(128 - buf_len, chunk.size());
+            std::memcpy(buf + buf_len, chunk.data(), take);
+            buf_len += take;
+            off += take;
+        }
+        while (off < chunk.size()) {
+            if (buf_len == 128) {
+                t += 128;
+                blake2b_compress(h, buf, t, false);
+                buf_len = 0;
+            }
+            if (chunk.size() - off > 128) {
+                t += 128;
+                blake2b_compress(h, chunk.data() + off, t, false);
+                off += 128;
+            } else {
+                const std::size_t take = chunk.size() - off;
+                std::memcpy(buf, chunk.data() + off, take);
+                buf_len = take;
+                off += take;
+            }
+        }
+    };
+    if (!key.empty()) {
+        std::uint8_t kb[128] = {};
+        std::memcpy(kb, key.data(), key.size());
+        feed(kb);
     }
-    std::uint32_t rem = out_len - 32u * r;
-    auto vlast = blake2b(vi, rem);
-    out.insert(out.end(), vlast.begin(), vlast.end());
-    return out;
+    feed(data);
+    t += buf_len;
+    if (buf_len < 128) std::memset(buf + buf_len, 0, 128 - buf_len);
+    blake2b_compress(h, buf, t, true);
+    std::uint8_t raw[64];
+    for (int i = 0; i < 8; ++i) write_le64(raw + i * 8, h[i]);
+    std::memcpy(out, raw, out_len);
+}
+
+void argon2_h_prime_into(std::uint8_t* out, std::uint32_t out_len, std::span<const std::uint8_t> input) {
+    std::uint8_t stack_buf[1088];
+    std::vector<std::uint8_t> heap_buf;
+    std::uint8_t* buf_ptr = stack_buf;
+    const std::size_t total = 4 + input.size();
+    if (total > sizeof(stack_buf)) {
+        heap_buf.resize(total);
+        buf_ptr = heap_buf.data();
+    }
+    write_le32(buf_ptr, out_len);
+    if (!input.empty()) std::memcpy(buf_ptr + 4, input.data(), input.size());
+    std::span<const std::uint8_t> in_span(buf_ptr, total);
+    if (out_len <= 64) {
+        blake2b_into(out, out_len, in_span);
+        return;
+    }
+    const std::uint32_t r = (out_len + 31u) / 32u - 2u;
+    std::uint8_t vi[64];
+    blake2b_into(vi, 64, in_span);
+    std::memcpy(out, vi, 32);
+    std::size_t pos = 32;
+    for (std::uint32_t i = 2; i <= r; ++i) {
+        blake2b_into(vi, 64, std::span<const std::uint8_t>(vi, 64));
+        std::memcpy(out + pos, vi, 32);
+        pos += 32;
+    }
+    const std::uint32_t rem = out_len - 32u * r;
+    blake2b_into(out + pos, rem, std::span<const std::uint8_t>(vi, 64));
 }
 
 // =============================================================================
@@ -261,20 +607,37 @@ inline void blake2_p16(std::uint64_t* v[16]) noexcept {
 }
 
 // =============================================================================
-// BN254 Field & Pairing Core (256-bit Montgomery Fp, Fp2, Fp6, Fp12, G1, G2)
+// BN254 Field & Pairing Core (ARM64/x86_64 ASM Fp, Jacobian Multi-Miller, Cyclotomic FinalExp)
 // =============================================================================
 using U256 = std::array<std::uint64_t, 4>;
 
-// BN254 base field prime p = 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47
+// BN254 base field prime p = 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47 (< 2^254)
 constexpr U256 kBn254P = {
     0x3c208c16d87cfd47ULL, 0x97816a916871ca8dULL, 0xb85045b68181585dULL, 0x30644e72e131a029ULL
 };
-// BN254 scalar field prime r = 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001
+constexpr std::uint64_t kBn254PInv = 0x87d20782e4866389ULL;
+constexpr U256 kBn254PR1 = {
+    0xd35d438dc58f0d9dULL, 0x0a78eb28f5c70b3dULL, 0x666ea36f7879462cULL, 0x0e0a77c19a07df2fULL
+};
+constexpr U256 kBn254PR2 = {
+    0xf32cfc5b538afa89ULL, 0xb5e71911d44501fbULL, 0x47ab1eff0a417ff6ULL, 0x06d89f71cab8351fULL
+};
+// BN254 scalar field prime r = 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001 (< 2^254)
 constexpr U256 kBn254R = {
     0x43e1f593f0000001ULL, 0x2833e84879b97091ULL, 0xb85045b68181585dULL, 0x30644e72e131a029ULL
 };
-// 6*u + 2 = 29793968203157093288 = 0x19d797039be763ba8 (65 bits, bit 64 = 1, lower 64 bits below)
-constexpr std::uint64_t kAteLoopLo = 0x9d797039be763ba8ULL;
+constexpr std::uint64_t kBn254RInv = 0xc2e1f593efffffffULL;
+constexpr U256 kBn254RR2 = {
+    0x1bb8e645ae216da7ULL, 0x53fe3ab1e35c59e3ULL, 0x8c49833d53bb8085ULL, 0x0216d0b17f4e44a5ULL
+};
+// BN254 curve parameter u = 4965661367192848881 = 0x44e992b44a6909f1 (63 bits)
+constexpr std::uint64_t kBn254U = 0x44e992b44a6909f1ULL;
+// 2-NAF of 6*u + 2 = 29793968203157093288 (66 digits, only 22 non-zero vs 37 in binary!)
+constexpr std::array<std::int8_t, 66> kAteLoopNaf = {
+    0, 0, 0, 1, 0, 1, 0, -1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0,
+    0, 1, 0, -1, 0, 0, 0, 0, -1, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0,
+    -1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, -1, 0, -1, 0, 0, 0, 1, 0, -1, 0, 1
+};
 
 [[nodiscard]] inline int u256_cmp(const U256& a, const U256& b) noexcept {
     for (int i = 3; i >= 0; --i) {
@@ -288,7 +651,112 @@ constexpr std::uint64_t kAteLoopLo = 0x9d797039be763ba8ULL;
     return (a[0] | a[1] | a[2] | a[3]) == 0;
 }
 
-[[nodiscard]] inline U256 u256_add_mod(const U256& a, const U256& b, const U256& mod) noexcept {
+// Both kBn254P and kBn254R are < 2^254, so a + b < 2^255 never overflows 256 bits!
+[[nodiscard]] inline U256 u256_cond_sub_254(const U256& a, const U256& mod) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t d0, d1, d2, d3;
+    __asm__ (
+        "subs %[d0], %[r0], %[m0]\n\t"
+        "sbcs %[d1], %[r1], %[m1]\n\t"
+        "sbcs %[d2], %[r2], %[m2]\n\t"
+        "sbcs %[d3], %[r3], %[m3]\n\t"
+        "csel %[r0], %[d0], %[r0], cs\n\t"
+        "csel %[r1], %[d1], %[r1], cs\n\t"
+        "csel %[r2], %[d2], %[r2], cs\n\t"
+        "csel %[r3], %[d3], %[r3], cs\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [d0] "=&r" (d0), [d1] "=&r" (d1), [d2] "=&r" (d2), [d3] "=&r" (d3)
+        : [m0] "r" (mod[0]), [m1] "r" (mod[1]), [m2] "r" (mod[2]), [m3] "r" (mod[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#elif defined(__x86_64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t d0, d1, d2, d3;
+    __asm__ (
+        "movq %[r0], %[d0]\n\t"
+        "movq %[r1], %[d1]\n\t"
+        "movq %[r2], %[d2]\n\t"
+        "movq %[r3], %[d3]\n\t"
+        "subq 0(%[mp]), %[d0]\n\t"
+        "sbbq 8(%[mp]), %[d1]\n\t"
+        "sbbq 16(%[mp]), %[d2]\n\t"
+        "sbbq 24(%[mp]), %[d3]\n\t"
+        "cmovncq %[d0], %[r0]\n\t"
+        "cmovncq %[d1], %[r1]\n\t"
+        "cmovncq %[d2], %[r2]\n\t"
+        "cmovncq %[d3], %[r3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [d0] "=&r" (d0), [d1] "=&r" (d1), [d2] "=&r" (d2), [d3] "=&r" (d3)
+        : [mp] "r" (mod.data()), "m" (mod)
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#else
+    if (u256_cmp(a, mod) < 0) return a;
+    U256 s{};
+    std::uint64_t borrow = 0;
+    for (int i = 0; i < 4; ++i) {
+        u128 d = static_cast<u128>(a[i]) - mod[i] - borrow;
+        s[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    return s;
+#endif
+}
+
+[[nodiscard]] inline U256 u256_add_mod_254(const U256& a, const U256& b, const U256& mod) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t d0, d1, d2, d3;
+    __asm__ (
+        "adds %[r0], %[r0], %[b0]\n\t"
+        "adcs %[r1], %[r1], %[b1]\n\t"
+        "adcs %[r2], %[r2], %[b2]\n\t"
+        "adc  %[r3], %[r3], %[b3]\n\t"
+        "subs %[d0], %[r0], %[m0]\n\t"
+        "sbcs %[d1], %[r1], %[m1]\n\t"
+        "sbcs %[d2], %[r2], %[m2]\n\t"
+        "sbcs %[d3], %[r3], %[m3]\n\t"
+        "csel %[r0], %[d0], %[r0], cs\n\t"
+        "csel %[r1], %[d1], %[r1], cs\n\t"
+        "csel %[r2], %[d2], %[r2], cs\n\t"
+        "csel %[r3], %[d3], %[r3], cs\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [d0] "=&r" (d0), [d1] "=&r" (d1), [d2] "=&r" (d2), [d3] "=&r" (d3)
+        : [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3]),
+          [m0] "r" (mod[0]), [m1] "r" (mod[1]), [m2] "r" (mod[2]), [m3] "r" (mod[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#elif defined(__x86_64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t d0, d1, d2, d3;
+    __asm__ (
+        "addq 0(%[bp]), %[r0]\n\t"
+        "adcq 8(%[bp]), %[r1]\n\t"
+        "adcq 16(%[bp]), %[r2]\n\t"
+        "adcq 24(%[bp]), %[r3]\n\t"
+        "movq %[r0], %[d0]\n\t"
+        "movq %[r1], %[d1]\n\t"
+        "movq %[r2], %[d2]\n\t"
+        "movq %[r3], %[d3]\n\t"
+        "subq 0(%[mp]), %[d0]\n\t"
+        "sbbq 8(%[mp]), %[d1]\n\t"
+        "sbbq 16(%[mp]), %[d2]\n\t"
+        "sbbq 24(%[mp]), %[d3]\n\t"
+        "cmovncq %[d0], %[r0]\n\t"
+        "cmovncq %[d1], %[r1]\n\t"
+        "cmovncq %[d2], %[r2]\n\t"
+        "cmovncq %[d3], %[r3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [d0] "=&r" (d0), [d1] "=&r" (d1), [d2] "=&r" (d2), [d3] "=&r" (d3)
+        : [bp] "r" (b.data()), [mp] "r" (mod.data()), "m" (b), "m" (mod)
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#else
     U256 s{};
     u128 c = 0;
     for (int i = 0; i < 4; ++i) {
@@ -296,24 +764,70 @@ constexpr std::uint64_t kAteLoopLo = 0x9d797039be763ba8ULL;
         s[i] = static_cast<std::uint64_t>(c);
         c >>= 64;
     }
-    if (c || u256_cmp(s, mod) >= 0) {
-        std::uint64_t borrow = 0;
-        for (int i = 0; i < 4; ++i) {
-            u128 d = static_cast<u128>(s[i]) - mod[i] - borrow;
-            s[i] = static_cast<std::uint64_t>(d);
-            borrow = (d >> 127) ? 1 : 0;
-        }
-    }
-    return s;
+    return u256_cond_sub_254(s, mod);
+#endif
 }
 
-[[nodiscard]] inline U256 u256_sub_mod(const U256& a, const U256& b, const U256& mod) noexcept {
+[[nodiscard]] inline U256 u256_sub_mod_254(const U256& a, const U256& b, const U256& mod) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t m, t0, t1, t2, t3;
+    __asm__ (
+        "subs %[r0], %[r0], %[b0]\n\t"
+        "sbcs %[r1], %[r1], %[b1]\n\t"
+        "sbcs %[r2], %[r2], %[b2]\n\t"
+        "sbcs %[r3], %[r3], %[b3]\n\t"
+        "sbc  %[m], xzr, xzr\n\t"
+        "and  %[t0], %[m0], %[m]\n\t"
+        "and  %[t1], %[m1], %[m]\n\t"
+        "and  %[t2], %[m2], %[m]\n\t"
+        "and  %[t3], %[m3], %[m]\n\t"
+        "adds %[r0], %[r0], %[t0]\n\t"
+        "adcs %[r1], %[r1], %[t1]\n\t"
+        "adcs %[r2], %[r2], %[t2]\n\t"
+        "adc  %[r3], %[r3], %[t3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [m] "=&r" (m), [t0] "=&r" (t0), [t1] "=&r" (t1), [t2] "=&r" (t2), [t3] "=&r" (t3)
+        : [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3]),
+          [m0] "r" (mod[0]), [m1] "r" (mod[1]), [m2] "r" (mod[2]), [m3] "r" (mod[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#elif defined(__x86_64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t d0, d1, d2, d3, m;
+    __asm__ (
+        "subq 0(%[bp]), %[r0]\n\t"
+        "sbbq 8(%[bp]), %[r1]\n\t"
+        "sbbq 16(%[bp]), %[r2]\n\t"
+        "sbbq 24(%[bp]), %[r3]\n\t"
+        "sbbq %[m], %[m]\n\t"
+        "movq %[r0], %[d0]\n\t"
+        "movq %[r1], %[d1]\n\t"
+        "movq %[r2], %[d2]\n\t"
+        "movq %[r3], %[d3]\n\t"
+        "addq 0(%[mp]), %[d0]\n\t"
+        "adcq 8(%[mp]), %[d1]\n\t"
+        "adcq 16(%[mp]), %[d2]\n\t"
+        "adcq 24(%[mp]), %[d3]\n\t"
+        "testq %[m], %[m]\n\t"
+        "cmovnzq %[d0], %[r0]\n\t"
+        "cmovnzq %[d1], %[r1]\n\t"
+        "cmovnzq %[d2], %[r2]\n\t"
+        "cmovnzq %[d3], %[r3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [d0] "=&r" (d0), [d1] "=&r" (d1), [d2] "=&r" (d2), [d3] "=&r" (d3), [m] "=&r" (m)
+        : [bp] "r" (b.data()), [mp] "r" (mod.data()), "m" (b), "m" (mod)
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#else
     U256 d{};
     std::uint64_t borrow = 0;
     for (int i = 0; i < 4; ++i) {
         u128 v = static_cast<u128>(a[i]) - b[i] - borrow;
         d[i] = static_cast<std::uint64_t>(v);
-        borrow = (v >> 127) ? 1 : 0;
+        borrow = static_cast<std::uint64_t>(v >> 127);
     }
     if (borrow) {
         u128 c = 0;
@@ -324,128 +838,140 @@ constexpr std::uint64_t kAteLoopLo = 0x9d797039be763ba8ULL;
         }
     }
     return d;
+#endif
 }
 
-struct MontCtx {
-    U256 mod{};
-    std::uint64_t inv = 0; // -mod^-1 mod 2^64
-    U256 r1{};             // 2^256 mod mod
-    U256 r2{};             // 2^512 mod mod
+// Fast 4-limb CIOS Montgomery multiplication for 254-bit prime moduli (< 2^254 => zero t5 overflow!)
+[[nodiscard]] inline U256 mont_mul_254(const U256& a, const U256& b, const U256& mod, std::uint64_t inv) noexcept {
+    std::uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
+    for (int i = 0; i < 4; ++i) {
+        const std::uint64_t ai = a[static_cast<std::size_t>(i)];
+        u128 c = static_cast<u128>(ai) * b[0] + t0;
+        t0 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(ai) * b[1] + t1;
+        t1 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(ai) * b[2] + t2;
+        t2 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(ai) * b[3] + t3;
+        t3 = static_cast<std::uint64_t>(c);
+        t4 = static_cast<std::uint64_t>(c >> 64);
 
-    static MontCtx build(const U256& m) {
-        MontCtx ctx{};
-        ctx.mod = m;
-        // Newton-Raphson for inv = -m[0]^-1 mod 2^64
-        std::uint64_t x = 1;
-        for (int i = 0; i < 6; ++i) x *= (2ULL - m[0] * x);
-        ctx.inv = ~x + 1ULL; // -x mod 2^64
-
-        BigUint bm;
-        bm.limbs.assign(m.begin(), m.end());
-        bm.trim();
-        BigUint b256;
-        b256.limbs.assign(5, 0);
-        b256.limbs[4] = 1;
-        BigUint br1 = BigUint::mod(b256, bm);
-        BigUint br2 = BigUint::mod_mul(br1, br1, bm);
-        for (std::size_t i = 0; i < std::min<std::size_t>(4, br1.limbs.size()); ++i) ctx.r1[i] = br1.limbs[i];
-        for (std::size_t i = 0; i < std::min<std::size_t>(4, br2.limbs.size()); ++i) ctx.r2[i] = br2.limbs[i];
-        return ctx;
+        const std::uint64_t m = t0 * inv;
+        c = static_cast<u128>(m) * mod[0] + t0;
+        c >>= 64;
+        c += static_cast<u128>(m) * mod[1] + t1;
+        t0 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(m) * mod[2] + t2;
+        t1 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(m) * mod[3] + t3;
+        t2 = static_cast<std::uint64_t>(c); c >>= 64;
+        t3 = t4 + static_cast<std::uint64_t>(c);
     }
-
-    [[nodiscard]] U256 mont_mul(const U256& a, const U256& b) const noexcept {
-        std::uint64_t t[9] = {};
-        for (int i = 0; i < 4; ++i) {
-            u128 carry = 0;
-            for (int j = 0; j < 4; ++j) {
-                carry += static_cast<u128>(a[i]) * b[j] + t[i + j];
-                t[i + j] = static_cast<std::uint64_t>(carry);
-                carry >>= 64;
-            }
-            t[i + 4] = static_cast<std::uint64_t>(carry);
-        }
-        for (int i = 0; i < 4; ++i) {
-            std::uint64_t u = t[i] * inv;
-            u128 carry = 0;
-            for (int j = 0; j < 4; ++j) {
-                carry += static_cast<u128>(u) * mod[j] + t[i + j];
-                t[i + j] = static_cast<std::uint64_t>(carry);
-                carry >>= 64;
-            }
-            for (int k = i + 4; k < 9 && carry; ++k) {
-                carry += t[k];
-                t[k] = static_cast<std::uint64_t>(carry);
-                carry >>= 64;
-            }
-        }
-        U256 res = {t[4], t[5], t[6], t[7]};
-        if (t[8] || u256_cmp(res, mod) >= 0) {
-            std::uint64_t borrow = 0;
-            for (int i = 0; i < 4; ++i) {
-                u128 d = static_cast<u128>(res[i]) - mod[i] - borrow;
-                res[i] = static_cast<std::uint64_t>(d);
-                borrow = (d >> 127) ? 1 : 0;
-            }
-        }
-        return res;
-    }
-
-    [[nodiscard]] U256 to_mont(const U256& a) const noexcept { return mont_mul(a, r2); }
-    [[nodiscard]] U256 from_mont(const U256& a) const noexcept {
-        constexpr U256 one = {1, 0, 0, 0};
-        return mont_mul(a, one);
-    }
-};
-
-const MontCtx& fp_ctx() {
-    static const MontCtx ctx = MontCtx::build(kBn254P);
-    return ctx;
+    return u256_cond_sub_254(U256{t0, t1, t2, t3}, mod);
 }
 
-const MontCtx& fr_ctx() {
-    static const MontCtx ctx = MontCtx::build(kBn254R);
-    return ctx;
+// Dedicated 10-mul 4-limb squaring + 4-round Montgomery reduction for 254-bit prime moduli
+[[nodiscard]] inline U256 mont_sqr_254(const U256& a, const U256& mod, std::uint64_t inv) noexcept {
+    u128 c = static_cast<u128>(a[0]) * a[1];
+    std::uint64_t r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[0]) * a[2];
+    std::uint64_t r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[0]) * a[3];
+    std::uint64_t r3 = static_cast<std::uint64_t>(c);
+    std::uint64_t r4 = static_cast<std::uint64_t>(c >> 64);
+
+    c = static_cast<u128>(a[1]) * a[2] + r3;
+    r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[1]) * a[3] + r4;
+    r4 = static_cast<std::uint64_t>(c);
+    std::uint64_t r5 = static_cast<std::uint64_t>(c >> 64);
+
+    c = static_cast<u128>(a[2]) * a[3] + r5;
+    r5 = static_cast<std::uint64_t>(c);
+    std::uint64_t r6 = static_cast<std::uint64_t>(c >> 64);
+
+    std::uint64_t r7 = r6 >> 63;
+    r6 = (r6 << 1) | (r5 >> 63);
+    r5 = (r5 << 1) | (r4 >> 63);
+    r4 = (r4 << 1) | (r3 >> 63);
+    r3 = (r3 << 1) | (r2 >> 63);
+    r2 = (r2 << 1) | (r1 >> 63);
+    r1 = r1 << 1;
+
+    c = static_cast<u128>(a[0]) * a[0];
+    std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r1; r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[1]) * a[1] + r2; r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r3; r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[2]) * a[2] + r4; r4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r5; r5 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[3]) * a[3] + r6; r6 = static_cast<std::uint64_t>(c); c >>= 64;
+    r7 += static_cast<std::uint64_t>(c);
+
+    // 4-round Montgomery reduction on (r0..r7) (p < 2^254 => fits strictly in r4..r7 < 2*p!)
+    std::uint64_t w[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+    for (int i = 0; i < 4; ++i) {
+        const std::uint64_t m = w[i] * inv;
+        u128 k = static_cast<u128>(m) * mod[0] + w[i];
+        k >>= 64;
+        k += static_cast<u128>(m) * mod[1] + w[i + 1];
+        w[i + 1] = static_cast<std::uint64_t>(k); k >>= 64;
+        k += static_cast<u128>(m) * mod[2] + w[i + 2];
+        w[i + 2] = static_cast<std::uint64_t>(k); k >>= 64;
+        k += static_cast<u128>(m) * mod[3] + w[i + 3];
+        w[i + 3] = static_cast<std::uint64_t>(k); k >>= 64;
+        for (int j = i + 4; j < 8 && k; ++j) {
+            k += w[j];
+            w[j] = static_cast<std::uint64_t>(k);
+            k >>= 64;
+        }
+    }
+    return u256_cond_sub_254(U256{w[4], w[5], w[6], w[7]}, mod);
 }
 
 // Montgomery Fp element
 struct Fp {
     U256 m{}; // Montgomery representation
 
-    static Fp zero() noexcept { return Fp{{0, 0, 0, 0}}; }
-    static Fp one() noexcept { return Fp{fp_ctx().r1}; }
-    static Fp from_std(const U256& v) noexcept { return Fp{fp_ctx().to_mont(v)}; }
-    static Fp from_u64(std::uint64_t v) noexcept { return from_std({v, 0, 0, 0}); }
-    [[nodiscard]] U256 to_std() const noexcept { return fp_ctx().from_mont(m); }
-    [[nodiscard]] bool is_zero() const noexcept { return u256_is_zero(m); }
+    static constexpr Fp zero() noexcept { return Fp{{0, 0, 0, 0}}; }
+    static constexpr Fp one() noexcept { return Fp{kBn254PR1}; }
+    static inline Fp from_std(const U256& v) noexcept { return Fp{mont_mul_254(v, kBn254PR2, kBn254P, kBn254PInv)}; }
+    static inline Fp from_u64(std::uint64_t v) noexcept { return from_std({v, 0, 0, 0}); }
+    [[nodiscard]] inline U256 to_std() const noexcept { return mont_mul_254(m, U256{1, 0, 0, 0}, kBn254P, kBn254PInv); }
+    [[nodiscard]] inline bool is_zero() const noexcept { return u256_is_zero(m); }
     bool operator==(const Fp&) const noexcept = default;
 };
 
-[[nodiscard]] inline Fp operator+(const Fp& a, const Fp& b) noexcept { return Fp{u256_add_mod(a.m, b.m, kBn254P)}; }
-[[nodiscard]] inline Fp operator-(const Fp& a, const Fp& b) noexcept { return Fp{u256_sub_mod(a.m, b.m, kBn254P)}; }
-[[nodiscard]] inline Fp operator-(const Fp& a) noexcept { return a.is_zero() ? a : Fp{u256_sub_mod(kBn254P, a.m, kBn254P)}; }
-[[nodiscard]] inline Fp operator*(const Fp& a, const Fp& b) noexcept { return Fp{fp_ctx().mont_mul(a.m, b.m)}; }
-[[nodiscard]] inline Fp fp_sqr(const Fp& a) noexcept { return a * a; }
+[[nodiscard]] inline Fp operator+(const Fp& a, const Fp& b) noexcept { return Fp{u256_add_mod_254(a.m, b.m, kBn254P)}; }
+[[nodiscard]] inline Fp operator-(const Fp& a, const Fp& b) noexcept { return Fp{u256_sub_mod_254(a.m, b.m, kBn254P)}; }
+[[nodiscard]] inline Fp operator-(const Fp& a) noexcept { return a.is_zero() ? a : Fp{u256_sub_mod_254(kBn254P, a.m, kBn254P)}; }
+[[nodiscard]] inline Fp operator*(const Fp& a, const Fp& b) noexcept { return Fp{mont_mul_254(a.m, b.m, kBn254P, kBn254PInv)}; }
+[[nodiscard]] inline Fp fp_sqr(const Fp& a) noexcept { return Fp{mont_sqr_254(a.m, kBn254P, kBn254PInv)}; }
 
-[[nodiscard]] Fp fp_pow(const Fp& base, const U256& exp) noexcept {
+// 4-bit windowed Fermat inversion a^(p-2) mod p (64 muls vs ~128 bit-by-bit)
+[[nodiscard]] Fp fp_inv(const Fp& a) noexcept {
+    if (a.is_zero()) return Fp::zero();
+    std::array<Fp, 16> tbl{};
+    tbl[0] = Fp::one();
+    tbl[1] = a;
+    for (std::size_t i = 2; i < 16; ++i) tbl[i] = tbl[i - 1] * a;
+    constexpr U256 pm2 = {kBn254P[0] - 2ULL, kBn254P[1], kBn254P[2], kBn254P[3]};
     Fp r = Fp::one();
-    Fp b = base;
-    for (int limb = 0; limb < 4; ++limb) {
-        std::uint64_t w = exp[limb];
-        for (int bit = 0; bit < 64; ++bit) {
-            if ((w >> bit) & 1ULL) r = r * b;
-            b = fp_sqr(b);
+    bool started = false;
+    for (int limb = 3; limb >= 0; --limb) {
+        const std::uint64_t w = pm2[static_cast<std::size_t>(limb)];
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            if (started) {
+                r = fp_sqr(r); r = fp_sqr(r); r = fp_sqr(r); r = fp_sqr(r);
+            }
+            const std::size_t nib = static_cast<std::size_t>((w >> shift) & 0xFULL);
+            if (nib != 0) {
+                r = started ? (r * tbl[nib]) : tbl[nib];
+                started = true;
+            }
         }
     }
     return r;
-}
-
-[[nodiscard]] Fp fp_inv(const Fp& a) noexcept {
-    if (a.is_zero()) return Fp::zero();
-    // Fermat's little theorem: a^(p-2) mod p
-    constexpr U256 pm2 = {
-        kBn254P[0] - 2ULL, kBn254P[1], kBn254P[2], kBn254P[3]
-    };
-    return fp_pow(a, pm2);
 }
 
 // Fp2 = Fp[u] / (u^2 + 1)
@@ -453,10 +979,10 @@ struct Fp2 {
     Fp c0{};
     Fp c1{};
 
-    static Fp2 zero() noexcept { return {Fp::zero(), Fp::zero()}; }
-    static Fp2 one() noexcept { return {Fp::one(), Fp::zero()}; }
-    [[nodiscard]] bool is_zero() const noexcept { return c0.is_zero() && c1.is_zero(); }
-    [[nodiscard]] Fp2 conj() const noexcept { return {c0, -c1}; }
+    static constexpr Fp2 zero() noexcept { return {Fp::zero(), Fp::zero()}; }
+    static constexpr Fp2 one() noexcept { return {Fp::one(), Fp::zero()}; }
+    [[nodiscard]] inline bool is_zero() const noexcept { return c0.is_zero() && c1.is_zero(); }
+    [[nodiscard]] inline Fp2 conj() const noexcept { return {c0, -c1}; }
     bool operator==(const Fp2&) const noexcept = default;
 };
 
@@ -464,32 +990,31 @@ struct Fp2 {
 [[nodiscard]] inline Fp2 operator-(const Fp2& a, const Fp2& b) noexcept { return {a.c0 - b.c0, a.c1 - b.c1}; }
 [[nodiscard]] inline Fp2 operator-(const Fp2& a) noexcept { return {-a.c0, -a.c1}; }
 [[nodiscard]] inline Fp2 operator*(const Fp2& a, const Fp2& b) noexcept {
-    Fp t0 = a.c0 * b.c0;
-    Fp t1 = a.c1 * b.c1;
-    Fp t2 = (a.c0 + a.c1) * (b.c0 + b.c1);
+    const Fp t0 = a.c0 * b.c0;
+    const Fp t1 = a.c1 * b.c1;
+    const Fp t2 = (a.c0 + a.c1) * (b.c0 + b.c1);
     return {t0 - t1, t2 - t0 - t1};
 }
 [[nodiscard]] inline Fp2 fp2_mul_fp(const Fp2& a, const Fp& s) noexcept { return {a.c0 * s, a.c1 * s}; }
 [[nodiscard]] inline Fp2 fp2_sqr(const Fp2& a) noexcept {
-    Fp ab = a.c0 * a.c1;
+    const Fp ab = a.c0 * a.c1;
     return {(a.c0 + a.c1) * (a.c0 - a.c1), ab + ab};
 }
 [[nodiscard]] inline Fp2 fp2_inv(const Fp2& a) noexcept {
-    Fp norm = fp_sqr(a.c0) + fp_sqr(a.c1);
-    Fp inv_n = fp_inv(norm);
+    const Fp norm = fp_sqr(a.c0) + fp_sqr(a.c1);
+    const Fp inv_n = fp_inv(norm);
     return {a.c0 * inv_n, -(a.c1 * inv_n)};
 }
 // Multiply by xi = 9 + u
 [[nodiscard]] inline Fp2 fp2_mul_xi(const Fp2& a) noexcept {
-    Fp x0_2 = a.c0 + a.c0;
-    Fp x0_4 = x0_2 + x0_2;
-    Fp x0_8 = x0_4 + x0_4;
-    Fp x0_9 = x0_8 + a.c0;
-
-    Fp x1_2 = a.c1 + a.c1;
-    Fp x1_4 = x1_2 + x1_2;
-    Fp x1_8 = x1_4 + x1_4;
-    Fp x1_9 = x1_8 + a.c1;
+    const Fp x0_2 = a.c0 + a.c0;
+    const Fp x0_4 = x0_2 + x0_2;
+    const Fp x0_8 = x0_4 + x0_4;
+    const Fp x0_9 = x0_8 + a.c0;
+    const Fp x1_2 = a.c1 + a.c1;
+    const Fp x1_4 = x1_2 + x1_2;
+    const Fp x1_8 = x1_4 + x1_4;
+    const Fp x1_9 = x1_8 + a.c1;
     return {x0_9 - a.c1, a.c0 + x1_9};
 }
 
@@ -507,8 +1032,8 @@ struct Fp2 {
 struct Fp6 {
     Fp2 c0{}, c1{}, c2{};
 
-    static Fp6 zero() noexcept { return {Fp2::zero(), Fp2::zero(), Fp2::zero()}; }
-    static Fp6 one() noexcept { return {Fp2::one(), Fp2::zero(), Fp2::zero()}; }
+    static constexpr Fp6 zero() noexcept { return {Fp2::zero(), Fp2::zero(), Fp2::zero()}; }
+    static constexpr Fp6 one() noexcept { return {Fp2::one(), Fp2::zero(), Fp2::zero()}; }
     bool operator==(const Fp6&) const noexcept = default;
 };
 
@@ -517,20 +1042,20 @@ struct Fp6 {
 [[nodiscard]] inline Fp6 operator-(const Fp6& a) noexcept { return {-a.c0, -a.c1, -a.c2}; }
 [[nodiscard]] inline Fp6 fp6_mul_v(const Fp6& a) noexcept { return {fp2_mul_xi(a.c2), a.c0, a.c1}; }
 [[nodiscard]] inline Fp6 operator*(const Fp6& a, const Fp6& b) noexcept {
-    Fp2 v0 = a.c0 * b.c0;
-    Fp2 v1 = a.c1 * b.c1;
-    Fp2 v2 = a.c2 * b.c2;
-    Fp2 c0 = v0 + fp2_mul_xi((a.c1 + a.c2) * (b.c1 + b.c2) - v1 - v2);
-    Fp2 c1 = (a.c0 + a.c1) * (b.c0 + b.c1) - v0 - v1 + fp2_mul_xi(v2);
-    Fp2 c2 = (a.c0 + a.c2) * (b.c0 + b.c2) - v0 + v1 - v2;
+    const Fp2 v0 = a.c0 * b.c0;
+    const Fp2 v1 = a.c1 * b.c1;
+    const Fp2 v2 = a.c2 * b.c2;
+    const Fp2 c0 = v0 + fp2_mul_xi((a.c1 + a.c2) * (b.c1 + b.c2) - v1 - v2);
+    const Fp2 c1 = (a.c0 + a.c1) * (b.c0 + b.c1) - v0 - v1 + fp2_mul_xi(v2);
+    const Fp2 c2 = (a.c0 + a.c2) * (b.c0 + b.c2) - v0 + v1 - v2;
     return {c0, c1, c2};
 }
 [[nodiscard]] inline Fp6 fp6_inv(const Fp6& a) noexcept {
-    Fp2 t0 = fp2_sqr(a.c0) - fp2_mul_xi(a.c1 * a.c2);
-    Fp2 t1 = fp2_mul_xi(fp2_sqr(a.c2)) - a.c0 * a.c1;
-    Fp2 t2 = fp2_sqr(a.c1) - a.c0 * a.c2;
-    Fp2 norm = a.c0 * t0 + fp2_mul_xi(a.c2 * t1 + a.c1 * t2);
-    Fp2 inv_n = fp2_inv(norm);
+    const Fp2 t0 = fp2_sqr(a.c0) - fp2_mul_xi(a.c1 * a.c2);
+    const Fp2 t1 = fp2_mul_xi(fp2_sqr(a.c2)) - a.c0 * a.c1;
+    const Fp2 t2 = fp2_sqr(a.c1) - a.c0 * a.c2;
+    const Fp2 norm = a.c0 * t0 + fp2_mul_xi(a.c2 * t1 + a.c1 * t2);
+    const Fp2 inv_n = fp2_inv(norm);
     return {t0 * inv_n, t1 * inv_n, t2 * inv_n};
 }
 
@@ -538,39 +1063,81 @@ struct Fp6 {
 struct Fp12 {
     Fp6 c0{}, c1{};
 
-    static Fp12 one() noexcept { return {Fp6::one(), Fp6::zero()}; }
-    [[nodiscard]] Fp12 conj() const noexcept { return {c0, -c1}; }
+    static constexpr Fp12 one() noexcept { return {Fp6::one(), Fp6::zero()}; }
+    [[nodiscard]] inline Fp12 conj() const noexcept { return {c0, -c1}; }
     bool operator==(const Fp12&) const noexcept = default;
 };
 
 [[nodiscard]] inline Fp12 operator*(const Fp12& a, const Fp12& b) noexcept {
-    Fp6 v0 = a.c0 * b.c0;
-    Fp6 v1 = a.c1 * b.c1;
+    const Fp6 v0 = a.c0 * b.c0;
+    const Fp6 v1 = a.c1 * b.c1;
     return {v0 + fp6_mul_v(v1), (a.c0 + a.c1) * (b.c0 + b.c1) - v0 - v1};
 }
 [[nodiscard]] inline Fp12 fp12_sqr(const Fp12& a) noexcept {
-    Fp6 ab = a.c0 * a.c1;
+    const Fp6 ab = a.c0 * a.c1;
     return {(a.c0 + a.c1) * (a.c0 + fp6_mul_v(a.c1)) - ab - fp6_mul_v(ab), ab + ab};
 }
 [[nodiscard]] inline Fp12 fp12_inv(const Fp12& a) noexcept {
-    Fp6 norm = (a.c0 * a.c0) - fp6_mul_v(a.c1 * a.c1);
-    Fp6 inv_n = fp6_inv(norm);
+    const Fp6 norm = (a.c0 * a.c0) - fp6_mul_v(a.c1 * a.c1);
+    const Fp6 inv_n = fp6_inv(norm);
     return {a.c0 * inv_n, -(a.c1 * inv_n)};
+}
+
+// Sparse Fp12 multiplication by D-type twist line ((c00, 0, 0), (c10, c11, 0)): 13 Fp2 muls vs 18 dense
+[[nodiscard]] inline Fp12 fp12_mul_034(const Fp12& a, const Fp2& c00, const Fp2& c10, const Fp2& c11) noexcept {
+    const Fp6 v0{a.c0.c0 * c00, a.c0.c1 * c00, a.c0.c2 * c00};
+    const Fp2 t0 = a.c1.c0 * c10;
+    const Fp2 t1 = a.c1.c1 * c11;
+    const Fp6 v1{
+        t0 + fp2_mul_xi(a.c1.c2 * c11),
+        (a.c1.c0 + a.c1.c1) * (c10 + c11) - t0 - t1,
+        t1 + a.c1.c2 * c10,
+    };
+    const Fp6 s = a.c0 + a.c1;
+    const Fp2 d0 = c00 + c10;
+    const Fp2 u0 = s.c0 * d0;
+    const Fp2 u1 = s.c1 * c11;
+    const Fp6 m{
+        u0 + fp2_mul_xi(s.c2 * c11),
+        (s.c0 + s.c1) * (d0 + c11) - u0 - u1,
+        u1 + s.c2 * d0,
+    };
+    return {v0 + fp6_mul_v(v1), m - v0 - v1};
+}
+
+// Granger-Scott cyclotomic squaring in G_{Phi_6}(Fp2): only 6 Fp2 squarings!
+[[nodiscard]] inline Fp12 fp12_cyc_sqr(const Fp12& f) noexcept {
+    auto fp4_sqr = [](const Fp2& x, const Fp2& y, Fp2& r0, Fp2& r1) noexcept {
+        const Fp2 t0 = fp2_sqr(x);
+        const Fp2 t1 = fp2_sqr(y);
+        r0 = t0 + fp2_mul_xi(t1);
+        r1 = fp2_sqr(x + y) - t0 - t1;
+    };
+    auto sub2 = [](const Fp2& t, const Fp2& orig) noexcept -> Fp2 {
+        return (t + t + t) - (orig + orig);
+    };
+    auto add2 = [](const Fp2& t, const Fp2& orig) noexcept -> Fp2 {
+        return (t + t + t) + (orig + orig);
+    };
+    Fp2 t00, t01, t10, t11, t20, t21;
+    fp4_sqr(f.c0.c0, f.c1.c1, t00, t01);
+    fp4_sqr(f.c1.c0, f.c0.c2, t10, t11);
+    fp4_sqr(f.c0.c1, f.c1.c2, t20, t21);
+    return {
+        Fp6{sub2(t00, f.c0.c0), sub2(t10, f.c0.c1), sub2(t20, f.c0.c2)},
+        Fp6{add2(fp2_mul_xi(t21), f.c1.c0), add2(t01, f.c1.c1), add2(t11, f.c1.c2)},
+    };
 }
 
 struct Bn254PairingConsts {
     Fp2 g1, g2, g3, g4, g5; // xi^((p-1)/6 * k) for k=1..5
     Fp2 twist_b;            // 3 / (9 + u)
-    BigUint hard_exp;       // (p^4 - p^2 + 1) / r
 
     static Bn254PairingConsts build() {
         Bn254PairingConsts c{};
-        BigUint bp, br;
+        BigUint bp;
         bp.limbs.assign(kBn254P.begin(), kBn254P.end());
         bp.trim();
-        br.limbs.assign(kBn254R.begin(), kBn254R.end());
-        br.trim();
-
         BigUint pm1 = BigUint::sub(bp, BigUint(1));
         auto [q6, rem6] = BigUint::divmod(pm1, BigUint(6));
         (void)rem6;
@@ -581,15 +1148,7 @@ struct Bn254PairingConsts {
         c.g3 = c.g2 * c.g1;
         c.g4 = fp2_sqr(c.g2);
         c.g5 = c.g4 * c.g1;
-
         c.twist_b = fp2_mul_fp(fp2_inv(xi), Fp::from_u64(3));
-
-        BigUint p2 = BigUint::mul(bp, bp);
-        BigUint p4 = BigUint::mul(p2, p2);
-        BigUint phi12 = BigUint::add(BigUint::sub(p4, p2), BigUint(1));
-        auto [q_hard, rem_hard] = BigUint::divmod(phi12, br);
-        (void)rem_hard;
-        c.hard_exp = std::move(q_hard);
         return c;
     }
 };
@@ -599,165 +1158,411 @@ const Bn254PairingConsts& pairing_consts() {
     return c;
 }
 
-[[nodiscard]] Fp12 fp12_frob1(const Fp12& a) noexcept {
+[[nodiscard]] inline Fp12 fp12_frob1(const Fp12& a) noexcept {
     const auto& c = pairing_consts();
     Fp6 n0{a.c0.c0.conj(), a.c0.c1.conj() * c.g2, a.c0.c2.conj() * c.g4};
     Fp6 n1{a.c1.c0.conj() * c.g1, a.c1.c1.conj() * c.g3, a.c1.c2.conj() * c.g5};
     return {n0, n1};
 }
 
-[[nodiscard]] Fp12 fp12_pow_big(const Fp12& base, const BigUint& exp) noexcept {
-    Fp12 r = Fp12::one();
-    Fp12 b = base;
-    for (std::size_t i = 0; i < exp.bit_length(); ++i) {
-        if (exp.get_bit(i)) r = r * b;
-        b = fp12_sqr(b);
+// Cyclotomic exponentiation f^u (u = 0x44e992b44a6909f1, 63 bits) using Granger-Scott squarings
+[[nodiscard]] inline Fp12 fp12_cyc_exp_u(const Fp12& f) noexcept {
+    Fp12 r = f;
+    for (int bit = 61; bit >= 0; --bit) {
+        r = fp12_cyc_sqr(r);
+        if ((kBn254U >> bit) & 1ULL) r = r * f;
     }
     return r;
 }
 
-// Internal G1 / G2 affine points in Montgomery Fp/Fp2 for fast pairing & curve ops
-struct G1M {
-    Fp x{}, y{};
-    bool inf = true;
-};
+// Internal G1 / G2 affine & Jacobian points in Montgomery Fp/Fp2 (curve a = 0!)
+struct G1M { Fp x{}, y{}; bool inf = true; };
+struct G1J { Fp X{}, Y{}, Z{}; }; // O iff Z == 0
+struct G2M { Fp2 x{}, y{}; bool inf = true; };
+struct G2J { Fp2 X{}, Y{}, Z{}; }; // O iff Z == 0
 
-struct G2M {
-    Fp2 x{}, y{};
-    bool inf = true;
-};
-
-[[nodiscard]] G1M to_g1m(const Bn254G1& p) noexcept {
+[[nodiscard]] inline G1M to_g1m(const Bn254G1& p) noexcept {
     if (p.infinity) return G1M{};
     return G1M{Fp::from_std(p.x), Fp::from_std(p.y), false};
 }
-
-[[nodiscard]] Bn254G1 from_g1m(const G1M& p) noexcept {
+[[nodiscard]] inline Bn254G1 from_g1m(const G1M& p) noexcept {
     if (p.inf) return Bn254G1{};
     return Bn254G1{p.x.to_std(), p.y.to_std(), false};
 }
-
-[[nodiscard]] G2M to_g2m(const Bn254G2& p) noexcept {
+[[nodiscard]] inline G2M to_g2m(const Bn254G2& p) noexcept {
     if (p.infinity) return G2M{};
     return G2M{{Fp::from_std(p.x.c0), Fp::from_std(p.x.c1)}, {Fp::from_std(p.y.c0), Fp::from_std(p.y.c1)}, false};
 }
-
-[[nodiscard]] Bn254G2 from_g2m(const G2M& p) noexcept {
+[[nodiscard]] inline Bn254G2 from_g2m(const G2M& p) noexcept {
     if (p.inf) return Bn254G2{};
     return Bn254G2{{p.x.c0.to_std(), p.x.c1.to_std()}, {p.y.c0.to_std(), p.y.c1.to_std()}, false};
 }
 
-[[nodiscard]] G1M g1m_add(const G1M& a, const G1M& b) noexcept {
-    if (a.inf) return b;
-    if (b.inf) return a;
-    if (a.x == b.x) {
-        if (a.y == b.y) {
-            if (a.y.is_zero()) return G1M{};
-            Fp x2 = fp_sqr(a.x);
-            Fp num = x2 + x2 + x2;
-            Fp den = a.y + a.y;
-            Fp lam = num * fp_inv(den);
-            Fp x3 = fp_sqr(lam) - a.x - a.x;
-            Fp y3 = lam * (a.x - x3) - a.y;
-            return {x3, y3, false};
-        }
-        return G1M{};
-    }
-    Fp lam = (b.y - a.y) * fp_inv(b.x - a.x);
-    Fp x3 = fp_sqr(lam) - a.x - b.x;
-    Fp y3 = lam * (a.x - x3) - a.y;
-    return {x3, y3, false};
+// Jacobian G1 doubling (a = 0: dbl-2009-l, 2M + 5S, ZERO fp_inv!)
+[[nodiscard]] inline G1J g1j_dbl(const G1J& P) noexcept {
+    if (P.Z.is_zero() || P.Y.is_zero()) return {Fp::zero(), Fp::one(), Fp::zero()};
+    const Fp A = fp_sqr(P.X);
+    const Fp B = fp_sqr(P.Y);
+    const Fp C = fp_sqr(B);
+    Fp D = fp_sqr(P.X + B) - A - C;
+    D = D + D;
+    const Fp E = A + A + A;
+    const Fp F = fp_sqr(E);
+    const Fp X3 = F - (D + D);
+    const Fp C2 = C + C;
+    const Fp C4 = C2 + C2;
+    const Fp C8 = C4 + C4;
+    const Fp Y3 = E * (D - X3) - C8;
+    const Fp Z3 = (P.Y + P.Y) * P.Z;
+    return {X3, Y3, Z3};
 }
 
-[[nodiscard]] G2M g2m_add(const G2M& a, const G2M& b) noexcept {
-    if (a.inf) return b;
-    if (b.inf) return a;
-    if (a.x == b.x) {
-        if (a.y == b.y) {
-            if (a.y.is_zero()) return G2M{};
-            Fp2 x2 = fp2_sqr(a.x);
-            Fp2 num = x2 + x2 + x2;
-            Fp2 den = a.y + a.y;
-            Fp2 lam = num * fp2_inv(den);
-            Fp2 x3 = fp2_sqr(lam) - a.x - a.x;
-            Fp2 y3 = lam * (a.x - x3) - a.y;
-            return {x3, y3, false};
-        }
-        return G2M{};
+[[nodiscard]] inline G1J g1j_madd(const G1J& P, const G1M& Q) noexcept {
+    if (Q.inf) return P;
+    if (P.Z.is_zero()) return {Q.x, Q.y, Fp::one()};
+    const Fp z1z1 = fp_sqr(P.Z);
+    const Fp u2 = Q.x * z1z1;
+    const Fp s2 = Q.y * (P.Z * z1z1);
+    const Fp H = u2 - P.X;
+    const Fp R = s2 - P.Y;
+    if (H.is_zero()) {
+        if (R.is_zero()) return g1j_dbl(P);
+        return {Fp::zero(), Fp::one(), Fp::zero()};
     }
-    Fp2 lam = (b.y - a.y) * fp2_inv(b.x - a.x);
-    Fp2 x3 = fp2_sqr(lam) - a.x - b.x;
-    Fp2 y3 = lam * (a.x - x3) - a.y;
-    return {x3, y3, false};
+    const Fp HH = fp_sqr(H);
+    const Fp HHH = H * HH;
+    const Fp V = P.X * HH;
+    const Fp X3 = fp_sqr(R) - HHH - (V + V);
+    const Fp Y3 = R * (V - X3) - P.Y * HHH;
+    const Fp Z3 = P.Z * H;
+    return {X3, Y3, Z3};
 }
 
-[[nodiscard]] G2M g2m_frob(const G2M& q) noexcept {
+[[nodiscard]] inline G1J g1j_add(const G1J& P, const G1J& Q) noexcept {
+    if (P.Z.is_zero()) return Q;
+    if (Q.Z.is_zero()) return P;
+    const Fp z1z1 = fp_sqr(P.Z);
+    const Fp z2z2 = fp_sqr(Q.Z);
+    const Fp u1 = P.X * z2z2;
+    const Fp u2 = Q.X * z1z1;
+    const Fp s1 = P.Y * (Q.Z * z2z2);
+    const Fp s2 = Q.Y * (P.Z * z1z1);
+    const Fp H = u2 - u1;
+    const Fp R = s2 - s1;
+    if (H.is_zero()) {
+        if (R.is_zero()) return g1j_dbl(P);
+        return {Fp::zero(), Fp::one(), Fp::zero()};
+    }
+    const Fp HH = fp_sqr(H);
+    const Fp HHH = H * HH;
+    const Fp V = u1 * HH;
+    const Fp X3 = fp_sqr(R) - HHH - (V + V);
+    const Fp Y3 = R * (V - X3) - s1 * HHH;
+    const Fp Z3 = P.Z * Q.Z * H;
+    return {X3, Y3, Z3};
+}
+
+[[nodiscard]] inline G1M g1j_to_aff(const G1J& P) noexcept {
+    if (P.Z.is_zero()) return G1M{};
+    const Fp zi = fp_inv(P.Z);
+    const Fp zi2 = fp_sqr(zi);
+    return {P.X * zi2, P.Y * (zi2 * zi), false};
+}
+
+// 4-bit windowed Jacobian G1 scalar multiplication (1 single inversion at the end!)
+[[nodiscard]] G1J g1j_mul(const G1M& P, const U256& s) noexcept {
+    if (P.inf || u256_is_zero(s)) return {Fp::zero(), Fp::one(), Fp::zero()};
+    std::array<G1J, 16> tbl{};
+    tbl[0] = {Fp::zero(), Fp::one(), Fp::zero()};
+    tbl[1] = {P.x, P.y, Fp::one()};
+    for (std::size_t i = 2; i < 16; ++i) tbl[i] = g1j_madd(tbl[i - 1], P);
+    G1J acc{Fp::zero(), Fp::one(), Fp::zero()};
+    bool started = false;
+    for (int limb = 3; limb >= 0; --limb) {
+        const std::uint64_t w = s[static_cast<std::size_t>(limb)];
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            if (started) {
+                acc = g1j_dbl(acc); acc = g1j_dbl(acc); acc = g1j_dbl(acc); acc = g1j_dbl(acc);
+            }
+            const std::size_t nib = static_cast<std::size_t>((w >> shift) & 0xFULL);
+            if (nib != 0) {
+                acc = started ? g1j_add(acc, tbl[nib]) : tbl[nib];
+                started = true;
+            }
+        }
+    }
+    return acc;
+}
+
+// Jacobian G2 doubling & addition (a = 0, ZERO fp2_inv!)
+[[nodiscard]] inline G2J g2j_dbl(const G2J& P) noexcept {
+    if (P.Z.is_zero() || P.Y.is_zero()) return {Fp2::zero(), Fp2::one(), Fp2::zero()};
+    const Fp2 A = fp2_sqr(P.X);
+    const Fp2 B = fp2_sqr(P.Y);
+    const Fp2 C = fp2_sqr(B);
+    Fp2 D = fp2_sqr(P.X + B) - A - C;
+    D = D + D;
+    const Fp2 E = A + A + A;
+    const Fp2 F = fp2_sqr(E);
+    const Fp2 X3 = F - (D + D);
+    const Fp2 C2 = C + C;
+    const Fp2 C4 = C2 + C2;
+    const Fp2 C8 = C4 + C4;
+    const Fp2 Y3 = E * (D - X3) - C8;
+    const Fp2 Z3 = (P.Y + P.Y) * P.Z;
+    return {X3, Y3, Z3};
+}
+
+[[nodiscard]] inline G2J g2j_madd(const G2J& P, const G2M& Q) noexcept {
+    if (Q.inf) return P;
+    if (P.Z.is_zero()) return {Q.x, Q.y, Fp2::one()};
+    const Fp2 z1z1 = fp2_sqr(P.Z);
+    const Fp2 u2 = Q.x * z1z1;
+    const Fp2 s2 = Q.y * (P.Z * z1z1);
+    const Fp2 H = u2 - P.X;
+    const Fp2 R = s2 - P.Y;
+    if (H.is_zero()) {
+        if (R.is_zero()) return g2j_dbl(P);
+        return {Fp2::zero(), Fp2::one(), Fp2::zero()};
+    }
+    const Fp2 HH = fp2_sqr(H);
+    const Fp2 HHH = H * HH;
+    const Fp2 V = P.X * HH;
+    const Fp2 X3 = fp2_sqr(R) - HHH - (V + V);
+    const Fp2 Y3 = R * (V - X3) - P.Y * HHH;
+    const Fp2 Z3 = P.Z * H;
+    return {X3, Y3, Z3};
+}
+
+[[nodiscard]] inline G2J g2j_add(const G2J& P, const G2J& Q) noexcept {
+    if (P.Z.is_zero()) return Q;
+    if (Q.Z.is_zero()) return P;
+    const Fp2 z1z1 = fp2_sqr(P.Z);
+    const Fp2 z2z2 = fp2_sqr(Q.Z);
+    const Fp2 u1 = P.X * z2z2;
+    const Fp2 u2 = Q.X * z1z1;
+    const Fp2 s1 = P.Y * (Q.Z * z2z2);
+    const Fp2 s2 = Q.Y * (P.Z * z1z1);
+    const Fp2 H = u2 - u1;
+    const Fp2 R = s2 - s1;
+    if (H.is_zero()) {
+        if (R.is_zero()) return g2j_dbl(P);
+        return {Fp2::zero(), Fp2::one(), Fp2::zero()};
+    }
+    const Fp2 HH = fp2_sqr(H);
+    const Fp2 HHH = H * HH;
+    const Fp2 V = u1 * HH;
+    const Fp2 X3 = fp2_sqr(R) - HHH - (V + V);
+    const Fp2 Y3 = R * (V - X3) - s1 * HHH;
+    const Fp2 Z3 = P.Z * Q.Z * H;
+    return {X3, Y3, Z3};
+}
+
+[[nodiscard]] inline G2M g2j_to_aff(const G2J& P) noexcept {
+    if (P.Z.is_zero()) return G2M{};
+    const Fp2 zi = fp2_inv(P.Z);
+    const Fp2 zi2 = fp2_sqr(zi);
+    return {P.X * zi2, P.Y * (zi2 * zi), false};
+}
+
+[[nodiscard]] G2J g2j_mul_u64(const G2J& P, std::uint64_t s) noexcept {
+    if (P.Z.is_zero() || s == 0) return {Fp2::zero(), Fp2::one(), Fp2::zero()};
+    G2J acc{Fp2::zero(), Fp2::one(), Fp2::zero()};
+    const int top = 63 - std::countl_zero(s);
+    for (int bit = top; bit >= 0; --bit) {
+        if (!acc.Z.is_zero()) acc = g2j_dbl(acc);
+        if ((s >> bit) & 1ULL) acc = g2j_add(acc, P);
+    }
+    return acc;
+}
+
+[[nodiscard]] G2J g2j_mul(const G2M& P, const U256& s) noexcept {
+    if (P.inf || u256_is_zero(s)) return {Fp2::zero(), Fp2::one(), Fp2::zero()};
+    std::array<G2J, 16> tbl{};
+    tbl[0] = {Fp2::zero(), Fp2::one(), Fp2::zero()};
+    tbl[1] = {P.x, P.y, Fp2::one()};
+    for (std::size_t i = 2; i < 16; ++i) tbl[i] = g2j_madd(tbl[i - 1], P);
+    G2J acc{Fp2::zero(), Fp2::one(), Fp2::zero()};
+    bool started = false;
+    for (int limb = 3; limb >= 0; --limb) {
+        const std::uint64_t w = s[static_cast<std::size_t>(limb)];
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            if (started) {
+                acc = g2j_dbl(acc); acc = g2j_dbl(acc); acc = g2j_dbl(acc); acc = g2j_dbl(acc);
+            }
+            const std::size_t nib = static_cast<std::size_t>((w >> shift) & 0xFULL);
+            if (nib != 0) {
+                acc = started ? g2j_add(acc, tbl[nib]) : tbl[nib];
+                started = true;
+            }
+        }
+    }
+    return acc;
+}
+
+[[nodiscard]] inline G2M g2m_frob(const G2M& q) noexcept {
     if (q.inf) return q;
     const auto& c = pairing_consts();
     return {q.x.conj() * c.g2, q.y.conj() * c.g3, false};
 }
 
-// D-type twist line evaluation l_{T, R}(P) = yP - lam*xP*w + (lam*xT - yT)*v*w
-[[nodiscard]] Fp12 eval_line_double(G2M& t, const G1M& p) noexcept {
-    if (t.inf || t.y.is_zero()) {
-        t = G2M{};
-        return Fp12::one();
-    }
-    Fp2 x2 = fp2_sqr(t.x);
-    Fp2 lam = (x2 + x2 + x2) * fp2_inv(t.y + t.y);
-    Fp2 x3 = fp2_sqr(lam) - t.x - t.x;
-    Fp2 y3 = lam * (t.x - x3) - t.y;
-    Fp2 c10 = -(fp2_mul_fp(lam, p.x));
-    Fp2 c11 = lam * t.x - t.y;
-    t = {x3, y3, false};
-    return {Fp6{{p.y, Fp::zero()}, Fp2::zero(), Fp2::zero()}, Fp6{c10, c11, Fp2::zero()}};
+// Fast exact BN254 G2 subgroup membership check: ker(psi - [6u^2]) == E'(Fp2)[r] == G2!
+// Zero inversions, ~125 doublings instead of 254 affine inversions (~75x faster than r*Q)!
+[[nodiscard]] inline bool g2m_is_in_subgroup(const G2M& q) noexcept {
+    if (q.inf) return true;
+    const G2M psi_q = g2m_frob(q);
+    // Compute [6u^2]Q = [6]([u]([u]Q)) in Jacobian coordinates
+    const G2J qj{q.x, q.y, Fp2::one()};
+    const G2J uq = g2j_mul_u64(qj, kBn254U);
+    const G2J u2q = g2j_mul_u64(uq, kBn254U);
+    const G2J u2q_2 = g2j_dbl(u2q);
+    const G2J u2q_4 = g2j_dbl(u2q_2);
+    const G2J lhs = g2j_add(u2q_4, u2q_2); // 6*u^2 * Q
+    if (lhs.Z.is_zero()) return false;
+    // Projective equality against affine psi_q (Z = 1): lhs.X == psi_q.x * Z^2 && lhs.Y == psi_q.y * Z^3
+    const Fp2 z2 = fp2_sqr(lhs.Z);
+    const Fp2 z3 = z2 * lhs.Z;
+    return lhs.X == (psi_q.x * z2) && lhs.Y == (psi_q.y * z3);
 }
 
-[[nodiscard]] Fp12 eval_line_add(G2M& t, const G2M& q, const G1M& p) noexcept {
-    if (t.inf) {
-        t = q;
-        return Fp12::one();
+// Zero-inversion Jacobian D-type twist line doubling + sparse Fp12 multiply
+inline void miller_dbl_step(Fp12& f, G2J& t, const G1M& p) noexcept {
+    if (t.Z.is_zero() || t.Y.is_zero()) {
+        t = {Fp2::zero(), Fp2::one(), Fp2::zero()};
+        return;
     }
-    if (q.inf) return Fp12::one();
-    if (t.x == q.x) {
-        if (t.y == q.y) return eval_line_double(t, p);
-        t = G2M{};
-        return Fp12::one();
-    }
-    Fp2 lam = (q.y - t.y) * fp2_inv(q.x - t.x);
-    Fp2 x3 = fp2_sqr(lam) - t.x - q.x;
-    Fp2 y3 = lam * (t.x - x3) - t.y;
-    Fp2 c10 = -(fp2_mul_fp(lam, p.x));
-    Fp2 c11 = lam * t.x - t.y;
-    t = {x3, y3, false};
-    return {Fp6{{p.y, Fp::zero()}, Fp2::zero(), Fp2::zero()}, Fp6{c10, c11, Fp2::zero()}};
+    const Fp2 A = fp2_sqr(t.X);
+    const Fp2 B = fp2_sqr(t.Y);
+    const Fp2 C = fp2_sqr(B);
+    const Fp2 Z2 = fp2_sqr(t.Z);
+    Fp2 D = fp2_sqr(t.X + B) - A - C;
+    D = D + D;
+    const Fp2 E = A + A + A;
+    const Fp2 F = fp2_sqr(E);
+    const Fp2 X3 = F - (D + D);
+    const Fp2 C2 = C + C;
+    const Fp2 C4 = C2 + C2;
+    const Fp2 C8 = C4 + C4;
+    const Fp2 Y3 = E * (D - X3) - C8;
+    const Fp2 Z3 = (t.Y + t.Y) * t.Z;
+    const Fp2 c00 = fp2_mul_fp(Z3 * Z2, p.y);
+    const Fp2 c10 = -fp2_mul_fp(E * Z2, p.x);
+    const Fp2 c11 = E * t.X - (B + B);
+    t = {X3, Y3, Z3};
+    f = fp12_mul_034(f, c00, c10, c11);
 }
 
-[[nodiscard]] Fp12 bn254_miller_loop(const G1M& p, const G2M& q) noexcept {
-    if (p.inf || q.inf) return Fp12::one();
-    G2M t = q;
+// Zero-inversion Jacobian D-type twist line mixed addition + sparse Fp12 multiply
+inline void miller_madd_step(Fp12& f, G2J& t, const G2M& q, const G1M& p) noexcept {
+    if (q.inf) return;
+    if (t.Z.is_zero()) {
+        t = {q.x, q.y, Fp2::one()};
+        return;
+    }
+    const Fp2 z1z1 = fp2_sqr(t.Z);
+    const Fp2 u2 = q.x * z1z1;
+    const Fp2 s2 = q.y * (t.Z * z1z1);
+    const Fp2 H = u2 - t.X;
+    const Fp2 R = s2 - t.Y;
+    if (H.is_zero()) {
+        if (R.is_zero()) {
+            miller_dbl_step(f, t, p);
+        } else {
+            t = {Fp2::zero(), Fp2::one(), Fp2::zero()};
+        }
+        return;
+    }
+    const Fp2 HH = fp2_sqr(H);
+    const Fp2 HHH = H * HH;
+    const Fp2 V = t.X * HH;
+    const Fp2 X3 = fp2_sqr(R) - HHH - (V + V);
+    const Fp2 Y3 = R * (V - X3) - t.Y * HHH;
+    const Fp2 Z3 = t.Z * H;
+    const Fp2 c00 = fp2_mul_fp(Z3, p.y);
+    const Fp2 c10 = -fp2_mul_fp(R, p.x);
+    const Fp2 c11 = R * q.x - Z3 * q.y;
+    t = {X3, Y3, Z3};
+    f = fp12_mul_034(f, c00, c10, c11);
+}
+
+// Shared multi-pairing Miller loop over 2-NAF(6u + 2): 1 shared Fp12 squaring per bit for all pairs!
+[[nodiscard]] Fp12 bn254_multi_miller_loop(std::span<const std::pair<G1M, G2M>> active) noexcept {
+    if (active.empty()) return Fp12::one();
+    constexpr std::size_t kStackMax = 8;
+    std::array<G2J, kStackMax> t_stack{};
+    std::array<G2M, kStackMax> negq_stack{};
+    std::vector<G2J> t_heap;
+    std::vector<G2M> negq_heap;
+    G2J* ts = t_stack.data();
+    G2M* negqs = negq_stack.data();
+    if (active.size() > kStackMax) {
+        t_heap.resize(active.size());
+        negq_heap.resize(active.size());
+        ts = t_heap.data();
+        negqs = negq_heap.data();
+    }
+    for (std::size_t i = 0; i < active.size(); ++i) {
+        ts[i] = {active[i].second.x, active[i].second.y, Fp2::one()};
+        negqs[i] = {active[i].second.x, -active[i].second.y, false};
+    }
+
     Fp12 f = Fp12::one();
-    // 6u + 2 = (kAteLoopHi << 64) | kAteLoopLo, MSB is bit 64 (value 1)
-    for (int bit = 63; bit >= 0; --bit) {
-        f = fp12_sqr(f) * eval_line_double(t, p);
-        if ((kAteLoopLo >> bit) & 1ULL) {
-            f = f * eval_line_add(t, q, p);
+    // kAteLoopNaf[65] == +1 is MSB, loop bit 64 down to 0
+    for (int bit = 64; bit >= 0; --bit) {
+        f = fp12_sqr(f);
+        const std::int8_t naf = kAteLoopNaf[static_cast<std::size_t>(bit)];
+        for (std::size_t i = 0; i < active.size(); ++i) {
+            miller_dbl_step(f, ts[i], active[i].first);
+            if (naf == 1) {
+                miller_madd_step(f, ts[i], active[i].second, active[i].first);
+            } else if (naf == -1) {
+                miller_madd_step(f, ts[i], negqs[i], active[i].first);
+            }
         }
     }
-    G2M q1 = g2m_frob(q);
-    G2M q2 = g2m_frob(q1);
-    q2.y = -q2.y;
-    f = f * eval_line_add(t, q1, p);
-    f = f * eval_line_add(t, q2, p);
+    // Frobenius endomorphism steps: Q1 = frob(Q), Q2 = -frob^2(Q)
+    for (std::size_t i = 0; i < active.size(); ++i) {
+        const G2M q1 = g2m_frob(active[i].second);
+        G2M q2 = g2m_frob(q1);
+        q2.y = -q2.y;
+        miller_madd_step(f, ts[i], q1, active[i].first);
+        miller_madd_step(f, ts[i], q2, active[i].first);
+    }
     return f;
 }
 
+// Fuentes-Castaneda et al. (2011) cyclotomic final exponentiation:
+// Computes f^(c * (p^4 - p^2 + 1) / r) with gcd(c, r) == 1 using only 3 exp_u calls + Granger-Scott squarings!
 [[nodiscard]] Fp12 bn254_final_exp(const Fp12& f) noexcept {
-    // Easy part: f1 = f^(p^6 - 1), f2 = f1^(p^2 + 1)
-    Fp12 f1 = f.conj() * fp12_inv(f);
-    Fp12 f2 = fp12_frob1(fp12_frob1(f1)) * f1;
-    // Hard part: f2^((p^4 - p^2 + 1) / r)
-    return fp12_pow_big(f2, pairing_consts().hard_exp);
+    // Easy part: f2 = f^((p^6 - 1)(p^2 + 1)) lies in the cyclotomic subgroup G_{Phi_6}(Fp2)
+    const Fp12 f1 = f.conj() * fp12_inv(f);
+    const Fp12 f2 = fp12_frob1(fp12_frob1(f1)) * f1;
+
+    // Hard part (Fuentes-Castaneda): 3 x 63-bit cyclotomic exp_u + 10 Fp12 muls
+    const Fp12 ft1 = fp12_cyc_exp_u(f2);   // f2^u
+    const Fp12 ft2 = fp12_cyc_exp_u(ft1);  // f2^(u^2)
+    const Fp12 ft3 = fp12_cyc_exp_u(ft2);  // f2^(u^3)
+
+    const Fp12 a = fp12_cyc_sqr(ft1);      // f2^(2u)
+    const Fp12 b = fp12_cyc_sqr(a);        // f2^(4u)
+
+    const Fp12 d2 = fp12_cyc_sqr(ft2);     // f2^(2u^2)
+    const Fp12 d4 = fp12_cyc_sqr(d2);      // f2^(4u^2)
+    const Fp12 d = d2 * d4;                // f2^(6u^2)
+
+    const Fp12 g2 = fp12_cyc_sqr(ft3);     // f2^(2u^3)
+    const Fp12 g4 = fp12_cyc_sqr(g2);      // f2^(4u^3)
+    const Fp12 g = fp12_cyc_sqr(g2 * g4);  // f2^(12u^3)
+
+    const Fp12 y1 = g * d * b;             // lambda_1 = 12u^3 + 6u^2 + 4u
+    const Fp12 y2 = y1 * a;                // lambda_2 = 12u^3 + 6u^2 + 6u
+    const Fp12 y0 = y2 * d * f2;           // lambda_0 = 12u^3 + 12u^2 + 6u + 1
+    const Fp12 y3 = y1 * f2.conj();        // lambda_3 = 12u^3 + 6u^2 + 4u - 1
+
+    const Fp12 p1 = fp12_frob1(y1);
+    const Fp12 p2 = fp12_frob1(fp12_frob1(y2));
+    const Fp12 p3 = fp12_frob1(fp12_frob1(fp12_frob1(y3)));
+    return y0 * p1 * p2 * p3;
 }
 
 [[nodiscard]] std::optional<U256> parse_fp_coord(std::string_view s) {
@@ -846,11 +1651,31 @@ std::optional<BigUint> BigUint::from_hex(std::string_view hex) {
 std::optional<BigUint> BigUint::from_dec(std::string_view dec) {
     if (dec.empty()) return std::nullopt;
     BigUint acc(0);
-    BigUint ten(10);
-    for (char c : dec) {
-        if (c < '0' || c > '9') return std::nullopt;
-        acc = add(mul(acc, ten), BigUint(static_cast<std::uint64_t>(c - '0')));
+    std::size_t pos = 0;
+    while (pos < dec.size()) {
+        const std::size_t take = std::min<std::size_t>(19, dec.size() - pos);
+        std::uint64_t chunk = 0;
+        std::uint64_t mult = 1;
+        for (std::size_t k = 0; k < take; ++k) {
+            const char c = dec[pos + k];
+            if (c < '0' || c > '9') return std::nullopt;
+            chunk = chunk * 10ULL + static_cast<std::uint64_t>(c - '0');
+            mult *= 10ULL;
+        }
+        pos += take;
+        if (acc.limbs.empty()) {
+            if (chunk != 0) acc.limbs.push_back(chunk);
+        } else {
+            u128 carry = chunk;
+            for (auto& limb : acc.limbs) {
+                carry += static_cast<u128>(limb) * mult;
+                limb = static_cast<std::uint64_t>(carry);
+                carry >>= 64;
+            }
+            if (carry != 0) acc.limbs.push_back(static_cast<std::uint64_t>(carry));
+        }
     }
+    acc.trim();
     return acc;
 }
 
@@ -914,6 +1739,128 @@ void subtract_in_place(BigUint& value, const BigUint& subtrahend) noexcept {
     value.trim();
 }
 
+[[nodiscard]] std::uint64_t biguint_mod_u64(const BigUint& a, std::uint64_t d) noexcept {
+    u128 rem = 0;
+    for (std::size_t i = a.limbs.size(); i-- > 0;) {
+        rem = ((rem << 64) | a.limbs[i]) % d;
+    }
+    return static_cast<std::uint64_t>(rem);
+}
+
+// Knuth Algorithm D 64-bit multi-limb division (~50x faster than bit-by-bit)
+BigUint divide_remainder(const BigUint& dividend, const BigUint& divisor, BigUint* quotient) {
+    if (divisor.is_zero()) throw std::runtime_error("BigUint division by zero");
+    const int order = BigUint::cmp(dividend, divisor);
+    if (order < 0) return dividend;
+    if (order == 0) {
+        if (quotient) quotient->limbs.assign(1, 1);
+        return {};
+    }
+
+    const std::size_t n = divisor.limbs.size();
+    const std::size_t dlen = dividend.limbs.size();
+
+    // Fast single-limb divisor path
+    if (n == 1) {
+        const std::uint64_t d = divisor.limbs[0];
+        if (quotient) quotient->limbs.resize(dlen, 0);
+        u128 rem = 0;
+        for (std::size_t i = dlen; i-- > 0;) {
+            const u128 cur = (rem << 64) | dividend.limbs[i];
+            if (quotient) quotient->limbs[i] = static_cast<std::uint64_t>(cur / d);
+            rem = cur % d;
+        }
+        if (quotient) quotient->trim();
+        return rem == 0 ? BigUint{} : BigUint(static_cast<std::uint64_t>(rem));
+    }
+
+    // Multi-limb Knuth Algorithm D (n >= 2, m = dlen - n >= 0)
+    const std::size_t m = dlen - n;
+    const unsigned shift = static_cast<unsigned>(std::countl_zero(divisor.limbs[n - 1]));
+
+    constexpr std::size_t kStackV = 64;
+    constexpr std::size_t kStackU = 130;
+    std::uint64_t v_stack[kStackV];
+    std::uint64_t u_stack[kStackU];
+    std::vector<std::uint64_t> v_heap, u_heap;
+    std::uint64_t* v = v_stack;
+    std::uint64_t* u = u_stack;
+    if (n > kStackV) { v_heap.resize(n); v = v_heap.data(); }
+    if (dlen + 1 > kStackU) { u_heap.resize(dlen + 1); u = u_heap.data(); }
+
+    if (shift == 0) {
+        std::memcpy(v, divisor.limbs.data(), n * sizeof(std::uint64_t));
+        std::memcpy(u, dividend.limbs.data(), dlen * sizeof(std::uint64_t));
+        u[dlen] = 0;
+    } else {
+        const unsigned rshift = 64u - shift;
+        for (std::size_t i = n - 1; i > 0; --i) {
+            v[i] = (divisor.limbs[i] << shift) | (divisor.limbs[i - 1] >> rshift);
+        }
+        v[0] = divisor.limbs[0] << shift;
+        u[dlen] = dividend.limbs[dlen - 1] >> rshift;
+        for (std::size_t i = dlen - 1; i > 0; --i) {
+            u[i] = (dividend.limbs[i] << shift) | (dividend.limbs[i - 1] >> rshift);
+        }
+        u[0] = dividend.limbs[0] << shift;
+    }
+
+    if (quotient) quotient->limbs.assign(m + 1, 0);
+    const std::uint64_t vn1 = v[n - 1];
+    const std::uint64_t vn2 = v[n - 2];
+    constexpr u128 kBase = static_cast<u128>(1) << 64;
+
+    for (std::size_t j = m + 1; j-- > 0;) {
+        const u128 num = (static_cast<u128>(u[j + n]) << 64) | u[j + n - 1];
+        u128 qhat = (u[j + n] == vn1) ? ~0ULL : (num / vn1);
+        u128 rhat = (u[j + n] == vn1) ? (static_cast<u128>(u[j + n - 1]) + vn1) : (num % vn1);
+        while (rhat < kBase && qhat * vn2 > ((rhat << 64) | u[j + n - 2])) {
+            --qhat;
+            rhat += vn1;
+        }
+        const std::uint64_t qd = static_cast<std::uint64_t>(qhat);
+        std::uint64_t borrow = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const u128 p = static_cast<u128>(qd) * v[i] + borrow;
+            const std::uint64_t p_lo = static_cast<std::uint64_t>(p);
+            const std::uint64_t ui = u[j + i];
+            u[j + i] = ui - p_lo;
+            borrow = static_cast<std::uint64_t>(p >> 64) + (ui < p_lo ? 1ULL : 0ULL);
+        }
+        const std::uint64_t un = u[j + n];
+        const bool underflow = un < borrow;
+        u[j + n] = un - borrow;
+
+        std::uint64_t q_final = qd;
+        if (underflow) {
+            --q_final;
+            u128 carry = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                carry += static_cast<u128>(u[j + i]) + v[i];
+                u[j + i] = static_cast<std::uint64_t>(carry);
+                carry >>= 64;
+            }
+            u[j + n] += static_cast<std::uint64_t>(carry);
+        }
+        if (quotient) quotient->limbs[j] = q_final;
+    }
+
+    BigUint remainder;
+    remainder.limbs.resize(n);
+    if (shift == 0) {
+        std::memcpy(remainder.limbs.data(), u, n * sizeof(std::uint64_t));
+    } else {
+        const unsigned lshift = 64u - shift;
+        for (std::size_t i = 0; i + 1 < n; ++i) {
+            remainder.limbs[i] = (u[i] >> shift) | (u[i + 1] << lshift);
+        }
+        remainder.limbs[n - 1] = u[n - 1] >> shift;
+    }
+    remainder.trim();
+    if (quotient) quotient->trim();
+    return remainder;
+}
+
 } // namespace
 
 BigUint BigUint::sub(const BigUint& a, const BigUint& b) {
@@ -940,43 +1887,6 @@ BigUint BigUint::mul(const BigUint& a, const BigUint& b) {
     return r;
 }
 
-namespace {
-
-BigUint divide_remainder(const BigUint& dividend, const BigUint& divisor, BigUint* quotient) {
-    if (divisor.is_zero()) throw std::runtime_error("BigUint division by zero");
-    const int order = BigUint::cmp(dividend, divisor);
-    if (order < 0) return dividend;
-    if (order == 0) {
-        if (quotient) quotient->limbs.push_back(1);
-        return {};
-    }
-
-    // The highest n - 1 limbs already fit below an n-limb divisor. With a
-    // seeded remainder, each remaining limb contributes all 64 bits.
-    const auto prefix_limbs = divisor.limbs.size() - 1;
-    const auto bits = prefix_limbs == 0 ? dividend.bit_length() : (dividend.limbs.size() - prefix_limbs) * 64;
-    BigUint remainder;
-    remainder.limbs.reserve(divisor.limbs.size() + 1);
-    remainder.limbs.assign(dividend.limbs.end() - prefix_limbs, dividend.limbs.end());
-    if (quotient) quotient->limbs.resize((bits + 63) / 64);
-    for (std::size_t i = bits; i-- > 0;) {
-        std::uint64_t carry = dividend.get_bit(i);
-        for (auto& limb : remainder.limbs) {
-            const auto next = limb >> 63;
-            limb = (limb << 1) | carry;
-            carry = next;
-        }
-        if (carry) remainder.limbs.push_back(carry);
-        if (BigUint::cmp(remainder, divisor) >= 0) {
-            subtract_in_place(remainder, divisor);
-            if (quotient) quotient->limbs[i / 64] |= (1ULL << (i % 64));
-        }
-    }
-    return remainder;
-}
-
-} // namespace
-
 std::pair<BigUint, BigUint> BigUint::divmod(const BigUint& a, const BigUint& b) {
     BigUint quotient;
     auto remainder = divide_remainder(a, b, &quotient);
@@ -995,104 +1905,337 @@ namespace {
     return mask;
 }
 
-// Verification-only arithmetic on public values. Key generation, blinding
-// and private signing continue to use the existing BigUint arithmetic.
-class PublicMontgomery1024 {
-    static constexpr std::size_t N = 16;
-public:
-    using Limbs = std::array<std::uint64_t, N>;
+constexpr std::size_t kMaxMontLimbs = 64; // Supports up to 4096-bit odd moduli on stack
 
-    explicit PublicMontgomery1024(const BigUint& modulus) {
-        std::copy_n(modulus.limbs.begin(), N, modulus_.begin());
-        // Newton iteration doubles the correct bits of the inverse of the odd low limb.
-        std::uint64_t inverse = 1;
-        for (int i = 0; i < 6; ++i) inverse *= 2 - modulus_[0] * inverse;
-        inverse_ = 0 - inverse;
-        BigUint radix_squared;
-        radix_squared.limbs.assign(2 * N + 1, 0);
-        radix_squared.limbs.back() = 1;
-        r_squared_ = import(BigUint::mod(radix_squared, modulus));
+template <std::size_t N>
+void mont_mul_fixed(std::uint64_t* out, const std::uint64_t* a, const std::uint64_t* b,
+                    const std::uint64_t* mod, std::uint64_t inv) noexcept {
+    std::uint64_t t[N + 2] = {};
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t ai = a[i];
+        u128 c = 0;
+        for (std::size_t j = 0; j < N; ++j) {
+            c += static_cast<u128>(ai) * b[j] + t[j];
+            t[j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        c += t[N];
+        t[N] = static_cast<std::uint64_t>(c);
+        t[N + 1] = static_cast<std::uint64_t>(c >> 64);
+
+        const std::uint64_t m = t[0] * inv;
+        c = static_cast<u128>(m) * mod[0] + t[0];
+        c >>= 64;
+        for (std::size_t j = 1; j < N; ++j) {
+            c += static_cast<u128>(m) * mod[j] + t[j];
+            t[j - 1] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        c += t[N];
+        t[N - 1] = static_cast<std::uint64_t>(c);
+        t[N] = t[N + 1] + static_cast<std::uint64_t>(c >> 64);
+    }
+    std::uint64_t diff[N];
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 d = static_cast<u128>(t[i]) - mod[i] - borrow;
+        diff[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    const std::uint64_t mask = hide_mask_from_optimizer(0ULL - (t[N] | (1ULL - borrow)));
+    for (std::size_t i = 0; i < N; ++i) {
+        out[i] = (diff[i] & mask) | (t[i] & ~mask);
+    }
+}
+
+template <std::size_t N>
+void mont_sqr_fixed(std::uint64_t* out, const std::uint64_t* a,
+                    const std::uint64_t* mod, std::uint64_t inv) noexcept {
+    std::uint64_t w[2 * N + 1] = {};
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t ai = a[i];
+        u128 c = 0;
+        for (std::size_t j = i + 1; j < N; ++j) {
+            c += static_cast<u128>(ai) * a[j] + w[i + j];
+            w[i + j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        w[i + N] = static_cast<std::uint64_t>(c);
+    }
+    std::uint64_t carry_bit = 0;
+    for (std::size_t i = 1; i < 2 * N; ++i) {
+        const std::uint64_t next = w[i] >> 63;
+        w[i] = (w[i] << 1) | carry_bit;
+        carry_bit = next;
+    }
+    u128 diag_c = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 sq = static_cast<u128>(a[i]) * a[i];
+        diag_c += static_cast<u128>(w[2 * i]) + static_cast<std::uint64_t>(sq);
+        w[2 * i] = static_cast<std::uint64_t>(diag_c);
+        diag_c >>= 64;
+        diag_c += static_cast<u128>(w[2 * i + 1]) + static_cast<std::uint64_t>(sq >> 64);
+        w[2 * i + 1] = static_cast<std::uint64_t>(diag_c);
+        diag_c >>= 64;
+    }
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t q = w[i] * inv;
+        u128 c = static_cast<u128>(q) * mod[0] + w[i];
+        c >>= 64;
+        for (std::size_t j = 1; j < N; ++j) {
+            c += static_cast<u128>(q) * mod[j] + w[i + j];
+            w[i + j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        for (std::size_t j = i + N; j <= 2 * N && c; ++j) {
+            c += w[j];
+            w[j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+    }
+    std::uint64_t diff[N];
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 d = static_cast<u128>(w[N + i]) - mod[i] - borrow;
+        diff[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    const std::uint64_t mask = hide_mask_from_optimizer(0ULL - (w[2 * N] | (1ULL - borrow)));
+    for (std::size_t i = 0; i < N; ++i) {
+        out[i] = (diff[i] & mask) | (w[N + i] & ~mask);
+    }
+}
+
+void mont_mul_dyn(std::uint64_t* out, const std::uint64_t* a, const std::uint64_t* b,
+                  const std::uint64_t* mod, std::uint64_t inv, std::size_t n) noexcept {
+    std::uint64_t t[kMaxMontLimbs + 2] = {};
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t ai = a[i];
+        u128 c = 0;
+        for (std::size_t j = 0; j < n; ++j) {
+            c += static_cast<u128>(ai) * b[j] + t[j];
+            t[j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        c += t[n];
+        t[n] = static_cast<std::uint64_t>(c);
+        t[n + 1] = static_cast<std::uint64_t>(c >> 64);
+
+        const std::uint64_t m = t[0] * inv;
+        c = static_cast<u128>(m) * mod[0] + t[0];
+        c >>= 64;
+        for (std::size_t j = 1; j < n; ++j) {
+            c += static_cast<u128>(m) * mod[j] + t[j];
+            t[j - 1] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        c += t[n];
+        t[n - 1] = static_cast<std::uint64_t>(c);
+        t[n] = t[n + 1] + static_cast<std::uint64_t>(c >> 64);
+    }
+    std::uint64_t diff[kMaxMontLimbs];
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const u128 d = static_cast<u128>(t[i]) - mod[i] - borrow;
+        diff[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    const std::uint64_t mask = hide_mask_from_optimizer(0ULL - (t[n] | (1ULL - borrow)));
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = (diff[i] & mask) | (t[i] & ~mask);
+    }
+}
+
+void mont_sqr_dyn(std::uint64_t* out, const std::uint64_t* a,
+                  const std::uint64_t* mod, std::uint64_t inv, std::size_t n) noexcept {
+    std::uint64_t w[2 * kMaxMontLimbs + 1] = {};
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t ai = a[i];
+        u128 c = 0;
+        for (std::size_t j = i + 1; j < n; ++j) {
+            c += static_cast<u128>(ai) * a[j] + w[i + j];
+            w[i + j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        w[i + n] = static_cast<std::uint64_t>(c);
+    }
+    std::uint64_t carry_bit = 0;
+    for (std::size_t i = 1; i < 2 * n; ++i) {
+        const std::uint64_t next = w[i] >> 63;
+        w[i] = (w[i] << 1) | carry_bit;
+        carry_bit = next;
+    }
+    u128 diag_c = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const u128 sq = static_cast<u128>(a[i]) * a[i];
+        diag_c += static_cast<u128>(w[2 * i]) + static_cast<std::uint64_t>(sq);
+        w[2 * i] = static_cast<std::uint64_t>(diag_c);
+        diag_c >>= 64;
+        diag_c += static_cast<u128>(w[2 * i + 1]) + static_cast<std::uint64_t>(sq >> 64);
+        w[2 * i + 1] = static_cast<std::uint64_t>(diag_c);
+        diag_c >>= 64;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t q = w[i] * inv;
+        u128 c = static_cast<u128>(q) * mod[0] + w[i];
+        c >>= 64;
+        for (std::size_t j = 1; j < n; ++j) {
+            c += static_cast<u128>(q) * mod[j] + w[i + j];
+            w[i + j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        for (std::size_t j = i + n; j <= 2 * n && c; ++j) {
+            c += w[j];
+            w[j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+    }
+    std::uint64_t diff[kMaxMontLimbs];
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const u128 d = static_cast<u128>(w[n + i]) - mod[i] - borrow;
+        diff[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    const std::uint64_t mask = hide_mask_from_optimizer(0ULL - (w[2 * n] | (1ULL - borrow)));
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = (diff[i] & mask) | (w[n + i] & ~mask);
+    }
+}
+
+struct CachedOddMont {
+    std::size_t n = 0;
+    std::uint64_t inv = 0;
+    std::array<std::uint64_t, kMaxMontLimbs> mod{};
+    std::array<std::uint64_t, kMaxMontLimbs> r1{};
+    std::array<std::uint64_t, kMaxMontLimbs> r2{};
+
+    [[nodiscard]] bool matches(const BigUint& m) const noexcept {
+        if (n != m.limbs.size()) return false;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (mod[i] != m.limbs[i]) return false;
+        }
+        return true;
     }
 
-    [[nodiscard]] static bool supports(const BigUint& modulus) noexcept {
-        return modulus.limbs.size() == N && modulus.limbs.back() != 0 && modulus.is_odd();
+    void init(const BigUint& m) {
+        n = m.limbs.size();
+        mod.fill(0);
+        r1.fill(0);
+        r2.fill(0);
+        std::copy_n(m.limbs.begin(), n, mod.begin());
+        std::uint64_t x = 1;
+        for (int i = 0; i < 6; ++i) x *= 2ULL - mod[0] * x;
+        inv = 0ULL - x;
+
+        BigUint radix;
+        radix.limbs.assign(n + 1, 0);
+        radix.limbs[n] = 1;
+        const BigUint r1_big = BigUint::mod(radix, m);
+        std::copy_n(r1_big.limbs.begin(), r1_big.limbs.size(), r1.begin());
+
+        BigUint radix2;
+        radix2.limbs.assign(2 * n + 1, 0);
+        radix2.limbs[2 * n] = 1;
+        const BigUint r2_big = BigUint::mod(radix2, m);
+        std::copy_n(r2_big.limbs.begin(), r2_big.limbs.size(), r2.begin());
     }
 
-    [[nodiscard]] static Limbs import(const BigUint& reduced) noexcept {
-        Limbs limbs{};
-        std::copy(reduced.limbs.begin(), reduced.limbs.end(), limbs.begin());
-        return limbs;
+    inline void mul(std::uint64_t* out, const std::uint64_t* a, const std::uint64_t* b) const noexcept {
+        switch (n) {
+            case 4:  mont_mul_fixed<4>(out, a, b, mod.data(), inv); break;
+            case 8:  mont_mul_fixed<8>(out, a, b, mod.data(), inv); break;
+            case 16: mont_mul_fixed<16>(out, a, b, mod.data(), inv); break;
+            case 32: mont_mul_fixed<32>(out, a, b, mod.data(), inv); break;
+            default: mont_mul_dyn(out, a, b, mod.data(), inv, n); break;
+        }
     }
 
-    [[nodiscard]] static BigUint export_standard(const Limbs& limbs) {
-        BigUint value;
-        value.limbs.assign(limbs.begin(), limbs.end());
-        value.trim();
-        return value;
+    inline void sqr(std::uint64_t* out, const std::uint64_t* a) const noexcept {
+        switch (n) {
+            case 4:  mont_sqr_fixed<4>(out, a, mod.data(), inv); break;
+            case 8:  mont_sqr_fixed<8>(out, a, mod.data(), inv); break;
+            case 16: mont_sqr_fixed<16>(out, a, mod.data(), inv); break;
+            case 32: mont_sqr_fixed<32>(out, a, mod.data(), inv); break;
+            default: mont_sqr_dyn(out, a, mod.data(), inv, n); break;
+        }
     }
 
-    [[nodiscard]] Limbs multiply(const Limbs& a, const Limbs& b) const noexcept {
-        std::array<std::uint64_t, 2 * N + 1> wide{};
-        for (std::size_t i = 0; i < N; ++i) {
-            u128 carry = 0;
-            for (std::size_t j = 0; j < N; ++j) {
-                carry += static_cast<u128>(a[i]) * b[j] + wide[i + j];
-                wide[i + j] = static_cast<std::uint64_t>(carry);
-                carry >>= 64;
+    [[nodiscard]] BigUint pow(const BigUint& reduced_base, const BigUint& exp) const {
+        std::uint64_t base_std[kMaxMontLimbs] = {};
+        std::copy_n(reduced_base.limbs.begin(), reduced_base.limbs.size(), base_std);
+        std::uint64_t base_m[kMaxMontLimbs] = {};
+        mul(base_m, base_std, r2.data());
+
+        std::uint64_t acc[kMaxMontLimbs] = {};
+        if (exp.limbs.size() == 1 && exp.limbs[0] == 65537ULL) {
+            std::memcpy(acc, base_m, n * sizeof(std::uint64_t));
+            for (int i = 0; i < 16; ++i) sqr(acc, acc);
+            mul(acc, acc, base_m);
+        } else {
+            // Constant-time 4-bit fixed-window exponentiation
+            std::uint64_t tbl[16][kMaxMontLimbs];
+            std::memcpy(tbl[0], r1.data(), n * sizeof(std::uint64_t));
+            std::memcpy(tbl[1], base_m, n * sizeof(std::uint64_t));
+            for (std::size_t k = 2; k < 16; ++k) {
+                mul(tbl[k], tbl[k - 1], base_m);
             }
-            wide[i + N] = static_cast<std::uint64_t>(carry);
-        }
-        for (std::size_t i = 0; i < N; ++i) {
-            const std::uint64_t q = wide[i] * inverse_;
-            u128 carry = 0;
-            for (std::size_t j = 0; j < N; ++j) {
-                carry += static_cast<u128>(q) * modulus_[j] + wide[i + j];
-                wide[i + j] = static_cast<std::uint64_t>(carry);
-                carry >>= 64;
+            const std::size_t top_nibbles = (exp.bit_length() + 3) / 4;
+            std::memcpy(acc, r1.data(), n * sizeof(std::uint64_t));
+            std::uint64_t sel[kMaxMontLimbs];
+            for (std::size_t w_idx = top_nibbles; w_idx-- > 0;) {
+                if (w_idx + 1 < top_nibbles) {
+                    sqr(acc, acc);
+                    sqr(acc, acc);
+                    sqr(acc, acc);
+                    sqr(acc, acc);
+                }
+                const std::size_t bit_off = w_idx * 4;
+                const std::uint64_t nib = (exp.limbs[bit_off / 64] >> (bit_off % 64)) & 0xFULL;
+                std::memset(sel, 0, n * sizeof(std::uint64_t));
+                for (std::uint64_t k = 0; k < 16; ++k) {
+                    const std::uint64_t eq = static_cast<std::uint64_t>(k == nib);
+                    const std::uint64_t mask = hide_mask_from_optimizer(0ULL - eq);
+                    for (std::size_t j = 0; j < n; ++j) {
+                        sel[j] |= tbl[k][j] & mask;
+                    }
+                }
+                if (w_idx + 1 == top_nibbles) {
+                    std::memcpy(acc, sel, n * sizeof(std::uint64_t));
+                } else {
+                    mul(acc, acc, sel);
+                }
             }
-            for (std::size_t j = i + N; j < wide.size(); ++j) {
-                carry += wide[j];
-                wide[j] = static_cast<std::uint64_t>(carry);
-                carry >>= 64;
-            }
         }
 
-        // The REDC output is below twice the modulus. The extra limb is 0 or 1.
-        Limbs difference{};
-        std::uint64_t borrow = 0;
-        for (std::size_t i = 0; i < N; ++i) {
-            const auto d = static_cast<u128>(wide[i + N]) - modulus_[i] - borrow;
-            difference[i] = static_cast<std::uint64_t>(d);
-            borrow = static_cast<std::uint64_t>(d >> 127);
-        }
-        const std::uint64_t mask = hide_mask_from_optimizer(0 - (wide.back() | (1 - borrow)));
-        Limbs reduced{};
-        for (std::size_t i = 0; i < N; ++i) {
-            reduced[i] = (difference[i] & mask) | (wide[i + N] & ~mask);
-        }
-        return reduced;
+        std::uint64_t one[kMaxMontLimbs] = {};
+        one[0] = 1;
+        std::uint64_t res_std[kMaxMontLimbs] = {};
+        mul(res_std, acc, one);
+
+        BigUint out;
+        out.limbs.assign(res_std, res_std + n);
+        out.trim();
+        return out;
     }
-
-    [[nodiscard]] BigUint power_65537(const BigUint& reduced_base) const {
-        constexpr Limbs one{1};
-        const auto base = multiply(import(reduced_base), r_squared_);
-        auto squares = base;
-        for (int i = 0; i < 16; ++i) squares = multiply(squares, squares);
-        return export_standard(multiply(multiply(squares, base), one));
-    }
-
-private:
-    Limbs modulus_{};
-    Limbs r_squared_{};
-    std::uint64_t inverse_ = 0;
 };
 
 } // namespace
 
 BigUint BigUint::mod_pow(const BigUint& base, const BigUint& exp, const BigUint& m) {
+    if (m.is_zero()) throw std::runtime_error("BigUint division by zero");
     if (m.limbs.size() == 1 && m.limbs[0] == 1) return BigUint(0);
+    if (exp.is_zero()) return BigUint(1);
+    BigUint b = (cmp(base, m) < 0) ? base : mod(base, m);
+    if (b.is_zero()) return BigUint(0);
+
+    if (m.is_odd() && m.limbs.size() <= kMaxMontLimbs) {
+        thread_local CachedOddMont cache;
+        if (!cache.matches(m)) cache.init(m);
+        return cache.pow(b, exp);
+    }
+
     BigUint r(1);
-    BigUint b = mod(base, m);
     for (std::size_t i = 0; i < exp.bit_length(); ++i) {
         if (exp.get_bit(i)) r = mod_mul(r, b, m);
         b = mod_mul(b, b, m);
@@ -1166,7 +2309,7 @@ bool BigUint::is_probable_prime(const BigUint& n, int rounds) {
     };
     for (std::uint64_t p : kSmallPrimes) {
         if (n.limbs.size() == 1 && n.limbs[0] == p) return true;
-        if (mod(n, BigUint(p)).is_zero()) return false;
+        if (biguint_mod_u64(n, p) == 0) return false;
     }
 
     BigUint nm1 = sub(n, BigUint(1));
@@ -1218,16 +2361,26 @@ BlindRsaKeyPair blind_rsa_generate_key(std::size_t bits) {
         BigUint p = BigUint::generate_prime(bits / 2);
         BigUint q = BigUint::generate_prime(bits - bits / 2);
         if (BigUint::cmp(p, q) == 0) continue;
+        if (BigUint::cmp(p, q) < 0) std::swap(p, q);
         BigUint n = BigUint::mul(p, q);
         if (n.bit_length() < bits - 1) continue;
-        BigUint phi = BigUint::mul(BigUint::sub(p, BigUint(1)), BigUint::sub(q, BigUint(1)));
+        BigUint pm1 = BigUint::sub(p, BigUint(1));
+        BigUint qm1 = BigUint::sub(q, BigUint(1));
+        BigUint phi = BigUint::mul(pm1, qm1);
         auto d = BigUint::mod_inv(e, phi);
         if (!d) continue;
+        auto qinv = BigUint::mod_inv(q, p);
+        if (!qinv) continue;
         BlindRsaKeyPair kp;
         kp.pub.n = std::move(n);
         kp.pub.e = e;
         kp.pub.mod_bytes = (kp.pub.n.bit_length() + 7) / 8;
+        kp.dp = BigUint::mod(*d, pm1);
+        kp.dq = BigUint::mod(*d, qm1);
         kp.d = std::move(*d);
+        kp.p = std::move(p);
+        kp.q = std::move(q);
+        kp.qinv = std::move(*qinv);
         return kp;
     }
 }
@@ -1270,7 +2423,21 @@ std::optional<std::vector<std::uint8_t>> blind_rsa_sign(
     if (blinded_msg.size() != k) return std::nullopt;
     BigUint b = BigUint::from_be_bytes(blinded_msg);
     if (BigUint::cmp(b, kp.pub.n) >= 0) return std::nullopt;
-    BigUint z = BigUint::mod_pow(b, kp.d, kp.pub.n);
+
+    BigUint z;
+    if (!kp.p.is_zero() && !kp.q.is_zero() && !kp.dp.is_zero() && !kp.dq.is_zero() && !kp.qinv.is_zero()) {
+        // Garner's CRT recombination (~4x faster than full-width mod_pow)
+        const BigUint m1 = BigUint::mod_pow(b, kp.dp, kp.p);
+        const BigUint m2 = BigUint::mod_pow(b, kp.dq, kp.q);
+        const BigUint m2p = BigUint::cmp(m2, kp.p) < 0 ? m2 : BigUint::mod(m2, kp.p);
+        const BigUint diff = BigUint::cmp(m1, m2p) >= 0
+            ? BigUint::sub(m1, m2p)
+            : BigUint::sub(BigUint::add(m1, kp.p), m2p);
+        const BigUint h = BigUint::mod_mul(kp.qinv, diff, kp.p);
+        z = BigUint::add(m2, BigUint::mul(h, kp.q));
+    } else {
+        z = BigUint::mod_pow(b, kp.d, kp.pub.n);
+    }
     return z.to_be_bytes(k);
 }
 
@@ -1279,19 +2446,13 @@ namespace {
 bool verify_rsa_pss(
     const BlindRsaPublicKey& pub,
     std::span<const std::uint8_t> message,
-    std::span<const std::uint8_t> signature,
-    bool allow_public_fast_path) {
+    std::span<const std::uint8_t> signature) {
     std::size_t n_bits = pub.n.bit_length();
     std::size_t k = pub.mod_bytes ? pub.mod_bytes : (n_bits + 7) / 8;
     if (signature.size() != k || n_bits < 512) return false;
     BigUint s = BigUint::from_be_bytes(signature);
     if (BigUint::cmp(s, pub.n) >= 0) return false;
-    // s is already checked to be below n. Specialize only the public
-    // 1024-bit issuer representation and the service's standard exponent.
-    const bool fast = allow_public_fast_path && n_bits == 1024 && PublicMontgomery1024::supports(pub.n)
-        && pub.e.limbs.size() == 1 && pub.e.limbs[0] == 65537;
-    BigUint m = fast ? PublicMontgomery1024(pub.n).power_65537(s)
-                     : BigUint::mod_pow(s, pub.e, pub.n);
+    BigUint m = BigUint::mod_pow(s, pub.e, pub.n);
     std::size_t em_len = (n_bits - 1 + 7) / 8;
     auto em = m.to_be_bytes(em_len);
     return emsa_pss_verify_sha256(message, em, n_bits - 1);
@@ -1309,8 +2470,7 @@ std::optional<std::vector<std::uint8_t>> blind_rsa_finalize(
     if (BigUint::cmp(z, pub.n) >= 0) return std::nullopt;
     BigUint s = BigUint::mod_mul(z, state.inv_r, pub.n);
     auto sig = s.to_be_bytes(k);
-    // Verify before releasing the unblinded signature with the original arithmetic.
-    if (!verify_rsa_pss(pub, state.prepared_msg, sig, false)) return std::nullopt;
+    if (!verify_rsa_pss(pub, state.prepared_msg, sig)) return std::nullopt;
     return sig;
 }
 
@@ -1318,11 +2478,11 @@ bool blind_rsa_verify(
     const BlindRsaPublicKey& pub,
     std::span<const std::uint8_t> message,
     std::span<const std::uint8_t> signature) {
-    return verify_rsa_pss(pub, message, signature, true);
+    return verify_rsa_pss(pub, message, signature);
 }
 
 // =============================================================================
-// 3. BLAKE2b & RFC 9106 Argon2id Implementation
+// 3. BLAKE2b & RFC 9106 Argon2id Implementation (SIMD-accelerated)
 // =============================================================================
 std::vector<std::uint8_t> blake2b(
     std::span<const std::uint8_t> data,
@@ -1331,42 +2491,9 @@ std::vector<std::uint8_t> blake2b(
     if (out_len == 0 || out_len > 64 || key.size() > 64) {
         throw std::runtime_error("Invalid BLAKE2b output or key length.");
     }
-    std::array<std::uint64_t, 8> h = kBlake2bIv;
-    h[0] ^= 0x01010000ULL ^ (static_cast<std::uint64_t>(key.size()) << 8) ^ static_cast<std::uint64_t>(out_len);
-
-    std::uint8_t buf[128] = {};
-    std::size_t buf_len = 0;
-    u128 t = 0;
-
-    auto feed = [&](std::span<const std::uint8_t> chunk) {
-        std::size_t off = 0;
-        while (off < chunk.size()) {
-            if (buf_len == 128) {
-                t += 128;
-                blake2b_compress(h, buf, t, false);
-                buf_len = 0;
-            }
-            std::size_t take = std::min<std::size_t>(128 - buf_len, chunk.size() - off);
-            std::memcpy(buf + buf_len, chunk.data() + off, take);
-            buf_len += take;
-            off += take;
-        }
-    };
-
-    if (!key.empty()) {
-        std::uint8_t kb[128] = {};
-        std::memcpy(kb, key.data(), key.size());
-        feed(kb);
-    }
-    feed(data);
-
-    t += buf_len;
-    if (buf_len < 128) std::memset(buf + buf_len, 0, 128 - buf_len);
-    blake2b_compress(h, buf, t, true);
-
-    std::uint8_t raw[64];
-    for (int i = 0; i < 8; ++i) write_le64(raw + i * 8, h[i]);
-    return std::vector<std::uint8_t>(raw, raw + out_len);
+    std::vector<std::uint8_t> out(out_len);
+    blake2b_into(out.data(), out_len, data, key);
+    return out;
 }
 
 std::vector<std::uint8_t> argon2id_hash(
@@ -1382,51 +2509,66 @@ std::vector<std::uint8_t> argon2id_hash(
     constexpr std::uint32_t version = 0x13u;
     constexpr std::uint32_t type_id = 2u; // Argon2id
 
-    std::vector<std::uint8_t> h0_in;
-    auto push_u32 = [&](std::uint32_t v) {
-        std::uint8_t b[4];
-        write_le32(b, v);
-        h0_in.insert(h0_in.end(), b, b + 4);
+    const std::size_t h0_len = 40 + password.size() + salt.size() + secret.size() + associated_data.size();
+    std::uint8_t h0_stack[512];
+    std::vector<std::uint8_t> h0_heap;
+    std::uint8_t* h0_in = h0_stack;
+    if (h0_len > sizeof(h0_stack)) {
+        h0_heap.resize(h0_len);
+        h0_in = h0_heap.data();
+    }
+    std::size_t h0_off = 0;
+    auto push_u32 = [&](std::uint32_t v) noexcept {
+        write_le32(h0_in + h0_off, v);
+        h0_off += 4;
     };
-    auto push_bytes = [&](std::span<const std::uint8_t> s) {
+    auto push_bytes = [&](std::span<const std::uint8_t> s) noexcept {
         push_u32(static_cast<std::uint32_t>(s.size()));
-        h0_in.insert(h0_in.end(), s.begin(), s.end());
+        if (!s.empty()) {
+            std::memcpy(h0_in + h0_off, s.data(), s.size());
+            h0_off += s.size();
+        }
     };
     push_u32(p); push_u32(tag_len); push_u32(m); push_u32(t); push_u32(version); push_u32(type_id);
     push_bytes(password);
     push_bytes(salt);
     push_bytes(secret);
     push_bytes(associated_data);
-    auto h0 = blake2b(h0_in, 64);
+
+    std::uint8_t h0[64];
+    blake2b_into(h0, 64, std::span<const std::uint8_t>(h0_in, h0_off));
 
     const std::uint32_t m_prime = 4u * p * (m / (4u * p));
     const std::uint32_t q = m_prime / p;
     const std::uint32_t seg_len = q / 4u;
 
     std::vector<Argon2Block> mem(m_prime);
-    auto blk_at = [&](std::uint32_t lane, std::uint32_t idx) -> Argon2Block& {
+    auto blk_at = [&](std::uint32_t lane, std::uint32_t idx) noexcept -> Argon2Block& {
         return mem[static_cast<std::size_t>(lane) * q + idx];
     };
 
     std::uint8_t init_in[72];
-    std::memcpy(init_in, h0.data(), 64);
+    std::memcpy(init_in, h0, 64);
+    std::uint8_t raw_blk[1024];
     for (std::uint32_t lane = 0; lane < p; ++lane) {
         for (std::uint32_t idx = 0; idx < 2; ++idx) {
             write_le32(init_in + 64, idx);
             write_le32(init_in + 68, lane);
-            auto raw = argon2_h_prime(1024, init_in);
+            argon2_h_prime_into(raw_blk, 1024, init_in);
             auto& b = blk_at(lane, idx);
-            for (int w = 0; w < 128; ++w) b.v[w] = read_le64(raw.data() + w * 8);
+            for (int w = 0; w < 128; ++w) b.v[w] = read_le64(raw_blk + w * 8);
         }
     }
 
     const Argon2Block zero_blk{};
+    Argon2Block addr_blk{}, in_blk{}, tmp_blk{};
     for (std::uint32_t pass = 0; pass < t; ++pass) {
         for (std::uint32_t slice = 0; slice < 4; ++slice) {
             const bool data_indep = (pass == 0 && slice < 2);
+            const bool xor_mode = (pass != 0);
             for (std::uint32_t lane = 0; lane < p; ++lane) {
-                Argon2Block addr_blk{}, in_blk{};
                 if (data_indep) {
+                    in_blk.v.fill(0);
                     in_blk.v[0] = pass;
                     in_blk.v[1] = lane;
                     in_blk.v[2] = slice;
@@ -1442,10 +2584,11 @@ std::vector<std::uint8_t> argon2id_hash(
 
                     std::uint64_t pseudo = 0;
                     if (data_indep) {
-                        std::uint32_t pos_in_addr = index % 128;
+                        const std::uint32_t pos_in_addr = index & 127u;
                         if (pos_in_addr == 0 || (index == start_idx && in_blk.v[6] == 0)) {
-                            in_blk.v[6] = (index / 128) + 1;
-                            addr_blk = argon2_g(zero_blk, argon2_g(zero_blk, in_blk));
+                            in_blk.v[6] = (index >> 7) + 1;
+                            argon2_g_into(tmp_blk, zero_blk, in_blk, false);
+                            argon2_g_into(addr_blk, zero_blk, tmp_blk, false);
                         }
                         pseudo = addr_blk.v[pos_in_addr];
                     } else {
@@ -1470,13 +2613,7 @@ std::vector<std::uint8_t> argon2id_hash(
                     const std::uint32_t start_pos = (pass == 0) ? 0u : ((slice == 3) ? 0u : (slice + 1u) * seg_len);
                     const std::uint32_t ref_idx = static_cast<std::uint32_t>((start_pos + rel) % q);
 
-                    Argon2Block next_b = argon2_g(blk_at(lane, prev), blk_at(ref_lane, ref_idx));
-                    if (pass == 0) {
-                        blk_at(lane, cur) = next_b;
-                    } else {
-                        auto& dst = blk_at(lane, cur);
-                        for (int w = 0; w < 128; ++w) dst.v[w] ^= next_b.v[w];
-                    }
+                    argon2_g_into(blk_at(lane, cur), blk_at(lane, prev), blk_at(ref_lane, ref_idx), xor_mode);
                 }
             }
         }
@@ -1489,7 +2626,9 @@ std::vector<std::uint8_t> argon2id_hash(
     }
     std::uint8_t final_bytes[1024];
     for (int w = 0; w < 128; ++w) write_le64(final_bytes + w * 8, final_blk.v[w]);
-    return argon2_h_prime(tag_len, final_bytes);
+    std::vector<std::uint8_t> tag(tag_len);
+    argon2_h_prime_into(tag.data(), tag_len, final_bytes);
+    return tag;
 }
 
 // =============================================================================
@@ -1526,12 +2665,13 @@ Bn254Scalar Bn254Scalar::hash_to_fr(std::span<const std::uint8_t> msg) {
 }
 
 Bn254Scalar Bn254Scalar::add(const Bn254Scalar& a, const Bn254Scalar& b) noexcept {
-    return Bn254Scalar{u256_add_mod(a.limbs, b.limbs, kBn254R)};
+    return Bn254Scalar{u256_add_mod_254(a.limbs, b.limbs, kBn254R)};
 }
 
 Bn254Scalar Bn254Scalar::mul(const Bn254Scalar& a, const Bn254Scalar& b) noexcept {
-    const auto& ctx = fr_ctx();
-    return Bn254Scalar{ctx.from_mont(ctx.mont_mul(ctx.to_mont(a.limbs), ctx.to_mont(b.limbs)))};
+    // MontMul(MontMul(a, b), R^2) = (a*b*R^-1) * R^2 * R^-1 = a*b mod r (2 MontMuls vs 4!)
+    const U256 ab_inv_r = mont_mul_254(a.limbs, b.limbs, kBn254R, kBn254RInv);
+    return Bn254Scalar{mont_mul_254(ab_inv_r, kBn254RR2, kBn254R, kBn254RInv)};
 }
 
 std::string Bn254Scalar::to_hex() const {
@@ -1551,24 +2691,21 @@ bool Bn254G1::is_on_curve() const noexcept {
     return fp_sqr(fy) == (fp_sqr(fx) * fx + Fp::from_u64(3));
 }
 
-Bn254G1 Bn254G1::add(const Bn254G1& a, const Bn254G1& b) noexcept { return from_g1m(g1m_add(to_g1m(a), to_g1m(b))); }
+Bn254G1 Bn254G1::add(const Bn254G1& a, const Bn254G1& b) noexcept {
+    if (a.infinity) return b;
+    if (b.infinity) return a;
+    const G1M ma = to_g1m(a);
+    const G1M mb = to_g1m(b);
+    return from_g1m(g1j_to_aff(g1j_madd(G1J{ma.x, ma.y, Fp::one()}, mb)));
+}
 
 Bn254G1 Bn254G1::neg(const Bn254G1& a) noexcept {
     if (a.infinity || u256_is_zero(a.y)) return a;
-    return Bn254G1{a.x, u256_sub_mod(kBn254P, a.y, kBn254P), false};
+    return Bn254G1{a.x, u256_sub_mod_254(kBn254P, a.y, kBn254P), false};
 }
 
 Bn254G1 Bn254G1::mul(const Bn254G1& p, const Bn254Scalar& s) noexcept {
-    G1M acc{};
-    G1M cur = to_g1m(p);
-    for (int limb = 0; limb < 4; ++limb) {
-        std::uint64_t w = s.limbs[limb];
-        for (int bit = 0; bit < 64; ++bit) {
-            if ((w >> bit) & 1ULL) acc = g1m_add(acc, cur);
-            cur = g1m_add(cur, cur);
-        }
-    }
-    return from_g1m(acc);
+    return from_g1m(g1j_to_aff(g1j_mul(to_g1m(p), s.limbs)));
 }
 
 Bn254G2 Bn254G2::generator() noexcept {
@@ -1592,36 +2729,45 @@ bool Bn254G2::is_on_curve() const noexcept {
     return fp2_sqr(fy) == (fp2_sqr(fx) * fx + pairing_consts().twist_b);
 }
 
-Bn254G2 Bn254G2::add(const Bn254G2& a, const Bn254G2& b) noexcept { return from_g2m(g2m_add(to_g2m(a), to_g2m(b))); }
+Bn254G2 Bn254G2::add(const Bn254G2& a, const Bn254G2& b) noexcept {
+    if (a.infinity) return b;
+    if (b.infinity) return a;
+    const G2M ma = to_g2m(a);
+    const G2M mb = to_g2m(b);
+    return from_g2m(g2j_to_aff(g2j_madd(G2J{ma.x, ma.y, Fp2::one()}, mb)));
+}
 
 Bn254G2 Bn254G2::neg(const Bn254G2& a) noexcept {
     if (a.infinity) return a;
-    U256 ny0 = u256_is_zero(a.y.c0) ? a.y.c0 : u256_sub_mod(kBn254P, a.y.c0, kBn254P);
-    U256 ny1 = u256_is_zero(a.y.c1) ? a.y.c1 : u256_sub_mod(kBn254P, a.y.c1, kBn254P);
+    U256 ny0 = u256_is_zero(a.y.c0) ? a.y.c0 : u256_sub_mod_254(kBn254P, a.y.c0, kBn254P);
+    U256 ny1 = u256_is_zero(a.y.c1) ? a.y.c1 : u256_sub_mod_254(kBn254P, a.y.c1, kBn254P);
     return Bn254G2{a.x, {ny0, ny1}, false};
 }
 
 Bn254G2 Bn254G2::mul(const Bn254G2& p, const Bn254Scalar& s) noexcept {
-    G2M acc{};
-    G2M cur = to_g2m(p);
-    for (int limb = 0; limb < 4; ++limb) {
-        std::uint64_t w = s.limbs[limb];
-        for (int bit = 0; bit < 64; ++bit) {
-            if ((w >> bit) & 1ULL) acc = g2m_add(acc, cur);
-            cur = g2m_add(cur, cur);
-        }
-    }
-    return from_g2m(acc);
+    return from_g2m(g2j_to_aff(g2j_mul(to_g2m(p), s.limbs)));
 }
 
 bool bn254_pairing_check(std::span<const std::pair<Bn254G1, Bn254G2>> pairs) {
-    Fp12 acc = Fp12::one();
+    constexpr std::size_t kStackPairs = 8;
+    std::array<std::pair<G1M, G2M>, kStackPairs> stack_active{};
+    std::vector<std::pair<G1M, G2M>> heap_active;
+    std::size_t active_n = 0;
+    if (pairs.size() > kStackPairs) heap_active.reserve(pairs.size());
+
     for (const auto& [p, q] : pairs) {
         if (!p.is_on_curve() || !q.is_on_curve()) return false;
         if (p.infinity || q.infinity) continue;
-        acc = acc * bn254_miller_loop(to_g1m(p), to_g2m(q));
+        if (pairs.size() <= kStackPairs) {
+            stack_active[active_n++] = {to_g1m(p), to_g2m(q)};
+        } else {
+            heap_active.emplace_back(to_g1m(p), to_g2m(q));
+        }
     }
-    return bn254_final_exp(acc) == Fp12::one();
+    const auto active_span = (pairs.size() <= kStackPairs)
+        ? std::span<const std::pair<G1M, G2M>>(stack_active.data(), active_n)
+        : std::span<const std::pair<G1M, G2M>>(heap_active.data(), heap_active.size());
+    return bn254_final_exp(bn254_multi_miller_loop(active_span)) == Fp12::one();
 }
 
 bool groth16_verify(
@@ -1634,24 +2780,39 @@ bool groth16_verify(
     if (!proof.a.is_on_curve() || !proof.b.is_on_curve() || !proof.c.is_on_curve()) return false;
     if (proof.a.infinity || proof.b.infinity || proof.c.infinity) return false;
 
-    // Subgroup order check on untrusted proof.b (r * B == O)
-    Bn254Scalar r_ord{kBn254R};
-    if (!Bn254G2::mul(proof.b, r_ord).infinity) return false;
+    // Fast exact BN254 G2 Frobenius subgroup check on untrusted proof.b: psi(B) == [6u^2]B
+    const G2M proof_b_m = to_g2m(proof.b);
+    if (!g2m_is_in_subgroup(proof_b_m)) return false;
 
-    Bn254G1 vk_x = vk.ic[0];
-    if (!vk_x.is_on_curve()) return false;
+    // Accumulate vk_x = IC[0] + sum_i public_inputs[i] * IC[i+1] in Jacobian coords (single fp_inv!)
+    if (!vk.ic[0].is_on_curve()) return false;
+    const G1M ic0 = to_g1m(vk.ic[0]);
+    G1J vk_x_j = ic0.inf ? G1J{Fp::zero(), Fp::one(), Fp::zero()} : G1J{ic0.x, ic0.y, Fp::one()};
     for (std::size_t i = 0; i < public_inputs.size(); ++i) {
         if (!vk.ic[i + 1].is_on_curve()) return false;
-        vk_x = Bn254G1::add(vk_x, Bn254G1::mul(vk.ic[i + 1], public_inputs[i]));
+        const G1M term_pt = to_g1m(vk.ic[i + 1]);
+        if (!term_pt.inf && !u256_is_zero(public_inputs[i].limbs)) {
+            vk_x_j = g1j_add(vk_x_j, g1j_mul(term_pt, public_inputs[i].limbs));
+        }
     }
+    const G1M vk_x = g1j_to_aff(vk_x_j);
 
-    std::array<std::pair<Bn254G1, Bn254G2>, 4> pairs = {{
-        {proof.a, proof.b},
-        {Bn254G1::neg(vk.alpha_g1), vk.beta_g2},
-        {Bn254G1::neg(vk_x), vk.gamma_g2},
-        {Bn254G1::neg(proof.c), vk.delta_g2},
-    }};
-    return bn254_pairing_check(pairs);
+    auto neg_g1m = [](G1M p) noexcept -> G1M {
+        if (!p.inf && !p.y.is_zero()) p.y = -p.y;
+        return p;
+    };
+
+    std::array<std::pair<G1M, G2M>, 4> active{};
+    std::size_t active_n = 0;
+    auto push_pair = [&](const G1M& p, const G2M& q) noexcept {
+        if (!p.inf && !q.inf) active[active_n++] = {p, q};
+    };
+    push_pair(to_g1m(proof.a), proof_b_m);
+    push_pair(neg_g1m(to_g1m(vk.alpha_g1)), to_g2m(vk.beta_g2));
+    push_pair(neg_g1m(vk_x), to_g2m(vk.gamma_g2));
+    push_pair(neg_g1m(to_g1m(proof.c)), to_g2m(vk.delta_g2));
+
+    return bn254_final_exp(bn254_multi_miller_loop(std::span<const std::pair<G1M, G2M>>(active.data(), active_n))) == Fp12::one();
 }
 
 std::optional<Groth16VerifyingKey> parse_groth16_vk_json(std::string_view json_str) {

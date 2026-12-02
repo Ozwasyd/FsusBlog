@@ -156,6 +156,15 @@ void test_v1_biguint_division() {
         std::array{"1000000000000000000000000000000000000000000000000", "100000000000000000000000000000001",
                    "ffffffffffffffff", "ffffffffffffffff0000000000000001"},
         std::array{"100000000000000000000000000000000", "ffffffffffffffffffffffffffffffff", "1", "1"},
+        // Knuth Algorithm D adversarial cases: u[j+n] == v[n-1] with rhat >= 2^64, D6 add-back, and 2048/1024-bit
+        std::array{"8000000000000000fffffffffffffffeffffffffffffffffffffffffffffffff",
+                   "8000000000000000ffffffffffffffff0000000000000001",
+                   "ffffffffffffffff",
+                   "8000000000000000fffffffffffffffe0000000000000000"},
+        std::array{"7fffffffffffffff000000000000000000000000000000000000000000000001",
+                   "8000000000000000ffffffffffffffff0000000000000001",
+                   "fffffffffffffffc",
+                   "4fffffffffffffffb0000000000000005"},
     };
     for (const auto& [dividend, divisor, quotient, remainder] : cases) {
         const auto a = BigUint::from_hex(dividend).value();
@@ -164,6 +173,13 @@ void test_v1_biguint_division() {
         check(q.to_hex() == quotient && r.to_hex() == remainder, "V1 BigUint division preserves quotient and remainder");
         check(BigUint::mod(a, b).to_hex() == remainder, "V1 BigUint remainder-only path agrees with division");
     }
+
+    // Chunked base-10 parsing parity (BN254 base field prime p, 77 decimal digits)
+    const auto p_dec = BigUint::from_dec("21888242871839275222246405745257275088696311157297823662689037894645226208583").value();
+    check(p_dec.to_hex() == "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47",
+          "V1 BigUint::from_dec 19-digit chunking matches exact BN254 prime hex");
+    check(!BigUint::from_dec("1234a").has_value() && !BigUint::from_dec("").has_value(),
+          "V1 BigUint::from_dec rejects invalid input");
 
     bool divmod_rejects_zero = false;
     try {
@@ -248,6 +264,11 @@ void test_v1_crypto_redis_js_lua() {
     check(bst.has_value(), "Blind RSA-PSS blind succeeded");
     auto bsig = v1_crypto::blind_rsa_sign(rkp, bst->blinded_msg);
     check(bsig.has_value(), "Blind RSA-PSS sign succeeded");
+    // Verify CRT signing matches non-CRT private exponentiation byte-for-byte
+    v1_crypto::BlindRsaKeyPair rkp_no_crt{rkp.pub, rkp.d};
+    auto bsig_no_crt = v1_crypto::blind_rsa_sign(rkp_no_crt, bst->blinded_msg);
+    check(bsig_no_crt.has_value() && *bsig == *bsig_no_crt,
+          "Blind RSA-PSS CRT sign matches full mod_pow byte-for-byte");
     const std::vector<std::uint8_t> invalid_response(bsig->size(), 0);
     check(!v1_crypto::blind_rsa_finalize(rkp.pub, *bst, invalid_response).has_value(),
           "Blind RSA-PSS does not release an invalid unblinded signature");
@@ -315,6 +336,23 @@ void test_v1_crypto_redis_js_lua() {
     check(v1_crypto::groth16_verify(vk, proof, pub_in), "BN254 Groth16 valid proof verifies");
     std::array<v1_crypto::Bn254Scalar, 2> bad_in = {x1, v1_crypto::Bn254Scalar::from_u64(14)};
     check(!v1_crypto::groth16_verify(vk, proof, bad_in), "BN254 Groth16 rejects tampered public input");
+
+    // On-curve BN254 twist point NOT in the prime-order G2 subgroup must be rejected by Frobenius check
+    auto non_g2_y0 = v1_crypto::BigUint::from_dec(
+        "7292567877523311580221095596750716176434782432868683424513645834767876293070").value();
+    auto non_g2_y1 = v1_crypto::BigUint::from_dec(
+        "19659275751359636165940301690575149581329631496732780143538578556285923319774").value();
+    v1_crypto::Bn254G2 non_g2{
+        {{2, 0, 0, 0}, {1, 0, 0, 0}},
+        {{non_g2_y0.limbs[0], non_g2_y0.limbs[1], non_g2_y0.limbs[2], non_g2_y0.limbs[3]},
+         {non_g2_y1.limbs[0], non_g2_y1.limbs[1], non_g2_y1.limbs[2], non_g2_y1.limbs[3]}},
+        false,
+    };
+    check(non_g2.is_on_curve(), "Adversarial non-G2 point lies on E'(Fp2)");
+    v1_crypto::Groth16Proof non_g2_proof = proof;
+    non_g2_proof.b = non_g2;
+    check(!v1_crypto::groth16_verify(vk, non_g2_proof, pub_in),
+          "BN254 Groth16 rejects on-curve non-G2 cofactor point");
 
     // 4. RESP3 Wire Framing & TieredL2Cache
     std::array<std::string_view, 3> rcmd = {"SET", "k:1", "val"};

@@ -56,6 +56,12 @@ struct BlindRsaPublicKey {
 struct BlindRsaKeyPair {
     BlindRsaPublicKey pub;
     BigUint d;
+    // Optional CRT parameters populated by blind_rsa_generate_key (empty when loaded from (n, e, d)-only storage)
+    BigUint p;
+    BigUint q;
+    BigUint dp;
+    BigUint dq;
+    BigUint qinv;
 };
 
 struct BlindState {
