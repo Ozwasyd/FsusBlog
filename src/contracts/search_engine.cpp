@@ -1505,6 +1505,7 @@ struct AsciiQueryFilter {
 // with zero-allocation transparent string_view lookup across index & pending maps.
 // =============================================================================
 struct BoundedSearchFrameCache {
+    using Frame = PublicSearchEngine::CachedFrame;
     static constexpr std::size_t NumShards = 16;
     static constexpr std::size_t MaxEntries = 512;
     static constexpr std::size_t MaxBytes = 8 * 1024 * 1024;
@@ -1513,14 +1514,15 @@ struct BoundedSearchFrameCache {
 
     struct LruNode {
         std::string key;
-        std::shared_ptr<const std::vector<std::uint8_t>> value;
+        std::shared_ptr<const Frame> value;
+        std::size_t retained_bytes = 0;
     };
 
     struct InFlight {
         std::mutex mu;
         std::condition_variable cv;
         bool done = false;
-        std::shared_ptr<const std::vector<std::uint8_t>> value;
+        std::shared_ptr<const Frame> value;
         std::exception_ptr err;
     };
 
@@ -1534,7 +1536,30 @@ struct BoundedSearchFrameCache {
 
     std::array<Shard, NumShards> shards_{};
 
-    std::shared_ptr<const std::vector<std::uint8_t>> get_or_compute(
+    static void evict_oldest(Shard& sh) {
+        auto& victim = sh.lru.back();
+        sh.total_bytes -= victim.retained_bytes;
+        sh.index.erase(victim.key);
+        sh.lru.pop_back();
+    }
+
+    bool charge_gzip(std::string_view key, const Frame& frame, std::size_t capacity) {
+        if (capacity > MaxBytesPerShard - frame.raw.capacity()) return false;
+        Shard& sh = shards_[std::hash<std::string_view>{}(key) & (NumShards - 1)];
+        std::lock_guard lk(sh.mu);
+        const auto found = sh.index.find(key);
+        if (found == sh.index.end() || found->second->value.get() != &frame) {
+            return false;
+        }
+        const auto entry = found->second;
+        sh.lru.splice(sh.lru.begin(), sh.lru, entry);
+        while (sh.total_bytes + capacity > MaxBytesPerShard) evict_oldest(sh);
+        entry->retained_bytes += capacity;
+        sh.total_bytes += capacity;
+        return true;
+    }
+
+    std::shared_ptr<const Frame> get_or_compute(
         std::string_view key,
         const std::function<std::vector<std::uint8_t>()>& compute_fn) {
         Shard& sh = shards_[std::hash<std::string_view>{}(key) & (NumShards - 1)];
@@ -1562,10 +1587,10 @@ struct BoundedSearchFrameCache {
             return flight->value;
         }
 
-        std::shared_ptr<const std::vector<std::uint8_t>> produced;
+        std::shared_ptr<const Frame> produced;
         std::exception_ptr captured;
         try {
-            produced = std::make_shared<std::vector<std::uint8_t>>(compute_fn());
+            produced = std::make_shared<Frame>(compute_fn(), true);
         } catch (...) {
             captured = std::current_exception();
         }
@@ -1575,16 +1600,14 @@ struct BoundedSearchFrameCache {
             if (auto pit = sh.pending.find(key); pit != sh.pending.end()) {
                 sh.pending.erase(pit);
             }
-            if (produced && produced->size() <= MaxBytesPerShard) {
+            if (produced && produced->raw.capacity() <= MaxBytesPerShard) {
                 if (auto it = sh.index.find(key); it == sh.index.end()) {
-                    while ((sh.lru.size() >= MaxEntriesPerShard || sh.total_bytes + produced->size() > MaxBytesPerShard) && !sh.lru.empty()) {
-                        auto& victim = sh.lru.back();
-                        sh.total_bytes -= victim.value->size();
-                        sh.index.erase(victim.key);
-                        sh.lru.pop_back();
+                    const auto capacity = produced->raw.capacity();
+                    while (sh.lru.size() >= MaxEntriesPerShard || sh.total_bytes + capacity > MaxBytesPerShard) {
+                        evict_oldest(sh);
                     }
-                    sh.total_bytes += produced->size();
-                    sh.lru.push_front(LruNode{std::string(key), produced});
+                    sh.total_bytes += capacity;
+                    sh.lru.push_front(LruNode{std::string(key), produced, capacity});
                     sh.index.emplace(std::string_view(sh.lru.front().key), sh.lru.begin());
                 }
             }
@@ -3121,11 +3144,30 @@ std::vector<SearchHit> PublicSearchEngine::search(
     return search_page(query_text, category_id, tag_id, false, 0, limit).page_hits;
 }
 
-std::shared_ptr<const std::vector<std::uint8_t>> PublicSearchEngine::get_or_compute_cached_frame(
+PublicSearchEngine::CachedFrame::CachedFrame(std::vector<std::uint8_t> frame, bool in_cache)
+    : raw(std::move(frame)),
+      may_cache_gzip(in_cache && raw.capacity() <= BoundedSearchFrameCache::MaxBytesPerShard / 2) {}
+
+std::shared_ptr<const PublicSearchEngine::CachedFrame> PublicSearchEngine::get_or_compute_cached_frame(
     std::string_view cache_key,
     const std::function<std::vector<std::uint8_t>()>& compute_fn) const {
-    if (!impl_) return std::make_shared<std::vector<std::uint8_t>>(compute_fn());
+    if (!impl_) return std::make_shared<CachedFrame>(compute_fn(), false);
     return impl_->frame_cache.get_or_compute(cache_key, compute_fn);
+}
+
+void PublicSearchEngine::prepare_cached_frame_gzip(std::string_view cache_key, const CachedFrame& frame) const {
+    if (!impl_ || !frame.may_cache_gzip) return;
+    std::call_once(frame.gzip_once_, [&]() {
+        auto gzip = zip::gzip_compress(frame.raw, 1);
+        if (gzip.size() + 64 < frame.raw.size()) {
+            if (frame.raw.capacity() + gzip.capacity() > BoundedSearchFrameCache::MaxBytesPerShard) {
+                gzip.shrink_to_fit();
+            }
+            if (!impl_->frame_cache.charge_gzip(cache_key, frame, gzip.capacity())) return;
+            frame.gzip_ = std::move(gzip);
+        }
+        frame.gzip_resolved_.store(true, std::memory_order_release);
+    });
 }
 
 std::vector<std::uint8_t> PublicSearchEngine::encode_legacy_fas4_frame(

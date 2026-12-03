@@ -666,6 +666,8 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     art.updated_at_ms = 1730000000000LL;
     art.category_id = 1;
     art.category_name = "系统架构";
+    std::string search_summary = "零外部依赖下探 AEDS v2、InstanceLease 与 BM25 检索。 ";
+    for (int i = 0; i < 200; ++i) search_summary += "缓存";
     art.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
         contracts::PublishedRevisionText{
             "FsusBlogV3 纯标准库 C++23 模块化特殊化引擎",
@@ -673,7 +675,7 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
             "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
             "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
             "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n",
-            "零外部依赖下探 AEDS v2、InstanceLease 与 BM25 检索。"});
+            std::move(search_summary)});
     art.body_html = markdown::render_safe_html(art.body_markdown());
     art.tags.push_back({1, "C++23"});
 
@@ -794,6 +796,33 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     auto sr = wire::Aeds::decode_record<wire::PublicSearchResult>(resp_body_span(r_v2));
     check(sr.total_count == 1 && sr.items.size() == 1 && sr.items[0].id == 1 && !sr.items[0].highlights.empty(),
           "BM25 SC/TC search + UTF-16 highlight verified");
+    check(r_v2.shared_body.size() >= 1024 && r_v2.precompressed_gzip_body.empty(),
+          "An identity search populates raw bytes without starting gzip");
+    auto v2_head = dispatch(http::Method::Head, "/api/v2/public/search.aeds", "q=软件", {{"Accept-Encoding", "gzip"}});
+    check(v2_head.status == 200 && !resp_header(v2_head, "Content-Encoding") && v2_head.precompressed_gzip_body.empty(),
+          "Search HEAD keeps the raw representation and skips gzip preparation");
+    auto v2_rejected = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件",
+                                {{"Accept-Encoding", "br, gzip;q=0"}, {"If-None-Match", "*"}});
+    check(v2_rejected.status == 200 && !resp_header(v2_rejected, "Content-Encoding") &&
+          !resp_header(v2_rejected, "Vary") && !resp_header(v2_rejected, "ETag") &&
+          std::ranges::equal(resp_body_span(v2_rejected), r_v2.shared_body),
+          "Rejected gzip keeps search bytes and the existing no-validator response");
+
+    const auto gzip_before = srv.stats().gzip_responses_total;
+    auto v2_cold_gzip = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件",
+                                 {{"Accept-Encoding", "br, gzip"}});
+    auto v2_warm_gzip = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件",
+                                 {{"Accept-Encoding", "x-gzip"}});
+    check(v2_cold_gzip.status == 200 && v2_warm_gzip.status == 200 &&
+          resp_header(v2_cold_gzip, "Content-Encoding") == "gzip" &&
+          resp_header(v2_warm_gzip, "Content-Encoding") == "gzip" &&
+          resp_header(v2_warm_gzip, "Vary") == "Accept-Encoding" &&
+          resp_header(v2_warm_gzip, "Cache-Control") == "no-store" &&
+          srv.stats().gzip_responses_total == gzip_before + 2,
+          "Both variants use the ordinary gzip finalizer and count one encoded response each");
+    check(!v2_cold_gzip.shared_body.empty() && v2_warm_gzip.shared_body.data() == v2_cold_gzip.shared_body.data() &&
+          std::ranges::equal(v2_warm_gzip.shared_body, zip::gzip_compress(r_v2.shared_body, 1)),
+          "Cold and warm search share the existing level-1 wire representation");
 
     // 3. FSPK v4 Local Search Corpus + ETag + 304 + HEAD 204
     auto r_corp = dispatch(http::Method::Get, "/api/v2/public/search-corpus");

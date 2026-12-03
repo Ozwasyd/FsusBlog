@@ -902,8 +902,21 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         });
 
         runtime.publications.require_same(snap);
-        auto resp = http::Response::aeds_shared(cached_frame, *cached_frame);
-        resp.allow_dynamic_gzip = true;
+        const std::span<const std::uint8_t> raw = cached_frame->raw;
+        auto gzip = cached_frame->gzip();
+        bool allow_dynamic_gzip = !gzip && http::dynamic_gzip_size_eligible(raw.size());
+        if (allow_dynamic_gzip && cached_frame->may_cache_gzip && !req.on_reactor_thread && req.method == Method::Get) {
+            if (req.accepts_gzip()) {
+                snap->search_engine.prepare_cached_frame_gzip(cache_key, *cached_frame);
+                gzip = cached_frame->gzip();
+                allow_dynamic_gzip = !gzip;
+            } else {
+                allow_dynamic_gzip = false;
+            }
+        }
+        auto resp = http::Response::aeds_shared_gz(
+            std::move(cached_frame), raw, gzip.value_or(std::span<const std::uint8_t>{}));
+        resp.allow_dynamic_gzip = allow_dynamic_gzip;
         resp.set_no_store();
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         return resp;
