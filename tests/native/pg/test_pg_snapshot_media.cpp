@@ -848,6 +848,12 @@ void test_pg_sitemap_page_boundary() {
     require(!xml(no_lastmod->sitemap->root).contains("<lastmod>") && epoch_day->sitemap != no_lastmod->sitemap &&
             xml(epoch_day->sitemap->root) == expected_xml("1970-01-01", {}),
             "A positive timestamp on the epoch day adds the article lastmod");
+    const auto static_routes = std::format("<url><loc>{0}/about</loc></url>"
+                                           "<url><loc>{0}/privacy</loc></url>"
+                                           "<url><loc>{0}/guidelines</loc></url>"
+                                           "<url><loc>{0}/copyright</loc></url>", no_lastmod->base_url);
+    require(xml(no_lastmod->sitemap->root).contains(static_routes),
+            "Sitemap renders the fixed site pages in their declared order");
     require(same_day->sitemap == epoch_day->sitemap && next_day->sitemap != same_day->sitemap &&
             xml(next_day->sitemap->root) == expected_xml("1970-01-02", {}),
             "Sitemap shares its backing until the article lastmod crosses midnight UTC");
@@ -856,6 +862,38 @@ void test_pg_sitemap_page_boundary() {
             xml(latest_day->sitemap->root) == expected_xml("1970-01-02", "1970-01-02"),
             "The latest publication date also drives the root, archive and taxonomy dates");
     check_route(latest_day, "/sitemap.xml", latest_day->sitemap->root.raw, false);
+
+    {
+        const auto site_pages = std::filesystem::temp_directory_path() /
+            std::format("fsus-sitemap-static-pages-{}", monotonic_ns());
+        require(std::filesystem::create_directory(site_pages), "Create isolated site-page directory");
+        struct DirCleanup {
+            std::filesystem::path path;
+            ~DirCleanup() { std::error_code error; std::filesystem::remove_all(path, error); }
+        } cleanup{site_pages};
+        const auto write_invalid = [&](std::string_view filename) {
+            std::ofstream file(site_pages / filename, std::ios::binary);
+            file.put('\0');
+            file.close();
+            require(file.good(), "Write local site-page fixture with an invalid Markdown byte");
+        };
+        auto file_caps = caps;
+        file_caps.site_pages_dir = site_pages.string();
+        server::Publications file_publications(file_caps, lease);
+        write_invalid("privacy.md");
+        const auto absent_privacy = file_publications.rebuild_from_db(pool, pg::DbClass::PublicRead);
+        const auto reused = file_publications.rebuild_from_db(pool, pg::DbClass::PublicRead);
+        require(!xml(absent_privacy->sitemap->root).contains("/privacy</loc>") &&
+                xml(absent_privacy->sitemap->root).contains("/about</loc>") && reused->sitemap == absent_privacy->sitemap,
+                "Sitemap omits a local page with no frame and reuses the unchanged projection");
+        require(std::filesystem::remove(site_pages / "privacy.md"), "Remove invalid privacy page fixture");
+        write_invalid("about.md");
+        const auto absent_about = file_publications.rebuild_from_db(pool, pg::DbClass::PublicRead);
+        require(!xml(absent_about->sitemap->root).contains("/about</loc>") &&
+                xml(absent_about->sitemap->root).contains("/privacy</loc>") && absent_about->sitemap != reused->sitemap &&
+                count(xml(absent_about->sitemap->root), "<url>") == count(xml(reused->sitemap->root), "<url>"),
+                "Same-size changes to the fixed sitemap URLs replace the projection");
+    }
 
     // Six site routes, one article and one category precede all tags.
     constexpr std::string_view late = "1970-01-02 23:59:59.999+00";
