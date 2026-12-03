@@ -925,7 +925,7 @@ void test_http3_qpack_and_connection() {
                 deferred_sid = sid;
                 return std::nullopt;
             }
-            if (req.path == "/asset" || req.path == "/asset-revoke") {
+            if (req.path == "/asset" || req.path == "/asset-revoke" || req.path == "/asset-window") {
                 const bool revocable = (req.path == "/asset-revoke");
                 auto dir = sys::DirFd::open_dir(tmp_dir.string());
                 int fd = dir.open_readonly_no_follow("asset.bin").release();
@@ -936,8 +936,10 @@ void test_http3_qpack_and_connection() {
                 r.sendfile_fd = fd;
                 r.sendfile_offset = 0;
                 r.sendfile_length = file_bytes.size();
-                r.sendfile_burst_bytes = 32 * 1024;
-                r.sendfile_pace_bytes_per_sec = 512 * 1024;
+                if (req.path != "/asset-window") {
+                    r.sendfile_burst_bytes = 32 * 1024;
+                    r.sendfile_pace_bytes_per_sec = 512 * 1024;
+                }
                 if (revocable) {
                     r.sendfile_still_valid = [&]() { return file_valid_flag.load(std::memory_order_relaxed); };
                 }
@@ -949,17 +951,18 @@ void test_http3_qpack_and_connection() {
             return nf;
         };
 
-        auto pump = [&](int rounds, std::int64_t step_ns = 5'000'000LL) {
+        auto pump = [&](int rounds, std::int64_t step_ns = 5'000'000LL,
+                        const ServerConnection::FileReader& read_file = {}) {
             for (int r = 0; r < rounds; ++r) {
                 std::vector<std::vector<std::uint8_t>> c2s, s2c;
                 cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 64);
                 now += step_ns;
-                for (const auto& dg : c2s) check(srv.on_datagram(dg, now, dispatch), "H3 server RX");
-                srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 64);
+                for (const auto& dg : c2s) check(srv.on_datagram(dg, now, dispatch, {}, read_file), "H3 server RX");
+                srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 64, read_file);
                 now += step_ns;
                 for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "H3 client RX");
                 cli.on_timeout(now);
-                srv.on_timeout(now);
+                srv.on_timeout(now, read_file);
             }
         };
 
@@ -1068,10 +1071,56 @@ void test_http3_qpack_and_connection() {
         check(r_rev && r_rev->reset && r_rev->reset_error_code == h3_error::InternalError,
               "HTTP/3 mid-stream sendfile_still_valid revocation resets stream with H3_INTERNAL_ERROR");
 
+        const auto s_window = cli.send_request("GET", "localhost", "/asset-window").value();
+        auto expected_file_stream = s_window;
+        std::shared_ptr<ServerConnection::FileRead> pending_read;
+        std::size_t read_requests = 0;
+        const ServerConnection::FileReader read_file = [&](std::uint64_t sid, const auto& fd,
+                                                            std::uint64_t offset, std::size_t length) {
+            check(sid == expected_file_stream && !pending_read && offset == 0 && length == file_bytes.size(),
+                  "Unpaced H3 sends one async read for the complete 128 KiB file window");
+            ++read_requests;
+            pending_read = std::make_shared<ServerConnection::FileRead>();
+            pending_read->length = length;
+            pending_read->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
+            pending_read->received = fd->pread_exact({pending_read->bytes.get(), length}, offset);
+            return pending_read;
+        };
+        for (int turn = 0; turn < 48; ++turn) {
+            if (pending_read) {
+                check(srv.complete_file_read(s_window, pending_read), "H3 accepts the async file window completion");
+                pending_read.reset();
+            }
+            pump(1, 5'000'000LL, read_file);
+            const auto* response = cli.response(s_window);
+            if (response && response->complete) break;
+        }
+        const auto* r_window = cli.response(s_window);
+        check(read_requests == 1 && r_window && r_window->complete && r_window->status == 200 &&
+              r_window->body == file_bytes, "H3 drains the async file window across DATA frames bit-exact");
+
+        const auto s_cancel = cli.send_request("GET", "localhost", "/asset-window").value();
+        expected_file_stream = s_cancel;
+        for (int turn = 0; turn < 16 && !pending_read; ++turn) pump(1, 5'000'000LL, read_file);
+        check(pending_read && read_requests == 2, "H3 response has an asynchronous file window to cancel");
+        cli.quic().stop_sending(s_cancel, h3_error::RequestCancelled);
+        for (int turn = 0; turn < 16 && !pending_read->cancel.stop_requested(); ++turn) {
+            pump(1, 5'000'000LL, read_file);
+        }
+        check(pending_read->cancel.stop_requested() && !srv.complete_file_read(s_cancel, pending_read),
+              "Cancelling the response releases its window and discards a late file completion");
+        pending_read.reset();
+
+        const auto s_neighbor = cli.send_request("GET", "localhost", "/hello").value();
+        pump(16);
+        const auto* r_neighbor = cli.response(s_neighbor);
+        check(r_neighbor && r_neighbor->complete && r_neighbor->status == 200,
+              "Cancelling a file response leaves other requests on the connection usable");
+
         // RFC 9114 §5.2 GOAWAY: client sees GOAWAY limit and new requests are rejected with H3_REQUEST_REJECTED
         srv.goaway();
         pump(4);
-        check(cli.peer_goaway_id().has_value() && *cli.peer_goaway_id() == s_rev + 4,
+        check(cli.peer_goaway_id().has_value() && *cli.peer_goaway_id() == s_neighbor + 4,
               "HTTP/3 server GOAWAY advertises exact next client bidirectional stream ID");
         const auto s_after = cli.send_request("GET", "localhost", "/hello").value();
         pump(4);
