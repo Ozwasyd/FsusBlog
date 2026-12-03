@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "entries": {
+    "reading": {
+      "source": "sfc-artifacts/examples/Reading.vue",
+      "mode": "static",
+      "props": { "eyebrow": { "type": "string", "value": "Archive < &" } },
+      "slots": { "title": "text", "body": "trusted-html" }
+    },
+    "counter": {
+      "source": "sfc-artifacts/examples/Counter.vue",
+      "mode": "hydrate",
+      "props": { "initial": { "type": "number", "value": 2 } }
+    },
+    "browser": {
+      "source": "sfc-artifacts/examples/Browser.vue",
+      "mode": "client",
+      "fallback": "Browser controls require JavaScript."
+    }
+  }
+}

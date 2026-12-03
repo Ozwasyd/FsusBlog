@@ -6,6 +6,8 @@
 
 ## Entry registration
 
+From `web/src/Web`, run `pnpm build:sfc <registry.json> <output-dir> [entry]`. Omit the entry to build the complete registry. Run `pnpm check:sfc` for the contract fixtures.
+
 A registry is a JSON object with `schema: 1` and an `entries` map. An entry name starts with a lowercase letter and uses lowercase ASCII letters, digits and hyphens. A registration points to a `.vue` file relative to the web root. The resolved file must stay within that root. Use the same command for every registered SFC.
 
 ```json
@@ -32,7 +34,7 @@ A registry is a JSON object with `schema: 1` and an `entries` map. An entry name
 }
 ```
 
-Declare build-known props with their JSON type (`string`, `number`, `boolean`, `array`, `object` or `null`) and value. Match the SFC's Vue prop declaration. Props and dependencies may only use public build inputs. Validate the registration and Vue prop declarations during the build. Dependent code can import compiled Vue components, ES modules and Vite-managed CSS and assets. Build data errors identify the entry and field.
+Declare build-known props with their JSON type (`string`, `number`, `boolean`, `array`, `object` or `null`) and value. Match the SFC's Vue prop declaration. Props and dependencies may only use public build inputs. Validate the registration and check declared Vue props when rendering SSR entries. Client-only entries validate JSON inputs during the build and apply them when the browser mounts the component. Dependent code can import compiled Vue components, ES modules and Vite-managed CSS and assets. Build data errors identify the entry and field.
 
 | Mode | Build output | Activation |
 | --- | --- | --- |
