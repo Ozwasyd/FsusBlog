@@ -507,10 +507,32 @@ public:
         std::size_t offset,
         std::size_t page_size) const;
 
-    // Bounded 512-entry / 8 MiB LRU + SingleFlight encoded search frame cache
-    [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> get_or_compute_cached_frame(
+    class CachedFrame {
+    public:
+        CachedFrame(std::vector<std::uint8_t> frame, bool in_cache);
+
+        const std::vector<std::uint8_t> raw;
+        const bool may_cache_gzip;
+
+        // An empty resolved span records that gzip was not worthwhile.
+        [[nodiscard]] std::optional<std::span<const std::uint8_t>> gzip() const noexcept {
+            if (!gzip_resolved_.load(std::memory_order_acquire)) return std::nullopt;
+            return std::span<const std::uint8_t>(gzip_);
+        }
+
+    private:
+        friend class PublicSearchEngine;
+        mutable std::once_flag gzip_once_;
+        mutable std::atomic<bool> gzip_resolved_{false};
+        mutable std::vector<std::uint8_t> gzip_;
+    };
+
+    // Raw and compressed bytes share the same bounded 512-entry / 8 MiB LRU.
+    [[nodiscard]] std::shared_ptr<const CachedFrame> get_or_compute_cached_frame(
         std::string_view cache_key,
         const std::function<std::vector<std::uint8_t>()>& compute_fn) const;
+    // The caller checks request negotiation and the HTTP body-size range.
+    void prepare_cached_frame_gzip(std::string_view cache_key, const CachedFrame& frame) const;
 
     [[nodiscard]] std::vector<std::uint8_t> encode_legacy_fas4_frame(
         std::int64_t generation,

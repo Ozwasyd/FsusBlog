@@ -61,6 +61,70 @@ void check_snippet_window_boundaries() {
           "A miss in ASCII summary and body falls back to the Unicode title with UTF-16 highlight positions");
 }
 
+void check_search_frame_gzip_cache(contracts::PublicSearchEngine& engine) {
+    constexpr std::size_t shard_bytes = 512 * 1024;
+    constexpr std::size_t frame_bytes = 4096;
+    constexpr std::string_view key = "gzip-cache";
+    const auto shard = [](std::string_view k) { return std::hash<std::string_view>{}(k) & 15; };
+    std::string pressure_key = "gzip-cache-pressure";
+    while (shard(pressure_key) != shard(key)) pressure_key.push_back('a');
+    const auto make_pressure = [] {
+        std::vector<std::uint8_t> bytes;
+        bytes.reserve(shard_bytes - frame_bytes);
+        bytes.push_back(1);
+        return bytes;
+    };
+    const auto pressure = engine.get_or_compute_cached_frame(pressure_key, make_pressure);
+    const auto frame = engine.get_or_compute_cached_frame(key, [] {
+        return std::vector<std::uint8_t>(frame_bytes, 'x');
+    });
+    require(pressure->raw.capacity() + frame->raw.capacity() == shard_bytes, "Pressure fills the shared shard budget");
+    check(!frame->gzip(), "A raw owner starts without a gzip verdict");
+
+    std::array<const std::uint8_t*, 8> seen{};
+    {
+        std::vector<std::jthread> callers;
+        for (std::size_t i = 0; i < seen.size(); ++i) {
+            callers.emplace_back([&, i] {
+                engine.prepare_cached_frame_gzip(key, *frame);
+                if (auto gzip = frame->gzip(); gzip && !gzip->empty()) seen[i] = gzip->data();
+            });
+        }
+    }
+    const auto gzip = frame->gzip();
+    require(gzip && !gzip->empty(), "An eligible gzip request publishes a compressed frame");
+    check(std::ranges::all_of(seen, [&](auto p) { return p == gzip->data(); }),
+          "Concurrent requests observe one compressed buffer from the pinned frame");
+    check(std::ranges::equal(*gzip, zip::gzip_compress(frame->raw, 1)), "Cached gzip bytes match level 1");
+
+    const auto replacement = engine.get_or_compute_cached_frame(pressure_key, make_pressure);
+    check(replacement != pressure && pressure->raw[0] == 1, "Gzip admission charges capacity and evicts the older entry");
+    const auto new_frame = engine.get_or_compute_cached_frame(key, [] {
+        return std::vector<std::uint8_t>(frame_bytes, 'y');
+    });
+    check(new_frame != frame && std::ranges::equal(*gzip, zip::gzip_compress(frame->raw, 1)),
+          "Evicting a cached pair keeps its raw and gzip bytes alive for existing replies");
+    std::string replacement_key = "gzip-cache-replacement";
+    while (shard(replacement_key) != shard(key) || replacement_key == pressure_key) replacement_key.push_back('a');
+    (void)engine.get_or_compute_cached_frame(replacement_key, [] {
+        return std::vector<std::uint8_t>(shard_bytes, 'z');
+    });
+    engine.prepare_cached_frame_gzip(key, *new_frame);
+    check(!new_frame->gzip(), "An evicted raw owner cannot acquire a new shared gzip buffer");
+
+    constexpr std::string_view noise_key = "gzip-cache-no-benefit";
+    const auto noise = engine.get_or_compute_cached_frame(noise_key, [] {
+        std::mt19937 generator(0x46535553);
+        std::vector<std::uint8_t> bytes(frame_bytes);
+        for (auto& byte : bytes) byte = static_cast<std::uint8_t>(generator());
+        return bytes;
+    });
+    require(zip::gzip_compress(noise->raw, 1).size() + 64 >= noise->raw.size(), "Fixture should stay identity");
+    engine.prepare_cached_frame_gzip(noise_key, *noise);
+    const auto rejected = noise->gzip();
+    check(rejected && rejected->empty(), "Cache the decision to keep identity without retaining a gzip allocation");
+}
+
 void test_live_search_ranked_blocks() {
     using contracts::PublicSearchEngine;
     using contracts::PublishedArticleRecord;
@@ -246,11 +310,12 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(15));
                     return eng1.encode_public_search_v2_frame(1, page.total_matches, page.page_hits, docs);
                 });
-                check(f && !f->empty(), "PublicSearchCache returns valid frame");
+                check(f && !f->raw.empty(), "PublicSearchCache returns valid frame");
             });
         }
     }
     check(compute_calls.load() == 1, "PublicSearchCache SingleFlight deduplicated 8 concurrent callers to 1");
+    check_search_frame_gzip_cache(eng1);
 
     // 3. LSM Incremental Rebuild: modify 1 doc (#777) + add 1 new doc (#1501) + delete 1 doc (#333)
     auto docs2 = docs;

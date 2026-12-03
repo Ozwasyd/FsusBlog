@@ -46,6 +46,10 @@ struct CookieOptions {
     return used == 0 || (used < BulkExportSendBudgetBytes && bytes <= BulkExportSendBudgetBytes - used);
 }
 
+[[nodiscard]] inline bool dynamic_gzip_size_eligible(std::size_t bytes) noexcept {
+    return bytes >= 1024 && bytes <= 4 * 1024 * 1024;
+}
+
 class Request {
 public:
     Method method = Method::Get;
@@ -82,6 +86,7 @@ public:
     void mark_headers_indexed() noexcept { fast_hdr_indexed_ = true; }
 
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept;
+    [[nodiscard]] bool accepts_gzip() const noexcept;
     [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::string_view> route_param(std::string_view name) const noexcept;

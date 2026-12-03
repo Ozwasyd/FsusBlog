@@ -312,6 +312,30 @@ std::optional<std::string_view> Request::header(std::string_view name) const noe
     return std::nullopt;
 }
 
+bool Request::accepts_gzip() const noexcept {
+    auto ae = header("Accept-Encoding");
+    if (!ae || ae->empty()) return false;
+    std::string_view sv = *ae;
+    while (!sv.empty()) {
+        auto comma = sv.find(',');
+        std::string_view item = trim_ows(comma == std::string_view::npos ? sv : sv.substr(0, comma));
+        std::string_view enc = item;
+        bool rejected = false;
+        if (auto semi = item.find(';'); semi != std::string_view::npos) {
+            enc = trim_ows(item.substr(0, semi));
+            std::string_view qpart = trim_ows(item.substr(semi + 1));
+            if (qpart.starts_with("q=0") && !qpart.starts_with("q=0.")) rejected = true;
+            else if (qpart == "q=0.0" || qpart == "q=0.00" || qpart == "q=0.000") rejected = true;
+        }
+        if (!rejected && (ascii_iequals(enc, "gzip") || ascii_iequals(enc, "x-gzip"))) {
+            return true;
+        }
+        if (comma == std::string_view::npos) break;
+        sv.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
 std::size_t Request::header_count(std::string_view name) const noexcept {
     std::size_t n = 0;
     for (const auto& h : headers) {

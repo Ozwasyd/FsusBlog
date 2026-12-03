@@ -150,30 +150,6 @@ struct TransparentStrHash {
     }
 };
 
-[[nodiscard]] bool client_accepts_gzip(const Request& req) noexcept {
-    auto ae = req.header("Accept-Encoding");
-    if (!ae || ae->empty()) return false;
-    std::string_view sv = *ae;
-    while (!sv.empty()) {
-        auto comma = sv.find(',');
-        std::string_view item = trim_ows(comma == std::string_view::npos ? sv : sv.substr(0, comma));
-        std::string_view enc = item;
-        bool rejected = false;
-        if (auto semi = item.find(';'); semi != std::string_view::npos) {
-            enc = trim_ows(item.substr(0, semi));
-            std::string_view qpart = trim_ows(item.substr(semi + 1));
-            if (qpart.starts_with("q=0") && !qpart.starts_with("q=0.")) rejected = true;
-            else if (qpart == "q=0.0" || qpart == "q=0.00" || qpart == "q=0.000") rejected = true;
-        }
-        if (!rejected && (ascii_iequals(enc, "gzip") || ascii_iequals(enc, "x-gzip"))) {
-            return true;
-        }
-        if (comma == std::string_view::npos) break;
-        sv.remove_prefix(comma + 1);
-    }
-    return false;
-}
-
 // =============================================================================
 // Lock-Free 8-Way Set-Associative Atomic GCRA Per-IP Rate Limiter
 // (16384 x 8 = 131,072 slots, ZERO mutexes, ZERO heap allocations per IP,
@@ -755,13 +731,14 @@ struct HttpServer::Impl {
     // Returns true if dynamic gzip exceeded reactor CPU budget and requires WorkPool offload
     bool maybe_apply_gzip(const Request& req, Response& resp) {
         if (resp.status != 200 || req.method == Method::Head || resp.sendfile_fd >= 0) return false;
+        if (!resp.allow_dynamic_gzip && resp.precompressed_gzip_body.empty()) return false;
         if (resp.has_fast_content_encoding()) return false;
         if (!resp.headers.empty()) {
             for (const auto& h : resp.headers) {
                 if (ascii_iequals(h.name, "Content-Encoding")) return false;
             }
         }
-        if (!client_accepts_gzip(req)) return false;
+        if (!req.accepts_gzip()) return false;
 
         std::span<const std::uint8_t> raw = !resp.shared_body.empty()
             ? resp.shared_body
@@ -777,7 +754,7 @@ struct HttpServer::Impl {
             return false;
         }
 
-        if (resp.allow_dynamic_gzip && raw.size() >= 1024 && raw.size() <= 4 * 1024 * 1024) {
+        if (resp.allow_dynamic_gzip && dynamic_gzip_size_eligible(raw.size())) {
             // Hard reactor CPU guard: never run >= 8 KiB dynamic DEFLATE synchronously on a network event loop thread!
             if (req.on_reactor_thread && raw.size() >= 8192) {
                 return true;
