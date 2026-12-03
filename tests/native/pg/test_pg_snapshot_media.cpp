@@ -420,6 +420,109 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
             seo_cold_article->page_html_gzip == after_seo->page_html_gzip,
             "SEO-only update matches independently prepared HTML and gzip bytes");
     (void)db.execute("UPDATE public.site_config_override SET revision=0, seo_json=NULL, compliance_json=NULL WHERE singleton");
+
+    if (!long_bodies) {
+        const auto before_batch = pubs.current();
+        constexpr std::size_t kVisibleRevisions = 10;
+        constexpr std::size_t kDeletedPublications = 9;
+        std::array<std::int32_t, kVisibleRevisions + kDeletedPublications + 1> ids;
+        std::ranges::transform(std::span(before_batch->articles).first(ids.size()), ids.begin(),
+                               &contracts::PublishedArticleRecord::id);
+        const auto deleted_ids = std::span(ids).subspan(kVisibleRevisions, kDeletedPublications);
+        const auto retracted_id = ids.back();
+        const auto before_max = db.scalar("SELECT MAX(publication_id) FROM public.article_publication");
+        require(before_max.has_value(), "Snapshot revision batch fixture has a publication watermark");
+        const std::array batch_params{pg::PgParam::i32_array(ids), pg::PgParam::i64(before_max->as_i64())};
+
+        // Keep one publication ID in place and retract the newest publication. The next nine
+        // IDs are soft-deleted, filling the prefetch window ahead of the ten visible revisions.
+        {
+            pg::PgTransaction tx(db);
+            (void)db.execute(
+                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                "SELECT ar.article_id, ar.revision+1, ar.title, 'Batch fallback. ' || ar.body, now(), ar.author_summary "
+                "FROM public.article_publication ap JOIN public.article_revision ar "
+                "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE ap.article_id = ANY($1)",
+                std::span(batch_params).first(1));
+            (void)db.execute(
+                "UPDATE public.article_publication ap SET revision=ap.revision+1, publication_no=ap.publication_no+1, "
+                "publication_id=CASE WHEN wanted.ord=1 THEN ap.publication_id ELSE $2+wanted.ord END, published_at=now() "
+                "FROM unnest($1::int4[]) WITH ORDINALITY AS wanted(id, ord) WHERE ap.article_id=wanted.id",
+                batch_params);
+            (void)db.execute(
+                "UPDATE public.article a SET revision=ap.revision, published_revision=ap.revision, "
+                "publication_count=ap.publication_no, body=ar.body, updated_at=now() "
+                "FROM public.article_publication ap JOIN public.article_revision ar "
+                "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) "
+                "WHERE a.id=ap.article_id AND a.id=ANY($1)", std::span(batch_params).first(1));
+            const std::array deleted_params{pg::PgParam::i32_array(deleted_ids)};
+            (void)db.execute("UPDATE public.article SET deleted=true WHERE id=ANY($1)", deleted_params);
+            (void)db.execute_args("UPDATE public.article SET published_revision=NULL WHERE id=$1", retracted_id);
+            (void)db.execute_args("DELETE FROM public.article_publication WHERE article_id=$1", retracted_id);
+            tx.commit();
+        }
+
+        const auto combined = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(combined->articles.size() + kDeletedPublications + 1 == before_batch->articles.size() &&
+                !combined->article_index_by_id.contains(retracted_id) &&
+                std::ranges::none_of(deleted_ids, [&](auto id) { return combined->article_index_by_id.contains(id); }),
+                "Deleted and retracted publications do not appear among prefetched revisions");
+        std::size_t changed_bytes = 0;
+        for (const auto changed_id : std::span(ids).first(kVisibleRevisions)) {
+            const auto& rec = combined->articles.at(combined->article_index_by_id.at(changed_id));
+            const auto& old = before_batch->articles.at(before_batch->article_index_by_id.at(changed_id));
+            const auto body = std::string_view(rec.body_markdown);
+            constexpr std::string_view prefix = "Batch fallback. ";
+            require(rec.revision == old.revision + 1 && body.starts_with(prefix) &&
+                    body.substr(prefix.size()) == std::string_view(old.body_markdown),
+                    "Prefetch and fallback obtain the matching current revision body");
+            changed_bytes += body.size();
+        }
+        require(combined->body_rows_read == kVisibleRevisions && combined->body_bytes_read == changed_bytes,
+                "Unchanged publication ID and remaining revisions use fallback without loading retired bodies");
+
+        const auto backend_pid = [&] {
+            auto conn = pool.acquire(Class::PublicRead);
+            const auto pid = conn->scalar("SELECT pg_backend_pid()");
+            require(pid.has_value(), "Snapshot test connection reports a backend PID");
+            return pid->as_i32();
+        }();
+        const std::array backend{pg::PgParam::i32(backend_pid)};
+        // Keep the pending future outside the lock scope so failure also releases the SQL blocker.
+        std::future<std::shared_ptr<const server::PublicSnapshot>> pending;
+        {
+            pg::PgConnection observer(cfg);
+            pg::PgTransaction blocker(db);
+            (void)db.execute("LOCK TABLE public.taxonomy_epoch IN ACCESS EXCLUSIVE MODE");
+            pending = std::async(std::launch::async, [&] { return pubs.rebuild_from_db(pool, Class::PublicRead); });
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            bool waiting = false;
+            do {
+                const auto state = observer.scalar(
+                    "SELECT EXISTS(SELECT FROM pg_catalog.pg_stat_activity "
+                    "WHERE pid=$1 AND wait_event_type='Lock' AND xact_start IS NOT NULL)", backend);
+                waiting = state && state->as_bool();
+                if (!waiting) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            } while (!waiting && std::chrono::steady_clock::now() < deadline);
+            require(waiting, "Snapshot metadata is blocked inside its pipelined read transaction");
+            const auto cancel = observer.scalar("SELECT pg_catalog.pg_cancel_backend($1)", backend);
+            require(cancel && cancel->as_bool(), "Cancel the blocked snapshot query");
+            require(pending.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+                    "Canceled snapshot drains and rolls back before the blocker releases");
+        }
+        bool canceled = false;
+        try {
+            (void)pending.get();
+        } catch (const pg::PgError& e) {
+            canceled = e.sqlstate == "57014";
+        }
+        require(canceled && pubs.current() == combined, "An aborted pipeline cannot publish a partial snapshot");
+        auto conn = pool.acquire(Class::PublicRead);
+        require(!conn->in_transaction(), "The canceled snapshot leaves no transaction on the pooled connection");
+        const auto reused_pid = conn->scalar("SELECT pg_backend_pid()");
+        require(reused_pid && reused_pid->as_i32() == backend_pid,
+                "The same pooled connection is usable after the canceled transaction");
+    }
     lease.stop();
 }
 

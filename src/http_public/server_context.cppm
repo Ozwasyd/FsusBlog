@@ -335,6 +335,8 @@ struct PublicSnapshot {
     std::string generation_header = "1";
     std::string base_url;
 
+    // Raw publication watermark, independent of the public generation formula.
+    std::int64_t max_publication_id = 0;
     // Logical article-body columns received from PostgreSQL for this build.
     // True when the snapshot's summary was derived from its immutable body.
     std::vector<bool> derived_summaries;
