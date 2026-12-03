@@ -44,14 +44,14 @@ Defined in `src/base/types.cppm` (`WaitFreeStripedRcu<T, NumStripes, NumSlots>`)
   - Background triggers (scheduled publishing, automatic 10 s Vault sync) call `request_background_refresh()` to wake `snapshot_worker` asynchronously without holding up background commits (1 s backoff on failure while retaining pending epoch).
   - Readers continue serving the previous immutable `PublicSnapshot` throughout candidate construction; a candidate is swapped into `snap_rcu_` only after a final `lease_.require_current()` fence.
 
-### 3.2 1-RTT Pipeline & Incremental Body Loading
+### 3.2 Pipelined Repeatable Read & Incremental Body Loading
 
 Inside `load_snapshot_inputs()` (`src/http_public/capabilities_and_snapshot.cpp`):
 
-1. Acquires a pooled DB connection (`DbClass::Background` at startup, `DbClass::PublicRead` on refresh), checks optional table existence once via atomic `table_flags_bits_`, and opens a `REPEATABLE READ READ ONLY` transaction.
-2. Packs up to 10 metadata queries into a **single PostgreSQL v3 pipeline RTT** (`execute_pipeline`).
-3. **Incremental Warm Builds**: When a prior snapshot exists (`previous && !previous->articles.empty()`), the primary article projection omits `JOIN public.article_revision` and omits `title`, `body`, and `author_summary`. Articles whose `(id, revision, published_generation)` match `previous` reuse their immutable `SharedArticleBody` pointers; only new or changed article IDs are fetched inside the same `REPEATABLE READ` transaction in batches of `1024` via `unnest($1::int4[]) WITH ORDINALITY`.
-4. **Lease Released Before CPU Assembly**: The PostgreSQL connection is returned to `PgPool` **before** `assemble_snapshot()` executes any CPU work (Markdown rendering, prewarming, RSS/Atom/JSON Feed/Sitemap assembly, or search indexing).
+1. Acquires a pooled DB connection (`DbClass::Background` at startup, `DbClass::PublicRead` on refresh) and checks optional table existence through cached `table_flags_bits_`.
+2. Pipelines `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` with the metadata queries using streaming row views. A warm article manifest omits `JOIN public.article_revision` and the title, body, and author summary. It reuses these fields from the previous immutable article when `(id, revision, published_generation)` still matches.
+3. The same pipeline takes up to eight recent publication IDs above the previous snapshot's raw publication watermark using the publication ID index, then loads the visible revision bodies in that window. Each body must match a missing manifest entry's article ID, revision, and publication ID. Remaining entries are loaded via `unnest($1::int4[]) WITH ORDINALITY` in batches of 1,024 inside the same repeatable-read transaction. An ordinary single publication can complete the snapshot read in two wire round trips, including commit.
+4. The PostgreSQL connection returns to `PgPool` after commit and before `assemble_snapshot()` performs Markdown rendering, article prewarming, feeds, sitemap, and search indexing.
 
 > **Operational invariant**: Because warm builds reuse immutable revision bodies by `(article_id, revision, published_generation)`, any direct out-of-band maintenance edit to published revision bodies must create a new revision or restart `fsusblog-server`.
 

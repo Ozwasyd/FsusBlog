@@ -1287,9 +1287,6 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
     const bool has_pub_cover = flags.article_publication_cover && has_pub_media;
 
     {
-        pg::PgTransaction tx(db, pg::IsolationLevel::RepeatableRead, true);
-
-        std::int64_t max_pub_id = 0;
         std::int64_t tax_ep_rev = 0;
         std::int64_t cfg_rev = 0;
         std::int64_t pages_rev_sum = 0;
@@ -1308,8 +1305,16 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             snap->published_media.reserve(previous->published_media.size() + 8);
             snap->articles_with_published_media.reserve(previous->articles_with_published_media.size() + 8);
         }
-        std::vector<std::int32_t> missing_ids;
-        std::vector<std::size_t> missing_slots;
+        struct MissingRevision { std::int32_t id; std::size_t slot; };
+        std::vector<MissingRevision> missing;
+        const auto assign_revision = [&](contracts::PublishedArticleRecord& rec, const pg::PgRowView& row,
+                                         std::size_t first) {
+            rec.title = row.as_str(first);
+            rec.body_markdown = row.as_str(first + 1);
+            rec.summary = row.as_str(first + 2);
+            ++snap->body_rows_read;
+            snap->body_bytes_read += rec.body_markdown.size();
+        };
         std::string art_sql = std::format(
             "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, {}"
             "       a.created_at, a.updated_at, ap.published_at, "
@@ -1337,14 +1342,15 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         auto& raw_cats = input.raw_cats;
         auto& raw_tags = input.raw_tags;
 
-        // Pack ALL snapshot read queries into ONE SINGLE PostgreSQL v3 Pipeline RTT with zero-copy PgRowView streaming!
+        // Start the read transaction in the same pipeline as the snapshot inputs.
+        const std::array prefetch_params{pg::PgParam::i64(use_manifest ? previous->max_publication_id : 0)};
         std::vector<pg::PgPipelineItem> pipe;
-        pipe.reserve(10);
-
+        pipe.reserve(12);
+        pipe.push_back({"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", {}, {}, true});
         pipe.push_back({
             "SELECT COALESCE(MAX(publication_id), 0) FROM public.article_publication",
             {},
-            [&max_pub_id](const pg::PgRowView& rv) { if (rv.size() > 0) max_pub_id = rv.as_i64(0); },
+            [&](const pg::PgRowView& rv) { if (rv.size() > 0) snap->max_publication_id = rv.as_i64(0); },
             false,
         });
         if (flags.taxonomy_epoch) {
@@ -1428,11 +1434,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 rec.published_generation = rv.as_i64(2);
                 rec.publication_no = rv.as_i32(3, 1);
                 if (!use_manifest) {
-                    rec.title = rv.as_str(4);
-                    rec.body_markdown = rv.as_str(5);
-                    rec.summary = rv.as_str(6);
-                    ++snap->body_rows_read;
-                    snap->body_bytes_read += rec.body_markdown.size();
+                    assign_revision(rec, rv, 4);
                 } else {
                     const auto old = previous->article_index_by_id.find(rec.id);
                     if (old != previous->article_index_by_id.end() &&
@@ -1440,8 +1442,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                         previous->articles[old->second].published_generation == rec.published_generation) {
                         input.reused_revisions.emplace_back(snap->articles.size(), old->second);
                     } else {
-                        missing_ids.push_back(rec.id);
-                        missing_slots.push_back(snap->articles.size());
+                        missing.push_back({rec.id, snap->articles.size()});
                     }
                 }
                 const std::size_t metadata = use_manifest ? 4 : 7;
@@ -1547,16 +1548,61 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             false,
         });
 
-        (void)db.execute_pipeline(pipe);
-        // The publication FK guarantees a revision exists. Its title, body and
-        // author summary are fixed once published; edits create a new revision.
-        // Keep changed revision reads in the same repeatable-read snapshot.
-        // Ordinality maps each result back to its already-decoded manifest row.
+        if (use_manifest && previous->max_publication_id > 0) {
+            // Bound the publication index scan before filtering deleted articles. Skipped
+            // candidates can leave a visible revision for the same-snapshot fallback.
+            pipe.push_back({
+                "SELECT wanted.article_id, wanted.revision, wanted.publication_id, ar.title, ar.body, "
+                "       COALESCE(ar.author_summary, '') "
+                "FROM ("
+                "  SELECT ap.article_id, ap.revision, ap.publication_id "
+                "  FROM public.article_publication ap WHERE ap.publication_id > $1 "
+                "  ORDER BY ap.publication_id DESC LIMIT 8"
+                ") wanted JOIN public.article a ON a.id = wanted.article_id AND NOT a.deleted "
+                "JOIN public.article_revision ar "
+                "  ON (ar.article_id, ar.revision) = (wanted.article_id, wanted.revision)",
+                prefetch_params,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() != 6 || rv.is_null(0) || rv.is_null(1) || rv.is_null(2) ||
+                        rv.is_null(3) || rv.is_null(4)) {
+                        throw ProtocolError("Invalid snapshot revision prefetch result");
+                    }
+                    const auto found = std::ranges::find(missing, rv.as_i32(0), &MissingRevision::id);
+                    if (found == missing.end()) {
+                        throw ProtocolError("Unexpected snapshot revision prefetch result");
+                    }
+                    auto& rec = snap->articles[found->slot];
+                    if (rec.revision != rv.as_i64(1) || rec.published_generation != rv.as_i64(2)) {
+                        throw ProtocolError("Mismatched snapshot revision prefetch result");
+                    }
+                    assign_revision(rec, rv, 3);
+                    *found = missing.back();
+                    missing.pop_back();
+                },
+                false,
+            });
+        }
+
+        try {
+            (void)db.execute_pipeline(pipe);
+        } catch (...) {
+            if (db.in_transaction()) {
+                pg::PgTransaction cleanup(db, pg::PgTransaction::AlreadyBegun{});
+            }
+            throw;
+        }
+        pg::PgTransaction tx(db, pg::PgTransaction::AlreadyBegun{});
+
+        // Resolve any other changes against the same repeatable-read view.
+        // Ordinality maps results back to manifest slots without relying on result order.
         constexpr std::size_t kBodyBatch = 1024;
-        for (std::size_t offset = 0; offset < missing_ids.size();) {
-            const auto batch = std::span(missing_ids).subspan(offset).first(
-                std::min(kBodyBatch, missing_ids.size() - offset));
-            const std::array params{pg::PgParam::i32_array(batch)};
+        const std::size_t prefetched = snap->body_rows_read;
+        for (std::size_t offset = 0; offset < missing.size();) {
+            const auto batch = std::span(missing).subspan(offset).first(
+                std::min(kBodyBatch, missing.size() - offset));
+            std::array<std::int32_t, kBodyBatch> ids;
+            std::ranges::transform(batch, ids.begin(), &MissingRevision::id);
+            const std::array params{pg::PgParam::i32_array(std::span(ids).first(batch.size()))};
             (void)db.query_each(
                 "SELECT wanted.ord, ar.title, ar.body, COALESCE(ar.author_summary, '') FROM unnest($1::int4[]) WITH ORDINALITY AS wanted(id, ord) "
                 "JOIN public.article_publication ap ON ap.article_id = wanted.id "
@@ -1567,19 +1613,15 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                         rv.is_null(1) || rv.is_null(2)) {
                         throw ProtocolError("Invalid snapshot revision result");
                     }
-                    auto& rec = snap->articles[missing_slots[offset + static_cast<std::size_t>(ord) - 1]];
-                    rec.title = rv.as_str(1);
-                    rec.body_markdown = rv.as_str(2);
-                    rec.summary = rv.as_str(3);
-                    ++snap->body_rows_read;
-                    snap->body_bytes_read += rec.body_markdown.size();
+                    auto& rec = snap->articles[batch[static_cast<std::size_t>(ord) - 1].slot];
+                    assign_revision(rec, rv, 1);
                 });
             offset += batch.size();
-            if (snap->body_rows_read != offset) throw ProtocolError("Incomplete snapshot revision result");
+            if (snap->body_rows_read != prefetched + offset) throw ProtocolError("Incomplete snapshot revision result");
         }
         tx.commit();
 
-        std::int64_t gen = 1 + max_pub_id + tax_ep_rev + cfg_rev + pages_rev_sum;
+        const std::int64_t gen = 1 + snap->max_publication_id + tax_ep_rev + cfg_rev + pages_rev_sum;
         snap->generation = std::max<std::int64_t>(1, gen);
     }
     return input;
