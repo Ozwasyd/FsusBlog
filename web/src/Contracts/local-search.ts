@@ -1071,14 +1071,27 @@ function collectPlanHashes(plan: SearchQueryPlan): { hashes: number[]; shortPref
   return result;
 }
 
+export function allocateSinglePrefixWeights(
+  plan: SearchQueryPlan,
+  documentCount: number,
+  remainingBytes: number,
+): Float64Array<ArrayBuffer> | undefined {
+  if (documentCount === 0 || documentCount * Float64Array.BYTES_PER_ELEMENT > remainingBytes ||
+    collectPlanHashes(plan).shortPrefixes.length !== 1) return undefined;
+  return new Float64Array(documentCount);
+}
+
 // Corpus admission has already validated the full document. Prefix scoring only needs its metadata text.
 function shortPrefixWeights(
   b: ByteView,
   header: ReturnType<typeof readShardHeader>,
   prefixes: readonly string[],
-): Float64Array {
+  output?: Float64Array<ArrayBuffer>,
+): Float64Array<ArrayBuffer> {
   const { docCount, categoryCount, tagCount, docAt, categoryAt, tagAt, tagRefAt, stringAt, postingAt } = header;
-  const weights = new Float64Array(prefixes.length * docCount);
+  const length = prefixes.length * docCount;
+  if (output) requireWire(output.length === length, 'short prefix weight count');
+  const weights = output ?? new Float64Array(length);
   const dictionaryCounts = new Map<number, Uint32Array>();
   const metadataHits = new Uint32Array(prefixes.length);
 
@@ -1126,6 +1139,7 @@ export function accumulateGlobalCorpusStats(
   payload: Uint8Array,
   plan: SearchQueryPlan,
   stats: GlobalCorpusStats,
+  prefixWeights?: Float64Array<ArrayBuffer>,
 ): void {
   const b = openBytes(payload.subarray(L.SearchPackagePayloadOffset));
   const header = readShardHeader(b);
@@ -1141,7 +1155,7 @@ export function accumulateGlobalCorpusStats(
     if (df > 0) stats.docFreqs.set(hash, (stats.docFreqs.get(hash) ?? 0) + df);
   }
   if (shortPrefixes.length > 0) {
-    const weights = shortPrefixWeights(b, header, shortPrefixes);
+    const weights = shortPrefixWeights(b, header, shortPrefixes, prefixWeights);
     for (let i = 0; i < shortPrefixes.length; i++) {
       const prefix = shortPrefixes[i];
       let count = 0;
@@ -1325,6 +1339,7 @@ export function scoreAdmittedCorpusPageGlobal(
   payload: Uint8Array,
   plan: SearchQueryPlan,
   stats: GlobalCorpusStats,
+  prefixWeights?: Float64Array<ArrayBuffer>,
 ): AdmittedHit[] {
   if (plan.isEmpty || plan.isOverlongExactIdentifier || stats.totalDocs === 0) return [];
   const shardBytes = payload.subarray(L.SearchPackagePayloadOffset);
@@ -1363,6 +1378,7 @@ export function scoreAdmittedCorpusPageGlobal(
   }
 
   const { hashes, shortPrefixes } = collectPlanHashes(plan);
+  if (prefixWeights) requireWire(prefixWeights.length === shortPrefixes.length * docCount, 'short prefix weight count');
   const hashToIdx = new Map<number, number>();
   for (let i = 0; i < hashes.length; i++) hashToIdx.set(hashes[i], i);
 
@@ -1419,7 +1435,7 @@ export function scoreAdmittedCorpusPageGlobal(
         candSeen = new Uint8Array(docCount);
         for (let i = 0; i < mutableRows.length; i++) candSeen[mutableRows[i]] = 1;
       }
-      const allWeights = shortPrefixWeights(b, header, shortPrefixes);
+      const allWeights = prefixWeights ?? shortPrefixWeights(b, header, shortPrefixes);
       for (let i = 0; i < shortPrefixes.length; i++) {
         const weights = allWeights.subarray(i * docCount, (i + 1) * docCount);
         shortPrefixWeightsByPrefix.set(shortPrefixes[i], weights);
