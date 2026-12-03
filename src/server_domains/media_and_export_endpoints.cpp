@@ -339,19 +339,26 @@ struct EmbeddedExportImage {
     std::span<const EmbeddedExportImage> images) {
     // Use OS-sandboxed Python WeasyPrint renderer when configured via FSUSBLOG_PDF_TOOL_*
     if (!runtime.capabilities.pdf_tool_root.empty() && !runtime.capabilities.pdf_tool_sha256.empty()) {
-        auto html_bytes = build_rich_html_export(title, body_md, images);
-        std::string script = "data/pdf-render.py";
-        std::string py_exe = runtime.capabilities.pdf_tool_root + "/bin/python3";
-        std::string font_path = runtime.capabilities.pdf_tool_root + "/fonts/NotoSansCJKsc-Regular.otf";
+        // Resolve against the server directory before the launcher enters the scratch directory.
+        std::error_code ec;
+        const auto server_work_dir = std::filesystem::current_path(ec);
+        if (ec) return build_fallback_pdf_export(title, body_md);
+        const auto tool_root = server_work_dir / runtime.capabilities.pdf_tool_root;
+        const auto script = (server_work_dir / "data/pdf-render.py").string();
+        const auto py_exe = (tool_root / "bin/python3").string();
+        const auto font_path = (tool_root / "fonts/NotoSansCJKsc-Regular.otf").string();
         if (sys::stat_path(script).exists && sys::stat_path(py_exe).exists && sys::stat_path(font_path).exists) {
-            std::string scratch = std::format("{}/pdf_scratch_{}", runtime.capabilities.data_dir, crypto::make_uuid_v4().to_string());
+            auto html_bytes = build_rich_html_export(title, body_md, images);
+            const auto scratch_path = std::format("{}/pdf_scratch_{}", runtime.capabilities.data_dir,
+                crypto::make_uuid_v4().to_string());
+            const auto scratch = (server_work_dir / scratch_path).string();
             (void)sys::DirFd::open_dir(scratch, true, false);
             sys::SandboxPolicy pol;
             pol.deny_network = true;
             pol.deny_host_files = true;
             pol.cpu_seconds = 8;
             pol.memory_bytes = 512ULL * 1024 * 1024;
-            pol.allow_read_paths = {font_path, script, runtime.capabilities.pdf_tool_root};
+            pol.allow_read_paths = {font_path, script, tool_root.string()};
             pol.allow_write_paths = {scratch};
             pol.work_dir = scratch;
 
