@@ -6,7 +6,9 @@ import {
 } from '../../Contracts/local-search.ts'
 import type { SearchQueryPlan } from '../../Contracts/search-query-plan.ts'
 import type { ArticleCard } from '../../Contracts/public-articles.ts'
-import { withWideSearchStorage, type WideSearchStorage } from './wideSearchStorage.ts'
+import {
+  wideSearchReadWindowBytes, wideSearchReadWindowPages, withWideSearchStorage, type WideSearchStorage,
+} from './wideSearchStorage.ts'
 import {
   fetchWideSearchManifest, fetchWideSearchPage, verifyWideSearchGeneration, verifyWideSearchPageBytes, wideSearchAttemptMs,
   type WideSearchIdentity, type WideSearchManifest, type WideSearchPage,
@@ -41,25 +43,21 @@ function parsePage(bytes: Uint8Array, page: WideSearchPage, terms: readonly numb
 }
 
 type ReadPageBytes = (page: WideSearchPage) => Promise<Uint8Array<ArrayBuffer>>
+type ScanPages = (visit: (bytes: Uint8Array<ArrayBuffer>, page: WideSearchPage) => void) => Promise<void>
 
 async function rankPages(
-  manifest: WideSearchManifest,
   plan: SearchQueryPlan,
   sort: PublicSearchSort,
-  read: ReadPageBytes,
+  scan: ScanPages,
 ) {
   // Pass 1: exact corpus-wide statistics across all pages so ranking is invariant to partitioning
   const stats = createGlobalCorpusStats()
-  for (const page of manifest.pages) {
-    const bytes = await read(page)
-    accumulateGlobalCorpusStats(bytes, plan, stats)
-  }
+  await scan(bytes => accumulateGlobalCorpusStats(bytes, plan, stats))
   finalizeGlobalCorpusStats(stats)
 
   // Pass 2: concept-aware scoring using global statistics
   const hits: { position: number; id: number; publishedAt: number; score: number; tier: 0 | 1 }[] = []
-  for (const page of manifest.pages) {
-    const bytes = await read(page)
+  await scan((bytes, page) => {
     for (const hit of scoreAdmittedCorpusPageGlobal(bytes, plan, stats)) {
       hits.push({
         position: (page.number - 1) * rowsPerSlot + hit.row,
@@ -69,7 +67,7 @@ async function rankPages(
         tier: hit.tier ?? 0,
       })
     }
-  }
+  })
   const ordered = selectGlobalTieredHits(hits, plan, sort)
   const positions = new Uint32Array(ordered.length)
   for (let i = 0; i < ordered.length; i++) positions[i] = ordered[i].position
@@ -224,24 +222,53 @@ export function createWideSearch() {
         }
         retained = corpus
         check(scoring)
-        const read: ReadPageBytes = async part => {
-          const cachedBytes = verifiedPages.get(part.number)
-          if (cachedBytes) {
-            check(scoring)
-            return cachedBytes
-          }
-          check(scoring)
-          const bytes = await storage.read(corpus.owner, part.number)
+        async function verifyStoredPage(part: WideSearchPage, bytes: Uint8Array<ArrayBuffer>) {
           await verifyWideSearchPageBytes(part, bytes, scoring)
           check(scoring)
           rememberVerifiedPage(part.number, bytes)
           return bytes
         }
+        const read: ReadPageBytes = async part => {
+          check(scoring)
+          return verifiedPages.get(part.number) ??
+            await verifyStoredPage(part, await storage.read(corpus.owner, part.number))
+        }
+        const scan: ScanPages = async visit => {
+          const pages = manifest.pages
+          for (let start = 0; start < pages.length;) {
+            check(scoring)
+            let end = start + 1
+            let byteCount = pages[start].length
+            // A single valid page may exceed the window budget.
+            while (end < pages.length && end - start < wideSearchReadWindowPages &&
+                byteCount + pages[end].length <= wideSearchReadWindowBytes) {
+              byteCount += pages[end].length
+              end++
+            }
+            const missing: WideSearchPage[] = []
+            for (let i = start; i < end; i++) {
+              if (!verifiedPages.has(pages[i].number)) missing.push(pages[i])
+            }
+            const loaded = missing.length > 0 ? await storage.readWindow(corpus.owner, missing, scoring) : []
+            let offset = 0
+            for (let i = start; i < end; i++) {
+              check(scoring)
+              const part = pages[i]
+              let bytes = verifiedPages.get(part.number)
+              if (!bytes) {
+                bytes = await verifyStoredPage(part, loaded[offset])
+                offset++
+              }
+              visit(bytes, part)
+            }
+            start = end
+          }
+        }
         const cached = ranking
         const current = cached && cached.corpus.owner === corpus.owner && sameIdentity(cached.corpus.manifest, manifest) &&
           cached.sort === sort && cached.normalizedQuery === plan.normalizedText
           ? cached
-          : { corpus, normalizedQuery: plan.normalizedText, sort, positions: await rankPages(manifest, plan, sort, read) }
+          : { corpus, normalizedQuery: plan.normalizedText, sort, positions: await rankPages(plan, sort, scan) }
         ranking = current
         const frame = await readResults(manifest, current.positions, page, size, read)
         check(scoring)
