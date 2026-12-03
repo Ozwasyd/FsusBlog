@@ -1203,18 +1203,18 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         r.set_no_store();
         r.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         r.lifetime_guard = snap;
-        r.shared_body = snap->preencoded_sitemap.raw;
-        r.precompressed_gzip_body = snap->preencoded_sitemap.gzip;
+        r.shared_body = snap->sitemap->root.raw;
+        r.precompressed_gzip_body = snap->sitemap->root.gzip;
         return r;
     }, kFastQuery);
 
     router.add_methods(kReadMethods, "/sitemap/{page:int}.xml", [&runtime](const http::Request& req) {
         std::int32_t page = req.route_i32("page").value_or(0);
         auto snap = require_snapshot(runtime.publications);
-        if (page <= 0 || static_cast<std::size_t>(page) > snap->preencoded_sitemap_pages.size()) {
+        if (page <= 0 || static_cast<std::size_t>(page) > snap->sitemap->pages.size()) {
             return http::Response::text("Sitemap page not found.", 404);
         }
-        const auto& blob = snap->preencoded_sitemap_pages[static_cast<std::size_t>(page - 1)];
+        const auto& blob = snap->sitemap->pages[static_cast<std::size_t>(page - 1)];
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;

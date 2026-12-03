@@ -141,13 +141,21 @@ struct ParsedOrigin {
     return std::string(result, sizeof(result) - 1);
 }
 
+[[nodiscard]] constexpr std::int64_t sitemap_day(std::int64_t ms) noexcept {
+    return ms > 0 ? ms / 86'400'000 : -1;
+}
+
+[[nodiscard]] constexpr bool same_sitemap_day(std::int64_t left, std::int64_t right) noexcept {
+    return left == right || sitemap_day(left) == sitemap_day(right);
+}
+
 // Sitemap rows only need a UTC day. Keep the most recent day on the stack so
 // consecutive articles on that day can share the conversion.
 class SitemapDates {
 public:
     void append(std::string& out, std::int64_t positive_ms) {
         using namespace std::chrono;
-        const auto day = positive_ms / 86'400'000;
+        const auto day = sitemap_day(positive_ms);
         constexpr auto limit = sys_days{year{10000}/January/1}.time_since_epoch().count();
         if (day >= limit) {
             out += format_rfc3339(positive_ms).substr(0, 10);
@@ -2009,21 +2017,22 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         }
     }
 
-    bool sitemap_same = prev_snap &&
-        !prev_snap->preencoded_sitemap.raw.empty() &&
+    // The XML contains UTC dates. A republish within the same day preserves those bytes.
+    bool sitemap_same = prev_snap && prev_snap->sitemap &&
         prev_snap->base_url == base &&
         !snap->articles.empty() &&
         prev_snap->articles.size() == snap->articles.size() &&
         prev_snap->categories.size() == snap->categories.size() &&
         prev_snap->tags.size() == snap->tags.size() &&
-        prev_snap->preencoded_site_pages_blobs.size() == snap->preencoded_site_pages_blobs.size() &&
-        prev_snap->articles[0].published_at_ms == latest_ms;
+        same_sitemap_day(prev_snap->articles[0].published_at_ms, latest_ms) &&
+        std::ranges::equal(prev_snap->preencoded_site_pages_blobs, snap->preencoded_site_pages_blobs,
+            [](const auto& previous, const auto& current) { return previous.first == current.first; });
     if (sitemap_same) {
         for (std::size_t i = 0; i < snap->articles.size(); ++i) {
             const auto& a = snap->articles[i];
             const auto& p = prev_snap->articles[i];
-            if (a.id != p.id ||
-                std::max(a.updated_at_ms, a.published_at_ms) != std::max(p.updated_at_ms, p.published_at_ms)) {
+            if (a.id != p.id || !same_sitemap_day(std::max(a.updated_at_ms, a.published_at_ms),
+                                                  std::max(p.updated_at_ms, p.published_at_ms))) {
                 sitemap_same = false;
                 break;
             }
@@ -2041,9 +2050,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     }
 
     if (sitemap_same) {
-        snap->preencoded_sitemap = prev_snap->preencoded_sitemap;
-        snap->preencoded_sitemap_pages = prev_snap->preencoded_sitemap_pages;
+        snap->sitemap = prev_snap->sitemap;
     } else {
+        auto sitemap = std::make_shared<SitemapProjection>();
         constexpr std::size_t kSitemapPageSize = 45000;
         constexpr std::string_view ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
         const std::string header = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"{}\">", ns);
@@ -2060,7 +2069,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         };
         auto append_url = [&](std::string_view prefix, std::string_view suffix, std::int64_t mod_ms) {
             if (page_urls == kSitemapPageSize) {
-                snap->preencoded_sitemap_pages.push_back(finish_page());
+                sitemap->pages.push_back(finish_page());
                 page = header;
                 page_urls = 0;
             }
@@ -2089,17 +2098,18 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         for (const auto& c : snap->categories) append_id("/category/", c.id, latest_ms);
         for (const auto& t : snap->tags) append_id("/tag/", t.id, latest_ms);
 
-        if (snap->preencoded_sitemap_pages.empty()) {
-            snap->preencoded_sitemap = finish_page();
+        if (sitemap->pages.empty()) {
+            sitemap->root = finish_page();
         } else {
-            snap->preencoded_sitemap_pages.push_back(finish_page());
+            sitemap->pages.push_back(finish_page());
             std::string index = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"{}\">", ns);
-            for (std::size_t i = 0; i < snap->preencoded_sitemap_pages.size(); ++i) {
+            for (std::size_t i = 0; i < sitemap->pages.size(); ++i) {
                 std::format_to(std::back_inserter(index), "<sitemap><loc>{}/sitemap/{}.xml</loc></sitemap>", esc_base, i + 1);
             }
             index += "</sitemapindex>\n";
-            snap->preencoded_sitemap = make_precompressed(to_bytes(index));
+            sitemap->root = make_precompressed(to_bytes(index));
         }
+        snap->sitemap = std::move(sitemap);
     }
 
     if (prev_snap && prev_snap->base_url == base && !prev_snap->preencoded_robots_txt.empty()) {

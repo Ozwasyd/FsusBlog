@@ -695,7 +695,9 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     snap->preencoded_rss.raw = {'<', 'r', 's', 's', '/', '>'};
     snap->preencoded_atom.raw = {'<', 'f', 'e', 'e', 'd', '/', '>'};
     snap->preencoded_feed_json_blob.raw = {'{', '}'};
-    snap->preencoded_sitemap.raw = {'<', 'u', '/', '>'};
+    auto sitemap = std::make_shared<server::SitemapProjection>();
+    sitemap->root.raw = {'<', 'u', '/', '>'};
+    snap->sitemap = std::move(sitemap);
     snap->preencoded_robots_txt = {'O', 'K'};
     snap->preencoded_manifest_json = {'{', '}'};
     snap->preencoded_index_shell_html = {'<', 'h', 't', 'm', 'l', '/', '>'};
