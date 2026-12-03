@@ -24,6 +24,7 @@ import {
   murmur32Wasm,
   sha256OnceWasm,
   solvePowBatchWasm,
+  withFspkPostingsWasm,
 } from '../../web/src/Contracts/wasm-accel'
 import { FrameType, WireLayouts as L } from '../../web/src/Contracts/wire.generated'
 
@@ -419,7 +420,7 @@ test('Wasm FSPK page scorer & posting extractor match canonical JS queryCorpusPa
     }
   }
 
-  // Global multi-page concept scoring (uses fspkExtractPostingsWasm + flat table + numeric posCache)
+  // The global scorer consumes its Wasm table synchronously and keeps the JS fallback.
   const plan = planLocalSearchQuery('"alpha beta"')
   const stats = createGlobalCorpusStats()
   accumulateGlobalCorpusStats(page, plan, stats)
@@ -428,6 +429,34 @@ test('Wasm FSPK page scorer & posting extractor match canonical JS queryCorpusPa
   assert.equal(globalHits.length, 1)
   assert.equal(globalHits[0].id, 10)
   assert.ok(globalHits[0].score > 0)
+
+  const ownedTable = directExtract.table.slice()
+  const ownedRows = directExtract.candRows.slice()
+  const largerInput = new Uint8Array(1024 * 1024)
+  const fallbackHits = withFspkPostingsWasm(shard, [hAlpha, hBeta, hHigh], docs.length, (table, rows) => {
+    const enteredTable = table.slice()
+    const enteredRows = rows.slice()
+    assert.equal(table.length, ownedTable.length)
+    for (let index = 0; index < table.length; index += 3) {
+      assert.equal(table[index], ownedTable[index])
+      if (table[index] >>> 24) {
+        // The kernel leaves position offsets unspecified for an absent posting.
+        assert.deepEqual(table.subarray(index + 1, index + 3), ownedTable.subarray(index + 1, index + 3))
+      }
+    }
+    assert.deepEqual(rows, ownedRows)
+    assert.equal(crc16Wasm(largerInput), null)
+    const hits = scoreAdmittedCorpusPageGlobal(page, plan, stats)
+    assert.deepEqual(table, enteredTable)
+    assert.deepEqual(rows, enteredRows)
+    return hits
+  })
+  assert.deepEqual(fallbackHits, globalHits)
+  const stop = new Error('stop scoring')
+  assert.throws(() => withFspkPostingsWasm(shard, [hAlpha], docs.length, () => { throw stop }), error => error === stop)
+  assert.notEqual(crc16Wasm(largerInput), null)
+  assert.deepEqual(directExtract.table, ownedTable)
+  assert.deepEqual(directExtract.candRows, ownedRows)
 
   // Corrupted shard triggers Wasm -1 -> JS fallback throws ProtocolError
   const corrupt = page.slice()

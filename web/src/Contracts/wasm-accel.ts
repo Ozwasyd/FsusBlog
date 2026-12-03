@@ -43,6 +43,7 @@ interface WasmAccelExports {
 interface WasmRuntime {
   readonly exports: WasmAccelExports;
   mem: Uint8Array;
+  postingsBorrowed: boolean;
 }
 
 let cachedRuntime: WasmRuntime | false | undefined;
@@ -66,7 +67,7 @@ function getRuntime(): WasmRuntime | null {
     const mod = new WebAssembly.Module(bytes);
     const inst = new WebAssembly.Instance(mod);
     const exports = inst.exports as unknown as WasmAccelExports;
-    cachedRuntime = { exports, mem: new Uint8Array(exports.memory.buffer) };
+    cachedRuntime = { exports, mem: new Uint8Array(exports.memory.buffer), postingsBorrowed: false };
     return cachedRuntime;
   } catch {
     cachedRuntime = false;
@@ -75,6 +76,7 @@ function getRuntime(): WasmRuntime | null {
 }
 
 function ensureBuffer(rt: WasmRuntime, requiredBytes: number): Uint8Array | null {
+  if (rt.postingsBorrowed) return null;
   const neededEnd = WASM_ACCEL_DATA_OFFSET + requiredBytes;
   if (rt.mem.buffer !== rt.exports.memory.buffer) {
     rt.mem = new Uint8Array(rt.exports.memory.buffer);
@@ -226,11 +228,12 @@ export interface WasmFspkPostingsResult {
   readonly candRows: Uint32Array;
 }
 
-export function fspkExtractPostingsWasm(
+function useFspkPostingsWasm<T>(
   shard: Uint8Array,
   hashes: readonly number[],
   docCount: number,
-): WasmFspkPostingsResult | null {
+  consume: (table: Uint32Array, candRows: Uint32Array) => T,
+): T | null {
   if (docCount <= 0 || docCount > 65_536 || hashes.length === 0 || hashes.length > 256) return null;
   const rt = getRuntime();
   if (!rt) return null;
@@ -245,24 +248,48 @@ export function fspkExtractPostingsWasm(
 
   const mem = ensureBuffer(rt, totalBytes);
   if (!mem) return null;
-  mem.set(shard, shardPtr);
+  rt.postingsBorrowed = true;
+  try {
+    mem.set(shard, shardPtr);
+    const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
+    for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
 
-  const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
-  for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
+    const candCount = rt.exports.fspk_extract_postings(
+      shardPtr,
+      shard.byteLength,
+      hashesPtr,
+      hashes.length,
+      tablePtr,
+      candRowsPtr,
+      seenPtr,
+    );
+    if (candCount < 0) return null;
+    return consume(
+      new Uint32Array(mem.buffer, tablePtr, tableWords),
+      new Uint32Array(mem.buffer, candRowsPtr, candCount),
+    );
+  } finally {
+    rt.postingsBorrowed = false;
+  }
+}
 
-  const candCount = rt.exports.fspk_extract_postings(
-    shardPtr,
-    shard.byteLength,
-    hashesPtr,
-    hashes.length,
-    tablePtr,
-    candRowsPtr,
-    seenPtr,
-  );
-  if (candCount < 0) return null;
+/** @internal Consume the views synchronously. Only independently owned results may leave the callback. */
+export function withFspkPostingsWasm<T extends readonly unknown[]>(
+  shard: Uint8Array,
+  hashes: readonly number[],
+  docCount: number,
+  consume: (table: Uint32Array, candRows: Uint32Array) => T,
+): T | null {
+  return useFspkPostingsWasm(shard, hashes, docCount, consume);
+}
 
-  return {
-    table: new Uint32Array(mem.buffer, tablePtr, tableWords).slice(),
-    candRows: new Uint32Array(mem.buffer, candRowsPtr, candCount).slice(),
-  };
+export function fspkExtractPostingsWasm(
+  shard: Uint8Array,
+  hashes: readonly number[],
+  docCount: number,
+): WasmFspkPostingsResult | null {
+  return useFspkPostingsWasm(shard, hashes, docCount, (table, candRows) => ({
+    table: table.slice(),
+    candRows: candRows.slice(),
+  }));
 }
