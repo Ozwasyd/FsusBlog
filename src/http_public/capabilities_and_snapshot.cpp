@@ -1225,7 +1225,7 @@ struct Publications::SnapshotBuildInput {
     std::shared_ptr<PublicSnapshot> snapshot;
     std::vector<std::pair<std::size_t, std::size_t>> reused_revisions;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
-    std::unordered_map<std::int32_t, std::vector<std::int32_t>> tag_ids_by_article;
+    std::vector<std::uint64_t> tag_edges;
     std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
     std::vector<bool> article_has_category;
     std::vector<RawCatRow> raw_cats;
@@ -1291,7 +1291,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         std::int64_t cfg_rev = 0;
         std::int64_t pages_rev_sum = 0;
 
-        auto& tag_ids_by_article = input.tag_ids_by_article;
+        auto& tag_edges = input.tag_edges;
         auto& rights_by_article = input.rights_by_article;
 
         const bool use_manifest = previous && !previous->articles.empty();
@@ -1300,7 +1300,6 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             snap->articles.reserve(est);
             input.reused_revisions.reserve(est);
             input.article_has_category.reserve(est);
-            tag_ids_by_article.reserve(est);
             rights_by_article.reserve(est);
             snap->published_media.reserve(previous->published_media.size() + 8);
             snap->articles_with_published_media.reserve(previous->articles_with_published_media.size() + 8);
@@ -1460,16 +1459,14 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             },
             false,
         });
-        // Resolve names and descriptions from the taxonomy rows already
-        // read by this transaction instead of repeating them on every edge.
-        // Assembly joins these edges only to the already-filtered articles.
+        // One binary column carries both signed IDs, with the article ID in the high word.
         pipe.push_back({
-            "SELECT ap.article_id, artg.tag_id "
+            "SELECT (ap.article_id::bigint << 32) | (artg.tag_id::bigint & 4294967295) "
             "FROM public.article_publication ap "
             "JOIN public.article_revision_tag artg ON artg.article_id = ap.article_id AND artg.revision = ap.revision",
             {},
-            [&tag_ids_by_article](const pg::PgRowView& rv) {
-                if (rv.size() >= 2) tag_ids_by_article[rv.as_i32(0)].push_back(rv.as_i32(1));
+            [&tag_edges](const pg::PgRowView& rv) {
+                if (rv.size() > 0) tag_edges.push_back(static_cast<std::uint64_t>(rv.as_i64(0)));
             },
             false,
         });
@@ -1645,12 +1642,43 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     }
     snap->generation_header = std::to_string(snap->generation);
     {
-        auto tag_ids_by_article = std::move(input.tag_ids_by_article);
         auto rights_by_article = std::move(input.rights_by_article);
         auto raw_cats = std::move(input.raw_cats);
         auto raw_tags = std::move(input.raw_tags);
 
-        snap->article_index_by_id.reserve(snap->articles.size());
+        auto& article_index = snap->article_index_by_id;
+        article_index.reserve(snap->articles.size());
+        std::vector<std::size_t> tag_offsets;
+        std::unique_ptr<std::int32_t[]> grouped_tags;
+        const bool has_tag_edges = !input.tag_edges.empty();
+        if (has_tag_edges) {
+            for (std::size_t slot = 0; slot < snap->articles.size(); ++slot) {
+                article_index.emplace(snap->articles[slot].id, slot);
+            }
+
+            // Resolve the visible article only once per edge and replace its ID with its slot.
+            auto edges = std::move(input.tag_edges);
+            std::size_t visible_edges = 0;
+            for (const auto edge : edges) {
+                const auto id = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(edge >> 32));
+                const auto article = article_index.find(id);
+                if (article == article_index.end()) continue;
+                if (tag_offsets.empty()) tag_offsets.resize(snap->articles.size() + 1);
+                const auto slot = article->second;
+                edges[visible_edges++] = (static_cast<std::uint64_t>(slot) << 32) | static_cast<std::uint32_t>(edge);
+                ++tag_offsets[slot];
+            }
+            if (visible_edges != 0) {
+                // Each prefix sum is initially a slot's end. Scattering backward
+                // fills every position and converts the ends to slot starts.
+                std::partial_sum(tag_offsets.begin(), tag_offsets.end(), tag_offsets.begin());
+                grouped_tags = std::make_unique_for_overwrite<std::int32_t[]>(visible_edges);
+                for (const auto edge : std::span(edges).first(visible_edges)) {
+                    const auto slot = static_cast<std::size_t>(edge >> 32);
+                    grouped_tags[--tag_offsets[slot]] = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(edge));
+                }
+            }
+        }
 
         std::unordered_map<std::int32_t, const SnapshotBuildInput::RawCatRow*> category_rows;
         category_rows.reserve(raw_cats.size());
@@ -1670,8 +1698,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 snap->derived_summaries[row_i] = true;
                 rec.summary = markdown::extract_summary(rec.body_markdown);
             }
-            if (auto tit = tag_ids_by_article.find(rec.id); tit != tag_ids_by_article.end()) {
-                auto& ids = tit->second;
+            if (!tag_offsets.empty() && tag_offsets[row_i] != tag_offsets[row_i + 1]) {
+                const auto start = tag_offsets[row_i];
+                const auto ids = std::span(grouped_tags.get() + start, tag_offsets[row_i + 1] - start);
                 std::ranges::sort(ids);
                 rec.tags.reserve(ids.size());
                 for (const auto id : ids) {
@@ -1704,7 +1733,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                     rec.body_html = markdown::render_safe_html(rec.body_markdown, {.group_article_paragraphs = true});
                 }
             }
-            snap->article_index_by_id[rec.id] = pos_idx;
+            if (!has_tag_edges) article_index.emplace(rec.id, pos_idx);
             if (auto media = input.media_by_article.find(rec.id); media != input.media_by_article.end()) {
                 auto& rows = media->second;
                 std::ranges::sort(rows, {}, &SnapshotBuildInput::RawMediaRow::ordinal);

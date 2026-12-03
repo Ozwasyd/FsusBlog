@@ -481,6 +481,35 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
         require(combined->body_rows_read == kVisibleRevisions && combined->body_bytes_read == changed_bytes,
                 "Unchanged publication ID and remaining revisions use fallback without loading retired bodies");
 
+        constexpr auto largest_article = std::numeric_limits<std::int32_t>::max();
+        constexpr std::array<std::int32_t, 3> expected_tags{
+            largest_article - 11, largest_article - 7, largest_article};
+        const std::array boundary_params{
+            pg::PgParam::i32(largest_article), pg::PgParam::i32(retained_id), pg::PgParam::i32_array(expected_tags)};
+        (void)db.execute(
+            "WITH inserted AS ("
+            " INSERT INTO public.article (id, owner_id, revision, title, body, published_revision, publication_count,"
+            " deleted, created_at, updated_at) OVERRIDING SYSTEM VALUE"
+            " SELECT $1, owner_id, 1, 'Upper edge', 'Upper edge body', 1, 1, false, created_at, updated_at"
+            " FROM public.article WHERE id=$2 RETURNING id, title, body, created_at"
+            "), revisions AS ("
+            " INSERT INTO public.article_revision (article_id, revision, title, body, happened_at)"
+            " SELECT id, 1, title, body, created_at FROM inserted RETURNING article_id, revision, happened_at"
+            "), published AS ("
+            " INSERT INTO public.article_publication (article_id, publication_id, revision, published_at)"
+            " SELECT article_id, (SELECT MAX(publication_id)+1 FROM public.article_publication), revision, happened_at"
+            " FROM revisions RETURNING article_id, revision"
+            "), tags AS ("
+            " INSERT INTO public.tag (id, name) SELECT id, 'Upper edge ' || id"
+            " FROM unnest($3::int4[]) AS ids(id) RETURNING id"
+            ") INSERT INTO public.article_revision_tag (article_id, revision, tag_id)"
+            " SELECT article_id, revision, id FROM published CROSS JOIN tags", boundary_params);
+        const auto with_boundary_edges = pubs.rebuild_from_db(pool, Class::PublicRead);
+        const auto& boundary_tags = with_boundary_edges->articles.at(
+            with_boundary_edges->article_index_by_id.at(largest_article)).tags;
+        require(std::ranges::equal(boundary_tags, expected_tags, {}, &contracts::TagItem::id),
+                "Packed edges preserve the largest valid article and tag IDs in ascending tag order");
+
         const auto backend_pid = [&] {
             auto conn = pool.acquire(Class::PublicRead);
             const auto pid = conn->scalar("SELECT pg_backend_pid()");
@@ -516,7 +545,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
         } catch (const pg::PgError& e) {
             canceled = e.sqlstate == "57014";
         }
-        require(canceled && pubs.current() == combined, "An aborted pipeline cannot publish a partial snapshot");
+        require(canceled && pubs.current() == with_boundary_edges, "An aborted pipeline cannot publish a partial snapshot");
         auto conn = pool.acquire(Class::PublicRead);
         require(!conn->in_transaction(), "The canceled snapshot leaves no transaction on the pooled connection");
         const auto reused_pid = conn->scalar("SELECT pg_backend_pid()");
