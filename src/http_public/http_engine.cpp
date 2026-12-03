@@ -1225,7 +1225,7 @@ struct ConnState {
     std::int64_t last_activity_ns = 0;
     std::int64_t header_start_ns = 0;
 
-    std::vector<std::uint8_t> in_buf;
+    std::string in_buf;
     std::size_t in_consumed = 0;
     std::size_t header_scan_from = 0;
     std::size_t pending_header_end = 0;
@@ -1247,6 +1247,18 @@ struct ConnState {
     std::unique_ptr<H2ConnState> h2;
 };
 
+std::ptrdiff_t recv_http_input(int fd, std::string& input, std::size_t max_bytes, bool& would_block) {
+    const auto old_size = input.size();
+    std::ptrdiff_t received = 0;
+    // recv overwrites the spare tail. Keep the old prefix and expose only the bytes received.
+    input.resize_and_overwrite(old_size + max_bytes, [&](char* storage, std::size_t size) noexcept {
+        auto* tail = reinterpret_cast<std::uint8_t*>(storage + old_size);
+        received = sys::recv_nonblocking(fd, std::span(tail, size - old_size), would_block);
+        return old_size + (received > 0 ? static_cast<std::size_t>(received) : 0);
+    });
+    return received;
+}
+
 enum class ParseStep { Incomplete, Ready, BadRequest, PayloadTooLarge };
 
 ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
@@ -1254,7 +1266,7 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     if (avail == 0 || avail < cs.pending_message_size) return ParseStep::Incomplete;
 
     const auto* base = cs.in_buf.data() + cs.in_consumed;
-    const std::string_view sv(reinterpret_cast<const char*>(base), avail);
+    const std::string_view sv(base, avail);
     const auto hdr_end = cs.pending_message_size != 0
         ? cs.pending_header_end : sv.find("\r\n\r\n", cs.header_scan_from);
     if (hdr_end == std::string_view::npos) {
@@ -1395,7 +1407,7 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     cs.pending_message_size = 0;
     cs.header_scan_from = 0;
     if (content_len > 0) {
-        const std::uint8_t* bstart = base + hdr_end + 4;
+        const auto* bstart = reinterpret_cast<const std::uint8_t*>(base + hdr_end + 4);
         out_req.body.assign(bstart, bstart + content_len);
     } else if (out_req.body.capacity() > 64 * 1024) {
         std::vector<std::uint8_t>{}.swap(out_req.body);
@@ -1403,7 +1415,7 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     cs.in_consumed += total_needed;
     if (cs.in_consumed == cs.in_buf.size()) {
         if (cs.in_buf.capacity() > 64 * 1024) {
-            std::vector<std::uint8_t>{}.swap(cs.in_buf);
+            std::string{}.swap(cs.in_buf);
         } else {
             cs.in_buf.clear();
         }
@@ -2807,7 +2819,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             }
                             continue;
                         }
-                        if (n > 0) cs.in_buf.insert(cs.in_buf.end(), rbuf.data(), rbuf.data() + n);
+                        if (n > 0) cs.in_buf.append(reinterpret_cast<const char*>(rbuf.data()), static_cast<std::size_t>(n));
                         if (cs.in_buf.size() - cs.in_consumed >= rbuf.size()) set_interest(cs, false, false);
                         continue;
                     }
@@ -2830,10 +2842,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             }
                             if (nr > 0) {
                                 cs.last_activity_ns = now_ns;
-                                cs.in_buf.insert(cs.in_buf.end(), rbuf.data(), rbuf.data() + nr);
+                                cs.in_buf.append(reinterpret_cast<const char*>(rbuf.data()), static_cast<std::size_t>(nr));
                                 bool fatal_ws = false;
                                 while (cs.in_buf.size() - cs.in_consumed >= 2) {
-                                    const std::uint8_t* p = cs.in_buf.data() + cs.in_consumed;
+                                    const auto* p = as_bytes(cs.in_buf).data() + cs.in_consumed;
                                     const std::size_t rem = cs.in_buf.size() - cs.in_consumed;
                                     std::uint8_t op = p[0] & 0x0Fu;
                                     bool masked = (p[1] & 0x80u) != 0;
@@ -2904,59 +2916,44 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 if (cs.pending_message_size <= cur_buffered) break;
                                 const std::size_t rem = cs.pending_message_size - cur_buffered;
                                 const std::size_t want = std::min<std::size_t>(rem, 65536);
-                                const std::size_t old_size = cs.in_buf.size();
                                 const std::size_t progressive_cap = cs.in_consumed + std::min<std::size_t>(
                                     cs.pending_message_size,
                                     cur_buffered + std::max<std::size_t>(want, cur_buffered * 3));
                                 if (cs.in_buf.capacity() < progressive_cap) {
                                     cs.in_buf.reserve(progressive_cap);
                                 }
-                                cs.in_buf.resize(old_size + want);
                                 bool wb = false;
-                                auto nr = sys::recv_nonblocking(cfd, std::span(cs.in_buf.data() + old_size, want), wb);
-                                if (nr > 0) {
-                                    cs.in_buf.resize(old_size + static_cast<std::size_t>(nr));
-                                    cs.last_activity_ns = now_ns;
-                                    if (static_cast<std::size_t>(nr) < want) break;
-                                } else {
-                                    cs.in_buf.resize(old_size);
+                                const auto nr = recv_http_input(cfd, cs.in_buf, want, wb);
+                                if (nr <= 0) {
                                     if (!wb) closed_peer = true;
                                     break;
                                 }
+                                cs.last_activity_ns = now_ns;
+                                if (static_cast<std::size_t>(nr) < want) break;
                             }
                             if (closed_peer) {
                                 close_conn(cfd);
                                 continue;
                             }
                         } else {
-                            // Direct zero-copy recv straight into cs.in_buf (eliminates intermediate rbuf copy).
                             if (cs.in_consumed == cs.in_buf.size()) {
                                 cs.in_buf.clear();
                                 cs.in_consumed = 0;
                             }
-                            const std::size_t old_size = cs.in_buf.size();
-                            const std::size_t want = (old_size == 0) ? 4096 : 16384;
-                            if (cs.in_buf.capacity() < old_size + want) {
-                                cs.in_buf.reserve(std::max<std::size_t>(old_size + want, 4096));
-                            }
-                            cs.in_buf.resize(old_size + want);
+                            const std::size_t want = cs.in_buf.empty() ? 4096 : 16384;
                             bool wb = false;
-                            auto nr = sys::recv_nonblocking(cfd, std::span(cs.in_buf.data() + old_size, want), wb);
+                            const auto nr = recv_http_input(cfd, cs.in_buf, want, wb);
                             if (nr > 0) {
-                                cs.in_buf.resize(old_size + static_cast<std::size_t>(nr));
                                 cs.last_activity_ns = now_ns;
-                            } else {
-                                cs.in_buf.resize(old_size);
-                                if (!wb) {
-                                    close_conn(cfd);
-                                    continue;
-                                }
+                            } else if (!wb) {
+                                close_conn(cfd);
+                                continue;
                             }
                         }
                     }
 
                     if (cs.protocol == ConnProtocol::Probing) {
-                        const auto detected = http2::probe_preface(cs.in_buf);
+                        const auto detected = http2::probe_preface(as_bytes(cs.in_buf));
                         if (detected == http2::PrefaceState::Incomplete) {
                             if (!cs.in_buf.empty() && cs.header_start_ns == 0) cs.header_start_ns = now_ns;
                             continue;
@@ -2980,7 +2977,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 std::memcpy(cs.h2->input.data(), cs.in_buf.data() + http2::ClientPreface.size(), tail);
                                 cs.h2->input_end = tail;
                             }
-                            std::vector<std::uint8_t>{}.swap(cs.in_buf);
+                            std::string{}.swap(cs.in_buf);
                             cs.in_consumed = 0;
                             const http2::Connection::Sink begin_sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                                 return cs.h2->output.push(header, payload, owner);

@@ -26,7 +26,7 @@ Every accepted TCP connection enters `ConnProtocol::Probing` on its owning `kque
   - Rejects `Transfer-Encoding` and duplicate `Host` or `Content-Length` headers fail-closed with `400`.
   - Remembers the header delimiter scan offset across fragmented reads and compares byte counts once `Content-Length` is parsed, avoiding quadratic re-parsing.
 - **Adaptive Socket I/O Buffering**:
-  - Small requests and headers use a `16 KiB` stack receive buffer (zero per-connection heap allocation on hot keep-alive traffic).
+  - HTTP/1.1 reads into the reusable connection input buffer with a `4 KiB` receive window when empty and `16 KiB` when bytes are buffered. The socket writes directly into the unused tail, and only bytes received become visible to the parser.
   - Large `Content-Length` uploads switch to progressive bounded pre-reservation (preventing memory bombs from spoofed `Content-Length`) and direct `64 KiB` chunk reads into `cs.in_buf` (up to `256 KiB` per reactor turn).
   - On request completion, buffers exceeding `64 KiB` (`in_buf`) or `8 KiB` (`resp_header_bytes`) are reclaimed so persistent keep-alive connections do not retain multi-MiB buffers.
 - **RFC 6455 WebSockets (`SocketWsConn`)**:
