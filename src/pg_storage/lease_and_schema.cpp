@@ -343,6 +343,21 @@ void InstanceLease::begin_and_enter_protected_tx(PgConnection& db, IsolationLeve
     }
 }
 
+std::int64_t InstanceLease::run_protected_returning_i64_on(
+    PgConnection& db, std::string_view sql, std::span<const PgParam> params) {
+    require_current();
+    begin_and_enter_protected_tx(db, IsolationLevel::ReadCommitted);
+    PgTransaction tx(db, PgTransaction::AlreadyBegun{});
+    std::int64_t result = 0;
+    const PgPipelineItem item{sql, params, [&result](const PgRowView& row) noexcept {
+        if (!row.is_null(0)) result = row.as_i64(0);
+    }};
+    require_current();
+    (void)tx.commit_fused(std::span(&item, 1));
+    require_current();
+    return result;
+}
+
 void InstanceLease::heartbeat_loop() {
     while (!stop_requested_.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kHeartbeatIntervalMs));

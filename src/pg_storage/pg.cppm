@@ -572,11 +572,16 @@ public:
     PgTransaction& operator=(const PgTransaction&) = delete;
 
     void commit();
+    // Run application row callbacks before deciding whether to commit.
     std::vector<std::int64_t> commit_with_pipeline(std::span<const PgPipelineItem> items);
     void rollback() noexcept;
     [[nodiscard]] PgConnection& connection() noexcept { return conn_; }
 
 private:
+    friend class InstanceLease;
+    static bool has_row_callbacks(std::span<const PgPipelineItem> items) noexcept;
+    std::vector<std::int64_t> commit_fused(std::span<const PgPipelineItem> items);
+
     PgConnection& conn_;
     bool active_ = true;
 };
@@ -787,14 +792,24 @@ public:
         PgConnection& db,
         std::span<const PgPipelineItem> items,
         IsolationLevel level = IsolationLevel::ReadCommitted) {
+        if (PgTransaction::has_row_callbacks(items)) {
+            return run_protected_on(db, [&](PgConnection& txdb) {
+                return txdb.execute_pipeline(items);
+            }, level);
+        }
         require_current();
         begin_and_enter_protected_tx(db, level);
         PgTransaction tx(db, PgTransaction::AlreadyBegun{});
         require_current();
-        auto affected = tx.commit_with_pipeline(items);
+        auto affected = tx.commit_fused(items);
         require_current();
         return affected;
     }
+
+    // Run one statement and commit together, capturing the last non-null
+    // integer in column zero. An empty result or null-only result returns zero.
+    std::int64_t run_protected_returning_i64_on(
+        PgConnection& db, std::string_view sql, std::span<const PgParam> params);
 
     std::vector<std::int64_t> run_protected_pipeline(
         PgPool& pool,

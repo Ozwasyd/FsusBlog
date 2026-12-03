@@ -1,13 +1,15 @@
 """E2E Domain 06: V1 content filter (TC/SC), regional moderation policy, and RFC 9474 Blind RSA-PSS ZK anonymous comments."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import struct
+from threading import Barrier
 import unittest
 
-from tests.e2e.base import shared_stack
+from tests.e2e.base import isolated_stack, shared_stack
 from tests.support.aeds_client import decode_aeds, encode_aeds
 
 
@@ -127,6 +129,45 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
             "GET", f"/api/binary/anonymous-credential/revocation/1/{rev_res['revocationVersion']}/{rev_res['revocationRoot']}/full.aeds"
         )
         self.assertEqual(st, 200)
+
+
+    def test_03_blind_issuer_first_reads_share_the_persisted_key(self) -> None:
+        issuer_path = "/api/binary/anonymous-credential/blind-issuer"
+        with isolated_stack(prefix="fsusv3_e2e_issuer_") as s:
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_anon_blind_issuer_key"), "0")
+            concurrent_readers = 4
+            ready = Barrier(concurrent_readers)
+
+            def read_issuer() -> tuple[int, dict[str, str], list[str], bytes]:
+                ready.wait(timeout=5)
+                return s.req("GET", issuer_path)
+
+            with ThreadPoolExecutor(max_workers=concurrent_readers) as executor:
+                pending = [executor.submit(read_issuer) for _ in range(concurrent_readers)]
+                responses = [request.result() for request in pending]
+
+            for status, headers, _, body in responses:
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get("cache-control"), "no-store")
+                self.assertEqual(body, responses[0][3])
+
+            frame_type, payload = decode_aeds(responses[0][3])
+            self.assertEqual(frame_type, 240)
+            issuer = json.loads(payload)
+            persisted = json.loads(s.sql(
+                "SELECT json_build_object('keyId', key_id, 'nHex', n_hex, 'eHex', e_hex) "
+                "FROM public.v1_anon_blind_issuer_key WHERE active"
+            ))
+            self.assertEqual({k: issuer[k] for k in persisted}, persisted)
+            expected_hash = hashlib.sha256(f"{issuer['nHex']}:{issuer['eHex']}".encode("ascii")).hexdigest()
+            self.assertEqual(issuer["issuerPublicKeyHash"], expected_hash)
+
+            s.restart_server()
+            status, _, _, body = s.req("GET", issuer_path)
+            self.assertEqual((status, body), (200, responses[0][3]))
+            status, _, _, body = s.req("GET", "/api/binary/anonymous-credential/root")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(decode_aeds(body)[1])["issuerPublicKeyHash"], expected_hash)
 
 
 if __name__ == "__main__":
