@@ -122,7 +122,7 @@ struct PrecompressedBlob {
 
 struct SitemapProjection {
     PrecompressedBlob root;
-    std::vector<PrecompressedBlob> pages;
+    std::vector<std::shared_ptr<const PrecompressedBlob>> pages;
 };
 
 enum class ArticleArtifactFormat : std::uint8_t { Aeds, Html };

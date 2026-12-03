@@ -802,6 +802,8 @@ void test_pg_sitemap_page_boundary() {
     check_route(latest_day, "/sitemap.xml", latest_day->sitemap->root.raw, false);
 
     // Six site routes, one article and one category precede all tags.
+    constexpr std::string_view late = "1970-01-02 23:59:59.999+00";
+    constexpr std::string_view following_day = "1970-01-03 00:00:00+00";
     const auto single = extend(4, 44'992);
     const auto root = xml(single->sitemap->root);
     require(single->sitemap->pages.empty() && root.contains("<urlset ") &&
@@ -814,23 +816,79 @@ void test_pg_sitemap_page_boundary() {
         const auto links = std::format("<sitemap><loc>{0}/sitemap/1.xml</loc></sitemap>"
                                        "<sitemap><loc>{0}/sitemap/2.xml</loc></sitemap>", split->base_url);
         require(pages.size() == 2 && index.contains("<sitemapindex ") && count(index, "<sitemap>") == 2 &&
-                index.contains(links) && xml(pages[0]) == root,
+                index.contains(links) && xml(*pages[0]) == root,
                 "The index links both pages and the first page retains its original bytes");
-        const auto last = xml(pages[1]);
+        const auto last = xml(*pages[1]);
         require(last.contains("<urlset ") && count(last, "<url>") == last_tag - 44'992 &&
                 last.contains("/tag/44993</loc>") && last.contains(std::format("/tag/{}</loc>", last_tag)),
                 "The second page contains the remaining URLs at both the first overflow and an exact multiple");
         if (first_tag == last_tag) {
-            constexpr std::string_view late = "1970-01-02 23:59:59.999+00";
             const auto warm = rebuild_at(late, late);
-            require(warm->sitemap == split->sitemap && !pages.front().gzip.empty(),
+            require(warm->sitemap == split->sitemap && !pages.front()->gzip.empty(),
                     "A same-day refresh shares the index and numbered pages, including gzip");
 
             check_route(warm, "/sitemap.xml", warm->sitemap->root.raw, false);
-            check_route(warm, "/sitemap/1.xml", pages.front().raw, false);
-            check_route(warm, "/sitemap/1.xml", pages.front().gzip, true);
+            check_route(warm, "/sitemap/1.xml", pages.front()->raw, false);
+            check_route(warm, "/sitemap/1.xml", pages.front()->gzip, true);
         }
     }
+    auto previous = pubs.current();
+    const auto article_id = previous->articles.front().id;
+    {
+        const auto daily_edit = rebuild_at(late, following_day);
+        const auto& before = previous->sitemap->pages;
+        const auto& after = daily_edit->sitemap->pages;
+        const auto article_loc = std::format("/article/{}</loc><lastmod>", article_id);
+        std::string expected(xml(*before[0]));
+        const auto lastmod = expected.find(article_loc);
+        require(lastmod != std::string::npos, "The published article occurs on the first sitemap page");
+        expected.replace(lastmod + article_loc.size(), 10, "1970-01-03");
+        require(after.size() == 2 && before[0] != after[0] && before[1] == after[1] &&
+                xml(*after[0]) == expected && xml(daily_edit->sitemap->root) == xml(previous->sitemap->root),
+                "An edited article replaces just its numbered page when the latest publication date is unchanged");
+        check_route(daily_edit, "/sitemap/2.xml", after[1]->gzip, true);
+        previous = daily_edit;
+    }
+    {
+        const auto latest_edit = rebuild_at(following_day, following_day);
+        const auto& before = previous->sitemap->pages;
+        const auto& after = latest_edit->sitemap->pages;
+        require(after.size() == 2 && before[0] != after[0] && before[1] != after[1] &&
+                count(xml(*after[0]), "<lastmod>1970-01-03</lastmod>") == 44'996 &&
+                count(xml(*after[1]), "<lastmod>1970-01-03</lastmod>") == 45'000,
+                "Advancing the latest publication date replaces all numbered pages with dates derived from it");
+        previous = latest_edit;
+    }
+    {
+        (void)db.execute("DELETE FROM public.tag WHERE id = 89992");
+        const auto fewer_tags = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+        const auto& pages = fewer_tags->sitemap->pages;
+        require(pages.size() == 2 && pages[0] != previous->sitemap->pages[0] &&
+                xml(*pages[0]) == xml(*previous->sitemap->pages[0]) &&
+                count(xml(*pages[1]), "<url>") == 44'999 && !xml(*pages[1]).contains("/tag/89992</loc>"),
+                "A change in taxonomy group size rebuilds the layout and preserves page numbering");
+        previous = fewer_tags;
+    }
+
+    (void)db.execute_args(
+        "WITH a AS ("
+        " INSERT INTO public.article (id, owner_id, revision, title, body, published_revision, publication_count, deleted, created_at, updated_at)"
+        " OVERRIDING SYSTEM VALUE SELECT id + 1, owner_id, 1, title || ' later', body, 1, 1, false,"
+        " created_at + interval '1 hour', updated_at FROM public.article WHERE id = $1"
+        " RETURNING id, title, body, updated_at"
+        "), r AS ("
+        " INSERT INTO public.article_revision (article_id, revision, title, body, happened_at)"
+        " SELECT id, 1, title, body, updated_at FROM a RETURNING article_id, revision, happened_at"
+        ") INSERT INTO public.article_publication (article_id, publication_id, revision, publication_no, published_at)"
+        " SELECT article_id, (SELECT max(publication_id) + 1 FROM public.article_publication), revision, 1, happened_at FROM r",
+        article_id);
+    const auto inserted = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    const auto& pages = inserted->sitemap->pages;
+    require(pages.size() == 2 && pages[0] != previous->sitemap->pages[0] && pages[1] != previous->sitemap->pages[1] &&
+            xml(*pages[0]).contains(std::format("/article/{}</loc>", article_id + 1)) &&
+            count(xml(*pages[0]), "<url>") == 45'000 && count(xml(*pages[1]), "<url>") == 45'000 &&
+            xml(*pages[1]).contains("/tag/44992</loc>"),
+            "An inserted article shifts the partition from the first page into the second");
     lease.stop();
 }
 
