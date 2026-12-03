@@ -466,6 +466,44 @@ test('Wasm FSPK page scorer & posting extractor match canonical JS queryCorpusPa
   assert.throws(() => scoreAdmittedCorpusPageGlobal(corrupt, plan, stats), ProtocolError)
 })
 
+test('Wasm FSPK extraction clears posting presence for a shard with no terms', () => {
+  const hash = hashTerm32('alpha')
+  const doc = { id: 10, title: 'Alpha', summary: '', length: 1, views: 0, publishedAt: 1_700_000_000_000 }
+  const populated = buildSyntheticFspkPage([doc], [{
+    hash,
+    idf: 1,
+    postings: [{ docId: doc.id, titleBucket: 1, metaBucket: 0, bodyBucket: 0, positions: [] }],
+  }])
+  const empty = buildSyntheticFspkPage([{
+    ...doc, title: '-----', summary: '.'.repeat(L.SearchTermRecordSize + 8),
+  }], [])
+  queryCorpusPage(populated, [])
+  queryCorpusPage(empty, [])
+  const populatedShard = populated.subarray(L.SearchPackagePayloadOffset)
+  const emptyShard = empty.subarray(L.SearchPackagePayloadOffset)
+  // Both calls use the same aligned output addresses in the reusable Wasm buffer.
+  assert.equal(align8(populatedShard.length), align8(emptyShard.length))
+
+  const wanted = [hash]
+  const populatedPostings = fspkExtractPostingsWasm(populatedShard, wanted, 1)
+  assert.ok(populatedPostings)
+  assert.deepEqual(populatedPostings.candRows, Uint32Array.of(0))
+  assert.notEqual(populatedPostings.table[0] >>> 24, 0)
+
+  const emptyRows = withFspkPostingsWasm(emptyShard, wanted, 1, (table, rows) => {
+    assert.equal(table[0], 0)
+    return [...rows]
+  })
+  assert.deepEqual(emptyRows, [])
+  assert.deepEqual(fspkExtractPostingsWasm(populatedShard, wanted, 1), populatedPostings)
+
+  const emptyPostings = fspkExtractPostingsWasm(emptyShard, wanted, 1)
+  assert.ok(emptyPostings)
+  assert.equal(emptyPostings.table[0], 0)
+  assert.equal(emptyPostings.candRows.length, 0)
+  assert.deepEqual(fspkExtractPostingsWasm(populatedShard, wanted, 1), populatedPostings)
+})
+
 test('32-bit hi/lo JS FNV-1a-64 matches Wasm and BigInt reference across lengths 0..128', () => {
   for (let len = 0; len <= 128; len++) {
     let s = ''
