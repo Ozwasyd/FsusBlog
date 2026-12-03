@@ -7,13 +7,16 @@ import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from 
 import {
   accumulateGlobalCorpusStats,
   createGlobalCorpusStats,
+  decodeLocalSearchResult,
   finalizeGlobalCorpusStats,
   planLocalSearchQuery,
   queryCorpusPage,
+  scoreAdmittedCorpusGlobal,
   scoreAdmittedCorpusPage,
   scoreAdmittedCorpusPageGlobal,
 } from '../../web/src/Contracts/local-search'
 import { analyzeQuery, hashTerm32, hashTerm64 } from '../../web/src/Contracts/search-analyzer'
+import { inverseDocumentFrequency } from '../../web/src/Contracts/search-query-plan'
 import { solveV3PowSha256 } from '../../web/src/Contracts/v3-security'
 import {
   crc16Wasm,
@@ -220,6 +223,8 @@ interface SyntheticDoc {
   length: number
   views: number
   publishedAt: number
+  category?: number
+  tags?: readonly number[]
 }
 
 interface SyntheticTerm {
@@ -234,7 +239,11 @@ interface SyntheticTerm {
   }[]
 }
 
-function buildSyntheticFspkPage(docs: SyntheticDoc[], terms: SyntheticTerm[]): Uint8Array<ArrayBuffer> {
+function buildSyntheticFspkPage(
+  docs: SyntheticDoc[],
+  terms: SyntheticTerm[],
+  { categories = [], tags = [] }: { categories?: readonly string[]; tags?: readonly string[] } = {},
+): Uint8Array<ArrayBuffer> {
   const enc = new TextEncoder()
   const sortedTerms = [...terms].sort((a, b) => (a.hash >>> 0) - (b.hash >>> 0))
   const sortedDocs = [...docs].sort((a, b) => a.id - b.id)
@@ -248,7 +257,10 @@ function buildSyntheticFspkPage(docs: SyntheticDoc[], terms: SyntheticTerm[]): U
     stringLen += bytes.length
     return { offset, length: bytes.length }
   }
+  const categoryStrings = categories.map(intern)
+  const tagStrings = tags.map(intern)
   const docStrings = sortedDocs.map(d => ({ title: intern(d.title), summary: intern(d.summary) }))
+  const referenceCount = sortedDocs.reduce((count, doc) => count + (doc.tags?.length ?? 0), 0)
 
   const postingChunks: Uint8Array[] = []
   const termMeta: { hash: number; idf: number; relOffset: number; length: number; hasPositions: boolean }[] = []
@@ -281,9 +293,9 @@ function buildSyntheticFspkPage(docs: SyntheticDoc[], terms: SyntheticTerm[]): U
   const termAt = L.SearchShardHeaderSize
   const docAt = align8(termAt + termMeta.length * L.SearchTermRecordSize)
   const categoryAt = align8(docAt + sortedDocs.length * L.SearchDocumentRecordSize)
-  const tagAt = categoryAt
-  const tagRefAt = tagAt
-  const stringAt = align8(tagRefAt)
+  const tagAt = align8(categoryAt + categoryStrings.length * L.SearchDictionaryRecordSize)
+  const tagRefAt = align8(tagAt + tagStrings.length * L.SearchDictionaryRecordSize)
+  const stringAt = align8(tagRefAt + referenceCount * 2)
   const postingAt = align8(stringAt + stringLen)
   const shardLen = postingAt + postingLen
   const totalLen = L.SearchPackagePayloadOffset + shardLen
@@ -308,9 +320,9 @@ function buildSyntheticFspkPage(docs: SyntheticDoc[], terms: SyntheticTerm[]): U
   dv.setUint32(base + 12, 1, true)
   dv.setUint32(base + 16, termMeta.length, true)
   dv.setUint32(base + 20, sortedDocs.length, true)
-  dv.setUint32(base + 24, 0, true)
-  dv.setUint32(base + 28, 0, true)
-  dv.setUint32(base + 32, 0, true)
+  dv.setUint32(base + 24, categoryStrings.length, true)
+  dv.setUint32(base + 28, tagStrings.length, true)
+  dv.setUint32(base + 32, referenceCount, true)
   dv.setUint32(base + 36, termAt, true)
   dv.setUint32(base + 40, docAt, true)
   dv.setUint32(base + 44, categoryAt, true)
@@ -332,14 +344,25 @@ function buildSyntheticFspkPage(docs: SyntheticDoc[], terms: SyntheticTerm[]): U
     dv.setUint32(at + 20, 0, true)
   }
 
+  for (const [dictionaryAt, entries] of [[categoryAt, categoryStrings], [tagAt, tagStrings]] as const) {
+    for (let i = 0; i < entries.length; i++) {
+      const at = base + dictionaryAt + i * L.SearchDictionaryRecordSize
+      dv.setUint32(at, i + 1, true)
+      dv.setUint32(at + 4, entries[i].offset, true)
+      dv.setUint16(at + 8, entries[i].length, true)
+    }
+  }
+
+  let tagReference = 0
   for (let i = 0; i < sortedDocs.length; i++) {
     const d = sortedDocs[i]
     const s = docStrings[i]
     const at = base + docAt + i * L.SearchDocumentRecordSize
     dv.setUint32(at, d.id, true)
-    dv.setUint16(at + 4, 65535, true) // no category
-    dv.setUint16(at + 6, 0, true)
-    dv.setUint32(at + 8, 0, true)
+    dv.setUint16(at + 4, d.category ?? 65535, true)
+    dv.setUint16(at + 6, d.tags?.length ?? 0, true)
+    dv.setUint32(at + 8, tagReference, true)
+    for (const tag of d.tags ?? []) dv.setUint16(base + tagRefAt + 2 * tagReference++, tag, true)
     dv.setUint32(at + 12, d.views, true)
     dv.setUint32(at + 20, d.length, true)
     dv.setBigInt64(at + 24, BigInt(d.publishedAt), true)
@@ -464,6 +487,57 @@ test('Wasm FSPK page scorer & posting extractor match canonical JS queryCorpusPa
   new DataView(corrupt.buffer).setUint32(docIdOff, 999_999, true)
   assert.throws(() => scoreAdmittedCorpusPage(corrupt, [hAlpha]), ProtocolError)
   assert.throws(() => scoreAdmittedCorpusPageGlobal(corrupt, plan, stats), ProtocolError)
+})
+
+test('Global short prefixes count shared metadata and preserve mixed-script ranking across FSPK pages', () => {
+  const doc = { summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 }
+  const first = buildSyntheticFspkPage([
+    { ...doc, id: 10, title: 'GuideGauss', category: 0, tags: [0] },
+    { ...doc, id: 20, title: 'log2Alpha pkgAlphaAlpha', tags: [0] },
+    { ...doc, id: 30, title: '中文ＡＬＰＨＡ', category: 0 },
+    { ...doc, id: 40, title: 'al ga si' },
+  ], [], { categories: ['Sigma'], tags: ['Gamma'] })
+  const second = buildSyntheticFspkPage([
+    { ...doc, id: 50, title: 'ＡＬＰＨＡ notes', summary: '附录ｇａｍｍａ', category: 0, tags: [0] },
+    { ...doc, id: 60, title: 'AL' },
+  ], [{
+    hash: hashTerm32('al'),
+    idf: 1,
+    postings: [{ docId: 50, titleBucket: 0, metaBucket: 0, bodyBucket: 1, positions: [] }],
+  }], { categories: ['Alpine'], tags: ['Signal'] })
+  const pages = [first, second]
+  for (const shard of pages) queryCorpusPage(shard, [])
+
+  const plan = planLocalSearchQuery('al ga si')
+  const stats = createGlobalCorpusStats()
+  for (const shard of pages) accumulateGlobalCorpusStats(shard, plan, stats)
+  finalizeGlobalCorpusStats(stats)
+  assert.equal(stats.totalDocs, 6)
+  assert.deepEqual(stats.shortPrefixDfs, new Map([['al', 3], ['ga', 3], ['si', 3]]))
+  assert.equal(stats.docFreqs.get(hashTerm32('al')), 1)
+
+  const firstHits = scoreAdmittedCorpusPageGlobal(first, plan, stats)
+  assert.deepEqual(firstHits.map(hit => [hit.id, hit.tier]), [[20, 1], [30, 1], [10, 1]])
+  // Each of the two title words is one hit, including the word with two Alpha subwords.
+  const score = (df: number, weight: number) => inverseDocumentFrequency(6, df) * (weight * 2.2) /
+    (weight + 1.2 * (0.25 + 0.75 * 100 / stats.avgLength))
+  assert.equal(firstHits[0].score, score(4, 2 * (4.5 * 0.5)) + score(3, 2.2 * 0.25))
+
+  const secondHits = scoreAdmittedCorpusPageGlobal(second, plan, stats)
+  assert.deepEqual(secondHits.map(hit => [hit.id, hit.tier]), [[50, 0]])
+  // Exact al wins over the prefix on the same document. The summary and tag still add prefix hits.
+  assert.equal(secondHits[0].score,
+    ((score(1, 1) + 0.15 * inverseDocumentFrequency(6, 1)) + score(3, 2.2 * 0.25)) + score(3, 2.2 * 0.25))
+
+  const firstPage = decodeLocalSearchResult(scoreAdmittedCorpusGlobal(pages, plan, 1, 2, 'relevance'))
+  const nextPage = decodeLocalSearchResult(scoreAdmittedCorpusGlobal(pages, plan, 2, 2, 'relevance'))
+  assert.equal(firstPage.total, 4)
+  assert.equal(nextPage.total, 4)
+  assert.deepEqual(firstPage.items.map(hit => hit.id), [50, 10])
+  assert.deepEqual(nextPage.items.map(hit => hit.id), [20, 30])
+  assert.equal(firstPage.items[0].title, 'ＡＬＰＨＡ notes')
+  assert.equal(firstPage.items[0].category.name, 'Alpine')
+  assert.deepEqual(firstPage.items[0].tags.map(tag => tag.name), ['Signal'])
 })
 
 test('Wasm FSPK extraction clears posting presence for a shard with no terms', () => {

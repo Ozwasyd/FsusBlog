@@ -1071,6 +1071,56 @@ function collectPlanHashes(plan: SearchQueryPlan): { hashes: number[]; shortPref
   return result;
 }
 
+// Corpus admission has already validated the full document. Prefix scoring only needs its metadata text.
+function shortPrefixWeights(
+  b: ByteView,
+  header: ReturnType<typeof readShardHeader>,
+  prefixes: readonly string[],
+): Float64Array {
+  const { docCount, categoryCount, tagCount, docAt, categoryAt, tagAt, tagRefAt, stringAt, postingAt } = header;
+  const weights = new Float64Array(prefixes.length * docCount);
+  const dictionaryCounts = new Map<number, Uint32Array>();
+  const metadataHits = new Uint32Array(prefixes.length);
+
+  function addDictionaryHits(at: number) {
+    let counts = dictionaryCounts.get(at);
+    if (!counts) {
+      const name = text(b, stringAt, b.u32(at + 4), b.u16(at + 8), postingAt, Limit.TaxonomyNameBytes);
+      counts = new Uint32Array(prefixes.length);
+      for (let i = 0; i < prefixes.length; i++) counts[i] = countAsciiPrefixMatches(name, prefixes[i]);
+      dictionaryCounts.set(at, counts);
+    }
+    for (let i = 0; i < prefixes.length; i++) metadataHits[i] += counts[i];
+  }
+
+  for (let row = 0; row < docCount; row++) {
+    const at = docAt + row * L.SearchDocumentRecordSize;
+    const title = text(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes);
+    const summary = text(b, stringAt, b.u32(at + 40), b.u16(at + 44), postingAt, 2048);
+    metadataHits.fill(0);
+
+    const category = b.u16(at + 4);
+    if (category !== 65535) {
+      requireWire(category < categoryCount, 'category index');
+      addDictionaryHits(categoryAt + category * L.SearchDictionaryRecordSize);
+    }
+    const references = b.u16(at + 6);
+    const tagOffset = b.u32(at + 8);
+    for (let j = 0; j < references; j++) {
+      const tag = b.u16(tagRefAt + (tagOffset + j) * 2);
+      requireWire(tag < tagCount, 'tag index');
+      addDictionaryHits(tagAt + tag * L.SearchDictionaryRecordSize);
+    }
+
+    for (let i = 0; i < prefixes.length; i++) {
+      const tHits = countAsciiPrefixMatches(title, prefixes[i]);
+      const mHits = countAsciiPrefixMatches(summary, prefixes[i]) + metadataHits[i];
+      weights[i * docCount + row] = tHits * (4.5 * 0.5) + mHits * (2.2 * 0.25);
+    }
+  }
+  return weights;
+}
+
 /** Pass 1 helper: accumulate exact corpus-wide document count, document lengths, and global DFs across pages. */
 export function accumulateGlobalCorpusStats(
   payload: Uint8Array,
@@ -1078,7 +1128,8 @@ export function accumulateGlobalCorpusStats(
   stats: GlobalCorpusStats,
 ): void {
   const b = openBytes(payload.subarray(L.SearchPackagePayloadOffset));
-  const { termCount, docCount, termAt, docAt, postingAt } = readShardHeader(b);
+  const header = readShardHeader(b);
+  const { termCount, docCount, termAt, docAt, postingAt } = header;
   if (docCount === 0) return;
   stats.totalDocs += docCount;
   for (let row = 0; row < docCount; row++) {
@@ -1090,18 +1141,11 @@ export function accumulateGlobalCorpusStats(
     if (df > 0) stats.docFreqs.set(hash, (stats.docFreqs.get(hash) ?? 0) + df);
   }
   if (shortPrefixes.length > 0) {
-    const rows = Array.from({ length: docCount }, (_, i) => i);
-    const cards = decodeCorpusDocuments(payload, rows);
-    for (const prefix of shortPrefixes) {
+    const weights = shortPrefixWeights(b, header, shortPrefixes);
+    for (let i = 0; i < shortPrefixes.length; i++) {
+      const prefix = shortPrefixes[i];
       let count = 0;
-      for (let row = 0; row < docCount; row++) {
-        const doc = cards[row];
-        let hits = countAsciiPrefixMatches(doc.title, prefix) +
-          countAsciiPrefixMatches(doc.summary, prefix) +
-          countAsciiPrefixMatches(doc.category.name, prefix);
-        for (let j = 0; j < doc.tags.length; j++) hits += countAsciiPrefixMatches(doc.tags[j].name, prefix);
-        if (hits > 0) count++;
-      }
+      for (let row = 0; row < docCount; row++) if (weights[i * docCount + row] > 0) count++;
       if (count > 0) stats.shortPrefixDfs.set(prefix, (stats.shortPrefixDfs.get(prefix) ?? 0) + count);
     }
   }
@@ -1285,7 +1329,8 @@ export function scoreAdmittedCorpusPageGlobal(
   if (plan.isEmpty || plan.isOverlongExactIdentifier || stats.totalDocs === 0) return [];
   const shardBytes = payload.subarray(L.SearchPackagePayloadOffset);
   const b = openBytes(shardBytes);
-  const { termCount, docCount, termAt, docAt, postingAt } = readShardHeader(b);
+  const header = readShardHeader(b);
+  const { termCount, docCount, termAt, docAt, postingAt } = header;
   if (docCount === 0) return [];
 
   // Early reject if any quoted phrase term is globally absent
@@ -1374,25 +1419,16 @@ export function scoreAdmittedCorpusPageGlobal(
         candSeen = new Uint8Array(docCount);
         for (let i = 0; i < mutableRows.length; i++) candSeen[mutableRows[i]] = 1;
       }
-      const allRows = Array.from({ length: docCount }, (_, i) => i);
-      const cards = decodeCorpusDocuments(payload, allRows);
-      for (const prefix of shortPrefixes) {
-        const weights = new Float64Array(docCount);
+      const allWeights = shortPrefixWeights(b, header, shortPrefixes);
+      for (let i = 0; i < shortPrefixes.length; i++) {
+        const weights = allWeights.subarray(i * docCount, (i + 1) * docCount);
+        shortPrefixWeightsByPrefix.set(shortPrefixes[i], weights);
         for (let row = 0; row < docCount; row++) {
-          const doc = cards[row];
-          const tHits = countAsciiPrefixMatches(doc.title, prefix);
-          let mHits = countAsciiPrefixMatches(doc.summary, prefix) + countAsciiPrefixMatches(doc.category.name, prefix);
-          for (let j = 0; j < doc.tags.length; j++) mHits += countAsciiPrefixMatches(doc.tags[j].name, prefix);
-          const w = tHits * (4.5 * 0.5) + mHits * (2.2 * 0.25);
-          if (w > 0) {
-            weights[row] = w;
-            if (candSeen[row] === 0) {
-              candSeen[row] = 1;
-              mutableRows.push(row);
-            }
+          if (weights[row] > 0 && candSeen[row] === 0) {
+            candSeen[row] = 1;
+            mutableRows.push(row);
           }
         }
-        shortPrefixWeightsByPrefix.set(prefix, weights);
       }
       candList = mutableRows;
     }
