@@ -1214,7 +1214,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (page <= 0 || static_cast<std::size_t>(page) > snap->sitemap->pages.size()) {
             return http::Response::text("Sitemap page not found.", 404);
         }
-        const auto& blob = snap->sitemap->pages[static_cast<std::size_t>(page - 1)];
+        const auto& blob = *snap->sitemap->pages[static_cast<std::size_t>(page - 1)];
         runtime.publications.require_same(snap);
         http::Response r;
         r.status = 200;
