@@ -624,6 +624,28 @@ void test_pg_sitemap_page_boundary() {
     auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
     pg::PgPool pool(cfg, 1);
     server::Publications pubs(caps, lease);
+    server::InboxStreamHub inbox;
+    server::ServerRuntimeContext runtime{
+        .capabilities = caps, .lease = lease, .pool = pool, .publications = pubs, .inbox_hub = inbox
+    };
+    http::Router router;
+    server::map_public_and_media_endpoints(router, runtime);
+    http::RequestPipelineConfig config;
+    config.lease_is_current = [&] { return lease.is_current(); };
+    http::HttpServer server(router, config);
+    const auto check_route = [&](const auto& snapshot, std::string_view target,
+                                 std::span<const std::uint8_t> expected, bool gzip) {
+        http::Request request;
+        require(http::assign_request_target(target, request), "Valid sitemap request target");
+        if (gzip) request.headers.emplace_back("Accept-Encoding", "gzip");
+        const auto response = server.dispatch_through_pipeline(request);
+        const auto body = fsus::test::resp_body_span(response);
+        require(response.status == 200 && response.lifetime_guard.get() == snapshot.get() &&
+                body.data() == expected.data() && body.size() == expected.size() &&
+                (fsus::test::resp_header(response, "Content-Encoding") == "gzip") == gzip,
+                "Sitemap response borrows exact raw or gzip bytes through its snapshot guard");
+    };
+
     const auto xml = [](const server::PrecompressedBlob& blob) {
         return std::string_view(reinterpret_cast<const char*>(blob.raw.data()), blob.raw.size());
     };
@@ -636,16 +658,56 @@ void test_pg_sitemap_page_boundary() {
         return pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
     };
 
+    const auto rebuild_at = [&](std::string_view published, std::string_view updated) {
+        (void)db.execute_args("UPDATE public.article_publication SET published_at = $1::timestamptz", published);
+        (void)db.execute_args("UPDATE public.article SET updated_at = $1::timestamptz", updated);
+        return pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    };
+    constexpr std::string_view pre_epoch_publication = "1969-12-31 23:59:59.999+00";
+    constexpr std::string_view midnight = "1970-01-02 02:00:00+02";
+    const auto no_lastmod = rebuild_at(pre_epoch_publication, "1970-01-01 00:00:00+00");
+    const auto epoch_day = rebuild_at(pre_epoch_publication, "1970-01-01 00:00:00.001+00");
+    const auto same_day = rebuild_at(pre_epoch_publication, "1970-01-01 23:59:59.999+00");
+    const auto next_day = rebuild_at(pre_epoch_publication, midnight);
+    const auto expected_xml = [&](std::string_view article_day, std::string_view latest_day) {
+        std::string result(xml(no_lastmod->sitemap->root));
+        const auto add_date = [&](std::string_view path, std::string_view day) {
+            const auto end_loc = std::format("<loc>{}{}</loc>", no_lastmod->base_url, path);
+            const auto pos = result.find(end_loc);
+            require(pos != std::string::npos, "Sitemap fixture contains URL for lastmod");
+            result.insert(pos + end_loc.size(), std::format("<lastmod>{}</lastmod>", day));
+        };
+        add_date(std::format("/article/{}", no_lastmod->articles.front().id), article_day);
+        if (!latest_day.empty()) {
+            add_date("/", latest_day);
+            add_date("/archive", latest_day);
+            for (const auto& category : no_lastmod->categories) add_date(std::format("/category/{}", category.id), latest_day);
+            for (const auto& tag : no_lastmod->tags) add_date(std::format("/tag/{}", tag.id), latest_day);
+        }
+        return result;
+    };
+    require(!xml(no_lastmod->sitemap->root).contains("<lastmod>") && epoch_day->sitemap != no_lastmod->sitemap &&
+            xml(epoch_day->sitemap->root) == expected_xml("1970-01-01", {}),
+            "A positive timestamp on the epoch day adds the article lastmod");
+    require(same_day->sitemap == epoch_day->sitemap && next_day->sitemap != same_day->sitemap &&
+            xml(next_day->sitemap->root) == expected_xml("1970-01-02", {}),
+            "Sitemap shares its backing until the article lastmod crosses midnight UTC");
+    const auto latest_day = rebuild_at(midnight, midnight);
+    require(latest_day->sitemap != next_day->sitemap &&
+            xml(latest_day->sitemap->root) == expected_xml("1970-01-02", "1970-01-02"),
+            "The latest publication date also drives the root, archive and taxonomy dates");
+    check_route(latest_day, "/sitemap.xml", latest_day->sitemap->root.raw, false);
+
     // Six site routes, one article and one category precede all tags.
     const auto single = extend(4, 44'992);
-    const auto root = xml(single->preencoded_sitemap);
-    require(single->preencoded_sitemap_pages.empty() && root.contains("<urlset ") &&
+    const auto root = xml(single->sitemap->root);
+    require(single->sitemap->pages.empty() && root.contains("<urlset ") &&
             count(root, "<url>") == 45'000 && root.contains("/tag/44992</loc>"),
             "Exactly 45,000 URLs fit in the root sitemap");
     for (const auto [first_tag, last_tag] : {std::pair{44'993, 44'993}, std::pair{44'994, 89'992}}) {
         const auto split = extend(first_tag, last_tag);
-        const auto& pages = split->preencoded_sitemap_pages;
-        const auto index = xml(split->preencoded_sitemap);
+        const auto& pages = split->sitemap->pages;
+        const auto index = xml(split->sitemap->root);
         const auto links = std::format("<sitemap><loc>{0}/sitemap/1.xml</loc></sitemap>"
                                        "<sitemap><loc>{0}/sitemap/2.xml</loc></sitemap>", split->base_url);
         require(pages.size() == 2 && index.contains("<sitemapindex ") && count(index, "<sitemap>") == 2 &&
@@ -655,6 +717,16 @@ void test_pg_sitemap_page_boundary() {
         require(last.contains("<urlset ") && count(last, "<url>") == last_tag - 44'992 &&
                 last.contains("/tag/44993</loc>") && last.contains(std::format("/tag/{}</loc>", last_tag)),
                 "The second page contains the remaining URLs at both the first overflow and an exact multiple");
+        if (first_tag == last_tag) {
+            constexpr std::string_view late = "1970-01-02 23:59:59.999+00";
+            const auto warm = rebuild_at(late, late);
+            require(warm->sitemap == split->sitemap && !pages.front().gzip.empty(),
+                    "A same-day refresh shares the index and numbered pages, including gzip");
+
+            check_route(warm, "/sitemap.xml", warm->sitemap->root.raw, false);
+            check_route(warm, "/sitemap/1.xml", pages.front().raw, false);
+            check_route(warm, "/sitemap/1.xml", pages.front().gzip, true);
+        }
     }
     lease.stop();
 }

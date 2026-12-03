@@ -120,6 +120,11 @@ struct PrecompressedBlob {
     std::vector<std::uint8_t> gzip;
 };
 
+struct SitemapProjection {
+    PrecompressedBlob root;
+    std::vector<PrecompressedBlob> pages;
+};
+
 enum class ArticleArtifactFormat : std::uint8_t { Aeds, Html };
 
 struct PublishedArticleArtifact {
@@ -381,8 +386,7 @@ struct PublicSnapshot {
     PrecompressedBlob preencoded_rss;
     PrecompressedBlob preencoded_atom;
     PrecompressedBlob preencoded_feed_json_blob;
-    PrecompressedBlob preencoded_sitemap;
-    std::vector<PrecompressedBlob> preencoded_sitemap_pages;
+    std::shared_ptr<const SitemapProjection> sitemap;
     std::vector<std::uint8_t> preencoded_robots_txt;
     std::vector<std::uint8_t> preencoded_manifest_json;
     std::string web_template_html;
