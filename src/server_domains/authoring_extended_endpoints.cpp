@@ -183,49 +183,76 @@ void write_canvas_receipt(
 
 [[nodiscard]] std::pair<std::vector<CanvasNodeModel>, std::vector<CanvasEdgeModel>> load_canvas_graph(
     pg::PgConnection& db, Uuid canvas_id) {
-    std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(canvas_id)};
-    auto nrows = db.query(
-        "SELECT id, kind, x, y, width, height, article_id, COALESCE(anchor, ''), pinned_revision, "
-        "       COALESCE(note, ''), member_ids::text "
-        "FROM public.canvas_node WHERE canvas_id = $1 ORDER BY id ASC", p);
+    const std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(canvas_id)};
     std::vector<CanvasNodeModel> nodes;
-    nodes.reserve(nrows.row_count());
-    for (const auto& r : nrows.rows) {
-        CanvasNodeModel n;
-        n.id = r[0].as_uuid();
-        n.kind = r[1].as_i32();
-        n.x = r[2].as_i32();
-        n.y = r[3].as_i32();
-        n.width = r[4].as_i32();
-        n.height = r[5].as_i32();
-        if (!r[6].is_null) n.article_id = r[6].as_i32();
-        n.anchor = r[7].as_str();
-        if (!r[8].is_null) n.pinned_revision = r[8].as_i64();
-        n.text = r[9].as_str();
-        n.member_ids = parse_uuid_array_text(r[10].as_str());
-        nodes.push_back(std::move(n));
-    }
-
-    auto erows = db.query(
-        "SELECT id, explicit_reference, source_node_id, target_node_id, sort_order, label "
-        "FROM public.canvas_edge WHERE canvas_id = $1 ORDER BY sort_order ASC, id ASC", p);
     std::vector<CanvasEdgeModel> edges;
-    edges.reserve(erows.row_count());
-    for (const auto& r : erows.rows) {
-        CanvasEdgeModel e;
-        e.id = r[0].as_uuid();
-        e.kind = r[1].as_bool() ? 1 : 0;
-        e.source_node_id = r[2].as_uuid();
-        e.target_node_id = r[3].as_uuid();
-        e.sort_order = r[4].as_i32();
-        if (!r[5].is_null) e.label = r[5].as_str();
-        edges.push_back(std::move(e));
-    }
+    // Fuse canvas_node + canvas_edge loads into ONE zero-copy PG v3 pipeline RTT (2 RTTs -> 1 RTT!)
+    const std::array<pg::PgPipelineItem, 2> pipe = {{
+        {
+            "SELECT id, kind, x, y, width, height, article_id, COALESCE(anchor, ''), pinned_revision, "
+            "       COALESCE(note, ''), member_ids::text "
+            "FROM public.canvas_node WHERE canvas_id = $1 ORDER BY id ASC",
+            p,
+            [&nodes](const pg::PgRowView& r) {
+                if (r.size() < 11) return;
+                CanvasNodeModel n;
+                n.id = r.as_uuid(0);
+                n.kind = r.as_i32(1);
+                n.x = r.as_i32(2);
+                n.y = r.as_i32(3);
+                n.width = r.as_i32(4);
+                n.height = r.as_i32(5);
+                if (!r.is_null(6)) n.article_id = r.as_i32(6);
+                n.anchor = r.as_str(7);
+                if (!r.is_null(8)) n.pinned_revision = r.as_i64(8);
+                n.text = r.as_str(9);
+                n.member_ids = parse_uuid_array_text(r.as_str_view(10));
+                nodes.push_back(std::move(n));
+            },
+            false,
+        },
+        {
+            "SELECT id, explicit_reference, source_node_id, target_node_id, sort_order, label "
+            "FROM public.canvas_edge WHERE canvas_id = $1 ORDER BY sort_order ASC, id ASC",
+            p,
+            [&edges](const pg::PgRowView& r) {
+                if (r.size() < 6) return;
+                CanvasEdgeModel e;
+                e.id = r.as_uuid(0);
+                e.kind = r.as_bool(1) ? 1 : 0;
+                e.source_node_id = r.as_uuid(2);
+                e.target_node_id = r.as_uuid(3);
+                e.sort_order = r.as_i32(4);
+                if (!r.is_null(5)) e.label = r.as_str(5);
+                edges.push_back(std::move(e));
+            },
+            false,
+        },
+    }};
+    (void)db.execute_pipeline(pipe);
     return {std::move(nodes), std::move(edges)};
 }
 
-void upsert_canvas_node(pg::PgConnection& db, Uuid canvas_id, const CanvasNodeModel& n) {
-    std::array<pg::PgParam, 11> p = {
+constexpr std::string_view kUpsertCanvasNodeSql =
+    "INSERT INTO public.canvas_node "
+    "(canvas_id, id, kind, x, y, width, height, article_id, anchor, pinned_revision, note, member_ids) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::uuid[]) "
+    "ON CONFLICT (canvas_id, id) DO UPDATE SET "
+    "kind = EXCLUDED.kind, x = EXCLUDED.x, y = EXCLUDED.y, width = EXCLUDED.width, height = EXCLUDED.height, "
+    "article_id = EXCLUDED.article_id, anchor = EXCLUDED.anchor, pinned_revision = EXCLUDED.pinned_revision, "
+    "note = EXCLUDED.note, member_ids = EXCLUDED.member_ids";
+
+constexpr std::string_view kUpsertCanvasEdgeSql =
+    "INSERT INTO public.canvas_edge "
+    "(canvas_id, id, source_node_id, target_node_id, explicit_reference, sort_order, label) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7) "
+    "ON CONFLICT (canvas_id, id) DO UPDATE SET "
+    "source_node_id = EXCLUDED.source_node_id, target_node_id = EXCLUDED.target_node_id, "
+    "explicit_reference = EXCLUDED.explicit_reference, sort_order = EXCLUDED.sort_order, label = EXCLUDED.label";
+
+[[nodiscard]] std::vector<pg::PgParam> make_canvas_node_params(Uuid canvas_id, const CanvasNodeModel& n) {
+    std::string mem_arr = format_uuid_array_sql(n.member_ids);
+    return {
         pg::PgParam::uuid(canvas_id),
         pg::PgParam::uuid(n.id),
         pg::PgParam::i32(n.kind),
@@ -237,32 +264,30 @@ void upsert_canvas_node(pg::PgConnection& db, Uuid canvas_id, const CanvasNodeMo
         n.anchor.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(n.anchor),
         n.pinned_revision ? pg::PgParam::i64(*n.pinned_revision) : pg::PgParam::null(pg::oid::Int8),
         n.text.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(n.text),
+        pg::PgParam::text(mem_arr),
     };
-    std::string mem_arr = format_uuid_array_sql(n.member_ids);
-    db.execute_args("INSERT INTO public.canvas_node "
-        "(canvas_id, id, kind, x, y, width, height, article_id, anchor, pinned_revision, note, member_ids) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::uuid[]) "
-        "ON CONFLICT (canvas_id, id) DO UPDATE SET "
-        "kind = EXCLUDED.kind, x = EXCLUDED.x, y = EXCLUDED.y, width = EXCLUDED.width, height = EXCLUDED.height, "
-        "article_id = EXCLUDED.article_id, anchor = EXCLUDED.anchor, pinned_revision = EXCLUDED.pinned_revision, "
-        "note = EXCLUDED.note, member_ids = EXCLUDED.member_ids",
-        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], mem_arr);
+}
+
+[[nodiscard]] std::vector<pg::PgParam> make_canvas_edge_params(Uuid canvas_id, const CanvasEdgeModel& e) {
+    return {
+        pg::PgParam::uuid(canvas_id),
+        pg::PgParam::uuid(e.id),
+        pg::PgParam::uuid(e.source_node_id),
+        pg::PgParam::uuid(e.target_node_id),
+        pg::PgParam::boolean(e.kind == 1),
+        pg::PgParam::i32(std::max(0, e.sort_order)),
+        e.label ? pg::PgParam::text(*e.label) : pg::PgParam::null(pg::oid::Text),
+    };
+}
+
+void upsert_canvas_node(pg::PgConnection& db, Uuid canvas_id, const CanvasNodeModel& n) {
+    auto p = make_canvas_node_params(canvas_id, n);
+    (void)db.execute(kUpsertCanvasNodeSql, p);
 }
 
 void upsert_canvas_edge(pg::PgConnection& db, Uuid canvas_id, const CanvasEdgeModel& e) {
-    db.execute_args("INSERT INTO public.canvas_edge "
-        "(canvas_id, id, source_node_id, target_node_id, explicit_reference, sort_order, label) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7) "
-        "ON CONFLICT (canvas_id, id) DO UPDATE SET "
-        "source_node_id = EXCLUDED.source_node_id, target_node_id = EXCLUDED.target_node_id, "
-        "explicit_reference = EXCLUDED.explicit_reference, sort_order = EXCLUDED.sort_order, label = EXCLUDED.label",
-        canvas_id,
-        e.id,
-        e.source_node_id,
-        e.target_node_id,
-        e.kind == 1,
-        std::max(0, e.sort_order),
-        e.label ? pg::PgParam::text(*e.label) : pg::PgParam::null(pg::oid::Text));
+    auto p = make_canvas_edge_params(canvas_id, e);
+    (void)db.execute(kUpsertCanvasEdgeSql, p);
 }
 
 // Serialize full graph snapshot into binary patch payload for deterministic undo/redo
@@ -872,15 +897,31 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::int32_t ecnt = 0;
             std::vector<std::uint8_t> before_snap;
 
+            std::deque<std::vector<pg::PgParam>> param_arena;
+            std::vector<pg::PgPipelineItem> mut_pipe;
+            mut_pipe.reserve(changes.size() * 2 + 6);
+            const std::array<pg::PgParam, 1> cntp = {pg::PgParam::uuid(canvas_id)};
+
             if (action == 0) {
                 if (expected_rev != 0) throw BusinessError(Rejection::Invalid, "Create canvas requires expectedRevision=0.");
-                db.execute_args("INSERT INTO public.authoring_canvas "
+                auto& ins_p = param_arena.emplace_back(std::vector<pg::PgParam>{
+                    pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(admin.uuid),
+                    pg::PgParam::text(title), pg::PgParam::i32(vx), pg::PgParam::i32(vy), pg::PgParam::i32(vz),
+                });
+                mut_pipe.push_back({
+                    "INSERT INTO public.authoring_canvas "
                     "(id, owner_id, revision, title, viewport_x, viewport_y, viewport_zoom, deleted, touched_at) "
                     "VALUES ($1, $2, 1, $3, $4, $5, $6, false, pg_catalog.clock_timestamp())",
-                    canvas_id, admin.uuid, title, vx, vy, vz);
+                    ins_p, {}, true,
+                });
                 for (const auto& ch : changes) {
-                    if (ch.kind == 0) upsert_canvas_node(db, canvas_id, ch.node);
-                    else if (ch.kind == 2) upsert_canvas_edge(db, canvas_id, ch.edge);
+                    if (ch.kind == 0) {
+                        auto& np = param_arena.emplace_back(make_canvas_node_params(canvas_id, ch.node));
+                        mut_pipe.push_back({kUpsertCanvasNodeSql, np, {}, true});
+                    } else if (ch.kind == 2) {
+                        auto& ep = param_arena.emplace_back(make_canvas_edge_params(canvas_id, ch.edge));
+                        mut_pipe.push_back({kUpsertCanvasEdgeSql, ep, {}, true});
+                    }
                 }
             } else {
                 auto cur = db.query_args("SELECT revision, title, viewport_x, viewport_y, viewport_zoom, deleted "
@@ -903,22 +944,29 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     if (new_title) title = *new_title;
                     if (new_vp) { vx = (*new_vp)[0]; vy = (*new_vp)[1]; vz = std::clamp((*new_vp)[2], 100, 4000); }
                     for (const auto& ch : changes) {
-                        if (ch.kind == 0) upsert_canvas_node(db, canvas_id, ch.node);
-                        else if (ch.kind == 1) {
-                            std::array<pg::PgParam, 2> dp = {pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(ch.drop_id)};
-                            db.execute("DELETE FROM public.canvas_edge WHERE canvas_id = $1 AND (source_node_id = $2 OR target_node_id = $2)", dp);
-                            db.execute("DELETE FROM public.canvas_node WHERE canvas_id = $1 AND id = $2", dp);
-                        } else if (ch.kind == 2) upsert_canvas_edge(db, canvas_id, ch.edge);
-                        else if (ch.kind == 3) {
-                            db.execute_args("DELETE FROM public.canvas_edge WHERE canvas_id = $1 AND id = $2",
-                                canvas_id, ch.drop_id);
+                        if (ch.kind == 0) {
+                            auto& np = param_arena.emplace_back(make_canvas_node_params(canvas_id, ch.node));
+                            mut_pipe.push_back({kUpsertCanvasNodeSql, np, {}, true});
+                        } else if (ch.kind == 1) {
+                            auto& dp = param_arena.emplace_back(std::vector<pg::PgParam>{
+                                pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(ch.drop_id),
+                            });
+                            mut_pipe.push_back({"DELETE FROM public.canvas_edge WHERE canvas_id = $1 AND (source_node_id = $2 OR target_node_id = $2)", dp, {}, true});
+                            mut_pipe.push_back({"DELETE FROM public.canvas_node WHERE canvas_id = $1 AND id = $2", dp, {}, true});
+                        } else if (ch.kind == 2) {
+                            auto& ep = param_arena.emplace_back(make_canvas_edge_params(canvas_id, ch.edge));
+                            mut_pipe.push_back({kUpsertCanvasEdgeSql, ep, {}, true});
+                        } else if (ch.kind == 3) {
+                            auto& dp = param_arena.emplace_back(std::vector<pg::PgParam>{
+                                pg::PgParam::uuid(canvas_id), pg::PgParam::uuid(ch.drop_id),
+                            });
+                            mut_pipe.push_back({"DELETE FROM public.canvas_edge WHERE canvas_id = $1 AND id = $2", dp, {}, true});
                         }
                     }
                 } else if (action == 2) {
                     deleted = true;
-                    std::array<pg::PgParam, 1> dcp = {pg::PgParam::uuid(canvas_id)};
-                    db.execute("DELETE FROM public.canvas_edge WHERE canvas_id = $1", dcp);
-                    db.execute("DELETE FROM public.canvas_node WHERE canvas_id = $1", dcp);
+                    mut_pipe.push_back({"DELETE FROM public.canvas_edge WHERE canvas_id = $1", cntp, {}, true});
+                    mut_pipe.push_back({"DELETE FROM public.canvas_node WHERE canvas_id = $1", cntp, {}, true});
                 } else if (action == 5 || action == 6 || action == 3 || action == 4) {
                     const bool want_undone = (action == 6 || action == 4);
                     auto prows = db.query_args(want_undone
@@ -930,43 +978,82 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     auto snap_bytes = prows[0][1].as_bytes();
                     apply_canvas_snapshot(db, canvas_id, snap_bytes, title, vx, vy, vz, deleted, ncnt, ecnt);
                     auto bdig = crypto::Sha256::hash(before_snap);
-                    db.execute_args("UPDATE public.canvas_history_patch SET undone = $3, moved_at_revision = $4, payload = $5, digest = $6 "
+                    auto& hp = param_arena.emplace_back(std::vector<pg::PgParam>{
+                        pg::PgParam::uuid(canvas_id), pg::PgParam::i64(target_edit_rev),
+                        pg::PgParam::boolean(!want_undone), pg::PgParam::i64(next_rev),
+                        pg::PgParam::bytea(before_snap), pg::PgParam::bytea(bdig),
+                    });
+                    mut_pipe.push_back({
+                        "UPDATE public.canvas_history_patch SET undone = $3, moved_at_revision = $4, payload = $5, digest = $6 "
                         "WHERE canvas_id = $1 AND edit_revision = $2",
-                        canvas_id, target_edit_rev, !want_undone, next_rev, before_snap, bdig);
+                        hp, {}, true,
+                    });
                 } else {
                     throw BusinessError(Rejection::Invalid, "Unknown canvas action.");
                 }
 
-                db.execute_args("UPDATE public.authoring_canvas SET revision = $2, title = $3, viewport_x = $4, viewport_y = $5, "
+                auto& upd_p = param_arena.emplace_back(std::vector<pg::PgParam>{
+                    pg::PgParam::uuid(canvas_id), pg::PgParam::i64(next_rev), pg::PgParam::text(title),
+                    pg::PgParam::i32(vx), pg::PgParam::i32(vy), pg::PgParam::i32(vz), pg::PgParam::boolean(deleted),
+                });
+                mut_pipe.push_back({
+                    "UPDATE public.authoring_canvas SET revision = $2, title = $3, viewport_x = $4, viewport_y = $5, "
                     "viewport_zoom = $6, deleted = $7, touched_at = pg_catalog.clock_timestamp() WHERE id = $1",
-                    canvas_id, next_rev, title, vx, vy, vz, deleted);
+                    upd_p, {}, true,
+                });
             }
 
-            std::array<pg::PgParam, 1> cntp = {pg::PgParam::uuid(canvas_id)};
-            ncnt = db.scalar("SELECT COUNT(*)::int FROM public.canvas_node WHERE canvas_id = $1", cntp)->as_i32();
-            ecnt = db.scalar("SELECT COUNT(*)::int FROM public.canvas_edge WHERE canvas_id = $1", cntp)->as_i32();
+            mut_pipe.push_back({
+                "SELECT COUNT(*)::int FROM public.canvas_node WHERE canvas_id = $1",
+                cntp,
+                [&ncnt](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) ncnt = rv.as_i32(0); },
+                false,
+            });
+            mut_pipe.push_back({
+                "SELECT COUNT(*)::int FROM public.canvas_edge WHERE canvas_id = $1",
+                cntp,
+                [&ecnt](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) ecnt = rv.as_i32(0); },
+                false,
+            });
+            (void)db.execute_pipeline(mut_pipe);
 
+            // Fuse canvas_document_event + optional history patch into ONE PG v3 pipeline RTT!
             std::int32_t db_action = (action == 5) ? 5 : ((action == 6) ? 6 : action);
-            auto ts = db.scalar_args("INSERT INTO public.canvas_document_event "
+            std::int64_t touched_ms = unix_ms_now();
+            const std::array<pg::PgParam, 13> ev_p = {
+                pg::PgParam::uuid(canvas_id), pg::PgParam::i64(next_rev), pg::PgParam::uuid(admin.uuid),
+                pg::PgParam::uuid(command_id), pg::PgParam::i32(db_action), pg::PgParam::bytea(fp),
+                pg::PgParam::text(title), pg::PgParam::i32(vx), pg::PgParam::i32(vy), pg::PgParam::i32(vz),
+                pg::PgParam::boolean(deleted), pg::PgParam::i32(ncnt), pg::PgParam::i32(ecnt),
+            };
+            std::vector<pg::PgPipelineItem> fin_pipe;
+            fin_pipe.reserve(3);
+            fin_pipe.push_back({
+                "INSERT INTO public.canvas_document_event "
                 "(canvas_id, revision, actor_id, command_id, command_kind, fingerprint, title, "
                 " viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, pg_catalog.clock_timestamp()) RETURNING touched_at",
-                canvas_id, next_rev, admin.uuid, command_id, db_action, fp, title, vx, vy, vz, deleted, ncnt, ecnt);
-
+                ev_p,
+                [&touched_ms](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) touched_ms = rv.as_unix_ms(0); },
+                false,
+            });
+            std::array<pg::PgParam, 5> pp{};
             if (action == 1 && !before_snap.empty()) {
                 auto bdig = crypto::Sha256::hash(before_snap);
-                std::array<pg::PgParam, 5> pp = {
+                pp = {
                     pg::PgParam::uuid(canvas_id), pg::PgParam::i64(next_rev), pg::PgParam::i64(next_rev),
                     pg::PgParam::bytea(before_snap), pg::PgParam::bytea(bdig),
                 };
-                db.execute("DELETE FROM public.canvas_history_patch WHERE canvas_id = $1 AND undone", cntp);
-                db.execute(
+                fin_pipe.push_back({"DELETE FROM public.canvas_history_patch WHERE canvas_id = $1 AND undone", cntp, {}, true});
+                fin_pipe.push_back({
                     "INSERT INTO public.canvas_history_patch (canvas_id, edit_revision, undone, moved_at_revision, payload, digest) "
-                    "VALUES ($1, $2, false, $3, $4, $5)", pp);
+                    "VALUES ($1, $2, false, $3, $4, $5)",
+                    pp, {}, true,
+                });
             }
+            (void)db.execute_pipeline(fin_pipe);
 
-            write_canvas_receipt(out_w, canvas_id, next_rev, title, vx, vy, vz, deleted, ncnt, ecnt,
-                                 ts ? ts->as_unix_ms() : unix_ms_now());
+            write_canvas_receipt(out_w, canvas_id, next_rev, title, vx, vy, vz, deleted, ncnt, ecnt, touched_ms);
         });
 
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphReceipt, out_w.written()));
@@ -2729,14 +2816,34 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         sql += " ORDER BY a.id DESC LIMIT 200";
         auto arows = conn.get().query(sql, qp);
 
+        // Zero-alloc ASCII case-insensitive substring search (avoids cloning up to 200 article bodies!)
+        auto find_ascii_ci = [](std::string_view hay, std::string_view low_needle) noexcept -> std::size_t {
+            if (low_needle.empty()) return 0;
+            if (low_needle.size() > hay.size()) return std::string_view::npos;
+            const char first_lo = low_needle[0];
+            const char first_hi = (first_lo >= 'a' && first_lo <= 'z') ? static_cast<char>(first_lo - 'a' + 'A') : first_lo;
+            const std::size_t limit = hay.size() - low_needle.size();
+            for (std::size_t i = 0; i <= limit; ++i) {
+                const char c = hay[i];
+                if (c != first_lo && c != first_hi) continue;
+                bool ok = true;
+                for (std::size_t j = 1; j < low_needle.size(); ++j) {
+                    char hc = hay[i + j];
+                    if (hc >= 'A' && hc <= 'Z') hc = static_cast<char>(hc - 'A' + 'a');
+                    if (hc != low_needle[j]) { ok = false; break; }
+                }
+                if (ok) return i;
+            }
+            return std::string_view::npos;
+        };
+
         auto build_match = [&](std::int32_t field_code, std::string_view src) -> std::optional<MatchedRow> {
             if (src.empty()) return std::nullopt;
             std::size_t byte_pos = 0;
             std::size_t match_bytes = 0;
             if (!needle.empty()) {
-                std::string low = lower_ascii(src);
-                auto f = low.find(needle);
-                if (f == std::string::npos) return std::nullopt;
+                auto f = find_ascii_ci(src, needle);
+                if (f == std::string_view::npos) return std::nullopt;
                 byte_pos = f;
                 match_bytes = needle.size();
             } else {
@@ -2772,14 +2879,37 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             return m;
         };
 
+        // Eliminate up to 200 N+1 property_value queries with ONE batched ANY($3::int4[]) lookup!
+        std::unordered_map<std::int32_t, std::string> prop_text_by_article;
+        if (prop_text_id && !arows.empty()) {
+            std::vector<std::int32_t> aids;
+            aids.reserve(arows.row_count());
+            for (const auto& ar : arows.rows) aids.push_back(ar[0].as_i32());
+            prop_text_by_article.reserve(aids.size());
+            const std::array<pg::PgParam, 3> pvp = {
+                pg::PgParam::uuid(admin.uuid),
+                pg::PgParam::uuid(*prop_text_id),
+                pg::PgParam::i32_array(aids),
+            };
+            (void)conn.get().query_each(
+                "SELECT article_id, data::text FROM public.property_value "
+                "WHERE owner_id = $1 AND definition_id = $2 AND article_id = ANY($3::int4[])",
+                pvp,
+                [&prop_text_by_article](const pg::PgRowView& rv) {
+                    if (rv.size() >= 2 && !rv.is_null(1)) {
+                        prop_text_by_article.emplace(rv.as_i32(0), rv.as_str(1));
+                    }
+                });
+        }
+
         std::vector<MatchedRow> all_matches;
         std::array<std::int32_t, 4> state_counts{0, 0, 0, 0};
         for (const auto& ar : arows.rows) {
             std::int32_t aid = ar[0].as_i32();
             std::int64_t rev = ar[1].as_i64();
-            std::string title = ar[2].as_str();
-            std::string body = ar[3].as_str();
-            std::string summary = ar[4].as_str();
+            std::string_view title = ar[2].as_str_view();
+            std::string_view body = ar[3].as_str_view();
+            std::string_view summary = ar[4].as_str_view();
             bool is_pub = ar[5].as_bool();
             bool is_sched = ar[6].as_bool();
             std::int32_t pcnt = ar[7].as_i32();
@@ -2787,11 +2917,9 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
             std::optional<MatchedRow> hit;
             if (prop_text_id) {
-                auto vc = conn.get().scalar_args("SELECT data::text FROM public.property_value WHERE owner_id = $1 AND article_id = $2 AND definition_id = $3",
-                    admin.uuid, aid, *prop_text_id);
-                if (vc && !vc->is_null) {
+                if (auto pit = prop_text_by_article.find(aid); pit != prop_text_by_article.end()) {
                     std::string val_txt;
-                    if (auto j = json::parse(vc->as_str())) {
+                    if (auto j = json::parse(pit->second)) {
                         if (j->is_string()) val_txt = std::string(j->as_str());
                         else if (j->is_object() && j->find("value") && j->find("value")->is_string()) val_txt = std::string(j->find("value")->as_str());
                     }
@@ -2806,7 +2934,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             if (!hit) continue;
             hit->id = aid;
             hit->rev = rev;
-            hit->title = title;
+            hit->title = std::string(title);
             hit->state_idx = st_idx;
             state_counts[static_cast<std::size_t>(st_idx)]++;
             all_matches.push_back(std::move(*hit));

@@ -26,21 +26,45 @@ void reject_credentials_on_anonymous_surface(const http::Request& req) {
 struct BlindIssuerRecord {
     std::string key_id;
     v1_crypto::BlindRsaKeyPair kp;
+    std::string n_hex;
+    std::string e_hex;
     std::string pub_hash_hex;
 };
 
-// Lazily ensures epoch 1, identity root, revocation accumulator v0, and an active RFC 9474 Blind RSA issuer key exist
-BlindIssuerRecord ensure_blind_issuer(ServerRuntimeContext& runtime, pg::PgConnection& db) {
+// Lazily ensures epoch 1, identity root, revocation accumulator v0, and an active RFC 9474 Blind RSA issuer key exist.
+// Caches the write-once parsed issuer key per ServerRuntimeContext::instance_id to skip DB RTT + 3x 1024-bit hex parses!
+std::shared_ptr<const BlindIssuerRecord> ensure_blind_issuer_cached(ServerRuntimeContext& runtime, pg::PgConnection& db) {
+    struct CacheSlot {
+        std::mutex mu;
+        Uuid instance_id{};
+        std::shared_ptr<const BlindIssuerRecord> rec;
+    };
+    static CacheSlot cache;
+    {
+        std::lock_guard lk(cache.mu);
+        if (cache.rec && cache.instance_id == runtime.instance_id) {
+            return cache.rec;
+        }
+    }
+
     auto rows = db.query("SELECT key_id, n_hex, e_hex, d_hex FROM public.v1_anon_blind_issuer_key WHERE active ORDER BY created_at DESC LIMIT 1");
     if (!rows.empty()) {
-        BlindIssuerRecord rec;
-        rec.key_id = rows[0][0].as_str();
-        rec.kp.pub.n = *v1_crypto::BigUint::from_hex(rows[0][1].as_str());
-        rec.kp.pub.e = *v1_crypto::BigUint::from_hex(rows[0][2].as_str());
-        rec.kp.pub.mod_bytes = (rec.kp.pub.n.bit_length() + 7) / 8;
-        rec.kp.d = *v1_crypto::BigUint::from_hex(rows[0][3].as_str());
-        rec.pub_hash_hex = to_lower_hex(crypto::Sha256::hash(rows[0][1].as_str() + ":" + rows[0][2].as_str()));
-        return rec;
+        auto rec = std::make_shared<BlindIssuerRecord>();
+        rec->key_id = rows[0][0].as_str();
+        rec->n_hex = rows[0][1].as_str();
+        rec->e_hex = rows[0][2].as_str();
+        rec->kp.pub.n = *v1_crypto::BigUint::from_hex(rec->n_hex);
+        rec->kp.pub.e = *v1_crypto::BigUint::from_hex(rec->e_hex);
+        rec->kp.pub.mod_bytes = (rec->kp.pub.n.bit_length() + 7) / 8;
+        rec->kp.d = *v1_crypto::BigUint::from_hex(rows[0][3].as_str());
+        rec->pub_hash_hex = to_lower_hex(crypto::Sha256::hash(rec->n_hex + ":" + rec->e_hex));
+        std::shared_ptr<const BlindIssuerRecord> frozen = std::move(rec);
+        {
+            std::lock_guard lk(cache.mu);
+            cache.instance_id = runtime.instance_id;
+            cache.rec = frozen;
+        }
+        return frozen;
     }
 
     auto kp = v1_crypto::blind_rsa_generate_key(1024);
@@ -69,8 +93,42 @@ BlindIssuerRecord ensure_blind_issuer(ServerRuntimeContext& runtime, pg::PgConne
             init_root, as_bytes("{}"));
     });
 
-    BlindIssuerRecord rec{kid, std::move(kp), to_lower_hex(crypto::Sha256::hash(n_hex + ":" + e_hex))};
-    return rec;
+    auto pub_hash = to_lower_hex(crypto::Sha256::hash(n_hex + ":" + e_hex));
+    auto frozen = std::make_shared<const BlindIssuerRecord>(
+        BlindIssuerRecord{kid, std::move(kp), std::move(n_hex), std::move(e_hex), std::move(pub_hash)});
+    {
+        std::lock_guard lk(cache.mu);
+        cache.instance_id = runtime.instance_id;
+        cache.rec = frozen;
+    }
+    return frozen;
+}
+
+[[nodiscard]] std::shared_ptr<const v1_crypto::Groth16VerifyingKey> parse_groth16_vk_cached(std::string_view vk_json) {
+    struct VkCache {
+        std::mutex mu;
+        std::array<std::uint8_t, 32> sha{};
+        std::shared_ptr<const v1_crypto::Groth16VerifyingKey> vk;
+    };
+    static VkCache cache;
+    const auto sha = crypto::Sha256::hash(vk_json);
+    {
+        std::lock_guard lk(cache.mu);
+        if (cache.vk && cache.sha == sha) return cache.vk;
+    }
+    auto parsed = v1_crypto::parse_groth16_vk_json(vk_json);
+    if (!parsed) return nullptr;
+    auto sp = std::make_shared<const v1_crypto::Groth16VerifyingKey>(std::move(*parsed));
+    {
+        std::lock_guard lk(cache.mu);
+        cache.sha = sha;
+        cache.vk = sp;
+    }
+    return sp;
+}
+
+BlindIssuerRecord ensure_blind_issuer(ServerRuntimeContext& runtime, pg::PgConnection& db) {
+    return *ensure_blind_issuer_cached(runtime, db);
 }
 
 // One-time management challenge cache (memory-bounded) for Ed25519 anonymous comment self-management
@@ -208,12 +266,13 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
 
     router.add(Method::Get, "/api/binary/anonymous-credential/blind-issuer", [&runtime](const http::Request&) {
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        auto issuer = ensure_blind_issuer(runtime, conn.get());
+        auto issuer_ptr = ensure_blind_issuer_cached(runtime, conn.get());
+        const auto& issuer = *issuer_ptr;
         return aeds_json_resp(json::obj(
             "keyId", issuer.key_id,
             "scheme", "rfc9474-rsabssa-sha256-pss",
-            "nHex", issuer.kp.pub.n.to_hex(),
-            "eHex", issuer.kp.pub.e.to_hex(),
+            "nHex", issuer.n_hex,
+            "eHex", issuer.e_hex,
             "modBytes", static_cast<std::int64_t>(issuer.kp.pub.mod_bytes),
             "issuerPublicKeyHash", issuer.pub_hash_hex));
     }, {RatePolicy::Query});
@@ -227,7 +286,8 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         }
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_reader(conn.get(), req);
-        auto issuer = ensure_blind_issuer(runtime, conn.get());
+        auto issuer_ptr = ensure_blind_issuer_cached(runtime, conn.get());
+        const auto& issuer = *issuer_ptr;
 
         auto bsig = v1_crypto::blind_rsa_sign(issuer.kp, *blinded_bytes);
         if (!bsig) throw BusinessError(Rejection::Invalid, "Blinded message does not match issuer modulus length.");
@@ -266,7 +326,8 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         }
 
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        auto issuer = ensure_blind_issuer(runtime, conn.get());
+        auto issuer_ptr = ensure_blind_issuer_cached(runtime, conn.get());
+        const auto& issuer = *issuer_ptr;
 
         // Check nullifier not blocked or already consumed for this article
         auto ex_n = conn.get().query_args("SELECT blocked FROM public.v1_anon_nullifier WHERE epoch = $1 AND nullifier_hex = $2 AND article_id = $3",
@@ -281,10 +342,10 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         if (const auto* proof_v = doc.find("proof"); proof_v && doc.find("publicInputs")) {
             std::string pjson = json::stringify(*proof_v);
             auto proof = v1_crypto::parse_groth16_proof_json(pjson);
-            std::optional<v1_crypto::Groth16VerifyingKey> vk;
+            std::shared_ptr<const v1_crypto::Groth16VerifyingKey> vk;
             std::array<pg::PgParam, 1> ep_p = {pg::PgParam::i32(epoch)};
             if (auto vkr = conn.get().scalar("SELECT vk_json FROM public.v1_anon_credential_epoch WHERE epoch = $1 AND active", ep_p)) {
-                vk = v1_crypto::parse_groth16_vk_json(vkr->as_str());
+                vk = parse_groth16_vk_cached(vkr->as_str_view());
             }
             if (proof && vk && doc.find("publicInputs")->is_array()) {
                 std::vector<v1_crypto::Bn254Scalar> inputs;

@@ -562,17 +562,26 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
 
         auto conn = runtime.pool.acquire(pg::DbClass::Background);
         std::int64_t bid = 0;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            bid = db.scalar_args("INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
+        const std::array<pg::PgParam, 7> rum_p = {
+            pg::PgParam::text(route),
+            (lcp >= 0.0) ? pg::PgParam::f64(lcp) : pg::PgParam::null(pg::oid::Float8),
+            (inp >= 0.0) ? pg::PgParam::f64(inp) : pg::PgParam::null(pg::oid::Float8),
+            (cls >= 0.0) ? pg::PgParam::i32(static_cast<std::int32_t>(std::lround(cls * 1000.0))) : pg::PgParam::null(pg::oid::Int4),
+            (ttfb >= 0.0) ? pg::PgParam::f64(ttfb) : pg::PgParam::null(pg::oid::Float8),
+            pg::PgParam::text(ua),
+            pg::PgParam::text(region),
+        };
+        const std::array<pg::PgPipelineItem, 1> rum_pipe = {{
+            {
+                "INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
-                route,
-                (lcp >= 0.0) ? pg::PgParam::f64(lcp) : pg::PgParam::null(pg::oid::Float8),
-                (inp >= 0.0) ? pg::PgParam::f64(inp) : pg::PgParam::null(pg::oid::Float8),
-                (cls >= 0.0) ? pg::PgParam::i32(static_cast<std::int32_t>(std::lround(cls * 1000.0))) : pg::PgParam::null(pg::oid::Int4),
-                (ttfb >= 0.0) ? pg::PgParam::f64(ttfb) : pg::PgParam::null(pg::oid::Float8),
-                ua,
-                region)->as_i64(0);
-        });
+                rum_p,
+                [&bid](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) bid = rv.as_i64(0); },
+                false,
+            },
+        }};
+        // Fuse INSERT RETURNING + COMMIT into 1 PG v3 pipeline RTT (3 RTTs -> 2 RTTs, synchronous beaconId preserved!)
+        (void)runtime.lease.run_protected_pipeline_on(conn.get(), rum_pipe);
         ct_state().rum_ingested.fetch_add(1, std::memory_order_relaxed);
         return aeds_json_resp(json::obj("accepted", true, "beaconId", bid));
     }, {RatePolicy::Command});

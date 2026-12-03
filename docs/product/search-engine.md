@@ -15,7 +15,7 @@ Covers both **zero-database-query public search** (built inside `PublicSnapshot`
 | `FSUSBLOG_PUBLIC_SEARCH_MODE` | `"server"` | `"server" \| "auto" \| "local"` (fail-closed on any other non-empty string) |
 | `FSUSBLOG_LOCAL_SEARCH_CORPUS` | `1` | Builds local FSPK v4 shards (`<= 128` pages, `<= 64 MiB` total) |
 | `FSUSBLOG_WIDE_SEARCH_CORPUS` | `1` | Builds wide corpus (`<= 512` pages, `<= 256 MiB` total; disk-spooled above `32 MiB`) |
-| `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` | `0` (auto) | Parallel changed-document analyzer threads (`0..4`; `1` forces serial; empty string throws) |
+| `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` | `0` (auto) | Parallel changed-document analyzer threads (`0..16`; `1` forces serial; empty string throws) |
 | `TMPDIR` | `"/tmp"` | Directory for unlinked `0600` wide-corpus spool files (`FileFd::create_unlinked_temp`) |
 | `data/CaseFolding.txt` & `contracts/search-sc-tc-map.json` | Embedded | Compiled into 65,536-entry BMP `AnalyzerTables` (Unicode 17 `C`+`F` folding + Traditional->Simplified Chinese) |
 
