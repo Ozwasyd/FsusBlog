@@ -299,15 +299,123 @@ inline void blake2_p16_scalar(std::uint64_t* v[16]) noexcept {
 }
 #endif
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+__attribute__((target("avx2")))
+void argon2_g_into_avx2(Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst) noexcept {
+    // 256-bit AVX2 fused 2-pass BlaMka: 4x u64 per YMM register (2x width, 50% memory traffic!)
+    alignas(32) Argon2Block r;
+    alignas(32) Argon2Block z;
+    const __m256i rot24 = _mm256_set_epi8(
+        10, 9, 8, 15, 14, 13, 12, 11, 2, 1, 0, 7, 6, 5, 4, 3,
+        10, 9, 8, 15, 14, 13, 12, 11, 2, 1, 0, 7, 6, 5, 4, 3);
+    const __m256i rot16 = _mm256_set_epi8(
+        9, 8, 15, 14, 13, 12, 11, 10, 1, 0, 7, 6, 5, 4, 3, 2,
+        9, 8, 15, 14, 13, 12, 11, 10, 1, 0, 7, 6, 5, 4, 3, 2);
+
+    #define AVX2_BLAMKA(A, B) \
+        _mm256_add_epi64(_mm256_add_epi64((A), (B)), _mm256_slli_epi64(_mm256_mul_epu32((A), (B)), 1))
+
+    #define AVX2_GB(A, B, C, D)                                                                      \
+        do {                                                                                         \
+            (A) = AVX2_BLAMKA((A), (B));                                                             \
+            (D) = _mm256_shuffle_epi32(_mm256_xor_si256((D), (A)), _MM_SHUFFLE(2, 3, 0, 1));         \
+            (C) = AVX2_BLAMKA((C), (D));                                                             \
+            (B) = _mm256_shuffle_epi8(_mm256_xor_si256((B), (C)), rot24);                            \
+            (A) = AVX2_BLAMKA((A), (B));                                                             \
+            (D) = _mm256_shuffle_epi8(_mm256_xor_si256((D), (A)), rot16);                            \
+            (C) = AVX2_BLAMKA((C), (D));                                                             \
+            {                                                                                        \
+                const __m256i xb_ = _mm256_xor_si256((B), (C));                                      \
+                (B) = _mm256_xor_si256(_mm256_add_epi64(xb_, xb_), _mm256_srli_epi64(xb_, 63));      \
+            }                                                                                        \
+        } while (0)
+
+    #define AVX2_P16(R0, R1, R2, R3)                                                                 \
+        do {                                                                                         \
+            AVX2_GB((R0), (R1), (R2), (R3));                                                         \
+            (R1) = _mm256_permute4x64_epi64((R1), _MM_SHUFFLE(0, 3, 2, 1));                          \
+            (R2) = _mm256_permute4x64_epi64((R2), _MM_SHUFFLE(1, 0, 3, 2));                          \
+            (R3) = _mm256_permute4x64_epi64((R3), _MM_SHUFFLE(2, 1, 0, 3));                          \
+            AVX2_GB((R0), (R1), (R2), (R3));                                                         \
+            (R1) = _mm256_permute4x64_epi64((R1), _MM_SHUFFLE(2, 1, 0, 3));                          \
+            (R2) = _mm256_permute4x64_epi64((R2), _MM_SHUFFLE(1, 0, 3, 2));                          \
+            (R3) = _mm256_permute4x64_epi64((R3), _MM_SHUFFLE(0, 3, 2, 1));                          \
+        } while (0)
+
+    // Pass 1 (fused x^y -> r, row-wise P -> z)
+    for (std::size_t row = 0; row < 8; ++row) {
+        const std::size_t off = row * 16;
+        __m256i r0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&x.v[off + 0])),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&y.v[off + 0])));
+        __m256i r1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&x.v[off + 4])),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&y.v[off + 4])));
+        __m256i r2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&x.v[off + 8])),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&y.v[off + 8])));
+        __m256i r3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&x.v[off + 12])),
+                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&y.v[off + 12])));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&r.v[off + 0]),  r0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&r.v[off + 4]),  r1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&r.v[off + 8]),  r2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&r.v[off + 12]), r3);
+        AVX2_P16(r0, r1, r2, r3);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[off + 0]),  r0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[off + 4]),  r1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[off + 8]),  r2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[off + 12]), r3);
+    }
+
+    #define AVX2_LOAD_COL(B, R0, R1)                                                                 \
+        _mm256_set_m128i(                                                                            \
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(&(B).v[(R1) * 16 + c])),                \
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(&(B).v[(R0) * 16 + c])))
+
+    // Pass 2 (fused column-wise P -> dst ^ r (^ dst))
+    for (std::size_t col = 0; col < 8; ++col) {
+        const std::size_t c = 2 * col;
+        __m256i c0 = AVX2_LOAD_COL(z, 0, 1);
+        __m256i c1 = AVX2_LOAD_COL(z, 2, 3);
+        __m256i c2 = AVX2_LOAD_COL(z, 4, 5);
+        __m256i c3 = AVX2_LOAD_COL(z, 6, 7);
+        AVX2_P16(c0, c1, c2, c3);
+        c0 = _mm256_xor_si256(c0, AVX2_LOAD_COL(r, 0, 1));
+        c1 = _mm256_xor_si256(c1, AVX2_LOAD_COL(r, 2, 3));
+        c2 = _mm256_xor_si256(c2, AVX2_LOAD_COL(r, 4, 5));
+        c3 = _mm256_xor_si256(c3, AVX2_LOAD_COL(r, 6, 7));
+        if (xor_dst) {
+            c0 = _mm256_xor_si256(c0, AVX2_LOAD_COL(dst, 0, 1));
+            c1 = _mm256_xor_si256(c1, AVX2_LOAD_COL(dst, 2, 3));
+            c2 = _mm256_xor_si256(c2, AVX2_LOAD_COL(dst, 4, 5));
+            c3 = _mm256_xor_si256(c3, AVX2_LOAD_COL(dst, 6, 7));
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst.v[0 * 16 + c]), _mm256_castsi256_si128(c0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst.v[1 * 16 + c]), _mm256_extracti128_si256(c0, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst.v[2 * 16 + c]), _mm256_castsi256_si128(c1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst.v[3 * 16 + c]), _mm256_extracti128_si256(c1, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst.v[4 * 16 + c]), _mm256_castsi256_si128(c2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst.v[5 * 16 + c]), _mm256_extracti128_si256(c2, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst.v[6 * 16 + c]), _mm256_castsi256_si128(c3));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst.v[7 * 16 + c]), _mm256_extracti128_si256(c3, 1));
+    }
+
+    #undef AVX2_LOAD_COL
+
+    #undef AVX2_P16
+    #undef AVX2_GB
+    #undef AVX2_BLAMKA
+}
+#endif
+
 inline void argon2_g_into(Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2) {
+        argon2_g_into_avx2(dst, x, y, xor_dst);
+        return;
+    }
+#endif
     Argon2Block r;
     Argon2Block z;
 #if defined(__aarch64__) || defined(__ARM_NEON)
-    for (std::size_t i = 0; i < 128; i += 2) {
-        const uint64x2_t v = veorq_u64(vld1q_u64(&x.v[i]), vld1q_u64(&y.v[i]));
-        vst1q_u64(&r.v[i], v);
-        vst1q_u64(&z.v[i], v);
-    }
     auto p16_neon = [](uint64x2_t& r0l, uint64x2_t& r0h, uint64x2_t& r1l, uint64x2_t& r1h,
                        uint64x2_t& r2l, uint64x2_t& r2h, uint64x2_t& r3l, uint64x2_t& r3h) noexcept {
         neon_gb(r0l, r1l, r2l, r3l);
@@ -317,50 +425,51 @@ inline void argon2_g_into(Argon2Block& dst, const Argon2Block& x, const Argon2Bl
         neon_gb(r0h, r1h, r2h, r3h);
         neon_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
     };
-    // Row-wise P (8 contiguous 128-byte rows)
+    // Fused Pass 1: compute r = x ^ y in registers, save r, run row-wise P, store z (50% fewer loads/stores!)
     for (std::size_t row = 0; row < 8; ++row) {
-        std::uint64_t* base = &z.v[row * 16];
-        uint64x2_t r0l = vld1q_u64(base + 0),  r0h = vld1q_u64(base + 2);
-        uint64x2_t r1l = vld1q_u64(base + 4),  r1h = vld1q_u64(base + 6);
-        uint64x2_t r2l = vld1q_u64(base + 8),  r2h = vld1q_u64(base + 10);
-        uint64x2_t r3l = vld1q_u64(base + 12), r3h = vld1q_u64(base + 14);
+        const std::size_t off = row * 16;
+        uint64x2_t r0l = veorq_u64(vld1q_u64(&x.v[off + 0]),  vld1q_u64(&y.v[off + 0]));
+        uint64x2_t r0h = veorq_u64(vld1q_u64(&x.v[off + 2]),  vld1q_u64(&y.v[off + 2]));
+        uint64x2_t r1l = veorq_u64(vld1q_u64(&x.v[off + 4]),  vld1q_u64(&y.v[off + 4]));
+        uint64x2_t r1h = veorq_u64(vld1q_u64(&x.v[off + 6]),  vld1q_u64(&y.v[off + 6]));
+        uint64x2_t r2l = veorq_u64(vld1q_u64(&x.v[off + 8]),  vld1q_u64(&y.v[off + 8]));
+        uint64x2_t r2h = veorq_u64(vld1q_u64(&x.v[off + 10]), vld1q_u64(&y.v[off + 10]));
+        uint64x2_t r3l = veorq_u64(vld1q_u64(&x.v[off + 12]), vld1q_u64(&y.v[off + 12]));
+        uint64x2_t r3h = veorq_u64(vld1q_u64(&x.v[off + 14]), vld1q_u64(&y.v[off + 14]));
+        vst1q_u64(&r.v[off + 0], r0l);  vst1q_u64(&r.v[off + 2], r0h);
+        vst1q_u64(&r.v[off + 4], r1l);  vst1q_u64(&r.v[off + 6], r1h);
+        vst1q_u64(&r.v[off + 8], r2l);  vst1q_u64(&r.v[off + 10], r2h);
+        vst1q_u64(&r.v[off + 12], r3l); vst1q_u64(&r.v[off + 14], r3h);
         p16_neon(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
-        vst1q_u64(base + 0, r0l);  vst1q_u64(base + 2, r0h);
-        vst1q_u64(base + 4, r1l);  vst1q_u64(base + 6, r1h);
-        vst1q_u64(base + 8, r2l);  vst1q_u64(base + 10, r2h);
-        vst1q_u64(base + 12, r3l); vst1q_u64(base + 14, r3h);
+        vst1q_u64(&z.v[off + 0], r0l);  vst1q_u64(&z.v[off + 2], r0h);
+        vst1q_u64(&z.v[off + 4], r1l);  vst1q_u64(&z.v[off + 6], r1h);
+        vst1q_u64(&z.v[off + 8], r2l);  vst1q_u64(&z.v[off + 10], r2h);
+        vst1q_u64(&z.v[off + 12], r3l); vst1q_u64(&z.v[off + 14], r3h);
     }
-    // Column-wise P (each row's 2-word pair at 2*col is contiguous 16B aligned!)
+    // Fused Pass 2: column-wise P + direct XOR with r (and dst if xor_dst) -> dst (alias-safe since x,y consumed!)
     for (std::size_t col = 0; col < 8; ++col) {
-        std::uint64_t* base = &z.v[2 * col];
-        uint64x2_t r0l = vld1q_u64(base + 0 * 16), r0h = vld1q_u64(base + 1 * 16);
-        uint64x2_t r1l = vld1q_u64(base + 2 * 16), r1h = vld1q_u64(base + 3 * 16);
-        uint64x2_t r2l = vld1q_u64(base + 4 * 16), r2h = vld1q_u64(base + 5 * 16);
-        uint64x2_t r3l = vld1q_u64(base + 6 * 16), r3h = vld1q_u64(base + 7 * 16);
+        const std::size_t c = 2 * col;
+        uint64x2_t r0l = vld1q_u64(&z.v[0 * 16 + c]), r0h = vld1q_u64(&z.v[1 * 16 + c]);
+        uint64x2_t r1l = vld1q_u64(&z.v[2 * 16 + c]), r1h = vld1q_u64(&z.v[3 * 16 + c]);
+        uint64x2_t r2l = vld1q_u64(&z.v[4 * 16 + c]), r2h = vld1q_u64(&z.v[5 * 16 + c]);
+        uint64x2_t r3l = vld1q_u64(&z.v[6 * 16 + c]), r3h = vld1q_u64(&z.v[7 * 16 + c]);
         p16_neon(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
-        vst1q_u64(base + 0 * 16, r0l); vst1q_u64(base + 1 * 16, r0h);
-        vst1q_u64(base + 2 * 16, r1l); vst1q_u64(base + 3 * 16, r1h);
-        vst1q_u64(base + 4 * 16, r2l); vst1q_u64(base + 5 * 16, r2h);
-        vst1q_u64(base + 6 * 16, r3l); vst1q_u64(base + 7 * 16, r3h);
-    }
-    if (xor_dst) {
-        for (std::size_t i = 0; i < 128; i += 2) {
-            uint64x2_t out = veorq_u64(vld1q_u64(&dst.v[i]), veorq_u64(vld1q_u64(&z.v[i]), vld1q_u64(&r.v[i])));
-            vst1q_u64(&dst.v[i], out);
+        r0l = veorq_u64(r0l, vld1q_u64(&r.v[0 * 16 + c])); r0h = veorq_u64(r0h, vld1q_u64(&r.v[1 * 16 + c]));
+        r1l = veorq_u64(r1l, vld1q_u64(&r.v[2 * 16 + c])); r1h = veorq_u64(r1h, vld1q_u64(&r.v[3 * 16 + c]));
+        r2l = veorq_u64(r2l, vld1q_u64(&r.v[4 * 16 + c])); r2h = veorq_u64(r2h, vld1q_u64(&r.v[5 * 16 + c]));
+        r3l = veorq_u64(r3l, vld1q_u64(&r.v[6 * 16 + c])); r3h = veorq_u64(r3h, vld1q_u64(&r.v[7 * 16 + c]));
+        if (xor_dst) {
+            r0l = veorq_u64(r0l, vld1q_u64(&dst.v[0 * 16 + c])); r0h = veorq_u64(r0h, vld1q_u64(&dst.v[1 * 16 + c]));
+            r1l = veorq_u64(r1l, vld1q_u64(&dst.v[2 * 16 + c])); r1h = veorq_u64(r1h, vld1q_u64(&dst.v[3 * 16 + c]));
+            r2l = veorq_u64(r2l, vld1q_u64(&dst.v[4 * 16 + c])); r2h = veorq_u64(r2h, vld1q_u64(&dst.v[5 * 16 + c]));
+            r3l = veorq_u64(r3l, vld1q_u64(&dst.v[6 * 16 + c])); r3h = veorq_u64(r3h, vld1q_u64(&dst.v[7 * 16 + c]));
         }
-    } else {
-        for (std::size_t i = 0; i < 128; i += 2) {
-            vst1q_u64(&dst.v[i], veorq_u64(vld1q_u64(&z.v[i]), vld1q_u64(&r.v[i])));
-        }
+        vst1q_u64(&dst.v[0 * 16 + c], r0l); vst1q_u64(&dst.v[1 * 16 + c], r0h);
+        vst1q_u64(&dst.v[2 * 16 + c], r1l); vst1q_u64(&dst.v[3 * 16 + c], r1h);
+        vst1q_u64(&dst.v[4 * 16 + c], r2l); vst1q_u64(&dst.v[5 * 16 + c], r2h);
+        vst1q_u64(&dst.v[6 * 16 + c], r3l); vst1q_u64(&dst.v[7 * 16 + c], r3h);
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
-    for (std::size_t i = 0; i < 128; i += 2) {
-        const __m128i v = _mm_xor_si128(
-            _mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[i])),
-            _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[i])));
-        _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[i]), v);
-        _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[i]), v);
-    }
     auto p16_sse = [](__m128i& r0l, __m128i& r0h, __m128i& r1l, __m128i& r1h,
                       __m128i& r2l, __m128i& r2h, __m128i& r3l, __m128i& r3h) noexcept {
         sse_gb(r0l, r1l, r2l, r3l);
@@ -371,43 +480,54 @@ inline void argon2_g_into(Argon2Block& dst, const Argon2Block& x, const Argon2Bl
         sse_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
     };
     for (std::size_t row = 0; row < 8; ++row) {
-        __m128i* base = reinterpret_cast<__m128i*>(&z.v[row * 16]);
-        __m128i r0l = _mm_load_si128(base + 0), r0h = _mm_load_si128(base + 1);
-        __m128i r1l = _mm_load_si128(base + 2), r1h = _mm_load_si128(base + 3);
-        __m128i r2l = _mm_load_si128(base + 4), r2h = _mm_load_si128(base + 5);
-        __m128i r3l = _mm_load_si128(base + 6), r3h = _mm_load_si128(base + 7);
+        const std::size_t off = row * 16;
+        __m128i r0l = _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[off + 0])),  _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[off + 0])));
+        __m128i r0h = _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[off + 2])),  _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[off + 2])));
+        __m128i r1l = _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[off + 4])),  _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[off + 4])));
+        __m128i r1h = _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[off + 6])),  _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[off + 6])));
+        __m128i r2l = _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[off + 8])),  _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[off + 8])));
+        __m128i r2h = _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[off + 10])), _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[off + 10])));
+        __m128i r3l = _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[off + 12])), _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[off + 12])));
+        __m128i r3h = _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&x.v[off + 14])), _mm_load_si128(reinterpret_cast<const __m128i*>(&y.v[off + 14])));
+        _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[off + 0]),  r0l); _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[off + 2]),  r0h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[off + 4]),  r1l); _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[off + 6]),  r1h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[off + 8]),  r2l); _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[off + 10]), r2h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[off + 12]), r3l); _mm_store_si128(reinterpret_cast<__m128i*>(&r.v[off + 14]), r3h);
         p16_sse(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
-        _mm_store_si128(base + 0, r0l); _mm_store_si128(base + 1, r0h);
-        _mm_store_si128(base + 2, r1l); _mm_store_si128(base + 3, r1h);
-        _mm_store_si128(base + 4, r2l); _mm_store_si128(base + 5, r2h);
-        _mm_store_si128(base + 6, r3l); _mm_store_si128(base + 7, r3h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[off + 0]),  r0l); _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[off + 2]),  r0h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[off + 4]),  r1l); _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[off + 6]),  r1h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[off + 8]),  r2l); _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[off + 10]), r2h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[off + 12]), r3l); _mm_store_si128(reinterpret_cast<__m128i*>(&z.v[off + 14]), r3h);
     }
     for (std::size_t col = 0; col < 8; ++col) {
-        __m128i* base = reinterpret_cast<__m128i*>(&z.v[2 * col]);
-        __m128i r0l = _mm_load_si128(base + 0 * 8), r0h = _mm_load_si128(base + 1 * 8);
-        __m128i r1l = _mm_load_si128(base + 2 * 8), r1h = _mm_load_si128(base + 3 * 8);
-        __m128i r2l = _mm_load_si128(base + 4 * 8), r2h = _mm_load_si128(base + 5 * 8);
-        __m128i r3l = _mm_load_si128(base + 6 * 8), r3h = _mm_load_si128(base + 7 * 8);
+        const std::size_t c = 2 * col;
+        __m128i r0l = _mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[0 * 16 + c])), r0h = _mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[1 * 16 + c]));
+        __m128i r1l = _mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[2 * 16 + c])), r1h = _mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[3 * 16 + c]));
+        __m128i r2l = _mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[4 * 16 + c])), r2h = _mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[5 * 16 + c]));
+        __m128i r3l = _mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[6 * 16 + c])), r3h = _mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[7 * 16 + c]));
         p16_sse(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h);
-        _mm_store_si128(base + 0 * 8, r0l); _mm_store_si128(base + 1 * 8, r0h);
-        _mm_store_si128(base + 2 * 8, r1l); _mm_store_si128(base + 3 * 8, r1h);
-        _mm_store_si128(base + 4 * 8, r2l); _mm_store_si128(base + 5 * 8, r2h);
-        _mm_store_si128(base + 6 * 8, r3l); _mm_store_si128(base + 7 * 8, r3h);
-    }
-    if (xor_dst) {
-        for (std::size_t i = 0; i < 128; i += 2) {
-            __m128i out = _mm_xor_si128(
-                _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[i])),
-                _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[i])),
-                              _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[i]))));
-            _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[i]), out);
+        r0l = _mm_xor_si128(r0l, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[0 * 16 + c])));
+        r0h = _mm_xor_si128(r0h, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[1 * 16 + c])));
+        r1l = _mm_xor_si128(r1l, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[2 * 16 + c])));
+        r1h = _mm_xor_si128(r1h, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[3 * 16 + c])));
+        r2l = _mm_xor_si128(r2l, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[4 * 16 + c])));
+        r2h = _mm_xor_si128(r2h, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[5 * 16 + c])));
+        r3l = _mm_xor_si128(r3l, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[6 * 16 + c])));
+        r3h = _mm_xor_si128(r3h, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[7 * 16 + c])));
+        if (xor_dst) {
+            r0l = _mm_xor_si128(r0l, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[0 * 16 + c])));
+            r0h = _mm_xor_si128(r0h, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[1 * 16 + c])));
+            r1l = _mm_xor_si128(r1l, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[2 * 16 + c])));
+            r1h = _mm_xor_si128(r1h, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[3 * 16 + c])));
+            r2l = _mm_xor_si128(r2l, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[4 * 16 + c])));
+            r2h = _mm_xor_si128(r2h, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[5 * 16 + c])));
+            r3l = _mm_xor_si128(r3l, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[6 * 16 + c])));
+            r3h = _mm_xor_si128(r3h, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[7 * 16 + c])));
         }
-    } else {
-        for (std::size_t i = 0; i < 128; i += 2) {
-            _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[i]),
-                            _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(&z.v[i])),
-                                          _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[i]))));
-        }
+        _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[0 * 16 + c]), r0l); _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[1 * 16 + c]), r0h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[2 * 16 + c]), r1l); _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[3 * 16 + c]), r1h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[4 * 16 + c]), r2l); _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[5 * 16 + c]), r2h);
+        _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[6 * 16 + c]), r3l); _mm_store_si128(reinterpret_cast<__m128i*>(&dst.v[7 * 16 + c]), r3h);
     }
 #else
     for (int i = 0; i < 128; ++i) { r.v[i] = x.v[i] ^ y.v[i]; z.v[i] = r.v[i]; }
@@ -631,7 +751,7 @@ constexpr U256 kBn254RR2 = {
     0x1bb8e645ae216da7ULL, 0x53fe3ab1e35c59e3ULL, 0x8c49833d53bb8085ULL, 0x0216d0b17f4e44a5ULL
 };
 // BN254 curve parameter u = 4965661367192848881 = 0x44e992b44a6909f1 (63 bits)
-constexpr std::uint64_t kBn254U = 0x44e992b44a6909f1ULL;
+[[maybe_unused]] constexpr std::uint64_t kBn254U = 0x44e992b44a6909f1ULL;
 // 2-NAF of 6*u + 2 = 29793968203157093288 (66 digits, only 22 non-zero vs 37 in binary!)
 constexpr std::array<std::int8_t, 66> kAteLoopNaf = {
     0, 0, 0, 1, 0, 1, 0, -1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0,
@@ -652,7 +772,7 @@ constexpr std::array<std::int8_t, 66> kAteLoopNaf = {
 }
 
 // Both kBn254P and kBn254R are < 2^254, so a + b < 2^255 never overflows 256 bits!
-[[nodiscard]] inline U256 u256_cond_sub_254(const U256& a, const U256& mod) noexcept {
+[[maybe_unused]] [[nodiscard]] inline U256 u256_cond_sub_254(const U256& a, const U256& mod) noexcept {
 #if defined(__aarch64__)
     std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
     std::uint64_t d0, d1, d2, d3;
@@ -841,37 +961,197 @@ constexpr std::array<std::int8_t, 66> kAteLoopNaf = {
 #endif
 }
 
-// Fast 4-limb CIOS Montgomery multiplication for 254-bit prime moduli (< 2^254 => zero t5 overflow!)
-[[nodiscard]] inline U256 mont_mul_254(const U256& a, const U256& b, const U256& mod, std::uint64_t inv) noexcept {
-    std::uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
-    for (int i = 0; i < 4; ++i) {
-        const std::uint64_t ai = a[static_cast<std::size_t>(i)];
-        u128 c = static_cast<u128>(ai) * b[0] + t0;
-        t0 = static_cast<std::uint64_t>(c); c >>= 64;
-        c += static_cast<u128>(ai) * b[1] + t1;
-        t1 = static_cast<std::uint64_t>(c); c >>= 64;
-        c += static_cast<u128>(ai) * b[2] + t2;
-        t2 = static_cast<std::uint64_t>(c); c >>= 64;
-        c += static_cast<u128>(ai) * b[3] + t3;
-        t3 = static_cast<std::uint64_t>(c);
-        t4 = static_cast<std::uint64_t>(c >> 64);
+using U512 = std::array<std::uint64_t, 8>;
 
-        const std::uint64_t m = t0 * inv;
-        c = static_cast<u128>(m) * mod[0] + t0;
-        c >>= 64;
-        c += static_cast<u128>(m) * mod[1] + t1;
-        t0 = static_cast<std::uint64_t>(c); c >>= 64;
-        c += static_cast<u128>(m) * mod[2] + t2;
-        t1 = static_cast<std::uint64_t>(c); c >>= 64;
-        c += static_cast<u128>(m) * mod[3] + t3;
-        t2 = static_cast<std::uint64_t>(c); c >>= 64;
-        t3 = t4 + static_cast<std::uint64_t>(c);
-    }
-    return u256_cond_sub_254(U256{t0, t1, t2, t3}, mod);
+[[nodiscard]] inline U256 u256_add_noreduce(const U256& a, const U256& b) noexcept {
+    // Requires a + b < 2^256 (always holds for a, b < p < 2^254!)
+#if defined(__aarch64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    __asm__ (
+        "adds %[r0], %[r0], %[b0]\n\t"
+        "adcs %[r1], %[r1], %[b1]\n\t"
+        "adcs %[r2], %[r2], %[b2]\n\t"
+        "adc  %[r3], %[r3], %[b3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3)
+        : [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#else
+    u128 c = static_cast<u128>(a[0]) + b[0];
+    const std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[1]) + b[1]; const std::uint64_t r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[2]) + b[2]; const std::uint64_t r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    const std::uint64_t r3 = static_cast<std::uint64_t>(c) + a[3] + b[3];
+    return {r0, r1, r2, r3};
+#endif
 }
 
-// Dedicated 10-mul 4-limb squaring + 4-round Montgomery reduction for 254-bit prime moduli
-[[nodiscard]] inline U256 mont_sqr_254(const U256& a, const U256& mod, std::uint64_t inv) noexcept {
+[[nodiscard]] inline U512 u256_mul_wide_254(const U256& a, const U256& b) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t t0, t1, t2, t3, t4, t5, t6, t7;
+    std::uint64_t lo, hi, c, k;
+    __asm__ (
+        "mul   %[t0], %[a0], %[b0]\n\t"
+        "umulh %[c],  %[a0], %[b0]\n\t"
+        "mul   %[lo], %[a0], %[b1]\n\t"
+        "umulh %[hi], %[a0], %[b1]\n\t"
+        "adds  %[t1], %[lo], %[c]\n\t"
+        "mul   %[lo], %[a0], %[b2]\n\t"
+        "umulh %[c],  %[a0], %[b2]\n\t"
+        "adcs  %[t2], %[lo], %[hi]\n\t"
+        "mul   %[lo], %[a0], %[b3]\n\t"
+        "umulh %[hi], %[a0], %[b3]\n\t"
+        "adcs  %[t3], %[lo], %[c]\n\t"
+        "adc   %[t4], %[hi], xzr\n\t"
+
+        "mul   %[lo], %[a1], %[b0]\n\t"
+        "mul   %[hi], %[a1], %[b1]\n\t"
+        "mul   %[c],  %[a1], %[b2]\n\t"
+        "mul   %[k],  %[a1], %[b3]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "adcs  %[t3], %[t3], %[c]\n\t"
+        "adcs  %[t4], %[t4], %[k]\n\t"
+        "adc   %[t5], xzr,   xzr\n\t"
+        "umulh %[lo], %[a1], %[b0]\n\t"
+        "umulh %[hi], %[a1], %[b1]\n\t"
+        "umulh %[c],  %[a1], %[b2]\n\t"
+        "umulh %[k],  %[a1], %[b3]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "adcs  %[t4], %[t4], %[c]\n\t"
+        "adc   %[t5], %[t5], %[k]\n\t"
+
+        "mul   %[lo], %[a2], %[b0]\n\t"
+        "mul   %[hi], %[a2], %[b1]\n\t"
+        "mul   %[c],  %[a2], %[b2]\n\t"
+        "mul   %[k],  %[a2], %[b3]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "adcs  %[t4], %[t4], %[c]\n\t"
+        "adcs  %[t5], %[t5], %[k]\n\t"
+        "adc   %[t6], xzr,   xzr\n\t"
+        "umulh %[lo], %[a2], %[b0]\n\t"
+        "umulh %[hi], %[a2], %[b1]\n\t"
+        "umulh %[c],  %[a2], %[b2]\n\t"
+        "umulh %[k],  %[a2], %[b3]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "adcs  %[t5], %[t5], %[c]\n\t"
+        "adc   %[t6], %[t6], %[k]\n\t"
+
+        "mul   %[lo], %[a3], %[b0]\n\t"
+        "mul   %[hi], %[a3], %[b1]\n\t"
+        "mul   %[c],  %[a3], %[b2]\n\t"
+        "mul   %[k],  %[a3], %[b3]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "adcs  %[t5], %[t5], %[c]\n\t"
+        "adcs  %[t6], %[t6], %[k]\n\t"
+        "adc   %[t7], xzr,   xzr\n\t"
+        "umulh %[lo], %[a3], %[b0]\n\t"
+        "umulh %[hi], %[a3], %[b1]\n\t"
+        "umulh %[c],  %[a3], %[b2]\n\t"
+        "umulh %[k],  %[a3], %[b3]\n\t"
+        "adds  %[t4], %[t4], %[lo]\n\t"
+        "adcs  %[t5], %[t5], %[hi]\n\t"
+        "adcs  %[t6], %[t6], %[c]\n\t"
+        "adc   %[t7], %[t7], %[k]\n\t"
+        : [t0] "=&r" (t0), [t1] "=&r" (t1), [t2] "=&r" (t2), [t3] "=&r" (t3),
+          [t4] "=&r" (t4), [t5] "=&r" (t5), [t6] "=&r" (t6), [t7] "=&r" (t7),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k)
+        : [a0] "r" (a[0]), [a1] "r" (a[1]), [a2] "r" (a[2]), [a3] "r" (a[3]),
+          [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3])
+        : "cc"
+    );
+    return {t0, t1, t2, t3, t4, t5, t6, t7};
+#else
+    U512 t{};
+    u128 c = static_cast<u128>(a[0]) * b[0]; t[0] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[0]) * b[1];     t[1] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[0]) * b[2];     t[2] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[0]) * b[3];     t[3] = static_cast<std::uint64_t>(c); t[4] = static_cast<std::uint64_t>(c >> 64);
+
+    c = static_cast<u128>(a[1]) * b[0] + t[1]; t[1] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[1]) * b[1] + t[2]; t[2] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[1]) * b[2] + t[3]; t[3] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[1]) * b[3] + t[4]; t[4] = static_cast<std::uint64_t>(c); t[5] = static_cast<std::uint64_t>(c >> 64);
+
+    c = static_cast<u128>(a[2]) * b[0] + t[2]; t[2] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[2]) * b[1] + t[3]; t[3] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[2]) * b[2] + t[4]; t[4] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[2]) * b[3] + t[5]; t[5] = static_cast<std::uint64_t>(c); t[6] = static_cast<std::uint64_t>(c >> 64);
+
+    c = static_cast<u128>(a[3]) * b[0] + t[3]; t[3] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[3]) * b[1] + t[4]; t[4] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[3]) * b[2] + t[5]; t[5] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += static_cast<u128>(a[3]) * b[3] + t[6]; t[6] = static_cast<std::uint64_t>(c); t[7] = static_cast<std::uint64_t>(c >> 64);
+    return t;
+#endif
+}
+
+[[nodiscard]] inline U512 u256_sqr_wide_254(const U256& a) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+    std::uint64_t lo, hi, c, k;
+    __asm__ (
+        "mul   %[r1], %[a0], %[a1]\n\t"
+        "umulh %[c],  %[a0], %[a1]\n\t"
+        "mul   %[lo], %[a0], %[a2]\n\t"
+        "umulh %[hi], %[a0], %[a2]\n\t"
+        "adds  %[r2], %[lo], %[c]\n\t"
+        "mul   %[lo], %[a0], %[a3]\n\t"
+        "umulh %[c],  %[a0], %[a3]\n\t"
+        "adcs  %[r3], %[lo], %[hi]\n\t"
+        "adc   %[r4], %[c],  xzr\n\t"
+
+        "mul   %[lo], %[a1], %[a2]\n\t"
+        "mul   %[hi], %[a1], %[a3]\n\t"
+        "adds  %[r3], %[r3], %[lo]\n\t"
+        "adcs  %[r4], %[r4], %[hi]\n\t"
+        "adc   %[r5], xzr,   xzr\n\t"
+        "umulh %[lo], %[a1], %[a2]\n\t"
+        "umulh %[hi], %[a1], %[a3]\n\t"
+        "adds  %[r4], %[r4], %[lo]\n\t"
+        "adc   %[r5], %[r5], %[hi]\n\t"
+
+        "mul   %[lo], %[a2], %[a3]\n\t"
+        "umulh %[hi], %[a2], %[a3]\n\t"
+        "adds  %[r5], %[r5], %[lo]\n\t"
+        "adc   %[r6], %[hi], xzr\n\t"
+
+        "adds  %[r1], %[r1], %[r1]\n\t"
+        "adcs  %[r2], %[r2], %[r2]\n\t"
+        "adcs  %[r3], %[r3], %[r3]\n\t"
+        "adcs  %[r4], %[r4], %[r4]\n\t"
+        "adcs  %[r5], %[r5], %[r5]\n\t"
+        "adcs  %[r6], %[r6], %[r6]\n\t"
+        "adc   %[r7], xzr,   xzr\n\t"
+
+        "mul   %[r0], %[a0], %[a0]\n\t"
+        "umulh %[lo], %[a0], %[a0]\n\t"
+        "mul   %[hi], %[a1], %[a1]\n\t"
+        "umulh %[c],  %[a1], %[a1]\n\t"
+        "adds  %[r1], %[r1], %[lo]\n\t"
+        "adcs  %[r2], %[r2], %[hi]\n\t"
+        "mul   %[lo], %[a2], %[a2]\n\t"
+        "umulh %[hi], %[a2], %[a2]\n\t"
+        "adcs  %[r3], %[r3], %[c]\n\t"
+        "adcs  %[r4], %[r4], %[lo]\n\t"
+        "mul   %[c],  %[a3], %[a3]\n\t"
+        "umulh %[k],  %[a3], %[a3]\n\t"
+        "adcs  %[r5], %[r5], %[hi]\n\t"
+        "adcs  %[r6], %[r6], %[c]\n\t"
+        "adc   %[r7], %[r7], %[k]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3),
+          [r4] "=&r" (r4), [r5] "=&r" (r5), [r6] "=&r" (r6), [r7] "=&r" (r7),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k)
+        : [a0] "r" (a[0]), [a1] "r" (a[1]), [a2] "r" (a[2]), [a3] "r" (a[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3, r4, r5, r6, r7};
+#else
     u128 c = static_cast<u128>(a[0]) * a[1];
     std::uint64_t r1 = static_cast<std::uint64_t>(c); c >>= 64;
     c += static_cast<u128>(a[0]) * a[2];
@@ -899,7 +1179,7 @@ constexpr std::array<std::int8_t, 66> kAteLoopNaf = {
     r1 = r1 << 1;
 
     c = static_cast<u128>(a[0]) * a[0];
-    std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    const std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
     c += r1; r1 = static_cast<std::uint64_t>(c); c >>= 64;
     c += static_cast<u128>(a[1]) * a[1] + r2; r2 = static_cast<std::uint64_t>(c); c >>= 64;
     c += r3; r3 = static_cast<std::uint64_t>(c); c >>= 64;
@@ -907,26 +1187,264 @@ constexpr std::array<std::int8_t, 66> kAteLoopNaf = {
     c += r5; r5 = static_cast<std::uint64_t>(c); c >>= 64;
     c += static_cast<u128>(a[3]) * a[3] + r6; r6 = static_cast<std::uint64_t>(c); c >>= 64;
     r7 += static_cast<std::uint64_t>(c);
+    return {r0, r1, r2, r3, r4, r5, r6, r7};
+#endif
+}
 
-    // 4-round Montgomery reduction on (r0..r7) (p < 2^254 => fits strictly in r4..r7 < 2*p!)
-    std::uint64_t w[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+// 4-round Montgomery reduction of 512-bit w (< mod * 2^256, mod < 2^254 => zero w7 overflow!)
+[[nodiscard]] inline U256 mont_reduce_254(U512 w, const U256& mod, std::uint64_t inv) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    std::uint64_t w4 = w[4], w5 = w[5], w6 = w[6], w7 = w[7];
+    std::uint64_t q, lo, hi, c, k;
+    __asm__ (
+        // Round 0: eliminate w0
+        "mul   %[q],  %[w0], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[w0], %[lo]\n\t"
+        "adcs  %[w1], %[w1], %[hi]\n\t"
+        "adcs  %[w2], %[w2], %[c]\n\t"
+        "adcs  %[w3], %[w3], %[k]\n\t"
+        "adcs  %[w4], %[w4], xzr\n\t"
+        "adcs  %[w5], %[w5], xzr\n\t"
+        "adcs  %[w6], %[w6], xzr\n\t"
+        "adc   %[w7], %[w7], xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[w1], %[w1], %[lo]\n\t"
+        "adcs  %[w2], %[w2], %[hi]\n\t"
+        "adcs  %[w3], %[w3], %[c]\n\t"
+        "adcs  %[w4], %[w4], %[k]\n\t"
+        "adcs  %[w5], %[w5], xzr\n\t"
+        "adcs  %[w6], %[w6], xzr\n\t"
+        "adc   %[w7], %[w7], xzr\n\t"
+        // Round 1: eliminate w1
+        "mul   %[q],  %[w1], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[w1], %[lo]\n\t"
+        "adcs  %[w2], %[w2], %[hi]\n\t"
+        "adcs  %[w3], %[w3], %[c]\n\t"
+        "adcs  %[w4], %[w4], %[k]\n\t"
+        "adcs  %[w5], %[w5], xzr\n\t"
+        "adcs  %[w6], %[w6], xzr\n\t"
+        "adc   %[w7], %[w7], xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[w2], %[w2], %[lo]\n\t"
+        "adcs  %[w3], %[w3], %[hi]\n\t"
+        "adcs  %[w4], %[w4], %[c]\n\t"
+        "adcs  %[w5], %[w5], %[k]\n\t"
+        "adcs  %[w6], %[w6], xzr\n\t"
+        "adc   %[w7], %[w7], xzr\n\t"
+        // Round 2: eliminate w2
+        "mul   %[q],  %[w2], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[w2], %[lo]\n\t"
+        "adcs  %[w3], %[w3], %[hi]\n\t"
+        "adcs  %[w4], %[w4], %[c]\n\t"
+        "adcs  %[w5], %[w5], %[k]\n\t"
+        "adcs  %[w6], %[w6], xzr\n\t"
+        "adc   %[w7], %[w7], xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[w3], %[w3], %[lo]\n\t"
+        "adcs  %[w4], %[w4], %[hi]\n\t"
+        "adcs  %[w5], %[w5], %[c]\n\t"
+        "adcs  %[w6], %[w6], %[k]\n\t"
+        "adc   %[w7], %[w7], xzr\n\t"
+        // Round 3: eliminate w3
+        "mul   %[q],  %[w3], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[w3], %[lo]\n\t"
+        "adcs  %[w4], %[w4], %[hi]\n\t"
+        "adcs  %[w5], %[w5], %[c]\n\t"
+        "adcs  %[w6], %[w6], %[k]\n\t"
+        "adc   %[w7], %[w7], xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[w4], %[w4], %[lo]\n\t"
+        "adcs  %[w5], %[w5], %[hi]\n\t"
+        "adcs  %[w6], %[w6], %[c]\n\t"
+        "adc   %[w7], %[w7], %[k]\n\t"
+        // Branchless conditional subtraction mod
+        "subs  %[lo], %[w4], %[m0]\n\t"
+        "sbcs  %[hi], %[w5], %[m1]\n\t"
+        "sbcs  %[c],  %[w6], %[m2]\n\t"
+        "sbcs  %[k],  %[w7], %[m3]\n\t"
+        "csel  %[w4], %[lo], %[w4], cs\n\t"
+        "csel  %[w5], %[hi], %[w5], cs\n\t"
+        "csel  %[w6], %[c],  %[w6], cs\n\t"
+        "csel  %[w7], %[k],  %[w7], cs\n\t"
+        : [w0] "+&r" (w0), [w1] "+&r" (w1), [w2] "+&r" (w2), [w3] "+&r" (w3),
+          [w4] "+&r" (w4), [w5] "+&r" (w5), [w6] "+&r" (w6), [w7] "+&r" (w7),
+          [q] "=&r" (q), [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k)
+        : [m0] "r" (mod[0]), [m1] "r" (mod[1]), [m2] "r" (mod[2]), [m3] "r" (mod[3]),
+          [inv] "r" (inv)
+        : "cc"
+    );
+    return {w4, w5, w6, w7};
+#else
     for (int i = 0; i < 4; ++i) {
-        const std::uint64_t m = w[i] * inv;
-        u128 k = static_cast<u128>(m) * mod[0] + w[i];
+        const std::uint64_t m = w[static_cast<std::size_t>(i)] * inv;
+        u128 k = static_cast<u128>(m) * mod[0] + w[static_cast<std::size_t>(i)];
         k >>= 64;
-        k += static_cast<u128>(m) * mod[1] + w[i + 1];
-        w[i + 1] = static_cast<std::uint64_t>(k); k >>= 64;
-        k += static_cast<u128>(m) * mod[2] + w[i + 2];
-        w[i + 2] = static_cast<std::uint64_t>(k); k >>= 64;
-        k += static_cast<u128>(m) * mod[3] + w[i + 3];
-        w[i + 3] = static_cast<std::uint64_t>(k); k >>= 64;
+        k += static_cast<u128>(m) * mod[1] + w[static_cast<std::size_t>(i + 1)];
+        w[static_cast<std::size_t>(i + 1)] = static_cast<std::uint64_t>(k); k >>= 64;
+        k += static_cast<u128>(m) * mod[2] + w[static_cast<std::size_t>(i + 2)];
+        w[static_cast<std::size_t>(i + 2)] = static_cast<std::uint64_t>(k); k >>= 64;
+        k += static_cast<u128>(m) * mod[3] + w[static_cast<std::size_t>(i + 3)];
+        w[static_cast<std::size_t>(i + 3)] = static_cast<std::uint64_t>(k); k >>= 64;
         for (int j = i + 4; j < 8 && k; ++j) {
-            k += w[j];
-            w[j] = static_cast<std::uint64_t>(k);
+            k += w[static_cast<std::size_t>(j)];
+            w[static_cast<std::size_t>(j)] = static_cast<std::uint64_t>(k);
             k >>= 64;
         }
     }
     return u256_cond_sub_254(U256{w[4], w[5], w[6], w[7]}, mod);
+#endif
+}
+
+[[nodiscard]] inline U512 u512_sub_mod_pR(const U512& a, const U512& b, const U256& mod) noexcept {
+    // Computes (a - b) mod (mod * 2^256) for 0 <= a, b < mod * 2^256
+#if defined(__aarch64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t r4 = a[4], r5 = a[5], r6 = a[6], r7 = a[7];
+    std::uint64_t m, t0, t1, t2, t3;
+    __asm__ (
+        "subs %[r0], %[r0], %[b0]\n\t"
+        "sbcs %[r1], %[r1], %[b1]\n\t"
+        "sbcs %[r2], %[r2], %[b2]\n\t"
+        "sbcs %[r3], %[r3], %[b3]\n\t"
+        "sbcs %[r4], %[r4], %[b4]\n\t"
+        "sbcs %[r5], %[r5], %[b5]\n\t"
+        "sbcs %[r6], %[r6], %[b6]\n\t"
+        "sbcs %[r7], %[r7], %[b7]\n\t"
+        "sbc  %[m],  xzr,   xzr\n\t"
+        "and  %[t0], %[m0], %[m]\n\t"
+        "and  %[t1], %[m1], %[m]\n\t"
+        "and  %[t2], %[m2], %[m]\n\t"
+        "and  %[t3], %[m3], %[m]\n\t"
+        "adds %[r4], %[r4], %[t0]\n\t"
+        "adcs %[r5], %[r5], %[t1]\n\t"
+        "adcs %[r6], %[r6], %[t2]\n\t"
+        "adc  %[r7], %[r7], %[t3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [r4] "+&r" (r4), [r5] "+&r" (r5), [r6] "+&r" (r6), [r7] "+&r" (r7),
+          [m] "=&r" (m), [t0] "=&r" (t0), [t1] "=&r" (t1), [t2] "=&r" (t2), [t3] "=&r" (t3)
+        : [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3]),
+          [b4] "r" (b[4]), [b5] "r" (b[5]), [b6] "r" (b[6]), [b7] "r" (b[7]),
+          [m0] "r" (mod[0]), [m1] "r" (mod[1]), [m2] "r" (mod[2]), [m3] "r" (mod[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3, r4, r5, r6, r7};
+#else
+    U512 r{};
+    std::uint64_t bw = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const u128 d = static_cast<u128>(a[i]) - b[i] - bw;
+        r[i] = static_cast<std::uint64_t>(d);
+        bw = static_cast<std::uint64_t>(d >> 127);
+    }
+    if (bw) {
+        u128 c = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            c += static_cast<u128>(r[i + 4]) + mod[i];
+            r[i + 4] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+    }
+    return r;
+#endif
+}
+
+[[nodiscard]] inline U512 u512_sub_exact(const U512& a, const U512& b) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t r4 = a[4], r5 = a[5], r6 = a[6], r7 = a[7];
+    __asm__ (
+        "subs %[r0], %[r0], %[b0]\n\t"
+        "sbcs %[r1], %[r1], %[b1]\n\t"
+        "sbcs %[r2], %[r2], %[b2]\n\t"
+        "sbcs %[r3], %[r3], %[b3]\n\t"
+        "sbcs %[r4], %[r4], %[b4]\n\t"
+        "sbcs %[r5], %[r5], %[b5]\n\t"
+        "sbcs %[r6], %[r6], %[b6]\n\t"
+        "sbc  %[r7], %[r7], %[b7]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [r4] "+&r" (r4), [r5] "+&r" (r5), [r6] "+&r" (r6), [r7] "+&r" (r7)
+        : [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3]),
+          [b4] "r" (b[4]), [b5] "r" (b[5]), [b6] "r" (b[6]), [b7] "r" (b[7])
+        : "cc"
+    );
+    return {r0, r1, r2, r3, r4, r5, r6, r7};
+#else
+    U512 r{};
+    std::uint64_t bw = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const u128 d = static_cast<u128>(a[i]) - b[i] - bw;
+        r[i] = static_cast<std::uint64_t>(d);
+        bw = static_cast<std::uint64_t>(d >> 127);
+    }
+    return r;
+#endif
+}
+
+// Fast 4-limb Montgomery multiplication for 254-bit prime moduli (< 2^254 => zero overflow!)
+[[nodiscard]] inline U256 mont_mul_254(const U256& a, const U256& b, const U256& mod, std::uint64_t inv) noexcept {
+#if defined(__aarch64__)
+    return mont_reduce_254(u256_mul_wide_254(a, b), mod, inv);
+#else
+    std::uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
+    for (int i = 0; i < 4; ++i) {
+        const std::uint64_t ai = a[static_cast<std::size_t>(i)];
+        u128 c = static_cast<u128>(ai) * b[0] + t0;
+        t0 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(ai) * b[1] + t1;
+        t1 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(ai) * b[2] + t2;
+        t2 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(ai) * b[3] + t3;
+        t3 = static_cast<std::uint64_t>(c);
+        t4 = static_cast<std::uint64_t>(c >> 64);
+
+        const std::uint64_t m = t0 * inv;
+        c = static_cast<u128>(m) * mod[0] + t0;
+        c >>= 64;
+        c += static_cast<u128>(m) * mod[1] + t1;
+        t0 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(m) * mod[2] + t2;
+        t1 = static_cast<std::uint64_t>(c); c >>= 64;
+        c += static_cast<u128>(m) * mod[3] + t3;
+        t2 = static_cast<std::uint64_t>(c); c >>= 64;
+        t3 = t4 + static_cast<std::uint64_t>(c);
+    }
+    return u256_cond_sub_254(U256{t0, t1, t2, t3}, mod);
+#endif
+}
+
+// Dedicated 10-mul 4-limb squaring + 4-round Montgomery reduction for 254-bit prime moduli
+[[nodiscard]] inline U256 mont_sqr_254(const U256& a, const U256& mod, std::uint64_t inv) noexcept {
+    return mont_reduce_254(u256_sqr_wide_254(a), mod, inv);
 }
 
 // Montgomery Fp element
@@ -989,16 +1507,24 @@ struct Fp2 {
 [[nodiscard]] inline Fp2 operator+(const Fp2& a, const Fp2& b) noexcept { return {a.c0 + b.c0, a.c1 + b.c1}; }
 [[nodiscard]] inline Fp2 operator-(const Fp2& a, const Fp2& b) noexcept { return {a.c0 - b.c0, a.c1 - b.c1}; }
 [[nodiscard]] inline Fp2 operator-(const Fp2& a) noexcept { return {-a.c0, -a.c1}; }
+// Lazy-reduction Karatsuba Fp2 multiplication: 3 wide muls + ONLY 2 Montgomery reductions (saves 33% of all Fp2 reductions!)
 [[nodiscard]] inline Fp2 operator*(const Fp2& a, const Fp2& b) noexcept {
-    const Fp t0 = a.c0 * b.c0;
-    const Fp t1 = a.c1 * b.c1;
-    const Fp t2 = (a.c0 + a.c1) * (b.c0 + b.c1);
-    return {t0 - t1, t2 - t0 - t1};
+    const U512 p0 = u256_mul_wide_254(a.c0.m, b.c0.m);
+    const U512 p1 = u256_mul_wide_254(a.c1.m, b.c1.m);
+    const U256 sa = u256_add_noreduce(a.c0.m, a.c1.m);
+    const U256 sb = u256_add_noreduce(b.c0.m, b.c1.m);
+    const U512 p2 = u256_mul_wide_254(sa, sb);
+    const U512 c0_w = u512_sub_mod_pR(p0, p1, kBn254P);
+    const U512 c1_w = u512_sub_exact(u512_sub_exact(p2, p0), p1);
+    return {Fp{mont_reduce_254(c0_w, kBn254P, kBn254PInv)},
+            Fp{mont_reduce_254(c1_w, kBn254P, kBn254PInv)}};
 }
 [[nodiscard]] inline Fp2 fp2_mul_fp(const Fp2& a, const Fp& s) noexcept { return {a.c0 * s, a.c1 * s}; }
 [[nodiscard]] inline Fp2 fp2_sqr(const Fp2& a) noexcept {
     const Fp ab = a.c0 * a.c1;
-    return {(a.c0 + a.c1) * (a.c0 - a.c1), ab + ab};
+    const U256 sum = u256_add_noreduce(a.c0.m, a.c1.m);
+    const U256 diff = (a.c0 - a.c1).m;
+    return {Fp{mont_reduce_254(u256_mul_wide_254(sum, diff), kBn254P, kBn254PInv)}, ab + ab};
 }
 [[nodiscard]] inline Fp2 fp2_inv(const Fp2& a) noexcept {
     const Fp norm = fp_sqr(a.c0) + fp_sqr(a.c1);
@@ -1130,8 +1656,10 @@ struct Fp12 {
 }
 
 struct Bn254PairingConsts {
-    Fp2 g1, g2, g3, g4, g5; // xi^((p-1)/6 * k) for k=1..5
-    Fp2 twist_b;            // 3 / (9 + u)
+    Fp2 g1, g2, g3, g4, g5;     // xi^((p-1)/6 * k) for k=1..5 (frob1)
+    Fp  g1_p2, g2_p2, g3_p2, g4_p2, g5_p2; // pure Fp norms g_k^(p+1) (frob2!)
+    Fp2 g1_p3, g2_p3, g3_p3, g4_p3, g5_p3; // g_k^(p^2+p+1) (frob3!)
+    Fp2 twist_b;                // 3 / (9 + u)
 
     static Bn254PairingConsts build() {
         Bn254PairingConsts c{};
@@ -1148,6 +1676,17 @@ struct Bn254PairingConsts {
         c.g3 = c.g2 * c.g1;
         c.g4 = fp2_sqr(c.g2);
         c.g5 = c.g4 * c.g1;
+        auto norm_fp = [](const Fp2& x) noexcept -> Fp { return fp_sqr(x.c0) + fp_sqr(x.c1); };
+        c.g1_p2 = norm_fp(c.g1);
+        c.g2_p2 = norm_fp(c.g2);
+        c.g3_p2 = norm_fp(c.g3);
+        c.g4_p2 = norm_fp(c.g4);
+        c.g5_p2 = norm_fp(c.g5);
+        c.g1_p3 = fp2_mul_fp(c.g1, c.g1_p2);
+        c.g2_p3 = fp2_mul_fp(c.g2, c.g2_p2);
+        c.g3_p3 = fp2_mul_fp(c.g3, c.g3_p2);
+        c.g4_p3 = fp2_mul_fp(c.g4, c.g4_p2);
+        c.g5_p3 = fp2_mul_fp(c.g5, c.g5_p2);
         c.twist_b = fp2_mul_fp(fp2_inv(xi), Fp::from_u64(3));
         return c;
     }
@@ -1165,12 +1704,39 @@ const Bn254PairingConsts& pairing_consts() {
     return {n0, n1};
 }
 
-// Cyclotomic exponentiation f^u (u = 0x44e992b44a6909f1, 63 bits) using Granger-Scott squarings
+// Direct p^2 Frobenius: pure Fp scalar multiplies (10 Fp muls vs 30 for frob1(frob1))!
+[[nodiscard]] inline Fp12 fp12_frob2(const Fp12& a) noexcept {
+    const auto& c = pairing_consts();
+    Fp6 n0{a.c0.c0, fp2_mul_fp(a.c0.c1, c.g2_p2), fp2_mul_fp(a.c0.c2, c.g4_p2)};
+    Fp6 n1{fp2_mul_fp(a.c1.c0, c.g1_p2), fp2_mul_fp(a.c1.c1, c.g3_p2), fp2_mul_fp(a.c1.c2, c.g5_p2)};
+    return {n0, n1};
+}
+
+// Direct p^3 Frobenius: single pass (5 Fp2 muls vs 15 for frob1^3)!
+[[nodiscard]] inline Fp12 fp12_frob3(const Fp12& a) noexcept {
+    const auto& c = pairing_consts();
+    Fp6 n0{a.c0.c0.conj(), a.c0.c1.conj() * c.g2_p3, a.c0.c2.conj() * c.g4_p3};
+    Fp6 n1{a.c1.c0.conj() * c.g1_p3, a.c1.c1.conj() * c.g3_p3, a.c1.c2.conj() * c.g5_p3};
+    return {n0, n1};
+}
+
+// 2-NAF of kBn254U = 0x44e992b44a6909f1 (MSB at index 62, only 24 non-zero digits vs 28 binary!)
+inline constexpr std::array<std::int8_t, 63> kBn254UNaf = {
+     1,  0,  0,  0, -1,  0,  0,  0,  0,  1,  0,  1,  0,  0,  0,  0,
+     1,  0,  0,  1,  0, -1,  0,  1,  0,  1,  0,  1,  0,  0,  1,  0,
+     0,  0,  1,  0, -1,  0, -1,  0, -1,  0,  1,  0,  1,  0,  0, -1,
+     0,  1,  0,  1,  0, -1,  0,  0,  1,  0,  1,  0,  0,  0,  1
+};
+
+// 2-NAF cyclotomic exponentiation f^u using Granger-Scott squarings + zero-cost f.conj() inverse
 [[nodiscard]] inline Fp12 fp12_cyc_exp_u(const Fp12& f) noexcept {
+    const Fp12 finv = f.conj();
     Fp12 r = f;
     for (int bit = 61; bit >= 0; --bit) {
         r = fp12_cyc_sqr(r);
-        if ((kBn254U >> bit) & 1ULL) r = r * f;
+        const std::int8_t d = kBn254UNaf[static_cast<std::size_t>(bit)];
+        if (d > 0) r = r * f;
+        else if (d < 0) r = r * finv;
     }
     return r;
 }
@@ -1365,15 +1931,28 @@ struct G2J { Fp2 X{}, Y{}, Z{}; }; // O iff Z == 0
     return {P.X * zi2, P.Y * (zi2 * zi), false};
 }
 
-[[nodiscard]] G2J g2j_mul_u64(const G2J& P, std::uint64_t s) noexcept {
-    if (P.Z.is_zero() || s == 0) return {Fp2::zero(), Fp2::one(), Fp2::zero()};
-    G2J acc{Fp2::zero(), Fp2::one(), Fp2::zero()};
-    const int top = 63 - std::countl_zero(s);
-    for (int bit = top; bit >= 0; --bit) {
-        if (!acc.Z.is_zero()) acc = g2j_dbl(acc);
-        if ((s >> bit) & 1ULL) acc = g2j_add(acc, P);
+[[nodiscard]] inline G2J g2j_add_pre(const G2J& P, const G2J& Q, const Fp2& qz2, const Fp2& qz3, bool neg_y) noexcept {
+    const Fp2 qy = neg_y ? -Q.Y : Q.Y;
+    if (P.Z.is_zero()) return {Q.X, qy, Q.Z};
+    if (Q.Z.is_zero()) return P;
+    const Fp2 z1z1 = fp2_sqr(P.Z);
+    const Fp2 u1 = P.X * qz2;
+    const Fp2 u2 = Q.X * z1z1;
+    const Fp2 s1 = P.Y * qz3;
+    const Fp2 s2 = qy * (P.Z * z1z1);
+    const Fp2 H = u2 - u1;
+    const Fp2 R = s2 - s1;
+    if (H.is_zero()) {
+        if (R.is_zero()) return g2j_dbl(P);
+        return {Fp2::zero(), Fp2::one(), Fp2::zero()};
     }
-    return acc;
+    const Fp2 HH = fp2_sqr(H);
+    const Fp2 HHH = H * HH;
+    const Fp2 V = u1 * HH;
+    const Fp2 X3 = fp2_sqr(R) - HHH - (V + V);
+    const Fp2 Y3 = R * (V - X3) - s1 * HHH;
+    const Fp2 Z3 = P.Z * Q.Z * H;
+    return {X3, Y3, Z3};
 }
 
 [[nodiscard]] G2J g2j_mul(const G2M& P, const U256& s) noexcept {
@@ -1400,29 +1979,55 @@ struct G2J { Fp2 X{}, Y{}, Z{}; }; // O iff Z == 0
     return acc;
 }
 
+[[nodiscard]] inline G2J g2j_mul_u_naf(const G2J& P) noexcept {
+    if (P.Z.is_zero()) return {Fp2::zero(), Fp2::one(), Fp2::zero()};
+    const Fp2 pz2 = fp2_sqr(P.Z);
+    const Fp2 pz3 = pz2 * P.Z;
+    G2J acc = P;
+    for (int bit = 61; bit >= 0; --bit) {
+        acc = g2j_dbl(acc);
+        const std::int8_t d = kBn254UNaf[static_cast<std::size_t>(bit)];
+        if (d != 0) acc = g2j_add_pre(acc, P, pz2, pz3, d < 0);
+    }
+    return acc;
+}
+
 [[nodiscard]] inline G2M g2m_frob(const G2M& q) noexcept {
     if (q.inf) return q;
     const auto& c = pairing_consts();
     return {q.x.conj() * c.g2, q.y.conj() * c.g3, false};
 }
 
-// Fast exact BN254 G2 subgroup membership check: ker(psi - [6u^2]) == E'(Fp2)[r] == G2!
-// Zero inversions, ~125 doublings instead of 254 affine inversions (~75x faster than r*Q)!
+[[nodiscard]] inline G2M g2m_frob2(const G2M& q) noexcept {
+    if (q.inf) return q;
+    const auto& c = pairing_consts();
+    return {fp2_mul_fp(q.x, c.g2_p2), fp2_mul_fp(q.y, c.g3_p2), false};
+}
+
+[[nodiscard]] inline G2M g2m_frob3(const G2M& q) noexcept {
+    if (q.inf) return q;
+    const auto& c = pairing_consts();
+    return {q.x.conj() * c.g2_p3, q.y.conj() * c.g3_p3, false};
+}
+
+// Fast exact 63-bit BN254 G2 subgroup membership check (Scott / El Mrabet et al.):
+// ker([u](1 + psi + psi^2 - 2*psi^3) + 1) == E'(Fp2)[r] == G2 (gcd(Norm, cofactor) == 1)!
+// Single 63-bit 2-NAF scalar mul (62 dbl + 23 precomp adds vs 126 dbl + 56 adds: >2x faster!)
 [[nodiscard]] inline bool g2m_is_in_subgroup(const G2M& q) noexcept {
     if (q.inf) return true;
-    const G2M psi_q = g2m_frob(q);
-    // Compute [6u^2]Q = [6]([u]([u]Q)) in Jacobian coordinates
-    const G2J qj{q.x, q.y, Fp2::one()};
-    const G2J uq = g2j_mul_u64(qj, kBn254U);
-    const G2J u2q = g2j_mul_u64(uq, kBn254U);
-    const G2J u2q_2 = g2j_dbl(u2q);
-    const G2J u2q_4 = g2j_dbl(u2q_2);
-    const G2J lhs = g2j_add(u2q_4, u2q_2); // 6*u^2 * Q
-    if (lhs.Z.is_zero()) return false;
-    // Projective equality against affine psi_q (Z = 1): lhs.X == psi_q.x * Z^2 && lhs.Y == psi_q.y * Z^3
+    const G2M p1 = g2m_frob(q);
+    const G2M p2 = g2m_frob2(q);
+    const G2M p3 = g2m_frob3(q);
+    G2J base = g2j_dbl({p3.x, -p3.y, Fp2::one()}); // -2 * psi^3(Q)
+    base = g2j_madd(base, q);
+    base = g2j_madd(base, p1);
+    base = g2j_madd(base, p2);
+    const G2J lhs = g2j_mul_u_naf(base); // [u](Q + psi(Q) + psi^2(Q) - 2*psi^3(Q))
+    if (lhs.Z.is_zero()) return false;   // Q != O => -Q != O
+    // Check lhs == -Q in projective coordinates: lhs.X == Q.x * Z^2 && lhs.Y == (-Q.y) * Z^3
     const Fp2 z2 = fp2_sqr(lhs.Z);
     const Fp2 z3 = z2 * lhs.Z;
-    return lhs.X == (psi_q.x * z2) && lhs.Y == (psi_q.y * z3);
+    return lhs.X == (q.x * z2) && lhs.Y == ((-q.y) * z3);
 }
 
 // Zero-inversion Jacobian D-type twist line doubling + sparse Fp12 multiply
@@ -1523,7 +2128,7 @@ inline void miller_madd_step(Fp12& f, G2J& t, const G2M& q, const G1M& p) noexce
     // Frobenius endomorphism steps: Q1 = frob(Q), Q2 = -frob^2(Q)
     for (std::size_t i = 0; i < active.size(); ++i) {
         const G2M q1 = g2m_frob(active[i].second);
-        G2M q2 = g2m_frob(q1);
+        G2M q2 = g2m_frob2(active[i].second);
         q2.y = -q2.y;
         miller_madd_step(f, ts[i], q1, active[i].first);
         miller_madd_step(f, ts[i], q2, active[i].first);
@@ -1536,9 +2141,9 @@ inline void miller_madd_step(Fp12& f, G2J& t, const G2M& q, const G1M& p) noexce
 [[nodiscard]] Fp12 bn254_final_exp(const Fp12& f) noexcept {
     // Easy part: f2 = f^((p^6 - 1)(p^2 + 1)) lies in the cyclotomic subgroup G_{Phi_6}(Fp2)
     const Fp12 f1 = f.conj() * fp12_inv(f);
-    const Fp12 f2 = fp12_frob1(fp12_frob1(f1)) * f1;
+    const Fp12 f2 = fp12_frob2(f1) * f1;
 
-    // Hard part (Fuentes-Castaneda): 3 x 63-bit cyclotomic exp_u + 10 Fp12 muls
+    // Hard part (Fuentes-Castaneda): 3 x 63-bit 2-NAF cyclotomic exp_u + 10 Fp12 muls
     const Fp12 ft1 = fp12_cyc_exp_u(f2);   // f2^u
     const Fp12 ft2 = fp12_cyc_exp_u(ft1);  // f2^(u^2)
     const Fp12 ft3 = fp12_cyc_exp_u(ft2);  // f2^(u^3)
@@ -1560,8 +2165,8 @@ inline void miller_madd_step(Fp12& f, G2J& t, const G2M& q, const G1M& p) noexce
     const Fp12 y3 = y1 * f2.conj();        // lambda_3 = 12u^3 + 6u^2 + 4u - 1
 
     const Fp12 p1 = fp12_frob1(y1);
-    const Fp12 p2 = fp12_frob1(fp12_frob1(y2));
-    const Fp12 p3 = fp12_frob1(fp12_frob1(fp12_frob1(y3)));
+    const Fp12 p2 = fp12_frob2(y2);
+    const Fp12 p3 = fp12_frob3(y3);
     return y0 * p1 * p2 * p3;
 }
 
@@ -1907,12 +2512,75 @@ namespace {
 
 constexpr std::size_t kMaxMontLimbs = 64; // Supports up to 4096-bit odd moduli on stack
 
+#if defined(__aarch64__)
+// 4-limb ARM64 ASM multiply-accumulate: dst[0..3] += s * src[0..3] + cin, returns 64-bit carry out
+[[nodiscard]] inline std::uint64_t addmul4_arm64(
+    std::uint64_t* dst, const std::uint64_t* src, std::uint64_t s, std::uint64_t cin) noexcept {
+    std::uint64_t b0, b1, b2, b3, t0, t1, t2, t3, lo, hi, c, k, cout;
+    __asm__ (
+        "ldp   %[b0], %[b1], [%[bp], #0]\n\t"
+        "ldp   %[b2], %[b3], [%[bp], #16]\n\t"
+        "ldp   %[t0], %[t1], [%[tp], #0]\n\t"
+        "ldp   %[t2], %[t3], [%[tp], #16]\n\t"
+        "mul   %[lo], %[s],  %[b0]\n\t"
+        "mul   %[hi], %[s],  %[b1]\n\t"
+        "mul   %[c],  %[s],  %[b2]\n\t"
+        "mul   %[k],  %[s],  %[b3]\n\t"
+        "adds  %[t0], %[t0], %[lo]\n\t"
+        "adcs  %[t1], %[t1], %[hi]\n\t"
+        "adcs  %[t2], %[t2], %[c]\n\t"
+        "adcs  %[t3], %[t3], %[k]\n\t"
+        "adc   %[cout], xzr, xzr\n\t"
+        "umulh %[lo], %[s],  %[b0]\n\t"
+        "umulh %[hi], %[s],  %[b1]\n\t"
+        "umulh %[c],  %[s],  %[b2]\n\t"
+        "umulh %[k],  %[s],  %[b3]\n\t"
+        "adds  %[t0], %[t0], %[cin]\n\t"
+        "adcs  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "adcs  %[t3], %[t3], %[c]\n\t"
+        "adc   %[cout], %[cout], %[k]\n\t"
+        "stp   %[t0], %[t1], [%[tp], #0]\n\t"
+        "stp   %[t2], %[t3], [%[tp], #16]\n\t"
+        : [b0] "=&r" (b0), [b1] "=&r" (b1), [b2] "=&r" (b2), [b3] "=&r" (b3),
+          [t0] "=&r" (t0), [t1] "=&r" (t1), [t2] "=&r" (t2), [t3] "=&r" (t3),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k), [cout] "=&r" (cout),
+          "+m" (*reinterpret_cast<std::uint64_t(*)[4]>(dst))
+        : [tp] "r" (dst), [bp] "r" (src), [s] "r" (s), [cin] "r" (cin),
+          "m" (*reinterpret_cast<const std::uint64_t(*)[4]>(src))
+        : "cc"
+    );
+    return cout;
+}
+#endif
+
 template <std::size_t N>
 void mont_mul_fixed(std::uint64_t* out, const std::uint64_t* a, const std::uint64_t* b,
                     const std::uint64_t* mod, std::uint64_t inv) noexcept {
     std::uint64_t t[N + 2] = {};
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t ai = a[i];
+#if defined(__aarch64__)
+        static_assert(N % 4 == 0);
+        std::uint64_t carry = 0;
+        for (std::size_t j = 0; j < N; j += 4) {
+            carry = addmul4_arm64(t + j, b + j, ai, carry);
+        }
+        const u128 top1 = static_cast<u128>(t[N]) + carry;
+        t[N] = static_cast<std::uint64_t>(top1);
+        t[N + 1] = static_cast<std::uint64_t>(top1 >> 64);
+
+        const std::uint64_t m = t[0] * inv;
+        std::uint64_t rcarry = 0;
+        for (std::size_t j = 0; j < N; j += 4) {
+            rcarry = addmul4_arm64(t + j, mod + j, m, rcarry);
+        }
+        const u128 top2 = static_cast<u128>(t[N]) + rcarry;
+        // Shift down by 1 limb (t[0] is now 0!)
+        for (std::size_t j = 0; j < N - 1; ++j) t[j] = t[j + 1];
+        t[N - 1] = static_cast<std::uint64_t>(top2);
+        t[N] = t[N + 1] + static_cast<std::uint64_t>(top2 >> 64);
+#else
         u128 c = 0;
         for (std::size_t j = 0; j < N; ++j) {
             c += static_cast<u128>(ai) * b[j] + t[j];
@@ -1934,6 +2602,7 @@ void mont_mul_fixed(std::uint64_t* out, const std::uint64_t* a, const std::uint6
         c += t[N];
         t[N - 1] = static_cast<std::uint64_t>(c);
         t[N] = t[N + 1] + static_cast<std::uint64_t>(c >> 64);
+#endif
     }
     std::uint64_t diff[N];
     std::uint64_t borrow = 0;
@@ -1980,6 +2649,18 @@ void mont_sqr_fixed(std::uint64_t* out, const std::uint64_t* a,
     }
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t q = w[i] * inv;
+#if defined(__aarch64__)
+        static_assert(N % 4 == 0);
+        std::uint64_t carry = 0;
+        for (std::size_t j = 0; j < N; j += 4) {
+            carry = addmul4_arm64(w + i + j, mod + j, q, carry);
+        }
+        for (std::size_t j = i + N; j <= 2 * N && carry; ++j) {
+            const u128 s = static_cast<u128>(w[j]) + carry;
+            w[j] = static_cast<std::uint64_t>(s);
+            carry = static_cast<std::uint64_t>(s >> 64);
+        }
+#else
         u128 c = static_cast<u128>(q) * mod[0] + w[i];
         c >>= 64;
         for (std::size_t j = 1; j < N; ++j) {
@@ -1992,6 +2673,7 @@ void mont_sqr_fixed(std::uint64_t* out, const std::uint64_t* a,
             w[j] = static_cast<std::uint64_t>(c);
             c >>= 64;
         }
+#endif
     }
     std::uint64_t diff[N];
     std::uint64_t borrow = 0;
@@ -2218,7 +2900,34 @@ struct CachedOddMont {
         out.trim();
         return out;
     }
+    [[nodiscard]] BigUint mul_mod(const BigUint& a, const BigUint& b) const {
+        std::uint64_t a_std[kMaxMontLimbs] = {};
+        std::uint64_t b_std[kMaxMontLimbs] = {};
+        std::copy_n(a.limbs.begin(), a.limbs.size(), a_std);
+        std::copy_n(b.limbs.begin(), b.limbs.size(), b_std);
+        std::uint64_t a_m[kMaxMontLimbs] = {};
+        std::uint64_t res_std[kMaxMontLimbs] = {};
+        mul(a_m, a_std, r2.data());
+        mul(res_std, a_m, b_std); // (a*R) * b * R^-1 = a*b mod m in just 2 Mont muls (zero Knuth division!)
+        BigUint out;
+        out.limbs.assign(res_std, res_std + n);
+        out.trim();
+        return out;
+    }
 };
+
+// 4-slot thread-local LRU Montgomery context cache: holds CRT (p, q, n, extra) with 100% hit rate!
+[[nodiscard]] const CachedOddMont& get_cached_odd_mont(const BigUint& m) {
+    thread_local std::array<CachedOddMont, 4> slots{};
+    thread_local std::uint8_t clock_hand = 0;
+    for (const auto& s : slots) {
+        if (s.matches(m)) return s;
+    }
+    auto& slot = slots[clock_hand];
+    clock_hand = static_cast<std::uint8_t>((clock_hand + 1u) & 3u);
+    slot.init(m);
+    return slot;
+}
 
 } // namespace
 
@@ -2230,9 +2939,7 @@ BigUint BigUint::mod_pow(const BigUint& base, const BigUint& exp, const BigUint&
     if (b.is_zero()) return BigUint(0);
 
     if (m.is_odd() && m.limbs.size() <= kMaxMontLimbs) {
-        thread_local CachedOddMont cache;
-        if (!cache.matches(m)) cache.init(m);
-        return cache.pow(b, exp);
+        return get_cached_odd_mont(m).pow(b, exp);
     }
 
     BigUint r(1);
@@ -2433,7 +3140,10 @@ std::optional<std::vector<std::uint8_t>> blind_rsa_sign(
         const BigUint diff = BigUint::cmp(m1, m2p) >= 0
             ? BigUint::sub(m1, m2p)
             : BigUint::sub(BigUint::add(m1, kp.p), m2p);
-        const BigUint h = BigUint::mod_mul(kp.qinv, diff, kp.p);
+        const BigUint h = (kp.p.is_odd() && kp.p.limbs.size() <= kMaxMontLimbs &&
+                           BigUint::cmp(kp.qinv, kp.p) < 0 && BigUint::cmp(diff, kp.p) < 0)
+            ? get_cached_odd_mont(kp.p).mul_mod(kp.qinv, diff)
+            : BigUint::mod_mul(kp.qinv, diff, kp.p);
         z = BigUint::add(m2, BigUint::mul(h, kp.q));
     } else {
         z = BigUint::mod_pow(b, kp.d, kp.pub.n);

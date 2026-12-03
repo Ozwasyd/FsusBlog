@@ -140,7 +140,8 @@ public:
 
 private:
     alignas(16) std::array<std::uint8_t, 240> rk_{};
-    alignas(16) std::array<std::uint8_t, 128> ghash_powers_{};
+    // 8 precomputed GHASH powers H^1..H^8 (128 B) + 8 Karatsuba half-XORs H^1x..H^8x (128 B)
+    alignas(16) std::array<std::uint8_t, 256> ghash_powers_{};
     std::uint8_t rounds_ = 0;
 };
 
