@@ -353,7 +353,7 @@ void test_pg_phase13_lockfree_pool_l0_cache_and_pipeline_commit() {
             }};
             auto aff = tx.commit_with_pipeline(items);
             require(aff.size() == 3 && aff[0] == 1 && aff[1] == 1 && readback == "2" && !conn->in_transaction(),
-                    "PgTransaction::commit_with_pipeline commits all items in 1 RTT");
+                    "PgTransaction::commit_with_pipeline commits after the row callback succeeds");
         }
         // Error inside commit_with_pipeline must leave connection healthy after RAII ROLLBACK
         bool caught_dup = false;
@@ -371,8 +371,34 @@ void test_pg_phase13_lockfree_pool_l0_cache_and_pipeline_commit() {
         }
         require(caught_dup && conn->is_healthy() && !conn->in_transaction(),
                 "PgTransaction::commit_with_pipeline rolls back cleanly on duplicate-key error");
+        struct RowRejected {};
+        bool caught_rejection = false;
+        try {
+            pg::PgTransaction tx(*conn);
+            const std::array items{pg::PgPipelineItem{
+                "INSERT INTO p13_pipe_t (id, v) VALUES (3, 'rejected') RETURNING id", {},
+                [](const pg::PgRowView&) { throw RowRejected{}; },
+            }};
+            (void)tx.commit_with_pipeline(items);
+        } catch (const RowRejected&) {
+            caught_rejection = true;
+        }
+        require(caught_rejection && conn->is_healthy() && !conn->in_transaction(),
+                "A rejected row leaves a usable connection after rollback");
         auto cnt_after = conn->scalar("SELECT count(*)::int4 FROM p13_pipe_t");
-        require(cnt_after && cnt_after->as_i32() == 2, "Rolled-back pipeline insert did not persist");
+        require(cnt_after && cnt_after->as_i32() == 2, "Neither failed pipeline insert persisted");
+
+        pg::InstanceLease instance(cfg);
+        require(instance.start().ok, "Acquire instance lease for scalar-returning pipeline");
+        const auto inserted = instance.run_protected_returning_i64_on(*conn,
+            "INSERT INTO p13_pipe_t (id, v) VALUES (4, 'accepted') RETURNING id::int8 + 9000000000", {});
+        require(inserted == 9'000'000'004LL && !conn->in_transaction() &&
+                    conn->scalar("SELECT id FROM p13_pipe_t WHERE id = 4").has_value(),
+                "The protected scalar reader returns a 64-bit value and commits its write");
+        const auto null_result = instance.run_protected_returning_i64_on(*conn, "SELECT NULL::int8", {});
+        const auto no_result = instance.run_protected_returning_i64_on(*conn, "SELECT 0::int8 WHERE FALSE", {});
+        require(null_result == 0 && no_result == 0, "Null and absent scalar rows keep the zero default");
+        instance.stop();
     }
 
     // 3. 8-thread concurrent lock-free PgPool acquire/release + sampled LatencyRing stress

@@ -50,7 +50,12 @@ class V1OpsPluginsAndShellsE2ETest(unittest.TestCase):
 
         st, _, _, raw = s.req("POST", "/api/binary/telemetry/rum", rum_payload, {**s.base_mut, "Content-Type": "application/json"})
         self.assertEqual(st, 200)
-        self.assertTrue(json.loads(decode_aeds(raw)[1])["accepted"])
+        beacon = json.loads(decode_aeds(raw)[1])
+        self.assertTrue(beacon["accepted"])
+        beacon_id = beacon["beaconId"]
+        self.assertIs(type(beacon_id), int)
+        self.assertGreater(beacon_id, 0)
+        self.assertEqual(s.sql(f"SELECT route FROM public.v1_rum_beacon WHERE id = {beacon_id}"), f"/article/{art_id}")
 
         # Ensure at least one visible and one hidden/blocked comment exist so this test works standalone too
         s.sql(f"""

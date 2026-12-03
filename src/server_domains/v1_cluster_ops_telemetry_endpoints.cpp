@@ -561,7 +561,6 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         if (region.size() > 16) region.resize(16);
 
         auto conn = runtime.pool.acquire(pg::DbClass::Background);
-        std::int64_t bid = 0;
         const std::array<pg::PgParam, 7> rum_p = {
             pg::PgParam::text(route),
             (lcp >= 0.0) ? pg::PgParam::f64(lcp) : pg::PgParam::null(pg::oid::Float8),
@@ -571,17 +570,10 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
             pg::PgParam::text(ua),
             pg::PgParam::text(region),
         };
-        const std::array<pg::PgPipelineItem, 1> rum_pipe = {{
-            {
-                "INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
-                rum_p,
-                [&bid](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) bid = rv.as_i64(0); },
-                false,
-            },
-        }};
-        // Fuse INSERT RETURNING + COMMIT into 1 PG v3 pipeline RTT (3 RTTs -> 2 RTTs, synchronous beaconId preserved!)
-        (void)runtime.lease.run_protected_pipeline_on(conn.get(), rum_pipe);
+        const auto bid = runtime.lease.run_protected_returning_i64_on(conn.get(),
+            "INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+            rum_p);
         ct_state().rum_ingested.fetch_add(1, std::memory_order_relaxed);
         return aeds_json_resp(json::obj("accepted", true, "beaconId", bid));
     }, {RatePolicy::Command});

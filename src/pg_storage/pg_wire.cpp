@@ -2443,24 +2443,42 @@ void PgTransaction::commit() {
     conn_.execute_batch_sql("COMMIT");
 }
 
+bool PgTransaction::has_row_callbacks(std::span<const PgPipelineItem> items) noexcept {
+    return std::ranges::any_of(items, [](const PgPipelineItem& item) { return bool(item.on_row); });
+}
+
 std::vector<std::int64_t> PgTransaction::commit_with_pipeline(std::span<const PgPipelineItem> items) {
     if (!active_) return {};
+    if (has_row_callbacks(items)) {
+        // PostgreSQL can execute a pipelined COMMIT before a client callback fails.
+        auto affected = conn_.execute_pipeline(items);
+        commit();
+        return affected;
+    }
+    return commit_fused(items);
+}
+
+std::vector<std::int64_t> PgTransaction::commit_fused(std::span<const PgPipelineItem> items) {
     if (items.empty()) {
         commit();
         return {};
     }
+    const PgPipelineItem commit_item{"COMMIT", {}, {}, true};
     constexpr std::size_t kStackMax = 32;
     std::vector<std::int64_t> affected;
-    if (items.size() < kStackMax) [[likely]] {
+    if (items.size() == 1) {
+        const std::array combined{items.front(), commit_item};
+        affected = conn_.execute_pipeline(combined);
+    } else if (items.size() < kStackMax) [[likely]] {
         std::array<PgPipelineItem, kStackMax> combined{};
         for (std::size_t i = 0; i < items.size(); ++i) combined[i] = items[i];
-        combined[items.size()] = PgPipelineItem{"COMMIT", {}, {}, true};
+        combined[items.size()] = commit_item;
         affected = conn_.execute_pipeline(std::span<const PgPipelineItem>(combined.data(), items.size() + 1));
     } else {
         std::vector<PgPipelineItem> combined;
         combined.reserve(items.size() + 1);
         combined.insert(combined.end(), items.begin(), items.end());
-        combined.push_back(PgPipelineItem{"COMMIT", {}, {}, true});
+        combined.push_back(commit_item);
         affected = conn_.execute_pipeline(combined);
     }
     // Only mark inactive after pipeline COMMIT succeeds so errors trigger RAII ROLLBACK!
