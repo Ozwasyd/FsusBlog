@@ -387,9 +387,11 @@ void run_microbenchmarks() {
         docs[i].revision = 1;
         docs[i].published_generation = docs[i].id;
         docs[i].published_at_ms = 1730000000000LL - static_cast<std::int64_t>(i) * 1000LL;
-        docs[i].title = std::format("System Engine Architecture Article {}", i);
-        docs[i].summary = "Native C++23 module search and storage engine performance notes.";
-        docs[i].body_markdown = std::format("Detailed benchmark body {} for PostgreSQL wire and HTTP kqueue reactor.", i);
+        docs[i].revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{
+                std::format("System Engine Architecture Article {}", i),
+                std::format("Detailed benchmark body {} for PostgreSQL wire and HTTP kqueue reactor.", i),
+                "Native C++23 module search and storage engine performance notes."});
     }
     contracts::PublicSearchEngine e1;
     e1.build_incremental(1, docs, nullptr, false, false);
@@ -402,7 +404,9 @@ void run_microbenchmarks() {
     std::cout << std::format("  Block-Max WAND (1500 docs)  : {:8.1f} us/query\n", wand_us);
 
     docs[0].revision = 2;
-    docs[0].title = "Updated System Engine Architecture Article 0";
+    docs[0].revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+        contracts::PublishedRevisionText{"Updated System Engine Architecture Article 0",
+                                        std::string(docs[0].body_markdown()), std::string(docs[0].summary())});
     contracts::PublicSearchEngine e2;
     t0 = monotonic_ns();
     e2.build_incremental(2, docs, &e1, false, false);
@@ -507,9 +511,11 @@ void run_search_worker_compare() {
         docs[i].category_id = static_cast<std::int32_t>(1 + (i % 5));
         docs[i].category_name = std::format("Category {}", docs[i].category_id);
         docs[i].tags = {{static_cast<std::int32_t>(1 + (i % 7)), std::format("tag-{}", 1 + (i % 7)), ""}};
-        docs[i].title = std::format("System Engine Architecture Article {}", i);
-        docs[i].summary = "Native C++23 module search and storage engine performance notes.";
-        docs[i].body_markdown = std::format("Detailed benchmark body {} for PostgreSQL wire and HTTP kqueue reactor.", i);
+        docs[i].revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{
+                std::format("System Engine Architecture Article {}", i),
+                std::format("Detailed benchmark body {} for PostgreSQL wire and HTTP kqueue reactor.", i),
+                "Native C++23 module search and storage engine performance notes."});
     }
     std::array<std::array<double, 3>, 2> samples{};
     for (std::size_t round = 0; round < 3; ++round) {

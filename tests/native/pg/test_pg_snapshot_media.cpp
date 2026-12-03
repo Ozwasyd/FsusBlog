@@ -138,9 +138,9 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     const auto id = initial->articles.front().id;
     const auto retained_id = initial->articles[1].id;
     if (long_bodies) {
-        require(initial->articles[0].body_markdown.size() > 120 * 1024 &&
-                initial->articles[1].body_markdown.size() > 120 * 1024 &&
-                initial->articles[2].body_markdown.size() > 120 * 1024,
+        require(initial->articles[0].body_markdown().size() > 120 * 1024 &&
+                initial->articles[1].body_markdown().size() > 120 * 1024 &&
+                initial->articles[2].body_markdown().size() > 120 * 1024,
                 "The changed, retained and rights-only fixtures exercise long prewarmed bodies");
     }
     const std::array key{pg::PgParam::i32(id)};
@@ -156,23 +156,24 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
         std::size_t changed_bodies = 0;
         for (const auto& article : next->articles) {
             const auto& old = previous->articles[previous->article_index_by_id.at(article.id)];
-            if (article.body_markdown == old.body_markdown) {
-                if (article.revision == old.revision && article.published_generation == old.published_generation &&
-                    article.body_markdown.size() > 0) {
-                    require(std::string_view(article.body_markdown).data() == std::string_view(old.body_markdown).data(),
-                            "Unchanged revisions share their immutable body storage");
+            if (article.body_markdown() == old.body_markdown()) {
+                if (article.revision == old.revision && article.published_generation == old.published_generation) {
+                    require(article.revision_text && article.revision_text == old.revision_text,
+                            "Unchanged revisions share their immutable title, body, and summary owner");
                 }
                 continue;
             }
             require(article.id == id && article.revision == old.revision + 1 &&
                     article.published_generation > old.published_generation,
                     "Only the fixture publication changes its body");
-            const auto new_body = std::string_view(article.body_markdown);
-            const auto old_body = std::string_view(old.body_markdown);
+            require(article.revision_text && article.revision_text != old.revision_text,
+                    "A changed revision receives a new immutable text owner");
+            const auto new_body = article.body_markdown();
+            const auto old_body = old.body_markdown();
             constexpr std::string_view edit = "Baseline edit. ";
             require(new_body.starts_with(edit) && new_body.substr(edit.size()) == old_body,
                     "A retained snapshot still has the preceding revision's exact body");
-            changed_bytes += article.body_markdown.size();
+            changed_bytes += article.body_markdown().size();
             ++changed_bodies;
         }
         require(changed_bodies == static_cast<std::size_t>(changed) &&
@@ -246,7 +247,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
             changed_scope->articles.size() + 1 == previous->articles.size() &&
             !changed_scope->article_index_by_id.contains(remove_id) &&
             kept.category_name == "Snapshot baseline renamed category" &&
-            kept.body_markdown == with_category.body_markdown,
+            kept.body_markdown() == with_category.body_markdown(),
             "A category rename and deletion are visible without refetching retained bodies");
     require(db.scalar("SELECT 1 FROM public.article_publication WHERE article_id=$1",
                       std::array{pg::PgParam::i32(remove_id)}).has_value() &&
@@ -273,7 +274,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
             "Cold and warm tag projections both exclude the deleted publication");
     for (const auto& article : cold->articles) {
         const auto& warm = changed_scope->articles[changed_scope->article_index_by_id.at(article.id)];
-        require(warm.summary == article.summary, "Every generated and authored summary matches cold build");
+        require(warm.summary() == article.summary(), "Every generated and authored summary matches cold build");
     }
     for (const auto& [article, artifact] : cold->prewarmed_articles) {
         const auto& warm = changed_scope->prewarmed_articles.at(article);
@@ -284,9 +285,9 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     if (mixed_summaries) {
         constexpr int blank_id = 2;
         const auto& blank = cold->articles[cold->article_index_by_id.at(blank_id)];
-        require(blank.summary.empty(), "An unclosed code fence contributes no fallback text");
-        require(initial->articles.front().summary != previous->articles.front().summary &&
-                previous->articles.front().summary.starts_with("Baseline edit"),
+        require(blank.summary().empty(), "An unclosed code fence contributes no fallback text");
+        require(initial->articles.front().summary() != previous->articles.front().summary() &&
+                previous->articles.front().summary().starts_with("Baseline edit"),
                 "The changed publication generates a fresh fallback summary");
 
         // Published revision text & author_summary are immutable once published (commit 9c0557d);
@@ -315,18 +316,18 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
 
         publish_summary_revision("Authored override");
         const auto explicit_snapshot = pubs.rebuild_from_db(pool, Class::PublicRead);
-        require(explicit_snapshot->body_rows_read == 1 && explicit_snapshot->articles.front().summary == "Authored override",
+        require(explicit_snapshot->body_rows_read == 1 && explicit_snapshot->articles.front().summary() == "Authored override",
                 "Publishing a new revision with an authored summary fetches only that revision and takes priority");
         const auto explicit_warm = pubs.rebuild_from_db(pool, Class::PublicRead);
-        require(explicit_warm->body_rows_read == 0 && explicit_warm->articles.front().summary == "Authored override",
+        require(explicit_warm->body_rows_read == 0 && explicit_warm->articles.front().summary() == "Authored override",
                 "Unchanged warm rebuild retains the authored summary with zero body reads");
 
         publish_summary_revision(std::nullopt);
         const auto cleared = pubs.rebuild_from_db(pool, Class::PublicRead);
-        require(cleared->body_rows_read == 1 && cleared->articles.front().summary == previous->articles.front().summary,
+        require(cleared->body_rows_read == 1 && cleared->articles.front().summary() == previous->articles.front().summary(),
                 "Publishing a revision with NULL author_summary clears the override and regenerates fallback text");
         const auto cleared_warm = pubs.rebuild_from_db(pool, Class::PublicRead);
-        require(cleared_warm->body_rows_read == 0 && cleared_warm->articles.front().summary == previous->articles.front().summary,
+        require(cleared_warm->body_rows_read == 0 && cleared_warm->articles.front().summary() == previous->articles.front().summary(),
                 "Unchanged warm rebuild retains the regenerated fallback summary with zero body reads");
     }
 
@@ -471,10 +472,10 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
         for (const auto changed_id : std::span(ids).first(kVisibleRevisions)) {
             const auto& rec = combined->articles.at(combined->article_index_by_id.at(changed_id));
             const auto& old = before_batch->articles.at(before_batch->article_index_by_id.at(changed_id));
-            const auto body = std::string_view(rec.body_markdown);
+            const auto body = rec.body_markdown();
             constexpr std::string_view prefix = "Batch fallback. ";
             require(rec.revision == old.revision + 1 && body.starts_with(prefix) &&
-                    body.substr(prefix.size()) == std::string_view(old.body_markdown),
+                    body.substr(prefix.size()) == old.body_markdown(),
                     "Prefetch and fallback obtain the matching current revision body");
             changed_bytes += body.size();
         }

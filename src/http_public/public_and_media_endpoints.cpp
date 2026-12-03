@@ -194,10 +194,26 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
     std::vector<const contracts::PublishedArticleRecord*> filtered;
     if (!direct) {
         auto matches_kw = [&](const contracts::PublishedArticleRecord& a) noexcept {
-            return !has_kw || a.title.contains(*keyword) || a.summary.contains(*keyword);
+            return !has_kw || a.title().contains(*keyword) || a.summary().contains(*keyword);
         };
 
-        if (single_taxonomy && !popular) {
+        if (has_kw && !filter_cat && !filter_tag &&
+            snap->article_literal_text.size() == snap->articles.size()) {
+            filtered.reserve(snap->articles.size());
+            const auto append_matches = [&](const auto& slots) {
+                for (const auto slot : slots) {
+                    const auto& text = snap->article_literal_text[slot];
+                    if (text.title.contains(*keyword) || text.summary.contains(*keyword)) {
+                        filtered.push_back(&snap->articles[slot]);
+                    }
+                }
+            };
+            if (popular && !snap->popular_article_order.empty()) {
+                append_matches(snap->popular_article_order);
+            } else {
+                append_matches(std::views::iota(std::size_t{0}, snap->articles.size()));
+            }
+        } else if (single_taxonomy && !popular) {
             filtered.reserve(order.size());
             for (const auto idx : order) {
                 const auto& article = snap->articles[idx];
@@ -226,14 +242,14 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
                 }
                 if (matches_kw(a)) filtered.push_back(&a);
             }
-            if (popular) {
-                std::sort(filtered.begin(), filtered.end(), [](const auto* x, const auto* y) {
-                    if (x->views != y->views) return x->views > y->views;
-                    return x->id > y->id;
-                });
-            }
         }
 
+        if (popular && snap->popular_article_order.empty()) {
+            std::sort(filtered.begin(), filtered.end(), [](const auto* x, const auto* y) {
+                if (x->views != y->views) return x->views > y->views;
+                return x->id > y->id;
+            });
+        }
         if (oldest) {
             std::reverse(filtered.begin(), filtered.end());
         }
@@ -256,7 +272,7 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
                 const auto& article = snap->articles[order.empty() ? idx : order[idx]];
                 page_ptrs[i] = &article;
                 if (large_reactor_list) {
-                    record_bytes += wire::layouts::ArticleListRecordSizeCurrent + article.title.size() + article.summary.size();
+                    record_bytes += wire::layouts::ArticleListRecordSizeCurrent + article.title().size() + article.summary().size();
                     if (article.category_id > 0) record_bytes += article.category_name.size();
                     for (const auto& tag : article.tags) record_bytes += wire::layouts::ArticleTagRecordSize + tag.name.size();
                     if (record_bytes > kInlineRecordBytes) return http::Response::defer_to_work_pool();
@@ -574,11 +590,13 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             std::optional<contracts::RelatedReadingEntry> next_entry;
             if (idx + 1 < snap->articles.size()) {
                 const auto& p = snap->articles[idx + 1];
-                prev_entry = contracts::RelatedReadingEntry{p.id, p.created_at_ms, p.title, p.summary, "chronological"};
+                prev_entry = contracts::RelatedReadingEntry{
+                    p.id, p.created_at_ms, std::string{p.title()}, std::string{p.summary()}, "chronological"};
             }
             if (idx > 0) {
                 const auto& n = snap->articles[idx - 1];
-                next_entry = contracts::RelatedReadingEntry{n.id, n.created_at_ms, n.title, n.summary, "chronological"};
+                next_entry = contracts::RelatedReadingEntry{
+                    n.id, n.created_at_ms, std::string{n.title()}, std::string{n.summary()}, "chronological"};
             }
 
             // Related reading visits only the latest positions in each taxonomy list.
@@ -624,7 +642,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             for (auto it = best.begin(); it != end; ++it) {
                 const auto& c = snap->articles[it->first];
                 rel.push_back(contracts::RelatedReadingEntry{
-                    c.id, c.created_at_ms, c.title, c.summary, std::string{it->second.reason}});
+                    c.id, c.created_at_ms, std::string{c.title()}, std::string{c.summary()}, std::string{it->second.reason}});
             }
             cached_frame = std::make_shared<std::vector<std::uint8_t>>(
                 contracts::encode_related_reading_frame(snap->generation, prev_entry, next_entry, rel));

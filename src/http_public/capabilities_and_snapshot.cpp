@@ -214,8 +214,8 @@ private:
     feed_i64(a.updated_at_ms);
     feed_i32(a.category_id);
     feed_str(a.category_name);
-    feed_str(a.title);
-    feed_str(a.summary);
+    feed_str(a.title());
+    feed_str(a.summary());
     feed_str(a.cover_url);
     feed_str(site_title);
     feed_str(base_url);
@@ -499,7 +499,7 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
         std::string generated_body;
         std::string_view body_html = a.body_html;
         if (body_html.empty()) {
-            generated_body = markdown::render_safe_html(a.body_markdown, {.group_article_paragraphs = true});
+            generated_body = markdown::render_safe_html(a.body_markdown(), {.group_article_paragraphs = true});
             body_html = generated_body;
         }
         const auto published_at = format_rfc3339(a.published_at_ms);
@@ -507,9 +507,9 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
             "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
             "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
             "<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body data-fsus-article-version=\"{}:{}:{}\">{}</div></article></main></div>",
-            xml_escape(a.title), published_at, published_at, a.id, a.published_generation, a.revision, body_html);
+            xml_escape(a.title()), published_at, published_at, a.id, a.published_generation, a.revision, body_html);
         std::string page_html = render_v2_shell_html(
-            web_template, appearance_active, seo, base, inner_content, a.title, a.summary, "zh-CN", false, false,
+            web_template, appearance_active, seo, base, inner_content, a.title(), a.summary(), "zh-CN", false, false,
             std::format("/article/{}", a.id));
         art->page_html = to_bytes(page_html);
         art->page_html_gzip = maybe_precompress_gzip(art->page_html);
@@ -1191,7 +1191,7 @@ void Publications::refresh_hot_articles_from_db(pg::PgPool& pool, pg::DbClass db
             contracts::PublishedArticleRecord copy;
             copy.id = a.id;
             copy.views = count;
-            copy.title = a.title;
+            copy.revision_text = a.revision_text;
             overlay.push_back(std::move(copy));
         };
         for (const auto& [id, count] : views) {
@@ -1224,6 +1224,7 @@ struct Publications::SnapshotBuildInput {
 
     std::shared_ptr<PublicSnapshot> snapshot;
     std::vector<std::pair<std::size_t, std::size_t>> reused_revisions;
+    std::vector<std::pair<std::size_t, std::shared_ptr<contracts::PublishedRevisionText>>> pending_summaries;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
     std::vector<std::uint64_t> tag_edges;
     std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
@@ -1306,13 +1307,18 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         }
         struct MissingRevision { std::int32_t id; std::size_t slot; };
         std::vector<MissingRevision> missing;
-        const auto assign_revision = [&](contracts::PublishedArticleRecord& rec, const pg::PgRowView& row,
-                                         std::size_t first) {
-            rec.title = row.as_str(first);
-            rec.body_markdown = row.as_str(first + 1);
-            rec.summary = row.as_str(first + 2);
+        const auto assign_revision = [&](std::size_t slot, const pg::PgRowView& row, std::size_t first) {
+            auto text = std::make_shared<contracts::PublishedRevisionText>();
+            text->title = row.as_str(first);
+            text->body_markdown = row.as_str(first + 1);
+            text->summary = row.as_str(first + 2);
             ++snap->body_rows_read;
-            snap->body_bytes_read += rec.body_markdown.size();
+            snap->body_bytes_read += text->body_markdown.size();
+            if (text->summary.empty()) {
+                input.pending_summaries.emplace_back(slot, std::move(text));
+            } else {
+                snap->articles[slot].revision_text = std::move(text);
+            }
         };
         std::string art_sql = std::format(
             "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, {}"
@@ -1432,16 +1438,15 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 rec.revision_no = static_cast<std::int32_t>(std::min<std::int64_t>(rec.revision, 2'000'000'000LL));
                 rec.published_generation = rv.as_i64(2);
                 rec.publication_no = rv.as_i32(3, 1);
-                if (!use_manifest) {
-                    assign_revision(rec, rv, 4);
-                } else {
+                const auto slot = snap->articles.size();
+                if (use_manifest) {
                     const auto old = previous->article_index_by_id.find(rec.id);
                     if (old != previous->article_index_by_id.end() &&
                         previous->articles[old->second].revision == rec.revision &&
                         previous->articles[old->second].published_generation == rec.published_generation) {
-                        input.reused_revisions.emplace_back(snap->articles.size(), old->second);
+                        input.reused_revisions.emplace_back(slot, old->second);
                     } else {
-                        missing.push_back({rec.id, snap->articles.size()});
+                        missing.push_back({rec.id, slot});
                     }
                 }
                 const std::size_t metadata = use_manifest ? 4 : 7;
@@ -1456,6 +1461,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                     rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
                 }
                 snap->articles.push_back(std::move(rec));
+                if (!use_manifest) assign_revision(slot, rv, 4);
             },
             false,
         });
@@ -1568,11 +1574,11 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                     if (found == missing.end()) {
                         throw ProtocolError("Unexpected snapshot revision prefetch result");
                     }
-                    auto& rec = snap->articles[found->slot];
+                    const auto& rec = snap->articles[found->slot];
                     if (rec.revision != rv.as_i64(1) || rec.published_generation != rv.as_i64(2)) {
                         throw ProtocolError("Mismatched snapshot revision prefetch result");
                     }
-                    assign_revision(rec, rv, 3);
+                    assign_revision(found->slot, rv, 3);
                     *found = missing.back();
                     missing.pop_back();
                 },
@@ -1610,8 +1616,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                         rv.is_null(1) || rv.is_null(2)) {
                         throw ProtocolError("Invalid snapshot revision result");
                     }
-                    auto& rec = snap->articles[batch[static_cast<std::size_t>(ord) - 1].slot];
-                    assign_revision(rec, rv, 1);
+                    assign_revision(batch[static_cast<std::size_t>(ord) - 1].slot, rv, 1);
                 });
             offset += batch.size();
             if (snap->body_rows_read != prefetched + offset) throw ProtocolError("Incomplete snapshot revision result");
@@ -1628,16 +1633,17 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     SnapshotBuildInput input, std::shared_ptr<const PublicSnapshot> prev_snap) {
     auto& snap = input.snapshot;
     auto& db_pages = input.db_pages;
-    snap->derived_summaries.resize(snap->articles.size());
     std::vector<std::uint32_t> reused_prev_slot(snap->articles.size(), std::numeric_limits<std::uint32_t>::max());
-    // Reuse immutable revision content only after returning the database lease.
+    // Finish fresh summaries after returning the database lease and before sharing the text.
+    {
+        auto pending_summaries = std::move(input.pending_summaries);
+        for (auto& [slot, text] : pending_summaries) {
+            text->summary = markdown::extract_summary(text->body_markdown);
+            snap->articles[slot].revision_text = std::move(text);
+        }
+    }
     for (const auto& [slot, previous_slot] : input.reused_revisions) {
-        auto& next = snap->articles[slot];
-        const auto& previous = prev_snap->articles[previous_slot];
-        next.title = previous.title;
-        next.body_markdown = previous.body_markdown;
-        next.summary = previous.summary;
-        snap->derived_summaries[slot] = prev_snap->derived_summaries[previous_slot];
+        snap->articles[slot].revision_text = prev_snap->articles[previous_slot].revision_text;
         reused_prev_slot[slot] = static_cast<std::uint32_t>(previous_slot);
     }
     snap->generation_header = std::to_string(snap->generation);
@@ -1687,16 +1693,14 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         tag_rows.reserve(raw_tags.size());
         for (const auto& t : raw_tags) tag_rows.emplace(t.id, &t);
 
+        snap->article_literal_text.reserve(snap->articles.size());
         for (std::size_t row_i = 0; row_i < snap->articles.size(); ++row_i) {
             auto& rec = snap->articles[row_i];
+            snap->article_literal_text.push_back({rec.title(), rec.summary()});
             if (input.article_has_category[row_i]) {
                 if (const auto row = category_rows.find(rec.category_id); row != category_rows.end()) {
                     rec.category_name = row->second->name;
                 }
-            }
-            if (rec.summary.empty() && !snap->derived_summaries[row_i]) {
-                snap->derived_summaries[row_i] = true;
-                rec.summary = markdown::extract_summary(rec.body_markdown);
             }
             if (!tag_offsets.empty() && tag_offsets[row_i] != tag_offsets[row_i + 1]) {
                 const auto start = tag_offsets[row_i];
@@ -1730,7 +1734,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                     }
                 }
                 if (rec.body_html.empty()) {
-                    rec.body_html = markdown::render_safe_html(rec.body_markdown, {.group_article_paragraphs = true});
+                    rec.body_html = markdown::render_safe_html(rec.body_markdown(), {.group_article_paragraphs = true});
                 }
             }
             if (!has_tag_edges) article_index.emplace(rec.id, pos_idx);
@@ -1817,12 +1821,12 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                 pit != prev_snap->prewarmed_articles.end() && pit->second &&
                 pit->second->fingerprint == fp && pit->second->has_cover == has_cov) {
-                // Published revisions normally share the same immutable body
-                // storage. Equality also compares the bytes for distinct owners.
                 const auto previous = prev_snap->article_index_by_id.find(a.id);
-                if (previous != prev_snap->article_index_by_id.end() &&
-                    a.body_markdown == prev_snap->articles[previous->second].body_markdown) {
-                    return pit->second;
+                if (previous != prev_snap->article_index_by_id.end()) {
+                    const auto& old = prev_snap->articles[previous->second];
+                    if (a.revision_text == old.revision_text || a.body_markdown() == old.body_markdown()) {
+                        return pit->second;
+                    }
                 }
             }
         }
@@ -2006,7 +2010,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 feeds_same = false;
                 break;
             }
-            if (reused_prev_slot[i] != i && (a.title != p.title || a.summary != p.summary)) {
+            if (reused_prev_slot[i] != i && (a.title() != p.title() || a.summary() != p.summary())) {
                 feeds_same = false;
                 break;
             }
@@ -2033,8 +2037,8 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                     "<item><title>{}</title><link>{}/article/{}</link>"
                     "<guid isPermaLink=\"true\">{}/article/{}</guid>"
                     "<pubDate>{}</pubDate><description>{}</description></item>",
-                    xml_escape(a.title), esc_base, a.id,
-                    esc_base, a.id, format_rfc2822(a.published_at_ms), xml_escape(a.summary.empty() ? a.title : a.summary));
+                    xml_escape(a.title()), esc_base, a.id,
+                    esc_base, a.id, format_rfc2822(a.published_at_ms), xml_escape(a.summary().empty() ? a.title() : a.summary()));
             }
             rss += "</channel></rss>\n";
             snap->preencoded_rss = make_precompressed(to_bytes(rss));
@@ -2055,9 +2059,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                     "<entry><title>{}</title><id>{}/article/{}</id>"
                     "<link href=\"{}/article/{}\" rel=\"alternate\"/><published>{}</published><updated>{}</updated>"
                     "<summary type=\"text\">{}</summary></entry>",
-                    xml_escape(a.title), esc_base, a.id,
+                    xml_escape(a.title()), esc_base, a.id,
                     esc_base, a.id, format_rfc3339(a.published_at_ms), format_rfc3339(a.updated_at_ms),
-                    xml_escape(a.summary.empty() ? a.title : a.summary));
+                    xml_escape(a.summary().empty() ? a.title() : a.summary()));
             }
             atom += "</feed>\n";
             snap->preencoded_atom = make_precompressed(to_bytes(atom));
@@ -2071,9 +2075,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 items.emplace_back(json::obj(
                     "id", std::to_string(a.id),
                     "url", std::format("{}/article/{}", base, a.id),
-                    "title", a.title,
-                    "summary", a.summary.empty() ? a.title : a.summary,
-                    "content_text", a.summary.empty() ? a.title : a.summary,
+                    "title", a.title(),
+                    "summary", a.summary().empty() ? a.title() : a.summary(),
+                    "content_text", a.summary().empty() ? a.title() : a.summary(),
                     "date_published", format_rfc3339(a.published_at_ms),
                     "date_modified", format_rfc3339(a.updated_at_ms)));
             }

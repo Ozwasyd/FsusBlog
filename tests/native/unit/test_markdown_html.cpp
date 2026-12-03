@@ -234,7 +234,8 @@ void test_public_article_timestamp_rendering() {
     for (const auto ms : times) {
         auto& a = snap.articles.emplace_back();
         a.id = static_cast<std::int32_t>(snap.articles.size());
-        a.title = "UTC timestamp check";
+        a.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{"UTC timestamp check", {}, {}});
         a.published_at_ms = ms;
         snap.article_index_by_id[a.id] = snap.articles.size() - 1;
         const auto artifact = snap.resolve_article_artifact(a.id, server::ArticleArtifactFormat::Html);
@@ -258,9 +259,9 @@ void test_public_article_shell_splice() {
     a.id = 7;
     a.published_generation = 23;
     a.revision = 41;
-    a.title = "An <article>";
+    a.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+        contracts::PublishedRevisionText{"An <article>", "Not selected", {}});
     a.body_html = "<p>Stored body</p>";
-    a.body_markdown = "Not selected";
     snap.article_index_by_id[a.id] = 0;
     const auto artifact = snap.resolve_article_artifact(a.id, server::ArticleArtifactFormat::Html);
     const std::string_view html{reinterpret_cast<const char*>(artifact->page_html.data()), artifact->page_html.size()};

@@ -440,20 +440,22 @@ std::shared_ptr<server::PublicSnapshot> build_cold_snapshot(std::int64_t gen, st
         a.updated_at_ms = a.created_at_ms;
         a.category_id = 1;
         a.category_name = "Systems";
-        a.title = std::format("V3 Extreme Performance Article #{} (gen {})", a.id, gen);
-        a.summary = "Zero-wait reactor fast-path with cooperative WorkPool offload and off-reactor snapshot reaper.";
-        if (i < prewarm_cnt) {
-            a.body_markdown = "## Hot Prewarmed\nFast inline zero-copy ARD5 frame with precompressed gzip.\n"
-                              "FsusBlogV3 specialized pure-std C++23 named-module reactor benchmark payload.\n";
-            a.body_html = markdown::render_safe_html(a.body_markdown);
+        const bool prewarm = i < prewarm_cnt;
+        a.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{
+                std::format("V3 Extreme Performance Article #{} (gen {})", a.id, gen),
+                prewarm ? "## Hot Prewarmed\nFast inline zero-copy ARD5 frame with precompressed gzip.\n"
+                          "FsusBlogV3 specialized pure-std C++23 named-module reactor benchmark payload.\n"
+                        : cold_md,
+                "Zero-wait reactor fast-path with cooperative WorkPool offload and off-reactor snapshot reaper."});
+        if (prewarm) {
+            a.body_html = markdown::render_safe_html(a.body_markdown());
             auto art = std::make_shared<server::PublishedArticleArtifact>();
             art->detail_aeds = contracts::encode_article_detail_frame(gen, a);
             art->detail_aeds_gzip = zip::gzip_compress(art->detail_aeds, 1);
             art->page_html = std::vector<std::uint8_t>(a.body_html.begin(), a.body_html.end());
             art->page_html_gzip = zip::gzip_compress(art->page_html, 1);
             snap->prewarmed_articles[a.id] = std::move(art);
-        } else {
-            a.body_markdown = cold_md;
         }
         snap->article_index_by_id[a.id] = i;
     }
