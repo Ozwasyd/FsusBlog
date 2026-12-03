@@ -231,8 +231,11 @@ bool Connection::goaway(const Sink& sink, std::uint32_t code) {
 }
 
 std::size_t Connection::find_slot(std::uint32_t id) const noexcept {
-    if (id != 0 && active_streams_ == 0) return StreamCap;
-    if (id == 0 && active_streams_ >= StreamCap) return StreamCap;
+    if (id == 0) {
+        const ReadyMask free_bits = ~active_mask_;
+        return free_bits == 0 ? StreamCap : static_cast<std::size_t>(std::countr_zero(free_bits));
+    }
+    if (active_streams_ == 0) return StreamCap;
     if (stream_ids_.front() == id) return 0;
 #if defined(__x86_64__) || defined(_M_X64)
     const auto target = _mm_set1_epi32(static_cast<int>(id));
@@ -266,13 +269,17 @@ void Connection::refresh_send_ready(std::size_t slot) noexcept {
 
 void Connection::release(std::size_t slot) noexcept {
     if (slot >= StreamCap || stream_ids_[slot] == 0) return;
-    send_ready_ &= ~(ReadyMask{1} << slot);
+    const auto mask = ~(ReadyMask{1} << slot);
+    active_mask_ &= mask;
+    receiving_mask_ &= mask;
+    replied_mask_ &= mask;
+    send_ready_ &= mask;
     auto& stream = streams_[slot];
     buffered_ -= stream.received;
     if (stream.response) owned_response_bytes_ -= owned_response_cost(*stream.response);
     stream_ids_[slot] = 0;
     --active_streams_;
-    stream = Stream{};
+    stream.reset_for_reuse();
 }
 
 void Connection::note_stream_completed() noexcept {
@@ -337,11 +344,10 @@ bool Connection::grow_recv_windows(std::uint32_t next_stream_win, const Sink& si
         conn_recv_window_ += conn_delta;
     }
 
-    for (std::size_t i = 0; i < streams_.size(); ++i) {
-        if (stream_ids_[i] != 0 && !streams_[i].dispatched) {
-            const std::uint32_t room = MaxStreamId - streams_[i].recv_window;
-            streams_[i].recv_window += std::min(stream_delta, room);
-        }
+    for (ReadyMask rm = receiving_mask_; rm != 0; rm &= rm - ReadyMask{1}) {
+        const auto i = static_cast<std::size_t>(std::countr_zero(rm));
+        const std::uint32_t room = MaxStreamId - streams_[i].recv_window;
+        streams_[i].recv_window += std::min(stream_delta, room);
     }
     target_stream_window_ = next_stream_win;
     target_conn_window_ = next_conn_win;
@@ -394,20 +400,14 @@ std::size_t Connection::recommended_data_frame_cap() const noexcept {
 }
 
 bool Connection::has_receiving_stream() const noexcept {
-    if (active_streams_ == 0) return false;
-    for (std::size_t i = 0; i < streams_.size(); ++i) {
-        if (stream_ids_[i] != 0 && !streams_[i].dispatched) return true;
-    }
-    return false;
+    return receiving_mask_ != 0;
 }
 
 bool Connection::has_stalled_response(std::int64_t now_ns) const noexcept {
-    if (active_streams_ == 0) return false;
-    for (std::size_t i = 0; i < streams_.size(); ++i) {
+    for (ReadyMask rm = replied_mask_; rm != 0; rm &= rm - ReadyMask{1}) {
+        const auto i = static_cast<std::size_t>(std::countr_zero(rm));
         const auto& stream = streams_[i];
-        if (stream_ids_[i] != 0 && stream.replied && (!stream.file || stream.file->next_pace_ns <= now_ns)) {
-            return true;
-        }
+        if (!stream.file || stream.file->next_pace_ns <= now_ns) return true;
     }
     return false;
 }
@@ -500,6 +500,7 @@ bool Connection::finish(std::size_t slot, const Sink& sink, const Dispatch& disp
     }
     stream.method = stream.request.method;
     stream.dispatched = true;
+    receiving_mask_ &= ~(ReadyMask{1} << slot);
     auto response = dispatch(id, stream.request);
     if (!response) return true;
     const ResponseMeta meta{stream.request.trace_id, stream.request.is_https};
@@ -563,41 +564,51 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
         }
     }
 
-    bool has_trace = false, has_alt_svc = false;
-    bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
-    for (const auto& h : response.headers) {
-        if (is_hop_by_hop_or_managed_response_header(h.name)) continue;
-        if (h.name.size() == 7 && http::ascii_iequals(h.name, "alt-svc")) has_alt_svc = true;
-        if (response.use_static_security_headers) {
-            const std::size_t hlen = h.name.size();
-            switch (hlen) {
-                case 15:
-                    if (http::ascii_iequals(h.name, "X-Frame-Options")) ov_xfo = true;
-                    else if (http::ascii_iequals(h.name, "Referrer-Policy")) ov_ref = true;
-                    else if (http::ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
-                    break;
-                case 18:
-                    if (http::ascii_iequals(h.name, "Permissions-Policy")) ov_perm = true;
-                    break;
-                case 22:
-                    if (http::ascii_iequals(h.name, "X-Content-Type-Options")) ov_nosniff = true;
-                    break;
-                case 23:
-                    if (http::ascii_iequals(h.name, "Content-Security-Policy")) ov_csp = true;
-                    break;
-                case 25:
-                    if (http::ascii_iequals(h.name, "Strict-Transport-Security")) ov_hsts = true;
-                    break;
-                default:
-                    if (hlen == wire::headers::TraceId.size() && http::ascii_iequals(h.name, wire::headers::TraceId)) {
-                        has_trace = true;
-                    }
-                    break;
-            }
-        }
-        if (!encoder.append(h.name, h.value)) {
+    // Emit inline zero-alloc fast headers first (guaranteed non-hop-by-hop, non-security, pre-lowercased).
+    for (const auto& fh : response.fast_headers()) {
+        if (!encoder.append(http::Response::fast_header_lower_name(fh.id), fh.value())) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
+        }
+    }
+
+    bool has_trace = false, has_alt_svc = false;
+    bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
+    if (!response.headers.empty()) {
+        for (const auto& h : response.headers) {
+            if (is_hop_by_hop_or_managed_response_header(h.name)) continue;
+            if (h.name.size() == 7 && http::ascii_iequals(h.name, "alt-svc")) has_alt_svc = true;
+            if (response.use_static_security_headers) {
+                const std::size_t hlen = h.name.size();
+                switch (hlen) {
+                    case 15:
+                        if (http::ascii_iequals(h.name, "X-Frame-Options")) ov_xfo = true;
+                        else if (http::ascii_iequals(h.name, "Referrer-Policy")) ov_ref = true;
+                        else if (http::ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
+                        break;
+                    case 18:
+                        if (http::ascii_iequals(h.name, "Permissions-Policy")) ov_perm = true;
+                        break;
+                    case 22:
+                        if (http::ascii_iequals(h.name, "X-Content-Type-Options")) ov_nosniff = true;
+                        break;
+                    case 23:
+                        if (http::ascii_iequals(h.name, "Content-Security-Policy")) ov_csp = true;
+                        break;
+                    case 25:
+                        if (http::ascii_iequals(h.name, "Strict-Transport-Security")) ov_hsts = true;
+                        break;
+                    default:
+                        if (hlen == wire::headers::TraceId.size() && http::ascii_iequals(h.name, wire::headers::TraceId)) {
+                            has_trace = true;
+                        }
+                        break;
+                }
+            }
+            if (!encoder.append(h.name, h.value)) {
+                close_resp_fd();
+                return stream_error(sink, id, Internal);
+            }
         }
     }
 
@@ -663,6 +674,7 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
         stream.file->pace_bytes_per_sec = response.sendfile_pace_bytes_per_sec;
         stream.file->still_valid = std::move(response.sendfile_still_valid);
         stream.replied = true;
+        replied_mask_ |= (ReadyMask{1} << slot);
         refresh_send_ready(slot);
     } else {
         owned_response_bytes_ += owned_cost;
@@ -671,6 +683,7 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
         stream.request.reset_for_reuse();
         stream.response = std::make_shared<http::Response>(std::move(response));
         stream.replied = true;
+        replied_mask_ |= (ReadyMask{1} << slot);
         refresh_send_ready(slot);
     }
     return true;
@@ -708,8 +721,8 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
             if (!charge_control_flood(sink, 1)) return false;
             const auto next = ingress_.peer_settings().initial_window_size;
             const auto change = static_cast<std::int64_t>(next) - initial_credit_;
-            for (std::size_t i = 0; i < streams_.size(); ++i) {
-                if (stream_ids_[i] == 0) continue;
+            for (ReadyMask am = active_mask_; am != 0; am &= am - ReadyMask{1}) {
+                const auto i = static_cast<std::size_t>(std::countr_zero(am));
                 auto& stream = streams_[i];
                 if (stream.send_credit + change > MaxStreamId) return connection_error(sink, Flow);
                 stream.send_credit += change;
@@ -747,17 +760,19 @@ bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch
             if (slot >= StreamCap) return stream_error(sink, last_stream_, Refused);
             if (slot >= streams_.size()) streams_.resize(slot + 1);
             auto& stream = streams_[slot];
-            stream = Stream{};
+            stream.reset_for_reuse();
             const auto status = http::prepare_h2c_request(headers_, header.end_stream, stream.request, stream.length);
             if (status == http::H2RequestStatus::BodyTooLarge) {
-                stream = Stream{};
+                stream.reset_for_reuse();
                 return emit_413_and_reject(last_stream_, header.end_stream, sink);
             }
             if (status != http::H2RequestStatus::Ok) {
-                stream = Stream{};
+                stream.reset_for_reuse();
                 return stream_error(sink, last_stream_, Protocol);
             }
             stream_ids_[slot] = last_stream_;
+            active_mask_ |= (ReadyMask{1} << slot);
+            receiving_mask_ |= (ReadyMask{1} << slot);
             ++active_streams_;
             stream.send_credit = initial_credit_;
             // Grant at least the highest pending/current local initial receive window to prevent

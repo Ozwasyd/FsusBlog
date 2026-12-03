@@ -1249,6 +1249,90 @@ void test_http2_output_ring_wraparound() {
     check(actual == expected, "Flat ring buffer preserves exact wire order across wrap and growth");
 }
 
+void test_http2_phase12_slab_shared_pin_and_fast_headers() {
+    using namespace http2;
+
+    // 1. OutputQueue circular header copy slab wraparound + overflow fallback (>4096B)
+    {
+        OutputQueue queue;
+        std::vector<std::uint8_t> expected;
+        std::vector<std::uint8_t> actual;
+        const OutputQueue::Write collect = [&](auto spans, bool&) -> std::ptrdiff_t {
+            std::ptrdiff_t total = 0;
+            for (const auto& s : spans) {
+                actual.insert(actual.end(), s.data, s.data + s.size);
+                total += static_cast<std::ptrdiff_t>(s.size);
+            }
+            return total;
+        };
+        auto push_hdr = [&](std::uint32_t sid, std::size_t plen, std::uint8_t fill) {
+            std::array<std::uint8_t, FrameHeaderSize> hdr{};
+            std::vector<std::uint8_t> pay(plen, fill);
+            check(write_frame_header(hdr, static_cast<std::uint32_t>(plen), 1, 4, sid) &&
+                  queue.push(hdr, pay, {}), "Push copied HEADERS frame into circular slab");
+            expected.insert(expected.end(), hdr.begin(), hdr.end());
+            expected.insert(expected.end(), pay.begin(), pay.end());
+        };
+        // Push 5 x 3000B (15000B inside 16384B slab), flush partially, then push 3 x 3000B (wraps to offset 0!)
+        for (std::uint32_t i = 0; i < 5; ++i) push_hdr(2 * i + 1, 3000, static_cast<std::uint8_t>(0x10 + i));
+        check(queue.flush(collect) == WriteResult::Progress, "Flush first slab batch");
+        for (std::uint32_t i = 5; i < 12; ++i) push_hdr(2 * i + 1, 3000, static_cast<std::uint8_t>(0x20 + i));
+        // Push an oversized 5000B frame (exceeds 4096B slab max entry -> heap fallback)
+        push_hdr(99, 5000, 0xAB);
+        while (!queue.empty()) check(queue.flush(collect) == WriteResult::Progress, "Drain slab + fallback frames");
+        check(actual == expected, "Circular copy slab preserves exact bytes across wraparound and heap fallback");
+    }
+
+    // 2. Direct Frame::pin zero-map shared-body owner lifetime
+    {
+        OutputQueue queue;
+        static constexpr std::array<std::uint8_t, 64> kSharedBytes{};
+        auto guard = std::make_shared<int>(42);
+        auto owner = std::make_shared<http::Response>(http::Response::aeds_shared(guard, kSharedBytes, 200));
+        std::weak_ptr<const http::Response> w_owner = owner;
+        std::array<std::uint8_t, FrameHeaderSize> hdr{};
+        check(write_frame_header(hdr, 32, 0, 0, 1) && queue.push(hdr, std::span(kSharedBytes).first(32), owner), "Push shared frame 1");
+        check(write_frame_header(hdr, 32, 0, 1, 1) && queue.push(hdr, std::span(kSharedBytes).last(32), owner), "Push shared frame 2");
+        owner.reset();
+        check(!w_owner.expired(), "Shared Response owner stays alive via Frame::pin while queued");
+        const OutputQueue::Write sink = [](auto spans, bool&) -> std::ptrdiff_t {
+            std::ptrdiff_t n = 0;
+            for (const auto& s : spans) n += static_cast<std::ptrdiff_t>(s.size);
+            return n;
+        };
+        check(queue.flush(sink) == WriteResult::Progress && queue.empty() && w_owner.expired(),
+              "Shared Response owner releases cleanly once Frame::pin drains");
+    }
+
+    // 3. Response inline zero-alloc fast headers (set, overwrite, overflow >38B, >4 slots, remove)
+    {
+        http::Response r;
+        r.set_header("X-Fsus-Search-Index-Generation", "42");
+        r.set_header("Content-Encoding", "gzip");
+        r.set_header("Vary", "Accept-Encoding");
+        r.set_header("Cache-Control", "public, max-age=31536000, immutable");
+        check(r.headers.empty() && r.fast_headers().size() == 4 && r.has_fast_content_encoding(),
+              "4 hot public headers fit inline with zero std::vector allocation");
+        check(r.header("x-fsus-search-index-generation") == "42" &&
+              r.header("content-encoding") == "gzip" &&
+              r.header("cache-control") == "public, max-age=31536000, immutable",
+              "Case-insensitive Response::header lookup matches inline fast slots");
+        // Overwrite in place
+        r.set_header("cache-control", "no-store");
+        check(r.headers.empty() && r.header("Cache-Control") == "no-store", "Inline overwrite updates in place");
+        // Overflow >38B moves out of inline into vector without leaving stale inline value
+        const std::string long_etag(64, 'a');
+        r.set_header("ETag", long_etag);
+        check(r.header("ETag") == long_etag && r.headers.size() == 1, "Long ETag spills cleanly to vector");
+        r.set_header("Cache-Control", std::string(45, 'c'));
+        check(r.header("Cache-Control") == std::string(45, 'c') && r.fast_headers().size() == 3,
+              "Overwriting inline slot with >38B value evicts inline slot cleanly");
+        r.remove_header("Content-Encoding");
+        check(!r.has_fast_content_encoding() && !r.header("Content-Encoding").has_value(),
+              "remove_header clears inline Content-Encoding slot and mask bit");
+    }
+}
+
 const fsus::test::Registrar reg_h2_frames{"http2", "frame_codec", fsus::test::Tier::Fast, test_http2_frame_codec};
 const fsus::test::Registrar reg_h2_hpack{"http2", "hpack", fsus::test::Tier::Fast, test_http2_hpack};
 const fsus::test::Registrar reg_h2_ingress{"http2", "connection_ingress", fsus::test::Tier::Fast, test_http2_connection_ingress};
@@ -1263,5 +1347,6 @@ const fsus::test::Registrar reg_h2_inline_ctrl{"http2", "inline_control_frames",
 const fsus::test::Registrar reg_h2_gather{"http2", "output_gather_batch", fsus::test::Tier::Fast, test_http2_output_gather_batch};
 const fsus::test::Registrar reg_h2_interleaved{"http2", "interleaved_output_owners", fsus::test::Tier::Fast, test_http2_interleaved_output_owners};
 const fsus::test::Registrar reg_h2_ring{"http2", "output_ring_wraparound", fsus::test::Tier::Fast, test_http2_output_ring_wraparound};
+const fsus::test::Registrar reg_h2_p12{"http2", "phase12_slab_shared_pin_and_fast_headers", fsus::test::Tier::Fast, test_http2_phase12_slab_shared_pin_and_fast_headers};
 
 } // namespace

@@ -98,15 +98,16 @@ PacketKeys derive_next_key_phase(const PacketKeys& current) noexcept {
     return next;
 }
 
-bool protect_packet(
+bool protect_packet_from(
     const PacketKeys& keys,
     std::span<std::uint8_t> packet_buf,
     std::size_t header_len,
     std::size_t pn_offset,
     std::size_t pn_len,
     std::uint64_t packet_number,
-    std::size_t plaintext_len) noexcept {
+    std::span<const std::uint8_t> plaintext) noexcept {
     if (!keys.ready || pn_len < 1 || pn_len > 4 || pn_offset + pn_len != header_len) return false;
+    const std::size_t plaintext_len = plaintext.size();
     const std::size_t total_len = header_len + plaintext_len + AeadTagSize;
     if (total_len > packet_buf.size() || pn_offset + 4 + 16 > total_len) return false;
 
@@ -115,7 +116,7 @@ bool protect_packet(
     keys.aead.seal(
         nonce,
         packet_buf.first(header_len),
-        packet_buf.subspan(header_len, plaintext_len),
+        plaintext,
         packet_buf.data() + header_len,
         tag);
     std::memcpy(packet_buf.data() + header_len + plaintext_len, tag.data(), 16);
@@ -132,6 +133,29 @@ bool protect_packet(
         packet_buf[pn_offset + i] ^= mask[1 + i];
     }
     return true;
+}
+
+bool protect_packet(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t header_len,
+    std::size_t pn_offset,
+    std::size_t pn_len,
+    std::uint64_t packet_number,
+    std::size_t plaintext_len) noexcept {
+    if (!keys.ready || pn_len < 1 || pn_len > 4 || pn_offset + pn_len != header_len) return false;
+    const std::size_t total_len = header_len + plaintext_len + AeadTagSize;
+    if (total_len > packet_buf.size() || pn_offset + 4 + 16 > total_len) return false;
+    if (plaintext_len <= 2048) [[likely]] {
+        std::uint8_t pt_stack[2048];
+        if (plaintext_len > 0) std::memcpy(pt_stack, packet_buf.data() + header_len, plaintext_len);
+        return protect_packet_from(
+            keys, packet_buf, header_len, pn_offset, pn_len, packet_number,
+            std::span<const std::uint8_t>(pt_stack, plaintext_len));
+    }
+    return protect_packet_from(
+        keys, packet_buf, header_len, pn_offset, pn_len, packet_number,
+        packet_buf.subspan(header_len, plaintext_len));
 }
 
 bool remove_header_protection(
@@ -181,12 +205,21 @@ bool decrypt_packet_payload(
     const std::size_t ct_len = packet_buf.size() - info.header_len - AeadTagSize;
     const auto nonce = aead_keys.make_nonce(info.packet_number);
     const std::span<const std::uint8_t, 16> tag(packet_buf.data() + info.header_len + ct_len, 16);
-    if (!aead_keys.aead.open(
-            nonce,
-            packet_buf.first(info.header_len),
-            packet_buf.subspan(info.header_len, ct_len),
-            tag,
-            packet_buf.data() + info.header_len)) {
+    const auto aad = packet_buf.first(info.header_len);
+    const auto ct = packet_buf.subspan(info.header_len, ct_len);
+
+    // Use a disjoint output buffer so AesGcmContext::open() executes the single-pass stitched 8-way
+    // hardware AES-GCM pipeline AND leaves packet_buf untouched on authentication failure (RFC 9001 §6).
+    if (ct_len <= 2048) [[likely]] {
+        std::uint8_t pt_stack[2048];
+        if (!aead_keys.aead.open(nonce, aad, ct, tag, pt_stack)) {
+            return false;
+        }
+        if (ct_len > 0) std::memcpy(packet_buf.data() + info.header_len, pt_stack, ct_len);
+        out_payload_len = ct_len;
+        return true;
+    }
+    if (!aead_keys.aead.open(nonce, aad, ct, tag, packet_buf.data() + info.header_len)) {
         return false;
     }
     out_payload_len = ct_len;

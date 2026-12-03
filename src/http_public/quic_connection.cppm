@@ -97,6 +97,11 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> open_local_bidi_stream();
     [[nodiscard]] std::optional<std::uint64_t> open_local_uni_stream();
     [[nodiscard]] std::size_t write_stream(std::uint64_t stream_id, std::span<const std::uint8_t> data, bool fin = false);
+    [[nodiscard]] std::size_t write_stream_pair(
+        std::uint64_t stream_id,
+        std::span<const std::uint8_t> head,
+        std::span<const std::uint8_t> body,
+        bool fin = false);
     [[nodiscard]] std::size_t stream_send_buffered(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] bool stream_can_send_more(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] std::size_t read_stream(std::uint64_t stream_id, std::vector<std::uint8_t>& out, std::size_t max_bytes, bool& out_fin);

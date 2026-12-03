@@ -52,6 +52,17 @@ struct InitialKeys {
 // RFC 9001 §6 1-RTT Key Phase Update ("quic ku")
 [[nodiscard]] PacketKeys derive_next_key_phase(const PacketKeys& current) noexcept;
 
+// Zero-allocation QUIC packet protection from disjoint plaintext (single-pass stitched AES-GCM + HP).
+// packet_buf must hold [0..header_len) header and have total size == header_len + plaintext.size() + 16.
+[[nodiscard]] bool protect_packet_from(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t header_len,
+    std::size_t pn_offset,
+    std::size_t pn_len,
+    std::uint64_t packet_number,
+    std::span<const std::uint8_t> plaintext) noexcept;
+
 // Zero-allocation in-place QUIC packet protection (AEAD seal + RFC 9001 §5.4 Header Protection)
 // packet_buf must hold [0..header_len) header, [header_len..header_len+plaintext_len) plaintext,
 // and 16 trailing bytes for AEAD tag (total size == header_len + plaintext_len + 16).

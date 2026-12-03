@@ -455,11 +455,11 @@ bool ServerConnection::emit_413_and_reject(std::uint64_t sid, bool rx_fin) {
         release_request_stream(sid);
         return true;
     }
-    std::vector<std::uint8_t> frame;
-    frame.reserve(8 + encoded_headers_.size());
-    append_h3_frame_header(frame, frame_type::Headers, encoded_headers_.size());
-    frame.insert(frame.end(), encoded_headers_.begin(), encoded_headers_.end());
-    (void)quic_.write_stream(sid, frame, true);
+    std::array<std::uint8_t, 16> fh_buf;
+    const std::size_t tlen = quic::write_varint(fh_buf.data(), fh_buf.size(), frame_type::Headers);
+    const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, encoded_headers_.size());
+    (void)quic_.write_stream_pair(
+        sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), encoded_headers_, true);
     if (!rx_fin) quic_.stop_sending(sid, h3_error::NoError);
     ++streams_completed_delta_;
     release_request_stream(sid);
@@ -524,43 +524,55 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         }
     }
 
-    bool has_trace = false, has_alt_svc = false;
-    bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
-    for (const auto& h : response.headers) {
-        if (is_hop_by_hop_or_managed_response_header(h.name)) continue;
-        const std::size_t hlen = h.name.size();
-        if (hlen == 7 && http::ascii_iequals(h.name, "alt-svc")) has_alt_svc = true;
-        if (response.use_static_security_headers) {
-            switch (hlen) {
-                case 15:
-                    if (http::ascii_iequals(h.name, "X-Frame-Options")) ov_xfo = true;
-                    else if (http::ascii_iequals(h.name, "Referrer-Policy")) ov_ref = true;
-                    else if (http::ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
-                    break;
-                case 18:
-                    if (http::ascii_iequals(h.name, "Permissions-Policy")) ov_perm = true;
-                    break;
-                case 22:
-                    if (http::ascii_iequals(h.name, "X-Content-Type-Options")) ov_nosniff = true;
-                    break;
-                case 23:
-                    if (http::ascii_iequals(h.name, "Content-Security-Policy")) ov_csp = true;
-                    break;
-                case 25:
-                    if (http::ascii_iequals(h.name, "Strict-Transport-Security")) ov_hsts = true;
-                    break;
-                default:
-                    if (hlen == wire::headers::TraceId.size() && http::ascii_iequals(h.name, wire::headers::TraceId)) {
-                        has_trace = true;
-                    }
-                    break;
-            }
-        }
-        if (!enc.append(h.name, h.value)) {
+    // Emit zero-alloc inline fast headers first (guaranteed non-hop-by-hop, non-security, pre-lowercased).
+    for (const auto& fh : response.fast_headers()) {
+        if (!enc.append(http::Response::fast_header_lower_name(fh.id), fh.value())) {
             close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
+        }
+    }
+
+    bool has_trace = false, has_alt_svc = false;
+    bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
+    if (!response.headers.empty()) {
+        for (const auto& h : response.headers) {
+            if (is_hop_by_hop_or_managed_response_header(h.name)) continue;
+            const std::size_t hlen = h.name.size();
+            if (hlen == 7 && http::ascii_iequals(h.name, "alt-svc")) has_alt_svc = true;
+            if (response.use_static_security_headers) {
+                switch (hlen) {
+                    case 15:
+                        if (http::ascii_iequals(h.name, "X-Frame-Options")) ov_xfo = true;
+                        else if (http::ascii_iequals(h.name, "Referrer-Policy")) ov_ref = true;
+                        else if (http::ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
+                        break;
+                    case 18:
+                        if (http::ascii_iequals(h.name, "Permissions-Policy")) ov_perm = true;
+                        break;
+                    case 22:
+                        if (http::ascii_iequals(h.name, "X-Content-Type-Options")) ov_nosniff = true;
+                        break;
+                    case 23:
+                        if (http::ascii_iequals(h.name, "Content-Security-Policy")) ov_csp = true;
+                        break;
+                    case 25:
+                        if (http::ascii_iequals(h.name, "Strict-Transport-Security")) ov_hsts = true;
+                        break;
+                    default:
+                        if (hlen == wire::headers::TraceId.size() && http::ascii_iequals(h.name, wire::headers::TraceId)) {
+                            has_trace = true;
+                        }
+                        break;
+                }
+            }
+            if (!enc.append(h.name, h.value)) {
+                close_resp_fd();
+                quic_.reset_stream(sid, h3_error::InternalError);
+                release_request_stream(sid);
+                return true;
+            }
         }
     }
 
@@ -616,12 +628,13 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         return true;
     }
 
-    std::vector<std::uint8_t> hdr_frame;
-    hdr_frame.reserve(8 + encoded_headers_.size());
-    append_h3_frame_header(hdr_frame, frame_type::Headers, encoded_headers_.size());
-    hdr_frame.insert(hdr_frame.end(), encoded_headers_.begin(), encoded_headers_.end());
-    const std::size_t wrote_hdr = quic_.write_stream(sid, hdr_frame, end_with_headers);
-    if (wrote_hdr != hdr_frame.size()) {
+    std::array<std::uint8_t, 16> fh_buf;
+    const std::size_t tlen = quic::write_varint(fh_buf.data(), fh_buf.size(), frame_type::Headers);
+    const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, encoded_headers_.size());
+    const std::size_t hdr_total = tlen + llen + encoded_headers_.size();
+    const std::size_t wrote_hdr = quic_.write_stream_pair(
+        sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), encoded_headers_, end_with_headers);
+    if (wrote_hdr != hdr_total) {
         close_resp_fd();
         quic_.reset_stream(sid, h3_error::InternalError);
         release_request_stream(sid);
@@ -643,13 +656,15 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     st.body_sent = 0;
 
     if (is_file) {
-        st.file = sys::FileFd(std::exchange(response.sendfile_fd, -1));
-        st.file_offset = response.sendfile_offset;
-        st.file_length = response.sendfile_length;
-        st.file_burst_bytes = response.sendfile_burst_bytes;
-        st.file_pace_bytes_per_sec = response.sendfile_pace_bytes_per_sec;
-        st.file_still_valid = std::move(response.sendfile_still_valid);
-        st.next_pace_ns = 0;
+        auto fd = sys::FileFd(std::exchange(response.sendfile_fd, -1));
+        st.file = std::make_unique<FileStream>();
+        st.file->fd = std::make_shared<sys::FileFd>(std::move(fd));
+        st.file->offset = response.sendfile_offset;
+        st.file->length = response.sendfile_length;
+        st.file->burst_bytes = response.sendfile_burst_bytes;
+        st.file->pace_bytes_per_sec = response.sendfile_pace_bytes_per_sec;
+        st.file->still_valid = std::move(response.sendfile_still_valid);
+        st.file->next_pace_ns = 0;
     } else {
         st.owned_cost = owned_cost;
         owned_response_bytes_ += owned_cost;
@@ -865,7 +880,8 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
 bool ServerConnection::on_datagram(std::span<const std::uint8_t> datagram,
                                    std::int64_t now_ns,
                                    const Dispatch& dispatch,
-                                   const OnStreamReset& on_reset) {
+                                   const OnStreamReset& on_reset,
+                                   const FileReader& read_file) {
     if (!quic_.on_datagram(datagram, now_ns)) return false;
     ensure_local_uni_streams();
 
@@ -887,7 +903,7 @@ bool ServerConnection::on_datagram(std::span<const std::uint8_t> datagram,
             }
         }
     }
-    (void)pump(now_ns);
+    (void)pump(now_ns, read_file);
     return !quic_.is_closed();
 }
 
@@ -900,127 +916,173 @@ bool ServerConnection::complete(std::uint64_t stream_id, http::Response response
     return respond_on_stream(it->second, std::move(response), meta);
 }
 
-std::size_t ServerConnection::pump(std::int64_t now_ns) {
-    if (respond_rr_order_.empty() || quic_.is_closed()) return 0;
+bool ServerConnection::complete_file_read(std::uint64_t stream_id, const std::shared_ptr<FileRead>& read) noexcept {
+    auto it = req_streams_.find(stream_id);
+    if (it == req_streams_.end() || !it->second.file || it->second.file->read != read) return false;
+    it->second.file->read_ready = true;
+    return true;
+}
+
+std::size_t ServerConnection::pump(std::int64_t now_ns, const FileReader& read_file) {
+    if (respond_rr_order_.empty() || quic_.is_closed() || quic_.is_draining()) return 0;
     std::size_t frames_written = 0;
     const std::size_t n = respond_rr_order_.size();
-    std::vector<std::uint64_t> finished_sids;
+    std::array<std::uint64_t, 64> finished_sids;
+    std::size_t finished_cnt = 0;
+    auto mark_finished = [&](std::uint64_t sid) noexcept {
+        if (finished_cnt < finished_sids.size()) finished_sids[finished_cnt++] = sid;
+    };
 
-    for (std::size_t step = 0; step < n && frames_written < 64; ++step) {
+    for (std::size_t step = 0; step < n && frames_written < 64 && finished_cnt < finished_sids.size(); ++step) {
         const std::size_t idx = (respond_rr_cursor_ + step) % n;
         const std::uint64_t sid = respond_rr_order_[idx];
         auto it = req_streams_.find(sid);
         if (it == req_streams_.end() || it->second.phase != ReqPhase::Responding) continue;
         auto& st = it->second;
 
-        if (quic_.stream_send_buffered(sid) >= StreamSendHighWater || !quic_.stream_can_send_more(sid)) {
+        const std::size_t buffered = quic_.stream_send_buffered(sid);
+        if (buffered >= StreamSendHighWater || !quic_.stream_can_send_more(sid)) {
             continue;
         }
 
-        if (st.file.valid()) {
-            if (st.file_still_valid && !st.file_still_valid()) {
+        if (st.file) {
+            auto& file = *st.file;
+            if (file.still_valid && !file.still_valid()) {
                 quic_.reset_stream(sid, h3_error::InternalError);
-                finished_sids.push_back(sid);
+                mark_finished(sid);
                 continue;
             }
-            const bool paced = st.file_pace_bytes_per_sec > 0 && st.body_sent >= st.file_burst_bytes;
-            if (paced && now_ns > 0 && st.next_pace_ns > now_ns) {
+            const bool paced = file.pace_bytes_per_sec > 0 && st.body_sent >= file.burst_bytes;
+            if (paced && now_ns > 0 && file.next_pace_ns > now_ns) {
                 continue;
             }
-            const std::size_t remaining = st.file_length - st.body_sent;
+            const std::size_t remaining = file.length - st.body_sent;
             std::size_t chunk = std::min<std::size_t>(remaining, OutboundDataFrameChunk);
-            if (!paced && st.file_burst_bytes > 0 && st.body_sent < st.file_burst_bytes) {
-                chunk = std::min<std::size_t>(chunk, st.file_burst_bytes - st.body_sent);
+            if (!paced && file.burst_bytes > 0 && st.body_sent < file.burst_bytes) {
+                chunk = std::min<std::size_t>(chunk, file.burst_bytes - st.body_sent);
             }
             // Also keep room for DATA frame header (max 16 bytes) inside QUIC stream buffer
-            const std::size_t qroom = (quic::QuicConnection::MaxStreamSendBuffer > quic_.stream_send_buffered(sid) + 32)
-                ? (quic::QuicConnection::MaxStreamSendBuffer - quic_.stream_send_buffered(sid) - 32) : 0;
+            const std::size_t qroom = (quic::QuicConnection::MaxStreamSendBuffer > buffered + 32)
+                ? (quic::QuicConnection::MaxStreamSendBuffer - buffered - 32) : 0;
             chunk = std::min(chunk, qroom);
             if (chunk == 0) continue;
 
-            file_scratch_.resize(chunk);
-            std::size_t actual = 0;
-            try {
-                actual = st.file.pread_exact(std::span(file_scratch_).first(chunk), st.file_offset + st.body_sent);
-            } catch (...) {
-                actual = 0;
+            std::span<const std::uint8_t> payload_span{};
+            if (read_file) {
+                if (!file.read) {
+                    if (now_ns > 0 && file_retry_ns_ > now_ns) continue;
+                    file.read = read_file(sid, file.fd, file.offset + st.body_sent, chunk);
+                    if (!file.read) {
+                        if (now_ns > 0) file_retry_ns_ = now_ns + 5'000'000LL;
+                    } else {
+                        file_retry_ns_ = 0;
+                    }
+                    continue;
+                }
+                if (!file.read_ready) continue;
+                const std::size_t actual = file.read->received;
+                if (actual != file.read->length || actual == 0 || actual > remaining) {
+                    quic_.reset_stream(sid, h3_error::InternalError);
+                    mark_finished(sid);
+                    continue;
+                }
+                payload_span = std::span<const std::uint8_t>(file.read->bytes.get(), actual);
+            } else {
+                // Synchronous fallback for standalone unit tests without an async FileReader.
+                file_scratch_.resize(chunk);
+                std::size_t actual = 0;
+                try {
+                    actual = file.fd->pread_exact(std::span(file_scratch_).first(chunk), file.offset + st.body_sent);
+                } catch (...) {
+                    actual = 0;
+                }
+                if (actual != chunk) {
+                    quic_.reset_stream(sid, h3_error::InternalError);
+                    mark_finished(sid);
+                    continue;
+                }
+                payload_span = std::span<const std::uint8_t>(file_scratch_.data(), actual);
             }
-            if (actual != chunk) {
-                quic_.reset_stream(sid, h3_error::InternalError);
-                finished_sids.push_back(sid);
-                continue;
-            }
-            const bool is_final = (st.body_sent + actual >= st.file_length);
 
-            std::array<std::uint8_t, 16> fh_buf{};
+            const std::size_t actual = payload_span.size();
+            const bool is_final = (st.body_sent + actual >= file.length);
+
+            std::array<std::uint8_t, 16> fh_buf;
             const std::size_t tlen = quic::write_varint(fh_buf.data(), fh_buf.size(), frame_type::Data);
             const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, actual);
-            (void)quic_.write_stream(sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), false);
-            (void)quic_.write_stream(sid, std::span(file_scratch_).first(actual), is_final);
+            (void)quic_.write_stream_pair(
+                sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), payload_span, is_final);
+            if (file.read) {
+                file.read.reset();
+                file.read_ready = false;
+            }
             st.body_sent += actual;
             ++frames_written;
 
             if (is_final) {
                 ++streams_completed_delta_;
-                finished_sids.push_back(sid);
+                mark_finished(sid);
             } else if (paced && now_ns > 0) {
                 const std::int64_t delay_ns = (static_cast<std::int64_t>(actual) * 1'000'000'000LL) /
-                                              static_cast<std::int64_t>(st.file_pace_bytes_per_sec);
-                st.next_pace_ns = now_ns + std::max<std::int64_t>(delay_ns, 1'000'000LL);
+                                              static_cast<std::int64_t>(file.pace_bytes_per_sec);
+                file.next_pace_ns = now_ns + std::max<std::int64_t>(delay_ns, 10'000LL);
             }
         } else {
             const auto mem = response_mem_body(st.response);
             const std::size_t remaining = (st.body_sent < mem.size()) ? (mem.size() - st.body_sent) : 0;
             if (remaining == 0) {
                 ++streams_completed_delta_;
-                finished_sids.push_back(sid);
+                mark_finished(sid);
                 continue;
             }
-            const std::size_t qroom = (quic::QuicConnection::MaxStreamSendBuffer > quic_.stream_send_buffered(sid) + 32)
-                ? (quic::QuicConnection::MaxStreamSendBuffer - quic_.stream_send_buffered(sid) - 32) : 0;
+            const std::size_t qroom = (quic::QuicConnection::MaxStreamSendBuffer > buffered + 32)
+                ? (quic::QuicConnection::MaxStreamSendBuffer - buffered - 32) : 0;
             const std::size_t chunk = std::min<std::size_t>({remaining, OutboundDataFrameChunk, qroom});
             if (chunk == 0) continue;
             const bool is_final = (st.body_sent + chunk >= mem.size());
 
-            std::array<std::uint8_t, 16> fh_buf{};
+            std::array<std::uint8_t, 16> fh_buf;
             const std::size_t tlen = quic::write_varint(fh_buf.data(), fh_buf.size(), frame_type::Data);
             const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, chunk);
-            (void)quic_.write_stream(sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), false);
-            (void)quic_.write_stream(sid, mem.subspan(st.body_sent, chunk), is_final);
+            (void)quic_.write_stream_pair(
+                sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen),
+                mem.subspan(st.body_sent, chunk), is_final);
             st.body_sent += chunk;
             ++frames_written;
             if (is_final) {
                 ++streams_completed_delta_;
-                finished_sids.push_back(sid);
+                mark_finished(sid);
             }
         }
         respond_rr_cursor_ = (idx + 1) % n;
     }
 
-    for (std::uint64_t sid : finished_sids) {
-        release_request_stream(sid);
+    for (std::size_t i = 0; i < finished_cnt; ++i) {
+        release_request_stream(finished_sids[i]);
     }
     return frames_written;
 }
 
 std::size_t ServerConnection::poll_transmit(std::int64_t now_ns,
                                             const quic::QuicConnection::DatagramSink& sink,
-                                            std::size_t max_datagrams) {
+                                            std::size_t max_datagrams,
+                                            const FileReader& read_file) {
     ensure_local_uni_streams();
-    (void)pump(now_ns);
+    (void)pump(now_ns, read_file);
     return quic_.poll_transmit(now_ns, sink, max_datagrams);
 }
 
-void ServerConnection::on_timeout(std::int64_t now_ns) {
+void ServerConnection::on_timeout(std::int64_t now_ns, const FileReader& read_file) {
     quic_.on_timeout(now_ns);
-    (void)pump(now_ns);
+    (void)pump(now_ns, read_file);
 }
 
 std::int64_t ServerConnection::next_deadline_ns() const noexcept {
     std::int64_t dl = quic_.next_deadline_ns();
+    if (file_retry_ns_ > 0 && (dl == 0 || file_retry_ns_ < dl)) dl = file_retry_ns_;
     for (const auto& [sid, st] : req_streams_) {
-        if (st.phase == ReqPhase::Responding && st.next_pace_ns > 0) {
-            if (dl == 0 || st.next_pace_ns < dl) dl = st.next_pace_ns;
+        if (st.phase == ReqPhase::Responding && st.file && st.file->next_pace_ns > 0) {
+            if (dl == 0 || st.file->next_pace_ns < dl) dl = st.file->next_pace_ns;
         }
     }
     return dl;

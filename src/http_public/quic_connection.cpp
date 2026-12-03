@@ -1070,7 +1070,7 @@ std::size_t QuicConnection::build_space_packet(
     if (approx_hdr + AeadTagSize + 4 > max_bytes || max_bytes > dst.size()) return 0;
     const std::size_t max_payload = max_bytes - approx_hdr - AeadTagSize;
 
-    std::array<std::uint8_t, MaxUdpDatagramBytes> frame_buf{};
+    std::array<std::uint8_t, MaxUdpDatagramBytes> frame_buf;
     std::size_t flen = 0;
     auto rem_span = [&]() { return std::span(frame_buf).subspan(flen, max_payload - flen); };
 
@@ -1335,9 +1335,10 @@ std::size_t QuicConnection::build_space_packet(
     }
     if (header_len == 0 || header_len + flen + AeadTagSize > dst.size()) return 0;
 
-    std::memcpy(dst.data() + header_len, frame_buf.data(), flen);
     const std::size_t total_len = header_len + flen + AeadTagSize;
-    if (!protect_packet(sp.tx_keys, dst.first(total_len), header_len, pn_offset, pn_len, pn, flen)) {
+    if (!protect_packet_from(
+            sp.tx_keys, dst.first(total_len), header_len, pn_offset, pn_len, pn,
+            std::span<const std::uint8_t>(frame_buf.data(), flen))) {
         return 0;
     }
 
@@ -1369,7 +1370,7 @@ std::size_t QuicConnection::poll_transmit(std::int64_t now_ns, const DatagramSin
     }
 
     std::size_t sent_dgrams = 0;
-    std::array<std::uint8_t, MaxUdpDatagramBytes> dgram{};
+    std::array<std::uint8_t, MaxUdpDatagramBytes> dgram;
 
     while (sent_dgrams < max_datagrams) {
         // Check congestion window & pacing for App-space bulk traffic (never block Handshake/ACK/CLOSE!)
@@ -1485,6 +1486,14 @@ std::optional<std::uint64_t> QuicConnection::open_local_uni_stream() {
 }
 
 std::size_t QuicConnection::write_stream(std::uint64_t stream_id, std::span<const std::uint8_t> data, bool fin) {
+    return write_stream_pair(stream_id, data, {}, fin);
+}
+
+std::size_t QuicConnection::write_stream_pair(
+    std::uint64_t stream_id,
+    std::span<const std::uint8_t> head,
+    std::span<const std::uint8_t> body,
+    bool fin) {
     auto it = streams_.find(stream_id);
     if (it == streams_.end()) return 0;
     auto& st = it->second;
@@ -1505,10 +1514,14 @@ std::size_t QuicConnection::write_stream(std::uint64_t stream_id, std::span<cons
         }
     }
 
+    const std::size_t total = head.size() + body.size();
     const std::size_t room = (st.tx_buf.size() < MaxStreamSendBuffer) ? (MaxStreamSendBuffer - st.tx_buf.size()) : 0;
-    const std::size_t take = std::min(data.size(), room);
-    if (take > 0) st.tx_buf.append(data.first(take));
-    if (fin && take == data.size()) st.tx_fin_queued = true;
+    const std::size_t take = std::min(total, room);
+    const std::size_t take_head = std::min(head.size(), take);
+    const std::size_t take_body = take - take_head;
+    if (take_head > 0) st.tx_buf.append(head.first(take_head));
+    if (take_body > 0) st.tx_buf.append(body.first(take_body));
+    if (fin && take == total) st.tx_fin_queued = true;
     return take;
 }
 

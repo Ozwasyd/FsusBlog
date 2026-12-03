@@ -22,10 +22,7 @@ export namespace fsus::test {
 }
 
 [[nodiscard]] inline std::optional<std::string_view> resp_header(const http::Response& r, std::string_view name) noexcept {
-    for (const auto& h : r.headers) {
-        if (ascii_iequals(h.name, name)) return h.value;
-    }
-    return std::nullopt;
+    return r.header(name);
 }
 
 struct RawHttpResult {

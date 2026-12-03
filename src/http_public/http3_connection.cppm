@@ -74,6 +74,14 @@ class ServerConnection {
 public:
     using Dispatch = std::function<std::optional<http::Response>(std::uint64_t, http::Request&)>;
     using OnStreamReset = std::function<void(std::uint64_t)>;
+    struct FileRead {
+        std::stop_source cancel;
+        std::unique_ptr<std::uint8_t[]> bytes;
+        std::size_t length = 0;
+        std::size_t received = 0;
+    };
+    using FileReader = std::function<std::shared_ptr<FileRead>(
+        std::uint64_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
 
     static constexpr std::size_t MaxBufferedResponseBytes = 8 * 1024 * 1024;
     static constexpr std::size_t StreamSendHighWater = 256 * 1024;
@@ -93,20 +101,25 @@ public:
     [[nodiscard]] bool on_datagram(std::span<const std::uint8_t> datagram,
                                    std::int64_t now_ns,
                                    const Dispatch& dispatch,
-                                   const OnStreamReset& on_reset = {});
+                                   const OnStreamReset& on_reset = {},
+                                   const FileReader& read_file = {});
 
     // Complete an asynchronously dispatched HTTP/3 request stream.
     [[nodiscard]] bool complete(std::uint64_t stream_id, http::Response response, ResponseMeta meta = {});
 
-    // Pump ready outbound response DATA frames (in-memory & paced sendfile_fd) into QUIC streams.
-    std::size_t pump(std::int64_t now_ns);
+    // Signal completion of an asynchronous file chunk read off the UDP reactor thread.
+    [[nodiscard]] bool complete_file_read(std::uint64_t stream_id, const std::shared_ptr<FileRead>& read) noexcept;
+
+    // Pump ready outbound response DATA frames (in-memory & async/paced sendfile_fd) into QUIC streams.
+    std::size_t pump(std::int64_t now_ns, const FileReader& read_file = {});
 
     // Pump response DATA frames and emit QUIC UDP datagrams via sink.
     std::size_t poll_transmit(std::int64_t now_ns,
                               const quic::QuicConnection::DatagramSink& sink,
-                              std::size_t max_datagrams = 64);
+                              std::size_t max_datagrams = 64,
+                              const FileReader& read_file = {});
 
-    void on_timeout(std::int64_t now_ns);
+    void on_timeout(std::int64_t now_ns, const FileReader& read_file = {});
     [[nodiscard]] std::int64_t next_deadline_ns() const noexcept;
 
     // Initiate RFC 9114 §5.2 graceful shutdown via HTTP/3 GOAWAY on the Control stream.
@@ -139,6 +152,21 @@ private:
         bool settings_received = false;
     };
 
+    struct FileStream {
+        ~FileStream() {
+            if (read) read->cancel.request_stop();
+        }
+        std::shared_ptr<const sys::FileFd> fd;
+        std::uint64_t offset = 0;
+        std::size_t length = 0;
+        std::size_t burst_bytes = 0;
+        std::size_t pace_bytes_per_sec = 0;
+        std::int64_t next_pace_ns = 0;
+        std::function<bool()> still_valid;
+        std::shared_ptr<FileRead> read;
+        bool read_ready = false;
+    };
+
     struct RequestStream {
         std::uint64_t id = 0;
         ReqPhase phase = ReqPhase::ExpectHeaders;
@@ -157,13 +185,7 @@ private:
         http::Response response;
         std::size_t owned_cost = 0;
         std::size_t body_sent = 0;
-        sys::FileFd file;
-        std::uint64_t file_offset = 0;
-        std::size_t file_length = 0;
-        std::size_t file_burst_bytes = 0;
-        std::size_t file_pace_bytes_per_sec = 0;
-        std::int64_t next_pace_ns = 0;
-        std::function<bool()> file_still_valid;
+        std::unique_ptr<FileStream> file;
         bool response_complete = false;
     };
 
@@ -190,6 +212,7 @@ private:
     std::size_t respond_rr_cursor_ = 0;
     std::size_t owned_response_bytes_ = 0;
     std::uint64_t streams_completed_delta_ = 0;
+    std::int64_t file_retry_ns_ = 0;
 
     std::vector<qpack::Header> decoded_headers_;
     std::vector<std::uint8_t> encoded_headers_;
