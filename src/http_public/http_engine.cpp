@@ -555,14 +555,14 @@ struct HttpServer::Impl {
     struct H3FileRead : http3::ServerConnection::FileRead {
         explicit H3FileRead(H2FileSlots& slots) : slots(slots) {}
         ~H3FileRead() {
-            if (charged) {
+            if (charged_slots > 0) {
                 bytes.reset();
-                slots.release();
+                slots.release(charged_slots);
             }
         }
 
         H2FileSlots& slots;
-        bool charged = false;
+        std::ptrdiff_t charged_slots = 0;
     };
     H2FileSlots h2_file_slots{H2FileReadCap};
     WorkPool h2_file_work{H2FileReadCap};
@@ -3146,8 +3146,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::uint64_t offset,
                     std::size_t length) -> std::shared_ptr<http3::ServerConnection::FileRead> {
                     auto read = std::make_shared<Impl::H3FileRead>(impl_->h2_file_slots);
-                    if (!impl_->h2_file_slots.try_acquire()) return {};
-                    read->charged = true;
+                    constexpr std::size_t slot_bytes = http3::ServerConnection::OutboundDataFrameChunk;
+                    const auto wanted = static_cast<std::ptrdiff_t>((length + slot_bytes - 1) / slot_bytes);
+                    while (read->charged_slots < wanted && impl_->h2_file_slots.try_acquire()) {
+                        ++read->charged_slots;
+                    }
+                    if (read->charged_slots == 0) return {};
+                    length = std::min(length, static_cast<std::size_t>(read->charged_slots) * slot_bytes);
                     read->length = length;
                     auto cancel = read->cancel.get_token();
                     if (!impl_->h2_file_work.enqueue(
@@ -3191,7 +3196,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (sent_cnt > 0) impl_->stat_h3_packets_out.add(sent_cnt);
                         if (sent_cnt < queued || wb) break;
                     }
-                    if (n < kBatch) break;
+                    if (n < kBatch && !peer.conn.wants_file_window_poll()) break;
                 }
                 if (const auto done = peer.conn.take_streams_completed_delta(); done > 0) {
                     impl_->stat_h3_streams.add(done);

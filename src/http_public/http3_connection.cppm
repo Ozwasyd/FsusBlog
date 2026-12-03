@@ -121,6 +121,7 @@ public:
 
     void on_timeout(std::int64_t now_ns, const FileReader& read_file = {});
     [[nodiscard]] std::int64_t next_deadline_ns() const noexcept;
+    [[nodiscard]] bool wants_file_window_poll() const noexcept { return file_window_retry_ns_ > 0; }
 
     // Initiate RFC 9114 §5.2 graceful shutdown via HTTP/3 GOAWAY on the Control stream.
     void goaway();
@@ -164,6 +165,7 @@ private:
         std::int64_t next_pace_ns = 0;
         std::function<bool()> still_valid;
         std::shared_ptr<FileRead> read;
+        std::size_t read_sent = 0;
         bool read_ready = false;
     };
 
@@ -212,7 +214,9 @@ private:
     std::size_t respond_rr_cursor_ = 0;
     std::size_t owned_response_bytes_ = 0;
     std::uint64_t streams_completed_delta_ = 0;
+    static constexpr std::size_t FileReadAheadBurst = 1024 * 1024;
     std::int64_t file_retry_ns_ = 0;
+    std::int64_t file_window_retry_ns_ = 0;
 
     std::vector<qpack::Header> decoded_headers_;
     std::vector<std::uint8_t> encoded_headers_;
