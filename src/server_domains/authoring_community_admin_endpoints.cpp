@@ -1662,12 +1662,54 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         // Positive IDs let both cursor paths use the same indexed inclusive upper bound.
         const auto upper_id = cursor_id ? std::max<std::int64_t>(*cursor_id, 1) - 1
                                         : std::numeric_limits<std::int64_t>::max();
-        auto rows = [&] {
+        std::optional<std::int64_t> next_cursor;
+        std::vector<contracts::CommentRootWireView> roots;
+        roots.reserve(20);
+        const auto append_root_row = [&](const pg::PgRowView& row) {
+            if (next_cursor) return;
+            if (row.size() != 14) throw ProtocolError("Invalid comment roots query row.");
+            const bool root = row.is_null(2);
+            if (root && roots.size() == 20) {
+                next_cursor = roots.back().node.id;
+                return;
+            }
+            if (!root && roots.back().children.size() == 3) {
+                roots.back().node.has_more_children = true;
+                return;
+            }
+
+            contracts::CommentNodeWireView node;
+            node.root_id = row.as_i64(0);
+            node.id = row.as_i64(1);
+            if (!root) node.parent_id = row.as_i64(2);
+            if (!row.is_null(3)) node.reply_to_id = row.as_i64(3);
+            node.depth = row.as_i32(4);
+            node.is_deleted = row.as_bool(5);
+            if (!node.is_deleted) node.content = row.as_str(6);
+            node.author.mode = static_cast<std::uint8_t>(row.as_i16(7));
+            node.author.display_name = row.as_str(8);
+            node.author.display_language = row.as_str(9);
+            node.author.scope_label = row.as_str(10);
+            node.created_at_ms = row.as_unix_ms(11);
+            node.is_edited = row.as_bool(12);
+            if (!node.is_deleted) node.author.author_badge = row.as_str(13);
+            if (root) {
+                roots.push_back({std::move(node), {}});
+            } else {
+                auto& group = roots.back();
+                group.children.push_back(std::move(node));
+                group.node.child_count = static_cast<std::int32_t>(group.children.size());
+            }
+        };
+
+        {
             auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-            pg::PgTransaction tx(conn.get(), pg::IsolationLevel::RepeatableRead, true);
-            conn.get().execute("SET LOCAL statement_timeout = '2s'");
+            auto& db = conn.get();
             const std::array p{pg::PgParam::i32(article_id), pg::PgParam::i64(upper_id)};
-            auto page = conn.get().query(R"SQL(
+            const std::array pipeline{
+                pg::PgPipelineItem{"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", {}, {}, true},
+                pg::PgPipelineItem{"SET LOCAL statement_timeout = '2s'", {}, {}, true},
+                pg::PgPipelineItem{R"SQL(
                 WITH root_page AS MATERIALIZED (
                     SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode,
                            c.display_name, c.display_language, c.scope_label, c.created_at, c.edited_at, c.author_badge
@@ -1696,48 +1738,19 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     ) c
                 ) nodes
                 ORDER BY root_id DESC, parent_id NULLS FIRST, id ASC
-            )SQL", p);
-            tx.commit();
-            return page;
-        }(); // Release the connection before shaping and encoding the response.
-
-        std::optional<std::int64_t> next_cursor;
-        std::vector<contracts::CommentRootWireView> roots;
-        roots.reserve(20);
-        for (const auto& row : rows.rows) {
-            const bool root = row[2].is_null;
-            if (root && roots.size() == 20) {
-                next_cursor = roots.back().node.id;
-                break;
+            )SQL", p, append_root_row},
+                pg::PgPipelineItem{"COMMIT", {}, {}, true},
+            };
+            // The callback only builds an owned response. COMMIT is safe even if that callback throws.
+            try {
+                (void)db.execute_pipeline(pipeline);
+            } catch (...) {
+                if (db.in_transaction()) {
+                    pg::PgTransaction cleanup(db, pg::PgTransaction::AlreadyBegun{});
+                }
+                throw;
             }
-            if (!root && roots.back().children.size() == 3) {
-                roots.back().node.has_more_children = true;
-                continue;
-            }
-
-            contracts::CommentNodeWireView node;
-            node.root_id = row[0].as_i64();
-            node.id = row[1].as_i64();
-            if (!root) node.parent_id = row[2].as_i64();
-            if (!row[3].is_null) node.reply_to_id = row[3].as_i64();
-            node.depth = row[4].as_i32();
-            node.is_deleted = row[5].as_bool();
-            if (!node.is_deleted) node.content = row[6].as_str();
-            node.author.mode = static_cast<std::uint8_t>(row[7].as_i16());
-            node.author.display_name = row[8].as_str();
-            node.author.display_language = row[9].as_str();
-            node.author.scope_label = row[10].as_str();
-            node.created_at_ms = row[11].as_unix_ms();
-            node.is_edited = row[12].as_bool();
-            if (!node.is_deleted) node.author.author_badge = row[13].as_str();
-            if (root) {
-                roots.push_back({std::move(node), {}});
-            } else {
-                auto& group = roots.back();
-                group.children.push_back(std::move(node));
-                group.node.child_count = static_cast<std::int32_t>(group.children.size());
-            }
-        }
+        } // Release the connection before encoding the response.
 
         auto resp = http::Response::aeds_owned(contracts::encode_comment_roots_frame(roots, next_cursor));
         resp.set_no_store();

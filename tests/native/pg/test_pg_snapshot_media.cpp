@@ -582,6 +582,68 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     lease.stop();
 }
 
+void test_pg_comment_roots_pipeline_timeout() {
+    auto cfg = fsus::test::require_pg_config();
+    cfg.command_timeout_ms = 6'000;
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_articles = 1;
+    (void)fsus::test::seed_dataset(db, opts);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool pool(cfg, 1);
+    pool.prewarm(1);
+    server::Publications pubs(caps, lease);
+    const auto snap = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    require(snap && snap->articles.size() == 1, "One published article is available for the comment route");
+
+    server::InboxStreamHub inbox;
+    server::ServerRuntimeContext runtime{
+        .capabilities = caps, .lease = lease, .pool = pool, .publications = pubs, .inbox_hub = inbox
+    };
+    http::Router router;
+    server::map_identity_authoring_community_admin_endpoints(router, runtime);
+    http::Request req;
+    req.method = http::Method::Get;
+    require(http::assign_request_target(std::format("/api/binary/comment/{}", snap->articles.front().id), req),
+            "Build the ordinary comment roots request");
+    const auto matched = router.match(req.method, req.path, req.route_params);
+    require(matched.handler != nullptr, "Resolve the comment roots handler");
+
+    const auto backend_pid = [&] {
+        auto conn = pool.acquire(pg::DbClass::PublicRead);
+        (void)conn->execute("SET statement_timeout = 0");
+        return conn->backend_pid();
+    }();
+    const auto before = (*matched.handler)(req);
+    require(before.status == 200 && !before.owned_body.empty(), "The initial comment roots request succeeds");
+
+    bool timed_out = false;
+    {
+        pg::PgTransaction blocker(db);
+        (void)db.execute("LOCK TABLE public.comment IN ACCESS EXCLUSIVE MODE");
+        try {
+            (void)(*matched.handler)(req);
+        } catch (const pg::PgError& e) {
+            timed_out = e.sqlstate == "57014";
+        }
+    }
+    require(timed_out, "The transaction-local statement timeout cancels the blocked read");
+    {
+        auto conn = pool.acquire(pg::DbClass::PublicRead);
+        require(conn->backend_pid() == backend_pid && !conn->in_transaction(),
+                "The aborted pipeline rolls back and returns the same backend");
+        const auto timeout = conn->scalar("SHOW statement_timeout");
+        require(timeout && timeout->as_str_view() == "0", "The failed read leaves the session timeout intact");
+    }
+    const auto after = (*matched.handler)(req);
+    require(after.status == 200 && after.owned_body == before.owned_body,
+            "The recovered backend serves the same comment roots response");
+    lease.stop();
+}
+
 void test_pg_public_media_projection() {
     const auto cfg = fsus::test::require_pg_config();
     pg::PgConnection db(cfg);
@@ -1012,6 +1074,7 @@ void test_pg_snapshot_read_10k_soak() {
 }
 
 const fsus::test::Registrar reg_pub_media{"pg", "public_media_projection", fsus::test::Tier::Fast, test_pg_public_media_projection};
+const fsus::test::Registrar reg_comment_roots_timeout{"pg", "comment_roots_pipeline_timeout", fsus::test::Tier::Full, test_pg_comment_roots_pipeline_timeout};
 const fsus::test::Registrar reg_hot_ref{"pg", "hot_articles_refresh_parity", fsus::test::Tier::Fast, test_pg_hot_articles_refresh_parity};
 const fsus::test::Registrar reg_cold_fmt{"pg", "cold_artifact_format_parity", fsus::test::Tier::Fast, test_pg_cold_artifact_format_parity};
 const fsus::test::Registrar reg_snap_inc{"pg", "snapshot_incremental_read_and_taxonomy", fsus::test::Tier::Fast, test_pg_snapshot_incremental_read_and_taxonomy};

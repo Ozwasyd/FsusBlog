@@ -25,7 +25,7 @@ Covers live-queried public comment trees, authenticated reader & admin submissio
 
 Comments intentionally query PostgreSQL live (never cached inside `PublicSnapshot`) so moderation hides/deletions take effect immediately:
 
-- `GET /api/binary/comment/{articleId:int}`: `REPEATABLE READ` with `2 s` statement timeout; fetches `20` root comments/page plus up to `3` preview children per root in a single bounded `SELECT`, filters `comment_blocked_region`, and releases the DB lease before AEDS shaping.
+- `GET /api/binary/comment/{articleId:int}` uses one PostgreSQL pipeline for the `REPEATABLE READ READ ONLY` transaction, local `2 s` statement timeout, bounded `SELECT`, and commit. It fetches `20` root comments per page and up to `3` preview children per root, filters `comment_blocked_region`, and releases the database connection before AEDS encoding.
 - `GET /api/binary/comment/{articleId:int}/children/{parentId:long}`: Fetches parent + up to `50` children together (distinguishing absent parent vs. empty list).
 - `GET /api/binary/comment/{articleId:int}/context/{commentId:long}` (`?window=2..20`, default `6`): Fetches recursive ancestor chain and both sibling directions in one bounded query.
 - `GET /api/binary/comment/{articleId:int}/thread/{rootId:long}`: Thread view (`50` replies/page).
