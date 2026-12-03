@@ -84,6 +84,8 @@ Performance-critical and fixed-layout binary frames use hand-tuned zero-allocati
 - **Comments & Inbox**: `CommentTreeRootCursor`, `CommentChildCursor`, `CommentPermalinkContext`, `CommentThreadReplyCursor` (`author_mode`: `1=LegacyPseudonymous`, `3=Public`, `4=ZkAnonymous`), `Conversation*` (optional cursor magic `0x4D534743` `"CSGM"` v1), and `InboxReplay` (v1, max 512 events).
 - **Search**: `ArticleSearch` (`FAS4`, magic `0x34534146` v4, 420 B item POD), `FSPK` v4 / `FHS2` v4 local shards, `FSPT` v4 delta patches, and `PublicSearchWideManifest` (`FrameType = 33004`).
 
+The wide search manifest digest hashes the 30 ASCII bytes of `public-search-fspk-manifest-v1`, then the 16 bytes of little-endian totals at payload offsets 12 through 27, then the ordered page descriptors starting at payload offset 60. The generation is checked separately as a visibility pin.
+
 ## 5. V1-Fusion JSON-in-AEDS Envelope Convention
 
 All five V1-Fusion domain files under `src/server_domains/v1_*.cpp` and their TypeScript clients (`web/src/Contracts/v3-transport.ts`) transport structured JSON payloads over AEDS v2 frames:

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test } from '@playwright/test'
 import { decodeFrame, encodeFrame, ProtocolError } from '../../web/src/Contracts/aeds'
-import { FrameType, WireHeader } from '../../web/src/Contracts/wire.generated'
+import { FrameType, WireHeader, WireHeaders, WireLayouts, WireRoutes } from '../../web/src/Contracts/wire.generated'
+import { fetchWideSearchManifest } from '../../web/src/Web/src/wideSearchWire'
 
 function referenceCrc16(payload: Uint8Array): number {
   let crc = 0xffff
@@ -33,5 +35,58 @@ test('AEDS frame CRC covers unaligned slices and every trailing byte', () => {
         assert.throws(() => decodeFrame(view, FrameType.ArticleDetail), ProtocolError)
       }
     }
+  }
+})
+
+test('Wide search manifests verify the native digest domain', async () => {
+  const entry = WireLayouts.SearchWideManifestHeaderSize
+  const payload = new Uint8Array(entry + WireLayouts.SearchWideManifestPageRecordSize)
+  const view = new DataView(payload.buffer)
+  const pageLength = WireLayouts.SearchPackagePayloadOffset + WireLayouts.SearchShardHeaderSize +
+    WireLayouts.SearchDocumentRecordSize
+  view.setInt32(0, WireLayouts.SearchWideManifestVersion, true)
+  view.setBigInt64(4, 7n, true)
+  view.setInt32(12, 1, true)
+  view.setInt32(16, 1, true)
+  view.setBigInt64(20, BigInt(pageLength), true)
+  view.setInt32(entry, 1, true)
+  view.setInt32(entry + 4, 1, true)
+  view.setInt32(entry + 8, 5, true)
+  view.setInt32(entry + 12, 5, true)
+  view.setInt32(entry + 24, pageLength, true)
+  payload.fill(0x5a, entry + 28)
+
+  const digestFor = (domain: string) => createHash('sha256')
+    .update(domain, 'ascii')
+    .update(payload.subarray(12, 28))
+    .update(payload.subarray(entry))
+    .digest()
+  const domain = 'public-search-fspk-manifest-v1'
+  const nativeDigest = digestFor(domain)
+  let digest = nativeDigest
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async url => {
+    assert.equal(url, WireRoutes.PublicSearchWideManifest)
+    payload.set(digest, 28)
+    return new Response(encodeFrame(FrameType.PublicSearchWideManifest, payload), {
+      headers: {
+        'Cache-Control': 'no-store',
+        'Content-Type': 'application/octet-stream',
+        [WireHeaders.SearchIndexGeneration]: '7',
+        [WireHeaders.SearchCorpusDigest]: digest.toString('hex'),
+        [WireHeaders.SearchIndexPages]: '1',
+      },
+    })
+  }
+  try {
+    const manifest = await fetchWideSearchManifest()
+    assert.equal(manifest.digest, nativeDigest.toString('hex'))
+    assert.equal(manifest.pages[0].firstArticleId, 5)
+    // The alternative digest matches the header and the frame CRC, but changes the preimage.
+    digest = digestFor(domain + '\0')
+    await assert.rejects(fetchWideSearchManifest(), error =>
+      error instanceof ProtocolError && error.message === 'Invalid wide search manifest digest')
+  } finally {
+    globalThis.fetch = originalFetch
   }
 })

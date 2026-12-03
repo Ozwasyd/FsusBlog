@@ -24,7 +24,7 @@ export type WideSearchManifest = WideSearchIdentity & Readonly<{
 const binary = 'application/octet-stream'
 const generationPattern = /^(0|[1-9][0-9]{0,18})$/
 const digestPattern = /^[0-9a-f]{64}$/
-const manifestDomain = new TextEncoder().encode('public-search-fspk-manifest-v1\0')
+const manifestDomain = new TextEncoder().encode('public-search-fspk-manifest-v1')
 const fspkHeaderSize = L.SearchPackagePayloadOffset + L.SearchShardHeaderSize
 const digestOffset = 28
 
