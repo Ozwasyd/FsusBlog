@@ -8,16 +8,23 @@ Emits web/src/Contracts/wasm-accel.generated.ts containing an embedded, verified
   - sha256_once(ptr, len, out_ptr) -> void  (FIPS 180-4 SHA-256 for arbitrary buffers)
   - sha256_pow_batch(prefix_len, suffix_len, start_nonce, count, difficulty) -> i32
       (Batched SHA-256 PoW solver with hardware i32.clz leading-zero check)
+  - fspk_score_page(shard_ptr, shard_len, hashes_ptr, hash_count, scores_ptr,
+                    out_rows_ptr, phrase_slots_ptr, phrase_width, spans_ptr) -> i32
+      (Single-pass FSPK v4 binary search + varint decode + exact IEEE-754 f64 BM25 scorer)
+  - fspk_extract_postings(shard_ptr, shard_len, hashes_ptr, hash_count,
+                          out_table_ptr, out_cand_rows_ptr, seen_ptr) -> i32
+      (Flat-table FSPK v4 posting extractor for global multi-page concept scoring)
 
 Linear memory map (initial 2 pages = 128 KiB, growable via memory.grow):
   0x0000..0x0FFF (4096 B) : Slice-by-8 CRC-16/MODBUS lookup table (8 * 256 u16 LE)
-  0x1000..0x10FF ( 256 B) : SHA-256 round constants K[0..63] (u32 LE)
-  0x1100..0x11FF ( 256 B) : SHA-256 message schedule W[0..63] (u32 LE)
+  0x1000..0x10FF ( 256 B) : Reserved
+  0x1100..0x11FF ( 256 B) : Reserved
   0x1200..0x127F ( 128 B) : PoW prefix scratch (e.g. "<salt>:")
   0x1280..0x12FF ( 128 B) : PoW suffix scratch (e.g. ":<clientNonce>")
   0x1300..0x137F ( 128 B) : SHA-256 padded 2-block scratch
   0x1380..0x138F (  16 B) : Decimal ASCII reverse buffer for nonce formatting
   0x1400..0x141F (  32 B) : SHA-256 digest state H[0..7] (u32 LE)
+  0x1420..0x143F (  32 B) : FSPK v4 quantized TF lookup table (18 u8 entries)
   0x2000..                : General input/output payload buffer (DATA_OFFSET = 8192)
 """
 from __future__ import annotations
@@ -35,6 +42,8 @@ OUT_FILE = REPO_ROOT / "web" / "src" / "Contracts" / "wasm-accel.generated.ts"
 # WebAssembly value types
 I32 = 0x7F
 I64 = 0x7E
+F32 = 0x7D
+F64 = 0x7C
 VOID = 0x40
 
 # Memory layout constants
@@ -46,7 +55,10 @@ POW_SUFFIX_ADDR = 0x1280
 SHA256_BLK_ADDR = 0x1300
 POW_DIGITS_ADDR = 0x1380
 SHA256_H_ADDR = 0x1400
+FSPK_TF_ADDR = 0x1420
 DATA_OFFSET = 0x2000
+
+FSPK_TF_TABLE = bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 30, 50, 100, 140])
 
 SHA256_IV = [
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
@@ -180,8 +192,20 @@ class WasmFunc:
         self.op(0x42)
         self.raw(sleb(v, 64))
 
+    def f64_const(self, v: float) -> None:
+        self.op(0x44)
+        self.raw(struct.pack("<d", v))
+
     def i32_load(self, offset: int = 0, align: int = 2) -> None:
         self.op(0x28)
+        self.raw(uleb(align) + uleb(offset))
+
+    def f32_load(self, offset: int = 0, align: int = 2) -> None:
+        self.op(0x2A)
+        self.raw(uleb(align) + uleb(offset))
+
+    def f64_load(self, offset: int = 0, align: int = 3) -> None:
+        self.op(0x2B)
         self.raw(uleb(align) + uleb(offset))
 
     def i32_load8_u(self, offset: int = 0) -> None:
@@ -198,6 +222,10 @@ class WasmFunc:
 
     def i32_store(self, offset: int = 0, align: int = 2) -> None:
         self.op(0x36)
+        self.raw(uleb(align) + uleb(offset))
+
+    def f64_store(self, offset: int = 0, align: int = 3) -> None:
+        self.op(0x39)
         self.raw(uleb(align) + uleb(offset))
 
     def i32_store8(self, offset: int = 0) -> None:
@@ -233,6 +261,15 @@ class WasmFunc:
     # i64 ALU
     def i64_mul(self) -> None: self.op(0x7E)
     def i64_xor(self) -> None: self.op(0x85)
+
+    # f64 comparisons, ALU, and conversions
+    def f64_eq(self) -> None: self.op(0x61)
+    def f64_add(self) -> None: self.op(0xA0)
+    def f64_sub(self) -> None: self.op(0xA1)
+    def f64_mul(self) -> None: self.op(0xA2)
+    def f64_div(self) -> None: self.op(0xA3)
+    def f64_convert_i32_u(self) -> None: self.op(0xB8)
+    def f64_promote_f32(self) -> None: self.op(0xBB)
 
     def encode_body(self) -> bytes:
         # Group consecutive locals of identical type
@@ -919,6 +956,653 @@ def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
     return f
 
 
+def build_fn_fspk_bsearch_u32() -> WasmFunc:
+    """Internal helper fn(base: i32, count: i32, stride: i32, target: i32, low: i32) -> i32."""
+    f = WasmFunc([I32, I32, I32, I32, I32], [I32])
+    base, count, stride, target, low = 0, 1, 2, 3, 4
+    high = f.alloc_local(I32)
+    mid = f.alloc_local(I32)
+    val = f.alloc_local(I32)
+
+    f.get(count); f.i32_const(1); f.i32_sub(); f.set(high)
+
+    f.block()
+    f.loop()
+    f.get(low); f.get(high); f.i32_gt_s(); f.br_if(1)
+    f.get(low); f.get(high); f.i32_add(); f.i32_const(1); f.i32_shr_u(); f.set(mid)
+    f.get(base); f.get(mid); f.get(stride); f.i32_mul(); f.i32_add(); f.i32_load(0, align=0); f.set(val)
+    f.get(val); f.get(target); f.i32_eq()
+    f.if_()
+    f.get(mid); f.ret()
+    f.end()
+    f.get(val); f.get(target); f.i32_lt_u()
+    f.if_()
+    f.get(mid); f.i32_const(1); f.i32_add(); f.set(low)
+    f.else_()
+    f.get(mid); f.i32_const(1); f.i32_sub(); f.set(high)
+    f.end()
+    f.br(0)
+    f.end()
+    f.end()
+
+    f.i32_const(-1)
+    return f
+
+
+def emit_read_vint(
+    f: WasmFunc,
+    pos: int,
+    end: int,
+    out: int,
+    tmp_b: int,
+    tmp_i: int,
+    tmp_shift: int,
+) -> None:
+    """Inline canonical LEB128 u32 varint decoder with 1-byte fast path; returns -1 on error."""
+    f.get(pos); f.get(end); f.i32_ge_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(pos); f.i32_load8_u(0); f.set(tmp_b)
+    f.get(pos); f.i32_const(1); f.i32_add(); f.set(pos)
+    f.get(tmp_b); f.i32_const(128); f.i32_lt_u()
+    f.if_()
+    f.get(tmp_b); f.set(out)
+    f.else_()
+    f.get(tmp_b); f.i32_const(127); f.i32_and(); f.set(out)
+    f.i32_const(1); f.set(tmp_i)
+    f.i32_const(7); f.set(tmp_shift)
+    f.block()
+    f.loop()
+    f.get(pos); f.get(end); f.i32_ge_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(pos); f.i32_load8_u(0); f.set(tmp_b)
+    f.get(pos); f.i32_const(1); f.i32_add(); f.set(pos)
+    f.get(tmp_i); f.i32_const(4); f.i32_eq()
+    f.if_()
+    f.get(tmp_b); f.i32_const(16); f.i32_ge_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.end()
+    f.get(out)
+    f.get(tmp_b); f.i32_const(127); f.i32_and(); f.get(tmp_shift); f.i32_shl()
+    f.i32_or(); f.set(out)
+    f.get(tmp_b); f.i32_const(128); f.i32_lt_u()
+    f.if_()
+    f.get(tmp_b); f.i32_eqz()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.br(2)  # exit block (0=if, 1=loop, 2=block)
+    f.end()
+    f.get(tmp_i); f.i32_const(1); f.i32_add(); f.tee(tmp_i)
+    f.i32_const(5); f.i32_ge_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(tmp_shift); f.i32_const(7); f.i32_add(); f.set(tmp_shift)
+    f.br(0)
+    f.end()  # loop
+    f.end()  # block
+    f.end()  # else
+
+
+def emit_skip_vints(f: WasmFunc, pos: int, end: int, count: int, tmp_b: int, tmp_i: int) -> None:
+    """Inline canonical LEB128 u32 varint skipper with 1-byte fast path; returns -1 on error."""
+    f.block()
+    f.loop()
+    f.get(count); f.i32_eqz(); f.br_if(1)
+    f.get(pos); f.get(end); f.i32_ge_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(pos); f.i32_load8_u(0); f.set(tmp_b)
+    f.get(pos); f.i32_const(1); f.i32_add(); f.set(pos)
+    f.get(tmp_b); f.i32_const(128); f.i32_ge_u()
+    f.if_()
+    f.i32_const(1); f.set(tmp_i)
+    f.block()
+    f.loop()
+    f.get(pos); f.get(end); f.i32_ge_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(pos); f.i32_load8_u(0); f.set(tmp_b)
+    f.get(pos); f.i32_const(1); f.i32_add(); f.set(pos)
+    f.get(tmp_i); f.i32_const(4); f.i32_eq()
+    f.if_()
+    f.get(tmp_b); f.i32_const(16); f.i32_ge_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.end()
+    f.get(tmp_b); f.i32_const(128); f.i32_lt_u()
+    f.if_()
+    f.get(tmp_b); f.i32_eqz()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.br(2)  # exit mb block
+    f.end()
+    f.get(tmp_i); f.i32_const(1); f.i32_add(); f.tee(tmp_i)
+    f.i32_const(5); f.i32_ge_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.br(0)
+    f.end()  # mb loop
+    f.end()  # mb block
+    f.end()  # if >= 128
+    f.get(count); f.i32_const(1); f.i32_sub(); f.set(count)
+    f.br(0)
+    f.end()  # skip loop
+    f.end()  # skip block
+
+
+def emit_fspk_header_load(
+    f: WasmFunc,
+    shard_ptr: int,
+    shard_len: int,
+    term_count: int,
+    doc_count: int,
+    term_at: int,
+    doc_at: int,
+    posting_at: int,
+    posting_len: int,
+) -> None:
+    """Read and bounds-check FSPK v4 shard header; returns -1 on invalid layout."""
+    f.get(shard_len); f.i32_const(72); f.i32_lt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(shard_ptr); f.i32_load(16, align=2); f.set(term_count)
+    f.get(shard_ptr); f.i32_load(20, align=2); f.set(doc_count)
+    f.get(shard_ptr); f.i32_load(36, align=2); f.set(term_at)
+    f.get(shard_ptr); f.i32_load(40, align=2); f.set(doc_at)
+    f.get(shard_ptr); f.i32_load(60, align=2); f.set(posting_at)
+    f.get(shard_ptr); f.i32_load(64, align=2); f.set(posting_len)
+
+    # Overflow-safe bounds checks
+    f.get(doc_count); f.i32_const(65536); f.i32_gt_u()
+    f.get(term_count); f.i32_const(0x01000000); f.i32_gt_u()
+    f.i32_or()
+    f.get(posting_at); f.get(shard_len); f.i32_gt_u()
+    f.i32_or()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+
+    f.get(posting_len); f.get(shard_len); f.get(posting_at); f.i32_sub(); f.i32_gt_u()
+    f.get(term_at); f.get(term_count); f.i32_const(24); f.i32_mul(); f.i32_add(); f.get(shard_len); f.i32_gt_u()
+    f.i32_or()
+    f.get(doc_at); f.get(doc_count); f.i32_const(76); f.i32_mul(); f.i32_add(); f.get(shard_len); f.i32_gt_u()
+    f.i32_or()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+
+
+def build_fn_fspk_score_page(bsearch_idx: int) -> WasmFunc:
+    """fn(shard_ptr, shard_len, hashes_ptr, hash_count, scores_ptr, out_rows_ptr,
+          phrase_slots_ptr, phrase_width, spans_ptr) -> i32 (matched_count or -1)."""
+    f = WasmFunc([I32, I32, I32, I32, I32, I32, I32, I32, I32], [I32])
+    shard_ptr, shard_len, hashes_ptr, hash_count = 0, 1, 2, 3
+    scores_ptr, out_rows_ptr, phrase_slots_ptr, phrase_width, spans_ptr = 4, 5, 6, 7, 8
+
+    term_count = f.alloc_local(I32)
+    doc_count = f.alloc_local(I32)
+    term_at = f.alloc_local(I32)
+    doc_at = f.alloc_local(I32)
+    posting_at = f.alloc_local(I32)
+    posting_len = f.alloc_local(I32)
+    i = f.alloc_local(I32)
+    h_idx = f.alloc_local(I32)
+    t_idx = f.alloc_local(I32)
+    t_addr = f.alloc_local(I32)
+    rel_off = f.alloc_local(I32)
+    t_len = f.alloc_local(I32)
+    slot = f.alloc_local(I32)
+    pos = f.alloc_local(I32)
+    p_end = f.alloc_local(I32)
+    p_count = f.alloc_local(I32)
+    doc_id = f.alloc_local(I32)
+    row_hint = f.alloc_local(I32)
+    row = f.alloc_local(I32)
+    t_b = f.alloc_local(I32)
+    m_b = f.alloc_local(I32)
+    b_b = f.alloc_local(I32)
+    positions = f.alloc_local(I32)
+    pos_start = f.alloc_local(I32)
+    skip_cnt = f.alloc_local(I32)
+    matched_count = f.alloc_local(I32)
+    score_addr = f.alloc_local(I32)
+    span_addr = f.alloc_local(I32)
+    tmp_b = f.alloc_local(I32)
+    tmp_i = f.alloc_local(I32)
+    tmp_shift = f.alloc_local(I32)
+    delta = f.alloc_local(I32)
+    total_spans = f.alloc_local(I32)
+
+    avg = f.alloc_local(F64)
+    idf = f.alloc_local(F64)
+    prev_score = f.alloc_local(F64)
+    freq = f.alloc_local(F64)
+
+    emit_fspk_header_load(f, shard_ptr, shard_len, term_count, doc_count, term_at, doc_at, posting_at, posting_len)
+
+    f.get(doc_count); f.i32_eqz()
+    f.get(term_count); f.i32_eqz(); f.i32_or()
+    f.get(hash_count); f.i32_eqz(); f.i32_or()
+    f.if_()
+    f.i32_const(0); f.ret()
+    f.end()
+
+    f.get(shard_ptr); f.f32_load(68, align=2); f.f64_promote_f32(); f.set(avg)
+
+    # Zero scores[0..doc_count-1]
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(doc_count); f.i32_ge_u(); f.br_if(1)
+    f.get(scores_ptr); f.get(i); f.i32_const(3); f.i32_shl(); f.i32_add()
+    f.f64_const(0.0)
+    f.f64_store(0, align=3)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()
+    f.end()
+
+    # Zero phrase spans if phrase_width > 0
+    f.get(phrase_width); f.i32_const(0); f.i32_gt_s()
+    f.if_()
+    f.get(doc_count); f.get(phrase_width); f.i32_mul(); f.i32_const(1); f.i32_shl(); f.set(total_spans)
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(total_spans); f.i32_ge_u(); f.br_if(1)
+    f.get(spans_ptr); f.get(i); f.i32_const(2); f.i32_shl(); f.i32_add()
+    f.i32_const(0); f.i32_store(0, align=2)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()
+    f.end()
+    f.end()
+
+    # Main term loop
+    f.i32_const(0); f.set(h_idx)
+    f.block()
+    f.loop()
+    f.get(h_idx); f.get(hash_count); f.i32_ge_u(); f.br_if(1)
+
+    f.get(shard_ptr); f.get(term_at); f.i32_add()
+    f.get(term_count)
+    f.i32_const(24)
+    f.get(hashes_ptr); f.get(h_idx); f.i32_const(2); f.i32_shl(); f.i32_add(); f.i32_load(0, align=2)
+    f.i32_const(0)
+    f.call(bsearch_idx)
+    f.tee(t_idx)
+    f.i32_const(0); f.i32_ge_s()
+    f.if_()
+    f.get(shard_ptr); f.get(term_at); f.i32_add()
+    f.get(t_idx); f.i32_const(24); f.i32_mul(); f.i32_add(); f.set(t_addr)
+
+    f.get(t_addr); f.f32_load(4, align=2); f.f64_promote_f32(); f.set(idf)
+    f.get(t_addr); f.i32_load(8, align=2); f.set(rel_off)
+    f.get(t_addr); f.i32_load(12, align=2); f.set(t_len)
+
+    # Bounds check rel_off and t_len within posting_len
+    f.get(rel_off); f.get(posting_len); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(t_len); f.get(posting_len); f.get(rel_off); f.i32_sub(); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+
+    # Phrase slot if phrase_width > 0 and positionFlag == 1
+    f.i32_const(-1); f.set(slot)
+    f.get(phrase_width); f.i32_const(0); f.i32_gt_s()
+    f.get(t_addr); f.i32_load(16, align=2); f.i32_const(1); f.i32_eq()
+    f.i32_and()
+    f.if_()
+    f.get(phrase_slots_ptr); f.get(h_idx); f.i32_const(2); f.i32_shl(); f.i32_add(); f.i32_load(0, align=2); f.set(slot)
+    f.end()
+
+    f.get(shard_ptr); f.get(posting_at); f.i32_add(); f.get(rel_off); f.i32_add(); f.set(pos)
+    f.get(pos); f.get(t_len); f.i32_add(); f.set(p_end)
+
+    emit_read_vint(f, pos, p_end, p_count, tmp_b, tmp_i, tmp_shift)
+
+    f.i32_const(0); f.set(doc_id)
+    f.i32_const(0); f.set(row_hint)
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(p_count); f.i32_ge_u(); f.br_if(1)
+
+    emit_read_vint(f, pos, p_end, delta, tmp_b, tmp_i, tmp_shift)
+    f.get(doc_id); f.get(delta); f.i32_add(); f.set(doc_id)
+
+    f.get(shard_ptr); f.get(doc_at); f.i32_add()
+    f.get(doc_count)
+    f.i32_const(76)
+    f.get(doc_id)
+    f.get(row_hint)
+    f.call(bsearch_idx)
+    f.tee(row)
+    f.i32_const(0); f.i32_lt_s()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(row); f.i32_const(1); f.i32_add(); f.set(row_hint)
+
+    # Read 3 quantized TF bytes
+    f.get(p_end); f.get(pos); f.i32_sub(); f.i32_const(3); f.i32_lt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(pos); f.i32_load8_u(0); f.set(t_b)
+    f.get(pos); f.i32_load8_u(1); f.set(m_b)
+    f.get(pos); f.i32_load8_u(2); f.set(b_b)
+    f.get(pos); f.i32_const(3); f.i32_add(); f.set(pos)
+
+    f.get(t_b); f.i32_const(18); f.i32_ge_u()
+    f.get(m_b); f.i32_const(18); f.i32_ge_u(); f.i32_or()
+    f.get(b_b); f.i32_const(18); f.i32_ge_u(); f.i32_or()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+
+    emit_read_vint(f, pos, p_end, positions, tmp_b, tmp_i, tmp_shift)
+    f.get(pos); f.get(shard_ptr); f.i32_sub(); f.set(pos_start)
+
+    f.get(positions); f.i32_const(0); f.i32_gt_u()
+    f.if_()
+    f.get(positions); f.i32_const(0x10000000); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(positions); f.i32_const(3); f.i32_mul(); f.tee(skip_cnt)
+    f.get(p_end); f.get(pos); f.i32_sub(); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    emit_skip_vints(f, pos, p_end, skip_cnt, tmp_b, tmp_i)
+    f.get(slot); f.i32_const(0); f.i32_ge_s()
+    f.if_()
+    # span_addr = spans_ptr + ((row * phrase_width + slot) * 2) * 4
+    f.get(spans_ptr)
+    f.get(row); f.get(phrase_width); f.i32_mul(); f.get(slot); f.i32_add()
+    f.i32_const(3); f.i32_shl()
+    f.i32_add(); f.set(span_addr)
+    f.get(span_addr); f.get(pos_start); f.i32_store(0, align=2)
+    f.get(span_addr); f.get(pos); f.get(shard_ptr); f.i32_sub(); f.i32_store(4, align=2)
+    f.end()
+    f.end()
+
+    # score_addr = scores_ptr + row * 8
+    f.get(scores_ptr); f.get(row); f.i32_const(3); f.i32_shl(); f.i32_add(); f.set(score_addr)
+    f.get(score_addr); f.f64_load(0, align=3); f.tee(prev_score)
+    f.f64_const(0.0); f.f64_eq()
+    f.if_()
+    f.get(out_rows_ptr); f.get(matched_count); f.i32_const(2); f.i32_shl(); f.i32_add()
+    f.get(row); f.i32_store(0, align=2)
+    f.get(matched_count); f.i32_const(1); f.i32_add(); f.set(matched_count)
+    f.end()
+
+    # freq = tf[t_b] * 2.5 + tf[m_b] * 0.9 + tf[b_b]
+    f.get(t_b); f.i32_load8_u(FSPK_TF_ADDR); f.f64_convert_i32_u(); f.f64_const(2.5); f.f64_mul()
+    f.get(m_b); f.i32_load8_u(FSPK_TF_ADDR); f.f64_convert_i32_u(); f.f64_const(0.9); f.f64_mul()
+    f.f64_add()
+    f.get(b_b); f.i32_load8_u(FSPK_TF_ADDR); f.f64_convert_i32_u()
+    f.f64_add()
+    f.set(freq)
+
+    # scores[row] = prev_score + idf * (freq * 2.2) / (freq + 1.2 * (0.25 + 0.75 * docLength / avg))
+    f.get(score_addr)
+    f.get(prev_score)
+    f.get(idf)
+    f.get(freq); f.f64_const(2.2); f.f64_mul()
+    f.f64_mul()
+    f.get(freq)
+    f.f64_const(1.2)
+    f.f64_const(0.25)
+    f.f64_const(0.75)
+    f.get(shard_ptr); f.get(doc_at); f.i32_add()
+    f.get(row); f.i32_const(76); f.i32_mul(); f.i32_add()
+    f.i32_load(20, align=2); f.f64_convert_i32_u()
+    f.f64_mul()
+    f.get(avg); f.f64_div()
+    f.f64_add()
+    f.f64_mul()
+    f.f64_add()
+    f.f64_div()
+    f.f64_add()
+    f.f64_store(0, align=3)
+
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()  # posting loop
+    f.end()  # posting block
+    f.end()  # if term found
+
+    f.get(h_idx); f.i32_const(1); f.i32_add(); f.set(h_idx)
+    f.br(0)
+    f.end()  # term loop
+    f.end()  # term block
+
+    f.get(matched_count)
+    return f
+
+
+def build_fn_fspk_extract_postings(bsearch_idx: int) -> WasmFunc:
+    """fn(shard_ptr, shard_len, hashes_ptr, hash_count, out_table_ptr, out_cand_rows_ptr, seen_ptr) -> i32."""
+    f = WasmFunc([I32, I32, I32, I32, I32, I32, I32], [I32])
+    shard_ptr, shard_len, hashes_ptr, hash_count = 0, 1, 2, 3
+    out_table_ptr, out_cand_rows_ptr, seen_ptr = 4, 5, 6
+
+    term_count = f.alloc_local(I32)
+    doc_count = f.alloc_local(I32)
+    term_at = f.alloc_local(I32)
+    doc_at = f.alloc_local(I32)
+    posting_at = f.alloc_local(I32)
+    posting_len = f.alloc_local(I32)
+    i = f.alloc_local(I32)
+    h_idx = f.alloc_local(I32)
+    t_idx = f.alloc_local(I32)
+    t_addr = f.alloc_local(I32)
+    rel_off = f.alloc_local(I32)
+    t_len = f.alloc_local(I32)
+    pos = f.alloc_local(I32)
+    p_end = f.alloc_local(I32)
+    p_count = f.alloc_local(I32)
+    doc_id = f.alloc_local(I32)
+    row_hint = f.alloc_local(I32)
+    row = f.alloc_local(I32)
+    t_b = f.alloc_local(I32)
+    m_b = f.alloc_local(I32)
+    b_b = f.alloc_local(I32)
+    positions = f.alloc_local(I32)
+    pos_start = f.alloc_local(I32)
+    skip_cnt = f.alloc_local(I32)
+    cand_count = f.alloc_local(I32)
+    total_entries = f.alloc_local(I32)
+    row_table_base = f.alloc_local(I32)
+    entry_addr = f.alloc_local(I32)
+    tmp_b = f.alloc_local(I32)
+    tmp_i = f.alloc_local(I32)
+    tmp_shift = f.alloc_local(I32)
+    delta = f.alloc_local(I32)
+
+    emit_fspk_header_load(f, shard_ptr, shard_len, term_count, doc_count, term_at, doc_at, posting_at, posting_len)
+
+    f.get(doc_count); f.i32_eqz()
+    f.get(term_count); f.i32_eqz(); f.i32_or()
+    f.get(hash_count); f.i32_eqz(); f.i32_or()
+    f.if_()
+    f.i32_const(0); f.ret()
+    f.end()
+
+    # Zero seen[0..doc_count-1]
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(doc_count); f.i32_ge_u(); f.br_if(1)
+    f.get(seen_ptr); f.get(i); f.i32_add(); f.i32_const(0); f.i32_store8(0)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()
+    f.end()
+
+    # Zero packed presence word at out_table_ptr[k * 12] for k in 0..hash_count*doc_count-1
+    f.get(hash_count); f.get(doc_count); f.i32_mul(); f.set(total_entries)
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(total_entries); f.i32_ge_u(); f.br_if(1)
+    f.get(out_table_ptr); f.get(i); f.i32_const(12); f.i32_mul(); f.i32_add()
+    f.i32_const(0); f.i32_store(0, align=2)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()
+    f.end()
+
+    # Main term loop
+    f.i32_const(0); f.set(h_idx)
+    f.block()
+    f.loop()
+    f.get(h_idx); f.get(hash_count); f.i32_ge_u(); f.br_if(1)
+
+    f.get(shard_ptr); f.get(term_at); f.i32_add()
+    f.get(term_count)
+    f.i32_const(24)
+    f.get(hashes_ptr); f.get(h_idx); f.i32_const(2); f.i32_shl(); f.i32_add(); f.i32_load(0, align=2)
+    f.i32_const(0)
+    f.call(bsearch_idx)
+    f.tee(t_idx)
+    f.i32_const(0); f.i32_ge_s()
+    f.if_()
+    f.get(shard_ptr); f.get(term_at); f.i32_add()
+    f.get(t_idx); f.i32_const(24); f.i32_mul(); f.i32_add(); f.set(t_addr)
+
+    f.get(t_addr); f.i32_load(8, align=2); f.set(rel_off)
+    f.get(t_addr); f.i32_load(12, align=2); f.set(t_len)
+
+    f.get(rel_off); f.get(posting_len); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(t_len); f.get(posting_len); f.get(rel_off); f.i32_sub(); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+
+    f.get(shard_ptr); f.get(posting_at); f.i32_add(); f.get(rel_off); f.i32_add(); f.set(pos)
+    f.get(pos); f.get(t_len); f.i32_add(); f.set(p_end)
+
+    emit_read_vint(f, pos, p_end, p_count, tmp_b, tmp_i, tmp_shift)
+
+    # row_table_base = out_table_ptr + h_idx * doc_count * 12
+    f.get(out_table_ptr)
+    f.get(h_idx); f.get(doc_count); f.i32_mul(); f.i32_const(12); f.i32_mul()
+    f.i32_add(); f.set(row_table_base)
+
+    f.i32_const(0); f.set(doc_id)
+    f.i32_const(0); f.set(row_hint)
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(p_count); f.i32_ge_u(); f.br_if(1)
+
+    emit_read_vint(f, pos, p_end, delta, tmp_b, tmp_i, tmp_shift)
+    f.get(doc_id); f.get(delta); f.i32_add(); f.set(doc_id)
+
+    f.get(shard_ptr); f.get(doc_at); f.i32_add()
+    f.get(doc_count)
+    f.i32_const(76)
+    f.get(doc_id)
+    f.get(row_hint)
+    f.call(bsearch_idx)
+    f.tee(row)
+    f.i32_const(0); f.i32_lt_s()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(row); f.i32_const(1); f.i32_add(); f.set(row_hint)
+
+    f.get(p_end); f.get(pos); f.i32_sub(); f.i32_const(3); f.i32_lt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(pos); f.i32_load8_u(0); f.set(t_b)
+    f.get(pos); f.i32_load8_u(1); f.set(m_b)
+    f.get(pos); f.i32_load8_u(2); f.set(b_b)
+    f.get(pos); f.i32_const(3); f.i32_add(); f.set(pos)
+
+    f.get(t_b); f.i32_const(18); f.i32_ge_u()
+    f.get(m_b); f.i32_const(18); f.i32_ge_u(); f.i32_or()
+    f.get(b_b); f.i32_const(18); f.i32_ge_u(); f.i32_or()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+
+    emit_read_vint(f, pos, p_end, positions, tmp_b, tmp_i, tmp_shift)
+    f.get(pos); f.get(shard_ptr); f.i32_sub(); f.set(pos_start)
+
+    f.get(positions); f.i32_const(0); f.i32_gt_u()
+    f.if_()
+    f.get(positions); f.i32_const(0x10000000); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(positions); f.i32_const(3); f.i32_mul(); f.tee(skip_cnt)
+    f.get(p_end); f.get(pos); f.i32_sub(); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    emit_skip_vints(f, pos, p_end, skip_cnt, tmp_b, tmp_i)
+    f.end()
+
+    # entry_addr = row_table_base + row * 12
+    f.get(row_table_base); f.get(row); f.i32_const(12); f.i32_mul(); f.i32_add(); f.set(entry_addr)
+    # packed = tf[t_b] | (tf[m_b] << 8) | (tf[b_b] << 16) | 0x01000000
+    f.get(entry_addr)
+    f.get(t_b); f.i32_load8_u(FSPK_TF_ADDR)
+    f.get(m_b); f.i32_load8_u(FSPK_TF_ADDR); f.i32_const(8); f.i32_shl(); f.i32_or()
+    f.get(b_b); f.i32_load8_u(FSPK_TF_ADDR); f.i32_const(16); f.i32_shl(); f.i32_or()
+    f.i32_const(0x01000000); f.i32_or()
+    f.i32_store(0, align=2)
+    f.get(entry_addr); f.get(pos_start); f.i32_store(4, align=2)
+    f.get(entry_addr); f.get(pos); f.get(shard_ptr); f.i32_sub(); f.i32_store(8, align=2)
+
+    # Record deduplicated candidate row
+    f.get(seen_ptr); f.get(row); f.i32_add(); f.i32_load8_u(0); f.i32_eqz()
+    f.if_()
+    f.get(seen_ptr); f.get(row); f.i32_add(); f.i32_const(1); f.i32_store8(0)
+    f.get(out_cand_rows_ptr); f.get(cand_count); f.i32_const(2); f.i32_shl(); f.i32_add()
+    f.get(row); f.i32_store(0, align=2)
+    f.get(cand_count); f.i32_const(1); f.i32_add(); f.set(cand_count)
+    f.end()
+
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()  # posting loop
+    f.end()  # posting block
+    f.end()  # if term found
+
+    f.get(h_idx); f.i32_const(1); f.i32_add(); f.set(h_idx)
+    f.br(0)
+    f.end()  # term loop
+    f.end()  # term block
+
+    f.get(cand_count)
+    return f
+
+
 def assemble_wasm_module() -> bytes:
     # Function indices:
     #   0: sha256_compress (internal)
@@ -927,6 +1611,9 @@ def assemble_wasm_module() -> bytes:
     #   3: murmur3_32
     #   4: sha256_once
     #   5: sha256_pow_batch
+    #   6: fspk_bsearch_u32 (internal)
+    #   7: fspk_score_page
+    #   8: fspk_extract_postings
     funcs: list[tuple[str | None, WasmFunc]] = [
         (None, build_fn_sha256_compress()),
         ("crc16_modbus", build_fn_crc16_modbus()),
@@ -934,6 +1621,9 @@ def assemble_wasm_module() -> bytes:
         ("murmur3_32", build_fn_murmur3_32()),
         ("sha256_once", build_fn_sha256_once(0)),
         ("sha256_pow_batch", build_fn_sha256_pow_batch(0)),
+        (None, build_fn_fspk_bsearch_u32()),
+        ("fspk_score_page", build_fn_fspk_score_page(6)),
+        ("fspk_extract_postings", build_fn_fspk_extract_postings(6)),
     ]
 
     # Deduplicate function signatures
@@ -963,6 +1653,7 @@ def assemble_wasm_module() -> bytes:
     crc_bytes = build_crc16_table_bytes()
     data_entries = [
         bytes([0x00, 0x41]) + sleb(CRC_TABLE_ADDR, 32) + bytes([0x0B]) + uleb(len(crc_bytes)) + crc_bytes,
+        bytes([0x00, 0x41]) + sleb(FSPK_TF_ADDR, 32) + bytes([0x0B]) + uleb(len(FSPK_TF_TABLE)) + FSPK_TF_TABLE,
     ]
 
     wasm = bytearray(b"\x00asm\x01\x00\x00\x00")

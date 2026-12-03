@@ -3,16 +3,29 @@ import crypto from 'node:crypto'
 import { test } from '@playwright/test'
 import { decodeFrame, encodeFrame, encodePod, ProtocolError } from '../../web/src/Contracts/aeds'
 import { decodePod, PodReader, PodWriter, toHex, writePod } from '../../web/src/Contracts/binary'
+import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from '../../web/src/Contracts/comment-read'
+import {
+  accumulateGlobalCorpusStats,
+  createGlobalCorpusStats,
+  finalizeGlobalCorpusStats,
+  planLocalSearchQuery,
+  queryCorpusPage,
+  scoreAdmittedCorpusPage,
+  scoreAdmittedCorpusPageGlobal,
+} from '../../web/src/Contracts/local-search'
 import { analyzeQuery, hashTerm32, hashTerm64 } from '../../web/src/Contracts/search-analyzer'
+import { solveV3PowSha256 } from '../../web/src/Contracts/v3-security'
 import {
   crc16Wasm,
   fnv1a64Wasm,
+  fspkExtractPostingsWasm,
+  fspkScorePageWasm,
   isWasmAccelReady,
   murmur32Wasm,
   sha256OnceWasm,
   solvePowBatchWasm,
 } from '../../web/src/Contracts/wasm-accel'
-import { FrameType } from '../../web/src/Contracts/wire.generated'
+import { FrameType, WireLayouts as L } from '../../web/src/Contracts/wire.generated'
 
 function refCrc16(payload: Uint8Array): number {
   let crc = 0xffff
@@ -169,4 +182,395 @@ test('Zero-copy PodReader, single-buffer PodWriter, and in-place encodePod prese
   assert.throws(() => writePod(w => w.uuid('g1b2c3d4-e5f6-4789-abcd-0123456789ef')), ProtocolError)
   assert.throws(() => decodePod(new Uint8Array([1, 2]), r => r.u8()), ProtocolError)
   assert.throws(() => decodePod(new Uint8Array([1]), r => r.i32()), ProtocolError)
+
+  // Short ASCII fast path (1..16 B), boundary (17 B / 48 B / 49 B), short UTF-8, invalid UTF-8, and expectZeros
+  for (let len = 0; len <= 17; len++) {
+    const text = '0123456789abcdefg'.slice(0, len)
+    const encoded = writePod(w => w.text(text, 128))
+    assert.equal(decodePod(encoded, r => r.text(128)), text)
+  }
+  for (const text of ['a'.repeat(48), 'b'.repeat(49), '中文Short🚀']) {
+    const encoded = writePod(w => w.text(text, 128))
+    assert.equal(decodePod(encoded, r => r.text(128)), text)
+  }
+  const badUtf8 = new Uint8Array([3, 0, 0, 0, 0xff, 0xfe, 0xfd])
+  assert.throws(() => decodePod(badUtf8, r => r.text(16)), ProtocolError)
+  assert.doesNotThrow(() => decodePod(new Uint8Array([0, 0, 0, 0]), r => r.expectZeros(4)))
+  assert.throws(() => decodePod(new Uint8Array([0, 1, 0, 0]), r => r.expectZeros(4)), ProtocolError)
+})
+
+function encodeVint(out: number[], value: number): void {
+  let v = value >>> 0
+  while (v >= 128) {
+    out.push((v & 127) | 128)
+    v >>>= 7
+  }
+  out.push(v)
+}
+
+function align8(n: number): number {
+  return Math.ceil(n / 8) * 8
+}
+
+interface SyntheticDoc {
+  id: number
+  title: string
+  summary: string
+  length: number
+  views: number
+  publishedAt: number
+}
+
+interface SyntheticTerm {
+  hash: number
+  idf: number
+  postings: {
+    docId: number
+    titleBucket: number
+    metaBucket: number
+    bodyBucket: number
+    positions: { pos: number; width: number; field: number }[]
+  }[]
+}
+
+function buildSyntheticFspkPage(docs: SyntheticDoc[], terms: SyntheticTerm[]): Uint8Array<ArrayBuffer> {
+  const enc = new TextEncoder()
+  const sortedTerms = [...terms].sort((a, b) => (a.hash >>> 0) - (b.hash >>> 0))
+  const sortedDocs = [...docs].sort((a, b) => a.id - b.id)
+
+  const stringChunks: Uint8Array[] = []
+  let stringLen = 0
+  const intern = (s: string) => {
+    const bytes = enc.encode(s)
+    const offset = stringLen
+    stringChunks.push(bytes)
+    stringLen += bytes.length
+    return { offset, length: bytes.length }
+  }
+  const docStrings = sortedDocs.map(d => ({ title: intern(d.title), summary: intern(d.summary) }))
+
+  const postingChunks: Uint8Array[] = []
+  const termMeta: { hash: number; idf: number; relOffset: number; length: number; hasPositions: boolean }[] = []
+  let postingLen = 0
+  for (const term of sortedTerms) {
+    const buf: number[] = []
+    encodeVint(buf, term.postings.length)
+    let prevDocId = 0
+    let hasPositions = false
+    for (const p of term.postings) {
+      encodeVint(buf, p.docId - prevDocId)
+      prevDocId = p.docId
+      buf.push(p.titleBucket, p.metaBucket, p.bodyBucket)
+      encodeVint(buf, p.positions.length)
+      if (p.positions.length > 0) hasPositions = true
+      let prevPos = 0
+      for (const pos of p.positions) {
+        encodeVint(buf, pos.pos - prevPos)
+        prevPos = pos.pos
+        encodeVint(buf, pos.width)
+        encodeVint(buf, pos.field)
+      }
+    }
+    const bytes = new Uint8Array(buf)
+    termMeta.push({ hash: term.hash >>> 0, idf: term.idf, relOffset: postingLen, length: bytes.length, hasPositions })
+    postingChunks.push(bytes)
+    postingLen += bytes.length
+  }
+
+  const termAt = L.SearchShardHeaderSize
+  const docAt = align8(termAt + termMeta.length * L.SearchTermRecordSize)
+  const categoryAt = align8(docAt + sortedDocs.length * L.SearchDocumentRecordSize)
+  const tagAt = categoryAt
+  const tagRefAt = tagAt
+  const stringAt = align8(tagRefAt)
+  const postingAt = align8(stringAt + stringLen)
+  const shardLen = postingAt + postingLen
+  const totalLen = L.SearchPackagePayloadOffset + shardLen
+
+  const out = new Uint8Array(totalLen)
+  const dv = new DataView(out.buffer)
+  // Package header
+  dv.setUint32(0, L.SearchPackageMagic, true)
+  dv.setUint32(4, L.SearchArtifactVersion, true)
+  dv.setUint32(8, 1, true)
+  dv.setUint32(L.SearchPackageEntryOffset, 0, true)
+  dv.setUint32(L.SearchPackageEntryOffset + 4, 0, true)
+  dv.setUint32(L.SearchPackageEntryOffset + 8, L.SearchPackagePayloadOffset, true)
+  dv.setUint32(L.SearchPackageEntryOffset + 12, shardLen, true)
+
+  const base = L.SearchPackagePayloadOffset
+  const avg = sortedDocs.reduce((acc, d) => acc + d.length, 0) / sortedDocs.length
+  // Shard header
+  dv.setUint32(base + 0, L.SearchShardMagic, true)
+  dv.setUint32(base + 4, L.SearchArtifactVersion, true)
+  dv.setUint32(base + 8, 0, true)
+  dv.setUint32(base + 12, 1, true)
+  dv.setUint32(base + 16, termMeta.length, true)
+  dv.setUint32(base + 20, sortedDocs.length, true)
+  dv.setUint32(base + 24, 0, true)
+  dv.setUint32(base + 28, 0, true)
+  dv.setUint32(base + 32, 0, true)
+  dv.setUint32(base + 36, termAt, true)
+  dv.setUint32(base + 40, docAt, true)
+  dv.setUint32(base + 44, categoryAt, true)
+  dv.setUint32(base + 48, tagAt, true)
+  dv.setUint32(base + 52, tagRefAt, true)
+  dv.setUint32(base + 56, stringAt, true)
+  dv.setUint32(base + 60, postingAt, true)
+  dv.setUint32(base + 64, postingLen, true)
+  dv.setFloat32(base + 68, avg, true)
+
+  for (let i = 0; i < termMeta.length; i++) {
+    const t = termMeta[i]
+    const at = base + termAt + i * L.SearchTermRecordSize
+    dv.setUint32(at, t.hash, true)
+    dv.setFloat32(at + 4, t.idf, true)
+    dv.setUint32(at + 8, t.relOffset, true)
+    dv.setUint32(at + 12, t.length, true)
+    dv.setUint32(at + 16, t.hasPositions ? 1 : 0, true)
+    dv.setUint32(at + 20, 0, true)
+  }
+
+  for (let i = 0; i < sortedDocs.length; i++) {
+    const d = sortedDocs[i]
+    const s = docStrings[i]
+    const at = base + docAt + i * L.SearchDocumentRecordSize
+    dv.setUint32(at, d.id, true)
+    dv.setUint16(at + 4, 65535, true) // no category
+    dv.setUint16(at + 6, 0, true)
+    dv.setUint32(at + 8, 0, true)
+    dv.setUint32(at + 12, d.views, true)
+    dv.setUint32(at + 20, d.length, true)
+    dv.setBigInt64(at + 24, BigInt(d.publishedAt), true)
+    dv.setUint32(at + 32, s.title.offset, true)
+    dv.setUint16(at + 36, s.title.length, true)
+    dv.setUint32(at + 40, s.summary.offset, true)
+    dv.setUint16(at + 44, s.summary.length, true)
+    dv.setBigInt64(at + 52, BigInt(i + 1), true)
+    dv.setUint32(at + 60, 1, true)
+    dv.setBigInt64(at + 64, BigInt(i + 1), true)
+    dv.setUint32(at + 72, 1, true)
+  }
+
+  let sCursor = base + stringAt
+  for (const chunk of stringChunks) {
+    out.set(chunk, sCursor)
+    sCursor += chunk.length
+  }
+  let pCursor = base + postingAt
+  for (const chunk of postingChunks) {
+    out.set(chunk, pCursor)
+    pCursor += chunk.length
+  }
+  return out
+}
+
+test('Wasm FSPK page scorer & posting extractor match canonical JS queryCorpusPage bit-for-bit', () => {
+  const hAlpha = hashTerm32('alpha')
+  const hBeta = hashTerm32('beta')
+  const hHigh = 0x91234567 // High-bit u32 hash to exercise unsigned i32.lt_u binary search
+  const docs: SyntheticDoc[] = [
+    { id: 10, title: 'Alpha Beta Guide', summary: 'Intro to alpha beta', length: 240, views: 42, publishedAt: 1_700_000_000_000 },
+    { id: 250, title: 'Beta Notes', summary: 'Multi-byte doc id delta', length: 400, views: 19, publishedAt: 1_700_010_000_000 },
+    { id: 16_500, title: 'Alpha Deep Dive', summary: 'Longer article body', length: 1200, views: 99, publishedAt: 1_700_020_000_000 },
+  ]
+  const page = buildSyntheticFspkPage(docs, [
+    {
+      hash: hAlpha,
+      idf: 1.45,
+      postings: [
+        { docId: 10, titleBucket: 1, metaBucket: 1, bodyBucket: 4, positions: [{ pos: 0, width: 1, field: 1 }, { pos: 140, width: 1, field: 4 }] },
+        { docId: 16_500, titleBucket: 1, metaBucket: 0, bodyBucket: 12, positions: [{ pos: 0, width: 1, field: 1 }, { pos: 200, width: 1, field: 4 }] },
+      ],
+    },
+    {
+      hash: hBeta,
+      idf: 1.75,
+      postings: [
+        { docId: 10, titleBucket: 1, metaBucket: 1, bodyBucket: 3, positions: [{ pos: 1, width: 1, field: 1 }, { pos: 141, width: 1, field: 4 }] },
+        { docId: 250, titleBucket: 2, metaBucket: 0, bodyBucket: 5, positions: [{ pos: 0, width: 1, field: 1 }] },
+      ],
+    },
+    {
+      hash: hHigh,
+      idf: 2.1,
+      postings: [
+        { docId: 250, titleBucket: 0, metaBucket: 0, bodyBucket: 17, positions: [] },
+      ],
+    },
+  ])
+
+  // Verify Wasm kernels directly return non-null
+  const shard = page.subarray(L.SearchPackagePayloadOffset)
+  const directScore = fspkScorePageWasm(shard, [hAlpha, hBeta, hHigh], docs.length)
+  assert.ok(directScore !== null && directScore.matchedRows.length === 3)
+  const directExtract = fspkExtractPostingsWasm(shard, [hAlpha, hBeta, hHigh], docs.length)
+  assert.ok(directExtract !== null && directExtract.candRows.length === 3)
+
+  // Bit-for-bit parity between Wasm-backed scoreAdmittedCorpusPage and reference queryCorpusPage
+  for (const queryTerms of [[hAlpha], [hBeta], [hHigh], [hAlpha, hBeta], [0xdeadbeef]]) {
+    const ref = queryCorpusPage(page, queryTerms)
+    const fast = scoreAdmittedCorpusPage(page, queryTerms)
+    assert.equal(fast.length, ref.matches.size)
+    for (const hit of fast) {
+      const expected = ref.matches.get(hit.id)
+      assert.ok(expected !== undefined)
+      assert.ok(Math.abs(hit.score - expected) <= 1e-12, `score mismatch for doc ${hit.id}: ${hit.score} vs ${expected}`)
+    }
+  }
+
+  // Global multi-page concept scoring (uses fspkExtractPostingsWasm + flat table + numeric posCache)
+  const plan = planLocalSearchQuery('"alpha beta"')
+  const stats = createGlobalCorpusStats()
+  accumulateGlobalCorpusStats(page, plan, stats)
+  finalizeGlobalCorpusStats(stats)
+  const globalHits = scoreAdmittedCorpusPageGlobal(page, plan, stats)
+  assert.equal(globalHits.length, 1)
+  assert.equal(globalHits[0].id, 10)
+  assert.ok(globalHits[0].score > 0)
+
+  // Corrupted shard triggers Wasm -1 -> JS fallback throws ProtocolError
+  const corrupt = page.slice()
+  const docIdOff = L.SearchPackagePayloadOffset + new DataView(corrupt.buffer).getUint32(L.SearchPackagePayloadOffset + 40, true)
+  new DataView(corrupt.buffer).setUint32(docIdOff, 999_999, true)
+  assert.throws(() => scoreAdmittedCorpusPage(corrupt, [hAlpha]), ProtocolError)
+  assert.throws(() => scoreAdmittedCorpusPageGlobal(corrupt, plan, stats), ProtocolError)
+})
+
+test('32-bit hi/lo JS FNV-1a-64 matches Wasm and BigInt reference across lengths 0..128', () => {
+  for (let len = 0; len <= 128; len++) {
+    let s = ''
+    for (let i = 0; i < len; i++) s += String.fromCharCode(33 + ((i * 37 + len * 13) % 90))
+    const bytes = new TextEncoder().encode(s)
+    const expected = refFnv1a64(bytes)
+    assert.equal(hashTerm64(s), expected)
+    assert.equal(fnv1a64Wasm(bytes), expected)
+  }
+  for (const s of ['\u007f'.repeat(63), '中文搜索极限优化🚀'.repeat(4), '0123456789abcdef'.repeat(5)]) {
+    const bytes = new TextEncoder().encode(s)
+    assert.equal(hashTerm64(s), refFnv1a64(bytes))
+  }
+})
+
+test('solveV3PowSha256 uses Wasm for 32-char and 64-char salts and honors AbortSignal', async () => {
+  for (const salt of ['0123456789abcdef0123456789abcdef', 'a'.repeat(64)]) {
+    const nonce = await solveV3PowSha256(salt, 10)
+    assert.match(nonce, /^[0-9]+$/)
+    const digest = crypto.createHash('sha256').update(`${salt}:${nonce}`).digest()
+    assert.equal(digest[0], 0)
+    assert.equal(digest[1] >>> 6, 0)
+  }
+  const ac = new AbortController()
+  ac.abort(new Error('cancelled'))
+  await assert.rejects(() => solveV3PowSha256('0123456789abcdef', 20, ac.signal))
+})
+
+function writeCommentAuthor(w: PodWriter, author: { modeCode: number; displayName: string; language: string; badge: string; scope: string } | null): void {
+  if (!author) {
+    w.i32(0)
+    return
+  }
+  const enc = new TextEncoder()
+  const fields = [author.displayName, author.language, author.badge, author.scope].map(s => enc.encode(s))
+  const blobLen = fields.reduce((acc, f) => acc + f.length, 0)
+  w.i32(36 + blobLen)
+  w.u8(author.modeCode).u8(0).u8(0).u8(0)
+  let offset = 0
+  for (const f of fields) {
+    w.i32(f.length === 0 ? 0 : offset).i32(f.length)
+    offset += f.length
+  }
+  for (const f of fields) w.fixedBytes(f)
+}
+
+function writeCommentNode(
+  w: PodWriter,
+  n: {
+    id: bigint; parentId: bigint; rootId: bigint; replyToId: bigint; depth: number; childCount: number
+    deleted: boolean; moreChildren: boolean; edited: boolean; createdAt: bigint; content: string
+    author: { modeCode: number; displayName: string; language: string; badge: string; scope: string }
+    replyToAuthor: { modeCode: number; displayName: string; language: string; badge: string; scope: string } | null
+  },
+): void {
+  const enc = new TextEncoder()
+  const contentBytes = enc.encode(n.content)
+  const blob = writePod(bw => {
+    bw.fixedBytes(contentBytes)
+    writeCommentAuthor(bw, n.author)
+    writeCommentAuthor(bw, n.replyToAuthor)
+  })
+  w.i64(n.id).i64(n.parentId).i64(n.rootId).i64(n.replyToId)
+    .i32(n.depth).i32(n.childCount)
+    .bool(n.deleted).bool(n.moreChildren).bool(n.edited).u8(0)
+    .i64(n.createdAt).i32(0)
+    .i32(contentBytes.length)
+    .i32(blob.length)
+    .fixedBytes(blob)
+}
+
+test('Zero-alloc comment-read decoders match exact wire contract and reject corruption', () => {
+  const authorA = { modeCode: 3, displayName: 'Alice', language: 'en', badge: 'author', scope: '' }
+  const authorB = { modeCode: 4, displayName: '匿名读者', language: 'zh-CN', badge: '', scope: 'zk-scope' }
+  const ts = 1_710_000_000_000n
+
+  const rootsPayload = writePod(w => {
+    w.i64(100n).bool(true).i32(1)
+    writeCommentNode(w, {
+      id: 100n, parentId: 0n, rootId: 100n, replyToId: 0n, depth: 0, childCount: 1,
+      deleted: false, moreChildren: false, edited: true, createdAt: ts, content: 'Hello fast decoder!',
+      author: authorA, replyToAuthor: null,
+    })
+    w.u8(1).u8(0).u8(0).u8(0)
+    writeCommentNode(w, {
+      id: 101n, parentId: 100n, rootId: 100n, replyToId: 100n, depth: 1, childCount: 0,
+      deleted: false, moreChildren: false, edited: false, createdAt: ts + 1000n, content: '回复测试',
+      author: authorB, replyToAuthor: authorA,
+    })
+  })
+  const roots = decodeCommentRoots(rootsPayload)
+  assert.equal(roots.cursor, '100')
+  assert.equal(roots.items.length, 1)
+  assert.equal(roots.items[0].node.author.displayName, 'Alice')
+  assert.equal(roots.items[0].node.author.mode, 'public')
+  assert.equal(roots.items[0].preview.length, 1)
+  assert.equal(roots.items[0].preview[0].author.mode, 'zk_anonymous')
+  assert.equal(roots.items[0].preview[0].replyToAuthor?.displayName, 'Alice')
+
+  const childrenPayload = writePod(w => {
+    w.i64(100n).i64(100n).i64(0n).i32(1).bool(false).u8(0).u8(0).u8(0)
+    writeCommentNode(w, {
+      id: 101n, parentId: 100n, rootId: 100n, replyToId: 100n, depth: 1, childCount: 0,
+      deleted: false, moreChildren: false, edited: false, createdAt: ts + 1000n, content: 'Child reply',
+      author: authorB, replyToAuthor: authorA,
+    })
+  })
+  const children = decodeCommentChildren(childrenPayload, '100', '100')
+  assert.equal(children.items.length, 1)
+  assert.equal(children.items[0].content, 'Child reply')
+
+  const ctxPayload = writePod(w => {
+    w.i64(101n).i64(100n).i32(1).i32(0).bool(false).bool(true).bool(false).bool(false).i32(0)
+    writeCommentNode(w, {
+      id: 100n, parentId: 0n, rootId: 100n, replyToId: 0n, depth: 0, childCount: 1,
+      deleted: false, moreChildren: false, edited: false, createdAt: ts, content: 'Root',
+      author: authorA, replyToAuthor: null,
+    })
+    writeCommentNode(w, {
+      id: 101n, parentId: 100n, rootId: 100n, replyToId: 100n, depth: 1, childCount: 0,
+      deleted: false, moreChildren: false, edited: false, createdAt: ts + 1000n, content: 'Target',
+      author: authorB, replyToAuthor: authorA,
+    })
+  })
+  const ctx = decodeCommentContext(ctxPayload)
+  assert.ok(ctx !== null)
+  assert.equal(ctx.target.id, '101')
+  assert.equal(ctx.ancestors.length, 1)
+
+  // Corruption checks: trailing byte and non-zero reserved byte
+  const trailing = new Uint8Array(rootsPayload.length + 1)
+  trailing.set(rootsPayload)
+  assert.throws(() => decodeCommentRoots(trailing), ProtocolError)
+  const badReserved = childrenPayload.slice()
+  badReserved[29] = 1 // reserved padding after `more` bool
+  assert.throws(() => decodeCommentChildren(badReserved, '100', '100'), ProtocolError)
 })

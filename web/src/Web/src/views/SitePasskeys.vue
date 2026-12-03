@@ -9,6 +9,7 @@ import { sitePasskeys, type SitePasskey } from '../../../Contracts/site-passkeys
 import { WireLimits } from '../../../Contracts/wire.generated'
 import SecuritySectionCard from '../components/SecuritySectionCard.vue'
 import { currentSession, identityEpoch, refreshSession } from '../session'
+import { getMediumShortDateTimeFormatter } from '../dateFormatCache'
 import { announceSiteAuthChange, readSiteAuthority, withSiteAuthMutation } from '../site-refresh-coordination'
 
 const passkeyNameInputAttrs = {
@@ -33,7 +34,7 @@ const canAddPasskey = computed(() => {
   return !!entries?.[0]?.reference && entries.length < WireLimits.SitePasskeyListSize
 })
 const sessionId = computed(() => currentSession.value?.siteSessionId)
-const dateTime = computed(() => new Intl.DateTimeFormat(siteLocale.value, { dateStyle: 'medium', timeStyle: 'short' }))
+const dateTime = computed(() => getMediumShortDateTimeFormatter(siteLocale.value))
 let request: AbortController | undefined
 let active = false
 

@@ -18,6 +18,26 @@ interface WasmAccelExports {
     count: number,
     difficulty: number,
   ) => number;
+  readonly fspk_score_page: (
+    shardPtr: number,
+    shardLen: number,
+    hashesPtr: number,
+    hashCount: number,
+    scoresPtr: number,
+    outRowsPtr: number,
+    phraseSlotsPtr: number,
+    phraseWidth: number,
+    spansPtr: number,
+  ) => number;
+  readonly fspk_extract_postings: (
+    shardPtr: number,
+    shardLen: number,
+    hashesPtr: number,
+    hashCount: number,
+    outTablePtr: number,
+    outCandRowsPtr: number,
+    seenPtr: number,
+  ) => number;
 }
 
 interface WasmRuntime {
@@ -120,7 +140,7 @@ export function solvePowBatchWasm(
   count: number,
   difficulty: number,
 ): number | null {
-  if (prefix.byteLength > 64 || suffix.byteLength > 64 || prefix.byteLength + suffix.byteLength > 109) {
+  if (prefix.byteLength > 109 || suffix.byteLength > 109 || prefix.byteLength + suffix.byteLength > 109) {
     return null;
   }
   if (difficulty < 1 || difficulty > 64 || count <= 0 || startNonce < 0) return null;
@@ -138,4 +158,111 @@ export function solvePowBatchWasm(
     count | 0,
     difficulty | 0,
   );
+}
+
+const align8 = (n: number): number => (n + 7) & ~7;
+
+export interface WasmFspkScoreResult {
+  readonly scores: Float64Array;
+  readonly matchedRows: Uint32Array;
+  readonly phraseSpans?: Uint32Array;
+}
+
+export function fspkScorePageWasm(
+  shard: Uint8Array,
+  hashes: readonly number[],
+  docCount: number,
+  phraseSlots?: readonly number[],
+  phraseWidth = 0,
+): WasmFspkScoreResult | null {
+  if (docCount <= 0 || docCount > 65_536 || hashes.length === 0 || hashes.length > 256) return null;
+  if (phraseWidth > 0 && (!phraseSlots || phraseSlots.length !== hashes.length)) return null;
+  const rt = getRuntime();
+  if (!rt) return null;
+
+  const shardPtr = WASM_ACCEL_DATA_OFFSET;
+  const hashesPtr = align8(shardPtr + shard.byteLength);
+  const scoresPtr = align8(hashesPtr + hashes.length * 4);
+  const outRowsPtr = scoresPtr + docCount * 8;
+  const phraseSlotsPtr = outRowsPtr + docCount * 4;
+  const spansPtr = phraseSlotsPtr + (phraseWidth > 0 ? hashes.length * 4 : 0);
+  const spansLen = phraseWidth > 0 ? docCount * phraseWidth * 2 : 0;
+  const totalBytes = spansPtr + spansLen * 4 - WASM_ACCEL_DATA_OFFSET;
+
+  const mem = ensureBuffer(rt, totalBytes);
+  if (!mem) return null;
+  mem.set(shard, shardPtr);
+
+  const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
+  for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
+  if (phraseWidth > 0 && phraseSlots) {
+    const slotView = new Int32Array(mem.buffer, phraseSlotsPtr, hashes.length);
+    for (let i = 0; i < hashes.length; i++) slotView[i] = phraseSlots[i] | 0;
+  }
+
+  const matched = rt.exports.fspk_score_page(
+    shardPtr,
+    shard.byteLength,
+    hashesPtr,
+    hashes.length,
+    scoresPtr,
+    outRowsPtr,
+    phraseSlotsPtr,
+    phraseWidth,
+    spansPtr,
+  );
+  if (matched < 0) return null;
+
+  return {
+    scores: new Float64Array(mem.buffer, scoresPtr, docCount).slice(),
+    matchedRows: new Uint32Array(mem.buffer, outRowsPtr, matched).slice(),
+    phraseSpans: phraseWidth > 0 ? new Uint32Array(mem.buffer, spansPtr, spansLen).slice() : undefined,
+  };
+}
+
+export interface WasmFspkPostingsResult {
+  /** Flat table indexed by (hashIndex * docCount + row) * 3: [packedTfPresent, posStart, posEnd]. */
+  readonly table: Uint32Array;
+  readonly candRows: Uint32Array;
+}
+
+export function fspkExtractPostingsWasm(
+  shard: Uint8Array,
+  hashes: readonly number[],
+  docCount: number,
+): WasmFspkPostingsResult | null {
+  if (docCount <= 0 || docCount > 65_536 || hashes.length === 0 || hashes.length > 256) return null;
+  const rt = getRuntime();
+  if (!rt) return null;
+
+  const shardPtr = WASM_ACCEL_DATA_OFFSET;
+  const hashesPtr = align8(shardPtr + shard.byteLength);
+  const tablePtr = align8(hashesPtr + hashes.length * 4);
+  const tableWords = hashes.length * docCount * 3;
+  const candRowsPtr = tablePtr + tableWords * 4;
+  const seenPtr = candRowsPtr + docCount * 4;
+  const totalBytes = seenPtr + docCount - WASM_ACCEL_DATA_OFFSET;
+
+  const mem = ensureBuffer(rt, totalBytes);
+  if (!mem) return null;
+  mem.set(shard, shardPtr);
+
+  const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
+  for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
+
+  const candCount = rt.exports.fspk_extract_postings(
+    shardPtr,
+    shard.byteLength,
+    hashesPtr,
+    hashes.length,
+    tablePtr,
+    candRowsPtr,
+    seenPtr,
+  );
+  if (candCount < 0) return null;
+
+  return {
+    table: new Uint32Array(mem.buffer, tablePtr, tableWords).slice(),
+    candRows: new Uint32Array(mem.buffer, candRowsPtr, candCount).slice(),
+  };
 }

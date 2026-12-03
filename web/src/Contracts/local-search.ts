@@ -5,6 +5,7 @@ import type { ArticleCard } from './public-articles.ts';
 import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire.generated.ts';
 import lexicon from './search-lexicon.json' with { type: 'json' };
 import { analyzeQuery, hashTerm32, isStrictExactIdentifier } from './search-analyzer.ts';
+import { fspkExtractPostingsWasm, fspkScorePageWasm } from './wasm-accel.ts';
 import {
   allowsRelaxation,
   BODY_PHRASE_BONUS_FACTOR,
@@ -106,8 +107,16 @@ function text(bytes: ByteView, start: number, offset: number, length: number, en
   return decodeUtf8(bytes.sub(start + offset, start + offset + length));
 }
 
+function isAsciiString(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) >= 0x80) return false;
+  }
+  return true;
+}
+
 export function normalizeLocalSearchQuery(query: string): string | undefined {
   if (query.length > Limit.SearchQueryChars) return undefined;
+  if (isAsciiString(query)) return query;
   const normalized = query.normalize('NFKC');
   return normalized.length <= Limit.SearchQueryChars ? normalized : undefined;
 }
@@ -201,19 +210,36 @@ function dictionary(bytes: ByteView, start: number, count: number, strings: numb
 }
 
 class PostingReader {
-  private readonly bytes: ByteView;
+  private readonly data: Uint8Array;
   offset: number;
   readonly end: number;
-  constructor(bytes: ByteView, offset: number, end: number) { this.bytes = bytes; this.offset = offset; this.end = end; }
+  constructor(bytes: ByteView, offset: number, end: number) {
+    this.data = bytes.data;
+    this.offset = offset;
+    this.end = end;
+  }
 
   vint() {
-    let result = 0;
-    for (let i = 0; i < 5; i++) {
-      requireWire(this.offset < this.end, 'posting length');
-      const next = this.bytes.u8(this.offset++);
-      requireWire(i < 4 || next < 16, 'varint range');
-      result += (next & 127) * (2 ** (i * 7));
-      if (next < 128) { requireWire(i === 0 || next !== 0, 'varint encoding'); return result; }
+    let offset = this.offset;
+    const end = this.end;
+    if (offset >= end) failWire('posting length');
+    const data = this.data;
+    const b0 = data[offset++];
+    if (b0 < 128) {
+      this.offset = offset;
+      return b0;
+    }
+    let result = b0 & 127;
+    for (let i = 1; i < 5; i++) {
+      if (offset >= end) failWire('posting length');
+      const next = data[offset++];
+      if (i === 4 && next >= 16) failWire('varint range');
+      result += i < 4 ? ((next & 127) << (i * 7)) : (next & 127) * 268435456;
+      if (next < 128) {
+        if (next === 0) failWire('varint encoding');
+        this.offset = offset;
+        return result;
+      }
     }
     throw new ProtocolError('Invalid local search varint');
   }
@@ -274,7 +300,7 @@ function readPostings(
 class PhraseSpans {
   private readonly slots = new Map<number, number>();
   private readonly masks: bigint[] = [];
-  private readonly spans: Uint32Array;
+  private spans: Uint32Array;
   private readonly expected: bigint;
 
   constructor(terms: readonly number[], docCount: number) {
@@ -286,6 +312,18 @@ class PhraseSpans {
     // A validated byte range per document row/query hash is sufficient for the phrase merge.
     this.spans = new Uint32Array(docCount * this.masks.length * 2);
     this.expected = 1n << BigInt(terms.length - 1);
+  }
+
+  get width(): number {
+    return this.masks.length;
+  }
+
+  slotFor(hash: number): number {
+    return this.slots.get(hash) ?? -1;
+  }
+
+  replaceSpans(next: Uint32Array): void {
+    this.spans = next;
   }
 
   recorder(hash: number): PositionSpan | undefined {
@@ -588,44 +626,63 @@ export function scoreAdmittedCorpusPage(
   requireWire(terms.length <= Limit.SearchQueryChars, 'term count');
   requireWire(shortPrefixes.length <= Limit.SearchQueryChars, 'prefix count');
   if (terms.length === 0 && shortPrefixes.length === 0) return [];
-  const b = openBytes(payload.subarray(L.SearchPackagePayloadOffset));
+  const shardBytes = payload.subarray(L.SearchPackagePayloadOffset);
+  const b = openBytes(shardBytes);
   const { termCount, docCount, termAt, docAt, postingAt, average } = readShardHeader(b);
   if (docCount === 0 || (termCount === 0 && shortPrefixes.length === 0)) return [];
-  const scores = new Float64Array(docCount);
-  const matchedRows: number[] = [];
   const phrase = terms.length > 1 ? new PhraseSpans(terms, docCount) : undefined;
   const uniqueTerms = [...new Set(terms)].sort((a, b) => a - b);
 
-  for (const hash of uniqueTerms) {
-    const at = findTermRecord(b, termAt, termCount, hash);
-    if (at < 0) continue;
-    const idf = b.f32(at + 4);
-    const offset = postingAt + b.u32(at + 8);
-    const length = b.u32(at + 12);
-    const recordPositions = b.u32(at + 16) === 1 ? phrase?.recorder(hash) : undefined;
-    const read = new PostingReader(b, offset, offset + length);
-    const count = read.vint();
-    let id = 0;
-    let rowHint = 0;
-    for (let i = 0; i < count; i++) {
-      id += read.vint();
-      const row = findDocumentRow(b, docAt, docCount, id, rowHint);
-      requireWire(row >= 0, 'posting document ID');
-      rowHint = row + 1;
-      const title = tf[b.u8(read.offset++)];
-      const meta = tf[b.u8(read.offset++)];
-      const body = tf[b.u8(read.offset++)];
-      const positions = read.vint();
-      const positionStart = read.offset;
-      for (let j = 0; j < positions; j++) {
-        read.vint();
-        read.vint();
-        read.vint();
+  let scores: Float64Array;
+  let matchedRows: number[];
+  const wasmResult = uniqueTerms.length > 0 && Number.isFinite(average) && average >= 1
+    ? fspkScorePageWasm(
+        shardBytes,
+        uniqueTerms,
+        docCount,
+        phrase ? uniqueTerms.map(hash => phrase.slotFor(hash)) : undefined,
+        phrase ? phrase.width : 0,
+      )
+    : null;
+
+  if (wasmResult) {
+    scores = wasmResult.scores;
+    matchedRows = Array.from(wasmResult.matchedRows);
+    if (phrase && wasmResult.phraseSpans) phrase.replaceSpans(wasmResult.phraseSpans);
+  } else {
+    scores = new Float64Array(docCount);
+    matchedRows = [];
+    for (const hash of uniqueTerms) {
+      const at = findTermRecord(b, termAt, termCount, hash);
+      if (at < 0) continue;
+      const idf = b.f32(at + 4);
+      const offset = postingAt + b.u32(at + 8);
+      const length = b.u32(at + 12);
+      const recordPositions = b.u32(at + 16) === 1 ? phrase?.recorder(hash) : undefined;
+      const read = new PostingReader(b, offset, offset + length);
+      const count = read.vint();
+      let id = 0;
+      let rowHint = 0;
+      for (let i = 0; i < count; i++) {
+        id += read.vint();
+        const row = findDocumentRow(b, docAt, docCount, id, rowHint);
+        requireWire(row >= 0, 'posting document ID');
+        rowHint = row + 1;
+        const title = tf[b.u8(read.offset++)];
+        const meta = tf[b.u8(read.offset++)];
+        const body = tf[b.u8(read.offset++)];
+        const positions = read.vint();
+        const positionStart = read.offset;
+        for (let j = 0; j < positions; j++) {
+          read.vint();
+          read.vint();
+          read.vint();
+        }
+        if (positions > 0) recordPositions?.(row, positionStart, read.offset);
+        const docLength = b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
+        if (scores[row] === 0) matchedRows.push(row);
+        scores[row] += bm25(idf, title * 2.5 + meta * 0.9 + body, docLength, average);
       }
-      if (positions > 0) recordPositions?.(row, positionStart, read.offset);
-      const docLength = b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
-      if (scores[row] === 0) matchedRows.push(row);
-      scores[row] += bm25(idf, title * 2.5 + meta * 0.9 + body, docLength, average);
     }
   }
 
@@ -968,7 +1025,7 @@ function compareHits(
 export function planLocalSearchQuery(query: string): SearchQueryPlan {
   // Overlong strict exact identifiers (> 128 up to 256 HTTP bound) return empty cleanly rather than failing
   if (query.length <= 256) {
-    const trimmedNfkc = query.normalize('NFKC').trim();
+    const trimmedNfkc = (isAsciiString(query) ? query : query.normalize('NFKC')).trim();
     const unquoted = trimmedNfkc.length >= 2 &&
       ((trimmedNfkc[0] === '"' && trimmedNfkc[trimmedNfkc.length - 1] === '"') ||
        (trimmedNfkc[0] === '“' && trimmedNfkc[trimmedNfkc.length - 1] === '”'))
@@ -987,7 +1044,11 @@ export function planLocalSearchQuery(query: string): SearchQueryPlan {
   return plan;
 }
 
+const planHashesCache = new WeakMap<SearchQueryPlan, { hashes: number[]; shortPrefixes: string[] }>();
+
 function collectPlanHashes(plan: SearchQueryPlan): { hashes: number[]; shortPrefixes: string[] } {
+  const cached = planHashesCache.get(plan);
+  if (cached) return cached;
   const hashSet = new Set<number>();
   const prefixSet = new Set<string>();
   for (const phrase of plan.quotedPhrases) {
@@ -1005,7 +1066,9 @@ function collectPlanHashes(plan: SearchQueryPlan): { hashes: number[]; shortPref
   for (const st of plan.orderedQuerySequence) {
     if (!st.isStopword) hashSet.add(st.canonicalHash32);
   }
-  return { hashes: [...hashSet].sort((a, b) => a - b), shortPrefixes: [...prefixSet] };
+  const result = { hashes: [...hashSet].sort((a, b) => a - b), shortPrefixes: [...prefixSet] };
+  planHashesCache.set(plan, result);
+  return result;
 }
 
 /** Pass 1 helper: accumulate exact corpus-wide document count, document lengths, and global DFs across pages. */
@@ -1053,12 +1116,10 @@ export function finalizeGlobalCorpusStats(stats: GlobalCorpusStats): GlobalCorpu
   return stats;
 }
 
-type LocalRowPosting = {
-  title: number;
-  meta: number;
-  body: number;
-  posStart: number;
-  posEnd: number;
+type FlatPostingsTable = {
+  readonly table: Uint32Array;
+  readonly docCount: number;
+  readonly hashToIdx: ReadonlyMap<number, number>;
 };
 
 type DecodedPos = { field: number; pos: number };
@@ -1088,20 +1149,26 @@ function localMatchesExactSequence(
   b: ByteView,
   steps: readonly SearchConceptStep[],
   row: number,
-  postingsByHash: Map<number, Map<number, LocalRowPosting>>,
-  posCache: Map<string, DecodedPos[]>,
+  postings: FlatPostingsTable,
+  posCache: Map<number, DecodedPos[]>,
 ): { matched: boolean; inTitle: boolean } {
   const active = steps.filter(s => !s.isStopword);
   if (active.length === 0) return { matched: false, inTitle: false };
   const lists: DecodedPos[][] = [];
+  const { table, docCount, hashToIdx } = postings;
   for (const st of active) {
-    const p = postingsByHash.get(st.canonicalHash32)?.get(row);
-    if (!p || p.posEnd <= p.posStart) return { matched: false, inTitle: false };
-    const cacheKey = `${row}:${st.canonicalHash32}`;
-    let decoded = posCache.get(cacheKey);
+    const hIdx = hashToIdx.get(st.canonicalHash32);
+    if (hIdx === undefined) return { matched: false, inTitle: false };
+    const slot = hIdx * docCount + row;
+    const base = slot * 3;
+    if ((table[base] >>> 24) === 0) return { matched: false, inTitle: false };
+    const posStart = table[base + 1];
+    const posEnd = table[base + 2];
+    if (posEnd <= posStart) return { matched: false, inTitle: false };
+    let decoded = posCache.get(slot);
     if (!decoded) {
-      decoded = decodeRowPositions(b, p.posStart, p.posEnd);
-      posCache.set(cacheKey, decoded);
+      decoded = decodeRowPositions(b, posStart, posEnd);
+      posCache.set(slot, decoded);
     }
     if (decoded.length === 0) return { matched: false, inTitle: false };
     lists.push(decoded);
@@ -1129,21 +1196,27 @@ function localMatchesTightProximity(
   b: ByteView,
   steps: readonly SearchConceptStep[],
   row: number,
-  postingsByHash: Map<number, Map<number, LocalRowPosting>>,
-  posCache: Map<string, DecodedPos[]>,
+  postings: FlatPostingsTable,
+  posCache: Map<number, DecodedPos[]>,
   maxSpan: number,
 ): boolean {
   const active = steps.filter(s => !s.isStopword);
   if (active.length < 2) return false;
   const lists: DecodedPos[][] = [];
+  const { table, docCount, hashToIdx } = postings;
   for (const st of active) {
-    const p = postingsByHash.get(st.canonicalHash32)?.get(row);
-    if (!p || p.posEnd <= p.posStart) return false;
-    const cacheKey = `${row}:${st.canonicalHash32}`;
-    let decoded = posCache.get(cacheKey);
+    const hIdx = hashToIdx.get(st.canonicalHash32);
+    if (hIdx === undefined) return false;
+    const slot = hIdx * docCount + row;
+    const base = slot * 3;
+    if ((table[base] >>> 24) === 0) return false;
+    const posStart = table[base + 1];
+    const posEnd = table[base + 2];
+    if (posEnd <= posStart) return false;
+    let decoded = posCache.get(slot);
     if (!decoded) {
-      decoded = decodeRowPositions(b, p.posStart, p.posEnd);
-      posCache.set(cacheKey, decoded);
+      decoded = decodeRowPositions(b, posStart, posEnd);
+      posCache.set(slot, decoded);
     }
     if (decoded.length === 0) return false;
     lists.push(decoded);
@@ -1210,7 +1283,8 @@ export function scoreAdmittedCorpusPageGlobal(
   stats: GlobalCorpusStats,
 ): AdmittedHit[] {
   if (plan.isEmpty || plan.isOverlongExactIdentifier || stats.totalDocs === 0) return [];
-  const b = openBytes(payload.subarray(L.SearchPackagePayloadOffset));
+  const shardBytes = payload.subarray(L.SearchPackagePayloadOffset);
+  const b = openBytes(shardBytes);
   const { termCount, docCount, termAt, docAt, postingAt } = readShardHeader(b);
   if (docCount === 0) return [];
 
@@ -1244,42 +1318,66 @@ export function scoreAdmittedCorpusPageGlobal(
   }
 
   const { hashes, shortPrefixes } = collectPlanHashes(plan);
-  const postingsByHash = new Map<number, Map<number, LocalRowPosting>>();
-  const candidateRows = new Set<number>();
+  const hashToIdx = new Map<number, number>();
+  for (let i = 0; i < hashes.length; i++) hashToIdx.set(hashes[i], i);
 
-  for (const hash of hashes) {
-    const at = findTermRecord(b, termAt, termCount, hash);
-    if (at < 0) continue;
-    const offset = postingAt + b.u32(at + 8);
-    const length = b.u32(at + 12);
-    const read = new PostingReader(b, offset, offset + length);
-    const count = read.vint();
-    const rowMap = new Map<number, LocalRowPosting>();
-    let id = 0;
-    let rowHint = 0;
-    for (let i = 0; i < count; i++) {
-      id += read.vint();
-      const row = findDocumentRow(b, docAt, docCount, id, rowHint);
-      requireWire(row >= 0, 'posting document ID');
-      rowHint = row + 1;
-      const title = tf[b.u8(read.offset++)];
-      const meta = tf[b.u8(read.offset++)];
-      const body = tf[b.u8(read.offset++)];
-      const positions = read.vint();
-      const posStart = read.offset;
-      for (let j = 0; j < positions; j++) {
-        read.vint();
-        read.vint();
-        read.vint();
+  const wasmExtracted = hashes.length > 0 ? fspkExtractPostingsWasm(shardBytes, hashes, docCount) : null;
+  let table: Uint32Array;
+  let candList: number[] | Uint32Array;
+  let candSeen: Uint8Array | undefined;
+
+  if (wasmExtracted) {
+    table = wasmExtracted.table;
+    candList = wasmExtracted.candRows;
+  } else {
+    table = new Uint32Array(hashes.length * docCount * 3);
+    candSeen = new Uint8Array(docCount);
+    const rows: number[] = [];
+    for (let hIdx = 0; hIdx < hashes.length; hIdx++) {
+      const at = findTermRecord(b, termAt, termCount, hashes[hIdx]);
+      if (at < 0) continue;
+      const offset = postingAt + b.u32(at + 8);
+      const length = b.u32(at + 12);
+      const read = new PostingReader(b, offset, offset + length);
+      const count = read.vint();
+      const rowBase = hIdx * docCount;
+      let id = 0;
+      let rowHint = 0;
+      for (let i = 0; i < count; i++) {
+        id += read.vint();
+        const row = findDocumentRow(b, docAt, docCount, id, rowHint);
+        requireWire(row >= 0, 'posting document ID');
+        rowHint = row + 1;
+        const title = tf[b.u8(read.offset++)];
+        const meta = tf[b.u8(read.offset++)];
+        const body = tf[b.u8(read.offset++)];
+        const positions = read.vint();
+        const posStart = read.offset;
+        for (let j = 0; j < positions; j++) {
+          read.vint();
+          read.vint();
+          read.vint();
+        }
+        const cell = (rowBase + row) * 3;
+        table[cell] = (title | (meta << 8) | (body << 16) | 0x01000000) >>> 0;
+        table[cell + 1] = posStart;
+        table[cell + 2] = read.offset;
+        if (candSeen[row] === 0) {
+          candSeen[row] = 1;
+          rows.push(row);
+        }
       }
-      rowMap.set(row, { title, meta, body, posStart, posEnd: read.offset });
-      candidateRows.add(row);
     }
-    postingsByHash.set(hash, rowMap);
+    candList = rows;
   }
 
   const shortPrefixWeightsByPrefix = new Map<string, Float64Array>();
   if (shortPrefixes.length > 0) {
+    const mutableRows: number[] = Array.isArray(candList) ? candList : Array.from(candList);
+    if (!candSeen) {
+      candSeen = new Uint8Array(docCount);
+      for (let i = 0; i < mutableRows.length; i++) candSeen[mutableRows[i]] = 1;
+    }
     const allRows = Array.from({ length: docCount }, (_, i) => i);
     const cards = decodeCorpusDocuments(payload, allRows);
     for (const prefix of shortPrefixes) {
@@ -1292,22 +1390,34 @@ export function scoreAdmittedCorpusPageGlobal(
         const w = tHits * (4.5 * 0.5) + mHits * (2.2 * 0.25);
         if (w > 0) {
           weights[row] = w;
-          candidateRows.add(row);
+          if (candSeen[row] === 0) {
+            candSeen[row] = 1;
+            mutableRows.push(row);
+          }
         }
       }
       shortPrefixWeightsByPrefix.set(prefix, weights);
     }
+    candList = mutableRows;
   }
 
-  if (candidateRows.size === 0) return [];
-  const posCache = new Map<string, DecodedPos[]>();
+  if (candList.length === 0) return [];
+  const postings: FlatPostingsTable = { table, docCount, hashToIdx };
+  const posCache = new Map<number, DecodedPos[]>();
   const hits: AdmittedHit[] = [];
   const avgLen = stats.avgLength;
 
-  for (const row of candidateRows) {
+  const getPacked = (hash: number, row: number): number => {
+    const hIdx = hashToIdx.get(hash);
+    if (hIdx === undefined) return 0;
+    return table[(hIdx * docCount + row) * 3];
+  };
+
+  for (let ci = 0; ci < candList.length; ci++) {
+    const row = candList[ci];
     let phraseOk = true;
     for (const phrase of plan.quotedPhrases) {
-      if (!localMatchesExactSequence(b, phrase.steps, row, postingsByHash, posCache).matched) {
+      if (!localMatchesExactSequence(b, phrase.steps, row, postings, posCache).matched) {
         phraseOk = false;
         break;
       }
@@ -1328,50 +1438,57 @@ export function scoreAdmittedCorpusPageGlobal(
       let usedShortPrefixOnly = false;
 
       if (concept.kind === 'cjkSequence') {
-        if (localMatchesExactSequence(b, concept.steps, row, postingsByHash, posCache).matched) {
+        if (localMatchesExactSequence(b, concept.steps, row, postings, posCache).matched) {
           matched = true;
           let minT = Infinity;
           let minM = Infinity;
           let minB = Infinity;
           let allExact = true;
           for (const st of concept.steps) {
-            const p = postingsByHash.get(st.canonicalHash32)?.get(row);
-            if (!p) { minT = minM = minB = 0; break; }
-            if (p.title < minT) minT = p.title;
-            if (p.meta < minM) minM = p.meta;
-            if (p.body < minB) minB = p.body;
-            if (!postingsByHash.get(st.exactFormHash32)?.has(row)) allExact = false;
+            const packed = getPacked(st.canonicalHash32, row);
+            if ((packed >>> 24) === 0) { minT = minM = minB = 0; break; }
+            const pt = packed & 0xff;
+            const pm = (packed >>> 8) & 0xff;
+            const pb = (packed >>> 16) & 0xff;
+            if (pt < minT) minT = pt;
+            if (pm < minM) minM = pm;
+            if (pb < minB) minB = pb;
+            if ((getPacked(st.exactFormHash32, row) >>> 24) === 0) allExact = false;
           }
           weightedTf = (minT === Infinity ? 0 : minT) * 4.5 + (minM === Infinity ? 0 : minM) * 2.2 + (minB === Infinity ? 0 : minB);
           exactFormHit = allExact;
         }
       } else if (concept.kind === 'compoundHyphen') {
-        const exP = postingsByHash.get(concept.steps[0].canonicalHash32)?.get(row);
+        const exPacked = getPacked(concept.steps[0].canonicalHash32, row);
+        const hasEx = (exPacked >>> 24) !== 0;
         let allSub = concept.steps.length > 1;
         let minT = Infinity;
         let minM = Infinity;
         let minB = Infinity;
         for (let i = 1; i < concept.steps.length; i++) {
-          const sp = postingsByHash.get(concept.steps[i].canonicalHash32)?.get(row);
-          if (!sp) { allSub = false; break; }
-          if (sp.title < minT) minT = sp.title;
-          if (sp.meta < minM) minM = sp.meta;
-          if (sp.body < minB) minB = sp.body;
+          const sp = getPacked(concept.steps[i].canonicalHash32, row);
+          if ((sp >>> 24) === 0) { allSub = false; break; }
+          const st = sp & 0xff;
+          const sm = (sp >>> 8) & 0xff;
+          const sb = (sp >>> 16) & 0xff;
+          if (st < minT) minT = st;
+          if (sm < minM) minM = sm;
+          if (sb < minB) minB = sb;
         }
-        if (exP || allSub) {
+        if (hasEx || allSub) {
           matched = true;
-          const exW = exP ? exP.title * 4.5 + exP.meta * 2.2 + exP.body : 0;
+          const exW = hasEx ? (exPacked & 0xff) * 4.5 + ((exPacked >>> 8) & 0xff) * 2.2 + ((exPacked >>> 16) & 0xff) : 0;
           const subW = allSub ? minT * 4.5 + minM * 2.2 + minB : 0;
           weightedTf = Math.max(exW, subW);
-          exactFormHit = exP !== undefined;
+          exactFormHit = hasEx;
         }
       } else {
         const st = concept.steps[0];
-        const p = postingsByHash.get(st.canonicalHash32)?.get(row);
-        if (p) {
+        const packed = getPacked(st.canonicalHash32, row);
+        if ((packed >>> 24) !== 0) {
           matched = true;
-          weightedTf = p.title * 4.5 + p.meta * 2.2 + p.body;
-          exactFormHit = !st.differsFromExactForm || (postingsByHash.get(st.exactFormHash32)?.has(row) ?? false);
+          weightedTf = (packed & 0xff) * 4.5 + ((packed >>> 8) & 0xff) * 2.2 + ((packed >>> 16) & 0xff);
+          exactFormHit = !st.differsFromExactForm || ((getPacked(st.exactFormHash32, row) >>> 24) !== 0);
         } else if (concept.shortAsciiPrefix) {
           const w = shortPrefixWeightsByPrefix.get(concept.shortAsciiPrefix)?.[row] ?? 0;
           if (w > 0) {
@@ -1404,11 +1521,11 @@ export function scoreAdmittedCorpusPageGlobal(
 
     if (plan.quotedPhrases.length > 0 || (isPrimary && plan.orderedQuerySequence.length >= 2)) {
       const seq = plan.quotedPhrases.length > 0 ? plan.quotedPhrases[0].steps : plan.orderedQuerySequence;
-      const exactSeq = localMatchesExactSequence(b, seq, row, postingsByHash, posCache);
+      const exactSeq = localMatchesExactSequence(b, seq, row, postings, posCache);
       if (exactSeq.matched) {
         score += (exactSeq.inTitle ? TITLE_OR_HEADING_PHRASE_BONUS_FACTOR : BODY_PHRASE_BONUS_FACTOR) * matchedIdfSum;
       } else if (isPrimary && concepts.length >= 2 &&
-          localMatchesTightProximity(b, plan.orderedQuerySequence, row, postingsByHash, posCache, 2 * concepts.length + 4)) {
+          localMatchesTightProximity(b, plan.orderedQuerySequence, row, postings, posCache, 2 * concepts.length + 4)) {
         score += TIGHT_PROXIMITY_BONUS_FACTOR * matchedIdfSum;
       }
     }

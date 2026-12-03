@@ -3,6 +3,7 @@ import { computed, onMounted } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import type { ArticleCard } from '../../../Contracts/client'
 import { siteLocale, t } from '../siteLocale'
+import { getDateTimeFormatter, getNumberFormatter } from '../dateFormatCache'
 
 const props = defineProps<{ heading: string; items: ArticleCard[]; total: number }>()
 const route = useRoute()
@@ -22,9 +23,9 @@ const groups = computed(() => {
   }
   return years
 })
-const count = computed(() => new Intl.NumberFormat(siteLocale.value).format(props.total))
-const months = computed(() => new Intl.DateTimeFormat(siteLocale.value, { month: 'long' }))
-const fullDate = computed(() => new Intl.DateTimeFormat(siteLocale.value, { dateStyle: 'long' }))
+const count = computed(() => getNumberFormatter(siteLocale.value).format(props.total))
+const months = computed(() => getDateTimeFormatter(siteLocale.value, 'month-long', { month: 'long' }))
+const fullDate = computed(() => getDateTimeFormatter(siteLocale.value, 'date-long', { dateStyle: 'long' }))
 
 onMounted(() => {
   if (/^#archive-year-\d+$/.test(route.hash)) document.getElementById(route.hash.slice(1))?.scrollIntoView()

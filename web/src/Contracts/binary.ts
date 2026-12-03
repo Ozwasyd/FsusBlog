@@ -159,11 +159,37 @@ export class PodReader {
     );
   }
 
+  get position(): number { return this.offset; }
+  get remaining(): number { return this.payload.length - this.offset; }
+
   text(limit: number): string {
     const length = this.i32();
     if (length < 0 || length > limit) throw new ProtocolError('Invalid AEDS text length');
+    return this.textExact(length);
+  }
+
+  textExact(length: number): string {
+    if (!Number.isSafeInteger(length) || length < 0) throw new ProtocolError('Invalid AEDS text length');
     if (length === 0) return '';
-    return decodeUtf8(this.take(length));
+    const start = this.offset;
+    if (length > this.payload.length - start) throw new ProtocolError('Truncated AEDS payload');
+    this.offset = start + length;
+    return decodeUtf8Slice(this.payload, start, length);
+  }
+
+  expectZeros(length: number, onNonZero?: () => never): void {
+    if (!Number.isSafeInteger(length) || length < 0) throw new ProtocolError('Invalid AEDS fixed byte length');
+    const start = this.offset;
+    if (length > this.payload.length - start) throw new ProtocolError('Truncated AEDS payload');
+    const end = start + length;
+    const p = this.payload;
+    for (let i = start; i < end; i++) {
+      if (p[i] !== 0) {
+        if (onNonZero) onNonZero();
+        throw new ProtocolError('Invalid AEDS reserved bytes');
+      }
+    }
+    this.offset = end;
   }
 
   bytes(limit: number): Uint8Array {
@@ -359,10 +385,41 @@ export function decodeFixedText(bytes: Uint8Array, onPadding?: () => ProtocolErr
   return decodeUtf8(bytes.subarray(0, end));
 }
 
-export function decodeUtf8(bytes: Uint8Array): string {
+function decodeUtf8Slice(data: Uint8Array, start: number, length: number): string {
+  if (length === 0) return '';
+  // Direct String.fromCharCode for short ASCII (1..16 B) allocates a flat SeqOneByteString
+  // without subarray() or WebIDL TextDecoder boundary overhead (~4x faster on tags/locales/handles).
+  if (length <= 16) {
+    let mask = 0;
+    for (let i = start, end = start + length; i < end; i++) mask |= data[i];
+    if (mask < 0x80) {
+      switch (length) {
+        case 1: return String.fromCharCode(data[start]);
+        case 2: return String.fromCharCode(data[start], data[start + 1]);
+        case 3: return String.fromCharCode(data[start], data[start + 1], data[start + 2]);
+        case 4: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3]);
+        case 5: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4]);
+        case 6: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5]);
+        case 7: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6]);
+        case 8: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7]);
+        case 9: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7], data[start + 8]);
+        case 10: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7], data[start + 8], data[start + 9]);
+        case 11: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7], data[start + 8], data[start + 9], data[start + 10]);
+        case 12: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7], data[start + 8], data[start + 9], data[start + 10], data[start + 11]);
+        case 13: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7], data[start + 8], data[start + 9], data[start + 10], data[start + 11], data[start + 12]);
+        case 14: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7], data[start + 8], data[start + 9], data[start + 10], data[start + 11], data[start + 12], data[start + 13]);
+        case 15: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7], data[start + 8], data[start + 9], data[start + 10], data[start + 11], data[start + 12], data[start + 13], data[start + 14]);
+        case 16: return String.fromCharCode(data[start], data[start + 1], data[start + 2], data[start + 3], data[start + 4], data[start + 5], data[start + 6], data[start + 7], data[start + 8], data[start + 9], data[start + 10], data[start + 11], data[start + 12], data[start + 13], data[start + 14], data[start + 15]);
+      }
+    }
+  }
   try {
-    return decoder.decode(bytes);
+    return decoder.decode(start === 0 && length === data.byteLength ? data : data.subarray(start, start + length));
   } catch {
     throw new ProtocolError('Invalid AEDS UTF-8');
   }
+}
+
+export function decodeUtf8(bytes: Uint8Array): string {
+  return decodeUtf8Slice(bytes, 0, bytes.byteLength);
 }

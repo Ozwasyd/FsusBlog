@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
-import { computed, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { FsusAlert, FsusButton, FsusDialog, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { commentAuthorEditDetail, editOwnComment } from '../../../Contracts/comment-author'
 import { comments, type CommentContext, type CommentNode, type CommentRoot } from '../../../Contracts/comment-read'
 import { ApiError } from '../../../Contracts/client'
 import CommentBranch from './CommentBranch.vue'
-import CommentReportDialog from './CommentReportDialog.vue'
 import PublicCommentComposer from './PublicCommentComposer.vue'
-import V3AnonymousCommentPanel from './V3AnonymousCommentPanel.vue'
+const CommentReportDialog = defineAsyncComponent(() => import('./CommentReportDialog.vue'))
+const V3AnonymousCommentPanel = defineAsyncComponent(() => import('./V3AnonymousCommentPanel.vue'))
 import { currentSession, identityEpoch } from '../session'
 import { canOpenCommentEditor, commentAuthorDelete, commentAuthorEdit, commentReply, commentReport, useCommentAuthorEligibility,
   useCommentReportingAvailability } from './commentAuthorActions'
@@ -253,7 +253,7 @@ watch([() => props.articleId, () => props.publication, () => route.hash, restart
           :loading="editPending" @click="saveEdit">{{ t(directEdit ? 'comment.saveDirect' : 'comment.saveReview') }}</FsusButton>
       </template>
     </FsusDialog>
-    <CommentReportDialog :article-id="articleId" :comment-id="reportTarget" @close="reportTarget = undefined" />
+    <CommentReportDialog v-if="reportTarget" :article-id="articleId" :comment-id="reportTarget" @close="reportTarget = undefined" />
     <div v-if="publication" ref="composer" class="comment-composer-slot" tabindex="-1">
       <PublicCommentComposer :article-id="articleId" :publication="publication" :write-enabled="writeEnabled" :reply="replyTarget"
         @availability="value => replyAvailable = value" @cancel="replyTarget = undefined" @published="onDirectPublished" />

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { HTMLAttributes, InputHTMLAttributes } from 'vue'
+import '@ozwasyd/fsusui/styles/markdown.css'
 import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue'

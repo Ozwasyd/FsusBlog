@@ -7,6 +7,7 @@ import { comments, type CommentNode } from '../../../Contracts/comment-read'
 import { deleteOwnComment } from '../../../Contracts/comment-author'
 import { ApiError } from '../../../Contracts/client'
 import { currentSession, identityEpoch } from '../session'
+import { getMediumShortDateTimeFormatter } from '../dateFormatCache'
 import { commentAuthorDelete, commentAuthorEdit, commentReply, commentReport, useCommentAuthorEligibility } from './commentAuthorActions'
 
 const props = defineProps<{
@@ -32,7 +33,7 @@ const authorActions = useCommentAuthorEligibility(() => props.articleId,
 let request: AbortController | undefined
 let removal: AbortController | undefined
 const createdAt = new Date(props.node.createdAt).toISOString()
-const displayTime = computed(() => new Intl.DateTimeFormat(siteLocale.value, { dateStyle: 'medium', timeStyle: 'short' }).format(props.node.createdAt))
+const displayTime = computed(() => getMediumShortDateTimeFormatter(siteLocale.value).format(props.node.createdAt))
 const showReplyToggle = computed(() => !props.contextOnly && props.node.childCount > 0)
 const showReplyAction = computed(() => Boolean(reply?.available.value && props.threadOpen && !props.node.deleted && props.node.depth < 32))
 const showEditAction = computed(() => Boolean(props.canEdit && !props.node.deleted && openEditor))

@@ -1,26 +1,26 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type ComponentPublicInstance } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type ComponentPublicInstance } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import {
   FsusAlert, FsusButton, FsusDialog, FsusDropdown, FsusDropdownItem, FsusDropdownMenu,
   FsusInput, FsusSettingsSection, FsusTag, FsusTooltip, FsusFormItem } from '@ozwasyd/fsusui'
 import { t } from '../siteLocale'
 import ArticleTaxonomy from './ArticleTaxonomy.vue'
-import ArticleProperties from './ArticleProperties.vue'
 import WorkspaceTabs from '../authoring/WorkspaceTabs.vue'
 import WorkspaceSourcePane from '../authoring/WorkspaceSourcePane.vue'
 import ArticleLibraryRail from '../authoring/ArticleLibraryRail.vue'
 import ArticleQuickSwitcher from '../authoring/ArticleQuickSwitcher.vue'
 import EditorInspector from '../authoring/EditorInspector.vue'
-import AuthorPluginPreview from '../authoring/AuthorPluginPreview.vue'
-import RevisionHistory from '../authoring/RevisionHistory.vue'
-import ArticleSchedule from '../authoring/ArticleSchedule.vue'
-import ArticleRights from '../authoring/ArticleRights.vue'
 import ArticleSummary from '../authoring/ArticleSummary.vue'
-import ArticleMedia from '../authoring/ArticleMedia.vue'
 import MarkdownExportControl from '../authoring/MarkdownExportControl.vue'
-import DocumentExportTasks from '../authoring/DocumentExportTasks.vue'
-import DraftMarkdownImport from '../authoring/DraftMarkdownImport.vue'
+const ArticleProperties = defineAsyncComponent(() => import('./ArticleProperties.vue'))
+const AuthorPluginPreview = defineAsyncComponent(() => import('../authoring/AuthorPluginPreview.vue'))
+const RevisionHistory = defineAsyncComponent(() => import('../authoring/RevisionHistory.vue'))
+const ArticleSchedule = defineAsyncComponent(() => import('../authoring/ArticleSchedule.vue'))
+const ArticleRights = defineAsyncComponent(() => import('../authoring/ArticleRights.vue'))
+const ArticleMedia = defineAsyncComponent(() => import('../authoring/ArticleMedia.vue'))
+const DocumentExportTasks = defineAsyncComponent(() => import('../authoring/DocumentExportTasks.vue'))
+const DraftMarkdownImport = defineAsyncComponent(() => import('../authoring/DraftMarkdownImport.vue'))
 import { useWorkspaceSplitLayout } from '../authoring/useWorkspaceSplitLayout'
 import { useWriteWorkspace } from '../authoring/useWriteWorkspace'
 import type { RecentlyClosed, WorkspaceGroup } from '../authoring/workspaceRegistry'
