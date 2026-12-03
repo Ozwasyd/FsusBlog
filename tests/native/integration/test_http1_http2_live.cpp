@@ -561,8 +561,8 @@ void check_related_reading_order(server::Publications& publications, const auto&
         article.published_generation = 1;
         article.category_id = 1;
         article.category_name = id == 70 ? "" : "Systems";
-        if (id == 40 || id == 10 || id == 20) article.tags.push_back({1, "Network", {}});
-        if (id == 40 || id == 10 || id == 30) article.tags.push_back({2, "Storage", {}});
+        if (id == 40 || id == 10 || id == 20) article.tags.push_back({1, "Network"});
+        if (id == 40 || id == 10 || id == 30) article.tags.push_back({2, "Storage"});
         snapshot->article_index_by_id[id] = pos;
         snapshot->articles_by_category[1].push_back(pos);
         for (const auto& tag : article.tags) snapshot->articles_by_tag[tag.id].push_back(pos);
@@ -598,7 +598,7 @@ void check_related_reading_order(server::Publications& publications, const auto&
         article.created_at_ms = 1000 - pos;
         article.published_generation = 1;
         article.category_id = 1;
-        article.tags.push_back({1, "Network", {}});
+        article.tags.push_back({1, "Network"});
         snapshot->article_index_by_id[id] = pos;
         snapshot->articles_by_category[1].push_back(pos);
         snapshot->articles_by_tag[1].push_back(pos);
@@ -675,7 +675,7 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
             "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n",
             "零外部依赖下探 AEDS v2、InstanceLease 与 BM25 检索。"});
     art.body_html = markdown::render_safe_html(art.body_markdown());
-    art.tags.push_back({1, "C++23", "Modules"});
+    art.tags.push_back({1, "C++23"});
 
     snap->articles.push_back(art);
     snap->article_index_by_id[1] = 0;

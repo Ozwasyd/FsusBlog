@@ -79,7 +79,7 @@ void test_live_search_ranked_blocks() {
         doc.revision = 1;
         doc.published_at_ms = id / 8;
         doc.category_id = id % 2 + 1;
-        doc.tags.push_back({id % 3 + 1, "Engineering", ""});
+        doc.tags.push_back({id % 3 + 1, "Engineering"});
         set_revision_text(doc, id > count - 128 ? "reactor reactor reactor" : "reactor storage scheduler");
     }
 
@@ -194,7 +194,7 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
                                           "and PostgreSQL binary wire format batch {}.", r.id, r.id % 17),
                               std::format("Summary notes for module {} with C++23 runtime telemetry.", r.id));
         }
-        r.tags.push_back({static_cast<std::int32_t>((i % 8) + 1), std::format("Tag{}", (i % 8) + 1), ""});
+        r.tags.push_back({static_cast<std::int32_t>((i % 8) + 1), std::format("Tag{}", (i % 8) + 1)});
         docs.push_back(std::move(r));
     }
 
@@ -636,8 +636,7 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     }
     expect_search_reuse([](auto& a) { ++a.tags.front().id; }, false);
     expect_search_reuse([](auto& a) { a.tags.front().name += " renamed"; }, false);
-    expect_search_reuse([](auto& a) { a.tags.push_back({42, "new tag", ""}); }, false);
-    expect_search_reuse([](auto& a) { a.tags.front().description = "not indexed"; }, true);
+    expect_search_reuse([](auto& a) { a.tags.push_back({42, "new tag"}); }, false);
 
     std::cout << "  [PASS] Serial/parallel search parity (1500 docs cold, 64 changes incremental)\n";
 
@@ -869,7 +868,7 @@ void test_search_disk_spool_over_cap() {
     seed.published_at_ms = 1730000000000LL;
     seed.category_id = 1;
     seed.category_name = "Systems";
-    seed.tags = {{1, "cpp23", ""}};
+    seed.tags = {{1, "cpp23"}};
     std::string body;
     for (int i = 0; i < 2400; ++i) body += std::format("token{} ", i % 96);
     std::vector<contracts::PublishedArticleRecord> corpus(9000, seed);

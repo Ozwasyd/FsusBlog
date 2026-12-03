@@ -676,8 +676,7 @@ inline void write_varint(std::vector<std::uint8_t>& out, std::uint32_t v) {
     return (v + 7uz) & ~7uz;
 }
 
-// Keep byte comparison and hashing on the same ordered fields (tag descriptions
-// and other presentation-only fields do not affect the indexed document).
+// Keep byte comparison and hashing on the same ordered fields.
 [[nodiscard]] auto search_doc_header_fields(const PublishedArticleRecord& a) noexcept {
     return std::tuple{
         a.id, a.revision, a.published_generation, a.published_at_ms, a.category_id,
@@ -692,7 +691,7 @@ inline void write_varint(std::vector<std::uint8_t>& out, std::uint32_t v) {
 [[nodiscard]] bool same_search_doc(const PublishedArticleRecord& a, const PublishedArticleRecord& b) noexcept {
     return search_doc_header_fields(a) == search_doc_header_fields(b) &&
            (a.revision_text == b.revision_text || search_doc_text_fields(a) == search_doc_text_fields(b)) &&
-           std::ranges::equal(a.tags, b.tags, [](const TagItem& x, const TagItem& y) {
+           std::ranges::equal(a.tags, b.tags, [](const ArticleTag& x, const ArticleTag& y) {
                return x.id == y.id && x.name == y.name;
            });
 }

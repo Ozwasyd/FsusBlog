@@ -510,7 +510,7 @@ void run_search_worker_compare() {
         docs[i].published_at_ms = 1730000000000LL - static_cast<std::int64_t>(i) * 1000LL;
         docs[i].category_id = static_cast<std::int32_t>(1 + (i % 5));
         docs[i].category_name = std::format("Category {}", docs[i].category_id);
-        docs[i].tags = {{static_cast<std::int32_t>(1 + (i % 7)), std::format("tag-{}", 1 + (i % 7)), ""}};
+        docs[i].tags = {{static_cast<std::int32_t>(1 + (i % 7)), std::format("tag-{}", 1 + (i % 7))}};
         docs[i].revision_text = std::make_shared<const contracts::PublishedRevisionText>(
             contracts::PublishedRevisionText{
                 std::format("System Engine Architecture Article {}", i),
