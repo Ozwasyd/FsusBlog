@@ -311,6 +311,14 @@ struct UdpTxDatagram {
     std::span<const UdpTxDatagram> datagrams,
     bool& would_block) noexcept;
 
+#if defined(__linux__)
+// Segment ordered equal-size runs at the socket layer and report original datagrams accepted.
+[[nodiscard]] std::size_t udp_send_segmented_batch(
+    int fd,
+    std::span<const UdpTxDatagram> datagrams,
+    bool& would_block) noexcept;
+#endif
+
 // Subprocess execution with stdin/stdout capture and hard wall-clock timeout (for PDF toolchain & PluginWorker)
 struct SubprocessResult {
     int exit_code = -1;
