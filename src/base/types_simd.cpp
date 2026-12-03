@@ -40,7 +40,8 @@ alignas(16) constexpr std::uint8_t kHexDigitsLut[16] = {
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
 
-bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
+template <bool RejectNul>
+bool validate_utf8_arm64(std::span<const std::uint8_t> data) noexcept {
     const std::uint8_t* ptr = data.data();
     std::size_t rem = data.size();
 
@@ -71,6 +72,9 @@ bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
     };
 
     auto check_block = [&](uint8x16_t curr) noexcept {
+        if constexpr (RejectNul) {
+            err = vorrq_u8(err, vceqzq_u8(curr));
+        }
         if (vmaxvq_u8(curr) < 0x80u) {
             err = vorrq_u8(err, vqsubq_u8(prev, inc_mask));
             prev = curr;
@@ -86,6 +90,9 @@ bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
         const uint8x16_t b = vld1q_u8(ptr + 16);
         const uint8x16_t c = vld1q_u8(ptr + 32);
         const uint8x16_t d = vld1q_u8(ptr + 48);
+        if constexpr (RejectNul) {
+            if (vminvq_u8(vminq_u8(vminq_u8(a, b), vminq_u8(c, d))) == 0u) return false;
+        }
         if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) < 0x80u) {
             ptr += 64;
             rem -= 64;
@@ -101,6 +108,9 @@ bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
         const uint8x16_t v1 = vld1q_u8(ptr + 16);
         const uint8x16_t v2 = vld1q_u8(ptr + 32);
         const uint8x16_t v3 = vld1q_u8(ptr + 48);
+        if constexpr (RejectNul) {
+            err = vorrq_u8(err, vceqzq_u8(vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3))));
+        }
         if (ascii_hint) {
             const uint8x16_t u = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
             if (vmaxvq_u8(u) < 0x80u) {
@@ -120,7 +130,6 @@ bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
         prev = v3;
         ptr += 64;
         rem -= 64;
-        // Periodically re-check if input returned to ASCII (every 512 B)
         if (((rem & 448uz) == 0uz) && vmaxvq_u8(v3) < 0x80u) {
             ascii_hint = true;
         }
@@ -133,13 +142,22 @@ bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
     }
 
     if (rem > 0) {
-        alignas(16) std::uint8_t tail[16]{};
+        alignas(16) std::uint8_t tail[16];
+        std::memset(tail, RejectNul ? 0x20 : 0x00, 16);
         std::memcpy(tail, ptr, rem);
         check_block(vld1q_u8(tail));
     }
     // Flush any incomplete trailing multibyte sequence at the very end of prev
     err = vorrq_u8(err, vqsubq_u8(prev, inc_mask));
     return vmaxvq_u8(err) == 0u;
+}
+
+bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
+    return validate_utf8_arm64<false>(data);
+}
+
+bool validate_utf8_no_nul_simd(std::span<const std::uint8_t> data) noexcept {
+    return validate_utf8_arm64<true>(data);
 }
 
 void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexcept {
@@ -164,6 +182,7 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
 
 #if defined(__clang__) || defined(__GNUC__)
+template <bool RejectNul>
 __attribute__((target("avx2")))
 bool validate_utf8_avx2(std::span<const std::uint8_t> data) noexcept {
     const std::uint8_t* ptr = data.data();
@@ -203,6 +222,9 @@ bool validate_utf8_avx2(std::span<const std::uint8_t> data) noexcept {
     while (rem >= 64) {
         const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
         const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32));
+        if constexpr (RejectNul) {
+            err = _mm256_or_si256(err, _mm256_cmpeq_epi8(_mm256_min_epu8(v0, v1), zero));
+        }
         if (_mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0) {
             err = _mm256_or_si256(err, _mm256_subs_epu8(prev, inc_mask));
         } else {
@@ -218,6 +240,9 @@ bool validate_utf8_avx2(std::span<const std::uint8_t> data) noexcept {
 
     if (rem >= 32) {
         const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+        if constexpr (RejectNul) {
+            err = _mm256_or_si256(err, _mm256_cmpeq_epi8(v0, zero));
+        }
         if (_mm256_movemask_epi8(v0) == 0) {
             err = _mm256_or_si256(err, _mm256_subs_epu8(prev, inc_mask));
         } else {
@@ -231,9 +256,13 @@ bool validate_utf8_avx2(std::span<const std::uint8_t> data) noexcept {
     }
 
     if (rem > 0) {
-        alignas(32) std::uint8_t tail[32]{};
+        alignas(32) std::uint8_t tail[32];
+        std::memset(tail, RejectNul ? 0x20 : 0x00, 32);
         std::memcpy(tail, ptr, rem);
         const __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tail));
+        if constexpr (RejectNul) {
+            err = _mm256_or_si256(err, _mm256_cmpeq_epi8(v0, zero));
+        }
         __m256i e0;
         AVX2_CHECK32(prev, v0, e0);
         err = _mm256_or_si256(err, e0);
@@ -268,11 +297,12 @@ void to_lower_hex_avx2(char* dst, const std::uint8_t* src, std::size_t n) noexce
 }
 #endif
 
-bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
+template <bool RejectNul>
+bool validate_utf8_x86(std::span<const std::uint8_t> data) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
     if (data.size() >= 64) {
         static const bool has_avx2 = __builtin_cpu_supports("avx2");
-        if (has_avx2) return validate_utf8_avx2(data);
+        if (has_avx2) return validate_utf8_avx2<RejectNul>(data);
     }
 #endif
     const std::uint8_t* ptr = data.data();
@@ -309,6 +339,9 @@ bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
     };
 
     auto check_block = [&](__m128i curr) noexcept {
+        if constexpr (RejectNul) {
+            err = _mm_or_si128(err, _mm_cmpeq_epi8(curr, zero));
+        }
         if (_mm_movemask_epi8(curr) == 0) {
             err = _mm_or_si128(err, _mm_subs_epu8(prev, inc_mask));
             prev = curr;
@@ -323,6 +356,9 @@ bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
         const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 16));
         const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 32));
         const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 48));
+        if constexpr (RejectNul) {
+            err = _mm_or_si128(err, _mm_cmpeq_epi8(_mm_min_epu8(_mm_min_epu8(v0, v1), _mm_min_epu8(v2, v3)), zero));
+        }
         if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3))) == 0) {
             err = _mm_or_si128(err, _mm_subs_epu8(prev, inc_mask));
         } else {
@@ -344,12 +380,21 @@ bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
     }
 
     if (rem > 0) {
-        alignas(16) std::uint8_t tail[16]{};
+        alignas(16) std::uint8_t tail[16];
+        std::memset(tail, RejectNul ? 0x20 : 0x00, 16);
         std::memcpy(tail, ptr, rem);
         check_block(_mm_load_si128(reinterpret_cast<const __m128i*>(tail)));
     }
     err = _mm_or_si128(err, _mm_subs_epu8(prev, inc_mask));
     return _mm_movemask_epi8(_mm_cmpeq_epi8(err, zero)) == 0xFFFF;
+}
+
+bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept {
+    return validate_utf8_x86<false>(data);
+}
+
+bool validate_utf8_no_nul_simd(std::span<const std::uint8_t> data) noexcept {
+    return validate_utf8_x86<true>(data);
 }
 
 void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexcept {

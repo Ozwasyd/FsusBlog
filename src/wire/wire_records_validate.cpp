@@ -12,7 +12,7 @@ inline void check(bool cond, std::string_view msg) {
 }
 
 inline void check_no_nul(std::string_view s, std::string_view msg = "AEDS text must not contain NUL bytes.") {
-    check(!s.contains('\0') && is_valid_utf8(s), msg);
+    check(is_valid_utf8_no_nul(s), msg);
 }
 
 template <typename... Ss>
@@ -28,7 +28,7 @@ template <typename... Us>
 inline void check_uuids(std::string_view msg, const Us&... ids) { check(((!ids.is_empty()) && ...), msg); }
 
 inline void check_non_empty_trimmed(std::string_view s, std::string_view msg) {
-    check(!s.empty() && !s.contains('\0') && is_valid_utf8(s), msg);
+    check(!s.empty() && is_valid_utf8_no_nul(s), msg);
     check(s.front() != ' ' && s.back() != ' ' && s.front() != '\t' && s.back() != '\t', msg);
 }
 
@@ -209,7 +209,7 @@ void validate_record(const AdminModerationIntent& v) {
     check_no_nul(v.reason);
 }
 void validate_record(const AdminSessionSnapshot& v) {
-    check(!v.handle.empty() && v.handle.size() <= 64 && !v.handle.contains('\0') && is_valid_utf8(v.handle), "Invalid administrator handle.");
+    check(!v.handle.empty() && v.handle.size() <= 64 && is_valid_utf8_no_nul(v.handle), "Invalid administrator handle.");
     check(v.generation > 0 && is_valid_unix_ms(v.expires_at), "Invalid admin session coordinates.");
 }
 void validate_record(const AdminOperationsStatus& v) {
