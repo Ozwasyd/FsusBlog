@@ -27,32 +27,138 @@ const Object& Value::as_object() const {
 
 namespace {
 
-// Find first JSON-special byte (< 0x20, '"', or '\\') using 16-byte SIMD scan.
-[[nodiscard]] inline std::size_t find_json_special(const char* data, std::size_t pos, std::size_t n) noexcept {
+// Ultra-fast ASCII-string end scanner: stops at any byte < 0x20, >= 0x80, '"', or '\\'.
+// Because signed int8_t(b) < 0x20 iff (b < 0x20 || b >= 0x80), ONE signed compare checks BOTH control & non-ASCII!
+[[nodiscard]] inline std::size_t find_json_ascii_stop(const char* data, std::size_t pos, std::size_t n) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
-    const uint8x16_t v_ctrl = vdupq_n_u8(0x20u);
+    const int8x16_t v_ctrl = vdupq_n_s8(0x20);
     const uint8x16_t v_quot = vdupq_n_u8('"');
     const uint8x16_t v_bsl  = vdupq_n_u8('\\');
     while (pos + 16 <= n) {
         const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + pos));
-        const uint8x16_t hit = vorrq_u8(vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_quot)), vceqq_u8(v, v_bsl));
+        const uint8x16_t is_ctrl_or_hi = vcltq_s8(vreinterpretq_s8_u8(v), v_ctrl);
+        const uint8x16_t hit = vorrq_u8(vorrq_u8(is_ctrl_or_hi, vceqq_u8(v, v_quot)), vceqq_u8(v, v_bsl));
         const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
         if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
         pos += 16;
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    const __m128i v_ctrl = _mm_set1_epi8(0x20);
+    const __m128i v_quot = _mm_set1_epi8('"');
+    const __m128i v_bsl  = _mm_set1_epi8('\\');
+    while (pos + 16 <= n) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
+        const __m128i hit = _mm_or_si128(_mm_or_si128(_mm_cmpgt_epi8(v_ctrl, v), _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl));
+        const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(hit));
+        if (mask != 0) return pos + static_cast<std::size_t>(std::countr_zero(mask));
+        pos += 16;
+    }
+#endif
+    while (pos < n) {
+        const auto c = static_cast<unsigned char>(data[pos]);
+        if (static_cast<signed char>(c) < 0x20 || c == '"' || c == '\\') return pos;
+        ++pos;
+    }
+    return n;
+}
+
+// Find first JSON-special byte (< 0x20, '"', or '\\') using 16-byte SIMD scan,
+// and simultaneously track whether any non-ASCII byte (>= 0x80) was seen (fuses UTF-8 check!).
+[[nodiscard]] inline std::size_t find_json_special_utf8(
+    const char* data, std::size_t pos, std::size_t n, bool& saw_non_ascii) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t v_ctrl = vdupq_n_u8(0x20u);
+    const uint8x16_t v_quot = vdupq_n_u8('"');
+    const uint8x16_t v_bsl  = vdupq_n_u8('\\');
+    uint8x16_t high_or = vdupq_n_u8(0);
+    while (pos + 16 <= n) {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + pos));
+        const uint8x16_t hit = vorrq_u8(vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_quot)), vceqq_u8(v, v_bsl));
+        const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
+        if (mask != 0) {
+            const std::size_t idx = static_cast<std::size_t>(std::countr_zero(mask)) >> 2;
+            if (!saw_non_ascii) {
+                if (vmaxvq_u8(high_or) >= 0x80u) {
+                    saw_non_ascii = true;
+                } else {
+                    for (std::size_t k = 0; k < idx; ++k) {
+                        if (static_cast<unsigned char>(data[pos + k]) >= 0x80u) { saw_non_ascii = true; break; }
+                    }
+                }
+            }
+            return pos + idx;
+        }
+        high_or = vorrq_u8(high_or, v);
+        pos += 16;
+    }
+    if (!saw_non_ascii && vmaxvq_u8(high_or) >= 0x80u) saw_non_ascii = true;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
     const __m128i v_quot = _mm_set1_epi8('"');
     const __m128i v_bsl  = _mm_set1_epi8('\\');
     const __m128i v_ctrl = _mm_set1_epi8(0x1F);
     const __m128i zero = _mm_setzero_si128();
+    __m128i high_or = zero;
     while (pos + 16 <= n) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
-        // Unsigned byte < 0x20 iff subs_epu8(0x1F, v) > 0? Wait: v <= 0x1F iff subs_epu8(v, 0x1F) == 0!
         const __m128i is_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl), zero);
         const __m128i hit = _mm_or_si128(_mm_or_si128(is_ctrl, _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl));
         const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(hit));
-        if (mask != 0) return pos + static_cast<std::size_t>(std::countr_zero(mask));
+        if (mask != 0) {
+            const std::size_t idx = static_cast<std::size_t>(std::countr_zero(mask));
+            if (!saw_non_ascii) {
+                if (_mm_movemask_epi8(high_or) != 0) {
+                    saw_non_ascii = true;
+                } else {
+                    for (std::size_t k = 0; k < idx; ++k) {
+                        if (static_cast<unsigned char>(data[pos + k]) >= 0x80u) { saw_non_ascii = true; break; }
+                    }
+                }
+            }
+            return pos + idx;
+        }
+        high_or = _mm_or_si128(high_or, v);
         pos += 16;
+    }
+    if (!saw_non_ascii && _mm_movemask_epi8(high_or) != 0) saw_non_ascii = true;
+#endif
+    while (pos < n) {
+        const auto c = static_cast<unsigned char>(data[pos]);
+        if (c < 0x20u || c == '"' || c == '\\') return pos;
+        if (c >= 0x80u) saw_non_ascii = true;
+        ++pos;
+    }
+    return n;
+}
+
+// Find first JSON-special byte (< 0x20, '"', or '\\') for serialization.
+[[nodiscard]] inline std::size_t find_json_special(const char* data, std::size_t pos, std::size_t n) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    if (n - pos >= 16) {
+        const uint8x16_t v_ctrl = vdupq_n_u8(0x20u);
+        const uint8x16_t v_quot = vdupq_n_u8('"');
+        const uint8x16_t v_bsl  = vdupq_n_u8('\\');
+        while (pos + 16 <= n) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + pos));
+            const uint8x16_t hit = vorrq_u8(vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_quot)), vceqq_u8(v, v_bsl));
+            const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
+            if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
+            pos += 16;
+        }
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    if (n - pos >= 16) {
+        const __m128i v_quot = _mm_set1_epi8('"');
+        const __m128i v_bsl  = _mm_set1_epi8('\\');
+        const __m128i v_ctrl = _mm_set1_epi8(0x1F);
+        const __m128i zero = _mm_setzero_si128();
+        while (pos + 16 <= n) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
+            const __m128i is_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl), zero);
+            const __m128i hit = _mm_or_si128(_mm_or_si128(is_ctrl, _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl));
+            const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(hit));
+            if (mask != 0) return pos + static_cast<std::size_t>(std::countr_zero(mask));
+            pos += 16;
+        }
     }
 #endif
     while (pos < n) {
@@ -61,6 +167,41 @@ namespace {
         ++pos;
     }
     return n;
+}
+
+inline std::uint64_t hash_key_sv(std::string_view sv) noexcept {
+    const std::size_t n = sv.size();
+    const char* p = sv.data();
+    if (n <= 8) [[likely]] {
+        std::uint64_t w = 0;
+        if (n >= 4) {
+            std::uint32_t lo, hi;
+            std::memcpy(&lo, p, 4);
+            std::memcpy(&hi, p + n - 4, 4);
+            w = static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32);
+        } else if (n > 0) {
+            w = static_cast<unsigned char>(p[0]) |
+                (static_cast<std::uint64_t>(static_cast<unsigned char>(p[n >> 1])) << 8) |
+                (static_cast<std::uint64_t>(static_cast<unsigned char>(p[n - 1])) << 16);
+        }
+        std::uint64_t h = (w ^ (n * 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL;
+        return h ^ (h >> 31);
+    }
+    std::uint64_t h = 14695981039346656037ULL ^ n;
+    std::size_t rem = n;
+    while (rem >= 8) {
+        std::uint64_t w;
+        std::memcpy(&w, p, 8);
+        h = (h ^ w) * 1099511628211ULL;
+        p += 8;
+        rem -= 8;
+    }
+    if (rem > 0) {
+        std::uint64_t w;
+        std::memcpy(&w, sv.data() + n - 8, 8);
+        h = (h ^ w) * 1099511628211ULL;
+    }
+    return h ^ (h >> 33);
 }
 
 void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
@@ -81,35 +222,73 @@ void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
     }
 }
 
+struct JsonParseArena {
+    std::vector<Value> arr_stage;
+    std::vector<std::pair<std::string, Value>> obj_stage;
+    std::vector<std::uint64_t> obj_hashes;
+
+    JsonParseArena() {
+        arr_stage.reserve(256);
+        obj_stage.reserve(256);
+        obj_hashes.reserve(256);
+    }
+};
+
+inline JsonParseArena& tls_parse_arena() {
+    thread_local JsonParseArena arena;
+    return arena;
+}
+
 class Parser {
 public:
-    Parser(std::string_view src, ParseOptions opts) : src_(src), opts_(opts) {}
+    Parser(std::string_view src, ParseOptions opts)
+        : data_(src.data()), size_(src.size()), opts_(opts), arena_(tls_parse_arena()) {}
 
     std::optional<Value> parse_root() {
-        if (!is_valid_utf8(src_)) return std::nullopt;
+        const std::size_t arr_base = arena_.arr_stage.size();
+        const std::size_t obj_base = arena_.obj_stage.size();
+        struct RootCleanup {
+            JsonParseArena& a;
+            std::size_t ab, ob;
+            ~RootCleanup() {
+                a.arr_stage.resize(ab);
+                a.obj_stage.resize(ob);
+                a.obj_hashes.resize(ob);
+                if (ab == 0 && a.arr_stage.capacity() > 16384) {
+                    std::vector<Value>().swap(a.arr_stage);
+                }
+                if (ob == 0 && a.obj_stage.capacity() > 16384) {
+                    std::vector<std::pair<std::string, Value>>().swap(a.obj_stage);
+                    std::vector<std::uint64_t>().swap(a.obj_hashes);
+                }
+            }
+        } cleanup{arena_, arr_base, obj_base};
+
         skip_ws();
         auto val = parse_value(1);
         if (!val) return std::nullopt;
         skip_ws();
-        if (pos_ != src_.size()) return std::nullopt;
+        if (pos_ != size_) return std::nullopt;
         return val;
     }
 
 private:
-    std::string_view src_;
+    const char* data_;
+    std::size_t size_;
     ParseOptions opts_;
+    JsonParseArena& arena_;
     std::size_t pos_ = 0;
 
-    void skip_ws() noexcept {
-        while (pos_ < src_.size()) {
-            char c = src_[pos_];
+    inline void skip_ws() noexcept {
+        while (pos_ < size_) {
+            const char c = data_[pos_];
             if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos_;
             else break;
         }
     }
 
-    bool consume(std::string_view lit) noexcept {
-        if (src_.substr(pos_).starts_with(lit)) {
+    inline bool consume(std::string_view lit) noexcept {
+        if (size_ - pos_ >= lit.size() && std::memcmp(data_ + pos_, lit.data(), lit.size()) == 0) {
             pos_ += lit.size();
             return true;
         }
@@ -117,10 +296,10 @@ private:
     }
 
     std::optional<std::uint16_t> parse_hex4() noexcept {
-        if (pos_ + 4 > src_.size()) return std::nullopt;
+        if (pos_ + 4 > size_) return std::nullopt;
         std::uint16_t v = 0;
         for (int i = 0; i < 4; ++i) {
-            char c = src_[pos_++];
+            const char c = data_[pos_++];
             int d = -1;
             if (c >= '0' && c <= '9') d = c - '0';
             else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
@@ -132,34 +311,51 @@ private:
     }
 
     std::optional<std::string> parse_string() {
-        if (pos_ >= src_.size() || src_[pos_] != '"') return std::nullopt;
+        if (pos_ >= size_ || data_[pos_] != '"') return std::nullopt;
         ++pos_;
         const std::size_t start = pos_;
-        const std::size_t n = src_.size();
-        const char* data = src_.data();
 
-        // Fast zero-escape path (99% of JSON strings): single SIMD scan + single allocation!
-        const std::size_t first_special = find_json_special(data, pos_, n);
-        if (first_special < n && data[first_special] == '"') {
+        // Ultra-fast pure-ASCII unescaped path (covers 95%+ of keys & ASCII strings in 1 SIMD pass, 0 UTF-8 checks!)
+        const std::size_t stop = find_json_ascii_stop(data_, pos_, size_);
+        if (stop < size_ && data_[stop] == '"') [[likely]] {
+            pos_ = stop + 1;
+            return std::string(data_ + start, stop - start);
+        }
+
+        // Non-ASCII or escape encountered: continue from `stop` with fused UTF-8 tracking
+        bool saw_non_ascii = (stop < size_ && static_cast<unsigned char>(data_[stop]) >= 0x80u);
+        const std::size_t first_special = saw_non_ascii
+            ? find_json_special_utf8(data_, stop, size_, saw_non_ascii)
+            : stop;
+        if (first_special < size_ && data_[first_special] == '"') [[likely]] {
+            const std::size_t len = first_special - start;
+            if (saw_non_ascii && !is_valid_utf8(std::string_view(data_ + start, len))) return std::nullopt;
             pos_ = first_special + 1;
-            return std::string(data + start, first_special - start);
+            return std::string(data_ + start, len);
         }
 
         std::string out;
-        if (first_special > start) out.append(data + start, first_special - start);
+        if (first_special > start) {
+            const std::size_t len = first_special - start;
+            if (saw_non_ascii && !is_valid_utf8(std::string_view(data_ + start, len))) return std::nullopt;
+            out.append(data_ + start, len);
+        }
         pos_ = first_special;
-        while (pos_ < n) {
-            const std::size_t next_sp = find_json_special(data, pos_, n);
+        while (pos_ < size_) {
+            bool chunk_non_ascii = false;
+            const std::size_t next_sp = find_json_special_utf8(data_, pos_, size_, chunk_non_ascii);
             if (next_sp > pos_) {
-                out.append(data + pos_, next_sp - pos_);
+                const std::size_t len = next_sp - pos_;
+                if (chunk_non_ascii && !is_valid_utf8(std::string_view(data_ + pos_, len))) return std::nullopt;
+                out.append(data_ + pos_, len);
                 pos_ = next_sp;
-                if (pos_ >= n) return std::nullopt;
+                if (pos_ >= size_) return std::nullopt;
             }
-            const char c = data[pos_++];
+            const char c = data_[pos_++];
             if (c == '"') return out;
             if (static_cast<unsigned char>(c) < 0x20u) return std::nullopt;
-            if (pos_ >= n) return std::nullopt;
-            const char esc = data[pos_++];
+            if (pos_ >= size_) return std::nullopt;
+            const char esc = data_[pos_++];
             switch (esc) {
                 case '"': out.push_back('"'); break;
                 case '\\': out.push_back('\\'); break;
@@ -193,106 +389,270 @@ private:
     }
 
     std::optional<Value> parse_number() {
+        static constexpr double kPow10[23] = {
+            1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+            1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+            1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+        };
         const std::size_t start = pos_;
-        if (pos_ < src_.size() && src_[pos_] == '-') ++pos_;
-        if (pos_ >= src_.size()) return std::nullopt;
-        if (src_[pos_] == '0') {
+        const bool neg = (pos_ < size_ && data_[pos_] == '-');
+        if (neg) ++pos_;
+        if (pos_ >= size_) return std::nullopt;
+
+        std::uint64_t acc = 0;
+        int int_digits = 0;
+        int sig_digits = 0;
+        if (data_[pos_] == '0') {
             ++pos_;
-        } else if (src_[pos_] >= '1' && src_[pos_] <= '9') {
-            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+            int_digits = 1;
+        } else if (data_[pos_] >= '1' && data_[pos_] <= '9') {
+            while (pos_ < size_) {
+                const unsigned d = static_cast<unsigned>(static_cast<unsigned char>(data_[pos_]) - '0');
+                if (d > 9u) break;
+                if (int_digits < 19) acc = acc * 10ULL + d;
+                ++int_digits;
+                ++sig_digits;
+                ++pos_;
+            }
         } else {
             return std::nullopt;
         }
-        bool is_float = false;
-        if (pos_ < src_.size() && src_[pos_] == '.') {
-            is_float = true;
-            ++pos_;
-            if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') return std::nullopt;
-            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
-        }
-        if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
-            is_float = true;
-            ++pos_;
-            if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
-            if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') return std::nullopt;
-            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
-        }
-        std::string_view token = src_.substr(start, pos_ - start);
-        if (!is_float) {
-            std::int64_t iv = 0;
-            auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), iv);
-            if (ec == std::errc{} && ptr == token.data() + token.size()) {
-                return Value(iv);
+
+        // Fast single-pass integer return (95%+ of JSON integers!)
+        const char next_ch = (pos_ < size_) ? data_[pos_] : '\0';
+        if (next_ch != '.' && next_ch != 'e' && next_ch != 'E') [[likely]] {
+            if (int_digits <= 18) [[likely]] {
+                return Value(neg ? -static_cast<std::int64_t>(acc) : static_cast<std::int64_t>(acc));
             }
-        }
-        // Fast-path exact IEEE-754 double parse (Clinger's theorem: <=15 sig digits & 10^0..10^22 are exact -> single correctly-rounded div)
-        // Falls back to stack-buffered std::strtod (portable across libc++ 19 and macOS 15 where std::from_chars(double) is absent).
-        auto parse_double_fast = [](std::string_view tok) noexcept -> std::optional<double> {
-            static constexpr double kPow10[23] = {
-                1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
-                1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-                1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
-            };
-            std::size_t i = 0;
-            const std::size_t n = tok.size();
-            const bool neg = (i < n && tok[i] == '-');
-            if (neg) ++i;
-            std::uint64_t mant = 0;
-            int sig_digits = 0;
+            // 19+ digits: exact int64 boundary check via std::from_chars, then fallback to double
+            std::int64_t iv = 0;
+            auto [ptr, ec] = std::from_chars(data_ + start, data_ + pos_, iv);
+            if (ec == std::errc{} && ptr == data_ + pos_) return Value(iv);
+        } else {
             int frac_digits = 0;
-            bool in_frac = false;
-            bool fast_ok = true;
-            for (; i < n; ++i) {
-                char c = tok[i];
-                if (c >= '0' && c <= '9') {
-                    if (mant != 0 || c != '0') {
-                        if (++sig_digits > 15) { fast_ok = false; break; }
+            bool fast_float = (sig_digits <= 15);
+            if (next_ch == '.') {
+                ++pos_;
+                if (pos_ >= size_ || static_cast<unsigned>(static_cast<unsigned char>(data_[pos_]) - '0') > 9u) {
+                    return std::nullopt;
+                }
+                while (pos_ < size_) {
+                    const unsigned d = static_cast<unsigned>(static_cast<unsigned char>(data_[pos_]) - '0');
+                    if (d > 9u) break;
+                    if (fast_float) {
+                        if (acc != 0 || d != 0) {
+                            if (++sig_digits > 15) fast_float = false;
+                        }
+                        if (fast_float) {
+                            acc = acc * 10ULL + d;
+                            if (++frac_digits > 22) fast_float = false;
+                        }
                     }
-                    mant = mant * 10ULL + static_cast<std::uint64_t>(c - '0');
-                    if (in_frac) {
-                        if (++frac_digits > 22) { fast_ok = false; break; }
-                    }
-                } else if (c == '.' && !in_frac) {
-                    in_frac = true;
-                } else {
-                    fast_ok = false;
-                    break;
+                    ++pos_;
                 }
             }
-            if (fast_ok) {
-                double dv = (frac_digits == 0) ? static_cast<double>(mant)
-                                               : (static_cast<double>(mant) / kPow10[frac_digits]);
-                return neg ? -dv : dv;
+            const bool has_exp = (pos_ < size_ && (data_[pos_] == 'e' || data_[pos_] == 'E'));
+            if (!has_exp && fast_float) [[likely]] {
+                const double dv = (frac_digits == 0)
+                    ? static_cast<double>(acc)
+                    : (static_cast<double>(acc) / kPow10[frac_digits]);
+                return Value(neg ? -dv : dv);
             }
-            char stack_buf[64];
-            std::string heap_buf;
-            const char* cstr = nullptr;
-            if (n < sizeof(stack_buf)) {
-                std::memcpy(stack_buf, tok.data(), n);
-                stack_buf[n] = '\0';
-                cstr = stack_buf;
-            } else {
-                heap_buf.assign(tok);
-                cstr = heap_buf.c_str();
+            if (has_exp) {
+                ++pos_;
+                if (pos_ < size_ && (data_[pos_] == '+' || data_[pos_] == '-')) ++pos_;
+                if (pos_ >= size_ || static_cast<unsigned>(static_cast<unsigned char>(data_[pos_]) - '0') > 9u) {
+                    return std::nullopt;
+                }
+                while (pos_ < size_ && static_cast<unsigned>(static_cast<unsigned char>(data_[pos_]) - '0') <= 9u) {
+                    ++pos_;
+                }
             }
-            char* endp = nullptr;
-            double dv = std::strtod(cstr, &endp);
-            if (!endp || static_cast<std::size_t>(endp - cstr) != n || !std::isfinite(dv)) return std::nullopt;
-            return dv;
-        };
-        auto dv = parse_double_fast(token);
-        if (!dv) return std::nullopt;
-        return Value(*dv);
+        }
+
+        // Exact fallback via stack-buffered std::strtod (portable across libc++ 19 & macOS 15)
+        const std::size_t n = pos_ - start;
+        char stack_buf[64];
+        std::string heap_buf;
+        const char* cstr = nullptr;
+        if (n < sizeof(stack_buf)) {
+            std::memcpy(stack_buf, data_ + start, n);
+            stack_buf[n] = '\0';
+            cstr = stack_buf;
+        } else {
+            heap_buf.assign(data_ + start, n);
+            cstr = heap_buf.c_str();
+        }
+        char* endp = nullptr;
+        const double dv = std::strtod(cstr, &endp);
+        if (!endp || static_cast<std::size_t>(endp - cstr) != n || !std::isfinite(dv)) return std::nullopt;
+        return Value(dv);
     }
 
     std::optional<Value> parse_value(std::size_t depth) {
         if (depth > opts_.max_depth) return std::nullopt;
         skip_ws();
-        if (pos_ >= src_.size()) return std::nullopt;
-        char c = src_[pos_];
-        if (c == 'n') {
-            if (consume("null")) return Value(nullptr);
-            return std::nullopt;
+        if (pos_ >= size_) return std::nullopt;
+        const char c = data_[pos_];
+        if (c == '"') {
+            auto s = parse_string();
+            if (!s) return std::nullopt;
+            return Value(std::move(*s));
+        }
+        if (c == '{') {
+            ++pos_;
+            skip_ws();
+            if (pos_ < size_ && data_[pos_] == '}') {
+                ++pos_;
+                return Value(Object{});
+            }
+            const std::size_t base = arena_.obj_stage.size();
+            std::uint64_t bloom = 0;
+            std::vector<std::uint32_t> dup_ht; // open-addressed 1-based offset into [base..] (0 string copies!)
+            std::size_t dup_mask = 0;
+
+            auto ht_insert = [&](std::size_t rel_idx, std::uint64_t h) -> bool {
+                std::size_t slot = static_cast<std::size_t>(h) & dup_mask;
+                const std::string& k = arena_.obj_stage[base + rel_idx].first;
+                while (dup_ht[slot] != 0) {
+                    const std::size_t ex_idx = dup_ht[slot] - 1;
+                    if (arena_.obj_hashes[base + ex_idx] == h && arena_.obj_stage[base + ex_idx].first == k) {
+                        return false;
+                    }
+                    slot = (slot + 1) & dup_mask;
+                }
+                dup_ht[slot] = static_cast<std::uint32_t>(rel_idx + 1);
+                return true;
+            };
+
+            while (true) {
+                skip_ws();
+                auto key = parse_string();
+                if (!key) {
+                    arena_.obj_stage.resize(base);
+                    arena_.obj_hashes.resize(base);
+                    return std::nullopt;
+                }
+                const std::size_t cur_cnt = arena_.obj_stage.size() - base;
+                std::uint64_t kh = 0;
+                if (opts_.reject_duplicate_keys) {
+                    kh = hash_key_sv(*key);
+                    if (dup_ht.empty() && cur_cnt < 16) {
+                        const std::uint64_t bit = (1ULL << (kh & 63u)) | (1ULL << ((kh >> 6) & 63u));
+                        if ((bloom & bit) == bit) {
+                            for (std::size_t i = 0; i < cur_cnt; ++i) {
+                                if (arena_.obj_hashes[base + i] == kh && arena_.obj_stage[base + i].first == *key) {
+                                    arena_.obj_stage.resize(base);
+                                    arena_.obj_hashes.resize(base);
+                                    return std::nullopt;
+                                }
+                            }
+                        }
+                        bloom |= bit;
+                    } else {
+                        if (dup_ht.empty() || cur_cnt * 2 >= dup_ht.size()) {
+                            const std::size_t new_sz = dup_ht.empty() ? 64uz : (dup_ht.size() * 2);
+                            dup_ht.assign(new_sz, 0u);
+                            dup_mask = new_sz - 1;
+                            for (std::size_t i = 0; i < cur_cnt; ++i) {
+                                (void)ht_insert(i, arena_.obj_hashes[base + i]);
+                            }
+                        }
+                        // Check before pushing
+                        std::size_t slot = static_cast<std::size_t>(kh) & dup_mask;
+                        while (dup_ht[slot] != 0) {
+                            const std::size_t ex_idx = dup_ht[slot] - 1;
+                            if (arena_.obj_hashes[base + ex_idx] == kh && arena_.obj_stage[base + ex_idx].first == *key) {
+                                arena_.obj_stage.resize(base);
+                                arena_.obj_hashes.resize(base);
+                                return std::nullopt;
+                            }
+                            slot = (slot + 1) & dup_mask;
+                        }
+                        dup_ht[slot] = static_cast<std::uint32_t>(cur_cnt + 1);
+                    }
+                }
+                skip_ws();
+                if (pos_ >= size_ || data_[pos_] != ':') {
+                    arena_.obj_stage.resize(base);
+                    arena_.obj_hashes.resize(base);
+                    return std::nullopt;
+                }
+                ++pos_;
+                // Push slot BEFORE recursing? No — recurse first so nested objects use tail of obj_stage cleanly!
+                // Wait: nested object would modify obj_stage past (base + cur_cnt) and shrink back to (base + cur_cnt)!
+                // That means our own entries [base .. base + cur_cnt) are untouched while recursing, and we push AFTER!
+                auto val = parse_value(depth + 1);
+                if (!val) {
+                    arena_.obj_stage.resize(base);
+                    arena_.obj_hashes.resize(base);
+                    return std::nullopt;
+                }
+                arena_.obj_stage.emplace_back(std::move(*key), std::move(*val));
+                arena_.obj_hashes.push_back(kh);
+                skip_ws();
+                if (pos_ >= size_) {
+                    arena_.obj_stage.resize(base);
+                    arena_.obj_hashes.resize(base);
+                    return std::nullopt;
+                }
+                if (data_[pos_] == '}') {
+                    ++pos_;
+                    const std::size_t cnt = arena_.obj_stage.size() - base;
+                    Object obj;
+                    obj.reserve(cnt);
+                    for (std::size_t i = base; i < base + cnt; ++i) {
+                        obj.emplace_back(std::move(arena_.obj_stage[i]));
+                    }
+                    arena_.obj_stage.resize(base);
+                    arena_.obj_hashes.resize(base);
+                    return Value(std::move(obj));
+                }
+                if (data_[pos_] != ',') {
+                    arena_.obj_stage.resize(base);
+                    arena_.obj_hashes.resize(base);
+                    return std::nullopt;
+                }
+                ++pos_;
+            }
+        }
+        if (c == '[') {
+            ++pos_;
+            skip_ws();
+            if (pos_ < size_ && data_[pos_] == ']') {
+                ++pos_;
+                return Value(Array{});
+            }
+            const std::size_t base = arena_.arr_stage.size();
+            while (true) {
+                auto elem = parse_value(depth + 1);
+                if (!elem) {
+                    arena_.arr_stage.resize(base);
+                    return std::nullopt;
+                }
+                arena_.arr_stage.push_back(std::move(*elem));
+                skip_ws();
+                if (pos_ >= size_) {
+                    arena_.arr_stage.resize(base);
+                    return std::nullopt;
+                }
+                if (data_[pos_] == ']') {
+                    ++pos_;
+                    const std::size_t cnt = arena_.arr_stage.size() - base;
+                    Array arr;
+                    arr.reserve(cnt);
+                    for (std::size_t i = base; i < base + cnt; ++i) {
+                        arr.push_back(std::move(arena_.arr_stage[i]));
+                    }
+                    arena_.arr_stage.resize(base);
+                    return Value(std::move(arr));
+                }
+                if (data_[pos_] != ',') {
+                    arena_.arr_stage.resize(base);
+                    return std::nullopt;
+                }
+                ++pos_;
+            }
         }
         if (c == 't') {
             if (consume("true")) return Value(true);
@@ -302,153 +662,215 @@ private:
             if (consume("false")) return Value(false);
             return std::nullopt;
         }
-        if (c == '"') {
-            auto s = parse_string();
-            if (!s) return std::nullopt;
-            return Value(std::move(*s));
-        }
-        if (c == '[') {
-            ++pos_;
-            skip_ws();
-            Array arr;
-            if (pos_ < src_.size() && src_[pos_] == ']') {
-                ++pos_;
-                return Value(std::move(arr));
-            }
-            while (true) {
-                auto elem = parse_value(depth + 1);
-                if (!elem) return std::nullopt;
-                arr.push_back(std::move(*elem));
-                skip_ws();
-                if (pos_ >= src_.size()) return std::nullopt;
-                if (src_[pos_] == ']') {
-                    ++pos_;
-                    return Value(std::move(arr));
-                }
-                if (src_[pos_] != ',') return std::nullopt;
-                ++pos_;
-            }
-        }
-        if (c == '{') {
-            ++pos_;
-            skip_ws();
-            Object obj;
-            if (pos_ < src_.size() && src_[pos_] == '}') {
-                ++pos_;
-                return Value(std::move(obj));
-            }
-            std::unordered_set<std::string> large_seen;
-            while (true) {
-                skip_ws();
-                auto key = parse_string();
-                if (!key) return std::nullopt;
-                if (opts_.reject_duplicate_keys) {
-                    if (obj.size() < 16) {
-                        for (const auto& [existing, _] : obj) {
-                            if (existing == *key) return std::nullopt;
-                        }
-                    } else {
-                        if (large_seen.empty()) {
-                            large_seen.reserve(obj.size() * 2);
-                            for (const auto& [existing, _] : obj) large_seen.insert(existing);
-                        }
-                        if (!large_seen.insert(*key).second) return std::nullopt;
-                    }
-                }
-                skip_ws();
-                if (pos_ >= src_.size() || src_[pos_] != ':') return std::nullopt;
-                ++pos_;
-                auto val = parse_value(depth + 1);
-                if (!val) return std::nullopt;
-                obj.emplace_back(std::move(*key), std::move(*val));
-                skip_ws();
-                if (pos_ >= src_.size()) return std::nullopt;
-                if (src_[pos_] == '}') {
-                    ++pos_;
-                    return Value(std::move(obj));
-                }
-                if (src_[pos_] != ',') return std::nullopt;
-                ++pos_;
-            }
+        if (c == 'n') {
+            if (consume("null")) return Value(nullptr);
+            return std::nullopt;
         }
         return parse_number();
     }
 };
 
-void write_quoted_into(std::string& out, std::string_view raw) {
-    static constexpr char hex[] = "0123456789abcdef";
-    out.push_back('"');
-    const char* data = raw.data();
-    const std::size_t n = raw.size();
-    std::size_t pos = 0;
-    while (pos < n) {
-        const std::size_t next_sp = find_json_special(data, pos, n);
-        if (next_sp > pos) {
-            out.append(data + pos, next_sp - pos);
-            pos = next_sp;
-            if (pos >= n) break;
-        }
-        const auto ch = static_cast<unsigned char>(data[pos++]);
-        switch (ch) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                out += "\\u00";
-                out.push_back(hex[ch >> 4]);
-                out.push_back(hex[ch & 0x0f]);
-                break;
+inline constexpr char kDigitPairs[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+// Raw-pointer 4 KiB chunked JSON output buffer (eliminates per-byte std::string capacity checks)
+class JsonOut {
+public:
+    explicit JsonOut(std::string& out) noexcept : out_(out), p_(buf_), end_(buf_ + sizeof(buf_) - 64) {}
+    ~JsonOut() { flush(); }
+
+    inline void flush() {
+        if (p_ != buf_) {
+            out_.append(buf_, static_cast<std::size_t>(p_ - buf_));
+            p_ = buf_;
         }
     }
-    out.push_back('"');
+
+    inline void ensure_small() {
+        if (p_ >= end_) [[unlikely]] flush();
+    }
+
+    inline void push(char c) {
+        ensure_small();
+        *p_++ = c;
+    }
+
+    inline void append_lit(const char* s, std::size_t n) {
+        if (static_cast<std::size_t>(end_ - p_) >= n) [[likely]] {
+            std::memcpy(p_, s, n);
+            p_ += n;
+        } else {
+            flush();
+            out_.append(s, n);
+        }
+    }
+
+    inline void append_i64(std::int64_t v) {
+        ensure_small();
+        std::uint64_t u;
+        if (v < 0) {
+            *p_++ = '-';
+            u = static_cast<std::uint64_t>(-(v + 1)) + 1ULL;
+        } else {
+            u = static_cast<std::uint64_t>(v);
+        }
+        char tmp[24];
+        char* tp = tmp + sizeof(tmp);
+        while (u >= 100ULL) {
+            const std::uint64_t q = u / 100ULL;
+            const std::size_t r = static_cast<std::size_t>(u - q * 100ULL) * 2;
+            u = q;
+            tp -= 2;
+            tp[0] = kDigitPairs[r];
+            tp[1] = kDigitPairs[r + 1];
+        }
+        if (u >= 10ULL) {
+            const std::size_t r = static_cast<std::size_t>(u) * 2;
+            tp -= 2;
+            tp[0] = kDigitPairs[r];
+            tp[1] = kDigitPairs[r + 1];
+        } else {
+            *--tp = static_cast<char>('0' + u);
+        }
+        const std::size_t len = static_cast<std::size_t>((tmp + sizeof(tmp)) - tp);
+        std::memcpy(p_, tp, len);
+        p_ += len;
+    }
+
+    inline void append_double(double v) {
+        ensure_small();
+        if (!std::isfinite(v)) {
+            std::memcpy(p_, "null", 4);
+            p_ += 4;
+            return;
+        }
+        auto [ptr, ec] = std::to_chars(p_, p_ + 32, v);
+        if (ec == std::errc{}) [[likely]] {
+            p_ = ptr;
+        } else {
+            flush();
+            out_ += std::format("{}", v);
+        }
+    }
+
+    inline void write_quoted(std::string_view raw) {
+        static constexpr char hex[] = "0123456789abcdef";
+        const char* data = raw.data();
+        const std::size_t n = raw.size();
+        // Single-pass copy-and-check for short strings (< 16 B, covers nearly all JSON keys!)
+        if (n < 16 && static_cast<std::size_t>(end_ - p_) >= n + 2) [[likely]] {
+            char* dst = p_ + 1;
+            bool clean = true;
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto c = static_cast<unsigned char>(data[i]);
+                if (c < 0x20u || c == '"' || c == '\\') [[unlikely]] { clean = false; break; }
+                dst[i] = static_cast<char>(c);
+            }
+            if (clean) [[likely]] {
+                p_[0] = '"';
+                p_[n + 1] = '"';
+                p_ += n + 2;
+                return;
+            }
+        } else if (n < 64 && static_cast<std::size_t>(end_ - p_) >= n + 2) [[likely]] {
+            const std::size_t sp = find_json_special(data, 0, n);
+            if (sp == n) [[likely]] {
+                *p_++ = '"';
+                std::memcpy(p_, data, n);
+                p_ += n;
+                *p_++ = '"';
+                return;
+            }
+        }
+        push('"');
+        std::size_t pos = 0;
+        while (pos < n) {
+            const std::size_t next_sp = find_json_special(data, pos, n);
+            if (next_sp > pos) {
+                append_lit(data + pos, next_sp - pos);
+                pos = next_sp;
+                if (pos >= n) break;
+            }
+            ensure_small();
+            const auto ch = static_cast<unsigned char>(data[pos++]);
+            switch (ch) {
+                case '"':  *p_++ = '\\'; *p_++ = '"'; break;
+                case '\\': *p_++ = '\\'; *p_++ = '\\'; break;
+                case '\b': *p_++ = '\\'; *p_++ = 'b'; break;
+                case '\f': *p_++ = '\\'; *p_++ = 'f'; break;
+                case '\n': *p_++ = '\\'; *p_++ = 'n'; break;
+                case '\r': *p_++ = '\\'; *p_++ = 'r'; break;
+                case '\t': *p_++ = '\\'; *p_++ = 't'; break;
+                default:
+                    std::memcpy(p_, "\\u00", 4);
+                    p_[4] = hex[ch >> 4];
+                    p_[5] = hex[ch & 0x0f];
+                    p_ += 6;
+                    break;
+            }
+        }
+        push('"');
+    }
+
+private:
+    std::string& out_;
+    char buf_[4096];
+    char* p_;
+    char* end_;
+};
+
+void write_quoted_into(std::string& out, std::string_view raw) {
+    JsonOut jo(out);
+    jo.write_quoted(raw);
 }
 
-void stringify_into(std::string& out, const Value& val) {
-    std::visit(
-        [&](const auto& v) {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, std::nullptr_t>) {
-                out += "null";
-            } else if constexpr (std::is_same_v<T, bool>) {
-                out += (v ? "true" : "false");
-            } else if constexpr (std::is_same_v<T, std::int64_t>) {
-                char buf[32];
-                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-                if (ec == std::errc{}) out.append(buf, static_cast<std::size_t>(ptr - buf));
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (!std::isfinite(v)) {
-                    out += "null";
-                } else {
-                    char buf[32];
-                    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-                    if (ec == std::errc{}) out.append(buf, static_cast<std::size_t>(ptr - buf));
-                    else out += std::format("{}", v);
-                }
-            } else if constexpr (std::is_same_v<T, std::string>) {
-                write_quoted_into(out, v);
-            } else if constexpr (std::is_same_v<T, Array>) {
-                out.push_back('[');
-                for (std::size_t i = 0; i < v.size(); ++i) {
-                    if (i > 0) out.push_back(',');
-                    stringify_into(out, v[i]);
-                }
-                out.push_back(']');
-            } else if constexpr (std::is_same_v<T, Object>) {
-                out.push_back('{');
-                for (std::size_t i = 0; i < v.size(); ++i) {
-                    if (i > 0) out.push_back(',');
-                    write_quoted_into(out, v[i].first);
-                    out.push_back(':');
-                    stringify_into(out, v[i].second);
-                }
-                out.push_back('}');
+void stringify_into_out(JsonOut& jo, const Value& val) {
+    switch (val.data.index()) {
+        case 0: // nullptr_t
+            jo.append_lit("null", 4);
+            break;
+        case 1: // bool
+            if (std::get<1>(val.data)) jo.append_lit("true", 4);
+            else jo.append_lit("false", 5);
+            break;
+        case 2: // int64_t
+            jo.append_i64(std::get<2>(val.data));
+            break;
+        case 3: // double
+            jo.append_double(std::get<3>(val.data));
+            break;
+        case 4: // string
+            jo.write_quoted(std::get<4>(val.data));
+            break;
+        case 5: { // Array
+            const auto& v = std::get<5>(val.data);
+            jo.push('[');
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                if (i > 0) jo.push(',');
+                stringify_into_out(jo, v[i]);
             }
-        },
-        val.data);
+            jo.push(']');
+            break;
+        }
+        case 6: { // Object
+            const auto& v = std::get<6>(val.data);
+            jo.push('{');
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                if (i > 0) jo.push(',');
+                jo.write_quoted(v[i].first);
+                jo.push(':');
+                stringify_into_out(jo, v[i].second);
+            }
+            jo.push('}');
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 } // namespace
@@ -463,8 +885,13 @@ std::optional<Value> parse(std::span<const std::uint8_t> utf8_bytes, ParseOption
 
 std::string stringify(const Value& val) {
     std::string out;
-    out.reserve(128);
-    stringify_into(out, val);
+    if (val.is_object()) out.reserve(std::max<std::size_t>(256, val.as_object().size() * 64 + 256));
+    else if (val.is_array()) out.reserve(std::max<std::size_t>(256, val.as_array().size() * 64 + 256));
+    else out.reserve(64);
+    {
+        JsonOut jo(out);
+        stringify_into_out(jo, val);
+    }
     return out;
 }
 

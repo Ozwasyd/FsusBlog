@@ -187,23 +187,35 @@ template <std::integral T>
 namespace detail {
 
 // Strict scalar rules also serve constexpr and non-ARM builds.
+template <bool RejectNul = false>
 [[nodiscard]] constexpr bool validate_utf8_scalar(std::span<const std::uint8_t> data) noexcept {
     std::size_t i = 0;
     const std::size_t n = data.size();
     while (i < n) {
         if consteval {
-            if (data[i] < 0x80) { ++i; continue; }
+            if (data[i] < 0x80) {
+                if constexpr (RejectNul) { if (data[i] == 0) return false; }
+                ++i;
+                continue;
+            }
         } else {
             while (i + 8 <= n) {
                 std::uint64_t w;
                 std::memcpy(&w, data.data() + i, 8);
-                if ((w & 0x8080808080808080ULL) != 0) break;
+                if constexpr (RejectNul) {
+                    if (((w & 0x8080808080808080ULL) | ((w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL)) != 0) {
+                        break;
+                    }
+                } else {
+                    if ((w & 0x8080808080808080ULL) != 0) break;
+                }
                 i += 8;
             }
             if (i >= n) break;
         }
         std::uint8_t b0 = data[i];
         if (b0 < 0x80) {
+            if constexpr (RejectNul) { if (b0 == 0) return false; }
             ++i;
             continue;
         }
@@ -238,6 +250,7 @@ namespace detail {
 
 #if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
 [[nodiscard]] bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept;
+[[nodiscard]] bool validate_utf8_no_nul_simd(std::span<const std::uint8_t> data) noexcept;
 void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexcept;
 #endif
 
@@ -249,11 +262,24 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
         if (data.size() >= 16) return detail::validate_utf8_simd(data);
     }
 #endif
-    return detail::validate_utf8_scalar(data);
+    return detail::validate_utf8_scalar<false>(data);
 }
 
 [[nodiscard]] inline bool is_valid_utf8(std::string_view sv) noexcept {
     return is_valid_utf8(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size()));
+}
+
+[[nodiscard]] constexpr bool is_valid_utf8_no_nul(std::span<const std::uint8_t> data) noexcept {
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+    if !consteval {
+        if (data.size() >= 16) return detail::validate_utf8_no_nul_simd(data);
+    }
+#endif
+    return detail::validate_utf8_scalar<true>(data);
+}
+
+[[nodiscard]] inline bool is_valid_utf8_no_nul(std::string_view sv) noexcept {
+    return is_valid_utf8_no_nul(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(sv.data()), sv.size()));
 }
 
 [[nodiscard]] constexpr std::size_t utf16_length(std::string_view utf8) noexcept {
@@ -1590,6 +1616,16 @@ public:
             return std::move(heap_buf_);
         }
         return std::vector<std::uint8_t>(inline_buf_, inline_buf_ + n);
+    }
+
+    void copy_to(std::vector<std::uint8_t>& out) {
+        const std::size_t n = pos_;
+        const std::uint8_t* src = raw_data();
+        out.resize(n);
+        if (n > 0) std::memcpy(out.data(), src, n);
+        pos_ = 0;
+        header_reserved_ = 0;
+        using_heap_ = false;
     }
 
 private:

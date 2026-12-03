@@ -230,6 +230,20 @@ public:
     }
 
     template <typename Record>
+    static void encode_record_into(std::vector<std::uint8_t>& out, const Record& value) {
+        validate_record(value);
+        auto w = Writer::for_aeds_frame(256);
+        write_fields(w, value);
+        auto span = w.full_frame_span();
+        const std::size_t payload_len = span.size() - HeaderSize;
+        if (!known(Record::Frame) || payload_len > limits::MaxPayloadBytes) [[unlikely]] {
+            throw ProtocolError("Unsupported AEDS type or payload size");
+        }
+        write_header(span.data(), Record::Frame, std::span<const std::uint8_t>(span.data() + HeaderSize, payload_len));
+        w.copy_to(out);
+    }
+
+    template <typename Record>
     [[nodiscard]] static Record decode_record(std::span<const std::uint8_t> frame, std::uint32_t max_frame_bytes = 0) {
         if (max_frame_bytes != 0 && frame.size() > max_frame_bytes) {
             throw ProtocolError("AEDS frame exceeds maximum byte budget");
