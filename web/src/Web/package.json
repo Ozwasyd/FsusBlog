@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "vue-tsc --noEmit",
-    "build": "vite build",
+    "build": "vite build && node sfc-artifacts/build.mjs sfc-artifacts/public.json dist",
     "test:e2e": "playwright test --config ../../../tests/web/playwright.config.ts",
     "build:sfc": "node sfc-artifacts/build.mjs",
     "check:sfc": "node sfc-artifacts/check.mjs"

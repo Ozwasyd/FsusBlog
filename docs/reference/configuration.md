@@ -57,6 +57,7 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `FSUSBLOG_PUBLIC_MEDIA_ROOT` | `<data_dir>/public-media` | directory path | Published article media storage; non-empty enables public media serving (`fsusblog-server` & `fsusblog-cli`) |
 | `FSUSBLOG_WEB_DIST_DIR` | `""` (auto-probed) | directory path | Built frontend `dist/` directory; auto-probes `{web,../web,../../web}/src/Web/dist/index.html` if empty |
 | `FSUSBLOG_WEB_DIST` | `""` | directory path | Fallback alias when `FSUSBLOG_WEB_DIST_DIR` is unset |
+| `FSUSBLOG_PUBLIC_ARTICLE_SFC_ID` | `0` | nonnegative int32 | Selects one published article for the SFC pilot. Restart with zero for rollback. Startup falls back to the original article shell when artifact admission fails. |
 | `FSUSBLOG_SITE_PAGES` | `""` | directory path | Static fallback directory for `/about`, `/privacy`, `/guidelines`, `/copyright` |
 | `FSUSBLOG_SITE_PAGES_DIR` | `""` | directory path | Fallback alias when `FSUSBLOG_SITE_PAGES` is unset |
 | `FSUSBLOG_APPEARANCE_ROOT` | `""` | directory path | Directory scanned for `.fstheme`/`.css` and `.fsfont`/`.woff2`; non-empty enables signed appearance activation |

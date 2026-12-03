@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "entries": {
+    "public-article": {
+      "source": "src/article-pilot/PublicArticle.vue",
+      "mode": "static",
+      "slots": { "title": "text", "date": "text", "body": "trusted-html", "coordinate": "text" }
+    }
+  }
+}
