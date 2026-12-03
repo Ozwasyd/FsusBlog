@@ -727,6 +727,150 @@ void test_v1_crypto_redis_js_lua() {
     std::cout << "  [PASS] RFC 9106 Argon2id, RFC 9474 Blind RSA-PSS, BN254 Pairing + Groth16, RESP3/L2, Upgraded JS & Sandboxed Lua 5.4\n";
 }
 
+void test_redis_lockfree_pool_and_pipeline() {
+    // Mini loopback mock-RESP server exercising RedisClient's lock-free dual-bitmask pool,
+    // speculative recv_nonblocking, reusable tx_buf, single-checkout incr_ex & 1-RTT pipeline_two!
+    const int listen_fd = sys::create_nonblocking_listener("127.0.0.1", 0, 64);
+    require(listen_fd >= 0, "Mock Redis listener created");
+    const std::uint16_t port = sys::socket_local_port(listen_fd);
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::int64_t> incr_counter{0};
+    std::atomic<std::int64_t> expire_calls{0};
+    std::atomic<std::int64_t> del_calls{0};
+    std::atomic<std::int64_t> pub_calls{0};
+    std::mutex kv_mu;
+    std::unordered_map<std::string, std::string> kv;
+
+    std::jthread server([&]() {
+        struct Peer {
+            int fd = -1;
+            std::string rx;
+        };
+        std::vector<Peer> peers;
+        while (!stop.load(std::memory_order_acquire)) {
+            while (auto acc = sys::accept_nonblocking(listen_fd)) {
+                peers.push_back(Peer{acc->fd, {}});
+            }
+            bool did_work = false;
+            std::array<std::uint8_t, 4096> buf{};
+            for (std::size_t i = 0; i < peers.size(); ) {
+                bool wb = false;
+                auto n = sys::recv_nonblocking(peers[i].fd, buf, wb);
+                if (n > 0) {
+                    did_work = true;
+                    peers[i].rx.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(n));
+                    std::string out;
+                    while (!peers[i].rx.empty()) {
+                        auto parsed = redis::RedisClient::parse_resp_frame(peers[i].rx);
+                        if (!parsed) break;
+                        peers[i].rx.erase(0, parsed->second);
+                        const auto& arr = parsed->first.arr_val;
+                        if (arr.empty()) continue;
+                        const std::string& cmd = arr[0].str_val;
+                        if (cmd == "HELLO" || cmd == "PING") {
+                            out += "+PONG\r\n";
+                        } else if (cmd == "SET" && arr.size() >= 3) {
+                            std::lock_guard lk(kv_mu);
+                            kv[arr[1].str_val] = arr[2].str_val;
+                            out += "+OK\r\n";
+                        } else if (cmd == "GET" && arr.size() >= 2) {
+                            std::lock_guard lk(kv_mu);
+                            auto it = kv.find(arr[1].str_val);
+                            if (it == kv.end()) {
+                                out += "_\r\n";
+                            } else {
+                                out += std::format("${}\r\n{}\r\n", it->second.size(), it->second);
+                            }
+                        } else if (cmd == "INCR") {
+                            const auto v = incr_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+                            out += std::format(":{}\r\n", v);
+                        } else if (cmd == "EXPIRE") {
+                            expire_calls.fetch_add(1, std::memory_order_relaxed);
+                            out += ":1\r\n";
+                        } else if (cmd == "DEL" && arr.size() >= 2) {
+                            del_calls.fetch_add(1, std::memory_order_relaxed);
+                            std::lock_guard lk(kv_mu);
+                            const auto erased = kv.erase(arr[1].str_val);
+                            out += std::format(":{}\r\n", erased);
+                        } else if (cmd == "PUBLISH") {
+                            pub_calls.fetch_add(1, std::memory_order_relaxed);
+                            out += ":1\r\n";
+                        } else {
+                            out += "+OK\r\n";
+                        }
+                    }
+                    if (!out.empty()) {
+                        std::size_t off = 0;
+                        while (off < out.size()) {
+                            bool wwb = false;
+                            sys::IoSpan sp{reinterpret_cast<const std::uint8_t*>(out.data() + off), out.size() - off};
+                            auto sent = sys::writev_nonblocking(peers[i].fd, std::span<const sys::IoSpan>(&sp, 1), wwb);
+                            if (sent > 0) off += static_cast<std::size_t>(sent);
+                            else if (wwb) std::this_thread::yield();
+                            else break;
+                        }
+                    }
+                    ++i;
+                } else if (wb) {
+                    ++i;
+                } else {
+                    sys::close_fd(peers[i].fd);
+                    peers.erase(peers.begin() + static_cast<std::ptrdiff_t>(i));
+                }
+            }
+            if (!did_work) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (auto& p : peers) sys::close_fd(p.fd);
+    });
+
+    redis::RedisConfig rcfg{};
+    rcfg.enabled = true;
+    rcfg.host = "127.0.0.1";
+    rcfg.port = port;
+    rcfg.pool_size = 8;
+    auto client = std::make_shared<redis::RedisClient>(rcfg);
+
+    check(client->ping(), "RedisClient loopback PING");
+    check(client->set_ex("k:alpha", "v1", 60), "RedisClient SET EX");
+    check(client->get("k:alpha") == "v1", "RedisClient GET hit");
+    check(client->incr_ex("rl:ip", 30) == 1 && expire_calls.load() == 1, "RedisClient incr_ex sets EXPIRE on first increment");
+    check(client->incr_ex("rl:ip", 30) == 2 && expire_calls.load() == 1, "RedisClient incr_ex skips EXPIRE on subsequent increment");
+
+    // 1-RTT pipeline_two via TieredL2Cache::invalidate(key, true)
+    redis::TieredL2Cache l2(64, client, "t13:");
+    l2.put("art:7", "payload-7", 60);
+    l2.clear_local();
+    check(l2.get("art:7") == "payload-7", "TieredL2Cache L2 backfill via stack-buffered key");
+    l2.invalidate("art:7", true);
+    check(del_calls.load() == 1 && pub_calls.load() == 1, "TieredL2Cache invalidate pipelines DEL + PUBLISH in 1 RTT");
+    check(!l2.get("art:7").has_value(), "TieredL2Cache invalidated in both L1 and L2");
+
+    // 4-thread concurrent stress over lock-free dual-bitmask RedisClient pool
+    std::atomic<int> failures{0};
+    {
+        std::vector<std::jthread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t]() {
+                for (int i = 0; i < 40; ++i) {
+                    const std::string key = std::format("t{}:{}", t, i);
+                    const std::string val = std::format("v{}:{}", t, i);
+                    if (!client->set_ex(key, val, 30) || client->get(key) != val) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+    }
+    check(failures.load() == 0, "4-thread concurrent lock-free RedisClient pool 160 SET/GET pairs");
+
+    client.reset();
+    stop.store(true, std::memory_order_release);
+    server.join();
+    sys::close_fd(listen_fd);
+    std::cout << "  [PASS] Phase 13 Lock-Free RedisClient Pool, Speculative Recv & 1-RTT Pipeline\n";
+}
+
 // Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
 
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
@@ -734,5 +878,6 @@ const fsus::test::Registrar reg_huffman{"engines", "fixed_huffman_parity", fsus:
 const fsus::test::Registrar reg_v1_biguint{"engines", "v1_biguint_division", fsus::test::Tier::Fast, test_v1_biguint_division};
 const fsus::test::Registrar reg_v1_public_pss{"engines", "v1_public_rsa_pss", fsus::test::Tier::Fast, test_v1_public_rsa_pss};
 const fsus::test::Registrar reg_v1_stack{"engines", "v1_crypto_redis_js_lua", fsus::test::Tier::Fast, test_v1_crypto_redis_js_lua};
+const fsus::test::Registrar reg_redis_pool{"engines", "redis_lockfree_pool_and_pipeline", fsus::test::Tier::Fast, test_redis_lockfree_pool_and_pipeline};
 
 } // namespace

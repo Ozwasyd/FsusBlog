@@ -48,6 +48,9 @@ public:
     [[nodiscard]] std::int64_t incr_ex(std::string_view key, std::int64_t ttl_seconds);
     [[nodiscard]] std::int64_t publish(std::string_view channel, std::string_view message);
     [[nodiscard]] std::vector<std::optional<std::string>> mget(std::span<const std::string_view> keys);
+    [[nodiscard]] std::pair<std::optional<RedisValue>, std::optional<RedisValue>> pipeline_two(
+        std::span<const std::string_view> cmd1,
+        std::span<const std::string_view> cmd2);
 
     // Starts a dedicated RESP Pub/Sub subscriber thread for cross-node invalidation
     void start_subscriber(
@@ -56,22 +59,36 @@ public:
     void stop_subscriber() noexcept;
 
     // RESP3/RESP2 wire framing helpers (exposed for self-tests)
+    static void encode_resp_array_into(std::span<const std::string_view> args, std::string& out);
     [[nodiscard]] static std::string encode_resp_array(std::span<const std::string_view> args);
     [[nodiscard]] static std::optional<std::pair<RedisValue, std::size_t>> parse_resp_frame(std::string_view buf);
 
 private:
+    static constexpr std::size_t kFastSlotCap = 64;
+
     struct ConnSlot {
         sys::BlockingSocket sock;
         std::string rx_buf;
+        std::string tx_buf;
         std::size_t rx_off = 0;
         bool healthy = false;
     };
 
+    std::unique_ptr<ConnSlot> borrow_slot();
+    void return_slot(std::unique_ptr<ConnSlot> slot) noexcept;
     std::unique_ptr<ConnSlot> open_connection();
     std::optional<RedisValue> exec_on(ConnSlot& slot, std::span<const std::string_view> args);
+    std::pair<std::optional<RedisValue>, std::optional<RedisValue>> exec_pipeline_two_on(
+        ConnSlot& slot,
+        std::span<const std::string_view> cmd1,
+        std::span<const std::string_view> cmd2);
     std::optional<RedisValue> read_reply(ConnSlot& slot);
 
     RedisConfig cfg_;
+    std::size_t fast_cap_ = 0;
+    alignas(64) std::atomic<std::uint64_t> fast_idle_mask_{0};
+    alignas(64) std::atomic<std::uint64_t> fast_empty_mask_{0};
+    std::array<std::unique_ptr<ConnSlot>, kFastSlotCap> fast_slots_{};
     std::mutex pool_mu_;
     std::vector<std::unique_ptr<ConnSlot>> pool_;
     std::atomic<bool> sub_stop_{false};

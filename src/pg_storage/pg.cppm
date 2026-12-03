@@ -572,6 +572,7 @@ public:
     PgTransaction& operator=(const PgTransaction&) = delete;
 
     void commit();
+    std::vector<std::int64_t> commit_with_pipeline(std::span<const PgPipelineItem> items);
     void rollback() noexcept;
     [[nodiscard]] PgConnection& connection() noexcept { return conn_; }
 
@@ -585,7 +586,7 @@ public:
     class Lease {
     public:
         Lease(PgPool& pool, std::unique_ptr<PgConnection> conn, DbClass cls = DbClass::PublicRead) noexcept
-            : pool_(&pool), conn_(std::move(conn)), cls_(cls), acquired_ns_(monotonic_ns()) {}
+            : pool_(&pool), conn_(std::move(conn)), cls_(cls), acquired_ns_(pool.sample_lease_start_ns(cls)) {}
         ~Lease();
         Lease(const Lease&) = delete;
         Lease& operator=(const Lease&) = delete;
@@ -629,12 +630,24 @@ public:
     [[nodiscard]] const PgConnectionConfig& config() const noexcept { return cfg_; }
 
 private:
+    static constexpr std::size_t kFastSlotCap = 64;
+
+    [[nodiscard]] std::int64_t sample_lease_start_ns(DbClass cls) const noexcept;
+    [[nodiscard]] bool try_reserve_class(std::size_t ci) noexcept;
+    [[nodiscard]] std::unique_ptr<PgConnection> try_pop_fast_idle() noexcept;
+    [[nodiscard]] bool try_push_fast_idle(std::unique_ptr<PgConnection>& conn) noexcept;
     void notify_sync_waiters_locked() noexcept;
     void release(std::unique_ptr<PgConnection> conn, DbClass cls, std::int64_t held_ns) noexcept;
     PgConnectionConfig cfg_;
     std::size_t max_size_;
+    std::size_t fast_cap_ = 0;
     std::array<std::size_t, 4> class_caps_{};
-    std::array<std::size_t, 4> class_active_{};
+    alignas(64) std::array<std::atomic<std::size_t>, 4> class_active_{};
+    alignas(64) std::atomic<std::uint64_t> fast_idle_mask_{0};
+    alignas(64) std::atomic<std::uint64_t> fast_empty_mask_{0};
+    alignas(64) std::atomic<std::size_t> total_waiters_{0};
+    std::array<std::atomic<bool>, 4> has_first_lease_sample_{};
+    std::array<std::unique_ptr<PgConnection>, kFastSlotCap> fast_slots_{};
     std::size_t active_total_ = 0;
     std::size_t waiters_ = 0;
     std::mutex mu_;
@@ -745,8 +758,9 @@ public:
     [[nodiscard]] bool author_text_rebuild_installed() const noexcept { return report_.author_text_rebuild_installed; }
 
     template <typename Fn>
-    auto run_protected(PgPool& pool, Fn&& fn, IsolationLevel level = IsolationLevel::ReadCommitted) {
-        auto conn_lease = pool.acquire();
+    auto run_protected(PgPool& pool, Fn&& fn, IsolationLevel level = IsolationLevel::ReadCommitted,
+                       DbClass cls = DbClass::PublicRead) {
+        auto conn_lease = pool.acquire(cls);
         return run_protected_on(conn_lease.get(), std::forward<Fn>(fn), level);
     }
 
@@ -767,6 +781,28 @@ public:
             require_current();
             return result;
         }
+    }
+
+    std::vector<std::int64_t> run_protected_pipeline_on(
+        PgConnection& db,
+        std::span<const PgPipelineItem> items,
+        IsolationLevel level = IsolationLevel::ReadCommitted) {
+        require_current();
+        begin_and_enter_protected_tx(db, level);
+        PgTransaction tx(db, PgTransaction::AlreadyBegun{});
+        require_current();
+        auto affected = tx.commit_with_pipeline(items);
+        require_current();
+        return affected;
+    }
+
+    std::vector<std::int64_t> run_protected_pipeline(
+        PgPool& pool,
+        std::span<const PgPipelineItem> items,
+        IsolationLevel level = IsolationLevel::ReadCommitted,
+        DbClass cls = DbClass::Mutation) {
+        auto conn_lease = pool.acquire(cls);
+        return run_protected_pipeline_on(conn_lease.get(), items, level);
     }
 
 private:

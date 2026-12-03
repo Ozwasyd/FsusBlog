@@ -311,9 +311,101 @@ void test_pg_background_refresh_coalesce() {
     lease.stop();
 }
 
+void test_pg_phase13_lockfree_pool_l0_cache_and_pipeline_commit() {
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgPool pool(cfg, 8);
+    pool.prewarm(4);
+
+    // 1. Verify L0 direct-mapped prepared cache distinguishes distinct parameter OIDs on identical SQL
+    {
+        auto conn = pool.acquire(pg::DbClass::PublicRead);
+        const std::uint64_t misses0 = conn->prepared_cache_misses();
+        auto r_i32 = conn->scalar_args("SELECT $1::text", std::int32_t{42});
+        auto r_i64 = conn->scalar_args("SELECT $1::text", std::int64_t{9'000'000'001LL});
+        auto r_txt = conn->scalar_args("SELECT $1::text", std::string_view("phase13"));
+        require(r_i32 && r_i32->as_str() == "42" &&
+                r_i64 && r_i64->as_str() == "9000000001" &&
+                r_txt && r_txt->as_str() == "phase13",
+                "L0 prepared cache handles distinct param OIDs on identical SQL text");
+        require(conn->prepared_cache_misses() == misses0 + 3, "Three distinct OID signatures miss once each");
+        const std::uint64_t hits0 = conn->prepared_cache_hits();
+        for (int i = 0; i < 16; ++i) {
+            auto c1 = conn->scalar_args("SELECT $1::text", i);
+            auto c2 = conn->scalar_args("SELECT $1::text", static_cast<std::int64_t>(i) + 100);
+            require(c1 && c1->as_str() == std::to_string(i) &&
+                    c2 && c2->as_str() == std::to_string(i + 100),
+                    "Warm L0 prepared cache hits return exact values");
+        }
+        require(conn->prepared_cache_hits() == hits0 + 32, "Warm repeated calls register 100% prepared cache hits");
+
+        // 2. Verify reusable execute_pipeline scratch + commit_with_pipeline (commit AND error rollback!)
+        conn->execute_batch_sql("CREATE TEMP TABLE IF NOT EXISTS p13_pipe_t (id int PRIMARY KEY, v text)");
+        conn->execute_batch_sql("TRUNCATE p13_pipe_t");
+        {
+            pg::PgTransaction tx(*conn);
+            std::array<pg::PgParam, 2> p1 = {pg::PgParam::i32(1), pg::PgParam::text("a")};
+            std::array<pg::PgParam, 2> p2 = {pg::PgParam::i32(2), pg::PgParam::text("b")};
+            std::string readback;
+            std::array<pg::PgPipelineItem, 3> items = {{
+                {"INSERT INTO p13_pipe_t (id, v) VALUES ($1, $2)", p1, {}, true},
+                {"INSERT INTO p13_pipe_t (id, v) VALUES ($1, $2)", p2, {}, true},
+                {"SELECT count(*)::text FROM p13_pipe_t", {}, [&](const pg::PgRowView& rv) { readback = rv.as_str(0); }, false},
+            }};
+            auto aff = tx.commit_with_pipeline(items);
+            require(aff.size() == 3 && aff[0] == 1 && aff[1] == 1 && readback == "2" && !conn->in_transaction(),
+                    "PgTransaction::commit_with_pipeline commits all items in 1 RTT");
+        }
+        // Error inside commit_with_pipeline must leave connection healthy after RAII ROLLBACK
+        bool caught_dup = false;
+        try {
+            pg::PgTransaction tx(*conn);
+            std::array<pg::PgParam, 2> p3 = {pg::PgParam::i32(3), pg::PgParam::text("c")};
+            std::array<pg::PgParam, 2> pdup = {pg::PgParam::i32(1), pg::PgParam::text("dup")};
+            std::array<pg::PgPipelineItem, 2> items = {{
+                {"INSERT INTO p13_pipe_t (id, v) VALUES ($1, $2)", p3, {}, true},
+                {"INSERT INTO p13_pipe_t (id, v) VALUES ($1, $2)", pdup, {}, true},
+            }};
+            (void)tx.commit_with_pipeline(items);
+        } catch (const pg::PgError& e) {
+            caught_dup = e.is_unique_violation();
+        }
+        require(caught_dup && conn->is_healthy() && !conn->in_transaction(),
+                "PgTransaction::commit_with_pipeline rolls back cleanly on duplicate-key error");
+        auto cnt_after = conn->scalar("SELECT count(*)::int4 FROM p13_pipe_t");
+        require(cnt_after && cnt_after->as_i32() == 2, "Rolled-back pipeline insert did not persist");
+    }
+
+    // 3. 8-thread concurrent lock-free PgPool acquire/release + sampled LatencyRing stress
+    std::atomic<int> err_count{0};
+    {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&, t]() {
+                const auto cls = (t % 2 == 0) ? pg::DbClass::PublicRead : pg::DbClass::AuthSession;
+                for (int i = 0; i < 64; ++i) {
+                    try {
+                        auto lease = pool.acquire(cls);
+                        auto val = lease->scalar_args("SELECT ($1::int4 + 7)", t * 100 + i);
+                        if (!val || val->as_i32() != t * 100 + i + 7) {
+                            err_count.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } catch (...) {
+                        err_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+    }
+    require(err_count.load() == 0, "8-thread lock-free PgPool 512 queries zero errors");
+    require(pool.p99_lease_us(pg::DbClass::PublicRead) > 0 &&
+            pool.p99_lease_us(pg::DbClass::AuthSession) > 0,
+            "Sampled LatencyRing populates p99_lease_us for active classes");
+}
+
 const fsus::test::Registrar reg_pool_wait{"pg", "pool_wait_worker_contention", fsus::test::Tier::Full, test_pg_pool_wait_worker_contention};
 const fsus::test::Registrar reg_pool_async{"pg", "pool_async_wait_and_cancel", fsus::test::Tier::Full, test_pg_pool_async_wait_and_cancel};
 const fsus::test::Registrar reg_snap_lease{"pg", "snapshot_lease_release", fsus::test::Tier::Full, test_pg_snapshot_lease_release};
 const fsus::test::Registrar reg_bg_refresh{"pg", "background_refresh_coalesce", fsus::test::Tier::Full, test_pg_background_refresh_coalesce};
+const fsus::test::Registrar reg_p13_pool{"pg", "phase13_lockfree_pool_l0_cache_and_pipeline_commit", fsus::test::Tier::Full, test_pg_phase13_lockfree_pool_l0_cache_and_pipeline_commit};
 
 } // namespace
