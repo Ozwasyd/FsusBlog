@@ -1441,7 +1441,6 @@ def build_fn_fspk_extract_postings(bsearch_idx: int) -> WasmFunc:
     emit_fspk_header_load(f, shard_ptr, shard_len, term_count, doc_count, term_at, doc_at, posting_at, posting_len)
 
     f.get(doc_count); f.i32_eqz()
-    f.get(term_count); f.i32_eqz(); f.i32_or()
     f.get(hash_count); f.i32_eqz(); f.i32_or()
     f.if_()
     f.i32_const(0); f.ret()
@@ -1469,6 +1468,12 @@ def build_fn_fspk_extract_postings(bsearch_idx: int) -> WasmFunc:
     f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
     f.br(0)
     f.end()
+    f.end()
+
+    # A shard with no terms still exposes a clean presence table to the caller.
+    f.get(term_count); f.i32_eqz()
+    f.if_()
+    f.i32_const(0); f.ret()
     f.end()
 
     # Main term loop
