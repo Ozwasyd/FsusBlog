@@ -196,6 +196,16 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
         st, _, _, _ = s.req("GET", "/api/v2/public/search-corpus", headers={"If-None-Match": corp2_hdrs["etag"]})
         self.assertEqual(st, 304)
 
+        for keyword, total in ((inc_title, 1), ("Unpublished title must stay private", 0)):
+            query = urllib.parse.quote(keyword)
+            st, _, _, raw = s.req("GET", f"/api/binary/article/list/archive/1/10.aeds?keyword={query}")
+            self.assertEqual(st, 200)
+            frame_type, payload = decode_aeds(raw)
+            self.assertEqual(frame_type, 1)
+            self.assertEqual(struct.unpack_from("<i", payload, 9)[0], total)
+            if total:
+                self.assertIn(inc_title.encode(), payload)
+
         for path, expected_ftype in (
             ("/api/binary/article/list/home/1/10.aeds", 1),
             ("/api/binary/article/list/archive/1/10.aeds", 1),

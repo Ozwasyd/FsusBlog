@@ -34,26 +34,11 @@ struct ArticleRightsSummary {
     std::string copy_policy;
 };
 
-// Cheap immutable copies for read snapshots that share a publication revision.
-class SharedArticleBody {
-public:
-    SharedArticleBody& operator=(std::string body) {
-        body_ = body.empty() ? nullptr : std::make_shared<const std::string>(std::move(body));
-        return *this;
-    }
-
-    [[nodiscard]] operator std::string_view() const noexcept {
-        return body_ ? std::string_view(*body_) : std::string_view{};
-    }
-
-    [[nodiscard]] std::size_t size() const noexcept { return body_ ? body_->size() : 0; }
-
-    friend bool operator==(const SharedArticleBody& a, const SharedArticleBody& b) noexcept {
-        return a.body_ == b.body_ || std::string_view(a) == std::string_view(b);
-    }
-
-private:
-    std::shared_ptr<const std::string> body_;
+// One immutable text owner can outlive any snapshot that uses the revision.
+struct PublishedRevisionText {
+    std::string title;
+    std::string body_markdown;
+    std::string summary;
 };
 
 struct PublishedArticleRecord {
@@ -69,13 +54,23 @@ struct PublishedArticleRecord {
     std::int64_t scheduled_at_ms = 0;
     std::int32_t category_id = 0;
     std::string category_name;
-    std::string title;
-    std::string summary;
-    SharedArticleBody body_markdown;
+    std::shared_ptr<const PublishedRevisionText> revision_text;
     std::string body_html;
     std::string cover_url;
     std::vector<TagItem> tags;
     std::optional<ArticleRightsSummary> rights;
+
+    [[nodiscard]] std::string_view title() const noexcept {
+        return revision_text ? std::string_view(revision_text->title) : std::string_view{};
+    }
+
+    [[nodiscard]] std::string_view body_markdown() const noexcept {
+        return revision_text ? std::string_view(revision_text->body_markdown) : std::string_view{};
+    }
+
+    [[nodiscard]] std::string_view summary() const noexcept {
+        return revision_text ? std::string_view(revision_text->summary) : std::string_view{};
+    }
 };
 
 // Custom variable-layout AEDS v2 Wire Encoders & Decoders (1:1 with src/Contracts/*Wire.cs & PublicArticles.cs)

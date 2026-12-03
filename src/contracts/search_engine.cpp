@@ -681,13 +681,17 @@ inline void write_varint(std::vector<std::uint8_t>& out, std::uint32_t v) {
 [[nodiscard]] auto search_doc_header_fields(const PublishedArticleRecord& a) noexcept {
     return std::tuple{
         a.id, a.revision, a.published_generation, a.published_at_ms, a.category_id,
-        std::string_view{a.category_name}, std::string_view{a.title}, std::string_view{a.summary},
+        std::string_view{a.category_name},
     };
+}
+
+[[nodiscard]] auto search_doc_text_fields(const PublishedArticleRecord& a) noexcept {
+    return std::tuple{a.title(), a.summary(), a.body_markdown()};
 }
 
 [[nodiscard]] bool same_search_doc(const PublishedArticleRecord& a, const PublishedArticleRecord& b) noexcept {
     return search_doc_header_fields(a) == search_doc_header_fields(b) &&
-           a.body_markdown == b.body_markdown &&
+           (a.revision_text == b.revision_text || search_doc_text_fields(a) == search_doc_text_fields(b)) &&
            std::ranges::equal(a.tags, b.tags, [](const TagItem& x, const TagItem& y) {
                return x.id == y.id && x.name == y.name;
            });
@@ -710,8 +714,9 @@ inline void write_varint(std::vector<std::uint8_t>& out, std::uint32_t v) {
             if (!v.empty()) h.update(v);
         }
     };
-    std::apply([&](auto... fields) { (feed(fields), ...); }, search_doc_header_fields(a));
-    feed(std::string_view{a.body_markdown});
+    const auto feed_fields = [&](auto... fields) { (feed(fields), ...); };
+    std::apply(feed_fields, search_doc_header_fields(a));
+    std::apply(feed_fields, search_doc_text_fields(a));
     feed_i32(static_cast<std::int32_t>(a.tags.size()));
     for (const auto& t : a.tags) {
         feed_i32(t.id);
@@ -764,7 +769,7 @@ struct AnalyzedDoc {
     doc->fingerprint = fp;
     doc->article = a;
 
-    auto ext = markdown::extract_for_search(a.body_markdown);
+    auto ext = markdown::extract_for_search(a.body_markdown());
 
     FlatU32Map<std::uint32_t> corpus_term_idx;
     std::vector<CorpusTermAcc> corpus_accs;
@@ -809,8 +814,8 @@ struct AnalyzedDoc {
         }
     };
 
-    ingest(a.title, 4.5f, true, 1);
-    ingest(a.summary, 2.2f, true, 0);
+    ingest(a.title(), 4.5f, true, 1);
+    ingest(a.summary(), 2.2f, true, 0);
     if (a.category_id > 0) ingest(a.category_name, 3.0f, true, 0);
     for (const auto& t : a.tags) ingest(t.name, 3.0f, true, 0);
     for (const auto& h : ext.headings) ingest(h, 2.5f, false, 0);
@@ -865,7 +870,7 @@ struct AnalyzedDoc {
             doc->corpus_terms.push_back({offset, acc.hash, static_cast<std::uint32_t>(encoded.size() - offset)});
         }
         doc->corpus_doc_length = std::max(1, std::max(corpus_total_len, max_pos_end));
-        std::size_t text_bytes = a.title.size() + a.summary.size() +
+        std::size_t text_bytes = a.title().size() + a.summary().size() +
                                  (a.category_id > 0 ? 16 + a.category_name.size() : 0);
         for (const auto& t : a.tags) text_bytes += 18 + t.name.size();
         doc->corpus_estimated_bytes = wire::layouts::SearchDocumentRecordSize + text_bytes +
@@ -1045,7 +1050,7 @@ private:
     double sum_doc_len = 0.0;
     for (std::size_t i = 0; i < docs.size(); ++i) {
         const auto& a = docs[i]->article;
-        doc_slices[i] = DocSlices{append_str(a.title), append_str(a.summary)};
+        doc_slices[i] = DocSlices{append_str(a.title()), append_str(a.summary())};
         for (const auto& t : a.tags) tag_refs.push_back(tag_idx[t.id]);
         sum_doc_len += static_cast<double>(docs[i]->corpus_doc_length);
     }
@@ -1490,9 +1495,9 @@ struct AsciiQueryFilter {
         return res;
     };
 
-    if (auto r = try_field(a.summary, wire::PublicSearchSnippetField::Summary)) return *r;
+    if (auto r = try_field(a.summary(), wire::PublicSearchSnippetField::Summary)) return *r;
     if (auto r = try_field(plain_body, wire::PublicSearchSnippetField::Body)) return *r;
-    if (auto r = try_field(a.title, wire::PublicSearchSnippetField::Title)) return *r;
+    if (auto r = try_field(a.title(), wire::PublicSearchSnippetField::Title)) return *r;
     return SnippetResult{};
 }
 
@@ -1789,7 +1794,7 @@ void PublicSearchEngine::build_incremental(
             if (const auto* loc = prev_impl->doc_loc_by_id.find(static_cast<std::uint32_t>(a.id))) {
                 const auto [psi, pli] = *loc;
                 const AnalyzedDoc* prev_doc = prev_impl->segments[psi].seg->doc_ptrs[pli];
-                if ((!need_corpus || !prev_doc->corpus_terms.empty() || a.title.empty()) &&
+                if ((!need_corpus || !prev_doc->corpus_terms.empty() || a.title().empty()) &&
                     same_search_doc(a, prev_doc->article)) {
                     all_live_ptrs[i] = prev_doc;
                     src_loc[i] = {psi, pli};
@@ -3149,7 +3154,7 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_legacy_fas4_frame(
         }
         if (!a) continue;
         matched.push_back(a);
-        var_bytes += a->summary.size() + a->tags.size() * layouts::ArticleSearchTagPodSize;
+        var_bytes += a->summary().size() + a->tags.size() * layouts::ArticleSearchTagPodSize;
     }
 
     constexpr std::size_t kItemFixed = layouts::ArticleSearchItemPodSize + 8 + layouts::ArticlePublicationCoordinateBytes;
@@ -3171,17 +3176,18 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_legacy_fas4_frame(
 
     std::size_t off = 12;
     for (const auto* a : matched) {
+        const auto summary = a->summary();
         std::uint8_t* rec = bytes + off;
         write_i32_le(rec + layouts::ArticleIdOffset, a->id);
         write_i32_le(rec + layouts::ArticleViewsOffset, a->views);
         write_i64_le(rec + layouts::ArticleCreatedAtOffset, a->created_at_ms);
         write_i32_le(rec + layouts::ArticleCategoryIdOffset, a->category_id);
-        copy_utf8_trunc(rec + layouts::ArticleSearchTitleOffset, layouts::ArticleSearchTitleBytes, a->title);
+        copy_utf8_trunc(rec + layouts::ArticleSearchTitleOffset, layouts::ArticleSearchTitleBytes, a->title());
         if (a->category_id > 0) {
             copy_utf8_trunc(rec + layouts::ArticleSearchCategoryOffset, layouts::ArticleSearchCategoryBytes, a->category_name);
         }
         write_i32_le(rec + layouts::ArticleSearchSummaryOffset, 0);
-        write_i32_le(rec + layouts::ArticleSearchSummaryOffset + 4, static_cast<std::int32_t>(a->summary.size()));
+        write_i32_le(rec + layouts::ArticleSearchSummaryOffset + 4, static_cast<std::int32_t>(summary.size()));
         rec[layouts::ArticleSearchDeletedOffset + 1] = 1;
         off += layouts::ArticleSearchItemPodSize;
 
@@ -3194,11 +3200,11 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_legacy_fas4_frame(
             off += layouts::ArticleSearchTagPodSize;
         }
 
-        write_i32_le(bytes + off, static_cast<std::int32_t>(a->summary.size()));
+        write_i32_le(bytes + off, static_cast<std::int32_t>(summary.size()));
         off += 4;
-        if (!a->summary.empty()) {
-            std::memcpy(bytes + off, a->summary.data(), a->summary.size());
-            off += a->summary.size();
+        if (!summary.empty()) {
+            std::memcpy(bytes + off, summary.data(), summary.size());
+            off += summary.size();
         }
 
         std::uint8_t* coord = bytes + off;
@@ -3252,7 +3258,7 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
         if (!ap) continue;
         if (h.match_tier == PublicSearchMatchTier::Primary) ++prim;
         else ++relx;
-        est_bytes += 96 + ap->category_name.size() + ap->title.size() + ap->summary.size() +
+        est_bytes += 96 + ap->category_name.size() + ap->title().size() + ap->summary().size() +
                      h.snippet.size() + ap->tags.size() * 20 + h.highlights.size() * 8;
         ResolvedHit rh{&h, ap};
         if (resolved_n < stack_resolved.size() && overflow_resolved.empty()) {
@@ -3314,6 +3320,7 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
     for (const auto& [hp, ap] : resolved) {
         const auto& h = *hp;
         const auto& a = *ap;
+        const auto title = a.title();
         const std::int32_t rev_no = a.revision_no > 0 ? a.revision_no : static_cast<std::int32_t>(a.revision);
         const std::int32_t pub_no = a.publication_no > 0 ? a.publication_no : 1;
         const std::string_view cat_name = (a.category_id > 0) ? std::string_view(a.category_name) : std::string_view{};
@@ -3321,7 +3328,7 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
             throw ProtocolError("Invalid public search hit coordinates.");
         }
         if (a.views < 0 || a.category_id < 0 || ((a.category_id == 0) != cat_name.empty()) ||
-            a.title.empty() || a.title.contains('\0')) {
+            title.empty() || title.contains('\0')) {
             throw ProtocolError("Invalid public search hit metadata.");
         }
         if (a.tags.size() > limits::TaxonomyTagCount || h.highlights.size() > limits::PublicSearchMaxHighlights) {
@@ -3351,8 +3358,8 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
             }
             w.i32(t.id).text(t.name, limits::TaxonomyNameBytes);
         }
-        w.text(a.title, limits::TitleBytes)
-         .text(a.summary, limits::PublicSearchSummaryBytes)
+        w.text(title, limits::TitleBytes)
+         .text(a.summary(), limits::PublicSearchSummaryBytes)
          .u8(static_cast<std::uint8_t>(h.match_tier))
          .u8(static_cast<std::uint8_t>(h.snippet_field))
          .text(h.snippet, limits::PublicSearchSnippetMaxBytes)

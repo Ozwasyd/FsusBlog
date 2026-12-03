@@ -36,10 +36,11 @@ inline void write_coordinates(std::uint8_t* dst, const PublishedArticleRecord& a
 inline void validate_published_article(const PublishedArticleRecord& a) {
     check_proto(a.id > 0 && a.revision > 0 && a.published_generation > 0 && a.published_at_ms != 0,
                 "Invalid public article publication coordinates");
-    check_proto(!a.title.empty() && !a.title.contains('\0') &&
-                a.title.size() <= wire::layouts::ArticleSearchTitleBytes && is_valid_utf8(a.title),
+    const auto title = a.title();
+    check_proto(!title.empty() && !title.contains('\0') &&
+                title.size() <= wire::layouts::ArticleSearchTitleBytes && is_valid_utf8(title),
                 "Invalid public article title");
-    check_utf8_no_nul(a.summary, 2048, "Public article summary exceeds its byte limit");
+    check_utf8_no_nul(a.summary(), 2048, "Public article summary exceeds its byte limit");
     if (a.category_id > 0) {
         check_proto(!a.category_name.empty(), "Category name cannot be empty when category_id > 0");
         check_utf8_no_nul(a.category_name, wire::limits::TaxonomyNameBytes, "Invalid category name");
@@ -99,7 +100,7 @@ std::vector<std::uint8_t> encode_article_list_frame_ptrs(
     for (const auto* ap : items) {
         const auto& a = *ap;
         validate_published_article(a);
-        blob_len += a.title.size() + a.summary.size();
+        blob_len += a.title().size() + a.summary().size();
         if (a.category_id > 0) blob_len += a.category_name.size();
         tag_count += a.tags.size();
         for (const auto& t : a.tags) blob_len += t.name.size();
@@ -150,8 +151,8 @@ std::vector<std::uint8_t> encode_article_list_frame_ptrs(
 
         write_slice(rec + layouts::ArticleListCategoryOffset, blob_base,
                     a.category_id > 0 ? std::string_view(a.category_name) : std::string_view{}, text_offset);
-        write_slice(rec + layouts::ArticleListTitleOffset, blob_base, a.title, text_offset);
-        write_slice(rec + layouts::ArticleListSummaryOffset, blob_base, a.summary, text_offset);
+        write_slice(rec + layouts::ArticleListTitleOffset, blob_base, a.title(), text_offset);
+        write_slice(rec + layouts::ArticleListSummaryOffset, blob_base, a.summary(), text_offset);
 
         rec[layouts::ArticleListDeletedOffset + 1] = 1;
         write_i32_le(rec + layouts::ArticleListStatusOffset, static_cast<std::int32_t>(layouts::ArticlePublishedStatus));
@@ -180,7 +181,10 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     const PublishedArticleRecord& a) {
     using namespace wire;
     validate_published_article(a);
-    check_proto(a.body_markdown.size() <= limits::BodyBytes && is_valid_utf8(a.body_markdown),
+    const auto title = a.title();
+    const auto body = a.body_markdown();
+    const auto summary = a.summary();
+    check_proto(body.size() <= limits::BodyBytes && is_valid_utf8(body),
                 "Public article body exceeds its byte limit");
     check_utf8_no_nul(a.cover_url, 512, "Invalid article cover path");
 
@@ -199,7 +203,7 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     std::size_t tax_blob_len = (a.category_id > 0 ? a.category_name.size() : 0);
     for (const auto& t : a.tags) tax_blob_len += t.name.size();
 
-    const std::size_t blob_len = a.title.size() + a.body_markdown.size() + a.summary.size() +
+    const std::size_t blob_len = title.size() + body.size() + summary.size() +
                                  a.cover_url.size() + tax_blob_len + rights_blob_len;
     const std::size_t total_payload = blob_off + blob_len;
     check_proto(total_payload <= limits::MaxPayloadBytes, "Public article detail payload exceeds byte limit");
@@ -232,9 +236,9 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     write_i64_le(rec + layouts::ArticleDetailUpdatedAtOffset, a.updated_at_ms);
     write_coordinates(rec + layouts::ArticleDetailCoordinatesOffset, a);
 
-    write_slice(rec + layouts::ArticleDetailTitleOffset, blob_base, a.title, offset);
-    write_slice(rec + layouts::ArticleDetailBodyOffset, blob_base, a.body_markdown, offset);
-    write_slice(rec + layouts::ArticleDetailSummaryOffset, blob_base, a.summary, offset);
+    write_slice(rec + layouts::ArticleDetailTitleOffset, blob_base, title, offset);
+    write_slice(rec + layouts::ArticleDetailBodyOffset, blob_base, body, offset);
+    write_slice(rec + layouts::ArticleDetailSummaryOffset, blob_base, summary, offset);
     write_slice(rec + layouts::ArticleDetailCoverOffset, blob_base, a.cover_url, offset);
     write_slice(rec + layouts::ArticleDetailCategoryOffset, blob_base,
                 a.category_id > 0 ? std::string_view(a.category_name) : std::string_view{}, offset);
@@ -296,8 +300,9 @@ std::vector<std::uint8_t> encode_article_hot_frame_ptrs(
         for (std::size_t j = 0; j < i; ++j) {
             check_proto(hot_items[j]->id != item.id, "Invalid popular article identity or views");
         }
-        check_utf8_no_nul(item.title, limits::TitleBytes, "Popular article title exceeds limit");
-        blob_size += item.title.size();
+        const auto title = item.title();
+        check_utf8_no_nul(title, limits::TitleBytes, "Popular article title exceeds limit");
+        blob_size += title.size();
     }
 
     const std::size_t records_at = layouts::ArticleHotHeaderSize + blob_size;
@@ -314,7 +319,7 @@ std::vector<std::uint8_t> encode_article_hot_frame_ptrs(
         std::uint8_t* rec = pay + records_at + i * layouts::ArticleHotRecordSize;
         write_i32_le(rec + 0, item.id);
         write_i32_le(rec + layouts::ArticleHotViewsOffset, item.views);
-        write_slice(rec + layouts::ArticleHotTitleOffset, blob_base, item.title, offset);
+        write_slice(rec + layouts::ArticleHotTitleOffset, blob_base, item.title(), offset);
     }
     Aeds::seal_in_place(frame, FrameType::ArticleHot);
     return frame;

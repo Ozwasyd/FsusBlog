@@ -16,6 +16,20 @@ using fsus::test::require;
 
 namespace {
 
+void set_revision_text(contracts::PublishedArticleRecord& article, std::string title,
+                       std::string body = {}, std::string summary = {}) {
+    article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+        contracts::PublishedRevisionText{std::move(title), std::move(body), std::move(summary)});
+}
+
+void replace_revision_title(contracts::PublishedArticleRecord& article, std::string title) {
+    set_revision_text(article, std::move(title), std::string(article.body_markdown()), std::string(article.summary()));
+}
+
+void replace_revision_body(contracts::PublishedArticleRecord& article, std::string body) {
+    set_revision_text(article, std::string(article.title()), std::move(body), std::string(article.summary()));
+}
+
 void check_snippet_window_boundaries() {
     std::array<contracts::PublishedArticleRecord, 2> docs{};
     // The first 128-byte word chunk is immediately followed by "needle".
@@ -23,12 +37,9 @@ void check_snippet_window_boundaries() {
     std::string prefix = std::string(128, 'x') + "needle";
     prefix.resize(362, ' ');
     docs[0].id = 1;
-    docs[0].title = "🚀 orbital";
-    docs[0].summary = prefix + "needle needle";
-    docs[0].body_markdown = "Body with no query matches.";
+    set_revision_text(docs[0], "🚀 orbital", "Body with no query matches.", prefix + "needle needle");
     docs[1].id = 2;
-    docs[1].title = "Crossing the boundary";
-    docs[1].summary = prefix + "needles needle";
+    set_revision_text(docs[1], "Crossing the boundary", {}, prefix + "needles needle");
 
     contracts::PublicSearchEngine engine;
     engine.build(1, docs, false, false);
@@ -38,14 +49,14 @@ void check_snippet_window_boundaries() {
         std::vector<wire::PublicSearchHighlight> expected{{80, 86}};
         if (hit.article_id == 1) expected.push_back({314, 320});
         check(hit.snippet_field == wire::PublicSearchSnippetField::Summary &&
-              hit.snippet == docs[0].summary.substr(48, 320) && hit.highlights == expected,
+              hit.snippet == docs[0].summary().substr(48, 320) && hit.highlights == expected,
               "Keep complete matches ending at the window edge and exclude a clipped token with a matching prefix");
     }
 
     const auto title = engine.search_page("orbital", {}, {}, false, 0, 1);
     require(title.page_hits.size() == 1, "Title-only query finds its article");
     const auto& hit = title.page_hits.front();
-    check(hit.snippet_field == wire::PublicSearchSnippetField::Title && hit.snippet == docs[0].title &&
+    check(hit.snippet_field == wire::PublicSearchSnippetField::Title && hit.snippet == docs[0].title() &&
           hit.highlights == std::vector<wire::PublicSearchHighlight>{{3, 10}},
           "A miss in ASCII summary and body falls back to the Unicode title with UTF-16 highlight positions");
 }
@@ -69,7 +80,7 @@ void test_live_search_ranked_blocks() {
         doc.published_at_ms = id / 8;
         doc.category_id = id % 2 + 1;
         doc.tags.push_back({id % 3 + 1, "Engineering", ""});
-        doc.title = id > count - 128 ? "reactor reactor reactor" : "reactor storage scheduler";
+        set_revision_text(doc, id > count - 128 ? "reactor reactor reactor" : "reactor storage scheduler");
     }
 
     PublicSearchEngine base;
@@ -111,7 +122,7 @@ void test_live_search_ranked_blocks() {
 
     // Publication order can differ from input order, for example after a delayed publication.
     std::ranges::rotate(docs, docs.begin() + 32);
-    for (auto& doc : docs) doc.title = "reactor reactor reactor";
+    for (auto& doc : docs) set_revision_text(doc, "reactor reactor reactor");
     PublicSearchEngine unordered;
     unordered.build(3, docs, false, false);
     for (const bool sort_latest : {false, true}) {
@@ -128,7 +139,7 @@ void test_live_search_ranked_blocks() {
         auto& doc = docs.emplace_back();
         doc.id = id;
         doc.published_at_ms = id;
-        doc.title = id == 48 ? "reactor worker process" : "reactor reactor reactor";
+        set_revision_text(doc, id == 48 ? "reactor worker process" : "reactor reactor reactor");
     }
     const auto duplicate = docs[10];
     docs.insert(docs.begin() + 10, duplicate);
@@ -136,7 +147,7 @@ void test_live_search_ranked_blocks() {
     duplicates.build(4, docs, false, false);
     docs.erase(docs.begin() + 10);
     ++docs.back().revision;
-    docs.back().title = "Reactor reactor reactor";
+    set_revision_text(docs.back(), "Reactor reactor reactor");
     carried.build_incremental(5, docs, &duplicates, false, false);
     require(carried.build_stats().segment_count == 2, "A revision appends to the segment with duplicate live slots");
     const auto negative = carried.search_page("reactor", {}, {}, false, 0, 1);
@@ -170,19 +181,18 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         r.category_id = static_cast<std::int32_t>((i % 5) + 1);
         r.category_name = std::format("Cat{}", r.category_id);
         if (r.id == 777) {
-            r.title = "Quantum BlockMax WAND 繁體軟體架構";
-            r.summary = "深度剖析 Block-Max WAND 與增量 LSM 檢索索引。";
-            r.body_markdown = "使用硬件加速 SHA256 與 64-doc 區塊剪枝，達成毫秒級全站檢索。";
+            set_revision_text(r, "Quantum BlockMax WAND 繁體軟體架構",
+                              "使用硬件加速 SHA256 與 64-doc 區塊剪枝，達成毫秒級全站檢索。",
+                              "深度剖析 Block-Max WAND 與增量 LSM 檢索索引。");
         } else if (r.id == 333) {
-            r.title = "Quantum Compiler Optimization Guide";
-            r.summary = "ThinLTO and PGO for native engines.";
-            r.body_markdown = "Regular engineering article discussing compiler pipelines and software performance.";
+            set_revision_text(r, "Quantum Compiler Optimization Guide",
+                              "Regular engineering article discussing compiler pipelines and software performance.",
+                              "ThinLTO and PGO for native engines.");
         } else {
-            r.title = std::format("Engineering Article #{} Systems Architecture", r.id);
-            r.summary = std::format("Summary notes for module {} with C++23 runtime telemetry.", r.id);
-            r.body_markdown = std::format(
-                "Paragraph body for document {}. Covers storage engines, HTTP reactor loops, "
-                "and PostgreSQL binary wire format batch {}.", r.id, r.id % 17);
+            set_revision_text(r, std::format("Engineering Article #{} Systems Architecture", r.id),
+                              std::format("Paragraph body for document {}. Covers storage engines, HTTP reactor loops, "
+                                          "and PostgreSQL binary wire format batch {}.", r.id, r.id % 17),
+                              std::format("Summary notes for module {} with C++23 runtime telemetry.", r.id));
         }
         r.tags.push_back({static_cast<std::int32_t>((i % 8) + 1), std::format("Tag{}", (i % 8) + 1), ""});
         docs.push_back(std::move(r));
@@ -248,14 +258,14 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     for (auto& a : docs2) {
         if (a.id == 777) {
             a.revision = 2;
-            a.title = "Quantum BlockMax WAND Updated V2";
+            replace_revision_title(a, "Quantum BlockMax WAND Updated V2");
         }
     }
     contracts::PublishedArticleRecord added = docs2.front();
     added.id = 1501;
     added.published_generation = 1501;
-    added.title = "Freshly Published Hypernova Engine";
-    added.body_markdown = "Unique hypernova keyword for incremental LSM test.";
+    set_revision_text(added, "Freshly Published Hypernova Engine",
+                      "Unique hypernova keyword for incremental LSM test.", std::string(added.summary()));
     docs2.insert(docs2.begin(), std::move(added));
 
     contracts::PublicSearchEngine eng2;
@@ -325,8 +335,8 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     auto edited = docs;
     for (std::size_t i = 0; i < 64; ++i) {
         ++edited[i].revision;
-        edited[i].body_markdown = std::string(std::string_view(edited[i].body_markdown)) +
-            " Updated architecture hypernova.";
+        replace_revision_body(edited[i],
+            std::string(edited[i].body_markdown()) + " Updated architecture hypernova.");
     }
     contracts::PublicSearchEngine serial_delta;
     contracts::PublicSearchEngine parallel_delta;
@@ -430,8 +440,8 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         for (std::size_t i = 0; i < corpus.size(); ++i) {
             corpus[i].id = static_cast<std::int32_t>(i + 1);
             if (i % 4 == 0) {
-                corpus[i].title = "ABC ABC 中文ＡＢＣ 世界";
-                corpus[i].body_markdown = "ABC *ABC* 中文ABC 世界 世界 ABC. Straße ﬃ";
+                set_revision_text(corpus[i], "ABC ABC 中文ＡＢＣ 世界",
+                                  "ABC *ABC* 中文ABC 世界 世界 ABC. Straße ﬃ", std::string(corpus[i].summary()));
             }
         }
         contracts::PublicSearchEngine base, updated;
@@ -594,31 +604,35 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     expect_search_reuse([](auto& a) { ++a.published_at_ms; }, false);
     expect_search_reuse([](auto& a) { ++a.category_id; }, false);
     expect_search_reuse([](auto& a) { a.category_name += " renamed"; }, false);
-    expect_search_reuse([](auto& a) { a.title += " edited"; }, false);
-    expect_search_reuse([](auto& a) { a.summary += " edited"; }, false);
+    expect_search_reuse([](auto& a) { replace_revision_title(a, std::string(a.title()) + " edited"); }, false);
     expect_search_reuse([](auto& a) {
-        const auto body = std::string_view(a.body_markdown);
-        a.body_markdown = std::string(body);
-        check(!body.empty() && std::string_view(a.body_markdown).data() != body.data(),
-              "Equal-body fixture uses independent immutable storage");
+        set_revision_text(a, std::string(a.title()), std::string(a.body_markdown()), std::string(a.summary()) + " edited");
+    }, false);
+    expect_search_reuse([](auto& a) {
+        const auto prior = a.revision_text;
+        replace_revision_body(a, std::string(a.body_markdown()));
+        check(a.revision_text != prior && !prior->body_markdown.empty() &&
+                  a.body_markdown().data() != prior->body_markdown.data() && a.body_markdown() == prior->body_markdown,
+              "Equal revision text uses independent immutable owners");
     }, true);
     expect_search_reuse([](auto& a) {
-        auto body = std::string(std::string_view(a.body_markdown));
+        auto body = std::string(a.body_markdown());
         body.front() = 'Z';
-        a.body_markdown = std::move(body);
+        replace_revision_body(a, std::move(body));
     }, false);
     {
         contracts::PublishedArticleRecord retained;
         {
             contracts::PublishedArticleRecord original;
-            original.body_markdown = "Original article body owned by two snapshots.";
+            set_revision_text(original, "Original title", "Original article body owned by two snapshots.", "Original summary");
             retained = original;
-            check(std::string_view(retained.body_markdown).data() ==
-                    std::string_view(original.body_markdown).data(), "Identical article copies share body storage");
-            original.body_markdown = "Replacement article body.";
+            check(retained.revision_text == original.revision_text, "Identical article copies share one revision text owner");
+            set_revision_text(original, "Replacement title", "Replacement article body.", "Replacement summary");
+            check(retained.revision_text != original.revision_text, "Replacing an article creates a separate revision text owner");
         }
-        check(std::string_view(retained.body_markdown) == "Original article body owned by two snapshots.",
-                "Retained article body survives replacement and destruction of the original");
+        check(retained.title() == "Original title" && retained.body_markdown() == "Original article body owned by two snapshots." &&
+                  retained.summary() == "Original summary",
+              "Retained title, body, and summary survive replacement and destruction of the original");
     }
     expect_search_reuse([](auto& a) { ++a.tags.front().id; }, false);
     expect_search_reuse([](auto& a) { a.tags.front().name += " renamed"; }, false);
@@ -634,7 +648,7 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     for (int g = 3; g <= 10; ++g) {
         const std::size_t target_idx = static_cast<std::size_t>(g);
         cur_docs[target_idx].revision = 2;
-        cur_docs[target_idx].title = std::format("Compaction Edited Doc Gen {}", g);
+        replace_revision_title(cur_docs[target_idx], std::format("Compaction Edited Doc Gen {}", g));
         contracts::PublicSearchEngine next_eng;
         next_eng.build_incremental(g, cur_docs, &prev_eng, false, false);
         if (next_eng.build_stats().segment_count == 1) saw_compaction = true;
@@ -649,7 +663,7 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         auto corpus = std::vector<contracts::PublishedArticleRecord>(96);
         for (std::size_t i = 0; i < corpus.size(); ++i) {
             corpus[i].id = static_cast<std::int32_t>(i + 1);
-            corpus[i].title = "Quantum engineering";
+            set_revision_text(corpus[i], "Quantum engineering");
         }
         contracts::PublicSearchEngine base;
         base.build_incremental(1, corpus, nullptr, true, true, 1, 1);
@@ -657,7 +671,7 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
             auto changed = corpus;
             // Include slots on both sides of the bitmap word boundary.
             for (auto& article : std::span(changed).subspan(48, edited)) {
-                article.title = "Hypernova engineering";
+                set_revision_text(article, "Hypernova engineering");
             }
             contracts::PublicSearchEngine warm;
             warm.build_incremental(2, changed, &base, true, true, 1, 1);
@@ -678,8 +692,8 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
 
     {
         std::array repeated_id{docs[0], docs[0]};
-        repeated_id[0].title = "Quasar";
-        repeated_id[1].title = "Pulsar";
+        replace_revision_title(repeated_id[0], "Quasar");
+        replace_revision_title(repeated_id[1], "Pulsar");
         contracts::PublicSearchEngine base, warm;
         base.build_incremental(1, repeated_id, nullptr, false, false, 1, 1);
         warm.build_incremental(2, std::span(repeated_id).last(1), &base, false, false, 1, 1);
@@ -856,16 +870,14 @@ void test_search_disk_spool_over_cap() {
     seed.category_id = 1;
     seed.category_name = "Systems";
     seed.tags = {{1, "cpp23", ""}};
-    seed.title = "Over-Capacity Disk Spool Fixture";
-    seed.summary = "Exercises 64 MiB local and 32 MiB wide spool budgets.";
-
-    std::vector<contracts::PublishedArticleRecord> corpus(9000, seed);
     std::string body;
     for (int i = 0; i < 2400; ++i) body += std::format("token{} ", i % 96);
+    std::vector<contracts::PublishedArticleRecord> corpus(9000, seed);
     for (std::size_t i = 0; i < corpus.size(); ++i) {
         corpus[i].id = static_cast<std::int32_t>(i + 1);
         corpus[i].published_generation = static_cast<std::int64_t>(i + 1);
-        corpus[i].body_markdown = body;
+        set_revision_text(corpus[i], "Over-Capacity Disk Spool Fixture", body,
+                          "Exercises 64 MiB local and 32 MiB wide spool budgets.");
     }
 
     contracts::PublicSearchEngine base, unchanged;

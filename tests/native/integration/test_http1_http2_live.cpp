@@ -555,7 +555,8 @@ void check_related_reading_order(server::Publications& publications, const auto&
         const auto pos = static_cast<std::uint32_t>(snapshot->articles.size());
         auto& article = snapshot->articles.emplace_back();
         article.id = id;
-        article.title = std::format("Article {}", id);
+        article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{std::format("Article {}", id), {}, {}});
         article.created_at_ms = 1000 - pos;
         article.published_generation = 1;
         article.category_id = 1;
@@ -570,7 +571,8 @@ void check_related_reading_order(server::Publications& publications, const auto&
 
     const auto entry = [&](int id, std::string reason) {
         const auto& article = snapshot->articles.at(snapshot->article_index_by_id.at(id));
-        return contracts::RelatedReadingEntry{id, article.created_at_ms, article.title, article.summary, std::move(reason)};
+        return contracts::RelatedReadingEntry{
+            id, article.created_at_ms, std::string(article.title()), std::string(article.summary()), std::move(reason)};
     };
     const auto verify = [&](int source, int older, int newer, std::initializer_list<contracts::RelatedReadingEntry> related) {
         const auto response = dispatch(http::Method::Get, std::format("/api/binary/article/{}/related.aeds", source), "publication=1");
@@ -591,7 +593,8 @@ void check_related_reading_order(server::Publications& publications, const auto&
         const auto pos = static_cast<std::uint32_t>(snapshot->articles.size());
         auto& article = snapshot->articles.emplace_back();
         article.id = id;
-        article.title = std::format("Article {}", id);
+        article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{std::format("Article {}", id), {}, {}});
         article.created_at_ms = 1000 - pos;
         article.published_generation = 1;
         article.category_id = 1;
@@ -663,13 +666,15 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     art.updated_at_ms = 1730000000000LL;
     art.category_id = 1;
     art.category_name = "系统架构";
-    art.title = "FsusBlogV3 纯标准库 C++23 模块化特殊化引擎";
-    art.summary = "零外部依赖下探 AEDS v2、InstanceLease 与 BM25 检索。";
-    art.body_markdown = "## 核心设计\n\n采用 C++23 `export module` 与繁简折叠检索（軟體 / 软件）实现极致吞吐。\n"
-                        "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
-                        "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
-                        "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n";
-    art.body_html = markdown::render_safe_html(art.body_markdown);
+    art.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+        contracts::PublishedRevisionText{
+            "FsusBlogV3 纯标准库 C++23 模块化特殊化引擎",
+            "## 核心设计\n\n采用 C++23 `export module` 与繁简折叠检索（軟體 / 软件）实现极致吞吐。\n"
+            "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
+            "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n"
+            "重复填充文本用于验证 Gzip 预压缩与动态压缩协商生效。FsusBlogV3 ZeroCopy AEDS2 Engine!\n",
+            "零外部依赖下探 AEDS v2、InstanceLease 与 BM25 检索。"});
+    art.body_html = markdown::render_safe_html(art.body_markdown());
     art.tags.push_back({1, "C++23", "Modules"});
 
     snap->articles.push_back(art);

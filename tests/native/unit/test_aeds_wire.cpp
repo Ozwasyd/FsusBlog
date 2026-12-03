@@ -73,8 +73,12 @@ void test_aeds_and_wire() {
 
     // Zero-copy pointer-span list & hot encoders match value-span encoders bit-for-bit
     std::vector<contracts::PublishedArticleRecord> recs(2);
-    recs[0].id = 11; recs[0].title = "First"; recs[0].views = 50; recs[0].published_at_ms = 1730000000000LL;
-    recs[1].id = 12; recs[1].title = "Second"; recs[1].views = 80; recs[1].published_at_ms = 1730000100000LL;
+    recs[0].id = 11; recs[0].views = 50; recs[0].published_at_ms = 1730000000000LL;
+    recs[0].revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+        contracts::PublishedRevisionText{"First", {}, {}});
+    recs[1].id = 12; recs[1].views = 80; recs[1].published_at_ms = 1730000100000LL;
+    recs[1].revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+        contracts::PublishedRevisionText{"Second", {}, {}});
     std::array<const contracts::PublishedArticleRecord*, 2> ptrs = {&recs[0], &recs[1]};
     auto list_val = contracts::encode_article_list_frame(5, 2, recs, "cur-1");
     auto list_ptr = contracts::encode_article_list_frame_ptrs(5, 2, ptrs, "cur-1");

@@ -1002,7 +1002,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             for (std::size_t i = 0; i < std::min<std::size_t>(snap->articles.size(), 12); ++i) {
                 recent.emplace_back(json::obj(
                     "id", static_cast<std::int64_t>(snap->articles[i].id),
-                    "title", snap->articles[i].title));
+                    "title", snap->articles[i].title()));
             }
         }
         json::Array pinned;
