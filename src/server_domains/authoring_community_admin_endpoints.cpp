@@ -1302,6 +1302,71 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
+        if (map_q == "metadata") {
+            const std::optional<std::int64_t> expected_revision = (rev_q && !rev_q->empty())
+                ? std::optional{parse_int<std::int64_t>(*rev_q, true).value_or(0)}
+                : std::nullopt;
+            auto rows = conn.get().query_args(R"SQL(
+                SELECT a.revision, src.revision IS NOT NULL,
+                       COALESCE(ar.author_summary, ''), c.id, c.name, cov.asset_id::text,
+                       tags.ids, tags.names
+                FROM public.article a
+                LEFT JOIN public.article_revision src
+                  ON src.article_id = a.id AND src.revision = $3 AND src.revision < a.revision
+                LEFT JOIN LATERAL (VALUES (0, a.revision), (1, src.revision)) AS side(ordinal, revision)
+                  ON src.revision IS NOT NULL AND ($4 IS NULL OR a.revision = $4)
+                LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = side.revision
+                LEFT JOIN public.article_revision_category arc ON arc.article_id = a.id AND arc.revision = side.revision
+                LEFT JOIN public.category c ON c.id = arc.category_id
+                LEFT JOIN public.article_revision_cover cov ON cov.article_id = a.id AND cov.revision = side.revision
+                LEFT JOIN LATERAL (
+                    SELECT array_agg(id ORDER BY id) AS ids, array_agg(name ORDER BY id) AS names
+                    FROM (
+                        SELECT t.id, t.name
+                        FROM public.article_revision_tag rt
+                        JOIN public.tag t ON t.id = rt.tag_id
+                        WHERE rt.article_id = a.id AND rt.revision = side.revision
+                        ORDER BY t.id ASC LIMIT 32
+                    ) selected_tags
+                ) tags ON side.revision IS NOT NULL
+                WHERE a.id = $1 AND a.owner_id = $2
+                ORDER BY side.ordinal
+            )SQL", id, admin.uuid, *src_rev,
+                expected_revision ? pg::PgParam::i64(*expected_revision) : pg::PgParam::null(pg::oid::Int8));
+            { auto rel = std::move(conn); }
+            if (rows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
+            const std::int64_t cur_rev = rows[0][0].as_i64();
+            if (expected_revision && cur_rev != *expected_revision) {
+                throw BusinessError(Rejection::Conflict, "Draft revision changed.");
+            }
+            if (*src_rev >= cur_rev) throw BusinessError(Rejection::Invalid, "Source revision must be older than current revision.");
+            if (!rows[0][1].as_bool()) throw BusinessError(Rejection::NotFound, "Source revision not found.");
+            if (rows.row_count() != 2) throw std::logic_error("Invalid revision metadata comparison rows.");
+
+            wire::Writer w;
+            w.i32(id).i64(cur_rev).i64(*src_rev);
+            for (const auto& row : rows.rows) {
+                w.text(row[2].as_str_view(), wire::limits::ArticleSummaryReadBytes);
+                if (row[3].is_null) {
+                    w.i32(0);
+                } else {
+                    w.i32(row[3].as_i32()).text(row[4].as_str_view(), wire::limits::TaxonomyNameBytes);
+                }
+                const auto tag_ids = row[6].as_i32_array();
+                const auto tag_names = row[7].as_text_array();
+                if (tag_ids.size() != tag_names.size()) throw std::logic_error("Invalid revision metadata comparison tags.");
+                w.i32(static_cast<std::int32_t>(tag_ids.size()));
+                for (std::size_t i = 0; i < tag_ids.size(); ++i) {
+                    w.i32(tag_ids[i]).text(tag_names[i], wire::limits::TaxonomyNameBytes);
+                }
+            }
+
+            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::RevisionMetadataComparison, w.written()));
+            resp.set_no_store();
+            resp.set_header(wire::headers::ArticleCover, rows[0][5].is_null ? "none" : rows[0][5].as_str_view());
+            resp.set_header(wire::headers::SourceArticleCover, rows[1][5].is_null ? "none" : rows[1][5].as_str_view());
+            return resp;
+        }
         auto arows = conn.get().query_args("SELECT revision, title, body FROM public.article WHERE id = $1 AND owner_id = $2",
             id, admin.uuid);
         if (arows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
@@ -1316,39 +1381,6 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             id, *src_rev);
         if (srows.empty()) throw BusinessError(Rejection::NotFound, "Source revision not found.");
 
-        if (map_q == "metadata") {
-            auto write_rev_meta = [&](wire::Writer& w, std::int64_t rnum) -> std::string {
-                std::array<pg::PgParam, 2> mp = {pg::PgParam::i32(id), pg::PgParam::i64(rnum)};
-                auto sum_c = conn.get().scalar("SELECT COALESCE(author_summary, '') FROM public.article_revision WHERE article_id = $1 AND revision = $2", mp);
-                w.text(sum_c ? sum_c->as_str() : "", wire::limits::ArticleSummaryReadBytes);
-                auto crow = conn.get().query(
-                    "SELECT c.id, c.name FROM public.article_revision_category arc "
-                    "JOIN public.category c ON c.id = arc.category_id WHERE arc.article_id = $1 AND arc.revision = $2", mp);
-                if (!crow.empty()) {
-                    w.i32(crow[0][0].as_i32()).text(crow[0][1].as_str(), wire::limits::TaxonomyNameBytes);
-                } else {
-                    w.i32(0);
-                }
-                auto trows = conn.get().query(
-                    "SELECT t.id, t.name FROM public.article_revision_tag art "
-                    "JOIN public.tag t ON t.id = art.tag_id WHERE art.article_id = $1 AND art.revision = $2 ORDER BY t.id ASC LIMIT 32", mp);
-                w.i32(static_cast<std::int32_t>(trows.row_count()));
-                for (const auto& tr : trows.rows) {
-                    w.i32(tr[0].as_i32()).text(tr[1].as_str(), wire::limits::TaxonomyNameBytes);
-                }
-                auto cov = conn.get().scalar("SELECT asset_id::text FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2", mp);
-                return (cov && !cov->is_null) ? cov->as_str() : "none";
-            };
-            wire::Writer w;
-            w.i32(id).i64(cur_rev).i64(*src_rev);
-            std::string cur_cov = write_rev_meta(w, cur_rev);
-            std::string src_cov = write_rev_meta(w, *src_rev);
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::RevisionMetadataComparison, w.written()));
-            resp.set_no_store();
-            resp.set_header(wire::headers::ArticleCover, cur_cov);
-            resp.set_header(wire::headers::SourceArticleCover, src_cov);
-            return resp;
-        }
         if (map_q == "body-insertion") {
             wire::DraftRevisionBodyInsertion out{};
             out.id = id;

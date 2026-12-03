@@ -69,7 +69,7 @@ Pure-stdlib Python `unittest` suites reusing shared helpers in `tests/support/` 
 | `test_01_security_auth.py` | `fast` | Invalid env fail-closed, security gates, Passkey provision/login/signout, handle rename Step-Up, reader registration/refresh rotation, subscriptions |
 | `test_02_public_content.py` | `fast` | RSS/Atom/JSON Feed/Sitemap/robots, gzip, integrated HTTP/2 (`h2c`) 8-stream multiplex, LSM search corpus & warm summary retention |
 | `test_03_comments_visibility.py` | `fast` | Bounded roots & cursors, reader moderation/Step-Up/reports/author lifecycle, PoW policy & admin direct comment exemption |
-| `test_04_media_exports.py` | `fast` | Private media HTTP/2 parity & 409 guard, Canvas workspace, async exports & crash recovery, admin governance & permanent trash purge |
+| `test_04_media_exports.py` | `fast` | Private media HTTP/2 parity & 409 guard, Canvas workspace, async exports & crash recovery, admin governance & permanent trash purge, exact revision metadata comparison & owner isolation |
 | `test_05_integrity_theme_cli.py` | `fast` | Publication proofs v2 & daily Merkle checkpoints, signed `.fstheme`/`.fsfont` appearance, sandboxed plugin preview, offline CLI & SQLite legacy migration |
 | `test_06_v1_moderation_zk.py` | `fast` | Aho-Corasick/TC-SC/logistic content filter, regional policy, ZK anonymous comments (Groth16 + Blind RSA + Ed25519 governance), concurrent first issuer reads and restart parity |
 | `test_07_v1_shield_audit.py` | `fast` | 8 security challenge providers, pre-route WAF shield, anti-spoof/CSP, hash-chained audit verification |

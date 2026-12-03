@@ -206,6 +206,79 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
         )
         self.assertEqual((st, decode_aeds(raw)[0]), (200, 33084))
 
+    def test_04_draft_revision_metadata_comparison(self) -> None:
+        s = shared_stack()
+        _, _, auth = s.ensure_admin()
+        _, _, reader = s.ensure_reader()
+        cover = s.ensure_media_attached()
+        draft = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text("Metadata comparison fixture") + aeds_text("Draft")
+        st, _, _, raw = s.req("POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, draft), auth)
+        self.assertEqual(st, 200)
+        article_id, revision = struct.unpack_from("<iq", decode_aeds(raw)[1])
+        self.assertEqual(revision, 1)
+
+        # Exercise long bodies, a missing revision, and metadata on both sides of the comparison.
+        escaped_tag = 'Metadata, "quoted" {标签}\\'
+        s.sql(f"""
+            BEGIN;
+            UPDATE public.article_revision SET body = repeat('Earlier draft body. ', 8192)
+                WHERE article_id = {article_id} AND revision = 1;
+            INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary)
+                VALUES ({article_id}, 3, 'Metadata comparison fixture', repeat('Current draft body. ', 8192), now(), '当前摘要');
+            UPDATE public.article SET revision = 3, body = repeat('Current draft body. ', 8192) WHERE id = {article_id};
+            INSERT INTO public.tag (id, name)
+                SELECT n, CASE n WHEN 2033 THEN $tag${escaped_tag}$tag$ WHEN 2034 THEN 'NULL'
+                                  ELSE 'Metadata fixture tag ' || n END
+                FROM generate_series(2033, 2065) n;
+            INSERT INTO public.article_revision_tag
+                SELECT {article_id}, 3, n FROM generate_series(2065, 2033, -1) n;
+            INSERT INTO public.article_revision_category VALUES ({article_id}, 3, {s.cat_id});
+            INSERT INTO public.article_revision_media VALUES ({article_id}, 1, '{cover}');
+            INSERT INTO public.article_revision_cover VALUES ({article_id}, 1, '{cover}');
+            COMMIT;
+        """)
+
+        path = f"/api/v2/authoring/draft/{article_id}/revisions"
+        tags = {2033: escaped_tag, 2034: "NULL"}
+        expected = encode_aeds(
+            33068,
+            struct.pack("<iqq", article_id, 3, 1) + aeds_text("当前摘要") + struct.pack("<i", s.cat_id)
+            + aeds_text("系统内核") + struct.pack("<i", 32)
+            + b"".join(struct.pack("<i", tag) + aeds_text(tags.get(tag, f"Metadata fixture tag {tag}"))
+                       for tag in range(2033, 2065))
+            + aeds_text("") + struct.pack("<ii", 0, 0),
+        )
+        for query in ("?map=metadata", "?map=metadata&revision=3"):
+            st, hdr, _, raw = s.req("GET", f"{path}/1.aeds{query}", headers=auth)
+            self.assertEqual((st, raw), (200, expected))
+            self.assertIn("no-store", hdr["cache-control"])
+            self.assertEqual(hdr["x-fsus-article-cover"], "none")
+            self.assertEqual(hdr["x-fsus-source-article-cover"], str(cover))
+
+        st, _, _, raw = s.req("GET", f"{path}/1.aeds?revision=3", headers=auth)
+        self.assertEqual(st, 200)
+        frame_type, payload = decode_aeds(raw)
+        self.assertEqual(frame_type, 32801)
+        self.assertIn(b"Earlier draft body. " * 8192, payload)
+        self.assertIn(b"Current draft body. " * 8192, payload)
+
+        for source, expected_revision, status, message in (
+            (3, "stale", 409, b"Draft revision changed."),
+            (3, "3", 400, b"Source revision must be older than current revision."),
+            (2, "3", 404, b"Source revision not found."),
+        ):
+            st, _, _, raw = s.req("GET", f"{path}/{source}.aeds?map=metadata&revision={expected_revision}", headers=auth)
+            self.assertEqual(st, status)
+            self.assertIn(message, decode_aeds(raw)[1])
+
+        st, _, _, _ = s.req("GET", f"{path}/1.aeds?map=metadata", headers=reader)
+        self.assertEqual(st, 401)
+        s.sql(f"""UPDATE public.article SET owner_id = (SELECT id FROM public.blog_user WHERE role = 'user' LIMIT 1)
+                  WHERE id = {article_id}""")
+        st, _, _, raw = s.req("GET", f"{path}/3.aeds?map=metadata&revision=stale", headers=auth)
+        self.assertEqual(st, 404)
+        self.assertIn(b"Article not found.", decode_aeds(raw)[1])
+
 
 if __name__ == "__main__":
     unittest.main()
