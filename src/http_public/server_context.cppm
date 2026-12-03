@@ -399,6 +399,7 @@ struct PublicSnapshot {
     std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_html;
     std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_en_html;
     std::unordered_map<std::string, bool> site_page_configured;
+    std::array<std::uint8_t, 32> site_pages_input_sha{};
 
     contracts::PublicSearchEngine search_engine;
 
@@ -486,6 +487,15 @@ private:
     std::uint64_t background_requested_epoch_ = 0; // Guarded by coord_mu_.
     bool build_in_flight_ = false;
     std::mutex rebuild_mu_;
+
+    // Stat-validated cache for prepared index.html template (guarded by rebuild_mu_)
+    bool template_cache_valid_ = false;
+    bool template_cache_exists_ = false;
+    std::uint64_t template_cache_size_ = 0;
+    std::int64_t template_cache_mtime_ms_ = 0;
+    std::uint64_t template_cache_inode_ = 0;
+    std::string template_cache_html_;
+    const std::string& load_web_template_html_cached();
 
     std::shared_ptr<const PublicSnapshot> build_requested_snapshot(pg::PgPool& pool,
                                                                   std::unique_lock<std::mutex>& lk);

@@ -239,6 +239,7 @@ public:
             active_ctx_ = ctx;
             active_count_ = count;
             active_helpers_ = active_helpers;
+            active_chunk_ = std::clamp<std::size_t>(count / ((active_helpers + 1) * 8), 1, 16);
             next_idx_.store(0, std::memory_order_relaxed);
             remaining_helpers_.store(active_helpers, std::memory_order_relaxed);
             errors_.fill(nullptr);
@@ -246,7 +247,7 @@ public:
         }
         cv_.notify_all();
 
-        drain_work(0, thunk, ctx, count);
+        drain_work(0, thunk, ctx, count, active_chunk_);
 
         {
             std::unique_lock lk(mu_);
@@ -261,13 +262,13 @@ public:
     }
 
 private:
-    void drain_work(std::size_t wid, void (*thunk)(void*, std::size_t), void* ctx, std::size_t count) noexcept {
+    void drain_work(std::size_t wid, void (*thunk)(void*, std::size_t), void* ctx, std::size_t count, std::size_t chunk) noexcept {
         try {
-            constexpr std::size_t chunk = 4;
+            const std::size_t step = std::max<std::size_t>(1, chunk);
             for (;;) {
-                const auto first = next_idx_.fetch_add(chunk, std::memory_order_relaxed);
+                const auto first = next_idx_.fetch_add(step, std::memory_order_relaxed);
                 if (first >= count) break;
-                const auto end = std::min(count, first + chunk);
+                const auto end = std::min(count, first + step);
                 for (std::size_t i = first; i < end; ++i) thunk(ctx, i);
             }
         } catch (...) {
@@ -283,6 +284,7 @@ private:
             void (*thunk)(void*, std::size_t) = nullptr;
             void* ctx = nullptr;
             std::size_t count = 0;
+            std::size_t chunk = 4;
             {
                 std::unique_lock lk(mu_);
                 cv_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
@@ -292,8 +294,9 @@ private:
                 thunk = active_thunk_;
                 ctx = active_ctx_;
                 count = active_count_;
+                chunk = active_chunk_;
             }
-            drain_work(wid, thunk, ctx, count);
+            drain_work(wid, thunk, ctx, count, chunk);
             if (remaining_helpers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 std::lock_guard lk(mu_);
                 done_cv_.notify_one();
@@ -312,6 +315,7 @@ private:
     void* active_ctx_ = nullptr;
     std::size_t active_count_ = 0;
     std::size_t active_helpers_ = 0;
+    std::size_t active_chunk_ = 4;
     std::atomic<std::size_t> next_idx_{0};
     std::atomic<std::size_t> remaining_helpers_{0};
     std::array<std::exception_ptr, kMaxBatchWorkers> errors_{};

@@ -27,7 +27,7 @@ void install_termination_handlers(std::atomic<bool>* stop_flag) noexcept;
 void set_thread_io_priority() noexcept;
 void set_thread_worker_priority() noexcept;
 
-inline constexpr std::size_t kMaxBatchWorkers = 4;
+inline constexpr std::size_t kMaxBatchWorkers = 16;
 
 namespace detail {
 void run_cpu_batch_pooled(

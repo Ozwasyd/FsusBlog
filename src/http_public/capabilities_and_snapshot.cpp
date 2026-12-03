@@ -230,6 +230,87 @@ private:
     return h.finalize();
 }
 
+[[nodiscard]] bool seo_settings_equal(
+    const contracts::PublicSeoSettings& a,
+    const contracts::PublicSeoSettings& b) noexcept {
+    return a.revision == b.revision &&
+           a.title == b.title &&
+           a.description == b.description &&
+           a.keywords == b.keywords &&
+           a.author == b.author &&
+           a.og_image == b.og_image &&
+           a.base_url == b.base_url &&
+           a.favicon_svg_url == b.favicon_svg_url &&
+           a.favicon_ico_url == b.favicon_ico_url &&
+           a.favicon_png_url == b.favicon_png_url &&
+           a.apple_touch_icon_url == b.apple_touch_icon_url &&
+           a.manifest_name == b.manifest_name &&
+           a.manifest_short_name == b.manifest_short_name &&
+           a.pwa_icon_192_url == b.pwa_icon_192_url &&
+           a.pwa_icon_512_url == b.pwa_icon_512_url &&
+           a.pwa_maskable_icon_url == b.pwa_maskable_icon_url &&
+           a.theme_color == b.theme_color &&
+           a.background_color == b.background_color &&
+           a.site_logo_url == b.site_logo_url &&
+           a.site_logo_dark_url == b.site_logo_dark_url &&
+           a.site_wordmark_url == b.site_wordmark_url &&
+           a.admin_logo_url == b.admin_logo_url &&
+           a.admin_collapsed_icon_url == b.admin_collapsed_icon_url &&
+           a.login_logo_url == b.login_logo_url &&
+           a.login_icon_url == b.login_icon_url;
+}
+
+[[nodiscard]] bool compliance_settings_equal(
+    const contracts::PublicComplianceSettings& a,
+    const contracts::PublicComplianceSettings& b) noexcept {
+    return a.revision == b.revision &&
+           a.enabled == b.enabled &&
+           a.copyright_start_year == b.copyright_start_year &&
+           a.region_mode == b.region_mode &&
+           a.copyright_owner == b.copyright_owner &&
+           a.copyright_text == b.copyright_text &&
+           a.content_license_name == b.content_license_name &&
+           a.content_license_url == b.content_license_url &&
+           a.icp_record_number == b.icp_record_number &&
+           a.icp_record_url == b.icp_record_url &&
+           a.police_record_number == b.police_record_number &&
+           a.police_record_url == b.police_record_url &&
+           a.police_badge_icon_url == b.police_badge_icon_url &&
+           a.operator_name == b.operator_name &&
+           a.contact_email == b.contact_email;
+}
+
+[[nodiscard]] bool article_artifact_meta_equal(
+    const contracts::PublishedArticleRecord& a,
+    const contracts::PublishedArticleRecord& b) noexcept {
+    if (a.id != b.id || a.revision != b.revision || a.revision_no != b.revision_no ||
+        a.published_generation != b.published_generation || a.publication_no != b.publication_no ||
+        a.views != b.views || a.created_at_ms != b.created_at_ms ||
+        a.published_at_ms != b.published_at_ms || a.updated_at_ms != b.updated_at_ms ||
+        a.category_id != b.category_id || a.category_name != b.category_name ||
+        a.cover_url != b.cover_url || a.tags.size() != b.tags.size() ||
+        a.rights.has_value() != b.rights.has_value()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.tags.size(); ++i) {
+        if (a.tags[i].id != b.tags[i].id || a.tags[i].name != b.tags[i].name) return false;
+    }
+    if (a.rights.has_value()) {
+        const auto& ra = *a.rights;
+        const auto& rb = *b.rights;
+        if (ra.snapshot_id != rb.snapshot_id || ra.enabled != rb.enabled ||
+            ra.allow_code_copy != rb.allow_code_copy || ra.show_public_badge != rb.show_public_badge ||
+            ra.proof_binding_enabled != rb.proof_binding_enabled ||
+            ra.copyright_year != rb.copyright_year || ra.max_excerpt_chars != rb.max_excerpt_chars ||
+            ra.license_type != rb.license_type || ra.copyright_holder != rb.copyright_holder ||
+            ra.rights_statement != rb.rights_statement ||
+            ra.attribution_template != rb.attribution_template || ra.copy_policy != rb.copy_policy) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void replace_first_substr(std::string& doc, std::string_view needle, std::string_view replacement) {
     if (const auto pos = doc.find(needle); pos != std::string::npos) {
         doc.replace(pos, needle.size(), replacement);
@@ -1143,6 +1224,37 @@ struct Publications::SnapshotBuildInput {
     std::vector<RawTagRow> raw_tags;
 };
 
+const std::string& Publications::load_web_template_html_cached() {
+    if (caps_.web_dist_dir.empty()) {
+        if (!template_cache_valid_) {
+            template_cache_html_ = load_web_template_html(caps_);
+            template_cache_exists_ = false;
+            template_cache_size_ = 0;
+            template_cache_mtime_ms_ = 0;
+            template_cache_inode_ = 0;
+            template_cache_valid_ = true;
+        }
+        return template_cache_html_;
+    }
+    const std::string idx_path = caps_.web_dist_dir + "/index.html";
+    const auto st = sys::stat_path(idx_path);
+    const bool reg = st.exists && st.is_regular;
+    if (template_cache_valid_ &&
+        template_cache_exists_ == reg &&
+        (!reg || (template_cache_size_ == st.size &&
+                  template_cache_mtime_ms_ == st.mtime_unix_ms &&
+                  template_cache_inode_ == st.inode))) {
+        return template_cache_html_;
+    }
+    template_cache_html_ = load_web_template_html(caps_);
+    template_cache_exists_ = reg;
+    template_cache_size_ = reg ? st.size : 0;
+    template_cache_mtime_ms_ = reg ? st.mtime_unix_ms : 0;
+    template_cache_inode_ = reg ? st.inode : 0;
+    template_cache_valid_ = true;
+    return template_cache_html_;
+}
+
 std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgPool& pool, pg::DbClass db_class) {
     std::lock_guard rebuild_lk(rebuild_mu_);
     lease_.require_current();
@@ -1178,6 +1290,16 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         auto& rights_by_article = input.rights_by_article;
 
         const bool use_manifest = previous && !previous->articles.empty();
+        if (use_manifest) {
+            const std::size_t est = previous->articles.size() + 16;
+            snap->articles.reserve(est);
+            input.reused_revisions.reserve(est);
+            input.article_has_category.reserve(est);
+            tag_ids_by_article.reserve(est);
+            rights_by_article.reserve(est);
+            snap->published_media.reserve(previous->published_media.size() + 8);
+            snap->articles_with_published_media.reserve(previous->articles_with_published_media.size() + 8);
+        }
         std::vector<std::int32_t> missing_ids;
         std::vector<std::size_t> missing_slots;
         std::string art_sql = std::format(
@@ -1460,6 +1582,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     auto& snap = input.snapshot;
     auto& db_pages = input.db_pages;
     snap->derived_summaries.resize(snap->articles.size());
+    std::vector<std::uint32_t> reused_prev_slot(snap->articles.size(), std::numeric_limits<std::uint32_t>::max());
     // Reuse immutable revision content only after returning the database lease.
     for (const auto& [slot, previous_slot] : input.reused_revisions) {
         auto& next = snap->articles[slot];
@@ -1468,6 +1591,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         next.body_markdown = previous.body_markdown;
         next.summary = previous.summary;
         snap->derived_summaries[slot] = prev_snap->derived_summaries[previous_slot];
+        reused_prev_slot[slot] = static_cast<std::uint32_t>(previous_slot);
     }
     snap->generation_header = std::to_string(snap->generation);
     {
@@ -1574,7 +1698,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     const std::string default_base = std::format("{}://{}", "http", "localhost");
     const std::string base = snap->seo.base_url.empty() ? default_base : snap->seo.base_url;
     snap->base_url = base;
-    snap->web_template_html = load_web_template_html(caps_);
+    snap->web_template_html = load_web_template_html_cached();
     snap->appearance_active = caps_.appearance_activation;
 
     // Cgroup-adaptive ColdArticleCache byte cap (min 8 MiB, max 96 MiB, <= 12.5% container RAM)
@@ -1595,15 +1719,29 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     const bool can_reuse = prev_snap && prev_snap->web_template_html == snap->web_template_html &&
         prev_snap->appearance_active == snap->appearance_active &&
         shell_seo(prev_snap->seo) == shell_seo(snap->seo);
+    const bool can_reuse_same_base = can_reuse && prev_snap->base_url == base;
     const PublicSnapshot& source = *snap;
     auto prepare_article = [&](std::size_t i) -> std::shared_ptr<const PublishedArticleArtifact> {
         const auto& a = source.articles[i];
         const bool has_pm = source.articles_with_published_media.contains(a.id);
+        const bool has_cov = has_pm || !a.cover_url.empty();
+        // Zero-SHA-256 fast reuse when revision content was already reused verbatim from prev_snap
+        if (can_reuse_same_base) [[likely]] {
+            const std::uint32_t prev_slot = reused_prev_slot[i];
+            if (prev_slot != std::numeric_limits<std::uint32_t>::max()) [[likely]] {
+                if (auto pit = prev_snap->prewarmed_articles.find(a.id);
+                    pit != prev_snap->prewarmed_articles.end() && pit->second &&
+                    pit->second->has_cover == has_cov &&
+                    article_artifact_meta_equal(a, prev_snap->articles[prev_slot])) [[likely]] {
+                    return pit->second;
+                }
+            }
+        }
         const auto fp = compute_article_artifact_metadata_fingerprint(a, source.seo.title, base);
         if (can_reuse) {
             if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                 pit != prev_snap->prewarmed_articles.end() && pit->second &&
-                pit->second->fingerprint == fp && pit->second->has_cover == (has_pm || !a.cover_url.empty())) {
+                pit->second->fingerprint == fp && pit->second->has_cover == has_cov) {
                 // Published revisions normally share the same immutable body
                 // storage. Equality also compares the bytes for distinct owners.
                 const auto previous = prev_snap->article_index_by_id.find(a.id);
@@ -1657,8 +1795,18 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     snap->preencoded_categories_gzip = maybe_precompress_gzip(snap->preencoded_categories_aeds);
     snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
     snap->preencoded_tags_gzip = maybe_precompress_gzip(snap->preencoded_tags_aeds);
-    snap->preencoded_seo_aeds = contracts::encode_seo_config_frame(snap->seo);
-    snap->preencoded_compliance_aeds = contracts::encode_compliance_config_frame(snap->compliance);
+    const bool same_seo = prev_snap && seo_settings_equal(prev_snap->seo, snap->seo);
+    const bool same_compliance = prev_snap && compliance_settings_equal(prev_snap->compliance, snap->compliance);
+    if (same_seo && !prev_snap->preencoded_seo_aeds.empty()) {
+        snap->preencoded_seo_aeds = prev_snap->preencoded_seo_aeds;
+    } else {
+        snap->preencoded_seo_aeds = contracts::encode_seo_config_frame(snap->seo);
+    }
+    if (same_compliance && !prev_snap->preencoded_compliance_aeds.empty()) {
+        snap->preencoded_compliance_aeds = prev_snap->preencoded_compliance_aeds;
+    } else {
+        snap->preencoded_compliance_aeds = contracts::encode_compliance_config_frame(snap->compliance);
+    }
 
     // Pre-encode ALL Hot Articles slices (1..PublicArticleHotMaxSize) + SHA-256 ETags + Gzip
     std::shared_ptr<HotArticlesProjection> hot_proj;
@@ -1672,132 +1820,236 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
 
     static constexpr std::array<std::string_view, 4> kKnownSlugs = {"about", "privacy", "guidelines", "copyright"};
     static constexpr std::string_view kUnconfiguredSitePageMd = "\xe9\xa1\xb5\xe9\x9d\xa2\xe5\x86\x85\xe5\xae\xb9\xe6\xad\xa3\xe5\x9c\xa8\xe5\x87\x86\xe5\xa4\x87\xe4\xb8\xad\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x90\x8e\xe5\x86\x8d\xe8\xaf\x95\xe3\x80\x82";
-    auto site_page_title = [](std::string_view slug, bool english) -> std::string_view {
-        if (slug == "about") return english ? "About" : "\xe5\x85\xb3\xe4\xba\x8e";
-        if (slug == "privacy") return english ? "Privacy" : "\xe9\x9a\x90\xe7\xa7\x81";
-        if (slug == "guidelines") return english ? "Guidelines" : "\xe7\xa4\xbe\xe5\x8c\xba\xe8\xa7\x84\xe8\x8c\x83";
-        return english ? "Copyright" : "\xe7\x89\x88\xe6\x9d\x83";
-    };
-    std::optional<sys::DirFd> site_pages_dir_fd;
-    if (!caps_.site_pages_dir.empty()) {
-        site_pages_dir_fd = sys::DirFd::try_open_dir(caps_.site_pages_dir, false);
-    }
-    for (auto slug : kKnownSlugs) {
-        std::string s_slug(slug);
-        std::string md_content;
-        bool configured = false;
-        if (auto it = db_pages.find(s_slug); it != db_pages.end()) {
-            md_content = it->second.second;
-            configured = true;
-            auto raw = contracts::encode_page_content_frame(slug, it->second.first, 0, md_content);
-            snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
-        } else if (site_pages_dir_fd) {
-            if (auto f = site_pages_dir_fd->try_open_readonly_no_follow(s_slug + ".md")) {
-                try {
-                    auto bytes = f->read_all(wire::limits::PageContentBytes);
-                    md_content.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                    configured = true;
-                    auto raw = contracts::encode_page_content_frame(slug, 1, 0, md_content);
-                    snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
-                } catch (...) {}
+    {
+        crypto::Sha256 sp_hash;
+        auto feed_u64 = [&](std::uint64_t v) { std::uint8_t b[8]; write_u64_le(b, v); sp_hash.update(b); };
+        for (auto slug : kKnownSlugs) {
+            sp_hash.update(slug);
+            std::string s_slug(slug);
+            if (auto it = db_pages.find(s_slug); it != db_pages.end()) {
+                feed_u64(1);
+                feed_u64(static_cast<std::uint64_t>(it->second.first));
+                feed_u64(it->second.second.size());
+                sp_hash.update(it->second.second);
+            } else if (!caps_.site_pages_dir.empty()) {
+                const auto st = sys::stat_path(caps_.site_pages_dir + "/" + s_slug + ".md");
+                if (st.exists && st.is_regular) {
+                    feed_u64(2);
+                    feed_u64(st.size);
+                    feed_u64(static_cast<std::uint64_t>(st.mtime_unix_ms));
+                    feed_u64(st.inode);
+                } else {
+                    feed_u64(0);
+                }
+            } else {
+                feed_u64(0);
             }
         }
-        if (!configured) {
-            md_content = std::string(kUnconfiguredSitePageMd);
-            auto raw = contracts::encode_page_content_frame(slug, 0, 0, md_content);
-            snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
-        }
-        snap->site_page_configured[s_slug] = configured;
-        const std::string rendered_md = markdown::render_safe_html(md_content);
-        const std::string_view state_str = configured ? "published" : "unconfigured";
-        const std::string pub_path = "/" + s_slug;
-        auto build_site_page_html = [&](bool english) {
-            std::string_view t = site_page_title(slug, english);
-            std::string content = std::format(
-                "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
-                "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\" data-site-page=\"{}\" data-state=\"{}\">"
-                "<header class=\"editorial-rule\"><h1>{}</h1></header>"
-                "<div class=\"blog-markdown\" data-site-page-body lang=\"zh-CN\">{}</div></article></main></div>",
-                slug, state_str, xml_escape(t), rendered_md);
-            return make_precompressed(to_bytes(render_v2_shell_html(
-                snap->web_template_html, snap->appearance_active, snap->seo, base, content, t, {},
-                english ? "en" : "zh-CN", false, !configured, pub_path)));
+        snap->site_pages_input_sha = sp_hash.finalize();
+    }
+
+    if (can_reuse_same_base &&
+        !prev_snap->preencoded_site_pages_blobs.empty() &&
+        prev_snap->site_pages_input_sha == snap->site_pages_input_sha) [[likely]] {
+        snap->preencoded_site_pages_blobs = prev_snap->preencoded_site_pages_blobs;
+        snap->preencoded_site_pages_html = prev_snap->preencoded_site_pages_html;
+        snap->preencoded_site_pages_en_html = prev_snap->preencoded_site_pages_en_html;
+        snap->site_page_configured = prev_snap->site_page_configured;
+    } else {
+        auto site_page_title = [](std::string_view slug, bool english) -> std::string_view {
+            if (slug == "about") return english ? "About" : "\xe5\x85\xb3\xe4\xba\x8e";
+            if (slug == "privacy") return english ? "Privacy" : "\xe9\x9a\x90\xe7\xa7\x81";
+            if (slug == "guidelines") return english ? "Guidelines" : "\xe7\xa4\xbe\xe5\x8c\xba\xe8\xa7\x84\xe8\x8c\x83";
+            return english ? "Copyright" : "\xe7\x89\x88\xe6\x9d\x83";
         };
-        snap->preencoded_site_pages_html[s_slug] = build_site_page_html(false);
-        snap->preencoded_site_pages_en_html[s_slug] = build_site_page_html(true);
+        std::optional<sys::DirFd> site_pages_dir_fd;
+        if (!caps_.site_pages_dir.empty()) {
+            site_pages_dir_fd = sys::DirFd::try_open_dir(caps_.site_pages_dir, false);
+        }
+        for (auto slug : kKnownSlugs) {
+            std::string s_slug(slug);
+            std::string md_content;
+            bool configured = false;
+            if (auto it = db_pages.find(s_slug); it != db_pages.end()) {
+                md_content = it->second.second;
+                configured = true;
+                auto raw = contracts::encode_page_content_frame(slug, it->second.first, 0, md_content);
+                snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
+            } else if (site_pages_dir_fd) {
+                if (auto f = site_pages_dir_fd->try_open_readonly_no_follow(s_slug + ".md")) {
+                    try {
+                        auto bytes = f->read_all(wire::limits::PageContentBytes);
+                        md_content.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                        configured = true;
+                        auto raw = contracts::encode_page_content_frame(slug, 1, 0, md_content);
+                        snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
+                    } catch (...) {}
+                }
+            }
+            if (!configured) {
+                md_content = std::string(kUnconfiguredSitePageMd);
+                auto raw = contracts::encode_page_content_frame(slug, 0, 0, md_content);
+                snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
+            }
+            snap->site_page_configured[s_slug] = configured;
+            const std::string rendered_md = markdown::render_safe_html(md_content);
+            const std::string_view state_str = configured ? "published" : "unconfigured";
+            const std::string pub_path = "/" + s_slug;
+            auto build_site_page_html = [&](bool english) {
+                std::string_view t = site_page_title(slug, english);
+                std::string content = std::format(
+                    "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
+                    "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\" data-site-page=\"{}\" data-state=\"{}\">"
+                    "<header class=\"editorial-rule\"><h1>{}</h1></header>"
+                    "<div class=\"blog-markdown\" data-site-page-body lang=\"zh-CN\">{}</div></article></main></div>",
+                    slug, state_str, xml_escape(t), rendered_md);
+                return make_precompressed(to_bytes(render_v2_shell_html(
+                    snap->web_template_html, snap->appearance_active, snap->seo, base, content, t, {},
+                    english ? "en" : "zh-CN", false, !configured, pub_path)));
+            };
+            snap->preencoded_site_pages_html[s_slug] = build_site_page_html(false);
+            snap->preencoded_site_pages_en_html[s_slug] = build_site_page_html(true);
+        }
     }
 
     const std::size_t feed_limit = std::min<std::size_t>(50, snap->articles.size());
     const std::int64_t latest_ms = snap->articles.empty() ? unix_ms_now() : snap->articles[0].published_at_ms;
+    const std::string esc_base = xml_escape(base);
 
-    {
-        std::string rss = std::format(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-            "<rss version=\"2.0\"><channel><title>{}</title><link>{}/</link>"
-            "<description>{}</description><language>zh-CN</language><lastBuildDate>{}</lastBuildDate>",
-            xml_escape(snap->seo.title), xml_escape(base),
-            xml_escape(snap->seo.description), format_rfc2822(latest_ms));
+    bool feeds_same = prev_snap &&
+        !prev_snap->preencoded_rss.raw.empty() &&
+        prev_snap->base_url == base &&
+        prev_snap->seo.title == snap->seo.title &&
+        prev_snap->seo.description == snap->seo.description &&
+        !snap->articles.empty() &&
+        std::min<std::size_t>(50, prev_snap->articles.size()) == feed_limit;
+    if (feeds_same) {
         for (std::size_t i = 0; i < feed_limit; ++i) {
             const auto& a = snap->articles[i];
-            rss += std::format(
-                "<item><title>{}</title><link>{}/article/{}</link>"
-                "<guid isPermaLink=\"true\">{}/article/{}</guid>"
-                "<pubDate>{}</pubDate><description>{}</description></item>",
-                xml_escape(a.title), xml_escape(base), a.id,
-                xml_escape(base), a.id, format_rfc2822(a.published_at_ms), xml_escape(a.summary.empty() ? a.title : a.summary));
+            const auto& p = prev_snap->articles[i];
+            if (a.id != p.id || a.published_at_ms != p.published_at_ms || a.updated_at_ms != p.updated_at_ms) {
+                feeds_same = false;
+                break;
+            }
+            if (reused_prev_slot[i] != i && (a.title != p.title || a.summary != p.summary)) {
+                feeds_same = false;
+                break;
+            }
         }
-        rss += "</channel></rss>\n";
-        snap->preencoded_rss = make_precompressed(to_bytes(rss));
     }
 
-    {
-        const std::string atom_ns = std::format("{}://{}", "http", "www.w3.org/2005/Atom");
-        std::string atom = std::format(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-            "<feed xmlns=\"{}\"><title>{}</title>"
-            "<id>{}/</id><link href=\"{}/\" rel=\"alternate\"/><link href=\"{}/feed/atom.xml\" rel=\"self\"/><updated>{}</updated>",
-            atom_ns, xml_escape(snap->seo.title), xml_escape(base), xml_escape(base), xml_escape(base), format_rfc3339(latest_ms));
-        for (std::size_t i = 0; i < feed_limit; ++i) {
+    if (feeds_same) {
+        snap->preencoded_rss = prev_snap->preencoded_rss;
+        snap->preencoded_atom = prev_snap->preencoded_atom;
+        snap->preencoded_feed_json_blob = prev_snap->preencoded_feed_json_blob;
+    } else {
+        {
+            std::string rss;
+            rss.reserve(512 + feed_limit * 384);
+            std::format_to(std::back_inserter(rss),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<rss version=\"2.0\"><channel><title>{}</title><link>{}/</link>"
+                "<description>{}</description><language>zh-CN</language><lastBuildDate>{}</lastBuildDate>",
+                xml_escape(snap->seo.title), esc_base,
+                xml_escape(snap->seo.description), format_rfc2822(latest_ms));
+            for (std::size_t i = 0; i < feed_limit; ++i) {
+                const auto& a = snap->articles[i];
+                std::format_to(std::back_inserter(rss),
+                    "<item><title>{}</title><link>{}/article/{}</link>"
+                    "<guid isPermaLink=\"true\">{}/article/{}</guid>"
+                    "<pubDate>{}</pubDate><description>{}</description></item>",
+                    xml_escape(a.title), esc_base, a.id,
+                    esc_base, a.id, format_rfc2822(a.published_at_ms), xml_escape(a.summary.empty() ? a.title : a.summary));
+            }
+            rss += "</channel></rss>\n";
+            snap->preencoded_rss = make_precompressed(to_bytes(rss));
+        }
+
+        {
+            const std::string atom_ns = std::format("{}://{}", "http", "www.w3.org/2005/Atom");
+            std::string atom;
+            atom.reserve(512 + feed_limit * 448);
+            std::format_to(std::back_inserter(atom),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<feed xmlns=\"{}\"><title>{}</title>"
+                "<id>{}/</id><link href=\"{}/\" rel=\"alternate\"/><link href=\"{}/feed/atom.xml\" rel=\"self\"/><updated>{}</updated>",
+                atom_ns, xml_escape(snap->seo.title), esc_base, esc_base, esc_base, format_rfc3339(latest_ms));
+            for (std::size_t i = 0; i < feed_limit; ++i) {
+                const auto& a = snap->articles[i];
+                std::format_to(std::back_inserter(atom),
+                    "<entry><title>{}</title><id>{}/article/{}</id>"
+                    "<link href=\"{}/article/{}\" rel=\"alternate\"/><published>{}</published><updated>{}</updated>"
+                    "<summary type=\"text\">{}</summary></entry>",
+                    xml_escape(a.title), esc_base, a.id,
+                    esc_base, a.id, format_rfc3339(a.published_at_ms), format_rfc3339(a.updated_at_ms),
+                    xml_escape(a.summary.empty() ? a.title : a.summary));
+            }
+            atom += "</feed>\n";
+            snap->preencoded_atom = make_precompressed(to_bytes(atom));
+        }
+
+        {
+            json::Array items;
+            items.reserve(feed_limit);
+            for (std::size_t i = 0; i < feed_limit; ++i) {
+                const auto& a = snap->articles[i];
+                items.emplace_back(json::obj(
+                    "id", std::to_string(a.id),
+                    "url", std::format("{}/article/{}", base, a.id),
+                    "title", a.title,
+                    "summary", a.summary.empty() ? a.title : a.summary,
+                    "content_text", a.summary.empty() ? a.title : a.summary,
+                    "date_published", format_rfc3339(a.published_at_ms),
+                    "date_modified", format_rfc3339(a.updated_at_ms)));
+            }
+            json::Object feed;
+            feed.emplace_back("version", std::format("{}://{}", "https", "jsonfeed.org/version/1.1"));
+            feed.emplace_back("title", snap->seo.title);
+            feed.emplace_back("home_page_url", base + "/");
+            feed.emplace_back("feed_url", base + "/feed/feed.json");
+            feed.emplace_back("description", snap->seo.description);
+            feed.emplace_back("items", std::move(items));
+            snap->preencoded_feed_json_blob = make_precompressed(to_bytes(json::stringify(json::Value(std::move(feed)))));
+        }
+    }
+
+    bool sitemap_same = prev_snap &&
+        !prev_snap->preencoded_sitemap.raw.empty() &&
+        prev_snap->base_url == base &&
+        !snap->articles.empty() &&
+        prev_snap->articles.size() == snap->articles.size() &&
+        prev_snap->categories.size() == snap->categories.size() &&
+        prev_snap->tags.size() == snap->tags.size() &&
+        prev_snap->preencoded_site_pages_blobs.size() == snap->preencoded_site_pages_blobs.size() &&
+        prev_snap->articles[0].published_at_ms == latest_ms;
+    if (sitemap_same) {
+        for (std::size_t i = 0; i < snap->articles.size(); ++i) {
             const auto& a = snap->articles[i];
-            atom += std::format(
-                "<entry><title>{}</title><id>{}/article/{}</id>"
-                "<link href=\"{}/article/{}\" rel=\"alternate\"/><published>{}</published><updated>{}</updated>"
-                "<summary type=\"text\">{}</summary></entry>",
-                xml_escape(a.title), xml_escape(base), a.id,
-                xml_escape(base), a.id, format_rfc3339(a.published_at_ms), format_rfc3339(a.updated_at_ms),
-                xml_escape(a.summary.empty() ? a.title : a.summary));
+            const auto& p = prev_snap->articles[i];
+            if (a.id != p.id ||
+                std::max(a.updated_at_ms, a.published_at_ms) != std::max(p.updated_at_ms, p.published_at_ms)) {
+                sitemap_same = false;
+                break;
+            }
         }
-        atom += "</feed>\n";
-        snap->preencoded_atom = make_precompressed(to_bytes(atom));
+    }
+    if (sitemap_same) {
+        for (std::size_t i = 0; i < snap->categories.size(); ++i) {
+            if (snap->categories[i].id != prev_snap->categories[i].id) { sitemap_same = false; break; }
+        }
+    }
+    if (sitemap_same) {
+        for (std::size_t i = 0; i < snap->tags.size(); ++i) {
+            if (snap->tags[i].id != prev_snap->tags[i].id) { sitemap_same = false; break; }
+        }
     }
 
-    {
-        json::Array items;
-        for (std::size_t i = 0; i < feed_limit; ++i) {
-            const auto& a = snap->articles[i];
-            items.emplace_back(json::obj(
-                "id", std::to_string(a.id),
-                "url", std::format("{}/article/{}", base, a.id),
-                "title", a.title,
-                "summary", a.summary.empty() ? a.title : a.summary,
-                "content_text", a.summary.empty() ? a.title : a.summary,
-                "date_published", format_rfc3339(a.published_at_ms),
-                "date_modified", format_rfc3339(a.updated_at_ms)));
-        }
-        json::Object feed;
-        feed.emplace_back("version", std::format("{}://{}", "https", "jsonfeed.org/version/1.1"));
-        feed.emplace_back("title", snap->seo.title);
-        feed.emplace_back("home_page_url", base + "/");
-        feed.emplace_back("feed_url", base + "/feed/feed.json");
-        feed.emplace_back("description", snap->seo.description);
-        feed.emplace_back("items", std::move(items));
-        snap->preencoded_feed_json_blob = make_precompressed(to_bytes(json::stringify(json::Value(std::move(feed)))));
-    }
-
-    {
+    if (sitemap_same) {
+        snap->preencoded_sitemap = prev_snap->preencoded_sitemap;
+        snap->preencoded_sitemap_pages = prev_snap->preencoded_sitemap_pages;
+    } else {
         constexpr std::size_t kSitemapPageSize = 45000;
         constexpr std::string_view ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
-        const std::string esc_base = xml_escape(base);
         const std::string header = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"{}\">", ns);
         const auto url_count = 2 + snap->preencoded_site_pages_blobs.size() + snap->articles.size()
                                  + snap->categories.size() + snap->tags.size();
@@ -1854,12 +2106,18 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         }
     }
 
-    snap->preencoded_robots_txt = to_bytes(std::format(
-        "User-agent: *\nAllow: /\nAllow: /feed/\nAllow: /sitemap.xml\nAllow: /robots.txt\n"
-        "Disallow: /login\nDisallow: /register\nDisallow: /recover\nDisallow: /user\nDisallow: /admin\nDisallow: /api/\n"
-        "Disallow: /search/index.bin\nDisallow: /search/patches/\nSitemap: {}/sitemap.xml\n", base));
+    if (prev_snap && prev_snap->base_url == base && !prev_snap->preencoded_robots_txt.empty()) {
+        snap->preencoded_robots_txt = prev_snap->preencoded_robots_txt;
+    } else {
+        snap->preencoded_robots_txt = to_bytes(std::format(
+            "User-agent: *\nAllow: /\nAllow: /feed/\nAllow: /sitemap.xml\nAllow: /robots.txt\n"
+            "Disallow: /login\nDisallow: /register\nDisallow: /recover\nDisallow: /user\nDisallow: /admin\nDisallow: /api/\n"
+            "Disallow: /search/index.bin\nDisallow: /search/patches/\nSitemap: {}/sitemap.xml\n", base));
+    }
 
-    {
+    if (same_seo && !prev_snap->preencoded_manifest_json.empty()) {
+        snap->preencoded_manifest_json = prev_snap->preencoded_manifest_json;
+    } else {
         json::Object mf;
         mf.emplace_back("name", snap->seo.manifest_name);
         mf.emplace_back("short_name", snap->seo.manifest_short_name);
@@ -1890,7 +2148,14 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->preencoded_manifest_json = to_bytes(json::stringify(json::Value(std::move(mf))));
     }
 
-    {
+    if (can_reuse_same_base && !prev_snap->preencoded_index_shell_html.empty()) [[likely]] {
+        snap->preencoded_index_shell_html = prev_snap->preencoded_index_shell_html;
+        snap->preencoded_index_shell_gzip = prev_snap->preencoded_index_shell_gzip;
+        snap->preencoded_index_shell_en_html = prev_snap->preencoded_index_shell_en_html;
+        snap->preencoded_index_shell_en_gzip = prev_snap->preencoded_index_shell_en_gzip;
+        snap->preencoded_admin_shell_html = prev_snap->preencoded_admin_shell_html;
+        snap->preencoded_admin_shell_gzip = prev_snap->preencoded_admin_shell_gzip;
+    } else {
         auto zh_shell = make_precompressed(to_bytes(render_v2_shell_html(
             snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
             "zh-CN", false, false, "/")));

@@ -178,62 +178,125 @@ http::Response handle_author_article_page_query(
         "LEFT JOIN public.article_revision_category arc ON arc.article_id = a.id AND arc.revision = a.revision "
         "LEFT JOIN public.category c ON c.id = arc.category_id ";
 
-    std::int32_t total = conn.get().scalar("SELECT COUNT(*)::int " + from_clause + where, params)->as_i32(0);
-
     std::string page_where = where;
     std::vector<pg::PgParam> page_params = params;
     if (before_id) {
         page_params.push_back(pg::PgParam::i32(*before_id));
         page_where += std::format(" AND a.id < ${}", page_params.size());
     }
-    auto rows = conn.get().query(
+
+    struct PageItem {
+        std::int32_t aid = 0;
+        std::int64_t rev = 0;
+        std::string title;
+        bool del = false;
+        bool is_pub = false;
+        std::int32_t pub_cnt = 0;
+        std::int64_t mod_ms = 0;
+        bool has_sched = false;
+        std::int64_t sched_ms = 0;
+        std::int32_t cid = 0;
+        std::string cname;
+    };
+    std::int32_t total = 0;
+    std::vector<PageItem> items;
+    items.reserve(21);
+
+    const std::string count_sql = "SELECT COUNT(*)::int " + from_clause + where;
+    const std::string page_sql =
         "SELECT a.id, a.revision, a.title, a.deleted, (a.published_revision IS NOT NULL) AS is_pub, "
         "       a.publication_count, a.updated_at, s.due_at, COALESCE(c.id, 0), COALESCE(c.name, '') " +
-        from_clause + page_where + " ORDER BY a.id DESC LIMIT 21",
-        page_params);
+        from_clause + page_where + " ORDER BY a.id DESC LIMIT 21";
+    const std::array<pg::PgPipelineItem, 2> head_pipe = {{
+        {
+            count_sql,
+            params,
+            [&total](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) total = rv.as_i32(0); },
+            false,
+        },
+        {
+            page_sql,
+            page_params,
+            [&items](const pg::PgRowView& rv) {
+                if (rv.size() < 10) return;
+                PageItem it;
+                it.aid = rv.as_i32(0);
+                it.rev = rv.as_i64(1);
+                it.title = rv.as_str(2);
+                it.del = rv.as_bool(3);
+                it.is_pub = rv.as_bool(4);
+                it.pub_cnt = rv.as_i32(5);
+                it.mod_ms = rv.as_unix_ms(6);
+                it.has_sched = !rv.is_null(7);
+                it.sched_ms = it.has_sched ? std::max<std::int64_t>(1, rv.as_unix_ms(7)) : 0;
+                it.cid = rv.as_i32(8);
+                it.cname = rv.as_str(9);
+                items.push_back(std::move(it));
+            },
+            false,
+        },
+    }};
+    (void)conn.get().execute_pipeline(head_pipe);
 
-    const bool has_more = rows.row_count() > wire::limits::AuthorArticlePageSize;
-    const std::size_t cnt = std::min<std::size_t>(wire::limits::AuthorArticlePageSize, rows.row_count());
-    const std::int32_t next_id = (has_more && cnt > 0) ? rows[cnt - 1][0].as_i32() : 0;
+    const bool has_more = items.size() > wire::limits::AuthorArticlePageSize;
+    const std::size_t cnt = std::min<std::size_t>(wire::limits::AuthorArticlePageSize, items.size());
+    const std::int32_t next_id = (has_more && cnt > 0) ? items[cnt - 1].aid : 0;
+
+    // Eliminate up to 20 N+1 tag queries with ONE batched unnest($1::int4[], $2::int8[]) lookup! (22 RTTs -> 2 RTTs)
+    std::unordered_map<std::int32_t, std::vector<std::pair<std::int32_t, std::string>>> tags_by_article;
+    if (cnt > 0) {
+        std::vector<std::int32_t> aids;
+        std::vector<std::int64_t> revs;
+        aids.reserve(cnt);
+        revs.reserve(cnt);
+        for (std::size_t i = 0; i < cnt; ++i) {
+            aids.push_back(items[i].aid);
+            revs.push_back(items[i].rev);
+        }
+        tags_by_article.reserve(cnt);
+        const std::array<pg::PgParam, 2> tp = {pg::PgParam::i32_array(aids), pg::PgParam::i64_array(revs)};
+        (void)conn.get().query_each(
+            "SELECT pair.article_id, t.id, t.name "
+            "FROM unnest($1::int4[], $2::int8[]) AS pair(article_id, revision) "
+            "JOIN public.article_revision_tag rt ON rt.article_id = pair.article_id AND rt.revision = pair.revision "
+            "JOIN public.tag t ON t.id = rt.tag_id "
+            "ORDER BY pair.article_id ASC, t.id ASC",
+            tp,
+            [&tags_by_article](const pg::PgRowView& rv) {
+                if (rv.size() < 3) return;
+                auto& vec = tags_by_article[rv.as_i32(0)];
+                if (vec.size() < 32) vec.emplace_back(rv.as_i32(1), rv.as_str(2));
+            });
+    }
 
     wire::Writer w;
     w.i32(std::max(total, static_cast<std::int32_t>(cnt)));
     w.i32(next_id);
     w.i32(static_cast<std::int32_t>(cnt));
     for (std::size_t i = 0; i < cnt; ++i) {
-        const auto& r = rows[i];
-        std::int32_t aid = r[0].as_i32();
-        std::int64_t rev = r[1].as_i64();
-        std::string title = r[2].as_str();
-        bool del = r[3].as_bool();
-        bool is_pub = r[4].as_bool();
-        std::int32_t pub_cnt = r[5].as_i32();
-        std::int64_t mod_ms = r[6].as_unix_ms();
-        bool has_sched = !r[7].is_null;
-        std::int64_t sched_ms = has_sched ? std::max<std::int64_t>(1, r[7].as_unix_ms()) : 0;
+        const auto& r = items[i];
+        std::int64_t sched_ms = r.sched_ms;
         std::int32_t state_code = 1; // 1=draft, 2=scheduled, 3=published, 4=retracted, 5=deleted
-        if (del) { state_code = 5; sched_ms = 0; }
-        else if (is_pub) { state_code = 3; sched_ms = 0; }
-        else if (has_sched) { state_code = 2; }
-        else if (pub_cnt > 0) { state_code = 4; sched_ms = 0; }
+        if (r.del) { state_code = 5; sched_ms = 0; }
+        else if (r.is_pub) { state_code = 3; sched_ms = 0; }
+        else if (r.has_sched) { state_code = 2; }
+        else if (r.pub_cnt > 0) { state_code = 4; sched_ms = 0; }
         else { state_code = 1; sched_ms = 0; }
 
-        w.i32(aid).i64(rev).text(title.empty() ? "Untitled" : title, wire::limits::TitleBytes)
-         .i32(state_code).i64(mod_ms).i64(sched_ms);
-        std::int32_t cid = r[8].as_i32();
-        std::string cname = r[9].as_str();
-        if (cid > 0 && !cname.empty()) {
-            w.i32(cid).text(cname, wire::limits::TaxonomyNameBytes);
+        w.i32(r.aid).i64(r.rev).text(r.title.empty() ? "Untitled" : r.title, wire::limits::TitleBytes)
+         .i32(state_code).i64(r.mod_ms).i64(sched_ms);
+        if (r.cid > 0 && !r.cname.empty()) {
+            w.i32(r.cid).text(r.cname, wire::limits::TaxonomyNameBytes);
         } else {
             w.i32(0);
         }
-        auto trows = conn.get().query_args("SELECT t.id, t.name FROM public.article_revision_tag rt "
-            "JOIN public.tag t ON t.id = rt.tag_id "
-            "WHERE rt.article_id = $1 AND rt.revision = $2 ORDER BY t.id ASC LIMIT 32",
-            aid, rev);
-        w.i32(static_cast<std::int32_t>(trows.row_count()));
-        for (const auto& tr : trows.rows) {
-            w.i32(tr[0].as_i32()).text(tr[1].as_str(), wire::limits::TaxonomyNameBytes);
+        if (auto it = tags_by_article.find(r.aid); it != tags_by_article.end()) {
+            w.i32(static_cast<std::int32_t>(it->second.size()));
+            for (const auto& [tid, tname] : it->second) {
+                w.i32(tid).text(tname, wire::limits::TaxonomyNameBytes);
+            }
+        } else {
+            w.i32(0);
         }
     }
     auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AuthorArticlePage, w.written()));
@@ -715,69 +778,83 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 auto preview = read_trash_purge_preview(db, cmd.article_id, cmd.expected_revision, true);
                 require_actionable_purge(cmd, preview);
 
+                const std::array<pg::PgParam, 1> aid_p = {pg::PgParam::i32(cmd.article_id)};
+                const std::array<pg::PgParam, 6> purge_rec_p = {
+                    pg::PgParam::uuid(admin.uuid),
+                    pg::PgParam::uuid(cmd.idempotency_key),
+                    pg::PgParam::bytea(fp),
+                    pg::PgParam::i32(cmd.article_id),
+                    pg::PgParam::i64(cmd.expected_revision),
+                    pg::PgParam::i16(static_cast<std::int16_t>(preview.disposition)),
+                };
+                constexpr std::string_view kInsertPurgeSql =
+                    "INSERT INTO public.admin_article_trash_purge "
+                    "(principal_id, command_id, fingerprint, article_id, expected_revision, disposition) "
+                    "VALUES ($1, $2, $3, $4, $5, $6)";
+
                 if (preview.disposition == wire::ArticleTrashPurgeDisposition::HardDelete) {
-                    static constexpr std::array<std::string_view, 28> kDeleteStmts = {
-                        "DELETE FROM public.article_revision_cover WHERE article_id = $1",
-                        "DELETE FROM public.article_revision_media WHERE article_id = $1",
-                        "DELETE FROM public.author_document_export WHERE article_id = $1",
-                        "DELETE FROM public.author_text_posting WHERE article_id = $1",
-                        "DELETE FROM public.author_text_document WHERE article_id = $1",
-                        "DELETE FROM public.author_text_property_posting WHERE article_id = $1",
-                        "DELETE FROM public.author_text_property_document WHERE article_id = $1",
-                        "DELETE FROM public.article_revision_property_snapshot WHERE article_id = $1",
-                        "DELETE FROM public.article_property_snapshot_field WHERE article_id = $1",
-                        "DELETE FROM public.article_property_snapshot WHERE article_id = $1",
-                        "DELETE FROM public.property_value_command WHERE article_id = $1",
-                        "DELETE FROM public.property_value WHERE article_id = $1",
-                        "DELETE FROM public.property_article WHERE article_id = $1",
-                        "DELETE FROM public.author_recent_open WHERE article_id = $1",
-                        "DELETE FROM public.article_schedule WHERE article_id = $1",
-                        "DELETE FROM public.article_schedule_receipt r USING public.article_command c WHERE r.actor_id = c.actor_id AND r.command_id = c.command_id AND c.article_id = $1",
-                        "DELETE FROM public.article_rollback WHERE article_id = $1",
-                        "DELETE FROM public.admin_article_trash_restore WHERE article_id = $1",
-                        "DELETE FROM public.article_body_insertion WHERE article_id = $1",
-                        "DELETE FROM public.article_revision_tag WHERE article_id = $1",
-                        "DELETE FROM public.article_revision_category WHERE article_id = $1",
-                        "UPDATE public.article_revision_responsibility SET source_snapshot_id = NULL WHERE article_id = $1 AND source_snapshot_id IS NOT NULL",
-                        "DELETE FROM public.article_revision_responsibility WHERE article_id = $1",
-                        "DELETE FROM public.article_revision_rights WHERE article_id = $1",
-                        "DELETE FROM public.article_publication_history WHERE article_id = $1",
-                        "DELETE FROM public.blog_outbox WHERE article_id = $1",
-                        "DELETE FROM public.article_command WHERE article_id = $1",
-                        "DELETE FROM public.article_revision WHERE article_id = $1",
-                    };
-                    for (auto sql : kDeleteStmts) {
-                        db.execute_args(sql, cmd.article_id);
-                    }
-                    if (db.execute_args("DELETE FROM public.article WHERE id = $1", cmd.article_id) != 1) {
+                    // Collapse 30 sequential DELETE/UPDATE/INSERT RTTs into ONE strict-FIFO PG v3 pipeline RTT!
+                    const std::array<pg::PgPipelineItem, 30> pipe = {{
+                        {"DELETE FROM public.article_revision_cover WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_revision_media WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_document_export WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_text_posting WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_text_document WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_text_property_posting WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_text_property_document WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_revision_property_snapshot WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_property_snapshot_field WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_property_snapshot WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.property_value_command WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.property_value WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.property_article WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_recent_open WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_schedule WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_schedule_receipt r USING public.article_command c WHERE r.actor_id = c.actor_id AND r.command_id = c.command_id AND c.article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_rollback WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.admin_article_trash_restore WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_body_insertion WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_revision_tag WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_revision_category WHERE article_id = $1", aid_p, {}, true},
+                        {"UPDATE public.article_revision_responsibility SET source_snapshot_id = NULL WHERE article_id = $1 AND source_snapshot_id IS NOT NULL", aid_p, {}, true},
+                        {"DELETE FROM public.article_revision_responsibility WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_revision_rights WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_publication_history WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.blog_outbox WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_command WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_revision WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article WHERE id = $1", aid_p, {}, true},
+                        {kInsertPurgeSql, purge_rec_p, {}, true},
+                    }};
+                    auto aff = db.execute_pipeline(pipe);
+                    if (aff[28] != 1) {
                         throw BusinessError(Rejection::Conflict, "The deleted article changed before this action completed.");
                     }
                 } else {
-                    static constexpr std::array<std::string_view, 6> kSealCleanupStmts = {
-                        "DELETE FROM public.author_recent_open WHERE article_id = $1",
-                        "DELETE FROM public.author_text_posting WHERE article_id = $1",
-                        "DELETE FROM public.author_text_document WHERE article_id = $1",
-                        "DELETE FROM public.author_text_property_posting WHERE article_id = $1",
-                        "DELETE FROM public.author_text_property_document WHERE article_id = $1",
-                        "DELETE FROM public.article_schedule WHERE article_id = $1",
+                    const std::array<pg::PgParam, 2> seal_p = {
+                        pg::PgParam::i32(cmd.article_id),
+                        pg::PgParam::i64(cmd.expected_revision),
                     };
-                    for (auto sql : kSealCleanupStmts) {
-                        db.execute_args(sql, cmd.article_id);
-                    }
-                    if (db.execute_args(
+                    // Collapse 8 sequential DELETE/UPDATE/INSERT RTTs into ONE strict-FIFO PG v3 pipeline RTT!
+                    const std::array<pg::PgPipelineItem, 8> pipe = {{
+                        {"DELETE FROM public.author_recent_open WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_text_posting WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_text_document WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_text_property_posting WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.author_text_property_document WHERE article_id = $1", aid_p, {}, true},
+                        {"DELETE FROM public.article_schedule WHERE article_id = $1", aid_p, {}, true},
+                        {
                             "UPDATE public.article SET purged_at = pg_catalog.clock_timestamp() "
                             "WHERE id = $1 AND deleted AND purged_at IS NULL AND published_revision IS NULL AND revision = $2",
-                            cmd.article_id, cmd.expected_revision) != 1) {
+                            seal_p, {}, true,
+                        },
+                        {kInsertPurgeSql, purge_rec_p, {}, true},
+                    }};
+                    auto aff = db.execute_pipeline(pipe);
+                    if (aff[6] != 1) {
                         throw BusinessError(Rejection::Conflict, "The deleted article changed before this action completed.");
                     }
                 }
-
-                db.execute_args(
-                    "INSERT INTO public.admin_article_trash_purge "
-                    "(principal_id, command_id, fingerprint, article_id, expected_revision, disposition) "
-                    "VALUES ($1, $2, $3, $4, $5, $6)",
-                    admin.uuid, cmd.idempotency_key, fp, cmd.article_id, cmd.expected_revision,
-                    static_cast<std::int16_t>(preview.disposition));
 
                 receipt = wire::AdminArticleTrashPurgeReceipt{
                     cmd.article_id, cmd.expected_revision, preview.disposition

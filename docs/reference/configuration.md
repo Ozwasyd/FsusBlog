@@ -89,8 +89,8 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `FSUSBLOG_PUBLIC_SEARCH_MODE` | `"server"` | `"server" \| "auto" \| "local"` | Controls client/server public search mode; invalid values fail closed |
 | `FSUSBLOG_LOCAL_SEARCH_CORPUS` | `1` | bool | Builds local FSPK v4 search shards (`<= 128` pages / `64 MiB`) |
 | `FSUSBLOG_WIDE_SEARCH_CORPUS` | `1` | bool | Builds wide FSPK v4 search corpus (`<= 512` pages / `256 MiB`, disk-spooled > `32 MiB`) |
-| `FSUSBLOG_SNAPSHOT_PREWARM_WORKERS` | `0` (auto) | integer `0..4` | CPU-only article prewarm workers (`0` = up to `min(cores/2, 4)`; `1` = serial; empty `""` throws) |
-| `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` | `0` (auto) | integer `0..4` | CPU-only changed-document search analysis workers (`0..4`; empty `""` throws) |
+| `FSUSBLOG_SNAPSHOT_PREWARM_WORKERS` | `0` (auto) | integer `0..16` | CPU-only article prewarm workers (`0` = up to `min(cores/2, 16)`; `1` = serial; empty `""` throws) |
+| `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` | `0` (auto) | integer `0..16` | CPU-only changed-document search analysis workers (`0..16`; empty `""` throws) |
 | `FSUSBLOG_PUBLIC_HOT_ARTICLES` | `1` | bool | Enables `/api/binary/article/hot/{size}.aeds` and 30 s hot-ranking refresh |
 | `FSUSBLOG_ARTICLE_READ_PROOF` | `1` | bool | Enables verified `8000 ms` dwell article read-proof endpoints |
 | `FSUSBLOG_SITE_TRAFFIC` | `1` | bool | Enables 30-day traffic observation, 10 s flush, 29-day prune, and admin traffic report |

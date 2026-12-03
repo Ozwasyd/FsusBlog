@@ -801,31 +801,113 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         w.i32(cnt);
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            const std::size_t n = targets.size();
+            struct ProbeState {
+                bool comment_found = false;
+                std::int16_t mod_status = -1;
+                std::int64_t mod_ver = 0;
+                bool claimed_other = false;
+            };
+            std::vector<ProbeState> probes(n);
+            std::vector<std::array<pg::PgParam, 2>> target_params;
+            target_params.reserve(n);
             for (const auto& [aid, cid] : targets) {
-                std::array<pg::PgParam, 2> cp = {pg::PgParam::i32(aid), pg::PgParam::i64(cid)};
-                auto crows = db.query("SELECT moderation_status, moderation_version FROM public.comment WHERE article_id = $1 AND id = $2 FOR UPDATE", cp);
-                if (crows.empty() || crows[0][0].as_i16() != 0) throw BusinessError(Rejection::Conflict, "Target comment not pending.");
-                auto existing_claim = db.query(
-                    "SELECT principal_id FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2 AND expires_at > pg_catalog.clock_timestamp()", cp);
-                if (!existing_claim.empty() && existing_claim[0][0].as_uuid() != admin.uuid) {
+                target_params.push_back({pg::PgParam::i32(aid), pg::PgParam::i64(cid)});
+            }
+
+            // Batch 1: lock all target comments + check existing claims in ONE PG v3 pipeline RTT (2*N RTTs -> 1 RTT!)
+            std::vector<pg::PgPipelineItem> probe_pipe;
+            probe_pipe.reserve(n * 2);
+            constexpr std::string_view kLockCommentSql =
+                "SELECT moderation_status, moderation_version FROM public.comment WHERE article_id = $1 AND id = $2 FOR UPDATE";
+            constexpr std::string_view kCheckClaimSql =
+                "SELECT principal_id FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2 AND expires_at > pg_catalog.clock_timestamp()";
+            for (std::size_t i = 0; i < n; ++i) {
+                probe_pipe.push_back({
+                    kLockCommentSql,
+                    target_params[i],
+                    [&probes, i](const pg::PgRowView& rv) {
+                        if (rv.size() >= 2) {
+                            probes[i].comment_found = true;
+                            probes[i].mod_status = rv.as_i16(0);
+                            probes[i].mod_ver = rv.as_i64(1);
+                        }
+                    },
+                    false,
+                });
+                probe_pipe.push_back({
+                    kCheckClaimSql,
+                    target_params[i],
+                    [&probes, i, &admin](const pg::PgRowView& rv) {
+                        if (rv.size() >= 1 && rv.as_uuid(0) != admin.uuid) {
+                            probes[i].claimed_other = true;
+                        }
+                    },
+                    false,
+                });
+            }
+            (void)db.execute_pipeline(probe_pipe);
+
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!probes[i].comment_found || probes[i].mod_status != 0) {
+                    throw BusinessError(Rejection::Conflict, "Target comment not pending.");
+                }
+                if (probes[i].claimed_other) {
                     throw BusinessError(Rejection::Conflict, "Target comment is claimed by another moderator.");
                 }
+            }
+
+            // Batch 2: upsert all N claims in ONE PG v3 pipeline RTT (N RTTs -> 1 RTT!)
+            std::vector<std::string> tokens;
+            tokens.reserve(n);
+            std::vector<std::array<pg::PgParam, 8>> claim_params;
+            claim_params.reserve(n);
+            std::vector<std::pair<std::int64_t, std::int64_t>> returned_vers(n, {0, 0});
+            std::vector<pg::PgPipelineItem> claim_pipe;
+            claim_pipe.reserve(n);
+            constexpr std::string_view kUpsertClaimSql =
+                "INSERT INTO public.admin_comment_claim "
+                "(article_id, comment_id, principal_id, session_digest, admin_generation, claim_digest, "
+                " claim_generation, claim_version, claimed_comment_version, expires_at, state) "
+                "VALUES ($1, $2, $3, $4, $5, $6, 1, 1, $7, $8, 1) "
+                "ON CONFLICT (article_id, comment_id) DO UPDATE SET "
+                "principal_id = EXCLUDED.principal_id, session_digest = EXCLUDED.session_digest, "
+                "admin_generation = EXCLUDED.admin_generation, claim_digest = EXCLUDED.claim_digest, "
+                "claim_generation = public.admin_comment_claim.claim_generation + 1, "
+                "claim_version = public.admin_comment_claim.claim_version + 1, "
+                "claimed_comment_version = EXCLUDED.claimed_comment_version, expires_at = EXCLUDED.expires_at, state = 1 "
+                "RETURNING claim_generation, claim_version";
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto [aid, cid] = targets[i];
                 auto [tok, dig] = crypto::generate_token_43();
-                std::int64_t cver = crows[0][1].as_i64();
-                auto vr = db.query_args("INSERT INTO public.admin_comment_claim "
-                    "(article_id, comment_id, principal_id, session_digest, admin_generation, claim_digest, "
-                    " claim_generation, claim_version, claimed_comment_version, expires_at, state) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, 1, 1, $7, $8, 1) "
-                    "ON CONFLICT (article_id, comment_id) DO UPDATE SET "
-                    "principal_id = EXCLUDED.principal_id, session_digest = EXCLUDED.session_digest, "
-                    "admin_generation = EXCLUDED.admin_generation, claim_digest = EXCLUDED.claim_digest, "
-                    "claim_generation = public.admin_comment_claim.claim_generation + 1, "
-                    "claim_version = public.admin_comment_claim.claim_version + 1, "
-                    "claimed_comment_version = EXCLUDED.claimed_comment_version, expires_at = EXCLUDED.expires_at, state = 1 "
-                    "RETURNING claim_generation, claim_version",
-                    aid, cid, admin.uuid, admin.token_sha256, admin.generation, dig, cver, pg::PgTimestamptz{exp_ms});
-                w.i32(aid).i64(cid).i64(cver).text(tok, wire::limits::AdminModerationClaimTokenBytes)
-                 .i64(vr[0][0].as_i64()).i64(vr[0][1].as_i64()).i64(exp_ms);
+                tokens.push_back(std::move(tok));
+                claim_params.push_back({
+                    pg::PgParam::i32(aid),
+                    pg::PgParam::i64(cid),
+                    pg::PgParam::uuid(admin.uuid),
+                    pg::PgParam::bytea(admin.token_sha256),
+                    pg::PgParam::i64(admin.generation),
+                    pg::PgParam::bytea(dig),
+                    pg::PgParam::i64(probes[i].mod_ver),
+                    pg::PgParam::timestamptz_ms(exp_ms),
+                });
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                claim_pipe.push_back({
+                    kUpsertClaimSql,
+                    claim_params[i],
+                    [&returned_vers, i](const pg::PgRowView& rv) {
+                        if (rv.size() >= 2) returned_vers[i] = {rv.as_i64(0), rv.as_i64(1)};
+                    },
+                    false,
+                });
+            }
+            (void)db.execute_pipeline(claim_pipe);
+
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto [aid, cid] = targets[i];
+                w.i32(aid).i64(cid).i64(probes[i].mod_ver).text(tokens[i], wire::limits::AdminModerationClaimTokenBytes)
+                 .i64(returned_vers[i].first).i64(returned_vers[i].second).i64(exp_ms);
             }
         });
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminModerationBatchClaims, w.written()));
@@ -874,28 +956,84 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp()) RETURNING id",
                 admin.uuid, admin.token_sha256, static_cast<std::int16_t>(decision), cnt)->as_i64();
 
+            const std::size_t n = items.size();
+            std::vector<std::array<std::uint8_t, 32>> claim_digests;
+            claim_digests.reserve(n);
             for (const auto& it : items) {
                 auto cdig = digest_tok43(it.tok);
                 if (!cdig) throw BusinessError(Rejection::Invalid, "Invalid batch claim token.");
-                if (!db.scalar_args("SELECT 1 FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2 "
-                               "AND principal_id = $3 AND claim_digest = $4 AND claim_generation = $5 AND claim_version = $6 "
-                               "AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE",
-                    it.aid, it.cid, admin.uuid, *cdig, it.cg, it.cv)) {
-                    throw BusinessError(Rejection::Conflict, "Batch claim expired or superseded.");
+                claim_digests.push_back(*cdig);
+            }
+
+            // Batch 1: verify claims FOR UPDATE + update comments + insert moderation rows + delete claims in ONE pipeline RTT (4*N RTTs -> 1 RTT!)
+            std::deque<std::vector<pg::PgParam>> param_arena;
+            std::vector<pg::PgPipelineItem> pipe;
+            pipe.reserve(n * 4);
+            std::vector<bool> claim_ok(n, false);
+            std::vector<std::int64_t> mod_ids(n, 0);
+
+            constexpr std::string_view kVerifyClaimSql =
+                "SELECT 1 FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2 "
+                "AND principal_id = $3 AND claim_digest = $4 AND claim_generation = $5 AND claim_version = $6 "
+                "AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE";
+            constexpr std::string_view kUpdateCommentSql =
+                "UPDATE public.comment SET moderation_status = $1, moderation_version = moderation_version + 1 "
+                "WHERE article_id = $2 AND id = $3 AND moderation_status = 0 AND moderation_version = $4";
+            constexpr std::string_view kInsertModSql =
+                "INSERT INTO public.admin_comment_moderation "
+                "(article_id, comment_id, principal_id, previous_status, next_status, reason, happened_at, comment_version) "
+                "VALUES ($1, $2, $3, 0, $4, $5, pg_catalog.clock_timestamp(), $6) RETURNING id";
+            constexpr std::string_view kDeleteClaimSql =
+                "DELETE FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2";
+
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& it = items[i];
+                auto& p1 = param_arena.emplace_back(std::vector<pg::PgParam>{
+                    pg::PgParam::i32(it.aid), pg::PgParam::i64(it.cid), pg::PgParam::uuid(admin.uuid),
+                    pg::PgParam::bytea(claim_digests[i]), pg::PgParam::i64(it.cg), pg::PgParam::i64(it.cv),
+                });
+                pipe.push_back({kVerifyClaimSql, p1, [&claim_ok, i](const pg::PgRowView&) { claim_ok[i] = true; }, false});
+
+                auto& p2 = param_arena.emplace_back(std::vector<pg::PgParam>{
+                    pg::PgParam::i16(static_cast<std::int16_t>(decision)),
+                    pg::PgParam::i32(it.aid), pg::PgParam::i64(it.cid), pg::PgParam::i64(it.cver),
+                });
+                pipe.push_back({kUpdateCommentSql, p2, {}, true});
+
+                auto& p3 = param_arena.emplace_back(std::vector<pg::PgParam>{
+                    pg::PgParam::i32(it.aid), pg::PgParam::i64(it.cid), pg::PgParam::uuid(admin.uuid),
+                    pg::PgParam::i16(static_cast<std::int16_t>(decision)), pg::PgParam::text(reason),
+                    pg::PgParam::i64(it.cver + 1),
+                });
+                pipe.push_back({
+                    kInsertModSql, p3,
+                    [&mod_ids, i](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) mod_ids[i] = rv.as_i64(0); },
+                    false,
+                });
+
+                auto& p4 = param_arena.emplace_back(std::vector<pg::PgParam>{
+                    pg::PgParam::i32(it.aid), pg::PgParam::i64(it.cid),
+                });
+                pipe.push_back({kDeleteClaimSql, p4, {}, true});
+            }
+            auto aff = db.execute_pipeline(pipe);
+
+            // Fail-closed validation: any conflict aborts and rolls back the entire transaction!
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!claim_ok[i]) throw BusinessError(Rejection::Conflict, "Batch claim expired or superseded.");
+                if (aff[i * 4 + 1] == 0) throw BusinessError(Rejection::Conflict, "Comment moderation state changed concurrently.");
+            }
+
+            // Batch 2: link all N moderation_ids in ONE unnest($2::bigint[]) INSERT! (N RTTs -> 1 RTT)
+            db.execute_args(
+                "INSERT INTO public.admin_comment_batch_item (batch_id, moderation_id) "
+                "SELECT $1, unnest($2::bigint[])",
+                batch_id, mod_ids);
+
+            if (decision == 1) {
+                for (const auto& it : items) {
+                    deliver_approved_reply_notice(runtime, db, it.aid, it.cid, it.cver + 1);
                 }
-                if (db.execute_args("UPDATE public.comment SET moderation_status = $1, moderation_version = moderation_version + 1 "
-                               "WHERE article_id = $2 AND id = $3 AND moderation_status = 0 AND moderation_version = $4",
-                    static_cast<std::int16_t>(decision), it.aid, it.cid, it.cver) == 0) {
-                    throw BusinessError(Rejection::Conflict, "Comment moderation state changed concurrently.");
-                }
-                auto mid = db.scalar_args("INSERT INTO public.admin_comment_moderation "
-                    "(article_id, comment_id, principal_id, previous_status, next_status, reason, happened_at, comment_version) "
-                    "VALUES ($1, $2, $3, 0, $4, $5, pg_catalog.clock_timestamp(), $6) RETURNING id",
-                    it.aid, it.cid, admin.uuid, static_cast<std::int16_t>(decision), reason, it.cver + 1)->as_i64();
-                db.execute_args("INSERT INTO public.admin_comment_batch_item (batch_id, moderation_id) VALUES ($1, $2)",
-                    batch_id, mid);
-                db.execute_args("DELETE FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2", it.aid, it.cid);
-                if (decision == 1) deliver_approved_reply_notice(runtime, db, it.aid, it.cid, it.cver + 1);
             }
         });
         if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);

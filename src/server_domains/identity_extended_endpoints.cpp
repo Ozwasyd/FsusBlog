@@ -43,6 +43,10 @@ namespace {
 [[nodiscard]] std::vector<std::string> issue_mfa_recovery_codes(pg::PgConnection& db, const Uuid& user_id, std::size_t count) {
     std::vector<std::string> out;
     out.reserve(count);
+    std::vector<std::array<pg::PgParam, 2>> params;
+    params.reserve(count);
+    std::vector<pg::PgPipelineItem> pipe;
+    pipe.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         auto raw = crypto::random_bytes(16);
         std::string hex32 = to_lower_hex(raw);
@@ -54,9 +58,14 @@ namespace {
             fmt.append(hex32, g * 4, 4);
         }
         auto dig = crypto::Sha256::hash(raw);
-        db.execute_args("INSERT INTO public.mfa_recovery_code (user_id, digest) VALUES ($1, $2)", user_id, dig);
+        params.push_back({pg::PgParam::uuid(user_id), pg::PgParam::bytea(dig)});
         out.push_back(std::move(fmt));
     }
+    constexpr std::string_view kSql = "INSERT INTO public.mfa_recovery_code (user_id, digest) VALUES ($1, $2)";
+    for (std::size_t i = 0; i < count; ++i) {
+        pipe.push_back({kSql, params[i], {}, true});
+    }
+    if (!pipe.empty()) (void)db.execute_pipeline(pipe);
     return out;
 }
 

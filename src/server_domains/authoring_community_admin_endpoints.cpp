@@ -140,22 +140,22 @@ void clear_session_cookie(const SiteCapabilities& caps, const http::Request& req
 }
 
 void clear_admin_step_up_for_session(pg::PgConnection& db, std::span<const std::uint8_t> session_digest) {
-    static constexpr std::array<std::string_view, 11> kTables = {
-        "public.admin_step_up",
-        "public.admin_site_page_step_up",
-        "public.admin_article_rollback_step_up",
-        "public.admin_appearance_step_up",
-        "public.comment_appeal_admin_step_up",
-        "public.admin_comment_batch_step_up",
-        "public.admin_root_comment_pow_step_up",
-        "public.admin_article_trash_step_up",
-        "public.admin_reader_governance_step_up",
-        "public.admin_site_config_step_up",
-        "public.admin_handle_step_up",
-    };
-    for (auto tbl : kTables) {
-        db.execute_args(std::format("DELETE FROM {} WHERE session_digest = $1", tbl), session_digest);
-    }
+    const std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(session_digest)};
+    // Collapse 11 sequential DELETE RTTs + 11 std::format allocs into 1 static PG v3 pipeline RTT!
+    const std::array<pg::PgPipelineItem, 11> pipe = {{
+        {"DELETE FROM public.admin_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.admin_site_page_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.admin_article_rollback_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.admin_appearance_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.comment_appeal_admin_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.admin_comment_batch_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.admin_root_comment_pow_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.admin_article_trash_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.admin_reader_governance_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.admin_site_config_step_up WHERE session_digest = $1", p, {}, true},
+        {"DELETE FROM public.admin_handle_step_up WHERE session_digest = $1", p, {}, true},
+    }};
+    (void)db.execute_pipeline(pipe);
 }
 
 namespace {
@@ -612,7 +612,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto fp = crypto::Sha256::hash(std::format("publish|{}|{}|{}|{}",
             cmd.id, cmd.expected_revision, cmd.title, cmd.body));
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft result{};
         bool mutated = false;
@@ -648,14 +648,15 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::int32_t next_pub_no = arows[0][1].as_i32() + 1;
             std::int64_t next_rev = cur_rev + 1;
 
-            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                cmd.id, next_rev, cmd.title, cmd.body);
-            copy_revision_metadata(db, cmd.id, cur_rev, next_rev);
-
-            // Batch A: strict-FIFO PG v3 pipeline while holding article FOR UPDATE (7 RTTs -> 1 RTT)
+            // Fused Batch A: INSERT revision + 6 copy_revision_metadata + 7 publication writes in ONE PG v3 pipeline RTT! (3 RTTs -> 1 RTT)
             using P = pg::PgParam;
             const std::int64_t pub_ts_ms = unix_ms_now();
+            const std::array<P, 4> ins_rev_p = {
+                P::i32(cmd.id), P::i64(next_rev), P::text(cmd.title), P::text(cmd.body),
+            };
+            const std::array<P, 3> copy_meta_p = {
+                P::i32(cmd.id), P::i64(cur_rev), P::i64(next_rev),
+            };
             const std::array<P, 5> upd_art_p = {
                 P::i64(next_rev), P::text(cmd.title), P::text(cmd.body), P::i32(next_pub_no), P::i32(cmd.id),
             };
@@ -674,7 +675,47 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::int32_t ev_no = 1;
 
             std::vector<pg::PgPipelineItem> batch_a;
-            batch_a.reserve(7);
+            batch_a.reserve(14);
+            batch_a.push_back({
+                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                ins_rev_p, {}, true,
+            });
+            batch_a.push_back({
+                "UPDATE public.article_revision dst SET author_summary = src.author_summary "
+                "FROM public.article_revision src "
+                "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3",
+                copy_meta_p, {}, true,
+            });
+            batch_a.push_back({
+                "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
+                "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2",
+                copy_meta_p, {}, true,
+            });
+            batch_a.push_back({
+                "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
+                "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2",
+                copy_meta_p, {}, true,
+            });
+            batch_a.push_back({
+                "INSERT INTO public.article_revision_rights "
+                "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+                " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
+                "SELECT $1, $3, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+                "       attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled "
+                "FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2",
+                copy_meta_p, {}, true,
+            });
+            batch_a.push_back({
+                "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
+                "SELECT $1, $3, asset_id FROM public.article_revision_media WHERE article_id = $1 AND revision = $2",
+                copy_meta_p, {}, true,
+            });
+            batch_a.push_back({
+                "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
+                "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2",
+                copy_meta_p, {}, true,
+            });
             batch_a.push_back({
                 "UPDATE public.article SET revision = $1, published_revision = $1, title = $2, body = $3, "
                 "publication_count = $4, updated_at = pg_catalog.clock_timestamp() WHERE id = $5",
@@ -732,7 +773,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             }
             (void)db.execute_pipeline(batch_a);
 
-            // Batch B: history + publication_rights + outbox in 1 strict-FIFO pipeline RTT (3 RTTs -> 1 RTT)
+            // Batch B: history + publication_rights + outbox + media-existence probe in 1 strict-FIFO pipeline RTT
             std::string hist_kind = prev_pub_id ? "replace" : "publish";
             const std::array<P, 10> hist_p = {
                 P::i32(cmd.id),
@@ -749,7 +790,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             const std::array<P, 3> pub_rights_p = {P::i32(cmd.id), P::i64(pub_id), P::i64(next_rev)};
             std::int64_t rights_snapshot_id = 0;
             std::int64_t outbox_id = 0;
-            const std::array<pg::PgPipelineItem, 3> batch_b = {{
+            bool has_attached_media = false;
+            const std::array<pg::PgPipelineItem, 4> batch_b = {{
                 {
                     "INSERT INTO public.article_publication_history "
                     "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
@@ -775,11 +817,21 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     },
                     false,
                 },
+                {
+                    "SELECT EXISTS (SELECT 1 FROM public.article_revision_media WHERE article_id = $1 AND revision = $2)",
+                    rev_rights_p,
+                    [&has_attached_media](const pg::PgRowView& rv) {
+                        if (rv.size() > 0 && !rv.is_null(0)) has_attached_media = rv.as_bool(0);
+                    },
+                    false,
+                },
             }};
             (void)db.execute_pipeline(batch_b);
 
-            // Materialize attached draft images & cover into content-addressed public media
-            materialize_publication_media(runtime, db, cmd.id, pub_id, next_rev);
+            // Materialize attached draft images & cover into content-addressed public media (0 extra RTTs for text-only posts!)
+            if (has_attached_media) {
+                materialize_publication_media(runtime, db, cmd.id, pub_id, next_rev);
+            }
 
             // Emit Native Publication Proofs v2 (canonical hash + ECDSA P-256 signature + transparency log head)
             record_publication_proof_v2(

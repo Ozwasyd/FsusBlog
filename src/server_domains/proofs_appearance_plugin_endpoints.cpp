@@ -56,17 +56,55 @@ struct AppearancePackageInfo {
 };
 
 // Scans FSUSBLOG_APPEARANCE_ROOT for .fstheme / .fsfont ZIP bundles (validating manifest + CSS safety + optional Ed25519 signature)
-[[nodiscard]] std::vector<AppearancePackageInfo> scan_appearance_catalog(const ServerRuntimeContext& runtime) {
-    std::vector<AppearancePackageInfo> out;
-    if (runtime.capabilities.appearance_root.empty() || !sys::stat_path(runtime.capabilities.appearance_root).is_directory) {
-        return out;
+// Stat-fingerprinted cache avoids disk reads, ZIP decompression, SHA-256 & Ed25519 verification when directory entries are unchanged.
+[[nodiscard]] std::shared_ptr<const std::vector<AppearancePackageInfo>> scan_appearance_catalog_cached(const ServerRuntimeContext& runtime) {
+    static const auto kEmpty = std::make_shared<const std::vector<AppearancePackageInfo>>();
+    const std::string& root = runtime.capabilities.appearance_root;
+    if (root.empty() || !sys::stat_path(root).is_directory) {
+        return kEmpty;
     }
+
+    struct AppearanceCacheEntry {
+        std::string root;
+        std::array<std::uint8_t, 32> stat_sha{};
+        std::shared_ptr<const std::vector<AppearancePackageInfo>> pkgs;
+    };
+    static std::mutex cache_mu;
+    static AppearanceCacheEntry cache;
+
+    std::vector<std::string> candidate_names;
+    std::array<std::uint8_t, 32> stat_sha{};
     try {
-        auto dir = sys::DirFd::open_dir(runtime.capabilities.appearance_root, false, false);
-        for (const auto& name : dir.list_entries()) {
+        auto dir = sys::DirFd::open_dir(root, false, false);
+        auto entries = dir.list_entries();
+        std::ranges::sort(entries);
+        crypto::Sha256 h;
+        h.update(root);
+        auto feed_u64 = [&](std::uint64_t v) { std::uint8_t b[8]; write_u64_le(b, v); h.update(b); };
+        for (const auto& name : entries) {
             bool is_theme = name.ends_with(".fstheme") || name.ends_with(".css");
             bool is_font = name.ends_with(".fsfont") || name.ends_with(".woff2");
             if (!is_theme && !is_font) continue;
+            const auto st = dir.stat_no_follow(name);
+            if (!st.exists || !st.is_regular) continue;
+            candidate_names.push_back(name);
+            h.update(name);
+            feed_u64(st.size);
+            feed_u64(static_cast<std::uint64_t>(st.mtime_unix_ms));
+            feed_u64(st.inode);
+        }
+        stat_sha = h.finalize();
+        {
+            std::lock_guard lk(cache_mu);
+            if (cache.pkgs && cache.root == root && cache.stat_sha == stat_sha) {
+                return cache.pkgs;
+            }
+        }
+
+        auto out = std::make_shared<std::vector<AppearancePackageInfo>>();
+        out->reserve(std::min<std::size_t>(candidate_names.size(), wire::limits::AdminAppearanceMaximumItems));
+        for (const auto& name : candidate_names) {
+            bool is_font = name.ends_with(".fsfont") || name.ends_with(".woff2");
             auto raw = dir.open_readonly_no_follow(name).read_all(2 * 1024 * 1024);
             std::string dig = to_lower_hex(crypto::Sha256::hash(raw));
             AppearancePackageInfo info;
@@ -79,7 +117,7 @@ struct AppearancePackageInfo {
                 std::string css(reinterpret_cast<const char*>(raw.data()), raw.size());
                 if (!is_css_safe_v2(css)) continue;
                 info.css_content = std::move(css);
-                out.push_back(std::move(info));
+                out->push_back(std::move(info));
                 continue;
             }
             if (name.ends_with(".woff2")) {
@@ -87,15 +125,15 @@ struct AppearancePackageInfo {
                 info.name = name;
                 info.family = "FsusCustomFont";
                 info.license_name = "OFL-1.1";
-                out.push_back(std::move(info));
+                out->push_back(std::move(info));
                 continue;
             }
-            auto entries = zip::read_zip_archive(raw, 64, 4 * 1024 * 1024);
-            if (!entries) continue;
+            auto zip_entries = zip::read_zip_archive(raw, 64, 4 * 1024 * 1024);
+            if (!zip_entries) continue;
             const std::vector<std::uint8_t>* manifest_b = nullptr;
             const std::vector<std::uint8_t>* sig_b = nullptr;
             const std::vector<std::uint8_t>* pub_b = nullptr;
-            for (const auto& e : *entries) {
+            for (const auto& e : *zip_entries) {
                 if (e.path == "manifest.json") manifest_b = &e.data;
                 else if (e.path == "signature.ed25519") sig_b = &e.data;
                 else if (e.path == "public.ed25519") pub_b = &e.data;
@@ -124,11 +162,19 @@ struct AppearancePackageInfo {
                 }
             }
             if (!info.css_content.empty() && !is_css_safe_v2(info.css_content)) continue;
-            out.push_back(std::move(info));
-            if (out.size() >= wire::limits::AdminAppearanceMaximumItems) break;
+            out->push_back(std::move(info));
+            if (out->size() >= wire::limits::AdminAppearanceMaximumItems) break;
         }
+        std::shared_ptr<const std::vector<AppearancePackageInfo>> frozen = std::move(out);
+        {
+            std::lock_guard lk(cache_mu);
+            cache.root = root;
+            cache.stat_sha = stat_sha;
+            cache.pkgs = frozen;
+        }
+        return frozen;
     } catch (...) {}
-    return out;
+    return kEmpty;
 }
 
 } // namespace
@@ -160,12 +206,26 @@ void ScheduledTransparencyHead::finish(pg::PgConnection& db) {
     if (receipts.empty()) return;
     // Article writes and receipt signing are complete; acquire the shared
     // head row only for the ordered append and commit.
-    auto old = db.query("SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE");
-    if (old.empty()) throw pg::PgError("Established transparency head vanished during scheduled batch.");
-    auto seq = old[0][0].as_i64();
+    bool has_head = false;
+    std::int64_t seq = 0;
     std::array<std::uint8_t, 32> previous{};
-    const auto bytes = old[0][1].as_bytes();
-    if (bytes.size() == 32) std::memcpy(previous.data(), bytes.data(), 32);
+    (void)db.query_each(
+        "SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
+        {},
+        [&](const pg::PgRowView& rv) {
+            if (rv.size() >= 2 && !has_head) {
+                has_head = true;
+                seq = rv.as_i64(0);
+                if (rv.is_binary(1)) {
+                    auto b = rv.as_bytes_view(1);
+                    if (b.size() == 32) std::memcpy(previous.data(), b.data(), 32);
+                } else {
+                    auto b = rv.as_bytes(1);
+                    if (b.size() == 32) std::memcpy(previous.data(), b.data(), 32);
+                }
+            }
+        });
+    if (!has_head) throw pg::PgError("Established transparency head vanished during scheduled batch.");
     using P = pg::PgParam;
     struct AppendParams {
         std::array<P, 7> proof;
@@ -282,21 +342,6 @@ void record_publication_proof_v2(
     if (!found) return;
     auto policy_sha = crypto::Sha256::hash(std::format("rights:{}:{}", rights_snapshot_id, publication_id));
 
-    db.execute_args("INSERT INTO public.article_publication_canonical "
-        "(publication_id, article_id, revision, publication_no, published_at, transition, rights_snapshot_id, outbox_id, outbox_kind, canonical_version, content_sha256, policy_sha256) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'publish', $9, $10, $11) ON CONFLICT DO NOTHING",
-        publication_id,
-        article_id,
-        revision,
-        publication_no,
-        pg::PgTimestamptz{published_at_ms},
-        transition,
-        rights_snapshot_id,
-        outbox_id,
-        3,
-        content_sha,
-        policy_sha);
-
     std::string receipt_payload = std::format(
         "fsusblog:publication-proof:v2|{}|{}|{}|{}|{}|{}|{}",
         origin, article_id, publication_id, revision, publication_no,
@@ -304,7 +349,16 @@ void record_publication_proof_v2(
     auto sig = crypto::p256_sign_p1363(*scalar, as_bytes(receipt_payload));
     auto receipt_sha = crypto::Sha256::hash(receipt_payload);
 
+    constexpr std::string_view kInsertCanonical =
+        "INSERT INTO public.article_publication_canonical "
+        "(publication_id, article_id, revision, publication_no, published_at, transition, rights_snapshot_id, outbox_id, outbox_kind, canonical_version, content_sha256, policy_sha256) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'publish', $9, $10, $11) ON CONFLICT DO NOTHING";
+
     if (deferred_head) {
+        db.execute_args(kInsertCanonical,
+            publication_id, article_id, revision, publication_no,
+            pg::PgTimestamptz{published_at_ms}, transition, rights_snapshot_id, outbox_id,
+            3, content_sha, policy_sha);
         deferred_head->receipts.push_back(ScheduledTransparencyHead::Receipt{
             publication_id, published_at_ms, spki_sha, receipt_sha, sig, std::move(origin), std::move(key_id),
         });
@@ -312,13 +366,23 @@ void record_publication_proof_v2(
         return;
     }
 
-    auto prev_head = db.query("SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE");
-    std::int64_t next_seq = prev_head.empty() ? 1 : prev_head[0][0].as_i64() + 1;
+    std::int64_t next_seq = 1;
     std::array<std::uint8_t, 32> prev_sha{};
-    if (!prev_head.empty()) {
-        auto pb = prev_head[0][1].as_bytes();
-        if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
-    }
+    (void)db.query_each(
+        "SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
+        {},
+        [&](const pg::PgRowView& rv) {
+            if (rv.size() >= 2) {
+                next_seq = rv.as_i64(0) + 1;
+                if (rv.is_binary(1)) {
+                    auto pb = rv.as_bytes_view(1);
+                    if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
+                } else {
+                    auto pb = rv.as_bytes(1);
+                    if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
+                }
+            }
+        });
     crypto::Sha256 eh;
     eh.update("fsusblog:transparency-entry:v2");
     eh.update(prev_sha);
@@ -328,9 +392,13 @@ void record_publication_proof_v2(
     std::string head_msg = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
     auto head_sig = crypto::p256_sign_p1363(*scalar, as_bytes(head_msg));
 
-    // A single ordered pipeline sync, not concurrent statements. The foreign
-    // keys require proof -> digest entry -> singleton head in this transaction.
+    // A single ordered pipeline sync: canonical -> proof -> digest entry -> singleton head (saves 1 PG RTT!).
     using P = pg::PgParam;
+    const std::array<P, 11> canonical_p = {
+        P::i64(publication_id), P::i32(article_id), P::i64(revision), P::i32(publication_no),
+        P::timestamptz_ms(published_at_ms), P::text(transition), P::i64(rights_snapshot_id),
+        P::i64(outbox_id), P::i32(3), P::bytea(content_sha), P::bytea(policy_sha),
+    };
     const std::array proof = {
         P::i64(publication_id), P::text(origin), P::text(key_id), P::bytea(spki_sha),
         P::bytea(sig), P::i64(next_seq), P::timestamptz_ms(published_at_ms),
@@ -343,19 +411,11 @@ void record_publication_proof_v2(
         P::i64(next_seq), P::bytea(entry_sha), P::text(origin), P::text(key_id),
         P::bytea(spki_sha), P::bytea(head_sig),
     };
-    const std::array<pg::PgPipelineItem, 3> pipe = {{
-        {
-            kInsertPublicationReceipt,
-            proof, {}, true,
-        },
-        {
-            kInsertTransparencyEntry,
-            entry, {}, true,
-        },
-        {
-            kUpsertTransparencyHead,
-            head, {}, true,
-        },
+    const std::array<pg::PgPipelineItem, 4> pipe = {{
+        {kInsertCanonical, canonical_p, {}, true},
+        {kInsertPublicationReceipt, proof, {}, true},
+        {kInsertTransparencyEntry, entry, {}, true},
+        {kUpsertTransparencyHead, head, {}, true},
     }};
     (void)db.execute_pipeline(pipe);
 }
@@ -611,7 +671,8 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     });
 
     add_admin_cached_route(router, runtime, Method::Get, wire::routes::AdminAppearanceCatalog, [&runtime](const AuthenticatedActor& admin, const http::Request&) {
-        auto pkgs = scan_appearance_catalog(runtime);
+        auto pkgs_ptr = scan_appearance_catalog_cached(runtime);
+        const auto& pkgs = *pkgs_ptr;
         wire::Writer w;
         w.i32(static_cast<std::int32_t>(pkgs.size()));
         for (const auto& p : pkgs) {
@@ -661,7 +722,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto dig = req.query_bounded("digest", 64).value_or("");
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        for (const auto& p : scan_appearance_catalog(runtime)) {
+        for (const auto& p : *scan_appearance_catalog_cached(runtime)) {
             if (p.is_font && p.digest == dig) {
                 wire::AdminAppearanceFontDetail det{
                     p.id, p.version, p.digest, p.name, p.family, p.license_name, p.license_text,
@@ -727,7 +788,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
             r.set_header("Cache-Control", expected_digest.empty() ? "public, max-age=60" : "no-store");
             return r;
         }
-        for (const auto& p : scan_appearance_catalog(runtime)) {
+        for (const auto& p : *scan_appearance_catalog_cached(runtime)) {
             if (!p.is_font && p.digest == active) {
                 std::vector<std::uint8_t> b(p.css_content.begin(), p.css_content.end());
                 auto r = http::Response::bytes_owned(std::move(b), "text/css; charset=utf-8", 200);
@@ -741,7 +802,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
 
     auto serve_appearance_font = [&runtime](std::string_view expected_digest) -> http::Response {
         if (!is_lower_hex(expected_digest, 64)) return http::Response::text("Not found.", 404);
-        for (const auto& p : scan_appearance_catalog(runtime)) {
+        for (const auto& p : *scan_appearance_catalog_cached(runtime)) {
             if (p.is_font && (p.digest == expected_digest || (!p.woff2_bytes.empty() && to_lower_hex(crypto::Sha256::hash(p.woff2_bytes)) == expected_digest))) {
                 auto r = http::Response::bytes_owned(p.woff2_bytes, "font/woff2", 200);
                 r.set_header("Cache-Control", "public, max-age=31536000, immutable");
