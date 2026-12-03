@@ -8,6 +8,7 @@ import type { SearchQueryPlan } from '../../Contracts/search-query-plan.ts'
 import type { ArticleCard } from '../../Contracts/public-articles.ts'
 import {
   wideSearchReadWindowBytes, wideSearchReadWindowPages, withWideSearchStorage, type WideSearchStorage,
+  type WideSearchStorageOwner, type WideSearchStorageWindow,
 } from './wideSearchStorage.ts'
 import {
   fetchWideSearchManifest, fetchWideSearchPage, verifyWideSearchGeneration, verifyWideSearchPageBytes, wideSearchAttemptMs,
@@ -15,7 +16,8 @@ import {
 } from './wideSearchWire.ts'
 
 type Result = { frame: Uint8Array<ArrayBuffer>; identity: WideSearchIdentity | null }
-type CachedCorpus = { manifest: WideSearchManifest; owner: string }
+type CachedCorpus = WideSearchStorageOwner & { manifest: WideSearchManifest }
+type CorpusWindow = WideSearchStorageWindow & { parts: readonly WideSearchPage[] }
 type CachedRanking = {
   corpus: CachedCorpus
   normalizedQuery: string
@@ -29,6 +31,27 @@ const maxVerifiedPageCacheBytes = 32 * 1024 * 1024 // Cap per-search verified RA
 
 function sameIdentity(left: WideSearchIdentity, right: WideSearchIdentity) {
   return left.generation === right.generation && left.digest === right.digest && left.pageCount === right.pageCount
+}
+
+function sameOwner(left: WideSearchStorageOwner | undefined, right: WideSearchStorageOwner) {
+  return left !== undefined && left.owner === right.owner && left.layout === right.layout
+}
+
+function corpusWindows(pages: readonly WideSearchPage[]): CorpusWindow[] {
+  const windows: CorpusWindow[] = []
+  for (let start = 0; start < pages.length;) {
+    let end = start + 1
+    let length = pages[start].length
+    // A single valid page may exceed the window budget.
+    while (end < pages.length && end - start < wideSearchReadWindowPages &&
+        length + pages[end].length <= wideSearchReadWindowBytes) {
+      length += pages[end].length
+      end++
+    }
+    windows.push({ parts: pages.slice(start, end), length })
+    start = end
+  }
+  return windows
 }
 
 function parsePage(bytes: Uint8Array, page: WideSearchPage, terms: readonly number[]) {
@@ -99,9 +122,9 @@ export function createWideSearch() {
   let ranking: CachedRanking | undefined
 
   async function forget(storage: WideSearchStorage, corpus: CachedCorpus) {
-    if (retained?.owner === corpus.owner) retained = undefined
-    if (ranking?.corpus.owner === corpus.owner) ranking = undefined
-    await storage.discard(corpus.owner)
+    if (sameOwner(retained, corpus)) retained = undefined
+    if (sameOwner(ranking?.corpus, corpus)) ranking = undefined
+    await storage.discard(corpus)
   }
 
   async function invalidate(identity: WideSearchIdentity) {
@@ -162,29 +185,33 @@ export function createWideSearch() {
 
     async function run(storage: WideSearchStorage) {
       check(attempt)
-      const existing = await storage.select(manifest)
+      const windows = corpusWindows(manifest.pages)
+      const existing = await storage.select(manifest, windows.length)
       // A different tab may have held the lock while the published generation changed.
       try {
         await verifyWideSearchGeneration(manifest, attempt)
       } catch (error) {
         if (existing !== undefined && (error instanceof ProtocolError || error instanceof ApiError &&
             (error.status === 409 || error.status === 404))) {
-          await discard(storage, { manifest, owner: existing })
+          await discard(storage, { manifest, ...existing })
         }
         throw error
       }
       check(attempt)
-      const corpus: CachedCorpus = { manifest, owner: existing ?? await storage.begin(manifest) }
+      const owner = existing ?? await storage.begin(manifest, windows.length)
+      const corpus: CachedCorpus = { manifest, ...owner }
       let sealed = existing !== undefined
       const verifiedPages = new Map<number, Uint8Array<ArrayBuffer>>()
       let verifiedCacheBytes = 0
       const rememberVerifiedPage = (pageNumber: number, bytes: Uint8Array<ArrayBuffer>) => {
         if (verifiedPages.has(pageNumber) || verifiedCacheBytes + bytes.byteLength > maxVerifiedPageCacheBytes) return
-        verifiedPages.set(pageNumber, bytes)
-        verifiedCacheBytes += bytes.byteLength
+        // Retained pages must own their bytes so a small view cannot pin a full packed window.
+        const retainedPage = bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice()
+        verifiedPages.set(pageNumber, retainedPage)
+        verifiedCacheBytes += retainedPage.buffer.byteLength
       }
       try {
-        if (!sealed) {
+        if (!sealed && owner.layout === 'packed') {
           const pages = manifest.pages
           const fetchCtrl = new AbortController()
           const fetchSignal = AbortSignal.any([attempt, fetchCtrl.signal])
@@ -201,23 +228,27 @@ export function createWideSearch() {
           }
           try {
             schedulePrefetch()
-            for (const part of pages) {
+            for (const window of windows) {
+              const bodies: Uint8Array<ArrayBuffer>[] = []
+              for (const part of window.parts) {
+                check(attempt)
+                const pending = inflight.get(part.number) ?? fetchWideSearchPage(manifest, part, fetchSignal)
+                inflight.delete(part.number)
+                const bytes = await pending
+                schedulePrefetch()
+                parsePage(bytes, part, [])
+                bodies.push(bytes)
+              }
               check(attempt)
-              const pending = inflight.get(part.number) ?? fetchWideSearchPage(manifest, part, fetchSignal)
-              inflight.delete(part.number)
-              const bytes = await pending
-              schedulePrefetch()
-              parsePage(bytes, part, [])
-              check(attempt)
-              await storage.append(corpus.owner, part.number, bytes)
-              rememberVerifiedPage(part.number, bytes)
+              await storage.append(owner, window, bodies)
+              for (let i = 0; i < bodies.length; i++) rememberVerifiedPage(window.parts[i].number, bodies[i])
             }
           } finally {
             fetchCtrl.abort()
           }
           await verifyWideSearchGeneration(manifest, attempt)
           check(attempt)
-          await storage.seal(corpus.owner)
+          await storage.seal(owner)
           sealed = true
         }
         retained = corpus
@@ -230,30 +261,23 @@ export function createWideSearch() {
         }
         const read: ReadPageBytes = async part => {
           check(scoring)
-          return verifiedPages.get(part.number) ??
-            await verifyStoredPage(part, await storage.read(corpus.owner, part.number))
+          const cached = verifiedPages.get(part.number)
+          if (cached) return cached
+          const window = windows.find(({ parts }) =>
+            part.number >= parts[0].number && part.number < parts[0].number + parts.length)
+          if (!window) throw new ProtocolError('Missing wide search page window')
+          const [bytes] = await storage.readWindow(owner, window, [part], scoring)
+          return await verifyStoredPage(part, bytes)
         }
         const scan: ScanPages = async visit => {
-          const pages = manifest.pages
-          for (let start = 0; start < pages.length;) {
+          for (const window of windows) {
             check(scoring)
-            let end = start + 1
-            let byteCount = pages[start].length
-            // A single valid page may exceed the window budget.
-            while (end < pages.length && end - start < wideSearchReadWindowPages &&
-                byteCount + pages[end].length <= wideSearchReadWindowBytes) {
-              byteCount += pages[end].length
-              end++
-            }
             const missing: WideSearchPage[] = []
-            for (let i = start; i < end; i++) {
-              if (!verifiedPages.has(pages[i].number)) missing.push(pages[i])
-            }
-            const loaded = missing.length > 0 ? await storage.readWindow(corpus.owner, missing, scoring) : []
+            for (const part of window.parts) if (!verifiedPages.has(part.number)) missing.push(part)
+            const loaded = missing.length > 0 ? await storage.readWindow(owner, window, missing, scoring) : []
             let offset = 0
-            for (let i = start; i < end; i++) {
+            for (const part of window.parts) {
               check(scoring)
-              const part = pages[i]
               let bytes = verifiedPages.get(part.number)
               if (!bytes) {
                 bytes = await verifyStoredPage(part, loaded[offset])
@@ -261,11 +285,10 @@ export function createWideSearch() {
               }
               visit(bytes, part)
             }
-            start = end
           }
         }
         const cached = ranking
-        const current = cached && cached.corpus.owner === corpus.owner && sameIdentity(cached.corpus.manifest, manifest) &&
+        const current = cached && sameOwner(cached.corpus, corpus) && sameIdentity(cached.corpus.manifest, manifest) &&
           cached.sort === sort && cached.normalizedQuery === plan.normalizedText
           ? cached
           : { corpus, normalizedQuery: plan.normalizedText, sort, positions: await rankPages(plan, sort, scan) }
