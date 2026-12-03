@@ -3,6 +3,11 @@ module;
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+#if defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -149,27 +154,11 @@ void sha256_compress_blocks_shani(std::array<std::uint32_t, 8>& st, const std::u
 void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
     if (nblocks == 0) return;
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
-    // Keep state (abcd, efgh) AND all 16 K256 round-constant vectors pinned in NEON registers
-    // across the entire multi-block loop (eliminates all per-block state spills & 16 adrp/ldr K loads).
+    // Stream K256 from L1D instead of pinning all 16 vectors (eliminates register pressure & v31 WAW moves)
+    // and software-pipeline the next block's load + rev32 + add(k0) inside rounds 48..63 while su0/su1 are idle!
     uint32x4_t abcd = vld1q_u32(st.data());
     uint32x4_t efgh = vld1q_u32(st.data() + 4);
-
-    const uint32x4_t k0  = vld1q_u32(K256.data() + 0);
-    const uint32x4_t k1  = vld1q_u32(K256.data() + 4);
-    const uint32x4_t k2  = vld1q_u32(K256.data() + 8);
-    const uint32x4_t k3  = vld1q_u32(K256.data() + 12);
-    const uint32x4_t k4  = vld1q_u32(K256.data() + 16);
-    const uint32x4_t k5  = vld1q_u32(K256.data() + 20);
-    const uint32x4_t k6  = vld1q_u32(K256.data() + 24);
-    const uint32x4_t k7  = vld1q_u32(K256.data() + 28);
-    const uint32x4_t k8  = vld1q_u32(K256.data() + 32);
-    const uint32x4_t k9  = vld1q_u32(K256.data() + 36);
-    const uint32x4_t k10 = vld1q_u32(K256.data() + 40);
-    const uint32x4_t k11 = vld1q_u32(K256.data() + 44);
-    const uint32x4_t k12 = vld1q_u32(K256.data() + 48);
-    const uint32x4_t k13 = vld1q_u32(K256.data() + 52);
-    const uint32x4_t k14 = vld1q_u32(K256.data() + 56);
-    const uint32x4_t k15 = vld1q_u32(K256.data() + 60);
+    const std::uint32_t* kp = K256.data();
 
     auto round4 = [&](uint32x4_t t) noexcept {
         uint32x4_t prev = abcd;
@@ -177,16 +166,19 @@ void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t
         efgh = vsha256h2q_u32(efgh, prev, t);
     };
 
-    for (std::size_t b = 0; b < nblocks; ++b, blk += 64) {
+    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 0)));
+    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
+    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
+    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
+    const uint32x4_t k0 = vld1q_u32(kp + 0);
+    const uint32x4_t k1 = vld1q_u32(kp + 4);
+    const uint32x4_t k2 = vld1q_u32(kp + 8);
+    const uint32x4_t k3 = vld1q_u32(kp + 12);
+
+    for (std::size_t b = 0; b < nblocks; ++b) {
         const uint32x4_t abcd0 = abcd;
         const uint32x4_t efgh0 = efgh;
 
-        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 0)));
-        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
-        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
-        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
-
-        // Software-pipelined message schedule: su0/su1 run 3-4 rounds ahead of sha256h/sha256h2
         uint32x4_t t0 = vaddq_u32(m0, k0);
         m0 = vsha256su0q_u32(m0, m1);
         round4(t0);
@@ -205,56 +197,70 @@ void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t
 
         m3 = vsha256su0q_u32(m3, m0);
         round4(t1);
-        t0 = vaddq_u32(m0, k4);
+        t0 = vaddq_u32(m0, vld1q_u32(kp + 16));
         m3 = vsha256su1q_u32(m3, m1, m2);
 
         m0 = vsha256su0q_u32(m0, m1);
         round4(t0);
-        t1 = vaddq_u32(m1, k5);
+        t1 = vaddq_u32(m1, vld1q_u32(kp + 20));
         m0 = vsha256su1q_u32(m0, m2, m3);
 
         m1 = vsha256su0q_u32(m1, m2);
         round4(t1);
-        t0 = vaddq_u32(m2, k6);
+        t0 = vaddq_u32(m2, vld1q_u32(kp + 24));
         m1 = vsha256su1q_u32(m1, m3, m0);
 
         m2 = vsha256su0q_u32(m2, m3);
         round4(t0);
-        t1 = vaddq_u32(m3, k7);
+        t1 = vaddq_u32(m3, vld1q_u32(kp + 28));
         m2 = vsha256su1q_u32(m2, m0, m1);
 
         m3 = vsha256su0q_u32(m3, m0);
         round4(t1);
-        t0 = vaddq_u32(m0, k8);
+        t0 = vaddq_u32(m0, vld1q_u32(kp + 32));
         m3 = vsha256su1q_u32(m3, m1, m2);
 
         m0 = vsha256su0q_u32(m0, m1);
         round4(t0);
-        t1 = vaddq_u32(m1, k9);
+        t1 = vaddq_u32(m1, vld1q_u32(kp + 36));
         m0 = vsha256su1q_u32(m0, m2, m3);
 
         m1 = vsha256su0q_u32(m1, m2);
         round4(t1);
-        t0 = vaddq_u32(m2, k10);
+        t0 = vaddq_u32(m2, vld1q_u32(kp + 40));
         m1 = vsha256su1q_u32(m1, m3, m0);
 
         m2 = vsha256su0q_u32(m2, m3);
         round4(t0);
-        t1 = vaddq_u32(m3, k11);
+        t1 = vaddq_u32(m3, vld1q_u32(kp + 44));
         m2 = vsha256su1q_u32(m2, m0, m1);
 
         m3 = vsha256su0q_u32(m3, m0);
         round4(t1);
-        t0 = vaddq_u32(m0, k12);
+        t0 = vaddq_u32(m0, vld1q_u32(kp + 48));
         m3 = vsha256su1q_u32(m3, m1, m2);
 
-        round4(t0);
-        t1 = vaddq_u32(m1, k13);
-        round4(t1);
-        t0 = vaddq_u32(m2, k14);
-        round4(t0);
-        t1 = vaddq_u32(m3, k15);
-        round4(t1);
+        // Precompute rounds 52..63 schedule adds early, freeing m0..m3 for next-block preload!
+        const uint32x4_t t13 = vaddq_u32(m1, vld1q_u32(kp + 52));
+        const uint32x4_t t14 = vaddq_u32(m2, vld1q_u32(kp + 56));
+        const uint32x4_t t15 = vaddq_u32(m3, vld1q_u32(kp + 60));
+
+        if (b + 1 < nblocks) {
+            blk += 64;
+            round4(t0);
+            m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 0)));
+            m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
+            round4(t13);
+            m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
+            m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
+            round4(t14);
+            round4(t15);
+        } else {
+            round4(t0);
+            round4(t13);
+            round4(t14);
+            round4(t15);
+        }
 
         abcd = vaddq_u32(abcd, abcd0);
         efgh = vaddq_u32(efgh, efgh0);
@@ -299,49 +305,159 @@ inline void sha256_compress(std::array<std::uint32_t, 8>& st, const std::uint8_t
     sha256_compress_blocks(st, blk, 1);
 }
 
-void sha512_compress(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk) noexcept {
-    static constexpr std::array<std::uint64_t, 80> K = {
-        0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
-        0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
-        0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
-        0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
-        0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
-        0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
-        0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
-        0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
-        0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
-        0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
-        0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
-        0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
-        0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
-        0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
-        0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
-        0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
-        0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
-        0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
-        0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
-        0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
-    };
-    std::uint64_t w[80];
-    for (int i = 0; i < 16; ++i) w[i] = read_u64_be(blk + i * 8);
-    for (int i = 16; i < 80; ++i) {
-        std::uint64_t s0 = std::rotr(w[i - 15], 1) ^ std::rotr(w[i - 15], 8) ^ (w[i - 15] >> 7);
-        std::uint64_t s1 = std::rotr(w[i - 2], 19) ^ std::rotr(w[i - 2], 61) ^ (w[i - 2] >> 6);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+alignas(64) constexpr std::array<std::uint64_t, 80> K512 = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+};
+
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+[[nodiscard]] bool arm64_has_sha512() noexcept {
+    static const bool supported = []() noexcept -> bool {
+#if defined(__APPLE__)
+        int val = 0;
+        std::size_t len = sizeof(val);
+        if (sysctlbyname("hw.optional.arm.FEAT_SHA512", &val, &len, nullptr, 0) == 0 && val != 0) return true;
+        val = 0; len = sizeof(val);
+        if (sysctlbyname("hw.optional.armv8_2_sha512", &val, &len, nullptr, 0) == 0 && val != 0) return true;
+        return false;
+#elif defined(__linux__)
+        constexpr unsigned long kHwcapSha512 = 1UL << 21;
+        return (getauxval(AT_HWCAP) & kHwcapSha512) != 0;
+#else
+        return false;
+#endif
+    }();
+    return supported;
+}
+
+__attribute__((target("sha3")))
+void sha512_compress_blocks_arm_hw(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
+    uint64x2_t ab = vld1q_u64(&st[0]);
+    uint64x2_t cd = vld1q_u64(&st[2]);
+    uint64x2_t ef = vld1q_u64(&st[4]);
+    uint64x2_t gh = vld1q_u64(&st[6]);
+    const std::uint64_t* kp = K512.data();
+
+    #define SHA512_ARM_RND2(MREG, KOFF)                                            \
+        do {                                                                        \
+            const uint64x2_t wk_ = vaddq_u64((MREG), vld1q_u64(kp + (KOFF)));      \
+            const uint64x2_t sum_ = vaddq_u64(gh, vextq_u64(wk_, wk_, 1));         \
+            const uint64x2_t fg_ = vextq_u64(ef, gh, 1);                           \
+            const uint64x2_t de_ = vextq_u64(cd, ef, 1);                           \
+            const uint64x2_t t1_ = vsha512hq_u64(sum_, fg_, de_);                  \
+            const uint64x2_t new_ef_ = vaddq_u64(cd, t1_);                         \
+            const uint64x2_t new_ab_ = vsha512h2q_u64(t1_, cd, ab);                \
+            gh = ef;                                                                \
+            ef = new_ef_;                                                           \
+            cd = ab;                                                                \
+            ab = new_ab_;                                                           \
+        } while (0)
+
+    #define SHA512_ARM_STEP(M0, M1, M4, M5, M7, KOFF)                              \
+        do {                                                                        \
+            SHA512_ARM_RND2(M0, KOFF);                                              \
+            const uint64x2_t mid_ = vextq_u64((M4), (M5), 1);                      \
+            (M0) = vsha512su1q_u64(vsha512su0q_u64((M0), (M1)), (M7), mid_);       \
+        } while (0)
+
+    for (std::size_t b = 0; b < nblocks; ++b, blk += 128) {
+        const uint64x2_t ab0 = ab, cd0 = cd, ef0 = ef, gh0 = gh;
+        uint64x2_t m0 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 0)));
+        uint64x2_t m1 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 16)));
+        uint64x2_t m2 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 32)));
+        uint64x2_t m3 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 48)));
+        uint64x2_t m4 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 64)));
+        uint64x2_t m5 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 80)));
+        uint64x2_t m6 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 96)));
+        uint64x2_t m7 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 112)));
+
+        for (std::size_t r = 0; r < 64; r += 16) {
+            SHA512_ARM_STEP(m0, m1, m4, m5, m7, r + 0);
+            SHA512_ARM_STEP(m1, m2, m5, m6, m0, r + 2);
+            SHA512_ARM_STEP(m2, m3, m6, m7, m1, r + 4);
+            SHA512_ARM_STEP(m3, m4, m7, m0, m2, r + 6);
+            SHA512_ARM_STEP(m4, m5, m0, m1, m3, r + 8);
+            SHA512_ARM_STEP(m5, m6, m1, m2, m4, r + 10);
+            SHA512_ARM_STEP(m6, m7, m2, m3, m5, r + 12);
+            SHA512_ARM_STEP(m7, m0, m3, m4, m6, r + 14);
+        }
+        SHA512_ARM_RND2(m0, 64);
+        SHA512_ARM_RND2(m1, 66);
+        SHA512_ARM_RND2(m2, 68);
+        SHA512_ARM_RND2(m3, 70);
+        SHA512_ARM_RND2(m4, 72);
+        SHA512_ARM_RND2(m5, 74);
+        SHA512_ARM_RND2(m6, 76);
+        SHA512_ARM_RND2(m7, 78);
+
+        ab = vaddq_u64(ab, ab0);
+        cd = vaddq_u64(cd, cd0);
+        ef = vaddq_u64(ef, ef0);
+        gh = vaddq_u64(gh, gh0);
     }
-    auto [a, b, c, d, e, f, g, h] = st;
-    for (int i = 0; i < 80; ++i) {
-        std::uint64_t S1 = std::rotr(e, 14) ^ std::rotr(e, 18) ^ std::rotr(e, 41);
-        std::uint64_t ch = (e & f) ^ ((~e) & g);
-        std::uint64_t t1 = h + S1 + ch + K[static_cast<std::size_t>(i)] + w[i];
-        std::uint64_t S0 = std::rotr(a, 28) ^ std::rotr(a, 34) ^ std::rotr(a, 39);
-        std::uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
-        std::uint64_t t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
+
+    #undef SHA512_ARM_STEP
+    #undef SHA512_ARM_RND2
+
+    vst1q_u64(&st[0], ab);
+    vst1q_u64(&st[2], cd);
+    vst1q_u64(&st[4], ef);
+    vst1q_u64(&st[6], gh);
+}
+#endif
+
+void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
+    if (nblocks == 0) return;
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+    if (arm64_has_sha512()) {
+        sha512_compress_blocks_arm_hw(st, blk, nblocks);
+        return;
     }
-    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
-    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+#endif
+    for (std::size_t bi = 0; bi < nblocks; ++bi, blk += 128) {
+        std::uint64_t w[80];
+        for (int i = 0; i < 16; ++i) w[i] = read_u64_be(blk + i * 8);
+        for (int i = 16; i < 80; ++i) {
+            std::uint64_t s0 = std::rotr(w[i - 15], 1) ^ std::rotr(w[i - 15], 8) ^ (w[i - 15] >> 7);
+            std::uint64_t s1 = std::rotr(w[i - 2], 19) ^ std::rotr(w[i - 2], 61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        auto [a, b, c, d, e, f, g, h] = st;
+        for (int i = 0; i < 80; ++i) {
+            std::uint64_t S1 = std::rotr(e, 14) ^ std::rotr(e, 18) ^ std::rotr(e, 41);
+            std::uint64_t ch = (e & f) ^ ((~e) & g);
+            std::uint64_t t1 = h + S1 + ch + K512[static_cast<std::size_t>(i)] + w[i];
+            std::uint64_t S0 = std::rotr(a, 28) ^ std::rotr(a, 34) ^ std::rotr(a, 39);
+            std::uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+            std::uint64_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+        st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+    }
+}
+
+inline void sha512_compress(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk) noexcept {
+    sha512_compress_blocks(st, blk, 1);
 }
 
 } // namespace
@@ -424,9 +540,10 @@ void Sha512::update(std::span<const std::uint8_t> data) noexcept {
             buf_len_ = 0;
         }
     }
-    while (off + 128 <= data.size()) {
-        sha512_compress(state_, data.data() + off);
-        off += 128;
+    const std::size_t full_blocks = (data.size() - off) >> 7;
+    if (full_blocks > 0) {
+        sha512_compress_blocks(state_, data.data() + off, full_blocks);
+        off += full_blocks << 7;
     }
     if (off < data.size()) {
         buf_len_ = data.size() - off;
@@ -483,9 +600,10 @@ void Sha384::update(std::span<const std::uint8_t> data) noexcept {
             buf_len_ = 0;
         }
     }
-    while (off + 128 <= data.size()) {
-        sha512_compress(state_, data.data() + off);
-        off += 128;
+    const std::size_t full_blocks = (data.size() - off) >> 7;
+    if (full_blocks > 0) {
+        sha512_compress_blocks(state_, data.data() + off, full_blocks);
+        off += full_blocks << 7;
     }
     if (off < data.size()) {
         buf_len_ = data.size() - off;
@@ -941,12 +1059,10 @@ constexpr std::array<std::uint8_t, 256> AesSbox = {
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
 
-struct alignas(16) AesGcmArm64 {
-    std::array<uint8x16_t, 15> rk{};
-    // Precomputed bit-reflected powers H^1..H^4 and their Karatsuba half-XORs (zero GPR moves!)
-    uint64x2_t h1{}, h2{}, h3{}, h4{};
-    uint64x2_t h1x{}, h2x{}, h3x{}, h4x{};
-    std::uint8_t rounds = 14;
+struct AesGcmArm64View {
+    const uint8x16_t* rk;
+    const uint64x2_t* hp; // hp[0..7] = H^1..H^8, hp[8..15] = H^1x..H^8x
+    std::uint8_t rounds;
 
     static inline uint32_t subword_hw(std::uint32_t w) noexcept {
         uint8x16_t v = vreinterpretq_u8_u32(vdupq_n_u32(w));
@@ -988,63 +1104,93 @@ struct alignas(16) AesGcmArm64 {
         return reduce_256(lo, hi, mid);
     }
 
-    inline uint64x2_t ghash_4blocks(uint64x2_t y, uint8x16_t b0, uint8x16_t b1, uint8x16_t b2, uint8x16_t b3) const noexcept {
-        uint64x2_t a0 = veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(b0)));
-        uint64x2_t a1 = vreinterpretq_u64_u8(vrbitq_u8(b1));
-        uint64x2_t a2 = vreinterpretq_u64_u8(vrbitq_u8(b2));
-        uint64x2_t a3 = vreinterpretq_u64_u8(vrbitq_u8(b3));
-
-        poly64x2_t p0 = vreinterpretq_p64_u64(a0);
-        poly64x2_t p1 = vreinterpretq_p64_u64(a1);
-        poly64x2_t p2 = vreinterpretq_p64_u64(a2);
-        poly64x2_t p3 = vreinterpretq_p64_u64(a3);
-
-        poly64x2_t q4 = vreinterpretq_p64_u64(h4);
-        poly64x2_t q3 = vreinterpretq_p64_u64(h3);
-        poly64x2_t q2 = vreinterpretq_p64_u64(h2);
-        poly64x2_t q1 = vreinterpretq_p64_u64(h1);
-
-        uint64x2_t lo = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p0, 0), vgetq_lane_p64(q4, 0)));
-        lo = veorq_u64(lo, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p1, 0), vgetq_lane_p64(q3, 0))));
-        lo = veorq_u64(lo, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p2, 0), vgetq_lane_p64(q2, 0))));
-        lo = veorq_u64(lo, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p3, 0), vgetq_lane_p64(q1, 0))));
-
-        uint64x2_t hi = vreinterpretq_u64_p128(vmull_high_p64(p0, q4));
-        hi = veorq_u64(hi, vreinterpretq_u64_p128(vmull_high_p64(p1, q3)));
-        hi = veorq_u64(hi, vreinterpretq_u64_p128(vmull_high_p64(p2, q2)));
-        hi = veorq_u64(hi, vreinterpretq_u64_p128(vmull_high_p64(p3, q1)));
-
-        uint64x2_t x0 = karatsuba_xor(a0);
-        uint64x2_t x1 = karatsuba_xor(a1);
-        uint64x2_t x2 = karatsuba_xor(a2);
-        uint64x2_t x3 = karatsuba_xor(a3);
-
-        uint64x2_t mid = vreinterpretq_u64_p128(vmull_p64(
-            vgetq_lane_p64(vreinterpretq_p64_u64(x0), 0), vgetq_lane_p64(vreinterpretq_p64_u64(h4x), 0)));
-        mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(
-            vgetq_lane_p64(vreinterpretq_p64_u64(x1), 0), vgetq_lane_p64(vreinterpretq_p64_u64(h3x), 0))));
-        mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(
-            vgetq_lane_p64(vreinterpretq_p64_u64(x2), 0), vgetq_lane_p64(vreinterpretq_p64_u64(h2x), 0))));
-        mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(
-            vgetq_lane_p64(vreinterpretq_p64_u64(x3), 0), vgetq_lane_p64(vreinterpretq_p64_u64(h1x), 0))));
-
-        return reduce_256(lo, hi, mid);
+    static inline void ghash_acc_first(uint64x2_t a, const uint64x2_t* hp_ptr, std::size_t idx,
+                                       uint64x2_t& lo, uint64x2_t& hi, uint64x2_t& mid) noexcept {
+        // Load full 128-bit H[idx] in ONE ldr q + Hx[idx] scalar in ONE ldr d (avoids ldr d + add + ld1r.2d!)
+        uint64x2_t h = vld1q_u64(reinterpret_cast<const std::uint64_t*>(hp_ptr + idx));
+        asm("" : "+w"(h));
+        const poly64x2_t pa = vreinterpretq_p64_u64(a);
+        const poly64x2_t ph = vreinterpretq_p64_u64(h);
+        const uint64x2_t ax = karatsuba_xor(a);
+        lo  = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(pa, 0), vgetq_lane_p64(ph, 0)));
+        hi  = vreinterpretq_u64_p128(vmull_high_p64(pa, ph));
+        mid = vreinterpretq_u64_p128(vmull_p64(
+            vgetq_lane_p64(vreinterpretq_p64_u64(ax), 0),
+            *reinterpret_cast<const poly64_t*>(hp_ptr + 8 + idx)));
     }
 
-    void precompute_ghash() noexcept {
-        uint8x16_t h_raw = encrypt_block_vec(vdupq_n_u8(0));
-        h1 = vreinterpretq_u64_u8(vrbitq_u8(h_raw));
-        h1x = karatsuba_xor(h1);
-        h2 = gmul_1(h1, h1, h1x);
-        h2x = karatsuba_xor(h2);
-        h3 = gmul_1(h2, h1, h1x);
-        h3x = karatsuba_xor(h3);
-        h4 = gmul_1(h2, h2, h2x);
-        h4x = karatsuba_xor(h4);
+    static inline void ghash_acc_add(uint64x2_t a, const uint64x2_t* hp_ptr, std::size_t idx,
+                                     uint64x2_t& lo, uint64x2_t& hi, uint64x2_t& mid) noexcept {
+        uint64x2_t h = vld1q_u64(reinterpret_cast<const std::uint64_t*>(hp_ptr + idx));
+        asm("" : "+w"(h));
+        const poly64x2_t pa = vreinterpretq_p64_u64(a);
+        const poly64x2_t ph = vreinterpretq_p64_u64(h);
+        const uint64x2_t ax = karatsuba_xor(a);
+        lo  = veorq_u64(lo,  vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(pa, 0), vgetq_lane_p64(ph, 0))));
+        hi  = veorq_u64(hi,  vreinterpretq_u64_p128(vmull_high_p64(pa, ph)));
+        mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(
+            vgetq_lane_p64(vreinterpretq_p64_u64(ax), 0),
+            *reinterpret_cast<const poly64_t*>(hp_ptr + 8 + idx))));
     }
 
-    void init_aes128(std::span<const std::uint8_t, 16> key, bool with_ghash = true) noexcept {
-        rounds = 10;
+    static inline uint8x16_t aes_fused_round(uint8x16_t s, uint8x16_t k) noexcept {
+        // Guarantee adjacent aese + aesmc so Apple Silicon & Cortex-X macro-fuse into 1 uop!
+        __asm__ (
+            "aese %[s].16b, %[k].16b\n\t"
+            "aesmc %[s].16b, %[s].16b\n\t"
+            : [s] "+w" (s)
+            : [k] "w" (k)
+        );
+        return s;
+    }
+
+    [[nodiscard]] inline uint8x16_t encrypt_block_vec(uint8x16_t s) const noexcept {
+        s = aes_fused_round(s, rk[0]);
+        s = aes_fused_round(s, rk[1]);
+        s = aes_fused_round(s, rk[2]);
+        s = aes_fused_round(s, rk[3]);
+        s = aes_fused_round(s, rk[4]);
+        s = aes_fused_round(s, rk[5]);
+        s = aes_fused_round(s, rk[6]);
+        s = aes_fused_round(s, rk[7]);
+        s = aes_fused_round(s, rk[8]);
+        if (rounds == 10) {
+            s = vaeseq_u8(s, rk[9]);
+            return veorq_u8(s, rk[10]);
+        }
+        s = aes_fused_round(s, rk[9]);
+        s = aes_fused_round(s, rk[10]);
+        s = aes_fused_round(s, rk[11]);
+        s = aes_fused_round(s, rk[12]);
+        s = vaeseq_u8(s, rk[13]);
+        return veorq_u8(s, rk[14]);
+    }
+
+    static void precompute_ghash(const uint8x16_t* rk_in, std::uint8_t r, std::uint8_t* hp_out) noexcept {
+        AesGcmArm64View v{rk_in, nullptr, r};
+        uint64x2_t hs[16]{};
+        const uint8x16_t h_raw = v.encrypt_block_vec(vdupq_n_u8(0));
+        hs[0] = vreinterpretq_u64_u8(vrbitq_u8(h_raw)); // H^1
+        hs[8] = karatsuba_xor(hs[0]);
+        hs[1] = gmul_1(hs[0], hs[0], hs[8]);            // H^2
+        hs[9] = karatsuba_xor(hs[1]);
+        hs[2] = gmul_1(hs[1], hs[0], hs[8]);            // H^3
+        hs[10] = karatsuba_xor(hs[2]);
+        hs[3] = gmul_1(hs[1], hs[1], hs[9]);            // H^4
+        hs[11] = karatsuba_xor(hs[3]);
+        hs[4] = gmul_1(hs[3], hs[0], hs[8]);            // H^5
+        hs[12] = karatsuba_xor(hs[4]);
+        hs[5] = gmul_1(hs[3], hs[1], hs[9]);            // H^6
+        hs[13] = karatsuba_xor(hs[5]);
+        hs[6] = gmul_1(hs[3], hs[2], hs[10]);           // H^7
+        hs[14] = karatsuba_xor(hs[6]);
+        hs[7] = gmul_1(hs[3], hs[3], hs[11]);           // H^8
+        hs[15] = karatsuba_xor(hs[7]);
+        std::memcpy(hp_out, hs, 256);
+    }
+
+    static void init_aes128(std::span<const std::uint8_t, 16> key, std::uint8_t* rk_out,
+                            std::uint8_t* hp_out, bool with_ghash = true) noexcept {
         alignas(16) std::uint32_t w[44]{};
         std::memcpy(w, key.data(), 16);
         std::uint32_t rcon = 1u;
@@ -1056,14 +1202,12 @@ struct alignas(16) AesGcmArm64 {
             }
             w[i] = w[i - 4] ^ t;
         }
-        for (std::size_t r = 0; r <= 10; ++r) {
-            rk[r] = vld1q_u8(reinterpret_cast<const std::uint8_t*>(w + r * 4));
-        }
-        if (with_ghash) precompute_ghash();
+        std::memcpy(rk_out, w, 176);
+        if (with_ghash) precompute_ghash(reinterpret_cast<const uint8x16_t*>(rk_out), 10, hp_out);
     }
 
-    void init_aes256(std::span<const std::uint8_t, 32> key, bool with_ghash = true) noexcept {
-        rounds = 14;
+    static void init_aes256(std::span<const std::uint8_t, 32> key, std::uint8_t* rk_out,
+                            std::uint8_t* hp_out, bool with_ghash = true) noexcept {
         alignas(16) std::uint32_t w[60]{};
         std::memcpy(w, key.data(), 32);
         std::uint32_t rcon = 1u;
@@ -1077,66 +1221,61 @@ struct alignas(16) AesGcmArm64 {
             }
             w[i] = w[i - 8] ^ t;
         }
-        for (std::size_t r = 0; r < 15; ++r) {
-            rk[r] = vld1q_u8(reinterpret_cast<const std::uint8_t*>(w + r * 4));
-        }
-        if (with_ghash) precompute_ghash();
+        std::memcpy(rk_out, w, 240);
+        if (with_ghash) precompute_ghash(reinterpret_cast<const uint8x16_t*>(rk_out), 14, hp_out);
     }
 
-    void store_to(std::array<std::uint8_t, 240>& rk_out, std::array<std::uint8_t, 128>& h_out) const noexcept {
-        std::memcpy(rk_out.data(), rk.data(), 240);
-        std::array<uint64x2_t, 8> hs{h1, h2, h3, h4, h1x, h2x, h3x, h4x};
-        std::memcpy(h_out.data(), hs.data(), 128);
+    inline uint64x2_t ghash_8blocks_regs(uint64x2_t y,
+                                         uint8x16_t b0, uint8x16_t b1, uint8x16_t b2, uint8x16_t b3,
+                                         uint8x16_t b4, uint8x16_t b5, uint8x16_t b6, uint8x16_t b7) const noexcept {
+        uint64x2_t lo, hi, mid;
+        ghash_acc_first(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(b0))), hp, 7, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b1)), hp, 6, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b2)), hp, 5, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b3)), hp, 4, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b4)), hp, 3, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b5)), hp, 2, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b6)), hp, 1, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b7)), hp, 0, lo, hi, mid);
+        return reduce_256(lo, hi, mid);
     }
 
-    void load_from(const std::array<std::uint8_t, 240>& rk_in, const std::array<std::uint8_t, 128>& h_in, std::uint8_t r) noexcept {
-        rounds = r;
-        std::memcpy(rk.data(), rk_in.data(), 240);
-        std::array<uint64x2_t, 8> hs{};
-        std::memcpy(hs.data(), h_in.data(), 128);
-        h1 = hs[0]; h2 = hs[1]; h3 = hs[2]; h4 = hs[3];
-        h1x = hs[4]; h2x = hs[5]; h3x = hs[6]; h4x = hs[7];
+    inline uint64x2_t ghash_8blocks(uint64x2_t y, const std::uint8_t* p) const noexcept {
+        return ghash_8blocks_regs(y, vld1q_u8(p + 0), vld1q_u8(p + 16), vld1q_u8(p + 32), vld1q_u8(p + 48),
+                                     vld1q_u8(p + 64), vld1q_u8(p + 80), vld1q_u8(p + 96), vld1q_u8(p + 112));
     }
 
-    [[nodiscard]] inline uint8x16_t encrypt_block_vec(uint8x16_t s) const noexcept {
-        s = vaesmcq_u8(vaeseq_u8(s, rk[0]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[1]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[2]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[3]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[4]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[5]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[6]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[7]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[8]));
-        if (rounds == 10) {
-            s = vaeseq_u8(s, rk[9]);
-            return veorq_u8(s, rk[10]);
-        }
-        s = vaesmcq_u8(vaeseq_u8(s, rk[9]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[10]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[11]));
-        s = vaesmcq_u8(vaeseq_u8(s, rk[12]));
-        s = vaeseq_u8(s, rk[13]);
-        return veorq_u8(s, rk[14]);
+    inline uint64x2_t ghash_4blocks(uint64x2_t y, const std::uint8_t* p) const noexcept {
+        uint64x2_t lo, hi, mid;
+        ghash_acc_first(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p + 0)))),  hp, 3, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p + 16))), hp, 2, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p + 32))), hp, 1, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p + 48))), hp, 0, lo, hi, mid);
+        return reduce_256(lo, hi, mid);
     }
 
     inline uint64x2_t ghash_span(uint64x2_t y, std::span<const std::uint8_t> data) const noexcept {
         const std::uint8_t* p = data.data();
         std::size_t rem = data.size();
-        while (rem >= 64) {
-            y = ghash_4blocks(y, vld1q_u8(p), vld1q_u8(p + 16), vld1q_u8(p + 32), vld1q_u8(p + 48));
+        while (rem >= 128) {
+            y = ghash_8blocks(y, p);
+            p += 128;
+            rem -= 128;
+        }
+        if (rem >= 64) {
+            y = ghash_4blocks(y, p);
             p += 64;
             rem -= 64;
         }
         while (rem >= 16) {
-            y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p)))), h1, h1x);
+            y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p)))), hp[0], hp[8]);
             p += 16;
             rem -= 16;
         }
         if (rem > 0) {
             alignas(16) std::uint8_t tail[16]{};
             std::memcpy(tail, p, rem);
-            y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(tail)))), h1, h1x);
+            y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(tail)))), hp[0], hp[8]);
         }
         return y;
     }
@@ -1144,182 +1283,233 @@ struct alignas(16) AesGcmArm64 {
     enum class GcmMode : std::uint8_t { CtrOnly, SealHashDst, OpenHashSrc };
 
     template <GcmMode Mode, int Rounds>
-    inline uint64x2_t gctr_4way_stitched(
+    inline uint64x2_t gctr_8way_stitched(
         const std::uint8_t j0_bytes[16],
         std::span<const std::uint8_t> src,
         std::uint8_t* dst,
         uint64x2_t y) const noexcept {
-        // Keep counter in lane 3 in native LE order inside SIMD registers (zero GPR<->SIMD fmov stalls!)
+        // 8-way macro-fused AES-CTR + 8-way aggregated Karatsuba PMULL GHASH!
+        // Keep inc1 opaque to prevent LLVM constant-folding 8 separate {1..8} vectors onto the stack,
+        // and keep prev0..prev7 / c0..c7 in registers (26/32 NEON regs -> 0 spills, 0 store-to-load stalls!).
         uint32x4_t ctr_v = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(j0_bytes)));
-        const uint32x4_t inc1 = {0u, 0u, 0u, 1u};
-
-        const uint8x16_t k0 = rk[0],  k1 = rk[1],  k2 = rk[2],  k3 = rk[3],  k4 = rk[4];
-        const uint8x16_t k5 = rk[5],  k6 = rk[6],  k7 = rk[7],  k8 = rk[8],  k9 = rk[9];
-        const uint8x16_t k10 = rk[10];
-        const uint8x16_t k11 = (Rounds == 14) ? rk[11] : k0;
-        const uint8x16_t k12 = (Rounds == 14) ? rk[12] : k0;
-        const uint8x16_t k13 = (Rounds == 14) ? rk[13] : k0;
-        const uint8x16_t k14 = (Rounds == 14) ? rk[14] : k0;
-
-        const poly64x2_t q4 = vreinterpretq_p64_u64(h4);
-        const poly64x2_t q3 = vreinterpretq_p64_u64(h3);
-        const poly64x2_t q2 = vreinterpretq_p64_u64(h2);
-        const poly64x2_t q1 = vreinterpretq_p64_u64(h1);
-        const poly64_t q4l = vgetq_lane_p64(q4, 0), q3l = vgetq_lane_p64(q3, 0);
-        const poly64_t q2l = vgetq_lane_p64(q2, 0), q1l = vgetq_lane_p64(q1, 0);
-        const poly64_t x4l = vgetq_lane_p64(vreinterpretq_p64_u64(h4x), 0);
-        const poly64_t x3l = vgetq_lane_p64(vreinterpretq_p64_u64(h3x), 0);
-        const poly64_t x2l = vgetq_lane_p64(vreinterpretq_p64_u64(h2x), 0);
-        const poly64_t x1l = vgetq_lane_p64(vreinterpretq_p64_u64(h1x), 0);
-
+        uint32x4_t inc1 = {0u, 0u, 0u, 1u};
+        asm("" : "+w"(inc1));
         const std::uint8_t* sp = src.data();
         std::uint8_t* dp = dst;
         std::size_t rem = src.size();
 
-        #define AES_ROUND4_ARM(RK) \
-            s0 = vaesmcq_u8(vaeseq_u8(s0, RK)); \
-            s1 = vaesmcq_u8(vaeseq_u8(s1, RK)); \
-            s2 = vaesmcq_u8(vaeseq_u8(s2, RK)); \
-            s3 = vaesmcq_u8(vaeseq_u8(s3, RK))
+        #define AES_ROUND8_ARM(R)                                          \
+            do {                                                           \
+                const uint8x16_t kr_ = rk[R];                              \
+                s0 = aes_fused_round(s0, kr_);                             \
+                s1 = aes_fused_round(s1, kr_);                             \
+                s2 = aes_fused_round(s2, kr_);                             \
+                s3 = aes_fused_round(s3, kr_);                             \
+                s4 = aes_fused_round(s4, kr_);                             \
+                s5 = aes_fused_round(s5, kr_);                             \
+                s6 = aes_fused_round(s6, kr_);                             \
+                s7 = aes_fused_round(s7, kr_);                             \
+            } while (0)
 
-        auto next_4_ctrs = [&](uint8x16_t& s0, uint8x16_t& s1, uint8x16_t& s2, uint8x16_t& s3) noexcept {
+        #define AES_ROUND4_ARM(R)                                          \
+            do {                                                           \
+                const uint8x16_t kr_ = rk[R];                              \
+                s0 = aes_fused_round(s0, kr_);                             \
+                s1 = aes_fused_round(s1, kr_);                             \
+                s2 = aes_fused_round(s2, kr_);                             \
+                s3 = aes_fused_round(s3, kr_);                             \
+            } while (0)
+
+        auto next_8_ctrs = [&](uint8x16_t& s0, uint8x16_t& s1, uint8x16_t& s2, uint8x16_t& s3,
+                               uint8x16_t& s4, uint8x16_t& s5, uint8x16_t& s6, uint8x16_t& s7) noexcept {
+            const uint32x4_t c0 = vaddq_u32(ctr_v, inc1);
+            const uint32x4_t c1 = vaddq_u32(c0, inc1);
+            const uint32x4_t c2 = vaddq_u32(c1, inc1);
+            const uint32x4_t c3 = vaddq_u32(c2, inc1);
+            const uint32x4_t c4 = vaddq_u32(c3, inc1);
+            const uint32x4_t c5 = vaddq_u32(c4, inc1);
+            const uint32x4_t c6 = vaddq_u32(c5, inc1);
+            const uint32x4_t c7 = vaddq_u32(c6, inc1);
+            ctr_v = c7;
+            s0 = vrev32q_u8(vreinterpretq_u8_u32(c0));
+            s1 = vrev32q_u8(vreinterpretq_u8_u32(c1));
+            s2 = vrev32q_u8(vreinterpretq_u8_u32(c2));
+            s3 = vrev32q_u8(vreinterpretq_u8_u32(c3));
+            s4 = vrev32q_u8(vreinterpretq_u8_u32(c4));
+            s5 = vrev32q_u8(vreinterpretq_u8_u32(c5));
+            s6 = vrev32q_u8(vreinterpretq_u8_u32(c6));
+            s7 = vrev32q_u8(vreinterpretq_u8_u32(c7));
+        };
+
+        auto finish_aes8_tail = [&](uint8x16_t& s0, uint8x16_t& s1, uint8x16_t& s2, uint8x16_t& s3,
+                                    uint8x16_t& s4, uint8x16_t& s5, uint8x16_t& s6, uint8x16_t& s7) noexcept {
+            if constexpr (Rounds == 14) {
+                AES_ROUND8_ARM(9);
+                AES_ROUND8_ARM(10);
+                AES_ROUND8_ARM(11);
+                AES_ROUND8_ARM(12);
+            }
+            const uint8x16_t kp = rk[Rounds - 1];
+            const uint8x16_t kl = rk[Rounds];
+            s0 = veorq_u8(vaeseq_u8(s0, kp), kl);
+            s1 = veorq_u8(vaeseq_u8(s1, kp), kl);
+            s2 = veorq_u8(vaeseq_u8(s2, kp), kl);
+            s3 = veorq_u8(vaeseq_u8(s3, kp), kl);
+            s4 = veorq_u8(vaeseq_u8(s4, kp), kl);
+            s5 = veorq_u8(vaeseq_u8(s5, kp), kl);
+            s6 = veorq_u8(vaeseq_u8(s6, kp), kl);
+            s7 = veorq_u8(vaeseq_u8(s7, kp), kl);
+        };
+
+        auto stitched_8way_regs = [&](uint8x16_t& s0, uint8x16_t& s1, uint8x16_t& s2, uint8x16_t& s3,
+                                      uint8x16_t& s4, uint8x16_t& s5, uint8x16_t& s6, uint8x16_t& s7,
+                                      uint8x16_t g0, uint8x16_t g1, uint8x16_t g2, uint8x16_t g3,
+                                      uint8x16_t g4, uint8x16_t g5, uint8x16_t g6, uint8x16_t g7) noexcept {
+            uint64x2_t lo, hi, mid;
+            AES_ROUND8_ARM(0);
+            ghash_acc_first(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(g0))), hp, 7, lo, hi, mid);
+            AES_ROUND8_ARM(1);
+            ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(g1)), hp, 6, lo, hi, mid);
+            AES_ROUND8_ARM(2);
+            ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(g2)), hp, 5, lo, hi, mid);
+            AES_ROUND8_ARM(3);
+            ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(g3)), hp, 4, lo, hi, mid);
+            AES_ROUND8_ARM(4);
+            ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(g4)), hp, 3, lo, hi, mid);
+            AES_ROUND8_ARM(5);
+            ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(g5)), hp, 2, lo, hi, mid);
+            AES_ROUND8_ARM(6);
+            ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(g6)), hp, 1, lo, hi, mid);
+            AES_ROUND8_ARM(7);
+            ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(g7)), hp, 0, lo, hi, mid);
+            AES_ROUND8_ARM(8);
+            y = reduce_256(lo, hi, mid);
+            finish_aes8_tail(s0, s1, s2, s3, s4, s5, s6, s7);
+        };
+
+        if constexpr (Mode == GcmMode::SealHashDst) {
+            if (rem >= 128) {
+                uint8x16_t s0, s1, s2, s3, s4, s5, s6, s7;
+                next_8_ctrs(s0, s1, s2, s3, s4, s5, s6, s7);
+                AES_ROUND8_ARM(0); AES_ROUND8_ARM(1); AES_ROUND8_ARM(2); AES_ROUND8_ARM(3);
+                AES_ROUND8_ARM(4); AES_ROUND8_ARM(5); AES_ROUND8_ARM(6); AES_ROUND8_ARM(7);
+                AES_ROUND8_ARM(8);
+                finish_aes8_tail(s0, s1, s2, s3, s4, s5, s6, s7);
+                uint8x16_t p0 = veorq_u8(vld1q_u8(sp + 0),   s0);
+                uint8x16_t p1 = veorq_u8(vld1q_u8(sp + 16),  s1);
+                uint8x16_t p2 = veorq_u8(vld1q_u8(sp + 32),  s2);
+                uint8x16_t p3 = veorq_u8(vld1q_u8(sp + 48),  s3);
+                uint8x16_t p4 = veorq_u8(vld1q_u8(sp + 64),  s4);
+                uint8x16_t p5 = veorq_u8(vld1q_u8(sp + 80),  s5);
+                uint8x16_t p6 = veorq_u8(vld1q_u8(sp + 96),  s6);
+                uint8x16_t p7 = veorq_u8(vld1q_u8(sp + 112), s7);
+                vst1q_u8(dp + 0,   p0); vst1q_u8(dp + 16,  p1);
+                vst1q_u8(dp + 32,  p2); vst1q_u8(dp + 48,  p3);
+                vst1q_u8(dp + 64,  p4); vst1q_u8(dp + 80,  p5);
+                vst1q_u8(dp + 96,  p6); vst1q_u8(dp + 112, p7);
+                sp += 128; dp += 128; rem -= 128;
+
+                while (rem >= 128) {
+                    next_8_ctrs(s0, s1, s2, s3, s4, s5, s6, s7);
+                    stitched_8way_regs(s0, s1, s2, s3, s4, s5, s6, s7, p0, p1, p2, p3, p4, p5, p6, p7);
+                    p0 = veorq_u8(vld1q_u8(sp + 0),   s0);
+                    p1 = veorq_u8(vld1q_u8(sp + 16),  s1);
+                    p2 = veorq_u8(vld1q_u8(sp + 32),  s2);
+                    p3 = veorq_u8(vld1q_u8(sp + 48),  s3);
+                    p4 = veorq_u8(vld1q_u8(sp + 64),  s4);
+                    p5 = veorq_u8(vld1q_u8(sp + 80),  s5);
+                    p6 = veorq_u8(vld1q_u8(sp + 96),  s6);
+                    p7 = veorq_u8(vld1q_u8(sp + 112), s7);
+                    vst1q_u8(dp + 0,   p0); vst1q_u8(dp + 16,  p1);
+                    vst1q_u8(dp + 32,  p2); vst1q_u8(dp + 48,  p3);
+                    vst1q_u8(dp + 64,  p4); vst1q_u8(dp + 80,  p5);
+                    vst1q_u8(dp + 96,  p6); vst1q_u8(dp + 112, p7);
+                    sp += 128; dp += 128; rem -= 128;
+                }
+                y = ghash_8blocks_regs(y, p0, p1, p2, p3, p4, p5, p6, p7);
+            }
+        } else if constexpr (Mode == GcmMode::OpenHashSrc) {
+            while (rem >= 128) {
+                uint8x16_t s0, s1, s2, s3, s4, s5, s6, s7;
+                next_8_ctrs(s0, s1, s2, s3, s4, s5, s6, s7);
+                const uint8x16_t c0 = vld1q_u8(sp + 0),  c1 = vld1q_u8(sp + 16);
+                const uint8x16_t c2 = vld1q_u8(sp + 32), c3 = vld1q_u8(sp + 48);
+                const uint8x16_t c4 = vld1q_u8(sp + 64), c5 = vld1q_u8(sp + 80);
+                const uint8x16_t c6 = vld1q_u8(sp + 96), c7 = vld1q_u8(sp + 112);
+                stitched_8way_regs(s0, s1, s2, s3, s4, s5, s6, s7, c0, c1, c2, c3, c4, c5, c6, c7);
+                vst1q_u8(dp + 0,   veorq_u8(c0, s0)); vst1q_u8(dp + 16,  veorq_u8(c1, s1));
+                vst1q_u8(dp + 32,  veorq_u8(c2, s2)); vst1q_u8(dp + 48,  veorq_u8(c3, s3));
+                vst1q_u8(dp + 64,  veorq_u8(c4, s4)); vst1q_u8(dp + 80,  veorq_u8(c5, s5));
+                vst1q_u8(dp + 96,  veorq_u8(c6, s6)); vst1q_u8(dp + 112, veorq_u8(c7, s7));
+                sp += 128; dp += 128; rem -= 128;
+            }
+        } else {
+            while (rem >= 128) {
+                uint8x16_t s0, s1, s2, s3, s4, s5, s6, s7;
+                next_8_ctrs(s0, s1, s2, s3, s4, s5, s6, s7);
+                AES_ROUND8_ARM(0); AES_ROUND8_ARM(1); AES_ROUND8_ARM(2); AES_ROUND8_ARM(3);
+                AES_ROUND8_ARM(4); AES_ROUND8_ARM(5); AES_ROUND8_ARM(6); AES_ROUND8_ARM(7);
+                AES_ROUND8_ARM(8);
+                finish_aes8_tail(s0, s1, s2, s3, s4, s5, s6, s7);
+                vst1q_u8(dp + 0,   veorq_u8(vld1q_u8(sp + 0),   s0));
+                vst1q_u8(dp + 16,  veorq_u8(vld1q_u8(sp + 16),  s1));
+                vst1q_u8(dp + 32,  veorq_u8(vld1q_u8(sp + 32),  s2));
+                vst1q_u8(dp + 48,  veorq_u8(vld1q_u8(sp + 48),  s3));
+                vst1q_u8(dp + 64,  veorq_u8(vld1q_u8(sp + 64),  s4));
+                vst1q_u8(dp + 80,  veorq_u8(vld1q_u8(sp + 80),  s5));
+                vst1q_u8(dp + 96,  veorq_u8(vld1q_u8(sp + 96),  s6));
+                vst1q_u8(dp + 112, veorq_u8(vld1q_u8(sp + 112), s7));
+                sp += 128; dp += 128; rem -= 128;
+            }
+        }
+
+        if (rem >= 64) {
             const uint32x4_t c0 = vaddq_u32(ctr_v, inc1);
             const uint32x4_t c1 = vaddq_u32(c0, inc1);
             const uint32x4_t c2 = vaddq_u32(c1, inc1);
             const uint32x4_t c3 = vaddq_u32(c2, inc1);
             ctr_v = c3;
-            s0 = vrev32q_u8(vreinterpretq_u8_u32(c0));
-            s1 = vrev32q_u8(vreinterpretq_u8_u32(c1));
-            s2 = vrev32q_u8(vreinterpretq_u8_u32(c2));
-            s3 = vrev32q_u8(vreinterpretq_u8_u32(c3));
-        };
-
-        auto finish_aes_tail = [&](uint8x16_t& s0, uint8x16_t& s1, uint8x16_t& s2, uint8x16_t& s3) noexcept {
-            if constexpr (Rounds == 10) {
-                s0 = veorq_u8(vaeseq_u8(s0, k9), k10);
-                s1 = veorq_u8(vaeseq_u8(s1, k9), k10);
-                s2 = veorq_u8(vaeseq_u8(s2, k9), k10);
-                s3 = veorq_u8(vaeseq_u8(s3, k9), k10);
+            uint8x16_t s0 = vrev32q_u8(vreinterpretq_u8_u32(c0));
+            uint8x16_t s1 = vrev32q_u8(vreinterpretq_u8_u32(c1));
+            uint8x16_t s2 = vrev32q_u8(vreinterpretq_u8_u32(c2));
+            uint8x16_t s3 = vrev32q_u8(vreinterpretq_u8_u32(c3));
+            if constexpr (Mode == GcmMode::OpenHashSrc) {
+                uint64x2_t lo, hi, mid;
+                AES_ROUND4_ARM(0);
+                ghash_acc_first(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(sp + 0)))),  hp, 3, lo, hi, mid);
+                AES_ROUND4_ARM(1);
+                ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(sp + 16))), hp, 2, lo, hi, mid);
+                AES_ROUND4_ARM(2);
+                ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(sp + 32))), hp, 1, lo, hi, mid);
+                AES_ROUND4_ARM(3);
+                ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(sp + 48))), hp, 0, lo, hi, mid);
+                AES_ROUND4_ARM(4);
+                y = reduce_256(lo, hi, mid);
+                AES_ROUND4_ARM(5); AES_ROUND4_ARM(6); AES_ROUND4_ARM(7); AES_ROUND4_ARM(8);
             } else {
-                AES_ROUND4_ARM(k9); AES_ROUND4_ARM(k10); AES_ROUND4_ARM(k11); AES_ROUND4_ARM(k12);
-                s0 = veorq_u8(vaeseq_u8(s0, k13), k14);
-                s1 = veorq_u8(vaeseq_u8(s1, k13), k14);
-                s2 = veorq_u8(vaeseq_u8(s2, k13), k14);
-                s3 = veorq_u8(vaeseq_u8(s3, k13), k14);
+                AES_ROUND4_ARM(0); AES_ROUND4_ARM(1); AES_ROUND4_ARM(2); AES_ROUND4_ARM(3);
+                AES_ROUND4_ARM(4); AES_ROUND4_ARM(5); AES_ROUND4_ARM(6); AES_ROUND4_ARM(7);
+                AES_ROUND4_ARM(8);
             }
-        };
-
-        // True stitched loop: interleave 4-way PMULL GHASH inside AES-CTR rounds 0..8
-        auto stitched_step = [&](uint8x16_t& s0, uint8x16_t& s1, uint8x16_t& s2, uint8x16_t& s3,
-                                 uint8x16_t g0, uint8x16_t g1, uint8x16_t g2, uint8x16_t g3) noexcept {
-            AES_ROUND4_ARM(k0);
-            const uint64x2_t a0 = veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(g0)));
-            const uint64x2_t a1 = vreinterpretq_u64_u8(vrbitq_u8(g1));
-            const uint64x2_t a2 = vreinterpretq_u64_u8(vrbitq_u8(g2));
-            const uint64x2_t a3 = vreinterpretq_u64_u8(vrbitq_u8(g3));
-            const poly64x2_t p0 = vreinterpretq_p64_u64(a0);
-            const poly64x2_t p1 = vreinterpretq_p64_u64(a1);
-            const poly64x2_t p2 = vreinterpretq_p64_u64(a2);
-            const poly64x2_t p3 = vreinterpretq_p64_u64(a3);
-
-            AES_ROUND4_ARM(k1);
-            uint64x2_t lo = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p0, 0), q4l));
-            lo = veorq_u64(lo, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p1, 0), q3l)));
-
-            AES_ROUND4_ARM(k2);
-            lo = veorq_u64(lo, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p2, 0), q2l)));
-            lo = veorq_u64(lo, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p3, 0), q1l)));
-
-            AES_ROUND4_ARM(k3);
-            uint64x2_t hi = vreinterpretq_u64_p128(vmull_high_p64(p0, q4));
-            hi = veorq_u64(hi, vreinterpretq_u64_p128(vmull_high_p64(p1, q3)));
-
-            AES_ROUND4_ARM(k4);
-            hi = veorq_u64(hi, vreinterpretq_u64_p128(vmull_high_p64(p2, q2)));
-            hi = veorq_u64(hi, vreinterpretq_u64_p128(vmull_high_p64(p3, q1)));
-
-            AES_ROUND4_ARM(k5);
-            const uint64x2_t x0 = karatsuba_xor(a0);
-            const uint64x2_t x1 = karatsuba_xor(a1);
-            const uint64x2_t x2 = karatsuba_xor(a2);
-            const uint64x2_t x3 = karatsuba_xor(a3);
-
-            AES_ROUND4_ARM(k6);
-            uint64x2_t mid = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x0), 0), x4l));
-            mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x1), 0), x3l)));
-
-            AES_ROUND4_ARM(k7);
-            mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x2), 0), x2l)));
-            mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x3), 0), x1l)));
-
-            AES_ROUND4_ARM(k8);
-            y = reduce_256(lo, hi, mid);
-            finish_aes_tail(s0, s1, s2, s3);
-        };
-
-        if constexpr (Mode == GcmMode::SealHashDst) {
-            if (rem >= 64) {
-                uint8x16_t s0, s1, s2, s3;
-                next_4_ctrs(s0, s1, s2, s3);
-                AES_ROUND4_ARM(k0); AES_ROUND4_ARM(k1); AES_ROUND4_ARM(k2); AES_ROUND4_ARM(k3);
-                AES_ROUND4_ARM(k4); AES_ROUND4_ARM(k5); AES_ROUND4_ARM(k6); AES_ROUND4_ARM(k7);
-                AES_ROUND4_ARM(k8);
-                finish_aes_tail(s0, s1, s2, s3);
-                uint8x16_t prev0 = veorq_u8(vld1q_u8(sp + 0),  s0);
-                uint8x16_t prev1 = veorq_u8(vld1q_u8(sp + 16), s1);
-                uint8x16_t prev2 = veorq_u8(vld1q_u8(sp + 32), s2);
-                uint8x16_t prev3 = veorq_u8(vld1q_u8(sp + 48), s3);
-                vst1q_u8(dp + 0,  prev0);
-                vst1q_u8(dp + 16, prev1);
-                vst1q_u8(dp + 32, prev2);
-                vst1q_u8(dp + 48, prev3);
-                sp += 64; dp += 64; rem -= 64;
-
-                while (rem >= 64) {
-                    next_4_ctrs(s0, s1, s2, s3);
-                    stitched_step(s0, s1, s2, s3, prev0, prev1, prev2, prev3);
-                    prev0 = veorq_u8(vld1q_u8(sp + 0),  s0);
-                    prev1 = veorq_u8(vld1q_u8(sp + 16), s1);
-                    prev2 = veorq_u8(vld1q_u8(sp + 32), s2);
-                    prev3 = veorq_u8(vld1q_u8(sp + 48), s3);
-                    vst1q_u8(dp + 0,  prev0);
-                    vst1q_u8(dp + 16, prev1);
-                    vst1q_u8(dp + 32, prev2);
-                    vst1q_u8(dp + 48, prev3);
-                    sp += 64; dp += 64; rem -= 64;
-                }
-                y = ghash_4blocks(y, prev0, prev1, prev2, prev3);
+            if constexpr (Rounds == 14) {
+                AES_ROUND4_ARM(9); AES_ROUND4_ARM(10); AES_ROUND4_ARM(11); AES_ROUND4_ARM(12);
             }
-        } else if constexpr (Mode == GcmMode::OpenHashSrc) {
-            while (rem >= 64) {
-                uint8x16_t s0, s1, s2, s3;
-                next_4_ctrs(s0, s1, s2, s3);
-                const uint8x16_t c0 = vld1q_u8(sp + 0);
-                const uint8x16_t c1 = vld1q_u8(sp + 16);
-                const uint8x16_t c2 = vld1q_u8(sp + 32);
-                const uint8x16_t c3 = vld1q_u8(sp + 48);
-                stitched_step(s0, s1, s2, s3, c0, c1, c2, c3);
-                vst1q_u8(dp + 0,  veorq_u8(c0, s0));
-                vst1q_u8(dp + 16, veorq_u8(c1, s1));
-                vst1q_u8(dp + 32, veorq_u8(c2, s2));
-                vst1q_u8(dp + 48, veorq_u8(c3, s3));
-                sp += 64; dp += 64; rem -= 64;
+            const uint8x16_t kp = rk[Rounds - 1];
+            const uint8x16_t kl = rk[Rounds];
+            s0 = veorq_u8(vaeseq_u8(s0, kp), kl);
+            s1 = veorq_u8(vaeseq_u8(s1, kp), kl);
+            s2 = veorq_u8(vaeseq_u8(s2, kp), kl);
+            s3 = veorq_u8(vaeseq_u8(s3, kp), kl);
+            vst1q_u8(dp + 0,  veorq_u8(vld1q_u8(sp + 0),  s0));
+            vst1q_u8(dp + 16, veorq_u8(vld1q_u8(sp + 16), s1));
+            vst1q_u8(dp + 32, veorq_u8(vld1q_u8(sp + 32), s2));
+            vst1q_u8(dp + 48, veorq_u8(vld1q_u8(sp + 48), s3));
+            if constexpr (Mode == GcmMode::SealHashDst) {
+                y = ghash_4blocks(y, dp);
             }
-        } else {
-            while (rem >= 64) {
-                uint8x16_t s0, s1, s2, s3;
-                next_4_ctrs(s0, s1, s2, s3);
-                AES_ROUND4_ARM(k0); AES_ROUND4_ARM(k1); AES_ROUND4_ARM(k2); AES_ROUND4_ARM(k3);
-                AES_ROUND4_ARM(k4); AES_ROUND4_ARM(k5); AES_ROUND4_ARM(k6); AES_ROUND4_ARM(k7);
-                AES_ROUND4_ARM(k8);
-                finish_aes_tail(s0, s1, s2, s3);
-                vst1q_u8(dp + 0,  veorq_u8(vld1q_u8(sp + 0),  s0));
-                vst1q_u8(dp + 16, veorq_u8(vld1q_u8(sp + 16), s1));
-                vst1q_u8(dp + 32, veorq_u8(vld1q_u8(sp + 32), s2));
-                vst1q_u8(dp + 48, veorq_u8(vld1q_u8(sp + 48), s3));
-                sp += 64; dp += 64; rem -= 64;
-            }
+            sp += 64; dp += 64; rem -= 64;
         }
+        #undef AES_ROUND8_ARM
         #undef AES_ROUND4_ARM
 
         while (rem >= 16) {
@@ -1329,9 +1519,9 @@ struct alignas(16) AesGcmArm64 {
             const uint8x16_t out_blk = veorq_u8(in_blk, s);
             vst1q_u8(dp, out_blk);
             if constexpr (Mode == GcmMode::SealHashDst) {
-                y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(out_blk))), h1, h1x);
+                y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(out_blk))), hp[0], hp[8]);
             } else if constexpr (Mode == GcmMode::OpenHashSrc) {
-                y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(in_blk))), h1, h1x);
+                y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(in_blk))), hp[0], hp[8]);
             }
             sp += 16;
             dp += 16;
@@ -1350,7 +1540,7 @@ struct alignas(16) AesGcmArm64 {
                 tail[i] = (Mode == GcmMode::OpenHashSrc) ? src_b : dst_b;
             }
             if constexpr (Mode != GcmMode::CtrOnly) {
-                y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(tail)))), h1, h1x);
+                y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(tail)))), hp[0], hp[8]);
             }
         }
         return y;
@@ -1361,7 +1551,7 @@ struct alignas(16) AesGcmArm64 {
         alignas(16) std::uint8_t len_blk[16];
         write_u64_be(len_blk, static_cast<std::uint64_t>(aad_len) * 8ULL);
         write_u64_be(len_blk + 8, static_cast<std::uint64_t>(ct_len) * 8ULL);
-        y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(len_blk)))), h1, h1x);
+        y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(len_blk)))), hp[0], hp[8]);
         uint8x16_t s = vrbitq_u8(vreinterpretq_u8_u64(y));
         uint8x16_t ej0 = encrypt_block_vec(vld1q_u8(j0_bytes));
         std::array<std::uint8_t, 16> tag{};
@@ -1372,12 +1562,10 @@ struct alignas(16) AesGcmArm64 {
 
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
 
-struct alignas(16) AesGcmX86 {
-    std::array<__m128i, 15> rk{};
-    // Precomputed Montgomery-reflected powers H'^1..H'^4 and their Karatsuba half-XORs
-    __m128i h1{}, h2{}, h3{}, h4{};
-    __m128i h1x{}, h2x{}, h3x{}, h4x{};
-    std::uint8_t rounds = 14;
+struct AesGcmX86View {
+    const __m128i* rk;
+    const __m128i* hp; // hp[0..7] = H'^1..H'^8, hp[8..15] = H'^1x..H'^8x
+    std::uint8_t rounds;
 
     static inline __m128i bswap16_mask() noexcept {
         return _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
@@ -1407,29 +1595,10 @@ struct alignas(16) AesGcmX86 {
         return reduce_256(lo, hi, mid);
     }
 
-    inline __m128i ghash_4blocks(__m128i y, __m128i b0, __m128i b1, __m128i b2, __m128i b3) const noexcept {
-        const __m128i mask = bswap16_mask();
-        __m128i a0 = _mm_xor_si128(y, _mm_shuffle_epi8(b0, mask));
-        __m128i a1 = _mm_shuffle_epi8(b1, mask);
-        __m128i a2 = _mm_shuffle_epi8(b2, mask);
-        __m128i a3 = _mm_shuffle_epi8(b3, mask);
-
-        __m128i lo = _mm_clmulepi64_si128(a0, h4, 0x00);
-        lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a1, h3, 0x00));
-        lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a2, h2, 0x00));
-        lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a3, h1, 0x00));
-
-        __m128i hi = _mm_clmulepi64_si128(a0, h4, 0x11);
-        hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a1, h3, 0x11));
-        hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a2, h2, 0x11));
-        hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a3, h1, 0x11));
-
-        __m128i mid = _mm_clmulepi64_si128(karatsuba_xor(a0), h4x, 0x00);
-        mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a1), h3x, 0x00));
-        mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a2), h2x, 0x00));
-        mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a3), h1x, 0x00));
-
-        return reduce_256(lo, hi, mid);
+    [[nodiscard]] inline __m128i encrypt_block_vec(__m128i s) const noexcept {
+        s = _mm_xor_si128(s, rk[0]);
+        for (std::size_t r = 1; r < rounds; ++r) s = _mm_aesenc_si128(s, rk[r]);
+        return _mm_aesenclast_si128(s, rk[rounds]);
     }
 
     static inline void keygen_assist1(__m128i& t1, __m128i t2) noexcept {
@@ -1454,97 +1623,131 @@ struct alignas(16) AesGcmX86 {
         t3 = _mm_xor_si128(t3, t2);
     }
 
-    void precompute_ghash() noexcept {
-        __m128i h_tilde = _mm_shuffle_epi8(encrypt_block_vec(_mm_setzero_si128()), bswap16_mask());
+    static void precompute_ghash(const __m128i* rk_in, std::uint8_t r, std::uint8_t* hp_out) noexcept {
+        AesGcmX86View v{rk_in, nullptr, r};
+        __m128i hs[16]{};
+        __m128i h_tilde = _mm_shuffle_epi8(v.encrypt_block_vec(_mm_setzero_si128()), bswap16_mask());
         __m128i carry = _mm_shuffle_epi32(_mm_srai_epi32(h_tilde, 31), 0xFF);
         __m128i shl1 = _mm_or_si128(_mm_slli_epi64(h_tilde, 1), _mm_slli_si128(_mm_srli_epi64(h_tilde, 63), 8));
         const __m128i red_poly = _mm_set_epi64x(static_cast<long long>(0xC200000000000000ULL), 1LL);
-        h1 = _mm_xor_si128(shl1, _mm_and_si128(carry, red_poly));
-        h1x = karatsuba_xor(h1);
-        h2 = gmul_1(h1, h1, h1x);
-        h2x = karatsuba_xor(h2);
-        h3 = gmul_1(h2, h1, h1x);
-        h3x = karatsuba_xor(h3);
-        h4 = gmul_1(h2, h2, h2x);
-        h4x = karatsuba_xor(h4);
+        hs[0] = _mm_xor_si128(shl1, _mm_and_si128(carry, red_poly));
+        hs[8] = karatsuba_xor(hs[0]);
+        hs[1] = gmul_1(hs[0], hs[0], hs[8]);
+        hs[9] = karatsuba_xor(hs[1]);
+        hs[2] = gmul_1(hs[1], hs[0], hs[8]);
+        hs[10] = karatsuba_xor(hs[2]);
+        hs[3] = gmul_1(hs[1], hs[1], hs[9]);
+        hs[11] = karatsuba_xor(hs[3]);
+        hs[4] = gmul_1(hs[3], hs[0], hs[8]);
+        hs[12] = karatsuba_xor(hs[4]);
+        hs[5] = gmul_1(hs[3], hs[1], hs[9]);
+        hs[13] = karatsuba_xor(hs[5]);
+        hs[6] = gmul_1(hs[3], hs[2], hs[10]);
+        hs[14] = karatsuba_xor(hs[6]);
+        hs[7] = gmul_1(hs[3], hs[3], hs[11]);
+        hs[15] = karatsuba_xor(hs[7]);
+        std::memcpy(hp_out, hs, 256);
     }
 
-    void init_aes128(std::span<const std::uint8_t, 16> key, bool with_ghash = true) noexcept {
-        rounds = 10;
+    static void init_aes128(std::span<const std::uint8_t, 16> key, std::uint8_t* rk_out,
+                            std::uint8_t* hp_out, bool with_ghash = true) noexcept {
+        __m128i* rk_dst = reinterpret_cast<__m128i*>(rk_out);
         __m128i t1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data()));
-        rk[0] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x01)); rk[1] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x02)); rk[2] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x04)); rk[3] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x08)); rk[4] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x10)); rk[5] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x20)); rk[6] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x40)); rk[7] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x80)); rk[8] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x1B)); rk[9] = t1;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x36)); rk[10] = t1;
-        if (with_ghash) precompute_ghash();
+        rk_dst[0] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x01)); rk_dst[1] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x02)); rk_dst[2] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x04)); rk_dst[3] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x08)); rk_dst[4] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x10)); rk_dst[5] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x20)); rk_dst[6] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x40)); rk_dst[7] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x80)); rk_dst[8] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x1B)); rk_dst[9] = t1;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t1, 0x36)); rk_dst[10] = t1;
+        if (with_ghash) precompute_ghash(rk_dst, 10, hp_out);
     }
 
-    void init_aes256(std::span<const std::uint8_t, 32> key, bool with_ghash = true) noexcept {
-        rounds = 14;
+    static void init_aes256(std::span<const std::uint8_t, 32> key, std::uint8_t* rk_out,
+                            std::uint8_t* hp_out, bool with_ghash = true) noexcept {
+        __m128i* rk_dst = reinterpret_cast<__m128i*>(rk_out);
         __m128i t1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data()));
         __m128i t3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data() + 16));
-        rk[0] = t1;
-        rk[1] = t3;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x01)); rk[2] = t1;
-        keygen_assist2(t1, t3);                                  rk[3] = t3;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x02)); rk[4] = t1;
-        keygen_assist2(t1, t3);                                  rk[5] = t3;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x04)); rk[6] = t1;
-        keygen_assist2(t1, t3);                                  rk[7] = t3;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x08)); rk[8] = t1;
-        keygen_assist2(t1, t3);                                  rk[9] = t3;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x10)); rk[10] = t1;
-        keygen_assist2(t1, t3);                                  rk[11] = t3;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x20)); rk[12] = t1;
-        keygen_assist2(t1, t3);                                  rk[13] = t3;
-        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x40)); rk[14] = t1;
-        if (with_ghash) precompute_ghash();
+        rk_dst[0] = t1;
+        rk_dst[1] = t3;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x01)); rk_dst[2] = t1;
+        keygen_assist2(t1, t3);                                  rk_dst[3] = t3;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x02)); rk_dst[4] = t1;
+        keygen_assist2(t1, t3);                                  rk_dst[5] = t3;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x04)); rk_dst[6] = t1;
+        keygen_assist2(t1, t3);                                  rk_dst[7] = t3;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x08)); rk_dst[8] = t1;
+        keygen_assist2(t1, t3);                                  rk_dst[9] = t3;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x10)); rk_dst[10] = t1;
+        keygen_assist2(t1, t3);                                  rk_dst[11] = t3;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x20)); rk_dst[12] = t1;
+        keygen_assist2(t1, t3);                                  rk_dst[13] = t3;
+        keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x40)); rk_dst[14] = t1;
+        if (with_ghash) precompute_ghash(rk_dst, 14, hp_out);
     }
 
-    void store_to(std::array<std::uint8_t, 240>& rk_out, std::array<std::uint8_t, 128>& h_out) const noexcept {
-        std::memcpy(rk_out.data(), rk.data(), 240);
-        std::array<__m128i, 8> hs{h1, h2, h3, h4, h1x, h2x, h3x, h4x};
-        std::memcpy(h_out.data(), hs.data(), 128);
+    inline __m128i ghash_8blocks(__m128i y, const std::uint8_t* p) const noexcept {
+        const __m128i mask = bswap16_mask();
+        __m128i a = _mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)), mask));
+        __m128i lo  = _mm_clmulepi64_si128(a, hp[7], 0x00);
+        __m128i hi  = _mm_clmulepi64_si128(a, hp[7], 0x11);
+        __m128i mid = _mm_clmulepi64_si128(karatsuba_xor(a), hp[15], 0x00);
+        for (std::size_t i = 1; i < 8; ++i) {
+            a = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i * 16)), mask);
+            const std::size_t hi_idx = 7 - i;
+            lo  = _mm_xor_si128(lo,  _mm_clmulepi64_si128(a, hp[hi_idx], 0x00));
+            hi  = _mm_xor_si128(hi,  _mm_clmulepi64_si128(a, hp[hi_idx], 0x11));
+            mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a), hp[8 + hi_idx], 0x00));
+        }
+        return reduce_256(lo, hi, mid);
     }
 
-    void load_from(const std::array<std::uint8_t, 240>& rk_in, const std::array<std::uint8_t, 128>& h_in, std::uint8_t r) noexcept {
-        rounds = r;
-        std::memcpy(rk.data(), rk_in.data(), 240);
-        std::array<__m128i, 8> hs{};
-        std::memcpy(hs.data(), h_in.data(), 128);
-        h1 = hs[0]; h2 = hs[1]; h3 = hs[2]; h4 = hs[3];
-        h1x = hs[4]; h2x = hs[5]; h3x = hs[6]; h4x = hs[7];
-    }
+    inline __m128i ghash_4blocks(__m128i y, const std::uint8_t* p) const noexcept {
+        const __m128i mask = bswap16_mask();
+        __m128i a0 = _mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)), mask));
+        __m128i a1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)), mask);
+        __m128i a2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)), mask);
+        __m128i a3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48)), mask);
 
-    [[nodiscard]] inline __m128i encrypt_block_vec(__m128i s) const noexcept {
-        s = _mm_xor_si128(s, rk[0]);
-        for (std::size_t r = 1; r < rounds; ++r) s = _mm_aesenc_si128(s, rk[r]);
-        return _mm_aesenclast_si128(s, rk[rounds]);
+        __m128i lo = _mm_clmulepi64_si128(a0, hp[3], 0x00);
+        lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a1, hp[2], 0x00));
+        lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a2, hp[1], 0x00));
+        lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a3, hp[0], 0x00));
+
+        __m128i hi = _mm_clmulepi64_si128(a0, hp[3], 0x11);
+        hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a1, hp[2], 0x11));
+        hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a2, hp[1], 0x11));
+        hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a3, hp[0], 0x11));
+
+        __m128i mid = _mm_clmulepi64_si128(karatsuba_xor(a0), hp[11], 0x00);
+        mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a1), hp[10], 0x00));
+        mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a2), hp[9], 0x00));
+        mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a3), hp[8], 0x00));
+
+        return reduce_256(lo, hi, mid);
     }
 
     inline __m128i ghash_span(__m128i y, std::span<const std::uint8_t> data) const noexcept {
         const __m128i mask = bswap16_mask();
         const std::uint8_t* p = data.data();
         std::size_t rem = data.size();
-        while (rem >= 64) {
-            y = ghash_4blocks(y,
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0)),
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)),
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)),
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48)));
+        while (rem >= 128) {
+            y = ghash_8blocks(y, p);
+            p += 128;
+            rem -= 128;
+        }
+        if (rem >= 64) {
+            y = ghash_4blocks(y, p);
             p += 64;
             rem -= 64;
         }
         while (rem >= 16) {
             __m128i blk = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), mask);
-            y = gmul_1(_mm_xor_si128(y, blk), h1, h1x);
+            y = gmul_1(_mm_xor_si128(y, blk), hp[0], hp[8]);
             p += 16;
             rem -= 16;
         }
@@ -1552,15 +1755,178 @@ struct alignas(16) AesGcmX86 {
             alignas(16) std::uint8_t tail[16]{};
             std::memcpy(tail, p, rem);
             __m128i blk = _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tail)), mask);
-            y = gmul_1(_mm_xor_si128(y, blk), h1, h1x);
+            y = gmul_1(_mm_xor_si128(y, blk), hp[0], hp[8]);
         }
         return y;
     }
 
     enum class GcmMode : std::uint8_t { CtrOnly, SealHashDst, OpenHashSrc };
 
+#if defined(__clang__) || defined(__GNUC__)
     template <GcmMode Mode, int Rounds>
-    inline __m128i gctr_4way_stitched(
+    __attribute__((target("avx2,vaes,vpclmulqdq")))
+    __m128i gctr_8way_vaes_stitched(
+        const std::uint8_t j0_bytes[16],
+        std::span<const std::uint8_t> src,
+        std::uint8_t* dst,
+        __m128i y) const noexcept {
+        const __m256i swap_ctr = _mm256_broadcastsi128_si256(_mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0));
+        [[maybe_unused]] const __m256i bswap256 = _mm256_broadcastsi128_si256(_mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+        const __m256i inc2 = _mm256_set_epi32(2, 0, 0, 0, 2, 0, 0, 0);
+        const __m128i j0_le = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(j0_bytes)),
+                                               _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0));
+        __m256i ctr_pair = _mm256_set_m128i(_mm_add_epi32(j0_le, _mm_set_epi32(2, 0, 0, 0)),
+                                            _mm_add_epi32(j0_le, _mm_set_epi32(1, 0, 0, 0)));
+
+        [[maybe_unused]] const __m256i h87  = (Mode != GcmMode::CtrOnly) ? _mm256_set_m128i(hp[6], hp[7])   : _mm256_setzero_si256();
+        [[maybe_unused]] const __m256i h65  = (Mode != GcmMode::CtrOnly) ? _mm256_set_m128i(hp[4], hp[5])   : _mm256_setzero_si256();
+        [[maybe_unused]] const __m256i h43  = (Mode != GcmMode::CtrOnly) ? _mm256_set_m128i(hp[2], hp[3])   : _mm256_setzero_si256();
+        [[maybe_unused]] const __m256i h21  = (Mode != GcmMode::CtrOnly) ? _mm256_set_m128i(hp[0], hp[1])   : _mm256_setzero_si256();
+        [[maybe_unused]] const __m256i h87x = (Mode != GcmMode::CtrOnly) ? _mm256_set_m128i(hp[14], hp[15]) : _mm256_setzero_si256();
+        [[maybe_unused]] const __m256i h65x = (Mode != GcmMode::CtrOnly) ? _mm256_set_m128i(hp[12], hp[13]) : _mm256_setzero_si256();
+        [[maybe_unused]] const __m256i h43x = (Mode != GcmMode::CtrOnly) ? _mm256_set_m128i(hp[10], hp[11]) : _mm256_setzero_si256();
+        [[maybe_unused]] const __m256i h21x = (Mode != GcmMode::CtrOnly) ? _mm256_set_m128i(hp[8], hp[9])   : _mm256_setzero_si256();
+
+        const std::uint8_t* sp = src.data();
+        std::uint8_t* dp = dst;
+        std::size_t rem = src.size();
+
+        #define VAES_RND4(R)                                                 \
+            do {                                                             \
+                const __m256i kr_ = _mm256_broadcastsi128_si256(rk[R]);      \
+                s0 = _mm256_aesenc_epi128(s0, kr_);                          \
+                s1 = _mm256_aesenc_epi128(s1, kr_);                          \
+                s2 = _mm256_aesenc_epi128(s2, kr_);                          \
+                s3 = _mm256_aesenc_epi128(s3, kr_);                          \
+            } while (0)
+
+        #define VAES_NEXT4()                                                 \
+            do {                                                             \
+                const __m256i rk0_ = _mm256_broadcastsi128_si256(rk[0]);     \
+                s0 = _mm256_xor_si256(_mm256_shuffle_epi8(ctr_pair, swap_ctr), rk0_); \
+                ctr_pair = _mm256_add_epi32(ctr_pair, inc2);                 \
+                s1 = _mm256_xor_si256(_mm256_shuffle_epi8(ctr_pair, swap_ctr), rk0_); \
+                ctr_pair = _mm256_add_epi32(ctr_pair, inc2);                 \
+                s2 = _mm256_xor_si256(_mm256_shuffle_epi8(ctr_pair, swap_ctr), rk0_); \
+                ctr_pair = _mm256_add_epi32(ctr_pair, inc2);                 \
+                s3 = _mm256_xor_si256(_mm256_shuffle_epi8(ctr_pair, swap_ctr), rk0_); \
+                ctr_pair = _mm256_add_epi32(ctr_pair, inc2);                 \
+            } while (0)
+
+        #define VAES_FINISH_TAIL()                                           \
+            do {                                                             \
+                if constexpr (Rounds == 14) {                                \
+                    VAES_RND4(10); VAES_RND4(11); VAES_RND4(12); VAES_RND4(13); \
+                }                                                            \
+                const __m256i kl_ = _mm256_broadcastsi128_si256(rk[Rounds]); \
+                s0 = _mm256_aesenclast_epi128(s0, kl_);                      \
+                s1 = _mm256_aesenclast_epi128(s1, kl_);                      \
+                s2 = _mm256_aesenclast_epi128(s2, kl_);                      \
+                s3 = _mm256_aesenclast_epi128(s3, kl_);                      \
+            } while (0)
+
+        #define VAES_STITCHED(GP)                                            \
+            do {                                                             \
+                VAES_RND4(1);                                                \
+                __m256i a0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((GP) + 0)), bswap256);  \
+                a0 = _mm256_xor_si256(a0, _mm256_zextsi128_si256(y));        \
+                __m256i lo256  = _mm256_clmulepi64_epi128(a0, h87, 0x00);    \
+                __m256i hi256  = _mm256_clmulepi64_epi128(a0, h87, 0x11);    \
+                __m256i mid256 = _mm256_clmulepi64_epi128(_mm256_xor_si256(a0, _mm256_shuffle_epi32(a0, 0x4E)), h87x, 0x00); \
+                VAES_RND4(2);                                                \
+                __m256i a1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((GP) + 32)), bswap256); \
+                lo256  = _mm256_xor_si256(lo256,  _mm256_clmulepi64_epi128(a1, h65, 0x00)); \
+                hi256  = _mm256_xor_si256(hi256,  _mm256_clmulepi64_epi128(a1, h65, 0x11)); \
+                VAES_RND4(3);                                                \
+                mid256 = _mm256_xor_si256(mid256, _mm256_clmulepi64_epi128(_mm256_xor_si256(a1, _mm256_shuffle_epi32(a1, 0x4E)), h65x, 0x00)); \
+                VAES_RND4(4);                                                \
+                __m256i a2 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((GP) + 64)), bswap256); \
+                lo256  = _mm256_xor_si256(lo256,  _mm256_clmulepi64_epi128(a2, h43, 0x00)); \
+                hi256  = _mm256_xor_si256(hi256,  _mm256_clmulepi64_epi128(a2, h43, 0x11)); \
+                VAES_RND4(5);                                                \
+                mid256 = _mm256_xor_si256(mid256, _mm256_clmulepi64_epi128(_mm256_xor_si256(a2, _mm256_shuffle_epi32(a2, 0x4E)), h43x, 0x00)); \
+                VAES_RND4(6);                                                \
+                __m256i a3 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((GP) + 96)), bswap256); \
+                lo256  = _mm256_xor_si256(lo256,  _mm256_clmulepi64_epi128(a3, h21, 0x00)); \
+                hi256  = _mm256_xor_si256(hi256,  _mm256_clmulepi64_epi128(a3, h21, 0x11)); \
+                VAES_RND4(7);                                                \
+                mid256 = _mm256_xor_si256(mid256, _mm256_clmulepi64_epi128(_mm256_xor_si256(a3, _mm256_shuffle_epi32(a3, 0x4E)), h21x, 0x00)); \
+                VAES_RND4(8);                                                \
+                const __m128i lo  = _mm_xor_si128(_mm256_castsi256_si128(lo256),  _mm256_extracti128_si256(lo256, 1));  \
+                const __m128i hi  = _mm_xor_si128(_mm256_castsi256_si128(hi256),  _mm256_extracti128_si256(hi256, 1));  \
+                const __m128i mid = _mm_xor_si128(_mm256_castsi256_si128(mid256), _mm256_extracti128_si256(mid256, 1)); \
+                VAES_RND4(9);                                                \
+                y = reduce_256(lo, hi, mid);                                 \
+                VAES_FINISH_TAIL();                                          \
+            } while (0)
+
+        #define VAES_XOR_STORE(SP, DP)                                       \
+            do {                                                             \
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>((DP) + 0),  _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((SP) + 0)),  s0)); \
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>((DP) + 32), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((SP) + 32)), s1)); \
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>((DP) + 64), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((SP) + 64)), s2)); \
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>((DP) + 96), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((SP) + 96)), s3)); \
+            } while (0)
+
+        if constexpr (Mode == GcmMode::SealHashDst) {
+            if (rem >= 128) {
+                __m256i s0, s1, s2, s3;
+                VAES_NEXT4();
+                VAES_RND4(1); VAES_RND4(2); VAES_RND4(3); VAES_RND4(4); VAES_RND4(5);
+                VAES_RND4(6); VAES_RND4(7); VAES_RND4(8); VAES_RND4(9);
+                VAES_FINISH_TAIL();
+                VAES_XOR_STORE(sp, dp);
+                const std::uint8_t* prev_ct = dp;
+                sp += 128; dp += 128; rem -= 128;
+
+                while (rem >= 128) {
+                    VAES_NEXT4();
+                    VAES_STITCHED(prev_ct);
+                    VAES_XOR_STORE(sp, dp);
+                    prev_ct = dp;
+                    sp += 128; dp += 128; rem -= 128;
+                }
+                y = ghash_8blocks(y, prev_ct);
+            }
+        } else if constexpr (Mode == GcmMode::OpenHashSrc) {
+            while (rem >= 128) {
+                __m256i s0, s1, s2, s3;
+                VAES_NEXT4();
+                VAES_STITCHED(sp);
+                VAES_XOR_STORE(sp, dp);
+                sp += 128; dp += 128; rem -= 128;
+            }
+        } else {
+            while (rem >= 128) {
+                __m256i s0, s1, s2, s3;
+                VAES_NEXT4();
+                VAES_RND4(1); VAES_RND4(2); VAES_RND4(3); VAES_RND4(4); VAES_RND4(5);
+                VAES_RND4(6); VAES_RND4(7); VAES_RND4(8); VAES_RND4(9);
+                VAES_FINISH_TAIL();
+                VAES_XOR_STORE(sp, dp);
+                sp += 128; dp += 128; rem -= 128;
+            }
+        }
+
+        #undef VAES_XOR_STORE
+        #undef VAES_STITCHED
+        #undef VAES_FINISH_TAIL
+        #undef VAES_NEXT4
+        #undef VAES_RND4
+
+        if (rem > 0) {
+            const __m128i cur_j0_le = _mm_sub_epi32(_mm256_castsi256_si128(ctr_pair), _mm_set_epi32(1, 0, 0, 0));
+            const __m128i swap128 = _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+            alignas(16) std::uint8_t next_j0[16];
+            _mm_store_si128(reinterpret_cast<__m128i*>(next_j0), _mm_shuffle_epi8(cur_j0_le, swap128));
+            return gctr_4way_sse_stitched<Mode, Rounds>(next_j0, std::span<const std::uint8_t>(sp, rem), dp, y);
+        }
+        return y;
+    }
+#endif
+
+    template <GcmMode Mode, int Rounds>
+    inline __m128i gctr_4way_sse_stitched(
         const std::uint8_t j0_bytes[16],
         std::span<const std::uint8_t> src,
         std::uint8_t* dst,
@@ -1605,45 +1971,38 @@ struct alignas(16) AesGcmX86 {
             s3 = _mm_aesenclast_si128(s3, klast);
         };
 
-        // True stitched loop: interleave 4-way PCLMULQDQ GHASH inside AES-NI rounds 1..9
-        auto stitched_step = [&](__m128i& s0, __m128i& s1, __m128i& s2, __m128i& s3,
-                                 __m128i g0, __m128i g1, __m128i g2, __m128i g3) noexcept {
+        auto stitched_step = [&](__m128i& s0, __m128i& s1, __m128i& s2, __m128i& s3, const std::uint8_t* gp) noexcept {
             aes_round4(s0, s1, s2, s3, 1);
-            const __m128i a0 = _mm_xor_si128(y, _mm_shuffle_epi8(g0, mask));
-            const __m128i a1 = _mm_shuffle_epi8(g1, mask);
-            const __m128i a2 = _mm_shuffle_epi8(g2, mask);
-            const __m128i a3 = _mm_shuffle_epi8(g3, mask);
+            const __m128i a0 = _mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + 0)), mask));
+            __m128i lo  = _mm_clmulepi64_si128(a0, hp[3], 0x00);
+            __m128i hi  = _mm_clmulepi64_si128(a0, hp[3], 0x11);
+            __m128i mid = _mm_clmulepi64_si128(karatsuba_xor(a0), hp[11], 0x00);
 
             aes_round4(s0, s1, s2, s3, 2);
-            __m128i lo = _mm_clmulepi64_si128(a0, h4, 0x00);
-            lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a1, h3, 0x00));
+            const __m128i a1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + 16)), mask);
+            lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a1, hp[2], 0x00));
+            hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a1, hp[2], 0x11));
 
             aes_round4(s0, s1, s2, s3, 3);
-            lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a2, h2, 0x00));
-            lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a3, h1, 0x00));
+            mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a1), hp[10], 0x00));
 
             aes_round4(s0, s1, s2, s3, 4);
-            __m128i hi = _mm_clmulepi64_si128(a0, h4, 0x11);
-            hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a1, h3, 0x11));
+            const __m128i a2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + 32)), mask);
+            lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a2, hp[1], 0x00));
+            hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a2, hp[1], 0x11));
 
             aes_round4(s0, s1, s2, s3, 5);
-            hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a2, h2, 0x11));
-            hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a3, h1, 0x11));
+            mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a2), hp[9], 0x00));
 
             aes_round4(s0, s1, s2, s3, 6);
-            const __m128i x0 = karatsuba_xor(a0);
-            const __m128i x1 = karatsuba_xor(a1);
-            const __m128i x2 = karatsuba_xor(a2);
-            const __m128i x3 = karatsuba_xor(a3);
+            const __m128i a3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(gp + 48)), mask);
+            lo = _mm_xor_si128(lo, _mm_clmulepi64_si128(a3, hp[0], 0x00));
+            hi = _mm_xor_si128(hi, _mm_clmulepi64_si128(a3, hp[0], 0x11));
 
             aes_round4(s0, s1, s2, s3, 7);
-            __m128i mid = _mm_clmulepi64_si128(x0, h4x, 0x00);
-            mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(x1, h3x, 0x00));
+            mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(a3), hp[8], 0x00));
 
             aes_round4(s0, s1, s2, s3, 8);
-            mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(x2, h2x, 0x00));
-            mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(x3, h1x, 0x00));
-
             aes_round4(s0, s1, s2, s3, 9);
             y = reduce_256(lo, hi, mid);
             finish_aes_tail(s0, s1, s2, s3);
@@ -1655,44 +2014,34 @@ struct alignas(16) AesGcmX86 {
                 next_4_ctrs(s0, s1, s2, s3);
                 for (std::size_t r = 1; r < 10; ++r) aes_round4(s0, s1, s2, s3, r);
                 finish_aes_tail(s0, s1, s2, s3);
-                __m128i prev0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0)),  s0);
-                __m128i prev1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16)), s1);
-                __m128i prev2 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32)), s2);
-                __m128i prev3 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48)), s3);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  prev0);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), prev1);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), prev2);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), prev3);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0)),  s0));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16)), s1));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32)), s2));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48)), s3));
+                const std::uint8_t* prev_ct = dp;
                 sp += 64; dp += 64; rem -= 64;
 
                 while (rem >= 64) {
                     next_4_ctrs(s0, s1, s2, s3);
-                    stitched_step(s0, s1, s2, s3, prev0, prev1, prev2, prev3);
-                    prev0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0)),  s0);
-                    prev1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16)), s1);
-                    prev2 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32)), s2);
-                    prev3 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48)), s3);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  prev0);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), prev1);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), prev2);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), prev3);
+                    stitched_step(s0, s1, s2, s3, prev_ct);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0)),  s0));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16)), s1));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32)), s2));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48)), s3));
+                    prev_ct = dp;
                     sp += 64; dp += 64; rem -= 64;
                 }
-                y = ghash_4blocks(y, prev0, prev1, prev2, prev3);
+                y = ghash_4blocks(y, prev_ct);
             }
         } else if constexpr (Mode == GcmMode::OpenHashSrc) {
             while (rem >= 64) {
                 __m128i s0, s1, s2, s3;
                 next_4_ctrs(s0, s1, s2, s3);
-                const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0));
-                const __m128i c1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16));
-                const __m128i c2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32));
-                const __m128i c3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48));
-                stitched_step(s0, s1, s2, s3, c0, c1, c2, c3);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  _mm_xor_si128(c0, s0));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), _mm_xor_si128(c1, s1));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), _mm_xor_si128(c2, s2));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), _mm_xor_si128(c3, s3));
+                stitched_step(s0, s1, s2, s3, sp);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0)),  s0));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16)), s1));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32)), s2));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48)), s3));
                 sp += 64; dp += 64; rem -= 64;
             }
         } else {
@@ -1716,9 +2065,9 @@ struct alignas(16) AesGcmX86 {
             const __m128i out_blk = _mm_xor_si128(in_blk, s);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(dp), out_blk);
             if constexpr (Mode == GcmMode::SealHashDst) {
-                y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(out_blk, mask)), h1, h1x);
+                y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(out_blk, mask)), hp[0], hp[8]);
             } else if constexpr (Mode == GcmMode::OpenHashSrc) {
-                y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(in_blk, mask)), h1, h1x);
+                y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(in_blk, mask)), hp[0], hp[8]);
             }
             sp += 16;
             dp += 16;
@@ -1737,10 +2086,26 @@ struct alignas(16) AesGcmX86 {
                 tail[i] = (Mode == GcmMode::OpenHashSrc) ? src_b : dst_b;
             }
             if constexpr (Mode != GcmMode::CtrOnly) {
-                y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tail)), mask)), h1, h1x);
+                y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tail)), mask)), hp[0], hp[8]);
             }
         }
         return y;
+    }
+
+    template <GcmMode Mode, int Rounds>
+    inline __m128i gctr_stitched(
+        const std::uint8_t j0_bytes[16],
+        std::span<const std::uint8_t> src,
+        std::uint8_t* dst,
+        __m128i y) const noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+        if (src.size() >= 128) {
+            static const bool has_vaes =
+                __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vaes") && __builtin_cpu_supports("vpclmulqdq");
+            if (has_vaes) return gctr_8way_vaes_stitched<Mode, Rounds>(j0_bytes, src, dst, y);
+        }
+#endif
+        return gctr_4way_sse_stitched<Mode, Rounds>(j0_bytes, src, dst, y);
     }
 
     inline std::array<std::uint8_t, 16> finalize_tag(
@@ -1749,7 +2114,7 @@ struct alignas(16) AesGcmX86 {
         write_u64_be(len_blk, static_cast<std::uint64_t>(aad_len) * 8ULL);
         write_u64_be(len_blk + 8, static_cast<std::uint64_t>(ct_len) * 8ULL);
         const __m128i mask = bswap16_mask();
-        y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(len_blk)), mask)), h1, h1x);
+        y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(len_blk)), mask)), hp[0], hp[8]);
         __m128i s = _mm_shuffle_epi8(y, mask);
         __m128i ej0 = encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(j0_bytes)));
         std::array<std::uint8_t, 16> tag{};
@@ -1911,13 +2276,9 @@ void aes_gctr(
 void AesGcmContext::init_aes128(std::span<const std::uint8_t, 16> key) noexcept {
     rounds_ = 10;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-    AesGcmArm64 gcm;
-    gcm.init_aes128(key);
-    gcm.store_to(rk_, ghash_powers_);
+    AesGcmArm64View::init_aes128(key, rk_.data(), ghash_powers_.data(), true);
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
-    AesGcmX86 gcm;
-    gcm.init_aes128(key);
-    gcm.store_to(rk_, ghash_powers_);
+    AesGcmX86View::init_aes128(key, rk_.data(), ghash_powers_.data(), true);
 #else
     AesScheduleScalar ks;
     ks.init_aes128(key);
@@ -1931,13 +2292,9 @@ void AesGcmContext::init_aes128(std::span<const std::uint8_t, 16> key) noexcept 
 void AesGcmContext::init_aes256(std::span<const std::uint8_t, 32> key) noexcept {
     rounds_ = 14;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-    AesGcmArm64 gcm;
-    gcm.init_aes256(key);
-    gcm.store_to(rk_, ghash_powers_);
+    AesGcmArm64View::init_aes256(key, rk_.data(), ghash_powers_.data(), true);
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
-    AesGcmX86 gcm;
-    gcm.init_aes256(key);
-    gcm.store_to(rk_, ghash_powers_);
+    AesGcmX86View::init_aes256(key, rk_.data(), ghash_powers_.data(), true);
 #else
     AesScheduleScalar ks;
     ks.init_aes256(key);
@@ -1951,12 +2308,16 @@ void AesGcmContext::init_aes256(std::span<const std::uint8_t, 32> key) noexcept 
 std::array<std::uint8_t, 16> AesGcmContext::encrypt_block(std::span<const std::uint8_t, 16> in) const noexcept {
     std::array<std::uint8_t, 16> out{};
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-    AesGcmArm64 gcm;
-    gcm.load_from(rk_, ghash_powers_, rounds_);
+    const AesGcmArm64View gcm{
+        reinterpret_cast<const uint8x16_t*>(rk_.data()),
+        reinterpret_cast<const uint64x2_t*>(ghash_powers_.data()),
+        rounds_};
     vst1q_u8(out.data(), gcm.encrypt_block_vec(vld1q_u8(in.data())));
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
-    AesGcmX86 gcm;
-    gcm.load_from(rk_, ghash_powers_, rounds_);
+    const AesGcmX86View gcm{
+        reinterpret_cast<const __m128i*>(rk_.data()),
+        reinterpret_cast<const __m128i*>(ghash_powers_.data()),
+        rounds_};
     _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()),
                      gcm.encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data()))));
 #else
@@ -1978,23 +2339,27 @@ void AesGcmContext::seal(
     std::memcpy(j0, nonce.data(), 12);
     j0[15] = 1;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-    AesGcmArm64 gcm;
-    gcm.load_from(rk_, ghash_powers_, rounds_);
+    const AesGcmArm64View gcm{
+        reinterpret_cast<const uint8x16_t*>(rk_.data()),
+        reinterpret_cast<const uint64x2_t*>(ghash_powers_.data()),
+        rounds_};
     uint64x2_t y = gcm.ghash_span(vdupq_n_u64(0), aad);
     if (!plaintext.empty()) {
         y = (rounds_ == 10)
-            ? gcm.gctr_4way_stitched<AesGcmArm64::GcmMode::SealHashDst, 10>(j0, plaintext, dst_ciphertext, y)
-            : gcm.gctr_4way_stitched<AesGcmArm64::GcmMode::SealHashDst, 14>(j0, plaintext, dst_ciphertext, y);
+            ? gcm.gctr_8way_stitched<AesGcmArm64View::GcmMode::SealHashDst, 10>(j0, plaintext, dst_ciphertext, y)
+            : gcm.gctr_8way_stitched<AesGcmArm64View::GcmMode::SealHashDst, 14>(j0, plaintext, dst_ciphertext, y);
     }
     out_tag = gcm.finalize_tag(y, aad.size(), plaintext.size(), j0);
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
-    AesGcmX86 gcm;
-    gcm.load_from(rk_, ghash_powers_, rounds_);
+    const AesGcmX86View gcm{
+        reinterpret_cast<const __m128i*>(rk_.data()),
+        reinterpret_cast<const __m128i*>(ghash_powers_.data()),
+        rounds_};
     __m128i y = gcm.ghash_span(_mm_setzero_si128(), aad);
     if (!plaintext.empty()) {
         y = (rounds_ == 10)
-            ? gcm.gctr_4way_stitched<AesGcmX86::GcmMode::SealHashDst, 10>(j0, plaintext, dst_ciphertext, y)
-            : gcm.gctr_4way_stitched<AesGcmX86::GcmMode::SealHashDst, 14>(j0, plaintext, dst_ciphertext, y);
+            ? gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 10>(j0, plaintext, dst_ciphertext, y)
+            : gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 14>(j0, plaintext, dst_ciphertext, y);
     }
     out_tag = gcm.finalize_tag(y, aad.size(), plaintext.size(), j0);
 #else
@@ -2025,14 +2390,16 @@ bool AesGcmContext::open(
         (dst_plaintext + ciphertext.size() <= ciphertext.data()) ||
         (ciphertext.data() + ciphertext.size() <= dst_plaintext);
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-    AesGcmArm64 gcm;
-    gcm.load_from(rk_, ghash_powers_, rounds_);
+    const AesGcmArm64View gcm{
+        reinterpret_cast<const uint8x16_t*>(rk_.data()),
+        reinterpret_cast<const uint64x2_t*>(ghash_powers_.data()),
+        rounds_};
     uint64x2_t y = gcm.ghash_span(vdupq_n_u64(0), aad);
     if (disjoint && !ciphertext.empty()) {
         // Single-pass stitched GHASH(ciphertext) + AES-CTR decrypt; scrub dst fail-closed on tag mismatch.
         y = (rounds_ == 10)
-            ? gcm.gctr_4way_stitched<AesGcmArm64::GcmMode::OpenHashSrc, 10>(j0, ciphertext, dst_plaintext, y)
-            : gcm.gctr_4way_stitched<AesGcmArm64::GcmMode::OpenHashSrc, 14>(j0, ciphertext, dst_plaintext, y);
+            ? gcm.gctr_8way_stitched<AesGcmArm64View::GcmMode::OpenHashSrc, 10>(j0, ciphertext, dst_plaintext, y)
+            : gcm.gctr_8way_stitched<AesGcmArm64View::GcmMode::OpenHashSrc, 14>(j0, ciphertext, dst_plaintext, y);
         const auto expected_tag = gcm.finalize_tag(y, aad.size(), ciphertext.size(), j0);
         if (!fixed_time_equals(expected_tag, tag)) {
             secure_zero(std::span<std::uint8_t>(dst_plaintext, ciphertext.size()));
@@ -2044,18 +2411,20 @@ bool AesGcmContext::open(
     const auto expected_tag = gcm.finalize_tag(y, aad.size(), ciphertext.size(), j0);
     if (!fixed_time_equals(expected_tag, tag)) return false;
     if (!ciphertext.empty()) {
-        if (rounds_ == 10) (void)gcm.gctr_4way_stitched<AesGcmArm64::GcmMode::CtrOnly, 10>(j0, ciphertext, dst_plaintext, vdupq_n_u64(0));
-        else (void)gcm.gctr_4way_stitched<AesGcmArm64::GcmMode::CtrOnly, 14>(j0, ciphertext, dst_plaintext, vdupq_n_u64(0));
+        if (rounds_ == 10) (void)gcm.gctr_8way_stitched<AesGcmArm64View::GcmMode::CtrOnly, 10>(j0, ciphertext, dst_plaintext, vdupq_n_u64(0));
+        else (void)gcm.gctr_8way_stitched<AesGcmArm64View::GcmMode::CtrOnly, 14>(j0, ciphertext, dst_plaintext, vdupq_n_u64(0));
     }
     return true;
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
-    AesGcmX86 gcm;
-    gcm.load_from(rk_, ghash_powers_, rounds_);
+    const AesGcmX86View gcm{
+        reinterpret_cast<const __m128i*>(rk_.data()),
+        reinterpret_cast<const __m128i*>(ghash_powers_.data()),
+        rounds_};
     __m128i y = gcm.ghash_span(_mm_setzero_si128(), aad);
     if (disjoint && !ciphertext.empty()) {
         y = (rounds_ == 10)
-            ? gcm.gctr_4way_stitched<AesGcmX86::GcmMode::OpenHashSrc, 10>(j0, ciphertext, dst_plaintext, y)
-            : gcm.gctr_4way_stitched<AesGcmX86::GcmMode::OpenHashSrc, 14>(j0, ciphertext, dst_plaintext, y);
+            ? gcm.gctr_stitched<AesGcmX86View::GcmMode::OpenHashSrc, 10>(j0, ciphertext, dst_plaintext, y)
+            : gcm.gctr_stitched<AesGcmX86View::GcmMode::OpenHashSrc, 14>(j0, ciphertext, dst_plaintext, y);
         const auto expected_tag = gcm.finalize_tag(y, aad.size(), ciphertext.size(), j0);
         if (!fixed_time_equals(expected_tag, tag)) {
             secure_zero(std::span<std::uint8_t>(dst_plaintext, ciphertext.size()));
@@ -2067,8 +2436,8 @@ bool AesGcmContext::open(
     const auto expected_tag = gcm.finalize_tag(y, aad.size(), ciphertext.size(), j0);
     if (!fixed_time_equals(expected_tag, tag)) return false;
     if (!ciphertext.empty()) {
-        if (rounds_ == 10) (void)gcm.gctr_4way_stitched<AesGcmX86::GcmMode::CtrOnly, 10>(j0, ciphertext, dst_plaintext, _mm_setzero_si128());
-        else (void)gcm.gctr_4way_stitched<AesGcmX86::GcmMode::CtrOnly, 14>(j0, ciphertext, dst_plaintext, _mm_setzero_si128());
+        if (rounds_ == 10) (void)gcm.gctr_stitched<AesGcmX86View::GcmMode::CtrOnly, 10>(j0, ciphertext, dst_plaintext, _mm_setzero_si128());
+        else (void)gcm.gctr_stitched<AesGcmX86View::GcmMode::CtrOnly, 14>(j0, ciphertext, dst_plaintext, _mm_setzero_si128());
     }
     return true;
 #else
@@ -2095,12 +2464,14 @@ std::array<std::uint8_t, 16> aes128_ecb_block(
     std::span<const std::uint8_t, 16> in) noexcept {
     std::array<std::uint8_t, 16> out{};
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-    AesGcmArm64 gcm;
-    gcm.init_aes128(key, false);
+    alignas(16) std::uint8_t rk_buf[240];
+    AesGcmArm64View::init_aes128(key, rk_buf, nullptr, false);
+    const AesGcmArm64View gcm{reinterpret_cast<const uint8x16_t*>(rk_buf), nullptr, 10};
     vst1q_u8(out.data(), gcm.encrypt_block_vec(vld1q_u8(in.data())));
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
-    AesGcmX86 gcm;
-    gcm.init_aes128(key, false);
+    alignas(16) std::uint8_t rk_buf[240];
+    AesGcmX86View::init_aes128(key, rk_buf, nullptr, false);
+    const AesGcmX86View gcm{reinterpret_cast<const __m128i*>(rk_buf), nullptr, 10};
     _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()),
                      gcm.encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data()))));
 #else
@@ -2116,12 +2487,14 @@ std::array<std::uint8_t, 16> aes256_ecb_block(
     std::span<const std::uint8_t, 16> in) noexcept {
     std::array<std::uint8_t, 16> out{};
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
-    AesGcmArm64 gcm;
-    gcm.init_aes256(key, false);
+    alignas(16) std::uint8_t rk_buf[240];
+    AesGcmArm64View::init_aes256(key, rk_buf, nullptr, false);
+    const AesGcmArm64View gcm{reinterpret_cast<const uint8x16_t*>(rk_buf), nullptr, 14};
     vst1q_u8(out.data(), gcm.encrypt_block_vec(vld1q_u8(in.data())));
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
-    AesGcmX86 gcm;
-    gcm.init_aes256(key, false);
+    alignas(16) std::uint8_t rk_buf[240];
+    AesGcmX86View::init_aes256(key, rk_buf, nullptr, false);
+    const AesGcmX86View gcm{reinterpret_cast<const __m128i*>(rk_buf), nullptr, 14};
     _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()),
                      gcm.encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data()))));
 #else
@@ -2897,6 +3270,86 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
 }
 
 [[nodiscard]] inline U256 p256_mont_mul(const U256& a, const U256& b) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t t0, t1, t2, t3, t4, t5, t6, t7;
+    std::uint64_t lo, hi, c, k;
+    __asm__ (
+        // Row 0: a[0] * b[0..3] -> t0..t4
+        "mul   %[t0], %[a0], %[b0]\n\t"
+        "umulh %[c],  %[a0], %[b0]\n\t"
+        "mul   %[lo], %[a0], %[b1]\n\t"
+        "umulh %[hi], %[a0], %[b1]\n\t"
+        "adds  %[t1], %[lo], %[c]\n\t"
+        "mul   %[lo], %[a0], %[b2]\n\t"
+        "umulh %[c],  %[a0], %[b2]\n\t"
+        "adcs  %[t2], %[lo], %[hi]\n\t"
+        "mul   %[lo], %[a0], %[b3]\n\t"
+        "umulh %[hi], %[a0], %[b3]\n\t"
+        "adcs  %[t3], %[lo], %[c]\n\t"
+        "adc   %[t4], %[hi], xzr\n\t"
+        // Row 1: + a[1] * b[0..3] -> t1..t5
+        "mul   %[lo], %[a1], %[b0]\n\t"
+        "mul   %[hi], %[a1], %[b1]\n\t"
+        "mul   %[c],  %[a1], %[b2]\n\t"
+        "mul   %[k],  %[a1], %[b3]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "adcs  %[t3], %[t3], %[c]\n\t"
+        "adcs  %[t4], %[t4], %[k]\n\t"
+        "adc   %[t5], xzr,   xzr\n\t"
+        "umulh %[lo], %[a1], %[b0]\n\t"
+        "umulh %[hi], %[a1], %[b1]\n\t"
+        "umulh %[c],  %[a1], %[b2]\n\t"
+        "umulh %[k],  %[a1], %[b3]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "adcs  %[t4], %[t4], %[c]\n\t"
+        "adc   %[t5], %[t5], %[k]\n\t"
+        // Row 2: + a[2] * b[0..3] -> t2..t6
+        "mul   %[lo], %[a2], %[b0]\n\t"
+        "mul   %[hi], %[a2], %[b1]\n\t"
+        "mul   %[c],  %[a2], %[b2]\n\t"
+        "mul   %[k],  %[a2], %[b3]\n\t"
+        "adds  %[t2], %[t2], %[lo]\n\t"
+        "adcs  %[t3], %[t3], %[hi]\n\t"
+        "adcs  %[t4], %[t4], %[c]\n\t"
+        "adcs  %[t5], %[t5], %[k]\n\t"
+        "adc   %[t6], xzr,   xzr\n\t"
+        "umulh %[lo], %[a2], %[b0]\n\t"
+        "umulh %[hi], %[a2], %[b1]\n\t"
+        "umulh %[c],  %[a2], %[b2]\n\t"
+        "umulh %[k],  %[a2], %[b3]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "adcs  %[t5], %[t5], %[c]\n\t"
+        "adc   %[t6], %[t6], %[k]\n\t"
+        // Row 3: + a[3] * b[0..3] -> t3..t7
+        "mul   %[lo], %[a3], %[b0]\n\t"
+        "mul   %[hi], %[a3], %[b1]\n\t"
+        "mul   %[c],  %[a3], %[b2]\n\t"
+        "mul   %[k],  %[a3], %[b3]\n\t"
+        "adds  %[t3], %[t3], %[lo]\n\t"
+        "adcs  %[t4], %[t4], %[hi]\n\t"
+        "adcs  %[t5], %[t5], %[c]\n\t"
+        "adcs  %[t6], %[t6], %[k]\n\t"
+        "adc   %[t7], xzr,   xzr\n\t"
+        "umulh %[lo], %[a3], %[b0]\n\t"
+        "umulh %[hi], %[a3], %[b1]\n\t"
+        "umulh %[c],  %[a3], %[b2]\n\t"
+        "umulh %[k],  %[a3], %[b3]\n\t"
+        "adds  %[t4], %[t4], %[lo]\n\t"
+        "adcs  %[t5], %[t5], %[hi]\n\t"
+        "adcs  %[t6], %[t6], %[c]\n\t"
+        "adc   %[t7], %[t7], %[k]\n\t"
+        : [t0] "=&r" (t0), [t1] "=&r" (t1), [t2] "=&r" (t2), [t3] "=&r" (t3),
+          [t4] "=&r" (t4), [t5] "=&r" (t5), [t6] "=&r" (t6), [t7] "=&r" (t7),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k)
+        : [a0] "r" (a[0]), [a1] "r" (a[1]), [a2] "r" (a[2]), [a3] "r" (a[3]),
+          [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3])
+        : "cc"
+    );
+    return p256_mont_reduce(t0, t1, t2, t3, t4, t5, t6, t7);
+#else
     __extension__ using u128 = unsigned __int128;
     std::uint64_t t0, t1, t2, t3, t4, t5, t6, t7;
     u128 c = u128(a[0]) * b[0]; t0 = static_cast<std::uint64_t>(c); c >>= 64;
@@ -2920,10 +3373,74 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
     c += u128(a[3]) * b[3] + t6; t6 = static_cast<std::uint64_t>(c); t7 = static_cast<std::uint64_t>(c >> 64);
 
     return p256_mont_reduce(t0, t1, t2, t3, t4, t5, t6, t7);
+#endif
 }
 
 // Dedicated 10-mul 4-limb squaring + shift-only P-256 Montgomery reduction
 [[nodiscard]] inline U256 p256_mont_sqr(const U256& a) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+    std::uint64_t lo, hi, c, k;
+    __asm__ (
+        // 6 off-diagonal products: a0*(a1,a2,a3), a1*(a2,a3), a2*a3
+        "mul   %[r1], %[a0], %[a1]\n\t"
+        "umulh %[c],  %[a0], %[a1]\n\t"
+        "mul   %[lo], %[a0], %[a2]\n\t"
+        "umulh %[hi], %[a0], %[a2]\n\t"
+        "adds  %[r2], %[lo], %[c]\n\t"
+        "mul   %[lo], %[a0], %[a3]\n\t"
+        "umulh %[c],  %[a0], %[a3]\n\t"
+        "adcs  %[r3], %[lo], %[hi]\n\t"
+        "adc   %[r4], %[c],  xzr\n\t"
+
+        "mul   %[lo], %[a1], %[a2]\n\t"
+        "mul   %[hi], %[a1], %[a3]\n\t"
+        "adds  %[r3], %[r3], %[lo]\n\t"
+        "adcs  %[r4], %[r4], %[hi]\n\t"
+        "adc   %[r5], xzr,   xzr\n\t"
+        "umulh %[lo], %[a1], %[a2]\n\t"
+        "umulh %[hi], %[a1], %[a3]\n\t"
+        "adds  %[r4], %[r4], %[lo]\n\t"
+        "adc   %[r5], %[r5], %[hi]\n\t"
+
+        "mul   %[lo], %[a2], %[a3]\n\t"
+        "umulh %[hi], %[a2], %[a3]\n\t"
+        "adds  %[r5], %[r5], %[lo]\n\t"
+        "adc   %[r6], %[hi], xzr\n\t"
+
+        // Double off-diagonal sum (r1..r6 -> r1..r7) via single carry chain!
+        "adds  %[r1], %[r1], %[r1]\n\t"
+        "adcs  %[r2], %[r2], %[r2]\n\t"
+        "adcs  %[r3], %[r3], %[r3]\n\t"
+        "adcs  %[r4], %[r4], %[r4]\n\t"
+        "adcs  %[r5], %[r5], %[r5]\n\t"
+        "adcs  %[r6], %[r6], %[r6]\n\t"
+        "adc   %[r7], xzr,   xzr\n\t"
+
+        // Add 4 diagonal squares a[i]^2
+        "mul   %[r0], %[a0], %[a0]\n\t"
+        "umulh %[lo], %[a0], %[a0]\n\t"
+        "mul   %[hi], %[a1], %[a1]\n\t"
+        "umulh %[c],  %[a1], %[a1]\n\t"
+        "adds  %[r1], %[r1], %[lo]\n\t"
+        "adcs  %[r2], %[r2], %[hi]\n\t"
+        "mul   %[lo], %[a2], %[a2]\n\t"
+        "umulh %[hi], %[a2], %[a2]\n\t"
+        "adcs  %[r3], %[r3], %[c]\n\t"
+        "adcs  %[r4], %[r4], %[lo]\n\t"
+        "mul   %[c],  %[a3], %[a3]\n\t"
+        "umulh %[k],  %[a3], %[a3]\n\t"
+        "adcs  %[r5], %[r5], %[hi]\n\t"
+        "adcs  %[r6], %[r6], %[c]\n\t"
+        "adc   %[r7], %[r7], %[k]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3),
+          [r4] "=&r" (r4), [r5] "=&r" (r5), [r6] "=&r" (r6), [r7] "=&r" (r7),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k)
+        : [a0] "r" (a[0]), [a1] "r" (a[1]), [a2] "r" (a[2]), [a3] "r" (a[3])
+        : "cc"
+    );
+    return p256_mont_reduce(r0, r1, r2, r3, r4, r5, r6, r7);
+#else
     __extension__ using u128 = unsigned __int128;
     // 6 off-diagonal products
     u128 c = u128(a[0]) * a[1];
@@ -2965,6 +3482,7 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
     r7 += static_cast<std::uint64_t>(c);
 
     return p256_mont_reduce(r0, r1, r2, r3, r4, r5, r6, r7);
+#endif
 }
 
 [[nodiscard]] inline U256 p256_to_mont(const U256& a) noexcept {
@@ -3014,8 +3532,65 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
     return u256_add_mod(a, U256{0, 0, 0, 0}, kP256N);
 }
 
+[[nodiscard]] inline U256 p256_n_sqr(const U256& a) noexcept {
+    // Dedicated 10-mul 4-limb squaring + 4-round Montgomery reduction mod kP256N
+    __extension__ using u128 = unsigned __int128;
+    std::uint64_t w[9] = {};
+    u128 c = u128(a[0]) * a[1];
+    w[1] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * a[2]; w[2] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * a[3]; w[3] = static_cast<std::uint64_t>(c); w[4] = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[1]) * a[2] + w[3]; w[3] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * a[3] + w[4]; w[4] = static_cast<std::uint64_t>(c); w[5] = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[2]) * a[3] + w[5]; w[5] = static_cast<std::uint64_t>(c); w[6] = static_cast<std::uint64_t>(c >> 64);
+
+    w[7] = w[6] >> 63;
+    w[6] = (w[6] << 1) | (w[5] >> 63);
+    w[5] = (w[5] << 1) | (w[4] >> 63);
+    w[4] = (w[4] << 1) | (w[3] >> 63);
+    w[3] = (w[3] << 1) | (w[2] >> 63);
+    w[2] = (w[2] << 1) | (w[1] >> 63);
+    w[1] <<= 1;
+
+    c = u128(a[0]) * a[0]; w[0] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += w[1]; w[1] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * a[1] + w[2]; w[2] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += w[3]; w[3] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[2]) * a[2] + w[4]; w[4] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += w[5]; w[5] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[3]) * a[3] + w[6]; w[6] = static_cast<std::uint64_t>(c); c >>= 64;
+    c += w[7]; w[7] = static_cast<std::uint64_t>(c);
+
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::uint64_t m = w[i] * kP256N0Inv;
+        u128 k = u128(m) * kP256N[0] + w[i];
+        k >>= 64;
+        k += u128(m) * kP256N[1] + w[i + 1]; w[i + 1] = static_cast<std::uint64_t>(k); k >>= 64;
+        k += u128(m) * kP256N[2] + w[i + 2]; w[i + 2] = static_cast<std::uint64_t>(k); k >>= 64;
+        k += u128(m) * kP256N[3] + w[i + 3]; w[i + 3] = static_cast<std::uint64_t>(k); k >>= 64;
+        for (std::size_t j = i + 4; j < 9 && k; ++j) {
+            k += w[j];
+            w[j] = static_cast<std::uint64_t>(k);
+            k >>= 64;
+        }
+    }
+    u128 d = u128(w[4]) - kP256N[0]; const std::uint64_t d0 = static_cast<std::uint64_t>(d); std::uint64_t bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(w[5]) - kP256N[1] - bw; const std::uint64_t d1 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(w[6]) - kP256N[2] - bw; const std::uint64_t d2 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128(w[7]) - kP256N[3] - bw; const std::uint64_t d3 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    const std::uint64_t use_d = 0ULL - ((w[8] | (bw ^ 1ULL)) & 1ULL);
+    return {
+        (w[4] & ~use_d) | (d0 & use_d),
+        (w[5] & ~use_d) | (d1 & use_d),
+        (w[6] & ~use_d) | (d2 & use_d),
+        (w[7] & ~use_d) | (d3 & use_d),
+    };
+}
+
 [[nodiscard]] inline U256 p256_n_sqrn(U256 a, int count) noexcept {
-    for (int i = 0; i < count; ++i) a = p256_n_mul(a, a);
+    for (int i = 0; i < count; ++i) a = p256_n_sqr(a);
     return a;
 }
 
@@ -3420,13 +3995,47 @@ inline void u256_wnaf5(const U256& u, std::array<std::int8_t, 257>& naf) noexcep
     }
 }
 
+struct P256JacPre {
+    U256 X, Y, Z, Z2, Z3; // Precomputed Z^2 and Z^3 save 1S + 1M on every wNAF Q-addition!
+};
+
+[[nodiscard]] inline P256Jac p256_jac_add_pre(const P256Jac& P, const P256JacPre& Q, bool neg_y) noexcept {
+    const U256 qy = neg_y ? p256_neg(Q.Y) : Q.Y;
+    if (u256_is_zero(P.Z)) return {Q.X, qy, Q.Z};
+    const U256 z1z1 = p256_mont_sqr(P.Z);
+    const U256 u1 = p256_mont_mul(P.X, Q.Z2);
+    const U256 u2 = p256_mont_mul(Q.X, z1z1);
+    const U256 s1 = p256_mont_mul(P.Y, Q.Z3);
+    const U256 s2 = p256_mont_mul(qy, p256_mont_mul(P.Z, z1z1));
+    const U256 h = p256_sub(u2, u1);
+    const U256 diff_y = p256_sub(s2, s1);
+    if (u256_is_zero(h)) {
+        if (u256_is_zero(diff_y)) return p256_jac_dbl(P);
+        return P256Jac::infinity();
+    }
+    const U256 r = p256_dbl(diff_y);
+    const U256 i = p256_mont_sqr(p256_dbl(h));
+    const U256 j = p256_mont_mul(h, i);
+    const U256 v = p256_mont_mul(u1, i);
+    const U256 X3 = p256_sub(p256_sub(p256_mont_sqr(r), j), p256_dbl(v));
+    const U256 Y3 = p256_sub(p256_mont_mul(r, p256_sub(v, X3)), p256_dbl(p256_mont_mul(s1, j)));
+    const U256 Z3 = p256_mont_mul(p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Z, Q.Z)), z1z1), Q.Z2), h);
+    return {X3, Y3, Z3};
+}
+
 // Public-input Shamir w=5 wNAF double scalar multiplication u1*G + u2*Q in Jacobian coordinates
 [[nodiscard]] inline P256Jac p256_shamir_mul_vartime(const U256& u1, const U256& u2, const P256Affine& Q) noexcept {
     const auto& tbl = P256BaseTable::instance();
-    std::array<P256Jac, 8> q_odd{};
-    q_odd[0] = P256Jac{Q.x, Q.y, kP256OneMont};
-    const P256Jac q2 = p256_jac_dbl(q_odd[0]);
-    for (std::size_t j = 1; j < 8; ++j) q_odd[j] = p256_jac_add(q_odd[j - 1], q2);
+    std::array<P256JacPre, 8> q_odd{};
+    const P256Jac q1{Q.x, Q.y, kP256OneMont};
+    q_odd[0] = {Q.x, Q.y, kP256OneMont, kP256OneMont, kP256OneMont};
+    const P256Jac q2 = p256_jac_dbl(q1);
+    P256Jac cur = q1;
+    for (std::size_t j = 1; j < 8; ++j) {
+        cur = p256_jac_add(cur, q2);
+        const U256 z2 = p256_mont_sqr(cur.Z);
+        q_odd[j] = {cur.X, cur.Y, cur.Z, z2, p256_mont_mul(cur.Z, z2)};
+    }
 
     std::array<std::int8_t, 257> naf1{}, naf2{};
     u256_wnaf5(u1, naf1);
@@ -3446,9 +4055,14 @@ inline void u256_wnaf5(const U256& u, std::array<std::int8_t, 257>& naf) noexcep
         }
         const int d2 = naf2[static_cast<std::size_t>(i)];
         if (d2 != 0) {
-            P256Jac pt = q_odd[static_cast<std::size_t>((d2 > 0 ? d2 : -d2) >> 1)];
-            if (d2 < 0) pt.Y = p256_neg(pt.Y);
-            R = p256_jac_add(R, pt);
+            const std::size_t idx = static_cast<std::size_t>((d2 > 0 ? d2 : -d2) >> 1);
+            if (idx == 0) {
+                P256Affine pt = Q;
+                if (d2 < 0) pt.y = p256_neg(pt.y);
+                R = p256_jac_madd(R, pt);
+            } else {
+                R = p256_jac_add_pre(R, q_odd[idx], d2 < 0);
+            }
         }
     }
     return R;
@@ -4269,15 +4883,20 @@ struct Ed25519BaseTable {
     return h;
 }
 
-[[nodiscard]] inline std::array<std::uint8_t, 32> ed_encode_point(const GeP3& P) noexcept {
-    Fe25519 z_inv{}, x{}, y{};
-    fe_invert(z_inv, P.Z);
+[[nodiscard]] inline std::array<std::uint8_t, 32> ed_encode_point_with_zinv(const GeP3& P, const Fe25519& z_inv) noexcept {
+    Fe25519 x{}, y{};
     fe_mul(x, P.X, z_inv);
     fe_mul(y, P.Y, z_inv);
     auto out = fe_to_bytes(y);
     const auto xb = fe_to_bytes(x);
     out[31] |= static_cast<std::uint8_t>((xb[0] & 1u) << 7);
     return out;
+}
+
+[[nodiscard]] inline std::array<std::uint8_t, 32> ed_encode_point(const GeP3& P) noexcept {
+    Fe25519 z_inv{};
+    fe_invert(z_inv, P.Z);
+    return ed_encode_point_with_zinv(P, z_inv);
 }
 
 [[nodiscard]] inline std::optional<GeP3> ed_decode_point(std::span<const std::uint8_t, 32> enc) noexcept {
@@ -4414,7 +5033,7 @@ std::array<std::uint8_t, 64> ed25519_sign(
     h[31] &= 127u;
     h[31] |= 64u;
     const auto a_span = std::span<const std::uint8_t, 32>(h.data(), 32);
-    const auto A_enc = ed_encode_point(ed_scalarmult_base_ct(a_span));
+    const GeP3 A_pt = ed_scalarmult_base_ct(a_span);
 
     Sha512 rh;
     rh.update(std::span<const std::uint8_t>(h.data() + 32, 32));
@@ -4422,7 +5041,16 @@ std::array<std::uint8_t, 64> ed25519_sign(
     const auto r_digest = rh.finalize();
     const U256 r = ed_sc_reduce_512(r_digest);
     const auto r_le = u256_to_le(r);
-    const auto R_enc = ed_encode_point(ed_scalarmult_base_ct(r_le));
+    const GeP3 R_pt = ed_scalarmult_base_ct(r_le);
+
+    // Montgomery batch inversion for (A_pt.Z, R_pt.Z): 1 fe_invert + 3 fe_mul instead of 2 fe_inverts!
+    Fe25519 z_prod{}, z_inv_prod{}, A_zinv{}, R_zinv{};
+    fe_mul(z_prod, A_pt.Z, R_pt.Z);
+    fe_invert(z_inv_prod, z_prod);
+    fe_mul(A_zinv, z_inv_prod, R_pt.Z);
+    fe_mul(R_zinv, z_inv_prod, A_pt.Z);
+    const auto A_enc = ed_encode_point_with_zinv(A_pt, A_zinv);
+    const auto R_enc = ed_encode_point_with_zinv(R_pt, R_zinv);
 
     Sha512 kh;
     kh.update(R_enc);
