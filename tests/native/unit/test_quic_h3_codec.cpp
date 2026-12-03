@@ -1133,6 +1133,58 @@ void test_phase6_platform_io_and_request_headers() {
     }
     check(total_rx == kCount, "udp_recv_batch receives full 48-datagram batch (> 32 cap)");
 
+#if defined(__linux__)
+    constexpr std::size_t kFullSize = quic::DefaultMaxUdpPayload;
+    std::vector<std::array<std::uint8_t, kFullSize>> segmented_payloads(65);
+    std::array<sys::UdpTxDatagram, 65> segmented{};
+    for (std::size_t i = 0; i < segmented.size(); ++i) {
+        segmented_payloads[i].fill(static_cast<std::uint8_t>(i + 1));
+        segmented[i] = {segmented_payloads[i].data(), kFullSize, dst_ep};
+    }
+
+    auto check_received = [&](std::span<const sys::UdpTxDatagram> expected) {
+        std::array<std::uint8_t, kFullSize + 1> received;
+        sys::UdpEndpoint from;
+        for (const auto& packet : expected) {
+            bool blocked = false;
+            std::ptrdiff_t size = 0;
+            for (int tries = 0; tries < 20; ++tries) {
+                size = sys::udp_recvfrom_nonblocking(srv_fd, received, from, blocked);
+                if (!blocked) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            check(!blocked && size == static_cast<std::ptrdiff_t>(packet.size) &&
+                  std::equal(received.begin(), received.begin() + size, packet.data),
+                  "UDP received the original length and payload in submission order");
+        }
+        bool blocked = false;
+        (void)sys::udp_recvfrom_nonblocking(srv_fd, received, from, blocked);
+        check(blocked, "UDP receiver has no duplicate or out-of-prefix datagrams");
+    };
+
+    check(sys::udp_send_segmented_batch(cli_fd, segmented, wb) == 64 && !wb,
+          "UDP segmentation respects the 64-datagram batch cap");
+    check_received(std::span(segmented).first(64));
+    check(sys::udp_send_segmented_batch(cli_fd, std::span(segmented).last(1), wb) == 1 && !wb,
+          "UDP one-datagram tail uses the ordinary send path");
+    check_received(std::span(segmented).last(1));
+
+    const std::array<std::size_t, 7> mixed_lengths{kFullSize, kFullSize, 257, kFullSize, kFullSize, 19, 0};
+    auto mixed = std::span(segmented).first(mixed_lengths.size());
+    for (std::size_t i = 0; i < mixed.size(); ++i) mixed[i].size = mixed_lengths[i];
+    check(sys::udp_send_segmented_batch(cli_fd, mixed, wb) == mixed.size() && !wb,
+          "UDP segmentation preserves mixed-size and empty datagrams");
+    check_received(mixed);
+
+    auto partial = std::span(segmented).first(5);
+    for (auto& packet : partial) packet.size = kFullSize;
+    partial[2].peer.port = 0;
+    partial[3].peer.port = 0;
+    check(sys::udp_send_segmented_batch(cli_fd, partial, wb) == 2 && !wb,
+          "UDP segmentation reports only the original prefix accepted before a rejected destination");
+    check_received(partial.first(2));
+#endif
+
     // 3. Tracked EventPoller add_or_modify / queue_modify / queue_remove + wake()
     {
         sys::EventPoller poller;

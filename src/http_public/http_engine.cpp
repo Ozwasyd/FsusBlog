@@ -3181,8 +3181,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     const std::size_t n = peer.conn.poll_transmit(now_ns, sink, kBatch, read_file);
                     if (queued > 0) {
                         bool wb = false;
+#if defined(__linux__)
+                        const std::size_t sent_cnt = sys::udp_send_segmented_batch(
+                            impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), queued), wb);
+#else
                         const std::size_t sent_cnt = sys::udp_send_batch(
                             impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), queued), wb);
+#endif
                         if (sent_cnt > 0) impl_->stat_h3_packets_out.add(sent_cnt);
                         if (sent_cnt < queued || wb) break;
                     }

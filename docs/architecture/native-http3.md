@@ -47,6 +47,7 @@
 - Runs on a dedicated nonblocking UDP reactor thread inside `HttpServer`:
   - Up to `kMaxQuicConnections = 4096` concurrent QUIC connections.
   - Batched datagram ingress (`sys::udp_recv_batch`, `recvmmsg` on Linux, nonblocking loop on macOS) reading batches of `64 × 2048 B` datagrams (up to 4 batch rounds per reactor turn).
+  - Linux egress can send consecutive equal-size datagrams to one endpoint as a segmented `sendmmsg` entry. It preserves original packet boundaries and reports the accepted original prefix, with ordinary sends available for unaccepted datagrams when a group is rejected.
   - Lock-free `LockFreeMpscQueue<CompletedH3Resp>` for worker-lane completions.
 - **Full Pipeline & Security Parity**:
   - Shares the identical `Router`, inline `PublicSnapshot` fast path (`GET`/`HEAD` with empty body), `general_work` / `cold_work` / `bulk_export_work` pools, GCRA per-IP rate limiters, `ImmediateConcurrencyLimiter`, pre-route V1 WAF shield, and canonical origin checks.

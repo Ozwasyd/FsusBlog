@@ -28,6 +28,7 @@ module;
 #include <sys/qos.h>
 #include <sys/sysctl.h>
 #elif defined(__linux__)
+#include <netinet/udp.h>
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
 #include <sys/syscall.h>
@@ -1881,6 +1882,105 @@ std::size_t udp_send_batch(
     return sent_cnt;
 #endif
 }
+
+#if defined(__linux__)
+std::size_t udp_send_segmented_batch(
+    int fd,
+    std::span<const UdpTxDatagram> datagrams,
+    bool& would_block) noexcept {
+#if defined(MSG_WAITFORONE) && defined(UDP_SEGMENT) && defined(SOL_UDP)
+    constexpr std::size_t MaxBatch = 64;
+    // Use the smaller ordinary IP payload budget across IPv4 and IPv6. The
+    // kernel still checks route MTU and checksum support for every group.
+    constexpr std::size_t MaxSegmentedPayload = 65'535 - 40 - 8;
+    datagrams = datagrams.first(std::min(datagrams.size(), MaxBatch));
+
+    if (datagrams.size() > 1) {
+        std::array<std::size_t, MaxBatch> original_ends;
+        std::size_t group_count = 0;
+        for (std::size_t first = 0; first < datagrams.size();) {
+            const auto& packet = datagrams[first];
+            const std::size_t limit = packet.size == 0 ? 1 : MaxSegmentedPayload / packet.size;
+            std::size_t end = first + 1;
+            while (end < datagrams.size() && end - first < limit &&
+                   datagrams[end].size == packet.size && datagrams[end].peer == packet.peer) {
+                ++end;
+            }
+            original_ends[group_count++] = end;
+            first = end;
+        }
+
+        if (group_count < datagrams.size()) {
+            struct SegmentControl {
+                alignas(cmsghdr) unsigned char storage[CMSG_SPACE(sizeof(std::uint16_t))];
+            };
+            std::array<SegmentControl, MaxBatch> controls;
+            std::array<mmsghdr, MaxBatch> msgs;
+            std::array<iovec, MaxBatch> iovs;
+            std::array<sockaddr_storage, MaxBatch> addrs;
+            for (std::size_t i = 0; i < datagrams.size(); ++i) {
+                iovs[i] = {const_cast<std::uint8_t*>(datagrams[i].data), datagrams[i].size};
+            }
+            for (std::size_t i = 0, first = 0; i < group_count; ++i) {
+                const auto& packet = datagrams[first];
+                auto& msg = msgs[i];
+                msg = {};
+                auto& header = msg.msg_hdr;
+                header.msg_name = &addrs[i];
+                header.msg_namelen = udp_endpoint_to_sockaddr(packet.peer, addrs[i]);
+                header.msg_iov = iovs.data() + first;
+                header.msg_iovlen = original_ends[i] - first;
+                if (header.msg_iovlen > 1) {
+                    auto& storage = controls[i].storage;
+                    std::memset(storage, 0, sizeof(storage));
+                    header.msg_control = storage;
+                    header.msg_controllen = sizeof(storage);
+                    auto* control = CMSG_FIRSTHDR(&header);
+                    control->cmsg_level = SOL_UDP;
+                    control->cmsg_type = UDP_SEGMENT;
+                    control->cmsg_len = CMSG_LEN(sizeof(std::uint16_t));
+                    const auto segment_size = static_cast<std::uint16_t>(packet.size);
+                    std::memcpy(CMSG_DATA(control), &segment_size, sizeof(segment_size));
+                }
+                first = original_ends[i];
+            }
+
+            int sent;
+            do {
+                sent = ::sendmmsg(fd, msgs.data(), static_cast<unsigned int>(group_count), MSG_DONTWAIT);
+            } while (sent < 0 && errno == EINTR);
+
+            would_block = false;
+            if (sent < 0) {
+                const int error = errno;
+                const bool blocked = error == EAGAIN || error == EWOULDBLOCK;
+                // Only retry errors that can reject the whole first group before acceptance.
+                if (msgs.front().msg_hdr.msg_iovlen > 1 &&
+                    (blocked || error == EINVAL || error == EMSGSIZE || error == ENOMEM ||
+                     error == ENOPROTOOPT || error == EOPNOTSUPP || error == EIO)) {
+                    return udp_send_batch(fd, datagrams, would_block);
+                }
+                would_block = blocked;
+                return 0;
+            }
+
+            const auto sent_groups = static_cast<std::size_t>(sent);
+            const std::size_t accepted = sent_groups == 0 ? 0 : original_ends[sent_groups - 1];
+            if (sent_groups == group_count || msgs[sent_groups].msg_hdr.msg_iovlen == 1) {
+                return accepted;
+            }
+
+            // A short sendmmsg hides the error on the first unaccepted message.
+            // Only split and retry that suffix when the failed entry was grouped.
+            const auto tail = udp_send_batch(fd, datagrams.subspan(accepted), would_block);
+            if (accepted != 0) would_block = false;
+            return accepted + tail;
+        }
+    }
+#endif
+    return udp_send_batch(fd, datagrams, would_block);
+}
+#endif
 
 SubprocessResult run_subprocess(
     std::string_view executable,
