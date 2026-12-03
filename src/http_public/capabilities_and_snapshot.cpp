@@ -1600,8 +1600,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         auto raw_cats = std::move(input.raw_cats);
         auto raw_tags = std::move(input.raw_tags);
 
-        std::unordered_map<std::int32_t, std::int32_t> cat_counts;
-        std::unordered_map<std::int32_t, std::int32_t> tag_counts_map;
         snap->article_index_by_id.reserve(snap->articles.size());
 
         std::unordered_map<std::int32_t, const SnapshotBuildInput::RawCatRow*> category_rows;
@@ -1638,16 +1636,10 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             }
             const auto pos_idx = static_cast<std::uint32_t>(row_i);
             if (rec.category_id > 0) {
-                ++cat_counts[rec.category_id];
                 snap->articles_by_category[rec.category_id].push_back(pos_idx);
-                auto& rw = snap->related_cat_window[rec.category_id];
-                if (rw.size() < PublicSnapshot::kRelatedCandidateWindow) rw.push_back(pos_idx);
             }
-            for (const auto& tg : rec.tags) {
-                ++tag_counts_map[tg.id];
-                snap->articles_by_tag[tg.id].push_back(pos_idx);
-                auto& rw = snap->related_tag_window[tg.id];
-                if (rw.size() < PublicSnapshot::kRelatedCandidateWindow) rw.push_back(pos_idx);
+            for (const auto& tag : rec.tags) {
+                snap->articles_by_tag[tag.id].push_back(pos_idx);
             }
             if (row_i < 20) {
                 if (prev_snap) {
@@ -1677,11 +1669,15 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         }
         input.media_by_article.clear();
 
+        const auto article_count = [](const auto& postings, std::int32_t id) {
+            const auto it = postings.find(id);
+            return it == postings.end() ? 0 : static_cast<std::int32_t>(it->second.size());
+        };
         snap->categories.reserve(raw_cats.size());
         for (auto& cr : raw_cats) {
             snap->category_index_by_id[cr.id] = snap->categories.size();
             snap->categories.push_back(contracts::CategoryItem{
-                cr.id, std::move(cr.name), std::move(cr.desc), cat_counts[cr.id]
+                cr.id, std::move(cr.name), std::move(cr.desc), article_count(snap->articles_by_category, cr.id)
             });
         }
         snap->tags.reserve(raw_tags.size());
@@ -1691,7 +1687,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             snap->tag_index_by_id[tr.id] = idx;
             snap->tag_index_by_name[tr.name] = idx;
             snap->tags.push_back(contracts::TagItem{tr.id, std::move(tr.name), std::move(tr.desc)});
-            snap->tag_counts.push_back(tag_counts_map[tr.id]);
+            snap->tag_counts.push_back(article_count(snap->articles_by_tag, tr.id));
         }
     }
 

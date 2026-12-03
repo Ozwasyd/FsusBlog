@@ -254,15 +254,11 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
             "A retained publication row cannot make a deleted article searchable");
     for (const auto& tag : removed.tags) {
         const auto count = [&](const auto& snap) { return snap->tag_counts.at(snap->tag_index_by_id.at(tag.id)); };
-        const auto no_deleted_posts = [&](const auto& indices) {
-            const auto& slots = indices.at(tag.id);
-            return std::ranges::none_of(slots, [&](const auto slot) {
-                return changed_scope->articles.at(slot).id == remove_id;
-            });
-        };
-        require(count(changed_scope) + 1 == count(previous) &&
-                no_deleted_posts(changed_scope->articles_by_tag) &&
-                no_deleted_posts(changed_scope->related_tag_window),
+        const auto& slots = changed_scope->articles_by_tag.at(tag.id);
+        const bool no_deleted_posts = std::ranges::none_of(slots, [&](const auto slot) {
+            return changed_scope->articles.at(slot).id == remove_id;
+        });
+        require(count(changed_scope) + 1 == count(previous) && no_deleted_posts,
                 "Retained tag edges do not leak into counts, lists or related candidates");
     }
 
@@ -273,8 +269,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
             cold->preencoded_rss.raw == changed_scope->preencoded_rss.raw,
             "Warm and full reads produce the same home and RSS bytes");
     require(cold->preencoded_tags_aeds == changed_scope->preencoded_tags_aeds &&
-            cold->articles_by_tag == changed_scope->articles_by_tag &&
-            cold->related_tag_window == changed_scope->related_tag_window && !finds_removed(cold),
+            cold->articles_by_tag == changed_scope->articles_by_tag && !finds_removed(cold),
             "Cold and warm tag projections both exclude the deleted publication");
     for (const auto& article : cold->articles) {
         const auto& warm = changed_scope->articles[changed_scope->article_index_by_id.at(article.id)];

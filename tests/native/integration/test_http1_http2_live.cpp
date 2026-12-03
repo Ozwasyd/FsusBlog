@@ -563,8 +563,8 @@ void check_related_reading_order(server::Publications& publications, const auto&
         if (id == 40 || id == 10 || id == 20) article.tags.push_back({1, "Network", {}});
         if (id == 40 || id == 10 || id == 30) article.tags.push_back({2, "Storage", {}});
         snapshot->article_index_by_id[id] = pos;
-        snapshot->related_cat_window[1].push_back(pos);
-        for (const auto& tag : article.tags) snapshot->related_tag_window[tag.id].push_back(pos);
+        snapshot->articles_by_category[1].push_back(pos);
+        for (const auto& tag : article.tags) snapshot->articles_by_tag[tag.id].push_back(pos);
     }
     publications.store_snapshot(snapshot);
 
@@ -583,6 +583,36 @@ void check_related_reading_order(server::Publications& publications, const auto&
                         entry(100, "Systems"), entry(90, "Systems"), entry(80, "Systems")});
     verify(70, 20, 10, {entry(100, "category"), entry(90, "category"), entry(80, "category"),
                         entry(60, "category"), entry(50, "category"), entry(40, "category")});
+
+    snapshot = std::make_shared<server::PublicSnapshot>();
+    snapshot->generation = 5;
+    snapshot->generation_header = "5";
+    const auto append = [&](int id) {
+        const auto pos = static_cast<std::uint32_t>(snapshot->articles.size());
+        auto& article = snapshot->articles.emplace_back();
+        article.id = id;
+        article.title = std::format("Article {}", id);
+        article.created_at_ms = 1000 - pos;
+        article.published_generation = 1;
+        article.category_id = 1;
+        article.tags.push_back({1, "Network", {}});
+        snapshot->article_index_by_id[id] = pos;
+        snapshot->articles_by_category[1].push_back(pos);
+        snapshot->articles_by_tag[1].push_back(pos);
+    };
+    append(1);
+    append(5000);
+    for (int id = 2; id <= 119; ++id) append(id);
+    append(2000); // The 121st member remains eligible.
+    append(3000);
+    append(4000);
+    publications.store_snapshot(snapshot);
+
+    const auto best = {entry(2000, "Network"), entry(119, "Network"), entry(118, "Network"),
+                       entry(117, "Network"), entry(116, "Network"), entry(115, "Network")};
+    verify(5000, 2, 1, best);
+    verify(3000, 4000, 2000, {entry(5000, "Network"), entry(2000, "Network"), entry(119, "Network"),
+                              entry(118, "Network"), entry(117, "Network"), entry(116, "Network")});
 }
 
 void test_http_pipeline_router_gzip_and_live_reactor() {
