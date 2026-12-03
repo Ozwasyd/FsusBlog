@@ -728,11 +728,13 @@ struct CorpusPosition {
     auto operator<=>(const CorpusPosition&) const noexcept = default;
 };
 
-struct CorpusFreq {
+struct CorpusTermAcc {
+    std::uint32_t hash = 0;
     int title_tf = 0;
     int meta_tf = 0;
     int body_tf = 0;
-    std::vector<CorpusPosition> positions;
+    std::uint16_t pos_count = 0;
+    std::uint32_t pos_cursor = 0;
 };
 
 struct EncodedCorpusTerm {
@@ -764,7 +766,14 @@ struct AnalyzedDoc {
 
     auto ext = markdown::extract_for_search(a.body_markdown);
 
-    std::unordered_map<std::uint32_t, CorpusFreq> corpus_terms;
+    FlatU32Map<std::uint32_t> corpus_term_idx;
+    std::vector<CorpusTermAcc> corpus_accs;
+    std::vector<std::pair<std::uint32_t, CorpusPosition>> flat_positions;
+    if (need_corpus_data) {
+        corpus_term_idx.reserve(64);
+        corpus_accs.reserve(64);
+        flat_positions.reserve(128);
+    }
     FlatU32Map<float> wmap;
     wmap.reserve(64);
     int total_toks = 0;
@@ -781,12 +790,18 @@ struct AnalyzedDoc {
         for (const auto& tk : tks) {
             if (!tk.is_stopword) wmap.emplace_or_get(tk.hash32, 0.0f) += weight;
             if (need_corpus_data && record_corpus) {
-                auto& f = corpus_terms[tk.hash32];
+                std::uint32_t& tidx = corpus_term_idx.emplace_or_get(tk.hash32, std::numeric_limits<std::uint32_t>::max());
+                if (tidx == std::numeric_limits<std::uint32_t>::max()) {
+                    tidx = static_cast<std::uint32_t>(corpus_accs.size());
+                    corpus_accs.push_back(CorpusTermAcc{tk.hash32, 0, 0, 0, 0, 0});
+                }
+                auto& f = corpus_accs[tidx];
                 if (wire_field == 1) ++f.title_tf;
                 else if (wire_field == 4) ++f.body_tf;
                 else ++f.meta_tf;
-                if (!tk.is_stopword && (wire_field == 1 || wire_field == 4) && f.positions.size() < 256) {
-                    f.positions.push_back(CorpusPosition{tk.position, wire_field, tk.width});
+                if (!tk.is_stopword && (wire_field == 1 || wire_field == 4) && f.pos_count < 256) {
+                    flat_positions.emplace_back(tidx, CorpusPosition{tk.position, wire_field, tk.width});
+                    ++f.pos_count;
                     max_pos_end = std::max(max_pos_end, tk.position + tk.width);
                     ++pos_count;
                 }
@@ -809,31 +824,45 @@ struct AnalyzedDoc {
     });
 
     if (need_corpus_data) {
+        // Bucket flat_positions into a single contiguous slab in O(P) without per-term vector allocations!
+        std::uint32_t running_pos = 0;
+        for (auto& acc : corpus_accs) {
+            acc.pos_cursor = running_pos;
+            running_pos += acc.pos_count;
+        }
+        std::vector<CorpusPosition> pos_slab(running_pos);
+        for (const auto& [tidx, cp] : flat_positions) {
+            pos_slab[corpus_accs[tidx].pos_cursor++] = cp;
+        }
+
         // Frequencies and positions do not depend on shard membership. Encode
         // each document's posting suffix once; only ID deltas are page-local.
-        doc->corpus_terms.reserve(corpus_terms.size());
+        doc->corpus_terms.reserve(corpus_accs.size());
         auto& encoded = doc->corpus_posting_payload;
-        encoded.reserve(corpus_terms.size() * 4 + pos_count * 3);
-        for (auto& [hash, freq] : corpus_terms) {
-            auto& positions = freq.positions;
-            if (positions.size() > 1) {
-                std::sort(positions.begin(), positions.end());
-                positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+        encoded.reserve(corpus_accs.size() * 4 + pos_count * 3);
+        for (const auto& acc : corpus_accs) {
+            const std::uint32_t pstart = acc.pos_cursor - acc.pos_count;
+            auto* pbegin = pos_slab.data() + pstart;
+            auto* pend = pos_slab.data() + acc.pos_cursor;
+            if (acc.pos_count > 1) {
+                std::sort(pbegin, pend);
+                pend = std::unique(pbegin, pend);
             }
+            const auto unique_n = static_cast<std::uint32_t>(pend - pbegin);
             const auto offset = encoded.size();
-            encoded.push_back(quantize_tf(freq.title_tf));
-            encoded.push_back(quantize_tf(freq.meta_tf));
-            encoded.push_back(quantize_tf(freq.body_tf));
-            write_varint(encoded, static_cast<std::uint32_t>(positions.size()));
+            encoded.push_back(quantize_tf(acc.title_tf));
+            encoded.push_back(quantize_tf(acc.meta_tf));
+            encoded.push_back(quantize_tf(acc.body_tf));
+            write_varint(encoded, unique_n);
             int prior_off = 0;
-            for (const auto& cp : positions) {
-                write_varint(encoded, static_cast<std::uint32_t>(cp.offset - prior_off));
-                write_varint(encoded, static_cast<std::uint32_t>(cp.width));
-                write_varint(encoded, static_cast<std::uint32_t>(cp.field));
-                prior_off = cp.offset;
+            for (const auto* it = pbegin; it != pend; ++it) {
+                write_varint(encoded, static_cast<std::uint32_t>(it->offset - prior_off));
+                write_varint(encoded, static_cast<std::uint32_t>(it->width));
+                write_varint(encoded, static_cast<std::uint32_t>(it->field));
+                prior_off = it->offset;
             }
             // At most 256 positions with three 32-bit varints each.
-            doc->corpus_terms.push_back({offset, hash, static_cast<std::uint32_t>(encoded.size() - offset)});
+            doc->corpus_terms.push_back({offset, acc.hash, static_cast<std::uint32_t>(encoded.size() - offset)});
         }
         doc->corpus_doc_length = std::max(1, std::max(corpus_total_len, max_pos_end));
         std::size_t text_bytes = a.title.size() + a.summary.size() +
@@ -1115,21 +1144,11 @@ private:
 }
 
 // =============================================================================
-// Block-Max WAND 64-Doc Skip Block Inverted Segment (LSM immutable segment)
+// Block-Max WAND 64-Doc Skip Block Inverted Segment (SoA LSM immutable segment)
 // =============================================================================
 constexpr std::size_t kBlockDocs = 64;
 constexpr double kBm25K1 = 1.2;
 constexpr double kBm25B = 0.75;
-
-struct SegmentPosting {
-    std::uint32_t local_doc = 0;
-    float tf_norm_factor = 0.0f; // precomputed ((tf * (k1+1)) / (tf + k1*(1 - b + b*(dl/avgdl))))!
-};
-
-struct BlockMeta {
-    std::uint32_t max_doc = 0;
-    float max_tf_norm = 0.0f;
-};
 
 struct TermPostingsBlock {
     std::uint32_t posting_offset = 0;
@@ -1140,18 +1159,26 @@ struct TermPostingsBlock {
 
 struct SearchSegment {
     std::vector<std::shared_ptr<const AnalyzedDoc>> docs;
+    std::vector<const AnalyzedDoc*> doc_ptrs;
     FlatU32Map<TermPostingsBlock> postings;
-    std::vector<SegmentPosting> posting_storage;
-    std::vector<BlockMeta> block_storage;
+    // Structure-of-Arrays postings & skip blocks (16 doc IDs per 64B cache line!)
+    std::vector<std::uint32_t> posting_doc_ids;
+    std::vector<float> posting_tf_norms; // precomputed ((tf * (k1+1)) / (tf + k1*(1 - b + b*(dl/avgdl))))
+    std::vector<std::uint32_t> block_max_docs;
+    std::vector<float> block_max_tf_norms;
     float built_avgdl = 1.0f;
     bool docs_in_latest_order = false;
 
-    [[nodiscard]] std::span<const SegmentPosting> term_postings(const TermPostingsBlock& term) const noexcept {
-        return std::span(posting_storage).subspan(term.posting_offset, term.posting_count);
+    [[nodiscard]] std::span<const std::uint32_t> term_doc_ids(const TermPostingsBlock& term) const noexcept {
+        return std::span(posting_doc_ids).subspan(term.posting_offset, term.posting_count);
     }
 
-    [[nodiscard]] std::span<const BlockMeta> term_blocks(const TermPostingsBlock& term) const noexcept {
-        return std::span(block_storage).subspan(term.block_offset, (term.posting_count + kBlockDocs - 1) / kBlockDocs);
+    [[nodiscard]] std::span<const float> term_tf_norms(const TermPostingsBlock& term) const noexcept {
+        return std::span(posting_tf_norms).subspan(term.posting_offset, term.posting_count);
+    }
+
+    [[nodiscard]] std::size_t term_block_count(const TermPostingsBlock& term) const noexcept {
+        return (term.posting_count + kBlockDocs - 1) / kBlockDocs;
     }
 };
 
@@ -1162,6 +1189,22 @@ struct LiveSegmentRef {
 
     [[nodiscard]] inline bool is_alive(std::uint32_t local_doc) const noexcept {
         return ((alive_bits[local_doc >> 6] >> (local_doc & 63u)) & 1ULL) != 0ULL;
+    }
+
+    [[nodiscard]] inline std::uint32_t count_alive_inclusive(std::uint32_t lo, std::uint32_t hi) const noexcept {
+        const std::size_t w0 = lo >> 6;
+        const std::size_t w1 = hi >> 6;
+        const std::uint64_t mask0 = ~0ULL << (lo & 63u);
+        const std::uint64_t mask1 = ~0ULL >> (63u - (hi & 63u));
+        if (w0 == w1) {
+            return static_cast<std::uint32_t>(std::popcount(alive_bits[w0] & (mask0 & mask1)));
+        }
+        std::uint32_t cnt = static_cast<std::uint32_t>(std::popcount(alive_bits[w0] & mask0)) +
+                            static_cast<std::uint32_t>(std::popcount(alive_bits[w1] & mask1));
+        for (std::size_t w = w0 + 1; w < w1; ++w) {
+            cnt += static_cast<std::uint32_t>(std::popcount(alive_bits[w]));
+        }
+        return cnt;
     }
 
     void mark_alive(std::uint32_t local_doc) noexcept {
@@ -1179,14 +1222,16 @@ struct LiveSegmentRef {
     float global_avgdl) {
     auto seg = std::make_shared<SearchSegment>();
     seg->docs = std::move(docs);
+    seg->doc_ptrs.resize(seg->docs.size());
+    for (std::size_t i = 0; i < seg->docs.size(); ++i) seg->doc_ptrs[i] = seg->docs[i].get();
     seg->built_avgdl = std::max(1.0f, global_avgdl);
     // Local document IDs follow input order, which may differ from publication order.
-    seg->docs_in_latest_order = std::ranges::is_sorted(seg->docs, std::greater<>{}, [](const auto& doc) {
+    seg->docs_in_latest_order = std::ranges::is_sorted(seg->doc_ptrs, std::greater<>{}, [](const AnalyzedDoc* doc) {
         return std::pair(doc->article.published_at_ms, doc->article.id);
     });
 
     std::size_t total_postings = 0;
-    for (const auto& doc : seg->docs) total_postings += doc->term_weights.size();
+    for (const AnalyzedDoc* doc : seg->doc_ptrs) total_postings += doc->term_weights.size();
     std::vector<std::uint32_t> posting_runs;
     posting_runs.reserve(total_postings);
     struct TermRun {
@@ -1196,7 +1241,7 @@ struct LiveSegmentRef {
     std::vector<TermRun> terms;
     {
         DenseTermSlots slots;
-        for (const auto& doc : seg->docs) {
+        for (const AnalyzedDoc* doc : seg->doc_ptrs) {
             for (const auto& [term_h, _] : doc->term_weights) {
                 const auto index = slots.find_or_insert(term_h, static_cast<std::uint32_t>(terms.size()));
                 if (index == terms.size()) terms.push_back({{}, term_h});
@@ -1214,35 +1259,42 @@ struct LiveSegmentRef {
         posting_offset += term.posting_count;
         block_offset += static_cast<std::uint32_t>((term.posting_count + kBlockDocs - 1) / kBlockDocs);
     }
-    seg->posting_storage.resize(total_postings);
-    seg->block_storage.resize(block_offset);
+    seg->posting_doc_ids.resize(total_postings);
+    seg->posting_tf_norms.resize(total_postings);
+    seg->block_max_docs.resize(block_offset);
+    seg->block_max_tf_norms.resize(block_offset);
 
     // Scatter in input document order using the recorded run IDs. This keeps
-    // both each term's postings and block-max metadata in contiguous storage.
+    // both each term's postings and block-max metadata in contiguous SoA storage.
     auto run_id = posting_runs.begin();
-    for (std::uint32_t local_idx = 0; local_idx < static_cast<std::uint32_t>(seg->docs.size()); ++local_idx) {
-        const auto& d = *seg->docs[local_idx];
+    for (std::uint32_t local_idx = 0; local_idx < static_cast<std::uint32_t>(seg->doc_ptrs.size()); ++local_idx) {
+        const auto& d = *seg->doc_ptrs[local_idx];
         const double norm = kBm25K1 * (1.0 - kBm25B + kBm25B * (static_cast<double>(d.doc_len) / static_cast<double>(seg->built_avgdl)));
         for (const auto& [_, tf] : d.term_weights) {
             float tf_factor = static_cast<float>((static_cast<double>(tf) * (kBm25K1 + 1.0)) / (static_cast<double>(tf) + norm));
             auto& term = terms[*run_id++].term;
-            seg->posting_storage[term.posting_offset++] = {local_idx, tf_factor};
+            const std::uint32_t dst = term.posting_offset++;
+            seg->posting_doc_ids[dst] = local_idx;
+            seg->posting_tf_norms[dst] = tf_factor;
         }
     }
 
     seg->postings.reserve(terms.size());
     for (auto& [term, hash] : terms) {
         term.posting_offset -= term.posting_count;
-        const auto postings = seg->term_postings(term);
-        auto* block = seg->block_storage.data() + term.block_offset;
-        for (std::size_t start = 0; start < postings.size(); start += kBlockDocs) {
-            const auto end = std::min(postings.size(), start + kBlockDocs);
+        const auto doc_ids = seg->term_doc_ids(term);
+        const auto tf_norms = seg->term_tf_norms(term);
+        std::uint32_t* bmax_doc = seg->block_max_docs.data() + term.block_offset;
+        float* bmax_tf = seg->block_max_tf_norms.data() + term.block_offset;
+        for (std::size_t start = 0; start < doc_ids.size(); start += kBlockDocs) {
+            const auto end = std::min(doc_ids.size(), start + kBlockDocs);
             float block_max = 0.0f;
-            for (const auto& posting : postings.subspan(start, end - start)) {
-                if (posting.tf_norm_factor > block_max) block_max = posting.tf_norm_factor;
+            for (std::size_t k = start; k < end; ++k) {
+                if (tf_norms[k] > block_max) block_max = tf_norms[k];
             }
             if (block_max > term.max_tf_norm) term.max_tf_norm = block_max;
-            *block++ = {postings[end - 1].local_doc, block_max};
+            *bmax_doc++ = doc_ids[end - 1];
+            *bmax_tf++ = block_max;
         }
         seg->postings.insert_or_assign(hash, term);
     }
@@ -1263,6 +1315,21 @@ struct SnippetResult {
     std::vector<wire::PublicSearchHighlight> highlights;
 };
 
+struct AsciiQueryFilter {
+    std::uint64_t first_mask = 0;
+    std::uint64_t len_mask = 0;
+    bool enabled = false;
+};
+
+[[nodiscard]] constexpr std::uint64_t ascii_word_bit(std::uint8_t folded_ch) noexcept {
+    if (folded_ch >= 'a') return 1ULL << (10u + static_cast<unsigned>(folded_ch - 'a'));
+    return 1ULL << static_cast<unsigned>(folded_ch - '0');
+}
+
+[[nodiscard]] constexpr std::uint64_t ascii_len_bit(std::size_t wlen) noexcept {
+    return (wlen < 64u) ? (1ULL << static_cast<unsigned>(wlen)) : 1ULL;
+}
+
 [[nodiscard]] inline bool query_hashes_contains(std::span<const std::uint32_t> qhashes, std::uint32_t h) noexcept {
     for (std::uint32_t q : qhashes) {
         if (q == h) return true;
@@ -1273,7 +1340,8 @@ struct SnippetResult {
 [[nodiscard]] SnippetResult extract_snippet_and_highlights(
     const PublishedArticleRecord& a,
     std::string_view plain_body,
-    std::span<const std::uint32_t> query_hashes) {
+    std::span<const std::uint32_t> query_hashes,
+    const AsciiQueryFilter& qfilter) {
     constexpr std::size_t window_bytes = 320;
     const auto window_start = [](std::size_t first) { return first > 80 ? first - 80 : 0; };
     auto try_field = [&](std::string_view src, wire::PublicSearchSnippetField fkind) -> std::optional<SnippetResult> {
@@ -1303,16 +1371,26 @@ struct SnippetResult {
             std::size_t i = 0;
             std::size_t scan_end = n;
             while (i < scan_end) {
-                if (AsciiWordFoldLut[p[i]] == 0) { ++i; continue; }
-                std::size_t start = i;
-                std::size_t wlen = 0;
+                std::uint8_t fc = AsciiWordFoldLut[p[i]];
+                if (fc == 0) { ++i; continue; }
+                const std::size_t start = i;
+                if (qfilter.enabled && ((qfilter.first_mask & ascii_word_bit(fc)) == 0ULL)) {
+                    const std::size_t wlim = std::min(n, start + 128);
+                    ++i;
+                    while (i < wlim && AsciiWordFoldLut[p[i]] != 0) ++i;
+                    continue;
+                }
+                word_buf[0] = static_cast<char>(fc);
+                std::size_t wlen = 1;
+                ++i;
                 while (i < n && wlen < 128) {
                     std::uint8_t lc = AsciiWordFoldLut[p[i]];
                     if (lc == 0) break;
                     word_buf[wlen++] = static_cast<char>(lc);
                     ++i;
                 }
-                if (wlen > 0 && query_hashes_contains(query_hashes, hash_term(std::string_view(word_buf, wlen)))) {
+                if ((!qfilter.enabled || ((qfilter.len_mask & ascii_len_bit(wlen)) != 0ULL)) &&
+                    query_hashes_contains(query_hashes, hash_term(std::string_view(word_buf, wlen)))) {
                     if (match_n == 0) scan_end = std::min(n, window_start(start) + window_bytes);
                     record_match(start, i);
                 }
@@ -1344,10 +1422,13 @@ struct SnippetResult {
             while (win_end > win_start && win_end < src.size() && (static_cast<std::uint8_t>(src[win_end]) & 0xC0u) == 0x80u) --win_end;
         }
 
-        std::string_view slice = src.substr(win_start, win_end - win_start);
-        std::string clean(slice);
-        for (char& ch : clean) {
-            if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\0') ch = ' ';
+        const std::size_t win_len = win_end - win_start;
+        std::string clean(win_len, '\0');
+        const char* sptr = src.data() + win_start;
+        char* dptr = clean.data();
+        for (std::size_t ci = 0; ci < win_len; ++ci) {
+            const char ch = sptr[ci];
+            dptr[ci] = (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\0') ? ' ' : ch;
         }
 
         std::array<std::pair<std::size_t, std::size_t>, 64> merged{};
@@ -1680,7 +1761,10 @@ void PublicSearchEngine::build_incremental(
     const Impl* prev_impl = (previous && previous->impl_) ? previous->impl_.get() : nullptr;
 
     // 1. Classify in input order; only new or changed documents need tokenization.
-    std::vector<std::shared_ptr<const AnalyzedDoc>> all_live_docs(articles.size());
+    // Raw pointer + source-location vectors avoid ~2N atomic shared_ptr refcount ops on warm incremental rebuilds!
+    static constexpr std::uint32_t kPendingSeg = std::numeric_limits<std::uint32_t>::max();
+    std::vector<const AnalyzedDoc*> all_live_ptrs(articles.size(), nullptr);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> src_loc(articles.size());
     std::vector<std::size_t> pending;
     std::vector<LiveSegmentRef> carried;
     std::size_t previous_live_slots = 0;
@@ -1704,10 +1788,11 @@ void PublicSearchEngine::build_incremental(
         if (prev_impl) {
             if (const auto* loc = prev_impl->doc_loc_by_id.find(static_cast<std::uint32_t>(a.id))) {
                 const auto [psi, pli] = *loc;
-                const auto& prev_doc = prev_impl->segments[psi].seg->docs[pli];
+                const AnalyzedDoc* prev_doc = prev_impl->segments[psi].seg->doc_ptrs[pli];
                 if ((!need_corpus || !prev_doc->corpus_terms.empty() || a.title.empty()) &&
                     same_search_doc(a, prev_doc->article)) {
-                    all_live_docs[i] = prev_doc;
+                    all_live_ptrs[i] = prev_doc;
+                    src_loc[i] = {psi, pli};
                     if (duplicate_previous_ids) reused_ids.insert(a.id);
                     else carried[psi].mark_alive(pli);
                     ++reused_cnt;
@@ -1715,25 +1800,29 @@ void PublicSearchEngine::build_incremental(
                 }
             }
         }
+        src_loc[i] = {kPendingSeg, static_cast<std::uint32_t>(pending.size())};
         pending.push_back(i);
     }
 
     // The analyzer tables are immutable. Initialize on the caller so workers
     // don't all contend on the first static lookup during a cold start.
+    std::vector<std::shared_ptr<const AnalyzedDoc>> pending_docs(pending.size());
     if (pending.size() >= 32 && analysis_workers != 1) (void)AnalyzerTables::instance();
     sys::run_bounded_cpu_batch(pending.size(), analysis_workers, [&](std::size_t i) {
         const auto slot = pending[i];
         const auto& article = articles[slot];
-        all_live_docs[slot] = analyze_article_once(article, compute_search_doc_fingerprint(article), need_corpus);
+        auto analyzed = analyze_article_once(article, compute_search_doc_fingerprint(article), need_corpus);
+        all_live_ptrs[slot] = analyzed.get();
+        pending_docs[i] = std::move(analyzed);
     });
 
     // Keep input order for the floating-point reduction, LSM and corpus assembly.
     double total_len = 0.0;
-    for (const auto& doc : all_live_docs) total_len += doc->doc_len;
+    for (const AnalyzedDoc* doc : all_live_ptrs) total_len += doc->doc_len;
     const auto analyzed_cnt = pending.size();
 
-    next->live_doc_count = all_live_docs.size();
-    next->avgdl = all_live_docs.empty() ? 1.0f : static_cast<float>(total_len / static_cast<double>(all_live_docs.size()));
+    next->live_doc_count = all_live_ptrs.size();
+    next->avgdl = all_live_ptrs.empty() ? 1.0f : static_cast<float>(total_len / static_cast<double>(all_live_ptrs.size()));
 
     // 2. LSM Segmented Index Update: keep immutable segments with 64-bit tombstone bitsets; compact when needed
     bool used_incremental_delta = false;
@@ -1742,8 +1831,8 @@ void PublicSearchEngine::build_incremental(
             for (std::size_t si = 0; si < carried.size(); ++si) {
                 const auto& previous_segment = prev_impl->segments[si];
                 auto& ref = carried[si];
-                for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(ref.seg->docs.size()); ++li) {
-                    if (previous_segment.is_alive(li) && reused_ids.contains(ref.seg->docs[li]->article.id)) {
+                for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(ref.seg->doc_ptrs.size()); ++li) {
+                    if (previous_segment.is_alive(li) && reused_ids.contains(ref.seg->doc_ptrs[li]->article.id)) {
                         ref.mark_alive(li);
                     }
                 }
@@ -1782,7 +1871,7 @@ void PublicSearchEngine::build_incremental(
             for (std::size_t si = 0; si < prev_impl->segments.size(); ++si) {
                 const auto& prev_seg = prev_impl->segments[si];
                 const auto& cur_bits = carried[si].alive_bits;
-                const auto& sdocs = prev_seg.seg->docs;
+                const auto& sdocs = prev_seg.seg->doc_ptrs;
                 const std::size_t nwords = prev_seg.alive_bits.size();
                 for (std::size_t w = 0; w < nwords; ++w) {
                     std::uint64_t died = prev_seg.alive_bits[w] & ~cur_bits[w];
@@ -1806,13 +1895,10 @@ void PublicSearchEngine::build_incremental(
 
             std::erase_if(carried, [](const LiveSegmentRef& ref) { return ref.live_count == 0; });
 
-            if (!pending.empty()) {
-                std::vector<std::shared_ptr<const AnalyzedDoc>> new_delta_docs;
-                new_delta_docs.reserve(pending.size());
-                for (const auto slot : pending) new_delta_docs.push_back(all_live_docs[slot]);
+            if (!pending_docs.empty()) {
                 const std::uint32_t delta_si = static_cast<std::uint32_t>(carried.size());
-                for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(new_delta_docs.size()); ++li) {
-                    const auto& new_doc = *new_delta_docs[li];
+                for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(pending_docs.size()); ++li) {
+                    const auto& new_doc = *pending_docs[li];
                     if (can_delta_doc_loc) {
                         next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(new_doc.article.id), {delta_si, li});
                     }
@@ -1820,7 +1906,7 @@ void PublicSearchEngine::build_incremental(
                         ++next->global_df.emplace_or_get(term_h, 0u);
                     }
                 }
-                carried.push_back(build_live_segment(std::move(new_delta_docs), next->avgdl));
+                carried.push_back(build_live_segment(std::move(pending_docs), next->avgdl));
             }
             next->segments = std::move(carried);
 
@@ -1828,9 +1914,9 @@ void PublicSearchEngine::build_incremental(
                 next->doc_loc_by_id.reserve(next->live_doc_count);
                 for (std::uint32_t si = 0; si < static_cast<std::uint32_t>(next->segments.size()); ++si) {
                     const auto& sref = next->segments[si];
-                    for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(sref.seg->docs.size()); ++li) {
+                    for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(sref.seg->doc_ptrs.size()); ++li) {
                         if (!sref.is_alive(li)) continue;
-                        next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(sref.seg->docs[li]->article.id), {si, li});
+                        next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(sref.seg->doc_ptrs[li]->article.id), {si, li});
                     }
                 }
             }
@@ -1838,18 +1924,28 @@ void PublicSearchEngine::build_incremental(
     }
 
     if (!used_incremental_delta) {
-        if (!all_live_docs.empty()) {
+        if (!all_live_ptrs.empty()) {
             // Fresh or compacted single clean segment
-            next->segments.push_back(build_live_segment(all_live_docs, next->avgdl));
+            if (reused_cnt == 0) {
+                next->segments.push_back(build_live_segment(std::move(pending_docs), next->avgdl));
+            } else {
+                std::vector<std::shared_ptr<const AnalyzedDoc>> compacted;
+                compacted.reserve(all_live_ptrs.size());
+                for (const auto [si, li] : src_loc) {
+                    if (si == kPendingSeg) compacted.push_back(std::move(pending_docs[li]));
+                    else compacted.push_back(prev_impl->segments[si].seg->docs[li]);
+                }
+                next->segments.push_back(build_live_segment(std::move(compacted), next->avgdl));
+            }
         }
 
         // Build O(1) article_id -> (seg_idx, local_doc) & live global term df table
         next->doc_loc_by_id.reserve(next->live_doc_count);
         for (std::uint32_t si = 0; si < static_cast<std::uint32_t>(next->segments.size()); ++si) {
             const auto& sref = next->segments[si];
-            for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(sref.seg->docs.size()); ++li) {
+            for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(sref.seg->doc_ptrs.size()); ++li) {
                 if (!sref.is_alive(li)) continue;
-                next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(sref.seg->docs[li]->article.id), {si, li});
+                next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(sref.seg->doc_ptrs[li]->article.id), {si, li});
             }
             // Accumulate live df per term across segments
             const bool all_alive = (sref.live_count == sref.seg->docs.size());
@@ -1859,8 +1955,8 @@ void PublicSearchEngine::build_incremental(
                     next->global_df.emplace_or_get(term_h, 0u) += tp.posting_count;
                 } else {
                     std::uint32_t live_in_seg = 0;
-                    for (const auto& sp : sref.seg->term_postings(tp)) {
-                        if (sref.is_alive(sp.local_doc)) ++live_in_seg;
+                    for (std::uint32_t doc_id : sref.seg->term_doc_ids(tp)) {
+                        if (sref.is_alive(doc_id)) ++live_in_seg;
                     }
                     if (live_in_seg > 0) next->global_df.emplace_or_get(term_h, 0u) += live_in_seg;
                 }
@@ -1871,9 +1967,7 @@ void PublicSearchEngine::build_incremental(
     // 3. FSPK v4 Local & Wide Corpus Builder (Zero-copy shared pages + Cross-Gen Reuse + 32 MiB Disk Spool + FSPT Delta)
     std::size_t reused_pages = 0;
     if (need_corpus) {
-        std::vector<const AnalyzedDoc*> asc;
-        asc.reserve(all_live_docs.size());
-        for (const auto& sp : all_live_docs) asc.push_back(sp.get());
+        std::vector<const AnalyzedDoc*> asc = std::move(all_live_ptrs);
         std::sort(asc.begin(), asc.end(), [](const AnalyzedDoc* x, const AnalyzedDoc* y) {
             return x->article.id < y->article.id;
         });
@@ -2210,10 +2304,14 @@ SearchPageResult PublicSearchEngine::search_page(
         overflow_qhashes.push_back(h);
     };
 
+    AsciiQueryFilter ascii_qfilter{};
     if (is_pure_ascii_swar(query_text)) [[likely]] {
         const auto& tables = AnalyzerTables::instance();
         std::array<std::uint32_t, 32> all_ascii_h{};
         std::size_t all_ascii_n = 0;
+        std::uint64_t nonstop_first = 0, nonstop_len = 0;
+        std::uint64_t all_first = 0, all_len = 0;
+        bool all_overflow = false;
         char word_buf[128];
         const auto* p = reinterpret_cast<const std::uint8_t*>(query_text.data());
         const std::size_t n = query_text.size();
@@ -2228,13 +2326,30 @@ SearchPageResult PublicSearchEngine::search_page(
                 ++i;
             }
             if (wlen > 0) {
-                std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
-                if (all_ascii_n < all_ascii_h.size()) all_ascii_h[all_ascii_n++] = h;
-                if (!tables.is_stopword(h)) add_unique_hash(h);
+                const std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
+                const std::uint64_t fb = ascii_word_bit(static_cast<std::uint8_t>(word_buf[0]));
+                const std::uint64_t lb = ascii_len_bit(wlen);
+                if (all_ascii_n < all_ascii_h.size()) {
+                    all_ascii_h[all_ascii_n++] = h;
+                    all_first |= fb;
+                    all_len |= lb;
+                } else {
+                    all_overflow = true;
+                }
+                if (!tables.is_stopword(h)) {
+                    add_unique_hash(h);
+                    nonstop_first |= fb;
+                    nonstop_len |= lb;
+                }
             }
         }
         if (qhash_n == 0 && overflow_qhashes.empty()) {
             for (std::size_t k = 0; k < all_ascii_n; ++k) add_unique_hash(all_ascii_h[k]);
+            if (!all_overflow && all_ascii_n > 0) {
+                ascii_qfilter = {all_first, all_len, true};
+            }
+        } else {
+            ascii_qfilter = {nonstop_first, nonstop_len, true};
         }
     } else {
         int qpos = 0;
@@ -2358,11 +2473,13 @@ SearchPageResult PublicSearchEngine::search_page(
         return heap_ptr[0].score;
     };
 
-    // Flat pointer-cached Block-Max WAND cursor (cached cur_doc + raw pointers -> zero double-indirection!)
+    // Flat pointer-cached SoA Block-Max WAND cursor (16 doc IDs per 64B cache line!)
     static constexpr std::uint32_t kSentinelDoc = std::numeric_limits<std::uint32_t>::max();
     struct SegTermCursor {
-        const SegmentPosting* ps = nullptr;
-        const BlockMeta* bs = nullptr;
+        const std::uint32_t* doc_ids = nullptr;
+        const float* tf_norms = nullptr;
+        const std::uint32_t* blk_max_docs = nullptr;
+        const float* blk_max_tf = nullptr;
         std::size_t n_ps = 0;
         std::size_t n_bs = 0;
         double idf = 0.0;
@@ -2372,28 +2489,39 @@ SearchPageResult PublicSearchEngine::search_page(
         std::uint32_t cur_doc = kSentinelDoc;
 
         [[nodiscard]] inline bool exhausted() const noexcept { return cur_doc == kSentinelDoc; }
-        [[nodiscard]] inline float tf_norm() const noexcept { return ps[pos].tf_norm_factor; }
-        [[nodiscard]] inline double current_block_max() const noexcept { return static_cast<double>(bs[blk].max_tf_norm) * idf; }
-        [[nodiscard]] inline std::uint32_t current_block_end_doc() const noexcept { return bs[blk].max_doc; }
+        [[nodiscard]] inline float tf_norm() const noexcept { return tf_norms[pos]; }
+        [[nodiscard]] inline double current_block_max() const noexcept { return static_cast<double>(blk_max_tf[blk]) * idf; }
+        [[nodiscard]] inline std::uint32_t current_block_end_doc() const noexcept { return blk_max_docs[blk]; }
 
         inline void step_one() noexcept {
             ++pos;
             if (pos < n_ps) [[likely]] {
-                cur_doc = ps[pos].local_doc;
+                cur_doc = doc_ids[pos];
                 blk = pos >> 6; // kBlockDocs == 64
             } else {
                 cur_doc = kSentinelDoc;
             }
         }
 
+        inline void advance_by(std::size_t delta) noexcept {
+            pos += delta;
+            if (pos < n_ps) [[likely]] {
+                cur_doc = doc_ids[pos];
+                blk = pos >> 6;
+            } else {
+                pos = n_ps;
+                cur_doc = kSentinelDoc;
+            }
+        }
+
         inline void advance_to(std::uint32_t target) noexcept {
             if (cur_doc >= target) return;
-            // Fast next-block check + exponential galloping search over 64-doc skip blocks
-            if (bs[blk].max_doc < target) {
+            // Fast next-block check + exponential galloping search over SoA 64-doc skip blocks
+            if (blk_max_docs[blk] < target) {
                 ++blk;
-                if (blk < n_bs && bs[blk].max_doc < target) {
+                if (blk < n_bs && blk_max_docs[blk] < target) {
                     std::size_t step = 1;
-                    while (blk + step < n_bs && bs[blk + step].max_doc < target) {
+                    while (blk + step < n_bs && blk_max_docs[blk + step] < target) {
                         blk += step;
                         step <<= 1;
                     }
@@ -2401,7 +2529,7 @@ SearchPageResult PublicSearchEngine::search_page(
                     std::size_t hi_b = std::min(n_bs, blk + step + 1);
                     while (lo_b < hi_b) {
                         std::size_t mid = lo_b + ((hi_b - lo_b) >> 1);
-                        if (bs[mid].max_doc < target) lo_b = mid + 1;
+                        if (blk_max_docs[mid] < target) lo_b = mid + 1;
                         else hi_b = mid;
                     }
                     blk = lo_b;
@@ -2414,17 +2542,17 @@ SearchPageResult PublicSearchEngine::search_page(
             }
             std::size_t lo = std::max(pos + 1, blk << 6);
             std::size_t hi = std::min(n_ps, (blk + 1) << 6);
-            if (lo < hi && ps[lo].local_doc < target) {
+            if (lo < hi && doc_ids[lo] < target) {
                 ++lo;
                 while (lo < hi) {
                     std::size_t mid = lo + ((hi - lo) >> 1);
-                    if (ps[mid].local_doc < target) lo = mid + 1;
+                    if (doc_ids[mid] < target) lo = mid + 1;
                     else hi = mid;
                 }
             }
             pos = lo;
             if (pos < n_ps) {
-                cur_doc = ps[pos].local_doc;
+                cur_doc = doc_ids[pos];
                 blk = pos >> 6;
             } else {
                 cur_doc = kSentinelDoc;
@@ -2435,7 +2563,8 @@ SearchPageResult PublicSearchEngine::search_page(
     for (const auto& sref : impl_->segments) {
         if (sref.live_count == 0) continue;
         const auto& seg = *sref.seg;
-        const auto* seg_docs = seg.docs.data();
+        const AnalyzedDoc* const* seg_docs = seg.doc_ptrs.data();
+        const bool all_alive = (sref.live_count == seg.docs.size());
 
         std::array<SegTermCursor, 32> stack_cursors{};
         std::size_t active_n = 0;
@@ -2444,18 +2573,23 @@ SearchPageResult PublicSearchEngine::search_page(
             const auto* tpb_ptr = seg.postings.find(qt.hash);
             if (!tpb_ptr) continue;
             const auto& tpb = *tpb_ptr;
-            const auto postings = seg.term_postings(tpb);
-            const auto blocks = seg.term_blocks(tpb);
+            const std::uint32_t* dptr = seg.posting_doc_ids.data() + tpb.posting_offset;
+            const float* tptr = seg.posting_tf_norms.data() + tpb.posting_offset;
+            const std::uint32_t* bdptr = seg.block_max_docs.data() + tpb.block_offset;
+            const float* btptr = seg.block_max_tf_norms.data() + tpb.block_offset;
+            const std::size_t n_bs = seg.term_block_count(tpb);
             SegTermCursor cur{
-                postings.data(),
-                blocks.data(),
-                postings.size(),
-                blocks.size(),
+                dptr,
+                tptr,
+                bdptr,
+                btptr,
+                tpb.posting_count,
+                n_bs,
                 qt.idf,
                 static_cast<double>(tpb.max_tf_norm) * qt.idf,
                 0,
                 0,
-                postings.front().local_doc,
+                dptr[0],
             };
             if (active_n < stack_cursors.size() && overflow_cursors.empty()) {
                 stack_cursors[active_n++] = cur;
@@ -2468,7 +2602,7 @@ SearchPageResult PublicSearchEngine::search_page(
         if (active_n == 0) continue;
         SegTermCursor* cursors = overflow_cursors.empty() ? stack_cursors.data() : overflow_cursors.data();
 
-        // Adaptive Fast Path 1: Single-term Block-Max 64-doc block skipping
+        // Adaptive Fast Path 1: Single-term Block-Max 64-doc block skipping + SoA SIMD filter
         if (active_n == 1) {
             const auto& cur = cursors[0];
             const double idf = cur.idf;
@@ -2478,10 +2612,10 @@ SearchPageResult PublicSearchEngine::search_page(
             if (exact_single_latest && seg.docs_in_latest_order) {
                 // The segment cannot contribute another Top-K result after its first K live matches.
                 std::size_t selected = 0;
-                for (const auto& posting : std::span(cur.ps, cur.n_ps)) {
-                    if (!sref.is_alive(posting.local_doc)) continue;
-                    push_top_k(seg_docs[posting.local_doc].get(),
-                               static_cast<double>(posting.tf_norm_factor) * idf, tier);
+                for (std::size_t k = 0; k < cur.n_ps; ++k) {
+                    const std::uint32_t d_id = cur.doc_ids[k];
+                    if (!all_alive && !sref.is_alive(d_id)) continue;
+                    push_top_k(seg_docs[d_id], static_cast<double>(cur.tf_norms[k]) * idf, tier);
                     if (++selected == top_k) break;
                 }
                 continue;
@@ -2490,50 +2624,319 @@ SearchPageResult PublicSearchEngine::search_page(
             auto& tier_count = tier == wire::PublicSearchMatchTier::Primary ? primary_matched : relaxed_matched;
             const bool can_count_ranked_blocks =
                 !sort_latest && !has_filter && idf > 0.0 && seg.docs_in_latest_order;
-            const bool all_alive = sref.live_count == seg.docs.size();
             const std::size_t nblocks = cur.n_bs;
             for (std::size_t b = 0; b < nblocks; ++b) {
                 double thresh = current_primary_threshold();
-                if (thresh > 0.0 && tier == wire::PublicSearchMatchTier::Primary &&
-                    static_cast<double>(cur.bs[b].max_tf_norm) * idf < thresh - 1e-9) {
+                if (idf > 0.0 && thresh > 0.0 && tier == wire::PublicSearchMatchTier::Primary &&
+                    static_cast<double>(cur.blk_max_tf[b]) * idf < thresh - 1e-9) {
                     pruned_any_block = true;
                     continue; // Skip entire 64-doc block in 1 check!
                 }
-                std::size_t s = b << 6;
-                std::size_t e = std::min(cur.n_ps, s + kBlockDocs);
+                const std::size_t s = b << 6;
+                const std::size_t e = std::min(cur.n_ps, s + kBlockDocs);
                 if (can_count_ranked_blocks && heap_sz == top_k && tier == heap_ptr[0].tier &&
-                    static_cast<double>(cur.bs[b].max_tf_norm) * idf == heap_ptr[0].score) {
-                    const auto& newest = seg_docs[cur.ps[s].local_doc]->article;
+                    static_cast<double>(cur.blk_max_tf[b]) * idf <= heap_ptr[0].score + 1e-12) {
+                    const auto& newest = seg_docs[cur.doc_ids[s]]->article;
                     const auto& cutoff = heap_ptr[0];
                     if (std::tie(newest.published_at_ms, newest.id) <=
                         std::tie(cutoff.published_at_ms, cutoff.article_id)) {
                         // The block cannot improve the heap, but its live matches still count.
                         std::int32_t count = static_cast<std::int32_t>(e - s);
                         if (!all_alive) {
-                            count = 0;
-                            for (std::size_t k = s; k < e; ++k) count += sref.is_alive(cur.ps[k].local_doc);
+                            if (cur.doc_ids[e - 1] - cur.doc_ids[s] == static_cast<std::uint32_t>(e - 1 - s)) {
+                                count = static_cast<std::int32_t>(sref.count_alive_inclusive(cur.doc_ids[s], cur.doc_ids[e - 1]));
+                            } else {
+                                count = 0;
+                                for (std::size_t k = s; k < e; ++k) count += sref.is_alive(cur.doc_ids[k]);
+                            }
                         }
                         total_matched += count;
                         tier_count += count;
                         continue;
                     }
                 }
+                // Zero-pointer-chase SIMD scan when unfiltered, all_alive, heap full, and positive IDF!
+                if (!sort_latest && !has_filter && all_alive && idf > 0.0 && heap_sz == top_k &&
+                    tier == heap_ptr[0].tier) {
+                    const std::int32_t blk_cnt = static_cast<std::int32_t>(e - s);
+                    total_matched += blk_cnt;
+                    tier_count += blk_cnt;
+                    // Conservative float threshold slightly below exact double threshold to never miss tie-breaks
+                    const double cut_d = heap_ptr[0].score - 1e-8;
+                    [[maybe_unused]] const float min_tf = (cut_d > 0.0) ? static_cast<float>(cut_d / idf) : 0.0f;
+                    std::size_t k = s;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                    const float32x4_t vmin = vdupq_n_f32(min_tf);
+                    for (; k + 4 <= e; k += 4) {
+                        const uint32x4_t cmp = vcgeq_f32(vld1q_f32(cur.tf_norms + k), vmin);
+                        if (vmaxvq_u32(cmp) == 0u) continue;
+                        for (std::size_t j = 0; j < 4; ++j) {
+                            const double sc = static_cast<double>(cur.tf_norms[k + j]) * idf;
+                            if (sc >= heap_ptr[0].score - 1e-9) {
+                                push_top_k(seg_docs[cur.doc_ids[k + j]], sc, tier);
+                            }
+                        }
+                    }
+#elif defined(__x86_64__) || defined(_M_X64)
+                    const __m128 vmin = _mm_set1_ps(min_tf);
+                    for (; k + 4 <= e; k += 4) {
+                        int mask = _mm_movemask_ps(_mm_cmpge_ps(_mm_loadu_ps(cur.tf_norms + k), vmin));
+                        if (mask == 0) continue;
+                        for (std::size_t j = 0; j < 4; ++j) {
+                            if ((mask & (1 << j)) != 0) {
+                                const double sc = static_cast<double>(cur.tf_norms[k + j]) * idf;
+                                if (sc >= heap_ptr[0].score - 1e-9) {
+                                    push_top_k(seg_docs[cur.doc_ids[k + j]], sc, tier);
+                                }
+                            }
+                        }
+                    }
+#endif
+                    for (; k < e; ++k) {
+                        const double sc = static_cast<double>(cur.tf_norms[k]) * idf;
+                        if (sc >= heap_ptr[0].score - 1e-9) {
+                            push_top_k(seg_docs[cur.doc_ids[k]], sc, tier);
+                        }
+                    }
+                    continue;
+                }
                 for (std::size_t k = s; k < e; ++k) {
-                    const auto& sp = cur.ps[k];
-                    if (!sref.is_alive(sp.local_doc)) continue;
-                    const AnalyzedDoc* d = seg_docs[sp.local_doc].get();
-                    if (has_filter && !passes_filter(d->article)) continue;
-                    ++total_matched;
-                    ++tier_count;
-                    push_top_k(d, static_cast<double>(sp.tf_norm_factor) * idf, tier);
+                    const std::uint32_t d_id = cur.doc_ids[k];
+                    if (!all_alive && !sref.is_alive(d_id)) continue;
+                    const double sc = static_cast<double>(cur.tf_norms[k]) * idf;
+                    if (!has_filter) {
+                        ++total_matched;
+                        ++tier_count;
+                        if (!sort_latest && heap_sz == top_k) {
+                            if (tier == wire::PublicSearchMatchTier::Relaxed &&
+                                heap_ptr[0].tier == wire::PublicSearchMatchTier::Primary) continue;
+                            if (tier == heap_ptr[0].tier && sc < heap_ptr[0].score - 1e-9) continue;
+                        }
+                        push_top_k(seg_docs[d_id], sc, tier);
+                    } else {
+                        const AnalyzedDoc* d = seg_docs[d_id];
+                        if (!passes_filter(d->article)) continue;
+                        ++total_matched;
+                        ++tier_count;
+                        push_top_k(d, sc, tier);
+                    }
                 }
             }
             continue;
         }
 
-        // Adaptive Fast Path 2: Multi-term Document-at-a-Time (DAAT) Block-Max WAND
+        // Adaptive Fast Path 2: Specialized Register-Resident 2-Term Block-Max WAND
+        // Eliminates 64B cursor struct swaps & enables O(1) dense / SoA sparse exact-count rank-only skips!
+        if (active_n == 2) {
+            SegTermCursor c0 = cursors[0];
+            SegTermCursor c1 = cursors[1];
+            const double idf0 = c0.idf;
+            const double idf1 = c1.idf;
+            const bool can_match_primary = (2 >= required_primary);
+            const bool both_idf_pos = (idf0 > 0.0 && idf1 > 0.0);
+            const double max_pair_ub = c0.max_score + c1.max_score;
+            std::uint32_t checked_blk_until = 0;
+            bool checked_blk_valid = false;
+            double checked_blk_ub = 0.0;
+
+            while (!c0.exhausted() && !c1.exhausted()) {
+                const double thresh = current_primary_threshold();
+                if (thresh > 0.0 && can_match_primary) {
+                    if (both_idf_pos && max_pair_ub < thresh - 1e-9) {
+                        pruned_any_block = true;
+                        break;
+                    }
+                    if (c0.cur_doc != c1.cur_doc) {
+                        if (c0.cur_doc < c1.cur_doc) c0.advance_to(c1.cur_doc);
+                        else c1.advance_to(c0.cur_doc);
+                        checked_blk_valid = false;
+                        continue;
+                    }
+                    const std::uint32_t cand_doc = c0.cur_doc;
+                    if (both_idf_pos) {
+                        if (!checked_blk_valid || cand_doc > checked_blk_until) [[unlikely]] {
+                            checked_blk_ub = c0.current_block_max() + c1.current_block_max();
+                            checked_blk_until = std::min(c0.current_block_end_doc(), c1.current_block_end_doc());
+                            checked_blk_valid = true;
+                        }
+                        if (checked_blk_ub < thresh - 1e-9) {
+                            pruned_any_block = true;
+                            const std::uint32_t skip_to = (checked_blk_until < kSentinelDoc) ? (checked_blk_until + 1) : checked_blk_until;
+                            const std::uint32_t target = std::max(cand_doc + 1, skip_to);
+                            c0.advance_to(target);
+                            c1.advance_to(target);
+                            checked_blk_valid = false;
+                            continue;
+                        }
+                        // Rank-only exact-count block skip: when max block score cannot exceed heap cutoff
+                        // and segment is newest-first, no doc in [cand_doc..checked_blk_until] can enter Top-K!
+                        if (seg.docs_in_latest_order && !has_filter && checked_blk_ub <= thresh + 1e-12) {
+                            const auto& newest = seg_docs[cand_doc]->article;
+                            const auto& cutoff = heap_ptr[0];
+                            if (std::tie(newest.published_at_ms, newest.id) <=
+                                std::tie(cutoff.published_at_ms, cutoff.article_id)) {
+                                const std::size_t e0 = std::min(c0.n_ps, (c0.blk + 1) << 6);
+                                const std::size_t e1 = std::min(c1.n_ps, (c1.blk + 1) << 6);
+                                if ((c0.doc_ids[e0 - 1] - cand_doc == static_cast<std::uint32_t>((e0 - 1) - c0.pos)) &&
+                                    (c1.doc_ids[e1 - 1] - cand_doc == static_cast<std::uint32_t>((e1 - 1) - c1.pos))) {
+                                    // Both posting ranges are contiguous -> O(1) exact intersection!
+                                    const std::uint32_t run_len = checked_blk_until - cand_doc + 1;
+                                    const std::int32_t live = all_alive
+                                        ? static_cast<std::int32_t>(run_len)
+                                        : static_cast<std::int32_t>(sref.count_alive_inclusive(cand_doc, checked_blk_until));
+                                    total_matched += live;
+                                    primary_matched += live;
+                                    c0.advance_by(run_len);
+                                    c1.advance_by(run_len);
+                                    checked_blk_valid = false;
+                                    continue;
+                                }
+                                // Sparse SoA doc_id intersection with zero float / AnalyzedDoc loads!
+                                std::size_t p0 = c0.pos;
+                                std::size_t p1 = c1.pos;
+                                const std::uint32_t* d0_arr = c0.doc_ids;
+                                const std::uint32_t* d1_arr = c1.doc_ids;
+                                std::int32_t live = 0;
+                                while (p0 < e0 && p1 < e1) {
+                                    const std::uint32_t v0 = d0_arr[p0];
+                                    const std::uint32_t v1 = d1_arr[p1];
+                                    if (v0 > checked_blk_until || v1 > checked_blk_until) break;
+                                    if (v0 == v1) {
+                                        if (all_alive || sref.is_alive(v0)) ++live;
+                                        ++p0;
+                                        ++p1;
+                                    } else if (v0 < v1) {
+                                        ++p0;
+                                    } else {
+                                        ++p1;
+                                    }
+                                }
+                                total_matched += live;
+                                primary_matched += live;
+                                c0.pos = p0;
+                                if (p0 < c0.n_ps) { c0.cur_doc = d0_arr[p0]; c0.blk = p0 >> 6; } else c0.cur_doc = kSentinelDoc;
+                                c1.pos = p1;
+                                if (p1 < c1.n_ps) { c1.cur_doc = d1_arr[p1]; c1.blk = p1 >> 6; } else c1.cur_doc = kSentinelDoc;
+                                checked_blk_valid = false;
+                                continue;
+                            }
+                        }
+                    }
+                    const double score = static_cast<double>(c0.tf_norm()) * idf0 + static_cast<double>(c1.tf_norm()) * idf1;
+                    c0.step_one();
+                    c1.step_one();
+                    if (all_alive || sref.is_alive(cand_doc)) [[likely]] {
+                        if (!has_filter) [[likely]] {
+                            ++total_matched;
+                            ++primary_matched;
+                            if (score >= thresh - 1e-9) {
+                                push_top_k(seg_docs[cand_doc], score, wire::PublicSearchMatchTier::Primary);
+                            }
+                        } else {
+                            const AnalyzedDoc* d = seg_docs[cand_doc];
+                            if (passes_filter(d->article)) {
+                                ++total_matched;
+                                ++primary_matched;
+                                if (score >= thresh - 1e-9) {
+                                    push_top_k(d, score, wire::PublicSearchMatchTier::Primary);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Standard 2-term DAAT union step
+                std::uint32_t cand_doc = 0;
+                double score = 0.0;
+                std::uint32_t matched_terms = 0;
+                if (c0.cur_doc == c1.cur_doc) {
+                    cand_doc = c0.cur_doc;
+                    score = static_cast<double>(c0.tf_norm()) * idf0 + static_cast<double>(c1.tf_norm()) * idf1;
+                    matched_terms = 2;
+                    c0.step_one();
+                    c1.step_one();
+                } else if (c0.cur_doc < c1.cur_doc) {
+                    cand_doc = c0.cur_doc;
+                    score = static_cast<double>(c0.tf_norm()) * idf0;
+                    matched_terms = 1;
+                    c0.step_one();
+                } else {
+                    cand_doc = c1.cur_doc;
+                    score = static_cast<double>(c1.tf_norm()) * idf1;
+                    matched_terms = 1;
+                    c1.step_one();
+                }
+                if (!all_alive && !sref.is_alive(cand_doc)) continue;
+                const auto tier = (matched_terms >= required_primary)
+                                      ? wire::PublicSearchMatchTier::Primary
+                                      : wire::PublicSearchMatchTier::Relaxed;
+                if (!has_filter) {
+                    ++total_matched;
+                    if (tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
+                    else ++relaxed_matched;
+                    if (!sort_latest && heap_sz == top_k) {
+                        if (tier == wire::PublicSearchMatchTier::Relaxed &&
+                            heap_ptr[0].tier == wire::PublicSearchMatchTier::Primary) continue;
+                        if (tier == heap_ptr[0].tier && score < heap_ptr[0].score - 1e-9) continue;
+                    }
+                    push_top_k(seg_docs[cand_doc], score, tier);
+                } else {
+                    const AnalyzedDoc* d = seg_docs[cand_doc];
+                    if (!passes_filter(d->article)) continue;
+                    ++total_matched;
+                    if (tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
+                    else ++relaxed_matched;
+                    push_top_k(d, score, tier);
+                }
+            }
+
+            // Drain any remaining single cursor if we are not in strict primary-pruning mode
+            if (!c0.exhausted() || !c1.exhausted()) {
+                if (current_primary_threshold() > 0.0 && can_match_primary) {
+                    pruned_any_block = true;
+                } else {
+                    SegTermCursor& rem = c0.exhausted() ? c1 : c0;
+                    const double rem_idf = rem.idf;
+                    const auto rem_tier = (1 >= required_primary)
+                                              ? wire::PublicSearchMatchTier::Primary
+                                              : wire::PublicSearchMatchTier::Relaxed;
+                    while (!rem.exhausted()) {
+                        const std::uint32_t cand_doc = rem.cur_doc;
+                        const double score = static_cast<double>(rem.tf_norm()) * rem_idf;
+                        rem.step_one();
+                        if (!all_alive && !sref.is_alive(cand_doc)) continue;
+                        if (!has_filter) {
+                            ++total_matched;
+                            if (rem_tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
+                            else ++relaxed_matched;
+                            if (!sort_latest && heap_sz == top_k) {
+                                if (rem_tier == wire::PublicSearchMatchTier::Relaxed &&
+                                    heap_ptr[0].tier == wire::PublicSearchMatchTier::Primary) continue;
+                                if (rem_tier == heap_ptr[0].tier && score < heap_ptr[0].score - 1e-9) continue;
+                            }
+                            push_top_k(seg_docs[cand_doc], score, rem_tier);
+                        } else {
+                            const AnalyzedDoc* d = seg_docs[cand_doc];
+                            if (!passes_filter(d->article)) continue;
+                            ++total_matched;
+                            if (rem_tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
+                            else ++relaxed_matched;
+                            push_top_k(d, score, rem_tier);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Adaptive Fast Path 3: General Multi-Term (3+ terms) Document-at-a-Time (DAAT) Block-Max WAND
         // Block-granularity UB caching (checks block_ub ONCE per 64-doc block boundary instead of every doc!)
         const bool can_match_primary = (active_n >= required_primary);
+        bool all_idf_pos = true;
+        for (std::size_t ci = 0; ci < active_n; ++ci) {
+            if (cursors[ci].idf <= 0.0) { all_idf_pos = false; break; }
+        }
         std::uint32_t checked_blk_until = 0;
         bool checked_blk_valid = false;
         double checked_blk_ub = 0.0;
@@ -2549,19 +2952,15 @@ SearchPageResult PublicSearchEngine::search_page(
             }
             if (active_n == 0) break;
 
-            // Inline sort active cursors by cached cur_doc (1 compare for 2-term queries!)
-            if (active_n == 2) [[likely]] {
-                if (cursors[1].cur_doc < cursors[0].cur_doc) std::swap(cursors[0], cursors[1]);
-            } else {
-                for (std::size_t ci = 1; ci < active_n; ++ci) {
-                    SegTermCursor key = cursors[ci];
-                    std::size_t cj = ci;
-                    while (cj > 0 && cursors[cj - 1].cur_doc > key.cur_doc) {
-                        cursors[cj] = cursors[cj - 1];
-                        --cj;
-                    }
-                    cursors[cj] = key;
+            // Inline insertion sort active cursors by cached cur_doc
+            for (std::size_t ci = 1; ci < active_n; ++ci) {
+                SegTermCursor key = cursors[ci];
+                std::size_t cj = ci;
+                while (cj > 0 && cursors[cj - 1].cur_doc > key.cur_doc) {
+                    cursors[cj] = cursors[cj - 1];
+                    --cj;
                 }
+                cursors[cj] = key;
             }
 
             const double thresh = current_primary_threshold();
@@ -2573,11 +2972,13 @@ SearchPageResult PublicSearchEngine::search_page(
                 }
                 const std::uint32_t max_doc = cursors[active_n - 1].cur_doc;
                 if (cursors[0].cur_doc < max_doc) {
-                    double ub = 0.0;
-                    for (std::size_t ci = 0; ci < active_n; ++ci) ub += cursors[ci].max_score;
-                    if (ub < thresh - 1e-9) {
-                        pruned_any_block = true;
-                        break;
+                    if (all_idf_pos) {
+                        double ub = 0.0;
+                        for (std::size_t ci = 0; ci < active_n; ++ci) ub += cursors[ci].max_score;
+                        if (ub < thresh - 1e-9) {
+                            pruned_any_block = true;
+                            break;
+                        }
                     }
                     for (std::size_t ci = 0; ci < active_n; ++ci) cursors[ci].advance_to(max_doc);
                     checked_blk_valid = false;
@@ -2585,24 +2986,26 @@ SearchPageResult PublicSearchEngine::search_page(
                 }
                 // All cursors aligned at `cand_doc` — recompute 64-doc block-max UB ONLY on block boundary transitions!
                 const std::uint32_t cand_doc = cursors[0].cur_doc;
-                if (!checked_blk_valid || cand_doc > checked_blk_until) [[unlikely]] {
-                    double block_ub = 0.0;
-                    std::uint32_t min_blk_end = kSentinelDoc;
-                    for (std::size_t ci = 0; ci < active_n; ++ci) {
-                        block_ub += cursors[ci].current_block_max();
-                        min_blk_end = std::min(min_blk_end, cursors[ci].current_block_end_doc());
+                if (all_idf_pos) {
+                    if (!checked_blk_valid || cand_doc > checked_blk_until) [[unlikely]] {
+                        double block_ub = 0.0;
+                        std::uint32_t min_blk_end = kSentinelDoc;
+                        for (std::size_t ci = 0; ci < active_n; ++ci) {
+                            block_ub += cursors[ci].current_block_max();
+                            min_blk_end = std::min(min_blk_end, cursors[ci].current_block_end_doc());
+                        }
+                        checked_blk_ub = block_ub;
+                        checked_blk_until = min_blk_end;
+                        checked_blk_valid = true;
                     }
-                    checked_blk_ub = block_ub;
-                    checked_blk_until = min_blk_end;
-                    checked_blk_valid = true;
-                }
-                if (checked_blk_ub < thresh - 1e-9) {
-                    pruned_any_block = true;
-                    std::uint32_t skip_to = (checked_blk_until < kSentinelDoc) ? (checked_blk_until + 1) : checked_blk_until;
-                    std::uint32_t target = std::max(cand_doc + 1, skip_to);
-                    for (std::size_t ci = 0; ci < active_n; ++ci) cursors[ci].advance_to(target);
-                    checked_blk_valid = false;
-                    continue;
+                    if (checked_blk_ub < thresh - 1e-9) {
+                        pruned_any_block = true;
+                        std::uint32_t skip_to = (checked_blk_until < kSentinelDoc) ? (checked_blk_until + 1) : checked_blk_until;
+                        std::uint32_t target = std::max(cand_doc + 1, skip_to);
+                        for (std::size_t ci = 0; ci < active_n; ++ci) cursors[ci].advance_to(target);
+                        checked_blk_valid = false;
+                        continue;
+                    }
                 }
                 // Evaluate candidate doc
                 double score = 0.0;
@@ -2610,13 +3013,21 @@ SearchPageResult PublicSearchEngine::search_page(
                     score += static_cast<double>(cursors[ci].tf_norm()) * cursors[ci].idf;
                     cursors[ci].step_one();
                 }
-                if (sref.is_alive(cand_doc)) [[likely]] {
-                    const AnalyzedDoc* d = seg_docs[cand_doc].get();
-                    if (!has_filter || passes_filter(d->article)) [[likely]] {
+                if (all_alive || sref.is_alive(cand_doc)) [[likely]] {
+                    if (!has_filter) [[likely]] {
                         ++total_matched;
                         ++primary_matched;
                         if (score >= thresh - 1e-9) {
-                            push_top_k(d, score, wire::PublicSearchMatchTier::Primary);
+                            push_top_k(seg_docs[cand_doc], score, wire::PublicSearchMatchTier::Primary);
+                        }
+                    } else {
+                        const AnalyzedDoc* d = seg_docs[cand_doc];
+                        if (passes_filter(d->article)) {
+                            ++total_matched;
+                            ++primary_matched;
+                            if (score >= thresh - 1e-9) {
+                                push_top_k(d, score, wire::PublicSearchMatchTier::Primary);
+                            }
                         }
                     }
                 }
@@ -2636,16 +3047,28 @@ SearchPageResult PublicSearchEngine::search_page(
                     break;
                 }
             }
-            if (!sref.is_alive(cand_doc)) continue;
-            const AnalyzedDoc* d = seg_docs[cand_doc].get();
-            if (has_filter && !passes_filter(d->article)) continue;
+            if (!all_alive && !sref.is_alive(cand_doc)) continue;
             auto tier = (matched_terms >= required_primary)
                             ? wire::PublicSearchMatchTier::Primary
                             : wire::PublicSearchMatchTier::Relaxed;
-            ++total_matched;
-            if (tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
-            else ++relaxed_matched;
-            push_top_k(d, score, tier);
+            if (!has_filter) {
+                ++total_matched;
+                if (tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
+                else ++relaxed_matched;
+                if (!sort_latest && heap_sz == top_k) {
+                    if (tier == wire::PublicSearchMatchTier::Relaxed &&
+                        heap_ptr[0].tier == wire::PublicSearchMatchTier::Primary) continue;
+                    if (tier == heap_ptr[0].tier && score < heap_ptr[0].score - 1e-9) continue;
+                }
+                push_top_k(seg_docs[cand_doc], score, tier);
+            } else {
+                const AnalyzedDoc* d = seg_docs[cand_doc];
+                if (!passes_filter(d->article)) continue;
+                ++total_matched;
+                if (tier == wire::PublicSearchMatchTier::Primary) ++primary_matched;
+                else ++relaxed_matched;
+                push_top_k(d, score, tier);
+            }
         }
     }
 
@@ -2672,7 +3095,7 @@ SearchPageResult PublicSearchEngine::search_page(
         // Lazy snippet & UTF-16 highlight extraction ONLY for the final visible page slice!
         for (std::size_t i = 0; i < take_n; ++i) {
             const auto& hi = heap_ptr[offset + i];
-            auto snip = extract_snippet_and_highlights(hi.doc->article, hi.doc->plain_body, unique_hashes);
+            auto snip = extract_snippet_and_highlights(hi.doc->article, hi.doc->plain_body, unique_hashes, ascii_qfilter);
             out.page_hits.push_back(SearchHit{
                 hi.doc->article.id,
                 hi.score,

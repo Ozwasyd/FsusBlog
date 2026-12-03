@@ -9,74 +9,348 @@ namespace fsus::js {
 namespace {
 
 struct JsError : std::runtime_error {
-    explicit JsError(std::string_view m) : std::runtime_error(std::string(m)) {}
+    bool uncatchable = false;
+    explicit JsError(std::string_view m, bool uncatch = false)
+        : std::runtime_error(std::string(m)), uncatchable(uncatch) {}
 };
 
-// Pure deterministic ES Module subset AST & Evaluator matching V2 PurePluginInterpreter.cs
+// Pure deterministic ES Module subset Register-Frame Bytecode VM matching V2 PurePluginInterpreter.cs
 struct JsVal;
 struct JsObj;
 struct JsArr;
 struct JsFn;
+struct JsProto;
+struct FastRegExp;
 
 using ObjPtr = std::shared_ptr<JsObj>;
 using ArrPtr = std::shared_ptr<JsArr>;
 using FnPtr = std::shared_ptr<JsFn>;
+using UpvalBox = std::shared_ptr<JsVal>;
 
 struct Undefined {};
 
 struct JsVal {
     std::variant<Undefined, std::nullptr_t, bool, double, std::string, ObjPtr, ArrPtr, FnPtr> v{Undefined{}};
 
-    [[nodiscard]] bool is_undef() const noexcept { return std::holds_alternative<Undefined>(v); }
-    [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(v); }
-    [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(v); }
-    [[nodiscard]] bool is_num() const noexcept { return std::holds_alternative<double>(v); }
-    [[nodiscard]] bool is_str() const noexcept { return std::holds_alternative<std::string>(v); }
-    [[nodiscard]] bool is_obj() const noexcept { return std::holds_alternative<ObjPtr>(v); }
-    [[nodiscard]] bool is_arr() const noexcept { return std::holds_alternative<ArrPtr>(v); }
-    [[nodiscard]] bool is_fn() const noexcept { return std::holds_alternative<FnPtr>(v); }
+    [[nodiscard]] inline bool is_undef() const noexcept { return v.index() == 0; }
+    [[nodiscard]] inline bool is_null() const noexcept { return v.index() == 1; }
+    [[nodiscard]] inline bool is_bool() const noexcept { return v.index() == 2; }
+    [[nodiscard]] inline bool is_num() const noexcept { return v.index() == 3; }
+    [[nodiscard]] inline bool is_str() const noexcept { return v.index() == 4; }
+    [[nodiscard]] inline bool is_obj() const noexcept { return v.index() == 5; }
+    [[nodiscard]] inline bool is_arr() const noexcept { return v.index() == 6; }
+    [[nodiscard]] inline bool is_fn() const noexcept { return v.index() == 7; }
 
-    [[nodiscard]] bool truthy() const noexcept {
-        if (is_undef() || is_null()) return false;
-        if (auto* b = std::get_if<bool>(&v)) return *b;
-        if (auto* d = std::get_if<double>(&v)) return *d != 0.0 && !std::isnan(*d);
-        if (auto* s = std::get_if<std::string>(&v)) return !s->empty();
-        return true;
+    inline void set_undef() noexcept {
+        if (v.index() != 0) v = Undefined{};
+    }
+    inline void set_null() noexcept {
+        if (v.index() != 1) v = nullptr;
+    }
+    inline void set_bool(bool b) noexcept {
+        if (auto* p = std::get_if<bool>(&v)) *p = b;
+        else v = b;
+    }
+    inline void set_num(double d) noexcept {
+        if (auto* p = std::get_if<double>(&v)) *p = d;
+        else v = d;
+    }
+
+    [[nodiscard]] inline bool truthy() const noexcept {
+        switch (v.index()) {
+            case 0:
+            case 1: return false;
+            case 2: return std::get<bool>(v);
+            case 3: {
+                double d = std::get<double>(v);
+                return d != 0.0 && !std::isnan(d);
+            }
+            case 4: return !std::get<std::string>(v).empty();
+            default: return true;
+        }
     }
 
     [[nodiscard]] std::string to_str() const {
-        if (is_undef()) return "undefined";
-        if (is_null()) return "null";
-        if (auto* b = std::get_if<bool>(&v)) return *b ? "true" : "false";
-        if (auto* d = std::get_if<double>(&v)) {
-            if (std::floor(*d) == *d && std::abs(*d) < 1e15) {
-                return std::to_string(static_cast<std::int64_t>(*d));
+        switch (v.index()) {
+            case 0: return "undefined";
+            case 1: return "null";
+            case 2: return std::get<bool>(v) ? "true" : "false";
+            case 3: {
+                double d = std::get<double>(v);
+                if (std::floor(d) == d && std::abs(d) < 1e15) {
+                    return std::to_string(static_cast<std::int64_t>(d));
+                }
+                return std::format("{}", d);
             }
-            return std::format("{}", *d);
+            case 4: return std::get<std::string>(v);
+            default: return "[object Object]";
         }
-        if (auto* s = std::get_if<std::string>(&v)) return *s;
-        return "[object Object]";
     }
+};
+
+inline void assign_jsval(JsVal& dst, const JsVal& src) {
+    if (dst.v.index() <= 3 && src.v.index() <= 3) [[likely]] {
+        switch (src.v.index()) {
+            case 0: dst.v = Undefined{}; return;
+            case 1: dst.v = nullptr; return;
+            case 2: dst.v = std::get<bool>(src.v); return;
+            case 3: dst.v = std::get<double>(src.v); return;
+            default: break;
+        }
+    }
+    dst = src;
+}
+
+inline void move_jsval(JsVal& dst, JsVal& src) noexcept {
+    if (dst.v.index() <= 3 && src.v.index() <= 3) [[likely]] {
+        switch (src.v.index()) {
+            case 0: dst.v = Undefined{}; return;
+            case 1: dst.v = nullptr; return;
+            case 2: dst.v = std::get<bool>(src.v); return;
+            case 3: dst.v = std::get<double>(src.v); return;
+            default: break;
+        }
+    }
+    dst = std::move(src);
+}
+
+[[nodiscard]] inline bool js_strict_eq(const JsVal& a, const JsVal& b) noexcept {
+    if (a.v.index() != b.v.index()) return false;
+    switch (a.v.index()) {
+        case 0:
+        case 1: return true;
+        case 2: return std::get<bool>(a.v) == std::get<bool>(b.v);
+        case 3: return std::get<double>(a.v) == std::get<double>(b.v);
+        case 4: return std::get<std::string>(a.v) == std::get<std::string>(b.v);
+        case 5: return std::get<ObjPtr>(a.v).get() == std::get<ObjPtr>(b.v).get();
+        case 6: return std::get<ArrPtr>(a.v).get() == std::get<ArrPtr>(b.v).get();
+        case 7: return std::get<FnPtr>(a.v).get() == std::get<FnPtr>(b.v).get();
+        default: return false;
+    }
+}
+
+struct RuntimeLimits {
+    std::int64_t deadline_ns = 0;
+    std::size_t statements = 0;
+    std::size_t recursion = 0;
+    std::size_t approx_bytes = 0;
+
+    inline void tick(std::size_t alloc_add = 0) {
+        if (++statements > MaxStatements) [[unlikely]] throw JsError("Statement budget exceeded", true);
+        approx_bytes += alloc_add;
+        if (approx_bytes > MaxMemoryBytes) [[unlikely]] throw JsError("Memory budget exceeded", true);
+        if ((statements & 63u) == 0 && monotonic_ns() > deadline_ns) [[unlikely]] throw JsError("Execution timeout", true);
+    }
+};
+
+// =============================================================================
+// Fast ASCII Literal/Alternation RegExp Engine + Thread-Local Compiled Cache
+// =============================================================================
+consteval std::array<std::uint8_t, 256> build_ascii_lower_lut() noexcept {
+    std::array<std::uint8_t, 256> t{};
+    for (std::size_t i = 0; i < 256; ++i) {
+        t[i] = (i >= 'A' && i <= 'Z') ? static_cast<std::uint8_t>(i - 'A' + 'a') : static_cast<std::uint8_t>(i);
+    }
+    return t;
+}
+
+alignas(64) constexpr auto kAsciiLowerLut = build_ascii_lower_lut();
+
+[[nodiscard]] inline bool ascii_ci_contains(std::string_view hay, std::string_view lower_needle) noexcept {
+    const std::size_t m = lower_needle.size();
+    if (m == 0) return true;
+    const std::size_t n = hay.size();
+    if (m > n) return false;
+    const auto* hp = reinterpret_cast<const std::uint8_t*>(hay.data());
+    const auto* np = reinterpret_cast<const std::uint8_t*>(lower_needle.data());
+    const std::uint8_t n0 = np[0];
+    const std::size_t limit = n - m;
+    for (std::size_t i = 0; i <= limit; ++i) {
+        if (kAsciiLowerLut[hp[i]] != n0) continue;
+        std::size_t j = 1;
+        while (j < m && kAsciiLowerLut[hp[i + j]] == np[j]) ++j;
+        if (j == m) return true;
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool ascii_ci_equals(std::string_view a, std::string_view lower_b) noexcept {
+    if (a.size() != lower_b.size()) return false;
+    const auto* ap = reinterpret_cast<const std::uint8_t*>(a.data());
+    const auto* bp = reinterpret_cast<const std::uint8_t*>(lower_b.data());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (kAsciiLowerLut[ap[i]] != bp[i]) return false;
+    }
+    return true;
+}
+
+struct FastRegExp {
+    struct Branch {
+        std::string needle;
+        bool anchor_start = false;
+        bool anchor_end = false;
+    };
+    std::string source;
+    bool icase = false;
+    bool use_fast_alts = false;
+    std::vector<Branch> branches;
+    std::optional<std::regex> std_re;
+
+    [[nodiscard]] bool test(std::string_view input) const {
+        if (use_fast_alts) [[likely]] {
+            if (!icase) {
+                for (const auto& b : branches) {
+                    if (b.anchor_start && b.anchor_end) {
+                        if (input == b.needle) return true;
+                    } else if (b.anchor_start) {
+                        if (input.starts_with(b.needle)) return true;
+                    } else if (b.anchor_end) {
+                        if (input.ends_with(b.needle)) return true;
+                    } else {
+                        if (b.needle.empty() || input.find(b.needle) != std::string_view::npos) return true;
+                    }
+                }
+                return false;
+            }
+            for (const auto& b : branches) {
+                if (b.anchor_start && b.anchor_end) {
+                    if (ascii_ci_equals(input, b.needle)) return true;
+                } else if (b.anchor_start) {
+                    if (input.size() >= b.needle.size() && ascii_ci_equals(input.substr(0, b.needle.size()), b.needle)) return true;
+                } else if (b.anchor_end) {
+                    if (input.size() >= b.needle.size() && ascii_ci_equals(input.substr(input.size() - b.needle.size()), b.needle)) return true;
+                } else {
+                    if (ascii_ci_contains(input, b.needle)) return true;
+                }
+            }
+            return false;
+        }
+        return std::regex_search(input.begin(), input.end(), *std_re);
+    }
+
+    static std::shared_ptr<const FastRegExp> compile(std::string_view pat, bool icase) {
+        auto re = std::make_shared<FastRegExp>();
+        re->source.assign(pat);
+        re->icase = icase;
+
+        bool can_fast = true;
+        std::vector<Branch> brs;
+        std::size_t pos = 0;
+        while (pos <= pat.size()) {
+            std::size_t bar = pat.find('|', pos);
+            std::string_view part = (bar == std::string_view::npos) ? pat.substr(pos) : pat.substr(pos, bar - pos);
+            Branch b{};
+            if (!part.empty() && part.front() == '^') { b.anchor_start = true; part.remove_prefix(1); }
+            if (!part.empty() && part.back() == '$') { b.anchor_end = true; part.remove_suffix(1); }
+            b.needle.reserve(part.size());
+            for (unsigned char ch : part) {
+                if (ch == '\\' || ch == '.' || ch == '+' || ch == '*' || ch == '?' ||
+                    ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' ||
+                    ch == '^' || ch == '$' || (icase && ch >= 0x80u)) {
+                    can_fast = false;
+                    break;
+                }
+                b.needle.push_back(static_cast<char>(icase ? kAsciiLowerLut[ch] : ch));
+            }
+            if (!can_fast) break;
+            brs.push_back(std::move(b));
+            if (bar == std::string_view::npos) break;
+            pos = bar + 1;
+        }
+
+        if (can_fast) {
+            re->use_fast_alts = true;
+            re->branches = std::move(brs);
+            return re;
+        }
+        auto opt = std::regex::ECMAScript;
+        if (icase) opt |= std::regex::icase;
+        try {
+            re->std_re.emplace(pat.data(), pat.size(), opt);
+        } catch (const std::regex_error&) {
+            throw JsError("Invalid RegExp pattern");
+        }
+        return re;
+    }
+};
+
+[[nodiscard]] inline std::uint64_t fnv1a_64(std::string_view sv) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : sv) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+[[nodiscard]] std::shared_ptr<const FastRegExp> get_cached_regexp(std::string_view pat, bool icase) {
+    struct Entry {
+        std::uint64_t hash = 0;
+        bool icase = false;
+        std::shared_ptr<const FastRegExp> re;
+    };
+    thread_local std::array<Entry, 64> cache{};
+    const std::uint64_t h = fnv1a_64(pat) ^ (icase ? 0x9E3779B97F4A7C15ULL : 0ULL);
+    Entry& e = cache[h & 63u];
+    if (e.hash == h && e.icase == icase && e.re && e.re->source == pat) [[likely]] {
+        return e.re;
+    }
+    auto compiled = FastRegExp::compile(pat, icase);
+    e.hash = h;
+    e.icase = icase;
+    e.re = compiled;
+    return compiled;
+}
+
+using NativeFnPtr = JsVal(*)(RuntimeLimits&, std::span<const JsVal>);
+
+struct JsFn {
+    std::shared_ptr<const JsProto> proto;
+    std::vector<UpvalBox> upvals;
+    NativeFnPtr native_ptr = nullptr;
+    std::function<JsVal(RuntimeLimits&, std::span<const JsVal>)> native_closure;
 };
 
 struct JsObj {
     bool frozen = false;
     std::vector<std::pair<std::string, JsVal>> props;
+    std::shared_ptr<const FastRegExp> regex_data;
 
-    bool has_own(std::string_view k) const noexcept {
+    [[nodiscard]] bool has_own(std::string_view k) const noexcept {
         for (const auto& [pk, _] : props) {
             if (pk == k) return true;
         }
+        if (regex_data && (k == "source" || k == "test")) return true;
         return false;
     }
-    JsVal get(std::string_view k) const {
+    [[nodiscard]] JsVal get(std::string_view k) const {
         for (const auto& [pk, pv] : props) {
             if (pk == k) return pv;
+        }
+        if (regex_data) {
+            if (k == "source") return JsVal{regex_data->source};
+            if (k == "test") {
+                auto tf = std::make_shared<JsFn>();
+                auto re = regex_data;
+                tf->native_closure = [re = std::move(re)](RuntimeLimits& l, std::span<const JsVal> ta) -> JsVal {
+                    if (ta.empty()) { l.tick(0); return JsVal{re->test({})}; }
+                    if (auto* ps = std::get_if<std::string>(&ta[0].v)) {
+                        if (ps->size() > 16384) throw JsError("RegExp input too long");
+                        l.tick(ps->size());
+                        return JsVal{re->test(*ps)};
+                    }
+                    std::string s = ta[0].to_str();
+                    if (s.size() > 16384) throw JsError("RegExp input too long");
+                    l.tick(s.size());
+                    return JsVal{re->test(s)};
+                };
+                return JsVal{std::move(tf)};
+            }
         }
         return JsVal{};
     }
     void set(std::string_view k, JsVal val) {
-        if (frozen) throw JsError("Cannot modify frozen object");
+        if (frozen) [[unlikely]] throw JsError("Cannot modify frozen object");
         for (auto& [pk, pv] : props) {
             if (pk == k) { pv = std::move(val); return; }
         }
@@ -89,81 +363,142 @@ struct JsArr {
     std::vector<JsVal> items;
 };
 
-struct Env {
-    struct Slot {
-        std::string name;
-        JsVal val;
-        bool is_const = false;
-    };
-    std::shared_ptr<Env> parent;
-    std::vector<Slot> vars;
-
-    void define(std::string name, JsVal val, bool is_const) {
-        for (auto& s : vars) {
-            if (s.name == name) {
-                s.val = std::move(val);
-                s.is_const = is_const;
-                return;
-            }
-        }
-        vars.push_back(Slot{std::move(name), std::move(val), is_const});
-    }
-    [[nodiscard]] std::optional<JsVal> try_get(std::string_view name) const {
-        for (const Env* e = this; e != nullptr; e = e->parent.get()) {
-            for (const auto& s : e->vars) {
-                if (s.name == name) return s.val;
-            }
-        }
-        if (name == "undefined" || name == "Date" || name == "Temporal" ||
-            name == "SharedArrayBuffer" || name == "Atomics") {
-            return JsVal{};
-        }
-        return std::nullopt;
-    }
-    JsVal get(std::string_view name) const {
-        if (auto v = try_get(name)) return std::move(*v);
-        throw JsError("ReferenceError: " + std::string(name));
-    }
-    void assign(std::string_view name, JsVal val) {
-        for (Env* e = this; e != nullptr; e = e->parent.get()) {
-            for (auto& s : e->vars) {
-                if (s.name == name) {
-                    if (s.is_const) throw JsError("TypeError: Assignment to constant variable");
-                    s.val = std::move(val);
-                    return;
-                }
-            }
-        }
-        throw JsError("ReferenceError in strict mode: " + std::string(name));
-    }
+// =============================================================================
+// Bytecode Instruction Set & Compiled Function Prototype (JsProto)
+// =============================================================================
+enum class MethodId : std::uint8_t {
+    None = 0,
+    Trim, ToLowerCase, ToUpperCase, StartsWith, EndsWith, Includes, IndexOf,
+    Slice, Substring, Replace, ReplaceAll, Split,
+    Join, Push, Map, Filter, Every,
+    Test, Length,
 };
 
+[[nodiscard]] MethodId resolve_method_id(std::string_view name) noexcept {
+    if (name == "trim") return MethodId::Trim;
+    if (name == "test") return MethodId::Test;
+    if (name == "length") return MethodId::Length;
+    if (name == "push") return MethodId::Push;
+    if (name == "map") return MethodId::Map;
+    if (name == "filter") return MethodId::Filter;
+    if (name == "replaceAll") return MethodId::ReplaceAll;
+    if (name == "replace") return MethodId::Replace;
+    if (name == "split") return MethodId::Split;
+    if (name == "join") return MethodId::Join;
+    if (name == "slice") return MethodId::Slice;
+    if (name == "substring") return MethodId::Substring;
+    if (name == "includes") return MethodId::Includes;
+    if (name == "indexOf") return MethodId::IndexOf;
+    if (name == "startsWith") return MethodId::StartsWith;
+    if (name == "endsWith") return MethodId::EndsWith;
+    if (name == "toLowerCase") return MethodId::ToLowerCase;
+    if (name == "toUpperCase") return MethodId::ToUpperCase;
+    if (name == "every") return MethodId::Every;
+    return MethodId::None;
+}
+
+constexpr std::uint16_t kNoSlot = 0xFFFFu;
+constexpr std::size_t kNoPc = std::numeric_limits<std::size_t>::max();
+
+enum class Op : std::uint8_t {
+    LoadUndef, LoadNull, LoadBool, LoadK, Move,
+    GetGlobal,       // R[a] = stdlib.get(names[b]) or throw ReferenceError
+    TypeofGlobal,    // R[a] = typeof(stdlib.try_get(names[b])) (never throws!)
+    ThrowConst,      // throw TypeError: Assignment to constant variable
+    ThrowRef,        // throw ReferenceError in strict mode: names[a]
+
+    NewBox,          // boxes[a] = make_shared<JsVal>(b == kNoSlot ? undef : R[b])
+    LoadBox,         // R[a] = *boxes[b]
+    StoreBox,        // *boxes[a] = R[b]
+    GetUpval,        // R[a] = *upvals[b]
+    SetUpval,        // *upvals[a] = R[b]
+
+    NewObj,          // R[a] = new JsObj (reserve b)
+    NewArr,          // R[a] = new JsArr (reserve b)
+    ArrPushReg,      // arr(R[a]).push(R[b])
+    GetProp,         // R[a] = get_prop(R[b], names[c], flags=opt)
+    SetProp,         // set_prop(R[a], names[b], R[c])
+    GetIdx,          // R[a] = get_idx(R[b], R[c])
+
+    Add, Sub, Mul, Div, Mod,
+    AddK, SubK, MulK, ModK, // R[a] = R[b] op K[c] (fast numeric const ops)
+    IncLocal,        // R[a] = old; R[b] = old + 1 (or -1 if flags==1) (postfix ++/--)
+
+    Not, Neg, Pos, Typeof,
+
+    Eq, Neq, Lt, Le, Gt, Ge,
+    EqK, LeK,        // R[a] = R[b] == K[c] / R[b] <= K[c]
+
+    Jmp, JmpFalse, JmpTrue, JmpNullish, JmpNotNullish, JmpNotUndef,
+
+    ForOfPrep,       // R[a]=seq(verify arr), R[a+1]=0.0; if empty pc += sbx
+    ForOfNext,       // R[a+2]=arr[idx++]; if done pc += sbx
+    ForInPrep,       // R[a]=obj, R[a+1]=0.0; if !obj or empty pc += sbx
+    ForInNext,       // R[a+2]=obj.props[idx++].first; if done pc += sbx
+
+    Closure,         // R[a] = make closure(sub_protos[b])
+    Call,            // call R[a](R[a+1..a+b]) -> R[a] (c unused)
+    CallMethod,      // R[a] = method(R[a], names[b], R[a+1..a+c], flags=MethodId) (opt in high bit of flags!)
+    Return,          // return R[a] (or undef if b == 0)
+    ExportDefault,   // *out_export = R[a]
+
+    EnterTry,        // push TryDesc[a] onto active tries
+    LeaveTry,        // pop top try
+    LeaveTryFinally, // mark top try in_finally=true, pending=None, jump to finally_pc
+    EndFinally,      // pop top try and execute pending action (None/Jump/Return/Throw)
+    ExitViaTry,      // unwind a tries for break/continue -> sbx target_pc
+    Throw,           // throw JsError(R[a].to_str())
+};
+
+struct Instr {
+    Op op = Op::LoadUndef;
+    std::uint8_t flags = 0;
+    std::uint16_t a = 0;
+    std::uint16_t b = 0;
+    std::uint16_t c = 0;
+
+    [[nodiscard]] inline std::int32_t sbx() const noexcept {
+        return static_cast<std::int32_t>((static_cast<std::uint32_t>(c) << 16) | b);
+    }
+    inline void set_sbx(std::int32_t v) noexcept {
+        const auto u = static_cast<std::uint32_t>(v);
+        b = static_cast<std::uint16_t>(u & 0xFFFFu);
+        c = static_cast<std::uint16_t>(u >> 16);
+    }
+};
+static_assert(sizeof(Instr) == 8);
+
+struct UpvalDesc {
+    bool from_box = false;
+    std::uint16_t idx = 0;
+};
+
+struct TryDesc {
+    std::size_t catch_pc = kNoPc;
+    std::size_t finally_pc = kNoPc;
+    std::uint16_t catch_slot = kNoSlot;
+    bool catch_boxed = false;
+};
+
+struct JsProto {
+    std::vector<Instr> code;
+    std::vector<JsVal> consts;
+    std::vector<std::string> names;
+    std::vector<std::shared_ptr<const JsProto>> sub_protos;
+    std::vector<UpvalDesc> upval_descs;
+    std::vector<TryDesc> try_descs;
+    std::uint16_t num_params = 0;
+    std::uint16_t max_regs = 0;
+    std::uint16_t num_boxes = 0;
+};
+
+// =============================================================================
+// AST, Lexer & Parser (identical ES Module subset grammar)
+// =============================================================================
 struct Stmt;
 struct Expr;
 using StmtPtr = std::shared_ptr<Stmt>;
 using ExprPtr = std::shared_ptr<Expr>;
-
-struct RuntimeLimits {
-    std::int64_t deadline_ns = 0;
-    std::size_t statements = 0;
-    std::size_t recursion = 0;
-    std::size_t approx_bytes = 0;
-
-    void tick(std::size_t alloc_add = 0) {
-        if (++statements > MaxStatements) throw JsError("Statement budget exceeded");
-        approx_bytes += alloc_add;
-        if (approx_bytes > MaxMemoryBytes) throw JsError("Memory budget exceeded");
-        if ((statements & 63u) == 0 && monotonic_ns() > deadline_ns) throw JsError("Execution timeout");
-    }
-};
-
-struct JsFn {
-    std::vector<std::pair<std::string, ExprPtr>> params;
-    std::vector<StmtPtr> body;
-    ExprPtr expr_body;
-    std::shared_ptr<Env> closure;
-    std::function<JsVal(RuntimeLimits&, std::span<const JsVal>)> native;
-};
 
 enum class TokKind : std::uint8_t {
     Eof, Ident, Num, Str, Punct, KwExport, KwDefault, KwConst, KwLet, KwVar, KwFunction,
@@ -179,6 +514,7 @@ struct Tok {
 
 std::vector<Tok> tokenize(std::string_view src) {
     std::vector<Tok> out;
+    out.reserve(src.size() / 4 + 8);
     std::size_t i = 0;
     const std::size_t n = src.size();
 
@@ -198,7 +534,6 @@ std::vector<Tok> tokenize(std::string_view src) {
             continue;
         }
         if (c == '`') {
-            // Template literal with ${...} interpolation desugared to ("seg" + (expr) + ...)
             ++i;
             out.push_back(Tok{TokKind::Punct, "(", 0.0});
             bool first_part = true;
@@ -234,7 +569,7 @@ std::vector<Tok> tokenize(std::string_view src) {
                     out.push_back(Tok{TokKind::Punct, "(", 0.0});
                     for (auto& st : sub_toks) out.push_back(std::move(st));
                     out.push_back(Tok{TokKind::Punct, ")", 0.0});
-                    ++i; // consume '}'
+                    ++i;
                 } else {
                     seg.push_back(src[i++]);
                 }
@@ -272,7 +607,7 @@ std::vector<Tok> tokenize(std::string_view src) {
             out.push_back(Tok{TokKind::Str, std::move(s), 0.0});
             continue;
         }
-        if ((c >= '0' && c <= '9')) {
+        if (c >= '0' && c <= '9') {
             std::size_t start = i;
             while (i < n && ((src[i] >= '0' && src[i] <= '9') || src[i] == '.')) ++i;
             std::string num_s(src.substr(start, i - start));
@@ -321,19 +656,24 @@ std::vector<Tok> tokenize(std::string_view src) {
             out.push_back(Tok{k, std::move(id), 0.0});
             continue;
         }
-        static constexpr std::array<std::string_view, 17> MultiPunct = {
-            "===", "!==", "=>", "<=", ">=", "==", "!=", "&&", "||", "??", "?.", "+=", "-=", "++", "--", "<<", ">>"
-        };
-        bool matched_multi = false;
-        for (auto mp : MultiPunct) {
-            if (src.substr(i).starts_with(mp)) {
-                out.push_back(Tok{TokKind::Punct, std::string(mp), 0.0});
-                i += mp.size();
-                matched_multi = true;
-                break;
+        if (i + 2 < n) {
+            std::string_view tri = src.substr(i, 3);
+            if (tri == "===" || tri == "!==") {
+                out.push_back(Tok{TokKind::Punct, std::string(tri), 0.0});
+                i += 3;
+                continue;
             }
         }
-        if (matched_multi) continue;
+        if (i + 1 < n) {
+            std::string_view two = src.substr(i, 2);
+            if (two == "=>" || two == "==" || two == "!=" || two == "<=" || two == ">=" ||
+                two == "&&" || two == "||" || two == "+=" || two == "-=" ||
+                two == "++" || two == "--" || two == "??" || two == "?.") {
+                out.push_back(Tok{TokKind::Punct, std::string(two), 0.0});
+                i += 2;
+                continue;
+            }
+        }
         out.push_back(Tok{TokKind::Punct, std::string(1, c), 0.0});
         ++i;
     }
@@ -342,28 +682,29 @@ std::vector<Tok> tokenize(std::string_view src) {
 }
 
 struct Expr {
-    enum class Kind {
-        Lit, Ident, ObjLit, ArrLit, Member, OptMember, Index, Call, FnExpr, Unary, Postfix, Binary, Cond, Assign
+    enum class Kind : std::uint8_t {
+        Lit, Ident, ObjLit, ArrLit, FnExpr, Member, OptMember, Index, Call, Unary, Binary, Cond, Assign, Postfix
     } kind = Kind::Lit;
-    JsVal lit{};
+    JsVal lit;
     std::string text;
-    std::vector<std::pair<std::string, ExprPtr>> obj_entries;
-    std::vector<ExprPtr> list;
     ExprPtr a, b, c;
+    std::vector<ExprPtr> list;
+    std::vector<std::pair<std::string, ExprPtr>> obj_entries;
     std::vector<std::pair<std::string, ExprPtr>> fn_params;
     std::vector<StmtPtr> fn_body;
 };
 
 struct Stmt {
-    enum class Kind {
-        Block, VarDecl, ExprStmt, ReturnStmt, IfStmt, WhileStmt, DoWhileStmt,
-        ForOfStmt, ForInStmt, ForClassicStmt, BreakStmt, ContinueStmt, TryStmt, ExportDefault, ThrowStmt
+    enum class Kind : std::uint8_t {
+        Block, VarDecl, ExprStmt, ReturnStmt, IfStmt, WhileStmt, DoWhileStmt, ForClassicStmt,
+        ForOfStmt, ForInStmt, BreakStmt, ContinueStmt, TryStmt, ThrowStmt, ExportDefault
     } kind = Kind::ExprStmt;
     bool is_const = false;
     std::string name;
-    ExprPtr expr, expr2;
-    std::vector<StmtPtr> block;
+    ExprPtr expr;
+    ExprPtr expr2;
     StmtPtr init_s, then_s, else_s, finally_s;
+    std::vector<StmtPtr> block;
 };
 
 class JsParser {
@@ -373,6 +714,7 @@ public:
     std::vector<StmtPtr> parse_module() {
         std::vector<StmtPtr> stmts;
         while (peek().kind != TokKind::Eof) {
+            if (eat_punct(";")) continue;
             stmts.push_back(parse_stmt());
         }
         return stmts;
@@ -385,17 +727,15 @@ private:
     const Tok& peek(std::size_t off = 0) const {
         return (p_ + off < toks_.size()) ? toks_[p_ + off] : toks_.back();
     }
-    Tok next() {
-        return (p_ < toks_.size()) ? toks_[p_++] : toks_.back();
-    }
+    const Tok& next() { return toks_[p_ < toks_.size() - 1 ? p_++ : p_]; }
     bool eat_punct(std::string_view s) {
         if (peek().kind == TokKind::Punct && peek().text == s) { ++p_; return true; }
         return false;
     }
     void req_punct(std::string_view s) {
-        if (!eat_punct(s)) throw JsError("Expected '" + std::string(s) + "'");
+        if (!eat_punct(s)) throw JsError(std::format("Expected '{}', got '{}'", s, peek().text));
     }
-    void eat_semi() { eat_punct(";"); }
+    void eat_semi() { (void)eat_punct(";"); }
 
     std::vector<std::pair<std::string, ExprPtr>> parse_param_list() {
         req_punct("(");
@@ -409,7 +749,6 @@ private:
                 params.emplace_back(std::move(pname), std::move(def_expr));
                 if (eat_punct(")")) break;
                 req_punct(",");
-                if (eat_punct(")")) break;
             }
         }
         return params;
@@ -423,13 +762,15 @@ private:
             s->kind = Stmt::Kind::Block;
             while (!eat_punct("}")) {
                 if (peek().kind == TokKind::Eof) throw JsError("Unterminated block");
+                if (eat_punct(";")) continue;
                 s->block.push_back(parse_stmt());
             }
             return s;
         }
         if (t.kind == TokKind::KwExport) {
             ++p_;
-            if (next().kind != TokKind::KwDefault) throw JsError("Only export default is supported");
+            if (peek().kind != TokKind::KwDefault) throw JsError("Only 'export default' is supported");
+            ++p_;
             auto s = std::make_shared<Stmt>();
             s->kind = Stmt::Kind::ExportDefault;
             s->expr = parse_expr();
@@ -437,8 +778,9 @@ private:
             return s;
         }
         if (t.kind == TokKind::KwConst || t.kind == TokKind::KwLet || t.kind == TokKind::KwVar) {
-            bool is_c = (next().kind == TokKind::KwConst);
-            if (peek().kind != TokKind::Ident) throw JsError("Expected identifier in declaration");
+            bool is_c = (t.kind == TokKind::KwConst);
+            ++p_;
+            if (peek().kind != TokKind::Ident) throw JsError("Expected variable name");
             auto s = std::make_shared<Stmt>();
             s->kind = Stmt::Kind::VarDecl;
             s->is_const = is_c;
@@ -449,29 +791,42 @@ private:
         }
         if ((t.kind == TokKind::KwAsync && peek(1).kind == TokKind::KwFunction) || t.kind == TokKind::KwFunction) {
             if (peek().kind == TokKind::KwAsync) ++p_;
-            ++p_; // function
+            ++p_;
             if (peek().kind != TokKind::Ident) throw JsError("Expected function name");
             std::string fname = next().text;
-            auto fn = std::make_shared<Expr>();
-            fn->kind = Expr::Kind::FnExpr;
-            fn->fn_params = parse_param_list();
-            auto body_blk = parse_stmt();
-            fn->fn_body = std::move(body_blk->block);
-            auto decl = std::make_shared<Stmt>();
-            decl->kind = Stmt::Kind::VarDecl;
-            decl->is_const = true;
-            decl->name = std::move(fname);
-            decl->expr = std::move(fn);
-            return decl;
+            auto fn_e = std::make_shared<Expr>();
+            fn_e->kind = Expr::Kind::FnExpr;
+            fn_e->fn_params = parse_param_list();
+            auto blk = parse_stmt();
+            fn_e->fn_body = std::move(blk->block);
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::VarDecl;
+            s->name = std::move(fname);
+            s->expr = std::move(fn_e);
+            return s;
         }
         if (t.kind == TokKind::KwReturn) {
             ++p_;
             auto s = std::make_shared<Stmt>();
             s->kind = Stmt::Kind::ReturnStmt;
-            if (!(peek().kind == TokKind::Punct && (peek().text == ";" || peek().text == "}")) && peek().kind != TokKind::Eof) {
+            if (peek().kind != TokKind::Eof && !(peek().kind == TokKind::Punct && (peek().text == ";" || peek().text == "}"))) {
                 s->expr = parse_expr();
             }
             eat_semi();
+            return s;
+        }
+        if (t.kind == TokKind::KwBreak) {
+            ++p_;
+            eat_semi();
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::BreakStmt;
+            return s;
+        }
+        if (t.kind == TokKind::KwContinue) {
+            ++p_;
+            eat_semi();
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::ContinueStmt;
             return s;
         }
         if (t.kind == TokKind::KwThrow) {
@@ -480,6 +835,25 @@ private:
             s->kind = Stmt::Kind::ThrowStmt;
             s->expr = parse_expr();
             eat_semi();
+            return s;
+        }
+        if (t.kind == TokKind::KwTry) {
+            ++p_;
+            auto s = std::make_shared<Stmt>();
+            s->kind = Stmt::Kind::TryStmt;
+            s->then_s = parse_stmt();
+            if (peek().kind == TokKind::KwCatch) {
+                ++p_;
+                if (eat_punct("(")) {
+                    if (peek().kind == TokKind::Ident) s->name = next().text;
+                    req_punct(")");
+                }
+                s->else_s = parse_stmt();
+            }
+            if (peek().kind == TokKind::KwFinally) {
+                ++p_;
+                s->finally_s = parse_stmt();
+            }
             return s;
         }
         if (t.kind == TokKind::KwIf) {
@@ -506,45 +880,13 @@ private:
             s->then_s = parse_stmt();
             return s;
         }
-        if (t.kind == TokKind::KwBreak) {
-            ++p_;
-            eat_semi();
-            auto s = std::make_shared<Stmt>();
-            s->kind = Stmt::Kind::BreakStmt;
-            return s;
-        }
-        if (t.kind == TokKind::KwContinue) {
-            ++p_;
-            eat_semi();
-            auto s = std::make_shared<Stmt>();
-            s->kind = Stmt::Kind::ContinueStmt;
-            return s;
-        }
-        if (t.kind == TokKind::KwTry) {
-            ++p_;
-            auto s = std::make_shared<Stmt>();
-            s->kind = Stmt::Kind::TryStmt;
-            s->then_s = parse_stmt();
-            if (peek().kind == TokKind::KwCatch) {
-                ++p_;
-                if (eat_punct("(")) {
-                    if (peek().kind == TokKind::Ident) s->name = next().text;
-                    req_punct(")");
-                }
-                s->else_s = parse_stmt();
-            }
-            if (peek().kind == TokKind::KwFinally) {
-                ++p_;
-                s->finally_s = parse_stmt();
-            }
-            return s;
-        }
         if (t.kind == TokKind::KwDo) {
             ++p_;
             auto s = std::make_shared<Stmt>();
             s->kind = Stmt::Kind::DoWhileStmt;
             s->then_s = parse_stmt();
-            if (next().kind != TokKind::KwWhile) throw JsError("Expected 'while' after do-block");
+            if (peek().kind != TokKind::KwWhile) throw JsError("Expected 'while' after do block");
+            ++p_;
             req_punct("(");
             s->expr = parse_expr();
             req_punct(")");
@@ -554,7 +896,6 @@ private:
         if (t.kind == TokKind::KwFor) {
             ++p_;
             req_punct("(");
-            // Detect for-of / for-in vs classic for(init; cond; step)
             bool is_for_iter = false;
             {
                 std::size_t look = p_;
@@ -581,7 +922,7 @@ private:
             auto s = std::make_shared<Stmt>();
             s->kind = Stmt::Kind::ForClassicStmt;
             if (!eat_punct(";")) {
-                s->init_s = parse_stmt(); // consumes ';'
+                s->init_s = parse_stmt();
             }
             if (!eat_punct(";")) {
                 s->expr = parse_expr();
@@ -709,7 +1050,7 @@ private:
     ExprPtr parse_unary() {
         if (peek().kind == TokKind::KwAwait) {
             ++p_;
-            return parse_unary(); // Synchronous deterministic resolution
+            return parse_unary();
         }
         if (peek().kind == TokKind::KwTypeof) {
             ++p_;
@@ -815,7 +1156,7 @@ private:
         if ((t.kind == TokKind::KwAsync && peek(1).kind == TokKind::KwFunction) || t.kind == TokKind::KwFunction) {
             if (peek().kind == TokKind::KwAsync) ++p_;
             ++p_;
-            if (peek().kind == TokKind::Ident) ++p_; // optional name
+            if (peek().kind == TokKind::Ident) ++p_;
             auto fn = std::make_shared<Expr>();
             fn->kind = Expr::Kind::FnExpr;
             fn->fn_params = parse_param_list();
@@ -891,581 +1232,1009 @@ private:
     }
 };
 
-struct ExecFlow {
-    enum class Kind : std::uint8_t { Normal, Break, Continue, Return } kind = Kind::Normal;
-    JsVal value{};
-};
+// =============================================================================
+// Bytecode Compiler (ES Module AST -> Register-Frame JsProto)
+// =============================================================================
+void collect_js_nested_idents_expr(const Expr& e, bool inside_fn, std::unordered_set<std::string>& out);
+void collect_js_nested_idents_stmt(const Stmt& s, bool inside_fn, std::unordered_set<std::string>& out);
 
-JsVal eval_expr(const Expr& e, const std::shared_ptr<Env>& env, RuntimeLimits& lim);
-[[nodiscard]] ExecFlow exec_stmts(std::span<const StmtPtr> stmts, const std::shared_ptr<Env>& env, RuntimeLimits& lim, std::optional<JsVal>* out_export = nullptr);
-
-JsVal invoke_fn(const FnPtr& fn, std::span<const JsVal> args, RuntimeLimits& lim) {
-    lim.tick();
-    if (++lim.recursion > MaxRecursionDepth) throw JsError("Recursion depth exceeded");
-    struct Guard { std::size_t& r; ~Guard() { --r; } } guard{lim.recursion};
-
-    if (fn->native) return fn->native(lim, args);
-    auto call_env = std::make_shared<Env>();
-    call_env->parent = fn->closure;
-    call_env->vars.reserve(fn->params.size());
-    for (std::size_t i = 0; i < fn->params.size(); ++i) {
-        JsVal pval{};
-        if (i < args.size() && !args[i].is_undef()) {
-            pval = args[i];
-        } else if (fn->params[i].second) {
-            pval = eval_expr(*fn->params[i].second, call_env, lim);
-        }
-        call_env->define(fn->params[i].first, std::move(pval), false);
+void collect_js_nested_idents_expr(const Expr& e, bool inside_fn, std::unordered_set<std::string>& out) {
+    switch (e.kind) {
+        case Expr::Kind::Ident:
+            if (inside_fn) out.insert(e.text);
+            break;
+        case Expr::Kind::FnExpr:
+            for (const auto& [_, de] : e.fn_params) {
+                if (de) collect_js_nested_idents_expr(*de, true, out);
+            }
+            if (e.a) collect_js_nested_idents_expr(*e.a, true, out);
+            for (const auto& st : e.fn_body) collect_js_nested_idents_stmt(*st, true, out);
+            break;
+        case Expr::Kind::ObjLit:
+            for (const auto& [_, ve] : e.obj_entries) collect_js_nested_idents_expr(*ve, inside_fn, out);
+            break;
+        case Expr::Kind::ArrLit:
+            for (const auto& ie : e.list) collect_js_nested_idents_expr(*ie, inside_fn, out);
+            break;
+        case Expr::Kind::Call:
+            if (e.a) collect_js_nested_idents_expr(*e.a, inside_fn, out);
+            for (const auto& ae : e.list) collect_js_nested_idents_expr(*ae, inside_fn, out);
+            break;
+        default:
+            if (e.a) collect_js_nested_idents_expr(*e.a, inside_fn, out);
+            if (e.b) collect_js_nested_idents_expr(*e.b, inside_fn, out);
+            if (e.c) collect_js_nested_idents_expr(*e.c, inside_fn, out);
+            break;
     }
-    if (fn->expr_body) return eval_expr(*fn->expr_body, call_env, lim);
-    ExecFlow flow = exec_stmts(fn->body, call_env, lim);
-    if (flow.kind == ExecFlow::Kind::Return) return std::move(flow.value);
-    return JsVal{};
 }
 
-JsVal call_string_method(const std::string& s, std::string_view prop, std::span<const JsVal> args, RuntimeLimits& l) {
-    if (prop == "trim") {
-        std::size_t a = 0, b = s.size();
-        while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
-        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-        return JsVal{s.substr(a, b - a)};
+void collect_js_nested_idents_stmt(const Stmt& s, bool inside_fn, std::unordered_set<std::string>& out) {
+    if (s.expr) collect_js_nested_idents_expr(*s.expr, inside_fn, out);
+    if (s.expr2) collect_js_nested_idents_expr(*s.expr2, inside_fn, out);
+    if (s.init_s) collect_js_nested_idents_stmt(*s.init_s, inside_fn, out);
+    if (s.then_s) collect_js_nested_idents_stmt(*s.then_s, inside_fn, out);
+    if (s.else_s) collect_js_nested_idents_stmt(*s.else_s, inside_fn, out);
+    if (s.finally_s) collect_js_nested_idents_stmt(*s.finally_s, inside_fn, out);
+    for (const auto& st : s.block) collect_js_nested_idents_stmt(*st, inside_fn, out);
+}
+
+struct JsCompiler {
+    JsCompiler* parent = nullptr;
+    std::shared_ptr<JsProto> proto = std::make_shared<JsProto>();
+    std::unordered_set<std::string> captured_names;
+
+    struct LocalVar {
+        std::string name;
+        std::uint16_t slot = 0;
+        bool boxed = false;
+        bool is_const = false;
+    };
+    std::vector<LocalVar> locals;
+    std::vector<std::uint16_t> scope_marks;
+    std::vector<std::uint16_t> reg_marks;
+    std::uint16_t next_reg = 0;
+    std::uint16_t try_depth = 0;
+
+    struct LoopCtx {
+        std::uint16_t try_depth = 0;
+        std::vector<std::size_t> break_jmps;
+        std::vector<std::size_t> continue_jmps;
+    };
+    std::vector<LoopCtx> loops;
+
+    std::uint16_t alloc_reg() {
+        std::uint16_t r = next_reg++;
+        if (next_reg > proto->max_regs) proto->max_regs = next_reg;
+        return r;
     }
-    if (prop == "toLowerCase") {
-        std::string r = s;
-        for (char& c : r) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        return JsVal{std::move(r)};
+
+    std::uint16_t alloc_regs(std::uint16_t count) {
+        std::uint16_t base = next_reg;
+        next_reg = static_cast<std::uint16_t>(next_reg + count);
+        if (next_reg > proto->max_regs) proto->max_regs = next_reg;
+        return base;
     }
-    if (prop == "toUpperCase") {
-        std::string r = s;
-        for (char& c : r) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-        return JsVal{std::move(r)};
+
+    std::uint16_t add_const(JsVal v) {
+        for (std::size_t i = 0; i < proto->consts.size(); ++i) {
+            if (js_strict_eq(proto->consts[i], v)) return static_cast<std::uint16_t>(i);
+        }
+        auto idx = static_cast<std::uint16_t>(proto->consts.size());
+        proto->consts.push_back(std::move(v));
+        return idx;
     }
+
+    std::uint16_t add_name(std::string_view name) {
+        for (std::size_t i = 0; i < proto->names.size(); ++i) {
+            if (proto->names[i] == name) return static_cast<std::uint16_t>(i);
+        }
+        auto idx = static_cast<std::uint16_t>(proto->names.size());
+        proto->names.emplace_back(name);
+        return idx;
+    }
+
+    std::size_t emit(Op op, std::uint16_t a = 0, std::uint16_t b = 0, std::uint16_t c = 0, std::uint8_t flags = 0) {
+        std::size_t idx = proto->code.size();
+        proto->code.push_back(Instr{op, flags, a, b, c});
+        return idx;
+    }
+
+    std::size_t emit_jmp(Op op, std::uint16_t a = 0, std::uint8_t flags = 0) {
+        return emit(op, a, 0, 0, flags);
+    }
+
+    void patch_jmp(std::size_t jmp_pc, std::size_t target_pc) {
+        std::int32_t offset = static_cast<std::int32_t>(target_pc) - static_cast<std::int32_t>(jmp_pc + 1);
+        proto->code[jmp_pc].set_sbx(offset);
+    }
+
+    void push_scope() {
+        scope_marks.push_back(static_cast<std::uint16_t>(locals.size()));
+        reg_marks.push_back(next_reg);
+    }
+
+    void pop_scope() {
+        locals.resize(scope_marks.back());
+        scope_marks.pop_back();
+        next_reg = reg_marks.back();
+        reg_marks.pop_back();
+    }
+
+    LocalVar& declare_local(const std::string& name, bool is_const) {
+        // Re-declaration in same scope updates slot
+        const std::size_t base_idx = scope_marks.empty() ? 0 : scope_marks.back();
+        for (std::size_t i = locals.size(); i > base_idx; --i) {
+            if (locals[i - 1].name == name) {
+                locals[i - 1].is_const = is_const;
+                return locals[i - 1];
+            }
+        }
+        if (captured_names.contains(name)) {
+            std::uint16_t bidx = proto->num_boxes++;
+            locals.push_back(LocalVar{name, bidx, true, is_const});
+            return locals.back();
+        }
+        std::uint16_t r = alloc_reg();
+        locals.push_back(LocalVar{name, r, false, is_const});
+        return locals.back();
+    }
+
+    enum class VarKind : std::uint8_t { LocalReg, LocalBox, Upval, Global };
+    struct ResolvedVar {
+        VarKind kind = VarKind::Global;
+        std::uint16_t idx = 0;
+        bool is_const = false;
+    };
+
+    std::uint16_t add_upval_desc(UpvalDesc d) {
+        for (std::size_t i = 0; i < proto->upval_descs.size(); ++i) {
+            if (proto->upval_descs[i].from_box == d.from_box && proto->upval_descs[i].idx == d.idx) {
+                return static_cast<std::uint16_t>(i);
+            }
+        }
+        auto idx = static_cast<std::uint16_t>(proto->upval_descs.size());
+        proto->upval_descs.push_back(d);
+        return idx;
+    }
+
+    std::optional<std::pair<std::uint16_t, bool>> resolve_upval_in_parent(const std::string& name) {
+        if (!parent) return std::nullopt;
+        for (std::size_t i = parent->locals.size(); i > 0; --i) {
+            const auto& lv = parent->locals[i - 1];
+            if (lv.name == name) {
+                return std::pair{add_upval_desc(UpvalDesc{true, lv.slot}), lv.is_const};
+            }
+        }
+        if (auto puv = parent->resolve_upval_in_parent(name)) {
+            return std::pair{add_upval_desc(UpvalDesc{false, puv->first}), puv->second};
+        }
+        return std::nullopt;
+    }
+
+    ResolvedVar resolve_var(const std::string& name) {
+        for (std::size_t i = locals.size(); i > 0; --i) {
+            const auto& lv = locals[i - 1];
+            if (lv.name == name) {
+                return ResolvedVar{lv.boxed ? VarKind::LocalBox : VarKind::LocalReg, lv.slot, lv.is_const};
+            }
+        }
+        if (auto uv = resolve_upval_in_parent(name)) {
+            return ResolvedVar{VarKind::Upval, uv->first, uv->second};
+        }
+        return ResolvedVar{VarKind::Global, add_name(name), true};
+    }
+
+    std::uint16_t compile_expr_any(const Expr& e) {
+        if (e.kind == Expr::Kind::Ident) {
+            auto rv = resolve_var(e.text);
+            if (rv.kind == VarKind::LocalReg) return rv.idx;
+        }
+        std::uint16_t r = alloc_reg();
+        compile_expr_to(e, r);
+        return r;
+    }
+
+    void emit_store_var(const ResolvedVar& rv, std::uint16_t val_r) {
+        if (rv.kind == VarKind::Global) {
+            emit(Op::ThrowRef, rv.idx);
+            return;
+        }
+        if (rv.is_const) {
+            emit(Op::ThrowConst);
+            return;
+        }
+        if (rv.kind == VarKind::LocalReg) {
+            if (rv.idx != val_r) emit(Op::Move, rv.idx, val_r);
+        } else if (rv.kind == VarKind::LocalBox) {
+            emit(Op::StoreBox, rv.idx, val_r);
+        } else {
+            emit(Op::SetUpval, rv.idx, val_r);
+        }
+    }
+
+    void compile_expr_to(const Expr& e, std::uint16_t dst) {
+        const std::uint16_t saved = next_reg;
+        switch (e.kind) {
+            case Expr::Kind::Lit:
+                if (e.lit.is_undef()) emit(Op::LoadUndef, dst);
+                else if (e.lit.is_null()) emit(Op::LoadNull, dst);
+                else if (e.lit.is_bool()) emit(Op::LoadBool, dst, std::get<bool>(e.lit.v) ? 1 : 0);
+                else emit(Op::LoadK, dst, add_const(e.lit));
+                return;
+            case Expr::Kind::Ident: {
+                auto rv = resolve_var(e.text);
+                if (rv.kind == VarKind::LocalReg) {
+                    if (rv.idx != dst) emit(Op::Move, dst, rv.idx);
+                } else if (rv.kind == VarKind::LocalBox) {
+                    emit(Op::LoadBox, dst, rv.idx);
+                } else if (rv.kind == VarKind::Upval) {
+                    emit(Op::GetUpval, dst, rv.idx);
+                } else {
+                    emit(Op::GetGlobal, dst, rv.idx);
+                }
+                return;
+            }
+            case Expr::Kind::ObjLit: {
+                emit(Op::NewObj, dst, static_cast<std::uint16_t>(e.obj_entries.size()));
+                for (const auto& [k, ve] : e.obj_entries) {
+                    next_reg = saved;
+                    std::uint16_t vr = compile_expr_any(*ve);
+                    emit(Op::SetProp, dst, add_name(k), vr);
+                }
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::ArrLit: {
+                if (e.list.size() > 65536) throw JsError("MaxArraySize exceeded");
+                emit(Op::NewArr, dst, static_cast<std::uint16_t>(std::min<std::size_t>(e.list.size(), 65535)));
+                for (const auto& ie : e.list) {
+                    next_reg = saved;
+                    std::uint16_t vr = compile_expr_any(*ie);
+                    emit(Op::ArrPushReg, dst, vr);
+                }
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::FnExpr: {
+                JsCompiler child;
+                child.parent = this;
+                auto cp = child.compile_function(e.fn_params, e.a, e.fn_body);
+                auto pidx = static_cast<std::uint16_t>(proto->sub_protos.size());
+                proto->sub_protos.push_back(std::move(cp));
+                emit(Op::Closure, dst, pidx);
+                return;
+            }
+            case Expr::Kind::Member:
+            case Expr::Kind::OptMember: {
+                std::uint16_t rr = compile_expr_any(*e.a);
+                emit(Op::GetProp, dst, rr, add_name(e.text), e.kind == Expr::Kind::OptMember ? 1 : 0);
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Index: {
+                std::uint16_t rr = compile_expr_any(*e.a);
+                std::uint16_t ir = compile_expr_any(*e.b);
+                emit(Op::GetIdx, dst, rr, ir);
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Postfix: {
+                if (e.a->kind != Expr::Kind::Ident) throw JsError("Invalid postfix target");
+                auto rv = resolve_var(e.a->text);
+                const std::uint8_t is_dec = (e.text == "--") ? 1 : 0;
+                if (rv.kind == VarKind::LocalReg && !rv.is_const) {
+                    emit(Op::IncLocal, dst, rv.idx, 0, is_dec);
+                    return;
+                }
+                if (rv.kind == VarKind::Global) { emit(Op::ThrowRef, rv.idx); return; }
+                if (rv.is_const) { emit(Op::ThrowConst); return; }
+                // Boxed or upval postfix
+                compile_expr_to(*e.a, dst);
+                std::uint16_t nr = alloc_reg();
+                emit(is_dec ? Op::SubK : Op::AddK, nr, dst, add_const(JsVal{1.0}));
+                emit_store_var(rv, nr);
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Call: {
+                const std::size_t nargs = e.list.size();
+                // Direct method call fast path without allocating bound JsFn closure!
+                if (e.a->kind == Expr::Kind::Member || e.a->kind == Expr::Kind::OptMember) {
+                    const std::uint16_t call_base = (dst >= saved) ? dst : next_reg;
+                    if (call_base + 1 + nargs > next_reg) {
+                        next_reg = static_cast<std::uint16_t>(call_base + 1 + nargs);
+                        if (next_reg > proto->max_regs) proto->max_regs = next_reg;
+                    }
+                    compile_expr_to(*e.a->a, call_base);
+                    for (std::size_t i = 0; i < nargs; ++i) {
+                        compile_expr_to(*e.list[i], static_cast<std::uint16_t>(call_base + 1 + i));
+                    }
+                    const std::uint8_t mid = static_cast<std::uint8_t>(resolve_method_id(e.a->text));
+                    const std::uint8_t opt_bit = (e.a->kind == Expr::Kind::OptMember) ? 0x80u : 0u;
+                    emit(Op::CallMethod, call_base, add_name(e.a->text), static_cast<std::uint16_t>(nargs),
+                         static_cast<std::uint8_t>(mid | opt_bit));
+                    if (call_base != dst) emit(Op::Move, dst, call_base);
+                    next_reg = saved;
+                    return;
+                }
+                const std::uint16_t call_base = (dst >= saved) ? dst : next_reg;
+                if (call_base + 1 + nargs > next_reg) {
+                    next_reg = static_cast<std::uint16_t>(call_base + 1 + nargs);
+                    if (next_reg > proto->max_regs) proto->max_regs = next_reg;
+                }
+                compile_expr_to(*e.a, call_base);
+                for (std::size_t i = 0; i < nargs; ++i) {
+                    compile_expr_to(*e.list[i], static_cast<std::uint16_t>(call_base + 1 + i));
+                }
+                emit(Op::Call, call_base, static_cast<std::uint16_t>(nargs));
+                if (call_base != dst) emit(Op::Move, dst, call_base);
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Unary: {
+                if (e.text == "typeof") {
+                    if (e.a->kind == Expr::Kind::Ident) {
+                        auto rv = resolve_var(e.a->text);
+                        if (rv.kind == VarKind::Global) {
+                            emit(Op::TypeofGlobal, dst, rv.idx);
+                            return;
+                        }
+                    }
+                    std::uint16_t sr = compile_expr_any(*e.a);
+                    emit(Op::Typeof, dst, sr);
+                    next_reg = saved;
+                    return;
+                }
+                if (e.text == "new") {
+                    compile_expr_to(*e.a, dst);
+                    return;
+                }
+                std::uint16_t sr = compile_expr_any(*e.a);
+                if (e.text == "!") emit(Op::Not, dst, sr);
+                else if (e.text == "-") emit(Op::Neg, dst, sr);
+                else if (e.text == "+") emit(Op::Pos, dst, sr);
+                else throw JsError("Unknown unary op");
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Binary: {
+                const auto& op = e.text;
+                if (op == "&&") {
+                    compile_expr_to(*e.a, dst);
+                    std::size_t j = emit_jmp(Op::JmpFalse, dst);
+                    compile_expr_to(*e.b, dst);
+                    patch_jmp(j, proto->code.size());
+                    next_reg = saved;
+                    return;
+                }
+                if (op == "||") {
+                    compile_expr_to(*e.a, dst);
+                    std::size_t j = emit_jmp(Op::JmpTrue, dst);
+                    compile_expr_to(*e.b, dst);
+                    patch_jmp(j, proto->code.size());
+                    next_reg = saved;
+                    return;
+                }
+                if (op == "??") {
+                    compile_expr_to(*e.a, dst);
+                    std::size_t j = emit_jmp(Op::JmpNotNullish, dst);
+                    compile_expr_to(*e.b, dst);
+                    patch_jmp(j, proto->code.size());
+                    next_reg = saved;
+                    return;
+                }
+                std::uint16_t lr = compile_expr_any(*e.a);
+                if (e.b->kind == Expr::Kind::Lit && e.b->lit.is_num()) {
+                    if (op == "+") { emit(Op::AddK, dst, lr, add_const(e.b->lit)); next_reg = saved; return; }
+                    if (op == "-") { emit(Op::SubK, dst, lr, add_const(e.b->lit)); next_reg = saved; return; }
+                    if (op == "*") { emit(Op::MulK, dst, lr, add_const(e.b->lit)); next_reg = saved; return; }
+                    if (op == "%") { emit(Op::ModK, dst, lr, add_const(e.b->lit)); next_reg = saved; return; }
+                    if (op == "===" || op == "==") { emit(Op::EqK, dst, lr, add_const(e.b->lit)); next_reg = saved; return; }
+                    if (op == "<=") { emit(Op::LeK, dst, lr, add_const(e.b->lit)); next_reg = saved; return; }
+                }
+                std::uint16_t rr = compile_expr_any(*e.b);
+                Op bop = Op::Add;
+                if (op == "+") bop = Op::Add;
+                else if (op == "-") bop = Op::Sub;
+                else if (op == "*") bop = Op::Mul;
+                else if (op == "/") bop = Op::Div;
+                else if (op == "%") bop = Op::Mod;
+                else if (op == "===" || op == "==") bop = Op::Eq;
+                else if (op == "!==" || op == "!=") bop = Op::Neq;
+                else if (op == "<") bop = Op::Lt;
+                else if (op == "<=") bop = Op::Le;
+                else if (op == ">") bop = Op::Gt;
+                else if (op == ">=") bop = Op::Ge;
+                else throw JsError("Unknown binary operator: " + op);
+                emit(bop, dst, lr, rr);
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Cond: {
+                std::uint16_t cr = compile_expr_any(*e.a);
+                next_reg = saved;
+                std::size_t jf = emit_jmp(Op::JmpFalse, cr);
+                compile_expr_to(*e.b, dst);
+                std::size_t je = emit_jmp(Op::Jmp);
+                patch_jmp(jf, proto->code.size());
+                compile_expr_to(*e.c, dst);
+                patch_jmp(je, proto->code.size());
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Assign: {
+                if (e.a->kind == Expr::Kind::Ident) {
+                    auto rv = resolve_var(e.a->text);
+                    if (e.text == "=") {
+                        if (rv.kind == VarKind::LocalReg && !rv.is_const) {
+                            compile_expr_to(*e.b, rv.idx);
+                            if (dst != rv.idx) emit(Op::Move, dst, rv.idx);
+                            next_reg = saved;
+                            return;
+                        }
+                        compile_expr_to(*e.b, dst);
+                        emit_store_var(rv, dst);
+                        next_reg = saved;
+                        return;
+                    }
+                    // += or -=
+                    if (rv.kind == VarKind::LocalReg && !rv.is_const && e.b->kind == Expr::Kind::Lit && e.b->lit.is_num()) {
+                        emit(e.text == "+=" ? Op::AddK : Op::SubK, rv.idx, rv.idx, add_const(e.b->lit));
+                        if (dst != rv.idx) emit(Op::Move, dst, rv.idx);
+                        next_reg = saved;
+                        return;
+                    }
+                    std::uint16_t cur_r = compile_expr_any(*e.a);
+                    std::uint16_t rhs_r = compile_expr_any(*e.b);
+                    emit(e.text == "+=" ? Op::Add : Op::Sub, dst, cur_r, rhs_r);
+                    emit_store_var(rv, dst);
+                    next_reg = saved;
+                    return;
+                }
+                if (e.a->kind == Expr::Kind::Member) {
+                    std::uint16_t obj_r = compile_expr_any(*e.a->a);
+                    compile_expr_to(*e.b, dst);
+                    emit(Op::SetProp, obj_r, add_name(e.a->text), dst);
+                    next_reg = saved;
+                    return;
+                }
+                throw JsError("Invalid assignment target");
+            }
+        }
+    }
+
+    void compile_stmt(const Stmt& s) {
+        const std::uint16_t saved = next_reg;
+        switch (s.kind) {
+            case Stmt::Kind::Block:
+                push_scope();
+                for (const auto& st : s.block) compile_stmt(*st);
+                pop_scope();
+                return;
+            case Stmt::Kind::VarDecl: {
+                const bool is_fn = (s.expr && s.expr->kind == Expr::Kind::FnExpr);
+                if (is_fn) {
+                    const auto lv = declare_local(s.name, s.is_const);
+                    if (lv.boxed) {
+                        emit(Op::NewBox, lv.slot, kNoSlot);
+                        const std::uint16_t sv = next_reg;
+                        std::uint16_t tr = alloc_reg();
+                        compile_expr_to(*s.expr, tr);
+                        emit(Op::StoreBox, lv.slot, tr);
+                        next_reg = sv;
+                    } else {
+                        compile_expr_to(*s.expr, lv.slot);
+                    }
+                    return;
+                }
+                std::uint16_t init_r = alloc_reg();
+                if (s.expr) compile_expr_to(*s.expr, init_r);
+                else emit(Op::LoadUndef, init_r);
+                next_reg = saved;
+                const auto lv = declare_local(s.name, s.is_const);
+                if (lv.boxed) {
+                    emit(Op::NewBox, lv.slot, init_r);
+                } else if (lv.slot != init_r) {
+                    emit(Op::Move, lv.slot, init_r);
+                }
+                return;
+            }
+            case Stmt::Kind::ExprStmt:
+                if (s.expr) {
+                    // Direct in-place optimization for `acc += expr;` and `i++` as statements!
+                    if (s.expr->kind == Expr::Kind::Assign && s.expr->a->kind == Expr::Kind::Ident) {
+                        auto rv = resolve_var(s.expr->a->text);
+                        if (rv.kind == VarKind::LocalReg && !rv.is_const) {
+                            if (s.expr->text == "=") {
+                                compile_expr_to(*s.expr->b, rv.idx);
+                                next_reg = saved;
+                                return;
+                            }
+                            if (s.expr->b->kind == Expr::Kind::Lit && s.expr->b->lit.is_num()) {
+                                emit(s.expr->text == "+=" ? Op::AddK : Op::SubK, rv.idx, rv.idx, add_const(s.expr->b->lit));
+                                next_reg = saved;
+                                return;
+                            }
+                            std::uint16_t rr = compile_expr_any(*s.expr->b);
+                            emit(s.expr->text == "+=" ? Op::Add : Op::Sub, rv.idx, rv.idx, rr);
+                            next_reg = saved;
+                            return;
+                        }
+                    }
+                    std::uint16_t dr = alloc_reg();
+                    compile_expr_to(*s.expr, dr);
+                    next_reg = saved;
+                }
+                return;
+            case Stmt::Kind::ReturnStmt:
+                if (s.expr) {
+                    std::uint16_t rr = compile_expr_any(*s.expr);
+                    emit(Op::Return, rr, 1);
+                    next_reg = saved;
+                } else {
+                    emit(Op::Return, 0, 0);
+                }
+                return;
+            case Stmt::Kind::BreakStmt: {
+                if (loops.empty()) throw JsError("break outside loop");
+                const std::uint16_t cross = static_cast<std::uint16_t>(try_depth - loops.back().try_depth);
+                loops.back().break_jmps.push_back(cross > 0 ? emit_jmp(Op::ExitViaTry, cross) : emit_jmp(Op::Jmp));
+                return;
+            }
+            case Stmt::Kind::ContinueStmt: {
+                if (loops.empty()) throw JsError("continue outside loop");
+                const std::uint16_t cross = static_cast<std::uint16_t>(try_depth - loops.back().try_depth);
+                loops.back().continue_jmps.push_back(cross > 0 ? emit_jmp(Op::ExitViaTry, cross) : emit_jmp(Op::Jmp));
+                return;
+            }
+            case Stmt::Kind::ThrowStmt: {
+                std::uint16_t er = s.expr ? compile_expr_any(*s.expr) : (emit(Op::LoadUndef, alloc_reg()), static_cast<std::uint16_t>(next_reg - 1));
+                emit(Op::Throw, er);
+                next_reg = saved;
+                return;
+            }
+            case Stmt::Kind::IfStmt: {
+                std::uint16_t cr = compile_expr_any(*s.expr);
+                next_reg = saved;
+                std::size_t jf = emit_jmp(Op::JmpFalse, cr);
+                compile_stmt(*s.then_s);
+                if (s.else_s) {
+                    std::size_t je = emit_jmp(Op::Jmp);
+                    patch_jmp(jf, proto->code.size());
+                    compile_stmt(*s.else_s);
+                    patch_jmp(je, proto->code.size());
+                } else {
+                    patch_jmp(jf, proto->code.size());
+                }
+                return;
+            }
+            case Stmt::Kind::WhileStmt: {
+                const std::size_t cond_pc = proto->code.size();
+                std::uint16_t cr = compile_expr_any(*s.expr);
+                next_reg = saved;
+                std::size_t jf = emit_jmp(Op::JmpFalse, cr);
+                loops.push_back(LoopCtx{try_depth, {}, {}});
+                compile_stmt(*s.then_s);
+                std::size_t jb = emit_jmp(Op::Jmp);
+                patch_jmp(jb, cond_pc);
+                const std::size_t end_pc = proto->code.size();
+                patch_jmp(jf, end_pc);
+                for (std::size_t bj : loops.back().break_jmps) patch_jmp(bj, end_pc);
+                for (std::size_t cj : loops.back().continue_jmps) patch_jmp(cj, cond_pc);
+                loops.pop_back();
+                return;
+            }
+            case Stmt::Kind::DoWhileStmt: {
+                const std::size_t body_pc = proto->code.size();
+                loops.push_back(LoopCtx{try_depth, {}, {}});
+                compile_stmt(*s.then_s);
+                const std::size_t cond_pc = proto->code.size();
+                std::uint16_t cr = compile_expr_any(*s.expr);
+                next_reg = saved;
+                std::size_t jt = emit_jmp(Op::JmpTrue, cr);
+                patch_jmp(jt, body_pc);
+                const std::size_t end_pc = proto->code.size();
+                for (std::size_t bj : loops.back().break_jmps) patch_jmp(bj, end_pc);
+                for (std::size_t cj : loops.back().continue_jmps) patch_jmp(cj, cond_pc);
+                loops.pop_back();
+                return;
+            }
+            case Stmt::Kind::ForClassicStmt: {
+                push_scope();
+                if (s.init_s) compile_stmt(*s.init_s);
+                const std::size_t cond_pc = proto->code.size();
+                std::optional<std::size_t> jf;
+                if (s.expr) {
+                    const std::uint16_t sv = next_reg;
+                    std::uint16_t cr = compile_expr_any(*s.expr);
+                    next_reg = sv;
+                    jf = emit_jmp(Op::JmpFalse, cr);
+                }
+                loops.push_back(LoopCtx{try_depth, {}, {}});
+                compile_stmt(*s.then_s);
+                const std::size_t step_pc = proto->code.size();
+                if (s.expr2) {
+                    const std::uint16_t sv = next_reg;
+                    if (s.expr2->kind == Expr::Kind::Postfix && s.expr2->a->kind == Expr::Kind::Ident) {
+                        auto rv = resolve_var(s.expr2->a->text);
+                        if (rv.kind == VarKind::LocalReg && !rv.is_const) {
+                            emit(s.expr2->text == "--" ? Op::SubK : Op::AddK, rv.idx, rv.idx, add_const(JsVal{1.0}));
+                        } else {
+                            std::uint16_t dr = alloc_reg();
+                            compile_expr_to(*s.expr2, dr);
+                        }
+                    } else {
+                        std::uint16_t dr = alloc_reg();
+                        compile_expr_to(*s.expr2, dr);
+                    }
+                    next_reg = sv;
+                }
+                std::size_t jb = emit_jmp(Op::Jmp);
+                patch_jmp(jb, cond_pc);
+                const std::size_t end_pc = proto->code.size();
+                if (jf) patch_jmp(*jf, end_pc);
+                for (std::size_t bj : loops.back().break_jmps) patch_jmp(bj, end_pc);
+                for (std::size_t cj : loops.back().continue_jmps) patch_jmp(cj, step_pc);
+                loops.pop_back();
+                pop_scope();
+                return;
+            }
+            case Stmt::Kind::ForOfStmt:
+            case Stmt::Kind::ForInStmt: {
+                const bool is_in = (s.kind == Stmt::Kind::ForInStmt);
+                push_scope();
+                std::uint16_t base = alloc_regs(3); // seq/obj, idx, item
+                compile_expr_to(*s.expr, base);
+                std::size_t jprep = emit_jmp(is_in ? Op::ForInPrep : Op::ForOfPrep, base);
+                const std::size_t next_pc = proto->code.size();
+                std::size_t jnext = emit_jmp(is_in ? Op::ForInNext : Op::ForOfNext, base);
+                loops.push_back(LoopCtx{try_depth, {}, {}});
+                push_scope();
+                if (captured_names.contains(s.name)) {
+                    std::uint16_t bidx = proto->num_boxes++;
+                    emit(Op::NewBox, bidx, static_cast<std::uint16_t>(base + 2));
+                    locals.push_back(LocalVar{s.name, bidx, true, true});
+                } else {
+                    locals.push_back(LocalVar{s.name, static_cast<std::uint16_t>(base + 2), false, true});
+                }
+                compile_stmt(*s.then_s);
+                pop_scope();
+                std::size_t jb = emit_jmp(Op::Jmp);
+                patch_jmp(jb, next_pc);
+                const std::size_t end_pc = proto->code.size();
+                patch_jmp(jprep, end_pc);
+                patch_jmp(jnext, end_pc);
+                for (std::size_t bj : loops.back().break_jmps) patch_jmp(bj, end_pc);
+                for (std::size_t cj : loops.back().continue_jmps) patch_jmp(cj, next_pc);
+                loops.pop_back();
+                pop_scope();
+                return;
+            }
+            case Stmt::Kind::TryStmt: {
+                const auto desc_idx = static_cast<std::uint16_t>(proto->try_descs.size());
+                proto->try_descs.push_back(TryDesc{});
+                emit(Op::EnterTry, desc_idx);
+                ++try_depth;
+                compile_stmt(*s.then_s);
+                std::size_t j_after_try = 0;
+                if (s.finally_s) {
+                    emit(Op::LeaveTryFinally);
+                } else {
+                    emit(Op::LeaveTry);
+                    j_after_try = emit_jmp(Op::Jmp);
+                }
+                if (s.else_s) {
+                    proto->try_descs[desc_idx].catch_pc = proto->code.size();
+                    push_scope();
+                    if (!s.name.empty()) {
+                        const auto lv = declare_local(s.name, false);
+                        proto->try_descs[desc_idx].catch_slot = lv.slot;
+                        proto->try_descs[desc_idx].catch_boxed = lv.boxed;
+                    }
+                    compile_stmt(*s.else_s);
+                    pop_scope();
+                    if (s.finally_s) {
+                        emit(Op::LeaveTryFinally);
+                    } else {
+                        emit(Op::LeaveTry);
+                    }
+                }
+                --try_depth;
+                if (s.finally_s) {
+                    proto->try_descs[desc_idx].finally_pc = proto->code.size();
+                    compile_stmt(*s.finally_s);
+                    emit(Op::EndFinally);
+                } else {
+                    patch_jmp(j_after_try, proto->code.size());
+                }
+                return;
+            }
+            case Stmt::Kind::ExportDefault: {
+                std::uint16_t er = compile_expr_any(*s.expr);
+                emit(Op::ExportDefault, er);
+                next_reg = saved;
+                return;
+            }
+        }
+    }
+
+    std::shared_ptr<const JsProto> compile_function(
+        const std::vector<std::pair<std::string, ExprPtr>>& params,
+        const ExprPtr& expr_body,
+        std::span<const StmtPtr> body) {
+        proto->num_params = static_cast<std::uint16_t>(params.size());
+        if (expr_body) collect_js_nested_idents_expr(*expr_body, false, captured_names);
+        for (const auto& [_, de] : params) {
+            if (de) collect_js_nested_idents_expr(*de, false, captured_names);
+        }
+        for (const auto& st : body) collect_js_nested_idents_stmt(*st, false, captured_names);
+
+        // Allocate param registers 0..num_params-1 first (zero-copy call convention!)
+        std::vector<std::uint16_t> param_regs(params.size());
+        for (std::size_t i = 0; i < params.size(); ++i) param_regs[i] = alloc_reg();
+
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            const std::uint16_t pr = param_regs[i];
+            if (params[i].second) {
+                std::size_t j = emit_jmp(Op::JmpNotUndef, pr);
+                compile_expr_to(*params[i].second, pr);
+                patch_jmp(j, proto->code.size());
+            }
+            if (captured_names.contains(params[i].first)) {
+                std::uint16_t bidx = proto->num_boxes++;
+                emit(Op::NewBox, bidx, pr);
+                locals.push_back(LocalVar{params[i].first, bidx, true, false});
+            } else {
+                locals.push_back(LocalVar{params[i].first, pr, false, false});
+            }
+        }
+        if (expr_body) {
+            std::uint16_t rr = compile_expr_any(*expr_body);
+            emit(Op::Return, rr, 1);
+        } else {
+            for (const auto& st : body) compile_stmt(*st);
+            emit(Op::Return, 0, 0);
+        }
+        return proto;
+    }
+};
+
+// =============================================================================
+// Thread-Local 64-Slot Compiled JS Module Cache
+// =============================================================================
+[[nodiscard]] std::shared_ptr<const JsProto> compile_cached_js(std::string_view source) {
+    struct Entry {
+        std::uint64_t hash = 0;
+        std::string source;
+        std::shared_ptr<const JsProto> proto;
+    };
+    thread_local std::array<Entry, 64> cache{};
+    const std::uint64_t h = fnv1a_64(source);
+    Entry& e = cache[h & 63u];
+    if (e.hash == h && e.proto && e.source == source) [[likely]] {
+        return e.proto;
+    }
+    auto toks = tokenize(source);
+    JsParser parser(std::move(toks));
+    auto stmts = parser.parse_module();
+    JsCompiler comp;
+    auto proto = comp.compile_function({}, nullptr, stmts);
+    if (source.size() <= 65536) {
+        e.hash = h;
+        e.source.assign(source);
+        e.proto = proto;
+    }
+    return proto;
+}
+
+// =============================================================================
+// Forward declarations & String/Array Method Dispatch
+// =============================================================================
+JsVal invoke_fn(const FnPtr& fn, std::span<const JsVal> args, RuntimeLimits& lim);
+
+JsVal call_string_method_id(const std::string& s, MethodId mid, std::string_view prop, std::span<const JsVal> args, RuntimeLimits& l) {
     auto arg_sv = [&](std::size_t idx, std::string& storage) -> std::string_view {
         if (idx >= args.size()) return {};
         if (auto* ps = std::get_if<std::string>(&args[idx].v)) return *ps;
         storage = args[idx].to_str();
         return storage;
     };
-    if (prop == "startsWith") {
-        std::string tmp;
-        return JsVal{s.starts_with(arg_sv(0, tmp))};
-    }
-    if (prop == "endsWith") {
-        std::string tmp;
-        return JsVal{s.ends_with(arg_sv(0, tmp))};
-    }
-    if (prop == "includes") {
-        std::string tmp;
-        return JsVal{s.find(arg_sv(0, tmp)) != std::string::npos};
-    }
-    if (prop == "indexOf") {
-        std::string tmp;
-        auto idx = s.find(arg_sv(0, tmp));
-        return JsVal{idx == std::string::npos ? -1.0 : static_cast<double>(idx)};
-    }
-    if (prop == "slice" || prop == "substring") {
-        int len = static_cast<int>(s.size());
-        int st = args.empty() ? 0 : static_cast<int>(std::get_if<double>(&args[0].v) ? *std::get_if<double>(&args[0].v) : 0.0);
-        int ed = (args.size() < 2 || args[1].is_undef()) ? len : static_cast<int>(std::get_if<double>(&args[1].v) ? *std::get_if<double>(&args[1].v) : 0.0);
-        if (st < 0) st = std::max(0, len + st);
-        if (ed < 0) ed = std::max(0, len + ed);
-        st = std::clamp(st, 0, len);
-        ed = std::clamp(ed, st, len);
-        return JsVal{s.substr(static_cast<std::size_t>(st), static_cast<std::size_t>(ed - st))};
-    }
-    if (prop == "replace" || prop == "replaceAll") {
-        if (args.size() < 2) return JsVal{s};
-        std::string tmp_from, tmp_to;
-        std::string_view from = arg_sv(0, tmp_from);
-        std::string_view to = arg_sv(1, tmp_to);
-        if (from.empty()) {
-            if (prop != "replace") return JsVal{s};
+    switch (mid) {
+        case MethodId::Trim: {
+            std::size_t a = 0, b = s.size();
+            while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+            while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+            return JsVal{s.substr(a, b - a)};
+        }
+        case MethodId::ToLowerCase: {
+            std::string r = s;
+            for (char& c : r) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            return JsVal{std::move(r)};
+        }
+        case MethodId::ToUpperCase: {
+            std::string r = s;
+            for (char& c : r) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+            return JsVal{std::move(r)};
+        }
+        case MethodId::StartsWith: {
+            std::string tmp;
+            return JsVal{s.starts_with(arg_sv(0, tmp))};
+        }
+        case MethodId::EndsWith: {
+            std::string tmp;
+            return JsVal{s.ends_with(arg_sv(0, tmp))};
+        }
+        case MethodId::Includes: {
+            std::string tmp;
+            return JsVal{s.find(arg_sv(0, tmp)) != std::string::npos};
+        }
+        case MethodId::IndexOf: {
+            std::string tmp;
+            auto idx = s.find(arg_sv(0, tmp));
+            return JsVal{idx == std::string::npos ? -1.0 : static_cast<double>(idx)};
+        }
+        case MethodId::Slice:
+        case MethodId::Substring: {
+            int len = static_cast<int>(s.size());
+            int st = args.empty() ? 0 : static_cast<int>(std::get_if<double>(&args[0].v) ? *std::get_if<double>(&args[0].v) : 0.0);
+            int ed = (args.size() < 2 || args[1].is_undef()) ? len : static_cast<int>(std::get_if<double>(&args[1].v) ? *std::get_if<double>(&args[1].v) : 0.0);
+            if (st < 0) st = std::max(0, len + st);
+            if (ed < 0) ed = std::max(0, len + ed);
+            st = std::clamp(st, 0, len);
+            ed = std::clamp(ed, st, len);
+            return JsVal{s.substr(static_cast<std::size_t>(st), static_cast<std::size_t>(ed - st))};
+        }
+        case MethodId::Replace:
+        case MethodId::ReplaceAll: {
+            if (args.size() < 2) return JsVal{s};
+            std::string tmp_from, tmp_to;
+            std::string_view from = arg_sv(0, tmp_from);
+            std::string_view to = arg_sv(1, tmp_to);
+            const bool single = (mid == MethodId::Replace);
+            if (from.empty()) {
+                if (!single) return JsVal{s};
+                std::string out;
+                out.reserve(to.size() + s.size());
+                out.append(to);
+                out.append(s);
+                return JsVal{std::move(out)};
+            }
             std::string out;
-            out.reserve(to.size() + s.size());
-            out.append(to);
-            out.append(s);
-            return JsVal{std::move(out)};
-        }
-        std::string out;
-        out.reserve(s.size());
-        std::size_t pos = 0;
-        while (true) {
-            auto f = s.find(from, pos);
-            if (f == std::string::npos) {
-                out.append(s.data() + pos, s.size() - pos);
-                break;
-            }
-            out.append(s.data() + pos, f - pos);
-            out.append(to);
-            pos = f + from.size();
-            l.tick(to.size());
-            if (prop == "replace") {
-                out.append(s.data() + pos, s.size() - pos);
-                break;
-            }
-        }
-        return JsVal{std::move(out)};
-    }
-    if (prop == "split") {
-        std::string tmp_sep;
-        std::string_view sep = arg_sv(0, tmp_sep);
-        auto arr = std::make_shared<JsArr>();
-        if (sep.empty()) {
-            arr->items.reserve(std::min<std::size_t>(s.size(), 65536));
-            for (char c : s) {
-                if (arr->items.size() >= 65536) throw JsError("MaxArraySize exceeded");
-                arr->items.push_back(JsVal{std::string(1, c)});
-            }
-        } else {
+            out.reserve(s.size());
             std::size_t pos = 0;
             while (true) {
-                if (arr->items.size() >= 65536) throw JsError("MaxArraySize exceeded");
-                auto f = s.find(sep, pos);
+                auto f = s.find(from, pos);
                 if (f == std::string::npos) {
-                    arr->items.push_back(JsVal{s.substr(pos)});
+                    out.append(s.data() + pos, s.size() - pos);
                     break;
                 }
-                arr->items.push_back(JsVal{s.substr(pos, f - pos)});
-                pos = f + sep.size();
+                out.append(s.data() + pos, f - pos);
+                out.append(to);
+                pos = f + from.size();
+                l.tick(to.size());
+                if (single) {
+                    out.append(s.data() + pos, s.size() - pos);
+                    break;
+                }
             }
+            return JsVal{std::move(out)};
         }
-        l.tick(arr->items.size() * 16);
-        return JsVal{std::move(arr)};
+        case MethodId::Split: {
+            std::string tmp_sep;
+            std::string_view sep = arg_sv(0, tmp_sep);
+            auto arr = std::make_shared<JsArr>();
+            if (sep.empty()) {
+                arr->items.reserve(std::min<std::size_t>(s.size(), 65536));
+                for (char c : s) {
+                    if (arr->items.size() >= 65536) throw JsError("MaxArraySize exceeded");
+                    arr->items.push_back(JsVal{std::string(1, c)});
+                }
+            } else {
+                std::size_t pos = 0;
+                while (true) {
+                    if (arr->items.size() >= 65536) throw JsError("MaxArraySize exceeded");
+                    auto f = s.find(sep, pos);
+                    if (f == std::string::npos) {
+                        arr->items.push_back(JsVal{s.substr(pos)});
+                        break;
+                    }
+                    arr->items.push_back(JsVal{s.substr(pos, f - pos)});
+                    pos = f + sep.size();
+                }
+            }
+            l.tick(arr->items.size() * 16);
+            return JsVal{std::move(arr)};
+        }
+        default:
+            throw JsError("Unsupported string method: " + std::string(prop));
     }
-    throw JsError("Unsupported string method: " + std::string(prop));
 }
 
-JsVal call_array_method(const ArrPtr& arr, std::string_view prop, std::span<const JsVal> args, RuntimeLimits& l) {
-    if (prop == "join") {
-        std::string sep = (args.empty() || args[0].is_undef()) ? "," : args[0].to_str();
-        std::string out;
-        for (std::size_t i = 0; i < arr->items.size(); ++i) {
-            if (i > 0) out += sep;
-            if (!arr->items[i].is_undef() && !arr->items[i].is_null()) out += arr->items[i].to_str();
-            l.tick(8);
+JsVal call_array_method_id(const ArrPtr& arr, MethodId mid, std::string_view prop, std::span<const JsVal> args, RuntimeLimits& l) {
+    switch (mid) {
+        case MethodId::Join: {
+            std::string sep = (args.empty() || args[0].is_undef()) ? "," : args[0].to_str();
+            std::string out;
+            for (std::size_t i = 0; i < arr->items.size(); ++i) {
+                if (i > 0) out += sep;
+                if (!arr->items[i].is_undef() && !arr->items[i].is_null()) out += arr->items[i].to_str();
+                l.tick(8);
+            }
+            return JsVal{std::move(out)};
         }
-        return JsVal{std::move(out)};
-    }
-    if (prop == "push") {
-        if (arr->frozen) throw JsError("Frozen array");
-        for (const auto& a : args) {
-            if (arr->items.size() >= 65536) throw JsError("MaxArraySize exceeded");
-            arr->items.push_back(a);
+        case MethodId::Push: {
+            if (arr->frozen) throw JsError("Frozen array");
+            for (const auto& a : args) {
+                if (arr->items.size() >= 65536) throw JsError("MaxArraySize exceeded");
+                arr->items.push_back(a);
+            }
+            return JsVal{static_cast<double>(arr->items.size())};
         }
-        return JsVal{static_cast<double>(arr->items.size())};
-    }
-    if (prop == "map") {
-        if (args.empty() || !args[0].is_fn()) throw JsError("map expects function");
-        auto fn = std::get<FnPtr>(args[0].v);
-        auto mapped = std::make_shared<JsArr>();
-        mapped->items.reserve(arr->items.size());
-        for (std::size_t i = 0; i < arr->items.size(); ++i) {
-            std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
-            mapped->items.push_back(invoke_fn(fn, cb_args, l));
+        case MethodId::Map: {
+            if (args.empty() || !args[0].is_fn()) throw JsError("map expects function");
+            const auto& fn = std::get<FnPtr>(args[0].v);
+            auto mapped = std::make_shared<JsArr>();
+            mapped->items.reserve(arr->items.size());
+            for (std::size_t i = 0; i < arr->items.size(); ++i) {
+                std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+                mapped->items.push_back(invoke_fn(fn, cb_args, l));
+            }
+            return JsVal{std::move(mapped)};
         }
-        return JsVal{std::move(mapped)};
-    }
-    if (prop == "filter") {
-        if (args.empty() || !args[0].is_fn()) throw JsError("filter expects function");
-        auto fn = std::get<FnPtr>(args[0].v);
-        auto filtered = std::make_shared<JsArr>();
-        for (std::size_t i = 0; i < arr->items.size(); ++i) {
-            std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
-            if (invoke_fn(fn, cb_args, l).truthy()) filtered->items.push_back(arr->items[i]);
+        case MethodId::Filter: {
+            if (args.empty() || !args[0].is_fn()) throw JsError("filter expects function");
+            const auto& fn = std::get<FnPtr>(args[0].v);
+            auto filtered = std::make_shared<JsArr>();
+            for (std::size_t i = 0; i < arr->items.size(); ++i) {
+                std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+                if (invoke_fn(fn, cb_args, l).truthy()) filtered->items.push_back(arr->items[i]);
+            }
+            return JsVal{std::move(filtered)};
         }
-        return JsVal{std::move(filtered)};
-    }
-    if (prop == "every") {
-        if (args.empty() || !args[0].is_fn()) throw JsError("every expects function");
-        auto fn = std::get<FnPtr>(args[0].v);
-        for (std::size_t i = 0; i < arr->items.size(); ++i) {
-            std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
-            if (!invoke_fn(fn, cb_args, l).truthy()) return JsVal{false};
+        case MethodId::Every: {
+            if (args.empty() || !args[0].is_fn()) throw JsError("every expects function");
+            const auto& fn = std::get<FnPtr>(args[0].v);
+            for (std::size_t i = 0; i < arr->items.size(); ++i) {
+                std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+                if (!invoke_fn(fn, cb_args, l).truthy()) return JsVal{false};
+            }
+            return JsVal{true};
         }
-        return JsVal{true};
+        default:
+            throw JsError("Unsupported array method: " + std::string(prop));
     }
-    throw JsError("Unsupported array method: " + std::string(prop));
 }
 
-JsVal eval_member_or_method(const JsVal& recv, const std::string& prop, RuntimeLimits& lim) {
+JsVal eval_member_or_method(const JsVal& recv, const std::string& prop) {
     if (recv.is_str()) {
         const auto& s = std::get<std::string>(recv.v);
         if (prop == "length") return JsVal{static_cast<double>(utf16_length(s))};
+        const MethodId mid = resolve_method_id(prop);
         auto mfn = std::make_shared<JsFn>();
-        mfn->native = [s, prop](RuntimeLimits& l, std::span<const JsVal> args) -> JsVal {
-            return call_string_method(s, prop, args, l);
+        mfn->native_closure = [s, mid, prop](RuntimeLimits& l, std::span<const JsVal> args) -> JsVal {
+            return call_string_method_id(s, mid, prop, args, l);
         };
         return JsVal{std::move(mfn)};
     }
     if (recv.is_arr()) {
-        auto arr = std::get<ArrPtr>(recv.v);
+        const auto& arr = std::get<ArrPtr>(recv.v);
         if (prop == "length") return JsVal{static_cast<double>(arr->items.size())};
+        const MethodId mid = resolve_method_id(prop);
         auto mfn = std::make_shared<JsFn>();
-        mfn->native = [arr, prop](RuntimeLimits& l, std::span<const JsVal> args) -> JsVal {
-            return call_array_method(arr, prop, args, l);
+        mfn->native_closure = [arr, mid, prop](RuntimeLimits& l, std::span<const JsVal> args) -> JsVal {
+            return call_array_method_id(arr, mid, prop, args, l);
         };
         return JsVal{std::move(mfn)};
     }
     if (recv.is_obj()) {
         return std::get<ObjPtr>(recv.v)->get(prop);
     }
-    (void)lim;
     throw JsError("Cannot read property '" + prop + "' of primitive/undefined");
 }
 
-JsVal eval_expr(const Expr& e, const std::shared_ptr<Env>& env, RuntimeLimits& lim) {
-    lim.tick();
-    switch (e.kind) {
-        case Expr::Kind::Lit:
-            return e.lit;
-        case Expr::Kind::Ident:
-            return env->get(e.text);
-        case Expr::Kind::ObjLit: {
-            auto o = std::make_shared<JsObj>();
-            o->props.reserve(e.obj_entries.size());
-            for (const auto& [k, ve] : e.obj_entries) {
-                o->set(k, eval_expr(*ve, env, lim));
-            }
-            lim.tick(o->props.size() * 32);
-            return JsVal{std::move(o)};
-        }
-        case Expr::Kind::ArrLit: {
-            if (e.list.size() > 65536) throw JsError("MaxArraySize exceeded");
-            auto a = std::make_shared<JsArr>();
-            a->items.reserve(e.list.size());
-            for (const auto& ie : e.list) a->items.push_back(eval_expr(*ie, env, lim));
-            lim.tick(a->items.size() * 16);
-            return JsVal{std::move(a)};
-        }
-        case Expr::Kind::FnExpr: {
-            auto fn = std::make_shared<JsFn>();
-            fn->params = e.fn_params;
-            fn->body = e.fn_body;
-            fn->expr_body = e.a;
-            fn->closure = env;
-            return JsVal{std::move(fn)};
-        }
-        case Expr::Kind::Member: {
-            auto recv = eval_expr(*e.a, env, lim);
-            return eval_member_or_method(recv, e.text, lim);
-        }
-        case Expr::Kind::OptMember: {
-            auto recv = eval_expr(*e.a, env, lim);
-            if (recv.is_undef() || recv.is_null()) return JsVal{};
-            return eval_member_or_method(recv, e.text, lim);
-        }
-        case Expr::Kind::Postfix: {
-            if (e.a->kind != Expr::Kind::Ident) throw JsError("Invalid postfix target");
-            auto cur = env->get(e.a->text);
-            double v = cur.is_num() ? std::get<double>(cur.v) : 0.0;
-            double nv = (e.text == "++") ? (v + 1.0) : (v - 1.0);
-            env->assign(e.a->text, JsVal{nv});
-            return JsVal{v};
-        }
-        case Expr::Kind::Index: {
-            auto recv = eval_expr(*e.a, env, lim);
-            auto idx = eval_expr(*e.b, env, lim);
-            if (recv.is_arr() && idx.is_num()) {
-                int i = static_cast<int>(std::get<double>(idx.v));
-                const auto& items = std::get<ArrPtr>(recv.v)->items;
-                if (i >= 0 && static_cast<std::size_t>(i) < items.size()) return items[static_cast<std::size_t>(i)];
-                return JsVal{};
-            }
-            if (recv.is_obj()) return std::get<ObjPtr>(recv.v)->get(idx.to_str());
-            return JsVal{};
-        }
-        case Expr::Kind::Call: {
-            const std::size_t nargs = e.list.size();
-            auto eval_call_args_and = [&](auto&& fn_call) -> JsVal {
-                if (nargs <= 6) {
-                    std::array<JsVal, 6> sargs;
-                    for (std::size_t i = 0; i < nargs; ++i) sargs[i] = eval_expr(*e.list[i], env, lim);
-                    return fn_call(std::span<const JsVal>(sargs.data(), nargs));
-                }
-                std::vector<JsVal> args;
-                args.reserve(nargs);
-                for (const auto& ae : e.list) args.push_back(eval_expr(*ae, env, lim));
-                return fn_call(std::span<const JsVal>(args));
-            };
-            // Direct dispatch for string/array/object method calls without allocating a bound JsFn closure!
-            if (e.a->kind == Expr::Kind::Member || e.a->kind == Expr::Kind::OptMember) {
-                lim.tick();
-                auto recv = eval_expr(*e.a->a, env, lim);
-                if (e.a->kind == Expr::Kind::OptMember && (recv.is_undef() || recv.is_null())) {
-                    throw JsError("Value is not callable");
-                }
-                if (recv.is_str()) {
-                    const auto& s = std::get<std::string>(recv.v);
-                    if (e.a->text == "length") throw JsError("Value is not callable");
-                    return eval_call_args_and([&](std::span<const JsVal> args) -> JsVal {
-                        lim.tick();
-                        return call_string_method(s, e.a->text, args, lim);
-                    });
-                }
-                if (recv.is_arr()) {
-                    const auto& arr = std::get<ArrPtr>(recv.v);
-                    if (e.a->text == "length") throw JsError("Value is not callable");
-                    return eval_call_args_and([&](std::span<const JsVal> args) -> JsVal {
-                        lim.tick();
-                        return call_array_method(arr, e.a->text, args, lim);
-                    });
-                }
-                auto callee = eval_member_or_method(recv, e.a->text, lim);
-                if (!callee.is_fn()) throw JsError("Value is not callable");
-                const auto& fn_ptr = std::get<FnPtr>(callee.v);
-                return eval_call_args_and([&](std::span<const JsVal> args) -> JsVal {
-                    return invoke_fn(fn_ptr, args, lim);
-                });
-            }
-            auto callee = eval_expr(*e.a, env, lim);
-            if (!callee.is_fn()) throw JsError("Value is not callable");
-            const auto& fn_ptr = std::get<FnPtr>(callee.v);
-            return eval_call_args_and([&](std::span<const JsVal> args) -> JsVal {
-                return invoke_fn(fn_ptr, args, lim);
-            });
-        }
-        case Expr::Kind::Unary: {
-            if (e.text == "typeof") {
-                JsVal v{};
-                if (e.a->kind == Expr::Kind::Ident) {
-                    auto opt = env->try_get(e.a->text);
-                    if (!opt) return JsVal{std::string("undefined")};
-                    v = std::move(*opt);
-                } else {
-                    v = eval_expr(*e.a, env, lim);
-                }
-                if (v.is_undef()) return JsVal{std::string("undefined")};
-                if (v.is_bool()) return JsVal{std::string("boolean")};
-                if (v.is_num()) return JsVal{std::string("number")};
-                if (v.is_str()) return JsVal{std::string("string")};
-                if (v.is_fn()) return JsVal{std::string("function")};
-                return JsVal{std::string("object")};
-            }
-            if (e.text == "new") {
-                // e.g., new Error('msg') -> invokes Error
-                return eval_expr(*e.a, env, lim);
-            }
-            auto v = eval_expr(*e.a, env, lim);
-            if (e.text == "!") return JsVal{!v.truthy()};
-            if (e.text == "-") return JsVal{-(v.is_num() ? std::get<double>(v.v) : 0.0)};
-            if (e.text == "+") return JsVal{v.is_num() ? std::get<double>(v.v) : 0.0};
-            throw JsError("Unknown unary op");
-        }
-        case Expr::Kind::Binary: {
-            if (e.text == "&&") {
-                auto l = eval_expr(*e.a, env, lim);
-                return l.truthy() ? eval_expr(*e.b, env, lim) : l;
-            }
-            if (e.text == "||") {
-                auto l = eval_expr(*e.a, env, lim);
-                return l.truthy() ? l : eval_expr(*e.b, env, lim);
-            }
-            if (e.text == "??") {
-                auto l = eval_expr(*e.a, env, lim);
-                return (l.is_undef() || l.is_null()) ? eval_expr(*e.b, env, lim) : l;
-            }
-            auto l = eval_expr(*e.a, env, lim);
-            auto r = eval_expr(*e.b, env, lim);
-            auto strict_eq = [](const JsVal& a, const JsVal& b) -> bool {
-                if (a.v.index() != b.v.index()) return false;
-                if (a.is_undef() || a.is_null()) return true;
-                if (a.is_bool()) return std::get<bool>(a.v) == std::get<bool>(b.v);
-                if (a.is_num()) return std::get<double>(a.v) == std::get<double>(b.v);
-                if (a.is_str()) return std::get<std::string>(a.v) == std::get<std::string>(b.v);
-                if (a.is_obj()) return std::get<ObjPtr>(a.v).get() == std::get<ObjPtr>(b.v).get();
-                if (a.is_arr()) return std::get<ArrPtr>(a.v).get() == std::get<ArrPtr>(b.v).get();
-                if (a.is_fn()) return std::get<FnPtr>(a.v).get() == std::get<FnPtr>(b.v).get();
-                return false;
-            };
-            if (e.text == "===" || e.text == "==") return JsVal{strict_eq(l, r)};
-            if (e.text == "!==" || e.text == "!=") return JsVal{!strict_eq(l, r)};
-            if (e.text == "+") {
-                if (l.is_str() || r.is_str()) {
-                    std::string cat = l.to_str();
-                    cat += r.to_str();
-                    lim.tick(cat.size());
-                    return JsVal{std::move(cat)};
-                }
-                return JsVal{(l.is_num() ? std::get<double>(l.v) : 0.0) + (r.is_num() ? std::get<double>(r.v) : 0.0)};
-            }
-            double ln = l.is_num() ? std::get<double>(l.v) : 0.0;
-            double rn = r.is_num() ? std::get<double>(r.v) : 0.0;
-            if (e.text == "-") return JsVal{ln - rn};
-            if (e.text == "*") return JsVal{ln * rn};
-            if (e.text == "/") return JsVal{ln / rn};
-            if (e.text == "%") return JsVal{std::fmod(ln, rn)};
-            if (e.text == "<") return JsVal{ln < rn};
-            if (e.text == "<=") return JsVal{ln <= rn};
-            if (e.text == ">") return JsVal{ln > rn};
-            if (e.text == ">=") return JsVal{ln >= rn};
-            throw JsError("Unknown binary operator: " + e.text);
-        }
-        case Expr::Kind::Cond: {
-            auto c = eval_expr(*e.a, env, lim);
-            return c.truthy() ? eval_expr(*e.b, env, lim) : eval_expr(*e.c, env, lim);
-        }
-        case Expr::Kind::Assign: {
-            auto rhs = eval_expr(*e.b, env, lim);
-            if (e.a->kind == Expr::Kind::Ident) {
-                if (e.text == "+=") {
-                    auto cur = env->get(e.a->text);
-                    if (cur.is_str() || rhs.is_str()) {
-                        std::string cat = cur.to_str();
-                        cat += rhs.to_str();
-                        lim.tick(cat.size());
-                        rhs = JsVal{std::move(cat)};
-                    } else {
-                        rhs = JsVal{(cur.is_num() ? std::get<double>(cur.v) : 0.0) + (rhs.is_num() ? std::get<double>(rhs.v) : 0.0)};
-                    }
-                } else if (e.text == "-=") {
-                    auto cur = env->get(e.a->text);
-                    rhs = JsVal{(cur.is_num() ? std::get<double>(cur.v) : 0.0) - (rhs.is_num() ? std::get<double>(rhs.v) : 0.0)};
-                }
-                env->assign(e.a->text, rhs);
-                return rhs;
-            }
-            if (e.a->kind == Expr::Kind::Member) {
-                auto recv = eval_expr(*e.a->a, env, lim);
-                if (!recv.is_obj()) throw JsError("Cannot set property on non-object");
-                std::get<ObjPtr>(recv.v)->set(e.a->text, rhs);
-                return rhs;
-            }
-            throw JsError("Invalid assignment target");
-        }
-    }
-    return JsVal{};
-}
-
-[[nodiscard]] ExecFlow exec_stmt(const Stmt& s, const std::shared_ptr<Env>& env, RuntimeLimits& lim, std::optional<JsVal>* out_export) {
-    lim.tick();
-    switch (s.kind) {
-        case Stmt::Kind::Block: {
-            auto blk_env = std::make_shared<Env>();
-            blk_env->parent = env;
-            return exec_stmts(s.block, blk_env, lim, nullptr);
-        }
-        case Stmt::Kind::VarDecl: {
-            JsVal init = s.expr ? eval_expr(*s.expr, env, lim) : JsVal{};
-            env->define(s.name, std::move(init), s.is_const);
-            return ExecFlow{};
-        }
-        case Stmt::Kind::ExprStmt:
-            if (s.expr) (void)eval_expr(*s.expr, env, lim);
-            return ExecFlow{};
-        case Stmt::Kind::ReturnStmt:
-            return ExecFlow{ExecFlow::Kind::Return, s.expr ? eval_expr(*s.expr, env, lim) : JsVal{}};
-        case Stmt::Kind::BreakStmt:
-            return ExecFlow{ExecFlow::Kind::Break, {}};
-        case Stmt::Kind::ContinueStmt:
-            return ExecFlow{ExecFlow::Kind::Continue, {}};
-        case Stmt::Kind::ThrowStmt: {
-            auto ex = s.expr ? eval_expr(*s.expr, env, lim) : JsVal{};
-            throw JsError(ex.to_str());
-        }
-        case Stmt::Kind::IfStmt:
-            if (eval_expr(*s.expr, env, lim).truthy()) return exec_stmt(*s.then_s, env, lim, nullptr);
-            if (s.else_s) return exec_stmt(*s.else_s, env, lim, nullptr);
-            return ExecFlow{};
-        case Stmt::Kind::WhileStmt:
-            while (eval_expr(*s.expr, env, lim).truthy()) {
-                auto flow = exec_stmt(*s.then_s, env, lim, nullptr);
-                if (flow.kind == ExecFlow::Kind::Break) break;
-                if (flow.kind == ExecFlow::Kind::Return) return flow;
-            }
-            return ExecFlow{};
-        case Stmt::Kind::DoWhileStmt:
-            do {
-                auto flow = exec_stmt(*s.then_s, env, lim, nullptr);
-                if (flow.kind == ExecFlow::Kind::Break) break;
-                if (flow.kind == ExecFlow::Kind::Return) return flow;
-            } while (eval_expr(*s.expr, env, lim).truthy());
-            return ExecFlow{};
-        case Stmt::Kind::ForClassicStmt: {
-            auto loop_env = std::make_shared<Env>();
-            loop_env->parent = env;
-            if (s.init_s) {
-                auto iflow = exec_stmt(*s.init_s, loop_env, lim, nullptr);
-                if (iflow.kind != ExecFlow::Kind::Normal) return iflow;
-            }
-            while (!s.expr || eval_expr(*s.expr, loop_env, lim).truthy()) {
-                auto flow = exec_stmt(*s.then_s, loop_env, lim, nullptr);
-                if (flow.kind == ExecFlow::Kind::Break) break;
-                if (flow.kind == ExecFlow::Kind::Return) return flow;
-                if (s.expr2) (void)eval_expr(*s.expr2, loop_env, lim);
-            }
-            return ExecFlow{};
-        }
-        case Stmt::Kind::ForOfStmt: {
-            auto seq = eval_expr(*s.expr, env, lim);
-            if (!seq.is_arr()) throw JsError("for-of requires iterable array");
-            for (const auto& item : std::get<ArrPtr>(seq.v)->items) {
-                auto loop_env = std::make_shared<Env>();
-                loop_env->parent = env;
-                loop_env->vars.reserve(1);
-                loop_env->define(s.name, item, true);
-                auto flow = exec_stmt(*s.then_s, loop_env, lim, nullptr);
-                if (flow.kind == ExecFlow::Kind::Break) break;
-                if (flow.kind == ExecFlow::Kind::Return) return flow;
-            }
-            return ExecFlow{};
-        }
-        case Stmt::Kind::ForInStmt: {
-            auto obj = eval_expr(*s.expr, env, lim);
-            if (obj.is_obj()) {
-                for (const auto& [k, _] : std::get<ObjPtr>(obj.v)->props) {
-                    auto loop_env = std::make_shared<Env>();
-                    loop_env->parent = env;
-                    loop_env->vars.reserve(1);
-                    loop_env->define(s.name, JsVal{k}, true);
-                    auto flow = exec_stmt(*s.then_s, loop_env, lim, nullptr);
-                    if (flow.kind == ExecFlow::Kind::Break) break;
-                    if (flow.kind == ExecFlow::Kind::Return) return flow;
-                }
-            }
-            return ExecFlow{};
-        }
-        case Stmt::Kind::TryStmt: {
-            ExecFlow flow{};
-            std::exception_ptr uncaught;
-            try {
-                flow = exec_stmt(*s.then_s, env, lim, nullptr);
-            } catch (const JsError& err) {
-                if (s.else_s) {
-                    auto catch_env = std::make_shared<Env>();
-                    catch_env->parent = env;
-                    if (!s.name.empty()) {
-                        auto eobj = std::make_shared<JsObj>();
-                        eobj->set("message", JsVal{std::string(err.what())});
-                        catch_env->define(s.name, JsVal{std::move(eobj)}, false);
-                    }
-                    flow = exec_stmt(*s.else_s, catch_env, lim, nullptr);
-                } else {
-                    uncaught = std::current_exception();
-                }
-            }
-            if (s.finally_s) {
-                auto fflow = exec_stmt(*s.finally_s, env, lim, nullptr);
-                if (fflow.kind != ExecFlow::Kind::Normal) return fflow;
-            }
-            if (uncaught) std::rethrow_exception(uncaught);
-            return flow;
-        }
-        case Stmt::Kind::ExportDefault:
-            if (!out_export || out_export->has_value()) throw JsError("Invalid export default");
-            *out_export = eval_expr(*s.expr, env, lim);
-            return ExecFlow{};
-    }
-    return ExecFlow{};
-}
-
-ExecFlow exec_stmts(std::span<const StmtPtr> stmts, const std::shared_ptr<Env>& env, RuntimeLimits& lim, std::optional<JsVal>* out_export) {
-    for (const auto& st : stmts) {
-        auto flow = exec_stmt(*st, env, lim, out_export);
-        if (flow.kind != ExecFlow::Kind::Normal) return flow;
-    }
-    return ExecFlow{};
-}
-
+// =============================================================================
+// JSON <-> JS & Immutable Frozen Deterministic Stdlib Singleton
+// =============================================================================
 JsVal json_to_js(const json::Value& jv) {
     if (jv.is_null()) return JsVal{nullptr};
     if (jv.is_bool()) return JsVal{jv.as_bool()};
@@ -1473,12 +2242,14 @@ JsVal json_to_js(const json::Value& jv) {
     if (jv.is_string()) return JsVal{std::string(jv.as_str())};
     if (jv.is_array()) {
         auto a = std::make_shared<JsArr>();
+        a->items.reserve(jv.as_array().size());
         for (const auto& el : jv.as_array()) a->items.push_back(json_to_js(el));
-        return JsVal{a};
+        return JsVal{std::move(a)};
     }
     auto o = std::make_shared<JsObj>();
+    o->props.reserve(jv.as_object().size());
     for (const auto& [k, v] : jv.as_object()) o->set(k, json_to_js(v));
-    return JsVal{o};
+    return JsVal{std::move(o)};
 }
 
 json::Value js_to_json(const JsVal& v, int depth = 0) {
@@ -1492,168 +2263,857 @@ json::Value js_to_json(const JsVal& v, int depth = 0) {
     if (v.is_str()) return json::Value(std::get<std::string>(v.v));
     if (v.is_arr()) {
         json::Array arr;
-        for (const auto& el : std::get<ArrPtr>(v.v)->items) arr.push_back(js_to_json(el, depth + 1));
+        const auto& items = std::get<ArrPtr>(v.v)->items;
+        arr.reserve(items.size());
+        for (const auto& el : items) arr.push_back(js_to_json(el, depth + 1));
         return json::Value(std::move(arr));
     }
     if (v.is_obj()) {
         json::Object obj;
-        for (const auto& [k, val] : std::get<ObjPtr>(v.v)->props) obj.emplace_back(k, js_to_json(val, depth + 1));
+        const auto& props = std::get<ObjPtr>(v.v)->props;
+        obj.reserve(props.size());
+        for (const auto& [k, val] : props) obj.emplace_back(k, js_to_json(val, depth + 1));
         return json::Value(std::move(obj));
     }
     return json::Value(nullptr);
 }
 
-std::shared_ptr<Env> build_deterministic_globals() {
-    auto g = std::make_shared<Env>();
+JsVal make_native_fn(NativeFnPtr p) {
+    auto fn = std::make_shared<JsFn>();
+    fn->native_ptr = p;
+    return JsVal{std::move(fn)};
+}
 
-    auto err_fn = std::make_shared<JsFn>();
-    err_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-        return JsVal{args.empty() ? std::string("Error") : args[0].to_str()};
+struct JsStdlib {
+    std::vector<std::pair<std::string, JsVal>> entries;
+
+    [[nodiscard]] std::optional<JsVal> try_get(std::string_view name) const {
+        for (const auto& [k, v] : entries) {
+            if (k == name) return v;
+        }
+        if (name == "undefined" || name == "Date" || name == "Temporal" ||
+            name == "SharedArrayBuffer" || name == "Atomics") {
+            return JsVal{};
+        }
+        return std::nullopt;
+    }
+
+    static JsStdlib build() {
+        JsStdlib g;
+        g.entries.emplace_back("Error", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            return JsVal{args.empty() ? std::string("Error") : args[0].to_str()};
+        }));
+        g.entries.emplace_back("String", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            return JsVal{args.empty() ? std::string() : args[0].to_str()};
+        }));
+        g.entries.emplace_back("Number", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            if (args.empty()) return JsVal{0.0};
+            if (args[0].is_num()) return args[0];
+            if (args[0].is_bool()) return JsVal{std::get<bool>(args[0].v) ? 1.0 : 0.0};
+            return JsVal{std::strtod(args[0].to_str().c_str(), nullptr)};
+        }));
+        g.entries.emplace_back("RegExp", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            std::string pat_tmp, flags_tmp;
+            std::string_view pat;
+            if (!args.empty()) {
+                if (auto* ps = std::get_if<std::string>(&args[0].v)) pat = *ps;
+                else { pat_tmp = args[0].to_str(); pat = pat_tmp; }
+            }
+            if (pat.size() > 1024) throw JsError("RegExp pattern too long");
+            bool icase = false;
+            if (args.size() >= 2) {
+                std::string_view fl;
+                if (auto* fs = std::get_if<std::string>(&args[1].v)) fl = *fs;
+                else { flags_tmp = args[1].to_str(); fl = flags_tmp; }
+                icase = (fl.find('i') != std::string_view::npos);
+            }
+            auto re_obj = std::make_shared<JsObj>();
+            re_obj->regex_data = get_cached_regexp(pat, icase);
+            return JsVal{std::move(re_obj)};
+        }));
+
+        auto json_ns = std::make_shared<JsObj>();
+        json_ns->set("parse", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            if (args.empty()) throw JsError("JSON.parse requires input");
+            auto p = json::parse(args[0].to_str());
+            if (!p) throw JsError("Invalid JSON");
+            return json_to_js(*p);
+        }));
+        json_ns->set("stringify", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            return JsVal{args.empty() ? std::string("null") : json::stringify(js_to_json(args[0]))};
+        }));
+        json_ns->frozen = true;
+        g.entries.emplace_back("JSON", JsVal{std::move(json_ns)});
+
+        auto keys_fn = make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            auto arr = std::make_shared<JsArr>();
+            if (!args.empty() && args[0].is_obj()) {
+                for (const auto& [k, _] : std::get<ObjPtr>(args[0].v)->props) {
+                    arr->items.push_back(JsVal{k});
+                }
+            }
+            return JsVal{std::move(arr)};
+        });
+        auto obj_ns = std::make_shared<JsObj>();
+        obj_ns->set("freeze", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            if (args.empty()) return JsVal{};
+            if (args[0].is_obj()) std::get<ObjPtr>(args[0].v)->frozen = true;
+            else if (args[0].is_arr()) std::get<ArrPtr>(args[0].v)->frozen = true;
+            return args[0];
+        }));
+        obj_ns->set("hasOwn", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            if (args.size() < 2 || !args[0].is_obj()) return JsVal{false};
+            return JsVal{std::get<ObjPtr>(args[0].v)->has_own(args[1].to_str())};
+        }));
+        obj_ns->set("keys", keys_fn);
+        obj_ns->frozen = true;
+        g.entries.emplace_back("Object", JsVal{std::move(obj_ns)});
+
+        auto reflect_ns = std::make_shared<JsObj>();
+        reflect_ns->set("ownKeys", keys_fn);
+        reflect_ns->frozen = true;
+        g.entries.emplace_back("Reflect", JsVal{std::move(reflect_ns)});
+
+        auto math_ns = std::make_shared<JsObj>();
+        math_ns->set("floor", make_native_fn([](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+            return JsVal{std::floor(a.empty() || !a[0].is_num() ? 0.0 : std::get<double>(a[0].v))};
+        }));
+        math_ns->set("ceil", make_native_fn([](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+            return JsVal{std::ceil(a.empty() || !a[0].is_num() ? 0.0 : std::get<double>(a[0].v))};
+        }));
+        math_ns->set("round", make_native_fn([](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+            return JsVal{std::round(a.empty() || !a[0].is_num() ? 0.0 : std::get<double>(a[0].v))};
+        }));
+        math_ns->set("trunc", make_native_fn([](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+            return JsVal{std::trunc(a.empty() || !a[0].is_num() ? 0.0 : std::get<double>(a[0].v))};
+        }));
+        math_ns->set("abs", make_native_fn([](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+            return JsVal{std::fabs(a.empty() || !a[0].is_num() ? 0.0 : std::get<double>(a[0].v))};
+        }));
+        math_ns->set("sqrt", make_native_fn([](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+            return JsVal{std::sqrt(a.empty() || !a[0].is_num() ? 0.0 : std::get<double>(a[0].v))};
+        }));
+        math_ns->set("min", make_native_fn([](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+            double m = a.empty() ? 0.0 : (a[0].is_num() ? std::get<double>(a[0].v) : 0.0);
+            for (std::size_t i = 1; i < a.size(); ++i) if (a[i].is_num()) m = std::min(m, std::get<double>(a[i].v));
+            return JsVal{m};
+        }));
+        math_ns->set("max", make_native_fn([](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+            double m = a.empty() ? 0.0 : (a[0].is_num() ? std::get<double>(a[0].v) : 0.0);
+            for (std::size_t i = 1; i < a.size(); ++i) if (a[i].is_num()) m = std::max(m, std::get<double>(a[i].v));
+            return JsVal{m};
+        }));
+        math_ns->set("random", make_native_fn([](RuntimeLimits&, std::span<const JsVal>) -> JsVal {
+            throw JsError("unavailable");
+        }));
+        math_ns->frozen = true;
+        g.entries.emplace_back("Math", JsVal{std::move(math_ns)});
+        return g;
+    }
+};
+
+const JsStdlib& js_stdlib() {
+    static const JsStdlib inst = JsStdlib::build();
+    return inst;
+}
+
+// =============================================================================
+// Register-Frame Bytecode VM (Zero Heap Allocs per Call/Loop, Zero-EH Flow!)
+// =============================================================================
+struct ActiveTry {
+    const TryDesc* desc = nullptr;
+    bool in_catch = false;
+    bool in_finally = false;
+    enum class Pending : std::uint8_t { None, Jump, Return, Throw } pending = Pending::None;
+    std::uint16_t pending_unwind = 0;
+    std::size_t pending_pc = 0;
+    JsVal pending_val{};
+    std::string pending_err;
+};
+
+struct JsVmFrame {
+    const JsProto* proto = nullptr;
+    const JsFn* fn = nullptr;
+    std::size_t pc = 0;
+    std::size_t base = 0;
+    std::uint16_t ret_slot = 0;
+    std::vector<UpvalBox> boxes;
+    std::vector<ActiveTry> tries;
+};
+
+struct JsVmPool {
+    std::vector<JsVal> stack;
+    std::array<JsVmFrame, MaxRecursionDepth + 6> frames{};
+    std::size_t active_top = 0;
+    std::size_t active_fp = 0;
+    JsVmPool() { stack.resize(1024); }
+};
+
+JsVal js_vm_execute(
+    const JsFn* entry_fn,
+    std::span<const JsVal> entry_args,
+    RuntimeLimits& lim,
+    std::optional<JsVal>* out_export) {
+    thread_local JsVmPool pool;
+    const JsStdlib& stdlib = js_stdlib();
+
+    const std::size_t entry_base = pool.active_top;
+    const std::size_t entry_fp = pool.active_fp;
+    std::size_t high_water = entry_base;
+    std::size_t max_fp_used = entry_fp;
+
+    auto ensure_stack = [&](std::size_t needed) {
+        if (needed > pool.stack.size()) [[unlikely]] {
+            if (needed > 32768) throw JsError("JS stack overflow", true);
+            pool.stack.resize(std::max(pool.stack.size() * 2, needed + 64));
+        }
+        if (needed > high_water) high_water = needed;
     };
-    g->define("Error", JsVal{err_fn}, true);
 
-    auto str_fn = std::make_shared<JsFn>();
-    str_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-        return JsVal{args.empty() ? std::string() : args[0].to_str()};
+    struct Guard {
+        JsVmPool& p;
+        std::size_t prev_top;
+        std::size_t prev_fp;
+        std::size_t& hw;
+        std::size_t& mfp;
+        std::size_t& rec;
+        std::size_t start_rec;
+        ~Guard() {
+            const std::size_t limit = std::min(hw, p.stack.size());
+            for (std::size_t i = prev_top; i < limit; ++i) p.stack[i].set_undef();
+            for (std::size_t f = prev_fp; f <= mfp && f < p.frames.size(); ++f) {
+                if (!p.frames[f].boxes.empty()) p.frames[f].boxes.clear();
+                if (!p.frames[f].tries.empty()) p.frames[f].tries.clear();
+            }
+            p.active_top = prev_top;
+            p.active_fp = prev_fp;
+            rec = start_rec;
+        }
+    } guard{pool, entry_base, entry_fp, high_water, max_fp_used, lim.recursion, lim.recursion};
+
+    if (++lim.recursion > MaxRecursionDepth || entry_fp >= pool.frames.size()) {
+        throw JsError("Recursion depth exceeded", true);
+    }
+
+    std::size_t fp = entry_fp;
+    auto init_frame = [&](std::size_t fidx, const JsFn* fn, std::size_t base, std::size_t nargs,
+                          std::uint16_t ret_slot, const JsVal* ext_args) {
+        if (fidx > max_fp_used) max_fp_used = fidx;
+        JsVmFrame& f = pool.frames[fidx];
+        const JsProto* pr = fn->proto.get();
+        f.proto = pr;
+        f.fn = fn;
+        f.pc = 0;
+        f.base = base;
+        f.ret_slot = ret_slot;
+        ensure_stack(base + pr->max_regs + 4);
+        if (ext_args != nullptr) {
+            const std::size_t copy_n = std::min<std::size_t>(nargs, pr->num_params);
+            for (std::size_t i = 0; i < copy_n; ++i) assign_jsval(pool.stack[base + i], ext_args[i]);
+        }
+        for (std::size_t i = nargs; i < pr->num_params; ++i) pool.stack[base + i].set_undef();
+        if (pr->num_boxes > 0) [[unlikely]] f.boxes.resize(pr->num_boxes);
+        else if (!f.boxes.empty()) f.boxes.clear();
+        if (!f.tries.empty()) f.tries.clear();
+        pool.active_top = base + pr->max_regs;
+        pool.active_fp = fidx + 1;
     };
-    g->define("String", JsVal{str_fn}, true);
 
-    auto num_fn = std::make_shared<JsFn>();
-    num_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-        if (args.empty()) return JsVal{0.0};
-        if (args[0].is_num()) return args[0];
-        if (args[0].is_bool()) return JsVal{std::get<bool>(args[0].v) ? 1.0 : 0.0};
-        return JsVal{std::strtod(args[0].to_str().c_str(), nullptr)};
+    init_frame(fp, entry_fn, entry_base, entry_args.size(), 0, entry_args.data());
+
+    // Helper for unwinding a `return` through any active `finally` blocks in current frame
+    auto try_return = [&](JsVal ret_val) -> std::optional<JsVal> {
+        JsVmFrame& cf = pool.frames[fp];
+        while (!cf.tries.empty()) {
+            ActiveTry& tr = cf.tries.back();
+            if (!tr.in_finally && tr.desc->finally_pc != kNoPc) {
+                tr.in_finally = true;
+                tr.pending = ActiveTry::Pending::Return;
+                tr.pending_val = std::move(ret_val);
+                cf.pc = tr.desc->finally_pc;
+                return std::nullopt;
+            }
+            cf.tries.pop_back();
+        }
+        if (fp == entry_fp) return ret_val;
+        const std::uint16_t ret_slot = cf.ret_slot;
+        --lim.recursion;
+        --fp;
+        JsVmFrame& caller = pool.frames[fp];
+        move_jsval(pool.stack[caller.base + ret_slot], ret_val);
+        pool.active_top = caller.base + caller.proto->max_regs;
+        pool.active_fp = fp + 1;
+        return std::nullopt;
     };
-    g->define("Number", JsVal{num_fn}, true);
 
-    auto regex_fn = std::make_shared<JsFn>();
-    regex_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-        std::string pat = args.empty() ? "" : args[0].to_str();
-        std::string flags = args.size() >= 2 ? args[1].to_str() : "";
-        if (pat.size() > 1024) throw JsError("RegExp pattern too long");
-        auto opt = std::regex::ECMAScript;
-        if (flags.find('i') != std::string::npos) opt |= std::regex::icase;
-        std::shared_ptr<const std::regex> compiled;
+    auto try_jump = [&](std::size_t target_pc, std::uint16_t max_unwind) {
+        JsVmFrame& cf = pool.frames[fp];
+        for (std::uint16_t u = 0; u < max_unwind && !cf.tries.empty(); ++u) {
+            ActiveTry& tr = cf.tries.back();
+            if (!tr.in_finally && tr.desc->finally_pc != kNoPc) {
+                tr.in_finally = true;
+                tr.pending = ActiveTry::Pending::Jump;
+                tr.pending_unwind = static_cast<std::uint16_t>(max_unwind - 1 - u);
+                tr.pending_pc = target_pc;
+                cf.pc = tr.desc->finally_pc;
+                return;
+            }
+            cf.tries.pop_back();
+        }
+        cf.pc = target_pc;
+    };
+
+    auto handle_error = [&](const JsError& err) -> bool {
+        if (err.uncatchable) return false;
+        while (true) {
+            JsVmFrame& cf = pool.frames[fp];
+            while (!cf.tries.empty()) {
+                ActiveTry& tr = cf.tries.back();
+                if (!tr.in_catch && !tr.in_finally && tr.desc->catch_pc != kNoPc) {
+                    tr.in_catch = true;
+                    if (tr.desc->catch_slot != kNoSlot) {
+                        auto eobj = std::make_shared<JsObj>();
+                        eobj->set("message", JsVal{std::string(err.what())});
+                        if (tr.desc->catch_boxed) {
+                            cf.boxes[tr.desc->catch_slot] = std::make_shared<JsVal>(JsVal{std::move(eobj)});
+                        } else {
+                            pool.stack[cf.base + tr.desc->catch_slot].v = std::move(eobj);
+                        }
+                    }
+                    cf.pc = tr.desc->catch_pc;
+                    return true;
+                }
+                if (!tr.in_finally && tr.desc->finally_pc != kNoPc) {
+                    tr.in_finally = true;
+                    tr.pending = ActiveTry::Pending::Throw;
+                    tr.pending_err = err.what();
+                    cf.pc = tr.desc->finally_pc;
+                    return true;
+                }
+                cf.tries.pop_back();
+            }
+            if (fp == entry_fp) return false;
+            --lim.recursion;
+            --fp;
+            pool.active_top = pool.frames[fp].base + pool.frames[fp].proto->max_regs;
+            pool.active_fp = fp + 1;
+        }
+    };
+
+    for (;;) {
         try {
-            compiled = std::make_shared<std::regex>(pat, opt);
-        } catch (const std::regex_error&) {
-            throw JsError("Invalid RegExp pattern");
+            for (;;) {
+                JsVmFrame& cf = pool.frames[fp];
+                const JsProto* pr = cf.proto;
+                const Instr* code = pr->code.data();
+                const JsVal* consts = pr->consts.data();
+                const std::string* names = pr->names.data();
+                JsVal* regs = pool.stack.data() + cf.base;
+
+                for (;;) {
+                    lim.tick();
+                    const Instr ins = code[cf.pc++];
+                    switch (ins.op) {
+                        case Op::LoadUndef:
+                            regs[ins.a].set_undef();
+                            break;
+                        case Op::LoadNull:
+                            regs[ins.a].set_null();
+                            break;
+                        case Op::LoadBool:
+                            regs[ins.a].set_bool(ins.b != 0);
+                            break;
+                        case Op::LoadK:
+                            assign_jsval(regs[ins.a], consts[ins.b]);
+                            break;
+                        case Op::Move:
+                            assign_jsval(regs[ins.a], regs[ins.b]);
+                            break;
+                        case Op::GetGlobal: {
+                            auto v = stdlib.try_get(names[ins.b]);
+                            if (!v) [[unlikely]] throw JsError("ReferenceError: " + names[ins.b]);
+                            regs[ins.a] = std::move(*v);
+                            break;
+                        }
+                        case Op::TypeofGlobal: {
+                            auto v = stdlib.try_get(names[ins.b]);
+                            if (!v || v->is_undef()) regs[ins.a].v = std::string("undefined");
+                            else if (v->is_bool()) regs[ins.a].v = std::string("boolean");
+                            else if (v->is_num()) regs[ins.a].v = std::string("number");
+                            else if (v->is_str()) regs[ins.a].v = std::string("string");
+                            else if (v->is_fn()) regs[ins.a].v = std::string("function");
+                            else regs[ins.a].v = std::string("object");
+                            break;
+                        }
+                        case Op::ThrowConst:
+                            throw JsError("TypeError: Assignment to constant variable");
+                        case Op::ThrowRef:
+                            throw JsError("ReferenceError in strict mode: " + names[ins.a]);
+
+                        case Op::NewBox:
+                            cf.boxes[ins.a] = std::make_shared<JsVal>(ins.b == kNoSlot ? JsVal{} : regs[ins.b]);
+                            break;
+                        case Op::LoadBox:
+                            assign_jsval(regs[ins.a], *cf.boxes[ins.b]);
+                            break;
+                        case Op::StoreBox:
+                            assign_jsval(*cf.boxes[ins.a], regs[ins.b]);
+                            break;
+                        case Op::GetUpval:
+                            assign_jsval(regs[ins.a], *cf.fn->upvals[ins.b]);
+                            break;
+                        case Op::SetUpval:
+                            assign_jsval(*cf.fn->upvals[ins.a], regs[ins.b]);
+                            break;
+
+                        case Op::NewObj: {
+                            auto o = std::make_shared<JsObj>();
+                            if (ins.b > 0) o->props.reserve(ins.b);
+                            lim.tick(static_cast<std::size_t>(ins.b) * 32);
+                            regs[ins.a].v = std::move(o);
+                            break;
+                        }
+                        case Op::NewArr: {
+                            auto a = std::make_shared<JsArr>();
+                            if (ins.b > 0) a->items.reserve(ins.b);
+                            lim.tick(static_cast<std::size_t>(ins.b) * 16);
+                            regs[ins.a].v = std::move(a);
+                            break;
+                        }
+                        case Op::ArrPushReg:
+                            std::get<ArrPtr>(regs[ins.a].v)->items.push_back(regs[ins.b]);
+                            break;
+                        case Op::GetProp: {
+                            const JsVal& recv = regs[ins.b];
+                            if (ins.flags != 0 && (recv.is_undef() || recv.is_null())) {
+                                regs[ins.a].set_undef();
+                            } else {
+                                regs[ins.a] = eval_member_or_method(recv, names[ins.c]);
+                            }
+                            break;
+                        }
+                        case Op::SetProp: {
+                            const JsVal& recv = regs[ins.a];
+                            if (!recv.is_obj()) [[unlikely]] throw JsError("Cannot set property on non-object");
+                            std::get<ObjPtr>(recv.v)->set(names[ins.b], regs[ins.c]);
+                            break;
+                        }
+                        case Op::GetIdx: {
+                            const JsVal& recv = regs[ins.b];
+                            const JsVal& idx = regs[ins.c];
+                            if (recv.is_arr() && idx.is_num()) {
+                                int i = static_cast<int>(std::get<double>(idx.v));
+                                const auto& items = std::get<ArrPtr>(recv.v)->items;
+                                if (i >= 0 && static_cast<std::size_t>(i) < items.size()) {
+                                    assign_jsval(regs[ins.a], items[static_cast<std::size_t>(i)]);
+                                } else {
+                                    regs[ins.a].set_undef();
+                                }
+                            } else if (recv.is_obj()) {
+                                regs[ins.a] = std::get<ObjPtr>(recv.v)->get(idx.to_str());
+                            } else {
+                                regs[ins.a].set_undef();
+                            }
+                            break;
+                        }
+
+                        case Op::Add: {
+                            const JsVal& l = regs[ins.b];
+                            const JsVal& r = regs[ins.c];
+                            if (l.is_num() && r.is_num()) [[likely]] {
+                                regs[ins.a].set_num(std::get<double>(l.v) + std::get<double>(r.v));
+                            } else if (l.is_str() || r.is_str()) {
+                                std::string cat = l.to_str();
+                                cat += r.to_str();
+                                lim.tick(cat.size());
+                                regs[ins.a].v = std::move(cat);
+                            } else {
+                                regs[ins.a].set_num((l.is_num() ? std::get<double>(l.v) : 0.0) +
+                                                    (r.is_num() ? std::get<double>(r.v) : 0.0));
+                            }
+                            break;
+                        }
+                        case Op::Sub:
+                            regs[ins.a].set_num((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) -
+                                                (regs[ins.c].is_num() ? std::get<double>(regs[ins.c].v) : 0.0));
+                            break;
+                        case Op::Mul:
+                            regs[ins.a].set_num((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) *
+                                                (regs[ins.c].is_num() ? std::get<double>(regs[ins.c].v) : 0.0));
+                            break;
+                        case Op::Div:
+                            regs[ins.a].set_num((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) /
+                                                (regs[ins.c].is_num() ? std::get<double>(regs[ins.c].v) : 0.0));
+                            break;
+                        case Op::Mod:
+                            regs[ins.a].set_num(std::fmod(regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0,
+                                                          regs[ins.c].is_num() ? std::get<double>(regs[ins.c].v) : 0.0));
+                            break;
+
+                        case Op::AddK: {
+                            const JsVal& l = regs[ins.b];
+                            const double rk = std::get<double>(consts[ins.c].v);
+                            if (l.is_num()) [[likely]] {
+                                regs[ins.a].set_num(std::get<double>(l.v) + rk);
+                            } else if (l.is_str()) {
+                                std::string cat = std::get<std::string>(l.v);
+                                cat += consts[ins.c].to_str();
+                                lim.tick(cat.size());
+                                regs[ins.a].v = std::move(cat);
+                            } else {
+                                regs[ins.a].set_num(rk);
+                            }
+                            break;
+                        }
+                        case Op::SubK:
+                            regs[ins.a].set_num((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) -
+                                                std::get<double>(consts[ins.c].v));
+                            break;
+                        case Op::MulK:
+                            regs[ins.a].set_num((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) *
+                                                std::get<double>(consts[ins.c].v));
+                            break;
+                        case Op::ModK:
+                            regs[ins.a].set_num(std::fmod(regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0,
+                                                          std::get<double>(consts[ins.c].v)));
+                            break;
+                        case Op::IncLocal: {
+                            double v = regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0;
+                            regs[ins.b].set_num(ins.flags ? (v - 1.0) : (v + 1.0));
+                            regs[ins.a].set_num(v);
+                            break;
+                        }
+
+                        case Op::Not:
+                            regs[ins.a].set_bool(!regs[ins.b].truthy());
+                            break;
+                        case Op::Neg:
+                            regs[ins.a].set_num(-(regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0));
+                            break;
+                        case Op::Pos:
+                            regs[ins.a].set_num(regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0);
+                            break;
+                        case Op::Typeof: {
+                            const JsVal& v = regs[ins.b];
+                            if (v.is_undef()) regs[ins.a].v = std::string("undefined");
+                            else if (v.is_bool()) regs[ins.a].v = std::string("boolean");
+                            else if (v.is_num()) regs[ins.a].v = std::string("number");
+                            else if (v.is_str()) regs[ins.a].v = std::string("string");
+                            else if (v.is_fn()) regs[ins.a].v = std::string("function");
+                            else regs[ins.a].v = std::string("object");
+                            break;
+                        }
+
+                        case Op::Eq:
+                            regs[ins.a].set_bool(js_strict_eq(regs[ins.b], regs[ins.c]));
+                            break;
+                        case Op::Neq:
+                            regs[ins.a].set_bool(!js_strict_eq(regs[ins.b], regs[ins.c]));
+                            break;
+                        case Op::EqK:
+                            regs[ins.a].set_bool(js_strict_eq(regs[ins.b], consts[ins.c]));
+                            break;
+                        case Op::LeK:
+                            regs[ins.a].set_bool((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) <=
+                                                 std::get<double>(consts[ins.c].v));
+                            break;
+                        case Op::Lt:
+                            regs[ins.a].set_bool((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) <
+                                                 (regs[ins.c].is_num() ? std::get<double>(regs[ins.c].v) : 0.0));
+                            break;
+                        case Op::Le:
+                            regs[ins.a].set_bool((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) <=
+                                                 (regs[ins.c].is_num() ? std::get<double>(regs[ins.c].v) : 0.0));
+                            break;
+                        case Op::Gt:
+                            regs[ins.a].set_bool((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) >
+                                                 (regs[ins.c].is_num() ? std::get<double>(regs[ins.c].v) : 0.0));
+                            break;
+                        case Op::Ge:
+                            regs[ins.a].set_bool((regs[ins.b].is_num() ? std::get<double>(regs[ins.b].v) : 0.0) >=
+                                                 (regs[ins.c].is_num() ? std::get<double>(regs[ins.c].v) : 0.0));
+                            break;
+
+                        case Op::Jmp:
+                            cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            break;
+                        case Op::JmpFalse:
+                            if (!regs[ins.a].truthy()) {
+                                cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            }
+                            break;
+                        case Op::JmpTrue:
+                            if (regs[ins.a].truthy()) {
+                                cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            }
+                            break;
+                        case Op::JmpNullish:
+                            if (regs[ins.a].is_undef() || regs[ins.a].is_null()) {
+                                cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            }
+                            break;
+                        case Op::JmpNotNullish:
+                            if (!regs[ins.a].is_undef() && !regs[ins.a].is_null()) {
+                                cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            }
+                            break;
+                        case Op::JmpNotUndef:
+                            if (!regs[ins.a].is_undef()) {
+                                cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            }
+                            break;
+
+                        case Op::ForOfPrep:
+                            if (!regs[ins.a].is_arr()) throw JsError("for-of requires iterable array");
+                            regs[ins.a + 1].set_num(0.0);
+                            if (std::get<ArrPtr>(regs[ins.a].v)->items.empty()) {
+                                cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            }
+                            break;
+                        case Op::ForOfNext: {
+                            const auto& items = std::get<ArrPtr>(regs[ins.a].v)->items;
+                            auto idx = static_cast<std::size_t>(std::get<double>(regs[ins.a + 1].v));
+                            if (idx >= items.size()) {
+                                cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            } else {
+                                assign_jsval(regs[ins.a + 2], items[idx]);
+                                regs[ins.a + 1].set_num(static_cast<double>(idx + 1));
+                            }
+                            break;
+                        }
+                        case Op::ForInPrep:
+                            regs[ins.a + 1].set_num(0.0);
+                            if (!regs[ins.a].is_obj() || std::get<ObjPtr>(regs[ins.a].v)->props.empty()) {
+                                cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            }
+                            break;
+                        case Op::ForInNext: {
+                            const auto& props = std::get<ObjPtr>(regs[ins.a].v)->props;
+                            auto idx = static_cast<std::size_t>(std::get<double>(regs[ins.a + 1].v));
+                            if (idx >= props.size()) {
+                                cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            } else {
+                                regs[ins.a + 2].v = props[idx].first;
+                                regs[ins.a + 1].set_num(static_cast<double>(idx + 1));
+                            }
+                            break;
+                        }
+
+                        case Op::Closure: {
+                            const auto& sub = pr->sub_protos[ins.b];
+                            auto fn = std::make_shared<JsFn>();
+                            fn->proto = sub;
+                            if (!sub->upval_descs.empty()) {
+                                fn->upvals.reserve(sub->upval_descs.size());
+                                for (const auto& ud : sub->upval_descs) {
+                                    fn->upvals.push_back(ud.from_box ? cf.boxes[ud.idx] : cf.fn->upvals[ud.idx]);
+                                }
+                            }
+                            regs[ins.a].v = std::move(fn);
+                            break;
+                        }
+                        case Op::CallMethod: {
+                            const bool opt = (ins.flags & 0x80u) != 0;
+                            const auto mid = static_cast<MethodId>(ins.flags & 0x7Fu);
+                            const JsVal& recv = regs[ins.a];
+                            if (opt && (recv.is_undef() || recv.is_null())) {
+                                throw JsError("Value is not callable");
+                            }
+                            if (recv.is_str()) {
+                                if (mid == MethodId::Length) throw JsError("Value is not callable");
+                                const std::string& s = std::get<std::string>(recv.v);
+                                JsVal r = call_string_method_id(s, mid, names[ins.b],
+                                    std::span<const JsVal>(regs + ins.a + 1, ins.c), lim);
+                                regs = pool.stack.data() + cf.base;
+                                regs[ins.a] = std::move(r);
+                                break;
+                            }
+                            if (recv.is_arr()) {
+                                if (mid == MethodId::Length) throw JsError("Value is not callable");
+                                ArrPtr arr = std::get<ArrPtr>(recv.v);
+                                JsVal r;
+                                if (ins.c <= 4) {
+                                    std::array<JsVal, 4> sargs;
+                                    for (std::uint16_t i = 0; i < ins.c; ++i) sargs[i] = regs[ins.a + 1 + i];
+                                    r = call_array_method_id(arr, mid, names[ins.b], std::span<const JsVal>(sargs.data(), ins.c), lim);
+                                } else {
+                                    std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.c);
+                                    r = call_array_method_id(arr, mid, names[ins.b], vargs, lim);
+                                }
+                                regs = pool.stack.data() + cf.base;
+                                regs[ins.a] = std::move(r);
+                                break;
+                            }
+                            if (recv.is_obj()) [[likely]] {
+                                const auto& obj = *std::get<ObjPtr>(recv.v);
+                                // Zero-alloc direct RegExp.test() fast path!
+                                if (mid == MethodId::Test && obj.regex_data) [[likely]] {
+                                    const auto& re = *obj.regex_data;
+                                    if (ins.c == 0) {
+                                        lim.tick(0);
+                                        regs[ins.a].set_bool(re.test({}));
+                                    } else if (auto* ps = std::get_if<std::string>(&regs[ins.a + 1].v)) [[likely]] {
+                                        if (ps->size() > 16384) throw JsError("RegExp input too long");
+                                        lim.tick(ps->size());
+                                        regs[ins.a].set_bool(re.test(*ps));
+                                    } else {
+                                        std::string s = regs[ins.a + 1].to_str();
+                                        if (s.size() > 16384) throw JsError("RegExp input too long");
+                                        lim.tick(s.size());
+                                        regs[ins.a].set_bool(re.test(s));
+                                    }
+                                    break;
+                                }
+                                JsVal callee = obj.get(names[ins.b]);
+                                if (!callee.is_fn()) throw JsError("Value is not callable");
+                                const JsFn* fn = std::get<FnPtr>(callee.v).get();
+                                if (fn->native_ptr) {
+                                    JsVal r = fn->native_ptr(lim, std::span<const JsVal>(regs + ins.a + 1, ins.c));
+                                    regs = pool.stack.data() + cf.base;
+                                    regs[ins.a] = std::move(r);
+                                    break;
+                                }
+                                if (fn->native_closure) {
+                                    JsVal r = fn->native_closure(lim, std::span<const JsVal>(regs + ins.a + 1, ins.c));
+                                    regs = pool.stack.data() + cf.base;
+                                    regs[ins.a] = std::move(r);
+                                    break;
+                                }
+                                // Keep FnPtr alive in call slot while callee executes!
+                                regs[ins.a] = std::move(callee);
+                                if (++lim.recursion > MaxRecursionDepth || fp + 1 >= pool.frames.size()) {
+                                    throw JsError("Recursion depth exceeded", true);
+                                }
+                                const std::size_t new_base = cf.base + ins.a + 1;
+                                ++fp;
+                                init_frame(fp, fn, new_base, ins.c, ins.a, nullptr);
+                                goto switch_frame;
+                            }
+                            throw JsError("Cannot read property '" + names[ins.b] + "' of primitive/undefined");
+                        }
+                        case Op::Call: {
+                            const JsVal& callee = regs[ins.a];
+                            if (!callee.is_fn()) [[unlikely]] throw JsError("Value is not callable");
+                            const JsFn* fn = std::get<FnPtr>(callee.v).get();
+                            if (fn->native_ptr) {
+                                JsVal r = fn->native_ptr(lim, std::span<const JsVal>(regs + ins.a + 1, ins.b));
+                                regs = pool.stack.data() + cf.base;
+                                regs[ins.a] = std::move(r);
+                                break;
+                            }
+                            if (fn->native_closure) {
+                                JsVal r = fn->native_closure(lim, std::span<const JsVal>(regs + ins.a + 1, ins.b));
+                                regs = pool.stack.data() + cf.base;
+                                regs[ins.a] = std::move(r);
+                                break;
+                            }
+                            // Zero-alloc JS-to-JS call frame push!
+                            if (++lim.recursion > MaxRecursionDepth || fp + 1 >= pool.frames.size()) [[unlikely]] {
+                                throw JsError("Recursion depth exceeded", true);
+                            }
+                            const std::size_t new_base = cf.base + ins.a + 1;
+                            ++fp;
+                            const JsProto* cpr = fn->proto.get();
+                            if (cpr->num_boxes == 0 && ins.b == cpr->num_params &&
+                                new_base + cpr->max_regs + 4 <= pool.stack.size()) [[likely]] {
+                                if (fp > max_fp_used) max_fp_used = fp;
+                                JsVmFrame& nf = pool.frames[fp];
+                                nf.proto = cpr;
+                                nf.fn = fn;
+                                nf.pc = 0;
+                                nf.base = new_base;
+                                nf.ret_slot = ins.a;
+                                if (!nf.boxes.empty()) [[unlikely]] nf.boxes.clear();
+                                if (!nf.tries.empty()) [[unlikely]] nf.tries.clear();
+                                if (new_base + cpr->max_regs + 4 > high_water) high_water = new_base + cpr->max_regs + 4;
+                                pool.active_top = new_base + cpr->max_regs;
+                                pool.active_fp = fp + 1;
+                            } else {
+                                init_frame(fp, fn, new_base, ins.b, ins.a, nullptr);
+                            }
+                            goto switch_frame;
+                        }
+                        case Op::Return: {
+                            JsVal rv{};
+                            if (ins.b != 0) move_jsval(rv, regs[ins.a]);
+                            if (!cf.tries.empty()) [[unlikely]] {
+                                if (auto done = try_return(std::move(rv))) return std::move(*done);
+                                goto switch_frame;
+                            }
+                            if (fp == entry_fp) return rv;
+                            const std::uint16_t ret_slot = cf.ret_slot;
+                            --lim.recursion;
+                            --fp;
+                            JsVmFrame& caller = pool.frames[fp];
+                            move_jsval(pool.stack[caller.base + ret_slot], rv);
+                            pool.active_top = caller.base + caller.proto->max_regs;
+                            pool.active_fp = fp + 1;
+                            goto switch_frame;
+                        }
+                        case Op::ExportDefault:
+                            if (!out_export || out_export->has_value()) throw JsError("Invalid export default");
+                            *out_export = regs[ins.a];
+                            break;
+
+                        case Op::EnterTry: {
+                            ActiveTry tr{};
+                            tr.desc = &pr->try_descs[ins.a];
+                            cf.tries.push_back(std::move(tr));
+                            break;
+                        }
+                        case Op::LeaveTry:
+                            if (!cf.tries.empty()) cf.tries.pop_back();
+                            break;
+                        case Op::LeaveTryFinally: {
+                            ActiveTry& tr = cf.tries.back();
+                            tr.in_finally = true;
+                            tr.pending = ActiveTry::Pending::None;
+                            cf.pc = tr.desc->finally_pc;
+                            break;
+                        }
+                        case Op::EndFinally: {
+                            ActiveTry tr = std::move(cf.tries.back());
+                            cf.tries.pop_back();
+                            if (tr.pending == ActiveTry::Pending::Jump) {
+                                try_jump(tr.pending_pc, tr.pending_unwind);
+                            } else if (tr.pending == ActiveTry::Pending::Return) {
+                                if (auto done = try_return(std::move(tr.pending_val))) return std::move(*done);
+                                goto switch_frame;
+                            } else if (tr.pending == ActiveTry::Pending::Throw) {
+                                throw JsError(tr.pending_err);
+                            }
+                            break;
+                        }
+                        case Op::ExitViaTry: {
+                            const std::size_t target = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                            try_jump(target, ins.a);
+                            break;
+                        }
+                        case Op::Throw:
+                            throw JsError(regs[ins.a].to_str());
+                    }
+                }
+            switch_frame:;
+            }
+        } catch (const JsError& err) {
+            if (!handle_error(err)) throw;
         }
-        auto re_obj = std::make_shared<JsObj>();
-        auto test_fn = std::make_shared<JsFn>();
-        test_fn->native = [compiled = std::move(compiled)](RuntimeLimits& l, std::span<const JsVal> ta) -> JsVal {
-            if (ta.empty()) {
-                l.tick(0);
-                return JsVal{std::regex_search(std::string_view{}.begin(), std::string_view{}.end(), *compiled)};
-            }
-            if (auto* ps = std::get_if<std::string>(&ta[0].v)) {
-                if (ps->size() > 16384) throw JsError("RegExp input too long");
-                l.tick(ps->size());
-                return JsVal{std::regex_search(*ps, *compiled)};
-            }
-            std::string input = ta[0].to_str();
-            if (input.size() > 16384) throw JsError("RegExp input too long");
-            l.tick(input.size());
-            return JsVal{std::regex_search(input, *compiled)};
-        };
-        re_obj->set("test", JsVal{std::move(test_fn)});
-        re_obj->set("source", JsVal{std::move(pat)});
-        return JsVal{std::move(re_obj)};
-    };
-    g->define("RegExp", JsVal{regex_fn}, true);
+    }
+}
 
-    auto json_ns = std::make_shared<JsObj>();
-    auto jparse = std::make_shared<JsFn>();
-    jparse->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-        if (args.empty()) throw JsError("JSON.parse requires input");
-        auto p = json::parse(args[0].to_str());
-        if (!p) throw JsError("Invalid JSON");
-        return json_to_js(*p);
-    };
-    auto jstr = std::make_shared<JsFn>();
-    jstr->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-        return JsVal{args.empty() ? std::string("null") : json::stringify(js_to_json(args[0]))};
-    };
-    json_ns->set("parse", JsVal{jparse});
-    json_ns->set("stringify", JsVal{jstr});
-    json_ns->frozen = true;
-    g->define("JSON", JsVal{json_ns}, true);
-
-    auto obj_ns = std::make_shared<JsObj>();
-    auto freeze_fn = std::make_shared<JsFn>();
-    freeze_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-        if (args.empty()) return JsVal{};
-        if (args[0].is_obj()) std::get<ObjPtr>(args[0].v)->frozen = true;
-        else if (args[0].is_arr()) std::get<ArrPtr>(args[0].v)->frozen = true;
-        return args[0];
-    };
-    obj_ns->set("freeze", JsVal{freeze_fn});
-
-    auto has_own_fn = std::make_shared<JsFn>();
-    has_own_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-        if (args.size() < 2 || !args[0].is_obj()) return JsVal{false};
-        return JsVal{std::get<ObjPtr>(args[0].v)->has_own(args[1].to_str())};
-    };
-    obj_ns->set("hasOwn", JsVal{has_own_fn});
-
-    auto keys_fn = std::make_shared<JsFn>();
-    keys_fn->native = [](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-        auto arr = std::make_shared<JsArr>();
-        if (!args.empty() && args[0].is_obj()) {
-            for (const auto& [k, _] : std::get<ObjPtr>(args[0].v)->props) {
-                arr->items.push_back(JsVal{k});
-            }
-        }
-        return JsVal{arr};
-    };
-    obj_ns->set("keys", JsVal{keys_fn});
-    obj_ns->frozen = true;
-    g->define("Object", JsVal{obj_ns}, true);
-
-    auto reflect_ns = std::make_shared<JsObj>();
-    reflect_ns->set("ownKeys", JsVal{keys_fn});
-    reflect_ns->frozen = true;
-    g->define("Reflect", JsVal{reflect_ns}, true);
-
-    // Deterministic Math: Math.random throws 'unavailable' matching V2 PurePluginInterpreter Bootstrap
-    auto math_ns = std::make_shared<JsObj>();
-    auto add_math1 = [&](std::string_view name, double (*fn)(double)) {
-        auto f = std::make_shared<JsFn>();
-        f->native = [fn](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
-            return JsVal{fn(a.empty() || !a[0].is_num() ? 0.0 : std::get<double>(a[0].v))};
-        };
-        math_ns->set(name, JsVal{f});
-    };
-    add_math1("floor", std::floor);
-    add_math1("ceil", std::ceil);
-    add_math1("round", std::round);
-    add_math1("trunc", std::trunc);
-    add_math1("abs", std::fabs);
-    add_math1("sqrt", std::sqrt);
-    auto mmin = std::make_shared<JsFn>();
-    mmin->native = [](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
-        double m = a.empty() ? 0.0 : (a[0].is_num() ? std::get<double>(a[0].v) : 0.0);
-        for (std::size_t i = 1; i < a.size(); ++i) if (a[i].is_num()) m = std::min(m, std::get<double>(a[i].v));
-        return JsVal{m};
-    };
-    auto mmax = std::make_shared<JsFn>();
-    mmax->native = [](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
-        double m = a.empty() ? 0.0 : (a[0].is_num() ? std::get<double>(a[0].v) : 0.0);
-        for (std::size_t i = 1; i < a.size(); ++i) if (a[i].is_num()) m = std::max(m, std::get<double>(a[i].v));
-        return JsVal{m};
-    };
-    math_ns->set("min", JsVal{mmin});
-    math_ns->set("max", JsVal{mmax});
-    auto math_rand = std::make_shared<JsFn>();
-    math_rand->native = [](RuntimeLimits&, std::span<const JsVal>) -> JsVal {
-        throw JsError("unavailable");
-    };
-    math_ns->set("random", JsVal{math_rand});
-    math_ns->frozen = true;
-    g->define("Math", JsVal{math_ns}, true);
-
-    return g;
+JsVal invoke_fn(const FnPtr& fn, std::span<const JsVal> args, RuntimeLimits& lim) {
+    lim.tick();
+    if (fn->native_ptr) {
+        if (++lim.recursion > MaxRecursionDepth) throw JsError("Recursion depth exceeded", true);
+        struct RGuard { std::size_t& r; ~RGuard() { --r; } } rg{lim.recursion};
+        return fn->native_ptr(lim, args);
+    }
+    if (fn->native_closure) {
+        if (++lim.recursion > MaxRecursionDepth) throw JsError("Recursion depth exceeded", true);
+        struct RGuard { std::size_t& r; ~RGuard() { --r; } } rg{lim.recursion};
+        return fn->native_closure(lim, args);
+    }
+    return js_vm_execute(fn.get(), args, lim, nullptr);
 }
 
 } // namespace
@@ -1671,13 +3131,10 @@ std::optional<std::string> run_pure_plugin(const PurePluginRequest& req) {
         lim.deadline_ns = monotonic_ns() + static_cast<std::int64_t>(req.timeout_ms) * 1'000'000LL;
         lim.approx_bytes = req.source.size() + req.markdown.size();
 
-        auto toks = tokenize(req.source);
-        JsParser parser(std::move(toks));
-        auto stmts = parser.parse_module();
-
-        auto env = build_deterministic_globals();
+        auto proto = compile_cached_js(req.source);
+        JsFn mod_fn{std::move(proto), {}, nullptr, {}};
         std::optional<JsVal> default_export;
-        (void)exec_stmts(stmts, env, lim, &default_export);
+        (void)js_vm_execute(&mod_fn, {}, lim, &default_export);
 
         if (!default_export || !default_export->is_obj()) return std::nullopt;
         auto def = std::get<ObjPtr>(default_export->v);
@@ -1710,31 +3167,31 @@ std::optional<std::string> run_pure_plugin(const PurePluginRequest& req) {
             if (!act_val.is_fn()) return std::nullopt;
             auto hooks_api = std::make_shared<JsObj>();
             auto on_fn = std::make_shared<JsFn>();
-            on_fn->native = [&](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            on_fn->native_closure = [&](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
                 if (args.size() < 2 || !args[0].is_str()) throw JsError("registration");
                 register_on(std::get<std::string>(args[0].v), args[1]);
                 return JsVal{};
             };
-            hooks_api->set("on", JsVal{on_fn});
+            hooks_api->set("on", JsVal{std::move(on_fn)});
             hooks_api->frozen = true;
             auto cfg_obj = std::make_shared<JsObj>();
             cfg_obj->frozen = true;
             auto act_ctx = std::make_shared<JsObj>();
-            act_ctx->set("hooks", JsVal{hooks_api});
-            act_ctx->set("config", JsVal{cfg_obj});
+            act_ctx->set("hooks", JsVal{std::move(hooks_api)});
+            act_ctx->set("config", JsVal{std::move(cfg_obj)});
             act_ctx->frozen = true;
-            std::array<JsVal, 1> act_args = {JsVal{act_ctx}};
+            std::array<JsVal, 1> act_args = {JsVal{std::move(act_ctx)}};
             (void)invoke_fn(std::get<FnPtr>(act_val.v), act_args, lim);
         }
         if (!registered_handler) return std::nullopt;
 
         auto next_fn = std::make_shared<JsFn>();
-        next_fn->native = [md = req.markdown](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+        next_fn->native_closure = [md = req.markdown](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
             JsVal val = (args.empty() || args[0].is_undef()) ? JsVal{md} : args[0];
             auto res = std::make_shared<JsObj>();
             res->set("continue", JsVal{true});
             res->set("value", std::move(val));
-            return JsVal{res};
+            return JsVal{std::move(res)};
         };
 
         auto empty_items = std::make_shared<JsObj>();
@@ -1746,12 +3203,12 @@ std::optional<std::string> run_pure_plugin(const PurePluginRequest& req) {
         auto hook_ctx = std::make_shared<JsObj>();
         hook_ctx->set("hookName", JsVal{std::string(PureRenderHook)});
         hook_ctx->set("payload", JsVal{req.markdown});
-        hook_ctx->set("items", JsVal{empty_items});
-        hook_ctx->set("hooks", JsVal{cur_hooks});
-        hook_ctx->set("next", JsVal{next_fn});
+        hook_ctx->set("items", JsVal{std::move(empty_items)});
+        hook_ctx->set("hooks", JsVal{std::move(cur_hooks)});
+        hook_ctx->set("next", JsVal{std::move(next_fn)});
         hook_ctx->frozen = true;
 
-        std::array<JsVal, 1> run_args = {JsVal{hook_ctx}};
+        std::array<JsVal, 1> run_args = {JsVal{std::move(hook_ctx)}};
         JsVal raw = invoke_fn(registered_handler, run_args, lim);
 
         std::string final_md;
@@ -1769,7 +3226,7 @@ std::optional<std::string> run_pure_plugin(const PurePluginRequest& req) {
             return std::nullopt;
         }
 
-        if (final_md.size() > MaxMarkdownBytes || final_md.find('\0') != std::string::npos || !is_valid_utf8(final_md)) {
+        if (final_md.size() > MaxMarkdownBytes || !is_valid_utf8_no_nul(final_md)) {
             return std::nullopt;
         }
         return final_md;
@@ -1786,7 +3243,7 @@ int execute_pure_plugin_stdio(std::span<const std::uint8_t> json_request_bytes, 
     if (!parsed || !parsed->is_object()) return 2;
 
     const auto& obj = parsed->as_object();
-    if (obj.size() != 4) return 2; // Disallow unmapped or missing members
+    if (obj.size() != 4) return 2;
 
     PurePluginRequest req{};
     bool has_id = false, has_source = false, has_md = false, has_timeout = false;
@@ -1816,13 +3273,10 @@ JsHookResult run_v1_plugin_hook(const JsHookRequest& req) {
         lim.deadline_ns = monotonic_ns() + static_cast<std::int64_t>(std::clamp(req.timeout_ms, 1, 1000)) * 1'000'000LL;
         lim.approx_bytes = req.source.size() + req.payload_json.size();
 
-        auto toks = tokenize(req.source);
-        JsParser parser(std::move(toks));
-        auto stmts = parser.parse_module();
-
-        auto env = build_deterministic_globals();
+        auto proto = compile_cached_js(req.source);
+        JsFn mod_fn{std::move(proto), {}, nullptr, {}};
         std::optional<JsVal> default_export;
-        (void)exec_stmts(stmts, env, lim, &default_export);
+        (void)js_vm_execute(&mod_fn, {}, lim, &default_export);
 
         if (!default_export || !default_export->is_obj()) {
             out.error = "JS plugin must export default object.";
@@ -1842,16 +3296,16 @@ JsHookResult run_v1_plugin_hook(const JsHookRequest& req) {
             if (act.is_fn()) {
                 auto hapi = std::make_shared<JsObj>();
                 auto on_fn = std::make_shared<JsFn>();
-                on_fn->native = [&](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+                on_fn->native_closure = [&](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
                     if (a.size() >= 2 && a[0].is_str() && std::get<std::string>(a[0].v) == req.hook_name && a[1].is_fn()) {
                         handler = std::get<FnPtr>(a[1].v);
                     }
                     return JsVal{};
                 };
-                hapi->set("on", JsVal{on_fn});
+                hapi->set("on", JsVal{std::move(on_fn)});
                 auto act_ctx = std::make_shared<JsObj>();
-                act_ctx->set("hooks", JsVal{hapi});
-                std::array<JsVal, 1> aa = {JsVal{act_ctx}};
+                act_ctx->set("hooks", JsVal{std::move(hapi)});
+                std::array<JsVal, 1> aa = {JsVal{std::move(act_ctx)}};
                 (void)invoke_fn(std::get<FnPtr>(act.v), aa, lim);
             }
         }
@@ -1862,16 +3316,20 @@ JsHookResult run_v1_plugin_hook(const JsHookRequest& req) {
         }
 
         auto hctx = std::make_shared<JsObj>();
+        hctx->props.reserve(5);
         hctx->set("pluginId", JsVal{req.plugin_id});
         hctx->set("hook", JsVal{req.hook_name});
-        if (auto pdoc = json::parse(req.payload_json)) hctx->set("payload", json_to_js(*pdoc));
+        if (req.payload_json == "{}") hctx->set("payload", JsVal{std::make_shared<JsObj>()});
+        else if (auto pdoc = json::parse(req.payload_json)) hctx->set("payload", json_to_js(*pdoc));
         else hctx->set("payload", JsVal{req.payload_json});
-        if (auto cdoc = json::parse(req.config_json)) hctx->set("config", json_to_js(*cdoc));
+        if (req.config_json == "{}") hctx->set("config", JsVal{std::make_shared<JsObj>()});
+        else if (auto cdoc = json::parse(req.config_json)) hctx->set("config", json_to_js(*cdoc));
         auto cap_obj = std::make_shared<JsObj>();
+        cap_obj->props.reserve(req.capabilities.size());
         for (const auto& c : req.capabilities) cap_obj->set(c, JsVal{true});
-        hctx->set("capabilities", JsVal{cap_obj});
+        hctx->set("capabilities", JsVal{std::move(cap_obj)});
 
-        std::array<JsVal, 1> hargs = {JsVal{hctx}};
+        std::array<JsVal, 1> hargs = {JsVal{std::move(hctx)}};
         JsVal res = invoke_fn(handler, hargs, lim);
         out.ok = true;
         out.result_json = json::stringify(js_to_json(res));
