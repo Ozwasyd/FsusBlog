@@ -542,6 +542,10 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
     proj->generation_header = snap->generation_header;
     proj->bound_snapshot = snap;
     const std::size_t max_sz = std::min<std::size_t>(wire::limits::PublicArticleHotMaxSize, ranked_ptrs.size());
+    proj->ranked_views.reserve(max_sz);
+    for (const auto* article : ranked_ptrs.first(max_sz)) {
+        proj->ranked_views.emplace_back(article->id, article->views);
+    }
     proj->frames_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
     proj->etags_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
     for (std::size_t sz = 1; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
@@ -1183,6 +1187,14 @@ void Publications::refresh_hot_articles_from_db(pg::PgPool& pool, pg::DbClass db
         }
 
         if (!is_current_raw(snap.get()) || !lease_.is_current()) return;
+        // The same snapshot supplies immutable titles for the ranked IDs.
+        const auto current = current_hot();
+        const bool same_snapshot = current && !current->frames_by_size.empty() &&
+            current->bound_snapshot.lock().get() == snap.get();
+        if (same_snapshot && views.size() == wire::limits::PublicArticleHotMaxSize &&
+            current->ranked_views == views) {
+            return;
+        }
         std::vector<contracts::PublishedArticleRecord> overlay;
         overlay.reserve(wire::limits::PublicArticleHotMaxSize);
         std::unordered_set<std::int32_t> seen;
@@ -1204,6 +1216,12 @@ void Publications::refresh_hot_articles_from_db(pg::PgPool& pool, pg::DbClass db
             if (overlay.size() >= wire::limits::PublicArticleHotMaxSize) break;
             const auto& a = snap->articles[idx];
             if (seen.insert(a.id).second) append(a, a.views);
+        }
+        if (same_snapshot &&
+            std::ranges::equal(current->ranked_views, overlay, {}, {}, [](const auto& article) {
+                return std::pair{article.id, article.views};
+            })) {
+            return;
         }
         std::vector<const contracts::PublishedArticleRecord*> ranked;
         ranked.reserve(overlay.size());
