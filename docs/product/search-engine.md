@@ -48,7 +48,7 @@ Covers both **zero-database-query public search** (built inside `PublicSnapshot`
   - **Continuation Page Patch (V2, `page >= 2`)**: 108 B `FSPT` v4 header (`<= 64 KiB` patch on `<= 512 KiB` page), negotiated via `Accept: application/vnd.fsus.search-patch` + `baseGeneration` + `If-None-Match` (`X-Fsus-Search-Corpus-Target-Digest`).
 - **Wide Corpus (`GET|HEAD /api/v2/public/search-corpus/wide/v1/manifest.aeds` & `pages/{page}`)**: Caps `512` pages / `256 MiB`. Shares RAM buffers with local corpus up to `32 MiB`; above `32 MiB`, spools to an unlinked `0600` temp file (reusing the prior spool FD when manifest SHA-256 matches) and serves pages locklessly via `pread_exact`.
 - The browser can retain a complete IndexedDB window after verifying each page digest. Its shared buffer counts once toward the `32 MiB` per-search cache. When only part of a window fits, each retained page has its own buffer.
-- Short ASCII prefix scoring reads titles, summaries and the referenced taxonomy names from admitted FSPK pages. Each corpus-wide ranking pass computes a dictionary entry's counts once per page. Result hydration decodes article cards for the selected rows.
+- Short ASCII prefix scoring reads titles, summaries and the referenced taxonomy names from admitted FSPK pages. A metadata scan computes a dictionary entry's counts once per page. For wide queries with one short prefix, the second pass reuses the first pass's weights when the verified pages and the weights fit within 32 MiB. Result hydration decodes article cards for the selected rows.
 
 ### 3.4 Author Full-Text & Property Search
 

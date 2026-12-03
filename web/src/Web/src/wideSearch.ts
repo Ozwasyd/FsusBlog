@@ -1,7 +1,7 @@
 import { ApiError, ProtocolError } from '../../Contracts/aeds.ts'
 import {
-  accumulateGlobalCorpusStats, createGlobalCorpusStats, decodeCorpusDocuments, encodeLocalSearchResult,
-  finalizeGlobalCorpusStats, planLocalSearchQuery, queryCorpusPage, scoreAdmittedCorpusPageGlobal,
+  accumulateGlobalCorpusStats, allocateSinglePrefixWeights, createGlobalCorpusStats, decodeCorpusDocuments,
+  encodeLocalSearchResult, finalizeGlobalCorpusStats, planLocalSearchQuery, queryCorpusPage, scoreAdmittedCorpusPageGlobal,
   selectGlobalTieredHits, type PublicSearchSort,
 } from '../../Contracts/local-search.ts'
 import type { SearchQueryPlan } from '../../Contracts/search-query-plan.ts'
@@ -71,17 +71,34 @@ type ScanPages = (visit: (bytes: Uint8Array<ArrayBuffer>, page: WideSearchPage) 
 async function rankPages(
   plan: SearchQueryPlan,
   sort: PublicSearchSort,
+  manifest: WideSearchManifest,
   scan: ScanPages,
 ) {
+  // Reserve scratch from the bytes left after retaining the entire pinned corpus.
+  const prefixWeights = allocateSinglePrefixWeights(plan, manifest.documentCount,
+    maxVerifiedPageCacheBytes - manifest.byteCount)
+  let pageIndex = 0
+  let rowOffset = 0
+  function weightsFor(page: WideSearchPage) {
+    if (!prefixWeights) return undefined
+    if (manifest.pages[pageIndex] !== page) throw new ProtocolError('Invalid wide search ranking page order')
+    pageIndex++
+    const start = rowOffset
+    rowOffset += page.documentCount
+    return prefixWeights.subarray(start, rowOffset)
+  }
+
   // Pass 1: exact corpus-wide statistics across all pages so ranking is invariant to partitioning
   const stats = createGlobalCorpusStats()
-  await scan(bytes => accumulateGlobalCorpusStats(bytes, plan, stats))
+  await scan((bytes, page) => accumulateGlobalCorpusStats(bytes, plan, stats, weightsFor(page)))
   finalizeGlobalCorpusStats(stats)
 
   // Pass 2: concept-aware scoring using global statistics
+  pageIndex = 0
+  rowOffset = 0
   const hits: { position: number; id: number; publishedAt: number; score: number; tier: 0 | 1 }[] = []
   await scan((bytes, page) => {
-    for (const hit of scoreAdmittedCorpusPageGlobal(bytes, plan, stats)) {
+    for (const hit of scoreAdmittedCorpusPageGlobal(bytes, plan, stats, weightsFor(page))) {
       hits.push({
         position: (page.number - 1) * rowsPerSlot + hit.row,
         id: hit.id,
@@ -302,7 +319,7 @@ export function createWideSearch() {
         const current = cached && sameOwner(cached.corpus, corpus) && sameIdentity(cached.corpus.manifest, manifest) &&
           cached.sort === sort && cached.normalizedQuery === plan.normalizedText
           ? cached
-          : { corpus, normalizedQuery: plan.normalizedText, sort, positions: await rankPages(plan, sort, scan) }
+          : { corpus, normalizedQuery: plan.normalizedText, sort, positions: await rankPages(plan, sort, manifest, scan) }
         ranking = current
         const frame = await readResults(manifest, current.positions, page, size, read)
         check(scoring)
