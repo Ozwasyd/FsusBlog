@@ -41,11 +41,15 @@ private:
     };
     static constexpr std::size_t InlinePayload = 8;
     static constexpr std::size_t InlineRingCap = 16;
+    static constexpr std::size_t CopySlabCap = 16384; // Power-of-two circular byte slab for zero-alloc HEADERS frames
+    static constexpr std::size_t CopySlabMaxEntry = 4096;
     struct Frame {
         // Keep a small control payload adjacent to its header for writev.
         std::array<std::uint8_t, FrameHeaderSize + InlinePayload> prefix;
         std::uint8_t prefix_size = FrameHeaderSize;
+        std::uint16_t slab_consume = 0;
         std::unique_ptr<std::uint8_t[]> copied;
+        Connection::Owner pin; // Direct zero-map pin when owner has zero owned-body charge (shared snapshots / file chunks)
         std::span<const std::uint8_t> data;
         Charge* charge = nullptr;
         std::size_t sent = 0;
@@ -59,6 +63,10 @@ private:
     std::unordered_map<const http::Response*, Charge> owners_;
     std::array<Frame, InlineRingCap> inline_ring_{};
     std::unique_ptr<Frame[]> heap_ring_;
+    std::unique_ptr<std::uint8_t[]> copy_slab_;
+    std::size_t slab_head_ = 0;
+    std::size_t slab_tail_ = 0;
+    std::size_t slab_used_ = 0;
     std::size_t cap_ = InlineRingCap;
     std::size_t head_ = 0;
     std::size_t count_ = 0;

@@ -122,6 +122,22 @@ private:
         Stream(const Stream&) = delete;
         Stream& operator=(const Stream&) = delete;
 
+        void reset_for_reuse() noexcept {
+            request.reset_for_reuse();
+            if (request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(request.body);
+            length.reset();
+            response.reset();
+            file.reset();
+            send_credit = 65'535;
+            recv_window = LocalStreamRecvWindow;
+            recv_consumed = 0;
+            sent = 0;
+            received = 0;
+            method = http::Method::Get;
+            dispatched = false;
+            replied = false;
+        }
+
         http::Request request;
         std::optional<std::size_t> length;
         Owner response;
@@ -183,6 +199,9 @@ private:
     std::size_t active_streams_ = 0;
     using ReadyMask = std::uint64_t;
     static_assert(StreamCap == std::numeric_limits<ReadyMask>::digits);
+    ReadyMask active_mask_ = 0;
+    ReadyMask receiving_mask_ = 0;
+    ReadyMask replied_mask_ = 0;
     ReadyMask send_ready_ = 0;
     std::int64_t file_retry_ns_ = 0;
     unsigned cursor_ = 0;

@@ -240,6 +240,7 @@ namespace {
             return -1;
         case 7:
             if (ascii_iequals(name, "Referer")) return 4;
+            if (ascii_iequals(name, "Upgrade")) return 16;
             return -1;
         case 10:
             if (ascii_iequals(name, "User-Agent")) return 5;
@@ -254,6 +255,7 @@ namespace {
             return -1;
         case 14:
             if (ascii_iequals(name, "Content-Length")) return 10;
+            if (ascii_iequals(name, "Sec-Fetch-Site")) return 17;
             return -1;
         case 15:
             if (ascii_iequals(name, "Accept-Encoding")) return 11;
@@ -385,10 +387,106 @@ std::span<const std::uint8_t> Request::require_aeds_body(std::size_t max_bytes) 
     return body;
 }
 
+namespace {
+
+[[nodiscard]] inline int classify_fast_response_header(std::string_view name) noexcept {
+    switch (name.size()) {
+        case 4:
+            if (ascii_iequals(name, "Vary")) return static_cast<int>(Response::FastHeaderId::Vary);
+            if (ascii_iequals(name, "ETag")) return static_cast<int>(Response::FastHeaderId::ETag);
+            return -1;
+        case 6:
+            if (ascii_iequals(name, "Pragma")) return static_cast<int>(Response::FastHeaderId::Pragma);
+            return -1;
+        case 11:
+            if (ascii_iequals(name, "Retry-After")) return static_cast<int>(Response::FastHeaderId::RetryAfter);
+            return -1;
+        case 13:
+            if (ascii_iequals(name, "Cache-Control")) return static_cast<int>(Response::FastHeaderId::CacheControl);
+            return -1;
+        case 16:
+            if (ascii_iequals(name, "Content-Encoding")) return static_cast<int>(Response::FastHeaderId::ContentEncoding);
+            return -1;
+        case 19:
+            if (ascii_iequals(name, wire::headers::SearchTotal)) return static_cast<int>(Response::FastHeaderId::SearchTotal);
+            return -1;
+        case 25:
+            if (ascii_iequals(name, wire::headers::SearchIndexPages)) return static_cast<int>(Response::FastHeaderId::SearchIndexPages);
+            return -1;
+        case 30:
+            if (ascii_iequals(name, wire::headers::SearchIndexGeneration)) return static_cast<int>(Response::FastHeaderId::SearchIndexGeneration);
+            return -1;
+        case 35:
+            if (ascii_iequals(name, wire::headers::PublicArticleMediaPresent)) return static_cast<int>(Response::FastHeaderId::PublicArticleMediaPresent);
+            return -1;
+        default:
+            return -1;
+    }
+}
+
+} // namespace
+
+std::optional<std::string_view> Response::header(std::string_view name) const noexcept {
+    const int fast_id = classify_fast_response_header(name);
+    if (fast_id >= 0) {
+        const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
+        if ((fast_header_mask_ & bit) != 0) {
+            const auto target = static_cast<FastHeaderId>(fast_id);
+            for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+                if (fast_headers_[i].id == target) return fast_headers_[i].value();
+            }
+        }
+    }
+    for (const auto& h : headers) {
+        if (ascii_iequals(h.name, name)) return h.value;
+    }
+    return std::nullopt;
+}
+
 void Response::set_header(std::string_view name, std::string_view value) {
+    const int fast_id = classify_fast_response_header(name);
+    if (fast_id >= 0) {
+        const auto fid = static_cast<FastHeaderId>(fast_id);
+        const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
+        if (value.size() <= kInlineFastHeaderMaxVal) {
+            if ((fast_header_mask_ & bit) != 0) {
+                for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+                    if (fast_headers_[i].id == fid) {
+                        if (!value.empty()) std::memcpy(fast_headers_[i].val, value.data(), value.size());
+                        fast_headers_[i].len = static_cast<std::uint8_t>(value.size());
+                        return;
+                    }
+                }
+            }
+            if (fast_header_count_ < kInlineFastHeaders) {
+                if (!headers.empty()) {
+                    std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, name); });
+                }
+                auto& dst = fast_headers_[fast_header_count_++];
+                dst.id = fid;
+                if (!value.empty()) std::memcpy(dst.val, value.data(), value.size());
+                dst.len = static_cast<std::uint8_t>(value.size());
+                fast_header_mask_ |= bit;
+                return;
+            }
+        }
+        // Value exceeds inline capacity or inline slots full: evict any inline copy before storing in vector.
+        if ((fast_header_mask_ & bit) != 0) {
+            for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+                if (fast_headers_[i].id == fid) {
+                    for (std::uint8_t j = i + 1; j < fast_header_count_; ++j) {
+                        fast_headers_[j - 1] = fast_headers_[j];
+                    }
+                    --fast_header_count_;
+                    fast_header_mask_ = static_cast<std::uint16_t>(fast_header_mask_ & ~bit);
+                    break;
+                }
+            }
+        }
+    }
     for (auto& h : headers) {
         if (ascii_iequals(h.name, name)) {
-            h.value = std::string(value);
+            h.value.assign(value);
             return;
         }
     }
@@ -396,7 +494,26 @@ void Response::set_header(std::string_view name, std::string_view value) {
 }
 
 void Response::remove_header(std::string_view name) {
-    std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, name); });
+    const int fast_id = classify_fast_response_header(name);
+    if (fast_id >= 0) {
+        const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
+        if ((fast_header_mask_ & bit) != 0) {
+            const auto fid = static_cast<FastHeaderId>(fast_id);
+            for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+                if (fast_headers_[i].id == fid) {
+                    for (std::uint8_t j = i + 1; j < fast_header_count_; ++j) {
+                        fast_headers_[j - 1] = fast_headers_[j];
+                    }
+                    --fast_header_count_;
+                    fast_header_mask_ = static_cast<std::uint16_t>(fast_header_mask_ & ~bit);
+                    break;
+                }
+            }
+        }
+    }
+    if (!headers.empty()) {
+        std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, name); });
+    }
 }
 
 void Response::add_set_cookie(std::string_view name, std::string_view value, const CookieOptions& opts) {

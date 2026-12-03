@@ -253,6 +253,15 @@ private:
 [[nodiscard]] std::ptrdiff_t recv_nonblocking(int fd, std::span<std::uint8_t> buf, bool& would_block) noexcept;
 [[nodiscard]] std::ptrdiff_t writev_nonblocking(int fd, std::span<const IoSpan> spans, bool& would_block) noexcept;
 [[nodiscard]] std::ptrdiff_t sendfile_nonblocking(int sock_fd, int file_fd, std::uint64_t offset, std::size_t count, bool& would_block) noexcept;
+// Coalesces HTTP headers + sendfile body in one syscall on macOS (sf_hdtr) or MSG_MORE + sendfile on Linux.
+// Returns total bytes sent across headers (first) then file body, or -1 on fatal socket/file error.
+[[nodiscard]] std::ptrdiff_t sendfile_with_headers_nonblocking(
+    int sock_fd,
+    std::span<const std::uint8_t> headers,
+    int file_fd,
+    std::uint64_t offset,
+    std::size_t count,
+    bool& would_block) noexcept;
 void close_fd(int fd) noexcept;
 
 // Non-blocking UDP Socket Primitives (used by Native QUIC v1 / HTTP/3 Engine)

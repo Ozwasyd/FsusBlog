@@ -88,11 +88,14 @@ struct WafCompiledSnapshot {
 };
 
 struct WafEngineState {
+    static constexpr std::uint8_t kModeReadOnly = 1u << 0;
+    static constexpr std::uint8_t kModeIpOrRules = 1u << 1;
+    static constexpr std::uint8_t kModeCrawlerSpoof = 1u << 2;
+
     std::mutex writer_mu; // ONLY acquired by rare admin WAF rule/option writes, NEVER on HTTP hot path!
     std::shared_ptr<const WafCompiledSnapshot> canonical_snap = std::make_shared<WafCompiledSnapshot>();
     WaitFreeStripedRcu<WafCompiledSnapshot> rcu_;
-    std::atomic<bool> has_ip_or_rule_filters{false};
-    std::atomic<bool> read_only_breaker{false};
+    alignas(64) std::atomic<std::uint8_t> fast_mode{0};
     StripedCounter requests_inspected;
     StripedCounter requests_blocked;
     StripedCounter requests_challenged;
@@ -115,11 +118,21 @@ struct WafEngineState {
 
     void publish_locked(std::shared_ptr<const WafCompiledSnapshot> next) noexcept {
         canonical_snap = next;
-        const bool active_filters = next->enabled &&
-            (next->block_cidrs.interval_count() > 0 || next->challenge_cidrs.interval_count() > 0 ||
-             !next->rules.empty() || next->block_spoofed_crawlers);
-        has_ip_or_rule_filters.store(active_filters, std::memory_order_release);
+        std::uint8_t snap_bits = 0;
+        if (next->enabled) {
+            if (next->block_cidrs.interval_count() > 0 || next->challenge_cidrs.interval_count() > 0 ||
+                !next->rules.empty()) {
+                snap_bits |= kModeIpOrRules;
+            }
+            if (next->block_spoofed_crawlers) {
+                snap_bits |= kModeCrawlerSpoof;
+            }
+        }
         rcu_.store(std::move(next));
+        std::uint8_t cur = fast_mode.load(std::memory_order_relaxed);
+        while (!fast_mode.compare_exchange_weak(
+            cur, static_cast<std::uint8_t>((cur & kModeReadOnly) | snap_bits),
+            std::memory_order_release, std::memory_order_relaxed)) {}
     }
 
     int adaptive_pow_difficulty() {
@@ -259,11 +272,15 @@ std::mutex g_audit_spill_mu;
 } // namespace
 
 void set_v1_read_only_circuit_breaker(bool enabled) noexcept {
-    waf_engine().read_only_breaker.store(enabled, std::memory_order_release);
+    if (enabled) {
+        waf_engine().fast_mode.fetch_or(WafEngineState::kModeReadOnly, std::memory_order_release);
+    } else {
+        waf_engine().fast_mode.fetch_and(static_cast<std::uint8_t>(~WafEngineState::kModeReadOnly), std::memory_order_release);
+    }
 }
 
 bool is_v1_read_only_circuit_breaker() noexcept {
-    return waf_engine().read_only_breaker.load(std::memory_order_acquire);
+    return (waf_engine().fast_mode.load(std::memory_order_acquire) & WafEngineState::kModeReadOnly) != 0;
 }
 
 std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
@@ -271,8 +288,12 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
     eng.requests_inspected.add();
     if (is_waf_exempt_path(req.path)) return std::nullopt;
 
+    // Single atomic load covers circuit breaker + IP/rule filters + crawler anti-spoof!
+    const std::uint8_t mode = eng.fast_mode.load(std::memory_order_acquire);
+    if (mode == 0) return std::nullopt;
+
     // 1. Global Read-Only Load Circuit-Breaker
-    if (eng.read_only_breaker.load(std::memory_order_acquire) &&
+    if ((mode & WafEngineState::kModeReadOnly) != 0 &&
         req.method != http::Method::Get && req.method != http::Method::Head) {
         eng.requests_blocked.add();
         if (req.path.starts_with("/api/")) {
@@ -281,7 +302,18 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
         return http::Response::text("Service temporarily in read-only protection mode.", 503);
     }
 
-    if (!eng.has_ip_or_rule_filters.load(std::memory_order_acquire)) return std::nullopt;
+    const std::uint8_t filter_bits = static_cast<std::uint8_t>(mode & (WafEngineState::kModeIpOrRules | WafEngineState::kModeCrawlerSpoof));
+    if (filter_bits == 0) return std::nullopt;
+
+    // Zero-RCU fast path: when no IP lists or custom rules are active, only crawler anti-spoof applies.
+    // Non-crawler requests bypass the WaitFreeStripedRcu guard entirely with 100% identical security semantics!
+    std::string_view ua = req.header("User-Agent").value_or("");
+    if (filter_bits == WafEngineState::kModeCrawlerSpoof) [[likely]] {
+        if (ua.empty() || !ua_claims_search_crawler(ua)) [[likely]] {
+            return std::nullopt;
+        }
+    }
+
     auto s = eng.read_guard();
     if (!s || !s->enabled) return std::nullopt;
 
@@ -320,7 +352,6 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
     if (ip4 && s->challenge_cidrs.contains_v4(*ip4)) return make_action_resp("challenge", "ip_challengelist");
 
     // 2. Zero-alloc Verified Search-Engine Crawler Anti-Spoofing Check (single-pass UA scan)
-    std::string_view ua = req.header("User-Agent").value_or("");
     if (s->block_spoofed_crawlers && !ua.empty()) {
         if (ua_claims_search_crawler(ua)) [[unlikely]] {
             if (!ip4) ip4 = IpCidrTable::parse_ipv4(req.remote_ip);

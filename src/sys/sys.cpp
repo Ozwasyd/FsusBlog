@@ -106,6 +106,10 @@ void configure_socket_common(int fd) noexcept {
 #endif
     int nodelay = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#if defined(__linux__) && defined(TCP_QUICKACK)
+    int quickack = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &quickack, sizeof(quickack));
+#endif
 }
 
 } // namespace
@@ -934,7 +938,7 @@ void BlockingSocket::writev_all(std::span<const std::span<const std::uint8_t>> b
     std::size_t idx = 0;
     std::size_t cur_off = 0;
     while (idx < buffers.size()) {
-        std::array<struct iovec, 16> iov{};
+        std::array<struct iovec, 64> iov;
         std::size_t cnt = 0;
         for (std::size_t j = idx; j < buffers.size() && cnt < iov.size(); ++j) {
             std::size_t start = (j == idx) ? cur_off : 0;
@@ -1441,7 +1445,7 @@ std::ptrdiff_t recv_nonblocking(int fd, std::span<std::uint8_t> buf, bool& would
 std::ptrdiff_t writev_nonblocking(int fd, std::span<const IoSpan> spans, bool& would_block) noexcept {
     would_block = false;
     if (spans.empty()) return 0;
-    std::array<struct iovec, 16> iov; // Only the populated prefix reaches writev.
+    std::array<struct iovec, 64> iov; // Only the populated prefix reaches writev.
     const std::size_t count = std::min<std::size_t>(spans.size(), iov.size());
     for (std::size_t i = 0; i < count; ++i) {
         iov[i].iov_base = const_cast<std::uint8_t*>(spans[i].data);
@@ -1489,6 +1493,69 @@ std::ptrdiff_t sendfile_nonblocking(int sock_fd, int file_fd, std::uint64_t offs
         }
         return -1;
     }
+#endif
+}
+
+std::ptrdiff_t sendfile_with_headers_nonblocking(
+    int sock_fd,
+    std::span<const std::uint8_t> headers,
+    int file_fd,
+    std::uint64_t offset,
+    std::size_t count,
+    bool& would_block) noexcept {
+    would_block = false;
+    if (headers.empty()) {
+        return sendfile_nonblocking(sock_fd, file_fd, offset, count, would_block);
+    }
+#if defined(__APPLE__)
+    struct iovec hdr_iov{};
+    hdr_iov.iov_base = const_cast<std::uint8_t*>(headers.data());
+    hdr_iov.iov_len = headers.size();
+    struct sf_hdtr hdtr{};
+    hdtr.headers = &hdr_iov;
+    hdtr.hdr_cnt = 1;
+    hdtr.trailers = nullptr;
+    hdtr.trl_cnt = 0;
+    // Per macOS sendfile(2): when headers are supplied, len specifies total bytes across header + file.
+    off_t len = static_cast<off_t>(headers.size() + count);
+    while (true) {
+        int rc = ::sendfile(file_fd, sock_fd, static_cast<off_t>(offset), &len, &hdtr, 0);
+        if (rc == 0) return static_cast<std::ptrdiff_t>(len);
+        if (errno == EINTR) {
+            if (len > 0) return static_cast<std::ptrdiff_t>(len);
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            would_block = true;
+            return static_cast<std::ptrdiff_t>(len);
+        }
+        return -1;
+    }
+#elif defined(__linux__)
+    int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+#if defined(MSG_MORE)
+    if (count > 0) flags |= MSG_MORE;
+#endif
+    std::size_t hdr_sent = 0;
+    while (hdr_sent < headers.size()) {
+        ssize_t n = ::send(sock_fd, headers.data() + hdr_sent, headers.size() - hdr_sent, flags);
+        if (n > 0) {
+            hdr_sent += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            would_block = true;
+            return static_cast<std::ptrdiff_t>(hdr_sent);
+        }
+        return -1;
+    }
+    if (count == 0) return static_cast<std::ptrdiff_t>(hdr_sent);
+    bool sf_wb = false;
+    const auto sf_n = sendfile_nonblocking(sock_fd, file_fd, offset, count, sf_wb);
+    if (sf_n < 0) return -1;
+    would_block = sf_wb;
+    return static_cast<std::ptrdiff_t>(hdr_sent) + sf_n;
 #endif
 }
 

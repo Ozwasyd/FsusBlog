@@ -70,10 +70,10 @@ public:
     std::vector<std::pair<std::string, std::string>> route_params;
     std::vector<std::uint8_t> body;
 
-    // O(1) indexed lookup slots for the 16 hottest HTTP headers (falls back to linear scan if unindexed)
-    static constexpr std::size_t kFastHdrSlots = 16;
+    // O(1) indexed lookup slots for the 18 hottest HTTP headers (falls back to linear scan if unindexed)
+    static constexpr std::size_t kFastHdrSlots = 18;
     std::array<std::int16_t, kFastHdrSlots> fast_hdr_idx_{
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     bool fast_hdr_indexed_ = false;
 
     void index_header_slot(std::string_view name, std::size_t idx) noexcept;
@@ -93,6 +93,11 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> require_aeds_body(std::size_t max_bytes) const;
 
     void reset_for_reuse() noexcept {
+        reset_non_headers_for_reuse();
+        headers.clear();
+    }
+
+    void reset_non_headers_for_reuse() noexcept {
         method = Method::Get;
         raw_method.clear();
         scheme.assign("http");
@@ -107,7 +112,6 @@ public:
         bulk_export_send_used = nullptr;
         allow_deferred_response = false;
         trace_id.clear();
-        headers.clear();
         query_params.clear();
         cookies.clear();
         route_params.clear();
@@ -157,6 +161,90 @@ public:
             use_default_content_type_ = false;
         }
     }
+
+    enum class FastHeaderId : std::uint8_t {
+        CacheControl = 0,
+        ContentEncoding = 1,
+        Vary = 2,
+        ETag = 3,
+        SearchIndexGeneration = 4,
+        PublicArticleMediaPresent = 5,
+        SearchTotal = 6,
+        SearchIndexPages = 7,
+        RetryAfter = 8,
+        Pragma = 9,
+        Count = 10,
+    };
+
+    struct FastHeaderSlot {
+        FastHeaderId id = FastHeaderId::CacheControl;
+        std::uint8_t len = 0;
+        char val[38]{};
+        [[nodiscard]] std::string_view value() const noexcept { return {val, len}; }
+    };
+
+    static constexpr std::size_t kInlineFastHeaders = 4;
+    static constexpr std::size_t kInlineFastHeaderMaxVal = 38;
+
+    [[nodiscard]] static constexpr std::string_view fast_header_name(FastHeaderId id) noexcept {
+        switch (id) {
+            case FastHeaderId::CacheControl: return "Cache-Control";
+            case FastHeaderId::ContentEncoding: return "Content-Encoding";
+            case FastHeaderId::Vary: return "Vary";
+            case FastHeaderId::ETag: return "ETag";
+            case FastHeaderId::SearchIndexGeneration: return wire::headers::SearchIndexGeneration;
+            case FastHeaderId::PublicArticleMediaPresent: return wire::headers::PublicArticleMediaPresent;
+            case FastHeaderId::SearchTotal: return wire::headers::SearchTotal;
+            case FastHeaderId::SearchIndexPages: return wire::headers::SearchIndexPages;
+            case FastHeaderId::RetryAfter: return "Retry-After";
+            case FastHeaderId::Pragma: return "Pragma";
+            default: return {};
+        }
+    }
+
+    [[nodiscard]] static constexpr std::string_view fast_header_lower_name(FastHeaderId id) noexcept {
+        switch (id) {
+            case FastHeaderId::CacheControl: return "cache-control";
+            case FastHeaderId::ContentEncoding: return "content-encoding";
+            case FastHeaderId::Vary: return "vary";
+            case FastHeaderId::ETag: return "etag";
+            case FastHeaderId::SearchIndexGeneration: return "x-fsus-search-index-generation";
+            case FastHeaderId::PublicArticleMediaPresent: return "x-fsus-public-article-media-present";
+            case FastHeaderId::SearchTotal: return "x-fsus-search-total";
+            case FastHeaderId::SearchIndexPages: return "x-fsus-search-index-pages";
+            case FastHeaderId::RetryAfter: return "retry-after";
+            case FastHeaderId::Pragma: return "pragma";
+            default: return {};
+        }
+    }
+
+    [[nodiscard]] static constexpr std::string_view fast_header_h1_prefix(FastHeaderId id) noexcept {
+        switch (id) {
+            case FastHeaderId::CacheControl: return "Cache-Control: ";
+            case FastHeaderId::ContentEncoding: return "Content-Encoding: ";
+            case FastHeaderId::Vary: return "Vary: ";
+            case FastHeaderId::ETag: return "ETag: ";
+            case FastHeaderId::SearchIndexGeneration: return "X-Fsus-Search-Index-Generation: ";
+            case FastHeaderId::PublicArticleMediaPresent: return "X-Fsus-Public-Article-Media-Present: ";
+            case FastHeaderId::SearchTotal: return "X-Fsus-Search-Total: ";
+            case FastHeaderId::SearchIndexPages: return "X-Fsus-Search-Index-Pages: ";
+            case FastHeaderId::RetryAfter: return "Retry-After: ";
+            case FastHeaderId::Pragma: return "Pragma: ";
+            default: return {};
+        }
+    }
+
+    std::array<FastHeaderSlot, kInlineFastHeaders> fast_headers_{};
+    std::uint8_t fast_header_count_ = 0;
+    std::uint16_t fast_header_mask_ = 0;
+
+    [[nodiscard]] std::span<const FastHeaderSlot> fast_headers() const noexcept {
+        return {fast_headers_.data(), fast_header_count_};
+    }
+    [[nodiscard]] bool has_fast_content_encoding() const noexcept {
+        return (fast_header_mask_ & (1u << static_cast<unsigned>(FastHeaderId::ContentEncoding))) != 0;
+    }
+    [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept;
 
     std::vector<HeaderPair> headers;
 

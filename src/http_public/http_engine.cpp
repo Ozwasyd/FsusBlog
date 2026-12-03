@@ -190,11 +190,12 @@ public:
         : instance_id_(next_instance_id()),
           buckets_(std::make_unique<std::array<Bucket, NumBuckets>>()) {}
 
-    [[nodiscard]] bool allow(std::string_view ip, std::size_t policy_slot, int rate_per_sec) noexcept {
+    [[nodiscard]] bool allow(std::string_view ip, std::size_t policy_slot, int rate_per_sec,
+                             std::int64_t now_ns = 0) noexcept {
         if (rate_per_sec <= 0) return false;
         const std::size_t slot = std::min<std::size_t>(policy_slot, 3);
         const std::uint64_t hash = static_cast<std::uint64_t>(TransparentStrHash{}(ip));
-        const std::int64_t now_ns = monotonic_ns();
+        if (now_ns <= 0) now_ns = monotonic_ns();
 
         const int max_batch = (rate_per_sec >= 128 && ip.size() <= 46)
             ? std::min<int>(32, std::max<int>(1, rate_per_sec / 32))
@@ -551,6 +552,18 @@ struct HttpServer::Impl {
         H2FileSlots& slots;
         bool charged = false;
     };
+    struct H3FileRead : http3::ServerConnection::FileRead {
+        explicit H3FileRead(H2FileSlots& slots) : slots(slots) {}
+        ~H3FileRead() {
+            if (charged) {
+                bytes.reset();
+                slots.release();
+            }
+        }
+
+        H2FileSlots& slots;
+        bool charged = false;
+    };
     H2FileSlots h2_file_slots{H2FileReadCap};
     WorkPool h2_file_work{H2FileReadCap};
 
@@ -575,7 +588,7 @@ struct HttpServer::Impl {
         general_work.start(n);
         cold_work.start(4);
         bulk_export_work.start(3);
-        if (cfg.enable_http2) h2_file_work.start(4);
+        if (cfg.enable_http2 || cfg.enable_http3) h2_file_work.start(4);
     }
 
     void wake_all_reactors() noexcept {
@@ -606,8 +619,8 @@ struct HttpServer::Impl {
         h2_file_work.join();
     }
 
-    bool check_ip_rate(std::string_view ip, std::size_t policy_slot, int limit_per_sec) {
-        bool ok = gcra_limiter.allow(ip, policy_slot, limit_per_sec);
+    bool check_ip_rate(std::string_view ip, std::size_t policy_slot, int limit_per_sec, std::int64_t now_ns = 0) {
+        bool ok = gcra_limiter.allow(ip, policy_slot, limit_per_sec, now_ns);
         if (!ok) stat_rate_limited.add();
         return ok;
     }
@@ -742,8 +755,11 @@ struct HttpServer::Impl {
     // Returns true if dynamic gzip exceeded reactor CPU budget and requires WorkPool offload
     bool maybe_apply_gzip(const Request& req, Response& resp) {
         if (resp.status != 200 || req.method == Method::Head || resp.sendfile_fd >= 0) return false;
-        for (const auto& h : resp.headers) {
-            if (ascii_iequals(h.name, "Content-Encoding")) return false;
+        if (resp.has_fast_content_encoding()) return false;
+        if (!resp.headers.empty()) {
+            for (const auto& h : resp.headers) {
+                if (ascii_iequals(h.name, "Content-Encoding")) return false;
+            }
         }
         if (!client_accepts_gzip(req)) return false;
 
@@ -821,8 +837,12 @@ struct HttpServer::Impl {
             return resp;
         }
 
-        // Final post-commit lease verification for non-error responses on protected endpoints
-        if (resp.status < 500 && cfg.lease_is_current && !cfg.lease_is_current()) {
+        // Final post-commit lease verification for non-error responses on protected endpoints.
+        // Pure in-memory nonblocking fast-path routes already checked lease_is_current() microseconds
+        // earlier on the reactor thread and perform no DB/I/O writes, so skip the duplicate check.
+        if (resp.status < 500 && cfg.lease_is_current &&
+            !(req.on_reactor_thread && meta.nonblocking_fast_path) &&
+            !cfg.lease_is_current()) {
             if (resp.sendfile_fd >= 0) {
                 sys::close_fd(resp.sendfile_fd);
                 resp.sendfile_fd = -1;
@@ -853,7 +873,8 @@ struct HttpServer::Impl {
         const Router::MatchResult* prematched,
         bool materialize_static_headers,
         bool already_admitted = false,
-        std::optional<ImmediateConcurrencyLimiter::Permit>* waiting_permit = nullptr) {
+        std::optional<ImmediateConcurrencyLimiter::Permit>* waiting_permit = nullptr,
+        std::int64_t now_ns = 0) {
         if (!already_admitted) {
             stat_requests.add();
             if (req.trace_id.empty()) fill_trace_id_in_place(req.trace_id);
@@ -959,15 +980,15 @@ struct HttpServer::Impl {
         // Sharded O(1) GCRA Rate (once per request) & Immediate Concurrency Limiters
         std::optional<ImmediateConcurrencyLimiter::Permit> permit;
         if (matched.meta.rate_policy == RatePolicy::Command) {
-            if (!already_admitted && !check_ip_rate(req.remote_ip, 1, 60)) return make_pipeline_error(req, 429, "Too many requests.");
+            if (!already_admitted && !check_ip_rate(req.remote_ip, 1, 60, now_ns)) return make_pipeline_error(req, 429, "Too many requests.");
             permit.emplace(command_limiter.try_acquire());
             if (!*permit) return make_pipeline_error(req, 503, "Server command concurrency budget exhausted.");
         } else if (matched.meta.rate_policy == RatePolicy::PdfExport) {
-            if (!already_admitted && !check_ip_rate(req.remote_ip, 2, 6)) return make_pipeline_error(req, 429, "Too many PDF export requests.");
+            if (!already_admitted && !check_ip_rate(req.remote_ip, 2, 6, now_ns)) return make_pipeline_error(req, 429, "Too many PDF export requests.");
             permit.emplace(pdf_limiter.try_acquire());
             if (!*permit) return make_pipeline_error(req, 503, "PDF export worker capacity busy.");
         } else if (matched.meta.rate_policy == RatePolicy::PublicMedia) {
-            if (!already_admitted && !check_ip_rate(req.remote_ip, 3, cfg.query_rate_per_sec)) return make_pipeline_error(req, 429, "Too many requests.");
+            if (!already_admitted && !check_ip_rate(req.remote_ip, 3, cfg.query_rate_per_sec, now_ns)) return make_pipeline_error(req, 429, "Too many requests.");
             const bool reactor_headroom_ok = req.on_reactor_thread && query_limiter.limit() >= 32 &&
                                              query_limiter.active_approx() < query_limiter.limit() - 16;
             if (!reactor_headroom_ok) {
@@ -975,7 +996,7 @@ struct HttpServer::Impl {
                 if (!*permit) return make_pipeline_error(req, 503, "Server query concurrency budget exhausted.");
             }
         } else if (matched.meta.rate_policy == RatePolicy::Query) {
-            if (!already_admitted && !check_ip_rate(req.remote_ip, 0, cfg.query_rate_per_sec)) return make_pipeline_error(req, 429, "Too many requests.");
+            if (!already_admitted && !check_ip_rate(req.remote_ip, 0, cfg.query_rate_per_sec, now_ns)) return make_pipeline_error(req, 429, "Too many requests.");
             const bool reactor_headroom_ok = req.on_reactor_thread && query_limiter.limit() >= 32 &&
                                              query_limiter.active_approx() < query_limiter.limit() - 16;
             if (!reactor_headroom_ok) {
@@ -1258,36 +1279,41 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
     if (ver != "HTTP/1.1" && ver != "HTTP/1.0") return ParseStep::BadRequest;
     if (target.empty() || target[0] != '/') return ParseStep::BadRequest;
 
-    // Recycle existing std::string capacities from previous keep-alive request headers
-    std::vector<HeaderPair> recycled_headers;
-    recycled_headers.swap(out_req.headers);
-    out_req.reset_for_reuse();
-    out_req.headers.reserve(std::max<std::size_t>(recycled_headers.size(), 16));
+    // Recycle BOTH out_req.headers vector storage AND inner std::string capacities in place (zero malloc/free!).
+    out_req.reset_non_headers_for_reuse();
+    const std::size_t prev_hdr_cnt = out_req.headers.size();
+    if (out_req.headers.capacity() < 16) out_req.headers.reserve(16);
     out_req.remote_ip.assign(cs.remote_ip);
     out_req.peer_is_loopback = cs.is_loopback;
     assign_request_method(m_str, out_req);
-    if (!assign_request_target(target, out_req)) return ParseStep::BadRequest;
+    if (!assign_request_target(target, out_req)) {
+        out_req.headers.clear();
+        return ParseStep::BadRequest;
+    }
 
     bool has_content_len = false;
     std::size_t content_len = 0;
     cs.keep_alive = (ver == "HTTP/1.1");
 
     std::size_t pos = (line_end == std::string_view::npos) ? hdr_block.size() : line_end + 2;
-    std::size_t recycle_i = 0;
+    std::size_t hdr_idx = 0;
     while (pos < hdr_block.size()) {
         std::size_t nl = hdr_block.find("\r\n", pos);
         std::string_view line = (nl == std::string_view::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, nl - pos);
         pos = (nl == std::string_view::npos) ? hdr_block.size() : nl + 2;
         if (line.empty()) continue;
         auto col = line.find(':');
-        if (col == std::string_view::npos || col == 0) [[unlikely]] return ParseStep::BadRequest;
+        if (col == std::string_view::npos || col == 0) [[unlikely]] {
+            out_req.headers.resize(hdr_idx);
+            return ParseStep::BadRequest;
+        }
         std::string_view hname = line.substr(0, col);
         std::string_view hval = trim_ows(line.substr(col + 1));
 
         switch (hname.size()) {
             case 4:
                 if (ascii_iequals(hname, "Host")) {
-                    if (!out_req.host.empty()) [[unlikely]] return ParseStep::BadRequest;
+                    if (!out_req.host.empty()) [[unlikely]] { out_req.headers.resize(hdr_idx); return ParseStep::BadRequest; }
                     out_req.host.assign(hval);
                 }
                 break;
@@ -1304,31 +1330,44 @@ ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
                 break;
             case 14:
                 if (ascii_iequals(hname, "Content-Length")) {
-                    if (has_content_len) [[unlikely]] return ParseStep::BadRequest;
+                    if (has_content_len) [[unlikely]] { out_req.headers.resize(hdr_idx); return ParseStep::BadRequest; }
                     has_content_len = true;
                     auto [p, ec] = std::from_chars(hval.data(), hval.data() + hval.size(), content_len);
-                    if (ec != std::errc{} || p != hval.data() + hval.size()) [[unlikely]] return ParseStep::BadRequest;
-                    if (content_len > kMaxHttpBodyBytes) [[unlikely]] return ParseStep::PayloadTooLarge;
+                    if (ec != std::errc{} || p != hval.data() + hval.size()) [[unlikely]] {
+                        out_req.headers.resize(hdr_idx);
+                        return ParseStep::BadRequest;
+                    }
+                    if (content_len > kMaxHttpBodyBytes) [[unlikely]] {
+                        out_req.headers.resize(hdr_idx);
+                        return ParseStep::PayloadTooLarge;
+                    }
                 }
                 break;
             case 17:
                 if (ascii_iequals(hname, "Transfer-Encoding")) [[unlikely]] {
+                    out_req.headers.resize(hdr_idx);
                     return ParseStep::BadRequest;
                 }
                 break;
             default:
                 break;
         }
-        if (recycle_i < recycled_headers.size()) {
-            auto& slot = recycled_headers[recycle_i++];
+        if (hdr_idx < prev_hdr_cnt) {
+            auto& slot = out_req.headers[hdr_idx];
             slot.name.assign(hname);
             slot.value.assign(hval);
-            out_req.add_header(std::move(slot.name), std::move(slot.value));
+            out_req.index_header_slot(hname, hdr_idx);
+            ++hdr_idx;
         } else {
             out_req.add_header_sv(hname, hval);
+            ++hdr_idx;
         }
-        if (out_req.headers.size() > 96) [[unlikely]] return ParseStep::BadRequest;
+        if (hdr_idx > 96) [[unlikely]] {
+            out_req.headers.resize(hdr_idx);
+            return ParseStep::BadRequest;
+        }
     }
+    if (hdr_idx < prev_hdr_cnt) out_req.headers.resize(hdr_idx);
     out_req.mark_headers_indexed();
 
     if (ver == "HTTP/1.1" && out_req.host.empty()) return ParseStep::BadRequest;
@@ -1422,42 +1461,52 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
         out.append("Connection: close\r\n", 19);
     }
 
+    // Emit inline zero-alloc fast headers first (guaranteed non-security, non-hop-by-hop).
+    for (const auto& fh : resp.fast_headers()) {
+        const auto pfx = Response::fast_header_h1_prefix(fh.id);
+        out.append(pfx.data(), pfx.size());
+        out.append(fh.val, fh.len);
+        out.append("\r\n", 2);
+    }
+
     bool has_trace = false, has_alt_svc = false;
     bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
-    for (const auto& h : resp.headers) {
-        const std::size_t hlen = h.name.size();
-        if (hlen == 7 && ascii_iequals(h.name, "Alt-Svc")) has_alt_svc = true;
-        if (hlen == 10 && ascii_iequals(h.name, "Connection")) continue;
-        if (hlen == 12 && ascii_iequals(h.name, "Content-Type")) continue;
-        if (hlen == 14 && ascii_iequals(h.name, "Content-Length")) continue;
-        if (resp.use_static_security_headers) {
-            switch (hlen) {
-                case 15:
-                    if (ascii_iequals(h.name, "X-Frame-Options")) ov_xfo = true;
-                    else if (ascii_iequals(h.name, "Referrer-Policy")) ov_ref = true;
-                    else if (ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
-                    break;
-                case 18:
-                    if (ascii_iequals(h.name, "Permissions-Policy")) ov_perm = true;
-                    break;
-                case 22:
-                    if (ascii_iequals(h.name, "X-Content-Type-Options")) ov_nosniff = true;
-                    break;
-                case 23:
-                    if (ascii_iequals(h.name, "Content-Security-Policy")) ov_csp = true;
-                    break;
-                case 25:
-                    if (ascii_iequals(h.name, "Strict-Transport-Security")) ov_hsts = true;
-                    break;
-                default:
-                    if (hlen == wire::headers::TraceId.size() && ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
-                    break;
+    if (!resp.headers.empty()) {
+        for (const auto& h : resp.headers) {
+            const std::size_t hlen = h.name.size();
+            if (hlen == 7 && ascii_iequals(h.name, "Alt-Svc")) has_alt_svc = true;
+            if (hlen == 10 && ascii_iequals(h.name, "Connection")) continue;
+            if (hlen == 12 && ascii_iequals(h.name, "Content-Type")) continue;
+            if (hlen == 14 && ascii_iequals(h.name, "Content-Length")) continue;
+            if (resp.use_static_security_headers) {
+                switch (hlen) {
+                    case 15:
+                        if (ascii_iequals(h.name, "X-Frame-Options")) ov_xfo = true;
+                        else if (ascii_iequals(h.name, "Referrer-Policy")) ov_ref = true;
+                        else if (ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
+                        break;
+                    case 18:
+                        if (ascii_iequals(h.name, "Permissions-Policy")) ov_perm = true;
+                        break;
+                    case 22:
+                        if (ascii_iequals(h.name, "X-Content-Type-Options")) ov_nosniff = true;
+                        break;
+                    case 23:
+                        if (ascii_iequals(h.name, "Content-Security-Policy")) ov_csp = true;
+                        break;
+                    case 25:
+                        if (ascii_iequals(h.name, "Strict-Transport-Security")) ov_hsts = true;
+                        break;
+                    default:
+                        if (hlen == wire::headers::TraceId.size() && ascii_iequals(h.name, wire::headers::TraceId)) has_trace = true;
+                        break;
+                }
             }
+            out.append(h.name.data(), h.name.size());
+            out.append(": ", 2);
+            out.append(h.value.data(), h.value.size());
+            out.append("\r\n", 2);
         }
-        out.append(h.name.data(), h.name.size());
-        out.append(": ", 2);
-        out.append(h.value.data(), h.value.size());
-        out.append("\r\n", 2);
     }
     if (!has_alt_svc && !alt_svc.empty()) {
         out.append("Alt-Svc: ", 9);
@@ -1792,7 +1841,46 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::span<const std::uint8_t> body_span =
                     !r.shared_body.empty() ? r.shared_body : std::span<const std::uint8_t>(r.owned_body);
 
-                // Step 1: Scatter-gather writev(header + memory body) in a single syscall
+                // Step 1a: Coalesce HTTP/1.1 headers + initial sendfile burst in 1 syscall (macOS sf_hdtr / Linux MSG_MORE).
+                while (r.sendfile_fd >= 0 && cs.hdr_sent < cs.resp_header_bytes.size() &&
+                       cs.body_sent == 0 && r.sendfile_length > 0) {
+                    const std::size_t hdr_rem = cs.resp_header_bytes.size() - cs.hdr_sent;
+                    std::size_t to_send = r.sendfile_length;
+                    if (r.sendfile_burst_bytes > 0) {
+                        to_send = std::min<std::size_t>(to_send, r.sendfile_burst_bytes);
+                    }
+                    bool wb = false;
+                    const auto sent = sys::sendfile_with_headers_nonblocking(
+                        cs.fd,
+                        std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t*>(cs.resp_header_bytes.data()) + cs.hdr_sent,
+                            hdr_rem),
+                        r.sendfile_fd,
+                        r.sendfile_offset,
+                        to_send,
+                        wb);
+                    if (sent > 0) {
+                        cs.last_activity_ns = now_ns;
+                        const auto nsent = static_cast<std::size_t>(sent);
+                        if (nsent <= hdr_rem) {
+                            cs.hdr_sent += nsent;
+                        } else {
+                            cs.hdr_sent = cs.resp_header_bytes.size();
+                            cs.body_sent += (nsent - hdr_rem);
+                        }
+                        if (wb && (cs.hdr_sent < cs.resp_header_bytes.size() || cs.body_sent < r.sendfile_length)) {
+                            set_interest(cs, false, true);
+                            return true;
+                        }
+                    } else if (wb) {
+                        set_interest(cs, false, true);
+                        return true;
+                    } else {
+                        return false;
+                    }
+                }
+
+                // Step 1b: Scatter-gather writev(header + memory body) in a single syscall
                 while (cs.hdr_sent < cs.resp_header_bytes.size() ||
                        (r.sendfile_fd < 0 && cs.body_sent < body_span.size())) {
                     std::array<sys::IoSpan, 2> iov{};
@@ -1898,12 +1986,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             // Shared async WorkPool execution engine (handles direct responses, deferred_work, and deferred_registration)
             auto enqueue_worker_execution = [&](
                 WorkerLane lane, int cfd, std::uint64_t cid, std::uint32_t h2_stream_id, bool ka,
-                bool already_admitted, std::shared_ptr<Request> req_ptr, std::shared_ptr<Router::MatchResult> matched_ptr,
+                bool already_admitted, std::shared_ptr<Request> req_ptr, Router::MatchResult matched,
                 std::stop_token cancel, bool prune_on_cancel) -> bool {
                 auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
                     : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
                 return pool.enqueue([this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, already_admitted,
-                                     req_ptr, matched_ptr, cancel, lane]() {
+                                     req_ptr, matched = std::move(matched), cancel, lane]() {
                     if (cancel.stop_requested()) return;
                     auto send = [this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, req_ptr, cancel](Response resp) {
                         if (cancel.stop_requested()) {
@@ -1929,7 +2017,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                     std::optional<ImmediateConcurrencyLimiter::Permit> permit;
                     req_ptr->allow_deferred_response = true;
-                    Response resp = impl_->dispatch_internal(*req_ptr, matched_ptr.get(), false, already_admitted, &permit);
+                    Response resp = impl_->dispatch_internal(*req_ptr, &matched, false, already_admitted, &permit);
                     if (!resp.is_deferred()) {
                         if (cancel.stop_requested()) {
                             if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
@@ -1951,7 +2039,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             };
                             auto held = std::make_shared<HeldAdmission>(impl_, std::move(permit));
                             auto* impl = held->impl.get();
-                            const auto meta = matched_ptr->meta;
+                            const auto meta = matched.meta;
                             auto post = [impl, held, cancel](std::function<void()> work) -> bool {
                                 std::lock_guard lock(impl->resume_gate.mu);
                                 if (impl->resume_gate.closed || cancel.stop_requested()) return false;
@@ -1990,7 +2078,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     // Deferred SingleFlight registration (cold article cache followers).
                     try {
                         auto held = std::make_shared<decltype(permit)>(std::move(permit));
-                        const auto meta = matched_ptr->meta;
+                        const auto meta = matched.meta;
                         (*resp.deferred_registration)([this, req_ptr, meta, send, held, cancel](Response out, std::exception_ptr error) {
                             if (cancel.stop_requested()) {
                                 if (out.sendfile_fd >= 0) sys::close_fd(out.sendfile_fd);
@@ -2024,10 +2112,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (req.method != Method::Head) req.bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
                 }
                 auto req_ptr = std::make_shared<Request>(std::move(req));
-                auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
                 bool queued = enqueue_worker_execution(
                     lane, cs.fd, cs.conn_id, 0, cs.keep_alive, already_admitted,
-                    req_ptr, matched_ptr, cancel, cs.bulk_export_in_flight);
+                    req_ptr, std::move(matched), cancel, cs.bulk_export_in_flight);
                 if (!queued) {
                     cs.deferred_stop.reset();
                     cs.in_flight_async = false;
@@ -2067,10 +2154,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (req.method != Method::Head) req.bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
                 }
                 auto req_ptr = std::make_shared<Request>(std::move(req));
-                auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
                 if (enqueue_worker_execution(
                         lane, cs.fd, cs.conn_id, stream_id, true, already_admitted,
-                        req_ptr, matched_ptr, cancel, lane == WorkerLane::BulkExport)) {
+                        req_ptr, std::move(matched), cancel, lane == WorkerLane::BulkExport)) {
                     return std::nullopt;
                 }
                 h2.in_flight_cancels.erase(it);
@@ -2128,7 +2214,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         matched.meta.nonblocking_fast_path;
                     if (can_try_inline) {
                         request.on_reactor_thread = true;
-                        Response resp = impl_->dispatch_internal(request, &matched, false, false);
+                        Response resp = impl_->dispatch_internal(request, &matched, false, false, nullptr, now_ns);
                         request.on_reactor_thread = false;
                         if (resp.worker_lane != WorkerLane::None) {
                             impl_->stat_fast_deferred.add();
@@ -2408,7 +2494,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                     if (can_try_inline) {
                         req.on_reactor_thread = true;
-                        Response resp = impl_->dispatch_internal(req, &matched, false, false);
+                        Response resp = impl_->dispatch_internal(req, &matched, false, false, nullptr, now_ns);
                         if (resp.worker_lane != WorkerLane::None) {
                             impl_->stat_fast_deferred.add();
                             Request moved_req = std::move(req);
@@ -2843,15 +2929,28 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 continue;
                             }
                         } else {
-                            bool wb = false;
-                            auto nr = sys::recv_nonblocking(cfd, rbuf, wb);
-                            if (nr <= 0 && !wb) {
-                                close_conn(cfd);
-                                continue;
+                            // Direct zero-copy recv straight into cs.in_buf (eliminates intermediate rbuf copy).
+                            if (cs.in_consumed == cs.in_buf.size()) {
+                                cs.in_buf.clear();
+                                cs.in_consumed = 0;
                             }
+                            const std::size_t old_size = cs.in_buf.size();
+                            const std::size_t want = (old_size == 0) ? 4096 : 16384;
+                            if (cs.in_buf.capacity() < old_size + want) {
+                                cs.in_buf.reserve(std::max<std::size_t>(old_size + want, 4096));
+                            }
+                            cs.in_buf.resize(old_size + want);
+                            bool wb = false;
+                            auto nr = sys::recv_nonblocking(cfd, std::span(cs.in_buf.data() + old_size, want), wb);
                             if (nr > 0) {
+                                cs.in_buf.resize(old_size + static_cast<std::size_t>(nr));
                                 cs.last_activity_ns = now_ns;
-                                cs.in_buf.insert(cs.in_buf.end(), rbuf.data(), rbuf.data() + nr);
+                            } else {
+                                cs.in_buf.resize(old_size);
+                                if (!wb) {
+                                    close_conn(cfd);
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -2953,11 +3052,22 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
                 std::size_t n = accept_poller->wait(evs, 200);
                 if (n == 0) continue;
+                std::uint64_t wake_mask = 0;
                 while (auto client = sys::accept_nonblocking(impl_->listener_fd)) {
-                    auto& target = *(*worker_ctxs)[rr % io_threads];
+                    const std::size_t idx = rr % io_threads;
                     ++rr;
+                    auto& target = *(*worker_ctxs)[idx];
                     target.incoming_clients.push(std::move(*client));
-                    target.poller.wake();
+                    if (idx < 64) {
+                        wake_mask |= (1ULL << idx);
+                    } else {
+                        target.poller.wake();
+                    }
+                }
+                while (wake_mask != 0) {
+                    const auto idx = static_cast<std::size_t>(std::countr_zero(wake_mask));
+                    wake_mask &= wake_mask - 1ULL;
+                    (*worker_ctxs)[idx]->poller.wake();
                 }
             }
         });
@@ -2971,9 +3081,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::string trace_id;
             Response resp;
         };
+        struct CompletedH3FileRead {
+            quic::ConnectionId cid{};
+            std::uint64_t stream_id = 0;
+            std::shared_ptr<http3::ServerConnection::FileRead> read;
+        };
         struct alignas(64) H3ReactorCtx {
             sys::EventPoller poller;
             LockFreeMpscQueue<CompletedH3Resp> completed;
+            LockFreeMpscQueue<CompletedH3FileRead> completed_file_reads;
         };
         auto h3_ctx = std::make_shared<H3ReactorCtx>();
         {
@@ -3025,7 +3141,37 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::vector<std::array<std::uint8_t, quic::MaxUdpDatagramBytes>> tx_storage(kBatch);
             std::array<sys::UdpTxDatagram, kBatch> tx_batch{};
 
+            auto make_file_reader = [&](const H3PeerState& peer) -> http3::ServerConnection::FileReader {
+                const quic::ConnectionId cid = peer.local_scid;
+                return [this, h3_ctx, cid](
+                    std::uint64_t stream_id,
+                    const std::shared_ptr<const sys::FileFd>& file,
+                    std::uint64_t offset,
+                    std::size_t length) -> std::shared_ptr<http3::ServerConnection::FileRead> {
+                    auto read = std::make_shared<Impl::H3FileRead>(impl_->h2_file_slots);
+                    if (!impl_->h2_file_slots.try_acquire()) return {};
+                    read->charged = true;
+                    read->length = length;
+                    auto cancel = read->cancel.get_token();
+                    if (!impl_->h2_file_work.enqueue(
+                            [h3_ctx, cid, stream_id, read, file, offset, length, cancel] {
+                                try {
+                                    read->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
+                                    if (cancel.stop_requested()) return;
+                                    read->received = file->pread_exact({read->bytes.get(), length}, offset);
+                                } catch (...) {
+                                    read->received = 0;
+                                }
+                                if (cancel.stop_requested()) return;
+                                h3_ctx->completed_file_reads.push({cid, stream_id, read});
+                                h3_ctx->poller.wake();
+                            }, cancel)) return {};
+                    return read;
+                };
+            };
+
             auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns) {
+                const auto read_file = make_file_reader(peer);
                 for (unsigned burst = 0; burst < 4; ++burst) {
                     std::size_t queued = 0;
                     const auto sink = [&](std::span<const std::uint8_t> dg) -> bool {
@@ -3035,7 +3181,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         ++queued;
                         return true;
                     };
-                    const std::size_t n = peer.conn.poll_transmit(now_ns, sink, kBatch);
+                    const std::size_t n = peer.conn.poll_transmit(now_ns, sink, kBatch, read_file);
                     if (queued > 0) {
                         bool wb = false;
                         const std::size_t sent_cnt = sys::udp_send_batch(
@@ -3057,7 +3203,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                          Router::MatchResult matched, bool already_admitted, WorkerLane lane) -> std::optional<Response> {
                 impl_->stat_worker_pool.add();
                 auto req_ptr = std::make_shared<Request>(std::move(req));
-                auto matched_ptr = std::make_shared<Router::MatchResult>(std::move(matched));
                 auto [cit, _] = peer.in_flight_cancels.try_emplace(stream_id);
                 std::stop_token cancel = cit->second.get_token();
                 const quic::ConnectionId cid = peer.local_scid;
@@ -3070,7 +3215,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
                     : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
 
-                const bool ok = pool.enqueue([this, h3_ctx, cid, stream_id, already_admitted, req_ptr, matched_ptr, cancel, lane]() {
+                const bool ok = pool.enqueue([this, h3_ctx, cid, stream_id, already_admitted, req_ptr,
+                                              matched = std::move(matched), cancel, lane]() {
                     if (cancel.stop_requested()) return;
                     auto send = [h3_ctx, cid, stream_id, req_ptr, cancel](Response resp) {
                         if (cancel.stop_requested()) {
@@ -3083,7 +3229,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                     std::optional<ImmediateConcurrencyLimiter::Permit> permit;
                     req_ptr->allow_deferred_response = true;
-                    Response resp = impl_->dispatch_internal(*req_ptr, matched_ptr.get(), false, already_admitted, &permit);
+                    Response resp = impl_->dispatch_internal(*req_ptr, &matched, false, already_admitted, &permit);
                     if (!resp.is_deferred()) {
                         if (cancel.stop_requested()) {
                             if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
@@ -3105,7 +3251,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             };
                             auto held = std::make_shared<HeldAdmission>(impl_, std::move(permit));
                             auto* impl = held->impl.get();
-                            const auto meta = matched_ptr->meta;
+                            const auto meta = matched.meta;
                             auto post = [impl, held, cancel](std::function<void()> work) -> bool {
                                 std::lock_guard lock(impl->resume_gate.mu);
                                 if (impl->resume_gate.closed || cancel.stop_requested()) return false;
@@ -3143,7 +3289,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                     try {
                         auto held = std::make_shared<decltype(permit)>(std::move(permit));
-                        const auto meta = matched_ptr->meta;
+                        const auto meta = matched.meta;
                         (*resp.deferred_registration)([this, req_ptr, meta, send, held, cancel](Response out, std::exception_ptr error) {
                             if (cancel.stop_requested()) {
                                 if (out.sendfile_fd >= 0) sys::close_fd(out.sendfile_fd);
@@ -3168,8 +3314,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return std::nullopt;
             };
 
-            auto make_dispatch = [&](H3PeerState& peer) -> http3::ServerConnection::Dispatch {
-                return [&, peer_ptr = &peer](std::uint64_t stream_id, Request& request) -> std::optional<Response> {
+            auto make_dispatch = [&](H3PeerState& peer, std::int64_t now_ns) -> http3::ServerConnection::Dispatch {
+                return [&, peer_ptr = &peer, now_ns](std::uint64_t stream_id, Request& request) -> std::optional<Response> {
                     H3PeerState& p = *peer_ptr;
                     request.remote_ip = p.remote_ip;
                     request.peer_is_loopback = p.is_loopback;
@@ -3183,7 +3329,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         matched.meta.nonblocking_fast_path;
                     if (can_try_inline) {
                         request.on_reactor_thread = true;
-                        Response resp = impl_->dispatch_internal(request, &matched, false, false);
+                        Response resp = impl_->dispatch_internal(request, &matched, false, false, nullptr, now_ns);
                         request.on_reactor_thread = false;
                         if (resp.worker_lane != WorkerLane::None) {
                             impl_->stat_fast_deferred.add();
@@ -3219,7 +3365,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
                 std::int64_t now_ns = monotonic_ns();
 
-                // 1. Drain completed async WorkPool responses (wait-free nonblocking MPSC; zero mutex, zero yield!)
+                // 1. Drain completed async WorkPool responses & async file chunk reads (wait-free MPSC!)
                 if (h3_ctx->completed.has_ready()) {
                     h3_ctx->completed.try_drain([&](CompletedH3Resp& item) {
                         auto it = by_cid.find(item.cid);
@@ -3233,6 +3379,25 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                                  http3::ResponseMeta{item.trace_id, impl_->alt_svc_header});
                         flush_peer(peer, now_ns);
                     });
+                }
+                if (h3_ctx->completed_file_reads.has_ready()) {
+                    std::array<H3PeerState*, Impl::H2FileReadCap> ready_peers{};
+                    std::size_t ready_cnt = 0;
+                    h3_ctx->completed_file_reads.try_drain([&](CompletedH3FileRead& item) {
+                        auto it = by_cid.find(item.cid);
+                        if (it == by_cid.end()) return;
+                        auto& peer = *it->second;
+                        if (peer.conn.complete_file_read(item.stream_id, item.read)) {
+                            bool seen = false;
+                            for (std::size_t k = 0; k < ready_cnt; ++k) {
+                                if (ready_peers[k] == &peer) { seen = true; break; }
+                            }
+                            if (!seen && ready_cnt < ready_peers.size()) ready_peers[ready_cnt++] = &peer;
+                        }
+                    });
+                    for (std::size_t k = 0; k < ready_cnt; ++k) {
+                        flush_peer(*ready_peers[k], now_ns);
+                    }
                 }
 
                 // 2. Receive incoming UDP datagrams in batches (recvmmsg on Linux, nonblocking batch on macOS)
@@ -3259,9 +3424,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                         if (auto it = by_cid.find(hdr.dcid); it != by_cid.end()) {
                             auto peer = it->second;
-                            const auto dispatch = make_dispatch(*peer);
+                            const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
-                            if (peer->conn.on_datagram(dg, now_ns, dispatch, on_reset)) {
+                            const auto read_file = make_file_reader(*peer);
+                            if (peer->conn.on_datagram(dg, now_ns, dispatch, on_reset, read_file)) {
                                 if (!(peer->peer_ep == from_ep)) {
                                     peer->peer_ep = from_ep;
                                     peer->remote_ip = from_ep.to_ip_string();
@@ -3307,9 +3473,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             peer->conn.set_alt_svc(impl_->alt_svc_header);
                             peer->conn.apply_pressure(impl_->current_pressure());
 
-                            const auto dispatch = make_dispatch(*peer);
+                            const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
-                            if (peer->conn.on_datagram(dg, now_ns, dispatch, on_reset)) {
+                            const auto read_file = make_file_reader(*peer);
+                            if (peer->conn.on_datagram(dg, now_ns, dispatch, on_reset, read_file)) {
                                 by_cid.emplace(lscid, peer);
                                 if (!(hdr.dcid == lscid) && !by_cid.contains(hdr.dcid)) {
                                     by_cid.emplace(hdr.dcid, peer);
@@ -3341,7 +3508,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (push_pressure) peer.conn.apply_pressure(cur_pressure);
                     const std::int64_t dl = peer.conn.next_deadline_ns();
                     if (dl > 0 && dl <= now_ns) {
-                        peer.conn.on_timeout(now_ns);
+                        peer.conn.on_timeout(now_ns, make_file_reader(peer));
                         flush_peer(peer, now_ns);
                     } else if (peer.conn.active_stream_count() > 0) {
                         flush_peer(peer, now_ns);
@@ -3380,6 +3547,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             h3_ctx->completed.drain([](CompletedH3Resp& item) {
                 if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
             });
+            h3_ctx->completed_file_reads.drain([](CompletedH3FileRead&) {});
         });
     }
 }

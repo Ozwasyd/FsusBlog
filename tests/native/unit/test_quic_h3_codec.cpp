@@ -1144,6 +1144,46 @@ void test_phase6_platform_io_and_request_headers() {
         std::array<sys::EventPoller::Event, 4> evs{};
         (void)poller.wait(evs, 5);
     }
+    // 4. Phase 12: Request O(1) Upgrade / Sec-Fetch-Site slots + disjoint QUIC AES-GCM tamper preservation
+    {
+        http::Request req2;
+        req2.add_header_sv("Upgrade", "websocket");
+        req2.add_header_sv("Sec-Fetch-Site", "same-origin");
+        req2.mark_headers_indexed();
+        check(req2.header("upgrade") == "websocket" && req2.header("sec-fetch-site") == "same-origin",
+              "Indexed Request::header covers Upgrade and Sec-Fetch-Site in O(1)");
+
+        std::array<std::uint8_t, 8> dcid{1, 2, 3, 4, 5, 6, 7, 8};
+        auto init_keys = quic::derive_initial_keys(dcid);
+        std::array<std::uint8_t, 256> pt{};
+        for (std::size_t i = 0; i < pt.size(); ++i) pt[i] = static_cast<std::uint8_t>(i * 7 + 3);
+        std::vector<std::uint8_t> pkt(12 + pt.size() + quic::AeadTagSize, 0);
+        pkt[0] = 0x41; // Short header, 2-byte PN
+        std::memcpy(pkt.data() + 1, dcid.data(), 8);
+        pkt[9] = 0x00; pkt[10] = 0x2A; // PN=42 (offset 9, len 2 -> header_len 11)
+        const std::size_t hdr_len = 11;
+        pkt.resize(hdr_len + pt.size() + quic::AeadTagSize);
+        check(quic::protect_packet_from(init_keys.client, pkt, hdr_len, 9, 2, 42, pt),
+              "protect_packet_from seals disjoint plaintext");
+        auto tampered = pkt;
+        tampered.back() ^= 0x01;
+        quic::UnprotectedHeaderInfo bad_info{};
+        check(quic::remove_header_protection(init_keys.client, tampered, 9, 0, bad_info),
+              "Header protection removal succeeds before AEAD verify");
+        const std::vector<std::uint8_t> ct_before(tampered.begin() + hdr_len, tampered.end() - quic::AeadTagSize);
+        std::size_t bad_len = 0;
+        check(!quic::decrypt_packet_payload(init_keys.client, tampered, bad_info, bad_len),
+              "Tampered QUIC tag fails AEAD verification");
+        check(std::equal(ct_before.begin(), ct_before.end(), tampered.begin() + hdr_len),
+              "Disjoint decrypt_packet_payload leaves ciphertext untouched on auth failure");
+
+        std::uint64_t dec_pn = 0;
+        std::size_t dec_off = 0, dec_len = 0;
+        check(quic::unprotect_packet(init_keys.client, pkt, 9, 0, dec_pn, dec_off, dec_len) &&
+              dec_pn == 42 && dec_off == hdr_len && dec_len == pt.size() &&
+              std::memcmp(pkt.data() + dec_off, pt.data(), pt.size()) == 0,
+              "Disjoint stitched QUIC protect_packet_from + unprotect_packet round-trip matches bit-exact");
+    }
     sys::close_fd(cli_fd);
     sys::close_fd(srv_fd);
 }
