@@ -70,36 +70,53 @@ struct LuaLimits {
     std::size_t approx_bytes = 0;
     std::size_t depth = 0;
 
-    void tick(std::size_t mem = 0) {
-        if (++steps > MaxLuaInstructions) throw LuaError("Lua instruction quota exceeded");
+    inline void tick(std::size_t mem = 0) {
+        if (++steps > MaxLuaInstructions) [[unlikely]] throw LuaError("Lua instruction quota exceeded");
         approx_bytes += mem;
-        if (approx_bytes > MaxLuaMemoryBytes) throw LuaError("Lua memory quota exceeded");
-        if ((steps & 255u) == 0 && monotonic_ns() > deadline_ns) throw LuaError("Lua timeout exceeded");
+        if (approx_bytes > MaxLuaMemoryBytes) [[unlikely]] throw LuaError("Lua memory quota exceeded");
+        if ((steps & 255u) == 0 && monotonic_ns() > deadline_ns) [[unlikely]] throw LuaError("Lua timeout exceeded");
     }
 };
 
 struct LuaVal;
 struct LuaTable;
 struct LuaFn;
+struct LuaGlobals;
+struct LuaProto;
 
 using TablePtr = std::shared_ptr<LuaTable>;
 using FnPtr = std::shared_ptr<LuaFn>;
+using UpvalBox = std::shared_ptr<LuaVal>;
 
 struct LuaNil {};
 
 struct LuaVal {
     std::variant<LuaNil, bool, double, std::string, TablePtr, FnPtr> v{LuaNil{}};
 
-    [[nodiscard]] bool is_nil() const noexcept { return std::holds_alternative<LuaNil>(v); }
-    [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(v); }
-    [[nodiscard]] bool is_num() const noexcept { return std::holds_alternative<double>(v); }
-    [[nodiscard]] bool is_str() const noexcept { return std::holds_alternative<std::string>(v); }
-    [[nodiscard]] bool is_table() const noexcept { return std::holds_alternative<TablePtr>(v); }
-    [[nodiscard]] bool is_fn() const noexcept { return std::holds_alternative<FnPtr>(v); }
+    [[nodiscard]] inline bool is_nil() const noexcept { return v.index() == 0; }
+    [[nodiscard]] inline bool is_bool() const noexcept { return v.index() == 1; }
+    [[nodiscard]] inline bool is_num() const noexcept { return v.index() == 2; }
+    [[nodiscard]] inline bool is_str() const noexcept { return v.index() == 3; }
+    [[nodiscard]] inline bool is_table() const noexcept { return v.index() == 4; }
+    [[nodiscard]] inline bool is_fn() const noexcept { return v.index() == 5; }
 
-    [[nodiscard]] bool truthy() const noexcept {
-        if (is_nil()) return false;
-        if (auto* b = std::get_if<bool>(&v)) return *b;
+    inline void set_num(double d) noexcept {
+        if (auto* p = std::get_if<double>(&v)) *p = d;
+        else v = d;
+    }
+
+    inline void set_bool(bool b) noexcept {
+        if (auto* p = std::get_if<bool>(&v)) *p = b;
+        else v = b;
+    }
+
+    inline void set_nil() noexcept {
+        if (!is_nil()) v = LuaNil{};
+    }
+
+    [[nodiscard]] inline bool truthy() const noexcept {
+        if (v.index() == 0) return false;
+        if (v.index() == 1) return std::get<bool>(v);
         return true; // in Lua, 0 and "" are truthy!
     }
 
@@ -114,7 +131,8 @@ struct LuaVal {
         return std::nullopt;
     }
 
-    [[nodiscard]] double as_num() const {
+    [[nodiscard]] inline double as_num() const {
+        if (auto* d = std::get_if<double>(&v)) [[likely]] return *d;
         if (auto d = try_as_num()) return *d;
         throw LuaError("Expected number");
     }
@@ -134,14 +152,16 @@ struct LuaVal {
     }
 };
 
-[[nodiscard]] bool lua_eq(const LuaVal& a, const LuaVal& b) noexcept {
+[[nodiscard]] inline bool lua_eq(const LuaVal& a, const LuaVal& b) noexcept {
     if (a.v.index() != b.v.index()) return false;
-    if (a.is_nil()) return true;
-    if (a.is_bool()) return std::get<bool>(a.v) == std::get<bool>(b.v);
-    if (a.is_num()) return std::get<double>(a.v) == std::get<double>(b.v);
-    if (a.is_str()) return std::get<std::string>(a.v) == std::get<std::string>(b.v);
-    if (a.is_table()) return std::get<TablePtr>(a.v).get() == std::get<TablePtr>(b.v).get();
-    return std::get<FnPtr>(a.v).get() == std::get<FnPtr>(b.v).get();
+    switch (a.v.index()) {
+        case 0: return true;
+        case 1: return std::get<bool>(a.v) == std::get<bool>(b.v);
+        case 2: return std::get<double>(a.v) == std::get<double>(b.v);
+        case 3: return std::get<std::string>(a.v) == std::get<std::string>(b.v);
+        case 4: return std::get<TablePtr>(a.v).get() == std::get<TablePtr>(b.v).get();
+        default: return std::get<FnPtr>(a.v).get() == std::get<FnPtr>(b.v).get();
+    }
 }
 
 struct LuaKeyHash {
@@ -191,11 +211,13 @@ struct LuaTable {
     std::vector<std::pair<LuaVal, LuaVal>> hash_entries;
     std::unordered_map<LuaVal, std::size_t, LuaKeyHash, LuaKeyEq> hash_index;
     TablePtr metatable;
+    bool read_only = false;
 
-    [[nodiscard]] static std::size_t try_array_index(const LuaVal& key) noexcept {
+    [[nodiscard]] static inline std::size_t try_array_index(const LuaVal& key) noexcept {
         if (auto* d = std::get_if<double>(&key.v)) {
-            if (*d >= 1.0 && *d <= static_cast<double>(kMaxEntries) && std::floor(*d) == *d) {
-                return static_cast<std::size_t>(*d);
+            if (*d >= 1.0 && *d <= static_cast<double>(kMaxEntries)) {
+                auto i = static_cast<std::size_t>(*d);
+                if (static_cast<double>(i) == *d) return i;
             }
         }
         return 0;
@@ -215,8 +237,9 @@ struct LuaTable {
 
     [[nodiscard]] LuaVal rawget(const LuaVal& key) const {
         if (key.is_nil()) return LuaVal{};
-        if (const std::size_t idx = try_array_index(key); idx != 0 && idx <= array_part.size()) {
-            return array_part[idx - 1];
+        if (const std::size_t idx = try_array_index(key); idx != 0) {
+            if (idx <= array_part.size()) return array_part[idx - 1];
+            if (hash_index.empty()) return LuaVal{};
         }
         if (hash_index.empty()) return LuaVal{};
         if (auto it = hash_index.find(key); it != hash_index.end()) {
@@ -249,37 +272,41 @@ struct LuaTable {
     }
 
     void rawset(const LuaVal& key, LuaVal val) {
-        if (key.is_nil()) throw LuaError("table index is nil");
-        if (auto* d = std::get_if<double>(&key.v); d && std::isnan(*d)) {
-            throw LuaError("table index is NaN");
-        }
-        if (const std::size_t idx = try_array_index(key); idx != 0) {
-            if (idx <= array_part.size()) {
-                const bool was_nil = array_part[idx - 1].is_nil();
-                if (val.is_nil()) {
-                    if (!was_nil) {
-                        array_part[idx - 1] = LuaVal{};
-                        --array_non_nil;
-                        while (!array_part.empty() && array_part.back().is_nil()) {
-                            array_part.pop_back();
-                        }
-                    }
-                } else {
-                    if (was_nil) {
-                        if (total_size() >= kMaxEntries) throw LuaError("Table size limit exceeded");
+        if (read_only) [[unlikely]] throw LuaError("Cannot modify read-only stdlib table");
+        if (key.is_nil()) [[unlikely]] throw LuaError("table index is nil");
+        if (auto* d = std::get_if<double>(&key.v)) {
+            if (std::isnan(*d)) [[unlikely]] throw LuaError("table index is NaN");
+            if (*d >= 1.0 && *d <= static_cast<double>(kMaxEntries)) {
+                const auto idx = static_cast<std::size_t>(*d);
+                if (static_cast<double>(idx) == *d) {
+                    if (idx == array_part.size() + 1) [[likely]] {
+                        if (val.is_nil()) return;
+                        if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
+                        array_part.push_back(std::move(val));
                         ++array_non_nil;
+                        if (!hash_index.empty()) [[unlikely]] absorb_contiguous_hash_keys();
+                        return;
                     }
-                    array_part[idx - 1] = std::move(val);
+                    if (idx <= array_part.size()) {
+                        const bool was_nil = array_part[idx - 1].is_nil();
+                        if (val.is_nil()) {
+                            if (!was_nil) {
+                                array_part[idx - 1].set_nil();
+                                --array_non_nil;
+                                while (!array_part.empty() && array_part.back().is_nil()) {
+                                    array_part.pop_back();
+                                }
+                            }
+                        } else {
+                            if (was_nil) {
+                                if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
+                                ++array_non_nil;
+                            }
+                            array_part[idx - 1] = std::move(val);
+                        }
+                        return;
+                    }
                 }
-                return;
-            }
-            if (idx == array_part.size() + 1) {
-                if (val.is_nil()) return;
-                if (total_size() >= kMaxEntries) throw LuaError("Table size limit exceeded");
-                array_part.push_back(std::move(val));
-                ++array_non_nil;
-                absorb_contiguous_hash_keys();
-                return;
             }
         }
         if (auto it = hash_index.find(key); it != hash_index.end()) {
@@ -291,9 +318,27 @@ struct LuaTable {
             return;
         }
         if (!val.is_nil()) {
-            if (total_size() >= kMaxEntries) throw LuaError("Table size limit exceeded");
+            if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
             const std::size_t new_idx = hash_entries.size();
             hash_entries.emplace_back(key, std::move(val));
+            hash_index.emplace(hash_entries[new_idx].first, new_idx);
+        }
+    }
+
+    void rawset_sv(std::string_view key, LuaVal val) {
+        if (read_only) [[unlikely]] throw LuaError("Cannot modify read-only stdlib table");
+        if (auto it = hash_index.find(key); it != hash_index.end()) {
+            if (val.is_nil()) {
+                erase_hash_idx(it->second);
+            } else {
+                hash_entries[it->second].second = std::move(val);
+            }
+            return;
+        }
+        if (!val.is_nil()) {
+            if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
+            const std::size_t new_idx = hash_entries.size();
+            hash_entries.emplace_back(LuaVal{std::string(key)}, std::move(val));
             hash_index.emplace(hash_entries[new_idx].first, new_idx);
         }
     }
@@ -332,59 +377,151 @@ struct LuaTable {
     }
 };
 
-struct LuaEnv {
-    std::shared_ptr<LuaEnv> parent;
-    std::vector<std::pair<std::string, LuaVal>> locals;
-    TablePtr globals;
+// Per-invocation zero-alloc globals overlay backed by immutable shared stdlib singleton
+struct LuaGlobals {
+    const LuaTable* stdlib = nullptr;
+    TablePtr overlay;
+    std::vector<std::string> shadowed_nil; // tracks rare stdlib keys explicitly assigned nil
 
-    void define_local(std::string name, LuaVal val) {
-        for (auto& [k, v] : locals) {
-            if (k == name) {
-                v = std::move(val);
-                return;
+    [[nodiscard]] LuaVal get(std::string_view key) const {
+        if (overlay) {
+            LuaVal v = overlay->rawget_sv(key);
+            if (!v.is_nil()) return v;
+        }
+        if (!shadowed_nil.empty()) [[unlikely]] {
+            for (const auto& s : shadowed_nil) {
+                if (s == key) return LuaVal{};
             }
         }
-        locals.emplace_back(std::move(name), std::move(val));
+        return stdlib ? stdlib->rawget_sv(key) : LuaVal{};
     }
 
-    [[nodiscard]] LuaVal get(std::string_view name) const {
-        for (const LuaEnv* e = this; e != nullptr; e = e->parent.get()) {
-            for (const auto& [k, v] : e->locals) {
-                if (k == name) return v;
+    void set(std::string_view key, LuaVal val) {
+        if (val.is_nil()) {
+            if (overlay) overlay->rawset_sv(key, LuaVal{});
+            if (stdlib && !stdlib->rawget_sv(key).is_nil()) {
+                for (const auto& s : shadowed_nil) if (s == key) return;
+                shadowed_nil.emplace_back(key);
             }
+            return;
         }
-        return globals ? globals->rawget_sv(name) : LuaVal{};
-    }
-
-    void set(const std::string& name, LuaVal val) {
-        for (LuaEnv* e = this; e != nullptr; e = e->parent.get()) {
-            for (auto& [k, v] : e->locals) {
-                if (k == name) {
-                    v = std::move(val);
-                    return;
-                }
-            }
+        if (!shadowed_nil.empty()) [[unlikely]] {
+            std::erase_if(shadowed_nil, [&](const std::string& s) { return s == key; });
         }
-        if (globals) globals->rawset(LuaVal{name}, std::move(val));
+        if (!overlay) overlay = std::make_shared<LuaTable>();
+        overlay->rawset_sv(key, std::move(val));
     }
 };
 
-// AST
+// =============================================================================
+// Bytecode Instruction Set & Compiled Function Prototype (LuaProto)
+// =============================================================================
+constexpr std::uint16_t kMulti = 0xFFFFu;
+
+enum class Op : std::uint8_t {
+    LoadNil,     // R[a..a+b-1] = nil
+    LoadBool,    // R[a] = bool(b)
+    LoadK,       // R[a] = K[b]
+    Move,        // R[a] = R[b]
+
+    GetGlobal,   // R[a] = globals.get(names[b])
+    SetGlobal,   // globals.set(names[b], R[a])
+
+    NewBox,      // boxes[a] = make_shared<LuaVal>(b == kMulti ? nil : R[b])
+    LoadBox,     // R[a] = *boxes[b]
+    StoreBox,    // *boxes[a] = R[b]
+    GetUpval,    // R[a] = *upvals[b]
+    SetUpval,    // *upvals[a] = R[b]
+
+    NewTable,    // R[a] = new LuaTable (reserve b array)
+    GetTable,    // R[a] = table_get(R[b], R[c])
+    GetField,    // R[a] = table_get_sv(R[b], names[c])
+    SetTable,    // table_set(R[a], R[b], R[c])
+    SetField,    // table_set_sv(R[a], names[b], R[c])
+    SetList,     // append R[a+1..a+b] (or open_top if b==kMulti) into R[a] starting at 1-based index c
+
+    Add, Sub, Mul, Div, IDiv, Mod, Pow,
+    BAnd, BOr, BXor, Shl, Shr,
+    Concat,
+
+    AddK, SubK, MulK, ModK, // R[a] = R[b] op K[c] (fast numeric const ops)
+
+    Not, Neg, BNot, Len,
+
+    Eq, Neq, Lt, Le, Gt, Ge,
+    EqK,         // R[a] = lua_eq(R[b], K[c])
+
+    Jmp,         // pc += sbx
+    JmpFalse,    // if (!R[a].truthy()) pc += sbx
+    JmpTrue,     // if (R[a].truthy()) pc += sbx
+    JmpFalseKeep,// if (!R[a].truthy()) pc += sbx (for `and` short-circuit)
+    JmpTrueKeep, // if (R[a].truthy()) pc += sbx (for `or` short-circuit)
+
+    ForPrep,     // R[a]=cur, R[a+1]=stop, R[a+2]=step, R[a+3]=var; if done pc += sbx
+    ForLoop,     // cur += step; if continuing { R[a+3]=cur; pc += sbx; }
+    TForCall,    // R[a]=iter, R[a+1]=state, R[a+2]=ctrl; flags=nvars; calls iter -> R[a+3..]; if nil pc += sbx else ctrl=R[a+3]
+
+    Closure,     // R[a] = make closure from sub_protos[b]
+    Vararg,      // R[a..a+b-1] = varargs (or open_top if b==kMulti)
+    MethodPrep,  // R[a+1] = R[b]; R[a] = method_get(R[b], names[c])
+    Call,        // call R[a](R[a+1..a+b]) -> c results into R[a..a+c-1] (b/c may be kMulti)
+    Return,      // return R[a..a+b-1] (b may be kMulti)
+};
+
+struct Instr {
+    Op op = Op::LoadNil;
+    std::uint8_t flags = 0;
+    std::uint16_t a = 0;
+    std::uint16_t b = 0;
+    std::uint16_t c = 0;
+
+    [[nodiscard]] inline std::int32_t sbx() const noexcept {
+        return static_cast<std::int32_t>((static_cast<std::uint32_t>(c) << 16) | b);
+    }
+    inline void set_sbx(std::int32_t v) noexcept {
+        const auto u = static_cast<std::uint32_t>(v);
+        b = static_cast<std::uint16_t>(u & 0xFFFFu);
+        c = static_cast<std::uint16_t>(u >> 16);
+    }
+};
+static_assert(sizeof(Instr) == 8);
+
+struct UpvalDesc {
+    bool from_box = false; // true => enclosing frame's boxes[idx], false => enclosing closure's upvals[idx]
+    std::uint16_t idx = 0;
+};
+
+struct LuaProto {
+    std::vector<Instr> code;
+    std::vector<LuaVal> consts;
+    std::vector<std::string> names;
+    std::vector<std::shared_ptr<const LuaProto>> sub_protos;
+    std::vector<UpvalDesc> upval_descs;
+    std::vector<std::pair<std::uint16_t, std::uint16_t>> param_boxes; // (param_reg, box_slot) for captured params
+    std::uint16_t num_params = 0;
+    std::uint16_t max_regs = 0;
+    std::uint16_t num_boxes = 0;
+    bool is_vararg = false;
+};
+
+using NativeFn = std::vector<LuaVal>(*)(LuaLimits&, LuaGlobals&, std::span<const LuaVal>);
+
+struct LuaFn {
+    std::shared_ptr<const LuaProto> proto;
+    std::vector<UpvalBox> upvals;
+    NativeFn native = nullptr;
+};
+
+// =============================================================================
+// AST & Lexer & Parser (identical grammar to prior version)
+// =============================================================================
 struct Expr;
 struct Stmt;
 using ExprPtr = std::shared_ptr<Expr>;
 using StmtPtr = std::shared_ptr<Stmt>;
 
-struct LuaFn {
-    std::vector<std::string> params;
-    bool vararg = false;
-    std::vector<StmtPtr> body;
-    std::shared_ptr<LuaEnv> closure;
-    std::function<std::vector<LuaVal>(LuaLimits&, std::span<const LuaVal>)> native;
-};
-
 struct Expr {
-    enum class Kind {
+    enum class Kind : std::uint8_t {
         Lit, Ident, Vararg, Unary, Binary, Call, MethodCall, Index, TableLit, FnLit
     } kind = Kind::Lit;
     LuaVal lit;
@@ -398,7 +535,7 @@ struct Expr {
 };
 
 struct Stmt {
-    enum class Kind {
+    enum class Kind : std::uint8_t {
         LocalAssign, Assign, ExprCall, If, While, Repeat, ForNum, ForIn, Return, Break, DoBlock
     } kind = Kind::DoBlock;
     std::vector<std::string> names;
@@ -410,8 +547,7 @@ struct Stmt {
     std::vector<StmtPtr> else_body;
 };
 
-// Lexer
-enum class TokKind {
+enum class TokKind : std::uint8_t {
     Eof, Num, Str, Ident, Punct,
     And, Break, Do, Else, Elseif, End, False, For, Function, If, In, Local, Nil, Not, Or, Repeat, Return, Then, True, Until, While
 };
@@ -423,11 +559,11 @@ struct Tok {
 
 [[nodiscard]] std::vector<Tok> lex_lua(std::string_view src) {
     std::vector<Tok> out;
+    out.reserve(src.size() / 4 + 8);
     std::size_t i = 0, n = src.size();
     while (i < n) {
         char c = src[i];
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { ++i; continue; }
-        // Comments -- or --[[ ... ]]
         if (c == '-' && i + 1 < n && src[i + 1] == '-') {
             i += 2;
             if (i + 1 < n && src[i] == '[' && src[i + 1] == '[') {
@@ -439,7 +575,6 @@ struct Tok {
             }
             continue;
         }
-        // Long string [[ ... ]]
         if (c == '[' && i + 1 < n && src[i + 1] == '[') {
             i += 2;
             if (i < n && src[i] == '\n') ++i;
@@ -517,7 +652,6 @@ struct Tok {
             out.push_back({k, std::move(id)});
             continue;
         }
-        // Multi-char punctuators
         if (i + 2 < n && src.substr(i, 3) == "...") { out.push_back({TokKind::Punct, "..."}); i += 3; continue; }
         if (i + 1 < n) {
             std::string_view two = src.substr(i, 2);
@@ -729,7 +863,6 @@ private:
             return s;
         }
 
-        // Assignment or function call
         auto first = parse_suffixed();
         if (eat_p(",") || (peek().kind == TokKind::Punct && peek().text == "=")) {
             auto s = std::make_shared<Stmt>();
@@ -911,462 +1044,1535 @@ private:
     }
 };
 
-struct ExecFlow {
-    enum class Kind : std::uint8_t { Normal, Break, Return } kind = Kind::Normal;
-    std::vector<LuaVal> vals;
-};
-
-std::vector<LuaVal> eval_multi(const Expr& e, const std::shared_ptr<LuaEnv>& env, LuaLimits& lim, const std::vector<LuaVal>& varargs);
-LuaVal eval_one(const Expr& e, const std::shared_ptr<LuaEnv>& env, LuaLimits& lim, const std::vector<LuaVal>& varargs);
-[[nodiscard]] ExecFlow exec_block(std::span<const StmtPtr> stmts, const std::shared_ptr<LuaEnv>& env, LuaLimits& lim, const std::vector<LuaVal>& varargs);
-
-std::vector<LuaVal> invoke_lua(const LuaVal& callee, std::span<const LuaVal> args, LuaLimits& lim) {
-    lim.tick();
-    if (!callee.is_fn()) throw LuaError("Attempt to call non-function value");
-    if (++lim.depth > MaxLuaRecursionDepth) throw LuaError("Lua recursion depth exceeded");
-    struct Guard { std::size_t& d; ~Guard() { --d; } } g{lim.depth};
-
-    auto fn = std::get<FnPtr>(callee.v);
-    if (fn->native) return fn->native(lim, args);
-
-    auto call_env = std::make_shared<LuaEnv>();
-    call_env->parent = fn->closure;
-    call_env->globals = fn->closure ? fn->closure->globals : nullptr;
-    call_env->locals.reserve(fn->params.size());
-    for (std::size_t i = 0; i < fn->params.size(); ++i) {
-        call_env->define_local(fn->params[i], i < args.size() ? args[i] : LuaVal{});
-    }
-    std::vector<LuaVal> vargs;
-    if (fn->vararg && args.size() > fn->params.size()) {
-        vargs.assign(args.begin() + static_cast<std::ptrdiff_t>(fn->params.size()), args.end());
-    }
-    ExecFlow flow = exec_block(fn->body, call_env, lim, vargs);
-    if (flow.kind == ExecFlow::Kind::Return) return std::move(flow.vals);
-    return {};
-}
-
-LuaVal table_get_sv(const LuaVal& obj, std::string_view key, LuaLimits& lim) {
-    if (obj.is_table()) {
-        auto t = std::get<TablePtr>(obj.v);
-        LuaVal v = t->rawget_sv(key);
-        if (!v.is_nil()) return v;
-        if (t->metatable) {
-            LuaVal idx = t->metatable->rawget_sv("__index");
-            if (idx.is_table()) return table_get_sv(idx, key, lim);
-            if (idx.is_fn()) {
-                std::array<LuaVal, 2> a = {obj, LuaVal{std::string(key)}};
-                auto r = invoke_lua(idx, a, lim);
-                return r.empty() ? LuaVal{} : std::move(r[0]);
-            }
-        }
-        return LuaVal{};
-    }
-    throw LuaError("Attempt to index non-table value");
-}
-
-LuaVal table_get(const LuaVal& obj, const LuaVal& key, LuaLimits& lim) {
-    if (obj.is_table()) {
-        auto t = std::get<TablePtr>(obj.v);
-        LuaVal v = t->rawget(key);
-        if (!v.is_nil()) return v;
-        if (t->metatable) {
-            LuaVal idx = t->metatable->rawget_sv("__index");
-            if (idx.is_table()) return table_get(idx, key, lim);
-            if (idx.is_fn()) {
-                std::array<LuaVal, 2> a = {obj, key};
-                auto r = invoke_lua(idx, a, lim);
-                return r.empty() ? LuaVal{} : std::move(r[0]);
-            }
-        }
-        return LuaVal{};
-    }
-    throw LuaError("Attempt to index non-table value");
-}
-
-void table_set(const LuaVal& obj, const LuaVal& key, LuaVal val, LuaLimits& lim) {
-    if (!obj.is_table()) throw LuaError("Attempt to index non-table value");
-    auto t = std::get<TablePtr>(obj.v);
-    if (t->metatable && t->rawget(key).is_nil()) {
-        LuaVal ni = t->metatable->rawget_sv("__newindex");
-        if (ni.is_fn()) {
-            std::array<LuaVal, 3> a = {obj, key, std::move(val)};
-            (void)invoke_lua(ni, a, lim);
-            return;
-        }
-    }
-    t->rawset(key, std::move(val));
-}
-
+// =============================================================================
+// Bytecode Compiler (AST -> Register-Frame LuaProto with Lexical Upvalue Boxes)
+// =============================================================================
 [[nodiscard]] bool is_multi_expr(const Expr& e) noexcept {
     return e.kind == Expr::Kind::Call || e.kind == Expr::Kind::MethodCall || e.kind == Expr::Kind::Vararg;
 }
 
-std::vector<LuaVal> eval_call_expr(const Expr& e, const std::shared_ptr<LuaEnv>& env, LuaLimits& lim, const std::vector<LuaVal>& varargs) {
-    auto fn = eval_one(*e.lhs, env, lim, varargs);
-    const std::size_t n = e.args.size();
-    if (n == 0) return invoke_lua(fn, {}, lim);
-    if (n <= 6 && !is_multi_expr(*e.args[n - 1])) {
-        std::array<LuaVal, 6> sargs;
-        for (std::size_t i = 0; i < n; ++i) sargs[i] = eval_one(*e.args[i], env, lim, varargs);
-        return invoke_lua(fn, std::span<const LuaVal>(sargs.data(), n), lim);
-    }
-    std::vector<LuaVal> args;
-    args.reserve(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        if (i + 1 == n) {
-            auto mv = eval_multi(*e.args[i], env, lim, varargs);
-            for (auto& v : mv) args.push_back(std::move(v));
-        } else {
-            args.push_back(eval_one(*e.args[i], env, lim, varargs));
-        }
-    }
-    return invoke_lua(fn, args, lim);
-}
+void collect_nested_fn_idents_expr(const Expr& e, bool inside_fn, std::unordered_set<std::string>& out);
+void collect_nested_fn_idents_stmts(std::span<const StmtPtr> stmts, bool inside_fn, std::unordered_set<std::string>& out);
 
-std::vector<LuaVal> eval_method_call_expr(const Expr& e, const std::shared_ptr<LuaEnv>& env, LuaLimits& lim, const std::vector<LuaVal>& varargs) {
-    auto recv = eval_one(*e.lhs, env, lim, varargs);
-    LuaVal fn = recv.is_str()
-        ? table_get_sv(env->globals->rawget_sv("string"), e.op_or_name, lim)
-        : table_get_sv(recv, e.op_or_name, lim);
-    const std::size_t n = e.args.size();
-    if (n <= 5 && (n == 0 || !is_multi_expr(*e.args[n - 1]))) {
-        std::array<LuaVal, 6> sargs;
-        sargs[0] = std::move(recv);
-        for (std::size_t i = 0; i < n; ++i) sargs[i + 1] = eval_one(*e.args[i], env, lim, varargs);
-        return invoke_lua(fn, std::span<const LuaVal>(sargs.data(), n + 1), lim);
-    }
-    std::vector<LuaVal> args;
-    args.reserve(n + 1);
-    args.push_back(std::move(recv));
-    for (std::size_t i = 0; i < n; ++i) {
-        if (i + 1 == n) {
-            auto mv = eval_multi(*e.args[i], env, lim, varargs);
-            for (auto& v : mv) args.push_back(std::move(v));
-        } else {
-            args.push_back(eval_one(*e.args[i], env, lim, varargs));
-        }
-    }
-    return invoke_lua(fn, args, lim);
-}
-
-LuaVal eval_one(const Expr& e, const std::shared_ptr<LuaEnv>& env, LuaLimits& lim, const std::vector<LuaVal>& varargs) {
-    lim.tick();
+void collect_nested_fn_idents_expr(const Expr& e, bool inside_fn, std::unordered_set<std::string>& out) {
     switch (e.kind) {
-        case Expr::Kind::Lit: return e.lit;
-        case Expr::Kind::Ident: return env->get(e.op_or_name);
-        case Expr::Kind::Vararg: return varargs.empty() ? LuaVal{} : varargs[0];
-        case Expr::Kind::FnLit: {
-            auto fn = std::make_shared<LuaFn>();
-            fn->params = e.fn_params;
-            fn->vararg = e.fn_vararg;
-            fn->body = e.fn_body;
-            fn->closure = env;
-            return LuaVal{std::move(fn)};
-        }
-        case Expr::Kind::TableLit: {
-            auto tbl = std::make_shared<LuaTable>();
-            std::int64_t arr_idx = 1;
+        case Expr::Kind::Ident:
+            if (inside_fn) out.insert(e.op_or_name);
+            break;
+        case Expr::Kind::FnLit:
+            collect_nested_fn_idents_stmts(e.fn_body, true, out);
+            break;
+        case Expr::Kind::Unary:
+            if (e.lhs) collect_nested_fn_idents_expr(*e.lhs, inside_fn, out);
+            break;
+        case Expr::Kind::Binary:
+        case Expr::Kind::Index:
+            if (e.lhs) collect_nested_fn_idents_expr(*e.lhs, inside_fn, out);
+            if (e.rhs) collect_nested_fn_idents_expr(*e.rhs, inside_fn, out);
+            break;
+        case Expr::Kind::Call:
+        case Expr::Kind::MethodCall:
+            if (e.lhs) collect_nested_fn_idents_expr(*e.lhs, inside_fn, out);
+            for (const auto& a : e.args) collect_nested_fn_idents_expr(*a, inside_fn, out);
+            break;
+        case Expr::Kind::TableLit:
             for (const auto& [k, v] : e.table_fields) {
-                if (!k) {
-                    tbl->rawset(LuaVal{static_cast<double>(arr_idx++)}, eval_one(*v, env, lim, varargs));
-                } else {
-                    tbl->rawset(eval_one(*k, env, lim, varargs), eval_one(*v, env, lim, varargs));
-                }
+                if (k) collect_nested_fn_idents_expr(*k, inside_fn, out);
+                if (v) collect_nested_fn_idents_expr(*v, inside_fn, out);
             }
-            lim.tick(tbl->total_size() * 32);
-            return LuaVal{std::move(tbl)};
-        }
-        case Expr::Kind::Index: {
-            auto obj = eval_one(*e.lhs, env, lim, varargs);
-            if (e.rhs->kind == Expr::Kind::Lit && e.rhs->lit.is_str()) {
-                const auto& ks = std::get<std::string>(e.rhs->lit.v);
-                if (obj.is_str()) {
-                    return table_get_sv(env->globals->rawget_sv("string"), ks, lim);
-                }
-                return table_get_sv(obj, ks, lim);
-            }
-            auto key = eval_one(*e.rhs, env, lim, varargs);
-            if (obj.is_str()) {
-                return table_get(env->globals->rawget_sv("string"), key, lim);
-            }
-            return table_get(obj, key, lim);
-        }
-        case Expr::Kind::Call: {
-            auto mv = eval_call_expr(e, env, lim, varargs);
-            return mv.empty() ? LuaVal{} : std::move(mv[0]);
-        }
-        case Expr::Kind::MethodCall: {
-            auto mv = eval_method_call_expr(e, env, lim, varargs);
-            return mv.empty() ? LuaVal{} : std::move(mv[0]);
-        }
-        case Expr::Kind::Unary: {
-            auto v = eval_one(*e.lhs, env, lim, varargs);
-            if (e.op_or_name == "not") return LuaVal{!v.truthy()};
-            if (e.op_or_name == "-") return LuaVal{-v.as_num()};
-            if (e.op_or_name == "~") return LuaVal{static_cast<double>(~static_cast<std::int64_t>(v.as_num()))};
-            if (e.op_or_name == "#") {
-                if (v.is_str()) return LuaVal{static_cast<double>(std::get<std::string>(v.v).size())};
-                if (v.is_table()) return LuaVal{static_cast<double>(std::get<TablePtr>(v.v)->array_len())};
-                throw LuaError("Attempt to get length of unsupported type");
-            }
-            return LuaVal{};
-        }
-        case Expr::Kind::Binary: {
-            const auto& op = e.op_or_name;
-            if (op == "and") {
-                auto l = eval_one(*e.lhs, env, lim, varargs);
-                return l.truthy() ? eval_one(*e.rhs, env, lim, varargs) : l;
-            }
-            if (op == "or") {
-                auto l = eval_one(*e.lhs, env, lim, varargs);
-                return l.truthy() ? l : eval_one(*e.rhs, env, lim, varargs);
-            }
-            auto l = eval_one(*e.lhs, env, lim, varargs);
-            auto r = eval_one(*e.rhs, env, lim, varargs);
-            if (op == "==") return LuaVal{lua_eq(l, r)};
-            if (op == "~=") return LuaVal{!lua_eq(l, r)};
-            if (op == "..") {
-                std::string s = l.to_str();
-                s += r.to_str();
-                lim.tick(s.size());
-                return LuaVal{std::move(s)};
-            }
-            if (op == "<" || op == "<=" || op == ">" || op == ">=") {
-                if (l.is_str() && r.is_str()) {
-                    const auto& ls = std::get<std::string>(l.v);
-                    const auto& rs = std::get<std::string>(r.v);
-                    bool b = (op == "<") ? (ls < rs) : (op == "<=") ? (ls <= rs) : (op == ">") ? (ls > rs) : (ls >= rs);
-                    return LuaVal{b};
-                }
-                double ld = l.as_num(), rd = r.as_num();
-                bool b = (op == "<") ? (ld < rd) : (op == "<=") ? (ld <= rd) : (op == ">") ? (ld > rd) : (ld >= rd);
-                return LuaVal{b};
-            }
-            double ld = l.as_num(), rd = r.as_num();
-            if (op == "+") return LuaVal{ld + rd};
-            if (op == "-") return LuaVal{ld - rd};
-            if (op == "*") return LuaVal{ld * rd};
-            if (op == "/") return LuaVal{ld / rd};
-            if (op == "//") return LuaVal{std::floor(ld / rd)};
-            if (op == "%") return LuaVal{ld - std::floor(ld / rd) * rd};
-            if (op == "^") return LuaVal{std::pow(ld, rd)};
-            auto li = static_cast<std::int64_t>(ld);
-            auto ri = static_cast<std::int64_t>(rd);
-            if (op == "&") return LuaVal{static_cast<double>(li & ri)};
-            if (op == "|") return LuaVal{static_cast<double>(li | ri)};
-            if (op == "~") return LuaVal{static_cast<double>(li ^ ri)};
-            if (op == "<<") return LuaVal{static_cast<double>(li << (ri & 63))};
-            if (op == ">>") return LuaVal{static_cast<double>(static_cast<std::uint64_t>(li) >> (ri & 63))};
-            throw LuaError("Unsupported binary operator: " + op);
-        }
+            break;
+        default: break;
     }
-    return LuaVal{};
 }
 
-std::vector<LuaVal> eval_multi(const Expr& e, const std::shared_ptr<LuaEnv>& env, LuaLimits& lim, const std::vector<LuaVal>& varargs) {
-    if (e.kind == Expr::Kind::Vararg) {
-        lim.tick();
-        return varargs;
-    }
-    if (e.kind == Expr::Kind::Call) {
-        lim.tick();
-        return eval_call_expr(e, env, lim, varargs);
-    }
-    if (e.kind == Expr::Kind::MethodCall) {
-        lim.tick();
-        return eval_method_call_expr(e, env, lim, varargs);
-    }
-    if (e.kind == Expr::Kind::Binary && (e.op_or_name == "and" || e.op_or_name == "or")) {
-        lim.tick();
-        auto l = eval_one(*e.lhs, env, lim, varargs);
-        if (e.op_or_name == "and") {
-            return l.truthy() ? eval_multi(*e.rhs, env, lim, varargs) : std::vector<LuaVal>{std::move(l)};
-        }
-        return l.truthy() ? std::vector<LuaVal>{std::move(l)} : eval_multi(*e.rhs, env, lim, varargs);
-    }
-    return {eval_one(e, env, lim, varargs)};
-}
-
-ExecFlow exec_block(std::span<const StmtPtr> stmts, const std::shared_ptr<LuaEnv>& env, LuaLimits& lim, const std::vector<LuaVal>& varargs) {
+void collect_nested_fn_idents_stmts(std::span<const StmtPtr> stmts, bool inside_fn, std::unordered_set<std::string>& out) {
     for (const auto& s : stmts) {
-        lim.tick();
-        switch (s->kind) {
-            case Stmt::Kind::LocalAssign: {
-                if (s->names.size() == 1 && s->values.size() <= 1) {
-                    LuaVal v = s->values.empty() ? LuaVal{} : eval_one(*s->values[0], env, lim, varargs);
-                    env->define_local(s->names[0], std::move(v));
-                    break;
+        for (const auto& t : s->targets) collect_nested_fn_idents_expr(*t, inside_fn, out);
+        for (const auto& v : s->values) collect_nested_fn_idents_expr(*v, inside_fn, out);
+        if (s->cond) collect_nested_fn_idents_expr(*s->cond, inside_fn, out);
+        if (s->start_e) collect_nested_fn_idents_expr(*s->start_e, inside_fn, out);
+        if (s->stop_e) collect_nested_fn_idents_expr(*s->stop_e, inside_fn, out);
+        if (s->step_e) collect_nested_fn_idents_expr(*s->step_e, inside_fn, out);
+        collect_nested_fn_idents_stmts(s->body, inside_fn, out);
+        for (const auto& [ec, eb] : s->elseifs) {
+            if (ec) collect_nested_fn_idents_expr(*ec, inside_fn, out);
+            collect_nested_fn_idents_stmts(eb, inside_fn, out);
+        }
+        collect_nested_fn_idents_stmts(s->else_body, inside_fn, out);
+    }
+}
+
+struct LuaCompiler {
+    LuaCompiler* parent = nullptr;
+    std::shared_ptr<LuaProto> proto = std::make_shared<LuaProto>();
+    std::unordered_set<std::string> captured_names;
+
+    struct LocalVar {
+        std::string name;
+        std::uint16_t slot = 0; // register if !boxed, else box index
+        bool boxed = false;
+    };
+    std::vector<LocalVar> locals;
+    std::vector<std::uint16_t> scope_marks;
+    std::vector<std::uint16_t> reg_marks;
+    std::uint16_t next_reg = 0;
+
+    struct LoopCtx {
+        std::vector<std::size_t> break_jmps;
+    };
+    std::vector<LoopCtx> loops;
+
+    std::uint16_t alloc_reg() {
+        std::uint16_t r = next_reg++;
+        if (next_reg > proto->max_regs) proto->max_regs = next_reg;
+        return r;
+    }
+
+    std::uint16_t alloc_regs(std::uint16_t count) {
+        std::uint16_t base = next_reg;
+        next_reg = static_cast<std::uint16_t>(next_reg + count);
+        if (next_reg > proto->max_regs) proto->max_regs = next_reg;
+        return base;
+    }
+
+    std::uint16_t add_const(LuaVal v) {
+        for (std::size_t i = 0; i < proto->consts.size(); ++i) {
+            if (lua_eq(proto->consts[i], v)) return static_cast<std::uint16_t>(i);
+        }
+        auto idx = static_cast<std::uint16_t>(proto->consts.size());
+        proto->consts.push_back(std::move(v));
+        return idx;
+    }
+
+    std::uint16_t add_name(std::string_view name) {
+        for (std::size_t i = 0; i < proto->names.size(); ++i) {
+            if (proto->names[i] == name) return static_cast<std::uint16_t>(i);
+        }
+        auto idx = static_cast<std::uint16_t>(proto->names.size());
+        proto->names.emplace_back(name);
+        return idx;
+    }
+
+    std::size_t emit(Op op, std::uint16_t a = 0, std::uint16_t b = 0, std::uint16_t c = 0, std::uint8_t flags = 0) {
+        std::size_t idx = proto->code.size();
+        proto->code.push_back(Instr{op, flags, a, b, c});
+        return idx;
+    }
+
+    std::size_t emit_jmp(Op op, std::uint16_t a = 0, std::uint8_t flags = 0) {
+        return emit(op, a, 0, 0, flags);
+    }
+
+    void patch_jmp(std::size_t jmp_pc, std::size_t target_pc) {
+        std::int32_t offset = static_cast<std::int32_t>(target_pc) - static_cast<std::int32_t>(jmp_pc + 1);
+        proto->code[jmp_pc].set_sbx(offset);
+    }
+
+    void push_scope() {
+        scope_marks.push_back(static_cast<std::uint16_t>(locals.size()));
+        reg_marks.push_back(next_reg);
+    }
+
+    void pop_scope() {
+        locals.resize(scope_marks.back());
+        scope_marks.pop_back();
+        next_reg = reg_marks.back();
+        reg_marks.pop_back();
+    }
+
+    LocalVar& declare_local(const std::string& name) {
+        const bool boxed = captured_names.contains(name);
+        if (boxed) {
+            std::uint16_t bidx = proto->num_boxes++;
+            locals.push_back(LocalVar{name, bidx, true});
+            return locals.back();
+        }
+        std::uint16_t r = alloc_reg();
+        locals.push_back(LocalVar{name, r, false});
+        return locals.back();
+    }
+
+    enum class VarKind : std::uint8_t { LocalReg, LocalBox, Upval, Global };
+    struct ResolvedVar {
+        VarKind kind = VarKind::Global;
+        std::uint16_t idx = 0;
+    };
+
+    std::optional<std::uint16_t> resolve_upval_in_parent(const std::string& name) {
+        if (!parent) return std::nullopt;
+        for (std::size_t i = parent->locals.size(); i > 0; --i) {
+            const auto& lv = parent->locals[i - 1];
+            if (lv.name == name) {
+                // Guaranteed boxed by conservative captured_names pre-scan!
+                return add_upval_desc(UpvalDesc{true, lv.slot});
+            }
+        }
+        if (auto puv = parent->resolve_upval_in_parent(name)) {
+            return add_upval_desc(UpvalDesc{false, *puv});
+        }
+        return std::nullopt;
+    }
+
+    std::uint16_t add_upval_desc(UpvalDesc d) {
+        for (std::size_t i = 0; i < proto->upval_descs.size(); ++i) {
+            if (proto->upval_descs[i].from_box == d.from_box && proto->upval_descs[i].idx == d.idx) {
+                return static_cast<std::uint16_t>(i);
+            }
+        }
+        auto idx = static_cast<std::uint16_t>(proto->upval_descs.size());
+        proto->upval_descs.push_back(d);
+        return idx;
+    }
+
+    ResolvedVar resolve_var(const std::string& name) {
+        for (std::size_t i = locals.size(); i > 0; --i) {
+            const auto& lv = locals[i - 1];
+            if (lv.name == name) {
+                return ResolvedVar{lv.boxed ? VarKind::LocalBox : VarKind::LocalReg, lv.slot};
+            }
+        }
+        if (auto uv = resolve_upval_in_parent(name)) {
+            return ResolvedVar{VarKind::Upval, *uv};
+        }
+        return ResolvedVar{VarKind::Global, add_name(name)};
+    }
+
+    // Compile expression into `dst` (single value). If `dst == kMulti`, allocates or returns an existing local register!
+    std::uint16_t compile_expr_any(const Expr& e) {
+        if (e.kind == Expr::Kind::Ident) {
+            auto rv = resolve_var(e.op_or_name);
+            if (rv.kind == VarKind::LocalReg) return rv.idx;
+        }
+        std::uint16_t r = alloc_reg();
+        compile_expr_to(e, r);
+        return r;
+    }
+
+    void compile_expr_to(const Expr& e, std::uint16_t dst) {
+        const std::uint16_t saved = next_reg;
+        switch (e.kind) {
+            case Expr::Kind::Lit:
+                if (e.lit.is_nil()) emit(Op::LoadNil, dst, 1);
+                else if (e.lit.is_bool()) emit(Op::LoadBool, dst, std::get<bool>(e.lit.v) ? 1 : 0);
+                else emit(Op::LoadK, dst, add_const(e.lit));
+                return;
+            case Expr::Kind::Ident: {
+                auto rv = resolve_var(e.op_or_name);
+                if (rv.kind == VarKind::LocalReg) {
+                    if (rv.idx != dst) emit(Op::Move, dst, rv.idx);
+                } else if (rv.kind == VarKind::LocalBox) {
+                    emit(Op::LoadBox, dst, rv.idx);
+                } else if (rv.kind == VarKind::Upval) {
+                    emit(Op::GetUpval, dst, rv.idx);
+                } else {
+                    emit(Op::GetGlobal, dst, rv.idx);
                 }
-                std::vector<LuaVal> vals;
-                vals.reserve(s->values.size());
-                for (std::size_t i = 0; i < s->values.size(); ++i) {
-                    if (i + 1 == s->values.size()) {
-                        auto mv = eval_multi(*s->values[i], env, lim, varargs);
-                        for (auto& v : mv) vals.push_back(std::move(v));
+                return;
+            }
+            case Expr::Kind::Vararg:
+                emit(Op::Vararg, dst, 1);
+                return;
+            case Expr::Kind::FnLit: {
+                LuaCompiler child;
+                child.parent = this;
+                auto cp = child.compile_function(e.fn_params, e.fn_vararg, e.fn_body);
+                auto pidx = static_cast<std::uint16_t>(proto->sub_protos.size());
+                proto->sub_protos.push_back(std::move(cp));
+                emit(Op::Closure, dst, pidx);
+                return;
+            }
+            case Expr::Kind::TableLit: {
+                std::uint16_t arr_cnt = 0;
+                for (const auto& [k, _] : e.table_fields) if (!k) ++arr_cnt;
+                emit(Op::NewTable, dst, arr_cnt);
+                std::uint16_t arr_idx = 1;
+                for (std::size_t fi = 0; fi < e.table_fields.size(); ++fi) {
+                    const auto& [k, v] = e.table_fields[fi];
+                    next_reg = saved;
+                    if (!k) {
+                        const bool last_multi = (fi + 1 == e.table_fields.size()) && is_multi_expr(*v);
+                        if (last_multi) {
+                            std::uint16_t base = alloc_reg(); // dummy slot so args sit at base+1? No, SetList reads R[base+1..]
+                            // Put table in R[base], evaluate multi at R[base+1]
+                            if (dst + 1 == next_reg) {
+                                // dst is top register: evaluate directly at dst+1!
+                                std::uint16_t mr = alloc_reg();
+                                compile_expr_multi(*v, mr);
+                                emit(Op::SetList, dst, kMulti, arr_idx);
+                            } else {
+                                emit(Op::Move, base, dst);
+                                std::uint16_t mr = alloc_reg();
+                                compile_expr_multi(*v, mr);
+                                emit(Op::SetList, base, kMulti, arr_idx);
+                            }
+                        } else {
+                            std::uint16_t kr = alloc_reg();
+                            emit(Op::LoadK, kr, add_const(LuaVal{static_cast<double>(arr_idx++)}));
+                            std::uint16_t vr = compile_expr_any(*v);
+                            emit(Op::SetTable, dst, kr, vr);
+                        }
+                    } else if (k->kind == Expr::Kind::Lit && k->lit.is_str()) {
+                        std::uint16_t vr = compile_expr_any(*v);
+                        emit(Op::SetField, dst, add_name(std::get<std::string>(k->lit.v)), vr);
                     } else {
-                        vals.push_back(eval_one(*s->values[i], env, lim, varargs));
+                        std::uint16_t kr = compile_expr_any(*k);
+                        std::uint16_t vr = compile_expr_any(*v);
+                        emit(Op::SetTable, dst, kr, vr);
                     }
                 }
-                for (std::size_t i = 0; i < s->names.size(); ++i) {
-                    env->define_local(s->names[i], i < vals.size() ? std::move(vals[i]) : LuaVal{});
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Index: {
+                std::uint16_t obj_r = compile_expr_any(*e.lhs);
+                if (e.rhs->kind == Expr::Kind::Lit && e.rhs->lit.is_str()) {
+                    emit(Op::GetField, dst, obj_r, add_name(std::get<std::string>(e.rhs->lit.v)));
+                } else {
+                    std::uint16_t key_r = compile_expr_any(*e.rhs);
+                    emit(Op::GetTable, dst, obj_r, key_r);
                 }
-                break;
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Call:
+                compile_call(e, dst, 1);
+                next_reg = saved;
+                return;
+            case Expr::Kind::MethodCall:
+                compile_method_call(e, dst, 1);
+                next_reg = saved;
+                return;
+            case Expr::Kind::Unary: {
+                std::uint16_t sr = compile_expr_any(*e.lhs);
+                if (e.op_or_name == "not") emit(Op::Not, dst, sr);
+                else if (e.op_or_name == "-") emit(Op::Neg, dst, sr);
+                else if (e.op_or_name == "~") emit(Op::BNot, dst, sr);
+                else if (e.op_or_name == "#") emit(Op::Len, dst, sr);
+                else emit(Op::LoadNil, dst, 1);
+                next_reg = saved;
+                return;
+            }
+            case Expr::Kind::Binary: {
+                const auto& op = e.op_or_name;
+                if (op == "and") {
+                    compile_expr_to(*e.lhs, dst);
+                    std::size_t j = emit_jmp(Op::JmpFalseKeep, dst);
+                    compile_expr_to(*e.rhs, dst);
+                    patch_jmp(j, proto->code.size());
+                    next_reg = saved;
+                    return;
+                }
+                if (op == "or") {
+                    compile_expr_to(*e.lhs, dst);
+                    std::size_t j = emit_jmp(Op::JmpTrueKeep, dst);
+                    compile_expr_to(*e.rhs, dst);
+                    patch_jmp(j, proto->code.size());
+                    next_reg = saved;
+                    return;
+                }
+                std::uint16_t lr = compile_expr_any(*e.lhs);
+                // Specialized immediate-constant opcodes for hot arithmetic & equality
+                if (e.rhs->kind == Expr::Kind::Lit && e.rhs->lit.is_num()) {
+                    if (op == "+") { emit(Op::AddK, dst, lr, add_const(e.rhs->lit)); next_reg = saved; return; }
+                    if (op == "-") { emit(Op::SubK, dst, lr, add_const(e.rhs->lit)); next_reg = saved; return; }
+                    if (op == "*") { emit(Op::MulK, dst, lr, add_const(e.rhs->lit)); next_reg = saved; return; }
+                    if (op == "%") { emit(Op::ModK, dst, lr, add_const(e.rhs->lit)); next_reg = saved; return; }
+                    if (op == "==") { emit(Op::EqK, dst, lr, add_const(e.rhs->lit)); next_reg = saved; return; }
+                }
+                if (op == "==" && e.rhs->kind == Expr::Kind::Lit && (e.rhs->lit.is_nil() || e.rhs->lit.is_bool() || e.rhs->lit.is_str())) {
+                    emit(Op::EqK, dst, lr, add_const(e.rhs->lit));
+                    next_reg = saved;
+                    return;
+                }
+                std::uint16_t rr = compile_expr_any(*e.rhs);
+                Op bop = Op::Add;
+                if (op == "+") bop = Op::Add;
+                else if (op == "-") bop = Op::Sub;
+                else if (op == "*") bop = Op::Mul;
+                else if (op == "/") bop = Op::Div;
+                else if (op == "//") bop = Op::IDiv;
+                else if (op == "%") bop = Op::Mod;
+                else if (op == "^") bop = Op::Pow;
+                else if (op == "&") bop = Op::BAnd;
+                else if (op == "|") bop = Op::BOr;
+                else if (op == "~") bop = Op::BXor;
+                else if (op == "<<") bop = Op::Shl;
+                else if (op == ">>") bop = Op::Shr;
+                else if (op == "..") bop = Op::Concat;
+                else if (op == "==") bop = Op::Eq;
+                else if (op == "~=") bop = Op::Neq;
+                else if (op == "<") bop = Op::Lt;
+                else if (op == "<=") bop = Op::Le;
+                else if (op == ">") bop = Op::Gt;
+                else if (op == ">=") bop = Op::Ge;
+                else throw LuaError("Unsupported binary operator: " + op);
+                emit(bop, dst, lr, rr);
+                next_reg = saved;
+                return;
+            }
+        }
+    }
+
+    // Compile expression into `base` with `nres` results (or `kMulti` setting open_top)
+    void compile_expr_n(const Expr& e, std::uint16_t base, std::uint16_t nres) {
+        const std::uint16_t saved = next_reg;
+        if (e.kind == Expr::Kind::Call) {
+            compile_call(e, base, nres);
+            next_reg = saved;
+            return;
+        }
+        if (e.kind == Expr::Kind::MethodCall) {
+            compile_method_call(e, base, nres);
+            next_reg = saved;
+            return;
+        }
+        if (e.kind == Expr::Kind::Vararg) {
+            emit(Op::Vararg, base, nres);
+            next_reg = saved;
+            return;
+        }
+        if (e.kind == Expr::Kind::Binary && (e.op_or_name == "and" || e.op_or_name == "or") && nres == kMulti) {
+            compile_expr_to(*e.lhs, base);
+            std::size_t j = emit_jmp(e.op_or_name == "and" ? Op::JmpFalseKeep : Op::JmpTrueKeep, base);
+            compile_expr_n(*e.rhs, base, kMulti);
+            std::size_t jend = emit_jmp(Op::Jmp);
+            patch_jmp(j, proto->code.size());
+            emit(Op::Move, base, base, 0, 1); // flags==1 => set open_top = base + 1
+            patch_jmp(jend, proto->code.size());
+            next_reg = saved;
+            return;
+        }
+        compile_expr_to(e, base);
+        if (nres == kMulti) {
+            emit(Op::Move, base, base, 0, 1); // set open_top = base + 1
+        } else if (nres > 1) {
+            emit(Op::LoadNil, static_cast<std::uint16_t>(base + 1), static_cast<std::uint16_t>(nres - 1));
+        }
+        next_reg = saved;
+    }
+
+    void compile_expr_multi(const Expr& e, std::uint16_t base) {
+        compile_expr_n(e, base, kMulti);
+    }
+
+    void compile_call(const Expr& e, std::uint16_t dst, std::uint16_t nres) {
+        const std::uint16_t saved = next_reg;
+        // Allocate contiguous call window [call_base .. call_base + nargs]
+        std::uint16_t call_base = (nres == kMulti || dst >= saved) ? dst : next_reg;
+        if (call_base + 1 + e.args.size() > next_reg) {
+            next_reg = static_cast<std::uint16_t>(call_base + 1 + e.args.size());
+            if (next_reg > proto->max_regs) proto->max_regs = next_reg;
+        }
+        compile_expr_to(*e.lhs, call_base);
+        const std::size_t n = e.args.size();
+        bool open_last = (n > 0 && is_multi_expr(*e.args[n - 1]));
+        for (std::size_t i = 0; i < n; ++i) {
+            auto arg_r = static_cast<std::uint16_t>(call_base + 1 + i);
+            if (i + 1 == n && open_last) {
+                compile_expr_multi(*e.args[i], arg_r);
+            } else {
+                compile_expr_to(*e.args[i], arg_r);
+            }
+        }
+        emit(Op::Call, call_base, open_last ? kMulti : static_cast<std::uint16_t>(n), nres);
+        if (call_base != dst && nres != 0 && nres != kMulti) {
+            if (nres == 1) {
+                emit(Op::Move, dst, call_base);
+            } else {
+                for (std::uint16_t i = 0; i < nres; ++i) {
+                    emit(Op::Move, static_cast<std::uint16_t>(dst + i), static_cast<std::uint16_t>(call_base + i));
+                }
+            }
+        }
+        next_reg = saved;
+    }
+
+    void compile_method_call(const Expr& e, std::uint16_t dst, std::uint16_t nres) {
+        const std::uint16_t saved = next_reg;
+        std::uint16_t call_base = (nres == kMulti || dst >= saved) ? dst : next_reg;
+        if (call_base + 2 + e.args.size() > next_reg) {
+            next_reg = static_cast<std::uint16_t>(call_base + 2 + e.args.size());
+            if (next_reg > proto->max_regs) proto->max_regs = next_reg;
+        }
+        std::uint16_t recv_r = compile_expr_any(*e.lhs);
+        emit(Op::MethodPrep, call_base, recv_r, add_name(e.op_or_name));
+        const std::size_t n = e.args.size();
+        bool open_last = (n > 0 && is_multi_expr(*e.args[n - 1]));
+        for (std::size_t i = 0; i < n; ++i) {
+            auto arg_r = static_cast<std::uint16_t>(call_base + 2 + i);
+            if (i + 1 == n && open_last) {
+                compile_expr_multi(*e.args[i], arg_r);
+            } else {
+                compile_expr_to(*e.args[i], arg_r);
+            }
+        }
+        emit(Op::Call, call_base, open_last ? kMulti : static_cast<std::uint16_t>(n + 1), nres);
+        if (call_base != dst && nres != 0 && nres != kMulti) {
+            if (nres == 1) {
+                emit(Op::Move, dst, call_base);
+            } else {
+                for (std::uint16_t i = 0; i < nres; ++i) {
+                    emit(Op::Move, static_cast<std::uint16_t>(dst + i), static_cast<std::uint16_t>(call_base + i));
+                }
+            }
+        }
+        next_reg = saved;
+    }
+
+    void store_to_target(const Expr& tgt, std::uint16_t val_r) {
+        const std::uint16_t saved = next_reg;
+        if (tgt.kind == Expr::Kind::Ident) {
+            auto rv = resolve_var(tgt.op_or_name);
+            if (rv.kind == VarKind::LocalReg) {
+                if (rv.idx != val_r) emit(Op::Move, rv.idx, val_r);
+            } else if (rv.kind == VarKind::LocalBox) {
+                emit(Op::StoreBox, rv.idx, val_r);
+            } else if (rv.kind == VarKind::Upval) {
+                emit(Op::SetUpval, rv.idx, val_r);
+            } else {
+                emit(Op::SetGlobal, val_r, rv.idx);
+            }
+            return;
+        }
+        if (tgt.kind == Expr::Kind::Index) {
+            std::uint16_t obj_r = compile_expr_any(*tgt.lhs);
+            if (tgt.rhs->kind == Expr::Kind::Lit && tgt.rhs->lit.is_str()) {
+                emit(Op::SetField, obj_r, add_name(std::get<std::string>(tgt.rhs->lit.v)), val_r);
+            } else {
+                std::uint16_t key_r = compile_expr_any(*tgt.rhs);
+                emit(Op::SetTable, obj_r, key_r, val_r);
+            }
+            next_reg = saved;
+            return;
+        }
+        throw LuaError("Invalid assignment target");
+    }
+
+    void compile_stmts(std::span<const StmtPtr> stmts) {
+        for (const auto& sp : stmts) compile_stmt(*sp);
+    }
+
+    void compile_stmt(const Stmt& s) {
+        switch (s.kind) {
+            case Stmt::Kind::LocalAssign: {
+                // Fast single-variable local (handles `local function f(...)` recursion too!)
+                if (s.names.size() == 1 && s.values.size() <= 1) {
+                    const bool is_local_fn = (s.values.size() == 1 && s.values[0]->kind == Expr::Kind::FnLit);
+                    if (is_local_fn) {
+                        // Declare local BEFORE compiling function body so recursive self-calls resolve!
+                        const auto lv = declare_local(s.names[0]);
+                        if (lv.boxed) {
+                            emit(Op::NewBox, lv.slot, kMulti);
+                            const std::uint16_t saved = next_reg;
+                            std::uint16_t tr = alloc_reg();
+                            compile_expr_to(*s.values[0], tr);
+                            emit(Op::StoreBox, lv.slot, tr);
+                            next_reg = saved;
+                        } else {
+                            compile_expr_to(*s.values[0], lv.slot);
+                        }
+                        return;
+                    }
+                    const std::uint16_t saved = next_reg;
+                    std::uint16_t init_r = alloc_reg();
+                    if (s.values.empty()) emit(Op::LoadNil, init_r, 1);
+                    else compile_expr_to(*s.values[0], init_r);
+                    next_reg = saved;
+                    const auto lv = declare_local(s.names[0]);
+                    if (lv.boxed) {
+                        emit(Op::NewBox, lv.slot, init_r);
+                    } else if (lv.slot != init_r) {
+                        emit(Op::Move, lv.slot, init_r);
+                    }
+                    return;
+                }
+                // Multi-local assignment
+                const std::size_t n_names = s.names.size();
+                const std::size_t n_vals = s.values.size();
+                std::uint16_t base = alloc_regs(static_cast<std::uint16_t>(n_names));
+                if (n_vals == 0) {
+                    emit(Op::LoadNil, base, static_cast<std::uint16_t>(n_names));
+                } else {
+                    for (std::size_t i = 0; i < n_vals; ++i) {
+                        if (i + 1 == n_vals && i < n_names) {
+                            auto need = static_cast<std::uint16_t>(n_names - i);
+                            compile_expr_n(*s.values[i], static_cast<std::uint16_t>(base + i), need);
+                        } else if (i < n_names) {
+                            compile_expr_to(*s.values[i], static_cast<std::uint16_t>(base + i));
+                        } else {
+                            const std::uint16_t saved = next_reg;
+                            std::uint16_t discard = alloc_reg();
+                            compile_expr_to(*s.values[i], discard);
+                            next_reg = saved;
+                        }
+                    }
+                }
+                // Bind names to the evaluated slots (boxing any captured ones)
+                for (std::size_t i = 0; i < n_names; ++i) {
+                    auto src_r = static_cast<std::uint16_t>(base + i);
+                    if (captured_names.contains(s.names[i])) {
+                        std::uint16_t bidx = proto->num_boxes++;
+                        emit(Op::NewBox, bidx, src_r);
+                        locals.push_back(LocalVar{s.names[i], bidx, true});
+                    } else {
+                        locals.push_back(LocalVar{s.names[i], src_r, false});
+                    }
+                }
+                return;
             }
             case Stmt::Kind::Assign: {
-                if (s->targets.size() == 1 && s->values.size() == 1) {
-                    LuaVal v = eval_one(*s->values[0], env, lim, varargs);
-                    const auto& tgt = s->targets[0];
-                    if (tgt->kind == Expr::Kind::Ident) {
-                        env->set(tgt->op_or_name, std::move(v));
-                    } else if (tgt->kind == Expr::Kind::Index) {
-                        auto obj = eval_one(*tgt->lhs, env, lim, varargs);
-                        auto key = eval_one(*tgt->rhs, env, lim, varargs);
-                        table_set(obj, key, std::move(v), lim);
-                    } else {
-                        throw LuaError("Invalid assignment target");
+                const std::uint16_t saved = next_reg;
+                if (s.targets.size() == 1 && s.values.size() == 1) {
+                    const auto& tgt = *s.targets[0];
+                    if (tgt.kind == Expr::Kind::Ident) {
+                        auto rv = resolve_var(tgt.op_or_name);
+                        if (rv.kind == VarKind::LocalReg) {
+                            compile_expr_to(*s.values[0], rv.idx);
+                            next_reg = saved;
+                            return;
+                        }
                     }
+                    std::uint16_t vr = compile_expr_any(*s.values[0]);
+                    store_to_target(tgt, vr);
+                    next_reg = saved;
+                    return;
+                }
+                const std::size_t n_tgts = s.targets.size();
+                const std::size_t n_vals = s.values.size();
+                std::uint16_t base = alloc_regs(static_cast<std::uint16_t>(n_tgts));
+                for (std::size_t i = 0; i < n_vals; ++i) {
+                    if (i + 1 == n_vals && i < n_tgts) {
+                        compile_expr_n(*s.values[i], static_cast<std::uint16_t>(base + i), static_cast<std::uint16_t>(n_tgts - i));
+                    } else if (i < n_tgts) {
+                        compile_expr_to(*s.values[i], static_cast<std::uint16_t>(base + i));
+                    } else {
+                        std::uint16_t disc = alloc_reg();
+                        compile_expr_to(*s.values[i], disc);
+                    }
+                }
+                if (n_vals < n_tgts && n_vals == 0) {
+                    emit(Op::LoadNil, base, static_cast<std::uint16_t>(n_tgts));
+                }
+                for (std::size_t i = 0; i < n_tgts; ++i) {
+                    store_to_target(*s.targets[i], static_cast<std::uint16_t>(base + i));
+                }
+                next_reg = saved;
+                return;
+            }
+            case Stmt::Kind::ExprCall: {
+                const std::uint16_t saved = next_reg;
+                if (s.cond->kind == Expr::Kind::Call) compile_call(*s.cond, saved, 0);
+                else if (s.cond->kind == Expr::Kind::MethodCall) compile_method_call(*s.cond, saved, 0);
+                else {
+                    std::uint16_t r = alloc_reg();
+                    compile_expr_to(*s.cond, r);
+                }
+                next_reg = saved;
+                return;
+            }
+            case Stmt::Kind::DoBlock:
+                push_scope();
+                compile_stmts(s.body);
+                pop_scope();
+                return;
+            case Stmt::Kind::If: {
+                std::vector<std::size_t> end_jmps;
+                const std::uint16_t saved = next_reg;
+                std::uint16_t cr = compile_expr_any(*s.cond);
+                next_reg = saved;
+                std::size_t jf = emit_jmp(Op::JmpFalse, cr);
+                push_scope();
+                compile_stmts(s.body);
+                pop_scope();
+                if (!s.elseifs.empty() || !s.else_body.empty()) {
+                    end_jmps.push_back(emit_jmp(Op::Jmp));
+                }
+                patch_jmp(jf, proto->code.size());
+                for (const auto& [ec, eb] : s.elseifs) {
+                    std::uint16_t ecr = compile_expr_any(*ec);
+                    next_reg = saved;
+                    std::size_t ejf = emit_jmp(Op::JmpFalse, ecr);
+                    push_scope();
+                    compile_stmts(eb);
+                    pop_scope();
+                    end_jmps.push_back(emit_jmp(Op::Jmp));
+                    patch_jmp(ejf, proto->code.size());
+                }
+                if (!s.else_body.empty()) {
+                    push_scope();
+                    compile_stmts(s.else_body);
+                    pop_scope();
+                }
+                for (std::size_t ej : end_jmps) patch_jmp(ej, proto->code.size());
+                return;
+            }
+            case Stmt::Kind::While: {
+                const std::size_t loop_start = proto->code.size();
+                const std::uint16_t saved = next_reg;
+                std::uint16_t cr = compile_expr_any(*s.cond);
+                next_reg = saved;
+                std::size_t jf = emit_jmp(Op::JmpFalse, cr);
+                loops.emplace_back();
+                push_scope();
+                compile_stmts(s.body);
+                pop_scope();
+                std::size_t jback = emit_jmp(Op::Jmp);
+                patch_jmp(jback, loop_start);
+                const std::size_t loop_end = proto->code.size();
+                patch_jmp(jf, loop_end);
+                for (std::size_t bj : loops.back().break_jmps) patch_jmp(bj, loop_end);
+                loops.pop_back();
+                return;
+            }
+            case Stmt::Kind::Repeat: {
+                const std::size_t loop_start = proto->code.size();
+                loops.emplace_back();
+                push_scope();
+                compile_stmts(s.body);
+                const std::uint16_t saved = next_reg;
+                std::uint16_t cr = compile_expr_any(*s.cond);
+                next_reg = saved;
+                std::size_t jback = emit_jmp(Op::JmpFalse, cr);
+                patch_jmp(jback, loop_start);
+                pop_scope();
+                const std::size_t loop_end = proto->code.size();
+                for (std::size_t bj : loops.back().break_jmps) patch_jmp(bj, loop_end);
+                loops.pop_back();
+                return;
+            }
+            case Stmt::Kind::ForNum: {
+                push_scope();
+                std::uint16_t base = alloc_regs(4); // cur, stop, step, var
+                compile_expr_to(*s.start_e, base);
+                compile_expr_to(*s.stop_e, static_cast<std::uint16_t>(base + 1));
+                if (s.step_e) compile_expr_to(*s.step_e, static_cast<std::uint16_t>(base + 2));
+                else emit(Op::LoadK, static_cast<std::uint16_t>(base + 2), add_const(LuaVal{1.0}));
+
+                std::size_t jprep = emit_jmp(Op::ForPrep, base);
+                const std::size_t body_start = proto->code.size();
+                loops.emplace_back();
+                push_scope();
+                const bool boxed = captured_names.contains(s.names[0]);
+                if (boxed) {
+                    std::uint16_t bidx = proto->num_boxes++;
+                    emit(Op::NewBox, bidx, static_cast<std::uint16_t>(base + 3));
+                    locals.push_back(LocalVar{s.names[0], bidx, true});
+                } else {
+                    locals.push_back(LocalVar{s.names[0], static_cast<std::uint16_t>(base + 3), false});
+                }
+                compile_stmts(s.body);
+                pop_scope();
+                std::size_t jloop = emit_jmp(Op::ForLoop, base);
+                patch_jmp(jloop, body_start);
+                const std::size_t loop_end = proto->code.size();
+                patch_jmp(jprep, loop_end);
+                for (std::size_t bj : loops.back().break_jmps) patch_jmp(bj, loop_end);
+                loops.pop_back();
+                pop_scope();
+                return;
+            }
+            case Stmt::Kind::ForIn: {
+                push_scope();
+                const auto nvars = static_cast<std::uint16_t>(s.names.size());
+                std::uint16_t base = alloc_regs(static_cast<std::uint16_t>(3 + nvars)); // iter, state, ctrl, vars...
+                emit(Op::LoadNil, base, 3);
+                for (std::size_t i = 0; i < s.values.size() && i < 3; ++i) {
+                    if (i + 1 == s.values.size()) {
+                        compile_expr_n(*s.values[i], static_cast<std::uint16_t>(base + i), static_cast<std::uint16_t>(3 - i));
+                    } else {
+                        compile_expr_to(*s.values[i], static_cast<std::uint16_t>(base + i));
+                    }
+                }
+                const std::size_t loop_start = proto->code.size();
+                std::size_t jcall = emit_jmp(Op::TForCall, base, static_cast<std::uint8_t>(nvars));
+                loops.emplace_back();
+                push_scope();
+                for (std::uint16_t vi = 0; vi < nvars; ++vi) {
+                    auto vr = static_cast<std::uint16_t>(base + 3 + vi);
+                    if (captured_names.contains(s.names[vi])) {
+                        std::uint16_t bidx = proto->num_boxes++;
+                        emit(Op::NewBox, bidx, vr);
+                        locals.push_back(LocalVar{s.names[vi], bidx, true});
+                    } else {
+                        locals.push_back(LocalVar{s.names[vi], vr, false});
+                    }
+                }
+                compile_stmts(s.body);
+                pop_scope();
+                std::size_t jback = emit_jmp(Op::Jmp);
+                patch_jmp(jback, loop_start);
+                const std::size_t loop_end = proto->code.size();
+                patch_jmp(jcall, loop_end);
+                for (std::size_t bj : loops.back().break_jmps) patch_jmp(bj, loop_end);
+                loops.pop_back();
+                pop_scope();
+                return;
+            }
+            case Stmt::Kind::Return: {
+                const std::uint16_t saved = next_reg;
+                if (s.values.empty()) {
+                    emit(Op::Return, 0, 0);
+                    return;
+                }
+                if (s.values.size() == 1 && !is_multi_expr(*s.values[0]) &&
+                    !(s.values[0]->kind == Expr::Kind::Binary &&
+                      (s.values[0]->op_or_name == "and" || s.values[0]->op_or_name == "or"))) {
+                    std::uint16_t r = compile_expr_any(*s.values[0]);
+                    emit(Op::Return, r, 1);
+                    next_reg = saved;
+                    return;
+                }
+                const std::size_t n = s.values.size();
+                const auto& last_e = *s.values[n - 1];
+                const bool open_last = is_multi_expr(last_e) ||
+                    (last_e.kind == Expr::Kind::Binary && (last_e.op_or_name == "and" || last_e.op_or_name == "or"));
+                std::uint16_t base = alloc_regs(static_cast<std::uint16_t>(n));
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (i + 1 == n && open_last) {
+                        compile_expr_multi(*s.values[i], static_cast<std::uint16_t>(base + i));
+                    } else {
+                        compile_expr_to(*s.values[i], static_cast<std::uint16_t>(base + i));
+                    }
+                }
+                emit(Op::Return, base, open_last ? kMulti : static_cast<std::uint16_t>(n));
+                next_reg = saved;
+                return;
+            }
+            case Stmt::Kind::Break: {
+                if (loops.empty()) throw LuaError("break outside loop");
+                loops.back().break_jmps.push_back(emit_jmp(Op::Jmp));
+                return;
+            }
+        }
+    }
+
+    std::shared_ptr<const LuaProto> compile_function(
+        const std::vector<std::string>& params,
+        bool is_vararg,
+        std::span<const StmtPtr> body) {
+        proto->num_params = static_cast<std::uint16_t>(params.size());
+        proto->is_vararg = is_vararg;
+        collect_nested_fn_idents_stmts(body, false, captured_names);
+        // Parameters always start in registers 0..num_params-1 (zero-copy call convention!)
+        for (std::uint16_t i = 0; i < proto->num_params; ++i) {
+            std::uint16_t pr = alloc_reg();
+            if (captured_names.contains(params[i])) {
+                std::uint16_t bidx = proto->num_boxes++;
+                proto->param_boxes.emplace_back(pr, bidx);
+                locals.push_back(LocalVar{params[i], bidx, true});
+            } else {
+                locals.push_back(LocalVar{params[i], pr, false});
+            }
+        }
+        compile_stmts(body);
+        emit(Op::Return, 0, 0);
+        return proto;
+    }
+};
+
+// =============================================================================
+// Thread-Local 64-Slot Compiled Chunk Cache (zero-mutex, bounded memory)
+// =============================================================================
+struct CompiledChunkCache {
+    static constexpr std::size_t kSlots = 64;
+    struct Entry {
+        std::uint64_t hash = 0;
+        std::string source;
+        std::shared_ptr<const LuaProto> proto;
+    };
+    std::array<Entry, kSlots> slots{};
+
+    static inline std::uint64_t fnv1a_64(std::string_view sv) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : sv) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        return h ? h : 1ULL;
+    }
+
+    std::shared_ptr<const LuaProto> get_or_compile(std::string_view source) {
+        const std::uint64_t h = fnv1a_64(source);
+        Entry& e = slots[h & (kSlots - 1)];
+        if (e.hash == h && e.proto && e.source == source) [[likely]] {
+            return e.proto;
+        }
+        auto toks = lex_lua(source);
+        LuaParser parser(std::move(toks));
+        auto stmts = parser.parse_chunk();
+        LuaCompiler comp;
+        auto proto = comp.compile_function({}, false, stmts);
+        if (source.size() <= 65536) {
+            e.hash = h;
+            e.source.assign(source);
+            e.proto = proto;
+        }
+        return proto;
+    }
+};
+
+[[nodiscard]] std::shared_ptr<const LuaProto> compile_cached_lua(std::string_view source) {
+    thread_local CompiledChunkCache cache;
+    return cache.get_or_compile(source);
+}
+
+// =============================================================================
+// Register-Frame Bytecode Virtual Machine (Zero Heap Allocs per Call/Loop!)
+// =============================================================================
+std::vector<LuaVal> invoke_lua(const LuaVal& callee, std::span<const LuaVal> args, LuaLimits& lim, LuaGlobals& globals);
+
+LuaVal table_get_sv(const LuaVal& obj, std::string_view key, LuaLimits& lim, LuaGlobals& globals) {
+    if (obj.is_table()) [[likely]] {
+        const auto& t = *std::get<TablePtr>(obj.v);
+        LuaVal v = t.rawget_sv(key);
+        if (!v.is_nil()) return v;
+        if (t.metatable) {
+            LuaVal idx = t.metatable->rawget_sv("__index");
+            if (idx.is_table()) return table_get_sv(idx, key, lim, globals);
+            if (idx.is_fn()) {
+                std::array<LuaVal, 2> a = {obj, LuaVal{std::string(key)}};
+                auto r = invoke_lua(idx, a, lim, globals);
+                return r.empty() ? LuaVal{} : std::move(r[0]);
+            }
+        }
+        return LuaVal{};
+    }
+    if (obj.is_str()) {
+        return table_get_sv(globals.get("string"), key, lim, globals);
+    }
+    throw LuaError("Attempt to index non-table value");
+}
+
+LuaVal table_get(const LuaVal& obj, const LuaVal& key, LuaLimits& lim, LuaGlobals& globals) {
+    if (obj.is_table()) [[likely]] {
+        const auto& t = *std::get<TablePtr>(obj.v);
+        LuaVal v = t.rawget(key);
+        if (!v.is_nil()) return v;
+        if (t.metatable) {
+            LuaVal idx = t.metatable->rawget_sv("__index");
+            if (idx.is_table()) return table_get(idx, key, lim, globals);
+            if (idx.is_fn()) {
+                std::array<LuaVal, 2> a = {obj, key};
+                auto r = invoke_lua(idx, a, lim, globals);
+                return r.empty() ? LuaVal{} : std::move(r[0]);
+            }
+        }
+        return LuaVal{};
+    }
+    if (obj.is_str()) {
+        return table_get(globals.get("string"), key, lim, globals);
+    }
+    throw LuaError("Attempt to index non-table value");
+}
+
+void table_set(const LuaVal& obj, const LuaVal& key, LuaVal val, LuaLimits& lim, LuaGlobals& globals) {
+    if (!obj.is_table()) [[unlikely]] throw LuaError("Attempt to index non-table value");
+    auto& t = *std::get<TablePtr>(obj.v);
+    if (t.metatable && t.rawget(key).is_nil()) [[unlikely]] {
+        LuaVal ni = t.metatable->rawget_sv("__newindex");
+        if (ni.is_fn()) {
+            std::array<LuaVal, 3> a = {obj, key, std::move(val)};
+            (void)invoke_lua(ni, a, lim, globals);
+            return;
+        }
+    }
+    t.rawset(key, std::move(val));
+}
+
+void table_set_sv(const LuaVal& obj, std::string_view key, LuaVal val, LuaLimits& lim, LuaGlobals& globals) {
+    if (!obj.is_table()) [[unlikely]] throw LuaError("Attempt to index non-table value");
+    auto& t = *std::get<TablePtr>(obj.v);
+    if (t.metatable && t.rawget_sv(key).is_nil()) [[unlikely]] {
+        LuaVal ni = t.metatable->rawget_sv("__newindex");
+        if (ni.is_fn()) {
+            std::array<LuaVal, 3> a = {obj, LuaVal{std::string(key)}, std::move(val)};
+            (void)invoke_lua(ni, a, lim, globals);
+            return;
+        }
+    }
+    t.rawset_sv(key, std::move(val));
+}
+
+inline void assign_luaval(LuaVal& dst, const LuaVal& src) {
+    if (dst.v.index() <= 2 && src.v.index() <= 2) [[likely]] {
+        switch (src.v.index()) {
+            case 0: dst.v = LuaNil{}; return;
+            case 1: dst.v = std::get<bool>(src.v); return;
+            case 2: dst.v = std::get<double>(src.v); return;
+            default: break;
+        }
+    }
+    dst = src;
+}
+
+inline void move_luaval(LuaVal& dst, LuaVal& src) noexcept {
+    if (dst.v.index() <= 2 && src.v.index() <= 2) [[likely]] {
+        switch (src.v.index()) {
+            case 0: dst.v = LuaNil{}; return;
+            case 1: dst.v = std::get<bool>(src.v); return;
+            case 2: dst.v = std::get<double>(src.v); return;
+            default: break;
+        }
+    }
+    dst = std::move(src);
+}
+
+struct VmFrame {
+    const LuaProto* proto = nullptr;
+    const LuaFn* fn = nullptr;
+    std::size_t pc = 0;
+    std::size_t base = 0;
+    std::uint16_t ret_slot = 0; // caller register offset where return values go
+    std::uint16_t want_res = 0; // number of return values caller wants (or kMulti)
+    std::size_t open_top = 0;
+    std::vector<UpvalBox> boxes;
+    std::vector<LuaVal> varargs;
+};
+
+struct VmStackPool {
+    std::vector<LuaVal> stack;
+    std::array<VmFrame, MaxLuaRecursionDepth + 6> frames{};
+    std::size_t active_top = 0;
+    std::size_t active_fp = 0;
+    VmStackPool() { stack.resize(1024); }
+};
+
+std::vector<LuaVal> vm_execute(
+    const LuaFn* entry_fn,
+    std::span<const LuaVal> entry_args,
+    LuaLimits& lim,
+    LuaGlobals& globals) {
+    thread_local VmStackPool pool;
+    const std::size_t entry_base = pool.active_top;
+    const std::size_t entry_fp = pool.active_fp;
+    std::size_t high_water = entry_base;
+    std::size_t max_fp_used = entry_fp;
+
+    auto ensure_stack = [&](std::size_t needed) {
+        if (needed > pool.stack.size()) [[unlikely]] {
+            if (needed > 32768) throw LuaError("Lua stack overflow");
+            pool.stack.resize(std::max(pool.stack.size() * 2, needed + 64));
+        }
+        if (needed > high_water) high_water = needed;
+    };
+
+    struct StackGuard {
+        VmStackPool& p;
+        std::size_t prev_top;
+        std::size_t prev_fp;
+        std::size_t& hw;
+        std::size_t& mfp;
+        std::size_t& depth;
+        std::size_t start_depth;
+        ~StackGuard() {
+            const std::size_t limit = std::min(hw, p.stack.size());
+            for (std::size_t i = prev_top; i < limit; ++i) p.stack[i].set_nil();
+            for (std::size_t f = prev_fp; f <= mfp && f < p.frames.size(); ++f) {
+                if (!p.frames[f].boxes.empty()) p.frames[f].boxes.clear();
+                if (!p.frames[f].varargs.empty()) p.frames[f].varargs.clear();
+            }
+            p.active_top = prev_top;
+            p.active_fp = prev_fp;
+            depth = start_depth;
+        }
+    } guard{pool, entry_base, entry_fp, high_water, max_fp_used, lim.depth, lim.depth};
+
+    if (++lim.depth > MaxLuaRecursionDepth || entry_fp >= pool.frames.size()) {
+        throw LuaError("Lua recursion depth exceeded");
+    }
+
+    std::size_t fp = entry_fp;
+
+    auto init_frame = [&](std::size_t fidx, const LuaFn* fn, std::size_t base, std::size_t nargs,
+                          std::uint16_t ret_slot, std::uint16_t want_res, const LuaVal* ext_args) {
+        if (fidx > max_fp_used) max_fp_used = fidx;
+        VmFrame& f = pool.frames[fidx];
+        const LuaProto* pr = fn->proto.get();
+        f.proto = pr;
+        f.fn = fn;
+        f.pc = 0;
+        f.base = base;
+        f.ret_slot = ret_slot;
+        f.want_res = want_res;
+        f.open_top = base;
+        ensure_stack(base + pr->max_regs + 4);
+        if (ext_args != nullptr) {
+            const std::size_t copy_n = std::min<std::size_t>(nargs, pr->num_params);
+            for (std::size_t i = 0; i < copy_n; ++i) assign_luaval(pool.stack[base + i], ext_args[i]);
+        }
+        for (std::size_t i = nargs; i < pr->num_params; ++i) pool.stack[base + i].set_nil();
+        if (pr->is_vararg && nargs > pr->num_params) [[unlikely]] {
+            const std::size_t vn = nargs - pr->num_params;
+            f.varargs.resize(vn);
+            if (ext_args != nullptr) {
+                for (std::size_t i = 0; i < vn; ++i) f.varargs[i] = ext_args[pr->num_params + i];
+            } else {
+                for (std::size_t i = 0; i < vn; ++i) f.varargs[i] = std::move(pool.stack[base + pr->num_params + i]);
+            }
+        } else if (!f.varargs.empty()) [[unlikely]] {
+            f.varargs.clear();
+        }
+        if (pr->num_boxes > 0) [[unlikely]] {
+            f.boxes.resize(pr->num_boxes);
+            for (const auto& [pr_reg, bidx] : pr->param_boxes) {
+                f.boxes[bidx] = std::make_shared<LuaVal>(std::move(pool.stack[base + pr_reg]));
+            }
+        } else if (!f.boxes.empty()) [[unlikely]] {
+            f.boxes.clear();
+        }
+        pool.active_top = base + pr->max_regs;
+        pool.active_fp = fidx + 1;
+    };
+
+    init_frame(fp, entry_fn, entry_base, entry_args.size(), 0, kMulti, entry_args.data());
+
+    for (;;) {
+        VmFrame& cf = pool.frames[fp];
+        const LuaProto* pr = cf.proto;
+        const Instr* code = pr->code.data();
+        const LuaVal* consts = pr->consts.data();
+        const std::string* names = pr->names.data();
+        LuaVal* regs = pool.stack.data() + cf.base;
+
+        for (;;) {
+            lim.tick();
+            const Instr ins = code[cf.pc++];
+            switch (ins.op) {
+                case Op::LoadNil:
+                    for (std::uint16_t i = 0; i < ins.b; ++i) regs[ins.a + i].set_nil();
+                    break;
+                case Op::LoadBool:
+                    regs[ins.a].set_bool(ins.b != 0);
+                    break;
+                case Op::LoadK:
+                    assign_luaval(regs[ins.a], consts[ins.b]);
+                    break;
+                case Op::Move:
+                    if (ins.a != ins.b) assign_luaval(regs[ins.a], regs[ins.b]);
+                    if (ins.flags != 0) [[unlikely]] cf.open_top = cf.base + ins.a + 1;
+                    break;
+
+                case Op::GetGlobal:
+                    regs[ins.a] = globals.get(names[ins.b]);
+                    break;
+                case Op::SetGlobal:
+                    globals.set(names[ins.b], regs[ins.a]);
+                    break;
+
+                case Op::NewBox:
+                    cf.boxes[ins.a] = std::make_shared<LuaVal>(ins.b == kMulti ? LuaVal{} : regs[ins.b]);
+                    break;
+                case Op::LoadBox:
+                    regs[ins.a] = *cf.boxes[ins.b];
+                    break;
+                case Op::StoreBox:
+                    *cf.boxes[ins.a] = regs[ins.b];
+                    break;
+                case Op::GetUpval:
+                    regs[ins.a] = *cf.fn->upvals[ins.b];
+                    break;
+                case Op::SetUpval:
+                    *cf.fn->upvals[ins.a] = regs[ins.b];
+                    break;
+
+                case Op::NewTable: {
+                    auto tbl = std::make_shared<LuaTable>();
+                    if (ins.b > 0) tbl->array_part.reserve(ins.b);
+                    lim.tick(32);
+                    regs[ins.a].v = std::move(tbl);
                     break;
                 }
-                std::vector<LuaVal> vals;
-                vals.reserve(s->values.size());
-                for (std::size_t i = 0; i < s->values.size(); ++i) {
-                    if (i + 1 == s->values.size()) {
-                        auto mv = eval_multi(*s->values[i], env, lim, varargs);
-                        for (auto& v : mv) vals.push_back(std::move(v));
-                    } else {
-                        vals.push_back(eval_one(*s->values[i], env, lim, varargs));
+                case Op::GetTable: {
+                    const LuaVal& obj = regs[ins.b];
+                    const LuaVal& key = regs[ins.c];
+                    if (obj.is_table()) [[likely]] {
+                        const auto& t = *std::get<TablePtr>(obj.v);
+                        if (auto* dk = std::get_if<double>(&key.v); dk && *dk >= 1.0 && *dk <= static_cast<double>(t.array_part.size())) [[likely]] {
+                            const auto idx = static_cast<std::size_t>(*dk);
+                            if (static_cast<double>(idx) == *dk && !t.array_part[idx - 1].is_nil()) [[likely]] {
+                                regs[ins.a] = t.array_part[idx - 1];
+                                break;
+                            }
+                        }
                     }
+                    regs[ins.a] = table_get(obj, key, lim, globals);
+                    regs = pool.stack.data() + cf.base;
+                    break;
                 }
-                for (std::size_t i = 0; i < s->targets.size(); ++i) {
-                    LuaVal v = i < vals.size() ? std::move(vals[i]) : LuaVal{};
-                    const auto& tgt = s->targets[i];
-                    if (tgt->kind == Expr::Kind::Ident) {
-                        env->set(tgt->op_or_name, std::move(v));
-                    } else if (tgt->kind == Expr::Kind::Index) {
-                        auto obj = eval_one(*tgt->lhs, env, lim, varargs);
-                        auto key = eval_one(*tgt->rhs, env, lim, varargs);
-                        table_set(obj, key, std::move(v), lim);
-                    } else {
-                        throw LuaError("Invalid assignment target");
-                    }
+                case Op::GetField: {
+                    regs[ins.a] = table_get_sv(regs[ins.b], names[ins.c], lim, globals);
+                    regs = pool.stack.data() + cf.base;
+                    break;
                 }
-                break;
-            }
-            case Stmt::Kind::ExprCall:
-                (void)eval_multi(*s->cond, env, lim, varargs);
-                break;
-            case Stmt::Kind::DoBlock: {
-                auto sub = std::make_shared<LuaEnv>();
-                sub->parent = env; sub->globals = env->globals;
-                auto flow = exec_block(s->body, sub, lim, varargs);
-                if (flow.kind != ExecFlow::Kind::Normal) return flow;
-                break;
-            }
-            case Stmt::Kind::If: {
-                if (eval_one(*s->cond, env, lim, varargs).truthy()) {
-                    auto sub = std::make_shared<LuaEnv>(); sub->parent = env; sub->globals = env->globals;
-                    auto flow = exec_block(s->body, sub, lim, varargs);
-                    if (flow.kind != ExecFlow::Kind::Normal) return flow;
-                } else {
-                    bool matched = false;
-                    for (const auto& [ec, eb] : s->elseifs) {
-                        if (eval_one(*ec, env, lim, varargs).truthy()) {
-                            auto sub = std::make_shared<LuaEnv>(); sub->parent = env; sub->globals = env->globals;
-                            auto flow = exec_block(eb, sub, lim, varargs);
-                            if (flow.kind != ExecFlow::Kind::Normal) return flow;
-                            matched = true;
+                case Op::SetTable: {
+                    const LuaVal& obj = regs[ins.a];
+                    const LuaVal& key = regs[ins.b];
+                    if (obj.is_table()) [[likely]] {
+                        auto& t = *std::get<TablePtr>(obj.v);
+                        if (!t.metatable && !t.read_only) [[likely]] {
+                            t.rawset(key, regs[ins.c]);
                             break;
                         }
                     }
-                    if (!matched && !s->else_body.empty()) {
-                        auto sub = std::make_shared<LuaEnv>(); sub->parent = env; sub->globals = env->globals;
-                        auto flow = exec_block(s->else_body, sub, lim, varargs);
-                        if (flow.kind != ExecFlow::Kind::Normal) return flow;
+                    table_set(obj, key, regs[ins.c], lim, globals);
+                    regs = pool.stack.data() + cf.base;
+                    break;
+                }
+                case Op::SetField: {
+                    const LuaVal& obj = regs[ins.a];
+                    if (obj.is_table()) [[likely]] {
+                        auto& t = *std::get<TablePtr>(obj.v);
+                        if (!t.metatable && !t.read_only) [[likely]] {
+                            t.rawset_sv(names[ins.b], regs[ins.c]);
+                            break;
+                        }
                     }
+                    table_set_sv(obj, names[ins.b], regs[ins.c], lim, globals);
+                    regs = pool.stack.data() + cf.base;
+                    break;
                 }
-                break;
-            }
-            case Stmt::Kind::While: {
-                while (eval_one(*s->cond, env, lim, varargs).truthy()) {
-                    auto sub = std::make_shared<LuaEnv>(); sub->parent = env; sub->globals = env->globals;
-                    auto flow = exec_block(s->body, sub, lim, varargs);
-                    if (flow.kind == ExecFlow::Kind::Break) break;
-                    if (flow.kind == ExecFlow::Kind::Return) return flow;
-                }
-                break;
-            }
-            case Stmt::Kind::Repeat: {
-                while (true) {
-                    auto sub = std::make_shared<LuaEnv>(); sub->parent = env; sub->globals = env->globals;
-                    auto flow = exec_block(s->body, sub, lim, varargs);
-                    if (flow.kind == ExecFlow::Kind::Break) break;
-                    if (flow.kind == ExecFlow::Kind::Return) return flow;
-                    if (eval_one(*s->cond, sub, lim, varargs).truthy()) break;
-                }
-                break;
-            }
-            case Stmt::Kind::ForNum: {
-                double cur = eval_one(*s->start_e, env, lim, varargs).as_num();
-                double stop = eval_one(*s->stop_e, env, lim, varargs).as_num();
-                double step = s->step_e ? eval_one(*s->step_e, env, lim, varargs).as_num() : 1.0;
-                if (step == 0.0) throw LuaError("'for' step is zero");
-                while ((step > 0 && cur <= stop) || (step < 0 && cur >= stop)) {
-                    auto sub = std::make_shared<LuaEnv>(); sub->parent = env; sub->globals = env->globals;
-                    sub->locals.reserve(1);
-                    sub->define_local(s->names[0], LuaVal{cur});
-                    auto flow = exec_block(s->body, sub, lim, varargs);
-                    if (flow.kind == ExecFlow::Kind::Break) break;
-                    if (flow.kind == ExecFlow::Kind::Return) return flow;
-                    cur += step;
-                }
-                break;
-            }
-            case Stmt::Kind::ForIn: {
-                std::vector<LuaVal> iter_vals;
-                for (const auto& ve : s->values) {
-                    auto mv = eval_multi(*ve, env, lim, varargs);
-                    for (auto& v : mv) iter_vals.push_back(std::move(v));
-                }
-                LuaVal iter_fn = iter_vals.size() > 0 ? iter_vals[0] : LuaVal{};
-                LuaVal state = iter_vals.size() > 1 ? iter_vals[1] : LuaVal{};
-                LuaVal ctrl = iter_vals.size() > 2 ? iter_vals[2] : LuaVal{};
-                while (true) {
-                    std::array<LuaVal, 2> ia = {state, ctrl};
-                    auto res = invoke_lua(iter_fn, ia, lim);
-                    if (res.empty() || res[0].is_nil()) break;
-                    ctrl = res[0];
-                    auto sub = std::make_shared<LuaEnv>(); sub->parent = env; sub->globals = env->globals;
-                    sub->locals.reserve(s->names.size());
-                    for (std::size_t i = 0; i < s->names.size(); ++i) {
-                        sub->define_local(s->names[i], i < res.size() ? res[i] : LuaVal{});
+                case Op::SetList: {
+                    auto& t = *std::get<TablePtr>(regs[ins.a].v);
+                    const std::size_t count = (ins.b == kMulti)
+                        ? ((cf.open_top > cf.base + ins.a + 1) ? (cf.open_top - (cf.base + ins.a + 1)) : 0)
+                        : ins.b;
+                    std::uint32_t idx = ins.c;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        t.rawset(LuaVal{static_cast<double>(idx++)}, regs[ins.a + 1 + i]);
                     }
-                    auto flow = exec_block(s->body, sub, lim, varargs);
-                    if (flow.kind == ExecFlow::Kind::Break) break;
-                    if (flow.kind == ExecFlow::Kind::Return) return flow;
+                    lim.tick(count * 32);
+                    break;
                 }
-                break;
-            }
-            case Stmt::Kind::Return: {
-                ExecFlow sig;
-                sig.kind = ExecFlow::Kind::Return;
-                sig.vals.reserve(s->values.size());
-                for (std::size_t i = 0; i < s->values.size(); ++i) {
-                    if (i + 1 == s->values.size()) {
-                        auto mv = eval_multi(*s->values[i], env, lim, varargs);
-                        for (auto& v : mv) sig.vals.push_back(std::move(v));
+
+                case Op::Add:
+                    regs[ins.a].set_num(regs[ins.b].as_num() + regs[ins.c].as_num());
+                    break;
+                case Op::Sub:
+                    regs[ins.a].set_num(regs[ins.b].as_num() - regs[ins.c].as_num());
+                    break;
+                case Op::Mul:
+                    regs[ins.a].set_num(regs[ins.b].as_num() * regs[ins.c].as_num());
+                    break;
+                case Op::Div:
+                    regs[ins.a].set_num(regs[ins.b].as_num() / regs[ins.c].as_num());
+                    break;
+                case Op::IDiv:
+                    regs[ins.a].set_num(std::floor(regs[ins.b].as_num() / regs[ins.c].as_num()));
+                    break;
+                case Op::Mod: {
+                    const double ld = regs[ins.b].as_num(), rd = regs[ins.c].as_num();
+                    regs[ins.a].set_num(ld - std::floor(ld / rd) * rd);
+                    break;
+                }
+                case Op::Pow:
+                    regs[ins.a].set_num(std::pow(regs[ins.b].as_num(), regs[ins.c].as_num()));
+                    break;
+                case Op::BAnd:
+                    regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(regs[ins.b].as_num()) & static_cast<std::int64_t>(regs[ins.c].as_num())));
+                    break;
+                case Op::BOr:
+                    regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(regs[ins.b].as_num()) | static_cast<std::int64_t>(regs[ins.c].as_num())));
+                    break;
+                case Op::BXor:
+                    regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(regs[ins.b].as_num()) ^ static_cast<std::int64_t>(regs[ins.c].as_num())));
+                    break;
+                case Op::Shl: {
+                    auto li = static_cast<std::int64_t>(regs[ins.b].as_num());
+                    auto ri = static_cast<std::int64_t>(regs[ins.c].as_num());
+                    regs[ins.a].set_num(static_cast<double>(li << (ri & 63)));
+                    break;
+                }
+                case Op::Shr: {
+                    auto li = static_cast<std::int64_t>(regs[ins.b].as_num());
+                    auto ri = static_cast<std::int64_t>(regs[ins.c].as_num());
+                    regs[ins.a].set_num(static_cast<double>(static_cast<std::uint64_t>(li) >> (ri & 63)));
+                    break;
+                }
+                case Op::Concat: {
+                    std::string s = regs[ins.b].to_str();
+                    s += regs[ins.c].to_str();
+                    lim.tick(s.size());
+                    regs[ins.a].v = std::move(s);
+                    break;
+                }
+
+                case Op::AddK:
+                    regs[ins.a].set_num(regs[ins.b].as_num() + std::get<double>(consts[ins.c].v));
+                    break;
+                case Op::SubK:
+                    regs[ins.a].set_num(regs[ins.b].as_num() - std::get<double>(consts[ins.c].v));
+                    break;
+                case Op::MulK:
+                    regs[ins.a].set_num(regs[ins.b].as_num() * std::get<double>(consts[ins.c].v));
+                    break;
+                case Op::ModK: {
+                    const double ld = regs[ins.b].as_num();
+                    const double rd = std::get<double>(consts[ins.c].v);
+                    regs[ins.a].set_num(ld - std::floor(ld / rd) * rd);
+                    break;
+                }
+
+                case Op::Not:
+                    regs[ins.a].set_bool(!regs[ins.b].truthy());
+                    break;
+                case Op::Neg:
+                    regs[ins.a].set_num(-regs[ins.b].as_num());
+                    break;
+                case Op::BNot:
+                    regs[ins.a].set_num(static_cast<double>(~static_cast<std::int64_t>(regs[ins.b].as_num())));
+                    break;
+                case Op::Len: {
+                    const LuaVal& v = regs[ins.b];
+                    if (v.is_table()) [[likely]] {
+                        regs[ins.a].set_num(static_cast<double>(std::get<TablePtr>(v.v)->array_len()));
+                    } else if (v.is_str()) {
+                        regs[ins.a].set_num(static_cast<double>(std::get<std::string>(v.v).size()));
                     } else {
-                        sig.vals.push_back(eval_one(*s->values[i], env, lim, varargs));
+                        throw LuaError("Attempt to get length of unsupported type");
                     }
+                    break;
                 }
-                return sig;
+
+                case Op::Eq:
+                    regs[ins.a].set_bool(lua_eq(regs[ins.b], regs[ins.c]));
+                    break;
+                case Op::Neq:
+                    regs[ins.a].set_bool(!lua_eq(regs[ins.b], regs[ins.c]));
+                    break;
+                case Op::EqK:
+                    regs[ins.a].set_bool(lua_eq(regs[ins.b], consts[ins.c]));
+                    break;
+                case Op::Lt:
+                    if (regs[ins.b].is_str() && regs[ins.c].is_str())
+                        regs[ins.a].set_bool(std::get<std::string>(regs[ins.b].v) < std::get<std::string>(regs[ins.c].v));
+                    else regs[ins.a].set_bool(regs[ins.b].as_num() < regs[ins.c].as_num());
+                    break;
+                case Op::Le:
+                    if (regs[ins.b].is_str() && regs[ins.c].is_str())
+                        regs[ins.a].set_bool(std::get<std::string>(regs[ins.b].v) <= std::get<std::string>(regs[ins.c].v));
+                    else regs[ins.a].set_bool(regs[ins.b].as_num() <= regs[ins.c].as_num());
+                    break;
+                case Op::Gt:
+                    if (regs[ins.b].is_str() && regs[ins.c].is_str())
+                        regs[ins.a].set_bool(std::get<std::string>(regs[ins.b].v) > std::get<std::string>(regs[ins.c].v));
+                    else regs[ins.a].set_bool(regs[ins.b].as_num() > regs[ins.c].as_num());
+                    break;
+                case Op::Ge:
+                    if (regs[ins.b].is_str() && regs[ins.c].is_str())
+                        regs[ins.a].set_bool(std::get<std::string>(regs[ins.b].v) >= std::get<std::string>(regs[ins.c].v));
+                    else regs[ins.a].set_bool(regs[ins.b].as_num() >= regs[ins.c].as_num());
+                    break;
+
+                case Op::Jmp:
+                    cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                    break;
+                case Op::JmpFalse:
+                case Op::JmpFalseKeep:
+                    if (!regs[ins.a].truthy()) {
+                        cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                    }
+                    break;
+                case Op::JmpTrue:
+                case Op::JmpTrueKeep:
+                    if (regs[ins.a].truthy()) {
+                        cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                    }
+                    break;
+
+                case Op::ForPrep: {
+                    const double cur = regs[ins.a].as_num();
+                    const double stop = regs[ins.a + 1].as_num();
+                    const double step = regs[ins.a + 2].as_num();
+                    if (step == 0.0) [[unlikely]] throw LuaError("'for' step is zero");
+                    regs[ins.a].set_num(cur);
+                    regs[ins.a + 1].set_num(stop);
+                    regs[ins.a + 2].set_num(step);
+                    if ((step > 0.0 && cur <= stop) || (step < 0.0 && cur >= stop)) [[likely]] {
+                        regs[ins.a + 3].set_num(cur);
+                    } else {
+                        cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                    }
+                    break;
+                }
+                case Op::ForLoop: {
+                    double& cur = std::get<double>(regs[ins.a].v);
+                    const double stop = std::get<double>(regs[ins.a + 1].v);
+                    const double step = std::get<double>(regs[ins.a + 2].v);
+                    cur += step;
+                    if ((step > 0.0 && cur <= stop) || (step < 0.0 && cur >= stop)) [[likely]] {
+                        regs[ins.a + 3].set_num(cur);
+                        cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                    }
+                    break;
+                }
+                case Op::TForCall: {
+                    std::array<LuaVal, 2> ia = {regs[ins.a + 1], regs[ins.a + 2]};
+                    auto res = invoke_lua(regs[ins.a], ia, lim, globals);
+                    regs = pool.stack.data() + cf.base;
+                    if (res.empty() || res[0].is_nil()) {
+                        cf.pc = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cf.pc) + ins.sbx());
+                    } else {
+                        regs[ins.a + 2] = res[0];
+                        for (std::uint8_t vi = 0; vi < ins.flags; ++vi) {
+                            regs[ins.a + 3 + vi] = (vi < res.size()) ? std::move(res[vi]) : LuaVal{};
+                        }
+                    }
+                    break;
+                }
+
+                case Op::Closure: {
+                    const auto& sub = pr->sub_protos[ins.b];
+                    auto fn = std::make_shared<LuaFn>();
+                    fn->proto = sub;
+                    if (!sub->upval_descs.empty()) {
+                        fn->upvals.reserve(sub->upval_descs.size());
+                        for (const auto& ud : sub->upval_descs) {
+                            fn->upvals.push_back(ud.from_box ? cf.boxes[ud.idx] : cf.fn->upvals[ud.idx]);
+                        }
+                    }
+                    regs[ins.a].v = std::move(fn);
+                    break;
+                }
+                case Op::Vararg: {
+                    const std::size_t vn = cf.varargs.size();
+                    if (ins.b == kMulti) {
+                        ensure_stack(cf.base + ins.a + vn + 4);
+                        regs = pool.stack.data() + cf.base;
+                        for (std::size_t i = 0; i < vn; ++i) regs[ins.a + i] = cf.varargs[i];
+                        cf.open_top = cf.base + ins.a + vn;
+                    } else {
+                        for (std::uint16_t i = 0; i < ins.b; ++i) {
+                            regs[ins.a + i] = (i < vn) ? cf.varargs[i] : LuaVal{};
+                        }
+                    }
+                    break;
+                }
+                case Op::MethodPrep: {
+                    LuaVal recv = regs[ins.b];
+                    regs[ins.a + 1] = recv;
+                    regs[ins.a] = table_get_sv(recv, names[ins.c], lim, globals);
+                    regs = pool.stack.data() + cf.base;
+                    break;
+                }
+                case Op::Call: {
+                    const LuaVal& callee = regs[ins.a];
+                    if (!callee.is_fn()) [[unlikely]] throw LuaError("Attempt to call non-function value");
+                    const std::size_t nargs = (ins.b == kMulti)
+                        ? ((cf.open_top > cf.base + ins.a + 1) ? (cf.open_top - (cf.base + ins.a + 1)) : 0)
+                        : ins.b;
+                    const LuaFn* fn = std::get<FnPtr>(callee.v).get();
+                    if (fn->native) {
+                        if (++lim.depth > MaxLuaRecursionDepth) throw LuaError("Lua recursion depth exceeded");
+                        struct DepthGuard { std::size_t& d; ~DepthGuard() { --d; } } dg{lim.depth};
+                        pool.active_top = std::max(pool.active_top, cf.base + ins.a + 1 + nargs);
+                        std::vector<LuaVal> nres_vec;
+                        if (nargs <= 6) {
+                            std::array<LuaVal, 6> sargs;
+                            for (std::size_t i = 0; i < nargs; ++i) sargs[i] = regs[ins.a + 1 + i];
+                            nres_vec = fn->native(lim, globals, std::span<const LuaVal>(sargs.data(), nargs));
+                        } else {
+                            std::vector<LuaVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + nargs);
+                            nres_vec = fn->native(lim, globals, vargs);
+                        }
+                        pool.active_top = cf.base + pr->max_regs;
+                        regs = pool.stack.data() + cf.base;
+                        if (ins.c == kMulti) {
+                            ensure_stack(cf.base + ins.a + nres_vec.size() + 4);
+                            regs = pool.stack.data() + cf.base;
+                            for (std::size_t i = 0; i < nres_vec.size(); ++i) regs[ins.a + i] = std::move(nres_vec[i]);
+                            cf.open_top = cf.base + ins.a + nres_vec.size();
+                        } else {
+                            for (std::uint16_t i = 0; i < ins.c; ++i) {
+                                if (i < nres_vec.size()) regs[ins.a + i] = std::move(nres_vec[i]);
+                                else regs[ins.a + i].set_nil();
+                            }
+                        }
+                        break;
+                    }
+                    // Zero-allocation Lua-to-Lua frame push! Args ALREADY live in stack[cf.base + ins.a + 1..]!
+                    if (++lim.depth > MaxLuaRecursionDepth || fp + 1 >= pool.frames.size()) [[unlikely]] {
+                        throw LuaError("Lua recursion depth exceeded");
+                    }
+                    const std::size_t new_base = cf.base + ins.a + 1;
+                    ++fp;
+                    const LuaProto* cpr = fn->proto.get();
+                    if (cpr->num_boxes == 0 && !cpr->is_vararg && nargs == cpr->num_params &&
+                        new_base + cpr->max_regs + 4 <= pool.stack.size()) [[likely]] {
+                        if (fp > max_fp_used) max_fp_used = fp;
+                        VmFrame& nf = pool.frames[fp];
+                        nf.proto = cpr;
+                        nf.fn = fn;
+                        nf.pc = 0;
+                        nf.base = new_base;
+                        nf.ret_slot = ins.a;
+                        nf.want_res = ins.c;
+                        nf.open_top = new_base;
+                        if (!nf.boxes.empty()) [[unlikely]] nf.boxes.clear();
+                        if (!nf.varargs.empty()) [[unlikely]] nf.varargs.clear();
+                        if (new_base + cpr->max_regs + 4 > high_water) high_water = new_base + cpr->max_regs + 4;
+                        pool.active_top = new_base + cpr->max_regs;
+                        pool.active_fp = fp + 1;
+                    } else {
+                        init_frame(fp, fn, new_base, nargs, ins.a, ins.c, nullptr);
+                    }
+                    goto switch_frame;
+                }
+                case Op::Return: {
+                    const std::size_t nret = (ins.b == kMulti)
+                        ? ((cf.open_top > cf.base + ins.a) ? (cf.open_top - (cf.base + ins.a)) : 0)
+                        : ins.b;
+                    if (fp == entry_fp) {
+                        std::vector<LuaVal> out;
+                        out.reserve(nret);
+                        for (std::size_t i = 0; i < nret; ++i) out.push_back(std::move(regs[ins.a + i]));
+                        return out;
+                    }
+                    const std::uint16_t ret_slot = cf.ret_slot;
+                    const std::uint16_t want = cf.want_res;
+                    const std::size_t ret_src_base = cf.base + ins.a;
+                    --lim.depth;
+                    --fp;
+                    VmFrame& caller = pool.frames[fp];
+                    LuaVal* cregs = pool.stack.data() + caller.base;
+                    if (want == 1) [[likely]] {
+                        if (nret >= 1) move_luaval(cregs[ret_slot], pool.stack[ret_src_base]);
+                        else cregs[ret_slot].set_nil();
+                    } else if (want == kMulti) {
+                        ensure_stack(caller.base + ret_slot + nret + 4);
+                        cregs = pool.stack.data() + caller.base;
+                        for (std::size_t i = 0; i < nret; ++i) move_luaval(cregs[ret_slot + i], pool.stack[ret_src_base + i]);
+                        caller.open_top = caller.base + ret_slot + nret;
+                    } else if (want > 0) {
+                        for (std::uint16_t i = 0; i < want; ++i) {
+                            if (i < nret) move_luaval(cregs[ret_slot + i], pool.stack[ret_src_base + i]);
+                            else cregs[ret_slot + i].set_nil();
+                        }
+                    }
+                    pool.active_top = caller.base + caller.proto->max_regs;
+                    pool.active_fp = fp + 1;
+                    goto switch_frame;
+                }
             }
-            case Stmt::Kind::Break:
-                return ExecFlow{ExecFlow::Kind::Break, {}};
         }
+    switch_frame:;
     }
-    return ExecFlow{};
 }
 
+std::vector<LuaVal> invoke_lua(const LuaVal& callee, std::span<const LuaVal> args, LuaLimits& lim, LuaGlobals& globals) {
+    lim.tick();
+    if (!callee.is_fn()) throw LuaError("Attempt to call non-function value");
+    const auto& fn = std::get<FnPtr>(callee.v);
+    if (fn->native) {
+        if (++lim.depth > MaxLuaRecursionDepth) throw LuaError("Lua recursion depth exceeded");
+        struct DepthGuard { std::size_t& d; ~DepthGuard() { --d; } } dg{lim.depth};
+        return fn->native(lim, globals, args);
+    }
+    return vm_execute(fn.get(), args, lim, globals);
+}
+
+// =============================================================================
+// JSON <-> Lua Conversion & Immutable Shared Sandbox Stdlib Singleton
+// =============================================================================
 LuaVal json_to_lua(const json::Value& jv) {
     if (jv.is_null()) return LuaVal{};
     if (jv.is_bool()) return LuaVal{jv.as_bool()};
@@ -1381,7 +2587,7 @@ LuaVal json_to_lua(const json::Value& jv) {
         return LuaVal{t};
     }
     auto t = std::make_shared<LuaTable>();
-    for (const auto& [k, v] : jv.as_object()) t->rawset(LuaVal{k}, json_to_lua(v));
+    for (const auto& [k, v] : jv.as_object()) t->rawset_sv(k, json_to_lua(v));
     return LuaVal{t};
 }
 
@@ -1418,16 +2624,16 @@ json::Value lua_to_json(const LuaVal& lv, int depth = 0) {
     return json::Value(nullptr);
 }
 
-LuaVal make_native(std::function<std::vector<LuaVal>(LuaLimits&, std::span<const LuaVal>)> f) {
+LuaVal make_native(NativeFn f) {
     auto fn = std::make_shared<LuaFn>();
-    fn->native = std::move(f);
-    return LuaVal{fn};
+    fn->native = f;
+    return LuaVal{std::move(fn)};
 }
 
-TablePtr build_sandbox_globals() {
-    auto g = std::make_shared<LuaTable>();
+LuaTable build_sandbox_stdlib() {
+    LuaTable g;
 
-    g->rawset(LuaVal{std::string("type")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("type", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.empty() || a[0].is_nil()) return {LuaVal{std::string("nil")}};
         if (a[0].is_bool()) return {LuaVal{std::string("boolean")}};
         if (a[0].is_num()) return {LuaVal{std::string("number")}};
@@ -1435,25 +2641,25 @@ TablePtr build_sandbox_globals() {
         if (a[0].is_table()) return {LuaVal{std::string("table")}};
         return {LuaVal{std::string("function")}};
     }));
-    g->rawset(LuaVal{std::string("tostring")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("tostring", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         return {LuaVal{a.empty() ? std::string("nil") : a[0].to_str()}};
     }));
-    g->rawset(LuaVal{std::string("tonumber")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("tonumber", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.empty()) return {LuaVal{}};
         if (auto n = a[0].try_as_num()) return {LuaVal{*n}};
         return {LuaVal{}};
     }));
-    g->rawset(LuaVal{std::string("error")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("error", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         throw LuaError(a.empty() ? "Lua error" : a[0].to_str());
     }));
-    g->rawset(LuaVal{std::string("assert")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("assert", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.empty() || !a[0].truthy()) throw LuaError(a.size() >= 2 ? a[1].to_str() : "assertion failed!");
         return std::vector<LuaVal>(a.begin(), a.end());
     }));
-    g->rawset(LuaVal{std::string("pcall")}, make_native([](LuaLimits& l, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("pcall", make_native([](LuaLimits& l, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.empty()) return {LuaVal{false}, LuaVal{std::string("missing function")}};
         try {
-            auto r = invoke_lua(a[0], a.subspan(1), l);
+            auto r = invoke_lua(a[0], a.subspan(1), l, gl);
             std::vector<LuaVal> out; out.reserve(r.size() + 1);
             out.push_back(LuaVal{true});
             for (auto& v : r) out.push_back(std::move(v));
@@ -1462,53 +2668,55 @@ TablePtr build_sandbox_globals() {
             return {LuaVal{false}, LuaVal{std::string(ex.what())}};
         }
     }));
-    g->rawset(LuaVal{std::string("setmetatable")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("setmetatable", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.size() < 2 || !a[0].is_table()) throw LuaError("setmetatable expects table");
-        std::get<TablePtr>(a[0].v)->metatable = a[1].is_table() ? std::get<TablePtr>(a[1].v) : nullptr;
+        auto& t = *std::get<TablePtr>(a[0].v);
+        if (t.read_only) throw LuaError("Cannot modify read-only stdlib table");
+        t.metatable = a[1].is_table() ? std::get<TablePtr>(a[1].v) : nullptr;
         return {a[0]};
     }));
-    g->rawset(LuaVal{std::string("getmetatable")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("getmetatable", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.empty() || !a[0].is_table() || !std::get<TablePtr>(a[0].v)->metatable) return {LuaVal{}};
         return {LuaVal{std::get<TablePtr>(a[0].v)->metatable}};
     }));
-    g->rawset(LuaVal{std::string("ipairs")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        auto iter = make_native([](LuaLimits&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
+    g.rawset_sv("ipairs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+        static const LuaVal kIpairsIter = make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
             if (ia.size() < 2 || !ia[0].is_table()) return {LuaVal{}};
             double next_i = ia[1].as_num() + 1.0;
             LuaVal v = std::get<TablePtr>(ia[0].v)->rawget(LuaVal{next_i});
             if (v.is_nil()) return {LuaVal{}};
             return {LuaVal{next_i}, std::move(v)};
         });
-        return {std::move(iter), a.empty() ? LuaVal{} : a[0], LuaVal{0.0}};
+        return {kIpairsIter, a.empty() ? LuaVal{} : a[0], LuaVal{0.0}};
     }));
-    g->rawset(LuaVal{std::string("pairs")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        auto next_fn = make_native([](LuaLimits&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
+    g.rawset_sv("pairs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+        static const LuaVal kPairsNext = make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
             if (ia.empty() || !ia[0].is_table()) return {LuaVal{}};
-            auto t = std::get<TablePtr>(ia[0].v);
+            const auto& t = *std::get<TablePtr>(ia[0].v);
             LuaVal prev = (ia.size() >= 2) ? ia[1] : LuaVal{};
-            auto [k, v] = t->next_pair(prev);
+            auto [k, v] = t.next_pair(prev);
             if (k.is_nil()) return {LuaVal{}};
             return {std::move(k), std::move(v)};
         });
-        return {std::move(next_fn), a.empty() ? LuaVal{} : a[0], LuaVal{}};
+        return {kPairsNext, a.empty() ? LuaVal{} : a[0], LuaVal{}};
     }));
 
     // string.* library
     auto str_lib = std::make_shared<LuaTable>();
-    str_lib->rawset(LuaVal{std::string("len")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    str_lib->rawset_sv("len", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         return {LuaVal{static_cast<double>(a.empty() ? 0 : a[0].to_str().size())}};
     }));
-    str_lib->rawset(LuaVal{std::string("lower")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    str_lib->rawset_sv("lower", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         std::string s = a.empty() ? "" : a[0].to_str();
         for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         return {LuaVal{std::move(s)}};
     }));
-    str_lib->rawset(LuaVal{std::string("upper")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    str_lib->rawset_sv("upper", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         std::string s = a.empty() ? "" : a[0].to_str();
         for (char& c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
         return {LuaVal{std::move(s)}};
     }));
-    str_lib->rawset(LuaVal{std::string("sub")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    str_lib->rawset_sv("sub", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.size() < 2) return {LuaVal{std::string()}};
         std::string s = a[0].to_str();
         int len = static_cast<int>(s.size());
@@ -1521,7 +2729,7 @@ TablePtr build_sandbox_globals() {
         if (i > j) return {LuaVal{std::string()}};
         return {LuaVal{s.substr(static_cast<std::size_t>(i - 1), static_cast<std::size_t>(j - i + 1))}};
     }));
-    str_lib->rawset(LuaVal{std::string("find")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    str_lib->rawset_sv("find", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.size() < 2) return {LuaVal{}};
         std::string s = a[0].to_str();
         std::string pat = a[1].to_str();
@@ -1530,78 +2738,88 @@ TablePtr build_sandbox_globals() {
         if (pos == std::string::npos) return {LuaVal{}};
         return {LuaVal{static_cast<double>(pos + 1)}, LuaVal{static_cast<double>(pos + pat.size())}};
     }));
-    str_lib->rawset(LuaVal{std::string("gsub")}, make_native([](LuaLimits& l, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    str_lib->rawset_sv("gsub", make_native([](LuaLimits& l, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.size() < 3) return {a.empty() ? LuaVal{std::string()} : a[0], LuaVal{0.0}};
         std::string s = a[0].to_str(), from = a[1].to_str(), to = a[2].to_str();
         if (from.empty()) return {LuaVal{s}, LuaVal{0.0}};
-        std::string out; std::size_t pos = 0; int cnt = 0;
+        std::string out; out.reserve(s.size()); std::size_t pos = 0; int cnt = 0;
         while (true) {
             auto f = s.find(from, pos);
-            if (f == std::string::npos) { out.append(s.substr(pos)); break; }
-            out.append(s.substr(pos, f - pos)); out.append(to);
+            if (f == std::string::npos) { out.append(s.data() + pos, s.size() - pos); break; }
+            out.append(s.data() + pos, f - pos); out.append(to);
             pos = f + from.size(); ++cnt; l.tick(to.size());
         }
         return {LuaVal{std::move(out)}, LuaVal{static_cast<double>(cnt)}};
     }));
-    g->rawset(LuaVal{std::string("string")}, LuaVal{str_lib});
+    str_lib->read_only = true;
+    g.rawset_sv("string", LuaVal{std::move(str_lib)});
 
     // table.* library
     auto tbl_lib = std::make_shared<LuaTable>();
-    tbl_lib->rawset(LuaVal{std::string("insert")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    tbl_lib->rawset_sv("insert", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.size() < 2 || !a[0].is_table()) throw LuaError("table.insert expects table");
-        auto t = std::get<TablePtr>(a[0].v);
-        std::int64_t len = t->array_len();
+        auto& t = *std::get<TablePtr>(a[0].v);
+        std::int64_t len = t.array_len();
         if (a.size() == 2) {
-            t->rawset(LuaVal{static_cast<double>(len + 1)}, a[1]);
+            t.rawset(LuaVal{static_cast<double>(len + 1)}, a[1]);
         } else {
             std::int64_t pos = static_cast<std::int64_t>(a[1].as_num());
-            for (std::int64_t i = len; i >= pos; --i) t->rawset(LuaVal{static_cast<double>(i + 1)}, t->rawget(LuaVal{static_cast<double>(i)}));
-            t->rawset(LuaVal{static_cast<double>(pos)}, a[2]);
+            for (std::int64_t i = len; i >= pos; --i) t.rawset(LuaVal{static_cast<double>(i + 1)}, t.rawget(LuaVal{static_cast<double>(i)}));
+            t.rawset(LuaVal{static_cast<double>(pos)}, a[2]);
         }
         return {};
     }));
-    tbl_lib->rawset(LuaVal{std::string("concat")}, make_native([](LuaLimits& l, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    tbl_lib->rawset_sv("concat", make_native([](LuaLimits& l, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.empty() || !a[0].is_table()) return {LuaVal{std::string()}};
-        auto t = std::get<TablePtr>(a[0].v);
+        const auto& t = *std::get<TablePtr>(a[0].v);
         std::string sep = (a.size() >= 2 && !a[1].is_nil()) ? a[1].to_str() : "";
-        std::int64_t len = t->array_len();
+        std::int64_t len = t.array_len();
         std::string out;
         for (std::int64_t i = 1; i <= len; ++i) {
             if (i > 1) out += sep;
-            out += t->rawget(LuaVal{static_cast<double>(i)}).to_str();
+            out += t.rawget(LuaVal{static_cast<double>(i)}).to_str();
             l.tick(8);
         }
         return {LuaVal{std::move(out)}};
     }));
-    g->rawset(LuaVal{std::string("table")}, LuaVal{tbl_lib});
+    tbl_lib->read_only = true;
+    g.rawset_sv("table", LuaVal{std::move(tbl_lib)});
 
     // math.* library (deterministic — no math.random!)
     auto math_lib = std::make_shared<LuaTable>();
-    math_lib->rawset(LuaVal{std::string("floor")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::floor(a[0].as_num())}}; }));
-    math_lib->rawset(LuaVal{std::string("ceil")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::ceil(a[0].as_num())}}; }));
-    math_lib->rawset(LuaVal{std::string("abs")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::abs(a[0].as_num())}}; }));
-    math_lib->rawset(LuaVal{std::string("sqrt")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::sqrt(a[0].as_num())}}; }));
-    math_lib->rawset(LuaVal{std::string("min")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    math_lib->rawset_sv("floor", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::floor(a[0].as_num())}}; }));
+    math_lib->rawset_sv("ceil", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::ceil(a[0].as_num())}}; }));
+    math_lib->rawset_sv("abs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::abs(a[0].as_num())}}; }));
+    math_lib->rawset_sv("sqrt", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::sqrt(a[0].as_num())}}; }));
+    math_lib->rawset_sv("min", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         double m = a[0].as_num(); for (std::size_t i = 1; i < a.size(); ++i) m = std::min(m, a[i].as_num()); return {LuaVal{m}};
     }));
-    math_lib->rawset(LuaVal{std::string("max")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    math_lib->rawset_sv("max", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         double m = a[0].as_num(); for (std::size_t i = 1; i < a.size(); ++i) m = std::max(m, a[i].as_num()); return {LuaVal{m}};
     }));
-    g->rawset(LuaVal{std::string("math")}, LuaVal{math_lib});
+    math_lib->read_only = true;
+    g.rawset_sv("math", LuaVal{std::move(math_lib)});
 
     // json.* helper library
     auto json_lib = std::make_shared<LuaTable>();
-    json_lib->rawset(LuaVal{std::string("encode")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    json_lib->rawset_sv("encode", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         return {LuaVal{a.empty() ? std::string("null") : json::stringify(lua_to_json(a[0]))}};
     }));
-    json_lib->rawset(LuaVal{std::string("decode")}, make_native([](LuaLimits&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    json_lib->rawset_sv("decode", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.empty() || !a[0].is_str()) return {LuaVal{}};
         auto p = json::parse(std::get<std::string>(a[0].v));
         return {p ? json_to_lua(*p) : LuaVal{}};
     }));
-    g->rawset(LuaVal{std::string("json")}, LuaVal{json_lib});
+    json_lib->read_only = true;
+    g.rawset_sv("json", LuaVal{std::move(json_lib)});
 
+    g.read_only = true;
     return g;
+}
+
+const LuaTable& sandbox_stdlib() {
+    static const LuaTable tbl = build_sandbox_stdlib();
+    return tbl;
 }
 
 } // namespace
@@ -1626,15 +2844,11 @@ LuaHookResult eval_sandboxed_lua(std::string_view source, int timeout_ms) {
     try {
         LuaLimits lim{};
         lim.deadline_ns = monotonic_ns() + static_cast<std::int64_t>(std::clamp(timeout_ms, 1, 2000)) * 1'000'000LL;
-        auto toks = lex_lua(source);
-        LuaParser parser(std::move(toks));
-        auto stmts = parser.parse_chunk();
+        auto proto = compile_cached_lua(source);
 
-        auto env = std::make_shared<LuaEnv>();
-        env->globals = build_sandbox_globals();
-        auto flow = exec_block(stmts, env, lim, {});
-        std::vector<LuaVal> ret;
-        if (flow.kind == ExecFlow::Kind::Return) ret = std::move(flow.vals);
+        LuaGlobals globals{&sandbox_stdlib(), {}, {}};
+        LuaFn chunk_fn{std::move(proto), {}, nullptr};
+        auto ret = vm_execute(&chunk_fn, {}, lim, globals);
         out.ok = true;
         out.instructions_used = lim.steps;
         out.result_json = ret.empty() ? "null" : json::stringify(lua_to_json(ret[0]));
@@ -1654,40 +2868,36 @@ LuaHookResult run_lua_plugin_hook(const LuaHookRequest& req) {
     try {
         LuaLimits lim{};
         lim.deadline_ns = monotonic_ns() + static_cast<std::int64_t>(std::clamp(req.timeout_ms, 1, 1000)) * 1'000'000LL;
-        auto toks = lex_lua(req.source);
-        LuaParser parser(std::move(toks));
-        auto stmts = parser.parse_chunk();
+        auto proto = compile_cached_lua(req.source);
 
-        auto env = std::make_shared<LuaEnv>();
-        env->globals = build_sandbox_globals();
+        LuaGlobals globals{&sandbox_stdlib(), {}, {}};
 
-        // Expose ctx = { hook, payload, config, capabilities }
+        // Expose ctx = { pluginId, hook, payload, config, capabilities }
         auto ctx = std::make_shared<LuaTable>();
-        ctx->rawset(LuaVal{std::string("pluginId")}, LuaVal{req.plugin_id});
-        ctx->rawset(LuaVal{std::string("hook")}, LuaVal{req.hook_name});
-        if (auto pdoc = json::parse(req.payload_json)) ctx->rawset(LuaVal{std::string("payload")}, json_to_lua(*pdoc));
-        else ctx->rawset(LuaVal{std::string("payload")}, LuaVal{req.payload_json});
-        if (auto cdoc = json::parse(req.config_json)) ctx->rawset(LuaVal{std::string("config")}, json_to_lua(*cdoc));
+        ctx->rawset_sv("pluginId", LuaVal{req.plugin_id});
+        ctx->rawset_sv("hook", LuaVal{req.hook_name});
+        if (auto pdoc = json::parse(req.payload_json)) ctx->rawset_sv("payload", json_to_lua(*pdoc));
+        else ctx->rawset_sv("payload", LuaVal{req.payload_json});
+        if (auto cdoc = json::parse(req.config_json)) ctx->rawset_sv("config", json_to_lua(*cdoc));
         auto cap_tbl = std::make_shared<LuaTable>();
-        for (const auto& c : req.capabilities) cap_tbl->rawset(LuaVal{c}, LuaVal{true});
-        ctx->rawset(LuaVal{std::string("capabilities")}, LuaVal{cap_tbl});
-        env->globals->rawset(LuaVal{std::string("ctx")}, LuaVal{ctx});
+        for (const auto& c : req.capabilities) cap_tbl->rawset_sv(c, LuaVal{true});
+        ctx->rawset_sv("capabilities", LuaVal{std::move(cap_tbl)});
+        globals.set("ctx", LuaVal{ctx});
 
-        auto flow = exec_block(stmts, env, lim, {});
-        std::vector<LuaVal> ret;
-        if (flow.kind == ExecFlow::Kind::Return) ret = std::move(flow.vals);
+        LuaFn chunk_fn{std::move(proto), {}, nullptr};
+        auto ret = vm_execute(&chunk_fn, {}, lim, globals);
 
         // If module returned a table with hooks[hook_name] or on_hook(ctx), invoke it
         LuaVal final_val;
         if (!ret.empty() && ret[0].is_table()) {
-            auto mod = std::get<TablePtr>(ret[0].v);
+            const auto& mod = *std::get<TablePtr>(ret[0].v);
             LuaVal hfn;
-            LuaVal htbl = mod->rawget_sv("hooks");
+            LuaVal htbl = mod.rawget_sv("hooks");
             if (htbl.is_table()) hfn = std::get<TablePtr>(htbl.v)->rawget_sv(req.hook_name);
-            if (hfn.is_nil()) hfn = mod->rawget_sv("on_hook");
+            if (hfn.is_nil()) hfn = mod.rawget_sv("on_hook");
             if (hfn.is_fn()) {
                 std::array<LuaVal, 1> args = {LuaVal{ctx}};
-                auto hr = invoke_lua(hfn, args, lim);
+                auto hr = invoke_lua(hfn, args, lim, globals);
                 if (!hr.empty()) final_val = std::move(hr[0]);
             } else {
                 final_val = std::move(ret[0]);
@@ -1695,10 +2905,10 @@ LuaHookResult run_lua_plugin_hook(const LuaHookRequest& req) {
         } else if (!ret.empty()) {
             final_val = std::move(ret[0]);
         } else {
-            LuaVal gfn = env->globals->rawget_sv("on_hook");
+            LuaVal gfn = globals.get("on_hook");
             if (gfn.is_fn()) {
                 std::array<LuaVal, 1> args = {LuaVal{ctx}};
-                auto hr = invoke_lua(gfn, args, lim);
+                auto hr = invoke_lua(gfn, args, lim, globals);
                 if (!hr.empty()) final_val = std::move(hr[0]);
             }
         }

@@ -606,6 +606,124 @@ void test_v1_crypto_redis_js_lua() {
         std::filesystem::remove_all(tmp, ec);
     }
 
+    // 8. Phase 11 Bytecode VM edge cases: closures/upvalues, recursion, multi-return, varargs,
+    //    nested try/catch/finally unwinding, fast & fallback RegExp, and const enforcement
+    {
+        auto lua_edge = lua::eval_sandboxed_lua(R"(
+            local function fact(n)
+                if n <= 1 then return 1 end
+                return n * fact(n - 1)
+            end
+            local count = 0
+            local function inc(delta)
+                count = count + delta
+                return count
+            end
+            local fns = {}
+            for i = 1, 3 do
+                fns[i] = function() return i * 10 end
+            end
+            local function multi(a, ...)
+                local b, c = ...
+                return a, (b or 0) + (c or 0)
+            end
+            local x, y = multi(7, 10, 20)
+            x, y = y, x
+            local rsum = 0
+            local k = 1
+            repeat
+                rsum = rsum + k
+                k = k + 1
+            until k > 4
+            local isum = 0
+            for idx, v in ipairs({3, 6, 9}) do isum = isum + idx * v end
+            return {
+                f5 = fact(5),
+                c1 = inc(2),
+                c2 = inc(5),
+                cap = fns[1]() + fns[2]() + fns[3](),
+                swapped = x * 100 + y,
+                rsum = rsum,
+                isum = isum,
+            }
+        )");
+        check(lua_edge.ok &&
+              lua_edge.result_json.find("\"f5\":120") != std::string::npos &&
+              lua_edge.result_json.find("\"c1\":2") != std::string::npos &&
+              lua_edge.result_json.find("\"c2\":7") != std::string::npos &&
+              lua_edge.result_json.find("\"cap\":60") != std::string::npos &&
+              lua_edge.result_json.find("\"swapped\":3007") != std::string::npos &&
+              lua_edge.result_json.find("\"rsum\":10") != std::string::npos &&
+              lua_edge.result_json.find("\"isum\":42") != std::string::npos,
+              "Lua bytecode VM recursion, mutable/loop upvalues, varargs, multi-return swap, repeat-until & ipairs");
+
+        js::JsHookRequest js_edge{
+            .plugin_id = "phase11-js-edge",
+            .source = R"(export default {
+                id: "phase11-js-edge",
+                hooks: {
+                    "comment.submit.before": (ctx) => {
+                        function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); }
+                        const addDef = (a, b = a + 10) => a + b;
+                        let shared = 0;
+                        const bump = (d) => { shared += d; return shared; };
+                        let outerFin = 0;
+                        let innerFin = 0;
+                        try {
+                            for (const n of [1, 2, 3, 4]) {
+                                try {
+                                    if (n === 3) break;
+                                    bump(n);
+                                } finally {
+                                    innerFin++;
+                                }
+                            }
+                        } finally {
+                            outerFin++;
+                        }
+                        let constErr = "";
+                        try { const k = 1; k = 2; } catch (e) { constErr = e.message; }
+                        const anchorRx = new RegExp("^hello$", "i");
+                        const complexRx = new RegExp("[0-9]+-[a-z]+", "i");
+                        const detachedTest = anchorRx.test;
+                        let keyCount = 0;
+                        for (const key in { a: 1, b: 2, c: 3 }) { keyCount++; }
+                        return {
+                            f5: fact(5),
+                            def: addDef(5),
+                            shared,
+                            innerFin,
+                            outerFin,
+                            hasConstErr: constErr.includes("constant"),
+                            rxAnchorHit: detachedTest("HELLO"),
+                            rxAnchorMiss: anchorRx.test("hello!"),
+                            rxComplex: complexRx.test("id-42-abc"),
+                            keyCount,
+                        };
+                    }
+                }
+            };)",
+            .hook_name = "comment.submit.before",
+            .payload_json = "{}",
+            .config_json = "{}",
+            .capabilities = {},
+            .timeout_ms = 100,
+        };
+        auto je = js::run_v1_plugin_hook(js_edge);
+        check(je.ok &&
+              je.result_json.find("\"f5\":120") != std::string::npos &&
+              je.result_json.find("\"def\":20") != std::string::npos &&
+              je.result_json.find("\"shared\":3") != std::string::npos &&
+              je.result_json.find("\"innerFin\":3") != std::string::npos &&
+              je.result_json.find("\"outerFin\":1") != std::string::npos &&
+              je.result_json.find("\"hasConstErr\":true") != std::string::npos &&
+              je.result_json.find("\"rxAnchorHit\":true") != std::string::npos &&
+              je.result_json.find("\"rxAnchorMiss\":false") != std::string::npos &&
+              je.result_json.find("\"rxComplex\":true") != std::string::npos &&
+              je.result_json.find("\"keyCount\":3") != std::string::npos,
+              "JS bytecode VM recursion, default params, closures, nested try/finally break, const error, for-of/in & fast+fallback RegExp");
+    }
+
     std::cout << "  [PASS] RFC 9106 Argon2id, RFC 9474 Blind RSA-PSS, BN254 Pairing + Groth16, RESP3/L2, Upgraded JS & Sandboxed Lua 5.4\n";
 }
 
