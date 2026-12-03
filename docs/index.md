@@ -20,6 +20,7 @@
 - [Native HTTP/1.1, WebSocket, and HTTP/2 (`h2c`) Architecture](architecture/native-http2.md)
 - [Native HTTP/3 (QUIC v1 + TLS 1.3 + QPACK) Architecture](architecture/native-http3.md)
 - [Concurrency, RCU Snapshots, and Caching Architecture](architecture/concurrency-and-snapshots.md)
+- [Vue SFC Build Artifacts](architecture/vue-sfc-artifacts.md)
 - [PostgreSQL 18 Wire Engine and Async Scheduler](architecture/pg-wire-and-scheduler.md)
 - [AEDS v2 Binary Wire Protocol](protocol.md)
 - [Single-Instance Publication Lease and Handoff](publication-lease.md)

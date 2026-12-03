@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "entry": "reading",
+  "mode": "static",
+  "html": "sfc/reading/template.html",
+  "styles": [],
+  "client": null,
+  "slots": {
+    "title": "text",
+    "body": "trusted-html"
+  },
+  "files": {
+    "sfc/reading/template.html": "9d9ddbf0e32c2d296cedb70d30c3004dd076ab1e2e3565eb4a693891b11f0d4f"
+  },
+  "version": "5daa308a20283f754305c875d3976aee0dbde7f6ac305c22101885ba69d404d0"
+}

@@ -1,0 +1,58 @@
+# Vue SFC Build Artifacts
+
+> **Role**: Build and serving contract
+> **Audience**: Frontend contributors and public snapshot maintainers
+> **Authority**: Version 1 registration and output examples in `web/src/Web/sfc-artifacts/examples/`
+
+## Entry registration
+
+A registry is a JSON object with `schema: 1` and an `entries` map. An entry name starts with a lowercase letter and uses lowercase ASCII letters, digits and hyphens. A registration points to a `.vue` file relative to the web root. The resolved file must stay within that root. Use the same command for every registered SFC.
+
+```json
+{
+  "schema": 1,
+  "entries": {
+    "reading": {
+      "source": "sfc-artifacts/examples/Reading.vue",
+      "mode": "static",
+      "props": { "eyebrow": { "type": "string", "value": "Archive" } },
+      "slots": { "title": "text", "body": "trusted-html" }
+    },
+    "counter": {
+      "source": "sfc-artifacts/examples/Counter.vue",
+      "mode": "hydrate",
+      "props": { "initial": { "type": "number", "value": 2 } }
+    },
+    "browser": {
+      "source": "sfc-artifacts/examples/Browser.vue",
+      "mode": "client",
+      "fallback": "Browser controls are available when JavaScript loads."
+    }
+  }
+}
+```
+
+Declare build-known props with their JSON type (`string`, `number`, `boolean`, `array`, `object` or `null`) and value. Match the SFC's Vue prop declaration. Props and dependencies may only use public build inputs. Validate the registration and Vue prop declarations during the build. Dependent code can import compiled Vue components, ES modules and Vite-managed CSS and assets. Build data errors identify the entry and field.
+
+| Mode | Build output | Activation |
+| --- | --- | --- |
+| `static` | SSR fragment and assets | No Vue entry. Use this for content whose behavior works without Vue, such as ordinary links and native disclosure controls. |
+| `hydrate` | SSR fragment and matching scoped CSS and client module | Import the client module on intent and call `activate(host)` on the container of just this fragment. |
+| `client` | Escaped fallback text and client module with its CSS | Import on intent and call `activate(host)` to replace the fallback locally. Use for components that require browser APIs during setup. |
+
+SSR entries must render deterministically using the declared inputs. Read browser state and install effects only in client lifecycle hooks for hydrated entries. Use client mode for setup that requires browser-only APIs or server/client output that cannot agree. Static entry authors must ensure behavior survives removing Vue. A build cannot prove that arbitrary JavaScript, lifecycle effects, directives or dependencies preserve behavior without the runtime. Visible SSR warnings, render errors, unexpected teleports and invalid slot placement fail the build. Correct the component or register an explicit client fallback. Native Wasm remains available to existing consumers independently of the render mode.
+
+## Server-filled slots
+
+Only static entries accept request-independent public snapshot data. In an SFC, place each declared named slot once in child content. The generator marks the location with `<!--fsus-slot:NAME-->`. The build checks that the marker is an actual HTML comment in ordinary HTML child content and occurs exactly once. Text interpolation, HTML attributes, raw-text/RCDATA elements, SVG, teleports and templates are outside this contract. Server slot names use the entry name grammar.
+
+- `text` accepts UTF-8 text. Escape `&`, `<`, `>`, `"` and `'` before inserting in the child position.
+- `trusted-html` accepts balanced HTML from an existing trusted renderer that is valid as a child of the slot's parent. Use the safe public article Markdown renderer for article bodies. Raw Markdown, request text, private data and user-provided HTML are invalid inputs.
+
+The consumer must supply exactly the manifest's slot set. Consume the original template markers in a single pass so inserted content is never interpreted as a template. The [example fragment](../../web/src/Web/sfc-artifacts/examples/template.html) and [example manifest](../../web/src/Web/sfc-artifacts/examples/manifest.json) define the handoff without requiring C++ to inspect the SFC's DOM hierarchy.
+
+## Output and cache identity
+
+A release stores `sfc/<entry>/manifest.json` and `sfc/<entry>/template.html` within its web distribution. The manifest gives the schema, entry, mode, HTML path, styles, optional client path and server slot types. File paths are web-root relative. Asset URLs resolve from the site root. `files` maps each emitted path to the lowercase SHA-256 of its bytes. `version` is the SHA-256 of the compact UTF-8 JSON manifest before inserting the version field. Load initial styles in manifest order. The client path is null in static mode. Hydration and client entry paths are intended for explicit import and must stay out of initial script and preload tags.
+
+Release the template, manifest and matching hashed assets together from an immutable distribution directory. Keep old hashed assets available for the lifetime of cached pages and in-flight requests. Check the schema, declared slots, and file identity before selecting the artifact. Any version change invalidates rendered page artifacts that use it. Existing snapshots retain their captured template and version. Each new snapshot fills the template with only the currently published revision. Draft, preview, authenticated, and personalized data stay out of the shared artifact. Publishing, editing or withdrawing content updates the existing snapshot pipeline without a Vue build. A rollback selects the original Vue entry on the existing article route.
