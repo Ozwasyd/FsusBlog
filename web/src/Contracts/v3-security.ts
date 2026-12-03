@@ -1,4 +1,5 @@
 import { v3Request } from './v3-transport.ts';
+import { solvePowBatchWasm } from './wasm-accel.ts';
 
 export type V3SecurityOverview = Readonly<{
   wafEnabled: boolean;
@@ -133,19 +134,58 @@ function leadingZeroBits(bytes: Uint8Array): number {
   return bits;
 }
 
+const powEncoder = new TextEncoder();
+const emptyPowSuffix = new Uint8Array(0);
+const V3_POW_MAX_NONCES = 5_000_000;
+const V3_POW_WASM_BATCH = 16_384;
+const V3_POW_WORKER_TIMEOUT_MS = 60_000;
+
 export async function solveV3PowSha256(
   salt: string,
   difficulty: number,
   signal?: AbortSignal,
 ): Promise<string> {
-  const encoder = new TextEncoder();
-  for (let nonce = 0; nonce < 5_000_000; nonce++) {
+  signal?.throwIfAborted();
+  if (difficulty <= 0) return '0';
+
+  const prefix = `${salt}:`;
+  if (typeof Worker === 'function') {
+    try {
+      const { solvePowInWorker } = await import('./pow.ts');
+      return await solvePowInWorker(
+        { prefix, suffix: '', difficulty, maxNonces: V3_POW_MAX_NONCES, timeoutMs: V3_POW_WORKER_TIMEOUT_MS },
+        V3_POW_WORKER_TIMEOUT_MS,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error instanceof Error &&
+          (error.message === 'The security challenge could not be solved' ||
+           error.message === 'The security challenge timed out')) {
+        throw new Error('PoW search budget exceeded');
+      }
+      // Fall through to in-thread Wasm/WebCrypto solver if Worker construction is unavailable.
+    }
+  }
+
+  const prefixBytes = powEncoder.encode(prefix);
+  let startNonce = 0;
+  for (let batch = 0; startNonce < V3_POW_MAX_NONCES; batch++, startNonce += V3_POW_WASM_BATCH) {
+    signal?.throwIfAborted();
+    const count = Math.min(V3_POW_WASM_BATCH, V3_POW_MAX_NONCES - startNonce);
+    const found = solvePowBatchWasm(prefixBytes, emptyPowSuffix, startNonce, count, difficulty);
+    if (found === null) break;
+    if (found >= 0) return String(found);
+    if ((batch & 3) === 3) await new Promise<void>(resolve => setTimeout(resolve, 0));
+  }
+
+  for (let nonce = startNonce; nonce < V3_POW_MAX_NONCES; nonce++) {
     if (nonce % 512 === 0) {
       signal?.throwIfAborted();
-      if (nonce > 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+      if (nonce > startNonce) await new Promise<void>(resolve => setTimeout(resolve, 0));
     }
     const digest = new Uint8Array(
-      await crypto.subtle.digest('SHA-256', encoder.encode(`${salt}:${nonce}`)),
+      await crypto.subtle.digest('SHA-256', powEncoder.encode(`${prefix}${nonce}`)),
     );
     if (leadingZeroBits(digest) >= difficulty) return String(nonce);
   }

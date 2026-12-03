@@ -96,16 +96,24 @@ export function hashTerm64(term: string): bigint {
 }
 
 function hashBytes64(bytes: Uint8Array): bigint {
-  const wasm = fnv1a64Wasm(bytes);
-  if (wasm !== null) return wasm;
-  let h = 14695981039346656037n;
-  const prime = 1099511628211n;
-  const mask = 0xffffffffffffffffn;
-  for (let i = 0; i < bytes.length; i++) {
-    h ^= BigInt(bytes[i]);
-    h = (h * prime) & mask;
+  if (bytes.length >= 6) {
+    const wasm = fnv1a64Wasm(bytes);
+    if (wasm !== null) return wasm;
   }
-  return h;
+  // Exact 64-bit FNV-1a using 32-bit (hi, lo) arithmetic:
+  // prime = 0x100000001b3 = 2^40 + 0x1b3. Since lo < 2^32 and 0x1b3 = 435,
+  // lo * 0x1b3 < 2^41 < 2^53 is 100% exact in IEEE-754 double without BigInt in the loop.
+  let lo = 0x84222325;
+  let hi = 0xcbf29ce4;
+  for (let i = 0; i < bytes.length; i++) {
+    lo = (lo ^ bytes[i]) >>> 0;
+    const p = lo * 0x1b3;
+    const nextLo = p >>> 0;
+    const carry = (p - nextLo) / 4294967296;
+    hi = (Math.imul(hi, 0x1b3) + ((lo << 8) >>> 0) + carry) >>> 0;
+    lo = nextLo;
+  }
+  return (BigInt(hi) << 32n) | BigInt(lo);
 }
 
 export function hashTerm32(term: string): number {

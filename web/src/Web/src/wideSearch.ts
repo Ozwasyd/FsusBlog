@@ -22,6 +22,8 @@ type CachedRanking = {
 }
 
 const rowsPerSlot = 256 // Each FSPK page contains at most 200 articles.
+const widePrefetchConcurrency = 4
+const maxVerifiedPageCacheBytes = 32 * 1024 * 1024 // Cap per-search verified RAM cache at 32 MiB.
 
 function sameIdentity(left: WideSearchIdentity, right: WideSearchIdentity) {
   return left.generation === right.generation && left.digest === right.digest && left.pageCount === right.pageCount
@@ -176,14 +178,44 @@ export function createWideSearch() {
       check(attempt)
       const corpus: CachedCorpus = { manifest, owner: existing ?? await storage.begin(manifest) }
       let sealed = existing !== undefined
+      const verifiedPages = new Map<number, Uint8Array<ArrayBuffer>>()
+      let verifiedCacheBytes = 0
+      const rememberVerifiedPage = (pageNumber: number, bytes: Uint8Array<ArrayBuffer>) => {
+        if (verifiedPages.has(pageNumber) || verifiedCacheBytes + bytes.byteLength > maxVerifiedPageCacheBytes) return
+        verifiedPages.set(pageNumber, bytes)
+        verifiedCacheBytes += bytes.byteLength
+      }
       try {
         if (!sealed) {
-          for (const part of manifest.pages) {
-            check(attempt)
-            const bytes = await fetchWideSearchPage(manifest, part, attempt)
-            parsePage(bytes, part, [])
-            check(attempt)
-            await storage.append(corpus.owner, part.number, bytes)
+          const pages = manifest.pages
+          const fetchCtrl = new AbortController()
+          const fetchSignal = AbortSignal.any([attempt, fetchCtrl.signal])
+          const inflight = new Map<number, Promise<Uint8Array<ArrayBuffer>>>()
+          let nextToFetch = 0
+          const schedulePrefetch = () => {
+            while (nextToFetch < pages.length && inflight.size < widePrefetchConcurrency) {
+              const part = pages[nextToFetch++]
+              const promise = fetchWideSearchPage(manifest, part, fetchSignal)
+              // Prevent unhandled rejection noise if an earlier page throws and cancels in-flight prefetches.
+              promise.catch(() => {})
+              inflight.set(part.number, promise)
+            }
+          }
+          try {
+            schedulePrefetch()
+            for (const part of pages) {
+              check(attempt)
+              const pending = inflight.get(part.number) ?? fetchWideSearchPage(manifest, part, fetchSignal)
+              inflight.delete(part.number)
+              const bytes = await pending
+              schedulePrefetch()
+              parsePage(bytes, part, [])
+              check(attempt)
+              await storage.append(corpus.owner, part.number, bytes)
+              rememberVerifiedPage(part.number, bytes)
+            }
+          } finally {
+            fetchCtrl.abort()
           }
           await verifyWideSearchGeneration(manifest, attempt)
           check(attempt)
@@ -193,10 +225,16 @@ export function createWideSearch() {
         retained = corpus
         check(scoring)
         const read: ReadPageBytes = async part => {
+          const cachedBytes = verifiedPages.get(part.number)
+          if (cachedBytes) {
+            check(scoring)
+            return cachedBytes
+          }
           check(scoring)
           const bytes = await storage.read(corpus.owner, part.number)
           await verifyWideSearchPageBytes(part, bytes, scoring)
           check(scoring)
+          rememberVerifiedPage(part.number, bytes)
           return bytes
         }
         const cached = ranking

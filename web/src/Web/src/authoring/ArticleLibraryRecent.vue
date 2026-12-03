@@ -5,6 +5,7 @@ import { FsusButton } from '@ozwasyd/fsusui'
 import { listRecentOpens, type RecentOpenCursor, type RecentOpens } from '../../../Contracts/author-recent-opens'
 import { ApiError } from '../../../Contracts/client'
 import { currentAuthorSession as currentSession, identityEpoch } from '../session'
+import { getMediumShortDateTimeFormatter } from '../dateFormatCache'
 import { moveLibraryFocus } from './articleLibraryKeyboard'
 
 const props = defineProps<{ active: boolean; version: number; articleId?: number; disabled: boolean }>()
@@ -15,7 +16,7 @@ const loading = ref(false)
 const failed = ref(false)
 const retry = ref(0)
 const results = ref<HTMLElement>()
-const format = { format: (value: number | Date) => new Intl.DateTimeFormat(siteLocale.value, { dateStyle: 'medium', timeStyle: 'short' }).format(value) }
+const format = { format: (value: number | Date) => getMediumShortDateTimeFormatter(siteLocale.value).format(value) }
 let availability: boolean | undefined
 
 watch([identityEpoch, () => currentSession.value?.siteSessionId, () => currentSession.value?.canAuthor], () => {

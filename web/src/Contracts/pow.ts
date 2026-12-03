@@ -30,8 +30,9 @@ export function decodePowChallenge(payload: Uint8Array): PowChallenge {
   return { salt, signature, difficulty, timestamp: Number(timestamp) };
 }
 
+const encoder = new TextEncoder();
+
 export function encodePowProof(challenge: PowChallenge, nonce: string, clientNonce: string): string {
-  const encoder = new TextEncoder();
   const fields = [challenge.salt, nonce, challenge.signature, clientNonce].map(value => encoder.encode(value));
   const size = WireLayouts.PowProofHeaderBytes + fields.reduce((total, field) => total + 2 + field.length, 0);
   if (Math.ceil(size / 3) * 4 > WireLimits.PowProofHeaderChars || fields.some(field => field.byteLength === 0))
@@ -50,43 +51,92 @@ export function encodePowProof(challenge: PowChallenge, nonce: string, clientNon
   return btoa(String.fromCharCode(...bytes));
 }
 
+export type PowWorkerTask =
+  | { salt: string; clientNonce: string; difficulty: number; maxNonces?: number; timeoutMs?: number }
+  | { prefix: string; suffix: string; difficulty: number; maxNonces?: number; timeoutMs?: number };
+
+const POW_WORKER_IDLE_MS = 60_000;
+const MAX_IDLE_POW_WORKERS = 2;
+type IdlePowWorker = { worker: Worker; timer: ReturnType<typeof setTimeout> };
+const idlePowWorkers: IdlePowWorker[] = [];
+
+function acquirePowWorker(): Worker {
+  const pooled = idlePowWorkers.pop();
+  if (pooled) {
+    clearTimeout(pooled.timer);
+    return pooled.worker;
+  }
+  return new Worker(new URL('./pow.worker.ts', import.meta.url), { type: 'module' });
+}
+
+function releasePowWorker(worker: Worker): void {
+  if (idlePowWorkers.length >= MAX_IDLE_POW_WORKERS) {
+    worker.terminate();
+    return;
+  }
+  const entry: IdlePowWorker = {
+    worker,
+    timer: setTimeout(() => {
+      const idx = idlePowWorkers.indexOf(entry);
+      if (idx >= 0) idlePowWorkers.splice(idx, 1);
+      worker.terminate();
+    }, POW_WORKER_IDLE_MS),
+  };
+  idlePowWorkers.push(entry);
+}
+
+export function solvePowInWorker(
+  task: PowWorkerTask,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const worker = acquirePowWorker();
+    let settled = false;
+    const finish = (nonce: string | null, reusable: boolean, failure?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      worker.onmessage = null;
+      worker.onerror = null;
+      if (reusable) releasePowWorker(worker);
+      else worker.terminate();
+      if (nonce !== null) resolve(nonce);
+      else reject(failure ?? new Error('The security challenge could not be solved'));
+    };
+    const cancel = () => finish(null, false, signal?.reason);
+    const timer = setTimeout(() => finish(null, false, new Error('The security challenge timed out')), timeoutMs);
+    if (signal) {
+      signal.addEventListener('abort', cancel, { once: true });
+      if (signal.aborted) {
+        cancel();
+        return;
+      }
+    }
+    worker.onmessage = (event: MessageEvent<unknown>) => {
+      const value = event.data;
+      finish(typeof value === 'string' && /^[0-9]{1,10}$/.test(value) ? value : null, true);
+    };
+    worker.onerror = () => finish(null, false);
+    try {
+      worker.postMessage(task);
+    } catch (error) {
+      finish(null, false, error);
+    }
+  });
+}
+
 export function solveScopedPow(challenge: PowChallenge, clientNonce: string, signal: AbortSignal): Promise<string> {
   if (!/^[A-Fa-f0-9]{32}$/.test(challenge.salt) || !/^[A-Za-z0-9_-]{43}$/.test(challenge.signature) ||
       !/^[A-Fa-f0-9]{32}$/.test(clientNonce) || challenge.difficulty !== WireLimits.PowChallengeDifficulty)
     throw new ProtocolError('Unsupported security challenge');
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('./pow.worker.ts', import.meta.url), { type: 'module' });
-    let settled = false;
-    const cancel = () => finish(null, signal.reason);
-    const finish = (nonce: string | null, failure?: unknown) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener('abort', cancel);
-      worker.onmessage = null;
-      worker.onerror = null;
-      worker.terminate();
-      if (nonce !== null) resolve(nonce);
-      else reject(failure ?? new Error('The security challenge could not be solved'));
-    };
-    const timer = setTimeout(() => finish(null, new Error('The security challenge timed out')), WireLimits.PowWorkerMilliseconds);
-    signal.addEventListener('abort', cancel, { once: true });
-    if (signal.aborted) {
-      cancel();
-      return;
-    }
-    worker.onmessage = (event: MessageEvent<unknown>) => {
-      const value = event.data;
-      finish(typeof value === 'string' && /^[0-9]{1,10}$/.test(value) ? value : null);
-    };
-    worker.onerror = () => finish(null);
-    try {
-      worker.postMessage({ salt: challenge.salt, difficulty: challenge.difficulty, clientNonce });
-    } catch (error) {
-      finish(null, error);
-    }
-  });
+  return solvePowInWorker(
+    { salt: challenge.salt, difficulty: challenge.difficulty, clientNonce },
+    WireLimits.PowWorkerMilliseconds,
+    signal,
+  );
 }
 
 function requirePowRoute(route: string): void {

@@ -1,4 +1,5 @@
 import type { ComponentPublicInstance } from 'vue'
+import { getDateTimeFormatter } from './dateFormatCache'
 
 export type InboxBubbleVariant = 'self' | 'other' | 'system' | 'muted'
 export type InboxStatusTagType = 'success' | 'warning' | 'info'
@@ -35,10 +36,10 @@ export interface InboxTimeFormatter {
 }
 
 export function createInboxTimeFormatter(locale: string): InboxTimeFormatter {
-  const fullFormat = new Intl.DateTimeFormat(locale, { dateStyle: 'short', timeStyle: 'short' })
-  const timeOnly = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
-  const monthDay = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric' })
-  const dateOnly = new Intl.DateTimeFormat(locale, { dateStyle: 'short' })
+  const fullFormat = getDateTimeFormatter(locale, 'short-short', { dateStyle: 'short', timeStyle: 'short' })
+  const timeOnly = getDateTimeFormatter(locale, 'hm-24', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const monthDay = getDateTimeFormatter(locale, 'md-num', { month: 'numeric', day: 'numeric' })
+  const dateOnly = getDateTimeFormatter(locale, 'date-short', { dateStyle: 'short' })
 
   return {
     full: value => fullFormat.format(value),

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { InputHTMLAttributes, HTMLAttributes } from 'vue'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { ThemeMode } from '@ozwasyd/fsusui/theme'
 import AccountWorkspace from '../AccountWorkspace.vue'
@@ -11,16 +11,16 @@ import {
   FsusInput, FsusAlert, FsusButton, FsusDialog, FsusInlineActions, FsusKeyValueGrid, FsusKeyValueItem,
   FsusSettingsSection, FsusSkeleton, FsusTag, FsusPageHeader,
 } from '@ozwasyd/fsusui'
-import AdminInteractionWorkspace from './AdminInteractionWorkspace.vue'
-import AdminArticlesWorkspace from './AdminArticlesWorkspace.vue'
-import AdminSiteTraffic from './AdminSiteTraffic.vue'
-import AdminSiteConfig from './AdminSiteConfig.vue'
-import AdminSitePages from './AdminSitePages.vue'
-import AdminSessionHistory from './AdminSessionHistory.vue'
-import AdminSystemDiagnostics from './AdminSystemDiagnostics.vue'
-import AdminAppearance from './AdminAppearance.vue'
-import AdminV3ShieldWorkspace from './AdminV3ShieldWorkspace.vue'
-import AdminV3OpsWorkspace from './AdminV3OpsWorkspace.vue'
+const AdminInteractionWorkspace = defineAsyncComponent(() => import('./AdminInteractionWorkspace.vue'))
+const AdminArticlesWorkspace = defineAsyncComponent(() => import('./AdminArticlesWorkspace.vue'))
+const AdminSiteTraffic = defineAsyncComponent(() => import('./AdminSiteTraffic.vue'))
+const AdminSiteConfig = defineAsyncComponent(() => import('./AdminSiteConfig.vue'))
+const AdminSitePages = defineAsyncComponent(() => import('./AdminSitePages.vue'))
+const AdminSessionHistory = defineAsyncComponent(() => import('./AdminSessionHistory.vue'))
+const AdminSystemDiagnostics = defineAsyncComponent(() => import('./AdminSystemDiagnostics.vue'))
+const AdminAppearance = defineAsyncComponent(() => import('./AdminAppearance.vue'))
+const AdminV3ShieldWorkspace = defineAsyncComponent(() => import('./AdminV3ShieldWorkspace.vue'))
+const AdminV3OpsWorkspace = defineAsyncComponent(() => import('./AdminV3OpsWorkspace.vue'))
 import { ApiError } from '../../../Contracts/aeds'
 import { currentAuthorSession, credentialEpoch, refreshSession, signOut } from '../session'
 import { readInitialAdminEntry } from '../workspacePreload'

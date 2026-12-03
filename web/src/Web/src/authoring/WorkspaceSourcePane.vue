@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import '@ozwasyd/fsusui/styles/markdown.css'
 import {
   createMarkdownOutlineModel, defaultMarkdownEditorCommands, FsusMarkdownEditor,
   resolveMarkdownOutlineActive, type MarkdownEditorMode, type MarkdownEditorOutlineItem,

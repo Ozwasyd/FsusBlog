@@ -16,6 +16,7 @@ import { listSiteSessions, revokeSiteSessions, type SessionList } from '../../..
 import { ApiError } from '../../../Contracts/client'
 import SecuritySectionCard from '../components/SecuritySectionCard.vue'
 import { currentSession, identityEpoch } from '../session'
+import { getMediumShortDateTimeFormatter } from '../dateFormatCache'
 import { useDelayedBusy } from '../delayedBusy'
 
 const list = shallowRef<SessionList | null>(null)
@@ -24,7 +25,7 @@ const busy = ref(false)
 const actionKind = ref<'load' | 'revoke' | null>(null)
 const refreshLoading = useDelayedBusy(() => busy.value && actionKind.value === 'load')
 const showSkeleton = useDelayedBusy(() => busy.value && !list.value)
-const dateTime = computed(() => new Intl.DateTimeFormat(siteLocale.value, { dateStyle: 'medium', timeStyle: 'short' }))
+const dateTime = computed(() => getMediumShortDateTimeFormatter(siteLocale.value))
 let operation: AbortController | undefined
 
 onUnmounted(() => operation?.abort())

@@ -1,4 +1,4 @@
-import { decodePod, decodeUtf8, isValidUnixMs, PodReader, ProtocolError } from './binary.ts';
+import { decodePod, isValidUnixMs, PodReader, ProtocolError } from './binary.ts';
 import { request } from './client.ts';
 import { FrameType, WireHeaders, WireRoutes, WireLimits } from './wire.generated.ts';
 
@@ -45,34 +45,49 @@ function identifier(reader: PodReader): string | null {
   return value > 0n ? String(value) : null;
 }
 
-function zeros(reader: PodReader, length: number): void {
-  check(!reader.fixedBytes(length).some(Boolean), 'reserved bytes');
+function failReserved(): never {
+  throw new ProtocolError('Invalid AEDS comment reserved bytes');
 }
 
-function author(node: PodReader, required: true): CommentAuthor;
-function author(node: PodReader, required: false): CommentAuthor | null;
-function author(node: PodReader, required: boolean): CommentAuthor | null {
-  const size = count(node, 4096);
+function zeros(reader: PodReader, length: number): void {
+  reader.expectZeros(length, failReserved);
+}
+
+function author(reader: PodReader, required: true): CommentAuthor;
+function author(reader: PodReader, required: false): CommentAuthor | null;
+function author(reader: PodReader, required: boolean): CommentAuthor | null {
+  const size = count(reader, 4096);
   if (!size) {
     check(!required, 'missing author');
     return null;
   }
-  const bytes = node.fixedBytes(size);
+  if (size > reader.remaining) throw new ProtocolError('Truncated AEDS payload');
   check(size > 36, 'author size');
-  const fields = new PodReader(bytes.subarray(0, 36));
-  const modeCode = fields.u8();
+  const blobSize = size - 36;
+  const modeCode = reader.u8();
   check(modeCode === 0 || modeCode === 1 || modeCode === 3 || modeCode === 4, 'author mode');
   const mode = modeCode === 3 ? 'public' : modeCode === 4 ? 'zk_anonymous' : 'legacy_server_visible_pseudonymous';
-  zeros(fields, 3);
-  const [displayName, language, badge, scope] = decodePod(bytes.subarray(36), blob => {
-    let position = 0;
-    return Array.from({ length: 4 }, () => {
-      const offset = count(fields, size - 36), length = count(fields, size - 36);
-      check(offset === position || (length === 0 && offset === 0), 'author slice');
-      position += length;
-      return decodeUtf8(blob.fixedBytes(length));
-    });
-  });
+  zeros(reader, 3);
+
+  let position = 0;
+  const o0 = count(reader, blobSize), l0 = count(reader, blobSize);
+  check(o0 === position || (l0 === 0 && o0 === 0), 'author slice');
+  position += l0;
+  const o1 = count(reader, blobSize), l1 = count(reader, blobSize);
+  check(o1 === position || (l1 === 0 && o1 === 0), 'author slice');
+  position += l1;
+  const o2 = count(reader, blobSize), l2 = count(reader, blobSize);
+  check(o2 === position || (l2 === 0 && o2 === 0), 'author slice');
+  position += l2;
+  const o3 = count(reader, blobSize), l3 = count(reader, blobSize);
+  check(o3 === position || (l3 === 0 && o3 === 0), 'author slice');
+  position += l3;
+  if (position !== blobSize) throw new ProtocolError('Trailing AEDS payload data');
+
+  const displayName = reader.textExact(l0);
+  const language = reader.textExact(l1);
+  const badge = reader.textExact(l2);
+  const scope = reader.textExact(l3);
   check(displayName.length > 0 && (language === 'zh-CN' || language === 'en') && (mode !== 'public' || !scope),
     'author display');
   return { mode, displayName, language, badge, scope };
@@ -86,33 +101,48 @@ function node(reader: PodReader): CommentNode {
   const timestamp = reader.i64();
   zeros(reader, 4);
   const length = count(reader, 12288);
-  const value = decodePod(reader.fixedBytes(count(reader, WireLimits.MaxPayloadBytes)), blob => ({
-    parentId, replyToId, depth, childCount, moreChildren, deleted, edited,
-    content: decodeUtf8(blob.fixedBytes(length)),
-    author: author(blob, true), replyToAuthor: author(blob, false),
-  }));
+  const blobSize = count(reader, WireLimits.MaxPayloadBytes);
+  if (blobSize > reader.remaining) throw new ProtocolError('Truncated AEDS payload');
+  const blobEnd = reader.position + blobSize;
+  if (length > blobSize) throw new ProtocolError('Truncated AEDS payload');
+  const content = reader.textExact(length);
+  const commentAuthor = author(reader, true);
+  const replyToAuthor = author(reader, false);
+  if (reader.position !== blobEnd) {
+    throw new ProtocolError(reader.position > blobEnd ? 'Truncated AEDS payload' : 'Trailing AEDS payload data');
+  }
   check(id !== null && rootId !== null && isValidUnixMs(timestamp), 'node coordinates');
   check((parentId === null) === (depth === 0) && (depth !== 0 || id === rootId && replyToId === null), 'tree depth');
   check(!moreChildren || childCount > 0, 'child count');
-  return { ...value, id, rootId, createdAt: Number(timestamp) };
+  return {
+    id, parentId, rootId, replyToId, depth, childCount, moreChildren, deleted, edited,
+    createdAt: Number(timestamp), content, author: commentAuthor, replyToAuthor,
+  };
 }
 
 export function decodeCommentRoots(payload: Uint8Array): CursorPage<CommentRoot> {
   return decodePod(payload, reader => {
     const cursor = identifier(reader), more = reader.bool(), total = count(reader, 50);
-    const items = Array.from({ length: total }, () => {
+    const items = new Array<CommentRoot>(total);
+    for (let i = 0; i < total; i++) {
       const root = node(reader);
       check(root.depth === 0, 'root depth');
       const previewCount = reader.u8();
       check(previewCount <= 3 && previewCount <= root.childCount, 'root preview');
       zeros(reader, 3);
-      const preview = Array.from({ length: previewCount }, () => node(reader));
-      check(preview.every(child => child.parentId === root.id && child.rootId === root.id && child.depth === 1), 'preview ancestry');
-      return { node: root, preview };
-    });
+      const preview = new Array<CommentNode>(previewCount);
+      for (let j = 0; j < previewCount; j++) {
+        const child = node(reader);
+        check(child.parentId === root.id && child.rootId === root.id && child.depth === 1, 'preview ancestry');
+        preview[j] = child;
+      }
+      items[i] = { node: root, preview };
+    }
     check(Boolean(cursor) === more && (!more || total > 0), 'cursor');
     check(cursor === null || cursor === items.at(-1)?.node.id, 'root cursor position');
-    check(items.every((item, index) => index === 0 || BigInt(item.node.id) < BigInt(items[index - 1].node.id)), 'root order');
+    for (let i = 1; i < total; i++) {
+      check(BigInt(items[i].node.id) < BigInt(items[i - 1].node.id), 'root order');
+    }
     return { items, cursor };
   });
 }
@@ -122,13 +152,17 @@ export function decodeCommentChildren(payload: Uint8Array, parentId?: string, ro
     const parent = identifier(reader), root = identifier(reader), cursor = identifier(reader);
     const total = count(reader, 100), more = reader.bool();
     zeros(reader, 3);
-    const items = Array.from({ length: total }, () => node(reader));
+    const items = new Array<CommentNode>(total);
+    for (let i = 0; i < total; i++) items[i] = node(reader);
     check(Boolean(cursor) === more && (!more || total > 0), 'cursor');
     check(parent !== null && (parentId === undefined || parent === parentId) &&
       (rootId === undefined || root === null || root === rootId) &&
-      (cursor === null || cursor === items.at(-1)?.id) &&
-      items.every(child => child.parentId === parent && child.rootId === root), 'child scope');
-    check(items.every((item, index) => index === 0 || BigInt(item.id) > BigInt(items[index - 1].id)), 'children order');
+      (cursor === null || cursor === items.at(-1)?.id), 'child scope');
+    for (let i = 0; i < total; i++) {
+      const child = items[i];
+      check(child.parentId === parent && child.rootId === root, 'child scope');
+      if (i > 0) check(BigInt(child.id) > BigInt(items[i - 1].id), 'children order');
+    }
     return { items, cursor };
   });
 }
@@ -147,9 +181,11 @@ export function decodeCommentContext(payload: Uint8Array): CommentContext | null
       return null;
     }
     check(hasTarget, 'missing target');
-    const ancestors = Array.from({ length: total }, () => node(reader));
+    const ancestors = new Array<CommentNode>(total);
+    for (let i = 0; i < total; i++) ancestors[i] = node(reader);
     const target = node(reader);
-    const siblings = Array.from({ length: siblingCount }, () => node(reader));
+    const siblings = new Array<CommentNode>(siblingCount);
+    for (let i = 0; i < siblingCount; i++) siblings[i] = node(reader);
     check(target.id === id && !target.deleted && [...ancestors, target].every((entry, index) =>
       entry.depth === index && entry.rootId === root && entry.parentId === (ancestors[index - 1]?.id ?? null)) &&
       siblings.every(item => item.id !== id && item.parentId === target.parentId && item.depth === target.depth &&
