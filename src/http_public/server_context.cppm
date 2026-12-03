@@ -165,6 +165,7 @@ struct HotArticlesProjection {
     // Index [size] for size in 1..max_size (index 0 unused)
     std::vector<PrecompressedBlob> frames_by_size;
     std::vector<std::string> etags_by_size;
+    std::vector<std::pair<std::int32_t, std::int32_t>> ranked_views;
 };
 
 // Sharded Tiered Cold Article LRU + SingleFlight Cache (16-shard wait-free reactor probe + bounded work-pool build)

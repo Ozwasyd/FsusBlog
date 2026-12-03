@@ -685,6 +685,27 @@ void test_pg_hot_articles_refresh_parity() {
             hot->frames_by_size.size() > 1 && hot->frames_by_size[1].raw == frame &&
             snapshot_pool.p99_lease_us(pg::DbClass::Background) > 0,
             "Hot refresh on a one-slot pool returns its lease and preserves ranking and exact bytes");
+
+    pubs.refresh_hot_articles_from_db(snapshot_pool, pg::DbClass::Background);
+    require(pubs.current_hot().get() == hot.get(), "An identical hot refresh retains the published projection");
+
+    ++expected.views;
+    (void)db.execute_args("UPDATE public.article_read_total SET views=$2 WHERE article_id=$1", first_id, expected.views);
+    pubs.refresh_hot_articles_from_db(snapshot_pool, pg::DbClass::Background);
+    const auto changed = pubs.current_hot();
+    require(changed && changed.get() != hot.get() && changed->bound_snapshot.lock().get() == before.get() &&
+            changed->frames_by_size[1].raw == contracts::encode_article_hot_frame_ptrs(before->generation, first_rank) &&
+            changed->etags_by_size[1] != hot->etags_by_size[1],
+            "A changed view count rebuilds the frame and ETag even when ranks stay the same");
+
+    const auto rebuilt = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+    const auto rebound = pubs.current_hot();
+    require(rebuilt && rebuilt.get() != before.get() && rebuilt->generation == before->generation &&
+            rebound && rebound->bound_snapshot.lock().get() == rebuilt.get() &&
+            rebound->frames_by_size[1].raw == changed->frames_by_size[1].raw,
+            "A new snapshot owns its ranking even when the generation and frame are identical");
+    pubs.refresh_hot_articles_from_db(snapshot_pool, pg::DbClass::Background);
+    require(pubs.current_hot().get() == rebound.get(), "The new snapshot retains its own identical ranking");
     lease.stop();
 }
 
