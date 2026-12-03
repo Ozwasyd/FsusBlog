@@ -205,7 +205,7 @@ export function createWideSearch() {
       let verifiedCacheBytes = 0
       const rememberVerifiedPage = (pageNumber: number, bytes: Uint8Array<ArrayBuffer>) => {
         if (verifiedPages.has(pageNumber) || verifiedCacheBytes + bytes.byteLength > maxVerifiedPageCacheBytes) return
-        // Retained pages must own their bytes so a small view cannot pin a full packed window.
+        // A page retained on its own needs a page-sized buffer.
         const retainedPage = bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice()
         verifiedPages.set(pageNumber, retainedPage)
         verifiedCacheBytes += retainedPage.buffer.byteLength
@@ -253,10 +253,10 @@ export function createWideSearch() {
         }
         retained = corpus
         check(scoring)
-        async function verifyStoredPage(part: WideSearchPage, bytes: Uint8Array<ArrayBuffer>) {
+        async function verifyStoredPage(part: WideSearchPage, bytes: Uint8Array<ArrayBuffer>, retainPage = true) {
           await verifyWideSearchPageBytes(part, bytes, scoring)
           check(scoring)
-          rememberVerifiedPage(part.number, bytes)
+          if (retainPage) rememberVerifiedPage(part.number, bytes)
           return bytes
         }
         const read: ReadPageBytes = async part => {
@@ -275,15 +275,26 @@ export function createWideSearch() {
             const missing: WideSearchPage[] = []
             for (const part of window.parts) if (!verifiedPages.has(part.number)) missing.push(part)
             const loaded = missing.length > 0 ? await storage.readWindow(owner, window, missing, scoring) : []
+            const backing = loaded[0]?.buffer
+            const backingBytes = backing?.byteLength ?? 0
+            const retainWindow = owner.layout === 'packed' && missing.length > 1 &&
+              missing.length === window.parts.length && backingBytes === window.length &&
+              verifiedCacheBytes + backingBytes <= maxVerifiedPageCacheBytes &&
+              loaded.every(bytes => bytes.buffer === backing)
             let offset = 0
             for (const part of window.parts) {
               check(scoring)
               let bytes = verifiedPages.get(part.number)
               if (!bytes) {
-                bytes = await verifyStoredPage(part, loaded[offset])
+                bytes = await verifyStoredPage(part, loaded[offset], !retainWindow)
                 offset++
               }
               visit(bytes, part)
+            }
+            if (retainWindow) {
+              // All pages in this backing buffer have now passed their digest checks.
+              for (let i = 0; i < missing.length; i++) verifiedPages.set(missing[i].number, loaded[i])
+              verifiedCacheBytes += backingBytes
             }
           }
         }
