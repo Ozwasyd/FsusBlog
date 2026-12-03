@@ -1259,12 +1259,13 @@ void EventPoller::wake() noexcept {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wake_signaled_.exchange(true, std::memory_order_seq_cst)) {
 #if defined(__linux__)
-        std::uint64_t val = 1;
-        (void)::write(wake_read_fd_, &val, sizeof(val));
+        const std::uint64_t token = 1;
+        const int fd = wake_read_fd_;
 #else
-        std::uint8_t byte = 1;
-        (void)::write(wake_write_fd_, &byte, 1);
+        const std::uint8_t token = 1;
+        const int fd = wake_write_fd_;
 #endif
+        while (::write(fd, &token, sizeof(token)) < 0 && errno == EINTR) {}
     }
 }
 
