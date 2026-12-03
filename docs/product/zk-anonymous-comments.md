@@ -17,7 +17,7 @@ Implements V1-Fusion unlinkable anonymous commenting using **zero-dependency pur
 
 - Schema tables (`sql/05-v1-fusion.sql`, 6 tables): `v1_anon_identity_root`, `v1_anon_credential_epoch`, `v1_anon_revocation_accumulator`, `v1_anon_nullifier`, `v1_anon_blind_issuer_key`, `v1_anon_comment_meta` (plus V2 `public.comment` and `public.v1_waf_risk_event`).
 - Embedded circuit specification: `contracts/comment_v5.circuit.json` (`fsus.resources::zk_comment_v5_circuit_json()`).
-- Lazily bootstraps a 1024-bit RSA blind issuer (`key_id = "blind-rsa-v1"`, `e = 65537`), epoch `1`, genesis identity root, and revocation accumulator `version = 0` on first access (`ensure_blind_issuer`).
+- Lazily bootstraps a 1024-bit RSA blind issuer (`key_id = "blind-rsa-v1"`, `e = 65537`), epoch `1`, genesis identity root, and revocation accumulator `version = 0` on first access (`ensure_blind_issuer`). The process caches the committed issuer key and its public AEDS frame. Concurrent first reads share the persisted key, and warm public issuer reads need no database connection.
 
 ## 3. Behavior Contract
 

@@ -71,7 +71,7 @@ Pure-stdlib Python `unittest` suites reusing shared helpers in `tests/support/` 
 | `test_03_comments_visibility.py` | `fast` | Bounded roots & cursors, reader moderation/Step-Up/reports/author lifecycle, PoW policy & admin direct comment exemption |
 | `test_04_media_exports.py` | `fast` | Private media HTTP/2 parity & 409 guard, Canvas workspace, async exports & crash recovery, admin governance & permanent trash purge |
 | `test_05_integrity_theme_cli.py` | `fast` | Publication proofs v2 & daily Merkle checkpoints, signed `.fstheme`/`.fsfont` appearance, sandboxed plugin preview, offline CLI & SQLite legacy migration |
-| `test_06_v1_moderation_zk.py` | `fast` | Aho-Corasick/TC-SC/logistic content filter, regional policy, ZK anonymous comments (Groth16 + Blind RSA + Ed25519 governance) |
+| `test_06_v1_moderation_zk.py` | `fast` | Aho-Corasick/TC-SC/logistic content filter, regional policy, ZK anonymous comments (Groth16 + Blind RSA + Ed25519 governance), concurrent first issuer reads and restart parity |
 | `test_07_v1_shield_audit.py` | `fast` | 8 security challenge providers, pre-route WAF shield, anti-spoof/CSP, hash-chained audit verification |
 | `test_08_v1_ops_plugins.py` | `fast` | Cluster/circuit breaker/RUM/stats, JS+Lua plugins, themes/fonts/customization, bulk ZIP H2 parity, import/Vault/AOT SSR/shells/burst |
 | `test_09_concurrency_faults.py` | `full` | Author/property text batches, shared H1/H2 bulk export queue & reset, 8-way publish transparency head contention & key-permission rollback, scheduled head batch & manual interleave, 1-slot PG pool media contention, paused PDF export cancellation/fencing, background refresh & Vault isolation |
