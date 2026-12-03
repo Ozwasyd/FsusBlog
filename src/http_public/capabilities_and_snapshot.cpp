@@ -1710,7 +1710,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 for (const auto id : ids) {
                     if (auto row = tag_rows.find(id); row != tag_rows.end()) {
                         const auto& t = *row->second;
-                        rec.tags.push_back({t.id, t.name, t.desc});
+                        rec.tags.push_back({t.id, t.name});
                     }
                 }
             }

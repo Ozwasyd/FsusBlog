@@ -339,21 +339,47 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     const auto& linked = *link_it;
     const auto renamed_id = linked.tags.front().id;
     const auto unlink_id = linked.tags.back().id;
-    (void)db.execute_args("UPDATE public.tag SET description='Fixture tag description' WHERE id=$1", renamed_id);
-    const auto description_only = pubs.rebuild_from_db(pool, Class::PublicRead);
-    auto metadata_frame = [&](const auto& snap) {
-        const auto pos = snap->tag_index_by_id.at(renamed_id);
-        const auto& tag = snap->tags.at(pos);
-        return contracts::encode_taxonomy_exact_metadata_frame(
-            snap->generation, tag.id, true, tag.name, tag.description, snap->tag_counts.at(pos));
-    };
-    const auto& description_tags =
-        description_only->articles.at(description_only->article_index_by_id.at(linked.id)).tags;
-    require(description_only->body_rows_read == 0 && description_tags.front().description == "Fixture tag description" &&
-            metadata_frame(description_only) != metadata_frame(before_tags) &&
-            description_only->preencoded_tags_aeds == before_tags->preencoded_tags_aeds &&
-            description_only->search_engine.build_stats().analyzed_docs == 0,
-            "A tag description refresh changes exact metadata, not the tag list or analyzed documents");
+    {
+        http::Router router;
+        server::map_public_and_media_endpoints(router, runtime);
+        http::RequestPipelineConfig config;
+        config.lease_is_current = [&] { return runtime.lease.is_current(); };
+        http::HttpServer server(router, config);
+        const auto read_body = [&](std::string_view target) {
+            http::Request request;
+            require(http::assign_request_target(target, request), "Valid public request target");
+            const auto response = server.dispatch_through_pipeline(request);
+            require(response.status == 200 && response.worker_lane == http::WorkerLane::None,
+                    "The public response is available");
+            const auto bytes = fsus::test::resp_body_span(response);
+            return std::vector<std::uint8_t>(bytes.begin(), bytes.end());
+        };
+        const auto metadata_path = std::format("/api/binary/tag/{}.aeds", renamed_id);
+        const auto by_name_path = std::format("/api/binary/tag/by-name.aeds?name={}", linked.tags.front().name);
+        const auto detail_path = std::format("/api/binary/article/{}.aeds", linked.id);
+        const auto article_path = std::format("/article/{}", linked.id);
+        constexpr std::string_view list_path = "/api/binary/article/list/archive/1/10.aeds";
+        const auto metadata_before = read_body(metadata_path);
+        const auto detail_before = read_body(detail_path);
+        const auto article_before = read_body(article_path);
+        const auto list_before = read_body(list_path);
+        constexpr std::string_view new_description = "Fixture tag description";
+        (void)db.execute_args("UPDATE public.tag SET description=$2 WHERE id=$1", renamed_id, new_description);
+        const auto description_only = pubs.rebuild_from_db(pool, Class::PublicRead);
+        const auto tag_pos = before_tags->tag_index_by_id.at(renamed_id);
+        const auto expected_metadata = contracts::encode_taxonomy_exact_metadata_frame(
+            before_tags->generation, renamed_id, true, linked.tags.front().name,
+            new_description, before_tags->tag_counts.at(tag_pos));
+        require(expected_metadata != metadata_before && read_body(metadata_path) == expected_metadata &&
+                read_body(by_name_path) == expected_metadata,
+                "Tag metadata by ID and name both return the edited description");
+        require(description_only->body_rows_read == 0 && read_body(detail_path) == detail_before &&
+                read_body(article_path) == article_before && read_body(list_path) == list_before &&
+                description_only->preencoded_tags_aeds == before_tags->preencoded_tags_aeds &&
+                description_only->search_engine.local_fspk_etag() == before_tags->search_engine.local_fspk_etag() &&
+                description_only->search_engine.build_stats().analyzed_docs == 0,
+                "A tag description edit preserves article, list and search bytes");
+    }
 
     (void)db.execute_args("UPDATE public.tag SET name='Fixture renamed tag' WHERE id=$1", renamed_id);
     (void)db.execute_args("DELETE FROM public.article_revision_tag WHERE article_id=$1 AND revision=$2 AND tag_id=$3",
@@ -362,7 +388,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     const auto& kept_tags = edited_tags->articles.at(edited_tags->article_index_by_id.at(linked.id)).tags;
     require(edited_tags->body_rows_read == 0 && kept_tags.size() == linked.tags.size() - 1 &&
             kept_tags.front().name == "Fixture renamed tag" &&
-            std::ranges::is_sorted(kept_tags, {}, &contracts::TagItem::id) &&
+            std::ranges::is_sorted(kept_tags, {}, &contracts::ArticleTag::id) &&
             std::ranges::none_of(kept_tags, [&](const auto& tag) { return tag.id == unlink_id; }),
             "Tag name, sorted order and unlink are reflected without rereading bodies");
     require(edited_tags->tag_counts.at(edited_tags->tag_index_by_id.at(unlink_id)) + 1 ==
@@ -508,7 +534,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
         const auto with_boundary_edges = pubs.rebuild_from_db(pool, Class::PublicRead);
         const auto& boundary_tags = with_boundary_edges->articles.at(
             with_boundary_edges->article_index_by_id.at(largest_article)).tags;
-        require(std::ranges::equal(boundary_tags, expected_tags, {}, &contracts::TagItem::id),
+        require(std::ranges::equal(boundary_tags, expected_tags, {}, &contracts::ArticleTag::id),
                 "Packed edges preserve the largest valid article and tag IDs in ascending tag order");
 
         const auto backend_pid = [&] {

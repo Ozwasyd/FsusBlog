@@ -12,6 +12,11 @@ struct TagItem {
     std::string description;
 };
 
+struct ArticleTag {
+    std::int32_t id = 0;
+    std::string name;
+};
+
 struct CategoryItem {
     std::int32_t id = 0;
     std::string name;
@@ -57,7 +62,7 @@ struct PublishedArticleRecord {
     std::shared_ptr<const PublishedRevisionText> revision_text;
     std::string body_html;
     std::string cover_url;
-    std::vector<TagItem> tags;
+    std::vector<ArticleTag> tags;
     std::optional<ArticleRightsSummary> rights;
 
     [[nodiscard]] std::string_view title() const noexcept {
