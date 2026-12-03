@@ -66,6 +66,7 @@ Implemented in `pg_wire.cpp` (`start_query`/`advance_query`/`cancel_query`) and 
   - `advance_query()` performs up to **32** nonblocking `64 KiB` `try_write`/`try_read` steps per slice, returning `NeedRead`, `NeedReadWrite`, `Yield` (reschedule promptly), or `Complete` (only after all bytes are flushed and `'Z'` `ReadyForQuery` is received). `COPY` responses (`'G'/'H'/'W'`) are rejected. Any transport error, deadline expiry, or cancellation calls `close()` so an unsynchronized socket can never re-enter `PgPool`.
 - **Lock-Free Readiness Driver (`PgQueryScheduler`)**:
   - Single-threaded `sys::EventPoller` readiness loop instantiated with `capacity = clamp(pool_size, 1, 128)`.
+  - The producer elected to signal the poller retries an interrupted wake write before returning.
   - **Lock-free admission**: One 64-bit atomic `state_` (bit 63 = `kClosedBit`, bits `0..62` = active+reserved count) paired with a wait-free `LockFreeMpscQueue<std::unique_ptr<Job>> pending_`.
   - `submit()` CAS-reserves capacity, invokes `lease->start_query(...)` outside locks, pushes to `pending_`, hooks `std::stop_callback` to wake the poller, and returns immediately.
   - On completion, error, timeout, or cancellation, the scheduler **returns the `PgPool::Lease` before invoking the `done(error)` callback**, preventing lease leaks and re-entrancy deadlocks. On `stop()`, sets `kClosedBit` and drains all active/pending jobs to zero.
