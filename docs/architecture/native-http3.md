@@ -26,6 +26,7 @@
   - Cipher suites: `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`.
   - Groups: `X25519` and `secp256r1`, with full **`HelloRetryRequest` (HRR)** fallback—allowing seamless interop with clients (such as OpenSSL 3.6+ `curl`) offering post-quantum `X25519MLKEM768` initial key shares.
   - Enforces strict `h3` ALPN negotiation and QUIC Transport Parameters extension (`0x0039`).
+  - The server retires the Handshake packet number space when TLS confirms the handshake. Subsequent recovery uses the application space, including retransmission of `HANDSHAKE_DONE`.
 - **Loss Recovery, Congestion Control & Pacing (RFC 9002)**:
   - Live `srtt` / `min_rtt` / `rttvar` estimator, packet-threshold and time-threshold loss detection, and PTO probe recovery.
   - NewReno congestion control (initial `cwnd = 14,720` bytes) with token-bucket pacing (`1.25 * cwnd / srtt`).

@@ -2096,7 +2096,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         constexpr std::size_t kPageSize = 45'000;
         static_assert(2 + kKnownSlugs.size() <= kPageSize);
         constexpr std::string_view ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
-        const std::size_t articles_begin = 2 + snap->preencoded_site_pages_blobs.size();
+        const auto& static_pages = snap->preencoded_site_pages_blobs;
+        const bool all_static_pages = static_pages.size() == kKnownSlugs.size();
+        const std::size_t articles_begin = 2 + static_pages.size();
         const std::size_t categories_begin = articles_begin + snap->articles.size();
         const std::size_t tags_begin = categories_begin + snap->categories.size();
         const std::size_t url_count = tags_begin + snap->tags.size();
@@ -2108,14 +2110,21 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             return begin < end ? group.subspan(begin - group_begin, end - begin) : group.first(0);
         };
 
+        // An invalid local page can lack a frame. Compare membership only when
+        // the fixed set is incomplete, without depending on map iteration order.
+        const auto same_static_pages = [&] {
+            const auto& previous = prev_snap->preencoded_site_pages_blobs;
+            return static_pages.size() == previous.size() &&
+                (all_static_pages || std::ranges::all_of(static_pages, [&](const auto& entry) {
+                    return previous.contains(entry.first);
+                }));
+        };
         // Equal group lengths keep each kind of route at the same page offsets.
         const bool same_layout = prev_snap && prev_snap->sitemap &&
             prev_snap->base_url == base && !snap->articles.empty() &&
             prev_snap->articles.size() == snap->articles.size() &&
             prev_snap->categories.size() == snap->categories.size() &&
-            prev_snap->tags.size() == snap->tags.size() &&
-            std::ranges::equal(prev_snap->preencoded_site_pages_blobs, snap->preencoded_site_pages_blobs,
-                [](const auto& previous, const auto& current) { return previous.first == current.first; });
+            prev_snap->tags.size() == snap->tags.size() && same_static_pages();
         const bool same_latest_day = same_layout && same_sitemap_day(prev_snap->articles.front().published_at_ms, latest_ms);
         const auto same_page = [&](std::size_t index) {
             const auto categories = on_page(snap->categories, categories_begin, index);
@@ -2167,7 +2176,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 if (index == 0) {
                     append_url("/", {}, latest_ms);
                     append_url("/archive", {}, latest_ms);
-                    for (const auto& [slug, _] : snap->preencoded_site_pages_blobs) append_url("/", slug, 0);
+                    for (auto slug : kKnownSlugs) {
+                        if (all_static_pages || static_pages.contains(std::string(slug))) append_url("/", slug, 0);
+                    }
                 }
                 for (const auto& a : on_page(snap->articles, articles_begin, index)) {
                     append_id("/article/", a.id, std::max(a.updated_at_ms, a.published_at_ms));
