@@ -344,8 +344,6 @@ struct PublicSnapshot {
     std::vector<std::uint32_t> popular_article_order;
 
     // Window-capped (121) newest-first related reading inverted indices (V2 RelatedReadingProjection parity)
-    std::unordered_map<std::int32_t, std::vector<std::uint32_t>> related_cat_window;
-    std::unordered_map<std::int32_t, std::vector<std::uint32_t>> related_tag_window;
 
     std::vector<contracts::CategoryItem> categories;
     std::unordered_map<std::int32_t, std::size_t> category_index_by_id;

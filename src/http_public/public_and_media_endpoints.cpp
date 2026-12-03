@@ -581,15 +581,18 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 next_entry = contracts::RelatedReadingEntry{n.id, n.created_at_ms, n.title, n.summary, "chronological"};
             }
 
-            // Each category and tag contributes at most one window of candidates.
+            // Related reading visits only the latest positions in each taxonomy list.
+            const auto window = [](std::span<const std::uint32_t> positions) {
+                return positions.first(std::min(positions.size(), PublicSnapshot::kRelatedCandidateWindow));
+            };
             struct CandScore { int score = 0; std::string_view reason; };
             std::unordered_map<std::uint32_t, CandScore> cand_scores;
             cand_scores.reserve(64);
             if (target.category_id > 0) {
-                if (auto cit = snap->related_cat_window.find(target.category_id); cit != snap->related_cat_window.end()) {
+                if (auto cit = snap->articles_by_category.find(target.category_id); cit != snap->articles_by_category.end()) {
                     const auto category_reason = target.category_name.empty()
                         ? std::string_view{"category"} : std::string_view{target.category_name};
-                    for (std::uint32_t ci : cit->second) {
+                    for (std::uint32_t ci : window(cit->second)) {
                         if (ci == idx) continue;
                         auto& cs = cand_scores[ci];
                         cs.score += 10;
@@ -598,8 +601,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 }
             }
             for (const auto& t1 : target.tags) {
-                if (auto tit = snap->related_tag_window.find(t1.id); tit != snap->related_tag_window.end()) {
-                    for (std::uint32_t ci : tit->second) {
+                if (auto tit = snap->articles_by_tag.find(t1.id); tit != snap->articles_by_tag.end()) {
+                    for (std::uint32_t ci : window(tit->second)) {
                         if (ci == idx) continue;
                         auto& cs = cand_scores[ci];
                         cs.score += 15;
