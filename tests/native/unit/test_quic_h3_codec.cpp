@@ -628,6 +628,11 @@ void test_quic_connection_and_recovery() {
 
                 srv.poll_transmit(now, [&](auto dg) {
                     if (drop_every_7th && (++seq % 7 == 0)) return true;
+                    if (srv.is_established()) {
+                        ParsedPacketHeader header{};
+                        check(parse_packet_header(dg, cli_cid.len, header) && header.type == PacketType::OneRtt,
+                              "Server sends only 1-RTT packets after confirming the handshake");
+                    }
                     s2c.emplace_back(dg.begin(), dg.end());
                     return true;
                 }, 128);

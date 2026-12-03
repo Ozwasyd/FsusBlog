@@ -373,12 +373,16 @@ bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::in
         if (!process_decrypted_payload(space, pkt.subspan(uinfo.header_len, payload_len), now_ns, ack_eliciting)) {
             return false;
         }
-        record_rx_pn(space, uinfo.packet_number, ack_eliciting, now_ns);
 
-        // RFC 9001 §4.9.1: Server discards Initial keys as soon as it receives a valid Handshake packet.
-        if (cfg_.role == QuicRole::Server && space == SpaceHandshake && !spaces_[SpaceInitial].discarded) {
+        if (cfg_.role == QuicRole::Server && space == SpaceHandshake) {
+            // RFC 9001 §§4.9.1–4.9.2: retire each space at its receive-side transition.
             discard_space(SpaceInitial);
+            if (handshake_confirmed_) {
+                discard_space(SpaceHandshake);
+                continue;
+            }
         }
+        record_rx_pn(space, uinfo.packet_number, ack_eliciting, now_ns);
     }
 
     if (any_valid_packet) {
@@ -598,9 +602,6 @@ bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::s
             peer_address_validated_ = true;
             send_handshake_done_ = true;
             send_new_cid_ = true;
-            // RFC 9001 §4.9.2: Server may discard Handshake keys once handshake is confirmed
-            // (keep until our Handshake ACK is sent or immediately after client Finished is ACKed).
-            spaces_[SpaceHandshake].ack_needed = true;
         }
     } else {
         TlsClientOutput cout{};
@@ -799,11 +800,6 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
     }
 
     detect_lost_packets(space, now_ns);
-
-    // Server discards Handshake space once handshake is confirmed and all Handshake packets are ACKed
-    if (cfg_.role == QuicRole::Server && space == SpaceHandshake && handshake_confirmed_ && sp.sent_packets.empty()) {
-        discard_space(SpaceHandshake);
-    }
     arm_loss_and_pto_timers(now_ns);
 }
 
