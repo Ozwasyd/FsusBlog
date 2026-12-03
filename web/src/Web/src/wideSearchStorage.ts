@@ -9,12 +9,15 @@ export type WideSearchStorageIdentity = Readonly<{
   byteCount: number
 }>
 
+type WindowPage = Readonly<{ number: number; length: number }>
+
 export interface WideSearchStorage {
   select(identity: WideSearchStorageIdentity): Promise<string | undefined>
   begin(identity: WideSearchStorageIdentity): Promise<string>
   append(owner: string, number: number, bytes: Uint8Array): Promise<void>
   seal(owner: string): Promise<void>
   read(owner: string, number: number): Promise<Uint8Array<ArrayBuffer>>
+  readWindow(owner: string, window: readonly WindowPage[], signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>[]>
   discard(owner: string): Promise<void>
 }
 
@@ -25,10 +28,13 @@ type State = WideSearchStorageIdentity & {
   writtenBytes: number
 }
 type Stores = { state?: State; metadata: IDBObjectStore; pages: IDBObjectStore }
-type Operation<T> = (stores: Stores, complete: (value: T) => void, guard: (work: () => void) => void) => void
+type Guard = (work: () => void) => void
+type Operation<T> = (stores: Stores, complete: (value: T) => void, guard: Guard) => void
 
 const databaseName = 'fsusblog-v2-wide-search-v1'
 const ownerPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+export const wideSearchReadWindowPages = 8
+export const wideSearchReadWindowBytes = 2 * 1024 * 1024
 
 export function canUseWideSearchStorage(): boolean {
   return corpusDb.isAvailable('wide')
@@ -52,10 +58,11 @@ export async function withWideSearchStorage<T>(signal: AbortSignal,
     }
     database.onclose = () => stop.abort(new ProtocolError('Wide search storage closed'))
 
-    async function run<V>(mode: IDBTransactionMode, work: Operation<V>): Promise<V> {
-      scoped.throwIfAborted()
+    async function run<V>(mode: IDBTransactionMode, work: Operation<V>, request?: AbortSignal): Promise<V> {
+      const signal = request ? AbortSignal.any([scoped, request]) : scoped
+      signal.throwIfAborted()
       if (pending) throw new ProtocolError('Concurrent wide search storage transaction')
-      const task = transaction(database, mode, scoped, work)
+      const task = transaction(database, mode, signal, work)
       pending = task
       try {
         return await task
@@ -114,18 +121,35 @@ export async function withWideSearchStorage<T>(signal: AbortSignal,
       read(owner, number) {
         return run<Uint8Array<ArrayBuffer>>('readonly', ({ state, pages }, complete, guard) => {
           const sealed = requireOwner(state, owner, 'sealed')
-          if (!Number.isInteger(number) || number < 1 || number > sealed.pageCount)
-            throw new ProtocolError('Invalid wide search stored page number')
-          const request = pages.get(number)
-          request.onsuccess = () => guard(() => {
-            const row: unknown = request.result
-            if (typeof row !== 'object' || row === null || !('owner' in row) || row.owner !== owner ||
-                !('body' in row) || !corpusDb.isFixedBuffer(row.body) || !corpusDb.validPageLength(row.body.byteLength) ||
-                !('length' in row) || row.length !== row.body.byteLength)
-              throw new ProtocolError('Wide search stored page is unavailable')
-            complete(new Uint8Array(row.body))
-          })
+          requestPage(pages, sealed, number, guard, complete)
         })
+      },
+
+      readWindow(owner, window, signal) {
+        return run<Uint8Array<ArrayBuffer>[]>('readonly', ({ state, pages }, complete, guard) => {
+          const sealed = requireOwner(state, owner, 'sealed')
+          if (window.length === 0 || window.length > wideSearchReadWindowPages)
+            throw new ProtocolError('Invalid wide search stored page window')
+          let byteCount = 0
+          for (const part of window) {
+            if (!corpusDb.validPageLength(part.length)) throw new ProtocolError('Invalid wide search page byte count')
+            byteCount += part.length
+          }
+          if (window.length > 1 && byteCount > wideSearchReadWindowBytes)
+            throw new ProtocolError('Invalid wide search stored page window')
+          const result: Uint8Array<ArrayBuffer>[] = []
+          // Chain gets in their success handlers to keep one transaction and one pending page clone.
+          function next() {
+            const part = window[result.length]
+            requestPage(pages, sealed, part.number, guard, bytes => {
+              if (bytes.byteLength !== part.length) throw new ProtocolError('Invalid wide search page byte count')
+              result.push(bytes)
+              if (result.length === window.length) complete(result)
+              else next()
+            })
+          }
+          next()
+        }, signal)
       },
 
       discard(owner) {
@@ -146,6 +170,21 @@ export async function withWideSearchStorage<T>(signal: AbortSignal,
       await pending?.catch(() => {})
       database.close()
     }
+  })
+}
+
+function requestPage(pages: IDBObjectStore, sealed: State, number: number, guard: Guard,
+  receive: (bytes: Uint8Array<ArrayBuffer>) => void): void {
+  if (!Number.isInteger(number) || number < 1 || number > sealed.pageCount)
+    throw new ProtocolError('Invalid wide search stored page number')
+  const request = pages.get(number)
+  request.onsuccess = () => guard(() => {
+    const row: unknown = request.result
+    if (typeof row !== 'object' || row === null || !('owner' in row) || row.owner !== sealed.owner ||
+        !('body' in row) || !corpusDb.isFixedBuffer(row.body) || !corpusDb.validPageLength(row.body.byteLength) ||
+        !('length' in row) || row.length !== row.body.byteLength)
+      throw new ProtocolError('Wide search stored page is unavailable')
+    receive(new Uint8Array(row.body))
   })
 }
 
