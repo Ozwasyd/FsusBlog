@@ -323,9 +323,11 @@ bool Request::accepts_gzip() const noexcept {
         bool rejected = false;
         if (auto semi = item.find(';'); semi != std::string_view::npos) {
             enc = trim_ows(item.substr(0, semi));
-            std::string_view qpart = trim_ows(item.substr(semi + 1));
-            if (qpart.starts_with("q=0") && !qpart.starts_with("q=0.")) rejected = true;
-            else if (qpart == "q=0.0" || qpart == "q=0.00" || qpart == "q=0.000") rejected = true;
+            const auto weight = trim_ows(item.substr(semi + 1));
+            if (weight.size() >= 3 && ascii_iequals(weight.substr(0, 3), "q=0")) {
+                const auto suffix = weight.substr(3);
+                rejected = !suffix.starts_with('.') || suffix.find_first_not_of('0', 1) == std::string_view::npos;
+            }
         }
         if (!rejected && (ascii_iequals(enc, "gzip") || ascii_iequals(enc, "x-gzip"))) {
             return true;
@@ -1139,6 +1141,12 @@ void Router::add_websocket(std::string_view exact_path, WebSocketHandler ws_hand
         }
     }
     ws_routes_.push_back(std::move(r));
+}
+
+void Router::add_static_get(std::string_view exact_path, RouteHandler handler) {
+    // Override only the GET/HEAD lookup and preserve fallback handling of other methods.
+    auto& entry = root_->emplace_exact(exact_path).methods[static_cast<std::size_t>(Method::Get)];
+    entry = Node::MethodEntry{true, std::move(handler), {RatePolicy::None, false, false, true}};
 }
 
 void Router::set_fallback(RouteHandler fallback_handler) {

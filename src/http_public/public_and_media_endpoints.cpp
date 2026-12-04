@@ -395,6 +395,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
     static constexpr RouteMetadata kFastQuery{RatePolicy::Query, false, false, true};
     static constexpr RouteMetadata kFastOpen{RatePolicy::None, false, false, true};
     static constexpr RouteMetadata kFastMedia{RatePolicy::PublicMedia, false, false, true};
+    runtime.publications.map_sfc_enhancement(router);
 
     // 1. Public Article Lists & Detail (Tiered Prewarm + Cold LRU + SingleFlight)
     router.add(Method::Get, wire::routes::PublicList, [&runtime](const http::Request& req) {
