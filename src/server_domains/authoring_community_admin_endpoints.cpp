@@ -862,32 +862,55 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         wire::Draft result{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto arows = db.query_args("SELECT revision, title, body, publication_count, deleted FROM public.article "
+            auto arows = db.query_args("SELECT revision, deleted FROM public.article "
                 "WHERE id = $1 AND owner_id = $2 FOR UPDATE",
                 cmd.id, admin.uuid);
-            if (arows.empty() || arows[0][4].as_bool()) throw BusinessError(Rejection::NotFound, "Article not found.");
-            std::int64_t cur_rev = arows[0][0].as_i64();
+            if (arows.empty() || arows[0][1].as_bool()) throw BusinessError(Rejection::NotFound, "Article not found.");
+            const auto cur_rev = arows[0][0].as_i64();
             if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Article revision changed.");
-            std::int64_t next_rev = cur_rev + 1;
+            const auto next_rev = cur_rev + 1;
 
-            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                cmd.id, next_rev, arows[0][1].as_str(), arows[0][2].as_str());
-            copy_revision_metadata(db, cmd.id, cur_rev, next_rev);
-
-            db.execute_args("UPDATE public.article SET revision = $1, published_revision = NULL, updated_at = pg_catalog.clock_timestamp() "
-                "WHERE id = $2",
-                next_rev, cmd.id);
-
-            db.execute_args("DELETE FROM public.article_publication WHERE article_id = $1", cmd.id);
-
-            auto fp = crypto::Sha256::hash(std::format("retract|{}|{}", cmd.id, cmd.expected_revision));
-            db.execute_args("INSERT INTO public.article_command "
-                "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                admin.uuid, cmd.idempotency_key, fp, cmd.id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), false);
-
-            result = wire::Draft{cmd.id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), false};
+            using P = pg::PgParam;
+            const auto fp = crypto::Sha256::hash(std::format("retract|{}|{}", cmd.id, cmd.expected_revision));
+            const std::array copy_p = {P::i32(cmd.id), P::i64(cur_rev), P::i64(next_rev)};
+            const std::array projection_p = {P::i32(cmd.id), P::i64(next_rev)};
+            const std::array remove_p = {P::i32(cmd.id)};
+            const std::array command_p = {
+                P::i32(cmd.id), P::i64(next_rev), P::uuid(admin.uuid), P::uuid(cmd.idempotency_key), P::bytea(fp),
+            };
+            result.id = cmd.id;
+            result.revision = next_rev;
+            const std::array<pg::PgPipelineItem, 9> pipe = {{
+                {CopyRevisionWithSummarySql, copy_p, {}, true},
+                {CopyRevisionCategorySql, copy_p, {}, true},
+                {CopyRevisionTagsSql, copy_p, {}, true},
+                {CopyRevisionRightsSql, copy_p, {}, true},
+                {CopyRevisionMediaSql, copy_p, {}, true},
+                {CopyRevisionCoverSql, copy_p, {}, true},
+                {
+                    "UPDATE public.article SET revision = $2, published_revision = NULL, "
+                    "updated_at = pg_catalog.clock_timestamp() WHERE id = $1",
+                    projection_p, {}, true,
+                },
+                {"DELETE FROM public.article_publication WHERE article_id = $1", remove_p, {}, true},
+                {
+                    "INSERT INTO public.article_command "
+                    "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
+                    "SELECT $3, $4, $5, article_id, revision, title, body, false "
+                    "FROM public.article_revision WHERE article_id = $1 AND revision = $2 "
+                    "RETURNING title, body",
+                    command_p,
+                    [&result](const pg::PgRowView& row) {
+                        result.title = row.as_str(0);
+                        result.body = row.as_str(1);
+                    },
+                    false,
+                },
+            }};
+            const auto affected = db.execute_pipeline(pipe);
+            if (affected.front() != 1 || affected[6] != 1 || affected.back() != 1) {
+                throw std::logic_error("Article retraction revision, projection, and command were not written.");
+            }
         });
 
         {
