@@ -638,12 +638,18 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cmd = wire::Aeds::decode_record<wire::ArticleCommand>(
             req.require_aeds_body(wire::limits::MaxCommandFrameBytes),
             wire::limits::MaxCommandFrameBytes);
-        if (cmd.id <= 0 || cmd.title.empty() || cmd.body.empty()) {
+        const bool publish_saved = cmd.title.empty() && cmd.body.empty();
+        if (cmd.id <= 0 || (cmd.title.empty() != cmd.body.empty())) {
             throw BusinessError(Rejection::Invalid, "Published articles require non-empty title and body.");
         }
-        markdown::validate_author_markdown_budget(cmd.body);
+        if (publish_saved && cmd.expected_revision <= 0) {
+            throw BusinessError(Rejection::Invalid, "Invalid saved article revision.");
+        }
+        if (!publish_saved) markdown::validate_author_markdown_budget(cmd.body);
 
-        auto fp = article_command_fingerprint("publish|", cmd);
+        const auto fp = publish_saved
+            ? crypto::Sha256::hash(std::format("publish-saved|{}|{}", cmd.id, cmd.expected_revision))
+            : article_command_fingerprint("publish|", cmd);
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
@@ -668,25 +674,70 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 return;
             }
 
-            auto arows = db.query_args("SELECT revision, publication_count, deleted FROM public.article "
-                "WHERE id = $1 AND owner_id = $2 FOR UPDATE",
-                cmd.id, admin.uuid);
-            if (arows.empty() || arows[0][2].as_bool()) {
-                throw BusinessError(Rejection::NotFound, "Article not found.");
+            using P = pg::PgParam;
+            constexpr std::string_view lock_sql =
+                "SELECT revision, publication_count, deleted FROM public.article "
+                "WHERE id = $1 AND owner_id = $2 FOR UPDATE";
+            std::int64_t cur_rev = 0;
+            std::int32_t publication_count = 0;
+            bool deleted = false;
+            if (publish_saved) {
+                const std::array lock_p = {P::i32(cmd.id), P::uuid(admin.uuid)};
+                const std::array saved_p = {
+                    P::i32(cmd.id), P::uuid(admin.uuid), P::i64(cmd.expected_revision),
+                    P::i32(static_cast<std::int32_t>(wire::limits::TitleBytes)),
+                    P::i32(static_cast<std::int32_t>(wire::limits::BodyBytes)),
+                };
+                // The second statement takes a fresh snapshot after the article lock.
+                const std::array<pg::PgPipelineItem, 2> source = {{
+                    {lock_sql, lock_p, [&](const pg::PgRowView& row) {
+                        cur_rev = row.as_i64(0);
+                        publication_count = row.as_i32(1);
+                        deleted = row.as_bool(2);
+                    }, false},
+                    {
+                        "SELECT CASE WHEN octet_length(r.title) <= $4 THEN r.title END, "
+                        "       CASE WHEN octet_length(r.body) <= $5 THEN r.body END "
+                        "FROM public.article a JOIN public.article_revision r "
+                        "ON r.article_id = a.id AND r.revision = a.revision "
+                        "WHERE a.id = $1 AND a.owner_id = $2 AND a.revision = $3 AND NOT a.deleted "
+                        "FOR SHARE OF r",
+                        saved_p, [&](const pg::PgRowView& row) {
+                            if (!row.is_null(0) && !row.is_null(1)) {
+                                cmd.title = row.as_str(0);
+                                cmd.body = row.as_str(1);
+                            }
+                        }, false,
+                    },
+                }};
+                (void)db.execute_pipeline(source);
+            } else {
+                const auto arows = db.query_args(lock_sql, cmd.id, admin.uuid);
+                if (!arows.empty()) {
+                    cur_rev = arows[0][0].as_i64();
+                    publication_count = arows[0][1].as_i32();
+                    deleted = arows[0][2].as_bool();
+                }
             }
-            std::int64_t cur_rev = arows[0][0].as_i64();
+            if (cur_rev == 0 || deleted) throw BusinessError(Rejection::NotFound, "Article not found.");
             if (cur_rev != cmd.expected_revision) {
                 throw BusinessError(Rejection::Conflict, "Article revision changed concurrently.");
             }
-            std::int32_t next_pub_no = arows[0][1].as_i32() + 1;
-            std::int64_t next_rev = cur_rev + 1;
+            if (publish_saved) {
+                if (cmd.title.empty() || cmd.body.empty()) {
+                    throw BusinessError(Rejection::Invalid,
+                        "The saved article must have a title and body within the publish limits.");
+                }
+                if (!is_valid_utf8_no_nul(cmd.title) || !is_valid_utf8_no_nul(cmd.body)) {
+                    throw BusinessError(Rejection::Invalid, "The saved article text is invalid UTF-8.");
+                }
+                markdown::validate_author_markdown_budget(cmd.body);
+            }
+            const std::int32_t next_pub_no = publication_count + 1;
+            const std::int64_t next_rev = cur_rev + 1;
 
             // Batch A inserts the revision, copies its metadata, and updates publication state in one pipeline.
-            using P = pg::PgParam;
             const std::int64_t pub_ts_ms = unix_ms_now();
-            const std::array<P, 4> ins_rev_p = {
-                P::i32(cmd.id), P::i64(next_rev), P::text(cmd.title), P::text(cmd.body),
-            };
             const std::array<P, 3> copy_meta_p = {
                 P::i32(cmd.id), P::i64(cur_rev), P::i64(next_rev),
             };
@@ -706,11 +757,22 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
             std::vector<pg::PgPipelineItem> batch_a;
             batch_a.reserve(13);
-            batch_a.push_back({
-                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                ins_rev_p, {}, true,
-            });
+            std::array<P, 4> ins_rev_p;
+            if (publish_saved) {
+                batch_a.push_back({
+                    "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                    "SELECT article_id, $3, title, body, pg_catalog.clock_timestamp() "
+                    "FROM public.article_revision WHERE article_id = $1 AND revision = $2",
+                    copy_meta_p, {}, true,
+                });
+            } else {
+                ins_rev_p = {P::i32(cmd.id), P::i64(next_rev), P::text(cmd.title), P::text(cmd.body)};
+                batch_a.push_back({
+                    "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                    "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                    ins_rev_p, {}, true,
+                });
+            }
             for (const auto sql : CopyRevisionMetadataSql) {
                 batch_a.push_back({sql, copy_meta_p, {}, true});
             }
@@ -840,7 +902,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 runtime, db, cmd.id, pub_id, next_rev, next_pub_no, pub_ts_ms,
                 hist_kind, rights_snapshot_id, outbox_id);
 
-            result = wire::Draft{cmd.id, next_rev, cmd.title, cmd.body, true};
+            result = wire::Draft{cmd.id, next_rev, std::move(cmd.title), std::move(cmd.body), true};
             mutated = true;
         });
 
