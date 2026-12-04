@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import email.utils
 import gzip
+import hashlib
 import socket
 import struct
 import subprocess
@@ -223,6 +224,103 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
         st, _, _, raw = s.req("GET", f"/api/v2/public/search.aeds?q={q_enc}")
         self.assertEqual(st, 200)
         self.assertEqual(decode_aeds(raw)[0], 33081)
+
+    def test_04_draft_save_receipts_metadata_and_body_edit_chain(self) -> None:
+        s = shared_stack()
+        _, _, auth = s.ensure_admin()
+        s.ensure_articles()
+        save_path = "/api/v2/authoring/save.aeds"
+        title = "Draft save regression"
+
+        def command(article_id: int, revision: int, key: uuid.UUID, body: str) -> bytes:
+            return struct.pack("<iq", article_id, revision) + key.bytes + aeds_text(title) + aeds_text(body)
+
+        def receipt(article_id: int, revision: int, body: str) -> bytes:
+            return encode_aeds(32770, struct.pack("<iq", article_id, revision) + aeds_text(title) + aeds_text(body) + b"\0")
+
+        def save(frame: bytes) -> bytes:
+            status, _, _, reply = s.req("POST", save_path, frame, auth)
+            self.assertEqual(status, 200, reply)
+            return reply
+
+        initial_body = "The original draft.\n"
+        create = encode_aeds(32771, command(0, 0, uuid.uuid4(), initial_body))
+        created = save(create)
+        article_id, = struct.unpack_from("<i", decode_aeds(created)[1])
+        self.assertGreater(article_id, 0)
+        self.assertEqual(created, receipt(article_id, 1, initial_body))
+
+        other_body = "Draft save receipt rollback fixture."
+        other_create = encode_aeds(32771, command(0, 0, uuid.uuid4(), other_body))
+        constraint = "e2e_reject_draft_save_receipt"
+        s.admin_sql(f"ALTER TABLE public.article_command ADD CONSTRAINT {constraint} CHECK (body <> '{other_body}')")
+        try:
+            status, _, _, reply = s.req("POST", save_path, other_create, auth)
+            self.assertEqual(status, 500, reply)
+            self.assertEqual(s.sql(
+                f"SELECT EXISTS (SELECT 1 FROM public.article WHERE body = '{other_body}' "
+                f"UNION ALL SELECT 1 FROM public.article_revision WHERE body = '{other_body}' "
+                f"UNION ALL SELECT 1 FROM public.article_command WHERE body = '{other_body}')"
+            ), "f")
+        finally:
+            s.admin_sql(f"ALTER TABLE public.article_command DROP CONSTRAINT IF EXISTS {constraint}")
+        other = save(other_create)
+        other_id, = struct.unpack_from("<i", decode_aeds(other)[1])
+        self.assertGreater(other_id, 0)
+        self.assertNotEqual(other_id, article_id)
+        self.assertEqual(other, receipt(other_id, 1, other_body))
+
+        taxonomy = struct.pack("<iiii", s.cat_id, 2, *sorted(s.tag_ids[:2]))
+        assignment = struct.pack("<iq", article_id, 1) + uuid.uuid4().bytes + taxonomy
+        status, _, _, reply = s.req("POST", "/api/v2/authoring/taxonomy/assign.aeds", encode_aeds(32791, assignment), auth)
+        self.assertEqual(status, 200, reply)
+        summary = "Preserve this authored summary."
+        summary_edit = struct.pack("<iq", article_id, 2) + uuid.uuid4().bytes + aeds_text(summary)
+        status, _, _, reply = s.req("POST", "/api/v2/authoring/summary.aeds", encode_aeds(33016, summary_edit), auth)
+        self.assertEqual(status, 200, reply)
+
+        prefix, old, new, suffix = "前😀", "旧🐈", "新🚀", "后。\n"
+        full_body = prefix + old + suffix
+        full_key = uuid.uuid4()
+        full_save = encode_aeds(32771, command(article_id, 3, full_key, full_body))
+        full_reply = save(full_save)
+        self.assertEqual(full_reply, receipt(article_id, 4, full_body))
+
+        changed = encode_aeds(32771, command(article_id, 3, full_key, full_body + "Different text.\n"))
+        status, _, _, reply = s.req("POST", save_path, changed, auth)
+        self.assertEqual(status, 409, reply)
+        self.assertIn(b"Idempotency key reused with different payload.", decode_aeds(reply)[1])
+
+        # Both the offset and removal length count UTF-16 code units, not code points.
+        edits = struct.pack("<iii", 1, len(prefix.encode("utf-16-le")) // 2, len(old.encode("utf-16-le")) // 2) + aeds_text(new)
+        mapped_body = prefix + new + suffix
+        mapped_save = encode_aeds(33042, command(article_id, 4, uuid.uuid4(), mapped_body) + edits)
+        mapped_reply = save(mapped_save)
+        self.assertEqual(mapped_reply, receipt(article_id, 5, mapped_body))
+
+        self.assertEqual(save(create), created)
+        self.assertEqual(save(full_save), full_reply)
+        self.assertEqual(save(mapped_save), mapped_reply)
+        stale = encode_aeds(32771, command(article_id, 4, uuid.uuid4(), full_body))
+        status, _, _, reply = s.req("POST", save_path, stale, auth)
+        self.assertEqual(status, 409, reply)
+        self.assertIn(b"Draft revision changed concurrently.", decode_aeds(reply)[1])
+
+        for path, expected in (
+            (f"/api/v2/authoring/draft/{article_id}/taxonomy.aeds", encode_aeds(32790, struct.pack("<iq", article_id, 5) + taxonomy)),
+            (f"/api/v2/authoring/summary/{article_id}.aeds", encode_aeds(33017, struct.pack("<iq", article_id, 5) + aeds_text(summary))),
+        ):
+            status, _, _, reply = s.req("GET", path, headers=auth)
+            self.assertEqual(status, 200, reply)
+            self.assertEqual(reply, expected)
+
+        status, _, _, reply = s.req(
+            "GET", f"/api/v2/authoring/draft/{article_id}/revisions/4.aeds?revision=5&map=body-edit", headers=auth,
+        )
+        self.assertEqual(status, 200, reply)
+        digests = aeds_text(hashlib.sha256(full_body.encode()).hexdigest()) + aeds_text(hashlib.sha256(mapped_body.encode()).hexdigest())
+        chain = struct.pack("<iqq?", article_id, 5, 4, True) + aeds_text(full_body) + aeds_text(mapped_body)
+        self.assertEqual(reply, encode_aeds(33043, chain + struct.pack("<i", 1) + digests + edits))
 
 
 if __name__ == "__main__":
