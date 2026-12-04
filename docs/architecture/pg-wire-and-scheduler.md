@@ -33,7 +33,7 @@ FsusBlogV3 implements a **zero-dependency native PostgreSQL 18 v3 wire protocol 
 ### 1.3 Full-Duplex Pipelining, Binary `COPY`, and `LISTEN`/`NOTIFY`
 
 - **Full-Duplex Pipeline (`PgConnection::execute_pipeline`)**:
-  - Packs `N` extended-protocol commands (`Parse` for uncached SQL, deduplicated within the batch, `Bind`, optional `Describe`, `Execute`) terminated by one `Sync` (`'S'`) into `reusable_pkt`.
+  - Packs `N` extended-protocol commands (`Parse` for uncached SQL, deduplicated within the batch, `Bind`, optional `Describe`, `Execute`) terminated by one `Sync` (`'S'`) into `reusable_pkt`. The same outbound buffer serves synchronous and stepped queries. Each encoder writes its new bytes into the reserved suffix without a zero-fill pass.
   - Payloads `<= 16 KiB` write in one `write_all`; payloads `> 16 KiB` switch to **full-duplex nonblocking I/O** (`BlockingSocket::read_with_pending_write` using `poll(POLLIN | POLLOUT)` and `MSG_DONTWAIT` up to `64 KiB` write slices while draining incoming `DataRow` frames), preventing TCP window deadlock on large parameter/result batches.
   - An RAII `PipelineSync` guard closes and marks the connection unhealthy if `ReadyForQuery` (`'Z'`) is not reached, guaranteeing protocol synchronization on every returned connection.
   - `PgTransaction::commit_with_pipeline` batches commands with `COMMIT` when there are no application row callbacks. When a callback is present, it runs and the pipeline drains before the client sends `COMMIT`, so a callback exception leaves the transaction eligible for rollback. Telemetry keeps the single-round-trip commit through an internal nonthrowing reader for `RETURNING id`.

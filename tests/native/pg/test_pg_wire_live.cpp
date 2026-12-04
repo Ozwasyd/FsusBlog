@@ -280,15 +280,44 @@ void test_pg_phase7_prepared_async_and_pool_recovery() {
     require(out_i == 42 && out_s == "phase7-hello" && db.prepared_cache_hits() == hits0 + 2,
             "Mixed-mode stepped query shares the same prepared statement cache entry");
 
-    // 2. Large overflow payload (>256 KiB) followed by shrink_idle_buffers() and reuse
-    const auto big = db.scalar("SELECT repeat('x', 300000)");
-    require(big && big->as_str_view().size() == 300000, "Large overflow row decoded");
+    // 2. Large Bind and result (>256 KiB) followed by shrink_idle_buffers() and reuse
+    const std::string payload(300000, 'x');
+    const auto big = db.scalar_args("SELECT $1::text", payload);
+    require(big && big->as_str_view() == payload, "Large Bind and overflow row preserve exact bytes");
     db.shrink_idle_buffers();
     const auto after_shrink = db.scalar("SELECT 123::int4");
     require(after_shrink && after_shrink->as_i32() == 123 && db.is_healthy(),
             "Connection remains healthy after shrink_idle_buffers");
 
-    // 3. PgPool bounded acquire timeout & dead-connection async waiter recovery
+    // 3. Reprepare a changed result type with a Close prefixed to the next pipeline.
+    db.execute_batch_sql("CREATE TEMP TABLE pg_wire_close_prefix (value int4); INSERT INTO pg_wire_close_prefix VALUES (42);");
+    constexpr std::string_view changed_sql = "SELECT value FROM pg_temp.pg_wire_close_prefix";
+    auto old_type = db.scalar(changed_sql);
+    require(old_type && old_type->type_oid == pg::oid::Int4 && old_type->as_i32() == 42, "Cache the original prepared result type");
+    db.execute_batch_sql("ALTER TABLE pg_temp.pg_wire_close_prefix ALTER COLUMN value TYPE int8");
+    bool invalidated = false;
+    try {
+        (void)db.scalar(changed_sql);
+    } catch (const pg::PgError& e) {
+        invalidated = (e.sqlstate == "0A000");
+    }
+    require(invalidated && db.is_healthy(), "Result type change invalidates the cached statement and queues its Close");
+
+    bool reprepared = false;
+    std::int64_t statement_count = 0;
+    const std::array named_sql{pg::PgParam::text(changed_sql)};
+    const std::array<pg::PgPipelineItem, 2> reprepare{{
+        {changed_sql, {}, [&](const pg::PgRowView& row) {
+            reprepared = row.type_oid(0) == pg::oid::Int8 && row.as_i64(0) == 42;
+        }},
+        {"SELECT count(*) FROM pg_catalog.pg_prepared_statements WHERE statement = $1", named_sql,
+         [&](const pg::PgRowView& row) { statement_count = row.as_i64(0); }},
+    }};
+    (void)db.execute_pipeline(reprepare);
+    require(reprepared && statement_count == 1 && db.is_healthy(),
+            "Pipeline preserves the pending Close and leaves only the replacement statement");
+
+    // 4. PgPool bounded acquire timeout & dead-connection async waiter recovery
     pg::PgPool pool(cfg, 1);
     pool.prewarm(1);
     {
