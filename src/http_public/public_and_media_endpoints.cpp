@@ -567,11 +567,33 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
         const std::size_t idx = idx_it->second;
         const auto& target = snap->articles[idx];
-        if (auto pub_q = req.query_bounded("publication", 19)) {
-            if (*pub_q != std::to_string(target.published_generation)) {
-                return http::Response::aeds_error(
-                    409, "The article changed. Reload its latest publication.", "article_publication_changed", req.trace_id);
-            }
+        const auto pub_q = req.query_bounded("publication", 19);
+        if (pub_q && *pub_q != std::to_string(target.published_generation)) {
+            return http::Response::aeds_error(
+                409, "The article changed. Reload its latest publication.", "article_publication_changed", req.trace_id);
+        }
+
+        const auto encode_reading = [&](std::span<const contracts::RelatedReadingEntry> related, bool include_summaries) {
+            const auto chronological = [include_summaries](const contracts::PublishedArticleRecord& article) {
+                return contracts::RelatedReadingEntry{
+                    article.id, article.created_at_ms, article.title(),
+                    include_summaries ? std::optional{article.summary()} : std::nullopt,
+                    "chronological"};
+            };
+            const auto previous = idx + 1 < snap->articles.size()
+                ? std::optional{chronological(snap->articles[idx + 1])} : std::nullopt;
+            const auto next = idx > 0
+                ? std::optional{chronological(snap->articles[idx - 1])} : std::nullopt;
+            return contracts::encode_related_reading_frame(snap->generation, previous, next, related);
+        };
+
+        if (const auto neighbors = req.query_bounded("neighbors", 1)) {
+            if (*neighbors != "1") throw BadHttpRequestError("Invalid neighbors selector.");
+            if (!pub_q) throw BadHttpRequestError("Neighbors require a publication coordinate.");
+            auto resp = http::Response::aeds_owned(encode_reading({}, false));
+            runtime.publications.require_same(snap);
+            resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+            return resp;
         }
 
         std::shared_ptr<const std::vector<std::uint8_t>> cached_gz;
@@ -586,19 +608,6 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             if (!cached_frame) cached_frame = snap->related_lru.get(article_id);
         }
         if (!cached_frame) {
-            std::optional<contracts::RelatedReadingEntry> prev_entry;
-            std::optional<contracts::RelatedReadingEntry> next_entry;
-            if (idx + 1 < snap->articles.size()) {
-                const auto& p = snap->articles[idx + 1];
-                prev_entry = contracts::RelatedReadingEntry{
-                    p.id, p.created_at_ms, std::string{p.title()}, std::string{p.summary()}, "chronological"};
-            }
-            if (idx > 0) {
-                const auto& n = snap->articles[idx - 1];
-                next_entry = contracts::RelatedReadingEntry{
-                    n.id, n.created_at_ms, std::string{n.title()}, std::string{n.summary()}, "chronological"};
-            }
-
             // Related reading visits only the latest positions in each taxonomy list.
             const auto window = [](std::span<const std::uint32_t> positions) {
                 return positions.first(std::min(positions.size(), PublicSnapshot::kRelatedCandidateWindow));
@@ -637,15 +646,14 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                     if (a.second.score != b.second.score) return a.second.score > b.second.score;
                     return snap->articles[a.first].id > snap->articles[b.first].id;
                 });
-            std::vector<contracts::RelatedReadingEntry> rel;
-            rel.reserve(static_cast<std::size_t>(end - best.begin()));
+            std::array<contracts::RelatedReadingEntry, wire::limits::RelatedReadingMaxItems> related;
+            auto item = related.begin();
             for (auto it = best.begin(); it != end; ++it) {
                 const auto& c = snap->articles[it->first];
-                rel.push_back(contracts::RelatedReadingEntry{
-                    c.id, c.created_at_ms, std::string{c.title()}, std::string{c.summary()}, std::string{it->second.reason}});
+                *item++ = {c.id, c.created_at_ms, c.title(), c.summary(), it->second.reason};
             }
             cached_frame = std::make_shared<std::vector<std::uint8_t>>(
-                contracts::encode_related_reading_frame(snap->generation, prev_entry, next_entry, rel));
+                encode_reading(std::span{related.begin(), item}, true));
             if (cached_frame->size() >= 1024) {
                 auto gz = zip::gzip_compress(*cached_frame, 1);
                 if (gz.size() + 64 < cached_frame->size()) {

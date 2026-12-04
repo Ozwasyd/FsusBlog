@@ -63,20 +63,25 @@ export function decodeRelatedReading(payload: Uint8Array): RelatedReading {
   }
 
   const related = items.slice(0, relatedCount);
-  requireWire(consumed === blobLength && new Set(related.map(item => item.id)).size === related.length, 'trailing data or duplicate related item');
+  requireWire(consumed === blobLength &&
+    (related.length < 2 || new Set(related.map(item => item.id)).size === related.length), 'trailing data or duplicate related item');
   const previousItem = previous ? items[relatedCount] : null;
   const nextItem = next ? items[relatedCount + previous] : null;
   requireWire(previousItem === null || nextItem === null || previousItem.id !== nextItem.id, 'previous and next identity');
   return { related, previous: previousItem, next: nextItem };
 }
 
-export function publicRelatedReading(articleId: number, publication: bigint, signal: AbortSignal) {
+export function publicRelatedReading(
+  articleId: number, publication: bigint, signal: AbortSignal, mode: 'full' | 'neighbors' = 'full',
+) {
   requireWire(Number.isInteger(articleId) && articleId > 0 && articleId <= 0x7fffffff, 'article ID');
   requireWire(publication > 0n && BigInt.asIntN(64, publication) === publication, 'publication');
-  const path = WireRoutes.PublicRelatedReading.replace('{articleId:int}', String(articleId)) + `?publication=${publication}`;
+  const selector = mode === 'neighbors' ? '&neighbors=1' : '';
+  const path = WireRoutes.PublicRelatedReading.replace('{articleId:int}', String(articleId)) + `?publication=${publication}${selector}`;
   return request(path, FrameType.ArticleRelatedReading, payload => {
     const reading = decodeRelatedReading(payload);
-    requireWire(![...reading.related, reading.previous, reading.next].some(item => item?.id === articleId), 'source identity');
+    requireWire(reading.previous?.id !== articleId && reading.next?.id !== articleId &&
+      !reading.related.some(item => item.id === articleId), 'source identity');
     return reading;
   }, signal);
 }

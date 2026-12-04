@@ -103,12 +103,13 @@ struct PublishedArticleRecord {
     std::int64_t generation,
     std::span<const PublishedArticleRecord* const> hot_items);
 
+// Text is borrowed until encoding completes.
 struct RelatedReadingEntry {
     std::int32_t id = 0;
     std::int64_t created_at_ms = 0;
-    std::string title;
-    std::optional<std::string> summary;
-    std::string reason;
+    std::string_view title;
+    std::optional<std::string_view> summary;
+    std::string_view reason;
 };
 
 [[nodiscard]] std::vector<std::uint8_t> encode_related_reading_frame(

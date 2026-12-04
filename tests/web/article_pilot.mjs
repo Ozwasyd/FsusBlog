@@ -71,13 +71,31 @@ function articleDetailRequests(trace, article = job.article) {
   return trace.urls.filter(href => new URL(href).pathname === path).length
 }
 
+async function verifyNeighbors(page, trace) {
+  const nav = page.getByRole('navigation', { name: '相关文章', exact: true })
+  await expect(nav.getByRole('link')).toHaveCount(2)
+  for (const [side, rel, label] of [['previous', 'prev', '上一篇'], ['next', 'next', '下一篇']]) {
+    const [id, title] = job.neighbors[side]
+    const link = nav.getByRole('link', { name: `${label} · ${title}`, exact: true })
+    await expect(link).toBeVisible()
+    await expect(link).toContainText(label)
+    await expect(link).toHaveAttribute('href', `/article/${id}`)
+    await expect(link).toHaveAttribute('rel', rel)
+  }
+
+  const route = `/api/binary/article/${job.article}/related.aeds`
+  const requests = trace.urls.map(href => new URL(href)).filter(url => url.pathname === route)
+  assert.deepEqual(requests.map(url => [...url.searchParams]),
+    [[['publication', job.metadata.publication], ['neighbors', '1']]], 'reader did not make exactly one compact request')
+}
+
 async function verifyReaderMetadata(page, trace) {
   const { links, cover, gallery, listing } = job.metadata
   const taxonomy = page.locator('[data-article-taxonomy] a')
   await expect(taxonomy).toHaveText(links.map(([, label]) => label))
   assert.deepEqual(await taxonomy.evaluateAll(items => items.map(item => item.getAttribute('href'))),
     links.map(([href]) => href))
-  await expect(page.locator(`[data-article-neighbors] a[href="/article/${job.neighbor}"]`)).toBeVisible()
+  await verifyNeighbors(page, trace)
 
   const image = page.locator('[data-article-cover]')
   await expect(page.locator('[data-fsus-article-cover-url]')).toHaveAttribute('href', cover)
@@ -272,6 +290,11 @@ async function verifyFallback() {
     await initial(page)
     await expect(page.locator('[data-fsus-article-pilot]')).toHaveCount(0)
     assert.ok(articleDetailRequests(trace) > 0, 'original reader did not fetch ArticleDetail')
+    await verifyNeighbors(page, trace)
+    const [nextId, nextTitle] = job.neighbors.next
+    await page.locator('.article-neighbors a[rel="next"]').click()
+    await expect(page).toHaveURL(`${job.origin}/article/${nextId}`)
+    await expect(page.locator('h1')).toHaveText(nextTitle)
     assert.deepEqual(trace.errors, [])
   } finally {
     await reader.close()

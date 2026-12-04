@@ -341,11 +341,12 @@ std::vector<std::uint8_t> encode_related_reading_frame(
     std::span<const RelatedReadingEntry> related_items) {
     using namespace wire;
     check_proto(related_items.size() <= limits::RelatedReadingMaxItems, "Too many related articles");
-    std::vector<const RelatedReadingEntry*> all;
-    all.reserve(related_items.size() + 2);
-    for (const auto& r : related_items) all.push_back(&r);
-    if (previous_article) all.push_back(&*previous_article);
-    if (next_article) all.push_back(&*next_article);
+    std::array<const RelatedReadingEntry*, limits::RelatedReadingMaxItems + 2> rows;
+    auto end = rows.begin();
+    for (const auto& r : related_items) *end++ = &r;
+    if (previous_article) *end++ = &*previous_article;
+    if (next_article) *end++ = &*next_article;
+    const auto all = std::span{rows.begin(), end};
 
     std::size_t blob_len = 0;
     for (const auto* item : all) {

@@ -14,7 +14,7 @@ watch([() => props.articleId, () => props.publication], async ([id, publication]
   cleanup(() => request.abort())
   reading.value = undefined
   try {
-    const { previous, next } = await publicRelatedReading(id, publication, request.signal)
+    const { previous, next } = await publicRelatedReading(id, publication, request.signal, 'neighbors')
     if (!request.signal.aborted) reading.value = { previous, next }
   } catch {
     // This optional navigation must not interrupt reading an article.

@@ -546,7 +546,7 @@ void check_web_dist_replacements() {
             "Static HEAD serves the new dist metadata and ends before any body bytes");
 }
 
-void check_related_reading_order(server::Publications& publications, const auto& dispatch) {
+std::vector<std::uint8_t> check_related_reading_order(server::Publications& publications, const auto& dispatch) {
     auto snapshot = std::make_shared<server::PublicSnapshot>();
     snapshot->generation = 4;
     snapshot->generation_header = "4";
@@ -556,7 +556,7 @@ void check_related_reading_order(server::Publications& publications, const auto&
         auto& article = snapshot->articles.emplace_back();
         article.id = id;
         article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
-            contracts::PublishedRevisionText{std::format("Article {}", id), {}, {}});
+            contracts::PublishedRevisionText{std::format("Article {}", id), {}, std::format("Summary of article {}", id)});
         article.created_at_ms = 1000 - pos;
         article.published_generation = 1;
         article.category_id = 1;
@@ -569,22 +569,56 @@ void check_related_reading_order(server::Publications& publications, const auto&
     }
     publications.store_snapshot(snapshot);
 
-    const auto entry = [&](int id, std::string reason) {
+    const auto path = [](int id) { return std::format("/api/binary/article/{}/related.aeds", id); };
+    const auto entry = [&](int id, std::string_view reason) {
         const auto& article = snapshot->articles.at(snapshot->article_index_by_id.at(id));
-        return contracts::RelatedReadingEntry{
-            id, article.created_at_ms, std::string(article.title()), std::string(article.summary()), std::move(reason)};
+        return contracts::RelatedReadingEntry{id, article.created_at_ms, article.title(), article.summary(), reason};
     };
-    const auto verify = [&](int source, int older, int newer, std::initializer_list<contracts::RelatedReadingEntry> related) {
-        const auto response = dispatch(http::Method::Get, std::format("/api/binary/article/{}/related.aeds", source), "publication=1");
+    const auto verify = [&](int source, int older, int newer, std::initializer_list<contracts::RelatedReadingEntry> related,
+                            std::string query = "publication=1") {
+        const auto response = dispatch(http::Method::Get, path(source), std::move(query));
         const auto expected = contracts::encode_related_reading_frame(snapshot->generation,
             entry(older, "chronological"), entry(newer, "chronological"), related);
         require(response.status == 200 && std::ranges::equal(resp_body_span(response), expected),
                 "Related reading returns the ranked six, their reasons and chronological neighbors");
     };
-    verify(40, 90, 80, {entry(10, "Storage"), entry(30, "Storage"), entry(20, "Network"),
-                        entry(100, "Systems"), entry(90, "Systems"), entry(80, "Systems")});
+    const auto verify_neighbors = [&](int source, std::optional<int> older, std::optional<int> newer) {
+        const auto neighbor = [&](std::optional<int> id) -> std::optional<contracts::RelatedReadingEntry> {
+            if (!id) return std::nullopt;
+            auto item = entry(*id, "chronological");
+            item.summary.reset();
+            return item;
+        };
+        auto expected = contracts::encode_related_reading_frame(snapshot->generation, neighbor(older), neighbor(newer), {});
+        const auto response = dispatch(http::Method::Get, path(source), "publication=1&neighbors=1");
+        require(response.status == 200 && resp_header(response, wire::headers::SearchIndexGeneration) == snapshot->generation_header &&
+                std::ranges::equal(resp_body_span(response), expected),
+                "Compact reading returns the chronological neighbors without ranks or summaries");
+        return expected;
+    };
+    const auto ranked_40 = {entry(10, "Storage"), entry(30, "Storage"), entry(20, "Network"),
+                            entry(100, "Systems"), entry(90, "Systems"), entry(80, "Systems")};
+    verify(40, 90, 80, ranked_40);
+    (void)verify_neighbors(40, 90, 80);
+    verify(40, 90, 80, ranked_40, "");
+    (void)verify_neighbors(70, 20, 10);
     verify(70, 20, 10, {entry(100, "category"), entry(90, "category"), entry(80, "category"),
                         entry(60, "category"), entry(50, "category"), entry(40, "category")});
+    (void)verify_neighbors(30, 60, std::nullopt);
+    (void)verify_neighbors(50, std::nullopt, 100);
+
+    for (const auto& [query, status] : {std::pair{"publication=2&neighbors=1", 409},
+                                      std::pair{"neighbors=1", 400},
+                                      std::pair{"publication=1&neighbors=0", 400},
+                                      std::pair{"publication=1&neighbors=", 400},
+                                      std::pair{"publication=1&neighbors=1&neighbors=1", 400},
+                                      std::pair{"publication=1&publication=1&neighbors=1", 400}}) {
+        check(dispatch(http::Method::Get, path(40), query).status == status,
+              std::format("Compact reading rejects query {} with {}", query, status));
+    }
+    check(dispatch(http::Method::Get, path(999), "publication=1&neighbors=1").status == 404 &&
+          dispatch(http::Method::Get, path(999), "neighbors=0").status == 404,
+          "Compact reading preserves article lookup before validating its selector");
 
     snapshot = std::make_shared<server::PublicSnapshot>();
     snapshot->generation = 5;
@@ -616,6 +650,8 @@ void check_related_reading_order(server::Publications& publications, const auto&
     verify(5000, 2, 1, best);
     verify(3000, 4000, 2000, {entry(5000, "Network"), entry(2000, "Network"), entry(119, "Network"),
                               entry(118, "Network"), entry(117, "Network"), entry(116, "Network")});
+    (void)verify_neighbors(40, 41, 39);
+    return verify_neighbors(5000, 2, 1);
 }
 
 void test_http_pipeline_router_gzip_and_live_reactor() {
@@ -862,10 +898,11 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     auto r_csrf = dispatch(http::Method::Post, "/api/v2/media/upload.aeds", "", {{"Origin", bad_orig}});
     check(r_csrf.status == 403, "Cross-origin POST CSRF 403");
 
-    check_related_reading_order(publications, dispatch);
+    const auto expected_neighbors = check_related_reading_order(publications, dispatch);
 
     // 6. Live TCP Loopback Reactor Test: Hybrid Fast-Path vs Work Thread Pool Isolation + Dynamic Gzip + sendfile
     http::Router live_router;
+    server::map_public_and_media_endpoints(live_router, runtime);
     std::string gzip_sample(4096, 'Z');
     live_router.add(http::Method::Get, "/fast", [gzip_sample](const http::Request&) {
         auto r = http::Response::text(gzip_sample, 200, "text/plain; charset=utf-8");
@@ -933,6 +970,18 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     auto stats = live_srv.stats();
     check(stats.fast_path_inline_total >= 11 && stats.worker_pool_total >= 1 && stats.gzip_responses_total >= 10,
           "StripedCounter HttpServer telemetry accurate");
+
+    constexpr std::string_view neighbors_target = "/api/binary/article/5000/related.aeds?publication=1&neighbors=1";
+    const auto neighbors = http_loopback_request(port, "GET", neighbors_target, "If-None-Match: *\r\n");
+    auto head_socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+    head_socket.write_all(as_bytes(std::format(
+        "HEAD {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n", neighbors_target, port)));
+    const auto head = read_loopback_response(head_socket, "HEAD");
+    std::array<std::uint8_t, 1> trailing{};
+    require(neighbors.status == 200 && neighbors.body == expected_neighbors &&
+            head.status == 200 && head.header("Content-Length") == std::to_string(expected_neighbors.size()) &&
+            head.header(wire::headers::SearchIndexGeneration) == "5" && head_socket.read_some(trailing) == 0,
+            "Live compact reading preserves the default GET conditional behavior and HEAD ends after the headers");
     live_srv.stop();
 
     std::cout << std::format(

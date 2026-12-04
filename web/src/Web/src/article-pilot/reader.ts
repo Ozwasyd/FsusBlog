@@ -215,7 +215,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   void images()
 
   const neighbors = root.querySelector<HTMLElement>('[data-article-neighbors]')!
-  const neighborsReady = publicRelatedReading(id, publication, signal).then(value => {
+  const neighborsReady = publicRelatedReading(id, publication, signal, 'neighbors').then(value => {
     if (signal.aborted) return
     for (const side of ['previous', 'next'] as const) {
       const target = value[side]
