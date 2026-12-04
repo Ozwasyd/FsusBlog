@@ -698,6 +698,29 @@ void test_quic_connection_and_recovery() {
               srv.target_conn_recv_window() == QuicConnection::InitialConnRecvWindow,
               "QUIC ServerPressureLevel::High clamps BDP receive windows");
 
+        const auto short_message = as_bytes("small terminal QUIC stream");
+        const auto whole_id = cli.open_local_uni_stream().value();
+        const auto split_id = cli.open_local_uni_stream().value();
+        check(cli.write_stream(whole_id, short_message, true) == short_message.size() &&
+              cli.write_stream(split_id, short_message, true) == short_message.size(),
+              "Client queues two short finished streams");
+        pump_pair(4, 5'000'000LL);
+        bool fin = false;
+        std::vector<std::uint8_t> whole;
+        check(srv.read_stream(whole_id, whole, 65536, fin) == short_message.size() && fin,
+              "Full small read delivers bytes and FIN together");
+        check(srv.read_stream(whole_id, whole, 65536, fin) == 0 && !fin &&
+              std::ranges::equal(whole, short_message),
+              "Receiver retains owned bytes after the peer unidirectional stream is reaped");
+
+        std::vector<std::uint8_t> split;
+        check(srv.read_stream(split_id, split, 5, fin) == 5 && !fin &&
+              std::ranges::equal(split, short_message.first(5)),
+              "A short read preserves the unread suffix and withholds FIN");
+        check(srv.read_stream(split_id, split, 65536, fin) == short_message.size() - 5 && fin &&
+              std::ranges::equal(split, short_message),
+              "Final read appends the suffix after bytes already in the caller's buffer");
+
         // Graceful CONNECTION_CLOSE transitions peer to Draining
         cli.close(true, 0x0100, "graceful");
         pump_pair(2, 5'000'000LL);
