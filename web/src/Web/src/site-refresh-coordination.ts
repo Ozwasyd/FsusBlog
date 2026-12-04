@@ -1,4 +1,4 @@
-import { ApiError, readSiteSession, type Session } from '../../Contracts/client.ts'
+import { ApiError, readSiteRefreshAuthority, readSiteSession, type Session } from '../../Contracts/client.ts'
 import { hasSiteRefreshCookie, rotateSiteRefresh } from '../../Contracts/site-refresh.ts'
 
 const refreshLock = 'fsusblog-v2-site-refresh'
@@ -21,44 +21,63 @@ export async function readSiteAuthority(signal?: AbortSignal): Promise<Session |
   }
 }
 
-export async function refreshSiteAuthority(mayRotate: () => boolean, signal?: AbortSignal): Promise<Session | null> {
-  const first = await readSiteAuthority(signal)
-  const allowed = () => !uncertain && Date.now() >= retryAt && mayRotate() && !signal?.aborted
-  if (!eligible(first) || !allowed()) return first
+async function leadSiteRefresh(allowed: () => boolean, signal?: AbortSignal, lockedSession?: Session): Promise<Session | null> {
+  const current = lockedSession ?? await readSiteAuthority(signal)
+  if (!eligible(current) || !allowed()) return current
+  let hasRefresh: boolean
+  try { hasRefresh = await hasSiteRefreshCookie(signal) }
+  catch (error) {
+    if (signal?.aborted || !current || current.expiresAt <= Date.now()) throw error
+    return current
+  }
+  if (!hasRefresh || !allowed()) return current
+  const request = rotateSiteRefresh(AbortSignal.timeout(rotationTimeout))
+  rotation = request
+  let message = 'recheck'
+  try { await request }
+  catch (error) {
+    if (error instanceof ApiError && error.status === 409) retryAt = Date.now() + contentionWait
+    else if (error instanceof ApiError && (error.status === 401 || error.status === 404)) retryAt = Date.now() + contentionWait
+    else {
+      uncertain = true
+      message = 'rotation-uncertain'
+    }
+  } finally {
+    if (rotation === request) rotation = undefined
+  }
+  channel?.postMessage(message)
+  try { return await readSiteAuthority(signal) }
+  catch (error) {
+    if (signal?.aborted || !current || current.expiresAt <= Date.now()) throw error
+    return current
+  }
+}
 
-  const lead = async () => {
-    const current = await readSiteAuthority(signal)
-    if (!eligible(current) || !allowed()) return current
-    let hasRefresh: boolean
-    try { hasRefresh = await hasSiteRefreshCookie(signal) }
-    catch (error) {
-      if (signal?.aborted || !current || current.expiresAt <= Date.now()) throw error
-      return current
-    }
-    if (!hasRefresh || !allowed()) return current
-    const request = rotateSiteRefresh(AbortSignal.timeout(rotationTimeout))
-    rotation = request
-    let message = 'recheck'
-    try { await request }
-    catch (error) {
-      if (error instanceof ApiError && error.status === 409) retryAt = Date.now() + contentionWait
-      else if (error instanceof ApiError && (error.status === 401 || error.status === 404)) retryAt = Date.now() + contentionWait
-      else {
-        uncertain = true
-        message = 'rotation-uncertain'
+export async function refreshSiteAuthority(mayRotate: () => boolean, signal?: AbortSignal,
+  probeInitialReader = false): Promise<Session | null> {
+  const allowed = () => !uncertain && Date.now() >= retryAt && mayRotate() && !signal?.aborted
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
+  if (probeInitialReader && locks && !signal?.aborted) {
+    const result = await locks.request(refreshLock, { ifAvailable: true }, async lock => {
+      if (!lock) return undefined
+      let current: Session
+      try { current = await readSiteRefreshAuthority(signal) }
+      catch (error) {
+        if (signal?.aborted || !(error instanceof ApiError)) throw error
+        if (error.status === 404) return undefined
+        if (error.status !== 401) throw error
+        return error.details === 'site_refresh_unavailable' ? null : leadSiteRefresh(allowed, signal)
       }
-    } finally {
-      if (rotation === request) rotation = undefined
-    }
-    channel?.postMessage(message)
-    try { return await readSiteAuthority(signal) }
-    catch (error) {
-      if (signal?.aborted || !current || current.expiresAt <= Date.now()) throw error
-      return current
-    }
+      return leadSiteRefresh(allowed, signal, current)
+    })
+    if (result !== undefined) return result
   }
 
-  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
+  if (probeInitialReader) signal?.throwIfAborted()
+  const first = await readSiteAuthority(signal)
+  if (!eligible(first) || !allowed()) return first
+
+  const lead = () => leadSiteRefresh(allowed, signal)
   if (locks) {
     const result = await locks.request(refreshLock, { ifAvailable: true }, lock => lock ? lead() : busyLock)
     return result === busyLock ? locks.request(refreshLock, { signal }, () => readSiteAuthority(signal)) : result

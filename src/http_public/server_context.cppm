@@ -115,6 +115,9 @@ struct SiteCapabilities {
     [[nodiscard]] bool session_cookie_secure(bool req_is_https) const noexcept {
         return req_is_https || session_cookie_name() == "__Host-FsusSession";
     }
+    [[nodiscard]] std::string_view site_refresh_cookie_name(bool req_is_https) const noexcept {
+        return req_is_https || public_scheme == "https" ? "__Secure-FsusSiteRefresh" : "fsus-v2-site-refresh";
+    }
 };
 
 struct PrecompressedBlob {

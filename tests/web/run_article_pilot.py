@@ -454,6 +454,16 @@ def verify_snapshot_window(stack: E2EStack, article: int) -> None:
     print("Default selection stopped at slot 32, followed publication changes, and allowed an explicit cold article.", flush=True)
 
 
+def authority_failures(stack: E2EStack) -> dict[int, str]:
+    status, _, _, missing = stack.req("GET", "/api/v2/identity/refresh/article-pilot-missing-route.aeds")
+    assert status == 404 and decode_aeds(missing)[0] == 251
+    forbidden = bytearray(584)
+    struct.pack_into("<BB2xi", forbidden, 0, 5, 3, 403)
+    message = b"WAF_BLOCKED"
+    forbidden[8:8 + len(message)] = message
+    return {404: base64.b64encode(missing).decode(), 403: base64.b64encode(encode_aeds(251, forbidden)).decode()}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-dist", type=pathlib.Path, default=ROOT / "web/src/Web/dist")
@@ -478,6 +488,7 @@ def main() -> None:
         candidate_server = stack.server_bin
         metadata = None if args.runs else seed_reader_metadata(stack, article)
         chrome = None if args.runs else seed_reader_chrome(stack, article)
+        failures = None if args.runs else authority_failures(stack)
 
         def run(variant: str, trial: int, *, speculation: bool = False, prewarm_off: bool = False) -> None:
             pilot = variant == "pilot"
@@ -494,7 +505,7 @@ def main() -> None:
             job = dict(variant=variant, trial=trial, measure=bool(args.runs), revision=revision,
                        origin=stack.origin, article=article, title=stack.art_title, cookies=list(jar.items()),
                        dist=str(dist), output=str(args.output.resolve()), prewarmOff=prewarm_off,
-                       metadata=metadata, chrome=chrome,
+                       metadata=metadata, chrome=chrome, authorityFailures=failures,
                        neighbors=dict(previous=previous, next=(other, stack.art2_title)),
                        readOnlyArticle=other if speculation else None)
             subprocess.run(["node", str(pathlib.Path(__file__).with_name("article_pilot.mjs"))],

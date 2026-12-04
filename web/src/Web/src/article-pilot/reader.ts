@@ -227,7 +227,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   })
 
   const { id, publication } = coordinate
-  const session = refreshSiteAuthority(() => !signal.aborted, signal).catch(() => null)
+  const session = refreshSiteAuthority(() => !signal.aborted, signal, useInitialDocument).catch(() => null)
   void session.then(current => {
     if (signal.aborted) return
     for (const element of root.querySelectorAll<HTMLElement>('[data-reader-admin]')) element.hidden = !current?.canAuthor

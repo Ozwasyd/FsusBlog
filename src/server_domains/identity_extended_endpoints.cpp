@@ -510,13 +510,8 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
     // 2. Site Persistent Refresh Token Family (3 routes)
     // =========================================================================
     if (runtime.capabilities.site_persistent_refresh) {
-        auto refresh_cookie_name = [&runtime](const http::Request& req) -> std::string_view {
-            bool sec = req.is_https || (runtime.capabilities.public_scheme == "https");
-            return sec ? "__Secure-FsusSiteRefresh" : "fsus-v2-site-refresh";
-        };
-
-        router.add(Method::Get, wire::routes::SiteRefreshStatus, [&runtime, refresh_cookie_name](const http::Request& req) {
-            auto rtok = req.cookie(refresh_cookie_name(req));
+        router.add(Method::Get, wire::routes::SiteRefreshStatus, [&runtime](const http::Request& req) {
+            auto rtok = req.cookie(runtime.capabilities.site_refresh_cookie_name(req.is_https));
             auto rdig = rtok ? crypto::hash_session_token(*rtok) : std::nullopt;
             if (!rdig) return http::Response::aeds_error(401, "REFRESH_EXPIRED_OR_UNKNOWN", {}, req.trace_id);
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
@@ -532,9 +527,9 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             return aeds_empty_no_store();
         }, {RatePolicy::Query});
 
-        router.add(Method::Post, wire::routes::SiteRefreshRotate, [&runtime, refresh_cookie_name](const http::Request& req) {
+        router.add(Method::Post, wire::routes::SiteRefreshRotate, [&runtime](const http::Request& req) {
             if (!req.body.empty()) throw BusinessError(Rejection::Invalid, "This action does not accept a request body.");
-            auto rtok = req.cookie(refresh_cookie_name(req));
+            auto rtok = req.cookie(runtime.capabilities.site_refresh_cookie_name(req.is_https));
             auto rdig = rtok ? crypto::hash_session_token(*rtok) : std::nullopt;
             if (!rdig) return http::Response::aeds_error(401, "REFRESH_EXPIRED_OR_UNKNOWN", {}, req.trace_id);
             auto atok = req.cookie(runtime.capabilities.session_cookie_name());
@@ -678,9 +673,9 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 {}, req.trace_id);
         }, {RatePolicy::Command});
 
-        router.add(Method::Post, wire::routes::SiteRefreshSignOut, [&runtime, refresh_cookie_name](const http::Request& req) {
+        router.add(Method::Post, wire::routes::SiteRefreshSignOut, [&runtime](const http::Request& req) {
             if (!req.body.empty()) throw BusinessError(Rejection::Invalid, "This action does not accept a request body.");
-            auto rtok = req.cookie(refresh_cookie_name(req));
+            auto rtok = req.cookie(runtime.capabilities.site_refresh_cookie_name(req.is_https));
             auto rdig = rtok ? crypto::hash_session_token(*rtok) : std::nullopt;
             auto atok = req.cookie(runtime.capabilities.session_cookie_name());
             auto adig = atok ? crypto::hash_session_token(*atok) : std::nullopt;

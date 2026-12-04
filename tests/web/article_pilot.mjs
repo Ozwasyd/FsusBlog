@@ -16,6 +16,12 @@ const rootComment = '#comment-321'
 const pageTwo = '#comment-300'
 const commentLink = '#comment-400'
 const chromePaths = ['/api/binary/system/seo', '/api/binary/system/compliance']
+const authorityPath = '/api/v2/identity/refresh/authority.aeds'
+const sessionPath = '/api/v2/identity/session.aeds'
+const refreshStatus = '/api/v2/identity/refresh/status.aeds'
+const authorityPaths = [authorityPath, sessionPath, refreshStatus, '/api/v2/identity/refresh/rotate.aeds']
+const legacyGuest = [sessionPath, sessionPath, refreshStatus]
+const refreshLock = 'fsusblog-v2-site-refresh'
 const manifest = pilot && JSON.parse(await readFile(join(job.dist, 'sfc/public-article/manifest.json'), 'utf8'))
 const editorRequest = request => pilot && new URL(request.url()).pathname === '/' + manifest.deferred.script
 const quadrants = [
@@ -99,6 +105,48 @@ function chromeRequests(trace) {
   return trace.urls.map(href => new URL(href).pathname).filter(path => chromePaths.includes(path)).sort()
 }
 
+async function verifyGuestAuthority(page, trace, expected, since = 0) {
+  await expect(page.locator('[data-comment-sign-in]')).toBeVisible()
+  const requests = trace.urls.slice(since).map(href => new URL(href).pathname).filter(path => authorityPaths.includes(path))
+  assert.deepEqual(requests, expected)
+}
+
+async function verifyAuthorityFallbacks(page, trace) {
+  for (const [status, expected] of [[404, [authorityPath, ...legacyGuest]], [403, [authorityPath]]]) {
+    await page.goto('about:blank')
+    trace.urls.length = 0
+    await page.route(`${job.origin}${authorityPath}`, route => route.fulfill({
+      status, contentType: 'application/octet-stream', body: Buffer.from(job.authorityFailures[status], 'base64'),
+    }), { times: 1 })
+    await initial(page)
+    await verifyGuestAuthority(page, trace, expected)
+  }
+}
+
+async function verifyCompetingAuthorityLock(page) {
+  const waiting = await page.context().newPage()
+  const trace = observe(waiting)
+  try {
+    await page.evaluate(name => new Promise(held => {
+      void navigator.locks.request(name, () => new Promise(release => {
+        window.releaseArticleTestLock = release
+        held()
+      }))
+    }), refreshLock)
+    await initial(waiting)
+    await expect.poll(() => page.evaluate(async name => {
+      const { pending } = await navigator.locks.query()
+      return pending.some(lock => lock.name === name)
+    }, refreshLock)).toBe(true)
+    await page.evaluate(() => window.releaseArticleTestLock())
+    await verifyGuestAuthority(waiting, trace, [sessionPath, sessionPath])
+    assert.deepEqual(trace.errors, [])
+  } finally {
+    await page.evaluate(() => window.releaseArticleTestLock?.())
+    await waiting.close()
+  }
+}
+
 async function verifySiteChrome(page, expected, scheme = 'light') {
   const brand = page.locator('.public-initial-brand')
   const logo = brand.locator('.site-brand-logo')
@@ -126,6 +174,8 @@ async function verifyInitialSiteChrome(page, trace) {
 
 async function verifyRestoredReader(page, trace) {
   await page.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
+  await verifyGuestAuthority(page, trace, [authorityPath])
+  const restoreStart = trace.urls.length
   assert.deepEqual(neighborQueries(trace), [], 'bootstrapped reader requested related articles before restore')
   const path = `/api/binary/article/${job.article}/related.aeds`
   const paths = [path, ...chromePaths]
@@ -147,6 +197,7 @@ async function verifyRestoredReader(page, trace) {
       try {
         link.removeAttribute('aria-label')
         link.removeAttribute('href')
+        document.querySelector('[data-comment-sign-in]').hidden = true
         window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
         window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
       } finally {
@@ -162,6 +213,7 @@ async function verifyRestoredReader(page, trace) {
   } finally {
     await page.unroute(chromeRoute)
   }
+  await verifyGuestAuthority(page, trace, legacyGuest, restoreStart)
   await verifyNeighbors(page)
   verifyCompactNeighborRequest(trace)
 }
@@ -328,7 +380,12 @@ async function verify() {
   const trace = observe(page)
   await page.route(`${job.origin}${job.metadata.listing}`, route => route.abort(), { times: 1 })
   const proof = page.waitForResponse(response => response.url().endsWith('/read/submit.aeds'), { timeout: 18_000 })
+  const authority = page.waitForResponse(response => new URL(response.url()).pathname === authorityPath)
   await initial(page)
+  const authorityResponse = await authority
+  assert.equal(authorityResponse.request().method(), 'GET')
+  assert.equal(authorityResponse.status(), 401)
+  await verifyGuestAuthority(page, trace, [authorityPath])
   await verifyInitialSiteChrome(page, trace)
   await page.emulateMedia({ colorScheme: 'dark' })
   await verifySiteChrome(page, job.chrome.initial, 'dark')
@@ -358,6 +415,8 @@ async function verify() {
     await verifyInitialSiteChrome(page, trace)
     await verifyRestoredReader(page, trace)
     await verifyChromeFallbacks(page, trace)
+    await verifyAuthorityFallbacks(page, trace)
+    await verifyCompetingAuthorityLock(page)
   }
   assert.deepEqual(trace.errors, [])
   await read.close()

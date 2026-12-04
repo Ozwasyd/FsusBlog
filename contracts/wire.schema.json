@@ -340,6 +340,7 @@
     "SignOut": "/api/v2/identity/sign-out.aeds",
     "SiteRefreshAvailability": "/api/v2/identity/refresh/available.aeds",
     "SiteRefreshStatus": "/api/v2/identity/refresh/status.aeds",
+    "SiteRefreshAuthority": "/api/v2/identity/refresh/authority.aeds",
     "SiteRefreshRotate": "/api/v2/identity/refresh/rotate.aeds",
     "SiteRefreshSignOut": "/api/v2/identity/refresh/sign-out.aeds",
     "SiteSessions": "/api/v2/identity/sessions.aeds",
