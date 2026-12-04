@@ -19,6 +19,10 @@ struct PublicArticleSfc {
         std::string url;
         PrecompressedBlob body;
     };
+    struct Font {
+        std::string url;
+        std::vector<std::uint8_t> body;
+    };
 
     std::optional<std::int32_t> article_id;
     bool editor_prewarm;
@@ -29,6 +33,7 @@ struct PublicArticleSfc {
     std::string enhancement_url;
     PrecompressedBlob enhancement;
     std::vector<Style> styles;
+    std::vector<Font> fonts;
 };
 
 namespace {
@@ -402,6 +407,7 @@ constexpr std::size_t kArticleSfcMarkdownLimit = 64 * 1024;
 constexpr std::size_t kArticleSfcHtmlLimit = 256 * 1024;
 constexpr std::size_t kArticleSfcEnhancementLimit = 256 * 1024;
 constexpr std::size_t kArticleSfcStyleRawBudget = 256 * 1024;
+constexpr std::size_t kArticleSfcFontRawBudget = 96 * 1024;
 constexpr std::size_t kLegacyArticleSfcSlotCount = 7;
 constexpr std::array<std::pair<std::string_view, std::string_view>, 8> kArticleSfcSlots{{
     {"title", "text"}, {"date", "text"}, {"body", "trusted-html"}, {"coordinate", "text"},
@@ -423,6 +429,21 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
     return !path.empty() && !path.contains("..") && std::ranges::all_of(path, [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
                (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.';
+    });
+}
+
+[[nodiscard]] bool sfc_hashed_woff2(std::string_view path) noexcept {
+    constexpr std::string_view prefix = "assets/sfc/";
+    constexpr std::string_view extension = ".woff2";
+    constexpr std::size_t hash_size = 8;
+    if (!path.starts_with(prefix) || !path.ends_with(extension)) return false;
+    path.remove_prefix(prefix.size());
+    path.remove_suffix(extension.size());
+    if (path.size() <= hash_size + 1 || path[path.size() - hash_size - 1] != '-') return false;
+    const auto hash = path.substr(path.size() - hash_size);
+    return std::ranges::all_of(hash, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+               (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
     });
 }
 
@@ -524,7 +545,9 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
         shell += "</head><body class=\"fsus-root\"><!--fsus-public-content--></body></html>";
         std::vector<std::uint8_t> enhancement_source;
         std::vector<PublicArticleSfc::Style> cached_styles;
+        std::vector<PublicArticleSfc::Font> cached_fonts;
         std::size_t style_bytes_remaining = kArticleSfcStyleRawBudget;
+        std::size_t font_bytes_remaining = kArticleSfcFontRawBudget;
         for (const auto& [name, digest] : files->as_object()) {
             if (name == html) continue;
             if (!sfc_asset_path(name)) throw std::runtime_error(std::format("Invalid public-article file {}", name));
@@ -538,6 +561,10 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
                        cacheable_styles.erase(name) != 0) {
                 style_bytes_remaining -= data.size();
                 cached_styles.push_back({std::format("/{}", name), {std::move(data), {}}});
+            } else if (data.size() >= 4 && data.capacity() <= font_bytes_remaining &&
+                       sfc_hashed_woff2(name) && std::memcmp(data.data(), "wOF2", 4) == 0) {
+                font_bytes_remaining -= data.capacity();
+                cached_fonts.push_back({std::format("/{}", name), std::move(data)});
             }
         }
         auto enhancement = make_precompressed(std::move(enhancement_source), 6);
@@ -548,7 +575,7 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             caps.public_article_sfc_id, caps.public_article_editor_prewarm, slot_count == kArticleSfcSlots.size(),
             std::string(version), std::move(shell), std::move(fragment),
             enhancement.gzip.empty() ? std::string{} : std::format("/{}", enhancement_path), std::move(enhancement),
-            std::move(cached_styles)});
+            std::move(cached_styles), std::move(cached_fonts)});
     } catch (const std::exception& error) {
         std::cerr << "[fsusblog-server] Public article SFC disabled: " << error.what() << '\n';
         return {};
@@ -1246,6 +1273,17 @@ void Publications::map_sfc_startup_assets(http::Router& router) const {
         add_asset(article_sfc_->enhancement_url, article_sfc_->enhancement, "text/javascript; charset=utf-8");
     }
     for (const auto& style : article_sfc_->styles) add_asset(style.url, style.body, "text/css; charset=utf-8");
+    for (const auto& font : article_sfc_->fonts) {
+        router.add_static_get(font.url, [sfc = article_sfc_, lease = &lease_, bytes = std::span{font.body}](const http::Request&) {
+            http::Response response;
+            response.shared_body = bytes;
+            response.lifetime_guard = sfc;
+            response.set_content_type("font/woff2");
+            response.set_header("Cache-Control", "public, max-age=31536000, immutable");
+            lease->require_current();
+            return response;
+        });
+    }
 }
 
 Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& lease)
