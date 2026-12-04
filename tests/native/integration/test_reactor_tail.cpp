@@ -706,21 +706,34 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     server::map_public_and_media_endpoints(router, rt);
 
     constexpr std::size_t paced_clients = 16, paced_bytes = 128 * 1024;
+    namespace fs = std::filesystem;
+    const auto paced_path = fs::canonical(fs::temp_directory_path()) /
+                            std::format("fsus-paced-{}-{}", sys::current_pid(), monotonic_ns());
+    require(fs::create_directory(paced_path), "Create an isolated paced-file fixture");
+    struct RemovePacedFileDirectory {
+        fs::path path;
+        ~RemovePacedFileDirectory() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } remove_paced_dir{paced_path};
+    const auto paced_dir = sys::DirFd::open_dir(paced_path.string());
+    constexpr std::string_view paced_file_name = "body.bin";
+    paced_dir.create_exclusive_0600(paced_file_name).write_all(as_bytes(std::string(paced_bytes, 'P')));
     std::array<PacedFileTrace, 2 * paced_clients> paced_traces{};
-    router.add(http::Method::Get, "/paced-128k", [&, paced_buf = std::string(paced_bytes, 'P')](const http::Request& req) {
+    router.add(http::Method::Get, "/paced-128k", [&](const http::Request& req) {
         const auto client = req.query_bounded("client", 2).value_or("");
         std::size_t index = 0;
         const auto [end, error] = std::from_chars(client.data(), client.data() + client.size(), index);
         require(error == std::errc{} && end == client.data() + client.size() && index < paced_traces.size(),
                 "Paced file request selects a unique response trace");
         auto& trace = paced_traces[index];
-        auto f = sys::FileFd::create_unlinked_temp();
-        f.write_all(as_bytes(paced_buf));
+        auto f = paced_dir.open_readonly_no_follow(paced_file_name);
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
         r.sendfile_offset = 0;
-        r.sendfile_length = paced_buf.size();
+        r.sendfile_length = paced_bytes;
         r.sendfile_burst_bytes = 16 * 1024;
         r.sendfile_pace_bytes_per_sec = 512 * 1024;
         r.sendfile_still_valid = [&trace] {
@@ -911,6 +924,14 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     // Run D before C so retired snapshot destruction cannot overlap the connection workload.
     auto run_connection_workload = [&](std::string_view label, std::size_t first_trace, ProbeSchedule* schedule) {
         const auto evicted_before = srv.stats().slow_clients_evicted_total;
+        std::array<sys::BlockingSocket, paced_clients> file_clients;
+        std::array<std::string, paced_clients> file_requests;
+        for (std::size_t i = 0; i < file_clients.size(); ++i) {
+            if (schedule) file_clients[i] = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
+            file_requests[i] = std::format(
+                "GET /paced-128k?client={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                first_trace + i, port);
+        }
         std::array<sys::BlockingSocket, 32> partial_clients;
         constexpr std::string_view partial =
             "GET /api/binary/article/1.aeds HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: 1\r\n";
@@ -918,15 +939,11 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
             socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
             socket.write_all(as_bytes(partial));
         }
-        std::array<sys::BlockingSocket, paced_clients> file_clients;
         const auto start_file_clients = [&](const ProbeWindow* window = nullptr) {
             for (std::size_t i = 0; i < file_clients.size() && (!window || !window->stopped()); ++i) {
                 auto& socket = file_clients[i];
-                socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
-                const auto request = std::format(
-                    "GET /paced-128k?client={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-                    first_trace + i, port);
-                socket.write_all(as_bytes(request));
+                if (!schedule) socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
+                socket.write_all(as_bytes(file_requests[i]));
             }
         };
         if (!schedule) start_file_clients();
