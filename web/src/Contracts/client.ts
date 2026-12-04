@@ -163,6 +163,17 @@ export type PublicListOptions = {
   sort?: 'latest' | 'relevance' | 'hot';
 };
 
+export function readSiteSession(signal?: AbortSignal): Promise<Session> {
+  return request(WireRoutes.Session, FrameType.OperatorSession, readSession, signal);
+}
+
+export function readPublicArticle(id: number, signal?: AbortSignal) {
+  return request(WireRoutes.PublicArticle.replace('{id}', String(id)), FrameType.ArticleDetail, (payload, headers) => ({
+    ...decodeArticle(payload),
+    hasPublishedMedia: headers.get(WireHeaders.PublicArticleMediaPresent) === '1',
+  }), signal);
+}
+
 export const api = {
   publicList(page = 1, size = 10, signal?: AbortSignal, options?: PublicListOptions) {
     const route = options?.archive ? WireRoutes.PublicArchive : WireRoutes.PublicList;
@@ -178,12 +189,7 @@ export const api = {
     }, signal);
   },
 
-  publicArticle(id: number, signal?: AbortSignal) {
-    return request(WireRoutes.PublicArticle.replace('{id}', String(id)), FrameType.ArticleDetail, (payload, headers) => ({
-      ...decodeArticle(payload),
-      hasPublishedMedia: headers.get(WireHeaders.PublicArticleMediaPresent) === '1',
-    }), signal);
-  },
+  publicArticle: readPublicArticle,
 
   search(
     query: string,
@@ -274,9 +280,7 @@ export const api = {
     return request(WireRoutes.SignIn, FrameType.OperatorSession, readSession, signal, 'POST', frame);
   },
 
-  session(signal?: AbortSignal): Promise<Session> {
-    return request(WireRoutes.Session, FrameType.OperatorSession, readSession, signal);
-  },
+  session: readSiteSession,
 
   authoringSession(signal?: AbortSignal): Promise<Session> {
     return request(WireRoutes.AuthoringSession, FrameType.OperatorSession, readSession, signal);

@@ -1,4 +1,4 @@
-import { api } from '../../../Contracts/client'
+import { readPublicArticle } from '../../../Contracts/client'
 import { fetchPublicArticleMedia, managedArticleCoverDigest } from '../../../Contracts/published-media'
 import { publicRelatedReading } from '../../../Contracts/related-reading'
 import { getSiteCompliance, getSiteSeo } from '../../../Contracts/site-config'
@@ -171,7 +171,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
 
   const date = root.querySelector<HTMLTimeElement>('[data-article-taxonomy] time')!
   date.dateTime = date.textContent?.trim() ?? ''
-  const article = api.publicArticle(id, signal)
+  const article = readPublicArticle(id, signal)
   const gallery = root.querySelector<HTMLElement>('[data-article-images]')!
   const imageError = root.querySelector<HTMLElement>('[data-article-image-error]')!
   let loadingMedia = false
