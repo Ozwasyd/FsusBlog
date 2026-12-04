@@ -77,6 +77,36 @@ def verify_snapshot(stack: E2EStack, article: int, other: int, dist: pathlib.Pat
     print("Snapshot checks passed for draft isolation, edit, asset mismatch, rollback and retraction.", flush=True)
 
 
+def verify_older_article(stack: E2EStack, article: int, dist: pathlib.Path) -> None:
+    stack.sql(f"""
+        BEGIN;
+        WITH filler AS (
+            INSERT INTO public.article
+                (owner_id, revision, title, body, published_revision, publication_count, deleted)
+            SELECT source.owner_id, 1, 'Pilot prewarm filler', 'Fixture body.', 1, 1, false
+            FROM public.article source CROSS JOIN generate_series(1, 1200)
+            WHERE source.id = {article}
+            RETURNING id, revision, title, body, created_at
+        )
+        INSERT INTO public.article_revision (article_id, revision, title, body, happened_at)
+        SELECT id, revision, title, body, created_at FROM filler;
+        INSERT INTO public.article_publication (article_id, revision, published_at)
+        SELECT id, revision, created_at FROM public.article WHERE title = 'Pilot prewarm filler';
+        COMMIT;
+    """)
+    newer = stack.sql(f"""
+        SELECT count(*) FROM public.article candidate
+        JOIN public.article_publication publication ON publication.article_id = candidate.id
+        JOIN public.article selected ON selected.id = {article}
+        WHERE (candidate.created_at, candidate.id) > (selected.created_at, selected.id)
+    """)
+    assert int(newer) >= 1200
+    stack.restart_server(extra_env={"FSUSBLOG_WEB_DIST_DIR": str(dist), "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID": str(article)})
+    status, _, _, html = stack.req("GET", f"/article/{article}")
+    assert status == 200 and b"data-fsus-article-pilot" in html
+    print("The first request served the selected article from beyond the regular snapshot prewarm limit.", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-dist", type=pathlib.Path, default=ROOT / "web/src/Web/dist")
@@ -118,6 +148,7 @@ def main() -> None:
         else:
             run("pilot", 0)
             verify_snapshot(stack, article, other, candidate)
+            verify_older_article(stack, other, candidate)
 
 
 if __name__ == "__main__":

@@ -1106,11 +1106,11 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
 
     auto do_render = [&]() -> std::shared_ptr<const PublishedArticleArtifact> {
         const std::string_view base = base_url.empty() ? "http://localhost" : std::string_view(base_url);
-        // Cold entries are local to this immutable snapshot and keyed by ID and format.
+        // Cold entries use the ordinary renderer. SFC HTML is prepared before snapshot publication.
         // The fingerprint is only used when carrying prewarmed artifacts across generations.
         return render_article_artifact(
             generation, art_rec, articles_with_published_media.contains(article_id),
-            appearance_active, seo, base, web_template_html, {}, article_sfc.get(), format);
+            appearance_active, seo, base, web_template_html, {}, nullptr, format);
     };
 
     if (cold_article_cache) {
@@ -1993,8 +1993,13 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         std::clamp<std::uint64_t>(avail_mem / 8ULL, 8ULL * 1024ULL * 1024ULL, 96ULL * 1024ULL * 1024ULL));
     snap->cold_article_cache = std::make_unique<ColdArticleCache>(cold_cap);
 
-    // Tier-1 Prewarm: newest 1200 articles only, with O(1) cross-generation artifact reuse!
+    // Tier-1 prewarm covers recent articles and the selected pilot article.
     const std::size_t prewarm_n = std::min<std::size_t>(PublicSnapshot::kArticlePrewarmLimit, snap->articles.size());
+    std::optional<std::size_t> extra_pilot;
+    if (snap->article_sfc) {
+        const auto it = snap->article_index_by_id.find(snap->article_sfc->article_id);
+        if (it != snap->article_index_by_id.end() && it->second >= prewarm_n) extra_pilot = it->second;
+    }
     // Compare shared metadata once, then have each worker fill only its own result slots.
     // Any SEO metadata consumed by render_v2_shell_html can change the
     // prewarmed HTML independently of the article's publication revision.
@@ -2045,9 +2050,12 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     std::vector<std::shared_ptr<const PublishedArticleArtifact>> ready(prewarm_n);
     sys::run_bounded_cpu_batch(prewarm_n, caps_.snapshot_prewarm_workers,
         [&](std::size_t i) { ready[i] = prepare_article(i); });
-    snap->prewarmed_articles.reserve(prewarm_n);
+    snap->prewarmed_articles.reserve(prewarm_n + (extra_pilot.has_value() ? 1 : 0));
     for (std::size_t i = 0; i < prewarm_n; ++i) {
         snap->prewarmed_articles.emplace(source.articles[i].id, std::move(ready[i]));
+    }
+    if (extra_pilot) {
+        snap->prewarmed_articles.emplace(source.articles[*extra_pilot].id, prepare_article(*extra_pilot));
     }
 
     // Pre-sort popular article index order (zero PublishedArticleRecord copies!)
