@@ -233,6 +233,7 @@ struct ProbeSchedule {
     std::int64_t origin_ns = 0;
     std::vector<std::int64_t> issued_ns;
     std::vector<std::int64_t> last_issued_ns;
+    std::vector<unsigned> reanchors;
 
     [[nodiscard]] std::int64_t offset_ns(std::size_t slot) const noexcept {
         return span.count() * static_cast<std::int64_t>(slot) / static_cast<std::int64_t>(issued_ns.size() - 1);
@@ -255,6 +256,7 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
         require(total_attempted > 1, "A probe schedule spans at least two request issues");
         schedule->issued_ns.assign(total_attempted, 0);
         schedule->last_issued_ns.assign(static_cast<std::size_t>(num_clients), 0);
+        schedule->reanchors.assign(static_cast<std::size_t>(num_clients), 0);
     }
     const std::int64_t t0 = monotonic_ns();
     {
@@ -280,7 +282,8 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                     window->wait_for_start();
                     if (window->stopped()) return;
                 }
-                const auto issue_origin = window ? window->start_ns() : t0;
+                auto issue_origin = window ? window->start_ns() : t0;
+                const auto client_interval_ns = schedule ? schedule->offset_ns(static_cast<std::size_t>(num_clients)) : 0;
                 for (int i = first_request; !window || !window->stopped(); ++i) {
                     if (i >= reqs_per_client && (!window || !window->needs_more_probes(last_sample_ns))) break;
                     auto& measurements = i < reqs_per_client ? initial : continued;
@@ -288,10 +291,14 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                     try {
                         if (!cli) cli = std::make_unique<KeepAliveBenchClient>(port);
                         const auto slot = static_cast<std::size_t>(i * num_clients + c);
-                        if (schedule) {
-                            std::this_thread::sleep_until(ProbeWindow::time_point(issue_origin + schedule->offset_ns(slot)));
-                        }
+                        const auto planned_issue_ns = schedule ? issue_origin + schedule->offset_ns(slot) : 0;
+                        if (schedule) std::this_thread::sleep_until(ProbeWindow::time_point(planned_issue_ns));
                         auto r = cli->get(path, true);
+                        if (schedule && r.issued_ns - planned_issue_ns >= client_interval_ns) {
+                            // A paused client resumes from its actual issue; it never drains old slots at RTT speed.
+                            issue_origin += r.issued_ns - planned_issue_ns;
+                            ++schedule->reanchors[client];
+                        }
                         if (r.status == 200) {
                             const auto sample_ns = schedule ? r.issued_ns : r.completed_ns;
                             if (window && last_sample_ns == 0) window->note_first_sample(sample_ns);
@@ -976,12 +983,12 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                 }
                 schedule_receipt = std::format(
                     ", planned_span={:.1f}ms, issue_span={:.1f}ms, planned_gap={:.1f}us, initial_max_issue_gap={:.1f}us, "
-                    "initial_max_issue_lag={:.1f}us, paced_completed_in_probe={}",
+                    "initial_max_nominal_lag={:.1f}us, schedule_reanchors={}, paced_completed_in_probe={}",
                     static_cast<double>(schedule->span.count()) / 1e6,
                     static_cast<double>(last_issue - actual.front()) / 1e6,
                     static_cast<double>(schedule->offset_ns(1)) / 1000.0,
                     static_cast<double>(max_issue_gap) / 1000.0, static_cast<double>(max_issue_lag) / 1000.0,
-                    completed_in_probe);
+                    std::accumulate(schedule->reanchors.begin(), schedule->reanchors.end(), 0u), completed_in_probe);
             }
         }
         print_summary(label, hot, std::format(" [evicted={}, partial_eofs={}, exact_files={}{}]",
@@ -1003,7 +1010,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
         }
     };
     run_connection_workload("[D] Closed Loop, 32 Partial + 16 Paced", 0, nullptr);
-    ProbeSchedule paced_schedule{.span = std::chrono::milliseconds(170), .issued_ns = {}, .last_issued_ns = {}};
+    ProbeSchedule paced_schedule{.span = std::chrono::milliseconds(170), .issued_ns = {}, .last_issued_ns = {}, .reanchors = {}};
     run_connection_workload("[D] Scheduled, 32 Partial + 16 Paced", paced_clients, &paced_schedule);
 
     // Scenario C: Adversarial High-Frequency Live Snapshot Swaps (20 full swaps while probing 1 reactor!)
