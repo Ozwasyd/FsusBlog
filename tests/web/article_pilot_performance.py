@@ -67,6 +67,7 @@ def published_cover(stack, article: int, check_digest: bool) -> str:
         SELECT pcm.publication_id || '/' || encode(pcm.content_hash, 'hex')
         FROM public.article_publication_cover cover
         JOIN public.article_publication_media pcm USING (article_id, publication_id, asset_id)
+        JOIN public.article_publication live USING (article_id, publication_id)
         WHERE cover.article_id = {article}
     """)
     assert coordinate, "The authoring flow did not publish the cover"
