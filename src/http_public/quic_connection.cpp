@@ -1542,7 +1542,13 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
     auto& st = it->second;
     const std::size_t take = std::min(max_bytes, st.rx_ready.size());
     if (take > 0) {
-        st.rx_ready.read_into(out, take);
+        // A small final read can hand off the allocation without growing either buffer.
+        if (st.rx_fin_seen && st.rx_ready.head == 0 && take == st.rx_ready.buf.size() &&
+            st.rx_ready.buf.capacity() <= MaxUdpDatagramBytes && out.capacity() == 0) {
+            out.swap(st.rx_ready.buf);
+        } else {
+            st.rx_ready.read_into(out, take);
+        }
         st.rx_consumed += take;
         conn_rx_consumed_ += take;
 

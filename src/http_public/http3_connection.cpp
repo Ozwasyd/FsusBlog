@@ -712,13 +712,16 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
         return true;
     }
 
-    // Drain available QUIC stream data into rx_buf (loop in 64 KiB chunks so large POSTs drain swiftly)
+    // Bound each drain turn while letting large POSTs consume several chunks.
+    constexpr std::size_t drain_chunk = 64 * 1024;
     for (int rounds = 0; rounds < 8; ++rounds) {
-        const std::size_t before = st.rx_buf.size();
-        bool f = false;
-        (void)quic_.read_stream(sid, st.rx_buf, 65536, f);
-        if (f) st.rx_fin = true;
-        if (st.rx_buf.size() == before) break;
+        bool read_fin = false;
+        const auto received = quic_.read_stream(sid, st.rx_buf, drain_chunk, read_fin);
+        if (read_fin) {
+            st.rx_fin = true;
+            break;
+        }
+        if (received < drain_chunk) break;
     }
     if (fin) st.rx_fin = true;
 
