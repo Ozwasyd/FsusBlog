@@ -140,35 +140,55 @@ struct LatencySummary {
     }
 };
 
+struct WindowProbeReceipt {
+    std::int64_t last_issued_ns = 0;
+
+    constexpr void observe(std::int64_t issued_ns, std::int64_t completed_ns, std::int64_t deadline_ns) noexcept {
+        if (completed_ns <= deadline_ns) last_issued_ns = issued_ns;
+    }
+
+    [[nodiscard]] constexpr bool follows(std::int64_t event_ns) const noexcept {
+        return event_ns < last_issued_ns;
+    }
+};
+
+static_assert([] {
+    WindowProbeReceipt receipt;
+    receipt.observe(10, 30, 50);
+    if (receipt.follows(20)) return false;
+    receipt.observe(40, 60, 50);
+    if (receipt.follows(20)) return false;
+    receipt.observe(40, 50, 50);
+    return receipt.follows(20) && !receipt.follows(40);
+}(), "Cover the final workload event with a new probe that completes within the window");
+
 class ProbeWindow {
 public:
     ProbeWindow(const http::HttpServer& server, int hot_clients, int drivers)
-        : server_(server), connecting_(hot_clients + drivers), probing_(hot_clients), pending_drivers_(drivers),
-          hot_last_sample_ns_(static_cast<std::size_t>(hot_clients)) {}
+        : server_(server), driver_count_(drivers), connecting_(hot_clients + drivers), probing_(hot_clients), pending_drivers_(drivers),
+          hot_receipts_(static_cast<std::size_t>(hot_clients)) {}
 
     void wait_for_start() noexcept {
         if (connecting_.fetch_sub(1, std::memory_order_acq_rel) == 1) open();
         start_.wait();
     }
 
-    void note_first_sample(std::int64_t sample_ns) noexcept {
-        std::int64_t expected = 0;
-        if (first_sample_ns_.compare_exchange_strong(expected, sample_ns, std::memory_order_relaxed)) {
-            first_sample_.release();
-        }
+    void note_success(const KeepAliveBenchClient::RespInfo& reply, WindowProbeReceipt& receipt) noexcept {
+        if (receipt.last_issued_ns == 0 && reply.completed_ns <= deadline_ns_) note_first_reply(reply.completed_ns);
+        receipt.observe(reply.issued_ns, reply.completed_ns, deadline_ns_);
     }
 
-    [[nodiscard]] std::int64_t wait_for_first_sample() noexcept {
-        if (stopped() || !first_sample_.try_acquire_until(time_point(deadline_ns_))) return 0;
-        return first_sample_ns();
+    [[nodiscard]] std::int64_t wait_for_first_reply() noexcept {
+        if (stopped() || !first_reply_.try_acquire_until(time_point(deadline_ns_))) return 0;
+        return first_reply_ns();
     }
 
-    [[nodiscard]] std::int64_t first_sample_ns() const noexcept {
-        return std::max<std::int64_t>(0, first_sample_ns_.load(std::memory_order_relaxed));
+    [[nodiscard]] std::int64_t first_reply_ns() const noexcept {
+        return std::max<std::int64_t>(0, first_reply_ns_.load(std::memory_order_relaxed));
     }
 
-    void hot_client_done(std::size_t client, std::int64_t last_sample_ns) noexcept {
-        hot_last_sample_ns_[client] = last_sample_ns;
+    void hot_client_done(std::size_t client, WindowProbeReceipt receipt) noexcept {
+        hot_receipts_[client] = receipt;
         if (probing_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             deferred_at_end_ = server_.stats().fast_path_deferred_total;
             stopped_.store(true, std::memory_order_release);
@@ -182,19 +202,20 @@ public:
         pending_drivers_.fetch_sub(1, std::memory_order_acq_rel);
     }
 
-    [[nodiscard]] bool needs_more_probes(std::int64_t last_sample_ns) const noexcept {
+    [[nodiscard]] bool needs_more_probes(WindowProbeReceipt receipt = {}) const noexcept {
         return !stopped() && (pending_drivers_.load(std::memory_order_acquire) != 0 ||
-                last_sample_ns <= coverage_ns_.load(std::memory_order_relaxed)) && monotonic_ns() < deadline_ns_;
+                !receipt.follows(coverage_ns_.load(std::memory_order_relaxed))) && monotonic_ns() < deadline_ns_;
     }
 
     [[nodiscard]] bool covered() const noexcept {
-        return pending_drivers_.load(std::memory_order_acquire) == 0 &&
-            coverage_ns_.load(std::memory_order_relaxed) < std::ranges::max(hot_last_sample_ns_);
+        if (pending_drivers_.load(std::memory_order_acquire) != 0) return false;
+        const auto event_ns = coverage_ns_.load(std::memory_order_relaxed);
+        return std::ranges::any_of(hot_receipts_, [event_ns](auto receipt) { return receipt.follows(event_ns); });
     }
 
     void cancel_start() noexcept {
         stopped_.store(true, std::memory_order_release);
-        note_first_sample(-1);
+        note_first_reply(-1);
         open();
     }
 
@@ -206,6 +227,13 @@ public:
     }
 
 private:
+    void note_first_reply(std::int64_t reply_ns) noexcept {
+        std::int64_t expected = 0;
+        if (first_reply_ns_.compare_exchange_strong(expected, reply_ns, std::memory_order_relaxed)) {
+            first_reply_.release(driver_count_);
+        }
+    }
+
     void open() noexcept {
         if (!opened_.test_and_set(std::memory_order_acq_rel)) {
             deferred_at_start_ = server_.stats().fast_path_deferred_total;
@@ -216,16 +244,17 @@ private:
     }
 
     const http::HttpServer& server_;
+    const int driver_count_;
     std::atomic<int> connecting_, probing_, pending_drivers_;
     std::latch start_{1};
-    std::binary_semaphore first_sample_{0};
-    std::atomic<std::int64_t> first_sample_ns_{0};
+    std::counting_semaphore<> first_reply_{0};
+    std::atomic<std::int64_t> first_reply_ns_{0};
     std::atomic_flag opened_{};
     std::atomic<bool> stopped_{false};
     std::uint64_t deferred_at_start_ = 0, deferred_at_end_ = 0;
     std::int64_t start_ns_ = 0, deadline_ns_ = 0;
     std::atomic<std::int64_t> coverage_ns_{0};
-    std::vector<std::int64_t> hot_last_sample_ns_;
+    std::vector<WindowProbeReceipt> hot_receipts_;
 };
 
 struct ProbeSchedule {
@@ -274,7 +303,8 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                     }
                 };
                 int first_request = 0;
-                std::int64_t last_sample_ns = 0;
+                WindowProbeReceipt receipt;
+                std::int64_t last_issued_ns = 0;
                 if (window) {
                     try { cli = std::make_unique<KeepAliveBenchClient>(port); }
                     catch (const std::exception& e) { record_exception(initial, e.what()); first_request = 1; }
@@ -287,7 +317,7 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                 const auto tolerated_lag_ns = schedule ? tolerated_intervals *
                     schedule->offset_ns(static_cast<std::size_t>(num_clients)) : 0;
                 for (int i = first_request; !window || !window->stopped(); ++i) {
-                    if (i >= reqs_per_client && (!window || !window->needs_more_probes(last_sample_ns))) break;
+                    if (i >= reqs_per_client && (!window || !window->needs_more_probes(receipt))) break;
                     auto& measurements = i < reqs_per_client ? initial : continued;
                     if (i >= reqs_per_client) continued.attempted.fetch_add(1, std::memory_order_relaxed);
                     try {
@@ -302,10 +332,11 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                             ++schedule->reanchors[client];
                         }
                         if (r.status == 200) {
-                            const auto sample_ns = schedule ? r.issued_ns : r.completed_ns;
-                            if (window && last_sample_ns == 0) window->note_first_sample(sample_ns);
-                            last_sample_ns = sample_ns;
-                            if (schedule && i < reqs_per_client) schedule->issued_ns[slot] = r.issued_ns;
+                            if (window) window->note_success(r, receipt);
+                            if (schedule) {
+                                last_issued_ns = r.issued_ns;
+                                if (i < reqs_per_client) schedule->issued_ns[slot] = r.issued_ns;
+                            }
                             measurements.per_client_ok_lats[client].push_back(r.latency_us);
                             measurements.ok200.fetch_add(1, std::memory_order_relaxed);
                         } else if (r.status == 503) {
@@ -326,8 +357,8 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                     }
                     if (window && i + 1 == reqs_per_client) initial_finished[client] = monotonic_ns();
                 }
-                if (schedule) schedule->last_issued_ns[client] = last_sample_ns;
-                if (window) window->hot_client_done(client, last_sample_ns);
+                if (schedule) schedule->last_issued_ns[client] = last_issued_ns;
+                if (window) window->hot_client_done(client, receipt);
             };
             try {
                 threads.emplace_back(probe);
@@ -382,10 +413,10 @@ struct PacedFileTrace {
     std::atomic<std::int64_t> last_paced_attempt_ns{0};
     std::atomic<std::int64_t> released_ns{0};
 
-    [[nodiscard]] std::int64_t completion_after(std::int64_t first_issue_ns) const noexcept {
+    [[nodiscard]] std::int64_t completion_after(std::int64_t window_start_ns) const noexcept {
         const auto released = released_ns.load(std::memory_order_acquire);
         const auto last_attempt = last_paced_attempt_ns.load(std::memory_order_relaxed);
-        if (first_issue_ns < last_attempt && last_attempt <= released &&
+        if (window_start_ns < last_attempt && last_attempt <= released &&
             paced_attempts.load(std::memory_order_relaxed) >= 2) {
             return released;
         }
@@ -768,6 +799,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
             catch (const std::exception& e) { record_exception(e.what()); }
             catch (...) { cold_err.fetch_add(1, std::memory_order_relaxed); }
             burst.wait_for_start();
+            if (burst.wait_for_first_reply() == 0) return;
             int next = 0;
             std::bitset<keys_per_client> succeeded;
             std::uint64_t repeated = 0;
@@ -841,7 +873,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     check(cold_err.load() == 0 && cold_to.load() == 0 && cold_503.load() == 0,
           "Scenario B: cold drivers reported zero HTTP, socket or timeout failures");
     check(burst.covered() && burst.probe_window_deferrals() >= cold_clients * keys_per_client,
-          "Scenario B: all 600 cold keys were offloaded and every cold driver repeated its warm keys during the hot probes");
+          "Scenario B: the hot requests bracketed all 600 cold offloads and every driver's warm pass before the deadline");
     check(s_cold.ok_p99_us < 2500.0,
           "Scenario B: single-reactor 200-OK P99 remained <2.5ms during the eight-client cold-to-warm HTML/AEDS burst");
 
@@ -908,8 +940,8 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
             std::exception_ptr driver_error;
             std::jthread driver([&] {
                 window.wait_for_start();
-                const auto first_issue = window.wait_for_first_sample();
-                if (first_issue == 0) return;
+                const auto first_reply = window.wait_for_first_reply();
+                if (first_reply == 0) return;
                 try {
                     start_file_clients(&window);
                 } catch (...) {
@@ -917,9 +949,9 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                     window.cancel_start();
                     return;
                 }
-                while (window.needs_more_probes(0)) {
+                while (window.needs_more_probes()) {
                     for (const auto& trace : traces) {
-                        if (const auto completed = trace.completion_after(first_issue)) {
+                        if (const auto completed = trace.completion_after(first_reply)) {
                             window.driver_covered(completed);
                             return;
                         }
@@ -932,7 +964,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                                                           &window, schedule, &full_window);
                 driver.join();
                 if (driver_error) std::rethrow_exception(driver_error);
-                paced_window_start = window.first_sample_ns();
+                paced_window_start = window.first_reply_ns();
                 paced_window_covered = window.covered();
                 return probes;
             } catch (...) {
@@ -1031,7 +1063,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     std::exception_ptr swap_error;
     std::jthread swapper([&]() {
         swaps.wait_for_start();
-        if (swaps.wait_for_first_sample() == 0) return;
+        if (swaps.wait_for_first_reply() == 0) return;
         try {
             for (auto& ns : prebuilt_snaps) {
                 if (swaps.stopped()) return;
@@ -1061,7 +1093,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     print_summary("[C] Under 20 Live Snapshot Swaps (1 IO)", s_swap, std::format(" [swaps={}]", swap_count));
     if (full_swap.attempted > s_swap.attempted) print_summary("[C] Full Snapshot Swap Window", full_swap);
     check(swap_count == prebuilt_snaps.size() && swaps.covered(),
-          "Scenario C: all 20 swaps completed during the successful hot probe window");
+          "Scenario C: the hot requests bracketed all 20 swaps before the probe deadline");
     const auto swap_window_passes = [](const LatencySummary& summary) {
         return summary.total_failures() == summary.transient_503 &&
             summary.ok_200 + summary.transient_503 == summary.attempted &&
