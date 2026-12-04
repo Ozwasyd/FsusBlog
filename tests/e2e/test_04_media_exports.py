@@ -10,7 +10,7 @@ import unittest
 import uuid
 import zipfile
 
-from tests.e2e.base import shared_stack
+from tests.e2e.base import isolated_stack, shared_stack
 from tests.support.aeds_client import (
     aeds_text,
     decode_aeds,
@@ -287,6 +287,72 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
         st, _, _, raw = s.req("GET", taxonomy_path, headers=auth)
         self.assertEqual(st, 404)
         self.assertIn(b"Draft not found.", decode_aeds(raw)[1])
+
+    def test_05_taxonomy_assignment_inherits_metadata_and_rolls_back(self) -> None:
+        with isolated_stack(prefix="fsusv3_taxonomy_") as s:
+            _, _, auth = s.ensure_admin()
+            article_id, _ = s.ensure_articles()
+            cover = s.ensure_media_attached()
+            revision = s.art_rev
+            next_revision = revision + 1
+            holder = s.sql(f"""
+                INSERT INTO public.article_revision_cover VALUES ({article_id}, {revision}, '{cover}');
+                UPDATE public.article_revision_rights
+                SET copyright_holder = 'Fixture author', copyright_year = 2026,
+                    rights_statement = 'Fixture rights statement', max_excerpt_chars = 256, allow_code_copy = false
+                WHERE article_id = {article_id} AND revision = {revision}
+                RETURNING copyright_holder;
+            """)
+            self.assertEqual(holder, "Fixture author")
+            published_sql = f"""
+                SELECT concat_ws(':', a.published_revision, a.publication_count, p.revision, p.publication_id,
+                    (SELECT count(*) FROM public.blog_outbox WHERE article_id = a.id))
+                FROM public.article a JOIN public.article_publication p ON p.article_id = a.id
+                WHERE a.id = {article_id}
+            """
+            published = s.sql(published_sql)
+            self.assertTrue(published)
+
+            assignment_path = "/api/v2/authoring/taxonomy/assign.aeds"
+            taxonomy_path = f"/api/v2/authoring/draft/{article_id}/taxonomy.aeds"
+            st, _, _, original = s.req("GET", taxonomy_path, headers=auth)
+            self.assertEqual(st, 200)
+            missing_tag = int(s.sql("SELECT COALESCE(max(id), 0) + 1 FROM public.tag"))
+            assignment = struct.pack("<iq", article_id, revision) + uuid.uuid4().bytes
+            invalid_tags = struct.pack("<iiii", s.cat_id, 2, s.tag_ids[0], missing_tag)
+            st, _, _, raw = s.req("POST", assignment_path, encode_aeds(32791, assignment + invalid_tags), auth)
+            self.assertEqual(st, 500, raw)
+            self.assertEqual(s.sql(f"SELECT revision FROM public.article WHERE id = {article_id}"), str(revision))
+            self.assertEqual(s.sql(
+                f"SELECT count(*) FROM public.article_revision WHERE article_id = {article_id} AND revision = {next_revision}"
+            ), "0")
+            st, _, _, raw = s.req("GET", taxonomy_path, headers=auth)
+            self.assertEqual((st, raw), (200, original))
+            self.assertEqual(s.sql(published_sql), published)
+
+            first_tag, second_tag = sorted(s.tag_ids[:2], reverse=True)
+            new_taxonomy = struct.pack("<iiii", 0, 2, first_tag, second_tag)
+            new_assignment = struct.pack("<iq", article_id, revision) + uuid.uuid4().bytes + new_taxonomy
+            st, hdr, _, raw = s.req("POST", assignment_path, encode_aeds(32791, new_assignment), auth)
+            coordinates = struct.pack("<iq", article_id, next_revision)
+            self.assertEqual((st, raw), (200, encode_aeds(32790, coordinates + new_taxonomy)))
+            self.assertIn("no-store", hdr["cache-control"])
+            sorted_taxonomy = struct.pack("<iiii", 0, 2, second_tag, first_tag)
+            st, _, _, raw = s.req("GET", taxonomy_path, headers=auth)
+            self.assertEqual((st, raw), (200, encode_aeds(32790, coordinates + sorted_taxonomy)))
+            self.assertEqual(s.sql(published_sql), published)
+            self.assertEqual(s.sql(f"""
+                SELECT a.revision = r.revision AND a.title = old.title AND a.body = old.body
+                   AND r.title = old.title AND r.body = old.body AND r.author_summary = old.author_summary
+                   AND (to_jsonb(rr) - 'revision') = (to_jsonb(old_rr) - 'revision')
+                FROM public.article a
+                JOIN public.article_revision r ON r.article_id = a.id AND r.revision = {next_revision}
+                JOIN public.article_revision old ON old.article_id = a.id AND old.revision = {revision}
+                JOIN public.article_revision_rights rr ON rr.article_id = a.id AND rr.revision = r.revision
+                JOIN public.article_revision_rights old_rr ON old_rr.article_id = a.id AND old_rr.revision = old.revision
+                JOIN public.article_revision_cover c ON c.article_id = a.id AND c.revision = r.revision
+                WHERE a.id = {article_id} AND c.asset_id = '{cover}'
+            """), "t")
 
 
 if __name__ == "__main__":
