@@ -7,8 +7,10 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "vue-tsc --noEmit",
-    "build": "vite build",
-    "test:e2e": "playwright test --config ../../../tests/web/playwright.config.ts"
+    "build": "vite build && node sfc-artifacts/build.mjs sfc-artifacts/public.json dist",
+    "test:e2e": "playwright test --config ../../../tests/web/playwright.config.ts",
+    "build:sfc": "node sfc-artifacts/build.mjs",
+    "check:sfc": "node sfc-artifacts/check.mjs"
   },
   "dependencies": {
     "@fontsource/google-sans": "5.2.1",
@@ -24,6 +26,7 @@
     "@types/node": "25.5.2",
     "@vitejs/plugin-vue": "6.0.5",
     "@vitejs/plugin-vue-jsx": "5.1.5",
+    "parse5": "8.0.0",
     "sass": "1.99.0",
     "typescript": "6.0.2",
     "vite": "7.3.1",

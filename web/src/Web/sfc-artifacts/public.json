@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "entries": {
+    "public-article": {
+      "source": "src/article-pilot/PublicArticle.vue",
+      "mode": "static",
+      "slots": {
+        "title": "text",
+        "date": "text",
+        "body": "trusted-html",
+        "coordinate": "text",
+        "editor-prewarm": "text"
+      },
+      "enhancement": "src/article-pilot/reader.ts",
+      "deferred": "src/article-pilot/editor.ts"
+    }
+  }
+}

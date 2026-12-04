@@ -44,6 +44,8 @@ struct SiteCapabilities {
     std::string appearance_root;
     std::string traffic_regions_path;
     std::string web_dist_dir = ".";
+    std::optional<std::int32_t> public_article_sfc_id;
+    bool public_article_editor_prewarm = true;
     std::string node_id;
     std::size_t snapshot_prewarm_workers = 0; // Auto; 1 forces serial execution.
     std::size_t snapshot_search_workers = 0;
@@ -130,6 +132,7 @@ enum class ArticleArtifactFormat : std::uint8_t { Aeds, Html };
 struct PublishedArticleArtifact {
     std::array<std::uint8_t, 32> fingerprint{};
     bool has_cover = false;
+    bool sfc_requested = false;
     std::vector<std::uint8_t> detail_aeds;
     std::vector<std::uint8_t> detail_aeds_gzip;
     std::vector<std::uint8_t> page_html;
@@ -328,6 +331,8 @@ private:
     std::shared_ptr<const Table> canonical_table_{};
 };
 
+struct PublicArticleSfc;
+
 struct PublicSnapshot {
     static constexpr std::size_t kArticlePrewarmLimit = 1200;
     static constexpr std::size_t kRelatedCandidateWindow = 121;
@@ -398,6 +403,7 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_robots_txt;
     std::vector<std::uint8_t> preencoded_manifest_json;
     std::string web_template_html;
+    std::shared_ptr<const PublicArticleSfc> article_sfc;
     bool appearance_active = false;
     std::vector<std::uint8_t> preencoded_index_shell_html;
     std::vector<std::uint8_t> preencoded_index_shell_gzip;
@@ -474,6 +480,7 @@ public:
 
 private:
     const SiteCapabilities& caps_;
+    std::shared_ptr<const PublicArticleSfc> article_sfc_;
     pg::InstanceLease& lease_;
     std::array<std::uint8_t, 32> cursor_key_{};
     WaitFreeStripedRcu<PublicSnapshot> snap_rcu_;

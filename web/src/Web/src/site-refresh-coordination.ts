@@ -1,4 +1,4 @@
-import { api, ApiError, type Session } from '../../Contracts/client.ts'
+import { ApiError, readSiteSession, type Session } from '../../Contracts/client.ts'
 import { hasSiteRefreshCookie, rotateSiteRefresh } from '../../Contracts/site-refresh.ts'
 
 const refreshLock = 'fsusblog-v2-site-refresh'
@@ -14,7 +14,7 @@ let retryAt = 0
 let uncertain = false
 
 export async function readSiteAuthority(signal?: AbortSignal): Promise<Session | null> {
-  try { return await api.session(signal) }
+  try { return await readSiteSession(signal) }
   catch (error) {
     if (error instanceof ApiError && error.status === 401) return null
     throw error

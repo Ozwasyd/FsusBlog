@@ -71,6 +71,8 @@ The snapshot owns one raw representation and, when compression is beneficial, on
 | **`BoundedSearchFrameCache`** | 512 entries / `8 MiB` max per `PublicSearchEngine` (32 entries / `512 KiB` per shard) | SingleFlight coalesces raw `PublicSearchV2` frames. Gzip-capable worker GETs evaluate eligible cached frames once. Retained raw and gzip buffer capacities share the shard budget. |
 | **Optional Redis L2 (`TieredL2Cache`)** | 4096-entry L1 + Redis RESP2/3 (`FSUSBLOG_REDIS_URL`, prefix `fsus:v3:`) | Read-through repopulating L1 for `60 s`; Pub/Sub invalidation subscriber on `fsus:v3:invalidate`. |
 
+The [public article SFC renderer](vue-sfc-artifacts.md#public-article-route) uses at most 32 of the existing Tier-1 slots by default and adds no cold rendering work. An explicit article ID can replace that selection with a single slot beyond the Tier-1 limit. Reuse checks include the article's SFC selection so a newly published or withdrawn article can move unchanged articles into or out of the default window.
+
 ## 5. Lock-Free Rate Limiting & Admission Control
 
 - **Per-IP GCRA (`ShardedGcraLimiter`)**: `16,384` buckets × `8` ways (`131,072` slots) with a 16-slot thread-local batch lease (`10 ms` window) avoiding atomic contention on hot client IPs. Burst = `max(4, rate_per_sec)`. Excess requests return `429` + `Retry-After: 1`.

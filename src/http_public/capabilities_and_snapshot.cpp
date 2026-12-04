@@ -14,6 +14,14 @@ import fsus.http;
 
 namespace fsus::server {
 
+struct PublicArticleSfc {
+    std::optional<std::int32_t> article_id;
+    bool editor_prewarm;
+    std::string version;
+    std::string shell;
+    std::string fragment;
+};
+
 namespace {
 
 [[nodiscard]] bool parse_env_bool(std::string_view name, bool def) {
@@ -378,6 +386,163 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
     return raw;
 }
 
+constexpr std::size_t kArticleSfcPrewarmLimit = 32;
+constexpr std::size_t kArticleSfcMarkdownLimit = 64 * 1024;
+constexpr std::size_t kArticleSfcHtmlLimit = 256 * 1024;
+constexpr std::array<std::pair<std::string_view, std::string_view>, 5> kArticleSfcSlots{{
+    {"title", "text"}, {"date", "text"}, {"body", "trusted-html"}, {"coordinate", "text"},
+    {"editor-prewarm", "text"},
+}};
+
+constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
+
+[[nodiscard]] bool sfc_hex_digest(std::string_view digest) {
+    return digest.size() == 64 && std::ranges::all_of(digest, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+[[nodiscard]] bool sfc_asset_path(std::string_view path) {
+    if (!path.starts_with("assets/sfc/")) return false;
+    path.remove_prefix(std::string_view("assets/sfc/").size());
+    return !path.empty() && !path.contains("..") && std::ranges::all_of(path, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+               (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.';
+    });
+}
+
+[[nodiscard]] std::vector<std::uint8_t> read_sfc_file(
+    std::string_view dist, std::string_view path, std::size_t limit) {
+    auto file = sys::try_open_static_file(dist, path);
+    if (!file || file->size > limit) throw std::runtime_error(std::format("Missing or oversized file {}", path));
+    return file->file.read_all(limit);
+}
+
+[[nodiscard]] std::shared_ptr<const PublicArticleSfc> load_public_article_sfc(const SiteCapabilities& caps) {
+    if (caps.public_article_sfc_id == 0) return {};
+    try {
+        constexpr std::string_view html = "sfc/public-article/template.html";
+        auto bytes = read_sfc_file(caps.web_dist_dir, "sfc/public-article/manifest.json", 128 * 1024);
+        auto manifest = json::parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+        const auto* schema = manifest ? manifest->find("schema") : nullptr;
+        if (!schema || !schema->is_int() || schema->as_i64() != 1 || manifest->str_or("entry") != "public-article" ||
+            manifest->str_or("mode") != "static" || manifest->str_or("html") != html ||
+            !manifest->find("client") || !manifest->find("client")->is_null()) {
+            throw std::runtime_error("Expected the static public-article schema 1 manifest");
+        }
+        const auto version = manifest->str_or("version");
+        json::Object identity;
+        for (const auto& item : manifest->as_object()) {
+            if (item.first != "version") identity.push_back(item);
+        }
+        if (!sfc_hex_digest(version) ||
+            to_lower_hex(crypto::Sha256::hash(to_bytes(json::stringify(json::Value(std::move(identity)))))) != version) {
+            throw std::runtime_error("Invalid public-article manifest version");
+        }
+        const auto* slots = manifest->find("slots");
+        const auto* files = manifest->find("files");
+        const auto* styles = manifest->find("styles");
+        if (!slots || !slots->is_object() || slots->as_object().size() != kArticleSfcSlots.size() ||
+            !files || !files->is_object() || !files->find(html) || files->as_object().size() > 256 ||
+            !styles || !styles->is_array()) {
+            throw std::runtime_error("Invalid public-article slots or files");
+        }
+
+        const auto fragment_bytes = read_sfc_file(caps.web_dist_dir, html, 512 * 1024);
+        std::string fragment(fragment_bytes.begin(), fragment_bytes.end());
+        auto matches_digest = [](std::span<const std::uint8_t> data, const json::Value& digest) {
+            return sfc_hex_digest(digest.as_str()) && to_lower_hex(crypto::Sha256::hash(data)) == digest.as_str();
+        };
+        if (!matches_digest(fragment_bytes, *files->find(html))) throw std::runtime_error("Invalid public-article HTML digest");
+        for (const auto& [name, digest] : files->as_object()) {
+            if (name == html) continue;
+            if (!sfc_asset_path(name) ||
+                !matches_digest(read_sfc_file(caps.web_dist_dir, name, 16 * 1024 * 1024), digest)) {
+                throw std::runtime_error(std::format("Invalid public-article file {}", name));
+            }
+        }
+        std::size_t marker_count = 0;
+        for (std::size_t pos = fragment.find(sfc_slot_marker); pos != std::string::npos;
+             pos = fragment.find(sfc_slot_marker, pos + sfc_slot_marker.size())) ++marker_count;
+        if (marker_count != kArticleSfcSlots.size()) throw std::runtime_error("Unexpected public-article slot count");
+        for (const auto& [name, type] : kArticleSfcSlots) {
+            const auto marker = std::format("{}{}-->", sfc_slot_marker, name);
+            const auto pos = fragment.find(marker);
+            if (slots->str_or(name) != type || pos == std::string::npos ||
+                fragment.find(marker, pos + marker.size()) != std::string::npos) {
+                throw std::runtime_error(std::format("Invalid public-article slot {}", name));
+            }
+        }
+
+        std::string shell = "<!doctype html><html lang=\"en\"><head><meta charset=\"UTF-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
+            "<meta name=\"color-scheme\" content=\"light dark\"><title>Fsu's Blog</title>";
+        if (caps.article_read_proof) shell += "<meta name=\"fsus-article-read-proof\" content=\"enabled\">";
+        for (const auto& css : styles->as_array()) {
+            const auto path = css.as_str();
+            if (!sfc_asset_path(path) || !path.ends_with(".css") || !files->find(path)) {
+                throw std::runtime_error("Invalid public-article stylesheet");
+            }
+            shell += std::format("<link rel=\"stylesheet\" href=\"/{}\">", path);
+        }
+        auto script_path = [&](std::string_view path) {
+            return sfc_asset_path(path) && path.ends_with(".js") && files->find(path);
+        };
+        if (const auto* enhancement = manifest->find("enhancement")) {
+            const auto path = enhancement->as_str();
+            if (!script_path(path)) throw std::runtime_error("Invalid public-article enhancement");
+            shell += std::format("<script type=\"module\" src=\"/{}\"></script>", path);
+        }
+        if (const auto* deferred = manifest->find("deferred")) {
+            const auto path = deferred->str_or("script");
+            const auto* css = deferred->find("styles");
+            if (!manifest->find("enhancement") || !script_path(path) || !css || !css->is_array()) {
+                throw std::runtime_error("Invalid deferred public-article module");
+            }
+            shell += std::format("<meta name=\"fsus-article-deferred-script\" content=\"/{}\">", path);
+            for (const auto& sheet : css->as_array()) {
+                const auto href = sheet.as_str();
+                if (!sfc_asset_path(href) || !href.ends_with(".css") || !files->find(href)) {
+                    throw std::runtime_error("Invalid deferred public-article stylesheet");
+                }
+                shell += std::format("<meta name=\"fsus-article-deferred-style\" content=\"/{}\">", href);
+            }
+        }
+        shell += "</head><body class=\"fsus-root\"><!--fsus-public-content--></body></html>";
+        return std::make_shared<PublicArticleSfc>(PublicArticleSfc{
+            caps.public_article_sfc_id, caps.public_article_editor_prewarm, std::string(version),
+            std::move(shell), std::move(fragment)});
+    } catch (const std::exception& error) {
+        std::cerr << "[fsusblog-server] Public article SFC disabled: " << error.what() << '\n';
+        return {};
+    }
+}
+
+[[nodiscard]] std::string fill_public_article_sfc(
+    const PublicArticleSfc& sfc, const contracts::PublishedArticleRecord& article,
+    std::string_view published_at, std::string_view body_html) {
+    const auto title = xml_escape(article.title());
+    const auto date = xml_escape(published_at.substr(0, 10));
+    const auto coordinate = std::format("{}:{}:{}", article.id, article.published_generation, article.revision);
+    const std::array<std::string_view, kArticleSfcSlots.size()> values{
+        title, date, body_html, coordinate, sfc.editor_prewarm ? "1" : "0"};
+    std::string result;
+    result.reserve(sfc.fragment.size() + body_html.size());
+    std::string_view rest(sfc.fragment);
+    for (auto pos = rest.find(sfc_slot_marker); pos != std::string_view::npos; pos = rest.find(sfc_slot_marker)) {
+        result += rest.substr(0, pos);
+        rest.remove_prefix(pos + sfc_slot_marker.size());
+        const auto end = rest.find("-->");
+        const auto name = rest.substr(0, end);
+        for (std::size_t i = 0; i < kArticleSfcSlots.size(); ++i) {
+            if (kArticleSfcSlots[i].first == name) result += values[i];
+        }
+        rest.remove_prefix(end + 3);
+    }
+    result += rest;
+    return result;
+}
+
 [[nodiscard]] std::string render_v2_shell_html(
     std::string_view prepared_template,
     bool appearance_active,
@@ -389,7 +554,8 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
     std::string_view locale,
     bool is_admin,
     bool no_index,
-    std::string_view public_path) {
+    std::string_view public_path,
+    std::string_view cover_preload = {}) {
     static constexpr std::string_view kDefaultFaviconLinks =
         "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/favicon/favicon.svg\">"
         "<link rel=\"icon\" type=\"image/png\" sizes=\"96x96\" href=\"/assets/favicon/favicon-96x96.png\" media=\"(prefers-color-scheme: light)\">"
@@ -468,6 +634,11 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
         head.append(kDefaultAppleTouchIconLink);
     }
 
+    if (!cover_preload.empty()) {
+        // Desktop cover paints are image-bound. On narrow screens the text commonly wins LCP.
+        head += std::format("<link rel=\"preload\" as=\"image\" href=\"{}\" media=\"(min-width: 40rem)\" fetchpriority=\"high\">",
+            xml_escape(cover_preload));
+    }
     if (!head.empty()) {
         if (auto pos = doc.find("</head>"); pos != std::string::npos) {
             doc.insert(pos, head);
@@ -486,10 +657,12 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
     std::string_view base,
     std::string_view web_template,
     const std::array<std::uint8_t, 32>& fp,
+    const PublicArticleSfc* sfc,
     std::optional<ArticleArtifactFormat> format = std::nullopt) {
     auto art = std::make_shared<PublishedArticleArtifact>();
     art->fingerprint = fp;
     art->has_cover = has_published_media || !a.cover_url.empty();
+    art->sfc_requested = sfc != nullptr;
     if (!format || *format == ArticleArtifactFormat::Aeds) {
         art->detail_aeds = contracts::encode_article_detail_frame(generation, a);
         art->detail_aeds_gzip = maybe_precompress_gzip(art->detail_aeds);
@@ -503,14 +676,40 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
             body_html = generated_body;
         }
         const auto published_at = format_rfc3339(a.published_at_ms);
-        std::string inner_content = std::format(
-            "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
-            "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
-            "<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body data-fsus-article-version=\"{}:{}:{}\">{}</div></article></main></div>",
-            xml_escape(a.title()), published_at, published_at, a.id, a.published_generation, a.revision, body_html);
-        std::string page_html = render_v2_shell_html(
-            web_template, appearance_active, seo, base, inner_content, a.title(), a.summary(), "zh-CN", false, false,
-            std::format("/article/{}", a.id));
+        if (sfc && (a.body_markdown().size() > kArticleSfcMarkdownLimit || body_html.size() > kArticleSfcHtmlLimit)) {
+            sfc = nullptr;
+        }
+        if (sfc) {
+            const auto features = markdown::analyze_markdown(a.body_markdown(), false);
+            if (features.has_math || features.has_mermaid || features.has_code_fence ||
+                features.has_table || features.has_task_list || features.has_footnote) sfc = nullptr;
+        }
+        std::string_view cover_preload;
+        if (sfc && !a.cover_url.empty()) {
+            const auto cover_prefix = std::format("/public-media/{}/{}/", a.id, a.published_generation);
+            const auto cover = std::string_view(a.cover_url);
+            const auto digest = cover.starts_with(cover_prefix) ? cover.substr(cover_prefix.size()) : std::string_view{};
+            // Old normalization could store the hash of an empty buffer for a nonempty cover.
+            constexpr std::string_view empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+            if (sfc_hex_digest(digest) && digest != empty_sha256) cover_preload = cover;
+            else sfc = nullptr;
+        }
+        const auto path = std::format("/article/{}", a.id);
+        std::string page_html;
+        if (sfc) {
+            page_html = render_v2_shell_html(
+                sfc->shell, appearance_active, seo, base, fill_public_article_sfc(*sfc, a, published_at, body_html),
+                a.title(), a.summary(), "zh-CN", false, false, path, cover_preload);
+        }
+        if (page_html.empty() || page_html.size() > kArticleSfcHtmlLimit) {
+            const auto inner_content = std::format(
+                "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
+                "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
+                "<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body data-fsus-article-version=\"{}:{}:{}\">{}</div></article></main></div>",
+                xml_escape(a.title()), published_at, published_at, a.id, a.published_generation, a.revision, body_html);
+            page_html = render_v2_shell_html(
+                web_template, appearance_active, seo, base, inner_content, a.title(), a.summary(), "zh-CN", false, false, path);
+        }
         art->page_html = to_bytes(page_html);
         art->page_html_gzip = maybe_precompress_gzip(art->page_html);
     }
@@ -624,6 +823,15 @@ SiteCapabilities SiteCapabilities::from_environment() {
         auto abs_dist = std::filesystem::weakly_canonical(std::filesystem::absolute(caps.web_dist_dir, ec), ec);
         if (!ec && !abs_dist.empty()) caps.web_dist_dir = abs_dist.string();
     }
+    if (auto value = sys::getenv_opt("FSUSBLOG_PUBLIC_ARTICLE_SFC_ID"); value && !value->empty()) {
+        std::int32_t id = 0;
+        const auto [end, error] = std::from_chars(value->data(), value->data() + value->size(), id);
+        if (error != std::errc{} || end != value->data() + value->size() || id < 0) {
+            throw std::runtime_error("FSUSBLOG_PUBLIC_ARTICLE_SFC_ID must be zero or a positive int32 article ID.");
+        }
+        caps.public_article_sfc_id = id;
+    }
+    caps.public_article_editor_prewarm = parse_env_bool("FSUSBLOG_PUBLIC_ARTICLE_EDITOR_PREWARM", true);
     caps.node_id = sys::getenv_opt("FSUSBLOG_NODE_ID").value_or("primary-0");
 
     auto cpu_worker_limit = [](std::string_view name) {
@@ -918,11 +1126,11 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
 
     auto do_render = [&]() -> std::shared_ptr<const PublishedArticleArtifact> {
         const std::string_view base = base_url.empty() ? "http://localhost" : std::string_view(base_url);
-        // Cold entries are local to this immutable snapshot and keyed by ID and format.
+        // Cold entries use the ordinary renderer. SFC HTML is prepared before snapshot publication.
         // The fingerprint is only used when carrying prewarmed artifacts across generations.
         return render_article_artifact(
             generation, art_rec, articles_with_published_media.contains(article_id),
-            appearance_active, seo, base, web_template_html, {}, format);
+            appearance_active, seo, base, web_template_html, {}, nullptr, format);
     };
 
     if (cold_article_cache) {
@@ -932,7 +1140,7 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
 }
 
 Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& lease)
-    : caps_(caps), lease_(lease) {
+    : caps_(caps), article_sfc_(load_public_article_sfc(caps)), lease_(lease) {
     reaper_thread_ = std::jthread([this]() {
         sys::set_thread_worker_priority();
         while (true) {
@@ -1796,6 +2004,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     const std::string base = snap->seo.base_url.empty() ? default_base : snap->seo.base_url;
     snap->base_url = base;
     snap->web_template_html = load_web_template_html_cached();
+    snap->article_sfc = article_sfc_;
     snap->appearance_active = caps_.appearance_activation;
 
     // Cgroup-adaptive ColdArticleCache byte cap (min 8 MiB, max 96 MiB, <= 12.5% container RAM)
@@ -1804,8 +2013,13 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         std::clamp<std::uint64_t>(avail_mem / 8ULL, 8ULL * 1024ULL * 1024ULL, 96ULL * 1024ULL * 1024ULL));
     snap->cold_article_cache = std::make_unique<ColdArticleCache>(cold_cap);
 
-    // Tier-1 Prewarm: newest 1200 articles only, with O(1) cross-generation artifact reuse!
+    // The default SFC window is a subset of the existing snapshot prewarm.
     const std::size_t prewarm_n = std::min<std::size_t>(PublicSnapshot::kArticlePrewarmLimit, snap->articles.size());
+    std::optional<std::size_t> extra_sfc;
+    if (snap->article_sfc && snap->article_sfc->article_id) {
+        const auto it = snap->article_index_by_id.find(*snap->article_sfc->article_id);
+        if (it != snap->article_index_by_id.end() && it->second >= prewarm_n) extra_sfc = it->second;
+    }
     // Compare shared metadata once, then have each worker fill only its own result slots.
     // Any SEO metadata consumed by render_v2_shell_html can change the
     // prewarmed HTML independently of the article's publication revision.
@@ -1813,7 +2027,8 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         return std::tie(s.title, s.description, s.author, s.theme_color, s.og_image,
                         s.favicon_svg_url, s.favicon_ico_url, s.favicon_png_url, s.apple_touch_icon_url);
     };
-    const bool can_reuse = prev_snap && prev_snap->web_template_html == snap->web_template_html &&
+    const bool can_reuse = prev_snap && prev_snap->article_sfc == snap->article_sfc &&
+        prev_snap->web_template_html == snap->web_template_html &&
         prev_snap->appearance_active == snap->appearance_active &&
         shell_seo(prev_snap->seo) == shell_seo(snap->seo);
     const bool can_reuse_same_base = can_reuse && prev_snap->base_url == base;
@@ -1822,13 +2037,15 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         const auto& a = source.articles[i];
         const bool has_pm = source.articles_with_published_media.contains(a.id);
         const bool has_cov = has_pm || !a.cover_url.empty();
+        const auto* sfc = source.article_sfc.get();
+        const bool use_sfc = sfc && (sfc->article_id ? *sfc->article_id == a.id : i < kArticleSfcPrewarmLimit);
         // Zero-SHA-256 fast reuse when revision content was already reused verbatim from prev_snap
         if (can_reuse_same_base) [[likely]] {
             const std::uint32_t prev_slot = reused_prev_slot[i];
             if (prev_slot != std::numeric_limits<std::uint32_t>::max()) [[likely]] {
                 if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                     pit != prev_snap->prewarmed_articles.end() && pit->second &&
-                    pit->second->has_cover == has_cov &&
+                    pit->second->has_cover == has_cov && pit->second->sfc_requested == use_sfc &&
                     article_artifact_meta_equal(a, prev_snap->articles[prev_slot])) [[likely]] {
                     return pit->second;
                 }
@@ -1838,7 +2055,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         if (can_reuse) {
             if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                 pit != prev_snap->prewarmed_articles.end() && pit->second &&
-                pit->second->fingerprint == fp && pit->second->has_cover == has_cov) {
+                pit->second->fingerprint == fp && pit->second->has_cover == has_cov && pit->second->sfc_requested == use_sfc) {
                 const auto previous = prev_snap->article_index_by_id.find(a.id);
                 if (previous != prev_snap->article_index_by_id.end()) {
                     const auto& old = prev_snap->articles[previous->second];
@@ -1849,15 +2066,18 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             }
         }
         return render_article_artifact(
-            source.generation, a, has_pm, source.appearance_active, source.seo, base, source.web_template_html, fp);
+            source.generation, a, has_pm, source.appearance_active, source.seo, base, source.web_template_html, fp, use_sfc ? sfc : nullptr);
     };
 
     std::vector<std::shared_ptr<const PublishedArticleArtifact>> ready(prewarm_n);
     sys::run_bounded_cpu_batch(prewarm_n, caps_.snapshot_prewarm_workers,
         [&](std::size_t i) { ready[i] = prepare_article(i); });
-    snap->prewarmed_articles.reserve(prewarm_n);
+    snap->prewarmed_articles.reserve(prewarm_n + (extra_sfc.has_value() ? 1 : 0));
     for (std::size_t i = 0; i < prewarm_n; ++i) {
         snap->prewarmed_articles.emplace(source.articles[i].id, std::move(ready[i]));
+    }
+    if (extra_sfc) {
+        snap->prewarmed_articles.emplace(source.articles[*extra_sfc].id, prepare_article(*extra_sfc));
     }
 
     // Pre-sort popular article index order (zero PublishedArticleRecord copies!)

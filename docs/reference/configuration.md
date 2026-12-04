@@ -57,6 +57,8 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `FSUSBLOG_PUBLIC_MEDIA_ROOT` | `<data_dir>/public-media` | directory path | Published article media storage; non-empty enables public media serving (`fsusblog-server` & `fsusblog-cli`) |
 | `FSUSBLOG_WEB_DIST_DIR` | `""` (auto-probed) | directory path | Built frontend `dist/` directory; auto-probes `{web,../web,../../web}/src/Web/dist/index.html` if empty |
 | `FSUSBLOG_WEB_DIST` | `""` | directory path | Fallback alias when `FSUSBLOG_WEB_DIST_DIR` is unset |
+| `FSUSBLOG_PUBLIC_ARTICLE_SFC_ID` | unset (automatic) | unset, `0`, or positive int32 | Uses compatible artifacts among the newest 32 published articles by creation order. A positive article ID selects only that article. Set to `0` and restart the server to restore the original article shell. |
+| `FSUSBLOG_PUBLIC_ARTICLE_EDITOR_PREWARM` | `1` | bool | Allows speculative comment editor downloads on the SFC article page after the reader is ready. Set to `0` and restart the server to disable prewarming while still loading the editor when requested. |
 | `FSUSBLOG_SITE_PAGES` | `""` | directory path | Static fallback directory for `/about`, `/privacy`, `/guidelines`, `/copyright` |
 | `FSUSBLOG_SITE_PAGES_DIR` | `""` | directory path | Fallback alias when `FSUSBLOG_SITE_PAGES` is unset |
 | `FSUSBLOG_APPEARANCE_ROOT` | `""` | directory path | Directory scanned for `.fstheme`/`.css` and `.fsfont`/`.woff2`; non-empty enables signed appearance activation |
