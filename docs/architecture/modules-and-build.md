@@ -26,7 +26,7 @@ Every `export module fsus.*` file under `src/` and its exact direct module impor
 | `fsus.json` | `src/core/json.cppm` | `fsus.types` | Strict RFC 8259 JSON parser (`max_depth=32`, duplicate-key rejection, surrogate/UTF-8 validation) and serializer |
 | `fsus.lua` | `src/core/lua.cppm` | `fsus.types` | Pure-std sandboxed Lua 5.4 subset AST interpreter, 29 canonical V1 hooks, 17 canonical V1 capability gates |
 | `fsus.zip` | `src/core/zip.cppm` | `fsus.types` | Hardware CRC-32 (`__crc32d` + PMULL), SIMD Adler-32, RFC 1951 DEFLATE/INFLATE, Zlib, Gzip, deterministic ZIP reader/writer (ZipSlip & bomb checks) |
-| `fsus.markdown` | `src/markdown/markdown.cppm` | `fsus.types` | ATX heading & syntax analyzer, safe HTML, search text, and UTF-8 summaries with NEON/SSSE3 inline run scanning |
+| `fsus.markdown` | `src/markdown/markdown.cppm` | `fsus.types` | Markdown authoring budget validation, ATX heading & syntax analyzer, safe HTML, search text, and UTF-8 summaries with NEON/SSSE3 inline run scanning |
 | `fsus.pg` | `src/pg_storage/pg.cppm` | `fsus.types` | Native PostgreSQL 18 v3 wire protocol, SCRAM-SHA-256, duplex pipeline, resumable framer, binary `COPY`, `LISTEN`, 4-class `PgPool`, `PgQueryScheduler`, exclusive advisory lease, read-only schema verification |
 | `fsus.quic.wire` | `src/http_public/quic_wire.cppm` | `fsus.types` | RFC 9000 QUIC v1 variable-length ints, packet headers, transport parameters, and frame codecs |
 | `fsus.redis` | `src/core/redis_resp.cppm` | `fsus.types`, `fsus.sys` | Native RESP2/RESP3 TCP client, pooled commands, Pub/Sub subscriber thread, `TieredL2Cache` |

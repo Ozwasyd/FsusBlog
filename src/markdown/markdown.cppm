@@ -25,6 +25,7 @@ struct SyntaxFeatures {
 };
 
 [[nodiscard]] SyntaxFeatures analyze_markdown(std::string_view markdown, bool enforce_author_budget = true);
+void validate_author_markdown_budget(std::string_view markdown);
 
 struct HtmlRenderOptions {
     bool allow_private_attachment_urls = false;

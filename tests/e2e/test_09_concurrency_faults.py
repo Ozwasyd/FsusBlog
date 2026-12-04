@@ -344,8 +344,8 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
         st, _, _, raw = s.req("POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, draft), auth)
         self.assertEqual(st, 200)
         article, rev = struct.unpack_from("<iq", decode_aeds(raw)[1])
-        title = "Head write rollback fixture 汉字"
-        body = "## Published Markdown\n\n" + "Long submitted body with café and 汉字.\n" * 4096
+        title = "Head write rollback fixture | 汉字"
+        body = "## Published Markdown\n\n" + "Long submitted body with café | 汉字.\n" * 4096
         command = uuid.uuid4()
         text = aeds_text(title) + aeds_text(body)
         payload = encode_aeds(32771, struct.pack("<iq", article, rev) + command.bytes + text)
@@ -367,16 +367,18 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
         st, _, _, published = s.req("POST", "/api/v2/authoring/publish.aeds", payload, auth)
         self.assertEqual(st, 200)
         self.assertEqual(decode_aeds(published), (32770, struct.pack("<iq", article, rev + 1) + text + b"\x01"))
+        fingerprint = hashlib.sha256(f"publish|{article}|{rev}|{title}|{body}".encode("utf-8")).hexdigest()
         self.assertEqual(s.sql(f"""
             SELECT encode(sha256(convert_to(r.title, 'UTF8')), 'hex'),
-                   encode(sha256(convert_to(r.body, 'UTF8')), 'hex')
+                   encode(sha256(convert_to(r.body, 'UTF8')), 'hex'),
+                   encode(c.fingerprint, 'hex')
             FROM public.article a
             JOIN public.article_revision r ON r.article_id=a.id AND r.revision=a.revision
             JOIN public.article_command c ON c.article_id=r.article_id AND c.revision=r.revision
             WHERE a.id={article} AND r.revision={rev + 1} AND c.command_id='{command}'
               AND a.published_revision=r.revision AND c.published
               AND a.title=r.title AND c.title=r.title AND a.body=r.body AND c.body=r.body
-        """), f"{hashlib.sha256(title.encode()).hexdigest()}|{hashlib.sha256(body.encode()).hexdigest()}")
+        """), f"{hashlib.sha256(title.encode()).hexdigest()}|{hashlib.sha256(body.encode()).hexdigest()}|{fingerprint}")
         committed = head()
         self.assertEqual(committed["seq"], after["seq"] + 1)
         st, _, _, replay = s.req("POST", "/api/v2/authoring/publish.aeds", payload, auth)

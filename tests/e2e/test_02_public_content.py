@@ -230,7 +230,7 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
         _, _, auth = s.ensure_admin()
         s.ensure_articles()
         save_path = "/api/v2/authoring/save.aeds"
-        title = "Draft save regression"
+        title = "草稿 | Draft save regression"
 
         def command(article_id: int, revision: int, key: uuid.UUID, body: str) -> bytes:
             return struct.pack("<iq", article_id, revision) + key.bytes + aeds_text(title) + aeds_text(body)
@@ -279,12 +279,16 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
         status, _, _, reply = s.req("POST", "/api/v2/authoring/summary.aeds", encode_aeds(33016, summary_edit), auth)
         self.assertEqual(status, 200, reply)
 
-        prefix, old, new, suffix = "前😀", "旧🐈", "新🚀", "后。\n"
+        prefix, old, new, suffix = "前😀", "旧🐈", "新🚀", "后 |。\n"
         full_body = prefix + old + suffix
         full_key = uuid.uuid4()
         full_save = encode_aeds(32771, command(article_id, 3, full_key, full_body))
         full_reply = save(full_save)
         self.assertEqual(full_reply, receipt(article_id, 4, full_body))
+        self.assertEqual(
+            s.sql(f"SELECT encode(fingerprint, 'hex') FROM public.article_command WHERE command_id = '{full_key}'"),
+            hashlib.sha256(f"save|{article_id}|3|{title}|{full_body}".encode("utf-8")).hexdigest(),
+        )
 
         changed = encode_aeds(32771, command(article_id, 3, full_key, full_body + "Different text.\n"))
         status, _, _, reply = s.req("POST", save_path, changed, auth)
@@ -321,6 +325,40 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
         digests = aeds_text(hashlib.sha256(full_body.encode()).hexdigest()) + aeds_text(hashlib.sha256(mapped_body.encode()).hexdigest())
         chain = struct.pack("<iqq?", article_id, 5, 4, True) + aeds_text(full_body) + aeds_text(mapped_body)
         self.assertEqual(reply, encode_aeds(33043, chain + struct.pack("<i", 1) + digests + edits))
+
+        inserted = "插🦉"
+        inserted_body = prefix + inserted + new + suffix
+        span = struct.pack("<ii", len(prefix.encode("utf-16-le")) // 2, len(inserted.encode("utf-16-le")) // 2)
+        insertion_payload = command(article_id, 5, uuid.uuid4(), inserted_body)
+        insertion = encode_aeds(33032, insertion_payload + span)
+        bad_crc = bytearray(insertion)
+        bad_crc[14] ^= 1
+        # The maximum title and body plus one trailing byte exceed this type's cap but fit the Save route cap.
+        oversized = (struct.pack("<iq", article_id, 5) + uuid.uuid4().bytes
+                     + aeds_text("T" * 256) + aeds_text("B" * (1 << 20)) + b"\0")
+        for frame, message in (
+            (bytes(bad_crc), b"Invalid AEDS type, length, or checksum"),
+            (encode_aeds(32771, oversized), b"AEDS frame exceeds maximum byte budget"),
+            (encode_aeds(33032, insertion_payload + span + b"\0"), b"Trailing AEDS payload data"),
+            (encode_aeds(32771, command(article_id, 0, uuid.uuid4(), full_body)), b"Invalid article command."),
+            (encode_aeds(32771, command(article_id, 5, uuid.uuid4(), "Text\0here")), b"AEDS text must not contain NUL bytes."),
+            (encode_aeds(33032, insertion_payload + struct.pack("<ii", -1, 1)), b"Invalid body insertion command."),
+        ):
+            with self.subTest(message=message):
+                status, _, _, reply = s.req("POST", save_path, frame, auth)
+                self.assertEqual(status, 400, reply)
+                frame_type, error = decode_aeds(reply)
+                self.assertEqual(frame_type, 251)
+                self.assertEqual(error[8:].split(b"\0", 1)[0], message)
+
+        self.assertEqual(save(insertion), receipt(article_id, 6, inserted_body))
+        status, _, _, reply = s.req(
+            "GET", f"/api/v2/authoring/draft/{article_id}/revisions/5.aeds?revision=6&map=body-insertion", headers=auth,
+        )
+        self.assertEqual(status, 200, reply)
+        digests = aeds_text(hashlib.sha256(mapped_body.encode()).hexdigest()) + aeds_text(hashlib.sha256(inserted_body.encode()).hexdigest())
+        coords = struct.pack("<iqq?", article_id, 6, 5, True)
+        self.assertEqual(reply, encode_aeds(33033, coords + span + digests + aeds_text(mapped_body) + aeds_text(inserted_body)))
 
 
 if __name__ == "__main__":
