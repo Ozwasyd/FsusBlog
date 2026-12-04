@@ -8,8 +8,12 @@ type ReaderReadiness = {
   signal: AbortSignal
 }
 
+const minimumWarmDownlinkMbps = 1
+
 export function observeReaderReadiness({ root, body, initial, commentsSettled, navigationOpen, warm, signal }: ReaderReadiness) {
-  const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+  const connection = (navigator as Navigator & {
+    connection?: { saveData?: boolean; downlink?: number; effectiveType?: string }
+  }).connection
   const reduceData = matchMedia('(prefers-reduced-data: reduce)')
   const decoding = new WeakMap<HTMLImageElement, { src: string; ready: boolean }>()
   let contentSettled = false
@@ -25,7 +29,10 @@ export function observeReaderReadiness({ root, body, initial, commentsSettled, n
   }
 
   function permitsSpeculation() {
-    return !connection?.saveData && !reduceData.matches
+    const downlink = connection?.downlink
+    const type = connection?.effectiveType
+    return !connection?.saveData && !reduceData.matches && type !== 'slow-2g' && type !== '2g' &&
+      (downlink === undefined || downlink > minimumWarmDownlinkMbps)
   }
 
   function visibleImagesReady() {

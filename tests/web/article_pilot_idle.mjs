@@ -193,6 +193,13 @@ async function readOnly(page, { expected, editorRequests }, hash = '') {
   await expect(page.locator(editHost + '[data-v-app]')).toHaveCount(0)
   if (expected) {
     assert.equal(await page.evaluate(() => performance.getEntriesByName('fsus-article-editor-initialize').length), 0)
+    const assets = await page.evaluate(paths => performance.getEntriesByType('resource')
+      .filter(entry => paths.includes(new URL(entry.name).pathname))
+      .map(entry => ({ start: entry.startTime, end: entry.responseEnd })),
+    [editor, ...manifest.deferred.styles.map(style => '/' + style)])
+    assert.equal(assets.length, 1 + manifest.deferred.styles.length)
+    assert.ok(assets.every((asset, index) => index === 0 || asset.start >= assets[index - 1].end),
+      'Idle editor requests should not overlap')
     for (const style of manifest.deferred.styles) {
       await expect(page.locator('link[rel="stylesheet"][href="/' + style + '"]')).toHaveCount(0)
     }

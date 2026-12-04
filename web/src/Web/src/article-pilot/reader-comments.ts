@@ -67,7 +67,7 @@ export function startReaderComments({ coordinate, section, locale, session, canW
   let writeEnabled = false
   let mounted: MountedEditor | undefined
   let opening = false
-  let editorAssets: { promise: Promise<void>; script: string; ready: boolean; cancel: () => void } | undefined
+  let editorAssets: { script: string; ready: boolean; promote: () => void; cancel: () => void } | undefined
   let hoverTimer: ReturnType<typeof setTimeout> | undefined
   let pendingIntent: EditorIntent | undefined
   let attempt = 0
@@ -116,23 +116,33 @@ export function startReaderComments({ coordinate, section, locale, session, canW
         !document.createElement('link').relList.supports('modulepreload')) return
     const script = nextEditorScript()
     const links = [resourceLink(script, 'modulepreload'), ...deferredStyles.map(href => resourceLink(href, 'preload'))]
+    for (const link of links) link.fetchPriority = 'low'
     const request = new AbortController()
     const active = AbortSignal.any([signal, request.signal, AbortSignal.timeout(editorTimeoutMs)])
     const flight = {
       script,
       ready: false,
+      promote() {
+        for (const link of links) link.fetchPriority = 'high'
+      },
       cancel() {
         request.abort()
         for (const link of links) link.remove()
       },
-      promise: untilAborted(loadLinks(links), active).then(() => {
-        flight.ready = true
-        performance.mark('fsus-article-editor-assets-ready', { detail: reason })
-      }),
     }
     performance.mark('fsus-article-editor-assets-start', { detail: reason })
     editorAssets = flight
-    void flight.promise.catch(() => {
+    // Only one speculative transfer at a time. Leave remaining assets to the
+    // editor if the reader has started another task or the tab is hidden.
+    const prefetch = async () => {
+      for (const link of links) {
+        if (opening || active.aborted || !canWarm()) return
+        await untilAborted(loadLinks([link]), active)
+      }
+      flight.ready = true
+      performance.mark('fsus-article-editor-assets-ready', { detail: reason })
+    }
+    void prefetch().catch(() => {
       flight.cancel()
       if (editorAssets === flight) editorAssets = undefined
     })
@@ -140,6 +150,7 @@ export function startReaderComments({ coordinate, section, locale, session, canW
 
   async function loadEditor(active: AbortSignal, painted: Promise<void> | undefined) {
     const warming = editorAssets
+    warming?.promote()
     const script = warming?.script ?? nextEditorScript()
     const urgent = warming ? undefined : resourceLink(script, 'preload')
     if (urgent) {
@@ -152,7 +163,7 @@ export function startReaderComments({ coordinate, section, locale, session, canW
     const styles = deferredStyles.map(href => resourceLink(href, 'stylesheet'))
     try {
       // Keep speculative styles unapplied and the module unevaluated until explicit activation.
-      await untilAborted(Promise.all([warming?.promise, painted]), active)
+      if (painted) await untilAborted(painted, active)
       active.throwIfAborted()
       performance.mark('fsus-article-editor-initialize')
       const [module] = await untilAborted(Promise.all([
