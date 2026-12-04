@@ -1085,7 +1085,7 @@ struct PgConnection::Impl {
     std::deque<std::string> prepared_order;
     std::vector<std::string> pending_closes;
     std::deque<PgNotification> pending_notifications;
-    std::vector<std::uint8_t> reusable_pkt;
+    std::string reusable_pkt;
     std::string reusable_key_buf;
     std::vector<PipePlan> reusable_pipe_plans;
 
@@ -1165,18 +1165,33 @@ struct PgConnection::Impl {
         cs.cols_known = true;
     }
 
-    void append_pending_closes(std::vector<std::uint8_t>& pkt) {
+    void write_simple_query(std::string_view sql) {
+        reusable_pkt.clear();
+        const std::size_t msg_len = 1 + 4 + sql.size() + 1;
+        reusable_pkt.resize_and_overwrite(msg_len, [&](char* storage, std::size_t size) noexcept {
+            storage[0] = 'Q';
+            write_i32_be(reinterpret_cast<std::uint8_t*>(storage + 1), static_cast<std::int32_t>(msg_len - 1));
+            if (!sql.empty()) std::memcpy(storage + 5, sql.data(), sql.size());
+            storage[size - 1] = '\0';
+            return size;
+        });
+        sock.write_all(as_bytes(reusable_pkt));
+    }
+
+    void append_pending_closes(std::string& pkt) {
         if (pending_closes.empty() || tx_status == 'E') return;
         for (const auto& name : pending_closes) {
             const std::size_t msg_len = 1 + 4 + 1 + name.size() + 1;
             const std::size_t off = pkt.size();
-            pkt.resize(off + msg_len);
-            std::uint8_t* w = pkt.data() + off;
-            *w++ = static_cast<std::uint8_t>('C');
-            write_i32_be(w, static_cast<std::int32_t>(msg_len - 1)); w += 4;
-            *w++ = static_cast<std::uint8_t>('S');
-            if (!name.empty()) { std::memcpy(w, name.data(), name.size()); w += name.size(); }
-            *w++ = 0;
+            pkt.resize_and_overwrite(off + msg_len, [&](char* storage, std::size_t size) noexcept {
+                auto* w = reinterpret_cast<std::uint8_t*>(storage + off);
+                *w++ = static_cast<std::uint8_t>('C');
+                write_i32_be(w, static_cast<std::int32_t>(msg_len - 1)); w += 4;
+                *w++ = static_cast<std::uint8_t>('S');
+                if (!name.empty()) { std::memcpy(w, name.data(), name.size()); w += name.size(); }
+                *w = 0;
+                return size;
+            });
         }
         pending_closes.clear();
     }
@@ -1542,7 +1557,7 @@ struct PgConnection::Impl {
     }
 
     static void append_parse_bind_desc_exec(
-        std::vector<std::uint8_t>& pkt,
+        std::string& pkt,
         std::string_view stmt_name,
         std::string_view sql,
         std::span<const PgParam> params,
@@ -1570,65 +1585,70 @@ struct PgConnection::Impl {
         const std::size_t sync_len = append_sync ? 5 : 0;
 
         const std::size_t base_off = pkt.size();
-        pkt.resize(base_off + parse_len + bind_len + desc_len + exec_len + sync_len);
-        std::uint8_t* w = pkt.data() + base_off;
+        pkt.resize_and_overwrite(base_off + parse_len + bind_len + desc_len + exec_len + sync_len,
+                                 [&](char* storage, std::size_t) noexcept {
+            auto* const start = reinterpret_cast<std::uint8_t*>(storage);
+            auto* w = start + base_off;
 
-        if (need_parse) [[unlikely]] {
-            *w++ = static_cast<std::uint8_t>('P');
-            write_i32_be(w, static_cast<std::int32_t>(parse_len - 1)); w += 4;
+            if (need_parse) [[unlikely]] {
+                *w++ = static_cast<std::uint8_t>('P');
+                write_i32_be(w, static_cast<std::int32_t>(parse_len - 1)); w += 4;
+                if (!stmt_name.empty()) { std::memcpy(w, stmt_name.data(), stmt_name.size()); w += stmt_name.size(); }
+                *w++ = 0;
+                if (!sql.empty()) { std::memcpy(w, sql.data(), sql.size()); w += sql.size(); }
+                *w++ = 0;
+                write_i16_be(w, static_cast<std::int16_t>(params.size())); w += 2;
+                for (const auto& p : params) { write_u32_be(w, p.type_oid); w += 4; }
+            }
+
+            // Bind ('B')
+            *w++ = static_cast<std::uint8_t>('B');
+            write_i32_be(w, static_cast<std::int32_t>(4 + bind_body_len)); w += 4;
+            *w++ = 0; // unnamed portal
             if (!stmt_name.empty()) { std::memcpy(w, stmt_name.data(), stmt_name.size()); w += stmt_name.size(); }
             *w++ = 0;
-            if (!sql.empty()) { std::memcpy(w, sql.data(), sql.size()); w += sql.size(); }
-            *w++ = 0;
             write_i16_be(w, static_cast<std::int16_t>(params.size())); w += 2;
-            for (const auto& p : params) { write_u32_be(w, p.type_oid); w += 4; }
-        }
-
-        // Bind ('B')
-        *w++ = static_cast<std::uint8_t>('B');
-        write_i32_be(w, static_cast<std::int32_t>(4 + bind_body_len)); w += 4;
-        *w++ = 0; // unnamed portal
-        if (!stmt_name.empty()) { std::memcpy(w, stmt_name.data(), stmt_name.size()); w += stmt_name.size(); }
-        *w++ = 0;
-        write_i16_be(w, static_cast<std::int16_t>(params.size())); w += 2;
-        for (const auto& p : params) { write_i16_be(w, p.is_binary ? 1 : 0); w += 2; }
-        write_i16_be(w, static_cast<std::int16_t>(params.size())); w += 2;
-        for (const auto& p : params) {
-            if (p.is_null) {
-                write_i32_be(w, -1); w += 4;
-            } else {
-                auto sp = p.data_span();
-                write_i32_be(w, static_cast<std::int32_t>(sp.size())); w += 4;
-                if (!sp.empty()) { std::memcpy(w, sp.data(), sp.size()); w += sp.size(); }
+            for (const auto& p : params) { write_i16_be(w, p.is_binary ? 1 : 0); w += 2; }
+            write_i16_be(w, static_cast<std::int16_t>(params.size())); w += 2;
+            for (const auto& p : params) {
+                if (p.is_null) {
+                    write_i32_be(w, -1); w += 4;
+                } else {
+                    auto sp = p.data_span();
+                    write_i32_be(w, static_cast<std::int32_t>(sp.size())); w += 4;
+                    if (!sp.empty()) { std::memcpy(w, sp.data(), sp.size()); w += sp.size(); }
+                }
             }
-        }
-        if (cached != nullptr && cached->cols_known) [[likely]] {
-            std::memcpy(w, cached->bind_result_fmt_suffix.data(), cached->bind_result_fmt_suffix.size());
-            w += cached->bind_result_fmt_suffix.size();
-        } else if (skip_describe) {
-            write_i16_be(w, 0); w += 2;
-        } else {
-            write_i16_be(w, 1); w += 2;
-            write_i16_be(w, 0); w += 2;
-        }
+            if (cached != nullptr && cached->cols_known) [[likely]] {
+                std::memcpy(w, cached->bind_result_fmt_suffix.data(), cached->bind_result_fmt_suffix.size());
+                w += cached->bind_result_fmt_suffix.size();
+            } else if (skip_describe) {
+                write_i16_be(w, 0); w += 2;
+            } else {
+                write_i16_be(w, 1); w += 2;
+                write_i16_be(w, 0); w += 2;
+            }
 
-        if (need_describe) [[unlikely]] {
-            *w++ = static_cast<std::uint8_t>('D');
-            write_i32_be(w, 6); w += 4;
-            *w++ = static_cast<std::uint8_t>('P');
+            if (need_describe) [[unlikely]] {
+                *w++ = static_cast<std::uint8_t>('D');
+                write_i32_be(w, 6); w += 4;
+                *w++ = static_cast<std::uint8_t>('P');
+                *w++ = 0;
+            }
+
+            // Execute ('E')
+            *w++ = static_cast<std::uint8_t>('E');
+            write_i32_be(w, 9); w += 4;
             *w++ = 0;
-        }
+            write_i32_be(w, 0); w += 4;
 
-        // Execute ('E')
-        *w++ = static_cast<std::uint8_t>('E');
-        write_i32_be(w, 9); w += 4;
-        *w++ = 0;
-        write_i32_be(w, 0); w += 4;
-
-        if (append_sync) {
-            w[0] = static_cast<std::uint8_t>('S');
-            w[1] = 0; w[2] = 0; w[3] = 0; w[4] = 4;
-        }
+            if (append_sync) {
+                w[0] = static_cast<std::uint8_t>('S');
+                w[1] = 0; w[2] = 0; w[3] = 0; w[4] = 4;
+                w += sync_len;
+            }
+            return static_cast<std::size_t>(w - start);
+        });
     }
 
     // Fast zero-alloc single-command Extended Query executor (inlines RowFn directly — zero std::function indirect calls!)
@@ -1673,7 +1693,7 @@ struct PgConnection::Impl {
         if (reusable_pkt.capacity() < est_sz) reusable_pkt.reserve(est_sz);
         append_pending_closes(reusable_pkt);
         append_parse_bind_desc_exec(reusable_pkt, stmt_name_sv, sql, params, need_parse, need_describe, skip_describe, cached, /*append_sync=*/true);
-        sock.write_all(reusable_pkt);
+        sock.write_all(as_bytes(reusable_pkt));
 
         std::vector<ColDesc> cols_owned;
         std::span<const ColDesc> active_cols;
@@ -1803,7 +1823,7 @@ void PgConnection::shrink_idle_buffers() noexcept {
     if (!impl_ || impl_->inflight_active) return;
     impl_->rx.shrink_idle_buffers();
     if (impl_->reusable_pkt.capacity() > 256 * 1024) {
-        std::vector<std::uint8_t> slim;
+        std::string slim;
         slim.reserve(4096);
         impl_->reusable_pkt.swap(slim);
     }
@@ -1833,15 +1853,7 @@ void PgConnection::close() noexcept {
 void PgConnection::execute_batch_sql(std::string_view multi_sql) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
     if (impl_->inflight_active) throw PgError("PostgreSQL connection has an active stepped query.");
-    auto& pkt = impl_->reusable_pkt;
-    pkt.clear();
-    pkt.reserve(multi_sql.size() + 8);
-    {
-        MsgBuilder mb('Q', pkt);
-        append_cstr(pkt, multi_sql);
-        mb.finish();
-    }
-    impl_->sock.write_all(pkt);
+    impl_->write_simple_query(multi_sql);
 
     std::optional<PgError> pending_err;
     while (true) {
@@ -1959,7 +1971,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                 }
                 if (!conn.sock.valid()) return fail("PostgreSQL stepped query was cancelled.");
                 if (state.written < conn.reusable_pkt.size()) {
-                    const auto pending = std::span(conn.reusable_pkt).subspan(state.written);
+                    const auto pending = as_bytes(conn.reusable_pkt).subspan(state.written);
                     bool blocked = false;
                     const auto sent = conn.sock.try_write(pending.first(std::min(pending.size(), io_chunk)), blocked);
                     if (sent <= 0 && !blocked) return fail("PostgreSQL stepped query write failed.");
@@ -2194,8 +2206,9 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
         }
     } sync{*impl_};
     std::span<const std::uint8_t> pending;
-    if (pkt.size() > 16 * 1024) pending = pkt;
-    else impl_->sock.write_all(pkt);
+    const auto packet = as_bytes(pkt);
+    if (packet.size() > 16 * 1024) pending = packet;
+    else impl_->sock.write_all(packet);
 
     std::size_t cur_idx = 0;
     std::size_t err_idx = n;
@@ -2321,14 +2334,7 @@ std::optional<PgCell> PgConnection::scalar(std::string_view sql, std::span<const
 std::int64_t PgConnection::copy_in_binary(std::string_view copy_sql, std::span<const std::uint8_t> binary_stream) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
     if (impl_->inflight_active) throw PgError("PostgreSQL connection has an active stepped query.");
-    auto& pkt = impl_->reusable_pkt;
-    pkt.clear();
-    {
-        MsgBuilder mb('Q', pkt);
-        append_cstr(pkt, copy_sql);
-        mb.finish();
-    }
-    impl_->sock.write_all(pkt);
+    impl_->write_simple_query(copy_sql);
 
     bool copy_in_ready = false;
     std::optional<PgError> pending_err;
