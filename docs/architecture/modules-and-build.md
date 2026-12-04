@@ -45,6 +45,8 @@ Every `export module fsus.*` file under `src/` and its exact direct module impor
 | `fsus.server.context` | `src/http_public/server_context.cppm` | `fsus.types`, `fsus.aeds`, `fsus.pg`, `fsus.http`, `fsus.contracts` | `SiteCapabilities`, `PublicSnapshot`, `ColdArticleCache`, `Publications`, `SessionProjection`, `InboxStreamHub`, `ServerRuntime` |
 | `fsus.server.domains` | `src/server_domains/domains.cppm` | `fsus.types`, `fsus.crypto`, `fsus.json`, `fsus.aeds`, `fsus.contracts`, `fsus.pg`, `fsus.http`, `fsus.server.context` | Route mappers and runtime services for all V2 and V1-Fusion domains |
 
+HTTP responses share the fixed AEDS, HTML, JavaScript and CSS media type strings. Each response owns any other media type, including an explicitly empty value.
+
 ## 2. Code & Resource Generation Pipelines
 
 Two Python 3 zero-dependency generators produce checked-in C++23 modules (automatically invoked by `tools/build.py` if outputs are absent, and runnable standalone after source edits):

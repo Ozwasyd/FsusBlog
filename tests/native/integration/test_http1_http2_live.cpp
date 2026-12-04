@@ -655,6 +655,25 @@ std::vector<std::uint8_t> check_related_reading_order(server::Publications& publ
 }
 
 void test_http_pipeline_router_gzip_and_live_reactor() {
+    {
+        constexpr std::string_view html = "text/html; charset=utf-8";
+        auto response = http::Response::html_shared_gz({}, {}, {});
+        check(response.content_type() == html && http::Response::html_shared({}, {}).content_type() == html,
+              "Shared HTML response factories select the canonical media type");
+        std::string custom = "application/x-fsus-fixture; parameter=source";
+        response.set_content_type(custom);
+        auto copy = response;
+        custom.clear();
+        response.set_content_type("");
+        check(copy.content_type() == "application/x-fsus-fixture; parameter=source" && response.content_type().empty(),
+              "Response copies own custom media types and an explicit empty type");
+        for (auto type : {std::string_view("text/javascript; charset=utf-8"),
+                          std::string_view("text/css; charset=utf-8"), wire::Aeds::ContentType}) {
+            response.set_content_type(type);
+            check(response.content_type() == type, "Media type replacement preserves the exact bytes");
+        }
+    }
+
     check_web_dist_replacements();
     auto caps = server::SiteCapabilities{};
     std::string origin = std::format("{}://127.0.0.1:5080", "http");
