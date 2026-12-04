@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import pathlib
@@ -136,12 +137,40 @@ def verify_neighbor_snapshot(stack: E2EStack, route: str, html: bytes, previous:
     check_again(None)
 
 
+def verify_enhancement(stack: E2EStack, path: str, source: bytes) -> None:
+    gzip_headers = {"Accept-Encoding": "gzip"}
+    status, headers, _, encoded = stack.req("GET", path, headers=gzip_headers)
+    assert status == 200 and headers.get("content-encoding") == "gzip"
+    assert headers.get("content-type") == "text/javascript; charset=utf-8"
+    assert headers.get("cache-control") == "public, max-age=31536000, immutable"
+    assert headers.get("vary") == "Accept-Encoding"
+    assert len(encoded) < len(source) and gzip.decompress(encoded) == source
+
+    for accept in ("identity", "gzip;q=0", "gzip;Q=0", "gzip;q=0.", "gzip;q=0.000"):
+        status, identity, _, body = stack.req("GET", path, headers={"Accept-Encoding": accept})
+        assert status == 200 and body == source and "content-encoding" not in identity
+        assert identity.get("vary") == headers["vary"] and identity.get("cache-control") == headers["cache-control"]
+    status, weighted, _, body = stack.req("GET", path, headers={"Accept-Encoding": "gzip;q=0.001"})
+    assert status == 200 and weighted.get("content-encoding") == "gzip" and body == encoded
+
+    status, head, _, body = stack.req("HEAD", path, headers=gzip_headers)
+    assert status == 200 and not body and head.get("content-encoding") == "gzip"
+    assert head.get("content-length") == headers.get("content-length") == str(len(encoded))
+    assert head.get("vary") == headers["vary"]
+    assert stack.req("POST", path)[0] == 404
+    print(f"Verified enhancement gzip and identity bytes, HEAD and immutable caching ({len(source)} → {len(encoded)} bytes)", flush=True)
+
+
 def verify_snapshot(stack: E2EStack, article: int, other: int, previous: tuple[int, str], dist: pathlib.Path) -> None:
     route = f"/article/{article}"
     _, jar, _ = stack.ensure_admin()
     stack.restart_server(pop_env=(SFC_ID_ENV, EDITOR_PREWARM_ENV))
     before = stack.req("GET", route)
     assert before[0] == 200 and SFC_MARKER in before[3]
+    manifest = json.loads((dist / "sfc/public-article/manifest.json").read_text())
+    enhancement = manifest["enhancement"]
+    enhancement_source = (dist / enhancement).read_bytes()
+    verify_enhancement(stack, f"/{enhancement}", enhancement_source)
     assert b"Pilot &lt; &amp; article" in before[3]
     assert stack.req("GET", route, headers={"Cookie": cookie_header(jar)})[3] == before[3]
     assert SFC_MARKER in stack.req("GET", f"/article/{other}")[3]
@@ -179,6 +208,8 @@ def verify_snapshot(stack: E2EStack, article: int, other: int, previous: tuple[i
 
     stack.restart_server(extra_env={SFC_ID_ENV: "0"})
     assert SFC_MARKER not in stack.req("GET", route)[3]
+    status, headers, _, body = stack.req("GET", f"/{enhancement}", headers={"Accept-Encoding": "gzip"})
+    assert status == 200 and body == enhancement_source and "content-encoding" not in headers
     stack.restart_server(pop_env=(SFC_ID_ENV,))
     assert SFC_MARKER in stack.req("GET", route)[3]
     command(stack, "retract", article, "Refreshed pilot", "Edited public fixture body.")

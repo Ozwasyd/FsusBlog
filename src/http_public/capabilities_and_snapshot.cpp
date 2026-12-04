@@ -21,6 +21,8 @@ struct PublicArticleSfc {
     std::string version;
     std::string shell;
     std::string fragment;
+    std::string enhancement_url;
+    PrecompressedBlob enhancement;
 };
 
 namespace {
@@ -190,16 +192,16 @@ private:
     std::int64_t day_ = -1;
     char text_[11] = "0000-00-00";
 };
-[[nodiscard]] std::vector<std::uint8_t> maybe_precompress_gzip(std::span<const std::uint8_t> raw) {
+[[nodiscard]] std::vector<std::uint8_t> maybe_precompress_gzip(std::span<const std::uint8_t> raw, int level = 1) {
     if (raw.size() < 1024 || raw.size() > 4 * 1024 * 1024) return {};
-    auto gz = zip::gzip_compress(raw, 1);
+    auto gz = zip::gzip_compress(raw, level);
     if (gz.size() + 64 < raw.size()) return gz;
     return {};
 }
 
-[[nodiscard]] PrecompressedBlob make_precompressed(std::vector<std::uint8_t> raw) {
+[[nodiscard]] PrecompressedBlob make_precompressed(std::vector<std::uint8_t> raw, int level = 1) {
     PrecompressedBlob b;
-    b.gzip = maybe_precompress_gzip(raw);
+    b.gzip = maybe_precompress_gzip(raw, level);
     b.raw = std::move(raw);
     return b;
 }
@@ -390,6 +392,7 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
 constexpr std::size_t kArticleSfcPrewarmLimit = 32;
 constexpr std::size_t kArticleSfcMarkdownLimit = 64 * 1024;
 constexpr std::size_t kArticleSfcHtmlLimit = 256 * 1024;
+constexpr std::size_t kArticleSfcEnhancementLimit = 256 * 1024;
 constexpr std::size_t kLegacyArticleSfcSlotCount = 7;
 constexpr std::array<std::pair<std::string_view, std::string_view>, 8> kArticleSfcSlots{{
     {"title", "text"}, {"date", "text"}, {"body", "trusted-html"}, {"coordinate", "text"},
@@ -445,6 +448,7 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
         const auto* slots = manifest->find("slots");
         const auto* files = manifest->find("files");
         const auto* styles = manifest->find("styles");
+        const auto enhancement_path = manifest->str_or("enhancement");
         const auto slot_count = slots && slots->is_object() ? slots->as_object().size() : 0;
         if ((slot_count != kLegacyArticleSfcSlotCount && slot_count != kArticleSfcSlots.size()) ||
             !files || !files->is_object() || !files->find(html) || files->as_object().size() > 256 ||
@@ -458,12 +462,15 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             return sfc_hex_digest(digest.as_str()) && to_lower_hex(crypto::Sha256::hash(data)) == digest.as_str();
         };
         if (!matches_digest(fragment_bytes, *files->find(html))) throw std::runtime_error("Invalid public-article HTML digest");
+        std::vector<std::uint8_t> enhancement_source;
         for (const auto& [name, digest] : files->as_object()) {
             if (name == html) continue;
-            if (!sfc_asset_path(name) ||
-                !matches_digest(read_sfc_file(caps.web_dist_dir, name, 16 * 1024 * 1024), digest)) {
+            if (!sfc_asset_path(name)) throw std::runtime_error(std::format("Invalid public-article file {}", name));
+            auto data = read_sfc_file(caps.web_dist_dir, name, 16 * 1024 * 1024);
+            if (!matches_digest(data, digest)) {
                 throw std::runtime_error(std::format("Invalid public-article file {}", name));
             }
+            if (name == enhancement_path && data.size() <= kArticleSfcEnhancementLimit) enhancement_source = std::move(data);
         }
         std::size_t marker_count = 0;
         for (std::size_t pos = fragment.find(sfc_slot_marker); pos != std::string::npos;
@@ -513,9 +520,12 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             }
         }
         shell += "</head><body class=\"fsus-root\"><!--fsus-public-content--></body></html>";
+        auto enhancement = make_precompressed(std::move(enhancement_source), 6);
+        if (enhancement.gzip.empty()) enhancement = {};
         return std::make_shared<PublicArticleSfc>(PublicArticleSfc{
             caps.public_article_sfc_id, caps.public_article_editor_prewarm, slot_count == kArticleSfcSlots.size(),
-            std::string(version), std::move(shell), std::move(fragment)});
+            std::string(version), std::move(shell), std::move(fragment),
+            enhancement.gzip.empty() ? std::string{} : std::format("/{}", enhancement_path), std::move(enhancement)});
     } catch (const std::exception& error) {
         std::cerr << "[fsusblog-server] Public article SFC disabled: " << error.what() << '\n';
         return {};
@@ -1192,6 +1202,21 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
         return cold_article_cache->get_or_render(article_id, format, do_render, deferred);
     }
     return do_render();
+}
+
+void Publications::map_sfc_enhancement(http::Router& router) const {
+    if (!article_sfc_ || article_sfc_->enhancement_url.empty()) return;
+    router.add_static_get(article_sfc_->enhancement_url, [sfc = article_sfc_](const http::Request& request) {
+        const bool gzip = request.accepts_gzip();
+        http::Response response;
+        response.shared_body = gzip ? sfc->enhancement.gzip : sfc->enhancement.raw;
+        response.lifetime_guard = sfc;
+        response.set_content_type("text/javascript; charset=utf-8");
+        response.set_header("Cache-Control", "public, max-age=31536000, immutable");
+        response.set_header("Vary", "Accept-Encoding");
+        if (gzip) response.set_header("Content-Encoding", "gzip");
+        return response;
+    });
 }
 
 Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& lease)

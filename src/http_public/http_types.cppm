@@ -389,6 +389,7 @@ public:
     void add(Method method, std::string_view pattern, RouteHandler handler, RouteMetadata meta = {});
     void add_methods(std::span<const Method> methods, std::string_view pattern, RouteHandler handler, RouteMetadata meta = {});
     void add_websocket(std::string_view exact_path, WebSocketHandler ws_handler, bool admin_only_origin = false);
+    void add_static_get(std::string_view exact_path, RouteHandler handler);
     void set_fallback(RouteHandler fallback_handler);
 
     struct MatchResult {
