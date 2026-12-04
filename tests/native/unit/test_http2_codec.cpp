@@ -612,17 +612,30 @@ void test_http2_file_prefetch() {
 
     constexpr std::size_t offset = 31;
     constexpr std::uint32_t burst = 32 * 1024;
+    constexpr std::size_t public_burst = 1024 * 1024;
+    constexpr std::size_t file_window = 256 * 1024;
+    constexpr std::size_t frame_bytes = 16 * 1024;
+    constexpr std::size_t paced_window = 64 * 1024;
+    constexpr std::size_t paced_tail = paced_window + 32 * 1024;
+    constexpr std::array<std::size_t, 5> burst_windows{64 * 1024, file_window, file_window, file_window, 192 * 1024};
     std::vector<std::uint8_t> pattern(96 * 1024);
     for (std::size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<std::uint8_t>((i * 73 + 19) & 255);
+    std::vector<std::uint8_t> public_pattern(public_burst + paced_tail);
+    for (std::size_t i = 0; i < public_pattern.size(); ++i) {
+        public_pattern[i] = static_cast<std::uint8_t>((i * 73 + (i / frame_bytes) * 19) & 255);
+    }
 
     Connection conn;
     bool valid = true;
     const Connection::Dispatch disp = [&](std::uint32_t id, http::Request&) {
         if (id == 5) return http::Response::text("hot");
+        const bool public_file = id == 13 || id == 15;
+        const auto contents = public_file ? std::span<const std::uint8_t>(public_pattern)
+                                          : std::span<const std::uint8_t>(pattern);
         auto f = sys::FileFd::create_unlinked_temp();
         if (id != 11) {
             f.write_all(std::array<std::uint8_t, offset>{});
-            f.write_all(pattern);
+            f.write_all(contents);
             f.write_all(std::array<std::uint8_t, 8>{});
         }
         http::Response r;
@@ -630,12 +643,12 @@ void test_http2_file_prefetch() {
         r.set_content_type("application/octet-stream");
         r.sendfile_fd = f.release();
         r.sendfile_offset = offset;
-        r.sendfile_length = pattern.size();
-        if (id == 3) {
-            r.sendfile_burst_bytes = burst;
+        r.sendfile_length = contents.size();
+        if (id == 3 || public_file) {
+            r.sendfile_burst_bytes = public_file ? public_burst : burst;
             r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
         }
-        if (id == 7) r.sendfile_still_valid = [&valid] { return valid; };
+        if (id == 7 || id == 15) r.sendfile_still_valid = [&valid] { return valid; };
         return r;
     };
 
@@ -652,7 +665,8 @@ void test_http2_file_prefetch() {
         -> std::shared_ptr<Connection::FileRead> {
         ++submissions;
         if (!admit_read) return {};
-        check(!pending && length > 0 && length <= Connection::MaxAdaptiveDataFrame, "At most one bounded file read");
+        const auto cap = id == 13 || id == 15 ? Connection::MaxBurstFileReadWindow : Connection::MaxAdaptiveDataFrame;
+        check(!pending && length > 0 && length <= cap, "At most one bounded file read");
         auto result = std::make_shared<Connection::FileRead>();
         result->length = length;
         pending.emplace(PendingRead{id, fd, read_offset, result});
@@ -742,6 +756,71 @@ void test_http2_file_prefetch() {
     check(pump() == 0 && out.back().type == 3 && out.back().id == 11 &&
           out.back().payload == std::vector<std::uint8_t>{0, 0, 0, 2} && !conn.active(),
           "Truncated file still resets the stream with INTERNAL_ERROR");
+
+    constexpr std::array<std::uint8_t, 6> public_stream_credit{0, 4, 0, 0x20, 0, 0};
+    constexpr std::array<std::uint8_t, 4> public_conn_increment{0, 0x20, 0, 0};
+    check(conn.accept({public_stream_credit, 0, 4, 0}, sink, disp) &&
+          conn.accept({public_conn_increment, 0, 8, 0}, sink, disp) &&
+          conn.accept({get_req, 13, 1, 5}, sink, disp), "Open the production-size media burst with sufficient flow credit");
+    out.clear();
+    const unsigned before_public = submissions;
+    std::size_t burst_sent = 0;
+    for (const auto length : burst_windows) {
+        check(pump() == 0 && pending && pending->offset == offset + burst_sent &&
+              pending->result->length == length, "Start with a 64 KiB read and group later burst bytes");
+        finish_read();
+        for (std::size_t emitted = 0; emitted < length; emitted += frame_bytes) {
+            check(pump() == frame_bytes && out.back().type == 0 && out.back().id == 13 &&
+                  out.back().payload.size() == frame_bytes && out.back().flags == 0,
+                  "A burst window preserves the peer DATA frame size");
+        }
+        burst_sent += length;
+    }
+    check(burst_sent == public_burst && submissions == before_public + burst_windows.size(),
+          "The first MiB uses five read submissions");
+    for (std::size_t sent = 0; sent < paced_tail; sent += paced_window) {
+        const auto length = std::min(paced_window, paced_tail - sent);
+        check(pump() == 0 && pending && pending->offset == offset + public_burst + sent &&
+              pending->result->length == length, "Split the paced tail into reads of at most 64 KiB");
+        finish_read();
+        for (std::size_t emitted = 0; emitted < length; emitted += frame_bytes) {
+            if (sent + emitted > 0) {
+                const auto wake = conn.next_send_wake_ns(now_ns);
+                check(wake > now_ns && pump() == 0, "A buffered paced frame cannot send before its deadline");
+                now_ns = wake;
+            }
+            check(pump() == frame_bytes, "Send the next paced frame at its deadline");
+        }
+    }
+    check(submissions == before_public + burst_windows.size() + 2, "The 96 KiB paced tail uses two read submissions");
+    received.clear();
+    for (const auto& e : out) {
+        if (e.type == 0 && e.id == 13) received.insert(received.end(), e.payload.begin(), e.payload.end());
+    }
+    check(!conn.active() && received == public_pattern && (out.back().flags & 1) != 0,
+          "The windowed response preserves every file byte and the final END_STREAM");
+
+    constexpr std::array<std::uint8_t, 6> limited_credit{0, 4, 0, 2, 0x80, 0};
+    valid = true;
+    check(conn.accept({limited_credit, 0, 4, 0}, sink, disp) &&
+          conn.accept({get_req, 15, 1, 5}, sink, disp) && pump() == 0 && pending &&
+          pending->result->length == burst_windows.front(), "A new stream starts with a 64 KiB read");
+    finish_read();
+    for (std::size_t emitted = 0; emitted < burst_windows.front(); emitted += frame_bytes) {
+        check(pump() == frame_bytes, "Deliver the first read under the initial stream credit");
+    }
+    check(pump() == 0 && pending && pending->offset == offset + burst_windows.front() &&
+          pending->result->length == 96 * 1024, "Remaining stream credit limits the second burst window");
+    finish_read();
+    check(conn.accept({no_window, 0, 4, 0}, sink, disp) && pump() == 0,
+          "A buffered window respects withdrawn credit");
+    check(conn.accept({public_stream_credit, 0, 4, 0}, sink, disp) && pump() == frame_bytes,
+          "Restored credit opens the buffered window");
+    valid = false;
+    out.clear();
+    check(pump() == 0 && out.size() == 1 && out.back().type == 3 && out.back().id == 15 &&
+          out.back().payload == std::vector<std::uint8_t>{0, 0, 0, 8} && !conn.active(),
+          "Revocation discards the rest of a large buffered burst window");
 }
 
 void test_http2_adaptive_transport() {

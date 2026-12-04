@@ -952,12 +952,14 @@ std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_n
             const std::size_t remaining = file.length - stream.sent;
             auto available = std::min({remaining, static_cast<std::size_t>(credit),
                                        static_cast<std::size_t>(stream.send_credit)});
-            if (file.burst_bytes > stream.sent) available = std::min(available, file.burst_bytes - stream.sent);
+            const bool in_burst = file.burst_bytes > stream.sent;
+            if (in_burst) available = std::min(available, file.burst_bytes - stream.sent);
 
             if (!file.read && read_file) {
                 // Start the next read during the pace interval when current flow credit permits it.
+                const auto read_cap = in_burst && stream.sent > 0 ? MaxBurstFileReadWindow : MaxAdaptiveDataFrame;
                 file.read = read_file(stream_ids_[slot], file.fd, file.offset + stream.sent,
-                                      std::min(available, MaxAdaptiveDataFrame));
+                                      std::min(available, read_cap));
                 if (!file.read) file_retry_ns_ = now_ns + FileReadRetryNs;
                 continue;
             }
