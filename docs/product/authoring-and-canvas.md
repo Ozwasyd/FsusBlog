@@ -41,6 +41,7 @@ All high-impact admin mutations are protected by dedicated **45-second one-time 
 - **Trash Purge**: `/api/v2/admin/identity/articles/trash/purge/*` (`PurgeArticleTrash`):
   - Blocked if referenced by `canvas_node` or `canvas_link_plan`.
   - Executes `ArticleTrashPurgeDisposition::HardDelete` (`1`) across 28 tables if the article was never published, commented on, read-tracked, or audited; otherwise executes `SealLedgerRetained` (`2`), setting `purged_at` and purging search/schedule/recent-open rows while preserving immutable audit/publication ledgers.
+- **Draft Taxonomy Assignment**: After locking the owned draft and checking its revision, the command copies its title, body and summary inside PostgreSQL. The new revision inherits rights, media and the cover, sets the requested category and tags, and advances the draft in one PostgreSQL pipeline.
 - **Admin Taxonomy**: 14 routes under `/api/v2/admin/identity/taxonomy/{categories,tags}/*` supporting dependency inspection (`?dependency=<id>`), PoW-gated creation/metadata editing, and deletion (`409` if active or retained references exist).
 
 ### 3.3 Structured Properties (8 Types) & Saved Views
