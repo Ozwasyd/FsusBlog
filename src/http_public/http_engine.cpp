@@ -3156,7 +3156,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         ++queued;
                         return true;
                     };
-                    const std::size_t n = peer.conn.poll_transmit(now_ns, sink, kBatch, read_file);
+                    // QUIC consumes the callback synchronously, so keep its captures on the reactor stack.
+                    const std::size_t n = peer.conn.poll_transmit(now_ns, std::cref(sink), kBatch, read_file);
                     if (queued > 0) {
                         bool wb = false;
 #if defined(__linux__)
