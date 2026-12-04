@@ -72,3 +72,17 @@ python3 tests/web/run_article_pilot.py \
 The runner preserves the same article, comments, database and origin across paired variants and alternates the variant order. Each case uses production assets and Chromium at the four viewport and color-scheme combinations above. Cold visits use a fresh browser context. Warm visits repeat navigation with the same context and browser cache. LCP and JavaScript transfer come from browser performance entries, including script resources initiated through preload. The runner records both network transfer and encoded JavaScript bodies. Click-to-editable starts at the user's click and stops when the existing editor is focused and accepts input. The original route presents the textarea before that click, whereas the pilot loads its editor on intent. Review the timing with that difference in mind.
 
 Review the screenshots, heading geometry, navigation, reading typography and keyboard behavior with the paired measurements. Report the build identities, browser version, environment, unresolved parity issues and cache/rollback results with the PR. Keep shared-runner timings outside CI pass criteria.
+
+For cold LCP diagnostics, run `tests/web/article_pilot_performance.py` with the original and pilot production checkouts. Pass each build as `label=commit=checkout`. The optional optimized checkout adds a second paired comparison. The runner uploads a managed cover through authoring, publishes a separate cover-free article, and alternates both variants against a single disposable database per run. A/A pairs restart the original pilot twice and use a fresh browser context for each visit.
+
+```bash
+python3 tests/web/article_pilot_performance.py \
+  --baseline "legacy=$BASELINE_SHA=$BASELINE_CHECKOUT" \
+  --pilot "original=$PILOT_SHA=$PILOT_CHECKOUT" \
+  --optimized "optimized=$OPTIMIZED_SHA=$OPTIMIZED_CHECKOUT" \
+  --rounds 3 --calibration-rounds 2 --throttled --proof \
+  --output build/article-pilot-cold
+python3 tests/web/summarize_article_pilot.py build/article-pilot-cold
+```
+
+The invoking checkout supplies the fixture server, CLI and Playwright. Each revision uses its exact locked frontend dependencies and its production native build. The cold trace records the browser's LCP elements and URLs, navigation TTFB, resource timings and desktop navigation geometry. The optional CDP profile is 4 Mbit/s in each direction with 40 ms of added latency. The editor exercise times immediate activation and separate 250 ms hover and keyboard focus intents. Keep the raw observations and A/A spread alongside the paired summary.
