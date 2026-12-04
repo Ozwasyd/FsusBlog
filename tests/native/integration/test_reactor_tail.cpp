@@ -140,106 +140,131 @@ struct LatencySummary {
     }
 };
 
-class ColdBurstWindow {
+class ProbeWindow {
 public:
-    ColdBurstWindow(const http::HttpServer& server, int hot_clients, int cold_clients)
-        : server_(server), connecting_(hot_clients + cold_clients), probing_(hot_clients), cold_drivers_(cold_clients),
-          hot_last_reply_ns_(static_cast<std::size_t>(hot_clients)) {}
+    ProbeWindow(const http::HttpServer& server, int hot_clients, int drivers)
+        : server_(server), connecting_(hot_clients + drivers), probing_(hot_clients), pending_drivers_(drivers),
+          hot_last_sample_ns_(static_cast<std::size_t>(hot_clients)) {}
 
     void wait_for_start() noexcept {
         if (connecting_.fetch_sub(1, std::memory_order_acq_rel) == 1) open();
         start_.wait();
     }
 
-    void hot_client_done(std::size_t client, std::int64_t last_reply_ns) noexcept {
-        hot_last_reply_ns_[client] = last_reply_ns;
+    void note_first_sample(std::int64_t sample_ns) noexcept {
+        std::int64_t expected = 0;
+        if (first_sample_ns_.compare_exchange_strong(expected, sample_ns, std::memory_order_relaxed)) {
+            first_sample_.release();
+        }
+    }
+
+    [[nodiscard]] std::int64_t wait_for_first_sample() noexcept {
+        if (stopped() || !first_sample_.try_acquire_until(time_point(deadline_ns_))) return 0;
+        return first_sample_ns();
+    }
+
+    [[nodiscard]] std::int64_t first_sample_ns() const noexcept {
+        return std::max<std::int64_t>(0, first_sample_ns_.load(std::memory_order_relaxed));
+    }
+
+    void hot_client_done(std::size_t client, std::int64_t last_sample_ns) noexcept {
+        hot_last_sample_ns_[client] = last_sample_ns;
         if (probing_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             deferred_at_end_ = server_.stats().fast_path_deferred_total;
             stopped_.store(true, std::memory_order_release);
         }
     }
 
-    void cold_driver_ready(std::int64_t completed_ns) noexcept {
-        auto latest = cold_coverage_ns_.load(std::memory_order_relaxed);
+    void driver_covered(std::int64_t completed_ns) noexcept {
+        auto latest = coverage_ns_.load(std::memory_order_relaxed);
         while (latest < completed_ns &&
-               !cold_coverage_ns_.compare_exchange_weak(latest, completed_ns, std::memory_order_relaxed)) {}
-        cold_drivers_.fetch_sub(1, std::memory_order_acq_rel);
+               !coverage_ns_.compare_exchange_weak(latest, completed_ns, std::memory_order_relaxed)) {}
+        pending_drivers_.fetch_sub(1, std::memory_order_acq_rel);
     }
 
-    [[nodiscard]] bool needs_more_probes(std::int64_t last_reply_ns) const noexcept {
-        return (cold_drivers_.load(std::memory_order_acquire) != 0 ||
-                last_reply_ns < cold_coverage_ns_.load(std::memory_order_relaxed)) && monotonic_ns() < deadline_ns_;
+    [[nodiscard]] bool needs_more_probes(std::int64_t last_sample_ns) const noexcept {
+        return !stopped() && (pending_drivers_.load(std::memory_order_acquire) != 0 ||
+                last_sample_ns <= coverage_ns_.load(std::memory_order_relaxed)) && monotonic_ns() < deadline_ns_;
     }
 
     [[nodiscard]] bool covered() const noexcept {
-        return cold_drivers_.load(std::memory_order_acquire) == 0 &&
-            cold_coverage_ns_.load(std::memory_order_relaxed) <= std::ranges::max(hot_last_reply_ns_);
+        return pending_drivers_.load(std::memory_order_acquire) == 0 &&
+            coverage_ns_.load(std::memory_order_relaxed) < std::ranges::max(hot_last_sample_ns_);
     }
 
     void cancel_start() noexcept {
         stopped_.store(true, std::memory_order_release);
+        note_first_sample(-1);
         open();
     }
 
     [[nodiscard]] bool stopped() const noexcept { return stopped_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::int64_t start_ns() const noexcept { return start_ns_; }
     [[nodiscard]] std::uint64_t probe_window_deferrals() const noexcept { return deferred_at_end_ - deferred_at_start_; }
+    static std::chrono::steady_clock::time_point time_point(std::int64_t ns) noexcept {
+        return std::chrono::steady_clock::time_point{} + std::chrono::nanoseconds(ns);
+    }
 
 private:
     void open() noexcept {
         if (!opened_.test_and_set(std::memory_order_acq_rel)) {
             deferred_at_start_ = server_.stats().fast_path_deferred_total;
-            deadline_ns_ = monotonic_ns() + std::chrono::nanoseconds(std::chrono::seconds(5)).count();
+            start_ns_ = monotonic_ns();
+            deadline_ns_ = start_ns_ + std::chrono::nanoseconds(std::chrono::seconds(5)).count();
             start_.count_down();
         }
     }
 
     const http::HttpServer& server_;
-    std::atomic<int> connecting_, probing_, cold_drivers_;
+    std::atomic<int> connecting_, probing_, pending_drivers_;
     std::latch start_{1};
+    std::binary_semaphore first_sample_{0};
+    std::atomic<std::int64_t> first_sample_ns_{0};
     std::atomic_flag opened_{};
     std::atomic<bool> stopped_{false};
     std::uint64_t deferred_at_start_ = 0, deferred_at_end_ = 0;
-    std::int64_t deadline_ns_ = 0;
-    std::atomic<std::int64_t> cold_coverage_ns_{0};
-    std::vector<std::int64_t> hot_last_reply_ns_;
+    std::int64_t start_ns_ = 0, deadline_ns_ = 0;
+    std::atomic<std::int64_t> coverage_ns_{0};
+    std::vector<std::int64_t> hot_last_sample_ns_;
 };
 
 struct ProbeSchedule {
     std::chrono::nanoseconds span;
     std::int64_t origin_ns = 0;
     std::vector<std::int64_t> issued_ns;
+    std::vector<std::int64_t> last_issued_ns;
+    std::vector<unsigned> reanchors;
 
-    [[nodiscard]] std::int64_t planned_ns(std::size_t slot) const noexcept {
-        return origin_ns + span.count() * static_cast<std::int64_t>(slot) /
-            static_cast<std::int64_t>(issued_ns.size() - 1);
+    [[nodiscard]] std::int64_t offset_ns(std::size_t slot) const noexcept {
+        return span.count() * static_cast<std::int64_t>(slot) / static_cast<std::int64_t>(issued_ns.size() - 1);
     }
 };
 
 LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, int num_clients, int reqs_per_client,
-                                    ColdBurstWindow* burst = nullptr, ProbeSchedule* schedule = nullptr,
-                                    LatencySummary* full_burst_summary = nullptr) {
-    require(!burst || !schedule, "Cold burst probes have no fixed issue schedule");
+                                    ProbeWindow* window = nullptr, ProbeSchedule* schedule = nullptr,
+                                    LatencySummary* full_window_summary = nullptr) {
     struct Measurements {
         explicit Measurements(int clients) : per_client_ok_lats(static_cast<std::size_t>(clients)) {}
         std::vector<std::vector<double>> per_client_ok_lats;
         std::atomic<std::size_t> attempted{0}, ok200{0}, t503{0}, other_http{0}, timeouts{0}, transport_err{0};
     };
-    Measurements initial(num_clients), continued(burst ? num_clients : 0);
-    std::vector<std::int64_t> initial_finished(burst ? static_cast<std::size_t>(num_clients) : 0);
+    Measurements initial(num_clients), continued(window ? num_clients : 0);
+    std::vector<std::int64_t> initial_finished(window ? static_cast<std::size_t>(num_clients) : 0);
     const std::size_t total_attempted = static_cast<std::size_t>(num_clients) * static_cast<std::size_t>(reqs_per_client);
+    for (auto& latencies : initial.per_client_ok_lats) latencies.reserve(static_cast<std::size_t>(reqs_per_client));
     if (schedule) {
         require(total_attempted > 1, "A probe schedule spans at least two request issues");
         schedule->issued_ns.assign(total_attempted, 0);
+        schedule->last_issued_ns.assign(static_cast<std::size_t>(num_clients), 0);
+        schedule->reanchors.assign(static_cast<std::size_t>(num_clients), 0);
     }
     const std::int64_t t0 = monotonic_ns();
-    if (schedule) schedule->origin_ns = t0;
     {
         std::vector<std::jthread> threads;
         threads.reserve(static_cast<std::size_t>(num_clients));
         for (int c = 0; c < num_clients; ++c) {
             auto probe = [&, c]() {
                 const auto client = static_cast<std::size_t>(c);
-                initial.per_client_ok_lats[client].reserve(static_cast<std::size_t>(reqs_per_client));
                 std::unique_ptr<KeepAliveBenchClient> cli;
                 const auto record_exception = [](Measurements& measurements, std::string_view message) {
                     if (message.find("timed out") != std::string_view::npos) {
@@ -249,29 +274,36 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                     }
                 };
                 int first_request = 0;
-                std::int64_t last_reply_ns = 0;
-                if (burst) {
+                std::int64_t last_sample_ns = 0;
+                if (window) {
                     try { cli = std::make_unique<KeepAliveBenchClient>(port); }
                     catch (const std::exception& e) { record_exception(initial, e.what()); first_request = 1; }
                     catch (...) { initial.transport_err.fetch_add(1, std::memory_order_relaxed); first_request = 1; }
-                    burst->wait_for_start();
-                    if (burst->stopped()) return;
+                    window->wait_for_start();
+                    if (window->stopped()) return;
                 }
-                for (int i = first_request; i < reqs_per_client || (burst && burst->needs_more_probes(last_reply_ns)); ++i) {
+                auto issue_origin = window ? window->start_ns() : t0;
+                const auto client_interval_ns = schedule ? schedule->offset_ns(static_cast<std::size_t>(num_clients)) : 0;
+                for (int i = first_request; !window || !window->stopped(); ++i) {
+                    if (i >= reqs_per_client && (!window || !window->needs_more_probes(last_sample_ns))) break;
                     auto& measurements = i < reqs_per_client ? initial : continued;
                     if (i >= reqs_per_client) continued.attempted.fetch_add(1, std::memory_order_relaxed);
                     try {
                         if (!cli) cli = std::make_unique<KeepAliveBenchClient>(port);
                         const auto slot = static_cast<std::size_t>(i * num_clients + c);
-                        if (schedule) {
-                            const auto issue_time = std::chrono::steady_clock::time_point{} +
-                                std::chrono::nanoseconds(schedule->planned_ns(slot));
-                            std::this_thread::sleep_until(issue_time);
-                        }
+                        const auto planned_issue_ns = schedule ? issue_origin + schedule->offset_ns(slot) : 0;
+                        if (schedule) std::this_thread::sleep_until(ProbeWindow::time_point(planned_issue_ns));
                         auto r = cli->get(path, true);
+                        if (schedule && r.issued_ns - planned_issue_ns >= client_interval_ns) {
+                            // A paused client resumes from its actual issue; it never drains old slots at RTT speed.
+                            issue_origin += r.issued_ns - planned_issue_ns;
+                            ++schedule->reanchors[client];
+                        }
                         if (r.status == 200) {
-                            last_reply_ns = r.completed_ns;
-                            if (schedule) schedule->issued_ns[slot] = r.issued_ns;
+                            const auto sample_ns = schedule ? r.issued_ns : r.completed_ns;
+                            if (window && last_sample_ns == 0) window->note_first_sample(sample_ns);
+                            last_sample_ns = sample_ns;
+                            if (schedule && i < reqs_per_client) schedule->issued_ns[slot] = r.issued_ns;
                             measurements.per_client_ok_lats[client].push_back(r.latency_us);
                             measurements.ok200.fetch_add(1, std::memory_order_relaxed);
                         } else if (r.status == 503) {
@@ -290,19 +322,21 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                         measurements.transport_err.fetch_add(1, std::memory_order_relaxed);
                         cli.reset();
                     }
-                    if (burst && i + 1 == reqs_per_client) initial_finished[client] = monotonic_ns();
+                    if (window && i + 1 == reqs_per_client) initial_finished[client] = monotonic_ns();
                 }
-                if (burst) burst->hot_client_done(client, last_reply_ns);
+                if (schedule) schedule->last_issued_ns[client] = last_sample_ns;
+                if (window) window->hot_client_done(client, last_sample_ns);
             };
             try {
                 threads.emplace_back(probe);
             } catch (...) {
-                if (burst) burst->cancel_start();
+                if (window) window->cancel_start();
                 throw;
             }
         }
     }
     const auto finished = monotonic_ns();
+    if (schedule) schedule->origin_ns = window ? window->start_ns() : t0;
     auto summarize = [&](const Measurements* extra, std::int64_t finish) {
         const auto wall_s = std::max(1e-6, static_cast<double>(finish - t0) / 1e9);
         const auto count = [&](auto field) {
@@ -336,8 +370,8 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
             .ok_max_us = ok_all.empty() ? 0.0 : ok_all.back(),
         };
     };
-    if (full_burst_summary) *full_burst_summary = summarize(&continued, finished);
-    const auto initial_finish = burst ? *std::ranges::max_element(initial_finished) : finished;
+    if (full_window_summary) *full_window_summary = summarize(&continued, finished);
+    const auto initial_finish = window ? *std::ranges::max_element(initial_finished) : finished;
     return summarize(nullptr, initial_finish);
 }
 
@@ -345,6 +379,16 @@ struct PacedFileTrace {
     std::atomic<unsigned> paced_attempts{0};
     std::atomic<std::int64_t> last_paced_attempt_ns{0};
     std::atomic<std::int64_t> released_ns{0};
+
+    [[nodiscard]] std::int64_t completion_after(std::int64_t first_issue_ns) const noexcept {
+        const auto released = released_ns.load(std::memory_order_acquire);
+        const auto last_attempt = last_paced_attempt_ns.load(std::memory_order_relaxed);
+        if (first_issue_ns < last_attempt && last_attempt <= released &&
+            paced_attempts.load(std::memory_order_relaxed) >= 2) {
+            return released;
+        }
+        return 0;
+    }
 };
 
 void probe_cold_flight_worker_contention() {
@@ -703,7 +747,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     // Scenario B: each cold driver runs a first pass and a repeat pass while hot probes are active.
     // Always score the original 2,000 probes separately so extra samples cannot dilute their tail.
     constexpr int cold_clients = 8, hot_clients = 4, keys_per_client = 75;
-    ColdBurstWindow burst(srv, hot_clients, cold_clients);
+    ProbeWindow burst(srv, hot_clients, cold_clients);
     std::atomic<int> cold_ok{0}, cold_503{0}, cold_err{0}, cold_to{0};
     std::array<std::uint64_t, cold_clients> cold_repeats{};
     std::vector<std::jthread> cold_attackers;
@@ -743,7 +787,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                         succeeded.set(slot);
                         if (!covered && repeated >= keys_per_client && succeeded.all()) {
                             covered = true;
-                            burst.cold_driver_ready(res.completed_ns);
+                            burst.driver_covered(res.completed_ns);
                         }
                     } else if (res.status == 503) { cold_503.fetch_add(1, std::memory_order_relaxed); cli.reset(); }
                     else { cold_err.fetch_add(1, std::memory_order_relaxed); cli.reset(); }
@@ -841,15 +885,59 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
             socket.write_all(as_bytes(partial));
         }
         std::array<sys::BlockingSocket, paced_clients> file_clients;
-        for (std::size_t i = 0; i < file_clients.size(); ++i) {
-            auto& socket = file_clients[i];
-            socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
-            const auto request = std::format(
-                "GET /paced-128k?client={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-                first_trace + i, port);
-            socket.write_all(as_bytes(request));
-        }
-        const auto hot = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500, nullptr, schedule);
+        const auto start_file_clients = [&](const ProbeWindow* window = nullptr) {
+            for (std::size_t i = 0; i < file_clients.size() && (!window || !window->stopped()); ++i) {
+                auto& socket = file_clients[i];
+                socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
+                const auto request = std::format(
+                    "GET /paced-128k?client={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    first_trace + i, port);
+                socket.write_all(as_bytes(request));
+            }
+        };
+        if (!schedule) start_file_clients();
+        const auto traces = std::span(paced_traces).subspan(first_trace, paced_clients);
+        LatencySummary full_window;
+        std::int64_t paced_window_start = 0;
+        bool paced_window_covered = false;
+        const auto hot = [&] {
+            if (!schedule) return run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500);
+            ProbeWindow window(srv, 4, 1);
+            std::exception_ptr driver_error;
+            std::jthread driver([&] {
+                window.wait_for_start();
+                const auto first_issue = window.wait_for_first_sample();
+                if (first_issue == 0) return;
+                try {
+                    start_file_clients(&window);
+                } catch (...) {
+                    driver_error = std::current_exception();
+                    window.cancel_start();
+                    return;
+                }
+                while (window.needs_more_probes(0)) {
+                    for (const auto& trace : traces) {
+                        if (const auto completed = trace.completion_after(first_issue)) {
+                            window.driver_covered(completed);
+                            return;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            });
+            try {
+                const auto probes = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500,
+                                                          &window, schedule, &full_window);
+                driver.join();
+                if (driver_error) std::rethrow_exception(driver_error);
+                paced_window_start = window.first_sample_ns();
+                paced_window_covered = window.covered();
+                return probes;
+            } catch (...) {
+                window.cancel_start();
+                throw;
+            }
+        }();
 
         // Unread file clients may be buffered by TCP. Drain only after the last hot sample.
         std::array<std::uint8_t, 1> trailing{};
@@ -879,7 +967,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                 const auto issue = schedule->issued_ns[slot];
                 if (issue == 0) continue;
                 actual.push_back(issue);
-                max_issue_lag = std::max(max_issue_lag, issue - schedule->planned_ns(slot));
+                max_issue_lag = std::max(max_issue_lag, issue - schedule->origin_ns - schedule->offset_ns(slot));
             }
             std::ranges::sort(actual);
             if (!actual.empty()) {
@@ -887,26 +975,25 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                 for (std::size_t i = 1; i < actual.size(); ++i) {
                     max_issue_gap = std::max(max_issue_gap, actual[i] - actual[i - 1]);
                 }
-                for (const auto& trace : std::span(paced_traces).subspan(first_trace, paced_clients)) {
-                    const auto released = trace.released_ns.load(std::memory_order_acquire);
-                    const auto last_attempt = trace.last_paced_attempt_ns.load(std::memory_order_relaxed);
-                    if (actual.front() < last_attempt && last_attempt <= released && released < actual.back() &&
-                        trace.paced_attempts.load(std::memory_order_relaxed) >= 2) {
+                const auto last_issue = std::ranges::max(schedule->last_issued_ns);
+                for (const auto& trace : traces) {
+                    if (const auto completed = trace.completion_after(paced_window_start); completed && completed < last_issue) {
                         ++completed_in_probe;
                     }
                 }
                 schedule_receipt = std::format(
-                    ", planned_span={:.1f}ms, issue_span={:.1f}ms, planned_gap={:.1f}us, max_issue_gap={:.1f}us, "
-                    "max_issue_lag={:.1f}us, paced_completed_in_probe={}",
+                    ", planned_span={:.1f}ms, issue_span={:.1f}ms, planned_gap={:.1f}us, initial_max_issue_gap={:.1f}us, "
+                    "initial_max_nominal_lag={:.1f}us, schedule_reanchors={}, paced_completed_in_probe={}",
                     static_cast<double>(schedule->span.count()) / 1e6,
-                    static_cast<double>(actual.back() - actual.front()) / 1e6,
-                    static_cast<double>(schedule->planned_ns(1) - schedule->origin_ns) / 1000.0,
+                    static_cast<double>(last_issue - actual.front()) / 1e6,
+                    static_cast<double>(schedule->offset_ns(1)) / 1000.0,
                     static_cast<double>(max_issue_gap) / 1000.0, static_cast<double>(max_issue_lag) / 1000.0,
-                    completed_in_probe);
+                    std::accumulate(schedule->reanchors.begin(), schedule->reanchors.end(), 0u), completed_in_probe);
             }
         }
         print_summary(label, hot, std::format(" [evicted={}, partial_eofs={}, exact_files={}{}]",
                       evicted, partial_eofs, exact_files, schedule_receipt));
+        if (schedule && full_window.attempted > hot.attempted) print_summary("[D] Full Paced Completion Window", full_window);
         check(hot.ok_200 == 2000 && hot.total_failures() == 0 && hot.ok_p99_us < 2500.0,
               "Scenario D: 100% 200 OK (0 failures) and ok-P99 <2.5ms under partial headers and unread paced files");
         check(evicted >= partial_clients.size() && partial_eofs == partial_clients.size(),
@@ -915,30 +1002,65 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
         if (schedule) {
             // A full 128 KiB response needs at least two paced steps after its 16 KiB burst.
             // The last callback and release bracket the final send. Exact bodies rule out an abort.
-            check(completed_in_probe > 0, "Scenario D: a paced file completed between actual hot request issues");
+            check(paced_window_covered && completed_in_probe > 0,
+                  "Scenario D: a paced file completed between actual hot request issues before the probe deadline");
+            check(full_window.ok_200 == full_window.attempted && full_window.total_failures() == 0 &&
+                  full_window.ok_p99_us < 2500.0,
+                  "Scenario D: every probe succeeded and 200-OK P99 remained <2.5ms through paced completion");
         }
     };
     run_connection_workload("[D] Closed Loop, 32 Partial + 16 Paced", 0, nullptr);
-    ProbeSchedule paced_schedule{.span = std::chrono::milliseconds(170), .issued_ns = {}};
+    ProbeSchedule paced_schedule{.span = std::chrono::milliseconds(170), .issued_ns = {}, .last_issued_ns = {}, .reanchors = {}};
     run_connection_workload("[D] Scheduled, 32 Partial + 16 Paced", paced_clients, &paced_schedule);
 
     // Scenario C: Adversarial High-Frequency Live Snapshot Swaps (20 full swaps while probing 1 reactor!)
     std::vector<std::shared_ptr<server::PublicSnapshot>> prebuilt_snaps;
     for (std::int64_t g = 2; g <= 21; ++g) prebuilt_snaps.push_back(build_snapshot(g, 100, 1300));
-    std::atomic<bool> swap_done{false};
+    ProbeWindow swaps(srv, 4, 1);
+    std::size_t swap_count = 0;
+    std::exception_ptr swap_error;
     std::jthread swapper([&]() {
-        for (auto& ns : prebuilt_snaps) {
-            pubs.store_snapshot(std::move(ns));
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        swaps.wait_for_start();
+        if (swaps.wait_for_first_sample() == 0) return;
+        try {
+            for (auto& ns : prebuilt_snaps) {
+                if (swaps.stopped()) return;
+                pubs.store_snapshot(std::move(ns));
+                if (++swap_count == prebuilt_snaps.size()) {
+                    swaps.driver_covered(monotonic_ns());
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            }
+        } catch (...) {
+            swap_error = std::current_exception();
+            swaps.cancel_start();
         }
-        swap_done.store(true, std::memory_order_release);
     });
-    auto s_swap = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500);
+    LatencySummary full_swap;
+    const auto s_swap = [&] {
+        try {
+            return run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500, &swaps, nullptr, &full_swap);
+        } catch (...) {
+            swaps.cancel_start();
+            throw;
+        }
+    }();
     swapper.join();
-    print_summary("[C] Under 20 Live Snapshot Swaps (1 IO)", s_swap);
-    check(s_swap.other_http_errors == 0 && s_swap.timeouts == 0 && s_swap.transport_errors == 0 &&
-          (s_swap.ok_200 + s_swap.transient_503) == 2000 && s_swap.ok_200 >= 1980 && s_swap.ok_p99_us < 2500.0,
-          "Scenario C: live snapshot swaps had 0 transport/timeout errors, <1% transient flip-503, and ok-P99 <2.5ms");
+    if (swap_error) std::rethrow_exception(swap_error);
+    print_summary("[C] Under 20 Live Snapshot Swaps (1 IO)", s_swap, std::format(" [swaps={}]", swap_count));
+    if (full_swap.attempted > s_swap.attempted) print_summary("[C] Full Snapshot Swap Window", full_swap);
+    check(swap_count == prebuilt_snaps.size() && swaps.covered(),
+          "Scenario C: all 20 swaps completed during the successful hot probe window");
+    const auto swap_window_passes = [](const LatencySummary& summary) {
+        return summary.total_failures() == summary.transient_503 &&
+            summary.ok_200 + summary.transient_503 == summary.attempted &&
+            summary.transient_503 * 100 <= summary.attempted && summary.ok_p99_us < 2500.0;
+    };
+    check(s_swap.attempted == 2000 && swap_window_passes(s_swap),
+          "Scenario C: first 2,000 probes had no transport or timeout errors, at most 1% transient flip-503, and ok-P99 <2.5ms");
+    check(swap_window_passes(full_swap),
+          "Scenario C: the full swap window met the same error and 2.5ms latency limits");
 
     srv.stop();
 
