@@ -1,6 +1,7 @@
 """E2E Domain 04: Private media, HTTP/2 sendfile, Canvas, DOCX/EPUB exports, governance & permanent trash purge."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import struct
@@ -450,6 +451,53 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
             self.assertEqual(s.sql(publication_state), old_publication)
             st, _, _, raw = s.req("GET", published_path)
             self.assertEqual((st, raw), (200, published))
+
+            retained_summary = "Retain this summary after retracting."
+            st, _, _, raw = s.req("POST", summary_path,
+                                  encode_aeds(33016, command(latest) + aeds_text(retained_summary)), auth)
+            self.assertEqual(st, 200, raw)
+            latest += 1
+            retract_key = uuid.uuid4()
+            retract = encode_aeds(32771, struct.pack("<iq", article_id, latest) + retract_key.bytes
+                                  + aeds_text("Request title") + aeds_text("Request body"))
+            retract_path = "/api/v2/authoring/retract.aeds"
+            next_revision = latest + 1
+            coordinates = struct.pack("<iq", article_id, next_revision)
+            expected_draft = encode_aeds(32770, coordinates + aeds_text(title) + aeds_text(body) + b"\x00")
+            st, hdr, _, raw = s.req("POST", retract_path, retract, auth)
+            self.assertEqual((st, raw), (200, expected_draft))
+            self.assertIn("no-store", hdr["cache-control"])
+            st, _, _, raw = s.req("POST", retract_path, retract, auth)
+            self.assertEqual(st, 409)
+            self.assertIn(b"Article revision changed.", decode_aeds(raw)[1])
+            self.assertEqual(s.req("GET", published_path)[0], 404)
+
+            st, _, _, raw = s.req("GET", summary_read, headers=auth)
+            self.assertEqual((st, raw), (200, encode_aeds(33017, coordinates + aeds_text(retained_summary))))
+            fingerprint = hashlib.sha256(f"retract|{article_id}|{latest}".encode()).hexdigest()
+            self.assertEqual(s.sql(f"""
+                SELECT a.revision = r.revision AND a.published_revision IS NULL
+                    AND a.title = r.title AND a.body = r.body AND r.title = old.title AND r.body = old.body
+                    AND receipt.title = r.title AND receipt.body = r.body AND NOT receipt.published
+                    AND receipt.fingerprint = decode('{fingerprint}', 'hex')
+                    AND NOT EXISTS (SELECT 1 FROM public.article_publication WHERE article_id = a.id)
+                    AND EXISTS (SELECT 1 FROM public.article_revision_category
+                        WHERE article_id = a.id AND revision = r.revision AND category_id = {s.cat_id})
+                    AND ARRAY(SELECT tag_id FROM public.article_revision_tag
+                        WHERE article_id = a.id AND revision = r.revision ORDER BY tag_id) =
+                        ARRAY(SELECT tag_id FROM public.article_revision_tag
+                        WHERE article_id = a.id AND revision = old.revision ORDER BY tag_id)
+                    AND EXISTS (SELECT 1 FROM public.article_revision_media
+                        WHERE article_id = a.id AND revision = r.revision AND asset_id = '{cover}')
+                    AND EXISTS (SELECT 1 FROM public.article_revision_cover
+                        WHERE article_id = a.id AND revision = r.revision AND asset_id = '{cover}')
+                FROM public.article a
+                JOIN public.article_revision r ON r.article_id = a.id AND r.revision = {next_revision}
+                JOIN public.article_revision old ON old.article_id = a.id AND old.revision = {latest}
+                JOIN public.article_command receipt ON receipt.article_id = a.id AND receipt.revision = r.revision
+                    AND receipt.command_id = '{retract_key}'
+                WHERE a.id = {article_id}
+            """), "t")
 
 
 if __name__ == "__main__":
