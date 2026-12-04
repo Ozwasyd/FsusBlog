@@ -13,7 +13,7 @@ export type EditorOptions = ArticleCoordinate & {
 }
 
 export interface MountedEditor {
-  open(intent: EditorIntent): void
+  open(intent: EditorIntent, focus: boolean): void
   clearReply(): void
   setWriteEnabled(value: boolean): void
   dispose(): void

@@ -123,6 +123,7 @@ def main() -> None:
     mode.add_argument("--read-only", action="store_true", help="Measure navigation without opening the editor")
     mode.add_argument("--editor-only", action="store_true", help="Measure the editor on the cover-free article")
     parser.add_argument("--optimized-only", action="store_true", help="Compare the pilot and optimized builds after legacy calibration")
+    parser.add_argument("--idle-profile", action="store_true", help="Measure editor readiness, idle warming and click feedback")
     parser.add_argument("--proof", action="store_true", help="Also verify the counted dwell receipt through Chromium")
     parser.add_argument("--output", type=pathlib.Path, required=True)
     args = parser.parse_args()
@@ -130,10 +131,12 @@ def main() -> None:
         parser.error("Round counts must be positive.")
     if args.optimized_only and not args.optimized:
         parser.error("--optimized-only requires an optimized build.")
+    if args.idle_profile and not args.optimized_only:
+        parser.error("--idle-profile measures two pilot builds and requires --optimized-only.")
     if not args.output.is_absolute():
         args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
-    runner = pathlib.Path(__file__).with_suffix(".mjs")
+    runner = pathlib.Path(__file__).with_name("article_pilot_idle.mjs") if args.idle_profile else pathlib.Path(__file__).with_suffix(".mjs")
 
     with isolated_stack(prefix="fsusblog_perf_", extra_env={"FSUSBLOG_WEB_DIST_DIR": args.pilot["dist"]}) as stack:
         title = "Pilot < & article"

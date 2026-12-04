@@ -8,6 +8,7 @@ import { observeVisibleArticleRead, type ArticleCoordinate } from '../visible-ar
 import { readingText, type PublicMessage, type ReadingLocale } from './locale'
 import { startReaderComments } from './reader-comments'
 import { readerPreferences } from './reader-preferences'
+import { observeReaderReadiness } from './reader-readiness'
 
 const root = document.querySelector<HTMLElement>('[data-fsus-article-pilot]')
 const themeKey = 'fsus.ui.themeMode'
@@ -146,7 +147,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   }
   theme(mode)
   setLegal()
-  void Promise.all([getSiteSeo(signal).catch(() => undefined), getSiteCompliance(signal).catch(() => undefined)])
+  const chromeReady = Promise.all([getSiteSeo(signal).catch(() => undefined), getSiteCompliance(signal).catch(() => undefined)])
     .then(([brand, legal]) => {
       if (signal.aborted) return
       seo = brand
@@ -165,7 +166,8 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   const section = root.querySelector<HTMLElement>('[data-reader-comments]')!
   section.querySelector<HTMLAnchorElement>('[data-comment-sign-in] a')!.href =
     '/login?' + new URLSearchParams({ redirect: location.pathname + '#article-comments-title' })
-  startReaderComments({ coordinate, section, locale, session, signal })
+  let canWarm = () => false
+  const comments = startReaderComments({ coordinate, section, locale, session, canWarm: () => canWarm(), signal })
 
   const date = root.querySelector<HTMLTimeElement>('[data-article-taxonomy] time')!
   date.dateTime = date.textContent?.trim() ?? ''
@@ -206,7 +208,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
     }
   }
   root.querySelector('[data-article-reload-images]')?.addEventListener('click', () => void images(), { signal })
-  void article.then(value => {
+  const articleReady = article.then(value => {
     if (signal.aborted || value.id !== id || value.publication !== publication) return
     if (managedArticleCoverDigest(value)) {
       const cover = root.querySelector<HTMLImageElement>('[data-article-cover]')!
@@ -227,7 +229,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   }).catch(() => undefined)
 
   const neighbors = root.querySelector<HTMLElement>('[data-article-neighbors]')!
-  void publicRelatedReading(id, publication, signal).then(value => {
+  const neighborsReady = publicRelatedReading(id, publication, signal).then(value => {
     if (signal.aborted) return
     for (const side of ['previous', 'next'] as const) {
       const target = value[side]
@@ -239,6 +241,16 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
     }
     neighbors.hidden = !value.previous && !value.next
   }).catch(() => undefined)
+
+  canWarm = observeReaderReadiness({
+    root,
+    body: root.querySelector<HTMLElement>('[data-fsus-article-read-body]')!,
+    initial: Promise.all([articleReady, chromeReady, neighborsReady, comments.initial]),
+    commentsSettled: comments.settled,
+    navigationOpen: () => !search.panel.hidden || !menu.panel.hidden,
+    warm: () => comments.warmEditor('idle'),
+    signal,
+  })
 }
 
 if (root) {

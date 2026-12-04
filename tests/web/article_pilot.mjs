@@ -29,6 +29,8 @@ async function context(viewport, colorScheme, mobile, signedIn = false) {
   const ctx = await browser.newContext({ viewport, colorScheme, isMobile: mobile, hasTouch: mobile, locale: 'zh-CN' })
   if (signedIn) await ctx.addCookies(job.cookies.map(([name, value]) => ({ name, value, url: job.origin, httpOnly: true })))
   await ctx.addInitScript(() => {
+    // This suite checks the explicit-only path, including retry and zero speculative requests.
+    Object.defineProperty(navigator, 'connection', { value: { saveData: true } })
     window.articleLcp = 0
     new PerformanceObserver(list => {
       for (const entry of list.getEntries()) window.articleLcp = entry.startTime

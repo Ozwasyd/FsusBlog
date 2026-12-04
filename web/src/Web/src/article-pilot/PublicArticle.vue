@@ -95,7 +95,8 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
             </p>
             <button type="button" class="comment-action public-comment-btn" hidden v-bind="{ 'data-comment-write': '', 'data-reader-text': 'comment.leave' }">{{ text('comment.leave') }}</button>
             <button type="button" class="comment-action public-comment-btn" hidden v-bind="{ 'data-comment-anonymous': '', 'data-reader-text': 'comment.anon.open' }">{{ text('comment.anon.open') }}</button>
-            <p class="comment-status" role="alert" hidden v-bind="{ 'data-comment-editor-error': '', 'data-reader-text': 'comment.loadFailed' }">{{ text('comment.loadFailed') }}</p>
+            <p class="comment-editor-loading" role="status" aria-atomic="true" v-bind="{ 'data-comment-editor-loading': '' }"></p>
+            <p class="comment-status" role="alert" hidden v-bind="{ 'data-comment-editor-error': '' }"></p>
             <button type="button" class="comment-action" hidden v-bind="{ 'data-comment-editor-retry': '', 'data-reader-text': 'comment.retry' }">{{ text('comment.retry') }}</button>
             <div class="comment-composer-slot" tabindex="-1" v-bind="{ 'data-comment-editor': '' }"></div>
             <template v-bind="{ 'data-comment-template': '' } as HTMLAttributes">
@@ -146,6 +147,28 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
 <style scoped>
 [data-fsus-article-pilot] :deep([hidden]) { display: none !important; }
 button:not(.site-header-text-action), select, input { font: inherit; }
+.comment-editor-loading { margin: 0; }
+.comment-editor-loading:not(:empty) {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  min-block-size: 2rem;
+  color: var(--fsus-color-text-muted);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .comment-editor-loading:not(:empty) { animation: comment-loading-in 150ms ease-out; }
+  .comment-editor-loading:not(:empty)::before {
+    content: '';
+    inline-size: .75rem;
+    block-size: .75rem;
+    border: 2px solid currentColor;
+    border-inline-end-color: transparent;
+    border-radius: 50%;
+    animation: comment-loading-turn 800ms linear infinite;
+  }
+}
+@keyframes comment-loading-in { from { opacity: .65; } to { opacity: 1; } }
+@keyframes comment-loading-turn { to { transform: rotate(1turn); } }
 .comment-action {
   padding: .35rem .55rem;
   min-block-size: 32px;
