@@ -61,6 +61,8 @@ Every authoritative state mutation executes through `lease.run_protected(...)` o
 4. Executes caller transaction body `fn(db)`.
 5. Re-checks `require_current()` immediately before `COMMIT` and again after `COMMIT`.
 
+A signed publication from a saved revision holds a share lock on the source revision until commit. The proof query returns the new revision's summary and taxonomy only when its title and body match the source byte for byte. The signer uses the validated source text with that metadata for the canonical digest. A failed comparison aborts the transaction.
+
 ## 5. Interaction with Blue/Green Deployments & Read Endpoints
 
 - **Readiness Probes**: `/health/ready` (`204`/`503`) and `/readyz` (`200`/`503`) reflect `lease.is_current() && publications.current() != nullptr`. `/healthz` (`200 "ok"`) reports process liveness only.

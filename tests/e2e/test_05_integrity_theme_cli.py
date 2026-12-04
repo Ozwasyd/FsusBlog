@@ -5,6 +5,7 @@ import json
 import sqlite3
 import struct
 import unittest
+import uuid
 
 from tests.e2e.base import shared_stack
 from tests.support.aeds_client import (
@@ -179,6 +180,140 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
         )
         got_ovf = int(s.sql("SELECT length(body) FROM public.article WHERE title = 'Legacy V1 Overflow'"))
         self.assertEqual(got_ovf, len(long_overflow_body))
+
+    def test_04_publish_saved_revision_retains_bytes_and_receipt(self) -> None:
+        s = shared_stack()
+        _, _, auth = s.ensure_admin()
+        save_path = "/api/v2/authoring/save.aeds"
+        publish_path = "/api/v2/authoring/publish.aeds"
+
+        def command(article_id: int, revision: int, key: uuid.UUID, title: str, body: str) -> bytes:
+            return encode_aeds(32771, struct.pack("<iq", article_id, revision) + key.bytes
+                               + aeds_text(title) + aeds_text(body))
+
+        def draft(revision: int, title: str, body: str, published: bool) -> bytes:
+            return encode_aeds(32770, struct.pack("<iq", article_id, revision)
+                               + aeds_text(title) + aeds_text(body) + bytes((published,)))
+
+        status, _, _, reply = s.req("POST", save_path, command(0, 0, uuid.uuid4(), "Initial draft", "First body."), auth)
+        self.assertEqual(status, 200, reply)
+        frame_type, fields = decode_aeds(reply)
+        self.assertEqual(frame_type, 32770)
+        article_id, initial_revision = struct.unpack_from("<iq", fields)
+        self.assertGreater(article_id, 0)
+
+        title = "已保存的草稿 | Saved article"
+        body = "## 已保存的正文 🚀\r\n\r\nText with a literal | and trailing space. \r\n"
+        saved_revision = initial_revision + 1
+        status, _, _, reply = s.req("POST", save_path, command(article_id, initial_revision, uuid.uuid4(), title, body), auth)
+        self.assertEqual((status, reply), (200, draft(saved_revision, title, body, False)))
+
+        for partial_title, partial_body in ((title, ""), ("", body)):
+            with self.subTest(title_present=bool(partial_title)):
+                frame = command(article_id, saved_revision, uuid.uuid4(), partial_title, partial_body)
+                status, _, _, reply = s.req("POST", publish_path, frame, auth)
+                self.assertEqual(status, 400, reply)
+                self.assertEqual(decode_aeds(reply)[0], 251)
+
+        publish_key = uuid.uuid4()
+        publish_saved = command(article_id, saved_revision, publish_key, "", "")
+        published_revision = saved_revision + 1
+        expected_receipt = draft(published_revision, title, body, True)
+        status, _, _, reply = s.req("POST", publish_path, publish_saved, auth)
+        self.assertEqual((status, reply), (200, expected_receipt))
+
+        # Replay the original command after the draft has advanced to different text.
+        later_title, later_body = "A later private draft", "The next draft must stay private.\n"
+        later_edit = command(article_id, published_revision, uuid.uuid4(), later_title, later_body)
+        status, _, _, reply = s.req("POST", save_path, later_edit, auth)
+        self.assertEqual((status, reply), (200, draft(published_revision + 1, later_title, later_body, True)))
+        status, _, _, reply = s.req("POST", publish_path, publish_saved, auth)
+        self.assertEqual((status, reply), (200, expected_receipt))
+
+        for frame, message in (
+            (command(article_id, saved_revision, uuid.uuid4(), "", ""), b"Article revision changed concurrently."),
+            (command(article_id, saved_revision, publish_key, title, body), b"Idempotency key reused with different payload."),
+        ):
+            status, _, _, reply = s.req("POST", publish_path, frame, auth)
+            self.assertEqual(status, 409, reply)
+            error_type, error_payload = decode_aeds(reply)
+            self.assertEqual(error_type, 251)
+            self.assertIn(message, error_payload)
+
+        self.assertEqual(s.sql(
+            f"SELECT concat_ws(':', revision, published_revision, publication_count) FROM public.article WHERE id = {article_id}"
+        ), f"{published_revision + 1}:{published_revision}:1")
+        publication_id = int(s.sql(
+            f"SELECT publication_id FROM public.article_publication WHERE article_id = {article_id} AND revision = {published_revision}"
+        ))
+
+        head_path = "/integrity/v2/log/head.json"
+        status, _, _, original_head = s.req("GET", head_path)
+        self.assertEqual(status, 200, original_head)
+        current_draft_revision = published_revision + 1
+        rejected_revision = current_draft_revision + 1
+        rejected_key = uuid.uuid4()
+        rejected_publish = command(article_id, current_draft_revision, rejected_key, "", "")
+        # Alter only the new revision copy, keeping its source and previous publication intact.
+        s.admin_sql(f"""
+            CREATE FUNCTION public.e2e_rewrite_published_copy() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.body := NEW.body || ' [rewritten publication copy]';
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER e2e_rewrite_published_copy BEFORE INSERT ON public.article_revision
+            FOR EACH ROW WHEN (NEW.article_id = {article_id} AND NEW.revision = {rejected_revision})
+            EXECUTE FUNCTION public.e2e_rewrite_published_copy();
+        """)
+        try:
+            status, _, _, reply = s.req("POST", publish_path, rejected_publish, auth)
+            self.assertEqual(status, 500, reply)
+            self.assertEqual(decode_aeds(reply)[0], 251)
+        finally:
+            s.admin_sql("""
+                DROP TRIGGER IF EXISTS e2e_rewrite_published_copy ON public.article_revision;
+                DROP FUNCTION IF EXISTS public.e2e_rewrite_published_copy();
+            """)
+
+        status, _, _, reply = s.req("GET", f"/api/v2/authoring/draft/{article_id}.aeds", headers=auth)
+        self.assertEqual((status, reply), (200, draft(current_draft_revision, later_title, later_body, True)))
+        status, _, _, reply = s.req("GET", head_path)
+        self.assertEqual((status, reply), (200, original_head))
+        self.assertEqual(s.sql(
+            f"SELECT concat_ws(':', a.published_revision, a.publication_count, p.publication_id) "
+            f"FROM public.article a JOIN public.article_publication p ON p.article_id = a.id WHERE a.id = {article_id}"
+        ), f"{published_revision}:1:{publication_id}")
+        changed_rows = [
+            f"SELECT 1 FROM public.{table} WHERE article_id = {article_id} AND revision = {rejected_revision}"
+            for table in ("article_revision", "article_publication_history", "article_publication_rights",
+                          "article_publication_canonical", "blog_outbox")
+        ]
+        changed_rows.append(f"SELECT 1 FROM public.article_command WHERE command_id = '{rejected_key}'")
+        self.assertEqual(s.sql(f"SELECT EXISTS ({' UNION ALL '.join(changed_rows)})"), "f")
+
+        status, _, _, reply = s.req("GET", f"/api/binary/article/{article_id}.aeds")
+        self.assertEqual(status, 200, reply)
+        frame_type, payload = decode_aeds(reply)
+        self.assertEqual(frame_type, 2)
+        record = struct.unpack_from("<I", payload, 12)[0]
+        blob = struct.unpack_from("<I", payload, 36)[0]
+        self.assertEqual(struct.unpack_from("<q", payload, record + 48)[0], published_revision)
+        for offset, text in ((76, title), (84, body)):
+            start, length = struct.unpack_from("<II", payload, record + offset)
+            self.assertEqual(payload[blob + start : blob + start + length], text.encode("utf-8"))
+
+        status, _, _, reply = s.req("GET", f"/integrity/v2/article/{article_id}/{publication_id}/daily-proof.json")
+        self.assertEqual(status, 200, reply)
+        proof = json.loads(reply)
+        self.assertEqual((proof["articleId"], proof["publicationId"], proof["revision"], proof["publicationNo"]),
+                         (article_id, publication_id, published_revision, 1))
+        self.assertEqual(proof["keyId"], "key-v1")
+        self.assertEqual(len(proof["signatureHex"]), 128)
+        canonical = s.cli_json("publication-canonical", "verify", str(publication_id))
+        self.assertTrue(canonical["ok"])
+        self.assertEqual((canonical["publicationCount"], canonical["canonicalVerified"], canonical["canonicalMismatched"]),
+                         (1, 1, 0))
 
 
 if __name__ == "__main__":
