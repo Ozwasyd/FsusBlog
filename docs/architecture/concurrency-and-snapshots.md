@@ -33,12 +33,13 @@ Defined in `src/base/types.cppm` (`WaitFreeStripedRcu<T, NumStripes, NumSlots>`)
 - **Hot Read Paths**: `Publications::snap_rcu_` and `hot_rcu_` use `64` cacheline-aligned stripes and `128` slots (`FilteredListFrameCache`, `proof_key_fingerprint_rcu`, WAF compiled rules, and Aho-Corasick filter snapshots use the same primitive with `16×16`).
 - **Wait-Free O(1) Readers**: Each thread hashes onto a stripe, performs one `fetch_add(1, acquire)` on `stripe.head` (top 8 bits = active slot index, low 56 bits = entry count), loads `slots[idx].ptr`, and completes with one `fetch_add(1, release)` on `stripes[st].exits[idx]`. Zero locks, zero CAS loops.
 - **Off-Reactor `reaper_thread_`**: Runs every `25 ms` (and on shutdown) inside `Publications`, calls `try_reclaim_retired()` on both RCUs, transfers displaced `shared_ptr<const void>` into `retired_objects_`, and destroys entries outside locks only when `use_count() <= 1`. Large `PublicSnapshot` teardowns therefore never stall network reactors.
+- Public media transfers hold a weak snapshot owner and its address. At each existing revocation check, the reactor checks the lease, compares the owner and address with the guarded snapshot, and confirms the current publication address. The guard keeps the owner comparison safe during a concurrent snapshot swap.
 
 ## 3. Immutable `PublicSnapshot` Lifecycle & Incremental Loading
 
 ### 3.1 Generation Formula & Coalesced Refresh
 
-- **Monotonic Generation**: `max(1, 1 + max_pub_id + tax_ep_rev + cfg_rev + pages_rev_sum)`.
+- The public generation is `max(1, 1 + max_pub_id + tax_ep_rev + cfg_rev + pages_rev_sum)`. A refresh can publish a fresh snapshot at the same generation.
 - **Coalesced Refresh (`Publications`)**:
   - Interactive writes (`publish`, `retract`, manual Vault sync, site config/page publish) call `refresh_coalesced(pool)`: atomically bumps `requested_epoch_` and coalesces concurrent callers onto a single in-flight or follow-up candidate build.
   - Background triggers (scheduled publishing, automatic 10 s Vault sync) call `request_background_refresh()` to wake `snapshot_worker` asynchronously without holding up background commits (1 s backoff on failure while retaining pending epoch).

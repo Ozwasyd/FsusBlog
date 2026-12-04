@@ -453,6 +453,13 @@ public:
         return snap_rcu_.raw_current() == expected;
     }
 
+    [[nodiscard]] bool is_current_media_owner(std::uintptr_t expected_address,
+                                              const std::weak_ptr<const PublicSnapshot>& expected_owner) const noexcept {
+        const auto current = snap_rcu_.read_guard();
+        return reinterpret_cast<std::uintptr_t>(current.get()) == expected_address &&
+            current.matches_owner(expected_owner) && is_current_raw(current.get());
+    }
+
     void require_same(const std::shared_ptr<const PublicSnapshot>& snap) const {
         if (snap_rcu_.raw_current() != snap.get()) {
             throw PublicUnavailableError();

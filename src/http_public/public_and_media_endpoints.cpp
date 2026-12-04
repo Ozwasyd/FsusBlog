@@ -1578,18 +1578,16 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         resp.set_header("Cache-Control", "public, max-age=31536000, immutable");
         resp.set_header("Incremental", "?1");
         if (req.method != Method::Head) {
-            resp.sendfile_fd = f->release();
             resp.sendfile_offset = 0;
             resp.sendfile_length = expected_len;
             // Progressive burst (1 MiB) + paced 8 MiB/s streaming + lock-free inter-chunk revocation check
             resp.sendfile_burst_bytes = 1024 * 1024;
             resp.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
-            const PublicSnapshot* expected_snap = snap.get();
-            auto* pubs_ptr = &runtime.publications;
-            auto* lease_ptr = &runtime.lease;
-            resp.sendfile_still_valid = [pubs_ptr, lease_ptr, expected_snap]() noexcept {
-                return lease_ptr->is_current() && pubs_ptr->is_current_raw(expected_snap);
+            resp.sendfile_still_valid = [&runtime, address = reinterpret_cast<std::uintptr_t>(snap.get()),
+                                         owner = std::weak_ptr(snap)]() noexcept {
+                return runtime.lease.is_current() && runtime.publications.is_current_media_owner(address, owner);
             };
+            resp.sendfile_fd = f->release();
         }
         return resp;
     }, kFastMedia);

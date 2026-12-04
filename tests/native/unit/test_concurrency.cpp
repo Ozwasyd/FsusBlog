@@ -28,14 +28,26 @@ void test_publication_reaper_lifetimes() {
     publisher->store_snapshot(disposable);
     auto old = std::make_shared<server::PublicSnapshot>();
     old->generation = 41;
+    const std::weak_ptr<const server::PublicSnapshot> old_weak = old;
+    const auto old_address = reinterpret_cast<std::uintptr_t>(old.get());
     publisher->store_snapshot(old);
+    check(publisher->is_current_media_owner(old_address, old_weak),
+          "Current publication authorizes its media stream owner");
     disposable.reset();
     check(reclaimed_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
           reclaimed_future.get() != test_thread, "Live publisher reclaims displaced snapshots off the caller thread");
 
     auto live = std::make_shared<server::PublicSnapshot>();
-    live->generation = 42;
+    live->generation = old->generation;
+    const std::weak_ptr<const server::PublicSnapshot> live_weak = live;
+    const auto live_address = reinterpret_cast<std::uintptr_t>(live.get());
     publisher->store_snapshot(live);
+    check(!old_weak.expired() && !publisher->is_current_media_owner(old_address, old_weak) &&
+          publisher->is_current_media_owner(live_address, live_weak),
+          "A same-generation refresh revokes the superseded media stream owner");
+    check(!publisher->is_current_media_owner(live_address, old_weak) &&
+          !publisher->is_current_media_owner(live_address, {}),
+          "The current media address requires its matching nonempty owner");
     auto hot = std::make_shared<server::HotArticlesProjection>();
     hot->bound_snapshot = live;
     check(publisher->store_hot_if_current(hot), "Current hot ranking is accepted");
@@ -45,7 +57,6 @@ void test_publication_reaper_lifetimes() {
     superseded->bound_snapshot = old;
     check(!publisher->store_hot_if_current(superseded) && publisher->current_hot().get() == hot.get(),
           "Old snapshot hot ranking cannot replace current ranking, even at the same generation number");
-    std::weak_ptr<const server::PublicSnapshot> old_weak = old, live_weak = live;
     std::weak_ptr<const server::HotArticlesProjection> hot_weak = hot;
 
     std::promise<void> stopped;
@@ -56,7 +67,7 @@ void test_publication_reaper_lifetimes() {
     });
     const bool stopped_without_readers = stopped_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     if (stopped_without_readers) {
-        check(old->generation == 41 && live->generation == 42 && hot.use_count() == 1,
+        check(old->generation == 41 && live->generation == 41 && hot.use_count() == 1,
               "Outstanding snapshot and projection owners remain valid after publisher destruction");
     }
     // Release before joining so this regression also reports failure on the old code.
@@ -87,7 +98,9 @@ void test_wait_free_striped_rcu() {
     std::atomic<std::int64_t> destroyed{0};
     std::atomic<bool> gen1_alive{true};
     WaitFreeStripedRcu<TrackedGen> rcu;
-    rcu.store(std::make_shared<TrackedGen>(1, &destroyed, &gen1_alive));
+    auto first = std::make_shared<TrackedGen>(1, &destroyed, &gen1_alive);
+    const std::weak_ptr<const TrackedGen> first_owner = first;
+    rcu.store(std::move(first));
 
     // Thread 1 simulates a preempted/paused reader holding a ReadGuard on gen 1 for 25ms
     // while 500 rapid generations are published and 4 active readers execute wait-free reads!
@@ -101,7 +114,8 @@ void test_wait_free_striped_rcu() {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         // Gen 1 MUST still be alive and readable while ReadGuard is held!
-        paused_saw_live.store(g && g->gen == 1 && gen1_alive.load(std::memory_order_acquire), std::memory_order_release);
+        paused_saw_live.store(g && g->gen == 1 && g.matches_owner(first_owner) && gen1_alive.load(std::memory_order_acquire),
+                              std::memory_order_release);
     });
     while (!guard_pinned.load(std::memory_order_acquire)) {
         std::this_thread::yield();
