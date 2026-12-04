@@ -15,6 +15,34 @@ namespace fsus::server {
 
 namespace {
 
+[[nodiscard]] http::Response make_site_session_response(const SiteCapabilities& caps, const AuthenticatedActor& reader) {
+    const bool can_author = reader.is_admin && caps.admin_enabled;
+    wire::Session session{reader.handle_or_name, reader.generation, can_author};
+    auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(session));
+    resp.set_no_store();
+    resp.set_header(wire::headers::AccessExpiresAtUtc, format_iso8601_utc(reader.expires_at_ms));
+    resp.set_header(wire::headers::CurrentSession, reader.session_id_hex);
+    if (can_author) {
+        resp.set_header(wire::headers::AdminPermissionSession, reader.permission_session);
+        if (caps.appearance_activation) {
+            resp.set_header(wire::headers::AdminAppearanceEnabled, "1");
+        }
+        if (caps.site_config_editor) {
+            resp.set_header(wire::headers::AdminSiteConfigEnabled, "1");
+        }
+    }
+    if (caps.site_persistent_refresh && reader.refresh_family_id.has_value() &&
+        unix_ms_now() < reader.refresh_idle_expires_at_ms) {
+        resp.set_header(wire::headers::SiteRefresh, "persistent");
+        crypto::Sha256 sha;
+        sha.update(std::string_view("FsusBlog v2 site session continuity"));
+        sha.update(reader.uuid.bytes);
+        sha.update(reader.refresh_family_id->bytes);
+        resp.set_header(wire::headers::SiteSessionContinuity, to_lower_hex(sha.finalize()));
+    }
+    return resp;
+}
+
 [[nodiscard]] std::string compute_site_config_digest(
     std::int64_t revision,
     std::string_view seo_json,
@@ -37,40 +65,23 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     }, {RatePolicy::Command});
 
     router.add(Method::Get, wire::routes::Session, [&runtime](const http::Request& req) {
-        auto reader = runtime.optional_reader_pooled(req, pg::DbClass::AuthSession);
-        if (reader) {
-            const bool can_author = reader->is_admin && runtime.capabilities.admin_enabled;
-            wire::Session s;
-            s.name = reader->handle_or_name;
-            s.generation = reader->generation;
-            s.can_author = can_author;
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode_record(s));
-            resp.set_no_store();
-            resp.set_header(wire::headers::AccessExpiresAtUtc, format_iso8601_utc(reader->expires_at_ms));
-            resp.set_header(wire::headers::CurrentSession, reader->session_id_hex);
-            if (can_author) {
-                resp.set_header(wire::headers::AdminPermissionSession, reader->permission_session);
-                if (runtime.capabilities.appearance_activation) {
-                    resp.set_header(wire::headers::AdminAppearanceEnabled, "1");
-                }
-                if (runtime.capabilities.site_config_editor) {
-                    resp.set_header(wire::headers::AdminSiteConfigEnabled, "1");
-                }
-            }
-            if (runtime.capabilities.site_persistent_refresh &&
-                reader->refresh_family_id.has_value() &&
-                unix_ms_now() < reader->refresh_idle_expires_at_ms) {
-                resp.set_header(wire::headers::SiteRefresh, "persistent");
-                crypto::Sha256 sha;
-                sha.update(std::string_view("FsusBlog v2 site session continuity"));
-                sha.update(reader->uuid.bytes);
-                sha.update(reader->refresh_family_id->bytes);
-                resp.set_header(wire::headers::SiteSessionContinuity, to_lower_hex(sha.finalize()));
-            }
-            return resp;
+        if (auto reader = runtime.optional_reader_pooled(req, pg::DbClass::AuthSession)) {
+            return make_site_session_response(runtime.capabilities, *reader);
         }
         throw BusinessError(Rejection::Unauthorized, "Authentication required.");
     }, {RatePolicy::Query});
+
+    router.add(Method::Get, wire::routes::SiteRefreshAuthority, [&runtime](const http::Request& req) {
+        const auto& caps = runtime.capabilities;
+        if (req.on_reactor_thread) {
+            if (req.cookie(caps.session_cookie_name()).has_value()) return http::Response::defer_to_work_pool();
+        } else if (auto reader = runtime.optional_reader_pooled(req, pg::DbClass::AuthSession)) {
+            return make_site_session_response(caps, *reader);
+        }
+        const bool has_refresh = req.cookie(caps.site_refresh_cookie_name(req.is_https)).has_value();
+        return http::Response::aeds_error(401, "Authentication required.",
+            has_refresh ? "" : "site_refresh_unavailable", req.trace_id);
+    }, {.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true});
 
     add_admin_cached_route(router, runtime, Method::Get, wire::routes::AuthoringSession, [](const AuthenticatedActor& admin, const http::Request&) {
         wire::Session s{admin.handle_or_name, admin.generation, true};

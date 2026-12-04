@@ -509,6 +509,7 @@ inline constexpr std::string_view Session = "/api/v2/identity/session.aeds";
 inline constexpr std::string_view SignOut = "/api/v2/identity/sign-out.aeds";
 inline constexpr std::string_view SiteRefreshAvailability = "/api/v2/identity/refresh/available.aeds";
 inline constexpr std::string_view SiteRefreshStatus = "/api/v2/identity/refresh/status.aeds";
+inline constexpr std::string_view SiteRefreshAuthority = "/api/v2/identity/refresh/authority.aeds";
 inline constexpr std::string_view SiteRefreshRotate = "/api/v2/identity/refresh/rotate.aeds";
 inline constexpr std::string_view SiteRefreshSignOut = "/api/v2/identity/refresh/sign-out.aeds";
 inline constexpr std::string_view SiteSessions = "/api/v2/identity/sessions.aeds";

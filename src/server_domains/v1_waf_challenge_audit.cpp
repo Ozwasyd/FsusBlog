@@ -369,12 +369,24 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
         : (req.method == http::Method::Post) ? "post"
         : (req.method == http::Method::Put) ? "put"
         : (req.method == http::Method::Delete) ? "delete" : "other";
-    for (const auto& rule : s->rules) {
-        if (!rule.path_prefix.empty() && !req.path.starts_with(rule.path_prefix)) continue;
-        if (!rule.ua_contains.empty() && !icase_contains(ua, rule.ua_contains)) continue;
-        if (!rule.method_filter.empty() && rule.method_filter != meth_low) continue;
-        return make_action_resp(rule.action, rule.id);
+    const auto first_rule = [&](std::string_view path) -> const WafRuleCompiled* {
+        for (const auto& rule : s->rules) {
+            if (!rule.path_prefix.empty() && !path.starts_with(rule.path_prefix)) continue;
+            if (!rule.ua_contains.empty() && !icase_contains(ua, rule.ua_contains)) continue;
+            if (!rule.method_filter.empty() && rule.method_filter != meth_low) continue;
+            return &rule;
+        }
+        return nullptr;
+    };
+    const auto* direct = first_rule(req.path);
+    if (req.path != wire::routes::SiteRefreshAuthority) {
+        return direct ? make_action_resp(direct->action, direct->id) : std::nullopt;
     }
+    if (direct) {
+        if (auto response = make_action_resp(direct->action, direct->id)) return response;
+    }
+    // The authority probe exposes the same access-session data as the existing session route.
+    if (const auto* session = first_rule(wire::routes::Session)) return make_action_resp(session->action, session->id);
     return std::nullopt;
 }
 

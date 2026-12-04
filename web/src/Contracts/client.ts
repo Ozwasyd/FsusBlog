@@ -169,6 +169,11 @@ export function readSiteSession(signal?: AbortSignal): Promise<Session> {
   return request(WireRoutes.Session, FrameType.OperatorSession, readSession, signal);
 }
 
+export function readSiteRefreshAuthority(signal?: AbortSignal): Promise<Session> {
+  return request(WireRoutes.SiteRefreshAuthority, FrameType.OperatorSession, readSession, signal,
+    'GET', undefined, undefined, 'same-origin', false, 'no-store');
+}
+
 export function readPublicArticle(id: number, signal?: AbortSignal) {
   return request(WireRoutes.PublicArticle.replace('{id}', String(id)), FrameType.ArticleDetail, (payload, headers) => ({
     ...decodeArticle(payload),

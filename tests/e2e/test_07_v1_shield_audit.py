@@ -10,6 +10,31 @@ from tests.support.aeds_client import decode_aeds, encode_aeds
 
 
 class V1ShieldChallengesAndAuditE2ETest(unittest.TestCase):
+    def test_reader_authority_retains_session_waf_restrictions(self) -> None:
+        s = shared_stack()
+        _, _, auth = s.ensure_admin()
+        rules_path = "/api/binary/admin/security/anti-crawler/rules"
+        session = "/api/v2/identity/session.aeds"
+        authority = "/api/v2/identity/refresh/authority.aeds"
+        for rule_id, path, action, priority in (
+            ("authority-path-allow", authority, "allow", 1),
+            ("legacy-session-block", session, "block", 2),
+        ):
+            payload = encode_aeds(240, json.dumps({
+                "id": rule_id, "name": rule_id, "priority": priority, "action": action, "enabled": True,
+                "match": {"pathPrefix": path, "method": "GET"},
+            }).encode())
+            status, _, _, body = s.req("POST", rules_path, payload, auth)
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(decode_aeds(body)[1])["saved"])
+            self.addCleanup(s.req, "DELETE", f"{rules_path}/{rule_id}", headers=auth)
+
+        for path in (session, authority):
+            with self.subTest(path=path):
+                status, headers, _, _ = s.req("GET", path)
+                self.assertEqual(status, 403)
+                self.assertEqual(headers.get("x-fsus-waf-rule"), "legacy-session-block")
+
     def test_01_eight_provider_security_challenges(self) -> None:
         s = shared_stack()
         _, _, auth = s.ensure_admin()

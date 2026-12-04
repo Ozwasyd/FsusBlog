@@ -129,17 +129,59 @@ class SecurityAndAuthE2ETest(unittest.TestCase):
 
     def test_05_reader_registration_refresh_rotation_and_management(self) -> None:
         s = shared_stack()
-        _, _, auth = s.ensure_admin()
+        _, admin_jar, auth = s.ensure_admin()
         st, _, _, _ = s.req("GET", "/api/v2/identity/reader-registration/status.aeds")
         self.assertEqual(st, 200)
 
         _, reader_jar, _ = s.ensure_reader()
-        st, _, _, _ = s.req("GET", "/api/v2/identity/refresh/status.aeds", headers={"Cookie": cookie_header(reader_jar)})
+        session = "/api/v2/identity/session.aeds"
+        authority = "/api/v2/identity/refresh/authority.aeds"
+        session_headers = (
+            "x-fsus-access-expires-at-utc", "x-fsus-current-session", "x-fsus-site-refresh",
+            "x-fsus-site-session-continuity", "x-fsus-admin-permission-session",
+            "x-fsus-admin-appearance", "x-fsus-admin-site-config",
+        )
+        for role, jar in (("reader", reader_jar), ("admin", admin_jar)):
+            with self.subTest(role=role):
+                access = {name: value for name, value in jar.items() if name in ("__Host-FsusSession", "fsus-v2-session")}
+                self.assertEqual(len(access), 1)
+                legacy, legacy_headers, _, legacy_raw = s.req("GET", session, headers={"Cookie": cookie_header(access)})
+                st, headers, cookies, raw = s.req("GET", authority, headers={"Cookie": cookie_header(jar)})
+                self.assertEqual((legacy, st), (200, 200))
+                frame, payload = decode_aeds(raw)
+                self.assertEqual((frame, payload), decode_aeds(legacy_raw))
+                self.assertEqual(frame, 32769)
+                self.assertEqual({key: headers.get(key) for key in session_headers},
+                                 {key: legacy_headers.get(key) for key in session_headers})
+                self.assertIn("x-fsus-current-session", headers)
+                self.assertEqual("x-fsus-admin-permission-session" in headers, role == "admin")
+                self.assertIn("no-store", headers.get("cache-control", ""))
+                self.assertEqual(cookies, [])
+
+        refresh = {name: value for name, value in reader_jar.items()
+                   if name in ("__Secure-FsusSiteRefresh", "fsus-v2-site-refresh")}
+        self.assertEqual(len(refresh), 1)
+        refresh_only = {"Cookie": cookie_header(refresh)}
+        for headers, expected_details in ((None, b"site_refresh_unavailable"), (refresh_only, b"")):
+            with self.subTest(has_refresh=headers is not None):
+                st, response_headers, cookies, raw = s.req("GET", authority, headers=headers)
+                self.assertEqual(st, 401)
+                self.assertIn("no-store", response_headers.get("cache-control", ""))
+                self.assertEqual(cookies, [])
+                frame, error = decode_aeds(raw)
+                self.assertEqual((frame, len(error), struct.unpack_from("<BB2xi", error)), (251, 584, (4, 2, 401)))
+                self.assertEqual(error[264:520].rstrip(b"\0"), expected_details)
+
+        st, _, _, _ = s.req("GET", "/api/v2/identity/refresh/status.aeds", headers=refresh_only)
         self.assertEqual(st, 200)
         st, _, sc, _ = s.req(
             "POST", "/api/v2/identity/refresh/rotate.aeds", b"", {**s.base_mut, "Cookie": cookie_header(reader_jar)}
         )
         self.assertEqual(st, 200)
+        refresh_name, = refresh
+        self.assertTrue(any(cookie.startswith(refresh_name + "=") and
+                            {"Path=/api/v2/identity/refresh", "HttpOnly", "SameSite=Strict"} <= set(cookie.split("; ")[1:])
+                            for cookie in sc))
         parse_cookie_jar(reader_jar, sc)
         s.reader_mut = {**s.base_mut, "Cookie": cookie_header(reader_jar)}
 
