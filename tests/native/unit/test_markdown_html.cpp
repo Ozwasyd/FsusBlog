@@ -121,6 +121,52 @@ void test_markdown_summary_prefix() {
     }
 }
 
+void test_markdown_author_budget() {
+    const auto rejects = [](auto validate, std::string_view text) {
+        try {
+            validate(text);
+            return false;
+        } catch (const AuthorHeadingBudgetError&) {
+            return true;
+        }
+    };
+    const auto check_rejection = [&](std::string_view text, std::string_view message) {
+        check(rejects(markdown::validate_author_markdown_budget, text) &&
+              rejects([](std::string_view body) { (void)markdown::analyze_markdown(body); }, text), message);
+    };
+
+    std::string headings = "   ~~~mermaid\r\n## Code heading\r\n   ~~~~ \t\r\n"
+                           "$$\r\n# Math heading\r\n$$\r\n#not-a-heading\r\n####### Too many marks\r\n";
+    for (int i = 0; i < 2047; ++i) headings += "   ##\tSame heading ###\r\n";
+    headings += "#\r\n";
+    markdown::validate_author_markdown_budget(headings);
+    const auto features = markdown::analyze_markdown(headings);
+    require(features.headings.size() == 2048, "Only live ATX headings consume the heading budget");
+    check(features.has_code_fence && features.has_mermaid && features.has_math &&
+          features.headings.front().line_number == 9 && features.headings.front().slug == "same-heading" &&
+          features.headings[2046].slug == "same-heading-2046" && features.headings.back().slug == "section",
+          "Feature collection preserves fenced syntax, line numbers and duplicate slugs");
+    headings += "# Over the limit\r\n";
+    check_rejection(headings, "Both paths reject one heading over the limit");
+    check(markdown::analyze_markdown(headings, false).headings.size() == 2049,
+          "Unbounded feature analysis still sees all headings");
+
+    // 125,000 empty lines including the final empty line use exactly 2,000,000 units.
+    std::string lines;
+    lines.reserve(250'000);
+    for (int i = 0; i < 124'999; ++i) lines += "\r\n";
+    markdown::validate_author_markdown_budget(lines);
+    check(markdown::analyze_markdown(lines).headings.empty(), "CRLF and the final empty line fit the work budget");
+    lines.push_back('x');
+    check_rejection(lines, "Both paths reject one unit over the work budget");
+
+    std::string long_line(1 << 20, 'x');
+    markdown::validate_author_markdown_budget(long_line);
+    check(markdown::analyze_markdown(long_line).headings.empty(), "The byte limit is inclusive");
+    long_line.push_back('x');
+    check_rejection(long_line, "Both paths reject one byte over the author byte limit");
+}
+
 void test_markdown_inline_run_boundaries() {
     using Pair = std::pair<std::string_view, std::string_view>;
     constexpr std::array cases{
@@ -282,6 +328,7 @@ void test_public_article_shell_splice() {
 
 const fsus::test::Registrar reg_utf8{"markdown", "utf8_ascii_prefix_boundaries", fsus::test::Tier::Fast, test_utf8_ascii_prefix_boundaries};
 const fsus::test::Registrar reg_summary{"markdown", "summary_prefix", fsus::test::Tier::Fast, test_markdown_summary_prefix};
+const fsus::test::Registrar reg_author_budget{"markdown", "author_budget", fsus::test::Tier::Fast, test_markdown_author_budget};
 const fsus::test::Registrar reg_inline_runs{"markdown", "inline_run_boundaries", fsus::test::Tier::Fast, test_markdown_inline_run_boundaries};
 const fsus::test::Registrar reg_groups{"markdown", "article_prose_groups", fsus::test::Tier::Fast, test_article_prose_groups};
 const fsus::test::Registrar reg_timestamp{"markdown", "article_timestamp_rendering", fsus::test::Tier::Fast, test_public_article_timestamp_rendering};

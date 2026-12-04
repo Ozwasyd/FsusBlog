@@ -596,16 +596,22 @@ bool append_stripped_inline_direct(std::string& dest, std::string_view line) {
     return dest.size() > start;
 }
 
-} // namespace
+struct MarkdownAnalysis {
+    SyntaxFeatures features;
+    FlatSlugTable slug_counts;
+    std::string inline_scratch;
+    int line_no = 0;
+};
 
-SyntaxFeatures analyze_markdown(std::string_view markdown, bool enforce_author_budget) {
+template <bool CollectFeatures>
+std::conditional_t<CollectFeatures, SyntaxFeatures, void>
+scan_markdown(std::string_view markdown, bool enforce_author_budget) {
     if (enforce_author_budget && markdown.size() > 1048576) {
         throw AuthorHeadingBudgetError();
     }
-    SyntaxFeatures feat{};
-    FlatSlugTable slug_counts;
-    std::string inline_scratch;
+    [[maybe_unused]] std::conditional_t<CollectFeatures, MarkdownAnalysis, std::monostate> analysis{};
     std::size_t work = 0;
+    std::size_t heading_count = 0;
 
     bool in_fence = false;
     char fence_char = 0;
@@ -613,14 +619,13 @@ SyntaxFeatures analyze_markdown(std::string_view markdown, bool enforce_author_b
     bool in_math_block = false;
 
     std::size_t pos = 0;
-    int line_no = 0;
     while (pos <= markdown.size()) {
         std::size_t nl = markdown.find('\n', pos);
         std::size_t line_end = (nl == std::string_view::npos) ? markdown.size() : nl;
         std::string_view raw_line = markdown.substr(pos, line_end - pos);
         std::string_view line = raw_line;
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-        ++line_no;
+        if constexpr (CollectFeatures) ++analysis.line_no;
 
         work += 16 + line.size();
         if (enforce_author_budget && work > MaxHeadingWorkUnits) {
@@ -649,17 +654,19 @@ SyntaxFeatures analyze_markdown(std::string_view markdown, bool enforce_author_b
         } else {
             if (trimmed.size() >= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))) {
                 in_fence = true;
-                feat.has_code_fence = true;
                 fence_char = trimmed[0];
                 fence_len = 0;
                 while (fence_len < trimmed.size() && trimmed[fence_len] == fence_char) ++fence_len;
-                std::string_view info = trimmed.substr(fence_len);
-                while (!info.empty() && (info.front() == ' ' || info.front() == '\t')) info.remove_prefix(1);
-                if (info.starts_with("mermaid")) feat.has_mermaid = true;
-                else if (info.starts_with("math") || info.starts_with("latex")) feat.has_math = true;
+                if constexpr (CollectFeatures) {
+                    analysis.features.has_code_fence = true;
+                    std::string_view info = trimmed.substr(fence_len);
+                    while (!info.empty() && (info.front() == ' ' || info.front() == '\t')) info.remove_prefix(1);
+                    if (info.starts_with("mermaid")) analysis.features.has_mermaid = true;
+                    else if (info.starts_with("math") || info.starts_with("latex")) analysis.features.has_math = true;
+                }
             } else if (trimmed == "$$") {
                 in_math_block = true;
-                feat.has_math = true;
+                if constexpr (CollectFeatures) analysis.features.has_math = true;
             } else if (!trimmed.empty() && trimmed.front() == '#') {
                 int lvl = 0;
                 while (static_cast<std::size_t>(lvl) < trimmed.size() && lvl < 7 && trimmed[static_cast<std::size_t>(lvl)] == '#') {
@@ -667,27 +674,29 @@ SyntaxFeatures analyze_markdown(std::string_view markdown, bool enforce_author_b
                 }
                 if (lvl >= 1 && lvl <= 6 && (static_cast<std::size_t>(lvl) == trimmed.size() ||
                     trimmed[static_cast<std::size_t>(lvl)] == ' ' || trimmed[static_cast<std::size_t>(lvl)] == '\t')) {
-                    std::string_view htext = trimmed.substr(static_cast<std::size_t>(lvl));
-                    while (!htext.empty() && (htext.front() == ' ' || htext.front() == '\t')) htext.remove_prefix(1);
-                    while (!htext.empty() && (htext.back() == ' ' || htext.back() == '\t')) htext.remove_suffix(1);
-                    while (!htext.empty() && htext.back() == '#') htext.remove_suffix(1);
-                    while (!htext.empty() && (htext.back() == ' ' || htext.back() == '\t')) htext.remove_suffix(1);
-
-                    if (enforce_author_budget && feat.headings.size() >= MaxHeadingsCount) {
+                    if (enforce_author_budget && ++heading_count > MaxHeadingsCount) {
                         throw AuthorHeadingBudgetError();
                     }
-                    const auto clean = strip_inline_markdown_to_text(htext, inline_scratch);
-                    std::string slug = make_slug(clean, slug_counts);
-                    feat.headings.push_back(HeadingItem{
-                        .level = lvl,
-                        .line_number = line_no,
-                        .byte_offset = static_cast<std::uint32_t>(pos),
-                        .byte_length = static_cast<std::uint32_t>(raw_line.size()),
-                        .text = std::string(clean),
-                        .slug = std::move(slug),
-                    });
+                    if constexpr (CollectFeatures) {
+                        std::string_view htext = trimmed.substr(static_cast<std::size_t>(lvl));
+                        while (!htext.empty() && (htext.front() == ' ' || htext.front() == '\t')) htext.remove_prefix(1);
+                        while (!htext.empty() && (htext.back() == ' ' || htext.back() == '\t')) htext.remove_suffix(1);
+                        while (!htext.empty() && htext.back() == '#') htext.remove_suffix(1);
+                        while (!htext.empty() && (htext.back() == ' ' || htext.back() == '\t')) htext.remove_suffix(1);
+                        const auto clean = strip_inline_markdown_to_text(htext, analysis.inline_scratch);
+                        std::string slug = make_slug(clean, analysis.slug_counts);
+                        analysis.features.headings.push_back(HeadingItem{
+                            .level = lvl,
+                            .line_number = analysis.line_no,
+                            .byte_offset = static_cast<std::uint32_t>(pos),
+                            .byte_length = static_cast<std::uint32_t>(raw_line.size()),
+                            .text = std::string(clean),
+                            .slug = std::move(slug),
+                        });
+                    }
                 }
-            } else {
+            } else if constexpr (CollectFeatures) {
+                auto& feat = analysis.features;
                 if (!feat.has_task_list &&
                     (trimmed.starts_with("- [ ] ") || trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") ||
                      trimmed.starts_with("* [ ] ") || trimmed.starts_with("* [x] "))) {
@@ -702,7 +711,17 @@ SyntaxFeatures analyze_markdown(std::string_view markdown, bool enforce_author_b
         if (nl == std::string_view::npos) break;
         pos = nl + 1;
     }
-    return feat;
+    if constexpr (CollectFeatures) return std::move(analysis.features);
+}
+
+} // namespace
+
+SyntaxFeatures analyze_markdown(std::string_view markdown, bool enforce_author_budget) {
+    return scan_markdown<true>(markdown, enforce_author_budget);
+}
+
+void validate_author_markdown_budget(std::string_view markdown) {
+    scan_markdown<false>(markdown, true);
 }
 
 std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) {

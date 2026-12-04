@@ -312,6 +312,28 @@ namespace {
     return detail;
 }
 
+template <std::size_t PrefixSize>
+[[nodiscard]] std::array<std::uint8_t, 32> article_command_fingerprint(
+    const char (&action_prefix)[PrefixSize], const wire::ArticleCommand& cmd) noexcept {
+    // Each coordinate needs room for an extra digit, a sign and its trailing separator.
+    constexpr auto coordinate_bytes = std::numeric_limits<std::int32_t>::digits10
+        + std::numeric_limits<std::int64_t>::digits10 + 6;
+    std::array<char, PrefixSize - 1 + coordinate_bytes> prefix;
+    auto* cursor = std::copy_n(action_prefix, PrefixSize - 1, prefix.data());
+    auto* const end = prefix.data() + prefix.size();
+    cursor = std::to_chars(cursor, end, cmd.id).ptr;
+    *cursor++ = '|';
+    cursor = std::to_chars(cursor, end, cmd.expected_revision).ptr;
+    *cursor++ = '|';
+
+    crypto::Sha256 hash;
+    hash.update(std::string_view(prefix.data(), cursor));
+    hash.update(cmd.title);
+    hash.update("|");
+    hash.update(cmd.body);
+    return hash.finalize();
+}
+
 } // namespace
 
 void map_identity_authoring_community_admin_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
@@ -367,6 +389,16 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto raw_body = req.require_aeds_body(max_save_bytes);
         wire::FrameType req_ft{};
         auto payload = wire::Aeds::decode_any(raw_body, req_ft);
+        const auto read_record = [&]<typename Record>(std::size_t max_frame_bytes) {
+            if (raw_body.size() > max_frame_bytes) {
+                throw ProtocolError("AEDS frame exceeds maximum byte budget");
+            }
+            wire::Reader r(payload);
+            auto record = Record::read_fields(r);
+            r.finish();
+            wire::validate_record(record);
+            return record;
+        };
 
         wire::ArticleCommand cmd{};
         struct BodyDeltaOp { std::int32_t offset = 0; std::int32_t length_or_removed = 0; std::string insert; };
@@ -375,12 +407,13 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         bool has_multi_ins = false;
         bool has_edits = false;
 
-        if (req_ft == wire::FrameType::ArticleCommand) {
-            cmd = wire::Aeds::decode_record<wire::ArticleCommand>(raw_body, wire::limits::MaxCommandFrameBytes);
-        } else if (req_ft == wire::FrameType::ArticleBodyInsertionCommand) {
-            auto ins = wire::Aeds::decode_record<wire::ArticleBodyInsertionCommand>(
-                raw_body, wire::limits::MaxArticleBodyInsertionCommandFrameBytes);
-            cmd = wire::ArticleCommand{ins.id, ins.expected_revision, ins.idempotency_key, ins.title, ins.body};
+        if (req_ft == wire::ArticleCommand::Frame) {
+            cmd = read_record.operator()<wire::ArticleCommand>(wire::limits::MaxCommandFrameBytes);
+        } else if (req_ft == wire::ArticleBodyInsertionCommand::Frame) {
+            auto ins = read_record.operator()<wire::ArticleBodyInsertionCommand>(
+                wire::limits::MaxArticleBodyInsertionCommandFrameBytes);
+            cmd = wire::ArticleCommand{ins.id, ins.expected_revision, ins.idempotency_key,
+                std::move(ins.title), std::move(ins.body)};
             body_ops.push_back(BodyDeltaOp{ins.offset, ins.length, {}});
             has_single_ins = true;
         } else if (req_ft == wire::FrameType::ArticleBodyInsertionsCommand) {
@@ -425,10 +458,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         } else {
             throw ProtocolError("Unexpected AEDS frame type on Save.");
         }
-        (void)markdown::analyze_markdown(cmd.body, true); // enforces AuthorHeadingBudgetError -> 422
+        markdown::validate_author_markdown_budget(cmd.body);
 
-        auto fp = crypto::Sha256::hash(std::format("save|{}|{}|{}|{}",
-            cmd.id, cmd.expected_revision, cmd.title, cmd.body));
+        auto fp = article_command_fingerprint("save|", cmd);
 
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
@@ -593,10 +625,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (cmd.id <= 0 || cmd.title.empty() || cmd.body.empty()) {
             throw BusinessError(Rejection::Invalid, "Published articles require non-empty title and body.");
         }
-        (void)markdown::analyze_markdown(cmd.body, true);
+        markdown::validate_author_markdown_budget(cmd.body);
 
-        auto fp = crypto::Sha256::hash(std::format("publish|{}|{}|{}|{}",
-            cmd.id, cmd.expected_revision, cmd.title, cmd.body));
+        auto fp = article_command_fingerprint("publish|", cmd);
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
