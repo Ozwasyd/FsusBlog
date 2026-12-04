@@ -1,6 +1,6 @@
 import { fetchPublicArticleMedia, managedArticleCoverDigest } from '../../../Contracts/published-media'
 import { publicRelatedReading, type RelatedItem } from '../../../Contracts/related-reading'
-import { getSiteCompliance, getSiteSeo } from '../../../Contracts/site-config'
+import { getSiteCompliance, getSiteSeo, type SiteCompliance, type SiteSeo } from '../../../Contracts/site-config'
 import { WireLimits } from '../../../Contracts/wire.generated'
 import { safeBrandAssetUrl } from '../brandAssetUrl'
 import { refreshSiteAuthority } from '../site-refresh-coordination'
@@ -47,7 +47,44 @@ function initialNeighbors(article: HTMLElement, articleId: number): Neighbors | 
   return { previous, next }
 }
 
-function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: AbortSignal, useInitialNeighbors: boolean) {
+const legalTextFields = [
+  'copyrightOwner', 'copyrightText', 'contentLicenseName', 'contentLicenseUrl', 'icpRecordNumber',
+  'icpRecordUrl', 'policeRecordNumber', 'policeRecordUrl', 'operatorName', 'contactEmail',
+] as const
+type ReaderLegal = Pick<SiteCompliance, 'regionMode' | 'copyrightStartYear' | typeof legalTextFields[number]>
+type ReaderBrand = Pick<SiteSeo, 'author' | 'siteLogoUrl' | 'siteLogoDarkUrl' | 'siteWordmarkUrl'>
+
+function isChromeText(value: unknown): value is string {
+  return typeof value === 'string' && !/[\u0000\uD800-\uDFFF]/u.test(value)
+}
+
+function isReaderLegal(value: unknown): value is ReaderLegal {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const fields = value as Record<string, unknown>
+  const year = fields.copyrightStartYear
+  return (fields.regionMode === 'global' || fields.regionMode === 'mainland-cn') &&
+    (year === null || (typeof year === 'number' && Number.isInteger(year) && year >= 1 && year <= 9999)) &&
+    legalTextFields.every(field => isChromeText(fields[field]))
+}
+
+function initialReaderChrome(author: string): { brand: ReaderBrand, legal?: ReaderLegal } | undefined {
+  const payload = meta('fsus-article-chrome')
+  if (!payload || payload.length > 4096) return
+  let value: unknown
+  try {
+    value = JSON.parse(payload)
+  } catch {
+    return
+  }
+  if (!Array.isArray(value) || value.length !== 2) return
+  const [urls, legal] = value
+  if (!Array.isArray(urls) || urls.length !== 3 || !urls.every(isChromeText) ||
+      (legal !== null && !isReaderLegal(legal))) return
+  const [siteLogoUrl, siteLogoDarkUrl, siteWordmarkUrl] = urls
+  return { brand: { author, siteLogoUrl, siteLogoDarkUrl, siteWordmarkUrl }, legal: legal ?? undefined }
+}
+
+function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: AbortSignal, useInitialDocument: boolean) {
   const savedLocale = document.cookie.split(';').map(part => part.trim()).find(part => part.startsWith('fsus_locale='))?.slice(12)
   const locale: ReadingLocale = savedLocale === 'en' ? 'en' : 'zh-CN'
   const text = (key: PublicMessage, params?: Record<string, string | number>) => readingText(locale, key, params)
@@ -123,12 +160,13 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   const titleNodes = root.querySelectorAll<HTMLElement>('[data-reader-site-title]')
   const copyright = root.querySelector<HTMLElement>('[data-reader-copyright]')!
   const brandMark = root.querySelector<HTMLElement>('.site-brand-mark')!
-  let seo: Awaited<ReturnType<typeof getSiteSeo>> | undefined
+  const siteChrome = useInitialDocument ? initialReaderChrome(siteAuthor) : undefined
+  let brand = siteChrome?.brand
   for (const element of titleNodes) element.textContent = siteTitle
   function renderBrand() {
     for (const image of brandMark.querySelectorAll('img')) image.remove()
-    const logo = safeBrandAssetUrl((html.dataset.fsusTheme === 'dark' ? seo?.siteLogoDarkUrl || seo?.siteLogoUrl : seo?.siteLogoUrl) ?? '')
-    const wordmark = safeBrandAssetUrl(seo?.siteWordmarkUrl ?? '')
+    const logo = safeBrandAssetUrl((html.dataset.fsusTheme === 'dark' ? brand?.siteLogoDarkUrl || brand?.siteLogoUrl : brand?.siteLogoUrl) ?? '')
+    const wordmark = safeBrandAssetUrl(brand?.siteWordmarkUrl ?? '')
     for (const [kind, src] of [['logo', logo], ['wordmark', wordmark]] as const) {
       if (!src) continue
       const image = document.createElement('img')
@@ -147,11 +185,10 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   }
 
   const year = new Date().getFullYear()
-  function setLegal(legal?: Awaited<ReturnType<typeof getSiteCompliance>>) {
-    const value = legal?.enabled ? legal : undefined
+  function setLegal(value?: ReaderLegal) {
     const start = value?.copyrightStartYear
     copyright.textContent = ['©', start && start < year ? `${start}–${year}` : year,
-      value?.copyrightOwner || seo?.author || siteAuthor, value?.copyrightText || text('nav.rightsReserved')].filter(Boolean).join(' ')
+      value?.copyrightOwner || brand?.author || siteAuthor, value?.copyrightText || text('nav.rightsReserved')].filter(Boolean).join(' ')
     const links = root.querySelector<HTMLElement>('[data-reader-compliance]')!
     links.replaceChildren()
     if (value) {
@@ -178,14 +215,16 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
     links.hidden = links.children.length === 0
   }
   theme(mode)
-  setLegal()
-  const chromeReady = Promise.all([getSiteSeo(signal).catch(() => undefined), getSiteCompliance(signal).catch(() => undefined)])
-    .then(([brand, legal]) => {
-      if (signal.aborted) return
-      seo = brand
-      renderBrand()
-      setLegal(legal)
-    })
+  setLegal(siteChrome?.legal)
+  const cache = useInitialDocument ? undefined : 'no-store'
+  const chromeReady = siteChrome ? undefined : Promise.all([
+    getSiteSeo(signal, cache).catch(() => undefined), getSiteCompliance(signal, cache).catch(() => undefined),
+  ]).then(([seo, compliance]) => {
+    if (signal.aborted) return
+    brand = seo
+    renderBrand()
+    setLegal(compliance?.enabled ? compliance : undefined)
+  })
 
   const { id, publication } = coordinate
   const session = refreshSiteAuthority(() => !signal.aborted, signal).catch(() => null)
@@ -262,11 +301,11 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
     neighbors.hidden = !value.previous && !value.next
   }
   // A restored page may have outlived its publication snapshot.
-  if (!useInitialNeighbors) neighbors.hidden = true
-  const initial = useInitialNeighbors ? initialNeighbors(article, id) : undefined
+  if (!useInitialDocument) neighbors.hidden = true
+  const initial = useInitialDocument ? initialNeighbors(article, id) : undefined
   const neighborsReady = initial
     ? showNeighbors(initial)
-    : publicRelatedReading(id, publication, signal, 'neighbors', useInitialNeighbors ? undefined : 'no-store')
+    : publicRelatedReading(id, publication, signal, 'neighbors', useInitialDocument ? undefined : 'no-store')
       .then(showNeighbors).catch(() => undefined)
 
   canWarm = observeReaderReadiness({

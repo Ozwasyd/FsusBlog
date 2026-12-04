@@ -79,10 +79,12 @@ export function decodeSiteComplianceConfig(payload: Uint8Array) {
 export type SiteSeo = ReturnType<typeof decodeSeoConfig>;
 export type SiteCompliance = ReturnType<typeof decodeSiteComplianceConfig>;
 
-export function getSiteSeo(signal?: AbortSignal) {
-  return request(WireRoutes.PublicSeo, FrameType.SeoConfig, decodeSeoConfig, signal);
+export function getSiteSeo(signal?: AbortSignal, cache?: RequestCache) {
+  return request(WireRoutes.PublicSeo, FrameType.SeoConfig, decodeSeoConfig, signal,
+    'GET', undefined, undefined, 'same-origin', false, cache);
 }
 
-export function getSiteCompliance(signal?: AbortSignal) {
-  return request(WireRoutes.PublicCompliance, FrameType.SiteComplianceConfig, decodeSiteComplianceConfig, signal);
+export function getSiteCompliance(signal?: AbortSignal, cache?: RequestCache) {
+  return request(WireRoutes.PublicCompliance, FrameType.SiteComplianceConfig, decodeSiteComplianceConfig, signal,
+    'GET', undefined, undefined, 'same-origin', false, cache);
 }

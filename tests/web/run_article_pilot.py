@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import hashlib
 import json
@@ -28,6 +29,7 @@ from tests.support.http_client import cookie_header
 SFC_ID_ENV = "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID"
 EDITOR_PREWARM_ENV = "FSUSBLOG_PUBLIC_ARTICLE_EDITOR_PREWARM"
 SFC_MARKER = b"data-fsus-article-pilot"
+ARTICLE_CHROME_META = re.compile(rb'<meta name="fsus-article-chrome" content="([^"<>]*)">')
 PREVIOUS_ARTICLE_BODY = "An earlier article for chronological navigation."
 
 
@@ -113,6 +115,119 @@ def article_slot(html: bytes, marker: bytes) -> str:
     matches = re.findall(pattern, html)
     assert len(matches) == 1, marker
     return unescape(matches[0].decode())
+
+
+def seed_reader_chrome(stack: E2EStack, article: int) -> dict:
+    route = f"/article/{article}"
+    _, _, auth = stack.ensure_admin()
+    coordinate = b"data-fsus-article-coordinate"
+    neighbors = b"data-fsus-article-neighbors-bootstrap"
+    status, _, _, baseline = stack.req("GET", route)
+    assert status == 200 and SFC_MARKER in baseline
+    original_coordinate = article_slot(baseline, coordinate)
+    original_neighbors = article_slot(baseline, neighbors)
+
+    def verify_payload(html: bytes, expected: list) -> None:
+        head = html.split(b"</head>", 1)[0]
+        matches = ARTICLE_CHROME_META.findall(head)
+        assert len(matches) == 1
+        assert json.loads(unescape(matches[0].decode())) == expected
+
+    verify_payload(baseline, [["", "", ""], None])
+
+    def refresh(seo: dict, compliance: dict) -> bytes:
+        # Change only the disposable site configuration, then use the normal authenticated snapshot refresh.
+        seo_json = json.dumps(seo, ensure_ascii=False)
+        compliance_json = json.dumps(compliance, ensure_ascii=False)
+        stack.sql(f"""
+            UPDATE public.site_config_override
+            SET revision = revision + 1, seo_json = $fixture${seo_json}$fixture$,
+                compliance_json = $fixture${compliance_json}$fixture$
+            WHERE singleton
+        """)
+        status, _, _, raw = stack.req("POST", "/api/binary/author/cache/actions",
+                                      encode_aeds(240, b'{"action":"refresh"}'), auth)
+        assert status == 200 and json.loads(decode_aeds(raw)[1])["ok"], (status, raw)
+        status, _, _, html = stack.req("GET", route)
+        assert status == 200 and SFC_MARKER in html
+        assert article_slot(html, coordinate) == original_coordinate
+        assert article_slot(html, neighbors) == original_neighbors
+        return html
+
+    initial_brand = ["/assets/favicon/favicon-32x32.png", "/assets/favicon/favicon-dark-32x32.png",
+                     "/assets/favicon/favicon.svg"]
+    restored_brand = ["/assets/favicon/favicon-48x48.png", "/assets/favicon/favicon-dark-48x48.png",
+                      "/assets/favicon/favicon-64x64.png"]
+    brand_fields = ("siteLogoUrl", "siteLogoDarkUrl", "siteWordmarkUrl")
+    initial_seo = dict(zip(brand_fields, initial_brand))
+    restored_seo = dict(zip(brand_fields, restored_brand), author='Restored < & "author" 新署名')
+    initial_legal = {
+        "regionMode": "mainland-cn",
+        "copyrightStartYear": 2019,
+        "copyrightOwner": 'Pilot < & "owner" 版权',
+        "copyrightText": 'Pilot < & "rights" 保留',
+        "contentLicenseName": "Pilot license",
+        "contentLicenseUrl": "https://example.test/pilot-license",
+        "icpRecordNumber": "Pilot ICP",
+        "icpRecordUrl": "https://example.test/pilot-icp",
+        "policeRecordNumber": "Pilot public record",
+        "policeRecordUrl": "https://example.test/pilot-record",
+        "operatorName": "Pilot operator",
+        "contactEmail": "pilot@example.test",
+    }
+    restored_legal = {
+        **initial_legal,
+        "copyrightStartYear": 2021,
+        "copyrightOwner": 'Restored < & "owner" 新版权',
+        "copyrightText": 'Restored < & "rights" 新声明',
+        "contentLicenseName": "Restored license",
+        "contentLicenseUrl": "https://example.test/restored-license",
+        "operatorName": "Restored operator",
+        "contactEmail": "restored@example.test",
+    }
+
+    def enabled(legal: dict) -> dict:
+        return dict(legal, enabled=True, policeBadgeIconUrl="/assets/favicon/favicon.svg")
+
+    # Each change leaves the article and its neighbors unchanged. A stale artifact cannot pass.
+    verify_payload(refresh(initial_seo, {}), [initial_brand, None])
+    verify_payload(refresh(initial_seo, enabled(initial_legal)), [initial_brand, initial_legal])
+    no_year = dict(initial_legal, copyrightStartYear=0)
+    verify_payload(refresh(initial_seo, enabled(no_year)), [initial_brand, dict(no_year, copyrightStartYear=None)])
+    oversize = dict(initial_legal, copyrightText="<" * 1200)
+    without_chrome = refresh(initial_seo, enabled(oversize))
+    assert b'name="fsus-article-chrome"' not in without_chrome
+
+    restored = refresh(restored_seo, enabled(restored_legal))
+    verify_payload(restored, [restored_brand, restored_legal])
+    assert b'<meta name="author" content="Restored &lt; &amp; &quot;author&quot; ' in restored
+
+    def response_frame(path: str, frame: int) -> str:
+        status, _, _, body = stack.req("GET", path)
+        assert status == 200 and decode_aeds(body)[0] == frame
+        return base64.b64encode(body).decode("ascii")
+
+    restoration = {
+        "restoreSeo": response_frame("/api/binary/system/seo", 13),
+        "restoreCompliance": response_frame("/api/binary/system/compliance", 26),
+    }
+    verify_payload(refresh(initial_seo, enabled(initial_legal)), [initial_brand, initial_legal])
+
+    def browser_brand(brand: list[str], legal: dict) -> dict:
+        return dict(
+            light=brand[0], dark=brand[1], wordmark=brand[2],
+            owner=legal["copyrightOwner"], rights=legal["copyrightText"], year=legal["copyrightStartYear"],
+            links=[
+                [legal["contentLicenseName"], legal["contentLicenseUrl"]],
+                [legal["icpRecordNumber"], legal["icpRecordUrl"]],
+                [legal["policeRecordNumber"], legal["policeRecordUrl"]],
+                [legal["operatorName"], None],
+                [legal["contactEmail"], f'mailto:{legal["contactEmail"]}'],
+            ],
+        )
+
+    return dict(initial=browser_brand(initial_brand, initial_legal),
+                restored=browser_brand(restored_brand, restored_legal), **restoration)
 
 
 def verify_neighbor_snapshot(stack: E2EStack, route: str, html: bytes, previous: tuple[int, str], other: int) -> None:
@@ -234,6 +349,23 @@ def verify_snapshot(stack: E2EStack, article: int, other: int, previous: tuple[i
     changed = stack.req("GET", route)[3]
     assert SFC_MARKER in changed and b"Edited public fixture body." in changed and b"Private fixture" not in changed
 
+    # Calibrate against the installed SFC shell. Each added ampersand contributes five HTML bytes.
+    html_limit = 256 * 1024
+    budget_prefix = "Budget fallback.\n\n"
+    calibration_ampersands = 1024
+    command(stack, "publish", article, "Fallback article", budget_prefix + "&" * calibration_ampersands)
+    status, _, _, calibrated = stack.req("GET", route)
+    chrome_meta = ARTICLE_CHROME_META.search(calibrated)
+    assert status == 200 and SFC_MARKER in calibrated and chrome_meta is not None
+    chrome_size = len(chrome_meta[0])
+    bare_size = len(calibrated) - chrome_size
+    # Leave room for a new publication coordinate while keeping the optional meta outside the page budget.
+    ampersands = calibration_ampersands + (html_limit - bare_size - 64) // len("&amp;")
+    command(stack, "publish", article, "Fallback article", budget_prefix + "&" * ampersands)
+    status, _, _, near_limit = stack.req("GET", route)
+    assert status == 200 and SFC_MARKER in near_limit and b'name="fsus-article-chrome"' not in near_limit
+    assert len(near_limit) <= html_limit < len(near_limit) + chrome_size
+
     for body in (
         "Budget fallback.\n\n" + "word " * 14_000,
         "Budget fallback.\n\n" + "&" * 52_000,
@@ -345,6 +477,7 @@ def main() -> None:
         _, jar, _ = stack.ensure_admin()
         candidate_server = stack.server_bin
         metadata = None if args.runs else seed_reader_metadata(stack, article)
+        chrome = None if args.runs else seed_reader_chrome(stack, article)
 
         def run(variant: str, trial: int, *, speculation: bool = False, prewarm_off: bool = False) -> None:
             pilot = variant == "pilot"
@@ -360,7 +493,8 @@ def main() -> None:
             stack.restart_server(extra_env=config, pop_env=(SFC_ID_ENV, EDITOR_PREWARM_ENV))
             job = dict(variant=variant, trial=trial, measure=bool(args.runs), revision=revision,
                        origin=stack.origin, article=article, title=stack.art_title, cookies=list(jar.items()),
-                       dist=str(dist), output=str(args.output.resolve()), prewarmOff=prewarm_off, metadata=metadata,
+                       dist=str(dist), output=str(args.output.resolve()), prewarmOff=prewarm_off,
+                       metadata=metadata, chrome=chrome,
                        neighbors=dict(previous=previous, next=(other, stack.art2_title)),
                        readOnlyArticle=other if speculation else None)
             subprocess.run(["node", str(pathlib.Path(__file__).with_name("article_pilot.mjs"))],

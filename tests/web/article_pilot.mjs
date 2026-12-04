@@ -15,6 +15,7 @@ const url = `${job.origin}/article/${job.article}`
 const rootComment = '#comment-321'
 const pageTwo = '#comment-300'
 const commentLink = '#comment-400'
+const chromePaths = ['/api/binary/system/seo', '/api/binary/system/compliance']
 const manifest = pilot && JSON.parse(await readFile(join(job.dist, 'sfc/public-article/manifest.json'), 'utf8'))
 const editorRequest = request => pilot && new URL(request.url()).pathname === '/' + manifest.deferred.script
 const quadrants = [
@@ -94,33 +95,98 @@ async function verifyNeighbors(page) {
   }
 }
 
-async function verifyRestoredNeighbors(page, trace) {
+function chromeRequests(trace) {
+  return trace.urls.map(href => new URL(href).pathname).filter(path => chromePaths.includes(path)).sort()
+}
+
+async function verifySiteChrome(page, expected, scheme = 'light') {
+  const brand = page.locator('.public-initial-brand')
+  const logo = brand.locator('.site-brand-logo')
+  const wordmark = brand.locator('.site-brand-wordmark')
+  await expect(logo).toHaveAttribute('src', scheme === 'dark' ? expected.dark : expected.light)
+  await expect(wordmark).toHaveAttribute('src', expected.wordmark)
+  await expect(logo).toHaveAttribute('referrerpolicy', 'no-referrer')
+  await expect(wordmark).toHaveAttribute('referrerpolicy', 'no-referrer')
+  const year = await page.evaluate(() => new Date().getFullYear())
+  await expect(page.locator('[data-reader-copyright]')).toHaveText(`© ${expected.year}–${year} ${expected.owner} ${expected.rights}`)
+  const compliance = page.locator('[data-reader-compliance]')
+  await expect(compliance).toBeVisible()
+  const legal = compliance.locator(':scope > *')
+  await expect(legal).toHaveText(expected.links.map(([text]) => text))
+  assert.deepEqual(await legal.evaluateAll(items => items.map(item => item.getAttribute('href'))),
+    expected.links.map(([, href]) => href))
+}
+
+async function verifyInitialSiteChrome(page, trace) {
+  await page.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
+  await expect(page.locator('head meta[name="fsus-article-chrome"]')).toHaveCount(1)
+  await verifySiteChrome(page, job.chrome.initial)
+  assert.deepEqual(chromeRequests(trace), [], 'bootstrapped reader fetched site SEO or compliance on initial load')
+}
+
+async function verifyRestoredReader(page, trace) {
   await page.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
   assert.deepEqual(neighborQueries(trace), [], 'bootstrapped reader requested related articles before restore')
   const path = `/api/binary/article/${job.article}/related.aeds`
-  const restored = page.waitForResponse(response => new URL(response.url()).pathname === path)
-  const cacheModes = await page.locator('[data-related-role="previous"]').evaluate((link, path) => {
-    const fetch = window.fetch
-    const observed = []
-    window.fetch = function (input, init) {
-      const address = input instanceof Request ? input.url : input
-      if (new URL(address, location.href).pathname === path) observed.push(init?.cache ?? null)
-      return fetch.call(this, input, init)
-    }
-    try {
-      link.removeAttribute('aria-label')
-      link.removeAttribute('href')
-      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
-      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
-    } finally {
-      window.fetch = fetch
-    }
-    return observed
-  }, path)
-  assert.equal((await restored).status(), 200)
-  assert.deepEqual(cacheModes, ['no-store'], 'restored neighbor request must bypass the browser HTTP cache')
+  const paths = [path, ...chromePaths]
+  const chromeRoute = requestUrl => chromePaths.includes(requestUrl.pathname)
+  const chromeFrames = [job.chrome.restoreSeo, job.chrome.restoreCompliance]
+  await page.route(chromeRoute, route => route.fulfill({ status: 200, contentType: 'application/octet-stream',
+    body: Buffer.from(chromeFrames[chromePaths.indexOf(new URL(route.request().url()).pathname)], 'base64') }))
+  try {
+    const restored = Promise.all(paths.map(path => page.waitForResponse(response => new URL(response.url()).pathname === path)))
+    const cacheModes = await page.locator('[data-related-role="previous"]').evaluate((link, paths) => {
+      const fetch = window.fetch
+      const observed = []
+      window.fetch = function (input, init) {
+        const address = input instanceof Request ? input.url : input
+        const path = new URL(address, location.href).pathname
+        if (paths.includes(path)) observed.push([path, init?.cache ?? null])
+        return fetch.call(this, input, init)
+      }
+      try {
+        link.removeAttribute('aria-label')
+        link.removeAttribute('href')
+        window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+      } finally {
+        window.fetch = fetch
+      }
+      return observed
+    }, paths)
+    assert.ok((await restored).every(response => response.status() === 200))
+    assert.deepEqual(cacheModes.sort(), paths.sort().map(path => [path, 'no-store']),
+      'restored public reader requests must bypass the browser HTTP cache')
+    await verifySiteChrome(page, job.chrome.restored)
+    assert.deepEqual(chromeRequests(trace), [...chromePaths].sort())
+  } finally {
+    await page.unroute(chromeRoute)
+  }
   await verifyNeighbors(page)
   verifyCompactNeighborRequest(trace)
+}
+
+async function verifyChromeFallbacks(page, trace) {
+  const meta = /<meta\b[^>]*\bname="fsus-article-chrome"[^>]*>/
+  for (const [mode, replacement] of [['missing', ''], ['invalid', '<meta name="fsus-article-chrome" content="[]">']]) {
+    await page.goto('about:blank')
+    trace.urls.length = 0
+    await page.route(url, async route => {
+      const response = await route.fetch()
+      const html = await response.text()
+      assert.match(html, meta)
+      const headers = response.headers()
+      delete headers['content-encoding']
+      delete headers['content-length']
+      delete headers.etag
+      await route.fulfill({ response, headers, body: html.replace(meta, replacement) })
+    }, { times: 1 })
+    await initial(page)
+    await page.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
+    await verifySiteChrome(page, job.chrome.initial)
+    assert.deepEqual(chromeRequests(trace), [...chromePaths].sort(), `${mode} site bootstrap did not fetch both APIs`)
+    noVue(trace.urls)
+  }
 }
 
 async function verifyReaderMetadata(page, trace) {
@@ -263,6 +329,10 @@ async function verify() {
   await page.route(`${job.origin}${job.metadata.listing}`, route => route.abort(), { times: 1 })
   const proof = page.waitForResponse(response => response.url().endsWith('/read/submit.aeds'), { timeout: 18_000 })
   await initial(page)
+  await verifyInitialSiteChrome(page, trace)
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await verifySiteChrome(page, job.chrome.initial, 'dark')
+  await page.emulateMedia({ colorScheme })
   if (job.prewarmOff) await expect(page.locator('[data-fsus-editor-prewarm]')).toHaveText('0')
   assert.equal((await proof).status(), 200)
   await verifyReaderMetadata(page, trace)
@@ -285,7 +355,9 @@ async function verify() {
     noVue(trace.urls)
     assert.equal(articleDetailRequests(trace), 0)
     await page.screenshot({ path: join(job.output, 'pilot-comment-permalink.png') })
-    await verifyRestoredNeighbors(page, trace)
+    await verifyInitialSiteChrome(page, trace)
+    await verifyRestoredReader(page, trace)
+    await verifyChromeFallbacks(page, trace)
   }
   assert.deepEqual(trace.errors, [])
   await read.close()
