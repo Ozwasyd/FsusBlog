@@ -648,7 +648,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::int32_t next_pub_no = arows[0][1].as_i32() + 1;
             std::int64_t next_rev = cur_rev + 1;
 
-            // Fused Batch A: INSERT revision + 6 copy_revision_metadata + 7 publication writes in ONE PG v3 pipeline RTT! (3 RTTs -> 1 RTT)
+            // Batch A inserts the revision, copies its metadata, and updates publication state in one pipeline.
             using P = pg::PgParam;
             const std::int64_t pub_ts_ms = unix_ms_now();
             const std::array<P, 4> ins_rev_p = {
@@ -657,12 +657,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             const std::array<P, 3> copy_meta_p = {
                 P::i32(cmd.id), P::i64(cur_rev), P::i64(next_rev),
             };
-            const std::array<P, 5> upd_art_p = {
-                P::i64(next_rev), P::text(cmd.title), P::text(cmd.body), P::i32(next_pub_no), P::i32(cmd.id),
-            };
-            const std::array<P, 8> art_cmd_p = {
+            const std::array<P, 6> projection_p = {
+                P::i32(cmd.id), P::i64(next_rev), P::i32(next_pub_no),
                 P::uuid(admin.uuid), P::uuid(cmd.idempotency_key), P::bytea(fp),
-                P::i32(cmd.id), P::i64(next_rev), P::text(cmd.title), P::text(cmd.body), P::boolean(true),
             };
             const std::array<P, 1> prev_p = {P::i32(cmd.id)};
             const std::array<P, 4> pub_ups_p = {
@@ -675,7 +672,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::int32_t ev_no = 1;
 
             std::vector<pg::PgPipelineItem> batch_a;
-            batch_a.reserve(14);
+            batch_a.reserve(13);
             batch_a.push_back({
                 "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
@@ -716,16 +713,19 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2",
                 copy_meta_p, {}, true,
             });
+            const std::size_t command_index = batch_a.size();
             batch_a.push_back({
-                "UPDATE public.article SET revision = $1, published_revision = $1, title = $2, body = $3, "
-                "publication_count = $4, updated_at = pg_catalog.clock_timestamp() WHERE id = $5",
-                upd_art_p, {}, true,
-            });
-            batch_a.push_back({
-                "INSERT INTO public.article_command "
+                "WITH projected AS ("
+                "  UPDATE public.article a "
+                "  SET revision = $2, published_revision = $2, title = r.title, body = r.body, "
+                "      publication_count = $3, updated_at = pg_catalog.clock_timestamp() "
+                "  FROM public.article_revision r "
+                "  WHERE a.id = $1 AND r.article_id = a.id AND r.revision = $2 "
+                "  RETURNING r.article_id, r.revision, r.title, r.body"
+                ") INSERT INTO public.article_command "
                 "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                art_cmd_p, {}, true,
+                "SELECT $4, $5, $6, article_id, revision, title, body, true FROM projected",
+                projection_p, {}, true,
             });
             batch_a.push_back({
                 "SELECT publication_id FROM public.article_publication WHERE article_id = $1",
@@ -771,7 +771,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     rev_rights_p, {}, true,
                 });
             }
-            (void)db.execute_pipeline(batch_a);
+            const auto affected = db.execute_pipeline(batch_a);
+            if (affected[command_index] != 1) throw std::logic_error("Publication projection and command were not written.");
 
             // Batch B: history + publication_rights + outbox + media-existence probe in 1 strict-FIFO pipeline RTT
             std::string hist_kind = prev_pub_id ? "replace" : "publish";
