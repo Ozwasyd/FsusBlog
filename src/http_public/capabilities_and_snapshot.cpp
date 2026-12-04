@@ -389,9 +389,9 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
 constexpr std::size_t kArticleSfcPrewarmLimit = 32;
 constexpr std::size_t kArticleSfcMarkdownLimit = 64 * 1024;
 constexpr std::size_t kArticleSfcHtmlLimit = 256 * 1024;
-constexpr std::array<std::pair<std::string_view, std::string_view>, 5> kArticleSfcSlots{{
+constexpr std::array<std::pair<std::string_view, std::string_view>, 7> kArticleSfcSlots{{
     {"title", "text"}, {"date", "text"}, {"body", "trusted-html"}, {"coordinate", "text"},
-    {"editor-prewarm", "text"},
+    {"editor-prewarm", "text"}, {"taxonomy", "trusted-html"}, {"published-media", "text"},
 }};
 
 constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
@@ -520,14 +520,23 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
 
 [[nodiscard]] std::string fill_public_article_sfc(
     const PublicArticleSfc& sfc, const contracts::PublishedArticleRecord& article,
-    std::string_view published_at, std::string_view body_html) {
+    std::string_view published_at, std::string_view body_html, bool has_published_media) {
     const auto title = xml_escape(article.title());
     const auto date = xml_escape(published_at.substr(0, 10));
     const auto coordinate = std::format("{}:{}:{}", article.id, article.published_generation, article.revision);
+    std::string taxonomy;
+    if (article.category_id > 0) {
+        std::format_to(std::back_inserter(taxonomy), "<a href=\"/category/{}\">{}</a>",
+            article.category_id, xml_escape(article.category_name));
+    }
+    for (const auto& tag : article.tags) {
+        std::format_to(std::back_inserter(taxonomy), "<a href=\"/tag/{}\">#{}</a>",
+            tag.id, xml_escape(tag.name));
+    }
     const std::array<std::string_view, kArticleSfcSlots.size()> values{
-        title, date, body_html, coordinate, sfc.editor_prewarm ? "1" : "0"};
+        title, date, body_html, coordinate, sfc.editor_prewarm ? "1" : "0", taxonomy, has_published_media ? "1" : "0"};
     std::string result;
-    result.reserve(sfc.fragment.size() + body_html.size());
+    result.reserve(sfc.fragment.size() + body_html.size() + taxonomy.size());
     std::string_view rest(sfc.fragment);
     for (auto pos = rest.find(sfc_slot_marker); pos != std::string_view::npos; pos = rest.find(sfc_slot_marker)) {
         result += rest.substr(0, pos);
@@ -636,7 +645,7 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
 
     if (!cover_preload.empty()) {
         // Desktop cover paints are image-bound. On narrow screens the text commonly wins LCP.
-        head += std::format("<link rel=\"preload\" as=\"image\" href=\"{}\" media=\"(min-width: 40rem)\" fetchpriority=\"high\">",
+        head += std::format("<link rel=\"preload\" as=\"image\" href=\"{}\" media=\"(min-width: 40rem)\" fetchpriority=\"high\" data-fsus-article-cover-url>",
             xml_escape(cover_preload));
     }
     if (!head.empty()) {
@@ -697,8 +706,9 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
         const auto path = std::format("/article/{}", a.id);
         std::string page_html;
         if (sfc) {
+            const auto content = fill_public_article_sfc(*sfc, a, published_at, body_html, art->has_cover);
             page_html = render_v2_shell_html(
-                sfc->shell, appearance_active, seo, base, fill_public_article_sfc(*sfc, a, published_at, body_html),
+                sfc->shell, appearance_active, seo, base, content,
                 a.title(), a.summary(), "zh-CN", false, false, path, cover_preload);
         }
         if (page_html.empty() || page_html.size() > kArticleSfcHtmlLimit) {

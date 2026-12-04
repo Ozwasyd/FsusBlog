@@ -66,6 +66,38 @@ function noVue(urls) {
   assert.deepEqual([...new Set(js)], ['/' + manifest.enhancement])
 }
 
+function articleDetailRequests(trace, article = job.article) {
+  const path = `/api/binary/article/${article}.aeds`
+  return trace.urls.filter(href => new URL(href).pathname === path).length
+}
+
+async function verifyReaderMetadata(page, trace) {
+  const { links, cover, gallery, listing } = job.metadata
+  const taxonomy = page.locator('[data-article-taxonomy] a')
+  await expect(taxonomy).toHaveText(links.map(([, label]) => label))
+  assert.deepEqual(await taxonomy.evaluateAll(items => items.map(item => item.getAttribute('href'))),
+    links.map(([href]) => href))
+  await expect(page.locator(`[data-article-neighbors] a[href="/article/${job.neighbor}"]`)).toBeVisible()
+
+  const image = page.locator('[data-article-cover]')
+  await expect(page.locator('[data-fsus-article-cover-url]')).toHaveAttribute('href', cover)
+  await expect(image).toBeVisible()
+  assert.equal(await image.evaluate(el => el.decode().then(() => new URL(el.currentSrc).pathname)), cover)
+
+  const imageError = page.locator('[data-article-image-error]')
+  await expect(imageError).toBeVisible()
+  await page.locator('[data-article-reload-images]').click()
+  const galleryImages = page.locator('[data-article-images] img')
+  await expect(galleryImages).toHaveCount(1)
+  await expect(galleryImages).toHaveAttribute('src', gallery)
+  await expect(imageError).toBeHidden()
+
+  const paths = trace.urls.map(href => new URL(href).pathname)
+  assert.equal(paths.filter(path => path === cover).length, 1)
+  assert.equal(paths.filter(path => path === listing).length, 2)
+  assert.equal(articleDetailRequests(trace), 0, 'SFC reader downloaded the full ArticleDetail')
+}
+
 async function metrics(page) {
   await page.evaluate(() => document.fonts.ready)
   // Give LCP and post-render requests a fixed observation window before input.
@@ -175,10 +207,12 @@ async function verify() {
   const read = await context(viewport, colorScheme, mobile)
   const page = await read.newPage()
   const trace = observe(page)
+  await page.route(`${job.origin}${job.metadata.listing}`, route => route.abort(), { times: 1 })
   const proof = page.waitForResponse(response => response.url().endsWith('/read/submit.aeds'), { timeout: 18_000 })
   await initial(page)
   if (job.prewarmOff) await expect(page.locator('[data-fsus-editor-prewarm]')).toHaveText('0')
   assert.equal((await proof).status(), 200)
+  await verifyReaderMetadata(page, trace)
   noVue(trace.urls)
   const theme = page.getByRole('button', { name: '主题' })
   await theme.press('ArrowDown')
@@ -188,6 +222,7 @@ async function verify() {
   await page.getByRole('button', { name: '加载更多评论' }).click()
   await expect(page.locator(pageTwo)).toBeVisible()
   noVue(trace.urls)
+  assert.equal(articleDetailRequests(trace), 0)
   if (pilot) {
     await page.goto('about:blank')
     trace.urls.length = 0
@@ -195,6 +230,7 @@ async function verify() {
     await expect(page.locator(commentLink)).toBeFocused()
     await expect(page.locator(commentLink).getByRole('link', { name: /\S/ })).toBeVisible()
     noVue(trace.urls)
+    assert.equal(articleDetailRequests(trace), 0)
     await page.screenshot({ path: join(job.output, 'pilot-comment-permalink.png') })
   }
   assert.deepEqual(trace.errors, [])
@@ -225,6 +261,21 @@ async function verify() {
   assert.equal(writes.urls.filter(url => new URL(url).pathname === '/' + manifest.deferred.script).length, 2)
   assert.deepEqual(writes.errors, [])
   await signed.close()
+}
+
+async function verifyFallback() {
+  const [, viewport, colorScheme, mobile] = quadrants[0]
+  const reader = await context(viewport, colorScheme, mobile)
+  try {
+    const page = await reader.newPage()
+    const trace = observe(page)
+    await initial(page)
+    await expect(page.locator('[data-fsus-article-pilot]')).toHaveCount(0)
+    assert.ok(articleDetailRequests(trace) > 0, 'original reader did not fetch ArticleDetail')
+    assert.deepEqual(trace.errors, [])
+  } finally {
+    await reader.close()
+  }
 }
 
 async function verifySpeculation() {
@@ -258,6 +309,10 @@ async function verifySpeculation() {
     await readOnly.waitForTimeout(1000)
     noVue(trace.urls)
     const paths = trace.urls.map(url => new URL(url).pathname)
+    assert.equal(articleDetailRequests(openTrace), 0)
+    assert.equal(articleDetailRequests(trace, job.readOnlyArticle), 0)
+    assert.ok(!paths.some(path => path.startsWith(`/api/v2/public/articles/${job.readOnlyArticle}/`) && path.endsWith('/media.aeds')),
+      'cover-free SFC reader requested a media manifest')
     assert.ok(manifest.deferred.styles.every(style => !paths.includes('/' + style)))
     assert.deepEqual(trace.errors, [])
     console.log('Default editor prewarm followed readiness, and the real read-only permalink made zero editor requests')
@@ -274,6 +329,9 @@ try {
       JSON.stringify({ variant: job.variant, trial: job.trial, revision: job.revision, browser: browser.version(), rows }, null, 2) + '\n')
   } else if (job.readOnlyArticle) {
     await verifySpeculation()
+  } else if (!pilot) {
+    await verifyFallback()
+    console.log('Original Vue reader still loads ArticleDetail')
   } else {
     await verify()
     console.log(`${job.variant}: visible read proof, roots and pagination${pilot ? ', permalink, lazy retry, focus and submission' : ''} passed`)
