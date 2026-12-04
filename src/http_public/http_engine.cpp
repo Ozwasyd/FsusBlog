@@ -516,30 +516,33 @@ struct HttpServer::Impl {
     WorkPool bulk_export_work{6, true};
     static constexpr std::ptrdiff_t H2FileReadCap = 128;
     using H2FileSlots = std::counting_semaphore<H2FileReadCap>;
-    struct H2FileRead : http2::Connection::FileRead {
-        explicit H2FileRead(H2FileSlots& slots) : slots(slots) {}
-        ~H2FileRead() {
-            if (charged) {
-                bytes.reset();
-                slots.release();
-            }
-        }
-
-        H2FileSlots& slots;
-        bool charged = false;
-    };
-    struct H3FileRead : http3::ServerConnection::FileRead {
-        explicit H3FileRead(H2FileSlots& slots) : slots(slots) {}
-        ~H3FileRead() {
+    template<class Read>
+    struct ChargedFileRead : Read {
+        explicit ChargedFileRead(H2FileSlots& slots) : slots(slots) {}
+        ~ChargedFileRead() {
             if (charged_slots > 0) {
-                bytes.reset();
+                this->bytes.reset();
                 slots.release(charged_slots);
             }
         }
 
+        [[nodiscard]] bool admit(std::size_t length) noexcept {
+            constexpr std::size_t slot_bytes = 64 * 1024;
+            const auto wanted = static_cast<std::ptrdiff_t>((length + slot_bytes - 1) / slot_bytes);
+            while (charged_slots < wanted && slots.try_acquire()) {
+                ++charged_slots;
+            }
+            if (charged_slots == 0) return false;
+            this->length = std::min(length, static_cast<std::size_t>(charged_slots) * slot_bytes);
+            return true;
+        }
+
+    private:
         H2FileSlots& slots;
         std::ptrdiff_t charged_slots = 0;
     };
+    using H2FileRead = ChargedFileRead<http2::Connection::FileRead>;
+    using H3FileRead = ChargedFileRead<http3::ServerConnection::FileRead>;
     H2FileSlots h2_file_slots{H2FileReadCap};
     WorkPool h2_file_work{H2FileReadCap};
 
@@ -2159,9 +2162,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                            std::uint64_t offset, std::size_t length)
                 -> std::shared_ptr<http2::Connection::FileRead> {
                 auto read = std::make_shared<Impl::H2FileRead>(impl_->h2_file_slots);
-                if (!impl_->h2_file_slots.try_acquire()) return {};
-                read->charged = true;
-                read->length = length;
+                if (!read->admit(length)) return {};
+                length = read->length;
                 auto cancel = read->cancel.get_token();
                 if (!impl_->h2_file_work.enqueue(
                         [worker_ctxs, wi, fd = cs.fd, conn_id = cs.conn_id, stream_id, read, file, offset, length, cancel] {
@@ -3123,14 +3125,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::uint64_t offset,
                     std::size_t length) -> std::shared_ptr<http3::ServerConnection::FileRead> {
                     auto read = std::make_shared<Impl::H3FileRead>(impl_->h2_file_slots);
-                    constexpr std::size_t slot_bytes = http3::ServerConnection::OutboundDataFrameChunk;
-                    const auto wanted = static_cast<std::ptrdiff_t>((length + slot_bytes - 1) / slot_bytes);
-                    while (read->charged_slots < wanted && impl_->h2_file_slots.try_acquire()) {
-                        ++read->charged_slots;
-                    }
-                    if (read->charged_slots == 0) return {};
-                    length = std::min(length, static_cast<std::size_t>(read->charged_slots) * slot_bytes);
-                    read->length = length;
+                    if (!read->admit(length)) return {};
+                    length = read->length;
                     auto cancel = read->cancel.get_token();
                     if (!impl_->h2_file_work.enqueue(
                             [h3_ctx, cid, stream_id, read, file, offset, length, cancel] {

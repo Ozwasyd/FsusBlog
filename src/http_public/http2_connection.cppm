@@ -38,7 +38,7 @@ public:
         std::size_t length = 0;
         std::size_t received = 0;
     };
-    // Returning an empty handle defers admission when the read budget is full.
+    // Admission may shorten a read window. An empty handle defers the read.
     using FileReader = std::function<std::shared_ptr<FileRead>(
         std::uint32_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
     using ResponseMeta = fsus::http2::ResponseMeta;
@@ -52,6 +52,7 @@ public:
     static constexpr std::uint32_t LocalConnRecvWindow = 1024 * 1024;
     static constexpr std::uint32_t MaxConnRecvWindow = 8 * 1024 * 1024;
     static constexpr std::size_t MaxAdaptiveDataFrame = 64 * 1024;
+    static constexpr std::size_t MaxBurstFileReadWindow = 256 * 1024;
 
     Connection() = default;
     explicit Connection(Config cfg) noexcept;
