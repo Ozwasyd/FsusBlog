@@ -15,6 +15,17 @@ import fsus.server.context;
 
 namespace fsus::server {
 
+static constexpr std::string_view CopyRevisionWithSummarySql =
+    "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+    "SELECT a.id, $3, a.title, a.body, pg_catalog.clock_timestamp(), r.author_summary "
+    "FROM public.article a LEFT JOIN public.article_revision r ON r.article_id = a.id AND r.revision = $2 "
+    "WHERE a.id = $1 AND a.revision = $2";
+static constexpr std::string_view CopyRevisionCategorySql =
+    "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
+    "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2";
+static constexpr std::string_view CopyRevisionTagsSql =
+    "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
+    "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2";
 static constexpr std::string_view CopyRevisionRightsSql =
     "INSERT INTO public.article_revision_rights "
     "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
@@ -33,10 +44,8 @@ static constexpr std::array<std::string_view, 6> CopyRevisionMetadataSql = {
     "UPDATE public.article_revision dst SET author_summary = src.author_summary "
     "FROM public.article_revision src "
     "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3",
-    "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
-    "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2",
-    "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
-    "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2",
+    CopyRevisionCategorySql,
+    CopyRevisionTagsSql,
     CopyRevisionRightsSql,
     CopyRevisionMediaSql,
     CopyRevisionCoverSql,
@@ -996,13 +1005,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             const std::array projection_p = {P::i32(cmd.id), P::i64(next_rev)};
             std::array<pg::PgPipelineItem, 7> pipe;
             std::size_t pipe_size = 0;
-            pipe[pipe_size++] = {
-                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
-                "SELECT a.id, $3, a.title, a.body, pg_catalog.clock_timestamp(), r.author_summary "
-                "FROM public.article a LEFT JOIN public.article_revision r ON r.article_id = a.id AND r.revision = $2 "
-                "WHERE a.id = $1 AND a.revision = $2",
-                copy_p, {}, true,
-            };
+            pipe[pipe_size++] = {CopyRevisionWithSummarySql, copy_p, {}, true};
             for (const auto sql : {CopyRevisionRightsSql, CopyRevisionMediaSql, CopyRevisionCoverSql}) {
                 pipe[pipe_size++] = {sql, copy_p, {}, true};
             }
@@ -1080,45 +1083,50 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         wire::ArticleRightsPolicy out{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto arows = db.query_args("SELECT revision, title, body FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
+            auto revision = db.scalar_args(
+                "SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
                 cmd.id, admin.uuid);
-            if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
-            std::int64_t cur_rev = arows[0][0].as_i64();
+            if (!revision) throw BusinessError(Rejection::NotFound, "Draft not found.");
+            const auto cur_rev = revision->as_i64();
             if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
-            std::int64_t next_rev = cur_rev + 1;
+            const auto next_rev = cur_rev + 1;
 
-            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                cmd.id, next_rev, arows[0][1].as_str(), arows[0][2].as_str());
-            copy_revision_metadata(db, cmd.id, cur_rev, next_rev);
-
-            std::array<pg::PgParam, 2> del_p = {pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev)};
-            db.execute("DELETE FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2", del_p);
-
-            db.execute_args("INSERT INTO public.article_revision_rights "
-                "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-                " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-                cmd.id,
-                next_rev,
-                cmd.enabled,
-                cmd.license_type,
-                cmd.copyright_holder,
-                cmd.copyright_year,
-                cmd.rights_statement,
-                cmd.attribution_template,
-                cmd.copy_policy,
-                cmd.max_excerpt_chars,
-                cmd.allow_code_copy,
-                cmd.show_public_badge,
-                cmd.proof_binding_enabled);
-            db.execute(
-                "UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1", del_p);
+            using P = pg::PgParam;
+            const std::array copy_p = {P::i32(cmd.id), P::i64(cur_rev), P::i64(next_rev)};
+            const std::array projection_p = {P::i32(cmd.id), P::i64(next_rev)};
+            const std::array rights_p = {
+                P::i32(cmd.id), P::i64(next_rev), P::boolean(cmd.enabled), P::text(cmd.license_type),
+                P::text(cmd.copyright_holder), P::i32(cmd.copyright_year), P::text(cmd.rights_statement),
+                P::text(cmd.attribution_template), P::text(cmd.copy_policy), P::i32(cmd.max_excerpt_chars),
+                P::boolean(cmd.allow_code_copy), P::boolean(cmd.show_public_badge), P::boolean(cmd.proof_binding_enabled),
+            };
+            const std::array<pg::PgPipelineItem, 7> pipe = {{
+                {CopyRevisionWithSummarySql, copy_p, {}, true},
+                {CopyRevisionCategorySql, copy_p, {}, true},
+                {CopyRevisionTagsSql, copy_p, {}, true},
+                {CopyRevisionMediaSql, copy_p, {}, true},
+                {CopyRevisionCoverSql, copy_p, {}, true},
+                {
+                    "INSERT INTO public.article_revision_rights "
+                    "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+                    " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                    rights_p, {}, true,
+                },
+                {
+                    "UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1",
+                    projection_p, {}, true,
+                },
+            }};
+            const auto affected = db.execute_pipeline(pipe);
+            if (affected.front() != 1 || affected.back() != 1) {
+                throw std::logic_error("Draft rights revision and projection were not written.");
+            }
 
             out = wire::ArticleRightsPolicy{
-                cmd.id, next_rev, true, cmd.enabled, cmd.license_type, cmd.copyright_holder, cmd.copyright_year,
-                cmd.rights_statement, cmd.attribution_template, cmd.copy_policy, cmd.max_excerpt_chars,
-                cmd.allow_code_copy, cmd.show_public_badge, cmd.proof_binding_enabled
+                cmd.id, next_rev, true, cmd.enabled, std::move(cmd.license_type), std::move(cmd.copyright_holder), cmd.copyright_year,
+                std::move(cmd.rights_statement), std::move(cmd.attribution_template), std::move(cmd.copy_policy), cmd.max_excerpt_chars,
+                cmd.allow_code_copy, cmd.show_public_badge, cmd.proof_binding_enabled,
             };
         });
 
@@ -1174,28 +1182,51 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         wire::Draft draft{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto arows = db.query_args("SELECT revision, title, body, (published_revision IS NOT NULL) FROM public.article "
-                "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
+            auto revision = db.scalar_args(
+                "SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
                 id, admin.uuid);
-            if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
-            std::int64_t cur_rev = arows[0][0].as_i64();
+            if (!revision) throw BusinessError(Rejection::NotFound, "Draft not found.");
+            const auto cur_rev = revision->as_i64();
             if (cur_rev != expected_rev) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
-            std::int64_t next_rev = cur_rev + 1;
+            const auto next_rev = cur_rev + 1;
 
-            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp(), $5)",
-                id,
-                next_rev,
-                arows[0][1].as_str(),
-                arows[0][2].as_str(),
-                summary.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(summary));
-            copy_revision_metadata(db, id, cur_rev, next_rev);
-            db.execute_args("UPDATE public.article_revision SET author_summary = $3 WHERE article_id = $1 AND revision = $2",
-                id, next_rev, summary.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(summary));
-
-            db.execute_args("UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1",
-                id, next_rev);
-            draft = wire::Draft{id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), arows[0][3].as_bool()};
+            using P = pg::PgParam;
+            const std::array copy_p = {P::i32(id), P::i64(cur_rev), P::i64(next_rev)};
+            const std::array summary_p = {
+                P::i32(id), P::i64(cur_rev), P::i64(next_rev),
+                summary.empty() ? P::null(pg::oid::Text) : P::text(summary),
+            };
+            const std::array projection_p = {P::i32(id), P::i64(next_rev)};
+            draft.id = id;
+            draft.revision = next_rev;
+            const std::array<pg::PgPipelineItem, 7> pipe = {{
+                {
+                    "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                    "SELECT id, $3, title, body, pg_catalog.clock_timestamp(), $4 "
+                    "FROM public.article WHERE id = $1 AND revision = $2",
+                    summary_p, {}, true,
+                },
+                {CopyRevisionCategorySql, copy_p, {}, true},
+                {CopyRevisionTagsSql, copy_p, {}, true},
+                {CopyRevisionRightsSql, copy_p, {}, true},
+                {CopyRevisionMediaSql, copy_p, {}, true},
+                {CopyRevisionCoverSql, copy_p, {}, true},
+                {
+                    "UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1 "
+                    "RETURNING title, body, (published_revision IS NOT NULL)",
+                    projection_p,
+                    [&draft](const pg::PgRowView& row) {
+                        draft.title = row.as_str(0);
+                        draft.body = row.as_str(1);
+                        draft.published = row.as_bool(2);
+                    },
+                    false,
+                },
+            }};
+            const auto affected = db.execute_pipeline(pipe);
+            if (affected.front() != 1 || affected.back() != 1) {
+                throw std::logic_error("Draft summary revision and projection were not written.");
+            }
         });
 
         return aeds_no_store(draft);

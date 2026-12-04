@@ -354,6 +354,103 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
                 WHERE a.id = {article_id} AND c.asset_id = '{cover}'
             """), "t")
 
+    def test_06_rights_and_summary_revisions_preserve_draft_and_publication(self) -> None:
+        with isolated_stack(prefix="fsusv3_rights_summary_") as s:
+            _, _, auth = s.ensure_admin()
+            article_id, other_id = s.ensure_articles()
+            cover = s.ensure_media_attached()
+            title = "Draft | 修改中的标题"
+            body = "# Draft heading\n\n" + "A retained paragraph with Unicode 版权 and Markdown.\n" * 8192
+
+            def command(revision: int) -> bytes:
+                return struct.pack("<iq", article_id, revision) + uuid.uuid4().bytes
+
+            st, _, _, raw = s.req("POST", "/api/v2/authoring/save.aeds",
+                                  encode_aeds(32771, command(s.art_rev) + aeds_text(title) + aeds_text(body)), auth)
+            self.assertEqual(st, 200)
+            article, revision = struct.unpack_from("<iq", decode_aeds(raw)[1])
+            self.assertEqual(article, article_id)
+            s.sql(f"INSERT INTO public.article_revision_cover VALUES ({article_id}, {revision}, '{cover}')")
+
+            published_path = f"/api/binary/article/{article_id}.aeds"
+            st, _, _, published = s.req("GET", published_path)
+            self.assertEqual(st, 200)
+            publication_state = f"""
+                SELECT concat_ws(':', a.published_revision, a.publication_count, p.publication_id,
+                    (SELECT count(*) FROM public.blog_outbox WHERE article_id = a.id))
+                FROM public.article a JOIN public.article_publication p ON p.article_id = a.id
+                WHERE a.id = {article_id}
+            """
+            old_publication = s.sql(publication_state)
+            self.assertTrue(old_publication)
+            rights_path = "/api/v2/authoring/rights.aeds"
+            summary_path = "/api/v2/authoring/summary.aeds"
+            summary_read = f"/api/v2/authoring/summary/{article_id}.aeds"
+            rights = (b"\x01" + aeds_text("AllRightsReserved") + aeds_text("作者 | copyright")
+                      + struct.pack("<i", 2026) + aeds_text("限定转载") + aeds_text("{title} · {author}")
+                      + aeds_text("excerpt") + struct.pack("<iBBB", 240, 0, 1, 1))
+            st, hdr, _, raw = s.req("POST", rights_path, encode_aeds(32861, command(revision) + rights), auth)
+            coordinates = struct.pack("<iq", article_id, revision + 1)
+            self.assertEqual((st, raw), (200, encode_aeds(32860, coordinates + b"\x01" + rights)))
+            self.assertIn("no-store", hdr["cache-control"])
+            st, _, _, raw = s.req("GET", summary_read, headers=auth)
+            self.assertEqual((st, raw), (200, encode_aeds(33017, coordinates + aeds_text(s.authored_summary))))
+
+            for offset, summary in enumerate(("Author summary | 修订", ""), start=2):
+                payload = command(revision + offset - 1) + aeds_text(summary)
+                st, hdr, _, raw = s.req("POST", summary_path, encode_aeds(33016, payload), auth)
+                coordinates = struct.pack("<iq", article_id, revision + offset)
+                expected_draft = coordinates + aeds_text(title) + aeds_text(body) + b"\x01"
+                self.assertEqual((st, raw), (200, encode_aeds(32770, expected_draft)))
+                self.assertIn("no-store", hdr["cache-control"])
+                st, _, _, raw = s.req("GET", summary_read, headers=auth)
+                self.assertEqual((st, raw), (200, encode_aeds(33017, coordinates + aeds_text(summary))))
+
+            st, _, _, raw = s.req("GET", f"/api/v2/authoring/draft/{article_id}/rights.aeds", headers=auth)
+            self.assertEqual((st, raw), (200, encode_aeds(32860, coordinates + b"\x01" + rights)))
+            for path, frame, fields in ((rights_path, 32861, rights), (summary_path, 33016, aeds_text("stale"))):
+                st, _, _, raw = s.req("POST", path, encode_aeds(frame, command(revision) + fields), auth)
+                self.assertEqual(st, 409)
+                self.assertIn(b"Draft revision changed.", decode_aeds(raw)[1])
+
+            latest = revision + 3
+            st, _, _, _ = s.req("POST", summary_path,
+                                encode_aeds(33016, command(latest) + aeds_text("x" * 513)), auth)
+            self.assertEqual(st, 500)
+            self.assertEqual(s.sql(f"SELECT max(revision) FROM public.article_revision WHERE article_id = {article_id}"),
+                             str(latest))
+
+            _, _, reader = s.ensure_reader()
+            s.sql(f"""UPDATE public.article SET owner_id = (SELECT id FROM public.blog_user WHERE role = 'user' LIMIT 1)
+                      WHERE id = {other_id}""")
+            for path, frame, fields in ((rights_path, 32861, rights), (summary_path, 33016, aeds_text("denied"))):
+                st, _, _, _ = s.req("POST", path, encode_aeds(frame, command(latest) + fields), reader)
+                self.assertEqual(st, 401)
+                foreign = struct.pack("<iq", other_id, s.art2_rev) + uuid.uuid4().bytes
+                st, _, _, raw = s.req("POST", path, encode_aeds(frame, foreign + fields), auth)
+                self.assertEqual(st, 404)
+                self.assertIn(b"Draft not found.", decode_aeds(raw)[1])
+            self.assertEqual(s.sql(f"SELECT revision FROM public.article WHERE id = {other_id}"), str(s.art2_rev))
+
+            self.assertEqual(s.sql(f"""
+                SELECT a.revision = r.revision AND a.title = old.title AND a.body = old.body
+                   AND r.title = old.title AND r.body = old.body AND r.author_summary IS NULL
+                   AND (SELECT ARRAY(SELECT tag_id FROM public.article_revision_tag
+                        WHERE article_id = a.id AND revision = r.revision ORDER BY tag_id)) =
+                       (SELECT ARRAY(SELECT tag_id FROM public.article_revision_tag
+                        WHERE article_id = a.id AND revision = old.revision ORDER BY tag_id))
+                   AND EXISTS (SELECT 1 FROM public.article_revision_category
+                       WHERE article_id = a.id AND revision = r.revision AND category_id = {s.cat_id})
+                FROM public.article a
+                JOIN public.article_revision r ON r.article_id = a.id AND r.revision = {latest}
+                JOIN public.article_revision old ON old.article_id = a.id AND old.revision = {revision}
+                JOIN public.article_revision_cover c ON c.article_id = a.id AND c.revision = r.revision
+                WHERE a.id = {article_id} AND c.asset_id = '{cover}'
+            """), "t")
+            self.assertEqual(s.sql(publication_state), old_publication)
+            st, _, _, raw = s.req("GET", published_path)
+            self.assertEqual((st, raw), (200, published))
+
 
 if __name__ == "__main__":
     unittest.main()
