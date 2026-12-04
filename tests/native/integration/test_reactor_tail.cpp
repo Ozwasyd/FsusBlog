@@ -283,7 +283,9 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                     if (window->stopped()) return;
                 }
                 auto issue_origin = window ? window->start_ns() : t0;
-                const auto client_interval_ns = schedule ? schedule->offset_ns(static_cast<std::size_t>(num_clients)) : 0;
+                constexpr std::int64_t tolerated_intervals = 3;
+                const auto tolerated_lag_ns = schedule ? tolerated_intervals *
+                    schedule->offset_ns(static_cast<std::size_t>(num_clients)) : 0;
                 for (int i = first_request; !window || !window->stopped(); ++i) {
                     if (i >= reqs_per_client && (!window || !window->needs_more_probes(last_sample_ns))) break;
                     auto& measurements = i < reqs_per_client ? initial : continued;
@@ -294,9 +296,9 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                         const auto planned_issue_ns = schedule ? issue_origin + schedule->offset_ns(slot) : 0;
                         if (schedule) std::this_thread::sleep_until(ProbeWindow::time_point(planned_issue_ns));
                         auto r = cli->get(path, true);
-                        if (schedule && r.issued_ns - planned_issue_ns >= client_interval_ns) {
-                            // A paused client resumes from its actual issue; it never drains old slots at RTT speed.
-                            issue_origin += r.issued_ns - planned_issue_ns;
+                        if (schedule && r.issued_ns - planned_issue_ns > tolerated_lag_ns) {
+                            // Retain ordinary timer jitter while discarding backlog beyond three turns on this client.
+                            issue_origin += r.issued_ns - planned_issue_ns - tolerated_lag_ns;
                             ++schedule->reanchors[client];
                         }
                         if (r.status == 200) {
@@ -976,19 +978,27 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                     max_issue_gap = std::max(max_issue_gap, actual[i] - actual[i - 1]);
                 }
                 const auto last_issue = std::ranges::max(schedule->last_issued_ns);
+                auto first_completion = last_issue;
                 for (const auto& trace : traces) {
                     if (const auto completed = trace.completion_after(paced_window_start); completed && completed < last_issue) {
+                        first_completion = std::min(first_completion, completed);
                         ++completed_in_probe;
                     }
                 }
+                const auto issued_in_nominal_span =
+                    std::ranges::upper_bound(actual, schedule->origin_ns + schedule->span.count()) - actual.begin();
+                const auto issues_before_completion = completed_in_probe > 0 ?
+                    std::ranges::lower_bound(actual, first_completion) - actual.begin() : 0;
                 schedule_receipt = std::format(
                     ", planned_span={:.1f}ms, issue_span={:.1f}ms, planned_gap={:.1f}us, initial_max_issue_gap={:.1f}us, "
-                    "initial_max_nominal_lag={:.1f}us, schedule_reanchors={}, paced_completed_in_probe={}",
+                    "initial_max_nominal_lag={:.1f}us, schedule_reanchors={}, initial_issues_in_nominal_span={}, "
+                    "initial_issues_before_first_paced_completion={}, paced_completed_in_probe={}",
                     static_cast<double>(schedule->span.count()) / 1e6,
                     static_cast<double>(last_issue - actual.front()) / 1e6,
                     static_cast<double>(schedule->offset_ns(1)) / 1000.0,
                     static_cast<double>(max_issue_gap) / 1000.0, static_cast<double>(max_issue_lag) / 1000.0,
-                    std::accumulate(schedule->reanchors.begin(), schedule->reanchors.end(), 0u), completed_in_probe);
+                    std::accumulate(schedule->reanchors.begin(), schedule->reanchors.end(), 0u),
+                    issued_in_nominal_span, issues_before_completion, completed_in_probe);
             }
         }
         print_summary(label, hot, std::format(" [evicted={}, partial_eofs={}, exact_files={}{}]",
