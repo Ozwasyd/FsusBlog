@@ -66,6 +66,7 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
         <article class="reading-column editorial-page article-body" v-bind="{ 'data-fsus-surface': 'reading' }">
           <img class="article-cover" :alt="text('reading.cover')" hidden v-bind="{ 'data-reader-label': 'reading.cover', 'data-article-cover': '' }">
           <header class="editorial-rule">
+            <span hidden v-bind="{ 'data-fsus-article-neighbors-bootstrap': '' }"><slot name="article-neighbors" /></span>
             <h1><slot name="title" /></h1>
             <div class="article-taxonomy metadata" v-bind="{ 'data-article-taxonomy': '' }">
               <span><span v-bind="{ 'data-reader-text': 'reading.published' } as HTMLAttributes">{{ text('reading.published') }}</span> <time><slot name="date" /></time></span>

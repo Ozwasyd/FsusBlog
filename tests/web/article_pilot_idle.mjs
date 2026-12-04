@@ -184,6 +184,16 @@ async function hold(page, matcher, { first = false } = {}) {
   return { release, requested }
 }
 
+async function holdLegacyNeighbors(page) {
+  await page.addInitScript(() => {
+    // Expose the older markup to the enhancement module before deferred scripts run.
+    document.addEventListener('readystatechange', () => {
+      document.querySelector('[data-fsus-article-neighbors-bootstrap]')?.remove()
+    }, { once: true })
+  })
+  return hold(page, /\/related\.aeds\?/)
+}
+
 async function readOnly(page, { expected, editorRequests }, hash = '') {
   await open(page, hash)
   if (expected) await markSeen(page, readyAssets)
@@ -208,7 +218,7 @@ async function readOnly(page, { expected, editorRequests }, hash = '') {
 }
 
 async function activation(page, { expected, mobile, editorRequests }, early) {
-  const delayed = early ? await hold(page, /\/related\.aeds\?/) : null
+  const delayed = early ? await holdLegacyNeighbors(page) : null
   try {
     await open(page)
     if (early) {
@@ -329,7 +339,7 @@ try {
         } finally { loadingAsset.release() }
       })
       await fresh(layouts[1], slow, 'blocked', async (page, { editorRequests }) => {
-        const related = await hold(page, /\/related\.aeds\?/)
+        const related = await holdLegacyNeighbors(page)
         try {
           await open(page)
           const menu = page.locator('button[aria-controls="public-header-menu"]')

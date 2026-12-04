@@ -66,6 +66,7 @@ export async function request<T>(
   headersInit?: HeadersInit,
   credentials: RequestCredentials = 'same-origin',
   keepalive = false,
+  cache?: RequestCache,
 ): Promise<T> {
   const contentType = 'application/octet-stream';
   const headers = new Headers(headersInit);
@@ -74,6 +75,7 @@ export async function request<T>(
   const options: RequestInit = { method, credentials, redirect: 'error', headers, keepalive };
   if (body) options.body = body;
   if (signal) options.signal = signal;
+  if (cache !== undefined) options.cache = cache;
 
   const response = await fetch(path, options);
   if (response.headers.get('Content-Type')?.split(';')[0].trim() !== contentType) {
