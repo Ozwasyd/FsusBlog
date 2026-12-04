@@ -17,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from tests.e2e.base import E2EStack, isolated_stack
-from tests.support.aeds_client import aeds_text, encode_aeds
+from tests.support.aeds_client import aeds_text, decode_aeds, encode_aeds, make_tiny_png
 from tests.support.http_client import cookie_header
 
 
@@ -48,6 +48,44 @@ def command(stack: E2EStack, action: str, article: int, title: str, body: str) -
     payload = struct.pack("<iq", article, revision) + uuid.uuid4().bytes + aeds_text(title) + aeds_text(body)
     status, _, _, response = stack.req("POST", f"/api/v2/authoring/{action}.aeds", encode_aeds(32771, payload), auth)
     assert status == 200, (action, status, response)
+
+
+def seed_reader_metadata(stack: E2EStack, article: int) -> dict:
+    category, first_tag = '系统 <strong> & "内核"', '标签 <b> & "热路径"'
+    stack.sql(f"""
+        UPDATE public.category SET name = $label${category}$label$ WHERE id = {stack.cat_id};
+        UPDATE public.tag SET name = $label${first_tag}$label$ WHERE id = {stack.tag_ids[0]};
+    """)
+    gallery = stack.ensure_media_attached()
+    _, jar, auth = stack.ensure_admin()
+    status, _, _, response = stack.req(
+        "POST", "/api/v2/media/upload.aeds?name=pilot-cover.png", make_tiny_png((0xB0, 0x20, 0x30, 0xFF)),
+        {**auth, "Content-Type": "image/png", "Cookie": cookie_header(jar),
+         "X-Fsus-Client-Mutation-Id": str(uuid.uuid4())},
+    )
+    assert status == 200
+    frame, uploaded = decode_aeds(response)
+    assert frame == 32795
+    cover = uuid.UUID(bytes=uploaded[9:25])
+    revision = int(stack.sql(f"SELECT revision FROM public.article WHERE id = {article}"))
+    payload = struct.pack("<iq", article, revision) + uuid.uuid4().bytes + cover.bytes
+    status, _, _, response = stack.req("POST", "/api/v2/authoring/draft/cover.aeds", encode_aeds(33061, payload), auth)
+    assert status == 200 and decode_aeds(response)[0] == 32770
+    command(stack, "publish", article, stack.art_title, stack.art_body)
+
+    publication = int(stack.sql(f"SELECT publication_id FROM public.article_publication WHERE article_id = {article}"))
+
+    def image(asset: uuid.UUID) -> str:
+        digest = stack.sql(f"""
+            SELECT encode(content_hash, 'hex') FROM public.article_publication_media
+            WHERE article_id = {article} AND publication_id = {publication} AND asset_id = '{asset}'
+        """)
+        assert len(digest) == 64
+        return f"/public-media/{article}/{publication}/{digest}"
+
+    return dict(links=[(f"/category/{stack.cat_id}", category)] + [
+        (f"/tag/{tag}", f"#{label}") for tag, label in zip(stack.tag_ids, (first_tag, "WAND", "PostgreSQL18"))
+    ], cover=image(cover), gallery=image(gallery), listing=f"/api/v2/public/articles/{article}/{publication}/media.aeds")
 
 
 def verify_snapshot(stack: E2EStack, article: int, other: int, dist: pathlib.Path) -> None:
@@ -165,12 +203,14 @@ def main() -> None:
         seed_comments(stack, article)
         _, jar, _ = stack.ensure_admin()
         candidate_server = stack.server_bin
+        metadata = None if args.runs else seed_reader_metadata(stack, article)
 
         def run(variant: str, trial: int, *, speculation: bool = False, prewarm_off: bool = False) -> None:
             pilot = variant == "pilot"
-            dist = candidate if pilot else args.baseline_dist.resolve(strict=True)
-            revision = args.candidate_revision if pilot else args.baseline_revision
-            stack.server_bin = candidate_server if pilot else args.baseline_server.resolve(strict=True)
+            baseline = variant == "baseline"
+            dist = args.baseline_dist.resolve(strict=True) if baseline else candidate
+            revision = args.baseline_revision if baseline else args.candidate_revision
+            stack.server_bin = args.baseline_server.resolve(strict=True) if baseline else candidate_server
             config = {"FSUSBLOG_WEB_DIST_DIR": str(dist)}
             if not pilot:
                 config[SFC_ID_ENV] = "0"
@@ -179,7 +219,8 @@ def main() -> None:
             stack.restart_server(extra_env=config, pop_env=(SFC_ID_ENV, EDITOR_PREWARM_ENV))
             job = dict(variant=variant, trial=trial, measure=bool(args.runs), revision=revision,
                        origin=stack.origin, article=article, title=stack.art_title, cookies=list(jar.items()),
-                       dist=str(dist), output=str(args.output.resolve()), prewarmOff=prewarm_off,
+                       dist=str(dist), output=str(args.output.resolve()), prewarmOff=prewarm_off, metadata=metadata,
+                       neighbor=other,
                        readOnlyArticle=other if speculation else None)
             subprocess.run(["node", str(pathlib.Path(__file__).with_name("article_pilot.mjs"))],
                            env={**os.environ, "FSUS_ARTICLE_PILOT_JOB": json.dumps(job)}, check=True)
@@ -193,6 +234,7 @@ def main() -> None:
             stack.sql(f"INSERT INTO public.v1_article_comment_policy (article_id, comment_mode) VALUES ({other}, 'readonly')")
             run("pilot", 0, speculation=True)
             run("pilot", 0, prewarm_off=True)
+            run("fallback", 0)
             verify_snapshot(stack, article, other, candidate)
             verify_snapshot_window(stack, other)
 

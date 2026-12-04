@@ -138,10 +138,10 @@ def solve_pow_challenge(raw: bytes, client_nonce: str = "0123456789abcdef0123456
     return base64.b64encode(proof_raw).decode("ascii")
 
 
-def make_tiny_png() -> bytes:
+def make_tiny_png(color: tuple[int, int, int, int] = (0x10, 0x20, 0x30, 0xFF)) -> bytes:
     def chunk(tag: bytes, body: bytes) -> bytes:
         return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
 
     ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0)
-    raw_rows = (b"\x00" + b"\x10\x20\x30\xff" * 2) * 2
+    raw_rows = (b"\x00" + bytes(color) * 2) * 2
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw_rows)) + chunk(b"IEND", b"")

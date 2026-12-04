@@ -69,6 +69,7 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
             <h1><slot name="title" /></h1>
             <div class="article-taxonomy metadata" v-bind="{ 'data-article-taxonomy': '' }">
               <span><span v-bind="{ 'data-reader-text': 'reading.published' } as HTMLAttributes">{{ text('reading.published') }}</span> <time><slot name="date" /></time></span>
+              <slot name="taxonomy" />
             </div>
           </header>
           <div class="blog-markdown blog-markdown--article" v-bind="{ 'data-fsus-article-read-body': '' }"><slot name="body" /></div>
@@ -124,6 +125,7 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
           </section>
           <span hidden v-bind="{ 'data-fsus-article-coordinate': '' }"><slot name="coordinate" /></span>
           <span hidden v-bind="{ 'data-fsus-editor-prewarm': '' }"><slot name="editor-prewarm" /></span>
+          <span hidden v-bind="{ 'data-fsus-article-has-media': '' }"><slot name="published-media" /></span>
         </article>
       </div>
     </main>

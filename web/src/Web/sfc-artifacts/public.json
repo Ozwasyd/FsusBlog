@@ -9,7 +9,9 @@
         "date": "text",
         "body": "trusted-html",
         "coordinate": "text",
-        "editor-prewarm": "text"
+        "editor-prewarm": "text",
+        "taxonomy": "trusted-html",
+        "published-media": "text"
       },
       "enhancement": "src/article-pilot/reader.ts",
       "deferred": "src/article-pilot/editor.ts"

@@ -1,4 +1,3 @@
-import { readPublicArticle } from '../../../Contracts/client'
 import { fetchPublicArticleMedia, managedArticleCoverDigest } from '../../../Contracts/published-media'
 import { publicRelatedReading } from '../../../Contracts/related-reading'
 import { getSiteCompliance, getSiteSeo } from '../../../Contracts/site-config'
@@ -171,21 +170,26 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
 
   const date = root.querySelector<HTMLTimeElement>('[data-article-taxonomy] time')!
   date.dateTime = date.textContent?.trim() ?? ''
-  const article = readPublicArticle(id, signal)
+  const coverHref = document.head.querySelector('link[data-fsus-article-cover-url]')?.getAttribute('href') ?? ''
+  const coverUrl = managedArticleCoverDigest({ id, publication, coverImageUrl: coverHref }) ? coverHref : ''
+  if (coverUrl) {
+    const cover = root.querySelector<HTMLImageElement>('[data-article-cover]')!
+    cover.src = coverUrl
+    cover.hidden = false
+  }
+  const hasPublishedMedia = root.querySelector('[data-fsus-article-has-media]')?.textContent?.trim() === '1'
   const gallery = root.querySelector<HTMLElement>('[data-article-images]')!
   const imageError = root.querySelector<HTMLElement>('[data-article-image-error]')!
   let loadingMedia = false
   async function images() {
-    if (loadingMedia || signal.aborted) return
+    if (!hasPublishedMedia || loadingMedia || signal.aborted) return
     loadingMedia = true
     imageError.hidden = true
     try {
-      const current = await article
-      if (current.publication !== publication || !current.hasPublishedMedia) return
       const values = await fetchPublicArticleMedia(id, publication, signal)
       if (signal.aborted) return
       gallery.replaceChildren()
-      for (const [index, image] of values.filter(image => image.url !== current.coverImageUrl).entries()) {
+      for (const [index, image] of values.filter(image => image.url !== coverUrl).entries()) {
         const element = document.createElement('img')
         element.addEventListener('error', () => {
           element.remove()
@@ -208,25 +212,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
     }
   }
   root.querySelector('[data-article-reload-images]')?.addEventListener('click', () => void images(), { signal })
-  const articleReady = article.then(value => {
-    if (signal.aborted || value.id !== id || value.publication !== publication) return
-    if (managedArticleCoverDigest(value)) {
-      const cover = root.querySelector<HTMLImageElement>('[data-article-cover]')!
-      cover.src = value.coverImageUrl
-      cover.hidden = false
-    }
-    const taxonomy = root.querySelector<HTMLElement>('[data-article-taxonomy]')!
-    taxonomy.querySelectorAll('a').forEach(link => link.remove())
-    function addTaxonomy(path: string, label: string) {
-      const link = document.createElement('a')
-      link.href = path
-      link.textContent = label
-      taxonomy.append(link)
-    }
-    if (value.category.id > 0) addTaxonomy(`/category/${value.category.id}`, value.category.name)
-    for (const tag of value.tags) addTaxonomy(`/tag/${tag.id}`, '#' + tag.name)
-    if (value.hasPublishedMedia) void images()
-  }).catch(() => undefined)
+  void images()
 
   const neighbors = root.querySelector<HTMLElement>('[data-article-neighbors]')!
   const neighborsReady = publicRelatedReading(id, publication, signal).then(value => {
@@ -245,7 +231,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   canWarm = observeReaderReadiness({
     root,
     body: root.querySelector<HTMLElement>('[data-fsus-article-read-body]')!,
-    initial: Promise.all([articleReady, chromeReady, neighborsReady, comments.initial]),
+    initial: Promise.all([chromeReady, neighborsReady, comments.initial]),
     commentsSettled: comments.settled,
     navigationOpen: () => !search.panel.hidden || !menu.panel.hidden,
     prewarmEnabled: root.querySelector('[data-fsus-editor-prewarm]')?.textContent === '1',
