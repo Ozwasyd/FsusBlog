@@ -148,23 +148,32 @@ public:
     int status = 200;
 
 private:
-    // Share the default binary media type and own custom values, including an explicit empty value.
-    bool use_default_content_type_ = true;
+    enum class ContentTypeKind : std::uint8_t { Aeds, Html, JavaScript, Css, Custom };
+    static constexpr std::array<std::string_view, static_cast<std::size_t>(ContentTypeKind::Custom)> kFixedContentTypes = {
+        wire::Aeds::ContentType,
+        "text/html; charset=utf-8",
+        "text/javascript; charset=utf-8",
+        "text/css; charset=utf-8",
+    };
+
+    ContentTypeKind content_type_kind_ = ContentTypeKind::Aeds;
     std::string custom_content_type_;
 
 public:
     [[nodiscard]] std::string_view content_type() const noexcept {
-        return use_default_content_type_ ? wire::Aeds::ContentType : std::string_view(custom_content_type_);
+        if (content_type_kind_ == ContentTypeKind::Custom) return custom_content_type_;
+        return kFixedContentTypes[static_cast<std::size_t>(content_type_kind_)];
     }
 
     void set_content_type(std::string_view type) {
-        if (type == wire::Aeds::ContentType) {
-            custom_content_type_.clear();
-            use_default_content_type_ = true;
-        } else {
+        const auto fixed = std::ranges::find(kFixedContentTypes, type);
+        if (fixed == kFixedContentTypes.end()) {
+            // Own caller-supplied values, including an explicit empty media type.
             custom_content_type_.assign(type);
-            use_default_content_type_ = false;
+        } else {
+            custom_content_type_.clear();
         }
+        content_type_kind_ = static_cast<ContentTypeKind>(fixed - kFixedContentTypes.begin());
     }
 
     enum class FastHeaderId : std::uint8_t {

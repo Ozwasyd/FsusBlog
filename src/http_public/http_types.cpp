@@ -620,7 +620,7 @@ Response Response::text(std::string body_text, int status_code, std::string_view
 Response Response::html_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, int status_code) {
     Response r;
     r.status = status_code;
-    r.set_content_type("text/html; charset=utf-8");
+    r.content_type_kind_ = ContentTypeKind::Html;
     r.lifetime_guard = std::move(guard);
     r.shared_body = html_utf8;
     return r;
@@ -633,7 +633,7 @@ Response Response::html_shared_gz(
     int status_code) {
     Response r;
     r.status = status_code;
-    r.set_content_type("text/html; charset=utf-8");
+    r.content_type_kind_ = ContentTypeKind::Html;
     r.lifetime_guard = std::move(guard);
     r.shared_body = html_utf8;
     r.precompressed_gzip_body = gzip_html;
