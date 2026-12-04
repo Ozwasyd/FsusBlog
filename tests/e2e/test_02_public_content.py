@@ -270,8 +270,10 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
         self.assertNotEqual(other_id, article_id)
         self.assertEqual(other, receipt(other_id, 1, other_body))
 
-        taxonomy = struct.pack("<iiii", s.cat_id, 2, *sorted(s.tag_ids[:2]))
-        assignment = struct.pack("<iq", article_id, 1) + uuid.uuid4().bytes + taxonomy
+        tag_ids = sorted(s.tag_ids[:2])
+        taxonomy = struct.pack("<iiii", s.cat_id, 2, *tag_ids)
+        assignment = (struct.pack("<iq", article_id, 1) + uuid.uuid4().bytes
+                      + struct.pack("<iiii", s.cat_id, 2, *reversed(tag_ids)))
         status, _, _, reply = s.req("POST", "/api/v2/authoring/taxonomy/assign.aeds", encode_aeds(32791, assignment), auth)
         self.assertEqual(status, 200, reply)
         summary = "Preserve this authored summary."
