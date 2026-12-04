@@ -35,6 +35,7 @@ public:
         std::size_t body_len = 0;
         bool gzip = false;
         double latency_us = 0.0;
+        std::int64_t issued_ns = 0;
     };
 
     RespInfo get(std::string_view path, bool accept_gzip = true) {
@@ -91,7 +92,7 @@ public:
             rx_off_ = 0;
         }
         const std::int64_t t1 = monotonic_ns();
-        return RespInfo{status, cl, is_gz, static_cast<double>(t1 - t0) / 1000.0};
+        return RespInfo{status, cl, is_gz, static_cast<double>(t1 - t0) / 1000.0, t0};
     }
 
 private:
@@ -179,12 +180,28 @@ private:
     std::uint64_t deferred_at_start_ = 0, deferred_at_end_ = 0;
 };
 
+struct ProbeSchedule {
+    std::chrono::nanoseconds span;
+    std::int64_t origin_ns = 0;
+    std::vector<std::int64_t> issued_ns;
+
+    [[nodiscard]] std::int64_t planned_ns(std::size_t slot) const noexcept {
+        return origin_ns + span.count() * static_cast<std::int64_t>(slot) /
+            static_cast<std::int64_t>(issued_ns.size() - 1);
+    }
+};
+
 LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, int num_clients, int reqs_per_client,
-                                    ColdBurstWindow* burst = nullptr) {
+                                    ColdBurstWindow* burst = nullptr, ProbeSchedule* schedule = nullptr) {
     std::vector<std::vector<double>> per_client_ok_lats(static_cast<std::size_t>(num_clients));
     std::atomic<std::size_t> ok200{0}, t503{0}, other_http{0}, timeouts{0}, transport_err{0};
     const std::size_t total_attempted = static_cast<std::size_t>(num_clients) * static_cast<std::size_t>(reqs_per_client);
+    if (schedule) {
+        require(total_attempted > 1, "A probe schedule spans at least two request issues");
+        schedule->issued_ns.assign(total_attempted, 0);
+    }
     const std::int64_t t0 = monotonic_ns();
+    if (schedule) schedule->origin_ns = t0;
     {
         std::vector<std::jthread> threads;
         threads.reserve(static_cast<std::size_t>(num_clients));
@@ -211,8 +228,15 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                 for (int i = first_request; i < reqs_per_client; ++i) {
                     try {
                         if (!cli) cli = std::make_unique<KeepAliveBenchClient>(port);
+                        const auto slot = static_cast<std::size_t>(i * num_clients + c);
+                        if (schedule) {
+                            const auto issue_time = std::chrono::steady_clock::time_point{} +
+                                std::chrono::nanoseconds(schedule->planned_ns(slot));
+                            std::this_thread::sleep_until(issue_time);
+                        }
                         auto r = cli->get(path, true);
                         if (r.status == 200) {
+                            if (schedule) schedule->issued_ns[slot] = r.issued_ns;
                             ok_lats.push_back(r.latency_us);
                             ok200.fetch_add(1, std::memory_order_relaxed);
                         } else if (r.status == 503) {
@@ -267,6 +291,12 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
         .ok_max_us = ok_all.empty() ? 0.0 : ok_all.back(),
     };
 }
+
+struct PacedFileTrace {
+    std::atomic<unsigned> paced_attempts{0};
+    std::atomic<std::int64_t> last_paced_attempt_ns{0};
+    std::atomic<std::int64_t> released_ns{0};
+};
 
 void probe_cold_flight_worker_contention() {
     using namespace std::chrono_literals;
@@ -549,19 +579,33 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     http::Router router;
     server::map_public_and_media_endpoints(router, rt);
 
-    // Paced 128 KiB sendfile endpoint for slow-drain client testing
-    std::string paced_buf(128 * 1024, 'P');
-    router.add(http::Method::Get, "/paced-128k", [paced_buf](const http::Request&) {
+    constexpr std::size_t paced_clients = 16, paced_bytes = 128 * 1024;
+    std::array<PacedFileTrace, 2 * paced_clients> paced_traces{};
+    router.add(http::Method::Get, "/paced-128k", [&, paced_buf = std::string(paced_bytes, 'P')](const http::Request& req) {
+        const auto client = req.query_bounded("client", 2).value_or("");
+        std::size_t index = 0;
+        const auto [end, error] = std::from_chars(client.data(), client.data() + client.size(), index);
+        require(error == std::errc{} && end == client.data() + client.size() && index < paced_traces.size(),
+                "Paced file request selects a unique response trace");
+        auto& trace = paced_traces[index];
         auto f = sys::FileFd::create_unlinked_temp();
         f.write_all(as_bytes(paced_buf));
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = f.release();
         r.sendfile_offset = 0;
         r.sendfile_length = paced_buf.size();
         r.sendfile_burst_bytes = 16 * 1024;
         r.sendfile_pace_bytes_per_sec = 512 * 1024;
+        r.sendfile_still_valid = [&trace] {
+            trace.paced_attempts.fetch_add(1, std::memory_order_relaxed);
+            trace.last_paced_attempt_ns.store(monotonic_ns(), std::memory_order_relaxed);
+            return true;
+        };
+        r.lifetime_guard = std::shared_ptr<PacedFileTrace>(&trace, [](PacedFileTrace* done) noexcept {
+            done->released_ns.store(monotonic_ns(), std::memory_order_release);
+        });
+        r.sendfile_fd = f.release();
         return r;
     }, {http::RatePolicy::None, false, false, false});
 
@@ -724,6 +768,98 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                           after_html.fast_path_deferred_total - before_html.fast_path_deferred_total));
     }
 
+    // Run D before C so retired snapshot destruction cannot overlap the connection workload.
+    auto run_connection_workload = [&](std::string_view label, std::size_t first_trace, ProbeSchedule* schedule) {
+        const auto evicted_before = srv.stats().slow_clients_evicted_total;
+        std::array<sys::BlockingSocket, 32> partial_clients;
+        constexpr std::string_view partial =
+            "GET /api/binary/article/1.aeds HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: 1\r\n";
+        for (auto& socket : partial_clients) {
+            socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
+            socket.write_all(as_bytes(partial));
+        }
+        std::array<sys::BlockingSocket, paced_clients> file_clients;
+        for (std::size_t i = 0; i < file_clients.size(); ++i) {
+            auto& socket = file_clients[i];
+            socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
+            const auto request = std::format(
+                "GET /paced-128k?client={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                first_trace + i, port);
+            socket.write_all(as_bytes(request));
+        }
+        const auto hot = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500, nullptr, schedule);
+
+        // Unread file clients may be buffered by TCP. Drain only after the last hot sample.
+        std::array<std::uint8_t, 1> trailing{};
+        const auto content_length = std::to_string(paced_bytes);
+        std::size_t exact_files = 0;
+        for (auto& socket : file_clients) {
+            const auto file = read_loopback_response(socket, "GET");
+            if (file.status == 200 && file.header("Content-Length") == content_length && file.body.size() == paced_bytes &&
+                std::ranges::all_of(file.body, [](std::uint8_t byte) { return byte == 'P'; }) &&
+                socket.read_some(trailing) == 0) {
+                ++exact_files;
+            }
+        }
+        std::size_t partial_eofs = 0;
+        for (auto& socket : partial_clients) {
+            if (socket.read_some(trailing) == 0) ++partial_eofs;
+        }
+        const auto evicted = srv.stats().slow_clients_evicted_total - evicted_before;
+
+        std::size_t completed_in_probe = 0;
+        std::string schedule_receipt;
+        if (schedule) {
+            std::vector<std::int64_t> actual;
+            actual.reserve(schedule->issued_ns.size());
+            std::int64_t max_issue_lag = 0;
+            for (std::size_t slot = 0; slot < schedule->issued_ns.size(); ++slot) {
+                const auto issue = schedule->issued_ns[slot];
+                if (issue == 0) continue;
+                actual.push_back(issue);
+                max_issue_lag = std::max(max_issue_lag, issue - schedule->planned_ns(slot));
+            }
+            std::ranges::sort(actual);
+            if (!actual.empty()) {
+                std::int64_t max_issue_gap = 0;
+                for (std::size_t i = 1; i < actual.size(); ++i) {
+                    max_issue_gap = std::max(max_issue_gap, actual[i] - actual[i - 1]);
+                }
+                for (const auto& trace : std::span(paced_traces).subspan(first_trace, paced_clients)) {
+                    const auto released = trace.released_ns.load(std::memory_order_acquire);
+                    const auto last_attempt = trace.last_paced_attempt_ns.load(std::memory_order_relaxed);
+                    if (actual.front() < last_attempt && last_attempt <= released && released < actual.back() &&
+                        trace.paced_attempts.load(std::memory_order_relaxed) >= 2) {
+                        ++completed_in_probe;
+                    }
+                }
+                schedule_receipt = std::format(
+                    ", planned_span={:.1f}ms, issue_span={:.1f}ms, planned_gap={:.1f}us, max_issue_gap={:.1f}us, "
+                    "max_issue_lag={:.1f}us, paced_completed_in_probe={}",
+                    static_cast<double>(schedule->span.count()) / 1e6,
+                    static_cast<double>(actual.back() - actual.front()) / 1e6,
+                    static_cast<double>(schedule->planned_ns(1) - schedule->origin_ns) / 1000.0,
+                    static_cast<double>(max_issue_gap) / 1000.0, static_cast<double>(max_issue_lag) / 1000.0,
+                    completed_in_probe);
+            }
+        }
+        print_summary(label, hot, std::format(" [evicted={}, partial_eofs={}, exact_files={}{}]",
+                      evicted, partial_eofs, exact_files, schedule_receipt));
+        check(hot.ok_200 == 2000 && hot.total_failures() == 0 && hot.ok_p99_us < 2500.0,
+              "Scenario D: 100% 200 OK (0 failures) and ok-P99 <2.5ms under partial headers and unread paced files");
+        check(evicted >= partial_clients.size() && partial_eofs == partial_clients.size(),
+              "Scenario D: every partial-header connection reaches EOF without a response and is counted by the eviction sweep");
+        check(exact_files == file_clients.size(), "Scenario D: every paced client receives the complete exact file and EOF");
+        if (schedule) {
+            // A full 128 KiB response needs at least two paced steps after its 16 KiB burst.
+            // The last callback and release bracket the final send. Exact bodies rule out an abort.
+            check(completed_in_probe > 0, "Scenario D: a paced file completed between actual hot request issues");
+        }
+    };
+    run_connection_workload("[D] Closed Loop, 32 Partial + 16 Paced", 0, nullptr);
+    ProbeSchedule paced_schedule{.span = std::chrono::milliseconds(170), .issued_ns = {}};
+    run_connection_workload("[D] Scheduled, 32 Partial + 16 Paced", paced_clients, &paced_schedule);
+
     // Scenario C: Adversarial High-Frequency Live Snapshot Swaps (20 full swaps while probing 1 reactor!)
     std::vector<std::shared_ptr<server::PublicSnapshot>> prebuilt_snaps;
     for (std::int64_t g = 2; g <= 21; ++g) prebuilt_snaps.push_back(build_snapshot(g, 100, 1300));
@@ -742,34 +878,6 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
           (s_swap.ok_200 + s_swap.transient_503) == 2000 && s_swap.ok_200 >= 1980 && s_swap.ok_p99_us < 2500.0,
           "Scenario C: live snapshot swaps had 0 transport/timeout errors, <1% transient flip-503, and ok-P99 <2.5ms");
 
-    // Scenario D: Adversarial 32 Slowloris + 16 Slow-Drain Paced Clients on SAME 1 reactor!
-    std::vector<sys::BlockingSocket> slowloris_socks;
-    for (int i = 0; i < 32; ++i) {
-        auto s = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
-        std::string partial = "GET /api/binary/article/1.aeds HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: 1\r\n"; // missing final \r\n!
-        s.write_all(as_bytes(partial));
-        slowloris_socks.push_back(std::move(s));
-    }
-    std::vector<sys::BlockingSocket> slow_drain_socks;
-    for (int i = 0; i < 16; ++i) {
-        auto s = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 2000);
-        std::string req = std::format("GET /paced-128k HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", port);
-        s.write_all(as_bytes(req));
-        slow_drain_socks.push_back(std::move(s));
-    }
-    auto s_slow = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500);
-    // Wait past 250ms header_read_timeout_ms so Slowloris eviction sweep executes
-    std::this_thread::sleep_for(std::chrono::milliseconds(350));
-    auto st_d = srv.stats();
-    print_summary("[D] Under 32 Slowloris + 16 SlowDrain", s_slow,
-                  std::format(" [evicted={}]", st_d.slow_clients_evicted_total));
-    check(s_slow.ok_200 == 2000 && s_slow.total_failures() == 0 && s_slow.ok_p99_us < 2500.0,
-          "Scenario D: 100% 200 OK (0 failures) and ok-P99 <2.5ms under 32 Slowloris + 16 slow-drain clients");
-    check(st_d.slow_clients_evicted_total >= 32,
-          "Scenario D: Slowloris connections automatically evicted by reactor timer sweep");
-
-    slowloris_socks.clear();
-    slow_drain_socks.clear();
     srv.stop();
 
     // Scenario E: Multi-Core Keep-Alive Peak Throughput (4 IO threads, 16 clients x 1000 = 16,000 reqs)
@@ -781,7 +889,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
           "Scenario E: 16,000 multi-core keep-alive requests 100% 200 OK (0 errors, 0 timeouts)");
     mc_srv.stop();
 
-    std::cout << "  [PASS] Adversarial Cold-Cache Stampede, Live Snapshot Swaps, Slowloris/SlowDrain Isolation & Peak Throughput\n";
+    std::cout << "  [PASS] Adversarial Cold-Cache Burst, Live Snapshot Swaps, Partial Headers, Paced Files & Peak Throughput\n";
 }
 
 void probe_cold_first_hit_latency() {
