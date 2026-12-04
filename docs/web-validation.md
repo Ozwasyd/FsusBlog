@@ -53,3 +53,22 @@ Verify:
 
 - **PR & `main` CI (`.github/workflows/ci.yml`)**: The `web` job enforces `pnpm install --frozen-lockfile`, `vue-tsc --noEmit`, and `vite build` on every PR and push to `main`.
 - **Nightly CI (`.github/workflows/nightly.yml`)**: The `web-playwright` job compiles `fsusblog-server`, installs Chromium, and executes the full 4-quadrant Playwright smoke suite against an isolated PostgreSQL 18 cluster. Extending Playwright coverage to authenticated Passkey/authoring/ZK interactive journeys remains a release-exit gate tracked in [Release Readiness Matrix](releases/readiness.md).
+
+## 5. Public Article SFC Pilot
+
+The normal web gate runs the SFC contract fixtures and, with Playwright enabled, a disposable PG18 article pilot after the public smoke suite. The pilot test publishes through the standard authoring endpoint, seeds a two-page public comment tree, and exercises the canonical article route and a nested comment permalink. It checks visible dwell read proof, keyboard navigation, the absence of speculative Vue requests, failure recovery, editor focus, submission, draft isolation, asset admission, retraction and rollback. It does not gate on absolute timings.
+
+To measure paired production builds, build the web and native targets in the baseline and candidate checkouts. Start the runner from the candidate checkout with Chromium installed. Use the full commit SHAs and paths to each release's files.
+
+```bash
+python3 tests/web/run_article_pilot.py \
+  --baseline-dist "$BASELINE_DIST" \
+  --baseline-server "$BASELINE_SERVER" \
+  --baseline-revision "$BASELINE_SHA" \
+  --candidate-revision "$CANDIDATE_SHA" \
+  --runs 3
+```
+
+The runner preserves the same article, comments, database and origin across paired variants and alternates the variant order. Each case uses production assets and Chromium at the four viewport and color-scheme combinations above. Cold visits use a fresh browser context. Warm visits repeat navigation with the same context and browser cache. LCP and JavaScript transfer come from browser performance entries, including script resources initiated through preload. The runner records both network transfer and encoded JavaScript bodies. Click-to-editable starts at the user's click and stops when the existing editor is focused and accepts input. The original route presents the textarea before that click, whereas the pilot loads its editor on intent. Review the timing with that difference in mind.
+
+Review the screenshots, heading geometry, navigation, reading typography and keyboard behavior with the paired measurements. Report the build identities, browser version, environment, unresolved parity issues and cache/rollback results with the PR. Keep shared-runner timings outside CI pass criteria.

@@ -223,6 +223,7 @@ def cmd_web(args: argparse.Namespace) -> int:
     for label, cmd in (
         ("Web TypeScript typecheck", ["pnpm", "typecheck"]),
         ("Web production Vite build", ["pnpm", "build"]),
+        ("Vue SFC artifact contracts", ["pnpm", "check:sfc"]),
     ):
         rc = _run(cmd, cwd=web_dir, label=label)
         if rc != 0:
@@ -234,7 +235,12 @@ def cmd_web(args: argparse.Namespace) -> int:
             cmd.append("--no-build")
         if getattr(args, "junit", None):
             cmd.extend(["--junit", str(pathlib.Path(args.junit) / "web-playwright.xml")])
-        return _run(cmd, label="Web Playwright smoke suite (desktop/mobile x light/dark)")
+        rc = _run(cmd, label="Web Playwright smoke suite (desktop/mobile x light/dark)")
+        if rc != 0:
+            return rc
+        pilot = REPO_ROOT / "tests" / "web" / "run_article_pilot.py"
+        return _run([sys.executable, str(pilot), "--candidate-revision", "HEAD"],
+                    label="Public article SFC browser and snapshot checks")
     return 0
 
 
