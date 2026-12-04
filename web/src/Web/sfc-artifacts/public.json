@@ -8,7 +8,8 @@
         "title": "text",
         "date": "text",
         "body": "trusted-html",
-        "coordinate": "text"
+        "coordinate": "text",
+        "editor-prewarm": "text"
       },
       "enhancement": "src/article-pilot/reader.ts",
       "deferred": "src/article-pilot/editor.ts"

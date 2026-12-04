@@ -65,6 +65,7 @@ export function startReaderComments({ coordinate, section, locale, session, canW
   let page: AbortController | undefined
   let failed = false
   let writeEnabled = false
+  let editorSpeculationAllowed = false
   let mounted: MountedEditor | undefined
   let opening = false
   let editorAssets: { script: string; ready: boolean; promote: () => void; cancel: () => void } | undefined
@@ -78,9 +79,9 @@ export function startReaderComments({ coordinate, section, locale, session, canW
     return commentEligibility(id, publication, signal).catch(() => null)
   })
 
-  const policy = v3ModerationApi.publicCommentPolicy(id, signal).catch(() => null)
-  void policy.then(value => {
+  const policy = v3ModerationApi.publicCommentPolicy(id, signal).catch(() => null).then(value => {
     if (signal.aborted || !deferredScript) return
+    editorSpeculationAllowed = Boolean(value?.globalEnabled && value.articleMode !== 'readonly' && value.articleMode !== 'disabled')
     anonymous.hidden = !(crypto.subtle && value?.globalEnabled && value.allowAnonymous && value.articleAllowAnonymous !== false &&
       value.articleMode !== 'closed' && value.articleMode !== 'disabled')
   })
@@ -112,7 +113,7 @@ export function startReaderComments({ coordinate, section, locale, session, canW
   }
 
   function warmEditor(reason: 'hover' | 'focus' | 'idle') {
-    if (opening || mounted || editorAssets || !deferredScript || !canWarm() ||
+    if (!editorSpeculationAllowed || opening || mounted || editorAssets || !deferredScript || !canWarm() ||
         !document.createElement('link').relList.supports('modulepreload')) return
     const script = nextEditorScript()
     const links = [resourceLink(script, 'modulepreload'), ...deferredStyles.map(href => resourceLink(href, 'preload'))]
@@ -513,5 +514,5 @@ export function startReaderComments({ coordinate, section, locale, session, canW
     loadingStatus.textContent = ''
     host.removeAttribute('aria-busy')
   }, { once: true })
-  return { initial: load(false), settled: () => !page, warmEditor }
+  return { initial: Promise.all([load(false), policy]), settled: () => !page, warmEditor }
 }

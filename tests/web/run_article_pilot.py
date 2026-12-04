@@ -21,6 +21,11 @@ from tests.support.aeds_client import aeds_text, encode_aeds
 from tests.support.http_client import cookie_header
 
 
+SFC_ID_ENV = "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID"
+EDITOR_PREWARM_ENV = "FSUSBLOG_PUBLIC_ARTICLE_EDITOR_PREWARM"
+SFC_MARKER = b"data-fsus-article-pilot"
+
+
 def seed_comments(stack: E2EStack, article: int) -> None:
     # Use the same bounded public-tree fixture shape as the comment visibility suite.
     stack.sql(f"""
@@ -47,37 +52,54 @@ def command(stack: E2EStack, action: str, article: int, title: str, body: str) -
 
 def verify_snapshot(stack: E2EStack, article: int, other: int, dist: pathlib.Path) -> None:
     route = f"/article/{article}"
-    marker = b'data-fsus-article-pilot'
     _, jar, _ = stack.ensure_admin()
+    stack.restart_server(pop_env=(SFC_ID_ENV, EDITOR_PREWARM_ENV))
     before = stack.req("GET", route)
-    assert before[0] == 200 and marker in before[3]
+    assert before[0] == 200 and SFC_MARKER in before[3]
     assert b"Pilot &lt; &amp; article" in before[3]
     assert stack.req("GET", route, headers={"Cookie": cookie_header(jar)})[3] == before[3]
-    assert marker not in stack.req("GET", f"/article/{other}")[3]
+    assert SFC_MARKER in stack.req("GET", f"/article/{other}")[3]
     command(stack, "save", article, "Private fixture draft", "Private fixture body")
     assert b"Private fixture" not in stack.req("GET", route)[3]
     command(stack, "publish", article, "Refreshed pilot", "Edited public fixture body.")
     changed = stack.req("GET", route)[3]
-    assert marker in changed and b"Edited public fixture body." in changed and b"Private fixture" not in changed
+    assert SFC_MARKER in changed and b"Edited public fixture body." in changed and b"Private fixture" not in changed
+
+    for body in (
+        "Budget fallback.\n\n" + "word " * 14_000,
+        "Budget fallback.\n\n" + "&" * 52_000,
+        "Budget fallback.\n\n```text\nRich Markdown\n```",
+    ):
+        command(stack, "publish", article, "Fallback article", body)
+        status, _, _, fallback = stack.req("GET", route)
+        assert status == 200 and SFC_MARKER not in fallback and b"Budget fallback." in fallback
+    command(stack, "publish", article, "Refreshed pilot", "Edited public fixture body.")
+    assert SFC_MARKER in stack.req("GET", route)[3]
 
     with tempfile.TemporaryDirectory(prefix="fsusblog_pilot_dist_") as directory:
         broken = pathlib.Path(directory)
         shutil.copytree(dist, broken, dirs_exist_ok=True)
-        manifest = json.loads((broken / "sfc" / "public-article" / "manifest.json").read_text())
+        manifest_path = broken / "sfc" / "public-article" / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
         (broken / manifest["deferred"]["script"]).unlink()
-        stack.restart_server(extra_env={"FSUSBLOG_WEB_DIST_DIR": str(broken), "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID": str(article)})
-        assert marker not in stack.req("GET", route)[3]
+        for failure in ("missing asset", "wrong version"):
+            if failure == "wrong version":
+                shutil.copyfile(dist / manifest["deferred"]["script"], broken / manifest["deferred"]["script"])
+                manifest_path.write_text(json.dumps({**manifest, "version": "0" * 64}))
+            stack.restart_server(extra_env={"FSUSBLOG_WEB_DIST_DIR": str(broken)}, pop_env=(SFC_ID_ENV,))
+            status, _, _, fallback = stack.req("GET", route)
+            assert status == 200 and SFC_MARKER not in fallback and b"Edited public fixture body." in fallback, failure
 
-    stack.restart_server(extra_env={"FSUSBLOG_WEB_DIST_DIR": str(dist), "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID": "0"})
-    assert marker not in stack.req("GET", route)[3]
-    stack.restart_server(extra_env={"FSUSBLOG_WEB_DIST_DIR": str(dist), "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID": str(article)})
-    assert marker in stack.req("GET", route)[3]
+    stack.restart_server(extra_env={SFC_ID_ENV: "0"})
+    assert SFC_MARKER not in stack.req("GET", route)[3]
+    stack.restart_server(pop_env=(SFC_ID_ENV,))
+    assert SFC_MARKER in stack.req("GET", route)[3]
     command(stack, "retract", article, "Refreshed pilot", "Edited public fixture body.")
     assert stack.req("GET", route)[0] == 404
-    print("Snapshot checks passed for draft isolation, edit, asset mismatch, rollback and retraction.", flush=True)
+    print("Snapshot checks passed for default admission, draft isolation, edit, budgets, asset mismatch, rollback and retraction.", flush=True)
 
 
-def verify_older_article(stack: E2EStack, article: int, dist: pathlib.Path) -> None:
+def verify_snapshot_window(stack: E2EStack, article: int) -> None:
     stack.sql(f"""
         BEGIN;
         WITH filler AS (
@@ -101,10 +123,25 @@ def verify_older_article(stack: E2EStack, article: int, dist: pathlib.Path) -> N
         WHERE (candidate.created_at, candidate.id) > (selected.created_at, selected.id)
     """)
     assert int(newer) >= 1200
-    stack.restart_server(extra_env={"FSUSBLOG_WEB_DIST_DIR": str(dist), "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID": str(article)})
-    status, _, _, html = stack.req("GET", f"/article/{article}")
-    assert status == 200 and b"data-fsus-article-pilot" in html
-    print("The first request served the selected article from beyond the regular snapshot prewarm limit.", flush=True)
+    newest, last_in, first_out = map(int, stack.sql("""
+        SELECT id FROM (
+            SELECT id, row_number() OVER (ORDER BY created_at DESC, id DESC) AS slot
+            FROM public.article WHERE title = 'Pilot prewarm filler'
+        ) ranked WHERE slot IN (1, 32, 33) ORDER BY slot
+    """).split())
+    stack.restart_server(pop_env=(SFC_ID_ENV,))
+    assert SFC_MARKER in stack.req("GET", f"/article/{last_in}")[3]
+    assert SFC_MARKER not in stack.req("GET", f"/article/{first_out}")[3]
+    status, _, _, legacy = stack.req("GET", f"/article/{article}")
+    assert status == 200 and SFC_MARKER not in legacy
+    command(stack, "retract", newest, "Pilot prewarm filler", "Fixture body.")
+    assert SFC_MARKER in stack.req("GET", f"/article/{first_out}")[3]
+
+    stack.restart_server(extra_env={SFC_ID_ENV: str(article)})
+    status, _, _, selected = stack.req("GET", f"/article/{article}")
+    assert status == 200 and SFC_MARKER in selected
+    assert SFC_MARKER not in stack.req("GET", f"/article/{last_in}")[3]
+    print("Default selection stopped at slot 32, followed publication changes, and allowed an explicit cold article.", flush=True)
 
 
 def main() -> None:
@@ -129,15 +166,21 @@ def main() -> None:
         _, jar, _ = stack.ensure_admin()
         candidate_server = stack.server_bin
 
-        def run(variant: str, trial: int) -> None:
+        def run(variant: str, trial: int, *, speculation: bool = False, prewarm_off: bool = False) -> None:
             pilot = variant == "pilot"
             dist = candidate if pilot else args.baseline_dist.resolve(strict=True)
             revision = args.candidate_revision if pilot else args.baseline_revision
             stack.server_bin = candidate_server if pilot else args.baseline_server.resolve(strict=True)
-            stack.restart_server(extra_env={"FSUSBLOG_WEB_DIST_DIR": str(dist), "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID": str(article if pilot else 0)})
+            config = {"FSUSBLOG_WEB_DIST_DIR": str(dist)}
+            if not pilot:
+                config[SFC_ID_ENV] = "0"
+            if prewarm_off:
+                config[EDITOR_PREWARM_ENV] = "0"
+            stack.restart_server(extra_env=config, pop_env=(SFC_ID_ENV, EDITOR_PREWARM_ENV))
             job = dict(variant=variant, trial=trial, measure=bool(args.runs), revision=revision,
                        origin=stack.origin, article=article, title=stack.art_title, cookies=list(jar.items()),
-                       dist=str(dist), output=str(args.output.resolve()))
+                       dist=str(dist), output=str(args.output.resolve()), prewarmOff=prewarm_off,
+                       readOnlyArticle=other if speculation else None)
             subprocess.run(["node", str(pathlib.Path(__file__).with_name("article_pilot.mjs"))],
                            env={**os.environ, "FSUS_ARTICLE_PILOT_JOB": json.dumps(job)}, check=True)
 
@@ -146,9 +189,12 @@ def main() -> None:
                 for variant in (("baseline", "pilot") if trial % 2 == 0 else ("pilot", "baseline")):
                     run(variant, trial)
         else:
-            run("pilot", 0)
+            seed_comments(stack, other)
+            stack.sql(f"INSERT INTO public.v1_article_comment_policy (article_id, comment_mode) VALUES ({other}, 'readonly')")
+            run("pilot", 0, speculation=True)
+            run("pilot", 0, prewarm_off=True)
             verify_snapshot(stack, article, other, candidate)
-            verify_older_article(stack, other, candidate)
+            verify_snapshot_window(stack, other)
 
 
 if __name__ == "__main__":

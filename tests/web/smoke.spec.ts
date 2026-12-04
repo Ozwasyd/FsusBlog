@@ -159,7 +159,7 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     expect(resp?.status()).toBe(200)
     expect(await resp?.text()).toContain('rel="canonical"')
 
-    const article = page.locator('#app[data-v-app] article')
+    const article = page.locator('article[data-fsus-surface="reading"]')
     await expect(article.getByRole('heading', { name: ARTICLE_TITLE, exact: true })).toBeVisible()
     const body = article.locator('[data-fsus-article-read-body]')
     await expect(body.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
@@ -203,24 +203,27 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     })
     const body = page.locator('#app[data-v-app] [data-fsus-article-read-body]')
     const retained = body.locator('[data-fsus-server-reading]')
+    const heading = '检索加速'
     try {
-      const response = await page.goto(`/article/${ARTICLE_ID}`, { waitUntil: 'commit' })
+      // The long fixture exceeds the SFC snapshot budget and exercises the Vue fallback.
+      const response = await page.goto(`/article/${LONG_ARTICLE_ID}`, { waitUntil: 'commit' })
       expect(response?.status()).toBe(200)
-      const initial = page.locator('.public-initial').getByRole('heading', { name: '架构下探', exact: true })
-      await initial.evaluate(heading => window.getSelection()?.selectAllChildren(heading))
+      expect(await response?.text()).not.toContain('data-fsus-article-pilot')
+      const initial = page.locator('.public-initial').getByRole('heading', { name: heading, exact: true })
+      await initial.evaluate(element => window.getSelection()?.selectAllChildren(element))
       releaseEntry()
-      await expect(retained.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
-      await expect(body.getByRole('heading', { name: '架构下探', exact: true })).toHaveCount(1)
+      await expect(retained.getByRole('heading', { name: heading, exact: true })).toBeVisible()
+      await expect(body.getByRole('heading', { name: heading, exact: true })).toHaveCount(1)
       // A slow module must leave the first paint readable through the entire wait.
       await page.waitForTimeout(2_700)
-      await expect(retained.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
+      await expect(retained.getByRole('heading', { name: heading, exact: true })).toBeVisible()
     } finally {
       releaseEntry()
       releaseWasm()
     }
 
-    await expect(body.locator('[inert] pre code')).toContainText('零外部依赖 C++23 模块引擎实测')
-    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe('架构下探')
+    await expect(body.locator('[inert] pre code')).toContainText('通过 64-doc 块剪枝')
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(heading)
     await page.evaluate(() => window.getSelection()?.removeAllRanges())
     await expect(retained).toHaveCount(0)
     await expect(page.locator('[data-fsus-article-read-body]')).toHaveCount(1)

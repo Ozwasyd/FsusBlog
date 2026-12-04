@@ -28,14 +28,13 @@ const rows = []
 async function context(viewport, colorScheme, mobile, signedIn = false) {
   const ctx = await browser.newContext({ viewport, colorScheme, isMobile: mobile, hasTouch: mobile, locale: 'zh-CN' })
   if (signedIn) await ctx.addCookies(job.cookies.map(([name, value]) => ({ name, value, url: job.origin, httpOnly: true })))
-  await ctx.addInitScript(() => {
-    // This suite checks the explicit-only path, including retry and zero speculative requests.
-    Object.defineProperty(navigator, 'connection', { value: { saveData: true } })
+  await ctx.addInitScript(speculationCapable => {
+    Object.defineProperty(navigator, 'connection', { value: { saveData: !speculationCapable, downlink: 4 } })
     window.articleLcp = 0
     new PerformanceObserver(list => {
       for (const entry of list.getEntries()) window.articleLcp = entry.startTime
     }).observe({ type: 'largest-contentful-paint', buffered: true })
-  })
+  }, Boolean(job.readOnlyArticle || job.prewarmOff))
   return ctx
 }
 
@@ -178,6 +177,7 @@ async function verify() {
   const trace = observe(page)
   const proof = page.waitForResponse(response => response.url().endsWith('/read/submit.aeds'), { timeout: 18_000 })
   await initial(page)
+  if (job.prewarmOff) await expect(page.locator('[data-fsus-editor-prewarm]')).toHaveText('0')
   assert.equal((await proof).status(), 200)
   noVue(trace.urls)
   const theme = page.getByRole('button', { name: '主题' })
@@ -205,6 +205,12 @@ async function verify() {
   const write = await signed.newPage()
   const writes = observe(write)
   await initial(write)
+  if (job.prewarmOff) {
+    await write.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
+    const trigger = write.locator('[data-comment-write]')
+    await trigger.hover()
+    await write.waitForTimeout(250)
+  }
   noVue(writes.urls)
   await editorInteraction(write, true)
   const confirm = write.locator('.public-comment-composer').getByRole('checkbox')
@@ -221,12 +227,53 @@ async function verify() {
   await signed.close()
 }
 
+async function verifySpeculation() {
+  const [, viewport, colorScheme, mobile] = quadrants[2]
+  const reader = await context(viewport, colorScheme, mobile)
+  const readOnlyReader = await context(viewport, colorScheme, mobile)
+  try {
+    const page = await reader.newPage()
+    const openTrace = observe(page)
+    await initial(page, commentLink, commentLink)
+    await expect(page.locator('[data-fsus-editor-prewarm]')).toHaveText('1')
+    await page.waitForFunction(() => performance.getEntriesByName('fsus-article-editor-assets-ready').length)
+    const timing = await page.evaluate(paths => {
+      const ready = performance.getEntriesByName('fsus-article-reading-ready')[0].startTime
+      const assets = performance.getEntriesByType('resource').filter(entry => paths.includes(new URL(entry.name).pathname))
+      return { ready, starts: assets.map(entry => entry.startTime) }
+    }, [manifest.deferred.script, ...manifest.deferred.styles].map(path => '/' + path))
+    assert.equal(timing.starts.length, 1 + manifest.deferred.styles.length)
+    assert.ok(timing.starts.every(start => start >= timing.ready))
+    assert.equal(await page.locator('.public-comment-composer').count(), 0)
+    await expect(page.locator(commentLink)).toBeFocused()
+    assert.deepEqual(openTrace.errors, [])
+
+    const readOnly = await readOnlyReader.newPage()
+    const trace = observe(readOnly)
+    const response = await readOnly.goto(`${job.origin}/article/${job.readOnlyArticle}${commentLink}`)
+    assert.ok((await response.text()).includes('data-fsus-article-pilot'))
+    await expect(readOnly.locator(commentLink)).toBeVisible()
+    await expect(readOnly.locator(commentLink)).toBeFocused()
+    await readOnly.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
+    await readOnly.waitForTimeout(1000)
+    noVue(trace.urls)
+    const paths = trace.urls.map(url => new URL(url).pathname)
+    assert.ok(manifest.deferred.styles.every(style => !paths.includes('/' + style)))
+    assert.deepEqual(trace.errors, [])
+    console.log('Default editor prewarm followed readiness, and the real read-only permalink made zero editor requests')
+  } finally {
+    await Promise.all([reader.close(), readOnlyReader.close()])
+  }
+}
+
 try {
   await mkdir(job.output, { recursive: true })
   if (job.measure) {
     for (const [layout, viewport, scheme, mobile] of quadrants) await measure(layout, viewport, scheme, mobile)
     await writeFile(join(job.output, `${job.variant}-${job.trial}.json`),
       JSON.stringify({ variant: job.variant, trial: job.trial, revision: job.revision, browser: browser.version(), rows }, null, 2) + '\n')
+  } else if (job.readOnlyArticle) {
+    await verifySpeculation()
   } else {
     await verify()
     console.log(`${job.variant}: visible read proof, roots and pagination${pilot ? ', permalink, lazy retry, focus and submission' : ''} passed`)

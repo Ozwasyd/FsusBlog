@@ -248,6 +248,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
     initial: Promise.all([articleReady, chromeReady, neighborsReady, comments.initial]),
     commentsSettled: comments.settled,
     navigationOpen: () => !search.panel.hidden || !menu.panel.hidden,
+    prewarmEnabled: root.querySelector('[data-fsus-editor-prewarm]')?.textContent === '1',
     warm: () => comments.warmEditor('idle'),
     signal,
   })

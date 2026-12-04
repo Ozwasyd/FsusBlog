@@ -44,7 +44,8 @@ struct SiteCapabilities {
     std::string appearance_root;
     std::string traffic_regions_path;
     std::string web_dist_dir = ".";
-    std::int32_t public_article_sfc_id = 0;
+    std::optional<std::int32_t> public_article_sfc_id;
+    bool public_article_editor_prewarm = true;
     std::string node_id;
     std::size_t snapshot_prewarm_workers = 0; // Auto; 1 forces serial execution.
     std::size_t snapshot_search_workers = 0;
@@ -131,6 +132,7 @@ enum class ArticleArtifactFormat : std::uint8_t { Aeds, Html };
 struct PublishedArticleArtifact {
     std::array<std::uint8_t, 32> fingerprint{};
     bool has_cover = false;
+    bool sfc_requested = false;
     std::vector<std::uint8_t> detail_aeds;
     std::vector<std::uint8_t> detail_aeds_gzip;
     std::vector<std::uint8_t> page_html;

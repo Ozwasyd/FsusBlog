@@ -123,6 +123,7 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
             </template>
           </section>
           <span hidden v-bind="{ 'data-fsus-article-coordinate': '' }"><slot name="coordinate" /></span>
+          <span hidden v-bind="{ 'data-fsus-editor-prewarm': '' }"><slot name="editor-prewarm" /></span>
         </article>
       </div>
     </main>

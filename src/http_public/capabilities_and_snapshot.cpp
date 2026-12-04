@@ -15,7 +15,8 @@ import fsus.http;
 namespace fsus::server {
 
 struct PublicArticleSfc {
-    std::int32_t article_id;
+    std::optional<std::int32_t> article_id;
+    bool editor_prewarm;
     std::string version;
     std::string shell;
     std::string fragment;
@@ -385,8 +386,12 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
     return raw;
 }
 
-constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kArticleSfcSlots{{
+constexpr std::size_t kArticleSfcPrewarmLimit = 32;
+constexpr std::size_t kArticleSfcMarkdownLimit = 64 * 1024;
+constexpr std::size_t kArticleSfcHtmlLimit = 256 * 1024;
+constexpr std::array<std::pair<std::string_view, std::string_view>, 5> kArticleSfcSlots{{
     {"title", "text"}, {"date", "text"}, {"body", "trusted-html"}, {"coordinate", "text"},
+    {"editor-prewarm", "text"},
 }};
 
 constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
@@ -505,7 +510,8 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
         }
         shell += "</head><body class=\"fsus-root\"><!--fsus-public-content--></body></html>";
         return std::make_shared<PublicArticleSfc>(PublicArticleSfc{
-            caps.public_article_sfc_id, std::string(version), std::move(shell), std::move(fragment)});
+            caps.public_article_sfc_id, caps.public_article_editor_prewarm, std::string(version),
+            std::move(shell), std::move(fragment)});
     } catch (const std::exception& error) {
         std::cerr << "[fsusblog-server] Public article SFC disabled: " << error.what() << '\n';
         return {};
@@ -518,7 +524,8 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
     const auto title = xml_escape(article.title());
     const auto date = xml_escape(published_at.substr(0, 10));
     const auto coordinate = std::format("{}:{}:{}", article.id, article.published_generation, article.revision);
-    const std::array<std::string_view, kArticleSfcSlots.size()> values{title, date, body_html, coordinate};
+    const std::array<std::string_view, kArticleSfcSlots.size()> values{
+        title, date, body_html, coordinate, sfc.editor_prewarm ? "1" : "0"};
     std::string result;
     result.reserve(sfc.fragment.size() + body_html.size());
     std::string_view rest(sfc.fragment);
@@ -655,6 +662,7 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
     auto art = std::make_shared<PublishedArticleArtifact>();
     art->fingerprint = fp;
     art->has_cover = has_published_media || !a.cover_url.empty();
+    art->sfc_requested = sfc != nullptr;
     if (!format || *format == ArticleArtifactFormat::Aeds) {
         art->detail_aeds = contracts::encode_article_detail_frame(generation, a);
         art->detail_aeds_gzip = maybe_precompress_gzip(art->detail_aeds);
@@ -668,7 +676,9 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             body_html = generated_body;
         }
         const auto published_at = format_rfc3339(a.published_at_ms);
-        if (sfc && sfc->article_id != a.id) sfc = nullptr;
+        if (sfc && (a.body_markdown().size() > kArticleSfcMarkdownLimit || body_html.size() > kArticleSfcHtmlLimit)) {
+            sfc = nullptr;
+        }
         if (sfc) {
             const auto features = markdown::analyze_markdown(a.body_markdown(), false);
             if (features.has_math || features.has_mermaid || features.has_code_fence ||
@@ -684,15 +694,22 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             if (sfc_hex_digest(digest) && digest != empty_sha256) cover_preload = cover;
             else sfc = nullptr;
         }
-        if (sfc) web_template = sfc->shell;
-        std::string inner_content = sfc ? fill_public_article_sfc(*sfc, a, published_at, body_html) : std::format(
-            "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
-            "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
-            "<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body data-fsus-article-version=\"{}:{}:{}\">{}</div></article></main></div>",
-            xml_escape(a.title()), published_at, published_at, a.id, a.published_generation, a.revision, body_html);
-        std::string page_html = render_v2_shell_html(
-            web_template, appearance_active, seo, base, inner_content, a.title(), a.summary(), "zh-CN", false, false,
-            std::format("/article/{}", a.id), cover_preload);
+        const auto path = std::format("/article/{}", a.id);
+        std::string page_html;
+        if (sfc) {
+            page_html = render_v2_shell_html(
+                sfc->shell, appearance_active, seo, base, fill_public_article_sfc(*sfc, a, published_at, body_html),
+                a.title(), a.summary(), "zh-CN", false, false, path, cover_preload);
+        }
+        if (page_html.empty() || page_html.size() > kArticleSfcHtmlLimit) {
+            const auto inner_content = std::format(
+                "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
+                "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
+                "<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body data-fsus-article-version=\"{}:{}:{}\">{}</div></article></main></div>",
+                xml_escape(a.title()), published_at, published_at, a.id, a.published_generation, a.revision, body_html);
+            page_html = render_v2_shell_html(
+                web_template, appearance_active, seo, base, inner_content, a.title(), a.summary(), "zh-CN", false, false, path);
+        }
         art->page_html = to_bytes(page_html);
         art->page_html_gzip = maybe_precompress_gzip(art->page_html);
     }
@@ -807,11 +824,14 @@ SiteCapabilities SiteCapabilities::from_environment() {
         if (!ec && !abs_dist.empty()) caps.web_dist_dir = abs_dist.string();
     }
     if (auto value = sys::getenv_opt("FSUSBLOG_PUBLIC_ARTICLE_SFC_ID"); value && !value->empty()) {
-        const auto [end, error] = std::from_chars(value->data(), value->data() + value->size(), caps.public_article_sfc_id);
-        if (error != std::errc{} || end != value->data() + value->size() || caps.public_article_sfc_id < 0) {
+        std::int32_t id = 0;
+        const auto [end, error] = std::from_chars(value->data(), value->data() + value->size(), id);
+        if (error != std::errc{} || end != value->data() + value->size() || id < 0) {
             throw std::runtime_error("FSUSBLOG_PUBLIC_ARTICLE_SFC_ID must be zero or a positive int32 article ID.");
         }
+        caps.public_article_sfc_id = id;
     }
+    caps.public_article_editor_prewarm = parse_env_bool("FSUSBLOG_PUBLIC_ARTICLE_EDITOR_PREWARM", true);
     caps.node_id = sys::getenv_opt("FSUSBLOG_NODE_ID").value_or("primary-0");
 
     auto cpu_worker_limit = [](std::string_view name) {
@@ -1993,12 +2013,12 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         std::clamp<std::uint64_t>(avail_mem / 8ULL, 8ULL * 1024ULL * 1024ULL, 96ULL * 1024ULL * 1024ULL));
     snap->cold_article_cache = std::make_unique<ColdArticleCache>(cold_cap);
 
-    // Tier-1 prewarm covers recent articles and the selected pilot article.
+    // The default SFC window is a subset of the existing snapshot prewarm.
     const std::size_t prewarm_n = std::min<std::size_t>(PublicSnapshot::kArticlePrewarmLimit, snap->articles.size());
-    std::optional<std::size_t> extra_pilot;
-    if (snap->article_sfc) {
-        const auto it = snap->article_index_by_id.find(snap->article_sfc->article_id);
-        if (it != snap->article_index_by_id.end() && it->second >= prewarm_n) extra_pilot = it->second;
+    std::optional<std::size_t> extra_sfc;
+    if (snap->article_sfc && snap->article_sfc->article_id) {
+        const auto it = snap->article_index_by_id.find(*snap->article_sfc->article_id);
+        if (it != snap->article_index_by_id.end() && it->second >= prewarm_n) extra_sfc = it->second;
     }
     // Compare shared metadata once, then have each worker fill only its own result slots.
     // Any SEO metadata consumed by render_v2_shell_html can change the
@@ -2017,13 +2037,15 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         const auto& a = source.articles[i];
         const bool has_pm = source.articles_with_published_media.contains(a.id);
         const bool has_cov = has_pm || !a.cover_url.empty();
+        const auto* sfc = source.article_sfc.get();
+        const bool use_sfc = sfc && (sfc->article_id ? *sfc->article_id == a.id : i < kArticleSfcPrewarmLimit);
         // Zero-SHA-256 fast reuse when revision content was already reused verbatim from prev_snap
         if (can_reuse_same_base) [[likely]] {
             const std::uint32_t prev_slot = reused_prev_slot[i];
             if (prev_slot != std::numeric_limits<std::uint32_t>::max()) [[likely]] {
                 if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                     pit != prev_snap->prewarmed_articles.end() && pit->second &&
-                    pit->second->has_cover == has_cov &&
+                    pit->second->has_cover == has_cov && pit->second->sfc_requested == use_sfc &&
                     article_artifact_meta_equal(a, prev_snap->articles[prev_slot])) [[likely]] {
                     return pit->second;
                 }
@@ -2033,7 +2055,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         if (can_reuse) {
             if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                 pit != prev_snap->prewarmed_articles.end() && pit->second &&
-                pit->second->fingerprint == fp && pit->second->has_cover == has_cov) {
+                pit->second->fingerprint == fp && pit->second->has_cover == has_cov && pit->second->sfc_requested == use_sfc) {
                 const auto previous = prev_snap->article_index_by_id.find(a.id);
                 if (previous != prev_snap->article_index_by_id.end()) {
                     const auto& old = prev_snap->articles[previous->second];
@@ -2044,18 +2066,18 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             }
         }
         return render_article_artifact(
-            source.generation, a, has_pm, source.appearance_active, source.seo, base, source.web_template_html, fp, source.article_sfc.get());
+            source.generation, a, has_pm, source.appearance_active, source.seo, base, source.web_template_html, fp, use_sfc ? sfc : nullptr);
     };
 
     std::vector<std::shared_ptr<const PublishedArticleArtifact>> ready(prewarm_n);
     sys::run_bounded_cpu_batch(prewarm_n, caps_.snapshot_prewarm_workers,
         [&](std::size_t i) { ready[i] = prepare_article(i); });
-    snap->prewarmed_articles.reserve(prewarm_n + (extra_pilot.has_value() ? 1 : 0));
+    snap->prewarmed_articles.reserve(prewarm_n + (extra_sfc.has_value() ? 1 : 0));
     for (std::size_t i = 0; i < prewarm_n; ++i) {
         snap->prewarmed_articles.emplace(source.articles[i].id, std::move(ready[i]));
     }
-    if (extra_pilot) {
-        snap->prewarmed_articles.emplace(source.articles[*extra_pilot].id, prepare_article(*extra_pilot));
+    if (extra_sfc) {
+        snap->prewarmed_articles.emplace(source.articles[*extra_sfc].id, prepare_article(*extra_sfc));
     }
 
     // Pre-sort popular article index order (zero PublishedArticleRecord copies!)

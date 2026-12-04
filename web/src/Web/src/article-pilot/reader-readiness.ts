@@ -4,13 +4,14 @@ type ReaderReadiness = {
   initial: Promise<unknown>
   commentsSettled: () => boolean
   navigationOpen: () => boolean
+  prewarmEnabled: boolean
   warm: () => void
   signal: AbortSignal
 }
 
 const minimumWarmDownlinkMbps = 1
 
-export function observeReaderReadiness({ root, body, initial, commentsSettled, navigationOpen, warm, signal }: ReaderReadiness) {
+export function observeReaderReadiness({ root, body, initial, commentsSettled, navigationOpen, prewarmEnabled, warm, signal }: ReaderReadiness) {
   const connection = (navigator as Navigator & {
     connection?: { saveData?: boolean; downlink?: number; effectiveType?: string }
   }).connection
@@ -31,7 +32,7 @@ export function observeReaderReadiness({ root, body, initial, commentsSettled, n
   function permitsSpeculation() {
     const downlink = connection?.downlink
     const type = connection?.effectiveType
-    return !connection?.saveData && !reduceData.matches && type !== 'slow-2g' && type !== '2g' &&
+    return prewarmEnabled && !connection?.saveData && !reduceData.matches && type !== 'slow-2g' && type !== '2g' &&
       (downlink === undefined || downlink > minimumWarmDownlinkMbps)
   }
 
