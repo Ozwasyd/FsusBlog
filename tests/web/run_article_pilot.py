@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import pathlib
@@ -137,11 +138,11 @@ def verify_neighbor_snapshot(stack: E2EStack, route: str, html: bytes, previous:
     check_again(None)
 
 
-def verify_enhancement(stack: E2EStack, path: str, source: bytes) -> None:
+def verify_sfc_asset(stack: E2EStack, path: str, source: bytes, content_type: str) -> None:
     gzip_headers = {"Accept-Encoding": "gzip"}
     status, headers, _, encoded = stack.req("GET", path, headers=gzip_headers)
     assert status == 200 and headers.get("content-encoding") == "gzip"
-    assert headers.get("content-type") == "text/javascript; charset=utf-8"
+    assert headers.get("content-type") == content_type
     assert headers.get("cache-control") == "public, max-age=31536000, immutable"
     assert headers.get("vary") == "Accept-Encoding"
     assert len(encoded) < len(source) and gzip.decompress(encoded) == source
@@ -153,12 +154,52 @@ def verify_enhancement(stack: E2EStack, path: str, source: bytes) -> None:
     status, weighted, _, body = stack.req("GET", path, headers={"Accept-Encoding": "gzip;q=0.001"})
     assert status == 200 and weighted.get("content-encoding") == "gzip" and body == encoded
 
-    status, head, _, body = stack.req("HEAD", path, headers=gzip_headers)
-    assert status == 200 and not body and head.get("content-encoding") == "gzip"
-    assert head.get("content-length") == headers.get("content-length") == str(len(encoded))
-    assert head.get("vary") == headers["vary"]
+    for accept, encoding, length in (("gzip", "gzip", len(encoded)), ("identity", None, len(source))):
+        status, head, _, body = stack.req("HEAD", path, headers={"Accept-Encoding": accept})
+        assert status == 200 and not body and head.get("content-encoding") == encoding
+        assert head.get("content-length") == str(length)
+        assert head.get("content-type") == content_type and head.get("vary") == headers["vary"]
+        assert head.get("cache-control") == headers["cache-control"]
+    assert headers.get("content-length") == str(len(encoded))
     assert stack.req("POST", path)[0] == 404
-    print(f"Verified enhancement gzip and identity bytes, HEAD and immutable caching ({len(source)} → {len(encoded)} bytes)", flush=True)
+    print(f"Verified {content_type} gzip and identity bytes, HEAD and immutable caching "
+          f"({len(source)} → {len(encoded)} bytes)", flush=True)
+
+
+def verify_static_sfc_asset(stack: E2EStack, dist: pathlib.Path, path: str, content_type: str) -> None:
+    status, headers, _, body = stack.req("GET", f"/{path}", headers={"Accept-Encoding": "gzip"})
+    assert status == 200 and body == (dist / path).read_bytes()
+    assert "content-encoding" not in headers and "vary" not in headers
+    assert headers.get("content-type") == content_type
+    assert headers.get("cache-control") == "public, max-age=31536000, immutable"
+
+
+def verify_style_budget(
+    stack: E2EStack, dist: pathlib.Path, manifest_path: pathlib.Path, manifest: dict, route: str, critical: str,
+) -> None:
+    budget = 256 * 1024
+    critical_size = (dist / critical).stat().st_size
+    aggregate = "assets/sfc/css-budget-aggregate.css"
+    oversized = "assets/sfc/css-budget-oversized.css"
+    pattern = b":root { --fsus-budget-fixture: 1; }\n"
+    for path, size in ((aggregate, budget - critical_size + 1024), (oversized, budget + 1024)):
+        data = (pattern * (size // len(pattern) + 1))[:size]
+        (dist / path).write_bytes(data)
+        manifest["styles"].append(path)
+        manifest["files"][path] = hashlib.sha256(data).hexdigest()
+    deferred_style = manifest["deferred"]["styles"][0]
+    manifest["styles"].append(deferred_style)
+    identity = {key: value for key, value in manifest.items() if key != "version"}
+    manifest["version"] = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+    stack.restart_server(extra_env={"FSUSBLOG_WEB_DIST_DIR": str(dist)}, pop_env=(SFC_ID_ENV,))
+    status, _, _, html = stack.req("GET", route)
+    assert status == 200 and SFC_MARKER in html
+    for path in (aggregate, oversized, deferred_style):
+        assert f'href="/{path}"'.encode() in html
+        verify_static_sfc_asset(stack, dist, path, "text/css; charset=utf-8")
+    status, headers, _, _ = stack.req("GET", f"/{critical}", headers={"Accept-Encoding": "gzip"})
+    assert status == 200 and headers.get("content-encoding") == "gzip"
 
 
 def verify_snapshot(stack: E2EStack, article: int, other: int, previous: tuple[int, str], dist: pathlib.Path) -> None:
@@ -169,8 +210,15 @@ def verify_snapshot(stack: E2EStack, article: int, other: int, previous: tuple[i
     assert before[0] == 200 and SFC_MARKER in before[3]
     manifest = json.loads((dist / "sfc/public-article/manifest.json").read_text())
     enhancement = manifest["enhancement"]
-    enhancement_source = (dist / enhancement).read_bytes()
-    verify_enhancement(stack, f"/{enhancement}", enhancement_source)
+    critical_style = max(manifest["styles"], key=lambda path: (dist / path).stat().st_size)
+    css_type = "text/css; charset=utf-8"
+    script_type = "text/javascript; charset=utf-8"
+    verify_sfc_asset(stack, f"/{enhancement}", (dist / enhancement).read_bytes(), script_type)
+    verify_sfc_asset(stack, f"/{critical_style}", (dist / critical_style).read_bytes(), css_type)
+    for path in manifest["deferred"]["styles"]:
+        verify_static_sfc_asset(stack, dist, path, css_type)
+    font = next(path for path in manifest["files"] if path.endswith(".woff2"))
+    verify_static_sfc_asset(stack, dist, font, "font/woff2")
     assert b"Pilot &lt; &amp; article" in before[3]
     assert stack.req("GET", route, headers={"Cookie": cookie_header(jar)})[3] == before[3]
     assert SFC_MARKER in stack.req("GET", f"/article/{other}")[3]
@@ -205,11 +253,13 @@ def verify_snapshot(stack: E2EStack, article: int, other: int, previous: tuple[i
             stack.restart_server(extra_env={"FSUSBLOG_WEB_DIST_DIR": str(broken)}, pop_env=(SFC_ID_ENV,))
             status, _, _, fallback = stack.req("GET", route)
             assert status == 200 and SFC_MARKER not in fallback and b"Edited public fixture body." in fallback, failure
+            verify_static_sfc_asset(stack, broken, critical_style, css_type)
+        verify_style_budget(stack, broken, manifest_path, manifest, route, critical_style)
 
     stack.restart_server(extra_env={SFC_ID_ENV: "0"})
     assert SFC_MARKER not in stack.req("GET", route)[3]
-    status, headers, _, body = stack.req("GET", f"/{enhancement}", headers={"Accept-Encoding": "gzip"})
-    assert status == 200 and body == enhancement_source and "content-encoding" not in headers
+    verify_static_sfc_asset(stack, dist, enhancement, script_type)
+    verify_static_sfc_asset(stack, dist, critical_style, css_type)
     stack.restart_server(pop_env=(SFC_ID_ENV,))
     assert SFC_MARKER in stack.req("GET", route)[3]
     command(stack, "retract", article, "Refreshed pilot", "Edited public fixture body.")

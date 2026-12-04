@@ -436,7 +436,7 @@ class Publications {
 public:
     Publications(const SiteCapabilities& caps, pg::InstanceLease& lease);
     ~Publications();
-    void map_sfc_enhancement(http::Router& router) const;
+    void map_sfc_startup_assets(http::Router& router) const;
 
     // Strictly wait-free O(1) read (zero loops, zero spinlocks, zero CAS retries)
     [[nodiscard]] std::shared_ptr<const PublicSnapshot> current() const noexcept {
