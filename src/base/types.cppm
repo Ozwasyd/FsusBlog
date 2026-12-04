@@ -706,6 +706,15 @@ public:
         [[nodiscard]] const T* operator->() const noexcept { return ptr_; }
         [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
+        [[nodiscard]] bool matches_owner(const std::weak_ptr<const T>& expected) const noexcept {
+            if (!state_ || !ptr_) return false;
+            // The slot keeps its shared owner until this guard publishes its exit.
+            const auto& owner = state_->slots[slot_idx_].ptr;
+            if (owner.owner_before(expected) || expected.owner_before(owner)) return false;
+            const std::weak_ptr<const T> empty;
+            return owner.owner_before(empty) || empty.owner_before(owner);
+        }
+
     private:
         const State* state_ = nullptr;
         std::size_t stripe_ = 0;
