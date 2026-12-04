@@ -278,7 +278,8 @@ void record_publication_proof_v2(
     std::string_view transition,
     std::int64_t rights_snapshot_id,
     std::int64_t outbox_id,
-    ScheduledTransparencyHead* deferred_head) {
+    ScheduledTransparencyHead* deferred_head,
+    const LockedPublicationSource* locked_source) {
     if (!runtime.capabilities.native_v2_signing_enabled ||
         runtime.capabilities.native_v2_private_key_file.empty() ||
         rights_snapshot_id <= 0 || outbox_id <= 0) {
@@ -324,22 +325,42 @@ void record_publication_proof_v2(
         "FROM public.article_revision r LEFT JOIN public.article_revision_category c "
         "ON c.article_id = r.article_id AND c.revision = r.revision "
         "WHERE r.article_id = $1 AND r.revision = $2";
+    // A deterministic C collation compares the stored text byte for byte even
+    // when the surrounding database uses a nondeterministic collation.
+    constexpr std::string_view saved_revision_sql =
+        "SELECT COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
+        "       ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
+        "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id) "
+        "FROM public.article_revision r "
+        "JOIN public.article_revision src ON src.article_id = r.article_id AND src.revision = $3 "
+        "LEFT JOIN public.article_revision_category c ON c.article_id = r.article_id AND c.revision = r.revision "
+        "WHERE r.article_id = $1 AND r.revision = $2 "
+        "AND r.title COLLATE pg_catalog.\"C\" = src.title AND r.body COLLATE pg_catalog.\"C\" = src.body";
     const std::array kp{pg::PgParam::text(key_id), pg::PgParam::bytea(spki_sha)};
-    const std::array rp{pg::PgParam::i32(article_id), pg::PgParam::i64(revision)};
+    const std::array rp{
+        pg::PgParam::i32(article_id), pg::PgParam::i64(revision),
+        pg::PgParam::i64(locked_source ? locked_source->revision : 0),
+    };
+    const auto revision_params = std::span{rp}.first(locked_source ? 3 : 2);
     std::array<std::uint8_t, 32> content_sha{};
     bool found = false;
-    // Preserve statement order and the existing transaction; only remove a wire sync.
     const std::array<pg::PgPipelineItem, 2> work{{
         {key_sql, kp, {}, true},
-        {revision_sql, rp, [&](const pg::PgRowView& row) {
+        {locked_source ? saved_revision_sql : revision_sql, revision_params, [&](const pg::PgRowView& row) {
+            const std::size_t metadata = locked_source ? 0 : 2;
+            const auto title = locked_source ? locked_source->title : row.as_str_view(0);
+            const auto body = locked_source ? locked_source->body : row.as_str_view(1);
             content_sha = contracts::compute_article_canonical_sha256(
-                article_id, revision, published_at_ms, row.as_str_view(0), row.as_str_view(1),
-                row.as_str_view(2), row.as_i32(3), row.as_i32_array(4));
+                article_id, revision, published_at_ms, title, body,
+                row.as_str_view(metadata), row.as_i32(metadata + 1), row.as_i32_array(metadata + 2));
             found = true;
         }, false},
     }};
     (void)db.execute_pipeline(work);
-    if (!found) return;
+    if (!found) {
+        if (locked_source) throw std::logic_error("Published revision text could not be verified against the locked source.");
+        return;
+    }
     auto policy_sha = crypto::Sha256::hash(std::format("rights:{}:{}", rights_snapshot_id, publication_id));
 
     std::string receipt_payload = std::format(

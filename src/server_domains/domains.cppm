@@ -405,6 +405,12 @@ struct ScheduledTransparencyHead {
 
     void finish(pg::PgConnection& db);
 };
+// Bytes read from the source revision under a share lock in this transaction.
+struct LockedPublicationSource {
+    std::int64_t revision;
+    std::string_view title;
+    std::string_view body;
+};
 void record_publication_proof_v2(
     ServerRuntimeContext& runtime,
     pg::PgConnection& db,
@@ -416,7 +422,8 @@ void record_publication_proof_v2(
     std::string_view transition,
     std::int64_t rights_snapshot_id,
     std::int64_t outbox_id,
-    ScheduledTransparencyHead* deferred_head = nullptr);
+    ScheduledTransparencyHead* deferred_head = nullptr,
+    const LockedPublicationSource* locked_source = nullptr);
 void deliver_approved_reply_notice(
     ServerRuntimeContext& runtime,
     pg::PgConnection& db,

@@ -898,9 +898,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             }
 
             // Emit Native Publication Proofs v2 (canonical hash + ECDSA P-256 signature + transparency log head)
+            const LockedPublicationSource locked_source{cur_rev, cmd.title, cmd.body};
             record_publication_proof_v2(
                 runtime, db, cmd.id, pub_id, next_rev, next_pub_no, pub_ts_ms,
-                hist_kind, rights_snapshot_id, outbox_id);
+                hist_kind, rights_snapshot_id, outbox_id, nullptr, publish_saved ? &locked_source : nullptr);
 
             result = wire::Draft{cmd.id, next_rev, std::move(cmd.title), std::move(cmd.body), true};
             mutated = true;

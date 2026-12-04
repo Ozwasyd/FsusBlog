@@ -247,6 +247,51 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
             f"SELECT publication_id FROM public.article_publication WHERE article_id = {article_id} AND revision = {published_revision}"
         ))
 
+        head_path = "/integrity/v2/log/head.json"
+        status, _, _, original_head = s.req("GET", head_path)
+        self.assertEqual(status, 200, original_head)
+        current_draft_revision = published_revision + 1
+        rejected_revision = current_draft_revision + 1
+        rejected_key = uuid.uuid4()
+        rejected_publish = command(article_id, current_draft_revision, rejected_key, "", "")
+        # Alter only the new revision copy, keeping its source and previous publication intact.
+        s.admin_sql(f"""
+            CREATE FUNCTION public.e2e_rewrite_published_copy() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.body := NEW.body || ' [rewritten publication copy]';
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER e2e_rewrite_published_copy BEFORE INSERT ON public.article_revision
+            FOR EACH ROW WHEN (NEW.article_id = {article_id} AND NEW.revision = {rejected_revision})
+            EXECUTE FUNCTION public.e2e_rewrite_published_copy();
+        """)
+        try:
+            status, _, _, reply = s.req("POST", publish_path, rejected_publish, auth)
+            self.assertEqual(status, 500, reply)
+            self.assertEqual(decode_aeds(reply)[0], 251)
+        finally:
+            s.admin_sql("""
+                DROP TRIGGER IF EXISTS e2e_rewrite_published_copy ON public.article_revision;
+                DROP FUNCTION IF EXISTS public.e2e_rewrite_published_copy();
+            """)
+
+        status, _, _, reply = s.req("GET", f"/api/v2/authoring/draft/{article_id}.aeds", headers=auth)
+        self.assertEqual((status, reply), (200, draft(current_draft_revision, later_title, later_body, True)))
+        status, _, _, reply = s.req("GET", head_path)
+        self.assertEqual((status, reply), (200, original_head))
+        self.assertEqual(s.sql(
+            f"SELECT concat_ws(':', a.published_revision, a.publication_count, p.publication_id) "
+            f"FROM public.article a JOIN public.article_publication p ON p.article_id = a.id WHERE a.id = {article_id}"
+        ), f"{published_revision}:1:{publication_id}")
+        changed_rows = [
+            f"SELECT 1 FROM public.{table} WHERE article_id = {article_id} AND revision = {rejected_revision}"
+            for table in ("article_revision", "article_publication_history", "article_publication_rights",
+                          "article_publication_canonical", "blog_outbox")
+        ]
+        changed_rows.append(f"SELECT 1 FROM public.article_command WHERE command_id = '{rejected_key}'")
+        self.assertEqual(s.sql(f"SELECT EXISTS ({' UNION ALL '.join(changed_rows)})"), "f")
+
         status, _, _, reply = s.req("GET", f"/api/binary/article/{article_id}.aeds")
         self.assertEqual(status, 200, reply)
         frame_type, payload = decode_aeds(reply)
