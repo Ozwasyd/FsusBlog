@@ -15,51 +15,37 @@ import fsus.server.context;
 
 namespace fsus::server {
 
+static constexpr std::array<std::string_view, 6> CopyRevisionMetadataSql = {
+    "UPDATE public.article_revision dst SET author_summary = src.author_summary "
+    "FROM public.article_revision src "
+    "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3",
+    "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
+    "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2",
+    "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
+    "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2",
+    "INSERT INTO public.article_revision_rights "
+    "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+    " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
+    "SELECT $1, $3, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+    "       attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled "
+    "FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2",
+    "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
+    "SELECT $1, $3, asset_id FROM public.article_revision_media WHERE article_id = $1 AND revision = $2",
+    "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
+    "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2",
+};
+
 // Canonical shared domain helpers declared in domains.cppm
 void copy_revision_metadata(pg::PgConnection& db, std::int32_t article_id, std::int64_t from_rev, std::int64_t to_rev) {
-    std::array<pg::PgParam, 3> p = {
+    const std::array<pg::PgParam, 3> p = {
         pg::PgParam::i32(article_id),
         pg::PgParam::i64(from_rev),
         pg::PgParam::i64(to_rev),
     };
-    // Execute all 6 revision-metadata copy statements in ONE PostgreSQL v3 Pipeline RTT (6 RTTs -> 1 RTT!)
-    std::array<pg::PgPipelineItem, 6> pipe = {{
-        {
-            "UPDATE public.article_revision dst SET author_summary = src.author_summary "
-            "FROM public.article_revision src "
-            "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3",
-            p, {}, true,
-        },
-        {
-            "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
-            "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2",
-            p, {}, true,
-        },
-        {
-            "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
-            "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2",
-            p, {}, true,
-        },
-        {
-            "INSERT INTO public.article_revision_rights "
-            "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-            " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-            "SELECT $1, $3, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-            "       attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled "
-            "FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2",
-            p, {}, true,
-        },
-        {
-            "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
-            "SELECT $1, $3, asset_id FROM public.article_revision_media WHERE article_id = $1 AND revision = $2",
-            p, {}, true,
-        },
-        {
-            "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
-            "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2",
-            p, {}, true,
-        },
-    }};
+    std::array<pg::PgPipelineItem, CopyRevisionMetadataSql.size()> pipe;
+    for (std::size_t i = 0; i < pipe.size(); ++i) {
+        pipe[i] = {CopyRevisionMetadataSql[i], p, {}, true};
+    }
     (void)db.execute_pipeline(pipe);
 }
 
@@ -470,23 +456,27 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 if (cmd.expected_revision != 0) {
                     throw BusinessError(Rejection::Invalid, "New article must specify expectedRevision = 0.");
                 }
-                // article_current_revision_fk is DEFERRABLE INITIALLY DEFERRED
-                auto id_cell = db.scalar_args("INSERT INTO public.article (owner_id, revision, title, body, deleted) "
-                    "VALUES ($1, 1, $2, $3, false) RETURNING id",
-                    admin.uuid, cmd.title, cmd.body);
-                result.id = id_cell ? id_cell->as_i32() : 1;
-                result.revision = 1;
-                result.title = cmd.title;
-                result.body = cmd.body;
-                result.published = false;
-
-                db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                    "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                    result.id, std::int64_t{1}, cmd.title, cmd.body);
+                // RETURNING passes the generated coordinates forward. The current revision FK is checked at commit.
+                auto id_cell = db.scalar_args(
+                    "WITH created AS ("
+                    "  INSERT INTO public.article (owner_id, revision, title, body, deleted) "
+                    "  VALUES ($1, 1, $2, $3, false) RETURNING id, revision"
+                    "), revision_created AS ("
+                    "  INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                    "  SELECT id, revision, $2, $3, pg_catalog.clock_timestamp() FROM created "
+                    "  RETURNING article_id, revision"
+                    ") INSERT INTO public.article_command "
+                    "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
+                    "SELECT $1, $4, $5, article_id, revision, $2, $3, false FROM revision_created RETURNING article_id",
+                    admin.uuid, cmd.title, cmd.body, cmd.idempotency_key, fp);
+                if (!id_cell) throw std::logic_error("Draft creation did not return an article ID.");
+                result = wire::Draft{id_cell->as_i32(), 1, std::move(cmd.title), std::move(cmd.body), false};
             } else {
-                auto arows = db.query_args("SELECT revision, published_revision, deleted, body FROM public.article "
-                    "WHERE id = $1 AND owner_id = $2 FOR UPDATE",
-                    cmd.id, admin.uuid);
+                const bool has_journal = has_single_ins || has_multi_ins || has_edits;
+                auto arows = db.query_args(
+                    "SELECT revision, published_revision, deleted, CASE WHEN $3 THEN body END "
+                    "FROM public.article WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                    cmd.id, admin.uuid, has_journal);
                 if (arows.empty() || arows[0][2].as_bool()) {
                     throw BusinessError(Rejection::NotFound, "Draft not found.");
                 }
@@ -494,28 +484,31 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 if (cur_rev != cmd.expected_revision) {
                     throw BusinessError(Rejection::Conflict, "Draft revision changed concurrently.");
                 }
-                std::string prev_body = arows[0][3].as_str();
-                std::int64_t next_rev = cur_rev + 1;
-                db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                    "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                    cmd.id, next_rev, cmd.title, cmd.body);
-                copy_revision_metadata(db, cmd.id, cur_rev, next_rev);
-
-                const auto dst_dig = (has_single_ins || has_multi_ins || has_edits)
+                const std::int64_t next_rev = cur_rev + 1;
+                const bool published = !arows[0][1].is_null;
+                const auto dst_dig = has_journal
                     ? crypto::Sha256::hash(cmd.body) : std::array<std::uint8_t, 32>{};
-                const auto src_dig = (has_single_ins || has_multi_ins || has_edits)
-                    ? crypto::Sha256::hash(prev_body) : std::array<std::uint8_t, 32>{};
+                const auto src_dig = has_journal
+                    ? crypto::Sha256::hash(arows[0][3].as_str_view()) : std::array<std::uint8_t, 32>{};
 
-                result.id = cmd.id;
-                result.revision = next_rev;
-                result.title = cmd.title;
-                result.body = cmd.body;
-                result.published = !arows[0][1].is_null;
-
-                // Pipeline final writes while holding article row lock (up to 3 RTTs -> 1 RTT)
                 using P = pg::PgParam;
-                std::vector<pg::PgPipelineItem> fin_pipe;
-                fin_pipe.reserve(3);
+                const std::array<P, 4> ins_rev_p = {
+                    P::i32(cmd.id), P::i64(next_rev), P::text(cmd.title), P::text(cmd.body),
+                };
+                const std::array<P, 3> copy_meta_p = {
+                    P::i32(cmd.id), P::i64(cur_rev), P::i64(next_rev),
+                };
+                // Revision, metadata, optional journal, then the projection and command receipt.
+                std::array<pg::PgPipelineItem, CopyRevisionMetadataSql.size() + 3> save_pipe;
+                std::size_t pipe_size = 0;
+                save_pipe[pipe_size++] = {
+                    "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                    "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                    ins_rev_p, {}, true,
+                };
+                for (const auto sql : CopyRevisionMetadataSql) {
+                    save_pipe[pipe_size++] = {sql, copy_meta_p, {}, true};
+                }
 
                 std::array<P, 7> ins_single_p{};
                 std::array<P, 6> ins_multi_p{};
@@ -528,12 +521,12 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                         P::i32(body_ops[0].offset), P::i32(body_ops[0].length_or_removed),
                         P::bytea(src_dig), P::bytea(dst_dig),
                     };
-                    fin_pipe.push_back({
+                    save_pipe[pipe_size++] = {
                         "INSERT INTO public.article_body_insertion "
                         "(article_id, revision, source_revision, offset_utf16, length_utf16, source_digest, body_digest) "
                         "VALUES ($1, $2, $3, $4, $5, $6, $7)",
                         ins_single_p, {}, true,
-                    });
+                    };
                 } else if (has_multi_ins && !body_ops.empty()) {
                     flat.reserve(body_ops.size() * 2);
                     for (const auto& op : body_ops) { flat.push_back(op.offset); flat.push_back(op.length_or_removed); }
@@ -541,12 +534,12 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                         P::i32(cmd.id), P::i64(next_rev), P::i64(cur_rev),
                         P::bytea(src_dig), P::bytea(dst_dig), P::i32_array(flat),
                     };
-                    fin_pipe.push_back({
+                    save_pipe[pipe_size++] = {
                         "INSERT INTO public.article_body_insertion "
                         "(article_id, revision, source_revision, source_digest, body_digest, operations) "
                         "VALUES ($1, $2, $3, $4, $5, $6)",
                         ins_multi_p, {}, true,
-                    });
+                    };
                 } else if (has_edits && !body_ops.empty()) {
                     flat.reserve(body_ops.size() * 2);
                     txts.reserve(body_ops.size());
@@ -559,42 +552,35 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                         P::i32(cmd.id), P::i64(next_rev), P::i64(cur_rev),
                         P::bytea(src_dig), P::bytea(dst_dig), P::i32_array(flat), P::text_array(txts),
                     };
-                    fin_pipe.push_back({
+                    save_pipe[pipe_size++] = {
                         "INSERT INTO public.article_body_insertion "
                         "(article_id, revision, source_revision, source_digest, body_digest, operations, edit_texts) "
                         "VALUES ($1, $2, $3, $4, $5, $6, $7)",
                         ins_edits_p, {}, true,
-                    });
+                    };
                 }
 
-                const std::array<P, 4> upd_art_p = {
-                    P::i64(next_rev), P::text(cmd.title), P::text(cmd.body), P::i32(cmd.id),
+                const std::array<P, 6> projection_p = {
+                    P::i32(cmd.id), P::i64(next_rev), P::uuid(admin.uuid),
+                    P::uuid(cmd.idempotency_key), P::bytea(fp), P::boolean(published),
                 };
-                fin_pipe.push_back({
-                    "UPDATE public.article SET revision = $1, title = $2, body = $3, updated_at = pg_catalog.clock_timestamp() "
-                    "WHERE id = $4",
-                    upd_art_p, {}, true,
-                });
-
-                const std::array<P, 8> cmd_p = {
-                    P::uuid(admin.uuid), P::uuid(cmd.idempotency_key), P::bytea(fp),
-                    P::i32(result.id), P::i64(result.revision), P::text(result.title),
-                    P::text(result.body), P::boolean(result.published),
-                };
-                fin_pipe.push_back({
-                    "INSERT INTO public.article_command "
+                save_pipe[pipe_size++] = {
+                    "WITH projected AS ("
+                    "  UPDATE public.article a "
+                    "  SET revision = $2, title = r.title, body = r.body, updated_at = pg_catalog.clock_timestamp() "
+                    "  FROM public.article_revision r "
+                    "  WHERE a.id = $1 AND r.article_id = a.id AND r.revision = $2 "
+                    "  RETURNING r.article_id, r.revision, r.title, r.body"
+                    ") INSERT INTO public.article_command "
                     "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                    cmd_p, {}, true,
-                });
-                (void)db.execute_pipeline(fin_pipe);
-                return;
+                    "SELECT $3, $4, $5, article_id, revision, title, body, $6 FROM projected",
+                    projection_p, {}, true,
+                };
+                if (db.execute_pipeline(std::span{save_pipe}.first(pipe_size)).back() != 1) {
+                    throw std::logic_error("Draft projection and command were not written.");
+                }
+                result = wire::Draft{cmd.id, next_rev, std::move(cmd.title), std::move(cmd.body), published};
             }
-
-            db.execute_args("INSERT INTO public.article_command "
-                "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                admin.uuid, cmd.idempotency_key, fp, result.id, result.revision, result.title, result.body, result.published);
         });
 
         return aeds_no_store(result);
@@ -678,41 +664,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
                 ins_rev_p, {}, true,
             });
-            batch_a.push_back({
-                "UPDATE public.article_revision dst SET author_summary = src.author_summary "
-                "FROM public.article_revision src "
-                "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3",
-                copy_meta_p, {}, true,
-            });
-            batch_a.push_back({
-                "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
-                "SELECT $1, $3, category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2",
-                copy_meta_p, {}, true,
-            });
-            batch_a.push_back({
-                "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
-                "SELECT $1, $3, tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2",
-                copy_meta_p, {}, true,
-            });
-            batch_a.push_back({
-                "INSERT INTO public.article_revision_rights "
-                "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-                " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-                "SELECT $1, $3, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-                "       attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled "
-                "FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2",
-                copy_meta_p, {}, true,
-            });
-            batch_a.push_back({
-                "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
-                "SELECT $1, $3, asset_id FROM public.article_revision_media WHERE article_id = $1 AND revision = $2",
-                copy_meta_p, {}, true,
-            });
-            batch_a.push_back({
-                "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
-                "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2",
-                copy_meta_p, {}, true,
-            });
+            for (const auto sql : CopyRevisionMetadataSql) {
+                batch_a.push_back({sql, copy_meta_p, {}, true});
+            }
             const std::size_t command_index = batch_a.size();
             batch_a.push_back({
                 "WITH projected AS ("
