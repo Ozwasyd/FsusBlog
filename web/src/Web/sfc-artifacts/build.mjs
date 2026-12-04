@@ -86,6 +86,7 @@ function virtualEntry(source) {
 
 async function bundle(spec, target) {
   const ssr = target === 'ssr'
+  const standalone = spec[target]
   const plugins = () => [vue({ isProduction: false, features: { componentIdGenerator: 'filepath-source' } }), vueJsx()]
   const output = await build({
     root: webRoot,
@@ -95,7 +96,15 @@ async function bundle(spec, target) {
     logLevel: 'error',
     resolve: { dedupe: ['vue'] },
     plugins: [...plugins(), virtualEntry(entryModule(spec, target))],
-    worker: { format: 'es', plugins },
+    worker: {
+      format: 'es',
+      plugins,
+      rollupOptions: { output: {
+        entryFileNames: 'assets/sfc/[name]-[hash].js',
+        chunkFileNames: 'assets/sfc/[name]-[hash].js',
+        assetFileNames: 'assets/sfc/[name]-[hash][extname]',
+      } },
+    },
     define: ssr ? { 'process.env.NODE_ENV': '"development"' } : {},
     ssr: { noExternal: true },
     build: {
@@ -105,9 +114,10 @@ async function bundle(spec, target) {
       assetsInlineLimit: 0,
       modulePreload: false,
       rollupOptions: {
-        input: { [spec.entry]: entryId },
+        input: { [standalone ? `${spec.entry}-${target}` : spec.entry]: standalone ?? entryId },
         preserveEntrySignatures: 'strict',
         output: {
+          inlineDynamicImports: Boolean(standalone),
           entryFileNames: ssr ? 'render.mjs' : 'assets/sfc/[name]-[hash].js',
           chunkFileNames: ssr ? 'chunks/[name]-[hash].mjs' : 'assets/sfc/[name]-[hash].js',
           assetFileNames: 'assets/sfc/[name]-[hash][extname]',
@@ -170,6 +180,20 @@ function assets(outputs) {
     .map(output => [output.fileName, output.source])
 }
 
+async function scriptArtifact(spec, target, files) {
+  if (!spec[target]) return
+  const output = await bundle(spec, target)
+  const script = output.find(file => file.type === 'chunk' && file.isEntry)
+  const framework = /\/node_modules\/(?:vue\/|@vue\/|vue-router\/|@ozwasyd\/fsusui\/)/
+  if (target === 'enhancement' &&
+      (script.imports.length || script.dynamicImports.length || script.moduleIds.some(id => framework.test(id.replaceAll('\\', '/'))))) {
+    throw new Error('The static enhancement must be self-contained and independent of Vue and FsusUI')
+  }
+  for (const [name, content] of assets(output)) files.set(name, content)
+  files.set(script.fileName, script.code)
+  return { script: script.fileName, styles: [...script.viteMetadata.importedCss] }
+}
+
 async function artifact(spec) {
   const browser = await bundle(spec, 'browser')
   const ssr = spec.mode === 'client' ? [] : await bundle(spec, 'ssr')
@@ -186,14 +210,18 @@ async function artifact(spec) {
       if (output.type === 'chunk') files.set(output.fileName, output.code)
     }
   }
+  const enhancement = await scriptArtifact(spec, 'enhancement', files)
+  const deferred = await scriptArtifact(spec, 'deferred', files)
   const manifest = {
     schema: 1,
     entry: spec.entry,
     mode: spec.mode,
     html,
-    styles: [...entry.viteMetadata.importedCss],
+    styles: [...entry.viteMetadata.importedCss, ...(enhancement?.styles ?? [])],
     client: spec.mode === 'static' ? null : entry.fileName,
     slots: spec.slots,
+    ...(enhancement && { enhancement: enhancement.script }),
+    ...(deferred && { deferred }),
     files: Object.fromEntries([...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
       .map(([name, bytes]) => [name, sha(bytes)])),
   }

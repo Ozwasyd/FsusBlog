@@ -13,10 +13,10 @@ import {
 import { currentSession } from '../session'
 import { t } from '../siteLocale'
 
-const props = defineProps<{ articleId: number }>()
+const props = defineProps<{ articleId: number; initiallyExpanded?: boolean }>()
 const emit = defineEmits<{ published: [] }>()
 
-const expanded = ref(false)
+const expanded = ref(Boolean(props.initiallyExpanded))
 const policy = shallowRef<V3PublicCommentPolicy | null>(null)
 const credRoot = shallowRef<V3AnonCredentialRoot | null>(null)
 const credential = shallowRef<V3UnblindedCredential | null>(null)

@@ -480,6 +480,29 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             }
             shell += std::format("<link rel=\"stylesheet\" href=\"/{}\">", path);
         }
+        auto script_path = [&](std::string_view path) {
+            return sfc_asset_path(path) && path.ends_with(".js") && files->find(path);
+        };
+        if (const auto* enhancement = manifest->find("enhancement")) {
+            const auto path = enhancement->as_str();
+            if (!script_path(path)) throw std::runtime_error("Invalid public-article enhancement");
+            shell += std::format("<script type=\"module\" src=\"/{}\"></script>", path);
+        }
+        if (const auto* deferred = manifest->find("deferred")) {
+            const auto path = deferred->str_or("script");
+            const auto* css = deferred->find("styles");
+            if (!manifest->find("enhancement") || !script_path(path) || !css || !css->is_array()) {
+                throw std::runtime_error("Invalid deferred public-article module");
+            }
+            shell += std::format("<meta name=\"fsus-article-deferred-script\" content=\"/{}\">", path);
+            for (const auto& sheet : css->as_array()) {
+                const auto href = sheet.as_str();
+                if (!sfc_asset_path(href) || !href.ends_with(".css") || !files->find(href)) {
+                    throw std::runtime_error("Invalid deferred public-article stylesheet");
+                }
+                shell += std::format("<meta name=\"fsus-article-deferred-style\" content=\"/{}\">", href);
+            }
+        }
         shell += "</head><body class=\"fsus-root\"><!--fsus-public-content--></body></html>";
         return std::make_shared<PublicArticleSfc>(PublicArticleSfc{
             caps.public_article_sfc_id, std::string(version), std::move(shell), std::move(fragment)});
@@ -639,11 +662,13 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             body_html = generated_body;
         }
         const auto published_at = format_rfc3339(a.published_at_ms);
-        if (sfc && sfc->article_id == a.id) {
-            web_template = sfc->shell;
-        } else {
-            sfc = nullptr;
+        if (sfc && sfc->article_id != a.id) sfc = nullptr;
+        if (sfc) {
+            const auto features = markdown::analyze_markdown(a.body_markdown(), false);
+            if (features.has_math || features.has_mermaid || features.has_code_fence ||
+                features.has_table || features.has_task_list || features.has_footnote) sfc = nullptr;
         }
+        if (sfc) web_template = sfc->shell;
         std::string inner_content = sfc ? fill_public_article_sfc(*sfc, a, published_at, body_html) : std::format(
             "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
             "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>{}</h1><time datetime=\"{}\">{}</time>"

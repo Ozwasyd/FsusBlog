@@ -3,10 +3,11 @@ import { t, type MessageKey } from '../siteLocale'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { FsusAlert, FsusButton, FsusDialog, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
-import { commentAuthorEditDetail, editOwnComment } from '../../../Contracts/comment-author'
+import { commentAuthorEditDetail, deleteOwnComment, editOwnComment } from '../../../Contracts/comment-author'
 import { comments, type CommentContext, type CommentNode, type CommentRoot } from '../../../Contracts/comment-read'
 import { ApiError } from '../../../Contracts/client'
 import CommentBranch from './CommentBranch.vue'
+import type { EditorIntent } from '../article-pilot/comment-editor-contract'
 import PublicCommentComposer from './PublicCommentComposer.vue'
 const CommentReportDialog = defineAsyncComponent(() => import('./CommentReportDialog.vue'))
 const V3AnonymousCommentPanel = defineAsyncComponent(() => import('./V3AnonymousCommentPanel.vue'))
@@ -14,7 +15,8 @@ import { currentSession, identityEpoch } from '../session'
 import { canOpenCommentEditor, commentAuthorDelete, commentAuthorEdit, commentReply, commentReport, useCommentAuthorEligibility,
   useCommentReportingAvailability } from './commentAuthorActions'
 
-const props = defineProps<{ articleId: number; publication: bigint }>()
+const props = defineProps<{ articleId: number; publication: bigint; island?: boolean; islandWriteEnabled?: boolean }>()
+const emit = defineEmits<{ changed: [notice: MessageKey, id?: string] }>()
 const route = useRoute()
 const roots = shallowRef<CommentRoot[]>([])
 const linked = shallowRef<CommentContext | null>()
@@ -35,6 +37,11 @@ const writeEnabled = ref(false)
 const replyAvailable = ref(false)
 const replyTarget = shallowRef<{ id: string; name: string }>()
 const reportTarget = ref<string>()
+const composerOpen = ref(!props.island)
+const anonymousOpen = ref(!props.island)
+const removeTarget = ref<string>()
+const removalPending = ref(false)
+let removal: AbortController | undefined
 const reportingAvailable = useCommentReportingAvailability()
 let request: AbortController | undefined
 const mutationNotice = ref<MessageKey | ''>('')
@@ -75,11 +82,16 @@ provide(commentReport, {
 
 function onDirectPublished(isReply: boolean) {
   replyTarget.value = undefined
-  mutationNotice.value = isReply ? 'comment.replyPublished' : 'comment.published'
-  restart.value++
+  const notice = isReply ? 'comment.replyPublished' : 'comment.published'
+  if (props.island) emit('changed', notice)
+  else {
+    mutationNotice.value = notice
+    restart.value++
+  }
 }
 
 async function refreshAfterMutation(id: string, message: MessageKey) {
+  if (props.island) { emit('changed', message, id); return }
   const epoch = identityEpoch.value
   if (replyTarget.value?.id === id) replyTarget.value = undefined
   mutationNotice.value = message
@@ -92,6 +104,7 @@ async function refreshAfterMutation(id: string, message: MessageKey) {
 onBeforeUnmount(() => {
   request?.abort()
   closeEditor()
+  removal?.abort()
 })
 
 function closeEditor() {
@@ -205,11 +218,71 @@ async function load(follow: boolean, hash?: string) {
   }
 }
 
-watch([() => props.articleId, () => props.publication, () => route.hash, restart], ([, , hash]) => void load(false, hash), { immediate: true })
+watch([() => props.articleId, () => props.publication, () => route.hash, restart], ([, , hash]) => {
+  if (!props.island) void load(false, hash)
+}, { immediate: true })
+
+watch(identityEpoch, () => {
+  removal?.abort()
+  removeTarget.value = undefined
+  removalPending.value = false
+})
+
+async function deleteFromIsland() {
+  const id = removeTarget.value
+  const session = currentSession.value
+  if (!id || !session?.siteSessionId || session.expiresAt <= Date.now() || removalPending.value) return
+  const controller = new AbortController()
+  removal = controller
+  removalPending.value = true
+  try {
+    await deleteOwnComment(id, session.siteSessionId, controller.signal)
+    if (!controller.signal.aborted) emit('changed', 'comment.deleted', id)
+  } catch (error) {
+    if (!controller.signal.aborted) emit('changed',
+      error instanceof ApiError && error.status === 409 ? 'comment.deleteChanged' : 'comment.deleteUnconfirmed', id)
+  } finally {
+    if (removal === controller) {
+      removal = undefined
+      removalPending.value = false
+      removeTarget.value = undefined
+    }
+  }
+}
+
+function open(intent: EditorIntent) {
+  switch (intent.kind) {
+    case 'write':
+      replyTarget.value = undefined
+      composerOpen.value = true
+      break
+    case 'anonymous':
+      anonymousOpen.value = true
+      break
+    case 'reply':
+      replyTarget.value = { id: intent.node.id, name: intent.node.author.displayName }
+      composerOpen.value = true
+      break
+    case 'edit':
+      void openEditor(intent.node)
+      break
+    case 'delete':
+      removeTarget.value = intent.node.id
+      break
+    case 'report':
+      reportTarget.value = intent.node.id
+      break
+  }
+}
+
+function clearReply() { replyTarget.value = undefined }
+
+defineExpose({ open, clearReply })
 </script>
 
 <template>
-  <section class="article-comments" aria-labelledby="article-comments-title">
+  <section :class="island ? undefined : 'article-comments'" aria-labelledby="article-comments-title">
+    <template v-if="!island">
     <h2 id="article-comments-title" ref="commentTitle" class="article-comments-heading" tabindex="-1">{{ t('comment.heading') }}</h2>
     <p v-if="mutationNotice" class="comment-status" role="status">{{ t(mutationNotice) }}</p>
     <p v-if="linked === null" class="comment-status" role="status">{{ t('comment.unavailable') }}</p>
@@ -236,6 +309,7 @@ watch([() => props.articleId, () => props.publication, () => route.hash, restart
       <FsusButton v-if="failed" variant="ghost" @click="roots.length && next ? load(true) : restart++">{{ t('comment.retry') }}</FsusButton>
       <FsusButton v-else-if="next && !loading" variant="ghost" @click="load(true)">{{ t('comment.more') }}</FsusButton>
     </div>
+    </template>
     <FsusDialog :open="!!editTarget" :title="t('comment.editTitle')" destroy-on-close
       :close-on-click-backdrop="false" :before-close="dismissEditor" width="min(calc(100vw - 2rem), 36rem)">
       <p v-if="editPending" role="status">{{ editDetail ? t('comment.editSaving') : t('comment.loadingOne') }}</p>
@@ -253,25 +327,23 @@ watch([() => props.articleId, () => props.publication, () => route.hash, restart
           :loading="editPending" @click="saveEdit">{{ t(directEdit ? 'comment.saveDirect' : 'comment.saveReview') }}</FsusButton>
       </template>
     </FsusDialog>
+    <FsusDialog v-if="island && removeTarget" :open="true" :title="t('comment.deleteTitle')"
+      :close-on-click-backdrop="false" width="min(calc(100vw - 2rem), 28rem)" @update:open="value => { if (!value && !removalPending) removeTarget = undefined }">
+      <p>{{ t('comment.deleteNotice') }}</p>
+      <template #footer>
+        <FsusButton native-type="button" :disabled="removalPending" @click="removeTarget = undefined">{{ t('comment.keep') }}</FsusButton>
+        <FsusButton native-type="button" variant="danger" :loading="removalPending" @click="deleteFromIsland">{{ t('comment.delete') }}</FsusButton>
+      </template>
+    </FsusDialog>
     <CommentReportDialog v-if="reportTarget" :article-id="articleId" :comment-id="reportTarget" @close="reportTarget = undefined" />
     <div v-if="publication" ref="composer" class="comment-composer-slot" tabindex="-1">
-      <PublicCommentComposer :article-id="articleId" :publication="publication" :write-enabled="writeEnabled" :reply="replyTarget"
+      <PublicCommentComposer v-if="composerOpen" :article-id="articleId" :publication="publication"
+        :write-enabled="island ? islandWriteEnabled : writeEnabled" :reply="replyTarget"
         @availability="value => replyAvailable = value" @cancel="replyTarget = undefined" @published="onDirectPublished" />
-      <V3AnonymousCommentPanel :article-id="articleId" @published="restart++" />
+      <V3AnonymousCommentPanel v-if="anonymousOpen" :article-id="articleId" :initially-expanded="island"
+        @published="island ? emit('changed', 'comment.published') : restart++" />
     </div>
   </section>
 </template>
 
-<style scoped>
-.article-comments { margin-block-start: 3rem; }
-.article-comments-heading { display: flex; align-items: center; gap: 1rem; margin: 0 0 .25rem; scroll-margin-block-start: 6.5rem; color: var(--fsus-color-text-quiet); font-size: .8125rem; font-weight: 500; line-height: 1.5; }
-.article-comments-heading::after { content: ''; flex: 1; block-size: 1px; background: var(--fsus-border); }
-.article-comments-heading:focus, .comment-composer-slot:focus { outline: none; }
-.comment-roots { list-style: none; padding: 0; margin: 0; }
-.comment-status { margin-block: .75rem; color: var(--fsus-color-text-quiet); font-size: .875rem; }
-.comment-empty { margin-block: 1.25rem .75rem; font-size: .9375rem; }
-.comment-alert { margin-block-start: 1rem; }
-.comment-list-footer { margin-block-start: .75rem; }
-.comment-all-link { color: var(--fsus-color-text-quiet); font-size: .875rem; text-decoration: none; }
-.comment-all-link:hover, .comment-all-link:focus-visible { color: var(--fsus-scholarly-blue); text-decoration: underline; text-underline-offset: .25em; }
-</style>
+<style scoped src="./article-comments.css"></style>

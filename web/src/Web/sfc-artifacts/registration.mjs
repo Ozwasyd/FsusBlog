@@ -33,7 +33,7 @@ async function sourcePath(root, source, extension) {
 }
 
 async function readEntry(root, entry, value) {
-  fields(value, ['source', 'mode', 'props', 'slots', 'fallback'], entry)
+  fields(value, ['source', 'mode', 'props', 'slots', 'fallback', 'enhancement', 'deferred'], entry)
   const { mode, fallback } = value
   if (!modes.has(mode)) throw new Error(`Unsupported render mode ${String(mode)}`)
   if (mode === 'client' ? typeof fallback !== 'string' || !fallback.trim() : fallback !== undefined) {
@@ -53,7 +53,14 @@ async function readEntry(root, entry, value) {
     }
     return [name, spec.value]
   }))
-  return { entry, source: await sourcePath(root, value.source, '.vue'), mode, props, slots, fallback }
+  const scripts = {}
+  for (const field of ['enhancement', 'deferred']) {
+    if (!Object.hasOwn(value, field)) continue
+    if (mode !== 'static') throw new Error(`${field} is reserved for static entries`)
+    scripts[field] = await sourcePath(root, value[field], '.ts')
+  }
+  if (scripts.deferred && !scripts.enhancement) throw new Error('deferred requires an enhancement')
+  return { entry, source: await sourcePath(root, value.source, '.vue'), mode, props, slots, fallback, ...scripts }
 }
 
 export async function readRegistry(root, path, selected) {

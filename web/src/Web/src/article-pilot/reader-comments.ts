@@ -1,0 +1,386 @@
+import type { Session } from '../../../Contracts/client'
+import { commentAuthorEligibility } from '../../../Contracts/comment-author'
+import { comments, type CommentNode } from '../../../Contracts/comment-read'
+import { commentReportingAvailable } from '../../../Contracts/comment-reports'
+import { commentEligibility } from '../../../Contracts/comment-write'
+import { passkeyAvailable } from '../../../Contracts/passkey'
+import { v3ModerationApi } from '../../../Contracts/v3-moderation'
+import { WireLimits } from '../../../Contracts/wire.generated'
+import { getMediumShortDateTimeFormatter } from '../dateFormatCache'
+import type { ArticleCoordinate } from '../visible-article-read'
+import type { EditorIntent, MountedEditor } from './comment-editor-contract'
+import { readingText, type PublicMessage, type ReadingLocale } from './locale'
+
+type ReadingComments = {
+  coordinate: ArticleCoordinate
+  section: HTMLElement
+  locale: ReadingLocale
+  session: Promise<Session | null>
+  signal: AbortSignal
+}
+
+export function startReaderComments({ coordinate, section, locale, session, signal }: ReadingComments) {
+  const required = <T extends HTMLElement>(selector: string) => section.querySelector<T>(selector)!
+  const list = required<HTMLOListElement>('[data-comment-list]')
+  const heading = required<HTMLElement>('#article-comments-title')
+  const status = required<HTMLElement>('[data-comment-status]')
+  const paging = required<HTMLButtonElement>('[data-comment-paging]')
+  const all = required<HTMLAnchorElement>('[data-comment-all]')
+  const write = required<HTMLButtonElement>('[data-comment-write]')
+  const anonymous = required<HTMLButtonElement>('[data-comment-anonymous]')
+  const signIn = required<HTMLElement>('[data-comment-sign-in]')
+  const host = required<HTMLElement>('[data-comment-editor]')
+  const loadError = required<HTMLElement>('[data-comment-editor-error]')
+  const retryEditor = required<HTMLButtonElement>('[data-comment-editor-retry]')
+  const template = required<HTMLTemplateElement>('[data-comment-template]')
+  const text = (key: PublicMessage, params?: Record<string, string | number>) => readingText(locale, key, params)
+  const formatter = getMediumShortDateTimeFormatter(locale)
+  const { id, publication } = coordinate
+  let next: string | null = null
+  let page: AbortController | undefined
+  let failed = false
+  let writeEnabled = false
+  let mounted: MountedEditor | undefined
+  let loadingEditor: Promise<MountedEditor> | undefined
+  let pendingIntent: EditorIntent | undefined
+  let attempt = 0
+  const deferredScript = document.querySelector<HTMLMetaElement>('meta[name=fsus-article-deferred-script]')?.content
+  const deferredStyles = Array.from(document.querySelectorAll<HTMLMetaElement>('meta[name=fsus-article-deferred-style]'), meta => meta.content)
+  const eligible = session.then(async current => {
+    if (!current || current.expiresAt <= Date.now()) return null
+    return commentEligibility(id, publication, signal).catch(() => null)
+  })
+
+  const policy = v3ModerationApi.publicCommentPolicy(id, signal).catch(() => null)
+  void policy.then(value => {
+    if (signal.aborted || !deferredScript) return
+    anonymous.hidden = !(crypto.subtle && value?.globalEnabled && value.allowAnonymous && value.articleAllowAnonymous !== false &&
+      value.articleMode !== 'closed' && value.articleMode !== 'disabled')
+  })
+
+  function loadStyles() {
+    const links = deferredStyles.map(href => {
+      const link = document.createElement('link')
+      link.rel = 'stylesheet'
+      link.href = href
+      return link
+    })
+    // Preserve the manifest's cascade order even as individual sheets complete.
+    const ready = Promise.all(links.map(link => new Promise<void>((resolve, reject) => {
+      link.onload = () => resolve()
+      link.onerror = () => reject(new Error('Comment stylesheet unavailable'))
+      document.head.append(link)
+    })))
+    return { ready, links }
+  }
+
+  async function loadEditor() {
+    if (!deferredScript) throw new Error('Comment editor is unavailable')
+    const script = new URL(deferredScript, location.origin)
+    if (script.origin !== location.origin) throw new Error('Invalid comment editor origin')
+    if (attempt) script.searchParams.set('retry', String(attempt))
+    attempt++
+    const styles = loadStyles()
+    try {
+      const [module] = await Promise.all([import(/* @vite-ignore */ script.href) as Promise<typeof import('./editor')>, styles.ready])
+      if (signal.aborted) throw signal.reason
+      return await module.mount(host, {
+        ...coordinate,
+        writeEnabled,
+        onChange(notice, commentId) {
+          void load(false).then(() => {
+            if (signal.aborted) return
+            status.textContent = notice
+            if (!commentId || commentId === parseTarget() || document.activeElement === document.body) heading.focus()
+          })
+        },
+      })
+    } catch (error) {
+      for (const link of styles.links) link.remove()
+      throw error
+    }
+  }
+
+  async function activate(intent: EditorIntent) {
+    if (loadingEditor) return
+    pendingIntent = intent
+    const canTransferFocus = document.activeElement
+    loadError.hidden = true
+    retryEditor.hidden = true
+    host.setAttribute('aria-busy', 'true')
+    try {
+      mounted ??= await (loadingEditor = loadEditor())
+      if (signal.aborted) { mounted.dispose(); return }
+      mounted.setWriteEnabled(writeEnabled)
+      mounted.open(intent)
+      pendingIntent = undefined
+    } catch {
+      if (signal.aborted) return
+      loadError.hidden = false
+      retryEditor.hidden = false
+      if (document.activeElement === canTransferFocus || document.activeElement === document.body) retryEditor.focus()
+    } finally {
+      loadingEditor = undefined
+      host.removeAttribute('aria-busy')
+    }
+  }
+
+  function button(key: PublicMessage, run: () => void, classes = 'comment-action') {
+    const control = document.createElement('button')
+    control.type = 'button'
+    control.className = classes
+    control.textContent = text(key)
+    control.addEventListener('click', run, { signal })
+    return control
+  }
+
+  function parseTarget() {
+    return /^#comment-([1-9][0-9]{0,18})$/.exec(location.hash)?.[1]
+  }
+
+  async function showWriteActions() {
+    const [current, canWrite] = await Promise.all([session, eligible])
+    if (signal.aborted) return
+    write.hidden = !(writeEnabled && canWrite && deferredScript)
+    signIn.hidden = true
+    if (!current && writeEnabled) {
+      const passkey = await passkeyAvailable(signal).catch(() => false)
+      if (!signal.aborted && writeEnabled) signIn.hidden = !passkey
+    }
+  }
+
+  function branch(node: CommentNode, preview: CommentNode[], target?: string, contextOnly = false, threadOpen = true) {
+    const item = template.content.firstElementChild!.cloneNode(true) as HTMLLIElement
+    const at = <T extends HTMLElement>(selector: string) => item.querySelector<T>(selector)!
+    const article = at<HTMLElement>('article')
+    article.id = `comment-${node.id}`
+    article.classList.toggle('is-deleted', node.deleted)
+    if (node.id === target) {
+      article.tabIndex = -1
+      article.classList.add('is-target')
+    }
+    const author = at<HTMLElement>('.comment-author')
+    author.textContent = node.author.displayName
+    author.classList.toggle('is-muted', node.deleted || node.author.mode !== 'public')
+    const badge = at<HTMLElement>('.comment-badge')
+    if (!node.deleted) {
+      if (node.author.badge === 'author' || node.author.badge === 'admin') {
+        badge.hidden = false
+        badge.textContent = text(node.author.badge === 'author' ? 'comment.badgeAuthor' : 'comment.badgeAdmin')
+      } else if (node.author.mode !== 'public') {
+        badge.hidden = false
+        badge.textContent = text('comment.anonymous')
+      }
+    }
+    const edited = at<HTMLElement>('.comment-meta-note')
+    edited.hidden = !node.edited
+    edited.textContent = text('comment.edited')
+    const reply = at<HTMLElement>('.comment-reply-target')
+    if (node.replyToAuthor) {
+      reply.hidden = false
+      reply.textContent = text('comment.replyTo', { name: node.replyToAuthor.displayName })
+    }
+    const link = at<HTMLAnchorElement>('.comment-time-link')
+    link.href = `#comment-${node.id}`
+    link.setAttribute('aria-label', text('comment.permalink'))
+    const time = at<HTMLTimeElement>('time')
+    time.dateTime = new Date(node.createdAt).toISOString()
+    time.textContent = formatter.format(node.createdAt)
+    const content = at<HTMLElement>('.comment-text')
+    content.lang = node.author.language
+    content.textContent = node.content
+    const actions = at<HTMLElement>('.comment-actions')
+    const replies = at<HTMLElement>('.comment-replies')
+    replies.id = `comment-replies-${node.id}`
+
+    if (!contextOnly && node.childCount > 0) {
+      const children = replies.querySelector<HTMLOListElement>('ol')!
+      children.classList.toggle('is-deep', node.depth >= 3)
+      const seen = new Set<string>()
+      let cursor = node.moreChildren ? preview.at(-1)?.id ?? null : null
+      let done = !node.moreChildren && preview.length === node.childCount
+      let reading = false
+      let expanded = preview.length > 0
+      const more = button('comment.moreReplies', () => void loadChildren(), 'comment-action comment-replies-more')
+      const toggle = button('comment.showReplies', () => expand(!expanded))
+      toggle.setAttribute('aria-controls', replies.id)
+      const limit = replies.querySelector<HTMLElement>('.comment-limit-note')!
+      const issue = replies.querySelector<HTMLElement>('.comment-replies-alert')!
+      function expand(value: boolean) {
+        expanded = value
+        replies.hidden = !expanded
+        toggle.setAttribute('aria-expanded', String(expanded))
+        toggle.textContent = expanded ? text('comment.hideReplies') : text('comment.showReplies', { count: node.childCount })
+        if (expanded && seen.size === 0) void loadChildren()
+      }
+      function appendChildren(nodes: CommentNode[]) {
+        for (const entry of nodes) {
+          if (seen.has(entry.id) || seen.size >= 300) continue
+          children.append(branch(entry, [], target, false, threadOpen))
+          seen.add(entry.id)
+        }
+        more.hidden = done || seen.size >= 300
+        checkActions()
+        limit.hidden = done || seen.size < 300
+      }
+      async function loadChildren() {
+        if (reading || done || seen.size >= 300) return
+        reading = true
+        issue.hidden = true
+        more.disabled = true
+        try {
+          const result = await comments.children(id, node, cursor, signal)
+          if (signal.aborted) return
+          cursor = result.cursor
+          done = cursor === null
+          appendChildren(result.items)
+          more.textContent = text('comment.moreReplies')
+        } catch {
+          if (signal.aborted) return
+          issue.hidden = false
+          issue.textContent = text('comment.repliesFailed')
+          more.hidden = false
+          more.textContent = text('comment.retryReplies')
+        } finally {
+          reading = false
+          more.disabled = false
+        }
+      }
+      limit.textContent = text('comment.branchLimit')
+      replies.append(more)
+      actions.append(toggle)
+      actions.hidden = false
+      appendChildren(preview)
+      expand(expanded)
+      article.addEventListener('keydown', event => {
+        if (event.target !== article || !['ArrowRight', 'ArrowLeft'].includes(event.key)) return
+        event.preventDefault()
+        expand(event.key === 'ArrowRight')
+      }, { signal })
+    }
+
+    if (!node.deleted && deferredScript) {
+      const add = (key: PublicMessage, kind: 'reply' | 'edit' | 'delete' | 'report') => {
+        if (signal.aborted || !item.isConnected) return
+        actions.append(button(key, () => void activate({ kind, node })))
+        actions.hidden = false
+      }
+      if (threadOpen && node.depth < 32) void eligible.then(value => {
+        if (value?.canReply) add('comment.reply', 'reply')
+      })
+      pendingActions.push({ node, add })
+    }
+    return item
+  }
+
+  // Batch ownership checks by the rendered set rather than requesting each comment separately.
+  type ActionTarget = { node: CommentNode; add: (key: PublicMessage, kind: 'reply' | 'edit' | 'delete' | 'report') => void }
+  const pendingActions: ActionTarget[] = []
+  let actionBatch = false
+  let reportAccess: Promise<boolean> | undefined
+  function checkActions() {
+    if (actionBatch || !pendingActions.length) return
+    actionBatch = true
+    queueMicrotask(async () => {
+      actionBatch = false
+      const nodes = pendingActions.splice(0)
+      const current = await session
+      const handle = current?.siteSessionId
+      if (!handle || current.expiresAt <= Date.now() || signal.aborted) return
+      reportAccess ??= commentReportingAvailable(handle, signal).then(() => true, () => false)
+      void reportAccess.then(enabled => {
+        if (enabled) for (const { add } of nodes) add('comment.report', 'report')
+      })
+      const candidates = nodes.filter(({ node }) => node.author.mode === 'public')
+      for (let start = 0; start < candidates.length; start += WireLimits.CommentAuthorBatchSize) {
+        const batch = candidates.slice(start, start + WireLimits.CommentAuthorBatchSize)
+        const allowed = await commentAuthorEligibility(id, batch.map(({ node }) => node.id), handle, signal).catch(() => null)
+        if (signal.aborted) return
+        if (!allowed) continue
+        const owned = new Set(allowed.ids)
+        for (const { node, add } of batch) {
+          if (!owned.has(node.id)) continue
+          add('comment.deleteMine', 'delete')
+          if (allowed.editEnabled && Date.now() < node.createdAt + WireLimits.CommentAuthorEditWindowMinutes * 60_000) {
+            add('comment.editMine', 'edit')
+          }
+        }
+      }
+    })
+  }
+
+  async function load(follow: boolean) {
+    if (follow && page) return
+    page?.abort()
+    const request = page = new AbortController()
+    const active = AbortSignal.any([request.signal, signal])
+    const target = parseTarget()
+    if (!follow) {
+      writeEnabled = false
+      write.hidden = true
+      signIn.hidden = true
+      next = null
+      list.replaceChildren()
+      all.hidden = true
+    }
+    paging.hidden = true
+    failed = false
+    status.textContent = text('comment.loading')
+    try {
+      if (!follow && target) {
+        const { context, writeEnabled: allowed } = await comments.context(id, target, active)
+        if (active.aborted) return
+        writeEnabled = allowed
+        if (context) {
+          const { ancestors, siblings, target: focused } = context
+          const window = [...siblings, focused].sort((a, b) => a.id.length - b.id.length || (a.id > b.id ? 1 : -1))
+          for (const node of [...ancestors, ...window]) {
+            list.append(branch(node, [], target, true, node.depth === 0 || ancestors.some(root => root.id === node.rootId && !root.deleted)))
+          }
+          status.textContent = ''
+          all.hidden = false
+          document.getElementById(`comment-${focused.id}`)?.focus()
+          return
+        }
+      }
+      const result = await comments.roots(id, follow ? next : null, active)
+      if (active.aborted) return
+      writeEnabled = result.writeEnabled
+      for (const root of result.items) {
+        if (document.getElementById(`comment-${root.node.id}`)) continue
+        list.append(branch(root.node, root.preview, target, false, !root.node.deleted))
+      }
+      next = result.cursor
+      status.textContent = target ? text('comment.unavailable') : list.children.length ? '' : text('comment.empty')
+    } catch {
+      if (active.aborted) return
+      failed = true
+      status.textContent = text('comment.loadFailed')
+    } finally {
+      if (!active.aborted) {
+        page = undefined
+        paging.hidden = !failed && !next
+        paging.textContent = text(failed ? 'comment.retry' : 'comment.more')
+        mounted?.setWriteEnabled(writeEnabled)
+        void showWriteActions()
+        checkActions()
+      }
+    }
+  }
+
+  write.addEventListener('click', () => void activate({ kind: 'write' }), { signal })
+  anonymous.addEventListener('click', () => void activate({ kind: 'anonymous' }), { signal })
+  retryEditor.addEventListener('click', () => { if (pendingIntent) void activate(pendingIntent) }, { signal })
+  paging.addEventListener('click', () => void load(Boolean(next)), { signal })
+  window.addEventListener('hashchange', () => {
+    if (parseTarget() || location.hash === '#article-comments-title') {
+      mounted?.clearReply()
+      void load(false)
+    }
+  }, { signal })
+  signal.addEventListener('abort', () => {
+    mounted?.dispose()
+    host.removeAttribute('aria-busy')
+  }, { once: true })
+  void load(false)
+}
