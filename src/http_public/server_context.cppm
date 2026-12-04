@@ -404,6 +404,7 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_manifest_json;
     std::string web_template_html;
     std::shared_ptr<const PublicArticleSfc> article_sfc;
+    std::string article_sfc_chrome_meta;
     bool appearance_active = false;
     std::vector<std::uint8_t> preencoded_index_shell_html;
     std::vector<std::uint8_t> preencoded_index_shell_gzip;

@@ -405,6 +405,7 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
 constexpr std::size_t kArticleSfcPrewarmLimit = 32;
 constexpr std::size_t kArticleSfcMarkdownLimit = 64 * 1024;
 constexpr std::size_t kArticleSfcHtmlLimit = 256 * 1024;
+constexpr std::size_t kArticleSfcChromeMetaLimit = 4096;
 constexpr std::size_t kArticleSfcEnhancementLimit = 256 * 1024;
 constexpr std::size_t kArticleSfcStyleRawBudget = 256 * 1024;
 constexpr std::size_t kArticleSfcFontRawBudget = 96 * 1024;
@@ -619,6 +620,35 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     return xml_escape(json::stringify(json::Value(std::move(pairs))));
 }
 
+[[nodiscard]] std::string article_sfc_chrome_meta(
+    const contracts::PublicSeoSettings& seo, const contracts::PublicComplianceSettings& compliance) {
+    const json::Array brand{
+        seo.site_logo_url, seo.site_logo_dark_url, seo.site_wordmark_url};
+    json::Value legal(nullptr);
+    if (compliance.enabled) {
+        const auto year = compliance.copyright_start_year
+            ? json::Value(static_cast<std::int64_t>(compliance.copyright_start_year)) : json::Value(nullptr);
+        legal = json::Object{
+            {"regionMode", compliance.region_mode},
+            {"copyrightStartYear", year},
+            {"copyrightOwner", compliance.copyright_owner},
+            {"copyrightText", compliance.copyright_text},
+            {"contentLicenseName", compliance.content_license_name},
+            {"contentLicenseUrl", compliance.content_license_url},
+            {"icpRecordNumber", compliance.icp_record_number},
+            {"icpRecordUrl", compliance.icp_record_url},
+            {"policeRecordNumber", compliance.police_record_number},
+            {"policeRecordUrl", compliance.police_record_url},
+            {"operatorName", compliance.operator_name},
+            {"contactEmail", compliance.contact_email},
+        };
+    }
+    auto value = json::stringify(json::Array{brand, std::move(legal)});
+    auto markup = std::format("<meta name=\"fsus-article-chrome\" content=\"{}\">", xml_escape(value));
+    if (markup.size() > kArticleSfcChromeMetaLimit) return {};
+    return markup;
+}
+
 [[nodiscard]] std::string fill_public_article_sfc(
     const PublicArticleSfc& sfc, const contracts::PublishedArticleRecord& article,
     std::string_view published_at, std::string_view body_html, bool has_published_media,
@@ -772,7 +802,8 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     const std::array<std::uint8_t, 32>& fp,
     const PublicArticleSfc* sfc,
     std::optional<ArticleArtifactFormat> format = std::nullopt,
-    const ArticleSfcNeighbors& neighbors = {}) {
+    const ArticleSfcNeighbors& neighbors = {},
+    std::string_view chrome_meta = {}) {
     auto art = std::make_shared<PublishedArticleArtifact>();
     art->fingerprint = fp;
     art->has_cover = has_published_media || !a.cover_url.empty();
@@ -815,6 +846,12 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             page_html = render_v2_shell_html(
                 sfc->shell, appearance_active, seo, base, content,
                 a.title(), a.summary(), "zh-CN", false, false, path, cover_preload);
+            if (!chrome_meta.empty() && page_html.size() <= kArticleSfcHtmlLimit &&
+                chrome_meta.size() <= kArticleSfcHtmlLimit - page_html.size()) {
+                if (const auto pos = page_html.find("</head>"); pos != std::string::npos) {
+                    page_html.insert(pos, chrome_meta);
+                }
+            }
         }
         if (page_html.empty() || page_html.size() > kArticleSfcHtmlLimit) {
             const auto inner_content = std::format(
@@ -2152,6 +2189,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     snap->base_url = base;
     snap->web_template_html = load_web_template_html_cached();
     snap->article_sfc = article_sfc_;
+    if (snap->article_sfc) snap->article_sfc_chrome_meta = article_sfc_chrome_meta(snap->seo, snap->compliance);
     snap->appearance_active = caps_.appearance_activation;
 
     // Cgroup-adaptive ColdArticleCache byte cap (min 8 MiB, max 96 MiB, <= 12.5% container RAM)
@@ -2179,6 +2217,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         prev_snap->appearance_active == snap->appearance_active &&
         shell_seo(prev_snap->seo) == shell_seo(snap->seo);
     const bool can_reuse_same_base = can_reuse && prev_snap->base_url == base;
+    const bool same_article_chrome = prev_snap && prev_snap->article_sfc_chrome_meta == snap->article_sfc_chrome_meta;
     const PublicSnapshot& source = *snap;
     auto prepare_article = [&](std::size_t i) -> std::shared_ptr<const PublishedArticleArtifact> {
         const auto& a = source.articles[i];
@@ -2186,13 +2225,14 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         const bool has_cov = has_pm || !a.cover_url.empty();
         const auto* sfc = source.article_sfc.get();
         const bool use_sfc = sfc && (sfc->article_id ? *sfc->article_id == a.id : i < kArticleSfcPrewarmLimit);
+        const bool reuse_chrome = !use_sfc || same_article_chrome;
         const bool include_neighbors = use_sfc && sfc->has_neighbor_slot;
         const auto neighbors = include_neighbors ? article_sfc_neighbors(source.articles, i) : ArticleSfcNeighbors{};
         const auto same_neighbors = [&](std::size_t previous_index) {
             return !include_neighbors || neighbors == article_sfc_neighbors(prev_snap->articles, previous_index);
         };
         // Zero-SHA-256 fast reuse when revision content was already reused verbatim from prev_snap
-        if (can_reuse_same_base) [[likely]] {
+        if (can_reuse_same_base && reuse_chrome) [[likely]] {
             const std::uint32_t prev_slot = reused_prev_slot[i];
             if (prev_slot != std::numeric_limits<std::uint32_t>::max()) [[likely]] {
                 if (auto pit = prev_snap->prewarmed_articles.find(a.id);
@@ -2204,7 +2244,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             }
         }
         const auto fp = compute_article_artifact_metadata_fingerprint(a, source.seo.title, base);
-        if (can_reuse) {
+        if (can_reuse && reuse_chrome) {
             if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                 pit != prev_snap->prewarmed_articles.end() && pit->second &&
                 pit->second->fingerprint == fp && pit->second->has_cover == has_cov && pit->second->sfc_requested == use_sfc) {
@@ -2220,7 +2260,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         }
         return render_article_artifact(
             source.generation, a, has_pm, source.appearance_active, source.seo, base, source.web_template_html,
-            fp, use_sfc ? sfc : nullptr, std::nullopt, neighbors);
+            fp, use_sfc ? sfc : nullptr, std::nullopt, neighbors, source.article_sfc_chrome_meta);
     };
 
     std::vector<std::shared_ptr<const PublishedArticleArtifact>> ready(prewarm_n);
