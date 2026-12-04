@@ -54,6 +54,8 @@ Built from domain-scoped files under `tests/native/harness/` (`fsus.test`, `fsus
 
 The `reactor.adversarial_tail_latency` cold burst keeps hot probes running until each of eight cold drivers has completed both passes over its 75 keys. The first 2,000 hot probes and the complete cold-to-warm window each require successful responses and a client round-trip p99 below 2.5 ms. The test reports incomplete cold coverage separately if the bounded window expires.
 
+The snapshot-swap scenario starts after the first successful hot reply and keeps probing until a reply follows all 20 swaps. The scheduled paced-file scenario issues the first 2,000 probes over 170 ms from the common connection barrier and starts the file requests after the first successful hot reply. If needed, it continues at the same rate until a hot request is issued after a paced file finishes. Both scenarios apply their latency and error limits separately to the original probes and the complete window.
+
 ## 3. Native PostgreSQL 18 Integration Suite (`build/bin/fsusblog-test-pg`)
 
 Built from `tests/native/pg/` (`pg_test_common.cppm` exporting `fsus.test.pg` plus 4 domain `.cpp` files) and orchestrated by `tools/test.py pg-int` against an isolated `TempPgCluster` (`--uds` switches from loopback TCP to Unix domain sockets). Registers **20** real-database tests:
