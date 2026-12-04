@@ -217,6 +217,11 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
         article_id, revision = struct.unpack_from("<iq", decode_aeds(raw)[1])
         self.assertEqual(revision, 1)
 
+        taxonomy_path = f"/api/v2/authoring/draft/{article_id}/taxonomy.aeds"
+        st, hdr, _, raw = s.req("GET", taxonomy_path, headers=auth)
+        self.assertEqual((st, raw), (200, encode_aeds(32790, struct.pack("<iqii", article_id, revision, 0, 0))))
+        self.assertIn("no-store", hdr["cache-control"])
+
         # Exercise long bodies, a missing revision, and metadata on both sides of the comparison.
         escaped_tag = 'Metadata, "quoted" {标签}\\'
         s.sql(f"""
@@ -273,11 +278,15 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
 
         st, _, _, _ = s.req("GET", f"{path}/1.aeds?map=metadata", headers=reader)
         self.assertEqual(st, 401)
+        self.assertEqual(s.req("GET", taxonomy_path, headers=reader)[0], 401)
         s.sql(f"""UPDATE public.article SET owner_id = (SELECT id FROM public.blog_user WHERE role = 'user' LIMIT 1)
                   WHERE id = {article_id}""")
         st, _, _, raw = s.req("GET", f"{path}/3.aeds?map=metadata&revision=stale", headers=auth)
         self.assertEqual(st, 404)
         self.assertIn(b"Article not found.", decode_aeds(raw)[1])
+        st, _, _, raw = s.req("GET", taxonomy_path, headers=auth)
+        self.assertEqual(st, 404)
+        self.assertIn(b"Draft not found.", decode_aeds(raw)[1])
 
 
 if __name__ == "__main__":

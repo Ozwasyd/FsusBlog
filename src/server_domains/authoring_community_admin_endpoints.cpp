@@ -945,21 +945,24 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         std::int32_t id = req.route_i32("id").value_or(0);
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
-        auto arows = conn.get().query_args("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", id, admin.uuid);
-        if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
-        std::int64_t rev = arows[0][0].as_i64();
-
-        std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(id), pg::PgParam::i64(rev)};
-        auto cat = conn.get().scalar(
-            "SELECT category_id FROM public.article_revision_category WHERE article_id = $1 AND revision = $2", rp);
-        auto tags = conn.get().query(
-            "SELECT tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2 ORDER BY tag_id ASC", rp);
-
         wire::DraftTaxonomy dt;
         dt.id = id;
-        dt.revision = rev;
-        dt.category_id = cat ? cat->as_i32() : 0;
-        for (const auto& r : tags.rows) dt.tag_ids.push_back(r[0].as_i32());
+        const auto row_count = conn.get().query_each_args(R"SQL(
+            SELECT a.revision, c.category_id,
+                   ARRAY(SELECT t.tag_id
+                         FROM public.article_revision_tag t
+                         WHERE t.article_id = a.id AND t.revision = a.revision
+                         ORDER BY t.tag_id)
+            FROM public.article a
+            LEFT JOIN public.article_revision_category c
+              ON c.article_id = a.id AND c.revision = a.revision
+            WHERE a.id = $1 AND a.owner_id = $2
+        )SQL", [&](const pg::PgRowView& row) {
+            dt.revision = row.as_i64(0);
+            dt.category_id = row.as_i32(1);
+            dt.tag_ids = row.as_i32_array(2);
+        }, id, admin.uuid);
+        if (row_count == 0) throw BusinessError(Rejection::NotFound, "Draft not found.");
         return aeds_no_store(dt);
     }, {RatePolicy::Query});
 
