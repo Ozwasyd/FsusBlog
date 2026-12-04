@@ -50,6 +50,18 @@ def command(stack: E2EStack, action: str, article: int, title: str, body: str) -
     assert status == 200, (action, status, response)
 
 
+def seed_previous_article(stack: E2EStack) -> tuple[int, str]:
+    title, body = "Older < & article", "An earlier article for chronological navigation."
+    _, _, auth = stack.ensure_admin()
+    payload = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text(title) + aeds_text(body)
+    status, _, _, response = stack.req("POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, payload), auth)
+    frame, draft = decode_aeds(response)
+    assert status == 200 and frame == 32770
+    article = struct.unpack_from("<i", draft)[0]
+    command(stack, "publish", article, title, body)
+    return article, title
+
+
 def seed_reader_metadata(stack: E2EStack, article: int) -> dict:
     category, first_tag = '系统 <strong> & "内核"', '标签 <b> & "热路径"'
     stack.sql(f"""
@@ -83,7 +95,7 @@ def seed_reader_metadata(stack: E2EStack, article: int) -> dict:
         assert len(digest) == 64
         return f"/public-media/{article}/{publication}/{digest}"
 
-    return dict(links=[(f"/category/{stack.cat_id}", category)] + [
+    return dict(publication=str(publication), links=[(f"/category/{stack.cat_id}", category)] + [
         (f"/tag/{tag}", f"#{label}") for tag, label in zip(stack.tag_ids, (first_tag, "WAND", "PostgreSQL18"))
     ], cover=image(cover), gallery=image(gallery), listing=f"/api/v2/public/articles/{article}/{publication}/media.aeds")
 
@@ -197,6 +209,7 @@ def main() -> None:
     candidate = args.candidate_dist.resolve(strict=True)
 
     with isolated_stack(prefix="fsusblog_pilot_", extra_env={"FSUSBLOG_WEB_DIST_DIR": str(candidate)}) as stack:
+        previous = None if args.runs else seed_previous_article(stack)
         stack.art_title = "Pilot < & article"
         stack.art_body = "## Public reading\n\nAn article with an [archive link](/archive) and published comments.\n\n" + stack.art_body
         article, other = stack.ensure_articles()
@@ -220,7 +233,7 @@ def main() -> None:
             job = dict(variant=variant, trial=trial, measure=bool(args.runs), revision=revision,
                        origin=stack.origin, article=article, title=stack.art_title, cookies=list(jar.items()),
                        dist=str(dist), output=str(args.output.resolve()), prewarmOff=prewarm_off, metadata=metadata,
-                       neighbor=other,
+                       neighbors=dict(previous=previous, next=(other, stack.art2_title)),
                        readOnlyArticle=other if speculation else None)
             subprocess.run(["node", str(pathlib.Path(__file__).with_name("article_pilot.mjs"))],
                            env={**os.environ, "FSUS_ARTICLE_PILOT_JOB": json.dumps(job)}, check=True)
