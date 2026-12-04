@@ -9,9 +9,9 @@ const encoder = new TextEncoder();
 const transports = ['usb', 'nfc', 'ble', 'smart-card', 'hybrid', 'internal'];
 const invalid = () => new ProtocolError('Invalid Passkey AEDS options.');
 
-export async function passkeyAvailable(signal?: AbortSignal): Promise<boolean> {
+export async function passkeyAvailable(signal?: AbortSignal, serverAvailability?: boolean): Promise<boolean> {
   if (!globalThis.isSecureContext || typeof PublicKeyCredential !== 'function') return false;
-  return readAvailability(WireRoutes.PasskeyAvailability, signal);
+  return serverAvailability ?? readAvailability(WireRoutes.PasskeyAvailability, signal);
 }
 
 export type PasskeyLogin =

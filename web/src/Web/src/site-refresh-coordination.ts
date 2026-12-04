@@ -54,14 +54,14 @@ async function leadSiteRefresh(allowed: () => boolean, signal?: AbortSignal, loc
 }
 
 export async function refreshSiteAuthority(mayRotate: () => boolean, signal?: AbortSignal,
-  probeInitialReader = false): Promise<Session | null> {
+  probeInitialReader = false, onInitialGuestPasskey?: (available: boolean) => void): Promise<Session | null> {
   const allowed = () => !uncertain && Date.now() >= retryAt && mayRotate() && !signal?.aborted
   const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
   if (probeInitialReader && locks && !signal?.aborted) {
     const result = await locks.request(refreshLock, { ifAvailable: true }, async lock => {
       if (!lock) return undefined
       let current: Session
-      try { current = await readSiteRefreshAuthority(signal) }
+      try { current = await readSiteRefreshAuthority(signal, onInitialGuestPasskey) }
       catch (error) {
         if (signal?.aborted || !(error instanceof ApiError)) throw error
         if (error.status === 404) return undefined

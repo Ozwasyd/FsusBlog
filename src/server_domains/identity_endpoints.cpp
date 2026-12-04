@@ -15,6 +15,10 @@ namespace fsus::server {
 
 namespace {
 
+[[nodiscard]] bool site_passkey_configured(const SiteCapabilities& caps) noexcept {
+    return caps.passkey_origin.has_value() && caps.passkey_rp_id.has_value();
+}
+
 [[nodiscard]] http::Response make_site_session_response(const SiteCapabilities& caps, const AuthenticatedActor& reader) {
     const bool can_author = reader.is_admin && caps.admin_enabled;
     wire::Session session{reader.handle_or_name, reader.generation, can_author};
@@ -79,8 +83,12 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             return make_site_session_response(caps, *reader);
         }
         const bool has_refresh = req.cookie(caps.site_refresh_cookie_name(req.is_https)).has_value();
-        return http::Response::aeds_error(401, "Authentication required.",
+        auto resp = http::Response::aeds_error(401, "Authentication required.",
             has_refresh ? "" : "site_refresh_unavailable", req.trace_id);
+        if (!has_refresh && v1_waf_allows_passkey_availability(req)) {
+            resp.set_header(wire::headers::SitePasskeyAvailable, site_passkey_configured(caps) ? "1" : "0");
+        }
+        return resp;
     }, {.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true});
 
     add_admin_cached_route(router, runtime, Method::Get, wire::routes::AuthoringSession, [](const AuthenticatedActor& admin, const http::Request&) {
@@ -238,8 +246,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
 
     // 3. Reader WebAuthn Passkeys & MFA (TOTP + Recovery Codes + Recovery Key)
     router.add(Method::Get, wire::routes::PasskeyAvailability, [&runtime](const http::Request&) {
-        bool ok = runtime.capabilities.passkey_origin.has_value() && runtime.capabilities.passkey_rp_id.has_value();
-        auto resp = ok
+        auto resp = site_passkey_configured(runtime.capabilities)
             ? http::Response::aeds_empty_success()
             : http::Response::aeds_error(404, "Passkey authentication is not configured.", {}, {});
         resp.set_no_store();

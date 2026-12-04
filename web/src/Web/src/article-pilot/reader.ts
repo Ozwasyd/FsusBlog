@@ -227,7 +227,10 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   })
 
   const { id, publication } = coordinate
-  const session = refreshSiteAuthority(() => !signal.aborted, signal, useInitialDocument).catch(() => null)
+  let initialGuestPasskey: boolean | undefined
+  const session = refreshSiteAuthority(() => !signal.aborted, signal, useInitialDocument, available => {
+    initialGuestPasskey = available
+  }).catch(() => null)
   void session.then(current => {
     if (signal.aborted) return
     for (const element of root.querySelectorAll<HTMLElement>('[data-reader-admin]')) element.hidden = !current?.canAuthor
@@ -238,7 +241,9 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   section.querySelector<HTMLAnchorElement>('[data-comment-sign-in] a')!.href =
     '/login?' + new URLSearchParams({ redirect: location.pathname + '#article-comments-title' })
   let canWarm = () => false
-  const comments = startReaderComments({ coordinate, section, locale, session, canWarm: () => canWarm(), signal })
+  const comments = startReaderComments({
+    coordinate, section, locale, session, initialGuestPasskey: () => initialGuestPasskey, canWarm: () => canWarm(), signal,
+  })
 
   const date = root.querySelector<HTMLTimeElement>('[data-article-taxonomy] time')!
   date.dateTime = date.textContent?.trim() ?? ''

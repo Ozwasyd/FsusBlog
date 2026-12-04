@@ -67,6 +67,7 @@ export async function request<T>(
   credentials: RequestCredentials = 'same-origin',
   keepalive = false,
   cache?: RequestCache,
+  onAedsError?: (error: ApiError, headers: Headers) => void,
 ): Promise<T> {
   const contentType = 'application/octet-stream';
   const headers = new Headers(headersInit);
@@ -84,7 +85,11 @@ export async function request<T>(
   }
 
   const frame = decodeFrame(await readResponse(response));
-  if (frame.type === FrameType.ApiError) throw decodeApiError(frame.payload, response.status);
+  if (frame.type === FrameType.ApiError) {
+    const error = decodeApiError(frame.payload, response.status);
+    onAedsError?.(error, response.headers);
+    throw error;
+  }
   if (!response.ok || frame.type !== expected) throw new ProtocolError('Unexpected AEDS response');
   return decode(frame.payload, response.headers);
 }
@@ -169,9 +174,13 @@ export function readSiteSession(signal?: AbortSignal): Promise<Session> {
   return request(WireRoutes.Session, FrameType.OperatorSession, readSession, signal);
 }
 
-export function readSiteRefreshAuthority(signal?: AbortSignal): Promise<Session> {
+export function readSiteRefreshAuthority(signal?: AbortSignal, onGuestPasskey?: (available: boolean) => void): Promise<Session> {
   return request(WireRoutes.SiteRefreshAuthority, FrameType.OperatorSession, readSession, signal,
-    'GET', undefined, undefined, 'same-origin', false, 'no-store');
+    'GET', undefined, undefined, 'same-origin', false, 'no-store', (error, headers) => {
+      if (!onGuestPasskey || error.status !== 401 || error.details !== 'site_refresh_unavailable') return;
+      const available = headers.get(WireHeaders.SitePasskeyAvailable);
+      if (available === '1' || available === '0') onGuestPasskey(available === '1');
+    });
 }
 
 export function readPublicArticle(id: number, signal?: AbortSignal) {

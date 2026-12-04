@@ -283,69 +283,81 @@ bool is_v1_read_only_circuit_breaker() noexcept {
     return (waf_engine().fast_mode.load(std::memory_order_acquire) & WafEngineState::kModeReadOnly) != 0;
 }
 
-std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
+namespace {
+
+template <bool EmitResponse>
+auto evaluate_waf_path(const http::Request& req, std::string_view path)
+    -> std::conditional_t<EmitResponse, std::optional<http::Response>, bool> {
+    using Result = std::conditional_t<EmitResponse, std::optional<http::Response>, bool>;
     auto& eng = waf_engine();
-    eng.requests_inspected.add();
-    if (is_waf_exempt_path(req.path)) return std::nullopt;
+    if constexpr (EmitResponse) eng.requests_inspected.add();
+    if (is_waf_exempt_path(path)) return {};
 
     // Single atomic load covers circuit breaker + IP/rule filters + crawler anti-spoof!
     const std::uint8_t mode = eng.fast_mode.load(std::memory_order_acquire);
-    if (mode == 0) return std::nullopt;
+    if (mode == 0) return {};
 
     // 1. Global Read-Only Load Circuit-Breaker
     if ((mode & WafEngineState::kModeReadOnly) != 0 &&
         req.method != http::Method::Get && req.method != http::Method::Head) {
-        eng.requests_blocked.add();
-        if (req.path.starts_with("/api/")) {
-            return http::Response::aeds_error(503, "READ_ONLY_CIRCUIT_BREAKER_ACTIVE", {}, req.trace_id);
+        if constexpr (EmitResponse) {
+            eng.requests_blocked.add();
+            if (path.starts_with("/api/")) {
+                return http::Response::aeds_error(503, "READ_ONLY_CIRCUIT_BREAKER_ACTIVE", {}, req.trace_id);
+            }
+            return http::Response::text("Service temporarily in read-only protection mode.", 503);
+        } else {
+            return true;
         }
-        return http::Response::text("Service temporarily in read-only protection mode.", 503);
     }
 
     const std::uint8_t filter_bits = static_cast<std::uint8_t>(mode & (WafEngineState::kModeIpOrRules | WafEngineState::kModeCrawlerSpoof));
-    if (filter_bits == 0) return std::nullopt;
+    if (filter_bits == 0) return {};
 
     // Zero-RCU fast path: when no IP lists or custom rules are active, only crawler anti-spoof applies.
     // Non-crawler requests bypass the WaitFreeStripedRcu guard entirely with 100% identical security semantics!
     std::string_view ua = req.header("User-Agent").value_or("");
     if (filter_bits == WafEngineState::kModeCrawlerSpoof) [[likely]] {
         if (ua.empty() || !ua_claims_search_crawler(ua)) [[likely]] {
-            return std::nullopt;
+            return {};
         }
     }
 
     auto s = eng.read_guard();
-    if (!s || !s->enabled) return std::nullopt;
+    if (!s || !s->enabled) return {};
 
     const bool has_ip_lists = (s->allow_cidrs.interval_count() > 0 || s->block_cidrs.interval_count() > 0 ||
                                s->challenge_cidrs.interval_count() > 0 || s->verified_crawlers.interval_count() > 0);
     std::optional<std::uint32_t> ip4 = has_ip_lists ? IpCidrTable::parse_ipv4(req.remote_ip) : std::nullopt;
-    if (ip4 && s->allow_cidrs.contains_v4(*ip4)) return std::nullopt;
+    if (ip4 && s->allow_cidrs.contains_v4(*ip4)) return {};
 
-    auto make_action_resp = [&](std::string_view action, std::string_view rule_id) -> std::optional<http::Response> {
-        if (action == "allow" || action == "log") return std::nullopt;
-        if (action == "challenge") {
-            eng.requests_challenged.add();
-            auto r = req.path.starts_with("/api/")
-                ? http::Response::aeds_error(428, "SECURITY_CHALLENGE_REQUIRED", {}, req.trace_id)
-                : http::Response::text("Security challenge required.", 428);
+    auto make_action_resp = [&](std::string_view action, std::string_view rule_id) -> Result {
+        if (action == "allow" || action == "log") return {};
+        if constexpr (EmitResponse) {
+            if (action == "challenge") {
+                eng.requests_challenged.add();
+                auto r = path.starts_with("/api/")
+                    ? http::Response::aeds_error(428, "SECURITY_CHALLENGE_REQUIRED", {}, req.trace_id)
+                    : http::Response::text("Security challenge required.", 428);
+                r.set_header("X-Fsus-Waf-Rule", rule_id);
+                return r;
+            }
+            eng.requests_blocked.add();
+            if (action == "rate_limit") {
+                auto r = path.starts_with("/api/")
+                    ? http::Response::aeds_error(429, "WAF_RATE_LIMITED", {}, req.trace_id)
+                    : http::Response::text("Too many requests.", 429);
+                r.set_header("Retry-After", "30");
+                return r;
+            }
+            auto r = path.starts_with("/api/")
+                ? http::Response::aeds_error(403, "WAF_BLOCKED", {}, req.trace_id)
+                : http::Response::text("Access denied by WAF.", 403);
             r.set_header("X-Fsus-Waf-Rule", rule_id);
             return r;
+        } else {
+            return true;
         }
-        if (action == "rate_limit") {
-            eng.requests_blocked.add();
-            auto r = req.path.starts_with("/api/")
-                ? http::Response::aeds_error(429, "WAF_RATE_LIMITED", {}, req.trace_id)
-                : http::Response::text("Too many requests.", 429);
-            r.set_header("Retry-After", "30");
-            return r;
-        }
-        eng.requests_blocked.add();
-        auto r = req.path.starts_with("/api/")
-            ? http::Response::aeds_error(403, "WAF_BLOCKED", {}, req.trace_id)
-            : http::Response::text("Access denied by WAF.", 403);
-        r.set_header("X-Fsus-Waf-Rule", rule_id);
-        return r;
     };
 
     if (ip4 && s->block_cidrs.contains_v4(*ip4)) return make_action_resp("block", "ip_blocklist");
@@ -355,16 +367,16 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
     if (s->block_spoofed_crawlers && !ua.empty()) {
         if (ua_claims_search_crawler(ua)) [[unlikely]] {
             if (!ip4) ip4 = IpCidrTable::parse_ipv4(req.remote_ip);
-            if (ip4 && s->verified_crawlers.contains_v4(*ip4)) return std::nullopt; // verified crawler
+            if (ip4 && s->verified_crawlers.contains_v4(*ip4)) return {}; // verified crawler
             if (!req.peer_is_loopback || s->verified_crawlers.interval_count() > 0) {
-                eng.crawler_spoofs_blocked.add();
+                if constexpr (EmitResponse) eng.crawler_spoofs_blocked.add();
                 return make_action_resp("block", "spoofed_search_crawler");
             }
         }
     }
 
     // 3. Zero-alloc Priority-Ordered Custom WAF Rules
-    if (s->rules.empty()) return std::nullopt;
+    if (s->rules.empty()) return {};
     std::string_view meth_low = (req.method == http::Method::Get) ? "get"
         : (req.method == http::Method::Post) ? "post"
         : (req.method == http::Method::Put) ? "put"
@@ -378,16 +390,27 @@ std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
         }
         return nullptr;
     };
-    const auto* direct = first_rule(req.path);
-    if (req.path != wire::routes::SiteRefreshAuthority) {
-        return direct ? make_action_resp(direct->action, direct->id) : std::nullopt;
+    const auto* direct = first_rule(path);
+    if (path != wire::routes::SiteRefreshAuthority) {
+        return direct ? make_action_resp(direct->action, direct->id) : Result{};
     }
     if (direct) {
         if (auto response = make_action_resp(direct->action, direct->id)) return response;
     }
     // The authority probe exposes the same access-session data as the existing session route.
     if (const auto* session = first_rule(wire::routes::Session)) return make_action_resp(session->action, session->id);
-    return std::nullopt;
+    return {};
+}
+
+} // namespace
+
+std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
+    return evaluate_waf_path<true>(req, req.path);
+}
+
+bool v1_waf_allows_passkey_availability(const http::Request& req) {
+    // A denied alias leaves the dedicated GET responsible for the denial response and telemetry.
+    return req.method == http::Method::Get && !evaluate_waf_path<false>(req, wire::routes::PasskeyAvailability);
 }
 
 void record_v1_audit_event(

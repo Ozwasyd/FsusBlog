@@ -35,6 +35,68 @@ class V1ShieldChallengesAndAuditE2ETest(unittest.TestCase):
                 self.assertEqual(status, 403)
                 self.assertEqual(headers.get("x-fsus-waf-rule"), "legacy-session-block")
 
+    def test_reader_authority_retains_passkey_availability_waf_restrictions(self) -> None:
+        s = shared_stack()
+        _, _, auth = s.ensure_admin()
+        rules_path = "/api/binary/admin/security/anti-crawler/rules"
+        session = "/api/v2/identity/session.aeds"
+        authority = "/api/v2/identity/refresh/authority.aeds"
+        availability = "/api/v2/identity/passkey/availability.aeds"
+        actions = (("block", 403), ("challenge", 428), ("rate_limit", 429))
+        rules = [
+            ("reader-authority-allow", authority, "allow", 1, {}),
+            ("reader-session-allow", session, "allow", 1, {}),
+        ]
+        rules.extend(
+            (f"reader-passkey-{action}", availability, action, 2, {"uaContains": f"Fixture-{action}"})
+            for action, _ in actions
+        )
+        for rule_id, path, action, priority, extra_match in rules:
+            payload = encode_aeds(240, json.dumps({
+                "id": rule_id, "name": rule_id, "priority": priority, "action": action, "enabled": True,
+                "match": {"pathPrefix": path, "method": "GET", **extra_match},
+            }).encode())
+            status, _, _, body = s.req("POST", rules_path, payload, auth)
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(decode_aeds(body)[1])["saved"])
+            self.addCleanup(s.req, "DELETE", f"{rules_path}/{rule_id}", headers=auth)
+
+        def denial_counts() -> tuple[int, int]:
+            status, _, _, body = s.req("GET", "/api/binary/admin/security/overview", headers=auth)
+            self.assertEqual(status, 200)
+            data = json.loads(decode_aeds(body)[1])
+            return data["requestsBlocked"], data["requestsChallenged"]
+
+        passkey_hint = "x-fsus-site-passkey-available"
+        status, headers, _, _ = s.req("GET", authority, headers={"User-Agent": "Fixture-control"})
+        self.assertEqual((status, headers.get(passkey_hint)), (401, "1"))
+        status, headers, _, _ = s.req("HEAD", authority, headers={"User-Agent": "Fixture-block"})
+        self.assertEqual(status, 401)
+        self.assertNotIn(passkey_hint, headers)
+        before = denial_counts()
+        for action, _ in actions:
+            request_headers = {"User-Agent": f"Fixture-{action}"}
+            with self.subTest(action=action):
+                status, headers, cookies, body = s.req("GET", authority, headers=request_headers)
+                self.assertEqual(status, 401)
+                self.assertIn("no-store", headers.get("cache-control", ""))
+                self.assertNotIn(passkey_hint, headers)
+                self.assertEqual(cookies, [])
+                frame, error = decode_aeds(body)
+                self.assertEqual((frame, error[264:520].rstrip(b"\0")), (251, b"site_refresh_unavailable"))
+                self.assertEqual(s.req("GET", session, headers=request_headers)[0], 401)
+        self.assertEqual(denial_counts(), before)
+
+        for action, expected in actions:
+            with self.subTest(action=action):
+                status, headers, _, body = s.req("GET", availability, headers={"User-Agent": f"Fixture-{action}"})
+                self.assertEqual((status, decode_aeds(body)[0]), (expected, 251))
+                if status == 429:
+                    self.assertEqual(headers.get("retry-after"), "30")
+                else:
+                    self.assertEqual(headers.get("x-fsus-waf-rule"), f"reader-passkey-{action}")
+        self.assertEqual(denial_counts(), (before[0] + 2, before[1] + 1))
+
     def test_01_eight_provider_security_challenges(self) -> None:
         s = shared_stack()
         _, _, auth = s.ensure_admin()

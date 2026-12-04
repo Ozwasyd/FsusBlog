@@ -136,6 +136,11 @@ class SecurityAndAuthE2ETest(unittest.TestCase):
         _, reader_jar, _ = s.ensure_reader()
         session = "/api/v2/identity/session.aeds"
         authority = "/api/v2/identity/refresh/authority.aeds"
+        passkey_hint = "x-fsus-site-passkey-available"
+        st, headers, cookies, raw = s.req("GET", "/api/v2/identity/passkey/availability.aeds")
+        self.assertEqual((st, decode_aeds(raw)[0]), (200, 240))
+        self.assertIn("no-store", headers.get("cache-control", ""))
+        self.assertEqual(cookies, [])
         session_headers = (
             "x-fsus-access-expires-at-utc", "x-fsus-current-session", "x-fsus-site-refresh",
             "x-fsus-site-session-continuity", "x-fsus-admin-permission-session",
@@ -156,6 +161,7 @@ class SecurityAndAuthE2ETest(unittest.TestCase):
                 self.assertIn("x-fsus-current-session", headers)
                 self.assertEqual("x-fsus-admin-permission-session" in headers, role == "admin")
                 self.assertIn("no-store", headers.get("cache-control", ""))
+                self.assertNotIn(passkey_hint, headers)
                 self.assertEqual(cookies, [])
 
         refresh = {name: value for name, value in reader_jar.items()
@@ -167,6 +173,7 @@ class SecurityAndAuthE2ETest(unittest.TestCase):
                 st, response_headers, cookies, raw = s.req("GET", authority, headers=headers)
                 self.assertEqual(st, 401)
                 self.assertIn("no-store", response_headers.get("cache-control", ""))
+                self.assertEqual(response_headers.get(passkey_hint), "1" if headers is None else None)
                 self.assertEqual(cookies, [])
                 frame, error = decode_aeds(raw)
                 self.assertEqual((frame, len(error), struct.unpack_from("<BB2xi", error)), (251, 584, (4, 2, 401)))
