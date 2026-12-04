@@ -42,6 +42,8 @@ export function startReaderComments({ coordinate, section, locale, session, sign
   let writeEnabled = false
   let mounted: MountedEditor | undefined
   let loadingEditor: Promise<MountedEditor> | undefined
+  let editorAssets: Promise<typeof import('./editor')> | undefined
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined
   let pendingIntent: EditorIntent | undefined
   let attempt = 0
   const deferredScript = document.querySelector<HTMLMetaElement>('meta[name=fsus-article-deferred-script]')?.content
@@ -74,7 +76,7 @@ export function startReaderComments({ coordinate, section, locale, session, sign
     return { ready, links }
   }
 
-  async function loadEditor() {
+  async function fetchEditorAssets() {
     if (!deferredScript) throw new Error('Comment editor is unavailable')
     const script = new URL(deferredScript, location.origin)
     if (script.origin !== location.origin) throw new Error('Invalid comment editor origin')
@@ -83,22 +85,40 @@ export function startReaderComments({ coordinate, section, locale, session, sign
     const styles = loadStyles()
     try {
       const [module] = await Promise.all([import(/* @vite-ignore */ script.href) as Promise<typeof import('./editor')>, styles.ready])
-      if (signal.aborted) throw signal.reason
-      return await module.mount(host, {
-        ...coordinate,
-        writeEnabled,
-        onChange(notice, commentId) {
-          void load(false).then(() => {
-            if (signal.aborted) return
-            status.textContent = notice
-            if (!commentId || commentId === parseTarget() || document.activeElement === document.body) heading.focus()
-          })
-        },
-      })
+      return module
     } catch (error) {
       for (const link of styles.links) link.remove()
       throw error
     }
+  }
+
+  function loadEditorAssets() {
+    editorAssets ??= fetchEditorAssets().catch(error => {
+      editorAssets = undefined
+      throw error
+    })
+    return editorAssets
+  }
+
+  function warmEditor() {
+    if (!signal.aborted && deferredScript) void loadEditorAssets().catch(() => {})
+  }
+
+  async function loadEditor() {
+    const module = await loadEditorAssets()
+    signal.throwIfAborted()
+    return module.mount(host, {
+      ...coordinate,
+      signal,
+      writeEnabled,
+      onChange(notice, commentId) {
+        void load(false).then(() => {
+          if (signal.aborted) return
+          status.textContent = notice
+          if (!commentId || commentId === parseTarget() || document.activeElement === document.body) heading.focus()
+        })
+      },
+    })
   }
 
   async function activate(intent: EditorIntent) {
@@ -368,7 +388,23 @@ export function startReaderComments({ coordinate, section, locale, session, sign
     }
   }
 
-  write.addEventListener('click', () => void activate({ kind: 'write' }), { signal })
+  function cancelHover() {
+    clearTimeout(hoverTimer)
+    hoverTimer = undefined
+  }
+  // Pointer movement distinguishes actual hover from a stationary pointer over scrolling content.
+  write.addEventListener('pointermove', event => {
+    if (event.pointerType === 'mouse' && !hoverTimer && !editorAssets) hoverTimer = setTimeout(() => {
+      hoverTimer = undefined
+      warmEditor()
+    }, 80)
+  }, { passive: true, signal })
+  write.addEventListener('pointerleave', cancelHover, { signal })
+  write.addEventListener('focus', () => { if (write.matches(':focus-visible')) warmEditor() }, { signal })
+  write.addEventListener('click', () => {
+    cancelHover()
+    void activate({ kind: 'write' })
+  }, { signal })
   anonymous.addEventListener('click', () => void activate({ kind: 'anonymous' }), { signal })
   retryEditor.addEventListener('click', () => { if (pendingIntent) void activate(pendingIntent) }, { signal })
   paging.addEventListener('click', () => void load(Boolean(next)), { signal })
@@ -379,6 +415,7 @@ export function startReaderComments({ coordinate, section, locale, session, sign
     }
   }, { signal })
   signal.addEventListener('abort', () => {
+    cancelHover()
     mounted?.dispose()
     host.removeAttribute('aria-busy')
   }, { once: true })

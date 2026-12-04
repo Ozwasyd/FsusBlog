@@ -91,8 +91,14 @@ async function editorInteraction(page, retry = false) {
   await expect(trigger).toBeVisible()
   if (retry) {
     // Abort the first module request and let the user recover via the visible retry action.
+    await trigger.evaluate(element => element.addEventListener('click', () => {
+      window.articleEditorActivated = true
+    }, { once: true, capture: true }))
     await page.route(requestUrl => new URL(requestUrl).pathname === '/' + manifest.deferred.script,
-      route => route.abort(), { times: 1 })
+      async route => {
+        await page.waitForFunction(() => window.articleEditorActivated)
+        await route.abort()
+      }, { times: 1 })
     await trigger.press('Enter')
     await expect(page.locator('[data-comment-editor-error]')).toBeVisible()
     await expect(page.locator('[data-comment-editor-retry]')).toBeFocused()

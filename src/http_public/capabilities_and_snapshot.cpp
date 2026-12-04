@@ -547,7 +547,8 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
     std::string_view locale,
     bool is_admin,
     bool no_index,
-    std::string_view public_path) {
+    std::string_view public_path,
+    std::string_view cover_preload = {}) {
     static constexpr std::string_view kDefaultFaviconLinks =
         "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/favicon/favicon.svg\">"
         "<link rel=\"icon\" type=\"image/png\" sizes=\"96x96\" href=\"/assets/favicon/favicon-96x96.png\" media=\"(prefers-color-scheme: light)\">"
@@ -626,6 +627,11 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
         head.append(kDefaultAppleTouchIconLink);
     }
 
+    if (!cover_preload.empty()) {
+        // Desktop cover paints are image-bound. On narrow screens the text commonly wins LCP.
+        head += std::format("<link rel=\"preload\" as=\"image\" href=\"{}\" media=\"(min-width: 40rem)\" fetchpriority=\"high\">",
+            xml_escape(cover_preload));
+    }
     if (!head.empty()) {
         if (auto pos = doc.find("</head>"); pos != std::string::npos) {
             doc.insert(pos, head);
@@ -668,6 +674,16 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             if (features.has_math || features.has_mermaid || features.has_code_fence ||
                 features.has_table || features.has_task_list || features.has_footnote) sfc = nullptr;
         }
+        std::string_view cover_preload;
+        if (sfc && !a.cover_url.empty()) {
+            const auto cover_prefix = std::format("/public-media/{}/{}/", a.id, a.published_generation);
+            const auto cover = std::string_view(a.cover_url);
+            const auto digest = cover.starts_with(cover_prefix) ? cover.substr(cover_prefix.size()) : std::string_view{};
+            // Old normalization could store the hash of an empty buffer for a nonempty cover.
+            constexpr std::string_view empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+            if (sfc_hex_digest(digest) && digest != empty_sha256) cover_preload = cover;
+            else sfc = nullptr;
+        }
         if (sfc) web_template = sfc->shell;
         std::string inner_content = sfc ? fill_public_article_sfc(*sfc, a, published_at, body_html) : std::format(
             "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
@@ -676,7 +692,7 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             xml_escape(a.title()), published_at, published_at, a.id, a.published_generation, a.revision, body_html);
         std::string page_html = render_v2_shell_html(
             web_template, appearance_active, seo, base, inner_content, a.title(), a.summary(), "zh-CN", false, false,
-            std::format("/article/{}", a.id));
+            std::format("/article/{}", a.id), cover_preload);
         art->page_html = to_bytes(page_html);
         art->page_html_gzip = maybe_precompress_gzip(art->page_html);
     }

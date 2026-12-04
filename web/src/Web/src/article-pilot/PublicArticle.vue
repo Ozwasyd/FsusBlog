@@ -4,7 +4,6 @@ import '@fontsource/google-sans/latin-400.css'
 import '@fontsource/google-sans/latin-500.css'
 import '@fontsource/google-sans/latin-700.css'
 import '@ozwasyd/fsusui/styles/fsus.css'
-import '@ozwasyd/fsusui/styles/markdown.css'
 import '../blog.css'
 import '../reading-typography.css'
 import '../components/article-comments.css'
@@ -146,7 +145,7 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
 
 <style scoped>
 [data-fsus-article-pilot] :deep([hidden]) { display: none !important; }
-button, select, input { font: inherit; }
+button:not(.site-header-text-action), select, input { font: inherit; }
 .comment-action {
   padding: .35rem .55rem;
   min-block-size: 32px;

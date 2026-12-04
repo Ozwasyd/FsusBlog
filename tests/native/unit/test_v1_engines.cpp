@@ -92,6 +92,8 @@ void test_zip_and_image_and_js() {
     auto norm_png = image::normalize_media_image("test.png", image::MediaFormat::Png, png_bytes);
     check(norm_png.width == 4 && norm_png.height == 4 && image::matches_published_magic(norm_png.bytes, image::MediaFormat::Png), "PNG normalize");
 
+    check(norm_png.content_hash == crypto::Sha256::hash(norm_png.bytes), "PNG content digest describes normalized bytes");
+
     auto jpg_bytes = image::encode_jpeg_q90(bmp);
     auto norm_jpg = image::normalize_media_image("photo.jpg", image::MediaFormat::Jpeg, jpg_bytes);
     check(norm_jpg.width == 4 && norm_jpg.height == 4 && image::matches_published_magic(norm_jpg.bytes, image::MediaFormat::Jpeg), "JPEG Q90 normalize");

@@ -2329,6 +2329,7 @@ NormalizedMediaImage normalize_media_image(
     req_hasher.update(sep);
     req_hasher.update(source_bytes);
 
+    const auto content_hash = crypto::Sha256::hash(normalized);
     return NormalizedMediaImage{
         .name = std::string(name),
         .format = format,
@@ -2336,7 +2337,7 @@ NormalizedMediaImage normalize_media_image(
         .height = decoded->height,
         .bytes = std::move(normalized),
         .request_hash = req_hasher.finalize(),
-        .content_hash = crypto::Sha256::hash(normalized),
+        .content_hash = content_hash,
     };
 }
 

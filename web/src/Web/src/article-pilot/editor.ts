@@ -23,7 +23,12 @@ export async function mount(host: HTMLElement, options: EditorOptions): Promise<
     window.location.assign(to.fullPath)
     return false
   })
-  await router.push(location.pathname + location.hash)
+  // Resolve the current identity before the editor can briefly render and focus a guest sign-in link.
+  await Promise.all([
+    router.push(location.pathname + location.hash),
+    refreshSession(options.signal, false).catch(() => undefined),
+  ])
+  options.signal.throwIfAborted()
   const app = createApp({
     render: () => h(FsusConfigProvider, { locale: siteLocale.value === 'zh-CN' ? zhCN : en }, {
       default: () => h(ArticleComments, {
@@ -37,8 +42,6 @@ export async function mount(host: HTMLElement, options: EditorOptions): Promise<
     }),
   })
   app.use(router).mount(host)
-  const sessionRequest = new AbortController()
-  void refreshSession(sessionRequest.signal, false).catch(() => undefined)
 
   let focusObserver: MutationObserver | undefined
   return {
@@ -60,7 +63,6 @@ export async function mount(host: HTMLElement, options: EditorOptions): Promise<
     clearReply() { controls.value?.clearReply() },
     setWriteEnabled(value) { writeEnabled.value = value },
     dispose() {
-      sessionRequest.abort()
       focusObserver?.disconnect()
       app.unmount()
     },

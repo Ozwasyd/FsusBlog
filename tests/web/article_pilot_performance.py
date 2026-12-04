@@ -158,7 +158,12 @@ def main() -> None:
                        origin=stack.origin, article=article, title=title, cover=image, cookies=list(jar.items()),
                        throttled=args.throttled, readOnly=args.read_only, editorOnly=args.editor_only, proof=args.proof and pair != "calibration" and trial == 0 and not image,
                        output=str(args.output))
+            total_query = f"SELECT COALESCE((SELECT views FROM public.article_read_total WHERE article_id = {article}), 0)"
+            before = int(stack.sql(total_query)) if job["proof"] else 0
             subprocess.run(["node", str(runner)], input=json.dumps(job), text=True, check=True)
+            if job["proof"]:
+                assert int(stack.sql(total_query)) > before, "Browser dwell proof did not increase the verified count"
+                print(f"{variant['label']}: visible dwell increased the verified-read count", flush=True)
 
         for article, image in ((plain, ""), (covered, cover)):
             if args.editor_only and image:

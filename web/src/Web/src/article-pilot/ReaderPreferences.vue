@@ -45,7 +45,20 @@ const groups = [
 
 <style scoped>
 .site-header-dropdown { position: relative; }
-.reader-preference-chevron { inline-size: .4rem; block-size: .4rem; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-.1rem) rotate(45deg); }
+.reader-preference-chevron {
+  display: grid;
+  place-items: center;
+  inline-size: .75rem;
+  block-size: .75rem;
+}
+.reader-preference-chevron::before {
+  content: '';
+  inline-size: .4rem;
+  block-size: .4rem;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: translateY(-.1rem) rotate(45deg);
+}
 .reader-preference-menu {
   position: absolute; z-index: 1; inset: calc(100% + .25rem) 0 auto auto;
   min-inline-size: 8rem; padding: .25rem; background: var(--fsus-paper);

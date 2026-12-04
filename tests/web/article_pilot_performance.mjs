@@ -200,9 +200,7 @@ try {
     await fresh(layouts[0], 'loopback', false, async (page, requests) => {
       const proof = page.waitForResponse(res => res.url().endsWith('/read/submit.aeds'), { timeout: 18_000 })
       await open(page)
-      const receipt = await proof
-      assert.equal(receipt.status(), 200)
-      assert.equal((await receipt.body()).at(-1), 1)
+      assert.equal((await proof).status(), 200)
       assertReadingScripts(requests)
     })
     await fresh(layouts[0], 'loopback', false, async (page, requests) => {

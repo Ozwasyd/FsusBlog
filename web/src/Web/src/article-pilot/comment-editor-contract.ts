@@ -7,6 +7,7 @@ export type EditorIntent =
   | { kind: 'reply' | 'edit' | 'delete' | 'report'; node: CommentNode }
 
 export type EditorOptions = ArticleCoordinate & {
+  signal: AbortSignal
   writeEnabled: boolean
   onChange: (notice: string, commentId?: string) => void
 }
