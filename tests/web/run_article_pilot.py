@@ -166,12 +166,17 @@ def verify_sfc_asset(stack: E2EStack, path: str, source: bytes, content_type: st
           f"({len(source)} → {len(encoded)} bytes)", flush=True)
 
 
-def verify_static_sfc_asset(stack: E2EStack, dist: pathlib.Path, path: str, content_type: str) -> None:
-    status, headers, _, body = stack.req("GET", f"/{path}", headers={"Accept-Encoding": "gzip"})
-    assert status == 200 and body == (dist / path).read_bytes()
-    assert "content-encoding" not in headers and "vary" not in headers
-    assert headers.get("content-type") == content_type
-    assert headers.get("cache-control") == "public, max-age=31536000, immutable"
+def verify_static_sfc_asset(
+    stack: E2EStack, dist: pathlib.Path, path: str, content_type: str, *, expected: bytes | None = None,
+) -> None:
+    source = (dist / path).read_bytes() if expected is None else expected
+    for method in ("GET", "HEAD"):
+        status, headers, _, body = stack.req(method, f"/{path}", headers={"Accept-Encoding": "gzip"})
+        assert status == 200 and body == (source if method == "GET" else b"")
+        assert "content-encoding" not in headers and "vary" not in headers
+        assert headers.get("content-type") == content_type
+        assert headers.get("content-length") == str(len(source))
+        assert headers.get("cache-control") == "public, max-age=31536000, immutable"
 
 
 def verify_style_budget(
@@ -255,11 +260,16 @@ def verify_snapshot(stack: E2EStack, article: int, other: int, previous: tuple[i
             assert status == 200 and SFC_MARKER not in fallback and b"Edited public fixture body." in fallback, failure
             verify_static_sfc_asset(stack, broken, critical_style, css_type)
         verify_style_budget(stack, broken, manifest_path, manifest, route, critical_style)
+        # The admitted font still has its verified bytes after the disposable file is removed.
+        source = (broken / font).read_bytes()
+        (broken / font).unlink()
+        verify_static_sfc_asset(stack, broken, font, "font/woff2", expected=source)
 
     stack.restart_server(extra_env={SFC_ID_ENV: "0"})
     assert SFC_MARKER not in stack.req("GET", route)[3]
     verify_static_sfc_asset(stack, dist, enhancement, script_type)
     verify_static_sfc_asset(stack, dist, critical_style, css_type)
+    verify_static_sfc_asset(stack, dist, font, "font/woff2")
     stack.restart_server(pop_env=(SFC_ID_ENV,))
     assert SFC_MARKER in stack.req("GET", route)[3]
     command(stack, "retract", article, "Refreshed pilot", "Edited public fixture body.")
