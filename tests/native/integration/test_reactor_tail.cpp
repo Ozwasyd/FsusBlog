@@ -138,7 +138,49 @@ struct LatencySummary {
     }
 };
 
-LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, int num_clients, int reqs_per_client) {
+class ColdBurstWindow {
+public:
+    ColdBurstWindow(const http::HttpServer& server, int hot_clients, int cold_clients)
+        : server_(server), connecting_(hot_clients + cold_clients), probing_(hot_clients) {}
+
+    void wait_for_start() noexcept {
+        if (connecting_.fetch_sub(1, std::memory_order_acq_rel) == 1) open();
+        start_.wait();
+    }
+
+    void hot_client_done() noexcept {
+        if (probing_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            deferred_at_end_ = server_.stats().fast_path_deferred_total;
+            stopped_.store(true, std::memory_order_release);
+        }
+    }
+
+    void cancel_start() noexcept {
+        stopped_.store(true, std::memory_order_release);
+        open();
+    }
+
+    [[nodiscard]] bool stopped() const noexcept { return stopped_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::uint64_t probe_window_deferrals() const noexcept { return deferred_at_end_ - deferred_at_start_; }
+
+private:
+    void open() noexcept {
+        if (!opened_.test_and_set(std::memory_order_acq_rel)) {
+            deferred_at_start_ = server_.stats().fast_path_deferred_total;
+            start_.count_down();
+        }
+    }
+
+    const http::HttpServer& server_;
+    std::atomic<int> connecting_, probing_;
+    std::latch start_{1};
+    std::atomic_flag opened_{};
+    std::atomic<bool> stopped_{false};
+    std::uint64_t deferred_at_start_ = 0, deferred_at_end_ = 0;
+};
+
+LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, int num_clients, int reqs_per_client,
+                                    ColdBurstWindow* burst = nullptr) {
     std::vector<std::vector<double>> per_client_ok_lats(static_cast<std::size_t>(num_clients));
     std::atomic<std::size_t> ok200{0}, t503{0}, other_http{0}, timeouts{0}, transport_err{0};
     const std::size_t total_attempted = static_cast<std::size_t>(num_clients) * static_cast<std::size_t>(reqs_per_client);
@@ -147,11 +189,26 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
         std::vector<std::jthread> threads;
         threads.reserve(static_cast<std::size_t>(num_clients));
         for (int c = 0; c < num_clients; ++c) {
-            threads.emplace_back([&, c]() {
+            auto probe = [&, c]() {
                 auto& ok_lats = per_client_ok_lats[static_cast<std::size_t>(c)];
                 ok_lats.reserve(static_cast<std::size_t>(reqs_per_client));
                 std::unique_ptr<KeepAliveBenchClient> cli;
-                for (int i = 0; i < reqs_per_client; ++i) {
+                const auto record_exception = [&](std::string_view message) {
+                    if (message.find("timed out") != std::string_view::npos) {
+                        timeouts.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        transport_err.fetch_add(1, std::memory_order_relaxed);
+                    }
+                };
+                int first_request = 0;
+                if (burst) {
+                    try { cli = std::make_unique<KeepAliveBenchClient>(port); }
+                    catch (const std::exception& e) { record_exception(e.what()); first_request = 1; }
+                    catch (...) { transport_err.fetch_add(1, std::memory_order_relaxed); first_request = 1; }
+                    burst->wait_for_start();
+                    if (burst->stopped()) return;
+                }
+                for (int i = first_request; i < reqs_per_client; ++i) {
                     try {
                         if (!cli) cli = std::make_unique<KeepAliveBenchClient>(port);
                         auto r = cli->get(path, true);
@@ -168,19 +225,21 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                         }
                     } catch (const std::exception& e) {
                         // Never silently swallow socket timeouts or connection errors!
-                        std::string_view msg(e.what());
-                        if (msg.find("timed out") != std::string_view::npos) {
-                            timeouts.fetch_add(1, std::memory_order_relaxed);
-                        } else {
-                            transport_err.fetch_add(1, std::memory_order_relaxed);
-                        }
+                        record_exception(e.what());
                         cli.reset();
                     } catch (...) {
                         transport_err.fetch_add(1, std::memory_order_relaxed);
                         cli.reset();
                     }
                 }
-            });
+                if (burst) burst->hot_client_done();
+            };
+            try {
+                threads.emplace_back(probe);
+            } catch (...) {
+                if (burst) burst->cancel_start();
+                throw;
+            }
         }
     }
     const double wall_s = std::max(1e-6, static_cast<double>(monotonic_ns() - t0) / 1e9);
@@ -548,17 +607,34 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
           st_a.fast_path_deferred_total == 0 && st_a.fast_path_inline_total >= 4000,
           "Scenario A: 100% 200 OK (0 errors, 0 timeouts, 0 WorkPool deferral)");
 
-    // Scenario B: Mixed cold HTML and AEDS requests over 600 articles on the same single reactor.
-    std::atomic<bool> cold_stop{false};
+    // Scenario B: eight clients work through 600 distinct cold keys, then repeat their own warm keys.
+    constexpr int cold_clients = 8, hot_clients = 4, keys_per_client = 75;
+    ColdBurstWindow burst(srv, hot_clients, cold_clients);
     std::atomic<int> cold_ok{0}, cold_503{0}, cold_err{0}, cold_to{0};
+    std::array<std::uint64_t, cold_clients> cold_repeats{};
     std::vector<std::jthread> cold_attackers;
-    for (int t = 0; t < 8; ++t) {
-        cold_attackers.emplace_back([&, t]() {
+    cold_attackers.reserve(cold_clients);
+    for (int t = 0; t < cold_clients; ++t) {
+        auto drive = [&, t]() {
             std::unique_ptr<KeepAliveBenchClient> cli;
-            int iter = 0;
-            while (!cold_stop.load(std::memory_order_acquire)) {
-                int cold_id = 101 + ((t * 75 + iter) % 600); // continuous fresh cold misses saturating WorkPool!
-                ++iter;
+            const auto record_exception = [&](std::string_view message) {
+                if (message.find("timed out") != std::string_view::npos) {
+                    cold_to.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    cold_err.fetch_add(1, std::memory_order_relaxed);
+                }
+            };
+            try { cli = std::make_unique<KeepAliveBenchClient>(port); }
+            catch (const std::exception& e) { record_exception(e.what()); }
+            catch (...) { cold_err.fetch_add(1, std::memory_order_relaxed); }
+            burst.wait_for_start();
+            int next = 0;
+            std::bitset<keys_per_client> succeeded;
+            std::uint64_t repeated = 0;
+            while (!burst.stopped()) {
+                const auto slot = static_cast<std::size_t>(next);
+                const int cold_id = 101 + t * keys_per_client + next;
+                next = (next + 1) % keys_per_client;
                 try {
                     if (!cli) cli = std::make_unique<KeepAliveBenchClient>(port);
                     // Keep #501 binary-only so the later HTML request tests an independent miss.
@@ -566,37 +642,59 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                         ? std::format("/article/{}", cold_id)
                         : std::format("/api/binary/article/{}.aeds", cold_id);
                     auto res = cli->get(path, true);
-                    if (res.status == 200) cold_ok.fetch_add(1, std::memory_order_relaxed);
-                    else if (res.status == 503) { cold_503.fetch_add(1, std::memory_order_relaxed); cli.reset(); }
+                    if (res.status == 200) {
+                        cold_ok.fetch_add(1, std::memory_order_relaxed);
+                        if (succeeded.test(slot)) ++repeated;
+                        succeeded.set(slot);
+                    } else if (res.status == 503) { cold_503.fetch_add(1, std::memory_order_relaxed); cli.reset(); }
                     else { cold_err.fetch_add(1, std::memory_order_relaxed); cli.reset(); }
                 } catch (const std::exception& e) {
-                    if (std::string_view(e.what()).find("timed out") != std::string_view::npos) {
-                        cold_to.fetch_add(1, std::memory_order_relaxed);
-                    } else {
-                        cold_err.fetch_add(1, std::memory_order_relaxed);
-                    }
+                    record_exception(e.what());
                     cli.reset();
                 } catch (...) {
                     cold_err.fetch_add(1, std::memory_order_relaxed);
                     cli.reset();
                 }
             }
-        });
+            cold_repeats[static_cast<std::size_t>(t)] = repeated;
+        };
+        try {
+            cold_attackers.emplace_back(drive);
+        } catch (...) {
+            burst.cancel_start();
+            throw;
+        }
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
-    auto s_cold = run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500);
-    cold_stop.store(true, std::memory_order_release);
+    const auto s_cold = [&] {
+        try {
+            return run_keepalive_probes(port, "/api/binary/article/1.aeds", hot_clients, 500, &burst);
+        } catch (...) {
+            burst.cancel_start();
+            throw;
+        }
+    }();
     cold_attackers.clear();
     auto st_b = srv.stats();
-    print_summary("[B] Under 8T Cold Stampede (1 IO, 2K)", s_cold,
-                  std::format(" [cold_ok={}, cold_err={}, cold_to={}, deferred={}]",
-                              cold_ok.load(), cold_err.load() + cold_503.load(), cold_to.load(), st_b.fast_path_deferred_total));
+    const auto cold_successes = static_cast<std::uint64_t>(cold_ok.load());
+    const auto repeat_successes = std::accumulate(cold_repeats.begin(), cold_repeats.end(), std::uint64_t{0});
+    const auto deferrals = st_b.fast_path_deferred_total - st_a.fast_path_deferred_total;
+    const auto first_successes = cold_successes - repeat_successes;
+    // Each successful first key was offloaded. Offloaded repeats can still hit a warm entry.
+    const auto repeat_deferrals = deferrals > first_successes ? deferrals - first_successes : 0;
+    const auto inline_repeat_min = repeat_successes - std::min(repeat_successes, repeat_deferrals);
+    const double inline_repeat_share_min = cold_successes
+        ? 100.0 * static_cast<double>(inline_repeat_min) / static_cast<double>(cold_successes) : 0.0;
+    print_summary("[B] 8T Cold-to-Warm Burst (1 IO, 2K)", s_cold,
+                  std::format(" [cold_ok={}, first_ok={}, repeat_ok={}, repeat_inline_min={} ({:.1f}%), "
+                              "cold_err={}, cold_to={}, deferred={}, probe_window_deferred={}]",
+                              cold_successes, first_successes, repeat_successes, inline_repeat_min, inline_repeat_share_min,
+                              cold_err.load() + cold_503.load(), cold_to.load(), deferrals, burst.probe_window_deferrals()));
     check(s_cold.ok_200 == 2000 && s_cold.total_failures() == 0,
-          "Scenario B: 100% hot requests succeeded (0 503s, 0 errors, 0 timeouts) under cold stampede");
+          "Scenario B: 100% hot requests succeeded (0 503s, 0 errors, 0 timeouts) during the cold-to-warm burst");
     check(cold_ok.load() > 0 && cold_err.load() == 0 && cold_to.load() == 0 && cold_503.load() == 0 && st_b.fast_path_deferred_total > 0,
           "Scenario B: cold-cache misses cooperatively offloaded to WorkPool with zero cold failures");
     check(s_cold.ok_p99_us < 2500.0,
-          "Scenario B: single-reactor 200-OK P99 remained <2.5ms during 8-thread mixed cold HTML and AEDS work");
+          "Scenario B: single-reactor 200-OK P99 remained <2.5ms during the eight-client cold-to-warm HTML/AEDS burst");
 
     // Verify a now-warmed cold article (501) hits ColdArticleCache::try_get_nonblocking INLINE on reactor!
     auto warm_chk_pre = http_loopback_request(port, "GET", "/api/binary/article/501.aeds", "Accept-Encoding: gzip\r\n");
