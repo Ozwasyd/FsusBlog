@@ -1,6 +1,7 @@
 import { fetchPublicArticleMedia, managedArticleCoverDigest } from '../../../Contracts/published-media'
-import { publicRelatedReading } from '../../../Contracts/related-reading'
+import { publicRelatedReading, type RelatedItem } from '../../../Contracts/related-reading'
 import { getSiteCompliance, getSiteSeo } from '../../../Contracts/site-config'
+import { WireLimits } from '../../../Contracts/wire.generated'
 import { safeBrandAssetUrl } from '../brandAssetUrl'
 import { refreshSiteAuthority } from '../site-refresh-coordination'
 import { observeVisibleArticleRead, type ArticleCoordinate } from '../visible-article-read'
@@ -14,7 +15,39 @@ const themeKey = 'fsus.ui.themeMode'
 const themeMedia = matchMedia('(prefers-color-scheme: dark)')
 const meta = (name: string) => document.head.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content
 
-function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: AbortSignal) {
+type Neighbor = Pick<RelatedItem, 'id' | 'title'>
+type Neighbors = { previous: Neighbor | null; next: Neighbor | null }
+
+const neighborTitleEncoder = new TextEncoder()
+
+function parseNeighbor(value: unknown, articleId: number): Neighbor | null | undefined {
+  if (value === null) return null
+  if (!Array.isArray(value) || value.length !== 2) return
+  const [id, title] = value
+  if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0 || id > 0x7fffffff || id === articleId ||
+      typeof title !== 'string' || !title || /[\u0000\uD800-\uDFFF]/u.test(title) ||
+      neighborTitleEncoder.encode(title).length > WireLimits.TitleBytes) return
+  return { id, title }
+}
+
+function initialNeighbors(article: HTMLElement, articleId: number): Neighbors | undefined {
+  const payload = article.querySelector(':scope > header > [data-fsus-article-neighbors-bootstrap]')?.textContent
+  // Two ten-digit IDs and JSON punctuation use 33 characters beyond the escaped titles.
+  if (!payload || payload.length > 2 * WireLimits.TitleBytes * 6 + 33) return
+  let value: unknown
+  try {
+    value = JSON.parse(payload)
+  } catch {
+    return
+  }
+  if (!Array.isArray(value) || value.length !== 2) return
+  const previous = parseNeighbor(value[0], articleId)
+  const next = parseNeighbor(value[1], articleId)
+  if (previous === undefined || next === undefined || (previous && next && previous.id === next.id)) return
+  return { previous, next }
+}
+
+function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: AbortSignal, useInitialNeighbors: boolean) {
   const savedLocale = document.cookie.split(';').map(part => part.trim()).find(part => part.startsWith('fsus_locale='))?.slice(12)
   const locale: ReadingLocale = savedLocale === 'en' ? 'en' : 'zh-CN'
   const text = (key: PublicMessage, params?: Record<string, string | number>) => readingText(locale, key, params)
@@ -214,8 +247,9 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   root.querySelector('[data-article-reload-images]')?.addEventListener('click', () => void images(), { signal })
   void images()
 
-  const neighbors = root.querySelector<HTMLElement>('[data-article-neighbors]')!
-  const neighborsReady = publicRelatedReading(id, publication, signal, 'neighbors').then(value => {
+  const article = root.querySelector<HTMLElement>(':scope > main > #page-content > article')!
+  const neighbors = article.querySelector<HTMLElement>(':scope > [data-article-neighbors]')!
+  function showNeighbors(value: Neighbors) {
     if (signal.aborted) return
     for (const side of ['previous', 'next'] as const) {
       const target = value[side]
@@ -226,7 +260,13 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
       link.setAttribute('aria-label', `${text(side === 'previous' ? 'reading.previousArticle' : 'reading.nextArticle')} · ${target.title}`)
     }
     neighbors.hidden = !value.previous && !value.next
-  }).catch(() => undefined)
+  }
+  // A restored page may have outlived its publication snapshot.
+  if (!useInitialNeighbors) neighbors.hidden = true
+  const initial = useInitialNeighbors ? initialNeighbors(article, id) : undefined
+  const neighborsReady = initial
+    ? showNeighbors(initial)
+    : publicRelatedReading(id, publication, signal, 'neighbors').then(showNeighbors).catch(() => undefined)
 
   canWarm = observeReaderReadiness({
     root,
@@ -248,12 +288,13 @@ if (root) {
     const readingBody = root.querySelector<HTMLElement>('[data-fsus-article-read-body]')!
     observeVisibleArticleRead(readingBody, coordinate)
     let controller = new AbortController()
-    setupReader(root, coordinate, controller.signal)
+    setupReader(root, coordinate, controller.signal, true)
     window.addEventListener('pagehide', () => controller.abort())
     window.addEventListener('pageshow', event => {
       if (!event.persisted) return
+      controller.abort()
       controller = new AbortController()
-      setupReader(root, coordinate, controller.signal)
+      setupReader(root, coordinate, controller.signal, false)
     })
   }
 }

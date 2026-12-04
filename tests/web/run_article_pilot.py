@@ -6,12 +6,14 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import uuid
+from html import unescape
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -24,6 +26,7 @@ from tests.support.http_client import cookie_header
 SFC_ID_ENV = "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID"
 EDITOR_PREWARM_ENV = "FSUSBLOG_PUBLIC_ARTICLE_EDITOR_PREWARM"
 SFC_MARKER = b"data-fsus-article-pilot"
+PREVIOUS_ARTICLE_BODY = "An earlier article for chronological navigation."
 
 
 def seed_comments(stack: E2EStack, article: int) -> None:
@@ -51,14 +54,14 @@ def command(stack: E2EStack, action: str, article: int, title: str, body: str) -
 
 
 def seed_previous_article(stack: E2EStack) -> tuple[int, str]:
-    title, body = "Older < & article", "An earlier article for chronological navigation."
+    title = "Older < & article"
     _, _, auth = stack.ensure_admin()
-    payload = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text(title) + aeds_text(body)
+    payload = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text(title) + aeds_text(PREVIOUS_ARTICLE_BODY)
     status, _, _, response = stack.req("POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, payload), auth)
     frame, draft = decode_aeds(response)
     assert status == 200 and frame == 32770
     article = struct.unpack_from("<i", draft)[0]
-    command(stack, "publish", article, title, body)
+    command(stack, "publish", article, title, PREVIOUS_ARTICLE_BODY)
     return article, title
 
 
@@ -100,7 +103,40 @@ def seed_reader_metadata(stack: E2EStack, article: int) -> dict:
     ], cover=image(cover), gallery=image(gallery), listing=f"/api/v2/public/articles/{article}/{publication}/media.aeds")
 
 
-def verify_snapshot(stack: E2EStack, article: int, other: int, dist: pathlib.Path) -> None:
+def article_slot(html: bytes, marker: bytes) -> str:
+    pattern = (
+        rb"<span\b[^>]*\s" + re.escape(marker)
+        + rb"(?=[\s=>])[^>]*>(?:<!--\[-->)?([^<]*)(?:<!--\]-->)?</span>"
+    )
+    matches = re.findall(pattern, html)
+    assert len(matches) == 1, marker
+    return unescape(matches[0].decode())
+
+
+def verify_neighbor_snapshot(stack: E2EStack, route: str, html: bytes, previous: tuple[int, str], other: int) -> None:
+    coordinate = b"data-fsus-article-coordinate"
+    bootstrap = b"data-fsus-article-neighbors-bootstrap"
+    original_coordinate = article_slot(html, coordinate)
+    older_id, older_title = previous
+    newer = [other, stack.art2_title]
+
+    def check_again(expected_older: list | None) -> None:
+        status, _, _, fresh = stack.req("GET", route)
+        assert status == 200 and SFC_MARKER in fresh
+        assert article_slot(fresh, coordinate) == original_coordinate
+        assert json.loads(article_slot(fresh, bootstrap)) == [expected_older, newer]
+
+    assert json.loads(article_slot(html, bootstrap)) == [list(previous), newer]
+    renamed = 'Retitled <older> & "quoted" 旧文'
+    command(stack, "save", older_id, renamed, PREVIOUS_ARTICLE_BODY)
+    check_again([older_id, older_title])
+    command(stack, "publish", older_id, renamed, PREVIOUS_ARTICLE_BODY)
+    check_again([older_id, renamed])
+    command(stack, "retract", older_id, renamed, PREVIOUS_ARTICLE_BODY)
+    check_again(None)
+
+
+def verify_snapshot(stack: E2EStack, article: int, other: int, previous: tuple[int, str], dist: pathlib.Path) -> None:
     route = f"/article/{article}"
     _, jar, _ = stack.ensure_admin()
     stack.restart_server(pop_env=(SFC_ID_ENV, EDITOR_PREWARM_ENV))
@@ -109,6 +145,7 @@ def verify_snapshot(stack: E2EStack, article: int, other: int, dist: pathlib.Pat
     assert b"Pilot &lt; &amp; article" in before[3]
     assert stack.req("GET", route, headers={"Cookie": cookie_header(jar)})[3] == before[3]
     assert SFC_MARKER in stack.req("GET", f"/article/{other}")[3]
+    verify_neighbor_snapshot(stack, route, before[3], previous, other)
     command(stack, "save", article, "Private fixture draft", "Private fixture body")
     assert b"Private fixture" not in stack.req("GET", route)[3]
     command(stack, "publish", article, "Refreshed pilot", "Edited public fixture body.")
@@ -146,7 +183,7 @@ def verify_snapshot(stack: E2EStack, article: int, other: int, dist: pathlib.Pat
     assert SFC_MARKER in stack.req("GET", route)[3]
     command(stack, "retract", article, "Refreshed pilot", "Edited public fixture body.")
     assert stack.req("GET", route)[0] == 404
-    print("Snapshot checks passed for default admission, draft isolation, edit, budgets, asset mismatch, rollback and retraction.", flush=True)
+    print("Snapshot checks passed for neighbor refresh, default admission, draft isolation, edit, budgets, asset mismatch, rollback and retraction.", flush=True)
 
 
 def verify_snapshot_window(stack: E2EStack, article: int) -> None:
@@ -248,7 +285,8 @@ def main() -> None:
             run("pilot", 0, speculation=True)
             run("pilot", 0, prewarm_off=True)
             run("fallback", 0)
-            verify_snapshot(stack, article, other, candidate)
+            assert previous is not None
+            verify_snapshot(stack, article, other, previous, candidate)
             verify_snapshot_window(stack, other)
 
 

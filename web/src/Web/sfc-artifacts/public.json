@@ -11,7 +11,8 @@
         "coordinate": "text",
         "editor-prewarm": "text",
         "taxonomy": "trusted-html",
-        "published-media": "text"
+        "published-media": "text",
+        "article-neighbors": "text"
       },
       "enhancement": "src/article-pilot/reader.ts",
       "deferred": "src/article-pilot/editor.ts"

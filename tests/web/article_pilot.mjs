@@ -71,7 +71,17 @@ function articleDetailRequests(trace, article = job.article) {
   return trace.urls.filter(href => new URL(href).pathname === path).length
 }
 
-async function verifyNeighbors(page, trace) {
+function neighborQueries(trace, article = job.article) {
+  const path = `/api/binary/article/${article}/related.aeds`
+  return trace.urls.map(href => new URL(href)).filter(url => url.pathname === path).map(url => [...url.searchParams])
+}
+
+function verifyCompactNeighborRequest(trace) {
+  assert.deepEqual(neighborQueries(trace),
+    [[['publication', job.metadata.publication], ['neighbors', '1']]], 'reader did not make exactly one compact request')
+}
+
+async function verifyNeighbors(page) {
   const nav = page.getByRole('navigation', { name: '相关文章', exact: true })
   await expect(nav.getByRole('link')).toHaveCount(2)
   for (const [side, rel, label] of [['previous', 'prev', '上一篇'], ['next', 'next', '下一篇']]) {
@@ -82,11 +92,22 @@ async function verifyNeighbors(page, trace) {
     await expect(link).toHaveAttribute('href', `/article/${id}`)
     await expect(link).toHaveAttribute('rel', rel)
   }
+}
 
-  const route = `/api/binary/article/${job.article}/related.aeds`
-  const requests = trace.urls.map(href => new URL(href)).filter(url => url.pathname === route)
-  assert.deepEqual(requests.map(url => [...url.searchParams]),
-    [[['publication', job.metadata.publication], ['neighbors', '1']]], 'reader did not make exactly one compact request')
+async function verifyRestoredNeighbors(page, trace) {
+  await page.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
+  assert.deepEqual(neighborQueries(trace), [], 'bootstrapped reader requested related articles before restore')
+  const path = `/api/binary/article/${job.article}/related.aeds`
+  const restored = page.waitForResponse(response => new URL(response.url()).pathname === path)
+  await page.locator('[data-related-role="previous"]').evaluate(link => {
+    link.removeAttribute('aria-label')
+    link.removeAttribute('href')
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+  })
+  assert.equal((await restored).status(), 200)
+  await verifyNeighbors(page)
+  verifyCompactNeighborRequest(trace)
 }
 
 async function verifyReaderMetadata(page, trace) {
@@ -95,7 +116,8 @@ async function verifyReaderMetadata(page, trace) {
   await expect(taxonomy).toHaveText(links.map(([, label]) => label))
   assert.deepEqual(await taxonomy.evaluateAll(items => items.map(item => item.getAttribute('href'))),
     links.map(([href]) => href))
-  await verifyNeighbors(page, trace)
+  await verifyNeighbors(page)
+  assert.deepEqual(neighborQueries(trace), [], 'SFC reader requested related articles on initial load')
 
   const image = page.locator('[data-article-cover]')
   await expect(page.locator('[data-fsus-article-cover-url]')).toHaveAttribute('href', cover)
@@ -250,6 +272,7 @@ async function verify() {
     noVue(trace.urls)
     assert.equal(articleDetailRequests(trace), 0)
     await page.screenshot({ path: join(job.output, 'pilot-comment-permalink.png') })
+    await verifyRestoredNeighbors(page, trace)
   }
   assert.deepEqual(trace.errors, [])
   await read.close()
@@ -290,7 +313,8 @@ async function verifyFallback() {
     await initial(page)
     await expect(page.locator('[data-fsus-article-pilot]')).toHaveCount(0)
     assert.ok(articleDetailRequests(trace) > 0, 'original reader did not fetch ArticleDetail')
-    await verifyNeighbors(page, trace)
+    await verifyNeighbors(page)
+    verifyCompactNeighborRequest(trace)
     const [nextId, nextTitle] = job.neighbors.next
     await page.locator('.article-neighbors a[rel="next"]').click()
     await expect(page).toHaveURL(`${job.origin}/article/${nextId}`)
@@ -334,6 +358,8 @@ async function verifySpeculation() {
     const paths = trace.urls.map(url => new URL(url).pathname)
     assert.equal(articleDetailRequests(openTrace), 0)
     assert.equal(articleDetailRequests(trace, job.readOnlyArticle), 0)
+    assert.deepEqual(neighborQueries(openTrace), [])
+    assert.deepEqual(neighborQueries(trace, job.readOnlyArticle), [])
     assert.ok(!paths.some(path => path.startsWith(`/api/v2/public/articles/${job.readOnlyArticle}/`) && path.endsWith('/media.aeds')),
       'cover-free SFC reader requested a media manifest')
     assert.ok(manifest.deferred.styles.every(style => !paths.includes('/' + style)))
