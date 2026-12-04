@@ -52,6 +52,8 @@ Built from domain-scoped files under `tests/native/harness/` (`fsus.test`, `fsus
 - **Concurrency, Reactor & PG Wire Codecs (`test_concurrency.cpp`, `test_pg_wire_codec.cpp`, `test_reactor_tail.cpp`)**: Publication reaper lifetimes, wait-free striped RCU, lock-free primitives, PG incremental reader & binary array codecs, adversarial tail latency, plus `reactor.cold_flight_contention` and `reactor.cold_render_isolation` (`tier=full`) and `reactor.cold_first_hit_probe` (`tier=soak`).
 - **Harness Self-Tests (`test_harness_self.cpp`)**: Glob matching, tier parsing, and `std::source_location` diagnostics.
 
+The `reactor.adversarial_tail_latency` cold burst keeps hot probes running until each of eight cold drivers has completed both passes over its 75 keys. The first 2,000 hot probes and the complete cold-to-warm window each require successful responses and a client round-trip p99 below 2.5 ms. The test reports incomplete cold coverage separately if the bounded window expires.
+
 ## 3. Native PostgreSQL 18 Integration Suite (`build/bin/fsusblog-test-pg`)
 
 Built from `tests/native/pg/` (`pg_test_common.cppm` exporting `fsus.test.pg` plus 4 domain `.cpp` files) and orchestrated by `tools/test.py pg-int` against an isolated `TempPgCluster` (`--uds` switches from loopback TCP to Unix domain sockets). Registers **20** real-database tests:
