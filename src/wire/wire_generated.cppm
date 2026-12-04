@@ -753,6 +753,7 @@ inline constexpr std::string_view MfaProof = "X-Fsus-Mfa-Proof";
 inline constexpr std::string_view CurrentSession = "X-Fsus-Current-Session";
 inline constexpr std::string_view HtmlExportAttachment = "X-Fsus-Export-Attachment";
 inline constexpr std::string_view SiteRefresh = "X-Fsus-Site-Refresh";
+inline constexpr std::string_view SitePasskeyAvailable = "X-Fsus-Site-Passkey-Available";
 inline constexpr std::string_view SiteSessionContinuity = "X-Fsus-Site-Session-Continuity";
 inline constexpr std::string_view AdminSitePageEditor = "X-Fsus-Admin-Site-Page-Editor";
 inline constexpr std::string_view AdminSiteConfigEnabled = "X-Fsus-Admin-Site-Config";

@@ -19,6 +19,8 @@ const chromePaths = ['/api/binary/system/seo', '/api/binary/system/compliance']
 const authorityPath = '/api/v2/identity/refresh/authority.aeds'
 const sessionPath = '/api/v2/identity/session.aeds'
 const refreshStatus = '/api/v2/identity/refresh/status.aeds'
+const passkeyAvailabilityPath = '/api/v2/identity/passkey/availability.aeds'
+const passkeyAvailabilityHeader = 'x-fsus-site-passkey-available'
 const authorityPaths = [authorityPath, sessionPath, refreshStatus, '/api/v2/identity/refresh/rotate.aeds']
 const legacyGuest = [sessionPath, sessionPath, refreshStatus]
 const refreshLock = 'fsusblog-v2-site-refresh'
@@ -105,10 +107,20 @@ function chromeRequests(trace) {
   return trace.urls.map(href => new URL(href).pathname).filter(path => chromePaths.includes(path)).sort()
 }
 
-async function verifyGuestAuthority(page, trace, expected, since = 0) {
-  await expect(page.locator('[data-comment-sign-in]')).toBeVisible()
+function verifyAuthorityRequests(trace, expected, since = 0) {
   const requests = trace.urls.slice(since).map(href => new URL(href).pathname).filter(path => authorityPaths.includes(path))
   assert.deepEqual(requests, expected)
+}
+
+function verifyPasskeyRequests(trace, expected, since = 0) {
+  const requests = trace.urls.slice(since).filter(href => new URL(href).pathname === passkeyAvailabilityPath)
+  assert.equal(requests.length, expected, 'unexpected number of standalone Passkey availability reads')
+}
+
+async function verifyGuestAuthority(page, trace, expected, standalonePasskeyRequests, since = 0) {
+  await expect(page.locator('[data-comment-sign-in]')).toBeVisible()
+  verifyAuthorityRequests(trace, expected, since)
+  verifyPasskeyRequests(trace, standalonePasskeyRequests, since)
 }
 
 async function verifyAuthorityFallbacks(page, trace) {
@@ -117,9 +129,64 @@ async function verifyAuthorityFallbacks(page, trace) {
     trace.urls.length = 0
     await page.route(`${job.origin}${authorityPath}`, route => route.fulfill({
       status, contentType: 'application/octet-stream', body: Buffer.from(job.authorityFailures[status], 'base64'),
+      headers: { [passkeyAvailabilityHeader]: '0' },
     }), { times: 1 })
     await initial(page)
-    await verifyGuestAuthority(page, trace, expected)
+    await verifyGuestAuthority(page, trace, expected, 1)
+  }
+}
+
+async function verifyPasskeyHintFallbacks(page, trace) {
+  const cases = [
+    { hint: undefined, visible: true, requests: 1 },
+    { hint: 'invalid', visible: true, requests: 1 },
+    { hint: '0', visible: false, requests: 0 },
+    { hint: undefined, visible: false, requests: 1, blocked: true },
+  ]
+  for (const { hint, visible, requests, blocked } of cases) {
+    await page.goto('about:blank')
+    trace.urls.length = 0
+    await page.route(`${job.origin}${authorityPath}`, async route => {
+      const response = await route.fetch()
+      assert.equal(response.status(), 401)
+      const headers = response.headers()
+      assert.equal(headers[passkeyAvailabilityHeader], '1')
+      if (hint === undefined) delete headers[passkeyAvailabilityHeader]
+      else headers[passkeyAvailabilityHeader] = hint
+      await route.fulfill({ response, headers })
+    }, { times: 1 })
+    if (blocked) {
+      await page.route(`${job.origin}${passkeyAvailabilityPath}`, route => route.fulfill({
+        status: 403, contentType: 'application/octet-stream', body: Buffer.from(job.authorityFailures[403], 'base64'),
+      }), { times: 1 })
+    }
+    await initial(page)
+    if (visible) {
+      await verifyGuestAuthority(page, trace, [authorityPath], requests)
+    } else {
+      await page.waitForLoadState('networkidle')
+      await expect(page.locator('[data-comment-sign-in]')).toBeHidden()
+      verifyAuthorityRequests(trace, [authorityPath])
+      verifyPasskeyRequests(trace, requests)
+    }
+  }
+}
+
+async function verifyBrowserWithoutPasskeys(viewport, colorScheme, mobile) {
+  const reader = await context(viewport, colorScheme, mobile)
+  try {
+    await reader.addInitScript(() => Object.defineProperty(globalThis, 'PublicKeyCredential', { value: undefined }))
+    const page = await reader.newPage()
+    const trace = observe(page)
+    await initial(page)
+    assert.equal(await page.evaluate(() => typeof PublicKeyCredential), 'undefined')
+    await page.waitForLoadState('networkidle')
+    await expect(page.locator('[data-comment-sign-in]')).toBeHidden()
+    verifyAuthorityRequests(trace, [authorityPath])
+    verifyPasskeyRequests(trace, 0)
+    assert.deepEqual(trace.errors, [])
+  } finally {
+    await reader.close()
   }
 }
 
@@ -139,7 +206,7 @@ async function verifyCompetingAuthorityLock(page) {
       return pending.some(lock => lock.name === name)
     }, refreshLock)).toBe(true)
     await page.evaluate(() => window.releaseArticleTestLock())
-    await verifyGuestAuthority(waiting, trace, [sessionPath, sessionPath])
+    await verifyGuestAuthority(waiting, trace, [sessionPath, sessionPath], 1)
     assert.deepEqual(trace.errors, [])
   } finally {
     await page.evaluate(() => window.releaseArticleTestLock?.())
@@ -174,7 +241,7 @@ async function verifyInitialSiteChrome(page, trace) {
 
 async function verifyRestoredReader(page, trace) {
   await page.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
-  await verifyGuestAuthority(page, trace, [authorityPath])
+  await verifyGuestAuthority(page, trace, [authorityPath], 0)
   const restoreStart = trace.urls.length
   assert.deepEqual(neighborQueries(trace), [], 'bootstrapped reader requested related articles before restore')
   const path = `/api/binary/article/${job.article}/related.aeds`
@@ -213,7 +280,7 @@ async function verifyRestoredReader(page, trace) {
   } finally {
     await page.unroute(chromeRoute)
   }
-  await verifyGuestAuthority(page, trace, legacyGuest, restoreStart)
+  await verifyGuestAuthority(page, trace, legacyGuest, 1, restoreStart)
   await verifyNeighbors(page)
   verifyCompactNeighborRequest(trace)
 }
@@ -385,7 +452,8 @@ async function verify() {
   const authorityResponse = await authority
   assert.equal(authorityResponse.request().method(), 'GET')
   assert.equal(authorityResponse.status(), 401)
-  await verifyGuestAuthority(page, trace, [authorityPath])
+  assert.equal(await authorityResponse.headerValue(passkeyAvailabilityHeader), '1')
+  await verifyGuestAuthority(page, trace, [authorityPath], 0)
   await verifyInitialSiteChrome(page, trace)
   await page.emulateMedia({ colorScheme: 'dark' })
   await verifySiteChrome(page, job.chrome.initial, 'dark')
@@ -399,8 +467,13 @@ async function verify() {
   await expect(page.getByRole('menuitemradio').first()).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(theme).toBeFocused()
+  const paginationStart = trace.urls.length
+  const paginatedAvailability = page.waitForResponse(response => new URL(response.url()).pathname === passkeyAvailabilityPath)
   await page.getByRole('button', { name: '加载更多评论' }).click()
   await expect(page.locator(pageTwo)).toBeVisible()
+  assert.equal((await paginatedAvailability).status(), 200)
+  await expect(page.locator('[data-comment-sign-in]')).toBeVisible()
+  verifyPasskeyRequests(trace, 1, paginationStart)
   noVue(trace.urls)
   assert.equal(articleDetailRequests(trace), 0)
   if (pilot) {
@@ -416,7 +489,9 @@ async function verify() {
     await verifyRestoredReader(page, trace)
     await verifyChromeFallbacks(page, trace)
     await verifyAuthorityFallbacks(page, trace)
+    await verifyPasskeyHintFallbacks(page, trace)
     await verifyCompetingAuthorityLock(page)
+    await verifyBrowserWithoutPasskeys(viewport, colorScheme, mobile)
   }
   assert.deepEqual(trace.errors, [])
   await read.close()

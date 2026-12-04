@@ -332,6 +332,7 @@ inline void add_admin_step_up_execute(
 
 // Pre-route WAF shield evaluation (O(log N) IpCidrTable + UA bot spoof check + custom rules + read-only circuit breaker)
 [[nodiscard]] std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req);
+[[nodiscard]] bool v1_waf_allows_passkey_availability(const http::Request& req);
 void set_v1_read_only_circuit_breaker(bool enabled) noexcept;
 [[nodiscard]] bool is_v1_read_only_circuit_breaker() noexcept;
 

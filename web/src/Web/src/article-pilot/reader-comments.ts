@@ -16,6 +16,7 @@ type ReadingComments = {
   section: HTMLElement
   locale: ReadingLocale
   session: Promise<Session | null>
+  initialGuestPasskey: () => boolean | undefined
   canWarm: () => boolean
   signal: AbortSignal
 }
@@ -43,7 +44,7 @@ function afterPaint(signal: AbortSignal) {
   })
 }
 
-export function startReaderComments({ coordinate, section, locale, session, canWarm, signal }: ReadingComments) {
+export function startReaderComments({ coordinate, section, locale, session, initialGuestPasskey, canWarm, signal }: ReadingComments) {
   const required = <T extends HTMLElement>(selector: string) => section.querySelector<T>(selector)!
   const list = required<HTMLOListElement>('[data-comment-list]')
   const heading = required<HTMLElement>('#article-comments-title')
@@ -251,14 +252,16 @@ export function startReaderComments({ coordinate, section, locale, session, canW
     return /^#comment-([1-9][0-9]{0,18})$/.exec(location.hash)?.[1]
   }
 
-  async function showWriteActions() {
+  let loadGeneration = 0
+
+  async function showWriteActions(initial: boolean, generation: number) {
     const [current, canWrite] = await Promise.all([session, eligible])
-    if (signal.aborted) return
+    if (signal.aborted || generation !== loadGeneration) return
     write.hidden = !(writeEnabled && canWrite && deferredScript)
     signIn.hidden = true
     if (!current && writeEnabled) {
-      const passkey = await passkeyAvailable(signal).catch(() => false)
-      if (!signal.aborted && writeEnabled) signIn.hidden = !passkey
+      const passkey = await passkeyAvailable(signal, initial ? initialGuestPasskey() : undefined).catch(() => false)
+      if (!signal.aborted && generation === loadGeneration && writeEnabled) signIn.hidden = !passkey
     }
   }
 
@@ -422,8 +425,9 @@ export function startReaderComments({ coordinate, section, locale, session, canW
     })
   }
 
-  async function load(follow: boolean) {
+  async function load(follow: boolean, initial = false) {
     if (follow && page) return
+    const generation = ++loadGeneration
     page?.abort()
     const request = page = new AbortController()
     const active = AbortSignal.any([request.signal, signal])
@@ -475,7 +479,7 @@ export function startReaderComments({ coordinate, section, locale, session, canW
         paging.hidden = !failed && !next
         paging.textContent = text(failed ? 'comment.retry' : 'comment.more')
         mounted?.setWriteEnabled(writeEnabled)
-        void showWriteActions()
+        void showWriteActions(initial, generation)
         checkActions()
       }
     }
@@ -514,5 +518,5 @@ export function startReaderComments({ coordinate, section, locale, session, canW
     loadingStatus.textContent = ''
     host.removeAttribute('aria-busy')
   }, { once: true })
-  return { initial: Promise.all([load(false), policy]), settled: () => !page, warmEditor }
+  return { initial: Promise.all([load(false, true), policy]), settled: () => !page, warmEditor }
 }

@@ -2,15 +2,15 @@
 
 > **Role**: Technical reference
 > **Audience**: Backend/frontend engineers, protocol clients, and security auditors
-> **Authority**: Authoritative route definitions live in `contracts/wire.schema.json` (277 route constants, 45 headers), `src/http_public/public_and_media_endpoints.cpp`, and `src/server_domains/*.cpp`.
+> **Authority**: Authoritative route definitions live in `contracts/wire.schema.json` (278 route constants, 46 headers), `src/http_public/public_and_media_endpoints.cpp`, and `src/server_domains/*.cpp`.
 
-This catalog summarizes every HTTP, WebSocket, and AEDS v2 endpoint family served by `fsusblog-server`, along with all 45 canonical `X-Fsus-*` wire headers, session/ceremony cookies, status codes, and `RatePolicy` mappings.
+This catalog summarizes every HTTP, WebSocket, and AEDS v2 endpoint family served by `fsusblog-server`, along with all 46 canonical `X-Fsus-*` wire headers, session/ceremony cookies, status codes, and `RatePolicy` mappings.
 
-## 1. Standard Wire Headers (`contracts/wire.schema.json` — 45 Headers)
+## 1. Standard Wire Headers (`contracts/wire.schema.json` — 46 Headers)
 
 | Category | Header Names |
 | --- | --- |
-| **Trace, Auth & Step-Up** | `X-Fsus-Trace-Id`, `X-Fsus-Access-Expires-At-Utc`, `X-Fsus-Admin-Permission-Session`, `X-Fsus-Mfa-Proof`, `X-Fsus-Current-Session`, `X-Fsus-Site-Refresh`, `X-Fsus-Site-Session-Continuity` |
+| **Trace, Auth & Step-Up** | `X-Fsus-Trace-Id`, `X-Fsus-Access-Expires-At-Utc`, `X-Fsus-Admin-Permission-Session`, `X-Fsus-Mfa-Proof`, `X-Fsus-Current-Session`, `X-Fsus-Site-Refresh`, `X-Fsus-Site-Passkey-Available`, `X-Fsus-Site-Session-Continuity` |
 | **Proof-of-Work & Mutation Idempotency** | `X-Fsus-Pow-Proof`, `X-Fsus-Pow-Client-Nonce`, `X-Fsus-Client-Mutation-Id`, `X-Fsus-Subscription-Proof`, `X-Fsus-Source-Event-Id` |
 | **Search & Corpus** | `X-Fsus-Search-Index-Generation`, `X-Fsus-Search-Index-Pages`, `X-Fsus-Search-Total`, `X-Fsus-Search-Corpus-Digest`, `X-Fsus-Search-Corpus-Target-Digest` *(plus V3 delta headers `X-Fsus-Search-Corpus-Delta-From` / `X-Fsus-Search-Corpus-Delta: fspt-v4`)* |
 | **Comments & Moderation Capabilities** | `X-Fsus-Comment-Reply-Enabled`, `X-Fsus-Comment-Author-Edit`, `X-Fsus-Comment-Write-Enabled`, `X-Fsus-Comment-Pow-Exempt`, `X-Fsus-Admin-Moderation-Batch-Enabled`, `X-Fsus-Admin-Root-Comment-Pow-Policy` |
@@ -58,6 +58,7 @@ Additional runtime headers outside `wire.schema.json`:
 - **Reader Self-Registration**: `GET /api/v2/identity/reader-registration/status.aeds`, `POST /api/v2/identity/reader-registration/{pow,begin,complete}.aeds`
 - **Profile, Sessions & Refresh**: `GET|POST /api/v2/identity/display-name.aeds`, `GET /api/v2/identity/sessions.aeds`, `POST /api/v2/identity/sessions/{id}/revoke.aeds`, `POST /api/v2/identity/sessions/revoke-others.aeds`, `GET /api/v2/identity/refresh/{available,status,authority}.aeds`, `POST /api/v2/identity/refresh/rotate.aeds`
 - The read-only `authority.aeds` probe returns the access-session frame and headers of `session.aeds` with `Cache-Control: no-store`. When no access session is current, a `401` includes the AEDS detail `site_refresh_unavailable` only if the scoped refresh cookie is absent. A present refresh cookie uses the existing status and rotation flow. The probe does not validate or rotate the refresh cookie. Custom WAF restrictions on either the probe or `session.aeds` apply to the probe.
+- A `401 site_refresh_unavailable` response may include `X-Fsus-Site-Passkey-Available`. Value `1` means the site has configured a Passkey origin and RP ID. Value `0` means Passkey is unavailable. When the WAF denies the dedicated availability path for the same request identity, the probe omits this header. Clients without a recognized value use the dedicated availability endpoint. Browser capability, Passkey ceremonies, and authorization are evaluated independently.
 - **Passkey Management**: `GET /api/v2/identity/passkeys.aeds`, `GET /api/v2/identity/passkeys/manage.aeds`, `POST /api/v2/identity/passkeys/{rename,remove}/{begin,complete}.aeds`, `POST /api/v2/identity/passkeys/enroll/{begin,approve,complete}.aeds`
 - **TOTP MFA**: `GET /api/binary/auth/mfa/profile`, `POST /api/binary/auth/step-up/passkey/{begin,complete}`, `POST /api/binary/auth/mfa/setup/{start,verify}`, `POST /api/binary/auth/mfa/challenge/start`, `POST /api/binary/auth/mfa/challenge`, `POST /api/binary/auth/mfa/disable`, `POST /api/binary/auth/mfa/recovery/regenerate`
 - **Recovery Key**: `GET /api/v2/identity/recovery-key/availability.aeds`, `POST /api/v2/identity/recovery-key/{step-up/begin,step-up/complete,issue,pow,verify,rebind/begin,rebind/complete,rebind/current-passkey/remove/begin,rebind/current-passkey/remove/complete}.aeds`

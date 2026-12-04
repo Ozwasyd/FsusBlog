@@ -999,6 +999,7 @@ export const WireHeaders = {
   CurrentSession: "X-Fsus-Current-Session",
   HtmlExportAttachment: "X-Fsus-Export-Attachment",
   SiteRefresh: "X-Fsus-Site-Refresh",
+  SitePasskeyAvailable: "X-Fsus-Site-Passkey-Available",
   SiteSessionContinuity: "X-Fsus-Site-Session-Continuity",
   AdminSitePageEditor: "X-Fsus-Admin-Site-Page-Editor",
   AdminSiteConfigEnabled: "X-Fsus-Admin-Site-Config",
