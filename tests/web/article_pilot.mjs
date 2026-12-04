@@ -99,13 +99,26 @@ async function verifyRestoredNeighbors(page, trace) {
   assert.deepEqual(neighborQueries(trace), [], 'bootstrapped reader requested related articles before restore')
   const path = `/api/binary/article/${job.article}/related.aeds`
   const restored = page.waitForResponse(response => new URL(response.url()).pathname === path)
-  await page.locator('[data-related-role="previous"]').evaluate(link => {
-    link.removeAttribute('aria-label')
-    link.removeAttribute('href')
-    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
-    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
-  })
+  const cacheModes = await page.locator('[data-related-role="previous"]').evaluate((link, path) => {
+    const fetch = window.fetch
+    const observed = []
+    window.fetch = function (input, init) {
+      const address = input instanceof Request ? input.url : input
+      if (new URL(address, location.href).pathname === path) observed.push(init?.cache ?? null)
+      return fetch.call(this, input, init)
+    }
+    try {
+      link.removeAttribute('aria-label')
+      link.removeAttribute('href')
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    } finally {
+      window.fetch = fetch
+    }
+    return observed
+  }, path)
   assert.equal((await restored).status(), 200)
+  assert.deepEqual(cacheModes, ['no-store'], 'restored neighbor request must bypass the browser HTTP cache')
   await verifyNeighbors(page)
   verifyCompactNeighborRequest(trace)
 }

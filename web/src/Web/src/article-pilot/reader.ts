@@ -266,7 +266,8 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   const initial = useInitialNeighbors ? initialNeighbors(article, id) : undefined
   const neighborsReady = initial
     ? showNeighbors(initial)
-    : publicRelatedReading(id, publication, signal, 'neighbors').then(showNeighbors).catch(() => undefined)
+    : publicRelatedReading(id, publication, signal, 'neighbors', useInitialNeighbors ? undefined : 'no-store')
+      .then(showNeighbors).catch(() => undefined)
 
   canWarm = observeReaderReadiness({
     root,

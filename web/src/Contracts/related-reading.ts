@@ -73,6 +73,7 @@ export function decodeRelatedReading(payload: Uint8Array): RelatedReading {
 
 export function publicRelatedReading(
   articleId: number, publication: bigint, signal: AbortSignal, mode: 'full' | 'neighbors' = 'full',
+  cache?: RequestCache,
 ) {
   requireWire(Number.isInteger(articleId) && articleId > 0 && articleId <= 0x7fffffff, 'article ID');
   requireWire(publication > 0n && BigInt.asIntN(64, publication) === publication, 'publication');
@@ -83,5 +84,5 @@ export function publicRelatedReading(
     requireWire(reading.previous?.id !== articleId && reading.next?.id !== articleId &&
       !reading.related.some(item => item.id === articleId), 'source identity');
     return reading;
-  }, signal);
+  }, signal, 'GET', undefined, undefined, undefined, undefined, cache);
 }
