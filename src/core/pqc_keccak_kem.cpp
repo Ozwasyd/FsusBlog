@@ -1,5 +1,11 @@
 module;
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #if defined(__aarch64__) && defined(__APPLE__)
 #include <sys/sysctl.h>
 #elif defined(__aarch64__) && defined(__linux__)
@@ -16,6 +22,8 @@ import fsus.drbg;
 #if defined(__aarch64__)
 extern "C" void fsus_keccak_f1600_arm64(std::uint64_t state[25]) noexcept;
 extern "C" void fsus_keccak_f1600_x2_arm64(std::uint64_t state_x2[50]) noexcept;
+extern "C" void fsus_keccak_absorb_blocks_arm64(
+    std::uint64_t state[25], const std::uint8_t* data, std::size_t nblocks, std::size_t rate_words) noexcept;
 #endif
 #if defined(__x86_64__) && defined(__AVX2__)
 extern "C" void fsus_keccak_f1600_x4_avx2(std::uint64_t state_x4[100]) noexcept;
@@ -181,26 +189,45 @@ void KeccakSponge::wipe() noexcept {
 void KeccakSponge::absorb(std::span<const std::uint8_t> data) noexcept {
     std::size_t off = 0;
     auto* sb = reinterpret_cast<std::uint8_t*>(state_);
-    while (off < data.size()) {
-        if (pos_ == 0 && (data.size() - off) >= rate_) {
-            const std::size_t words = rate_ / 8;
-            for (std::size_t w = 0; w < words; ++w) {
-                state_[w] ^= read_u64_le(data.data() + off + w * 8);
-            }
+    if (pos_ > 0 && off < data.size()) {
+        const std::size_t take = std::min(rate_ - pos_, data.size());
+        for (std::size_t i = 0; i < take; ++i) sb[pos_ + i] ^= data[i];
+        pos_ += take;
+        off += take;
+        if (pos_ == rate_) {
             keccak_f1600(state_);
-            off += rate_;
-        } else {
-            const std::size_t take = std::min(rate_ - pos_, data.size() - off);
-            for (std::size_t i = 0; i < take; ++i) {
-                sb[pos_ + i] ^= data[off + i];
-            }
-            pos_ += take;
-            off += take;
-            if (pos_ == rate_) {
+            pos_ = 0;
+        }
+    }
+    const std::size_t rem_bytes = data.size() - off;
+    if (pos_ == 0 && rem_bytes >= rate_) {
+        const std::size_t nblocks = rem_bytes / rate_;
+        const std::size_t rate_words = rate_ / 8;
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+        if (arm64_has_sha3() && (rate_words == 9 || rate_words == 13 || rate_words == 17 || rate_words == 21))
+#else
+        if (rate_words == 9 || rate_words == 13 || rate_words == 17 || rate_words == 21)
+#endif
+        {
+            fsus_keccak_absorb_blocks_arm64(state_, data.data() + off, nblocks, rate_words);
+            off += nblocks * rate_;
+        } else
+#endif
+        {
+            for (std::size_t b = 0; b < nblocks; ++b) {
+                for (std::size_t w = 0; w < rate_words; ++w) {
+                    state_[w] ^= read_u64_le(data.data() + off + w * 8);
+                }
                 keccak_f1600(state_);
-                pos_ = 0;
+                off += rate_;
             }
         }
+    }
+    if (off < data.size()) {
+        const std::size_t tail = data.size() - off;
+        for (std::size_t i = 0; i < tail; ++i) sb[pos_ + i] ^= data[off + i];
+        pos_ += tail;
     }
 }
 
@@ -242,6 +269,45 @@ void KeccakSponge::squeeze_blocks(std::uint8_t* out, std::size_t nblocks) noexce
     }
 }
 
+namespace {
+
+// Zero-transpose native layout for Shake4x:
+// - ARM64: two contiguous 2-way states [0..49] and [50..99] -> ZERO transpose, ZERO stack copy!
+// - x86_64 / other: interleaved 4-way [4*word + k] for AVX2 fsus_keccak_f1600_x4_avx2.
+[[nodiscard]] inline constexpr std::size_t shake4x_slot(std::size_t word, int k) noexcept {
+#if defined(__aarch64__)
+    return static_cast<std::size_t>(k >> 1) * 50u + word * 2u + static_cast<std::size_t>(k & 1);
+#else
+    return word * 4u + static_cast<std::size_t>(k);
+#endif
+}
+
+inline void shake4x_permute_native(std::uint64_t state[100]) noexcept {
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (arm64_has_sha3())
+#endif
+    {
+        fsus_keccak_f1600_x2_arm64(state);
+        fsus_keccak_f1600_x2_arm64(state + 50);
+        return;
+    }
+#if !defined(__ARM_FEATURE_SHA3)
+    std::uint64_t lane[25];
+    for (int k = 0; k < 4; ++k) {
+        for (std::size_t w = 0; w < 25; ++w) lane[w] = state[shake4x_slot(w, k)];
+        keccak_f1600_scalar(lane);
+        for (std::size_t w = 0; w < 25; ++w) state[shake4x_slot(w, k)] = lane[w];
+    }
+    sec::secure_zero(lane, sizeof(lane));
+#endif
+#else
+    keccak_f1600_x4(state);
+#endif
+}
+
+} // namespace
+
 Shake4x::Shake4x(std::size_t rate_bytes) noexcept : rate_(rate_bytes) {
     std::memset(state_x4_, 0, sizeof(state_x4_));
 }
@@ -257,52 +323,45 @@ void Shake4x::absorb_once(
     std::span<const std::uint8_t> in3) noexcept {
     std::memset(state_x4_, 0, sizeof(state_x4_));
     const std::array<std::span<const std::uint8_t>, 4> ins = {in0, in1, in2, in3};
-    const std::size_t max_len = std::max({in0.size(), in1.size(), in2.size(), in3.size()});
+    const std::size_t words = rate_ / 8;
 
-    // Multi-block absorb when inputs exceed rate_ - 1
-    std::size_t full_blocks = 0;
-    if (in0.size() == in1.size() && in1.size() == in2.size() && in2.size() == in3.size()) {
-        // Fast uniform-length path (used by ML-KEM, ML-DSA, and SLH-DSA!)
+    if (in0.size() == in1.size() && in1.size() == in2.size() && in2.size() == in3.size()) [[likely]] {
+        const std::size_t total_len = in0.size();
         std::size_t off = 0;
-        while (off + rate_ <= max_len) {
-            const std::size_t words = rate_ / 8;
+        while (off + rate_ <= total_len) {
             for (std::size_t w = 0; w < words; ++w) {
                 for (int k = 0; k < 4; ++k) {
-                    state_x4_[4 * w + static_cast<std::size_t>(k)] ^= read_u64_le(ins[static_cast<std::size_t>(k)].data() + off + w * 8);
+                    state_x4_[shake4x_slot(w, k)] ^= read_u64_le(ins[static_cast<std::size_t>(k)].data() + off + w * 8);
                 }
             }
-            keccak_f1600_x4(state_x4_);
+            shake4x_permute_native(state_x4_);
             off += rate_;
         }
-        const std::size_t rem = max_len - off;
+        const std::size_t rem = total_len - off;
+        const std::size_t full_w = rem >> 3;
+        const std::size_t rem_b = rem & 7u;
         for (int k = 0; k < 4; ++k) {
-            alignas(8) std::uint8_t blk[200]{};
-            if (rem > 0) std::memcpy(blk, ins[static_cast<std::size_t>(k)].data() + off, rem);
-            blk[rem] ^= 0x1Fu;
-            blk[rate_ - 1] ^= 0x80u;
-            const std::size_t words = rate_ / 8;
-            for (std::size_t w = 0; w < words; ++w) {
-                state_x4_[4 * w + static_cast<std::size_t>(k)] ^= read_u64_le(blk + w * 8);
+            const std::uint8_t* p = ins[static_cast<std::size_t>(k)].data() + off;
+            for (std::size_t w = 0; w < full_w; ++w) {
+                state_x4_[shake4x_slot(w, k)] ^= read_u64_le(p + w * 8);
             }
-            sec::secure_zero(blk, rate_);
+            std::uint64_t tail_w = static_cast<std::uint64_t>(0x1Fu) << (rem_b * 8);
+            for (std::size_t b = 0; b < rem_b; ++b) {
+                tail_w |= static_cast<std::uint64_t>(p[full_w * 8 + b]) << (b * 8);
+            }
+            state_x4_[shake4x_slot(full_w, k)] ^= tail_w;
+            state_x4_[shake4x_slot(words - 1, k)] ^= 0x8000000000000000ULL;
         }
-        keccak_f1600_x4(state_x4_);
+        shake4x_permute_native(state_x4_);
         return;
     }
 
-    // General non-uniform input fallback
-    (void)full_blocks;
     for (int k = 0; k < 4; ++k) {
-        KeccakSponge sp(rate_, 0x1Fu);
-        sp.absorb(ins[static_cast<std::size_t>(k)]);
-        sp.finalize_absorb();
-        alignas(8) std::uint8_t blk[200]{};
-        // Read squeezed first block? Better: reconstruct raw state via direct absorb per lane
         std::uint64_t st[25]{};
         std::size_t off = 0;
         const auto s = ins[static_cast<std::size_t>(k)];
         while (off + rate_ <= s.size()) {
-            for (std::size_t w = 0; w < rate_ / 8; ++w) st[w] ^= read_u64_le(s.data() + off + w * 8);
+            for (std::size_t w = 0; w < words; ++w) st[w] ^= read_u64_le(s.data() + off + w * 8);
             keccak_f1600(st);
             off += rate_;
         }
@@ -312,52 +371,127 @@ void Shake4x::absorb_once(
         sb[rem] ^= 0x1Fu;
         sb[rate_ - 1] ^= 0x80u;
         keccak_f1600(st);
-        for (std::size_t w = 0; w < 25; ++w) state_x4_[4 * w + static_cast<std::size_t>(k)] = st[w];
+        for (std::size_t w = 0; w < 25; ++w) state_x4_[shake4x_slot(w, k)] = st[w];
         sec::secure_zero(st, sizeof(st));
-        sec::secure_zero(blk, sizeof(blk));
     }
 }
 
 void Shake4x::squeeze_block(std::uint8_t* out0, std::uint8_t* out1, std::uint8_t* out2, std::uint8_t* out3) noexcept {
-    std::array<std::uint8_t*, 4> outs = {out0, out1, out2, out3};
     const std::size_t words = rate_ / 8;
-    for (std::size_t w = 0; w < words; ++w) {
-        for (int k = 0; k < 4; ++k) {
-            if (outs[static_cast<std::size_t>(k)]) {
-                write_u64_le(outs[static_cast<std::size_t>(k)] + w * 8, state_x4_[4 * w + static_cast<std::size_t>(k)]);
-            }
-        }
-    }
-    keccak_f1600_x4(state_x4_);
+    if (out0) { for (std::size_t w = 0; w < words; ++w) write_u64_le(out0 + w * 8, state_x4_[shake4x_slot(w, 0)]); }
+    if (out1) { for (std::size_t w = 0; w < words; ++w) write_u64_le(out1 + w * 8, state_x4_[shake4x_slot(w, 1)]); }
+    if (out2) { for (std::size_t w = 0; w < words; ++w) write_u64_le(out2 + w * 8, state_x4_[shake4x_slot(w, 2)]); }
+    if (out3) { for (std::size_t w = 0; w < words; ++w) write_u64_le(out3 + w * 8, state_x4_[shake4x_slot(w, 3)]); }
+    shake4x_permute_native(state_x4_);
 }
 
 void Shake4x::squeeze_bytes(
     std::span<std::uint8_t> out0, std::span<std::uint8_t> out1,
     std::span<std::uint8_t> out2, std::span<std::uint8_t> out3) noexcept {
     const std::size_t n = out0.size();
-    std::array<std::uint8_t*, 4> outs = {out0.data(), out1.data(), out2.data(), out3.data()};
+    const std::array<std::uint8_t*, 4> outs = {out0.data(), out1.data(), out2.data(), out3.data()};
     std::size_t off = 0;
     while (off < n) {
         const std::size_t take = std::min(rate_, n - off);
-        alignas(8) std::uint8_t b0[200], b1[200], b2[200], b3[200];
-        const std::size_t words = rate_ / 8;
-        for (std::size_t w = 0; w < words; ++w) {
-            write_u64_le(b0 + w * 8, state_x4_[4 * w + 0]);
-            write_u64_le(b1 + w * 8, state_x4_[4 * w + 1]);
-            write_u64_le(b2 + w * 8, state_x4_[4 * w + 2]);
-            write_u64_le(b3 + w * 8, state_x4_[4 * w + 3]);
+        const std::size_t full_w = take >> 3;
+        const std::size_t rem_b = take & 7u;
+        for (int k = 0; k < 4; ++k) {
+            std::uint8_t* dst = outs[static_cast<std::size_t>(k)] + off;
+            for (std::size_t w = 0; w < full_w; ++w) {
+                write_u64_le(dst + w * 8, state_x4_[shake4x_slot(w, k)]);
+            }
+            if (rem_b > 0) {
+                const std::uint64_t tw = state_x4_[shake4x_slot(full_w, k)];
+                for (std::size_t b = 0; b < rem_b; ++b) {
+                    dst[full_w * 8 + b] = static_cast<std::uint8_t>(tw >> (b * 8));
+                }
+            }
         }
-        std::memcpy(outs[0] + off, b0, take);
-        std::memcpy(outs[1] + off, b1, take);
-        std::memcpy(outs[2] + off, b2, take);
-        std::memcpy(outs[3] + off, b3, take);
-        sec::secure_zero(b0, rate_);
-        sec::secure_zero(b1, rate_);
-        sec::secure_zero(b2, rate_);
-        sec::secure_zero(b3, rate_);
         off += take;
-        if (off < n) keccak_f1600_x4(state_x4_);
+        if (off < n) shake4x_permute_native(state_x4_);
     }
+}
+
+void Shake4x::shake256_x4_80_24(
+    const std::uint8_t pk_seed[24],
+    const std::uint8_t* a0, const std::uint8_t* a1, const std::uint8_t* a2, const std::uint8_t* a3,
+    const std::uint8_t* m0, const std::uint8_t* m1, const std::uint8_t* m2, const std::uint8_t* m3,
+    std::uint8_t* out0, std::uint8_t* out1, std::uint8_t* out2, std::uint8_t* out3) noexcept {
+    alignas(64) std::uint64_t st[100]{};
+    const std::uint64_t p0 = read_u64_le(pk_seed + 0);
+    const std::uint64_t p1 = read_u64_le(pk_seed + 8);
+    const std::uint64_t p2 = read_u64_le(pk_seed + 16);
+    const std::array<const std::uint8_t*, 4> as = {a0, a1, a2, a3};
+    const std::array<const std::uint8_t*, 4> ms = {m0, m1, m2, m3};
+    for (int k = 0; k < 4; ++k) {
+        st[shake4x_slot(0, k)] = p0;
+        st[shake4x_slot(1, k)] = p1;
+        st[shake4x_slot(2, k)] = p2;
+        const std::uint8_t* ap = as[static_cast<std::size_t>(k)];
+        st[shake4x_slot(3, k)] = read_u64_le(ap + 0);
+        st[shake4x_slot(4, k)] = read_u64_le(ap + 8);
+        st[shake4x_slot(5, k)] = read_u64_le(ap + 16);
+        st[shake4x_slot(6, k)] = read_u64_le(ap + 24);
+        const std::uint8_t* mp = ms[static_cast<std::size_t>(k)];
+        st[shake4x_slot(7, k)] = read_u64_le(mp + 0);
+        st[shake4x_slot(8, k)] = read_u64_le(mp + 8);
+        st[shake4x_slot(9, k)] = read_u64_le(mp + 16);
+        st[shake4x_slot(10, k)] = 0x1FULL;
+        st[shake4x_slot(16, k)] = 0x8000000000000000ULL;
+    }
+    shake4x_permute_native(st);
+    const std::array<std::uint8_t*, 4> outs = {out0, out1, out2, out3};
+    for (int k = 0; k < 4; ++k) {
+        std::uint8_t* dp = outs[static_cast<std::size_t>(k)];
+        write_u64_le(dp + 0,  st[shake4x_slot(0, k)]);
+        write_u64_le(dp + 8,  st[shake4x_slot(1, k)]);
+        write_u64_le(dp + 16, st[shake4x_slot(2, k)]);
+    }
+    sec::secure_zero(st, sizeof(st));
+}
+
+void Shake4x::shake256_x4_104_24(
+    const std::uint8_t pk_seed[24],
+    const std::uint8_t* a0, const std::uint8_t* a1, const std::uint8_t* a2, const std::uint8_t* a3,
+    const std::uint8_t* l0, const std::uint8_t* l1, const std::uint8_t* l2, const std::uint8_t* l3,
+    const std::uint8_t* r0, const std::uint8_t* r1, const std::uint8_t* r2, const std::uint8_t* r3,
+    std::uint8_t* out0, std::uint8_t* out1, std::uint8_t* out2, std::uint8_t* out3) noexcept {
+    alignas(64) std::uint64_t st[100]{};
+    const std::uint64_t p0 = read_u64_le(pk_seed + 0);
+    const std::uint64_t p1 = read_u64_le(pk_seed + 8);
+    const std::uint64_t p2 = read_u64_le(pk_seed + 16);
+    const std::array<const std::uint8_t*, 4> as = {a0, a1, a2, a3};
+    const std::array<const std::uint8_t*, 4> ls = {l0, l1, l2, l3};
+    const std::array<const std::uint8_t*, 4> rs = {r0, r1, r2, r3};
+    for (int k = 0; k < 4; ++k) {
+        st[shake4x_slot(0, k)] = p0;
+        st[shake4x_slot(1, k)] = p1;
+        st[shake4x_slot(2, k)] = p2;
+        const std::uint8_t* ap = as[static_cast<std::size_t>(k)];
+        st[shake4x_slot(3, k)] = read_u64_le(ap + 0);
+        st[shake4x_slot(4, k)] = read_u64_le(ap + 8);
+        st[shake4x_slot(5, k)] = read_u64_le(ap + 16);
+        st[shake4x_slot(6, k)] = read_u64_le(ap + 24);
+        const std::uint8_t* lp = ls[static_cast<std::size_t>(k)];
+        st[shake4x_slot(7, k)] = read_u64_le(lp + 0);
+        st[shake4x_slot(8, k)] = read_u64_le(lp + 8);
+        st[shake4x_slot(9, k)] = read_u64_le(lp + 16);
+        const std::uint8_t* rp = rs[static_cast<std::size_t>(k)];
+        st[shake4x_slot(10, k)] = read_u64_le(rp + 0);
+        st[shake4x_slot(11, k)] = read_u64_le(rp + 8);
+        st[shake4x_slot(12, k)] = read_u64_le(rp + 16);
+        st[shake4x_slot(13, k)] = 0x1FULL;
+        st[shake4x_slot(16, k)] = 0x8000000000000000ULL;
+    }
+    shake4x_permute_native(st);
+    const std::array<std::uint8_t*, 4> outs = {out0, out1, out2, out3};
+    for (int k = 0; k < 4; ++k) {
+        std::uint8_t* dp = outs[static_cast<std::size_t>(k)];
+        write_u64_le(dp + 0,  st[shake4x_slot(0, k)]);
+        write_u64_le(dp + 8,  st[shake4x_slot(1, k)]);
+        write_u64_le(dp + 16, st[shake4x_slot(2, k)]);
+    }
+    sec::secure_zero(st, sizeof(st));
 }
 
 std::array<std::uint8_t, 32> sha3_256(std::span<const std::uint8_t> data) noexcept {
@@ -472,7 +606,7 @@ constexpr KemTables kKemTbl = build_kem_tables();
     return static_cast<std::int16_t>((a - static_cast<std::int32_t>(t) * kKemQ) >> 16);
 }
 
-[[nodiscard]] inline std::int16_t kem_fqmul(std::int16_t a, std::int16_t b) noexcept {
+[[maybe_unused]] [[nodiscard]] inline std::int16_t kem_fqmul(std::int16_t a, std::int16_t b) noexcept {
     return kem_mont_reduce(static_cast<std::int32_t>(a) * b);
 }
 
@@ -560,19 +694,77 @@ void kem_poly_basemul_acc(KemPoly& r, const KemPoly& a, const KemPoly& b, bool a
 }
 
 void kem_poly_to_mont(KemPoly& p) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const int16x8_t vq = vdupq_n_s16(kKemQ);
+    const int16x8_t vr2 = vdupq_n_s16(kKemR2ModQ);
+    const int16x8_t vr2q = vdupq_n_s16(static_cast<std::int16_t>(static_cast<std::int32_t>(kKemR2ModQ) * kKemQInv));
+    for (int i = 0; i < 256; i += 8) {
+        const int16x8_t a = vld1q_s16(p.c + i);
+        const int16x8_t t = vmulq_s16(a, vr2q);
+        const int16x8_t hi = vqdmulhq_s16(a, vr2);
+        const int16x8_t qhi = vqdmulhq_s16(t, vq);
+        vst1q_s16(p.c + i, vhsubq_s16(hi, qhi));
+    }
+#else
     for (int i = 0; i < 256; ++i) p.c[i] = kem_fqmul(p.c[i], kKemR2ModQ);
+#endif
 }
 
 void kem_poly_reduce(KemPoly& p) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const int16x8_t vq = vdupq_n_s16(kKemQ);
+    const int16x8_t vv = vdupq_n_s16(20159);
+    for (int i = 0; i < 256; i += 8) {
+        const int16x8_t a = vld1q_s16(p.c + i);
+        const int16x8_t t = vrshrq_n_s16(vqdmulhq_s16(a, vv), 11);
+        vst1q_s16(p.c + i, vmlsq_s16(a, t, vq));
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    const __m256i vq = _mm256_set1_epi16(kKemQ);
+    const __m256i vv = _mm256_set1_epi16(20159);
+    for (int i = 0; i < 256; i += 16) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p.c + i));
+        __m256i t = _mm256_mulhi_epi16(a, vv);
+        t = _mm256_srai_epi16(_mm256_add_epi16(t, _mm256_set1_epi16(1 << 9)), 10);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.c + i), _mm256_sub_epi16(a, _mm256_mullo_epi16(t, vq)));
+    }
+#else
     for (int i = 0; i < 256; ++i) p.c[i] = kem_barrett_reduce(p.c[i]);
+#endif
 }
 
 void kem_poly_add(KemPoly& r, const KemPoly& a, const KemPoly& b) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    for (int i = 0; i < 256; i += 8) {
+        vst1q_s16(r.c + i, vaddq_s16(vld1q_s16(a.c + i), vld1q_s16(b.c + i)));
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    for (int i = 0; i < 256; i += 16) {
+        _mm256_storeu_si256(
+            reinterpret_cast<__m256i*>(r.c + i),
+            _mm256_add_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.c + i)),
+                             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.c + i))));
+    }
+#else
     for (int i = 0; i < 256; ++i) r.c[i] = static_cast<std::int16_t>(a.c[i] + b.c[i]);
+#endif
 }
 
 void kem_poly_sub(KemPoly& r, const KemPoly& a, const KemPoly& b) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    for (int i = 0; i < 256; i += 8) {
+        vst1q_s16(r.c + i, vsubq_s16(vld1q_s16(a.c + i), vld1q_s16(b.c + i)));
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    for (int i = 0; i < 256; i += 16) {
+        _mm256_storeu_si256(
+            reinterpret_cast<__m256i*>(r.c + i),
+            _mm256_sub_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.c + i)),
+                             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.c + i))));
+    }
+#else
     for (int i = 0; i < 256; ++i) r.c[i] = static_cast<std::int16_t>(a.c[i] - b.c[i]);
+#endif
 }
 
 // Rejection sampling from SHAKE128 blocks into NTT polynomial (FIPS 203 Alg 7 SampleNTT)
@@ -667,6 +859,45 @@ void kem_sample_cbd2_x4(
     sec::secure_zero(b1);
     sec::secure_zero(b2);
     sec::secure_zero(b3);
+}
+
+void kem_sample_cbd2_x2(
+    std::span<const std::uint8_t, 32> seed,
+    std::uint8_t n0, std::uint8_t n1,
+    KemPoly& p0, KemPoly& p1) noexcept {
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (arm64_has_sha3())
+#endif
+    {
+        alignas(64) std::uint64_t st2[50]{};
+        for (std::size_t w = 0; w < 4; ++w) {
+            const std::uint64_t sw = read_u64_le(seed.data() + w * 8);
+            st2[2 * w + 0] = sw;
+            st2[2 * w + 1] = sw;
+        }
+        st2[2 * 4 + 0] = static_cast<std::uint64_t>(n0) | (static_cast<std::uint64_t>(0x1Fu) << 8);
+        st2[2 * 4 + 1] = static_cast<std::uint64_t>(n1) | (static_cast<std::uint64_t>(0x1Fu) << 8);
+        st2[2 * 16 + 0] = 0x8000000000000000ULL;
+        st2[2 * 16 + 1] = 0x8000000000000000ULL;
+        fsus_keccak_f1600_x2_arm64(st2);
+        alignas(8) std::array<std::uint8_t, 128> b0{}, b1{};
+        for (std::size_t w = 0; w < 16; ++w) {
+            write_u64_le(b0.data() + w * 8, st2[2 * w + 0]);
+            write_u64_le(b1.data() + w * 8, st2[2 * w + 1]);
+        }
+        kem_cbd2(p0, b0);
+        kem_cbd2(p1, b1);
+        sec::secure_zero(st2, sizeof(st2));
+        sec::secure_zero(b0);
+        sec::secure_zero(b1);
+        return;
+    }
+#endif
+    KemPoly d0, d1;
+    kem_sample_cbd2_x4(seed, n0, n1, n0, n1, p0, p1, d0, d1);
+    sec::secure_zero(&d0, sizeof(d0));
+    sec::secure_zero(&d1, sizeof(d1));
 }
 
 void kem_encode_12(std::uint8_t* out384, const KemPoly& p) noexcept {
@@ -871,9 +1102,9 @@ MlKem768KeyPair ml_kem_768_keygen_internal(
     alignas(64) KemPoly A[3][3];
     kem_expand_matrix(rho, A, false);
 
-    alignas(64) KemPoly s[3], e[3], dummy0, dummy1;
+    alignas(64) KemPoly s[3], e[3];
     kem_sample_cbd2_x4(sigma.cspan(), 0, 1, 2, 3, s[0], s[1], s[2], e[0]);
-    kem_sample_cbd2_x4(sigma.cspan(), 4, 5, 6, 7, e[1], e[2], dummy0, dummy1);
+    kem_sample_cbd2_x2(sigma.cspan(), 4, 5, e[1], e[2]);
 
     for (std::size_t i = 0; i < 3; ++i) {
         kem_poly_ntt(s[i]);
@@ -905,8 +1136,6 @@ MlKem768KeyPair ml_kem_768_keygen_internal(
 
     sec::secure_zero(s, sizeof(s));
     sec::secure_zero(e, sizeof(e));
-    sec::secure_zero(&dummy0, sizeof(dummy0));
-    sec::secure_zero(&dummy1, sizeof(dummy1));
     return kp;
 }
 

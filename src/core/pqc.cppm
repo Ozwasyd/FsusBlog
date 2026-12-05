@@ -53,6 +53,19 @@ public:
     void squeeze_bytes(std::span<std::uint8_t> out0, std::span<std::uint8_t> out1,
                        std::span<std::uint8_t> out2, std::span<std::uint8_t> out3) noexcept;
 
+    // Zero-copy fixed-layout FIPS 205 SLH-DSA-192s 4-way SHAKE256 helpers (80B/104B -> 24B)
+    static void shake256_x4_80_24(
+        const std::uint8_t pk_seed[24],
+        const std::uint8_t* a0, const std::uint8_t* a1, const std::uint8_t* a2, const std::uint8_t* a3,
+        const std::uint8_t* m0, const std::uint8_t* m1, const std::uint8_t* m2, const std::uint8_t* m3,
+        std::uint8_t* out0, std::uint8_t* out1, std::uint8_t* out2, std::uint8_t* out3) noexcept;
+    static void shake256_x4_104_24(
+        const std::uint8_t pk_seed[24],
+        const std::uint8_t* a0, const std::uint8_t* a1, const std::uint8_t* a2, const std::uint8_t* a3,
+        const std::uint8_t* l0, const std::uint8_t* l1, const std::uint8_t* l2, const std::uint8_t* l3,
+        const std::uint8_t* r0, const std::uint8_t* r1, const std::uint8_t* r2, const std::uint8_t* r3,
+        std::uint8_t* out0, std::uint8_t* out1, std::uint8_t* out2, std::uint8_t* out3) noexcept;
+
 private:
     alignas(64) std::uint64_t state_x4_[100]{};
     std::size_t rate_ = 168;

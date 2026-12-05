@@ -57,6 +57,27 @@ void run_bounded_cpu_batch(std::size_t count, std::size_t requested_workers, Fn&
     detail::run_cpu_batch_pooled(count, worker_count, thunk, const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
 }
 
+// Heavy-item variant (e.g., SLH-DSA FORS trees / XMSS subtrees where each item takes milliseconds):
+// uses up to min(hardware_concurrency, count) persistent pool workers with chunk=1 work stealing.
+template <typename Fn>
+void run_heavy_cpu_batch(std::size_t count, std::size_t requested_workers, Fn&& fn) {
+    if (count == 0) return;
+    const auto hc = static_cast<std::size_t>(std::thread::hardware_concurrency());
+    const auto budget = requested_workers == 0
+        ? std::clamp<std::size_t>(hc > 0 ? hc : 1, 1, kMaxBatchWorkers)
+        : std::min(requested_workers, kMaxBatchWorkers);
+    const auto worker_count = std::min(budget, count);
+    if (worker_count <= 1) {
+        for (std::size_t i = 0; i < count; ++i) fn(i);
+        return;
+    }
+    using FnType = std::remove_reference_t<Fn>;
+    auto thunk = [](void* raw, std::size_t idx) {
+        (*static_cast<FnType*>(raw))(idx);
+    };
+    detail::run_cpu_batch_pooled(count, worker_count, thunk, const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
+}
+
 
 // Capability-safe POSIX File Descriptor & Directory Descriptor wrappers (openat / unlinkat / renameat / fsync)
 class FileFd {

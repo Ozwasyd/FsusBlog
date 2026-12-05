@@ -29,19 +29,28 @@ void ensure_atfork_registered() noexcept {
     });
 }
 
-void bcc_aes256(
+void bcc_aes256_x3(
     const crypto::AesGcmContext& ctx,
-    std::span<const std::uint8_t> data,
-    std::span<std::uint8_t, 16> out_mac) noexcept {
-    std::array<std::uint8_t, 16> chain{};
-    for (std::size_t off = 0; off < data.size(); off += 16) {
+    std::span<const std::uint8_t> s_data,
+    std::span<std::uint8_t, 48> out_mac3) noexcept {
+    // Run all 3 NIST SP 800-90A §10.3.3 BCC chains (IV = BE32(0), BE32(1), BE32(2)) in parallel!
+    alignas(16) std::array<std::uint8_t, 48> chains{};
+    write_u32_be(chains.data() + 0, 0u);
+    write_u32_be(chains.data() + 16, 1u);
+    write_u32_be(chains.data() + 32, 2u);
+    ctx.encrypt_blocks_ecb(chains.data(), chains.data(), 3);
+    for (std::size_t off = 0; off < s_data.size(); off += 16) {
+        const std::uint8_t* blk = s_data.data() + off;
         for (std::size_t j = 0; j < 16; ++j) {
-            chain[j] ^= data[off + j];
+            const std::uint8_t b = blk[j];
+            chains[0 + j] ^= b;
+            chains[16 + j] ^= b;
+            chains[32 + j] ^= b;
         }
-        chain = ctx.encrypt_block(chain);
+        ctx.encrypt_blocks_ecb(chains.data(), chains.data(), 3);
     }
-    std::memcpy(out_mac.data(), chain.data(), 16);
-    sec::secure_zero(chain);
+    std::memcpy(out_mac3.data(), chains.data(), 48);
+    sec::secure_zero(chains);
 }
 
 } // namespace
@@ -111,7 +120,7 @@ void CtrDrbgAes256::block_cipher_df(
     };
     static const crypto::AesGcmContext kDfCtx = []() noexcept {
         crypto::AesGcmContext c;
-        c.init_aes256(kDfKey);
+        c.init_aes256_ecb_only(kDfKey);
         return c;
     }();
 
@@ -121,18 +130,16 @@ void CtrDrbgAes256::block_cipher_df(
     const std::size_t s_len = ((unpadded + 15) / 16) * 16;
 
     // Stack fast path for all normal inputs <= 512 bytes (zero heap allocation!)
-    std::array<std::uint8_t, 528> stack_buf{};
+    std::array<std::uint8_t, 512> stack_buf{};
     std::vector<std::uint8_t> heap_buf;
-    std::uint8_t* iv_s = stack_buf.data();
-    if (16 + s_len > stack_buf.size()) {
-        heap_buf.resize(16 + s_len, 0);
-        iv_s = heap_buf.data();
+    std::uint8_t* sp = stack_buf.data();
+    if (s_len > stack_buf.size()) {
+        heap_buf.resize(s_len, 0);
+        sp = heap_buf.data();
     } else {
-        std::memset(iv_s, 0, 16 + s_len);
+        std::memset(sp, 0, s_len);
     }
 
-    // Fill S starting at offset 16 (IV occupies [0..15])
-    std::uint8_t* sp = iv_s + 16;
     write_u32_be(sp + 0, static_cast<std::uint32_t>(in_len));
     write_u32_be(sp + 4, static_cast<std::uint32_t>(SeedLen));
     std::size_t off = 8;
@@ -142,17 +149,12 @@ void CtrDrbgAes256::block_cipher_df(
     sp[off] = 0x80u;
 
     sec::SecretBytes<SeedLen> temp{};
-    for (std::uint32_t i = 0; i < 3; ++i) {
-        write_u32_be(iv_s, i);
-        std::memset(iv_s + 4, 0, 12);
-        bcc_aes256(kDfCtx, std::span<const std::uint8_t>(iv_s, 16 + s_len),
-                   std::span<std::uint8_t, 16>(temp.data() + i * 16, 16));
-    }
+    bcc_aes256_x3(kDfCtx, std::span<const std::uint8_t>(sp, s_len), temp.span());
 
-    sec::secure_zero(iv_s, 16 + s_len);
+    sec::secure_zero(sp, s_len);
 
     crypto::AesGcmContext kprime;
-    kprime.init_aes256(std::span<const std::uint8_t, 32>(temp.data(), 32));
+    kprime.init_aes256_ecb_only(std::span<const std::uint8_t, 32>(temp.data(), 32));
     std::array<std::uint8_t, 16> x{};
     std::memcpy(x.data(), temp.data() + 32, 16);
     for (std::size_t i = 0; i < 3; ++i) {
@@ -174,18 +176,13 @@ void CtrDrbgAes256::increment_v() noexcept {
 
 void CtrDrbgAes256::update(std::span<const std::uint8_t, SeedLen> provided_data) noexcept {
     sec::SecretBytes<SeedLen> temp{};
-    for (std::size_t i = 0; i < 3; ++i) {
-        increment_v();
-        auto blk = aes_.encrypt_block(v_.cspan());
-        std::memcpy(temp.data() + i * 16, blk.data(), 16);
-        sec::secure_zero(blk);
-    }
+    aes_.generate_ctr_be128_blocks(v_.span(), temp.data(), 3);
     for (std::size_t i = 0; i < SeedLen; ++i) {
         temp[i] ^= provided_data[i];
     }
     std::memcpy(key_.data(), temp.data(), KeyLen);
     std::memcpy(v_.data(), temp.data() + KeyLen, BlockLen);
-    aes_.init_aes256(key_.cspan());
+    aes_.init_aes256_ecb_only(key_.cspan());
 }
 
 void CtrDrbgAes256::wipe() noexcept {
@@ -206,7 +203,7 @@ void CtrDrbgAes256::instantiate_deterministic_kat(
     wipe();
     sec::SecretBytes<SeedLen> seed_material{};
     block_cipher_df(entropy, nonce, personalization, seed_material.span());
-    aes_.init_aes256(key_.cspan()); // All-zero Key
+    aes_.init_aes256_ecb_only(key_.cspan()); // All-zero Key
     update(seed_material.cspan());
     reseed_counter_ = 1;
     initialized_ = true;
@@ -246,7 +243,7 @@ void CtrDrbgAes256::instantiate_from_os(std::span<const std::uint8_t> personaliz
         block_cipher_df(raw.cspan(), personalization, ctx, seed_material.span());
     }
 
-    aes_.init_aes256(key_.cspan());
+    aes_.init_aes256_ecb_only(key_.cspan());
     update(seed_material.cspan());
     reseed_counter_ = 1;
     fork_epoch_ = g_fork_epoch.load(std::memory_order_acquire);
@@ -283,20 +280,41 @@ void CtrDrbgAes256::check_fork_and_reseed() {
 }
 
 void CtrDrbgAes256::generate_kat(std::span<std::uint8_t> out, std::span<const std::uint8_t> additional_input) noexcept {
+    // HFT fused fast path: when additional_input is empty and out.size() <= 80 bytes (1..5 output blocks),
+    // fuse output generation + 3-block forward-secrecy update into ONE single pipelined hardware AES burst!
+    if (additional_input.empty() && out.size() <= 80) [[likely]] {
+        const std::size_t out_blocks = (out.size() + 15) / 16;
+        const std::size_t total_blocks = out_blocks + 3; // <= 8 blocks
+        alignas(16) std::array<std::uint8_t, 8 * 16> burst{};
+        aes_.generate_ctr_be128_blocks(v_.span(), burst.data(), total_blocks);
+        if (!out.empty()) {
+            std::memcpy(out.data(), burst.data(), out.size());
+        }
+        const std::size_t upd_off = out_blocks * 16;
+        std::memcpy(key_.data(), burst.data() + upd_off, KeyLen);
+        std::memcpy(v_.data(), burst.data() + upd_off + KeyLen, BlockLen);
+        aes_.init_aes256_ecb_only(key_.cspan());
+        sec::secure_zero(burst);
+        ++reseed_counter_;
+        return;
+    }
+
     sec::SecretBytes<SeedLen> add_seed{};
     if (!additional_input.empty()) {
         block_cipher_df(additional_input, {}, {}, add_seed.span());
         update(add_seed.cspan());
     }
 
-    std::size_t off = 0;
-    while (off < out.size()) {
-        increment_v();
-        auto blk = aes_.encrypt_block(v_.cspan());
-        const std::size_t take = std::min<std::size_t>(16, out.size() - off);
-        std::memcpy(out.data() + off, blk.data(), take);
-        sec::secure_zero(blk);
-        off += take;
+    const std::size_t full_blocks = out.size() / 16;
+    if (full_blocks > 0) {
+        aes_.generate_ctr_be128_blocks(v_.span(), out.data(), full_blocks);
+    }
+    const std::size_t rem_off = full_blocks * 16;
+    if (rem_off < out.size()) {
+        alignas(16) std::array<std::uint8_t, 16> tail{};
+        aes_.generate_ctr_be128_blocks(v_.span(), tail.data(), 1);
+        std::memcpy(out.data() + rem_off, tail.data(), out.size() - rem_off);
+        sec::secure_zero(tail);
     }
 
     update(add_seed.cspan());
