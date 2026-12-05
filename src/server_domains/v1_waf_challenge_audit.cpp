@@ -209,11 +209,24 @@ WafEngineState& waf_engine() {
     return eng;
 }
 
-[[nodiscard]] bool is_waf_exempt_path(std::string_view p) noexcept {
-    return p.starts_with("/health") || p.starts_with("/ready") ||
-           p.starts_with("/api/binary/security/") || p.starts_with("/api/binary/admin/security/") ||
-           p.starts_with("/api/v2/admin/identity/") || p.starts_with("/api/ops/") ||
-           p == "/api/security/csp-report";
+[[nodiscard]] inline bool is_waf_exempt_path(std::string_view p) noexcept {
+    if (p.size() < 6 || p[0] != '/') return false;
+    switch (p[1]) {
+        case 'h': return p.starts_with("/health");
+        case 'r': return p.starts_with("/ready");
+        case 'a':
+            if (p.size() < 9 || p[2] != 'p' || p[3] != 'i' || p[4] != '/') return false;
+            switch (p[5]) {
+                case 'b':
+                    if (p.size() < 21) return false;
+                    return p.starts_with("/api/binary/security/") || p.starts_with("/api/binary/admin/security/");
+                case 'v': return p.starts_with("/api/v2/admin/identity/");
+                case 'o': return p.starts_with("/api/ops/");
+                case 's': return p == "/api/security/csp-report";
+                default: return false;
+            }
+        default: return false;
+    }
 }
 
 // Pure-std SVG + PCM WAV generators for Perception Challenges v2/v3
@@ -285,17 +298,17 @@ bool is_v1_read_only_circuit_breaker() noexcept {
 
 namespace {
 
-template <bool EmitResponse>
+template <bool EmitResponse, bool CountRequest = true>
 auto evaluate_waf_path(const http::Request& req, std::string_view path)
     -> std::conditional_t<EmitResponse, std::optional<http::Response>, bool> {
     using Result = std::conditional_t<EmitResponse, std::optional<http::Response>, bool>;
     auto& eng = waf_engine();
-    if constexpr (EmitResponse) eng.requests_inspected.add();
-    if (is_waf_exempt_path(path)) return {};
+    if constexpr (EmitResponse && CountRequest) eng.requests_inspected.add();
 
     // Single atomic load covers circuit breaker + IP/rule filters + crawler anti-spoof!
     const std::uint8_t mode = eng.fast_mode.load(std::memory_order_acquire);
-    if (mode == 0) return {};
+    if (mode == 0) [[likely]] return {};
+    if (is_waf_exempt_path(path)) return {};
 
     // 1. Global Read-Only Load Circuit-Breaker
     if ((mode & WafEngineState::kModeReadOnly) != 0 &&
@@ -406,6 +419,24 @@ auto evaluate_waf_path(const http::Request& req, std::string_view path)
 
 std::optional<http::Response> evaluate_v1_waf_shield(const http::Request& req) {
     return evaluate_waf_path<true>(req, req.path);
+}
+
+bool evaluate_v1_waf_shield_into(const http::Request& req, std::optional<http::Response>& out_blocked) {
+    auto& eng = waf_engine();
+    eng.requests_inspected.add();
+    const std::uint8_t mode = eng.fast_mode.load(std::memory_order_acquire);
+    if (mode == 0) [[likely]] return false;
+    if (is_waf_exempt_path(req.path)) return false;
+    // Fast inline check for crawler-only mode (default production config when block_spoofed_crawlers=true):
+    if (mode == WafEngineState::kModeCrawlerSpoof) [[likely]] {
+        auto ua = req.header("User-Agent");
+        if (!ua || ua->empty() || !ua_claims_search_crawler(*ua)) [[likely]] {
+            return false;
+        }
+    }
+    // Slow path (active rules/blocklists/crawler match/read-only): evaluate full policy without double-counting.
+    out_blocked = evaluate_waf_path<true, false>(req, req.path);
+    return out_blocked.has_value();
 }
 
 bool v1_waf_allows_passkey_availability(const http::Request& req) {

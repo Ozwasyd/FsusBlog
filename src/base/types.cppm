@@ -252,6 +252,7 @@ template <bool RejectNul = false>
 [[nodiscard]] bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept;
 [[nodiscard]] bool validate_utf8_no_nul_simd(std::span<const std::uint8_t> data) noexcept;
 void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexcept;
+[[nodiscard]] std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept;
 #endif
 
 } // namespace detail
@@ -457,22 +458,37 @@ alignas(64) inline constexpr auto B64DecodeUrl = build_b64_decode_lut(true);
 } // namespace detail
 
 // Hex & Base64 / Base64Url
-[[nodiscard]] inline std::string to_lower_hex(std::span<const std::uint8_t> data) {
-    std::string out;
-    out.resize(data.size() * 2);
-    char* dst = out.data();
+inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noexcept {
     const std::uint8_t* src = data.data();
     const std::size_t n = data.size();
 #if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
     if (n >= 16) {
         detail::to_lower_hex_simd(dst, src, n);
-        return out;
+        return;
     }
 #endif
     for (std::size_t i = 0; i < n; ++i) {
         std::uint16_t pair = detail::HexPairLut[src[i]];
         std::memcpy(dst + i * 2, &pair, 2);
     }
+}
+
+[[nodiscard]] inline std::size_t find_crlfcrlf(std::string_view sv, std::size_t from = 0) noexcept {
+    if (from >= sv.size() || sv.size() - from < 4) return std::string_view::npos;
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+    const std::size_t rem = sv.size() - from;
+    if (rem >= 19) {
+        const std::size_t pos = detail::find_crlfcrlf_simd(sv.data() + from, rem);
+        return (pos == std::string_view::npos) ? std::string_view::npos : (from + pos);
+    }
+#endif
+    return sv.find("\r\n\r\n", from);
+}
+
+[[nodiscard]] inline std::string to_lower_hex(std::span<const std::uint8_t> data) {
+    std::string out;
+    out.resize(data.size() * 2);
+    to_lower_hex_into(out.data(), data);
     return out;
 }
 

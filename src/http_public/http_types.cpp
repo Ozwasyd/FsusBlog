@@ -44,31 +44,38 @@ void parse_query_string(std::string_view raw, std::vector<std::pair<std::string,
     }
 }
 
-// Ordinary ASCII paths need neither URL decoding nor traversal checks.
+// Ordinary ASCII paths (including single-dot extensions like .aeds/.js/.css)
+// need neither URL decoding nor traversal checks when free of "..".
 [[nodiscard]] inline bool plain_request_path(std::string_view target) noexcept {
-    const auto plain_word = [](const char* p) {
+    bool has_dot = false;
+    const auto plain_word = [&](const char* p) noexcept {
         constexpr auto ones = 0x0101010101010101ULL;
         constexpr auto high = ones * 128;
-        const auto has_zero = [](std::uint64_t word) {
+        const auto has_zero = [](std::uint64_t word) noexcept {
             return ((word - ones) & ~word & high) != 0;
         };
         std::uint64_t word;
         std::memcpy(&word, p, sizeof word);
-        return !(word & high) && !has_zero(word ^ (ones * '?')) &&
-               !has_zero(word ^ (ones * '%')) && !has_zero(word ^ (ones * '.'));
+        if ((word & high) || has_zero(word) || has_zero(word ^ (ones * '?')) || has_zero(word ^ (ones * '%'))) {
+            return false;
+        }
+        if (has_zero(word ^ (ones * '.'))) has_dot = true;
+        return true;
     };
     if (target.size() < 8) {
         for (char c : target) {
-            if (static_cast<unsigned char>(c) >= 128 || c == '?' || c == '%' || c == '.') return false;
+            if (static_cast<unsigned char>(c) >= 128 || c == '\0' || c == '?' || c == '%') return false;
+            if (c == '.') has_dot = true;
         }
-        return true;
+    } else {
+        const auto* p = target.data();
+        const auto* last = p + target.size() - 8;
+        for (; p < last; p += 8) {
+            if (!plain_word(p)) return false;
+        }
+        if (!plain_word(last)) return false;
     }
-    const auto* p = target.data();
-    const auto* last = p + target.size() - 8;
-    for (; p < last; p += 8) {
-        if (!plain_word(p)) return false;
-    }
-    return plain_word(last);
+    return !has_dot || target.find("..") == std::string_view::npos;
 }
 
 } // namespace
@@ -280,6 +287,7 @@ void Request::index_header_slot(std::string_view name, std::size_t idx) noexcept
     const int slot = classify_fast_header(name);
     if (slot >= 0 && fast_hdr_idx_[static_cast<std::size_t>(slot)] < 0) {
         fast_hdr_idx_[static_cast<std::size_t>(slot)] = static_cast<std::int16_t>(idx);
+        if (slot == 11) accepts_gzip_cached_ = -1;
     }
 }
 
@@ -313,9 +321,35 @@ std::optional<std::string_view> Request::header(std::string_view name) const noe
 }
 
 bool Request::accepts_gzip() const noexcept {
-    auto ae = header("Accept-Encoding");
-    if (!ae || ae->empty()) return false;
-    std::string_view sv = *ae;
+    if (accepts_gzip_cached_ >= 0) [[likely]] {
+        return accepts_gzip_cached_ != 0;
+    }
+    std::string_view sv;
+    if (fast_hdr_indexed_) [[likely]] {
+        const std::int16_t idx = fast_hdr_idx_[11];
+        if (idx < 0 || static_cast<std::size_t>(idx) >= headers.size()) {
+            accepts_gzip_cached_ = 0;
+            return false;
+        }
+        sv = headers[static_cast<std::size_t>(idx)].value;
+    } else {
+        auto ae = header("Accept-Encoding");
+        if (!ae) {
+            accepts_gzip_cached_ = 0;
+            return false;
+        }
+        sv = *ae;
+    }
+    if (sv.empty()) {
+        accepts_gzip_cached_ = 0;
+        return false;
+    }
+    // Zero-loop fast path for standard browser/client Accept-Encoding strings
+    if (sv == "gzip" || sv == "gzip, deflate" || sv == "gzip, deflate, br" ||
+        sv == "gzip, deflate, br, zstd" || sv == "br, gzip" || sv == "zstd, br, gzip") [[likely]] {
+        accepts_gzip_cached_ = 1;
+        return true;
+    }
     while (!sv.empty()) {
         auto comma = sv.find(',');
         std::string_view item = trim_ows(comma == std::string_view::npos ? sv : sv.substr(0, comma));
@@ -330,11 +364,13 @@ bool Request::accepts_gzip() const noexcept {
             }
         }
         if (!rejected && (ascii_iequals(enc, "gzip") || ascii_iequals(enc, "x-gzip"))) {
+            accepts_gzip_cached_ = 1;
             return true;
         }
         if (comma == std::string_view::npos) break;
         sv.remove_prefix(comma + 1);
     }
+    accepts_gzip_cached_ = 0;
     return false;
 }
 

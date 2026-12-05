@@ -802,6 +802,10 @@ public:
         return false;
     }
 
+    [[nodiscard]] const std::atomic<std::int64_t>* valid_until_ns_ptr() const noexcept {
+        return &valid_until_ns_;
+    }
+
     void require_current() const {
         if (!is_current()) throw PublicUnavailableError();
     }

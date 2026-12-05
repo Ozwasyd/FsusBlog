@@ -79,8 +79,15 @@ public:
     std::array<std::int16_t, kFastHdrSlots> fast_hdr_idx_{
         -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     bool fast_hdr_indexed_ = false;
+    mutable std::int8_t accepts_gzip_cached_ = -1; // -1 = unknown, 0 = no, 1 = yes
 
     void index_header_slot(std::string_view name, std::size_t idx) noexcept;
+    void set_fast_header_slot(std::size_t slot, std::size_t idx) noexcept {
+        if (slot < kFastHdrSlots && idx < 32767 && fast_hdr_idx_[slot] < 0) {
+            fast_hdr_idx_[slot] = static_cast<std::int16_t>(idx);
+        }
+    }
+    void set_accepts_gzip_cached(bool v) noexcept { accepts_gzip_cached_ = v ? 1 : 0; }
     void add_header(std::string&& name, std::string&& value);
     void add_header_sv(std::string_view name, std::string_view value);
     void mark_headers_indexed() noexcept { fast_hdr_indexed_ = true; }
@@ -123,6 +130,7 @@ public:
         body.clear();
         fast_hdr_idx_.fill(-1);
         fast_hdr_indexed_ = false;
+        accepts_gzip_cached_ = -1;
     }
 };
 
@@ -485,6 +493,8 @@ struct HttpServerStats {
 
 struct RequestPipelineConfig {
     std::function<bool()> lease_is_current;
+    // Optional fast-path pointer to InstanceLease::valid_until_ns_ (avoids std::function + extra monotonic_ns() per request).
+    const std::atomic<std::int64_t>* lease_valid_until_ns = nullptr;
     bool trust_loopback_proxy = false;
     bool public_media_enabled = false;
     bool has_publication_proofs = false;
@@ -509,6 +519,8 @@ struct RequestPipelineConfig {
     int write_stall_timeout_ms = 30'000;
     std::function<void(const Request&, int status)> observe_traffic;
     std::function<std::optional<Response>(const Request&)> pre_route_shield;
+    // Optional zero-overhead direct function pointer for WAF pre-route shield (avoids std::function + Response ctor on allow path).
+    bool (*pre_route_shield_into)(const Request&, std::optional<Response>&) = nullptr;
 };
 
 [[nodiscard]] std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_space = false);
