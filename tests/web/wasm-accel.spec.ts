@@ -858,4 +858,76 @@ test('PodWriter ASCII fast path, DataView-free AEDS codec, and flat podField.rec
   })
   const sample = { id: 9876543210n, active: true, slug: 'phase-21-wasm', title: '前端加速 🚀', tags: [1, 42, -7] }
   assert.deepEqual(decodeRec(encodeRec(sample)), sample)
+
+  // 4. Non-zero byteOffset subarray decodeFrame + 4-byte emoji exact byte limits
+  const padded = new Uint8Array(frame.length + 19)
+  padded.set(frame, 11)
+  const subParsed = decodeFrame(padded.subarray(11, 11 + frame.length), FrameType.EmptySuccess)
+  assert.deepEqual(subParsed.payload, payload)
+
+  assert.equal(decodePod(writePod(w => w.text('a😀', 5)), r => r.text(5)), 'a😀')
+  assert.throws(() => writePod(w => w.text('a😀', 4)), ProtocolError)
+  const emojis = '😀'.repeat(100)
+  assert.equal(decodePod(writePod(w => w.text(emojis, 400)), r => r.text(400)), emojis)
+  assert.throws(() => writePod(w => w.text(emojis, 399)), ProtocolError)
+})
+
+test('Wasm FSPK handles >300 KiB memory.grow shards, empty/max hash counts, and corrupt LEB128 varints', () => {
+  const bigDocs: SyntheticDoc[] = Array.from({ length: 4000 }, (_, i) => ({
+    id: i + 1,
+    title: `Doc ${i + 1}`,
+    summary: `Summary payload ${i + 1}`,
+    length: 10 + (i % 7),
+    views: i,
+    publishedAt: 1_700_000_000_000 + i * 1000,
+  }))
+  const hBig = hashTerm32('memorygrow')
+  const bigPage = buildSyntheticFspkPage(bigDocs, [{
+    hash: hBig,
+    idf: 1.5,
+    postings: bigDocs.map(d => ({
+      docId: d.id, titleBucket: 1, metaBucket: 0, bodyBucket: 1, positions: [],
+    })),
+  }])
+  const bigShard = bigPage.subarray(L.SearchPackagePayloadOffset)
+  assert.ok(bigShard.byteLength > 300_000)
+
+  const expectedLen = bigDocs.reduce((acc, d) => acc + d.length, 0)
+  const dfBig = fspkAccumulateDfWasm(bigShard, [hBig, hashTerm32('absent')])
+  assert.ok(dfBig !== null)
+  assert.equal(dfBig.docCount, 4000)
+  assert.equal(dfBig.totalDocLength, expectedLen)
+  assert.deepEqual(Array.from(dfBig.dfs), [4000, 0])
+
+  const dfZeroHashes = fspkAccumulateDfWasm(bigShard, [])
+  assert.ok(dfZeroHashes !== null && dfZeroHashes.docCount === 4000 && dfZeroHashes.dfs.length === 0)
+
+  const h256 = Array.from({ length: 256 }, (_, i) => i === 255 ? hBig : ((i + 1) * 2654435761) >>> 0)
+  const df256 = fspkAccumulateDfWasm(bigShard, h256)
+  assert.ok(df256 !== null && df256.dfs[255] === 4000)
+  assert.equal(fspkAccumulateDfWasm(bigShard, [...h256, 999]), null)
+
+  const grownScore = withFspkScorePageWasm(bigShard, [hBig], 4000, (scores, rows) => {
+    assert.equal(rows.length, 4000)
+    assert.equal(fspkAccumulateDfWasm(bigShard, [hBig]), null)
+    return scores[0] > 0 && scores[3999] > 0
+  })
+  assert.equal(grownScore, true)
+
+  // Corrupt LEB128 varints at exact posting boundary must fail closed to null
+  for (const badVint of [[0x80], [0x81, 0x00], [0x81, 0x81, 0x81, 0x81, 0x10]]) {
+    const tinyPage = buildSyntheticFspkPage([bigDocs[0]], [{
+      hash: hBig,
+      idf: 1.5,
+      postings: [{ docId: 1, titleBucket: 1, metaBucket: 0, bodyBucket: 1, positions: [] }],
+    }])
+    const shard = tinyPage.subarray(L.SearchPackagePayloadOffset).slice()
+    const dv = new DataView(shard.buffer)
+    const termAt = dv.getUint32(36, true)
+    const postAt = dv.getUint32(60, true)
+    dv.setUint32(termAt + 12, badVint.length, true)
+    dv.setUint32(64, badVint.length, true)
+    shard.set(badVint, postAt)
+    assert.equal(fspkAccumulateDfWasm(shard, [hBig]), null)
+  }
 })

@@ -960,8 +960,6 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     if (decoded_out) {
         *decoded_out = std::move(*decoded);
         if (out_view) *out_view = *decoded_out;
-    } else if (out_view) {
-        *out_view = val_sv;
     }
     return true;
 }
@@ -1518,10 +1516,14 @@ Router::MatchResult Router::match(
     if (head_get) {
         for (std::size_t k = 0; k < head_n; ++k) {
             const auto& sp = head_params[k];
-            out_params.emplace_back(
-                std::piecewise_construct,
-                std::forward_as_tuple(sp.name),
-                std::forward_as_tuple(sp.val));
+            if (sp.dec_idx >= 0) [[unlikely]] {
+                out_params.emplace_back(std::string(sp.name), std::move(decoded_pool[static_cast<std::size_t>(sp.dec_idx)]));
+            } else {
+                out_params.emplace_back(
+                    std::piecewise_construct,
+                    std::forward_as_tuple(sp.name),
+                    std::forward_as_tuple(sp.val));
+            }
         }
         res.handler = &head_get->handler;
         res.meta = head_get->meta;

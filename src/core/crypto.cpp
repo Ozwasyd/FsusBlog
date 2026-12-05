@@ -4045,7 +4045,7 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
 // Fast variable-time Binary Extended GCD inversion a^-1 mod M for PUBLIC inputs (6x faster than Fermat!).
 // Strictly used only on public inputs (e.g., ECDSA verify signature s & public key Q); secret ops stay constant-time.
 [[nodiscard]] inline U256 u256_inv_mod_vartime(const U256& a, const U256& mod) noexcept {
-    if (u256_is_zero(a)) return {0, 0, 0, 0};
+    if (u256_is_zero(a) || u256_cmp(a, mod) >= 0 || (mod[0] & 1ULL) == 0ULL) return {0, 0, 0, 0};
     U256 u = a;
     U256 v = mod;
     U256 x1 = {1, 0, 0, 0};
@@ -4129,9 +4129,11 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
         }
         if (u256_cmp(u, v) >= 0) {
             sub_raw(u, v);
+            if (u256_is_zero(u)) [[unlikely]] return {0, 0, 0, 0};
             x1 = u256_sub_mod(x1, x2, mod);
         } else {
             sub_raw(v, u);
+            if (u256_is_zero(v)) [[unlikely]] return {0, 0, 0, 0};
             x2 = u256_sub_mod(x2, x1, mod);
         }
     }

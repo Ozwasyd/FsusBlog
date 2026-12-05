@@ -18,6 +18,7 @@ from tests.support.aeds_client import (
     decode_mfa_challenge_result_proof,
     decode_passkey_login_begin,
     encode_aeds,
+    make_tiny_png,
 )
 
 
@@ -498,6 +499,53 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
                     AND receipt.command_id = '{retract_key}'
                 WHERE a.id = {article_id}
             """), "t")
+
+    def test_07_cold_connection_idempotent_publish_and_media_retry(self) -> None:
+        with isolated_stack(prefix="fsusv3_cold_idem_") as s:
+            _, _, auth = s.ensure_admin()
+
+            # 1. Create and publish an article with an explicit idempotency key
+            save_title, save_body = aeds_text("Cold Idempotency Title"), aeds_text("Cold Idempotency Body")
+            save_pay = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + save_title + save_body
+            st, _, _, raw = s.req("POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, save_pay), auth)
+            self.assertEqual(st, 200, raw)
+            art_id, rev = struct.unpack_from("<iq", decode_aeds(raw)[1])
+
+            pub_cmd = uuid.uuid4()
+            pub_pay = encode_aeds(32771, struct.pack("<iq", art_id, rev) + pub_cmd.bytes + save_title + save_body)
+            st, _, _, pub_first = s.req("POST", "/api/v2/authoring/publish.aeds", pub_pay, auth)
+            self.assertEqual(st, 200, pub_first)
+
+            # 2. Upload private media with an explicit idempotency key
+            media_cmd = uuid.uuid4()
+            png_bytes = make_tiny_png((0x11, 0x22, 0x33, 0xFF))
+            media_hdrs = {
+                **auth,
+                "Content-Type": "image/png",
+                "X-Fsus-Client-Mutation-Id": str(media_cmd),
+            }
+            st, _, _, media_first = s.req("POST", "/api/v2/media/upload.aeds?name=cold.png", png_bytes, media_hdrs)
+            self.assertEqual(st, 200, media_first)
+
+            # 3. Restart server so PG prepared-statement cache is completely cold (text-format BYTEA on first query)
+            s.restart_server()
+
+            # 4. Replaying identical Publish on a cold PG connection MUST succeed with identical receipt (not 409)
+            st, _, _, pub_retry = s.req("POST", "/api/v2/authoring/publish.aeds", pub_pay, auth)
+            self.assertEqual((st, pub_retry), (200, pub_first))
+
+            # 5. Replaying identical Private Media upload on a cold PG connection MUST succeed (not 409)
+            st, _, _, media_retry = s.req("POST", "/api/v2/media/upload.aeds?name=cold.png", png_bytes, media_hdrs)
+            self.assertEqual((st, media_retry), (200, media_first))
+
+            # 6. Reusing either idempotency key with a DIFFERENT payload MUST still reject with 409
+            diff_pub = encode_aeds(
+                32771,
+                struct.pack("<iq", art_id, rev) + pub_cmd.bytes + aeds_text("Tampered Title") + save_body,
+            )
+            self.assertEqual(s.req("POST", "/api/v2/authoring/publish.aeds", diff_pub, auth)[0], 409)
+            diff_png = make_tiny_png((0xAA, 0xBB, 0xCC, 0xFF))
+            self.assertEqual(s.req("POST", "/api/v2/media/upload.aeds?name=cold.png", diff_png, media_hdrs)[0], 409)
 
 
 if __name__ == "__main__":

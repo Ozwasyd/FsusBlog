@@ -134,8 +134,10 @@ struct PgQueryScheduler::Impl {
     void accept_pending() noexcept {
         const std::size_t words = capacity > 64 ? 2uz : 1uz;
         for (std::size_t w = 0; w < words; ++w) {
-            if (ready_mask_[w].load(std::memory_order_relaxed) == 0) continue;
-            std::uint64_t m = ready_mask_[w].exchange(0, std::memory_order_acquire);
+            // Pair seq_cst load (LDAR on ARM64) with EventPoller::wait()'s seq_cst clear (STLR)
+            // so StoreLoad reordering cannot miss a wake-suppressed ready bit.
+            if (ready_mask_[w].load(std::memory_order_seq_cst) == 0) continue;
+            std::uint64_t m = ready_mask_[w].exchange(0, std::memory_order_acq_rel);
             while (m != 0) {
                 const unsigned b = static_cast<unsigned>(std::countr_zero(m));
                 m &= m - 1ULL;
@@ -264,7 +266,7 @@ bool PgQueryScheduler::submit(PgPool::Lease lease, std::string_view sql, std::sp
         impl_->state_.fetch_sub(1, std::memory_order_acq_rel);
         throw;
     }
-    impl_->ready_mask_[idx >> 6].fetch_or(1ULL << (idx & 63u), std::memory_order_release);
+    impl_->ready_mask_[idx >> 6].fetch_or(1ULL << (idx & 63u), std::memory_order_seq_cst);
     impl_->poller.wake();
     return true;
 }
