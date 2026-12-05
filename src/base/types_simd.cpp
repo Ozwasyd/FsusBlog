@@ -45,6 +45,26 @@ bool validate_utf8_arm64(std::span<const std::uint8_t> data) noexcept {
     const std::uint8_t* ptr = data.data();
     std::size_t rem = data.size();
 
+    // Fast 64-byte + 16-byte ASCII prefix bypass BEFORE loading the 8 UTF-8 LUT vectors
+    while (rem >= 64) {
+        const uint8x16_t a = vld1q_u8(ptr);
+        const uint8x16_t b = vld1q_u8(ptr + 16);
+        const uint8x16_t c = vld1q_u8(ptr + 32);
+        const uint8x16_t d = vld1q_u8(ptr + 48);
+        if constexpr (RejectNul) {
+            if (vminvq_u8(vminq_u8(vminq_u8(a, b), vminq_u8(c, d))) == 0u) return false;
+        }
+        if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) < 0x80u) {
+            ptr += 64;
+            rem -= 64;
+            continue;
+        }
+        break;
+    }
+    if (rem < 64) {
+        if (try_ascii_swar_short<RejectNul>(ptr, rem)) [[likely]] return true;
+    }
+
     const uint8x16_t t1_hi = vld1q_u8(kUtf8T1Hi);
     const uint8x16_t t1_lo = vld1q_u8(kUtf8T1Lo);
     const uint8x16_t t2_hi = vld1q_u8(kUtf8T2Hi);
@@ -83,23 +103,6 @@ bool validate_utf8_arm64(std::span<const std::uint8_t> data) noexcept {
         err = vorrq_u8(err, check_utf8_raw(prev, curr));
         prev = curr;
     };
-
-    // Fast 64-byte ASCII prefix bypass
-    while (rem >= 64) {
-        const uint8x16_t a = vld1q_u8(ptr);
-        const uint8x16_t b = vld1q_u8(ptr + 16);
-        const uint8x16_t c = vld1q_u8(ptr + 32);
-        const uint8x16_t d = vld1q_u8(ptr + 48);
-        if constexpr (RejectNul) {
-            if (vminvq_u8(vminq_u8(vminq_u8(a, b), vminq_u8(c, d))) == 0u) return false;
-        }
-        if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) < 0x80u) {
-            ptr += 64;
-            rem -= 64;
-            continue;
-        }
-        break;
-    }
 
     // 64-byte (4x16B) unrolled main loop: adaptive ASCII/UTF-8 mode avoids wasted umaxv+fmov on CJK runs!
     bool ascii_hint = false;

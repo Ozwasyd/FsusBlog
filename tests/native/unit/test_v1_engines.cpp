@@ -1017,6 +1017,49 @@ void test_wave3_vm_safety_and_quota_regressions() {
         check(r.has_value() && *r == "undefined|undefined|undefined|abc|ab",
               "JS VM handles NaN/Inf/fractional indexing and extreme slice/substring bounds without UB");
     }
+
+    // 9. Phase 34: Lemire fastmod / JmpModNeq0 parity across edge numbers, SWAR RegExp & tick-deadline timeout
+    {
+        const char* lua_mod_edge = R"(
+            local hits = 0
+            for i = 0, 30 do
+                if i % 3 == 0 then hits = hits + 1 end
+            end
+            local neg = ((-6) % 3 == 0) and 1 or 0
+            local frac = ((3.5) % 3 == 0) and 1 or 0
+            local fdiv = ((3.0) % 1.5 == 0) and 1 or 0
+            local big = ((3000000000) % 3 == 0) and 1 or 0
+            local big1 = ((3000000001) % 3 == 0) and 1 or 0
+            return hits * 10000 + neg * 1000 + frac * 100 + fdiv * 10 + big - big1
+        )";
+        auto lm = lua::eval_sandboxed_lua(lua_mod_edge, 200);
+        check(lm.ok && lm.result_json == "111011",
+              "Lua JmpModNeq0 / Lemire fastmod matches exact Lua modulo semantics on 0/neg/frac/>2^31");
+
+        const char* js_mod_rx = R"(
+            export default {
+                id: "phase34-vm",
+                hooks: {
+                    "markdown.render.before": (ctx) => {
+                        let c = 0;
+                        for (let i = 0; i <= 30; i++) if (i % 3 === 0) c++;
+                        if ((-6) % 3 === 0) c += 100;
+                        if ((3.5) % 3 === 0) c += 1000;
+                        if ((3000000000) % 3 === 0) c += 10000;
+                        const rx = new RegExp("v3|fast|tail", "i");
+                        const m1 = rx.test("hello V3 world") ? 1 : 0;
+                        const m2 = rx.test("0123456789abcdefTAIL") ? 2 : 0;
+                        const m3 = rx.test("no-match-at-all-here") ? 4 : 0;
+                        const m4 = rx.test("FaSt") ? 8 : 0;
+                        return String(c) + ":" + String(m1 + m2 + m3 + m4);
+                    }
+                }
+            };
+        )";
+        auto jm = js::run_pure_plugin({"phase34-vm", js_mod_rx, "x", 200});
+        check(jm.has_value() && *jm == "10111:11",
+              "JS JmpModNeq0 / fastmod and SWAR ascii_ci_contains RegExp match exact semantics");
+    }
     std::cout << "  [PASS] Wave-3 Lua/JS VM Memory-Safety & Deterministic Quota Hardening\n";
 }
 

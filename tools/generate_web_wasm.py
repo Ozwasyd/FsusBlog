@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic, zero-dependency WebAssembly MVP generator for FsusBlogV3 frontend hot paths.
+"""Deterministic, zero-dependency WebAssembly SIMD128 generator for FsusBlogV3 frontend hot paths.
 
 Emits web/src/Contracts/wasm-accel.generated.ts containing an embedded, verified Wasm module with:
   - crc16_modbus(ptr, len) -> i32           (Slice-by-8 table in linear memory)
@@ -47,6 +47,7 @@ I32 = 0x7F
 I64 = 0x7E
 F32 = 0x7D
 F64 = 0x7C
+V128 = 0x7B
 VOID = 0x40
 
 # Memory layout constants
@@ -59,6 +60,11 @@ SHA256_BLK_ADDR = 0x1300
 POW_DIGITS_ADDR = 0x1380
 SHA256_H_ADDR = 0x1400
 FSPK_TF_ADDR = 0x1420
+# 16-byte aligned Wasm SIMD128 4-way SHA-256 PoW scratch buffers (0x1480..0x18FF, before DATA_OFFSET=0x2000)
+SHA256_H4_ADDR = 0x1480       # 8 * 16 B = 128 B (H[0..7] across 4 lanes)
+SHA256_W4_BLK0_ADDR = 0x1500  # 16 * 16 B = 256 B (block 0 BE words across 4 lanes)
+SHA256_W4_BLK1_ADDR = 0x1600  # 16 * 16 B = 256 B (block 1 BE words across 4 lanes; contiguous with BLK0!)
+POW_BLK4_ADDR = 0x1700        # 4 * 128 B = 512 B (4-lane padded byte scratch)
 DATA_OFFSET = 0x2000
 
 FSPK_TF_TABLE = bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 30, 50, 100, 140])
@@ -273,6 +279,47 @@ class WasmFunc:
     def f64_div(self) -> None: self.op(0xA3)
     def f64_convert_i32_u(self) -> None: self.op(0xB8)
     def f64_promote_f32(self) -> None: self.op(0xBB)
+
+    # WebAssembly SIMD128 (0xFD prefix)
+    def simd_op(self, subop: int) -> None:
+        self.op(0xFD)
+        self.raw(uleb(subop))
+
+    def v128_load(self, offset: int = 0, align: int = 4) -> None:
+        self.simd_op(0x00)
+        self.raw(uleb(align) + uleb(offset))
+
+    def v128_load32_splat(self, offset: int = 0, align: int = 2) -> None:
+        self.simd_op(0x09)
+        self.raw(uleb(align) + uleb(offset))
+
+    def v128_store(self, offset: int = 0, align: int = 4) -> None:
+        self.simd_op(0x0B)
+        self.raw(uleb(align) + uleb(offset))
+
+    def v128_const_i32x4(self, a: int, b: int, c: int, d: int) -> None:
+        self.simd_op(0x0C)
+        self.raw(struct.pack("<4I", a & 0xFFFFFFFF, b & 0xFFFFFFFF, c & 0xFFFFFFFF, d & 0xFFFFFFFF))
+
+    def i32x4_splat(self) -> None: self.simd_op(0x11)
+    def i32x4_extract_lane(self, lane: int) -> None:
+        self.simd_op(0x1B)
+        self.op(lane)
+
+    def i32x4_replace_lane(self, lane: int) -> None:
+        self.simd_op(0x1C)
+        self.op(lane)
+
+    def i32x4_eq(self) -> None: self.simd_op(0x37)
+    def i32x4_lt_u(self) -> None: self.simd_op(0x3A)
+    def v128_and(self) -> None: self.simd_op(0x4E)
+    def v128_or(self) -> None: self.simd_op(0x50)
+    def v128_xor(self) -> None: self.simd_op(0x51)
+    def v128_bitselect(self) -> None: self.simd_op(0x52)
+    def v128_any_true(self) -> None: self.simd_op(0x53)
+    def i32x4_shl(self) -> None: self.simd_op(0xAB)
+    def i32x4_shr_u(self) -> None: self.simd_op(0xAD)
+    def i32x4_add(self) -> None: self.simd_op(0xAE)
 
     def encode_body(self) -> bytes:
         # Group consecutive locals of identical type
@@ -669,6 +716,119 @@ def build_fn_sha256_compress() -> WasmFunc:
     return f
 
 
+def build_fn_sha256_compress_x4() -> WasmFunc:
+    """Compact 16-round-unrolled 4-way Wasm SIMD128 (i32x4) FIPS 180-4 SHA-256 compression.
+
+    Compresses 4 independent SHA-256 lanes simultaneously from 16 pre-transposed big-endian v128
+    message words at w_ptr[0..15] against 8 v128 state words at SHA256_H4_ADDR[0..7]. Uses
+    v128.load32_splat from SHA256_K_ADDR, single-instruction v128.bitselect Ch, 2-instruction
+    bitselect Maj, and 16-round unrolling (0 register shuffles, half the code size for L1i fit).
+    """
+    f = WasmFunc([I32], [])
+    w_ptr = 0
+    w = [f.alloc_local(V128) for _ in range(16)]
+    st = [f.alloc_local(V128) for _ in range(8)]  # a, b, c, d, e, fl, g, h
+    t1 = f.alloc_local(V128)
+    t2 = f.alloc_local(V128)
+    k_ptr = f.alloc_local(I32)
+
+    def emit_rotr_v(loc: int, shift: int) -> None:
+        f.get(loc); f.i32_const(shift); f.i32x4_shr_u()
+        f.get(loc); f.i32_const(32 - shift); f.i32x4_shl()
+        f.v128_or()
+
+    # 1. Load 16 pre-transposed big-endian v128 message words into registers w[0..15]
+    for idx in range(16):
+        f.get(w_ptr)
+        f.v128_load(idx * 16, align=4)
+        f.set(w[idx])
+
+    # 2. Load 8 v128 state words from SHA256_H4_ADDR into registers st[0..7]
+    for idx in range(8):
+        f.i32_const(SHA256_H4_ADDR + idx * 16)
+        f.v128_load(0, align=4)
+        f.set(st[idx])
+
+    def emit_round_body(a, b, c, d, e, fl, g, h, wr, k_load_fn):
+        # Break the e -> t1 -> e critical path!
+        # (h + K + wr) has zero dependency on e; Ch(e, fl, g) takes 1 cycle while S1(e) takes 4 cycles,
+        # so ((h + K + wr) + Ch) completes in parallel with S1(e), leaving only 1 final add on S1(e)!
+        f.get(h)
+        k_load_fn()
+        f.i32x4_add()
+        f.get(wr); f.i32x4_add()
+        f.get(fl); f.get(g); f.get(e); f.v128_bitselect()
+        f.i32x4_add()
+        emit_rotr_v(e, 6)
+        emit_rotr_v(e, 11); f.v128_xor()
+        emit_rotr_v(e, 25); f.v128_xor()
+        f.i32x4_add()
+        f.set(t1)
+
+        # t2 = S0(a) + bitselect(c, b, a ^ b)
+        emit_rotr_v(a, 2)
+        emit_rotr_v(a, 13); f.v128_xor()
+        emit_rotr_v(a, 22); f.v128_xor()
+        f.get(c); f.get(b); f.get(a); f.get(b); f.v128_xor(); f.v128_bitselect()
+        f.i32x4_add()
+        f.set(t2)
+
+        f.get(d); f.get(t1); f.i32x4_add(); f.set(d)
+        f.get(t1); f.get(t2); f.i32x4_add(); f.set(h)
+
+    # 3a. Rounds 0..15 (no message schedule expansion)
+    a, b, c, d, e, fl, g, h = st
+    for r in range(16):
+        emit_round_body(
+            a, b, c, d, e, fl, g, h, w[r],
+            lambda r=r: (f.i32_const(0), f.v128_load32_splat(SHA256_K_ADDR + r * 4, align=2)),
+        )
+        a, b, c, d, e, fl, g, h = h, a, b, c, d, e, fl, g
+
+    # 3b. Rounds 16..63: 3 iterations x 16 unrolled rounds (16 % 8 == 0 => zero register copies!)
+    f.i32_const(SHA256_K_ADDR + 64); f.set(k_ptr)
+    f.loop()
+    for r in range(16):
+        wr = w[r]
+        w_m15 = w[(r + 1) & 15]
+        w_m7 = w[(r + 9) & 15]
+        w_m2 = w[(r + 14) & 15]
+        f.get(wr)
+        emit_rotr_v(w_m15, 7)
+        emit_rotr_v(w_m15, 18); f.v128_xor()
+        f.get(w_m15); f.i32_const(3); f.i32x4_shr_u(); f.v128_xor()
+        f.i32x4_add()
+        f.get(w_m7); f.i32x4_add()
+        emit_rotr_v(w_m2, 17)
+        emit_rotr_v(w_m2, 19); f.v128_xor()
+        f.get(w_m2); f.i32_const(10); f.i32x4_shr_u(); f.v128_xor()
+        f.i32x4_add()
+        f.set(wr)
+
+        emit_round_body(
+            a, b, c, d, e, fl, g, h, wr,
+            lambda r=r: (f.get(k_ptr), f.v128_load32_splat(r * 4, align=2)),
+        )
+        a, b, c, d, e, fl, g, h = h, a, b, c, d, e, fl, g
+
+    f.get(k_ptr); f.i32_const(64); f.i32_add(); f.tee(k_ptr)
+    f.i32_const(SHA256_K_ADDR + 256); f.i32_lt_u()
+    f.br_if(0)
+    f.end()
+
+    # 4. Accumulate back into SHA256_H4_ADDR[0..7]
+    for idx, loc in enumerate([a, b, c, d, e, fl, g, h]):
+        addr = SHA256_H4_ADDR + idx * 16
+        f.i32_const(addr)
+        f.i32_const(addr)
+        f.v128_load(0, align=4)
+        f.get(loc)
+        f.i32x4_add()
+        f.v128_store(0, align=4)
+
+    return f
+
+
 def emit_sha256_init_iv(f: WasmFunc) -> None:
     for idx, iv in enumerate(SHA256_IV):
         f.i32_const(SHA256_H_ADDR + idx * 4)
@@ -797,11 +957,14 @@ def build_fn_sha256_once(compress_idx: int) -> WasmFunc:
     return f
 
 
-def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
+def build_fn_sha256_pow_batch(compress_idx: int, compress_x4_idx: int) -> WasmFunc:
     """fn(prefix_len, suffix_len, start_nonce, count, difficulty) -> i32 (-1 if none found).
 
-    When prefix_len >= 64 (production 64-byte salt + ':'), precomputes the SHA-256 block-0
-    midstate ONCE into 8 Wasm i32 locals so every nonce compresses only block 1 (2x speedup).
+    Processes 4 consecutive nonces simultaneously using Wasm SIMD128 (i32x4) sha256_compress_x4
+    inside constant-digit-length segments (hoisting suffix, padding, bit-length, and unchanged
+    message words out of the inner loop, with single-word vector-add delta on 70% of batches),
+    precomputed block-0 midstate when prefix_len >= 64, 2-instruction SIMD leading-zero screen,
+    and exact ascending lane-order + scalar tail handling across power-of-10 boundaries.
     """
     f = WasmFunc([I32, I32, I32, I32, I32], [I32])
     prefix_len, suffix_len, start_nonce, count, difficulty = 0, 1, 2, 3, 4
@@ -817,7 +980,56 @@ def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
     has_midstate = f.alloc_local(I32)
     mid = [f.alloc_local(I32) for _ in range(8)]
 
-    # Guard: prefix_len + 10 + suffix_len <= 119 and difficulty in [1, 64]
+    # SIMD128 locals
+    next_pow10 = f.alloc_local(I32)
+    seg_end = f.alloc_local(I32)
+    w_start = f.alloc_local(I32)
+    w_end = f.alloc_local(I32)
+    last_word = f.alloc_local(I32)
+    last_shift = f.alloc_local(I32)
+    w_idx = f.alloc_local(I32)
+    j = f.alloc_local(I32)
+    tmp = f.alloc_local(I32)
+    lane_base = f.alloc_local(I32)
+    is_le31 = f.alloc_local(I32)
+    units = f.alloc_local(I32)
+    carry = f.alloc_local(I32)
+
+    mid_v = [f.alloc_local(V128) for _ in range(8)]
+    iv_v = [f.alloc_local(V128) for _ in range(8)]
+    thresh_v = f.alloc_local(V128)
+    zero_v = f.alloc_local(V128)
+    delta_v = f.alloc_local(V128)
+    h0_v = f.alloc_local(V128)
+    vec_tmp = f.alloc_local(V128)
+
+    def emit_load_be32_from(addr_emitter) -> None:
+        addr_emitter()
+        f.i32_load(0, align=0)
+        f.tee(tmp)
+        f.i32_const(8); f.i32_rotr()
+        f.i32_const(0xFF00FF00); f.i32_and()
+        f.get(tmp)
+        f.i32_const(8); f.i32_rotl()
+        f.i32_const(0x00FF00FF); f.i32_and()
+        f.i32_or()
+
+    def emit_format_fixed_dlen(val_emitter, dst_base_const: int) -> None:
+        # Formats val as exactly dlen ASCII decimal digits at dst_base_const + prefix_len
+        val_emitter()
+        f.set(v)
+        f.get(dlen); f.set(j)
+        f.loop()
+        f.get(j); f.i32_const(1); f.i32_sub(); f.tee(j)
+        f.get(prefix_len); f.i32_add(); f.i32_const(dst_base_const); f.i32_add()
+        f.get(v); f.i32_const(10); f.i32_rem_u(); f.i32_const(48); f.i32_add()
+        f.i32_store8(0)
+        f.get(v); f.i32_const(10); f.i32_div_u(); f.set(v)
+        f.get(j)
+        f.br_if(0)
+        f.end()
+
+    # Guard: prefix_len + 10 + suffix_len <= 119
     f.get(prefix_len); f.get(suffix_len); f.i32_add()
     f.i32_const(109)
     f.i32_gt_u()
@@ -848,47 +1060,340 @@ def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
     for idx in range(8):
         f.i32_const(SHA256_H_ADDR + idx * 4)
         f.i32_load(0, align=2)
-        f.set(mid[idx])
+        f.tee(mid[idx])
+        f.i32x4_splat()
+        f.set(mid_v[idx])
+    f.else_()
+    for idx, iv in enumerate(SHA256_IV):
+        f.i32_const(iv); f.i32x4_splat(); f.set(iv_v[idx])
+    f.end()
+
+    # Precompute SIMD difficulty screen vectors
+    f.i32_const(0); f.i32x4_splat(); f.set(zero_v)
+    f.get(difficulty); f.i32_const(31); f.i32_le_u(); f.tee(is_le31)
+    f.if_()
+    f.i32_const(1)
+    f.i32_const(32); f.get(difficulty); f.i32_sub()
+    f.i32_shl()
+    f.i32x4_splat()
+    f.set(thresh_v)
     f.end()
 
     f.get(start_nonce); f.set(nonce)
     f.get(start_nonce); f.get(count); f.i32_add(); f.set(end_nonce)
 
-    # Main PoW nonce loop
+    # Outer loop over constant-digit-length segments
     f.block()
     f.loop()
     f.get(nonce); f.get(end_nonce); f.i32_ge_u(); f.br_if(1)
 
-    # Format decimal ASCII nonce at SHA256_BLK_ADDR + prefix_len
-    f.get(prefix_len); f.set(pos)
-    f.get(nonce); f.i32_eqz()
+    # Compute dlen and next_pow10 for current nonce (overflow-safe across full u32 range)
+    f.get(nonce); f.i32_const(1_000_000_000); f.i32_ge_u()
     f.if_()
-    f.get(pos); f.i32_const(SHA256_BLK_ADDR); f.i32_add()
-    f.i32_const(48)  # '0'
-    f.i32_store8(0)
-    f.get(pos); f.i32_const(1); f.i32_add(); f.set(pos)
+    f.i32_const(10); f.set(dlen)
+    f.i32_const(-1); f.set(next_pow10)  # 0xFFFFFFFF
     f.else_()
-    f.get(nonce); f.set(v)
-    f.i32_const(0); f.set(dlen)
+    f.i32_const(1); f.set(dlen)
+    f.i32_const(10); f.set(next_pow10)
+    f.block()
     f.loop()
-    f.get(dlen); f.i32_const(POW_DIGITS_ADDR); f.i32_add()
-    f.get(v); f.i32_const(10); f.i32_rem_u(); f.i32_const(48); f.i32_add()
-    f.i32_store8(0)
+    f.get(nonce); f.get(next_pow10); f.i32_lt_u(); f.br_if(1)
+    f.get(next_pow10); f.i32_const(10); f.i32_mul(); f.set(next_pow10)
     f.get(dlen); f.i32_const(1); f.i32_add(); f.set(dlen)
-    f.get(v); f.i32_const(10); f.i32_div_u(); f.tee(v)
-    f.br_if(0)
+    f.br(0)
     f.end()
-    # Reverse copy digits into SHA256_BLK_ADDR + pos
+    f.end()
+    f.end()
+
+    # seg_end = min_u(end_nonce, next_pow10)
+    f.get(end_nonce); f.get(next_pow10); f.i32_lt_u()
+    f.if_()
+    f.get(end_nonce); f.set(seg_end)
+    f.else_()
+    f.get(next_pow10); f.set(seg_end)
+    f.end()
+
+    # If at least 4 nonces remain in this constant-dlen segment, run 4-way SIMD128 loop!
+    f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(4); f.i32_ge_u()
+    f.if_()
+    # One-time segment setup: build template padded block at SHA256_BLK_ADDR
+    f.get(prefix_len); f.get(dlen); f.i32_add(); f.set(pos)
+    # Write placeholder '0' digits at [prefix_len..pos)
+    f.get(prefix_len); f.set(i)
+    f.block()
     f.loop()
-    f.get(dlen); f.i32_const(1); f.i32_sub(); f.set(dlen)
+    f.get(i); f.get(pos); f.i32_ge_u(); f.br_if(1)
+    f.get(i); f.i32_const(SHA256_BLK_ADDR); f.i32_add()
+    f.i32_const(48); f.i32_store8(0)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()
+    f.end()
+    # Append suffix[0..suffix_len)
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(suffix_len); f.i32_ge_u(); f.br_if(1)
     f.get(pos); f.i32_const(SHA256_BLK_ADDR); f.i32_add()
-    f.get(dlen); f.i32_load8_u(POW_DIGITS_ADDR)
+    f.get(i); f.i32_load8_u(POW_SUFFIX_ADDR)
     f.i32_store8(0)
     f.get(pos); f.i32_const(1); f.i32_add(); f.set(pos)
-    f.get(dlen)
-    f.br_if(0)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
     f.end()
     f.end()
+    # Append 0x80 + zeros + BE32 bit_len
+    f.get(pos); f.i32_const(SHA256_BLK_ADDR); f.i32_add()
+    f.i32_const(0x80); f.i32_store8(0)
+    f.get(pos); f.i32_const(55); f.i32_le_u()
+    f.if_()
+    f.i32_const(64); f.set(padded_len)
+    f.else_()
+    f.i32_const(128); f.set(padded_len)
+    f.end()
+    f.get(pos); f.i32_const(1); f.i32_add(); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(padded_len); f.i32_const(4); f.i32_sub(); f.i32_ge_u(); f.br_if(1)
+    f.get(i); f.i32_const(SHA256_BLK_ADDR); f.i32_add()
+    f.i32_const(0); f.i32_store8(0)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()
+    f.end()
+    f.get(pos); f.i32_const(3); f.i32_shl(); f.set(bit_len)
+    for bidx, sh in enumerate([24, 16, 8, 0]):
+        f.get(padded_len); f.i32_const(SHA256_BLK_ADDR - 4 + bidx); f.i32_add()
+        f.get(bit_len)
+        if sh:
+            f.i32_const(sh); f.i32_shr_u()
+        f.i32_store8(0)
+
+    # Copy template block to all 4 lane buffers POW_BLK4_ADDR + lane*128 (using 16B v128 copies)
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(padded_len); f.i32_ge_u(); f.br_if(1)
+    f.get(i); f.i32_const(SHA256_BLK_ADDR); f.i32_add(); f.v128_load(0, align=4); f.set(vec_tmp)
+    for lane in range(4):
+        f.get(i); f.i32_const(POW_BLK4_ADDR + lane * 128); f.i32_add()
+        f.get(vec_tmp); f.v128_store(0, align=4)
+    f.get(i); f.i32_const(16); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()
+    f.end()
+
+    # Splat all constant template big-endian words into SHA256_W4_BLK0/BLK1 once for this dlen
+    # (BLK1 starts at BLK0 + 256 so word index w_idx in [0..31] maps to BLK0 + (w_idx << 4))
+    f.get(has_midstate)
+    f.if_()
+    f.i32_const(16); f.set(w_idx)
+    f.else_()
+    f.i32_const(0); f.set(w_idx)
+    f.end()
+    f.block()
+    f.loop()
+    f.get(w_idx); f.get(padded_len); f.i32_const(2); f.i32_shr_u(); f.i32_ge_u(); f.br_if(1)
+    f.get(w_idx); f.i32_const(4); f.i32_shl(); f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_add()
+    emit_load_be32_from(lambda: (f.get(w_idx), f.i32_const(2), f.i32_shl(), f.i32_const(SHA256_BLK_ADDR), f.i32_add()))
+    f.i32x4_splat()
+    f.v128_store(0, align=4)
+    f.get(w_idx); f.i32_const(1); f.i32_add(); f.set(w_idx)
+    f.br(0)
+    f.end()
+    f.end()
+
+    # Precompute word range [w_start..w_end] touched by the dlen nonce digits and fast-path delta_v
+    f.get(prefix_len); f.i32_const(2); f.i32_shr_u(); f.set(w_start)
+    f.get(prefix_len); f.get(dlen); f.i32_add(); f.i32_const(1); f.i32_sub(); f.tee(tmp)
+    f.i32_const(2); f.i32_shr_u(); f.tee(w_end); f.set(last_word)
+    f.i32_const(3); f.get(tmp); f.i32_const(3); f.i32_and(); f.i32_sub()
+    f.i32_const(3); f.i32_shl(); f.set(last_shift)
+    f.v128_const_i32x4(0, 1, 2, 3)
+    f.get(last_shift); f.i32x4_shl()
+    f.set(delta_v)
+
+    # Format initial lane-0 decimal digits ONCE per power-of-10 segment (zero divisions inside inner loop!)
+    emit_format_fixed_dlen(lambda: f.get(nonce), POW_BLK4_ADDR)
+    f.get(nonce); f.i32_const(10); f.i32_rem_u(); f.set(units)
+
+    def emit_copy_inc1_digits(src_base: int, dst_base: int) -> None:
+        # Copies dlen ASCII digits from src_base+prefix_len to dst_base+prefix_len while adding +1 (0 divisions!)
+        f.get(dlen); f.set(j)
+        f.i32_const(1); f.set(carry)
+        f.loop()
+        f.get(j); f.i32_const(1); f.i32_sub(); f.tee(j)
+        f.get(prefix_len); f.i32_add(); f.tee(tmp)
+        f.i32_load8_u(src_base)
+        f.get(carry); f.i32_add(); f.tee(v)
+        f.i32_const(57); f.i32_gt_u()
+        f.if_()
+        f.get(v); f.i32_const(10); f.i32_sub(); f.set(v)
+        f.i32_const(1); f.set(carry)
+        f.else_()
+        f.i32_const(0); f.set(carry)
+        f.end()
+        f.get(tmp); f.get(v); f.i32_store8(dst_base)
+        f.get(j)
+        f.br_if(0)
+        f.end()
+
+    # Inner 4-way SIMD PoW loop while (seg_end - nonce) >= 4
+    f.block()
+    f.loop()
+    f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(4); f.i32_lt_u(); f.br_if(1)
+
+    f.get(units); f.i32_const(6); f.i32_le_u()
+    f.if_()
+    # Fast path (70% of batches): lane 0 already has exact digits; only units digit differs by (+0,+1,+2,+3)!
+    f.get(w_start); f.set(w_idx)
+    f.block()
+    f.loop()
+    f.get(w_idx); f.get(w_end); f.i32_gt_u(); f.br_if(1)
+    f.get(w_idx); f.i32_const(4); f.i32_shl(); f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_add()
+    emit_load_be32_from(lambda: (f.get(w_idx), f.i32_const(2), f.i32_shl(), f.i32_const(POW_BLK4_ADDR), f.i32_add()))
+    f.i32x4_splat()
+    f.set(vec_tmp)
+    f.get(w_idx); f.get(last_word); f.i32_eq()
+    f.if_()
+    f.get(vec_tmp); f.get(delta_v); f.i32x4_add(); f.set(vec_tmp)
+    f.end()
+    f.get(vec_tmp)
+    f.v128_store(0, align=4)
+    f.get(w_idx); f.i32_const(1); f.i32_add(); f.set(w_idx)
+    f.br(0)
+    f.end()
+    f.end()
+    f.else_()
+    # Carry path (30% of batches): ripple +1 BCD digits lane0->lane1->lane2->lane3 (zero divisions!)
+    emit_copy_inc1_digits(POW_BLK4_ADDR + 0 * 128, POW_BLK4_ADDR + 1 * 128)
+    emit_copy_inc1_digits(POW_BLK4_ADDR + 1 * 128, POW_BLK4_ADDR + 2 * 128)
+    emit_copy_inc1_digits(POW_BLK4_ADDR + 2 * 128, POW_BLK4_ADDR + 3 * 128)
+    f.get(w_start); f.set(w_idx)
+    f.block()
+    f.loop()
+    f.get(w_idx); f.get(w_end); f.i32_gt_u(); f.br_if(1)
+    f.get(w_idx); f.i32_const(2); f.i32_shl(); f.set(lane_base)
+    emit_load_be32_from(lambda: (f.get(lane_base), f.i32_const(POW_BLK4_ADDR), f.i32_add()))
+    f.i32x4_splat()
+    for lane in (1, 2, 3):
+        emit_load_be32_from(lambda l=lane: (f.get(lane_base), f.i32_const(POW_BLK4_ADDR + l * 128), f.i32_add()))
+        f.i32x4_replace_lane(lane)
+    f.set(vec_tmp)
+    f.get(w_idx); f.i32_const(4); f.i32_shl(); f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_add()
+    f.get(vec_tmp); f.v128_store(0, align=4)
+    f.get(w_idx); f.i32_const(1); f.i32_add(); f.set(w_idx)
+    f.br(0)
+    f.end()
+    f.end()
+    f.end()
+
+    # Compress 4 lanes simultaneously (from precomputed midstate or IV)
+    f.get(has_midstate)
+    f.if_()
+    for idx in range(8):
+        f.i32_const(SHA256_H4_ADDR + idx * 16)
+        f.get(mid_v[idx])
+        f.v128_store(0, align=4)
+    f.i32_const(SHA256_W4_BLK1_ADDR)
+    f.call(compress_x4_idx)
+    f.else_()
+    for idx in range(8):
+        f.i32_const(SHA256_H4_ADDR + idx * 16)
+        f.get(iv_v[idx])
+        f.v128_store(0, align=4)
+    f.i32_const(SHA256_W4_BLK0_ADDR)
+    f.call(compress_x4_idx)
+    f.get(padded_len); f.i32_const(128); f.i32_eq()
+    f.if_()
+    f.i32_const(SHA256_W4_BLK1_ADDR)
+    f.call(compress_x4_idx)
+    f.end()
+    f.end()
+
+    # 2-instruction SIMD screen across all 4 lanes on H[0]
+    f.i32_const(SHA256_H4_ADDR); f.v128_load(0, align=4); f.set(h0_v)
+    f.get(is_le31)
+    f.if_()
+    f.get(h0_v); f.get(thresh_v); f.i32x4_lt_u(); f.set(vec_tmp)
+    f.else_()
+    f.get(h0_v); f.get(zero_v); f.i32x4_eq(); f.set(vec_tmp)
+    f.end()
+    f.get(vec_tmp); f.v128_any_true()
+    f.if_()
+    # Rare match: verify lanes 0, 1, 2, 3 in strict ascending order
+    for lane in range(4):
+        f.get(h0_v); f.i32x4_extract_lane(lane); f.set(h0)
+        f.get(difficulty); f.i32_const(32); f.i32_le_u()
+        f.if_()
+        f.get(h0); f.i32_clz(); f.get(difficulty); f.i32_ge_u()
+        f.if_()
+        f.get(nonce)
+        if lane:
+            f.i32_const(lane); f.i32_add()
+        f.ret()
+        f.end()
+        f.else_()
+        f.get(h0); f.i32_eqz()
+        f.if_()
+        f.i32_const(SHA256_H4_ADDR + 16 + lane * 4); f.i32_load(0, align=2); f.i32_clz()
+        f.get(difficulty); f.i32_const(32); f.i32_sub()
+        f.i32_ge_u()
+        f.if_()
+        f.get(nonce)
+        if lane:
+            f.i32_const(lane); f.i32_add()
+        f.ret()
+        f.end()
+        f.end()
+        f.end()
+    f.end()  # if any_true
+
+    # Advance nonce += 4 and ripple BCD +4 in-place on POW_BLK4_ADDR lane 0 (zero divisions!)
+    f.get(nonce); f.i32_const(4); f.i32_add(); f.set(nonce)
+    f.get(units); f.i32_const(4); f.i32_add(); f.tee(units)
+    f.i32_const(10); f.i32_lt_u()
+    f.if_()
+    # Fast case (60%): no carry out of units digit!
+    f.get(prefix_len); f.get(dlen); f.i32_add(); f.i32_const(1); f.i32_sub(); f.tee(tmp)
+    f.get(tmp); f.i32_load8_u(POW_BLK4_ADDR); f.i32_const(4); f.i32_add()
+    f.i32_store8(POW_BLK4_ADDR)
+    f.else_()
+    # Carry out of units digit: units -= 10, store new units byte, propagate +1 leftward
+    f.get(units); f.i32_const(10); f.i32_sub(); f.set(units)
+    f.get(dlen); f.i32_const(1); f.i32_sub(); f.set(j)
+    f.get(prefix_len); f.get(j); f.i32_add()
+    f.get(units); f.i32_const(48); f.i32_add()
+    f.i32_store8(POW_BLK4_ADDR)
+    f.block()
+    f.loop()
+    f.get(j); f.i32_eqz(); f.br_if(1)
+    f.get(j); f.i32_const(1); f.i32_sub(); f.tee(j)
+    f.get(prefix_len); f.i32_add(); f.tee(tmp)
+    f.i32_load8_u(POW_BLK4_ADDR); f.i32_const(1); f.i32_add(); f.tee(v)
+    f.i32_const(57); f.i32_le_u()
+    f.if_()
+    f.get(tmp); f.get(v); f.i32_store8(POW_BLK4_ADDR)
+    f.br(2)  # carry absorbed; exit loop+block!
+    f.end()
+    f.get(tmp); f.i32_const(48); f.i32_store8(POW_BLK4_ADDR)
+    f.br(0)
+    f.end()
+    f.end()
+    f.end()
+    f.br(0)
+    f.end()  # inner SIMD loop
+    f.end()  # inner SIMD block
+    f.end()  # if >= 4 in segment
+
+    # Scalar tail for remaining 0..3 nonces in [nonce, seg_end)
+    f.block()
+    f.loop()
+    f.get(nonce); f.get(seg_end); f.i32_ge_u(); f.br_if(1)
+
+    # Format decimal ASCII nonce at SHA256_BLK_ADDR + prefix_len
+    emit_format_fixed_dlen(lambda: f.get(nonce), SHA256_BLK_ADDR)
+    f.get(prefix_len); f.get(dlen); f.i32_add(); f.set(pos)
 
     # Append suffix[0..suffix_len)
     f.i32_const(0); f.set(i)
@@ -916,7 +1421,7 @@ def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
     f.i32_const(128); f.set(padded_len)
     f.end()
 
-    # Zero pos+1 .. padded_len-4 (upper 4 bytes of 64-bit bit_len are always 0 since pos <= 119)
+    # Zero pos+1 .. padded_len-4
     f.get(pos); f.i32_const(1); f.i32_add(); f.set(i)
     f.block()
     f.loop()
@@ -980,8 +1485,12 @@ def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
 
     f.get(nonce); f.i32_const(1); f.i32_add(); f.set(nonce)
     f.br(0)
-    f.end()  # loop
-    f.end()  # block
+    f.end()  # scalar tail loop
+    f.end()  # scalar tail block
+
+    f.br(0)
+    f.end()  # outer segment loop
+    f.end()  # outer segment block
 
     f.i32_const(-1)
     return f
@@ -1752,17 +2261,19 @@ def assemble_wasm_module() -> bytes:
     #   7: fspk_score_page
     #   8: fspk_extract_postings
     #   9: fspk_accumulate_df
+    #  10: sha256_compress_x4 (internal, Wasm SIMD128 4-way)
     funcs: list[tuple[str | None, WasmFunc]] = [
         (None, build_fn_sha256_compress()),
         ("crc16_modbus", build_fn_crc16_modbus()),
         ("fnv1a_64", build_fn_fnv1a_64()),
         ("murmur3_32", build_fn_murmur3_32()),
         ("sha256_once", build_fn_sha256_once(0)),
-        ("sha256_pow_batch", build_fn_sha256_pow_batch(0)),
+        ("sha256_pow_batch", build_fn_sha256_pow_batch(0, 10)),
         (None, build_fn_fspk_bsearch_u32()),
         ("fspk_score_page", build_fn_fspk_score_page(6)),
         ("fspk_extract_postings", build_fn_fspk_extract_postings(6)),
         ("fspk_accumulate_df", build_fn_fspk_accumulate_df(6)),
+        (None, build_fn_sha256_compress_x4()),
     ]
 
     # Deduplicate function signatures
@@ -1790,8 +2301,10 @@ def assemble_wasm_module() -> bytes:
     code_entries = [fn.encode_body() for _, fn in funcs]
 
     crc_bytes = build_crc16_table_bytes()
+    sha256_k_bytes = build_sha256_k_bytes()
     data_entries = [
         bytes([0x00, 0x41]) + sleb(CRC_TABLE_ADDR, 32) + bytes([0x0B]) + uleb(len(crc_bytes)) + crc_bytes,
+        bytes([0x00, 0x41]) + sleb(SHA256_K_ADDR, 32) + bytes([0x0B]) + uleb(len(sha256_k_bytes)) + sha256_k_bytes,
         bytes([0x00, 0x41]) + sleb(FSPK_TF_ADDR, 32) + bytes([0x0B]) + uleb(len(FSPK_TF_TABLE)) + FSPK_TF_TABLE,
     ]
 
@@ -1812,7 +2325,7 @@ def render_ts(wasm: bytes) -> str:
     joined = " +\n  ".join(f"'{c}'" for c in chunks)
     return (
         "// Generated by tools/generate_web_wasm.py. DO NOT EDIT.\n"
-        f"// WebAssembly MVP module: {len(wasm)} bytes, sha256={digest}\n"
+        f"// WebAssembly SIMD128 module: {len(wasm)} bytes, sha256={digest}\n"
         "\n"
         f"export const WASM_ACCEL_DATA_OFFSET = {DATA_OFFSET};\n"
         f"export const WASM_ACCEL_POW_PREFIX_OFFSET = {POW_PREFIX_ADDR};\n"

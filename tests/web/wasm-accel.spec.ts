@@ -82,7 +82,7 @@ test('WebAssembly kernel matches FIPS SHA-256, PoW, CRC-16, FNV-1a-64, and Murmu
     assert.equal(toHex(got), expected.toString('hex'))
   }
 
-  // 2. Batched SHA-256 PoW solver parity with Node crypto
+  // 2. Batched SIMD128 4-way SHA-256 PoW solver parity with Node crypto
   const salt = '0123456789abcdef0123456789abcdef'
   const clientNonce = 'fedcba9876543210fedcba9876543210'
   const prefix = new TextEncoder().encode(`${salt}:`)
@@ -95,6 +95,35 @@ test('WebAssembly kernel matches FIPS SHA-256, PoW, CRC-16, FNV-1a-64, and Murmu
     const rem = difficulty % 8
     for (let i = 0; i < whole; i++) assert.equal(digest[i], 0)
     if (rem > 0) assert.equal(digest[whole] >>> (8 - rem), 0)
+  }
+
+  // 2b. Exact first-match parity across digit boundaries, carry paths, midstate (63/64/65 B), and 55->56 B block crossing
+  const refSolvePow = (pStr: string, sStr: string, start: number, count: number, diff: number): number => {
+    for (let n = start; n < start + count; n++) {
+      const d = crypto.createHash('sha256').update(`${pStr}${n}${sStr}`).digest()
+      const h0 = d.readUInt32BE(0)
+      const ok = diff <= 32 ? Math.clz32(h0) >= diff : (h0 === 0 && Math.clz32(d.readUInt32BE(4)) >= diff - 32)
+      if (ok) return n
+    }
+    return -1
+  }
+  const enc = new TextEncoder()
+  const boundaryCases: [string, string, number, number, number][] = [
+    [`${'a'.repeat(64)}:`, ':cn123', 0, 500, 8],
+    [`${'a'.repeat(64)}:`, ':cn123', 7, 250, 8],
+    [`${'a'.repeat(64)}:`, ':cn123', 95, 60, 8],
+    [`${'a'.repeat(64)}:`, ':cn123', 996, 60, 8],
+    [`${'a'.repeat(64)}:`, ':cn123', 19_995, 60, 8],
+    [`${'a'.repeat(63)}:`, ':cn123', 0, 500, 8],
+    [`${'a'.repeat(62)}:`, ':cn123', 6, 300, 8],
+    ['b'.repeat(40), 'c'.repeat(14), 6, 300, 8],
+    ['short-salt:', ':xyz', 0, 20_000, 14],
+    [`${'a'.repeat(64)}:`, ':tail', 999_999_995, 30, 8],
+    ['x', '', 0, 3, 20],
+  ]
+  for (const [pStr, sStr, start, count, diff] of boundaryCases) {
+    const got = solvePowBatchWasm(enc.encode(pStr), enc.encode(sStr), start, count, diff)
+    assert.equal(got, refSolvePow(pStr, sStr, start, count, diff))
   }
 
   // 3. CRC-16/MODBUS parity including > 64 KiB dynamic memory growth

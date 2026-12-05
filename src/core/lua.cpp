@@ -66,8 +66,14 @@ struct LuaError : std::runtime_error {
         : std::runtime_error(std::string(m)), uncatchable(uncatch) {}
 };
 
+[[nodiscard]] inline std::uint64_t deadline_ticks_from_ms(int ms) noexcept {
+    static const std::uint64_t kTicksPerSec = fast_monotonic_ticks_per_sec();
+    const std::uint64_t delta = (static_cast<std::uint64_t>(ms) * kTicksPerSec + 999ULL) / 1000ULL;
+    return fast_monotonic_ticks() + delta;
+}
+
 struct LuaLimits {
-    std::int64_t deadline_ns = 0;
+    std::uint64_t deadline_ticks = 0;
     std::size_t steps = 0;
     std::size_t approx_bytes = 0;
     std::size_t depth = 0;
@@ -76,7 +82,7 @@ struct LuaLimits {
         if (++steps > MaxLuaInstructions) [[unlikely]] throw LuaError("Lua instruction quota exceeded", true);
         approx_bytes += mem;
         if (approx_bytes > MaxLuaMemoryBytes) [[unlikely]] throw LuaError("Lua memory quota exceeded", true);
-        if ((steps & 255u) == 0 && monotonic_ns() > deadline_ns) [[unlikely]] throw LuaError("Lua timeout exceeded", true);
+        if ((steps & 255u) == 0 && fast_monotonic_ticks() > deadline_ticks) [[unlikely]] throw LuaError("Lua timeout exceeded", true);
     }
 };
 
@@ -211,7 +217,7 @@ struct LuaKeyHash {
     using is_transparent = void;
 
     [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
-        return std::hash<std::string_view>{}(sv) ^ 0x9e3779b97f4a7c15ULL;
+        return TransparentStringHash{}(sv) ^ 0x9e3779b97f4a7c15ULL;
     }
 
     [[nodiscard]] std::size_t operator()(const LuaVal& k) const noexcept {
@@ -652,6 +658,7 @@ enum class Op : std::uint8_t {
     MethodPrep,  // R[a+1] = R[b]; R[a] = method_get(R[b], names[c])
     Call,        // call R[a](R[a+1..a+b]) -> c results into R[a..a+c-1] (b/c may be kMulti)
     JmpNeqK,     // if (!lua_eq(R[a], K[b])) pc += int16_t(c)
+    JmpModNeq0,  // if (lua_mod(R[a], K[b]) != 0.0) pc += int16_t(c)
     Return,      // return R[a..a+b-1] (b may be kMulti)
 };
 
@@ -678,9 +685,28 @@ struct UpvalDesc {
     std::uint16_t idx = 0;
 };
 
+struct FastModK {
+    std::uint64_t c = 0; // Lemire fastmod multiplier ceil(2^64 / d)
+    std::uint32_t d = 0; // Positive integer divisor in [2, 2^31 - 1], else 0
+};
+
+[[nodiscard]] inline FastModK make_fastmod_k(const LuaVal& v) noexcept {
+    if (v.is_num()) {
+        const double rd = v.as_num_unchecked();
+        if (rd >= 2.0 && rd <= 2147483647.0) {
+            const auto d = static_cast<std::uint32_t>(rd);
+            if (static_cast<double>(d) == rd) {
+                return FastModK{(~0ULL / d) + 1ULL, d};
+            }
+        }
+    }
+    return FastModK{};
+}
+
 struct LuaProto {
     std::vector<Instr> code;
     std::vector<LuaVal> consts;
+    std::vector<FastModK> const_fastmod;
     std::deque<std::string> const_strings; // pointer-stable backing storage for string constants in consts
     std::vector<std::string> names;
     std::vector<std::shared_ptr<const LuaProto>> sub_protos;
@@ -1321,6 +1347,7 @@ struct LuaCompiler {
         }
         auto idx = static_cast<std::uint16_t>(proto->consts.size());
         proto->consts.push_back(v);
+        proto->const_fastmod.push_back(make_fastmod_k(v));
         return idx;
     }
 
@@ -1338,6 +1365,7 @@ struct LuaCompiler {
                 proto->const_strings.push_back(lit.str);
                 auto idx = static_cast<std::uint16_t>(proto->consts.size());
                 proto->consts.push_back(LuaVal{&proto->const_strings.back()});
+                proto->const_fastmod.push_back(FastModK{});
                 return idx;
             }
             default: return add_const_val(LuaVal{});
@@ -1365,7 +1393,8 @@ struct LuaCompiler {
 
     void patch_jmp(std::size_t jmp_pc, std::size_t target_pc) {
         std::int32_t offset = static_cast<std::int32_t>(target_pc) - static_cast<std::int32_t>(jmp_pc + 1);
-        if (proto->code[jmp_pc].op == Op::JmpNeqK) {
+        const Op op = proto->code[jmp_pc].op;
+        if (op == Op::JmpNeqK || op == Op::JmpModNeq0) {
             if (offset < -32768 || offset > 32767) throw LuaError("Branch offset out of range");
             proto->code[jmp_pc].c = static_cast<std::uint16_t>(static_cast<std::int16_t>(offset));
         } else {
@@ -1376,12 +1405,21 @@ struct LuaCompiler {
     std::size_t emit_cond_jmp_false(const Expr& cond) {
         const std::uint16_t saved = next_reg;
         if (cond.kind == Expr::Kind::Binary && cond.op_or_name == "==" &&
-            cond.rhs->kind == Expr::Kind::Lit &&
-            (cond.rhs->lit.is_num() || cond.rhs->lit.is_nil() || cond.rhs->lit.is_bool() || cond.rhs->lit.is_str())) {
-            std::uint16_t lr = compile_expr_any(*cond.lhs);
-            std::uint16_t ki = add_const(cond.rhs->lit);
-            next_reg = saved;
-            return emit(Op::JmpNeqK, lr, ki, 0);
+            cond.rhs->kind == Expr::Kind::Lit) {
+            if (cond.rhs->lit.is_num() && cond.rhs->lit.num == 0.0 &&
+                cond.lhs->kind == Expr::Kind::Binary && cond.lhs->op_or_name == "%" &&
+                cond.lhs->rhs->kind == Expr::Kind::Lit && cond.lhs->rhs->lit.is_num()) {
+                std::uint16_t lr = compile_expr_any(*cond.lhs->lhs);
+                std::uint16_t ki = add_const(cond.lhs->rhs->lit);
+                next_reg = saved;
+                return emit(Op::JmpModNeq0, lr, ki, 0);
+            }
+            if (cond.rhs->lit.is_num() || cond.rhs->lit.is_nil() || cond.rhs->lit.is_bool() || cond.rhs->lit.is_str()) {
+                std::uint16_t lr = compile_expr_any(*cond.lhs);
+                std::uint16_t ki = add_const(cond.rhs->lit);
+                next_reg = saved;
+                return emit(Op::JmpNeqK, lr, ki, 0);
+            }
         }
         std::uint16_t cr = compile_expr_any(cond);
         next_reg = saved;
@@ -2094,27 +2132,9 @@ struct CompiledChunkCache {
     };
     std::array<Entry, kSlots> slots{};
 
-    static inline std::uint64_t fnv1a_64(std::string_view sv) noexcept {
-        std::uint64_t h = 14695981039346656037ULL ^ sv.size();
-        const char* p = sv.data();
-        std::size_t rem = sv.size();
-        while (rem >= 8) {
-            std::uint64_t w;
-            std::memcpy(&w, p, 8);
-            h = (h ^ w) * 1099511628211ULL;
-            p += 8;
-            rem -= 8;
-        }
-        while (rem > 0) {
-            h = (h ^ static_cast<unsigned char>(*p++)) * 1099511628211ULL;
-            --rem;
-        }
-        h ^= h >> 33;
-        return h ? h : 1ULL;
-    }
-
     std::shared_ptr<const LuaProto> get_or_compile(std::string_view source) {
-        const std::uint64_t h = fnv1a_64(source);
+        std::uint64_t h = static_cast<std::uint64_t>(TransparentStringHash{}(source));
+        if (h == 0) h = 1ULL;
         Entry& e = slots[h & (kSlots - 1)];
         if (e.hash == h && e.proto && e.source == source) [[likely]] {
             return e.proto;
@@ -2396,11 +2416,13 @@ std::vector<LuaVal> vm_execute(
     auto sync_steps = [&]() noexcept {
         lim.steps += (step_batch - steps_rem);
         step_batch = steps_rem;
+        pool.active_top = pool.frames[fp].base + pool.frames[fp].proto->max_regs;
+        pool.active_fp = fp + 1;
     };
     auto slow_step_check = [&]() {
         sync_steps();
         if (lim.steps > MaxLuaInstructions) [[unlikely]] throw LuaError("Lua instruction quota exceeded", true);
-        if (monotonic_ns() > lim.deadline_ns) [[unlikely]] throw LuaError("Lua timeout exceeded", true);
+        if (fast_monotonic_ticks() > lim.deadline_ticks) [[unlikely]] throw LuaError("Lua timeout exceeded", true);
         reload_steps();
     };
     reload_steps();
@@ -2409,7 +2431,7 @@ std::vector<LuaVal> vm_execute(
 
 #if defined(__GNUC__) || defined(__clang__)
     static constexpr std::size_t kNumOps = static_cast<std::size_t>(Op::Return) + 1;
-    static_assert(kNumOps == 59);
+    static_assert(kNumOps == 60);
     static const void* const kDispatch[kNumOps] = {
         &&L_LoadNil, &&L_LoadBool, &&L_LoadK, &&L_Move,
         &&L_GetGlobal, &&L_SetGlobal,
@@ -2422,7 +2444,7 @@ std::vector<LuaVal> vm_execute(
         &&L_Eq, &&L_Neq, &&L_Lt, &&L_Le, &&L_Gt, &&L_Ge, &&L_EqK,
         &&L_Jmp, &&L_JmpFalse, &&L_JmpTrue, &&L_JmpFalseKeep, &&L_JmpTrueKeep,
         &&L_ForPrep, &&L_ForLoop, &&L_TForCall,
-        &&L_Closure, &&L_Vararg, &&L_MethodPrep, &&L_Call, &&L_JmpNeqK, &&L_Return,
+        &&L_Closure, &&L_Vararg, &&L_MethodPrep, &&L_Call, &&L_JmpNeqK, &&L_JmpModNeq0, &&L_Return,
     };
     #define VM_DISPATCH() \
         do { \
@@ -2717,6 +2739,17 @@ std::vector<LuaVal> vm_execute(
         VM_CASE(ModK) {
             const LuaVal& lb = regs[ins.b];
             const double ld = lb.is_num() ? lb.as_num_unchecked() : lb.as_num();
+            const FastModK fm = pr->const_fastmod[ins.c];
+            if (fm.d != 0 && ld >= 0.0 && ld < 2147483648.0) [[likely]] {
+                const auto li = static_cast<std::uint32_t>(ld);
+                if (static_cast<double>(li) == ld) [[likely]] {
+                    __extension__ using u128 = unsigned __int128;
+                    const std::uint64_t lowbits = fm.c * static_cast<std::uint64_t>(li);
+                    const auto rem = static_cast<std::uint32_t>((static_cast<u128>(lowbits) * fm.d) >> 64);
+                    regs[ins.a].set_num(static_cast<double>(rem));
+                    VM_DISPATCH();
+                }
+            }
             const double rd = consts[ins.c].as_num_unchecked();
             regs[ins.a].set_num(lua_mod(ld, rd));
             VM_DISPATCH();
@@ -2953,11 +2986,8 @@ std::vector<LuaVal> vm_execute(
                 nf.ret_slot = ins.a;
                 nf.want_res = ins.c;
                 nf.open_top = new_base;
-                if (!nf.boxes.empty()) [[unlikely]] nf.boxes.clear();
-                if (!nf.varargs.empty()) [[unlikely]] nf.varargs.clear();
-                if (new_base + cpr->max_regs + 4 > high_water) high_water = new_base + cpr->max_regs + 4;
-                pool.active_top = new_base + cpr->max_regs;
-                pool.active_fp = fp + 1;
+                const std::size_t need_hw = new_base + cpr->max_regs + 4;
+                if (need_hw > high_water) high_water = need_hw;
             } else {
                 init_frame(fp, fn, new_base, nargs, ins.a, ins.c, nullptr);
             }
@@ -2979,6 +3009,24 @@ std::vector<LuaVal> vm_execute(
             if (!eq) ip += static_cast<std::int16_t>(ins.c);
             VM_DISPATCH();
         }
+        VM_CASE(JmpModNeq0) {
+            const LuaVal& la = regs[ins.a];
+            const double ld = la.is_num() ? la.as_num_unchecked() : la.as_num();
+            const FastModK fm = pr->const_fastmod[ins.b];
+            bool eq0;
+            if (fm.d != 0 && ld >= 0.0 && ld < 2147483648.0) [[likely]] {
+                const auto li = static_cast<std::uint32_t>(ld);
+                if (static_cast<double>(li) == ld) [[likely]] {
+                    eq0 = (fm.c * static_cast<std::uint64_t>(li)) < fm.c;
+                } else {
+                    eq0 = (lua_mod(ld, consts[ins.b].as_num_unchecked()) == 0.0);
+                }
+            } else {
+                eq0 = (lua_mod(ld, consts[ins.b].as_num_unchecked()) == 0.0);
+            }
+            if (!eq0) ip += static_cast<std::int16_t>(ins.c);
+            VM_DISPATCH();
+        }
         VM_CASE(Return) {
             const std::size_t nret = (ins.b == kMulti)
                 ? ((cf->open_top > cf->base + ins.a) ? (cf->open_top - (cf->base + ins.a)) : 0)
@@ -2993,6 +3041,8 @@ std::vector<LuaVal> vm_execute(
             const std::uint16_t ret_slot = cf->ret_slot;
             const std::uint16_t want = cf->want_res;
             const std::size_t ret_src_base = cf->base + ins.a;
+            if (pr->num_boxes != 0) [[unlikely]] cf->boxes.clear();
+            if (pr->is_vararg) [[unlikely]] cf->varargs.clear();
             --lim.depth;
             --fp;
             VmFrame& caller = pool.frames[fp];
@@ -3011,8 +3061,6 @@ std::vector<LuaVal> vm_execute(
                     else cregs[ret_slot + i].set_nil();
                 }
             }
-            pool.active_top = caller.base + caller.proto->max_regs;
-            pool.active_fp = fp + 1;
             cf = &caller;
             pr = caller.proto;
             code = pr->code.data();
@@ -3369,7 +3417,7 @@ LuaHookResult eval_sandboxed_lua(std::string_view source, int timeout_ms) {
     LuaLimits lim{};
     try {
         LuaArenaScope arena_scope;
-        lim.deadline_ns = monotonic_ns() + static_cast<std::int64_t>(std::clamp(timeout_ms, 1, 2000)) * 1'000'000LL;
+        lim.deadline_ticks = deadline_ticks_from_ms(std::clamp(timeout_ms, 1, 2000));
         auto proto = compile_cached_lua(source);
 
         LuaGlobals globals{&sandbox_stdlib(), nullptr, {}, arena_scope.arena};
@@ -3377,7 +3425,21 @@ LuaHookResult eval_sandboxed_lua(std::string_view source, int timeout_ms) {
         auto ret = vm_execute(&chunk_fn, {}, lim, globals);
         out.ok = true;
         out.instructions_used = lim.steps;
-        out.result_json = ret.empty() ? "null" : json::stringify(lua_to_json(ret[0]));
+        if (ret.empty()) {
+            out.result_json = "null";
+        } else if (ret[0].is_num()) {
+            const double d = ret[0].as_num_unchecked();
+            if (std::floor(d) == d && std::abs(d) < 1e15) {
+                char buf[32];
+                auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<std::int64_t>(d));
+                if (ec == std::errc{}) out.result_json.assign(buf, static_cast<std::size_t>(p - buf));
+                else out.result_json = json::stringify(lua_to_json(ret[0]));
+            } else {
+                out.result_json = json::stringify(lua_to_json(ret[0]));
+            }
+        } else {
+            out.result_json = json::stringify(lua_to_json(ret[0]));
+        }
         return out;
     } catch (const std::exception& ex) {
         out.instructions_used = lim.steps;
@@ -3396,7 +3458,7 @@ LuaHookResult run_lua_plugin_hook(const LuaHookRequest& req) {
     try {
         LuaArenaScope arena_scope;
         LuaArena& arena = arena_scope.arena;
-        lim.deadline_ns = monotonic_ns() + static_cast<std::int64_t>(std::clamp(req.timeout_ms, 1, 1000)) * 1'000'000LL;
+        lim.deadline_ticks = deadline_ticks_from_ms(std::clamp(req.timeout_ms, 1, 1000));
         auto proto = compile_cached_lua(req.source);
 
         LuaGlobals globals{&sandbox_stdlib(), nullptr, {}, arena};
