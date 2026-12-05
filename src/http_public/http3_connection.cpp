@@ -694,24 +694,24 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     // eliminates moving Response onto RequestStream, pushing/erasing respond_rr_order_, and an extra pump() pass!
     if (!is_file) {
         const auto mem = response_mem_body(response);
-        const std::size_t buffered = quic_.stream_send_buffered(sid);
-        const std::size_t qroom = (quic::QuicConnection::MaxStreamSendBuffer > buffered + 32)
-            ? (quic::QuicConnection::MaxStreamSendBuffer - buffered - 32) : 0;
-        if (mem.size() <= OutboundDataFrameChunk && mem.size() <= qroom &&
-            buffered < StreamSendHighWater && quic_.stream_can_send_more(sid)) [[likely]] {
+        if (mem.size() <= OutboundDataFrameChunk) [[likely]] {
             std::array<std::uint8_t, 16> dfh_buf;
             const std::size_t dtlen = quic::write_varint(dfh_buf.data(), dfh_buf.size(), frame_type::Data);
             const std::size_t dllen = quic::write_varint(dfh_buf.data() + dtlen, dfh_buf.size() - dtlen, mem.size());
-            const std::size_t wrote_data = quic_.write_stream_pair(
-                sid, std::span<const std::uint8_t>(dfh_buf.data(), dtlen + dllen), mem, true);
-            if (wrote_data == dtlen + dllen + mem.size()) [[likely]] {
-                ++streams_completed_delta_;
+            const std::size_t need = dtlen + dllen + mem.size();
+            const std::size_t buffered = quic_.stream_send_buffered(sid);
+            if (buffered < StreamSendHighWater && quic_.stream_send_room(sid) >= need) [[likely]] {
+                const std::size_t wrote_data = quic_.write_stream_pair(
+                    sid, std::span<const std::uint8_t>(dfh_buf.data(), dtlen + dllen), mem, true);
+                if (wrote_data == need) [[likely]] {
+                    ++streams_completed_delta_;
+                    release_request_stream(sid);
+                    return true;
+                }
+                quic_.reset_stream(sid, h3_error::InternalError);
                 release_request_stream(sid);
                 return true;
             }
-            quic_.reset_stream(sid, h3_error::InternalError);
-            release_request_stream(sid);
-            return true;
         }
     }
 
@@ -734,6 +734,8 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         st.file->still_valid = std::move(response.sendfile_still_valid);
         st.file->next_pace_ns = 0;
     } else {
+        // Promote any borrowed RcuBorrowPin before buffering across QUIC network RTTs!
+        response.materialize_lifetime_guard();
         st.owned_cost = owned_cost;
         owned_response_bytes_ += owned_cost;
         st.response = std::move(response);
@@ -749,6 +751,9 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
                                                 DispatchRef dispatch, OnStreamResetRef on_reset) {
     if (reset) {
         if (on_reset) on_reset(sid);
+        // RFC 9114 §4.1: abort send side on peer-cancelled request so QUIC closes & recycles the stream slot
+        // and replenishes MAX_STREAMS (no-op if server already sent FIN or RESET_STREAM).
+        quic_.reset_stream(sid, h3_error::RequestCancelled);
         release_request_stream(sid);
         return true;
     }

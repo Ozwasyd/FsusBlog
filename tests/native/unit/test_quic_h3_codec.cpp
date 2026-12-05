@@ -1152,7 +1152,166 @@ void test_http3_qpack_and_connection() {
               "HTTP/3 rejects requests >= GOAWAY stream ID with H3_REQUEST_REJECTED (0x010B)");
     }
 
-    std::cout << "  [PASS] HTTP/3 & QPACK (RFC 9204 Static/Huffman/Security, RFC 9114 SETTINGS/GREASE/Trailers/413/8-Mux/256KB-POST/Sendfile+Revoke/GOAWAY)\n";
+    // 3. Wave 4 hardening: H3/QUIC 200-stream pool churn, delayed-packet closed-stream replay protection,
+    //    and unmaterialized RcuBorrowPin promotion on >64 KiB buffered H3 responses!
+    {
+        struct H3Snap {
+            std::vector<std::uint8_t> body;
+            std::atomic<bool>* alive = nullptr;
+            ~H3Snap() {
+                if (alive) alive->store(false, std::memory_order_release);
+            }
+        };
+        std::atomic<bool> big_snap_alive{true};
+        WaitFreeStripedRcu<H3Snap> rcu;
+        {
+            auto s1 = std::make_shared<H3Snap>();
+            s1->body.resize(96 * 1024);
+            for (std::size_t i = 0; i < s1->body.size(); ++i) {
+                s1->body[i] = static_cast<std::uint8_t>((i * 31 + 11) & 0xFFu);
+            }
+            s1->alive = &big_snap_alive;
+            rcu.store(std::move(s1));
+        }
+
+        auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+        std::int64_t now = 6'000'000'000LL;
+        const auto cli_cid = ConnectionId::from_span(as_bytes("w4cli001")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("w4dcid01")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("w4srv001")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        ClientConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        scfg.alpn = "h3";
+        ServerConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        int once_dispatches = 0;
+        ServerConnection::Dispatch dispatch = [&](std::uint64_t, http::Request& req) -> std::optional<http::Response> {
+            req.trace_id = "w4-h3";
+            if (req.path == "/once") {
+                ++once_dispatches;
+                return http::Response::text("executed-once", 200);
+            }
+            if (req.path == "/pinned-big") {
+                auto guard = rcu.read_guard();
+                const auto span = std::span<const std::uint8_t>(guard->body);
+                return http::Response::aeds_shared_pinned(guard.detach_pin(), span, 200);
+            }
+            if (req.path == "/no-content") {
+                http::Response r;
+                r.status = 204;
+                return r;
+            }
+            return http::Response::text("ok-small", 200);
+        };
+
+        auto pump = [&](int rounds, std::int64_t step_ns = 5'000'000LL) {
+            for (int r = 0; r < rounds; ++r) {
+                std::vector<std::vector<std::uint8_t>> c2s, s2c;
+                cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 64);
+                now += step_ns;
+                for (const auto& dg : c2s) check(srv.on_datagram(dg, now, dispatch), "W4 H3 server RX");
+                srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 64);
+                now += step_ns;
+                for (const auto& dg : s2c) check(cli.on_datagram(dg, now), "W4 H3 client RX");
+                cli.on_timeout(now);
+                srv.on_timeout(now);
+            }
+        };
+
+        pump(5);
+        check(cli.is_established() && srv.is_established(), "Wave 4 H3 handshake established");
+
+        // 3a. Delayed-packet closed-stream replay protection (RFC 9000 §3.2):
+        // Hold the original GET /once datagram in flight, let client PTO retransmit GET /once at a fresh PN
+        // until stream completes & closes on server, then deliver the delayed original datagram!
+        const auto s_once = cli.send_request("GET", "localhost", "/once").value();
+        std::vector<std::vector<std::uint8_t>> delayed_dgrams;
+        cli.poll_transmit(now, [&](auto dg) { delayed_dgrams.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+        check(!delayed_dgrams.empty(), "Captured original GET /once datagram to delay across PTO");
+
+        // Advance past client PTO so client retransmits GET /once at a new packet number and completes it
+        for (int iter = 0; iter < 12; ++iter) {
+            const auto dl = cli.next_deadline_ns();
+            if (dl > now) now = dl;
+            cli.on_timeout(now);
+            pump(2);
+            const auto* rv = cli.response(s_once);
+            if (rv && rv->complete) break;
+        }
+        // Pump extra ACKs so server closes s_once and frees its slot
+        pump(4);
+        const auto* r_once = cli.response(s_once);
+        check(r_once && r_once->complete && r_once->status == 200 && once_dispatches == 1 &&
+              srv.active_stream_count() == 0,
+              "GET /once completed via PTO retransmit and closed on server");
+
+        // Now deliver the delayed original datagram (valid unseen PN, valid AEAD, STREAM(s_once, FIN))!
+        for (const auto& dg : delayed_dgrams) {
+            check(srv.on_datagram(dg, now, dispatch), "Server ignores delayed STREAM for closed peer stream cleanly");
+        }
+        pump(3);
+        check(once_dispatches == 1 && srv.active_stream_count() == 0 && !srv.is_closed(),
+              "Delayed STREAM datagram for already-closed peer stream does NOT re-open stream or replay request");
+
+        // 3b. Unmaterialized RcuBorrowPin on >64 KiB buffered H3 response (promoted before st.response buffering!)
+        const auto s_big = cli.send_request("GET", "localhost", "/pinned-big").value();
+        // Deliver client request to server so respond_on_stream buffers st.response (96 KiB > 64 KiB immediate threshold)
+        {
+            std::vector<std::vector<std::uint8_t>> c2s;
+            cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 8);
+            now += 5'000'000LL;
+            for (const auto& dg : c2s) check(srv.on_datagram(dg, now, dispatch), "H3 server RX /pinned-big");
+        }
+        // Swap RCU 20 times & reclaim retired slots BEFORE pumping 96 KiB across QUIC!
+        for (int g = 0; g < 20; ++g) {
+            auto s_next = std::make_shared<H3Snap>();
+            s_next->body.assign(32, static_cast<std::uint8_t>(g));
+            rcu.store(std::move(s_next));
+        }
+        rcu.try_reclaim_retired([](std::shared_ptr<const H3Snap>) noexcept {});
+        check(big_snap_alive.load(std::memory_order_acquire),
+              "H3 ServerConnection promoted RcuBorrowPin so 96 KiB snapshot stays alive across RCU swaps");
+
+        pump(25);
+        const auto* r_big = cli.response(s_big);
+        check(r_big && r_big->complete && r_big->status == 200 && r_big->body.size() == 96 * 1024 &&
+              r_big->body[0] == 11 && r_big->body[96 * 1024 - 1] == static_cast<std::uint8_t>(((96 * 1024 - 1) * 31 + 11) & 0xFFu),
+              "H3 96 KiB promoted RcuBorrowPin response delivered bit-exact");
+        check(!big_snap_alive.load(std::memory_order_acquire),
+              "H3 promoted 96 KiB snapshot released cleanly once stream finished");
+
+        // 3c. 200-stream rapid churn (50 waves x 4 streams: GET, HEAD, 204, RESET_STREAM)
+        // Verifies flat pooled stream tables recycle slots without leaking or growing linearly!
+        for (int wave = 0; wave < 50; ++wave) {
+            const auto s1 = cli.send_request("GET", "localhost", "/ok").value();
+            const auto s2 = cli.send_request("HEAD", "localhost", "/ok").value();
+            const auto s3 = cli.send_request("GET", "localhost", "/no-content").value();
+            const auto s4 = cli.send_request("POST", "localhost", "/ok", {}, {}, {}, false).value();
+            cli.quic().reset_stream(s4, h3_error::RequestCancelled);
+            pump(4);
+            const auto* rv1 = cli.response(s1);
+            const auto* rv2 = cli.response(s2);
+            const auto* rv3 = cli.response(s3);
+            check(rv1 && rv1->complete && rv1->status == 200 &&
+                  rv2 && rv2->complete && rv2->status == 200 && rv2->body.empty() &&
+                  rv3 && rv3->complete && rv3->status == 204,
+                  "H3 wave churn responses completed accurately");
+        }
+        pump(4);
+        check(srv.active_stream_count() == 0 &&
+              srv.allocated_req_slots() <= 8 &&
+              srv.quic().allocated_stream_slots() <= 20,
+              "H3/QUIC 200-stream churn recycled flat pool slots with bounded memory (zero leak)");
+    }
+
+    std::cout << "  [PASS] HTTP/3 & QPACK (RFC 9204 Static/Huffman/Security, RFC 9114 SETTINGS/GREASE/Trailers/413/8-Mux/256KB-POST/Sendfile+Revoke/GOAWAY, Wave4 Churn/Replay/RcuPin)\n";
 }
 
 void test_phase6_platform_io_and_request_headers() {

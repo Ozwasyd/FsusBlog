@@ -1008,10 +1008,130 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
         fast_ms);
 }
 
+void test_http1_wave4_smuggling_boundaries_and_inline_flush() {
+    http::Router router;
+    router.add(http::Method::Get, "/ping", [](const http::Request&) {
+        return http::Response::text("pong", 200);
+    }, {http::RatePolicy::None, false, false, true});
+
+    // Parametric body-size fast-path route to exercise exact tx_buf[4096] coalescing boundaries
+    router.add(http::Method::Get, "/sized/{len:int}", [](const http::Request& req) {
+        const int n = std::clamp(req.route_i32("len").value_or(0), 0, 16384);
+        std::string body(static_cast<std::size_t>(n), 'X');
+        for (int i = 0; i < n; ++i) body[static_cast<std::size_t>(i)] = static_cast<char>('A' + (i % 26));
+        return http::Response::text(std::move(body), 200);
+    }, {http::RatePolicy::None, false, false, true});
+
+    router.add(http::Method::Post, "/echo-post", [](const http::Request& req) {
+        return http::Response::bytes_owned(req.body, "application/octet-stream", 200);
+    }, {http::RatePolicy::None, false, false, false});
+
+    http::RequestPipelineConfig cfg;
+    cfg.lease_is_current = []() { return true; };
+    cfg.work_threads = 2;
+
+    http::HttpServer srv(router, cfg);
+    srv.bind_and_start("127.0.0.1", 0, 1);
+    const std::uint16_t port = srv.bound_port();
+
+    auto send_raw_once = [&](std::string_view wire) {
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+        sock.write_all(as_bytes(wire));
+        return read_loopback_response(sock, "GET");
+    };
+
+    // 1. RFC 9112 Anti-Smuggling & Raw NUL/CTL Fail-Closed Rejections (all MUST return 400!)
+    const std::string host = std::format("127.0.0.1:{}", port);
+    const std::vector<std::pair<std::string_view, std::string>> bad_requests = {
+        {"space_before_colon_cl", std::format("POST /echo-post HTTP/1.1\r\nHost: {}\r\nContent-Length : 0\r\n\r\n", host)},
+        {"space_before_colon_te", std::format("POST /echo-post HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding : chunked\r\n\r\n", host)},
+        {"invalid_hname_space", std::format("GET /ping HTTP/1.1\r\nHost: {}\r\nBad Header: 1\r\n\r\n", host)},
+        {"bare_lf_in_headers", std::format("GET /ping HTTP/1.1\r\nHost: {}\nX-Evil: 1\r\n\r\n", host)},
+        {"bare_cr_in_hval", std::format("GET /ping HTTP/1.1\r\nHost: {}\r\nX-Evil: a\rb\r\n\r\n", host)},
+        {"nul_in_path", std::string("GET /ping\0/x HTTP/1.1\r\nHost: ", 29) + host + "\r\n\r\n"},
+        {"nul_in_path_query", std::string("GET /ping\0/x?a=1 HTTP/1.1\r\nHost: ", 33) + host + "\r\n\r\n"},
+        {"ctl_in_path", std::format("GET /ping\x01/x HTTP/1.1\r\nHost: {}\r\n\r\n", host)},
+        {"del_in_path", std::format("GET /ping\x7f/x HTTP/1.1\r\nHost: {}\r\n\r\n", host)},
+        {"invalid_method_ctl", std::format("GE\tT /ping HTTP/1.1\r\nHost: {}\r\n\r\n", host)},
+        {"dup_host", std::format("GET /ping HTTP/1.1\r\nHost: {}\r\nHost: evil\r\n\r\n", host)},
+        {"dup_empty_host", std::format("GET /ping HTTP/1.1\r\nHost:\r\nHost: {}\r\n\r\n", host)},
+        {"dup_cl", std::format("POST /echo-post HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", host)},
+        {"te_chunked", std::format("POST /echo-post HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", host)},
+    };
+    for (const auto& [label, wire] : bad_requests) {
+        const auto resp = send_raw_once(wire);
+        check(resp.status == 400, std::format("HTTP/1.1 anti-smuggling rejects {} with 400", label));
+    }
+
+    // 2. Comma-delimited Connection: foo, close MUST close connection (RFC 9110 §7.6.1)
+    {
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+        const std::string wire = std::format(
+            "GET /ping HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive, close\r\n\r\n", host);
+        sock.write_all(as_bytes(wire));
+        const auto resp = read_loopback_response(sock, "GET");
+        std::array<std::uint8_t, 1> eof_probe{};
+        check(resp.status == 200 && resp.header("Connection") == "close" && sock.read_some(eof_probe) == 0,
+              "HTTP/1.1 comma-delimited Connection: keep-alive, close closes socket cleanly");
+    }
+
+    // 3. Exact tx_buf[4096] coalescing boundary sweep (body sizes 3350..3650 + 4095/4096/4097/8192) on pipelined keep-alive!
+    {
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+        std::vector<int> sizes;
+        for (int s = 3450; s <= 3620; ++s) sizes.push_back(s); // spans exact hdr_len + body == 4095/4096/4097!
+        sizes.push_back(4095);
+        sizes.push_back(4096);
+        sizes.push_back(4097);
+        sizes.push_back(8192);
+
+        std::string batch;
+        for (int sz : sizes) {
+            batch += std::format("GET /sized/{} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n\r\n", sz, host);
+        }
+        sock.write_all(as_bytes(batch));
+        for (int sz : sizes) {
+            auto resp = read_loopback_response(sock, "GET");
+            bool body_ok = (resp.status == 200 && static_cast<int>(resp.body.size()) == sz);
+            for (int i = 0; i < sz && body_ok; ++i) {
+                if (resp.body[static_cast<std::size_t>(i)] != static_cast<std::uint8_t>('A' + (i % 26))) body_ok = false;
+            }
+            check(body_ok, std::format("Pipelined inline tx_buf boundary size {} delivered bit-exact", sz));
+        }
+    }
+
+    // 4. Split-packet CRLF across SIMD boundaries + pipelined POST + GET in one segment
+    {
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 5000);
+        const std::string p1 = std::format(
+            "POST /echo-post HTTP/1.1\r\nHost: {}\r\nContent-Length: 6\r\n\r\nhello!", host);
+        const std::string p2 = std::format(
+            "GET /ping HTTP/1.1\r\nHost: {}\r\nX-Pad: 0123456789abcdef\r\n\r\n", host);
+        const std::string combined = p1 + p2;
+        // Split p2 right inside final \r\n\r\n (after \r)
+        const std::size_t cut = combined.size() - 3;
+        sock.write_all(as_bytes(std::string_view(combined).substr(0, cut)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        sock.write_all(as_bytes(std::string_view(combined).substr(cut)));
+
+        const auto r1 = read_loopback_response(sock, "POST");
+        const auto r2 = read_loopback_response(sock, "GET");
+        check(r1.status == 200 && r1.body.size() == 6 &&
+              std::string_view(reinterpret_cast<const char*>(r1.body.data()), 6) == "hello!" &&
+              r2.status == 200 && r2.body.size() == 4 &&
+              std::string_view(reinterpret_cast<const char*>(r2.body.data()), 4) == "pong",
+              "Pipelined POST + split-CRLF GET delivers both responses accurately");
+    }
+
+    srv.stop();
+    std::cout << "  [PASS] HTTP/1.1 Wave 4 Hardening (RFC 9112 Smuggling/NUL/CTL 400s, Connection token list, 4096B tx_buf boundary sweep, split pipelining)\n";
+}
+
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
 const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsus::test::Tier::Fast, test_http1_fragmented_body_pipeline};
 const fsus::test::Registrar reg_h2_live{"http2", "integrated_pipeline", fsus::test::Tier::Fast, test_http2_integrated_pipeline};
 const fsus::test::Registrar reg_h1_live{"http1", "pipeline_router_gzip_reactor", fsus::test::Tier::Fast, test_http_pipeline_router_gzip_and_live_reactor};
+const fsus::test::Registrar reg_h1_w4{"http1", "wave4_smuggling_and_boundaries", fsus::test::Tier::Fast, test_http1_wave4_smuggling_boundaries_and_inline_flush};
 
 } // namespace

@@ -1452,6 +1452,143 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
               decoded.back().value == "max-age=31536000; includeSubDomains",
               "Recycled HPACK Decoder grows cleanly back to 11 headers");
     }
+
+    // 5. Wave 4 hardening: unmaterialized RcuBorrowPin in H2 Connection::respond,
+    //    4095/4096/4097B inline_owned_body boundary, and 100-stream recycled Request::headers isolation.
+    {
+        struct SnapshotPayload {
+            std::vector<std::uint8_t> body;
+            std::atomic<bool>* alive = nullptr;
+            ~SnapshotPayload() {
+                if (alive) alive->store(false, std::memory_order_release);
+            }
+        };
+        std::atomic<bool> snap1_alive{true};
+        WaitFreeStripedRcu<SnapshotPayload> rcu;
+        {
+            auto s1 = std::make_shared<SnapshotPayload>();
+            s1->body.assign(2048, 0x5Au);
+            s1->alive = &snap1_alive;
+            rcu.store(std::move(s1));
+        }
+
+        ConnectionConfig h2cfg{};
+        h2cfg.max_concurrent_streams = 16;
+        Connection conn(h2cfg);
+        OutputQueue queue;
+        const auto sink = [&](auto hdr, auto pay, const Connection::Owner& owner) {
+            return queue.push(hdr, pay, owner);
+        };
+        check(conn.begin(sink), "H2 Wave 4 hardening begin");
+        // Client preface must open with a client SETTINGS frame (RFC 9113 §3.4) before HEADERS,
+        // plus a connection-level WINDOW_UPDATE (+1 MiB) so 60 x 4 KiB responses fit in flow control.
+        check(conn.accept(FrameView{{}, 0, 4, 0}, sink,
+                          [](std::uint32_t, http::Request&) -> std::optional<http::Response> { return std::nullopt; }),
+              "H2 accept client SETTINGS");
+        constexpr std::array<std::uint8_t, 4> kConnWu{0x00, 0x10, 0x00, 0x00}; // +1 MiB
+        check(conn.accept(FrameView{kConnWu, 0, 8, 0}, sink,
+                          [](std::uint32_t, http::Request&) -> std::optional<http::Response> { return std::nullopt; }),
+              "H2 accept connection WINDOW_UPDATE");
+
+        // Send a request on stream 1 and return an UNMATERIALIZED RcuBorrowPin response directly!
+        std::vector<std::uint8_t> req_hdr_block = *from_hex("828684410f7777772e6578616d706c652e636f6d");
+        std::array<std::uint8_t, FrameHeaderSize> fh{};
+        check(write_frame_header(fh, static_cast<std::uint32_t>(req_hdr_block.size()), 1, 0x05, 1), "Write H2 HEADERS");
+        FrameView fv{req_hdr_block, 1, 1, 0x05};
+        check(conn.accept(fv, sink, [&](std::uint32_t, http::Request&) -> std::optional<http::Response> {
+            auto guard = rcu.read_guard();
+            const auto span = std::span<const std::uint8_t>(guard->body);
+            return http::Response::aeds_shared_pinned(guard.detach_pin(), span, 200);
+        }), "H2 accept unmaterialized RcuBorrowPin response");
+
+        // Swap RCU 20 times and reclaim retired slots BEFORE pumping/flushing H2 DATA!
+        // Before our fix, snap1 would already be destroyed here (UAF under ASan)!
+        for (int g = 0; g < 20; ++g) {
+            auto s_next = std::make_shared<SnapshotPayload>();
+            s_next->body.assign(64, static_cast<std::uint8_t>(g));
+            rcu.store(std::move(s_next));
+        }
+        rcu.try_reclaim_retired([](std::shared_ptr<const SnapshotPayload>) noexcept {});
+        check(snap1_alive.load(std::memory_order_acquire),
+              "H2 Connection::respond promoted RcuBorrowPin so snap1 stays alive after RCU swap & reclaim");
+
+        const auto pumped = conn.pump(sink, 1000, 16);
+        check(pumped.has_value() && *pumped == 2048, "H2 pumped all 2048 bytes of promoted RcuBorrowPin body");
+
+        std::vector<std::uint8_t> wire_out;
+        const OutputQueue::Write collect = [&](auto spans, bool&) -> std::ptrdiff_t {
+            std::ptrdiff_t n = 0;
+            for (const auto& s : spans) {
+                wire_out.insert(wire_out.end(), s.data, s.data + s.size);
+                n += static_cast<std::ptrdiff_t>(s.size);
+            }
+            return n;
+        };
+        while (!queue.empty()) check(queue.flush(collect) == WriteResult::Progress, "Flush promoted H2 frames");
+        check(!snap1_alive.load(std::memory_order_acquire),
+              "Promoted snap1 destroyed cleanly once H2 OutputQueue flushes final DATA frame");
+        // Verify trailing 2048 bytes on the wire match 0x5A payload bit-for-bit
+        check(wire_out.size() >= 2048 &&
+              std::all_of(wire_out.end() - 2048, wire_out.end(), [](std::uint8_t b) { return b == 0x5Au; }),
+              "H2 wire payload from promoted RcuBorrowPin matches exact bytes");
+
+        // Test inline_owned_body exact 4095/4096/4097B boundaries + 64-stream recycled Request::headers isolation!
+        // Build two client request HPACK blocks: rich (with Authorization + Cookie) and minimal (only pseudo-headers).
+        std::vector<std::uint8_t> rich_blk = req_hdr_block;
+        // Literal without indexing: authorization: secret-tok (static idx 23 = 0x10 0x0f 0x08 ... wait: use literal name!)
+        auto append_lit = [](std::vector<std::uint8_t>& out, std::string_view k, std::string_view v) {
+            out.push_back(0x00u);
+            out.push_back(static_cast<std::uint8_t>(k.size()));
+            out.insert(out.end(), k.begin(), k.end());
+            out.push_back(static_cast<std::uint8_t>(v.size()));
+            out.insert(out.end(), v.begin(), v.end());
+        };
+        append_lit(rich_blk, "authorization", "Bearer secret-token-value");
+        append_lit(rich_blk, "cookie", "session=topsecret");
+        append_lit(rich_blk, "x-custom-secret", "must-not-leak");
+
+        const std::array<std::size_t, 3> body_sizes = {4095, 4096, 4097};
+        bool reuse_ok = true;
+        for (std::uint32_t i = 0; i < 60 && reuse_ok; ++i) {
+            const std::uint32_t sid = 3 + i * 2;
+            const bool rich = (i % 2 == 0);
+            const auto& blk = rich ? rich_blk : req_hdr_block;
+            const std::size_t bsz = body_sizes[i % body_sizes.size()];
+            const std::uint8_t fill = static_cast<std::uint8_t>(0x30u + (i & 0x3Fu));
+            FrameView rfv{blk, sid, 1, 0x05};
+            if (!conn.accept(rfv, sink, [&](std::uint32_t, http::Request& req) -> std::optional<http::Response> {
+                    if (rich) {
+                        if (req.header("Authorization") != "Bearer secret-token-value" ||
+                            req.cookie("session") != "topsecret" ||
+                            req.header("x-custom-secret") != "must-not-leak") {
+                            reuse_ok = false;
+                        }
+                    } else {
+                        if (!req.headers.empty() || req.header("Authorization").has_value() ||
+                            req.cookie("session").has_value() || req.header("x-custom-secret").has_value()) {
+                            reuse_ok = false;
+                        }
+                    }
+                    return http::Response::bytes_owned(std::vector<std::uint8_t>(bsz, fill), "application/octet-stream", 200);
+                })) {
+                reuse_ok = false;
+                break;
+            }
+            const auto p = conn.pump(sink, 2000 + static_cast<std::int64_t>(i), 16);
+            if (!p || *p != bsz) { reuse_ok = false; break; }
+            wire_out.clear();
+            while (!queue.empty()) {
+                if (queue.flush(collect) != WriteResult::Progress) { reuse_ok = false; break; }
+            }
+            if (wire_out.size() < bsz ||
+                !std::all_of(wire_out.end() - static_cast<std::ptrdiff_t>(bsz), wire_out.end(),
+                             [fill](std::uint8_t b) { return b == fill; })) {
+                reuse_ok = false;
+            }
+        }
+        check(reuse_ok && !conn.active(),
+              "H2 60-stream recycled Request::headers isolation & 4095/4096/4097B inline_owned_body exact delivery");
+    }
 }
 
 const fsus::test::Registrar reg_h2_frames{"http2", "frame_codec", fsus::test::Tier::Fast, test_http2_frame_codec};
