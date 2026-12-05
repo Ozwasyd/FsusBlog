@@ -101,6 +101,36 @@ struct ParsedOrigin {
     return http::html_escape(raw);
 }
 
+inline void append_xml_escaped(std::string& dst, std::string_view raw) {
+    const char* const p = raw.data();
+    const std::size_t n = raw.size();
+    std::size_t last = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const char c = p[i];
+        if (c == '&' || c == '<' || c == '>' || c == '"' || c == '\'') [[unlikely]] {
+            if (i > last) dst.append(p + last, i - last);
+            switch (c) {
+                case '&':  dst.append("&amp;", 5); break;
+                case '<':  dst.append("&lt;", 4); break;
+                case '>':  dst.append("&gt;", 4); break;
+                case '"':  dst.append("&quot;", 6); break;
+                case '\'': dst.append("&#39;", 5); break;
+                default: break;
+            }
+            last = i + 1;
+        }
+    }
+    if (last < n) dst.append(p + last, n - last);
+}
+
+template <std::integral T>
+inline void append_dec(std::string& dst, T v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    (void)ec;
+    dst.append(buf, static_cast<std::size_t>(ptr - buf));
+}
+
 [[nodiscard]] std::string format_rfc3339(std::int64_t unix_ms) {
     using namespace std::chrono;
     const sys_time<milliseconds> time{milliseconds{unix_ms}};
@@ -718,76 +748,147 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     static constexpr std::string_view kDefaultAppleTouchIconLink =
         "<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/assets/favicon/apple-touch-icon.png\">";
 
-    std::string doc(prepared_template);
     const std::string_view site_title = seo.title.empty() ? "Fsu's Blog" : std::string_view(seo.title);
-    std::string full_title = page_title.empty()
-        ? std::string(site_title)
-        : std::format("{} \xc2\xb7 {}", page_title, site_title);
-    replace_first_substr(doc, "<title>Fsu's Blog</title>", std::format("<title>{}</title>", xml_escape(full_title)));
-    if (!locale.empty()) {
-        replace_first_substr(doc, "<html lang=\"en\">", std::format("<html lang=\"{}\">", xml_escape(locale)));
+    const std::string_view desc = description.empty() && !is_admin && !no_index ? std::string_view(seo.description) : description;
+
+    auto append_head_tags = [&](std::string& out) {
+        auto append_attr = [&out](std::string_view prefix, std::string_view value) {
+            out.append(prefix);
+            append_xml_escaped(out, value);
+            out.append("\">", 2);
+        };
+        if (!is_admin && appearance_active) {
+            out.append("<link rel=\"stylesheet\" href=\"/site-appearance/current.css\">");
+        }
+        if (!locale.empty()) {
+            append_attr("<meta name=\"fsus-locale\" content=\"", locale);
+        }
+        append_attr("<meta name=\"fsus-site-title\" content=\"", site_title);
+        if (!desc.empty()) {
+            append_attr("<meta name=\"description\" content=\"", desc);
+        }
+        if (no_index) {
+            out.append("<meta name=\"robots\" content=\"noindex, follow\">");
+        }
+        if (!is_admin && !public_path.empty() && !no_index && !base_url.empty()) {
+            out.append("<link rel=\"canonical\" href=\"");
+            append_xml_escaped(out, base_url);
+            append_xml_escaped(out, public_path);
+            out.append("\">"
+                       "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS\" href=\"/feed/rss.xml\">"
+                       "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom\" href=\"/feed/atom.xml\">"
+                       "<link rel=\"alternate\" type=\"application/feed+json\" title=\"JSON Feed\" href=\"/feed/feed.json\">");
+        }
+        if (!is_admin && !no_index) {
+            out.append("<link rel=\"manifest\" href=\"/manifest.webmanifest\">");
+            if (!seo.author.empty()) append_attr("<meta name=\"author\" content=\"", seo.author);
+            if (!seo.theme_color.empty()) append_attr("<meta name=\"theme-color\" content=\"", seo.theme_color);
+            if (!seo.og_image.empty()) append_attr("<meta property=\"og:image\" content=\"", seo.og_image);
+        }
+        if (!seo.favicon_svg_url.empty() || !seo.favicon_ico_url.empty() || !seo.favicon_png_url.empty()) {
+            if (!seo.favicon_svg_url.empty()) append_attr("<link rel=\"icon\" type=\"image/svg+xml\" href=\"", seo.favicon_svg_url);
+            if (!seo.favicon_ico_url.empty()) append_attr("<link rel=\"icon\" type=\"image/x-icon\" href=\"", seo.favicon_ico_url);
+            if (!seo.favicon_png_url.empty()) append_attr("<link rel=\"icon\" type=\"image/png\" href=\"", seo.favicon_png_url);
+        } else {
+            out.append(kDefaultFaviconLinks);
+        }
+        if (!seo.apple_touch_icon_url.empty()) {
+            append_attr("<link rel=\"apple-touch-icon\" href=\"", seo.apple_touch_icon_url);
+        } else {
+            out.append(kDefaultAppleTouchIconLink);
+        }
+        if (!cover_preload.empty()) {
+            // Desktop cover paints are image-bound. On narrow screens the text commonly wins LCP.
+            out.append("<link rel=\"preload\" as=\"image\" href=\"");
+            append_xml_escaped(out, cover_preload);
+            out.append("\" media=\"(min-width: 40rem)\" fetchpriority=\"high\" data-fsus-article-cover-url>");
+        }
+    };
+
+    static constexpr std::string_view kLangMark = "<html lang=\"en\">";
+    static constexpr std::string_view kTitleMark = "<title>Fsu's Blog</title>";
+    static constexpr std::string_view kHeadEndMark = "</head>";
+    static constexpr std::string_view kContentMark = "<!--fsus-public-content-->";
+
+    const std::size_t p_lang = locale.empty() ? std::string_view::npos : prepared_template.find(kLangMark);
+    const std::size_t p_title = prepared_template.find(kTitleMark);
+    const std::size_t p_head = prepared_template.find(kHeadEndMark);
+    const std::size_t p_content = prepared_template.find(kContentMark);
+
+    // Single-pass zero-memmove assembly for standard HTML shells (eliminates 4 full-doc moves + 15+ heap allocs!)
+    const bool in_order =
+        p_title != std::string_view::npos &&
+        p_head != std::string_view::npos &&
+        p_content != std::string_view::npos &&
+        (p_lang == std::string_view::npos || p_lang + kLangMark.size() <= p_title) &&
+        p_title + kTitleMark.size() <= p_head &&
+        p_head + kHeadEndMark.size() <= p_content;
+
+    if (in_order) [[likely]] {
+        std::string doc;
+        doc.reserve(prepared_template.size() + content_html.size() + 2048);
+        std::size_t cur = 0;
+        if (p_lang != std::string_view::npos) {
+            doc.append(prepared_template.data() + cur, p_lang - cur);
+            doc.append("<html lang=\"", 12);
+            append_xml_escaped(doc, locale);
+            doc.append("\">", 2);
+            cur = p_lang + kLangMark.size();
+        }
+        doc.append(prepared_template.data() + cur, p_title - cur);
+        doc.append("<title>", 7);
+        if (!page_title.empty()) {
+            append_xml_escaped(doc, page_title);
+            doc.append(" \xc2\xb7 ", 4);
+        }
+        append_xml_escaped(doc, site_title);
+        doc.append("</title>", 8);
+        cur = p_title + kTitleMark.size();
+
+        doc.append(prepared_template.data() + cur, p_head - cur);
+        append_head_tags(doc);
+        doc.append(kHeadEndMark);
+        cur = p_head + kHeadEndMark.size();
+
+        doc.append(prepared_template.data() + cur, p_content - cur);
+        doc.append(content_html);
+        cur = p_content + kContentMark.size();
+
+        if (cur < prepared_template.size()) {
+            doc.append(prepared_template.data() + cur, prepared_template.size() - cur);
+        }
+        return doc;
     }
 
+    // Fallback for custom templates with missing or reordered markers
+    std::string doc(prepared_template);
+    std::string title_repl;
+    title_repl.reserve(page_title.size() + site_title.size() + 32);
+    title_repl.append("<title>", 7);
+    if (!page_title.empty()) {
+        append_xml_escaped(title_repl, page_title);
+        title_repl.append(" \xc2\xb7 ", 4);
+    }
+    append_xml_escaped(title_repl, site_title);
+    title_repl.append("</title>", 8);
+    replace_first_substr(doc, kTitleMark, title_repl);
+    if (!locale.empty()) {
+        std::string lang_repl;
+        lang_repl.reserve(locale.size() + 16);
+        lang_repl.append("<html lang=\"", 12);
+        append_xml_escaped(lang_repl, locale);
+        lang_repl.append("\">", 2);
+        replace_first_substr(doc, kLangMark, lang_repl);
+    }
     std::string head;
     head.reserve(2048);
-    auto append_attr = [&head](std::string_view prefix, std::string_view value) {
-        head.append(prefix);
-        head += xml_escape(value);
-        head += "\">";
-    };
-    if (!is_admin && appearance_active) {
-        head += "<link rel=\"stylesheet\" href=\"/site-appearance/current.css\">";
-    }
-    if (!locale.empty()) {
-        append_attr("<meta name=\"fsus-locale\" content=\"", locale);
-    }
-    append_attr("<meta name=\"fsus-site-title\" content=\"", site_title);
-    std::string_view desc = description.empty() && !is_admin && !no_index ? std::string_view(seo.description) : description;
-    if (!desc.empty()) {
-        append_attr("<meta name=\"description\" content=\"", desc);
-    }
-    if (no_index) {
-        head += "<meta name=\"robots\" content=\"noindex, follow\">";
-    }
-    if (!is_admin && !public_path.empty() && !no_index && !base_url.empty()) {
-        head += "<link rel=\"canonical\" href=\"";
-        head += xml_escape(base_url);
-        head += xml_escape(public_path);
-        head += "\">"
-                "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS\" href=\"/feed/rss.xml\">"
-                "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom\" href=\"/feed/atom.xml\">"
-                "<link rel=\"alternate\" type=\"application/feed+json\" title=\"JSON Feed\" href=\"/feed/feed.json\">";
-    }
-    if (!is_admin && !no_index) {
-        head += "<link rel=\"manifest\" href=\"/manifest.webmanifest\">";
-        if (!seo.author.empty()) append_attr("<meta name=\"author\" content=\"", seo.author);
-        if (!seo.theme_color.empty()) append_attr("<meta name=\"theme-color\" content=\"", seo.theme_color);
-        if (!seo.og_image.empty()) append_attr("<meta property=\"og:image\" content=\"", seo.og_image);
-    }
-    if (!seo.favicon_svg_url.empty() || !seo.favicon_ico_url.empty() || !seo.favicon_png_url.empty()) {
-        if (!seo.favicon_svg_url.empty()) append_attr("<link rel=\"icon\" type=\"image/svg+xml\" href=\"", seo.favicon_svg_url);
-        if (!seo.favicon_ico_url.empty()) append_attr("<link rel=\"icon\" type=\"image/x-icon\" href=\"", seo.favicon_ico_url);
-        if (!seo.favicon_png_url.empty()) append_attr("<link rel=\"icon\" type=\"image/png\" href=\"", seo.favicon_png_url);
-    } else {
-        head.append(kDefaultFaviconLinks);
-    }
-    if (!seo.apple_touch_icon_url.empty()) {
-        append_attr("<link rel=\"apple-touch-icon\" href=\"", seo.apple_touch_icon_url);
-    } else {
-        head.append(kDefaultAppleTouchIconLink);
-    }
-
-    if (!cover_preload.empty()) {
-        // Desktop cover paints are image-bound. On narrow screens the text commonly wins LCP.
-        head += std::format("<link rel=\"preload\" as=\"image\" href=\"{}\" media=\"(min-width: 40rem)\" fetchpriority=\"high\" data-fsus-article-cover-url>",
-            xml_escape(cover_preload));
-    }
+    append_head_tags(head);
     if (!head.empty()) {
-        if (auto pos = doc.find("</head>"); pos != std::string::npos) {
+        if (auto pos = doc.find(kHeadEndMark); pos != std::string::npos) {
             doc.insert(pos, head);
         }
     }
-    replace_first_substr(doc, "<!--fsus-public-content-->", content_html);
+    replace_first_substr(doc, kContentMark, content_html);
     return doc;
 }
 
@@ -831,7 +932,14 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
         }
         std::string_view cover_preload;
         if (sfc && !a.cover_url.empty()) {
-            const auto cover_prefix = std::format("/public-media/{}/{}/", a.id, a.published_generation);
+            char cp_buf[64];
+            std::memcpy(cp_buf, "/public-media/", 14);
+            auto [p1, ec1] = std::to_chars(cp_buf + 14, cp_buf + sizeof(cp_buf), a.id);
+            *p1++ = '/';
+            auto [p2, ec2] = std::to_chars(p1, cp_buf + sizeof(cp_buf), a.published_generation);
+            *p2++ = '/';
+            (void)ec1; (void)ec2;
+            const std::string_view cover_prefix(cp_buf, static_cast<std::size_t>(p2 - cp_buf));
             const auto cover = std::string_view(a.cover_url);
             const auto digest = cover.starts_with(cover_prefix) ? cover.substr(cover_prefix.size()) : std::string_view{};
             // Old normalization could store the hash of an empty buffer for a nonempty cover.
@@ -839,7 +947,11 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             if (sfc_hex_digest(digest) && digest != empty_sha256) cover_preload = cover;
             else sfc = nullptr;
         }
-        const auto path = std::format("/article/{}", a.id);
+        char path_buf[32];
+        std::memcpy(path_buf, "/article/", 9);
+        auto [path_end, path_ec] = std::to_chars(path_buf + 9, path_buf + sizeof(path_buf), a.id);
+        (void)path_ec;
+        const std::string_view path(path_buf, static_cast<std::size_t>(path_end - path_buf));
         std::string page_html;
         if (sfc) {
             const auto content = fill_public_article_sfc(*sfc, a, published_at, body_html, art->has_cover, neighbors);
@@ -854,11 +966,25 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             }
         }
         if (page_html.empty() || page_html.size() > kArticleSfcHtmlLimit) {
-            const auto inner_content = std::format(
+            std::string inner_content;
+            inner_content.reserve(384 + a.title().size() + body_html.size());
+            inner_content.append(
                 "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
-                "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>{}</h1><time datetime=\"{}\">{}</time>"
-                "<div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body data-fsus-article-version=\"{}:{}:{}\">{}</div></article></main></div>",
-                xml_escape(a.title()), published_at, published_at, a.id, a.published_generation, a.revision, body_html);
+                "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>");
+            append_xml_escaped(inner_content, a.title());
+            inner_content.append("</h1><time datetime=\"");
+            inner_content.append(published_at);
+            inner_content.append("\">", 2);
+            inner_content.append(published_at);
+            inner_content.append("</time><div class=\"blog-markdown blog-markdown--article\" data-fsus-article-read-body data-fsus-article-version=\"");
+            append_dec(inner_content, a.id);
+            inner_content.push_back(':');
+            append_dec(inner_content, a.published_generation);
+            inner_content.push_back(':');
+            append_dec(inner_content, a.revision);
+            inner_content.append("\">", 2);
+            inner_content.append(body_html);
+            inner_content.append("</div></article></main></div>");
             page_html = render_v2_shell_html(
                 web_template, appearance_active, seo, base, inner_content, a.title(), a.summary(), "zh-CN", false, false, path);
         }
@@ -909,7 +1035,12 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
         }
         auto frame = contracts::encode_article_hot_frame_ptrs(snap->generation, ranked_ptrs.first(take));
         auto dig = crypto::Sha256::hash(frame);
-        proj->etags_by_size[sz] = std::format("\"{}\"", to_lower_hex(dig));
+        std::string etag;
+        etag.reserve(66);
+        etag.push_back('"');
+        etag.append(to_lower_hex(dig));
+        etag.push_back('"');
+        proj->etags_by_size[sz] = std::move(etag);
         proj->frames_by_size[sz] = make_precompressed(std::move(frame));
     }
     return proj;
@@ -1630,14 +1761,14 @@ struct Publications::SnapshotBuildInput {
         std::array<std::uint8_t, 32> digest;
         std::int32_t ordinal, format, length, width, height;
     };
-    std::unordered_map<std::int32_t, std::vector<RawMediaRow>> media_by_article;
+    FlatIntMap<std::int32_t, std::vector<RawMediaRow>> media_by_article;
 
     std::shared_ptr<PublicSnapshot> snapshot;
     std::vector<std::pair<std::size_t, std::size_t>> reused_revisions;
     std::vector<std::pair<std::size_t, std::shared_ptr<contracts::PublishedRevisionText>>> pending_summaries;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
     std::vector<std::uint64_t> tag_edges;
-    std::unordered_map<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
+    FlatIntMap<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
     std::vector<bool> article_has_category;
     std::vector<RawCatRow> raw_cats;
     std::vector<RawTagRow> raw_tags;
@@ -1997,7 +2128,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         }
 
         try {
-            (void)db.execute_pipeline(pipe);
+            db.execute_pipeline_discard(pipe);
         } catch (...) {
             if (db.in_transaction()) {
                 pg::PgTransaction cleanup(db, pg::PgTransaction::AlreadyBegun{});
@@ -2096,12 +2227,16 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             }
         }
 
-        std::unordered_map<std::int32_t, const SnapshotBuildInput::RawCatRow*> category_rows;
+        FlatIntMap<std::int32_t, const SnapshotBuildInput::RawCatRow*> category_rows;
         category_rows.reserve(raw_cats.size());
         for (const auto& c : raw_cats) category_rows.emplace(c.id, &c);
-        std::unordered_map<std::int32_t, const SnapshotBuildInput::RawTagRow*> tag_rows;
+        FlatIntMap<std::int32_t, const SnapshotBuildInput::RawTagRow*> tag_rows;
         tag_rows.reserve(raw_tags.size());
         for (const auto& t : raw_tags) tag_rows.emplace(t.id, &t);
+        snap->articles_by_category.reserve(raw_cats.size());
+        snap->articles_by_tag.reserve(raw_tags.size());
+        snap->category_index_by_id.reserve(raw_cats.size());
+        snap->tag_index_by_id.reserve(raw_tags.size());
 
         snap->article_literal_text.reserve(snap->articles.size());
         for (std::size_t row_i = 0; row_i < snap->articles.size(); ++row_i) {
@@ -2457,70 +2592,122 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         {
             std::string rss;
             rss.reserve(512 + feed_limit * 384);
-            std::format_to(std::back_inserter(rss),
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                "<rss version=\"2.0\"><channel><title>{}</title><link>{}/</link>"
-                "<description>{}</description><language>zh-CN</language><lastBuildDate>{}</lastBuildDate>",
-                xml_escape(snap->seo.title), esc_base,
-                xml_escape(snap->seo.description), format_rfc2822(latest_ms));
+            rss.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                       "<rss version=\"2.0\"><channel><title>");
+            append_xml_escaped(rss, snap->seo.title);
+            rss.append("</title><link>");
+            rss.append(esc_base);
+            rss.append("/</link><description>");
+            append_xml_escaped(rss, snap->seo.description);
+            rss.append("</description><language>zh-CN</language><lastBuildDate>");
+            rss.append(format_rfc2822(latest_ms));
+            rss.append("</lastBuildDate>");
             for (std::size_t i = 0; i < feed_limit; ++i) {
                 const auto& a = snap->articles[i];
-                std::format_to(std::back_inserter(rss),
-                    "<item><title>{}</title><link>{}/article/{}</link>"
-                    "<guid isPermaLink=\"true\">{}/article/{}</guid>"
-                    "<pubDate>{}</pubDate><description>{}</description></item>",
-                    xml_escape(a.title()), esc_base, a.id,
-                    esc_base, a.id, format_rfc2822(a.published_at_ms), xml_escape(a.summary().empty() ? a.title() : a.summary()));
+                rss.append("<item><title>");
+                append_xml_escaped(rss, a.title());
+                rss.append("</title><link>");
+                rss.append(esc_base);
+                rss.append("/article/");
+                append_dec(rss, a.id);
+                rss.append("</link><guid isPermaLink=\"true\">");
+                rss.append(esc_base);
+                rss.append("/article/");
+                append_dec(rss, a.id);
+                rss.append("</guid><pubDate>");
+                rss.append(format_rfc2822(a.published_at_ms));
+                rss.append("</pubDate><description>");
+                append_xml_escaped(rss, a.summary().empty() ? a.title() : a.summary());
+                rss.append("</description></item>");
             }
-            rss += "</channel></rss>\n";
+            rss.append("</channel></rss>\n");
             snap->preencoded_rss = make_precompressed(to_bytes(rss));
         }
 
         {
-            const std::string atom_ns = std::format("{}://{}", "http", "www.w3.org/2005/Atom");
+            static constexpr std::string_view kAtomNs = "http://www.w3.org/2005/Atom";
             std::string atom;
             atom.reserve(512 + feed_limit * 448);
-            std::format_to(std::back_inserter(atom),
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                "<feed xmlns=\"{}\"><title>{}</title>"
-                "<id>{}/</id><link href=\"{}/\" rel=\"alternate\"/><link href=\"{}/feed/atom.xml\" rel=\"self\"/><updated>{}</updated>",
-                atom_ns, xml_escape(snap->seo.title), esc_base, esc_base, esc_base, format_rfc3339(latest_ms));
+            atom.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"");
+            atom.append(kAtomNs);
+            atom.append("\"><title>");
+            append_xml_escaped(atom, snap->seo.title);
+            atom.append("</title><id>");
+            atom.append(esc_base);
+            atom.append("/</id><link href=\"");
+            atom.append(esc_base);
+            atom.append("/\" rel=\"alternate\"/><link href=\"");
+            atom.append(esc_base);
+            atom.append("/feed/atom.xml\" rel=\"self\"/><updated>");
+            atom.append(format_rfc3339(latest_ms));
+            atom.append("</updated>");
             for (std::size_t i = 0; i < feed_limit; ++i) {
                 const auto& a = snap->articles[i];
-                std::format_to(std::back_inserter(atom),
-                    "<entry><title>{}</title><id>{}/article/{}</id>"
-                    "<link href=\"{}/article/{}\" rel=\"alternate\"/><published>{}</published><updated>{}</updated>"
-                    "<summary type=\"text\">{}</summary></entry>",
-                    xml_escape(a.title()), esc_base, a.id,
-                    esc_base, a.id, format_rfc3339(a.published_at_ms), format_rfc3339(a.updated_at_ms),
-                    xml_escape(a.summary().empty() ? a.title() : a.summary()));
+                atom.append("<entry><title>");
+                append_xml_escaped(atom, a.title());
+                atom.append("</title><id>");
+                atom.append(esc_base);
+                atom.append("/article/");
+                append_dec(atom, a.id);
+                atom.append("</id><link href=\"");
+                atom.append(esc_base);
+                atom.append("/article/");
+                append_dec(atom, a.id);
+                atom.append("\" rel=\"alternate\"/><published>");
+                atom.append(format_rfc3339(a.published_at_ms));
+                atom.append("</published><updated>");
+                atom.append(format_rfc3339(a.updated_at_ms));
+                atom.append("</updated><summary type=\"text\">");
+                append_xml_escaped(atom, a.summary().empty() ? a.title() : a.summary());
+                atom.append("</summary></entry>");
             }
-            atom += "</feed>\n";
+            atom.append("</feed>\n");
             snap->preencoded_atom = make_precompressed(to_bytes(atom));
         }
 
         {
-            json::Array items;
-            items.reserve(feed_limit);
+            std::string jf;
+            jf.reserve(256 + feed_limit * 384);
+            jf.append("{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":");
+            json::append_quoted_string(jf, snap->seo.title);
+            jf.append(",\"home_page_url\":");
+            std::string tmp_url;
+            tmp_url.reserve(base.size() + 32);
+            tmp_url.assign(base);
+            tmp_url.push_back('/');
+            json::append_quoted_string(jf, tmp_url);
+            jf.append(",\"feed_url\":");
+            tmp_url.assign(base);
+            tmp_url.append("/feed/feed.json");
+            json::append_quoted_string(jf, tmp_url);
+            jf.append(",\"description\":");
+            json::append_quoted_string(jf, snap->seo.description);
+            jf.append(",\"items\":[");
             for (std::size_t i = 0; i < feed_limit; ++i) {
+                if (i > 0) jf.push_back(',');
                 const auto& a = snap->articles[i];
-                items.emplace_back(json::obj(
-                    "id", std::to_string(a.id),
-                    "url", std::format("{}/article/{}", base, a.id),
-                    "title", a.title(),
-                    "summary", a.summary().empty() ? a.title() : a.summary(),
-                    "content_text", a.summary().empty() ? a.title() : a.summary(),
-                    "date_published", format_rfc3339(a.published_at_ms),
-                    "date_modified", format_rfc3339(a.updated_at_ms)));
+                const std::string_view sum_or_title = a.summary().empty() ? a.title() : a.summary();
+                jf.append("{\"id\":\"");
+                append_dec(jf, a.id);
+                jf.append("\",\"url\":");
+                tmp_url.assign(base);
+                tmp_url.append("/article/");
+                append_dec(tmp_url, a.id);
+                json::append_quoted_string(jf, tmp_url);
+                jf.append(",\"title\":");
+                json::append_quoted_string(jf, a.title());
+                jf.append(",\"summary\":");
+                json::append_quoted_string(jf, sum_or_title);
+                jf.append(",\"content_text\":");
+                json::append_quoted_string(jf, sum_or_title);
+                jf.append(",\"date_published\":\"");
+                jf.append(format_rfc3339(a.published_at_ms));
+                jf.append("\",\"date_modified\":\"");
+                jf.append(format_rfc3339(a.updated_at_ms));
+                jf.append("\"}");
             }
-            json::Object feed;
-            feed.emplace_back("version", std::format("{}://{}", "https", "jsonfeed.org/version/1.1"));
-            feed.emplace_back("title", snap->seo.title);
-            feed.emplace_back("home_page_url", base + "/");
-            feed.emplace_back("feed_url", base + "/feed/feed.json");
-            feed.emplace_back("description", snap->seo.description);
-            feed.emplace_back("items", std::move(items));
-            snap->preencoded_feed_json_blob = make_precompressed(to_bytes(json::stringify(json::Value(std::move(feed)))));
+            jf.append("]}");
+            snap->preencoded_feed_json_blob = make_precompressed(to_bytes(jf));
         }
     }
 

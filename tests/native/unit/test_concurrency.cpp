@@ -419,7 +419,35 @@ void test_lock_free_primitives_and_hot_paths() {
         check(threw, "PersistentCpuBatchPool propagates worker exceptions to caller");
     }
 
-    std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool)\n";
+    // 6. FlatIntMap boundary keys (0, negative, INT32_MIN/MAX), growth/rehash, at() throw, and order-independent equality
+    {
+        FlatIntMap<std::int32_t, std::size_t> m1;
+        FlatIntMap<std::int32_t, std::size_t> m2;
+        check(m1.empty() && m1.find(0) == m1.end() && !m1.contains(42), "Empty FlatIntMap lookup");
+        const std::array<std::int32_t, 5> specials = {
+            0, -1, 1, std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max(),
+        };
+        for (std::size_t i = 0; i < specials.size(); ++i) {
+            auto [it, inserted] = m1.emplace(specials[i], i + 100);
+            check(inserted && it->first == specials[i] && it->second == i + 100, "FlatIntMap inserts boundary int32 keys");
+            auto [it2, dup] = m1.emplace(specials[i], 999);
+            check(!dup && it2->second == i + 100, "FlatIntMap emplace preserves existing value on duplicate key");
+        }
+        for (std::int32_t k = 2; k <= 2048; ++k) m1[k] = static_cast<std::size_t>(k) * 7;
+        for (std::int32_t k = 2048; k >= 2; --k) m2.emplace(k, static_cast<std::size_t>(k) * 7);
+        for (std::size_t i = specials.size(); i > 0; --i) m2.emplace(specials[i - 1], (i - 1) + 100);
+        check(m1.size() == 2052 && m1 == m2, "FlatIntMap order-independent equality after rehash");
+        check(m1.at(std::numeric_limits<std::int32_t>::max()) == 104 &&
+              m1.at(std::numeric_limits<std::int32_t>::min()) == 103 &&
+              m1.at(0) == 100 && m1.at(2048) == 2048 * 7, "FlatIntMap exact lookup across 2052 keys");
+        bool threw_oor = false;
+        try { (void)m1.at(999999); } catch (const std::out_of_range&) { threw_oor = true; }
+        check(threw_oor, "FlatIntMap::at throws std::out_of_range on missing key");
+        m1.clear();
+        check(m1.empty() && !m1.contains(0) && !m1.contains(2048), "FlatIntMap clear resets cleanly");
+    }
+
+    std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool, FlatIntMap)\n";
 }
 
 const fsus::test::Registrar reg_reaper{"concurrency", "publication_reaper_lifetimes", fsus::test::Tier::Fast, test_publication_reaper_lifetimes};
