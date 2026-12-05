@@ -49,15 +49,24 @@ export const podField = {
     };
   },
   record<T extends object>(fields: { [Key in keyof T]: Field<T[Key]> }): Field<T> {
-    const order = Object.keys(fields) as (keyof T)[];
+    const entries = (Object.keys(fields) as (keyof T)[]).map(
+      key => [key, fields[key].read, fields[key].write] as const,
+    );
+    const len = entries.length;
     return {
       read: reader => {
         const value = {} as T;
-        for (const key of order) value[key] = fields[key].read(reader);
+        for (let i = 0; i < len; i++) {
+          const entry = entries[i];
+          value[entry[0]] = entry[1](reader);
+        }
         return value;
       },
       write: (writer, value) => {
-        for (const key of order) fields[key].write(writer, value[key]);
+        for (let i = 0; i < len; i++) {
+          const entry = entries[i];
+          entry[2](writer, value[entry[0]]);
+        }
       },
     };
   },

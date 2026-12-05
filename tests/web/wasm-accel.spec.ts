@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { test } from '@playwright/test'
-import { decodeFrame, encodeFrame, encodePod, ProtocolError } from '../../web/src/Contracts/aeds'
+import { decodeApiError, decodeFrame, encodeFrame, encodePod, ProtocolError } from '../../web/src/Contracts/aeds'
 import { decodePod, PodReader, PodWriter, toHex, writePod } from '../../web/src/Contracts/binary'
+import { definePodRecord, podField } from '../../web/src/Contracts/pod-record'
 import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from '../../web/src/Contracts/comment-read'
 import {
   accumulateGlobalCorpusStats,
@@ -21,6 +22,7 @@ import { solveV3PowSha256 } from '../../web/src/Contracts/v3-security'
 import {
   crc16Wasm,
   fnv1a64Wasm,
+  fspkAccumulateDfWasm,
   fspkExtractPostingsWasm,
   fspkScorePageWasm,
   isWasmAccelReady,
@@ -28,6 +30,7 @@ import {
   sha256OnceWasm,
   solvePowBatchWasm,
   withFspkPostingsWasm,
+  withFspkScorePageWasm,
 } from '../../web/src/Contracts/wasm-accel'
 import { FrameType, WireLayouts as L } from '../../web/src/Contracts/wire.generated'
 
@@ -714,4 +717,145 @@ test('Zero-alloc comment-read decoders match exact wire contract and reject corr
   const badReserved = childrenPayload.slice()
   badReserved[29] = 1 // reserved padding after `more` bool
   assert.throws(() => decodeCommentChildren(badReserved, '100', '100'), ProtocolError)
+})
+
+test('Wasm fspkAccumulateDfWasm and zero-copy withFspkScorePageWasm match reference and guard re-entrancy', () => {
+  const hAlpha = hashTerm32('alpha')
+  const hBeta = hashTerm32('beta')
+  const hHigh = 0x91234567
+  const hMissing = 0xdeadbeef
+  const docs: SyntheticDoc[] = [
+    { id: 10, title: 'Alpha Beta Guide', summary: 'Intro', length: 240, views: 42, publishedAt: 1_700_000_000_000 },
+    { id: 250, title: 'Beta Notes', summary: 'Delta', length: 400, views: 19, publishedAt: 1_700_010_000_000 },
+    { id: 16_500, title: 'Alpha Deep Dive', summary: 'Longer', length: 1200, views: 99, publishedAt: 1_700_020_000_000 },
+  ]
+  const page = buildSyntheticFspkPage(docs, [
+    {
+      hash: hAlpha,
+      idf: 1.45,
+      postings: [
+        { docId: 10, titleBucket: 1, metaBucket: 1, bodyBucket: 4, positions: [{ pos: 0, width: 1, field: 1 }] },
+        { docId: 16_500, titleBucket: 1, metaBucket: 0, bodyBucket: 12, positions: [{ pos: 0, width: 1, field: 1 }] },
+      ],
+    },
+    {
+      hash: hBeta,
+      idf: 1.75,
+      postings: [
+        { docId: 10, titleBucket: 1, metaBucket: 1, bodyBucket: 3, positions: [{ pos: 1, width: 1, field: 1 }] },
+        { docId: 250, titleBucket: 2, metaBucket: 0, bodyBucket: 5, positions: [{ pos: 0, width: 1, field: 1 }] },
+      ],
+    },
+    {
+      hash: hHigh,
+      idf: 2.1,
+      postings: [{ docId: 250, titleBucket: 0, metaBucket: 0, bodyBucket: 17, positions: [] }],
+    },
+  ])
+  const shard = page.subarray(L.SearchPackagePayloadOffset)
+
+  // 1. Batched DF + totalDocLength accumulation (including high-bit hash, absent hash, empty hash array)
+  const dfRes = fspkAccumulateDfWasm(shard, [hAlpha, hBeta, hHigh, hMissing])
+  assert.ok(dfRes !== null)
+  assert.equal(dfRes.docCount, 3)
+  assert.equal(dfRes.totalDocLength, 240 + 400 + 1200)
+  assert.deepEqual(Array.from(dfRes.dfs), [2, 2, 1, 0])
+
+  const emptyHashRes = fspkAccumulateDfWasm(shard, [])
+  assert.ok(emptyHashRes !== null)
+  assert.equal(emptyHashRes.docCount, 3)
+  assert.equal(emptyHashRes.totalDocLength, 1840)
+  assert.equal(emptyHashRes.dfs.length, 0)
+
+  // Zero-term shard returns 0 for every queried hash without reading stale scratch
+  const noTermPage = buildSyntheticFspkPage([docs[0]], [])
+  const noTermDf = fspkAccumulateDfWasm(noTermPage.subarray(L.SearchPackagePayloadOffset), [hAlpha, hBeta])
+  assert.ok(noTermDf !== null)
+  assert.equal(noTermDf.docCount, 1)
+  assert.equal(noTermDf.totalDocLength, 240)
+  assert.deepEqual(Array.from(noTermDf.dfs), [0, 0])
+
+  // Truncated and wraparound-corrupted shard headers fail closed (return null)
+  assert.equal(fspkAccumulateDfWasm(shard.subarray(0, 71), [hAlpha]), null)
+  const badTermAt = shard.slice()
+  new DataView(badTermAt.buffer).setUint32(36, 0xfffffff0, true)
+  assert.equal(fspkAccumulateDfWasm(badTermAt, [hAlpha]), null)
+  const badDocAt = shard.slice()
+  new DataView(badDocAt.buffer).setUint32(40, 0xfffffff0, true)
+  assert.equal(fspkAccumulateDfWasm(badDocAt, [hAlpha]), null)
+
+  // 2. Zero-copy withFspkScorePageWasm matches fspkScorePageWasm bit-for-bit & blocks re-entrancy
+  const owned = fspkScorePageWasm(shard, [hAlpha, hBeta], docs.length, [0, 1], 2)
+  assert.ok(owned !== null)
+  const borrowedCheck = withFspkScorePageWasm(shard, [hAlpha, hBeta], docs.length, (scores, rows, spans) => {
+    const snapScores = scores.slice()
+    const snapRows = rows.slice()
+    const snapSpans = spans?.slice()
+    // Re-entrant Wasm calls must fail closed to null without mutating borrowed linear memory
+    assert.equal(fspkAccumulateDfWasm(shard, [hAlpha]), null)
+    assert.equal(fspkScorePageWasm(shard, [hAlpha], docs.length), null)
+    assert.equal(murmur32Wasm(new TextEncoder().encode('alpha')), null)
+    assert.deepEqual(scores, snapScores)
+    assert.deepEqual(rows, snapRows)
+    assert.deepEqual(spans, snapSpans)
+    return { scores: snapScores, matchedRows: snapRows, phraseSpans: snapSpans }
+  }, [0, 1], 2)
+  assert.deepEqual(borrowedCheck, owned)
+
+  // Exception inside callback releases borrow via finally
+  const boom = new Error('abort score')
+  assert.throws(() => withFspkScorePageWasm(shard, [hAlpha], docs.length, () => { throw boom }), err => err === boom)
+  assert.ok(fspkAccumulateDfWasm(shard, [hAlpha]) !== null)
+})
+
+test('PodWriter ASCII fast path, DataView-free AEDS codec, and flat podField.record handle boundaries and errors', () => {
+  // 1. PodWriter.text across empty, short/long ASCII, exact limit, UTF-8 multibyte + buffer growth
+  const longAscii = 'FsusBlogV3-ZeroCopy-ASCII-'.repeat(12) // 312 bytes (> initial 128 B PodWriter cap)
+  const mixedUtf8 = 'prefix-中文极限优化-🚀-suffix-'.repeat(8)
+  const raw = writePod(w => {
+    w.text('', 0)
+    w.text('a', 1)
+    w.text(longAscii, longAscii.length)
+    w.text(mixedUtf8, 512)
+  })
+  const decoded = decodePod(raw, r => [r.text(0), r.text(1), r.text(longAscii.length), r.text(512)])
+  assert.deepEqual(decoded, ['', 'a', longAscii, mixedUtf8])
+
+  // Limit boundaries & malformed UTF-16 surrogates
+  assert.throws(() => writePod(w => w.text('abcd', 3)), ProtocolError)
+  assert.throws(() => writePod(w => w.text('中文', 5)), ProtocolError) // 2 chars <= 5, but 6 UTF-8 bytes > 5
+  assert.throws(() => writePod(w => w.text('ok\ud800bad', 64)), ProtocolError) // lone high surrogate
+  assert.throws(() => writePod(w => w.text('\udc00', 64)), ProtocolError) // lone low surrogate
+
+  // 2. DataView-free AEDS encodeFrame / decodeFrame / decodeApiError
+  const payload = new Uint8Array([1, 2, 3, 4, 5, 250, 251, 252])
+  const frame = encodeFrame(FrameType.EmptySuccess, payload)
+  const parsed = decodeFrame(frame, FrameType.EmptySuccess)
+  assert.equal(parsed.type, FrameType.EmptySuccess)
+  assert.deepEqual(parsed.payload, payload)
+
+  const badFlags = frame.slice()
+  badFlags[6] = 1
+  assert.throws(() => decodeFrame(badFlags), ProtocolError)
+
+  const errPayload = new Uint8Array(L.ErrorBytes)
+  errPayload[0] = 3 // code
+  errPayload[1] = 2 // category
+  new DataView(errPayload.buffer).setInt32(L.ErrorStatusOffset, 429, true)
+  const apiErr = decodeApiError(errPayload, 429)
+  assert.equal(apiErr.code, 3)
+  assert.equal(apiErr.category, 2)
+  assert.equal(apiErr.status, 429)
+  assert.throws(() => decodeApiError(errPayload, 500), ProtocolError)
+
+  // 3. Pre-bound flat podField.record codec roundtrip
+  const [encodeRec, decodeRec] = definePodRecord({
+    id: podField.i64,
+    active: podField.bool,
+    slug: podField.text(64),
+    title: podField.text(128),
+    tags: podField.i32s(16),
+  })
+  const sample = { id: 9876543210n, active: true, slug: 'phase-21-wasm', title: '前端加速 🚀', tags: [1, 42, -7] }
+  assert.deepEqual(decodeRec(encodeRec(sample)), sample)
 })

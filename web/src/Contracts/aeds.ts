@@ -1,4 +1,4 @@
-import { dataView, decodeFixedText, PodWriter, ProtocolError } from './binary.ts';
+import { decodeFixedText, PodWriter, ProtocolError } from './binary.ts';
 import { crc16Wasm } from './wasm-accel.ts';
 import { FrameType, WireHeader, WireLayouts, WireLimits } from './wire.generated.ts';
 
@@ -48,13 +48,23 @@ function isKnownType(value: number): value is FrameType {
 }
 
 function writeAedsHeader(frame: Uint8Array<ArrayBuffer>, type: FrameType, payloadLen: number, checksum: number): void {
-  const view = new DataView(frame.buffer, frame.byteOffset, WireHeader.HeaderSize);
-  view.setUint32(0, WireHeader.Magic, true);
-  view.setUint8(WireHeader.VersionOffset, WireHeader.Version);
-  view.setUint8(WireHeader.LengthOffset, WireHeader.HeaderSize);
-  view.setUint16(WireHeader.TypeOffset, type, true);
-  view.setUint32(WireHeader.PayloadLengthOffset, payloadLen, true);
-  view.setUint16(WireHeader.CrcOffset, checksum, true);
+  const magic = WireHeader.Magic;
+  frame[0] = magic & 0xff;
+  frame[1] = (magic >>> 8) & 0xff;
+  frame[2] = (magic >>> 16) & 0xff;
+  frame[3] = (magic >>> 24) & 0xff;
+  frame[WireHeader.VersionOffset] = WireHeader.Version;
+  frame[WireHeader.LengthOffset] = WireHeader.HeaderSize;
+  frame[WireHeader.FlagsOffset] = 0;
+  frame[WireHeader.FlagsOffset + 1] = 0;
+  frame[WireHeader.TypeOffset] = type & 0xff;
+  frame[WireHeader.TypeOffset + 1] = (type >>> 8) & 0xff;
+  frame[WireHeader.PayloadLengthOffset] = payloadLen & 0xff;
+  frame[WireHeader.PayloadLengthOffset + 1] = (payloadLen >>> 8) & 0xff;
+  frame[WireHeader.PayloadLengthOffset + 2] = (payloadLen >>> 16) & 0xff;
+  frame[WireHeader.PayloadLengthOffset + 3] = (payloadLen >>> 24) & 0xff;
+  frame[WireHeader.CrcOffset] = checksum & 0xff;
+  frame[WireHeader.CrcOffset + 1] = (checksum >>> 8) & 0xff;
 }
 
 export function encodeFrame(type: FrameType, payload: Uint8Array): Uint8Array<ArrayBuffer> {
@@ -83,21 +93,24 @@ export function decodeFrame(
   frame: Uint8Array,
   expected?: FrameType,
 ): { type: FrameType; payload: Uint8Array } {
-  const view = dataView(frame);
+  const len = frame.length;
   if (
-    frame.length < WireHeader.HeaderSize || frame.length > WireHeader.HeaderSize + WireLimits.MaxPayloadBytes ||
-    view.getUint32(0, true) !== WireHeader.Magic ||
-    view.getUint8(WireHeader.VersionOffset) !== WireHeader.Version ||
-    view.getUint8(WireHeader.LengthOffset) !== WireHeader.HeaderSize ||
-    view.getUint16(WireHeader.FlagsOffset, true) !== 0
+    len < WireHeader.HeaderSize || len > WireHeader.HeaderSize + WireLimits.MaxPayloadBytes ||
+    (((frame[0] | (frame[1] << 8) | (frame[2] << 16) | (frame[3] << 24)) >>> 0) !== WireHeader.Magic) ||
+    frame[WireHeader.VersionOffset] !== WireHeader.Version ||
+    frame[WireHeader.LengthOffset] !== WireHeader.HeaderSize ||
+    (frame[WireHeader.FlagsOffset] | frame[WireHeader.FlagsOffset + 1]) !== 0
   ) throw new ProtocolError('Invalid AEDS header');
 
-  const type = view.getUint16(WireHeader.TypeOffset, true);
+  const type = frame[WireHeader.TypeOffset] | (frame[WireHeader.TypeOffset + 1] << 8);
   const payload = frame.subarray(WireHeader.HeaderSize);
+  const pOff = WireHeader.PayloadLengthOffset;
+  const declaredLen = (frame[pOff] | (frame[pOff + 1] << 8) | (frame[pOff + 2] << 16) | (frame[pOff + 3] << 24)) >>> 0;
+  const declaredCrc = frame[WireHeader.CrcOffset] | (frame[WireHeader.CrcOffset + 1] << 8);
   if (
     !isKnownType(type) || (expected !== undefined && expected !== type) ||
-    view.getUint32(WireHeader.PayloadLengthOffset, true) !== payload.length ||
-    view.getUint16(WireHeader.CrcOffset, true) !== crc16(payload)
+    declaredLen !== payload.length ||
+    declaredCrc !== crc16(payload)
   ) throw new ProtocolError('Invalid AEDS type, length, or checksum');
   return { type, payload };
 }
@@ -131,7 +144,8 @@ export function decodeApiError(payload: Uint8Array, httpStatus: number): ApiErro
   if (payload.length !== WireLayouts.ErrorBytes || payload[2] !== 0 || payload[3] !== 0)
     throw new ProtocolError('Invalid AEDS error record');
   const [code, category] = payload;
-  const status = dataView(payload).getInt32(WireLayouts.ErrorStatusOffset, true);
+  const sOff = WireLayouts.ErrorStatusOffset;
+  const status = payload[sOff] | (payload[sOff + 1] << 8) | (payload[sOff + 2] << 16) | (payload[sOff + 3] << 24);
   if (code < 1 || code > 7 || category < 1 || category > 13 || status !== httpStatus ||
       status < 400 || status > 599)
     throw new ProtocolError('Invalid AEDS error semantics');
