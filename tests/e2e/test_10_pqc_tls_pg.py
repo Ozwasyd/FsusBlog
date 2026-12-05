@@ -1,16 +1,33 @@
-"""Full-chain zero-plaintext PQ-TLS 1.3 E2E tests (HTTPS/h2 + HTTP/3 + PG 18 TLS 1.3 SCRAM-SHA-256-PLUS)."""
+"""Full-chain zero-plaintext PQ-TLS 1.3 & Phase 4 PQC identity E2E tests."""
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 
+from tests.e2e.base import shared_stack
+from tests.support.aeds_client import (
+    decode_aeds,
+    decode_mfa_challenge_result_proof,
+    decode_passkey_login_begin,
+    decode_passkey_register_begin,
+    encode_aeds,
+    solve_pow_challenge,
+)
 from tests.support.binaries import bin_path
+from tests.support.http_client import cookie_header, parse_cookie_jar
 from tests.support.pg_cluster import TempPgCluster, free_tcp_port
+from tests.support.webauthn import SoftPasskey
 
 
 def _find_curl() -> str | None:
@@ -177,6 +194,246 @@ class FullChainPqTlsE2ETest(unittest.TestCase):
                         proc.kill()
                         proc.wait(timeout=5)
                     log_f.close()
+
+    def test_02_pq_device_binding_argon2id_recovery_and_totp_sha512(self) -> None:
+        s = shared_stack()
+        cli_bin = str(bin_path("fsusblog-cli"))
+
+        def cli_mldsa65_keygen(path: pathlib.Path) -> dict[str, object]:
+            res = subprocess.run(
+                [cli_bin, "keystore", "mldsa65-keygen", str(path)],
+                capture_output=True, text=True, timeout=15, check=True,
+            )
+            return json.loads(res.stdout)
+
+        def cli_mldsa65_sign(path: pathlib.Path, ctx: str, *, msg: str | None = None, msg_hex: str | None = None) -> dict[str, object]:
+            cmd = [cli_bin, "keystore", "mldsa65-sign", str(path), "--ctx", ctx]
+            if msg_hex is not None:
+                cmd.extend(["--msg-hex", msg_hex])
+            elif msg is not None:
+                cmd.extend(["--msg", msg])
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=True)
+            return json.loads(res.stdout)
+
+        def mfa_single_field(frame_type: int, text: str) -> bytes:
+            b = text.encode("utf-8")
+            return encode_aeds(frame_type, struct.pack("<iii", 0, len(b), len(b)) + b)
+
+        def decode_mfa_setup_start(raw: bytes) -> tuple[str, str]:
+            ft, pay = decode_aeds(raw)
+            self.assertEqual(ft, 48)
+            off0, len0 = struct.unpack_from("<ii", pay, 4)
+            off1, len1 = struct.unpack_from("<ii", pay, 12)
+            blob = pay[40:]
+            return blob[off0 : off0 + len0].decode("utf-8"), blob[off1 : off1 + len1].decode("utf-8")
+
+        def totp_sha512(b32_secret: str) -> str:
+            pad = "=" * ((8 - (len(b32_secret) % 8)) % 8)
+            key = base64.b32decode(b32_secret + pad)
+            step = int(time.time()) // 30
+            digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha512).digest()
+            offset = digest[-1] & 0x0F
+            code = (struct.unpack_from(">I", digest, offset)[0] & 0x7FFFFFFF) % 1_000_000
+            return f"{code:06d}"
+
+        with tempfile.TemporaryDirectory(prefix="fsus_pqdev_", dir="/tmp") as tmp_s:
+            tmp = pathlib.Path(tmp_s)
+            dev1_key = tmp / "dev1.key"
+            dev2_key = tmp / "dev2.key"
+            dev3_key = tmp / "dev3.key"
+            d1 = cli_mldsa65_keygen(dev1_key)
+            d2 = cli_mldsa65_keygen(dev2_key)
+            d3 = cli_mldsa65_keygen(dev3_key)
+            dev1_id = str(uuid.uuid4())
+            dev2_id = str(uuid.uuid4())
+            dev3_id = str(uuid.uuid4())
+
+            # 1. Register a fresh reader Passkey bound to Device 1 ML-DSA-65 key
+            jar: dict[str, str] = {}
+            pk = SoftPasskey("127.0.0.1", s.origin)
+            empty_ok = encode_aeds(240, struct.pack("<I", 1))
+            st, _, sc, raw = s.req(
+                "POST", "/api/v2/identity/reader-registration/pow.aeds", empty_ok,
+                {**s.base_mut, "X-Fsus-Pow-Client-Nonce": "0123456789abcdef0123456789abcdef"},
+            )
+            self.assertEqual(st, 200)
+            parse_cookie_jar(jar, sc)
+            pow_hdr = solve_pow_challenge(raw)
+            st, _, sc, raw = s.req(
+                "POST", "/api/v2/identity/reader-registration/begin.aeds", empty_ok,
+                {**s.base_mut, "Cookie": cookie_header(jar), "X-Fsus-Pow-Proof": pow_hdr},
+            )
+            self.assertEqual(st, 200)
+            r_state, _, r_uh, r_chall = decode_passkey_register_begin(raw)
+            r_reg = pk.make_registration(r_state, r_chall, r_uh)
+            reg_sig = cli_mldsa65_sign(dev1_key, "fsus:device-pq:v1", msg=r_state)
+            st, _, sc, raw = s.req(
+                "POST", "/api/v2/identity/reader-registration/complete.aeds", r_reg,
+                {
+                    **s.base_mut,
+                    "Cookie": cookie_header(jar),
+                    "X-Fsus-Device-Pq-Id": dev1_id,
+                    "X-Fsus-Device-Pq-PubKey": str(d1["publicKeyB64"]),
+                    "X-Fsus-Device-Pq-Sig": str(reg_sig["signatureB64"]),
+                    "X-Fsus-Device-Pq-Label": "Primary MacBook",
+                },
+            )
+            self.assertEqual((st, decode_aeds(raw)[0]), (200, 240))
+
+            # 2a. Fail-closed login WITHOUT X-Fsus-Device-Pq-* headers -> 401
+            st, _, _, raw = s.req("POST", "/api/binary/auth/passkey/login/begin", b"", s.base_mut)
+            self.assertEqual(st, 200)
+            l_state, _, l_chall = decode_passkey_login_begin(raw)
+            st, _, _, _ = s.req(
+                "POST", "/api/binary/auth/passkey/login/complete",
+                pk.make_assertion(l_state, l_chall, discoverable=True), s.base_mut,
+            )
+            self.assertEqual(st, 401, "Bound PQ device key must reject login without device signature")
+
+            # 2b. Fail-closed login WITH tampered ML-DSA-65 signature -> 401
+            st, _, _, raw = s.req("POST", "/api/binary/auth/passkey/login/begin", b"", s.base_mut)
+            self.assertEqual(st, 200)
+            l_state2, _, l_chall2 = decode_passkey_login_begin(raw)
+            wrong_sig = cli_mldsa65_sign(dev2_key, "fsus:device-pq:v1", msg=l_state2)
+            st, _, _, _ = s.req(
+                "POST", "/api/binary/auth/passkey/login/complete",
+                pk.make_assertion(l_state2, l_chall2, discoverable=True),
+                {
+                    **s.base_mut,
+                    "X-Fsus-Device-Pq-Id": dev1_id,
+                    "X-Fsus-Device-Pq-Sig": str(wrong_sig["signatureB64"]),
+                },
+            )
+            self.assertEqual(st, 401, "Wrong ML-DSA-65 device signature must be rejected")
+
+            # 2c. Valid Passkey + ML-DSA-65 device signature login -> 200
+            st, _, _, raw = s.req("POST", "/api/binary/auth/passkey/login/begin", b"", s.base_mut)
+            self.assertEqual(st, 200)
+            l_state3, _, l_chall3 = decode_passkey_login_begin(raw)
+            good_sig = cli_mldsa65_sign(dev1_key, "fsus:device-pq:v1", msg=l_state3)
+            st, _, sc, raw = s.req(
+                "POST", "/api/binary/auth/passkey/login/complete",
+                pk.make_assertion(l_state3, l_chall3, discoverable=True),
+                {
+                    **s.base_mut,
+                    "X-Fsus-Device-Pq-Id": dev1_id,
+                    "X-Fsus-Device-Pq-Sig": str(good_sig["signatureB64"]),
+                },
+            )
+            self.assertEqual(st, 200)
+            jar.clear()
+            parse_cookie_jar(jar, sc)
+            mut = {**s.base_mut, "Cookie": cookie_header(jar)}
+
+            # 3. List bound devices, enroll Device 2 via trusted code, revoke Device 2
+            st, _, _, raw = s.req("GET", "/api/v2/identity/device-pq-keys", headers={"Cookie": cookie_header(jar)})
+            self.assertEqual(st, 200)
+            ft, pay = decode_aeds(raw)
+            self.assertEqual(ft, 240)
+            devices = json.loads(pay.decode("utf-8"))["devices"]
+            self.assertEqual(len(devices), 1)
+            self.assertEqual(devices[0]["deviceId"], dev1_id)
+            self.assertEqual(devices[0]["algorithm"], "ML_DSA_65")
+            self.assertTrue(devices[0]["current"])
+
+            st, _, _, raw = s.req(
+                "POST", "/api/v2/identity/device-pq-keys/enroll/begin",
+                encode_aeds(240, json.dumps({"label": "Backup Workstation"}).encode("utf-8")), mut,
+            )
+            self.assertEqual(st, 200)
+            enroll_code = json.loads(decode_aeds(raw)[1].decode("utf-8"))["enrollCode"]
+            d2_pop = cli_mldsa65_sign(dev2_key, "fsus:device-pq-pop:v1", msg_hex=str(d2["publicKeySha384Hex"]))
+            st, _, _, raw = s.req(
+                "POST", "/api/v2/identity/device-pq-keys/enroll/complete",
+                encode_aeds(240, json.dumps({
+                    "enrollCode": enroll_code,
+                    "deviceId": dev2_id,
+                    "devicePublicKeyB64": d2["publicKeyB64"],
+                    "deviceSignatureB64": d2_pop["signatureB64"],
+                }).encode("utf-8")),
+                s.base_mut,
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(decode_aeds(raw)[1].decode("utf-8"))["enrolled"])
+
+            st, _, _, raw = s.req("POST", f"/api/v2/identity/device-pq-keys/{dev2_id}/revoke", b"", mut)
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(decode_aeds(raw)[1].decode("utf-8"))["revoked"])
+
+            # 4. Issue Argon2id peppered recovery key (requires Passkey + Device PQ step-up) & recover Device 3
+            op_frame = encode_aeds(32900, struct.pack("<i", 1))
+            st, _, _, raw = s.req("POST", "/api/v2/identity/recovery-key/step-up/begin.aeds", op_frame, mut)
+            self.assertEqual(st, 200)
+            rk_state, _, rk_chall = decode_passkey_login_begin(raw)
+            rk_sig = cli_mldsa65_sign(dev1_key, "fsus:device-pq:v1", msg=rk_state)
+            st, _, _, raw = s.req(
+                "POST", "/api/v2/identity/recovery-key/step-up/complete.aeds",
+                pk.make_assertion(rk_state, rk_chall, discoverable=False),
+                {**mut, "X-Fsus-Device-Pq-Id": dev1_id, "X-Fsus-Device-Pq-Sig": str(rk_sig["signatureB64"])},
+            )
+            self.assertEqual(st, 200)
+            rk_proof = decode_mfa_challenge_result_proof(raw)
+
+            st, _, _, raw = s.req(
+                "POST", "/api/v2/identity/recovery-key/issue.aeds", op_frame,
+                {**mut, "X-Fsus-Mfa-Proof": rk_proof},
+            )
+            self.assertEqual(st, 200)
+            ft, pay = decode_aeds(raw)
+            self.assertEqual(ft, 32901)
+            rk_len = struct.unpack_from("<I", pay, 0)[0]
+            recovery_key = pay[4 : 4 + rk_len].decode("utf-8")
+            self.assertTrue(recovery_key.startswith("FSUS-"))
+            kdf_stored = s.sql("SELECT kdf_params FROM public.site_recovery_key ORDER BY created_at DESC LIMIT 1")
+            self.assertTrue(kdf_stored.startswith("argon2id:m="), f"Expected Argon2id kdf_params, got {kdf_stored!r}")
+
+            d3_pop = cli_mldsa65_sign(dev3_key, "fsus:device-pq-pop:v1", msg_hex=str(d3["publicKeySha384Hex"]))
+            st, _, _, raw = s.req(
+                "POST", "/api/v2/identity/device-pq-keys/recover",
+                encode_aeds(240, json.dumps({
+                    "recoveryKey": recovery_key,
+                    "label": "Recovered Device",
+                    "deviceId": dev3_id,
+                    "devicePublicKeyB64": d3["publicKeyB64"],
+                    "deviceSignatureB64": d3_pop["signatureB64"],
+                    "revokeExisting": False,
+                }).encode("utf-8")),
+                s.base_mut,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(decode_aeds(raw)[1].decode("utf-8"))["deviceId"], dev3_id)
+
+            # 5. EnvelopeV3-sealed TOTP SHA-512 setup & verification
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/auth/step-up/passkey/begin", mfa_single_field(54, "setup"), mut,
+            )
+            self.assertEqual(st, 200)
+            ms_state, _, ms_chall = decode_passkey_login_begin(raw)
+            ms_sig = cli_mldsa65_sign(dev1_key, "fsus:device-pq:v1", msg=ms_state)
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/auth/step-up/passkey/complete",
+                pk.make_assertion(ms_state, ms_chall, discoverable=False),
+                {**mut, "X-Fsus-Device-Pq-Id": dev1_id, "X-Fsus-Device-Pq-Sig": str(ms_sig["signatureB64"])},
+            )
+            self.assertEqual(st, 200)
+            setup_proof = decode_mfa_challenge_result_proof(raw)
+
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/auth/mfa/setup/start", b"",
+                {**mut, "X-Fsus-Mfa-Proof": setup_proof, "X-Fsus-Totp-Algorithm": "SHA512"},
+            )
+            self.assertEqual(st, 200)
+            b32_seed, otp_uri = decode_mfa_setup_start(raw)
+            self.assertIn("algorithm=SHA512", otp_uri)
+
+            code = totp_sha512(b32_seed)
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/auth/mfa/setup/verify", mfa_single_field(52, code), mut,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(decode_aeds(raw)[0], 49)
+            totp_meta = s.sql("SELECT algorithm, left(encode(sealed_seed, 'hex'), 6) FROM public.mfa_totp ORDER BY verified_at DESC LIMIT 1")
+            self.assertEqual(totp_meta, "SHA512|463303", f"Expected SHA512 + EnvelopeV3 'F3\\x03' header, got {totp_meta!r}")
 
 
 if __name__ == "__main__":

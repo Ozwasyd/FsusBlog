@@ -475,7 +475,7 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
 
             st, _, _, raw = s.req("GET", summary_read, headers=auth)
             self.assertEqual((st, raw), (200, encode_aeds(33017, coordinates + aeds_text(retained_summary))))
-            fingerprint = hashlib.sha256(f"retract|{article_id}|{latest}".encode()).hexdigest()
+            fingerprint = hashlib.sha384(f"retract|{article_id}|{latest}".encode()).hexdigest()
             self.assertEqual(s.sql(f"""
                 SELECT a.revision = r.revision AND a.published_revision IS NULL
                     AND a.title = r.title AND a.body = r.body AND r.title = old.title AND r.body = old.body

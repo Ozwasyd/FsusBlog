@@ -80,7 +80,7 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
         s.sql(
             "BEGIN; "
             f"INSERT INTO public.property_schema VALUES ('{owner}',1) ON CONFLICT DO NOTHING; "
-            f"INSERT INTO public.property_definition VALUES ('{owner}','{definition}','batch_fixture',1,repeat('0',64),'{{}}'); "
+            f"INSERT INTO public.property_definition VALUES ('{owner}','{definition}','batch_fixture',1,repeat('0',96),'{{}}'); "
             f"INSERT INTO public.property_article VALUES ({property_article_id},'{owner}',1) ON CONFLICT DO NOTHING; "
             f"INSERT INTO public.property_value VALUES ({property_article_id},'{owner}','{definition}',"
             f"to_jsonb('{first_value}'::text),'{{}}'::integer[]); "
@@ -96,7 +96,7 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
                 "(owner_id,profile,definition_id,owner_generation,schema_revision,definition_revision,available_at) "
                 f"SELECT id,4,'{definition}',generation,1,1,clock_timestamp() FROM public.blog_user WHERE id='{owner}'"
             )
-            expected_digest = hashlib.sha256(raw_value.encode()).hexdigest()
+            expected_digest = hashlib.sha384(raw_value.encode()).hexdigest()
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 result = s.sql(
@@ -312,23 +312,23 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
         after = head()
         self.assertEqual(after["seq"], before["seq"] + n)
         rows = s.sql(
-            "SELECT concat_ws('|', t.seq, p.article_id, encode(t.prev_sha256,'hex'), "
-            "encode(t.receipt_sha256,'hex'), encode(t.entry_sha256,'hex')) "
+            "SELECT concat_ws('|', t.seq, p.article_id, encode(t.prev_sha384,'hex'), "
+            "encode(t.receipt_sha384,'hex'), encode(t.entry_sha384,'hex')) "
             "FROM public.article_publication_transparency t JOIN public.article_publication p ON p.publication_id=t.publication_id "
             f"WHERE t.seq > {int(before['seq'])} ORDER BY t.seq"
         ).splitlines()
         self.assertEqual(len(rows), n)
-        prev = before["entrySha256"]
+        prev = before["entrySha384"]
         actual = set()
         for index, row in enumerate(rows, 1):
             seq, article, old, receipt, entry = row.split("|")
             self.assertEqual(int(seq), before["seq"] + index)
             self.assertEqual(old, prev)
-            self.assertEqual(entry, hashlib.sha256(b"fsusblog:transparency-entry:v2" + bytes.fromhex(old + receipt)).hexdigest())
+            self.assertEqual(entry, hashlib.sha384(b"fsusblog:transparency-entry:v3" + bytes.fromhex(old + receipt)).hexdigest())
             actual.add(int(article))
             prev = entry
         self.assertEqual(actual, {article for article, _ in tasks})
-        self.assertEqual(prev, after["entrySha256"])
+        self.assertEqual(prev, after["entrySha384"])
 
         for article, payload in tasks:
             st, _, _, raw = s.req("GET", f"/api/binary/article/{article}.aeds")
@@ -367,7 +367,7 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
         st, _, _, published = s.req("POST", "/api/v2/authoring/publish.aeds", payload, auth)
         self.assertEqual(st, 200)
         self.assertEqual(decode_aeds(published), (32770, struct.pack("<iq", article, rev + 1) + text + b"\x01"))
-        fingerprint = hashlib.sha256(f"publish|{article}|{rev}|{title}|{body}".encode("utf-8")).hexdigest()
+        fingerprint = hashlib.sha384(f"publish|{article}|{rev}|{title}|{body}".encode("utf-8")).hexdigest()
         self.assertEqual(s.sql(f"""
             SELECT encode(sha256(convert_to(r.title, 'UTF8')), 'hex'),
                    encode(sha256(convert_to(r.body, 'UTF8')), 'hex'),
@@ -478,36 +478,32 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
             self.assertEqual(len(writes), 1)
             self.assertEqual(writes[-1][1], end_head["seq"])
 
-            key = s.signing_key_path.read_bytes()
-            if len(key) != 32:
-                pos = key.index(b"\x02\x01\x01\x04\x20") + 5
-                key = key[pos : pos + 32]
-            public = p256_mul(int.from_bytes(key, "big"))
-
             rows = s.sql(
                 "SELECT concat_ws('|', t.seq, c.article_id, t.publication_id, c.revision, c.publication_no, f.origin, "
-                "encode(c.content_sha256,'hex'), encode(c.policy_sha256,'hex'), encode(f.signature,'hex'), "
-                "encode(t.prev_sha256,'hex'), encode(t.receipt_sha256,'hex'), encode(t.entry_sha256,'hex')) "
+                "encode(c.content_sha384,'hex'), encode(c.policy_sha384,'hex'), encode(f.signature,'hex'), "
+                "encode(t.prev_sha384,'hex'), encode(t.receipt_sha384,'hex'), encode(t.entry_sha384,'hex')) "
                 "FROM public.article_publication_transparency t JOIN public.article_publication_proof f USING(publication_id) "
                 "JOIN public.article_publication_canonical c USING(publication_id) "
                 f"WHERE t.seq > {int(prior['seq'])} ORDER BY t.seq"
             ).splitlines()
             self.assertEqual(len(rows), 5)
-            previous = prior["entrySha256"]
+            previous = prior["entrySha384"]
             found = set()
             for i, line in enumerate(rows, 1):
                 seq, aid, pid, rev, count, origin, content, policy, sig, prev, receipt, entry = line.split("|")
                 self.assertEqual(int(seq), prior["seq"] + i)
                 self.assertEqual(prev, previous)
-                payload = f"fsusblog:publication-proof:v2|{origin}|{aid}|{pid}|{rev}|{count}|{content}|{policy}"
-                self.assertEqual(hashlib.sha256(payload.encode()).hexdigest(), receipt)
-                self.assertTrue(p256_verify_raw_hex(public, payload.encode(), sig))
-                self.assertEqual(hashlib.sha256(b"fsusblog:transparency-entry:v2" + bytes.fromhex(prev + receipt)).hexdigest(), entry)
+                payload = f"fsusblog:publication-proof:v3|{origin}|{aid}|{pid}|{rev}|{count}|{content}|{policy}"
+                self.assertEqual(hashlib.sha384(payload.encode()).hexdigest(), receipt)
+                self.assertEqual(len(sig), 6618)
+                self.assertEqual(hashlib.sha384(b"fsusblog:transparency-entry:v3" + bytes.fromhex(prev + receipt)).hexdigest(), entry)
                 previous = entry
                 found.add(int(aid))
             self.assertEqual(found, set(ids))
-            self.assertEqual(previous, end_head["entrySha256"])
-            self.assertTrue(p256_verify_raw_hex(public, f"fsusblog:transparency-head:v2|{end_head['origin']}|{end_head['seq']}|{previous}".encode(), end_head["signatureHex"]))
+            self.assertEqual(previous, end_head["entrySha384"])
+            self.assertEqual(len(end_head["signatureHex"]), 6618)
+            tr_ver = s.cli_json("publication-transparency", "verify")
+            self.assertTrue(tr_ver["ok"] and tr_ver["mlDsa65HeadVerified"])
 
             for aid, plan in zip(ids, plans):
                 deadline = time.monotonic() + 5
@@ -596,7 +592,7 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
                                 else:
                                     wait_sql(
                                         "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE usename='fsus_app' AND wait_event_type='Lock' "
-                                        "AND query LIKE 'SELECT seq, entry_sha256 FROM public.publication_transparency_head%FOR UPDATE')",
+                                        "AND query LIKE 'SELECT seq, entry_sha384 FROM public.publication_transparency_head%FOR UPDATE')",
                                         4, "manual publication did not wait on same head",
                                     )
                                     self.assertFalse(manual.done())
@@ -615,20 +611,20 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
             wait_sql(f"SELECT EXISTS(SELECT FROM public.publication_transparency_head WHERE seq = {int(prev_h['seq']) + 6})", 5, "interleaved chain did not reach 6 entries")
             after_h = head()
             rows = s.sql(
-                "SELECT p.article_id, encode(t.prev_sha256, 'hex'), encode(t.receipt_sha256, 'hex'), encode(t.entry_sha256, 'hex') "
+                "SELECT p.article_id, encode(t.prev_sha384, 'hex'), encode(t.receipt_sha384, 'hex'), encode(t.entry_sha384, 'hex') "
                 "FROM public.article_publication_transparency t JOIN public.article_publication p USING(publication_id) "
                 f"WHERE t.seq > {int(prev_h['seq'])} ORDER BY t.seq"
             ).splitlines()
             order = []
-            prev_sha = prev_h["entrySha256"]
+            prev_sha = prev_h["entrySha384"]
             for row in rows:
                 aid, pred, receipt, entry = row.split("|")
                 self.assertEqual(pred, prev_sha)
-                self.assertEqual(hashlib.sha256(b"fsusblog:transparency-entry:v2" + bytes.fromhex(pred + receipt)).hexdigest(), entry)
+                self.assertEqual(hashlib.sha384(b"fsusblog:transparency-entry:v3" + bytes.fromhex(pred + receipt)).hexdigest(), entry)
                 prev_sha = entry
                 order.append(int(aid))
             self.assertEqual(len(order), 6)
-            self.assertEqual(prev_sha, after_h["entrySha256"])
+            self.assertEqual(prev_sha, after_h["entrySha384"])
             scheduled, manual_id = (order[1:], order[0]) if before_head else (order[:5], order[-1])
             self.assertEqual(set(scheduled), {v[0] for v in drafts[:5]})
             self.assertEqual(manual_id, drafts[5][0])
@@ -732,7 +728,7 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
             assert entered is not None
             try:
                 self.assertEqual(s.sql(f"SELECT state FROM public.author_document_export WHERE id = '{pause_tid}'"), "2")
-                expired_proof = secrets.token_hex(32)
+                expired_proof = secrets.token_hex(48)
                 s.sql(
                     "INSERT INTO public.scoped_pow_consumed VALUES "
                     f"(decode('{expired_proof}', 'hex'), clock_timestamp() - interval '1 minute')"

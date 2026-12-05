@@ -99,7 +99,6 @@ public:
     [[nodiscard]] const std::array<std::uint8_t, pqc::kMlDsa65PkBytes>& public_key() const noexcept { return pk_; }
     [[nodiscard]] const std::vector<std::uint8_t>& spki_der() const noexcept { return spki_der_; }
     [[nodiscard]] const std::array<std::uint8_t, 48>& spki_sha384() const noexcept { return spki_sha384_; }
-    [[nodiscard]] const std::array<std::uint8_t, 32>& spki_sha256() const noexcept { return spki_sha256_; }
 
     // HFT sign (< 70 us local pre-expanded, or delegated to PKCS#11 HSM).
     // If verify_after_sign is true, re-verifies the generated signature against public_key() before returning!
@@ -110,10 +109,10 @@ public:
 
 private:
     std::string key_id_;
+    std::string local_key_path_;
     std::array<std::uint8_t, pqc::kMlDsa65PkBytes> pk_{};
     std::vector<std::uint8_t> spki_der_;
     std::array<std::uint8_t, 48> spki_sha384_{};
-    std::array<std::uint8_t, 32> spki_sha256_{};
 
     pqc::MlDsa65SigningContext local_ctx_{};
     pqc::MlDsa65VerifyContext verify_ctx_{};

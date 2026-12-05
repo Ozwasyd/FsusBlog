@@ -211,10 +211,10 @@ std::optional<std::vector<std::uint8_t>> MasterKeyring::rewrap(
 // =============================================================================
 void PqSigningProvider::clear() noexcept {
     key_id_.clear();
+    local_key_path_.clear();
     pk_.fill(0);
     spki_der_.clear();
     spki_sha384_.fill(0);
-    spki_sha256_.fill(0);
     local_ctx_.wipe();
     verify_ctx_ = {};
     if (hsm_client_) {
@@ -233,6 +233,7 @@ void PqSigningProvider::init_local_file(
     auto raw = sys::read_file_secure_0600(key_file_path, 65536);
     try {
         init_local_bytes(key_id, raw, keyring);
+        local_key_path_ = key_file_path;
     } catch (...) {
         sec::secure_zero(raw);
         throw;
@@ -284,7 +285,6 @@ void PqSigningProvider::init_local_bytes(
     }
     spki_der_ = pqc::ml_dsa_65_encode_spki(pk_);
     spki_sha384_ = crypto::Sha384::hash(spki_der_);
-    spki_sha256_ = crypto::Sha256::hash(spki_der_);
     hsm_backed_ = false;
     ready_ = true;
 }
@@ -310,7 +310,6 @@ void PqSigningProvider::init_pkcs11(
     }
     spki_der_ = pqc::ml_dsa_65_encode_spki(pk_);
     spki_sha384_ = crypto::Sha384::hash(spki_der_);
-    spki_sha256_ = crypto::Sha256::hash(spki_der_);
     key_id_ = std::string(key_id.empty() ? label : key_id);
     hsm_priv_handle_ = *priv_h;
     hsm_client_ = std::move(client);
@@ -324,6 +323,12 @@ std::array<std::uint8_t, pqc::kMlDsa65SigBytes> PqSigningProvider::sign_ml_dsa_6
     bool verify_after_sign) const {
     if (!ready_) {
         throw std::runtime_error("PqSigningProvider is not initialized.");
+    }
+    if (!hsm_backed_ && !local_key_path_.empty()) {
+        auto st = sys::stat_path(local_key_path_);
+        if (!st.exists || !st.is_regular || st.is_symlink || (st.mode & 0077u) != 0) {
+            throw std::runtime_error("Local ML-DSA-65 signing key file violated fail-closed 0600 permission check.");
+        }
     }
     std::array<std::uint8_t, pqc::kMlDsa65SigBytes> sig{};
     if (hsm_backed_) {

@@ -620,11 +620,95 @@ void test_pqc_tls13_tcp_and_x509() {
     std::cout << "  [PASS] Native TCP PQ-TLS 1.3 (X25519MLKEM768 + ML-DSA-65 X.509 v3 + VerifyFull + EnvelopeV3)\n";
 }
 
+void test_pqc_webauthn_cose_mldsa65() {
+    require(pqc::run_power_on_self_tests().ok, "POST registers WebAuthn ML-DSA-65 verifier hook");
+    require(crypto::DefaultCoseAlgorithms[0] == -49, "ML-DSA-65 (-49) is prioritized first in WebAuthn pubKeyCredParams");
+
+    auto kp = pqc::ml_dsa_65_keygen();
+
+    // Build minimal CBOR COSE_Key map: { 1: 7 (AKP), 3: -49 (ML-DSA-65), -1: bstr(pk[1952]) }
+    std::vector<std::uint8_t> cose_key;
+    cose_key.push_back(0xA3); // map(3)
+    cose_key.push_back(0x01); cose_key.push_back(0x07); // 1: 7
+    cose_key.push_back(0x03); cose_key.push_back(0x38); cose_key.push_back(48); // 3: -1-48 = -49
+    cose_key.push_back(0x20); // -1
+    cose_key.push_back(0x59); // bstr(uint16)
+    cose_key.push_back(static_cast<std::uint8_t>(kp.pk.size() >> 8));
+    cose_key.push_back(static_cast<std::uint8_t>(kp.pk.size() & 0xFF));
+    cose_key.insert(cose_key.end(), kp.pk.begin(), kp.pk.end());
+
+    const std::string rp_id = "blog.example.internal";
+    const std::string origin = "https://blog.example.internal";
+    const std::array<std::uint8_t, 32> challenge = crypto::Sha256::hash("webauthn-mldsa65-challenge");
+    const std::array<std::uint8_t, 16> raw_id = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const std::string ch_b64 = base64url_encode(challenge);
+
+    // 1. Verify WebAuthn registration with COSE -49 ML-DSA-65 attestedCredentialData
+    auto rp_hash = crypto::Sha256::hash(rp_id);
+    std::vector<std::uint8_t> reg_auth_data;
+    reg_auth_data.insert(reg_auth_data.end(), rp_hash.begin(), rp_hash.end());
+    reg_auth_data.push_back(0x45); // UP | UV | AT
+    reg_auth_data.insert(reg_auth_data.end(), {0, 0, 0, 1}); // signCount = 1
+    reg_auth_data.insert(reg_auth_data.end(), 16, 0x00); // AAGUID
+    reg_auth_data.push_back(0x00); reg_auth_data.push_back(static_cast<std::uint8_t>(raw_id.size()));
+    reg_auth_data.insert(reg_auth_data.end(), raw_id.begin(), raw_id.end());
+    reg_auth_data.insert(reg_auth_data.end(), cose_key.begin(), cose_key.end());
+
+    // CBOR attestationObject = { "fmt": "none", "authData": bstr(reg_auth_data), "attStmt": {} }
+    std::vector<std::uint8_t> att_obj;
+    att_obj.push_back(0xA3);
+    att_obj.push_back(0x63); att_obj.insert(att_obj.end(), {'f', 'm', 't'});
+    att_obj.push_back(0x64); att_obj.insert(att_obj.end(), {'n', 'o', 'n', 'e'});
+    att_obj.push_back(0x68); att_obj.insert(att_obj.end(), {'a', 'u', 't', 'h', 'D', 'a', 't', 'a'});
+    att_obj.push_back(0x59);
+    att_obj.push_back(static_cast<std::uint8_t>(reg_auth_data.size() >> 8));
+    att_obj.push_back(static_cast<std::uint8_t>(reg_auth_data.size() & 0xFF));
+    att_obj.insert(att_obj.end(), reg_auth_data.begin(), reg_auth_data.end());
+    att_obj.push_back(0x67); att_obj.insert(att_obj.end(), {'a', 't', 't', 'S', 't', 'm', 't'});
+    att_obj.push_back(0xA0);
+
+    const std::string reg_cdj = std::format(
+        R"({{"type":"webauthn.create","challenge":"{}","origin":"{}"}})", ch_b64, origin);
+    auto reg_res = crypto::verify_webauthn_registration(
+        rp_id, origin, challenge, raw_id, as_bytes(reg_cdj), att_obj, true);
+    require(reg_res.has_value() && reg_res->cose_public_key == cose_key && reg_res->user_verified,
+            "WebAuthn registration accepts COSE -49 (ML-DSA-65) credential");
+
+    // 2. Verify WebAuthn assertion signed with ML-DSA-65 over authData || SHA-256(clientDataJSON)
+    std::vector<std::uint8_t> assert_auth_data;
+    assert_auth_data.insert(assert_auth_data.end(), rp_hash.begin(), rp_hash.end());
+    assert_auth_data.push_back(0x05); // UP | UV
+    assert_auth_data.insert(assert_auth_data.end(), {0, 0, 0, 2}); // signCount = 2
+
+    const std::string assert_cdj = std::format(
+        R"({{"type":"webauthn.get","challenge":"{}","origin":"{}"}})", ch_b64, origin);
+    auto cd_hash = crypto::Sha256::hash(assert_cdj);
+    std::vector<std::uint8_t> signed_data = assert_auth_data;
+    signed_data.insert(signed_data.end(), cd_hash.begin(), cd_hash.end());
+    auto sig = pqc::ml_dsa_65_sign(kp.sk.cspan(), signed_data, {});
+
+    auto assert_res = crypto::verify_webauthn_assertion(
+        rp_id, origin, challenge, reg_res->cose_public_key, reg_res->sign_count,
+        assert_auth_data, as_bytes(assert_cdj), sig, true);
+    require(assert_res.has_value() && assert_res->sign_count == 2,
+            "WebAuthn assertion verifies authentic COSE -49 (ML-DSA-65) signature");
+
+    auto bad_sig = sig;
+    bad_sig[0] ^= 0x01;
+    check(!crypto::verify_webauthn_assertion(
+        rp_id, origin, challenge, reg_res->cose_public_key, reg_res->sign_count,
+        assert_auth_data, as_bytes(assert_cdj), bad_sig, true).has_value(),
+        "WebAuthn COSE -49 rejects tampered ML-DSA-65 signature");
+
+    std::cout << "  [PASS] WebAuthn COSE -49 (ML-DSA-65) Registration, Assertion & Tamper Rejection\n";
+}
+
 const fsus::test::Registrar reg_pqc_post{"pqc", "post_and_acvp_kats", fsus::test::Tier::Fast, test_pqc_post_and_acvp_kats};
 const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecycle", fsus::test::Tier::Fast, test_pqc_mlkem768_and_mldsa65_lifecycle};
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};
 const fsus::test::Registrar reg_pqc_ct{"pqc", "dudect_constant_time", fsus::test::Tier::Fast, test_pqc_dudect_constant_time};
 const fsus::test::Registrar reg_pqc_hsm{"pqc", "pkcs11_hsm_and_keystore", fsus::test::Tier::Fast, test_pqc_pkcs11_hsm_and_keystore};
 const fsus::test::Registrar reg_pqc_tls{"pqc", "tls13_tcp_and_x509", fsus::test::Tier::Fast, test_pqc_tls13_tcp_and_x509};
+const fsus::test::Registrar reg_pqc_webauthn{"pqc", "webauthn_cose_mldsa65", fsus::test::Tier::Fast, test_pqc_webauthn_cose_mldsa65};
 
 } // namespace

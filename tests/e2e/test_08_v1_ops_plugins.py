@@ -109,7 +109,7 @@ class V1OpsPluginsAndShellsE2ETest(unittest.TestCase):
             ("GET", "/api/binary/author/cache/diagnostics", None, "publishedArticles", None),
             ("POST", "/api/binary/author/cache/actions", encode_aeds(240, json.dumps({"action": "warm"}).encode()), "ok", True),
             ("GET", "/api/ops/health/ready-detail", None, "ok", True),
-            ("GET", "/api/binary/author/ops/backup", None, "tableCount", 182),
+            ("GET", "/api/binary/author/ops/backup", None, "tableCount", 186),
             ("GET", "/api/binary/author/ops/dangerous-operations/policy", None, "requirePasskeyStepUp", True),
             ("POST", "/api/binary/author/integrity/fix", encode_aeds(240, b"{}"), "healthy", True),
         ):
@@ -184,7 +184,7 @@ class V1OpsPluginsAndShellsE2ETest(unittest.TestCase):
             encode_aeds(240, json.dumps({"id": "scholar-dark", "version": "1.0.0", "css": ":root { --fsus-accent: #1d4ed8; }"}).encode()), auth,
         )
         self.assertEqual(st, 200)
-        self.assertEqual(len(json.loads(decode_aeds(raw)[1])["sha256"]), 64)
+        self.assertEqual(len(json.loads(decode_aeds(raw)[1])["sha384"]), 96)
 
         st, _, _, raw = s.req(
             "POST", "/api/binary/author/ops/themes/activations",

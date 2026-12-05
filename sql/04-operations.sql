@@ -3,8 +3,8 @@
 CREATE TABLE public.appearance_activation (
     singleton boolean PRIMARY KEY CHECK (singleton),
     revision bigint NOT NULL CHECK (revision >= 0),
-    theme_digest text NOT NULL CHECK (theme_digest = '' OR theme_digest ~ '^[0-9a-f]{64}$'),
-    font_digest text NOT NULL CHECK (font_digest = '' OR font_digest ~ '^[0-9a-f]{64}$')
+    theme_digest text NOT NULL CHECK (theme_digest = '' OR theme_digest ~ '^[0-9a-f]{96}$'),
+    font_digest text NOT NULL CHECK (font_digest = '' OR font_digest ~ '^[0-9a-f]{96}$')
 );
 INSERT INTO public.appearance_activation VALUES (true, 0, '', '');
 
@@ -20,13 +20,13 @@ CREATE TABLE public.appearance_activation_audit (
 );
 
 CREATE TABLE public.admin_appearance_step_up (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
-        CHECK (octet_length(session_digest) = 32),
+        CHECK (octet_length(session_digest) = 48),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action = 4),
-    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
+    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 48),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
     kind smallint NOT NULL,
@@ -47,20 +47,20 @@ CREATE TABLE public.site_page_publish_audit (
     slug text NOT NULL REFERENCES public.site_page_content (slug),
     revision bigint NOT NULL CHECK (revision > 0),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
-    previous_digest bytea NOT NULL CHECK (octet_length(previous_digest) = 32),
-    next_digest bytea NOT NULL CHECK (octet_length(next_digest) = 32),
+    previous_digest bytea NOT NULL CHECK (octet_length(previous_digest) = 48),
+    next_digest bytea NOT NULL CHECK (octet_length(next_digest) = 48),
     happened_at timestamptz NOT NULL,
     PRIMARY KEY (slug, revision)
 );
 
 CREATE TABLE public.admin_site_page_step_up (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
-        CHECK (octet_length(session_digest) = 32),
+        CHECK (octet_length(session_digest) = 48),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action = 2),
-    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
+    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 48),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
     kind smallint NOT NULL,
@@ -80,19 +80,19 @@ INSERT INTO public.site_config_override (singleton, revision) VALUES (true, 0);
 CREATE TABLE public.site_config_audit (
     revision bigint PRIMARY KEY CHECK (revision > 0),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
-    previous_digest bytea NOT NULL CHECK (octet_length(previous_digest) = 32),
-    next_digest bytea NOT NULL CHECK (octet_length(next_digest) = 32),
+    previous_digest bytea NOT NULL CHECK (octet_length(previous_digest) = 48),
+    next_digest bytea NOT NULL CHECK (octet_length(next_digest) = 48),
     happened_at timestamptz NOT NULL
 );
 
 CREATE TABLE public.admin_site_config_step_up (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
-        CHECK (octet_length(session_digest) = 32),
+        CHECK (octet_length(session_digest) = 48),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action = 13),
-    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
+    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 48),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
     kind smallint NOT NULL,

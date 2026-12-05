@@ -112,11 +112,11 @@ struct PgUnixMs {
     constexpr operator std::int64_t() const noexcept { return value; }
 };
 
-// Small-Buffer-Optimized (32-byte inline SBO) + zero-copy borrowed-span PostgreSQL parameter:
-// zero heap allocs for bool/i16/i32/i64/f64/uuid/timestamptz/SHA-256 digests/short text,
+// Small-Buffer-Optimized (48-byte inline SBO) + zero-copy borrowed-span PostgreSQL parameter:
+// zero heap allocs for bool/i16/i32/i64/f64/uuid/timestamptz/SHA-384 digests/short text,
 // AND zero heap allocs/double-copies for synchronous borrowed text/jsonb/bytea bindings.
 struct PgParam {
-    static constexpr std::size_t InlineCap = 32;
+    static constexpr std::size_t InlineCap = 48;
 
     std::uint32_t type_oid = 0;
     bool is_null = true;

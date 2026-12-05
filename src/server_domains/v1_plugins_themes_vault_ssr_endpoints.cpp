@@ -433,13 +433,13 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     // B. Theme Registry, Font Registry & Versioned Customization Profiles
     // =========================================================================
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/themes/registry", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
-        auto rows = db.query("SELECT id, version, sha256_hex, manifest_json, status, created_at FROM public.v1_theme_registry ORDER BY created_at DESC");
+        auto rows = db.query("SELECT id, version, sha384_hex, manifest_json, status, created_at FROM public.v1_theme_registry ORDER BY created_at DESC");
         json::Array arr;
         for (const auto& r : rows.rows) {
             arr.emplace_back(json::obj(
                 "id", r[0].as_str(),
                 "version", r[1].as_str(),
-                "sha256", r[2].as_str(),
+                "sha384", r[2].as_str(),
                 "manifestJson", r[3].as_str(),
                 "status", r[4].as_str(),
                 "createdAtUtc", format_iso8601_utc(r[5].as_unix_ms())));
@@ -455,31 +455,31 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         std::string manifest = doc.find("manifest") ? json::stringify(*doc.find("manifest")) : "{}";
         if (id.empty()) throw BusinessError(Rejection::Invalid, "Theme id required.");
         if (!is_safe_theme_css(css)) throw BusinessError(Rejection::Invalid, "Theme CSS failed safety scan.");
-        std::string sha = to_lower_hex(crypto::Sha256::hash(css));
+        std::string sha = to_lower_hex(crypto::Sha384::hash(css));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            db.execute_args("INSERT INTO public.v1_theme_registry (id, version, sha256_hex, manifest_json, css_text, status) "
+            db.execute_args("INSERT INTO public.v1_theme_registry (id, version, sha384_hex, manifest_json, css_text, status) "
                 "VALUES ($1, $2, $3, $4, $5, 'installed') "
-                "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, sha256_hex = EXCLUDED.sha256_hex, "
+                "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, sha384_hex = EXCLUDED.sha384_hex, "
                 "manifest_json = EXCLUDED.manifest_json, css_text = EXCLUDED.css_text",
                 id, ver, sha, manifest, css);
             record_v1_audit_event(runtime, &db, "admin", admin.handle_or_name, "admin", "theme.register", "theme", id, "ok");
         });
-        return aeds_json_resp(json::obj("registered", true, "id", id, "sha256", sha));
+        return aeds_json_resp(json::obj("registered", true, "id", id, "sha384", sha));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Get, "/api/binary/author/ops/themes/registry/{themeId}", [&runtime](const http::Request& req) {
         std::string tid = std::string(req.route_param("themeId").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        auto r = conn.get().query_args("SELECT id, version, sha256_hex, manifest_json, css_text, status FROM public.v1_theme_registry WHERE id = $1",
+        auto r = conn.get().query_args("SELECT id, version, sha384_hex, manifest_json, css_text, status FROM public.v1_theme_registry WHERE id = $1",
             tid);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Theme not found.");
         return aeds_json_resp(json::obj(
             "id", r[0][0].as_str(),
             "version", r[0][1].as_str(),
-            "sha256", r[0][2].as_str(),
+            "sha384", r[0][2].as_str(),
             "manifestJson", r[0][3].as_str(),
             "css", r[0][4].as_str(),
             "status", r[0][5].as_str()));
@@ -488,10 +488,10 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     auto get_theme_activations = [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, version, sha256_hex FROM public.v1_theme_registry WHERE status = 'active'");
+        auto rows = conn.get().query("SELECT id, version, sha384_hex FROM public.v1_theme_registry WHERE status = 'active'");
         json::Array arr;
         for (const auto& r : rows.rows) {
-            arr.emplace_back(json::obj("id", r[0].as_str(), "version", r[1].as_str(), "sha256", r[2].as_str()));
+            arr.emplace_back(json::obj("id", r[0].as_str(), "version", r[1].as_str(), "sha384", r[2].as_str()));
         }
         return aeds_json_resp(json::obj("activeThemes", std::move(arr)));
     };
@@ -516,14 +516,14 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
 
     // Font Registry
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/fonts/registry", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
-        auto rows = db.query("SELECT id, version, family, sha256_hex, manifest_json, status FROM public.v1_font_registry ORDER BY created_at DESC");
+        auto rows = db.query("SELECT id, version, family, sha384_hex, manifest_json, status FROM public.v1_font_registry ORDER BY created_at DESC");
         json::Array arr;
         for (const auto& r : rows.rows) {
             arr.emplace_back(json::obj(
                 "id", r[0].as_str(),
                 "version", r[1].as_str(),
                 "family", r[2].as_str(),
-                "sha256", r[3].as_str(),
+                "sha384", r[3].as_str(),
                 "manifestJson", r[4].as_str(),
                 "status", r[5].as_str()));
         }
@@ -536,30 +536,30 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         std::string fam = std::string(doc.str_or("family", id));
         std::string manifest = doc.find("manifest") ? json::stringify(*doc.find("manifest")) : "{}";
         if (id.empty()) throw BusinessError(Rejection::Invalid, "Font id required.");
-        std::string sha = to_lower_hex(crypto::Sha256::hash(manifest + ":" + fam));
+        std::string sha = to_lower_hex(crypto::Sha384::hash(manifest + ":" + fam));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            db.execute_args("INSERT INTO public.v1_font_registry (id, version, family, sha256_hex, manifest_json, status) "
+            db.execute_args("INSERT INTO public.v1_font_registry (id, version, family, sha384_hex, manifest_json, status) "
                 "VALUES ($1, $2, $3, $4, $5, 'installed') "
                 "ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, family = EXCLUDED.family, "
-                "sha256_hex = EXCLUDED.sha256_hex, manifest_json = EXCLUDED.manifest_json",
+                "sha384_hex = EXCLUDED.sha384_hex, manifest_json = EXCLUDED.manifest_json",
                 id, ver, fam, sha, manifest);
         });
-        return aeds_json_resp(json::obj("registered", true, "id", id, "sha256", sha));
+        return aeds_json_resp(json::obj("registered", true, "id", id, "sha384", sha));
     }, {RatePolicy::Command, true});
     router.add(Method::Get, "/api/binary/author/ops/fonts/registry/{fontId}", [&runtime](const http::Request& req) {
         std::string fid = std::string(req.route_param("fontId").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        auto r = conn.get().query_args("SELECT id, version, family, sha256_hex, manifest_json, status FROM public.v1_font_registry WHERE id = $1",
+        auto r = conn.get().query_args("SELECT id, version, family, sha384_hex, manifest_json, status FROM public.v1_font_registry WHERE id = $1",
             fid);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Font not found.");
         return aeds_json_resp(json::obj(
             "id", r[0][0].as_str(),
             "version", r[0][1].as_str(),
             "family", r[0][2].as_str(),
-            "sha256", r[0][3].as_str(),
+            "sha384", r[0][3].as_str(),
             "manifestJson", r[0][4].as_str(),
             "status", r[0][5].as_str()));
     }, {RatePolicy::Query, true});
@@ -624,8 +624,8 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             if (r.empty()) throw BusinessError(Rejection::NotFound, "Customization profile not found.");
             next_ver = r[0][0].as_i32() + 1;
             std::string payload = r[0][1].as_str();
-            sha = to_lower_hex(crypto::Sha256::hash(payload));
-            db.execute_args("INSERT INTO public.v1_customization_version (profile_id, version, payload_json, changeset_json, sha256_hex) "
+            sha = to_lower_hex(crypto::Sha384::hash(payload));
+            db.execute_args("INSERT INTO public.v1_customization_version (profile_id, version, payload_json, changeset_json, sha384_hex) "
                 "VALUES ($1, $2, $3, $4, $5)",
                 id, next_ver, payload, changeset, sha);
             db.execute_args("UPDATE public.v1_customization_profile SET active_version = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
@@ -636,7 +636,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             "published", true,
             "id", id,
             "version", static_cast<std::int64_t>(next_ver),
-            "sha256", sha));
+            "sha384", sha));
     }, {RatePolicy::Command, true});
 
     // =========================================================================

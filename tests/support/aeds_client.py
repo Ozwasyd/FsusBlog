@@ -118,7 +118,7 @@ def solve_pow_challenge(raw: bytes, client_nonce: str = "0123456789abcdef0123456
     nonce_i = 0
     while True:
         nonce = str(nonce_i)
-        d = hashlib.sha256(f"{salt}:{nonce}:{client_nonce}".encode("utf-8")).digest()
+        d = hashlib.sha384(f"{salt}:{nonce}:{client_nonce}".encode("utf-8")).digest()
         if all(d[j] == 0 for j in range(full_bytes)) and (rem_bits == 0 or (d[full_bytes] & mask) == 0):
             break
         nonce_i += 1

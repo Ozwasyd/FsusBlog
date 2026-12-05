@@ -17,7 +17,7 @@ CREATE INDEX blog_user_auth_cover ON public.blog_user (id, generation) INCLUDE (
 
 CREATE TABLE public.login_ticket (
     digest bytea CONSTRAINT login_ticket_pk PRIMARY KEY
-        CONSTRAINT login_ticket_digest_size CHECK (octet_length(digest) = 32),
+        CONSTRAINT login_ticket_digest_size CHECK (octet_length(digest) = 48),
     user_id uuid NOT NULL CONSTRAINT login_ticket_user_fk REFERENCES public.blog_user (id),
     expires_at timestamptz NOT NULL
 );
@@ -60,13 +60,41 @@ CREATE TABLE public.admin_sign_in (
     PRIMARY KEY (principal_id, id)
 );
 
+CREATE TABLE public.passkey_device_pq_key (
+    device_id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES public.blog_user (id) ON DELETE CASCADE,
+    label text NOT NULL DEFAULT '' CHECK (octet_length(label) <= 128),
+    algorithm text NOT NULL DEFAULT 'ML_DSA_65' CHECK (algorithm = 'ML_DSA_65'),
+    public_key bytea NOT NULL CHECK (octet_length(public_key) = 1952),
+    public_key_digest bytea NOT NULL UNIQUE CHECK (octet_length(public_key_digest) = 48),
+    created_at timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp(),
+    last_used_at timestamptz,
+    revoked_at timestamptz
+);
+CREATE INDEX passkey_device_pq_key_user_active ON public.passkey_device_pq_key (user_id, created_at DESC) WHERE revoked_at IS NULL;
+
+CREATE TABLE public.passkey_device_pq_enroll (
+    code_digest bytea PRIMARY KEY CHECK (octet_length(code_digest) = 48),
+    user_id uuid NOT NULL REFERENCES public.blog_user (id) ON DELETE CASCADE,
+    generation bigint NOT NULL CHECK (generation > 0),
+    new_device_id uuid NOT NULL,
+    new_public_key bytea NOT NULL CHECK (octet_length(new_public_key) = 1952),
+    new_label text NOT NULL DEFAULT '' CHECK (octet_length(new_label) <= 128),
+    approved_by_device_id uuid REFERENCES public.passkey_device_pq_key (device_id) ON DELETE SET NULL,
+    approved_at timestamptz,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp()
+);
+CREATE INDEX passkey_device_pq_enroll_user ON public.passkey_device_pq_enroll (user_id, expires_at DESC);
+
 CREATE TABLE public.user_session (
     digest bytea CONSTRAINT user_session_pk PRIMARY KEY
-        CONSTRAINT user_session_digest_size CHECK (octet_length(digest) = 32),
+        CONSTRAINT user_session_digest_size CHECK (octet_length(digest) = 48),
     user_id uuid NOT NULL CONSTRAINT user_session_user_fk REFERENCES public.blog_user (id),
     generation bigint NOT NULL CONSTRAINT user_session_generation CHECK (generation > 0),
     expires_at timestamptz NOT NULL,
     passkey_credential_id bytea,
+    device_pq_id uuid REFERENCES public.passkey_device_pq_key (device_id) ON DELETE SET NULL,
     totp_verified_at timestamptz,
     sign_in_id bigint,
     CONSTRAINT user_session_passkey_credential_owner FOREIGN KEY (passkey_credential_id, user_id)
@@ -79,12 +107,12 @@ CREATE INDEX user_session_auth_cover ON public.user_session (digest) INCLUDE (us
 CREATE INDEX user_session_user_active ON public.user_session (user_id, generation, expires_at DESC) INCLUDE (digest, passkey_credential_id, totp_verified_at);
 
 CREATE TABLE public.passkey_challenge (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     user_id uuid REFERENCES public.passkey_subject (user_id),
     generation bigint,
     options text NOT NULL CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
-    binding_digest bytea CHECK (octet_length(binding_digest) = 32),
+    binding_digest bytea CHECK (octet_length(binding_digest) = 48),
     started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     CHECK ((user_id IS NULL AND generation IS NULL AND binding_digest IS NULL) OR
            (user_id IS NOT NULL AND generation IS NOT NULL AND generation > 0 AND binding_digest IS NOT NULL))
@@ -93,7 +121,8 @@ CREATE INDEX passkey_challenge_expires ON public.passkey_challenge (expires_at);
 
 CREATE TABLE public.mfa_totp (
     user_id uuid PRIMARY KEY REFERENCES public.passkey_subject (user_id),
-    sealed_seed bytea NOT NULL CHECK (octet_length(sealed_seed) = 49),
+    sealed_seed bytea NOT NULL CHECK (octet_length(sealed_seed) BETWEEN 49 AND 512),
+    algorithm text NOT NULL DEFAULT 'SHA1' CHECK (algorithm IN ('SHA1', 'SHA512')),
     last_step bigint NOT NULL CHECK (last_step >= 0),
     verified_at timestamptz NOT NULL,
     retry_after timestamptz NOT NULL,
@@ -102,21 +131,22 @@ CREATE TABLE public.mfa_totp (
 
 CREATE TABLE public.mfa_recovery_code (
     user_id uuid NOT NULL REFERENCES public.mfa_totp (user_id),
-    digest bytea NOT NULL CHECK (octet_length(digest) = 32),
+    digest bytea NOT NULL CHECK (octet_length(digest) = 48),
     PRIMARY KEY (user_id, digest)
 );
 
 CREATE TABLE public.mfa_setup (
     user_id uuid PRIMARY KEY REFERENCES public.passkey_subject (user_id),
     generation bigint NOT NULL CHECK (generation > 0),
-    session_digest bytea NOT NULL CHECK (octet_length(session_digest) = 32),
-    sealed_seed bytea NOT NULL CHECK (octet_length(sealed_seed) = 49),
+    session_digest bytea NOT NULL CHECK (octet_length(session_digest) = 48),
+    sealed_seed bytea NOT NULL CHECK (octet_length(sealed_seed) BETWEEN 49 AND 512),
+    algorithm text NOT NULL DEFAULT 'SHA1' CHECK (algorithm IN ('SHA1', 'SHA512')),
     expires_at timestamptz NOT NULL,
     failed_count integer NOT NULL CHECK (failed_count >= 0 AND failed_count <= 5)
 );
 
 CREATE TABLE public.mfa_flow (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     user_id uuid NOT NULL REFERENCES public.passkey_subject (user_id),
     generation bigint NOT NULL CHECK (generation > 0),
     kind integer NOT NULL CHECK (kind >= 1 AND kind <= 5),
@@ -130,9 +160,9 @@ CREATE INDEX mfa_flow_user ON public.mfa_flow (user_id, kind);
 CREATE TABLE public.site_session_refresh (
     family_id uuid PRIMARY KEY,
     access_digest bytea NOT NULL UNIQUE REFERENCES public.user_session (digest) ON DELETE CASCADE ON UPDATE CASCADE
-        CHECK (octet_length(access_digest) = 32),
-    refresh_digest bytea NOT NULL UNIQUE CHECK (octet_length(refresh_digest) = 32),
-    previous_access_digest bytea CHECK (octet_length(previous_access_digest) = 32),
+        CHECK (octet_length(access_digest) = 48),
+    refresh_digest bytea NOT NULL UNIQUE CHECK (octet_length(refresh_digest) = 48),
+    previous_access_digest bytea CHECK (octet_length(previous_access_digest) = 48),
     generation bigint NOT NULL CHECK (generation >= 0),
     idle_expires_at timestamptz NOT NULL,
     absolute_expires_at timestamptz NOT NULL,
@@ -142,7 +172,7 @@ CREATE TABLE public.site_session_refresh (
 CREATE INDEX site_session_refresh_access_cover ON public.site_session_refresh (access_digest) INCLUDE (family_id, idle_expires_at);
 
 CREATE TABLE public.site_session_refresh_tombstone (
-    refresh_digest bytea PRIMARY KEY CHECK (octet_length(refresh_digest) = 32),
+    refresh_digest bytea PRIMARY KEY CHECK (octet_length(refresh_digest) = 48),
     family_id uuid NOT NULL REFERENCES public.site_session_refresh (family_id) ON DELETE CASCADE,
     generation bigint NOT NULL CHECK (generation >= 0),
     used_at timestamptz NOT NULL,
@@ -154,9 +184,10 @@ CREATE INDEX site_session_refresh_tombstone_family ON public.site_session_refres
 
 CREATE TABLE public.site_recovery_key (
     user_id uuid PRIMARY KEY REFERENCES public.passkey_subject (user_id),
-    lookup_digest bytea NOT NULL UNIQUE CHECK (octet_length(lookup_digest) = 32),
+    lookup_digest bytea NOT NULL UNIQUE CHECK (octet_length(lookup_digest) = 48),
     salt bytea NOT NULL CHECK (octet_length(salt) = 16),
-    verifier bytea NOT NULL CHECK (octet_length(verifier) = 32),
+    verifier bytea NOT NULL CHECK (octet_length(verifier) = 48),
+    kdf_params text NOT NULL DEFAULT 'argon2id:m=65536,t=3,p=1' CHECK (octet_length(kdf_params) BETWEEN 1 AND 128),
     version bigint NOT NULL CHECK (version > 0),
     created_at timestamptz NOT NULL,
     used_at timestamptz,
@@ -165,10 +196,10 @@ CREATE TABLE public.site_recovery_key (
 );
 
 CREATE TABLE public.site_recovery_flow (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     user_id uuid NOT NULL REFERENCES public.passkey_subject (user_id),
     generation bigint NOT NULL CHECK (generation > 0),
-    session_digest bytea NOT NULL CHECK (octet_length(session_digest) = 32),
+    session_digest bytea NOT NULL CHECK (octet_length(session_digest) = 48),
     purpose smallint NOT NULL CHECK (purpose BETWEEN 1 AND 2),
     kind smallint NOT NULL,
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
@@ -180,12 +211,12 @@ CREATE TABLE public.site_recovery_flow (
 CREATE TABLE public.site_recovery_rebind (
     user_id uuid PRIMARY KEY REFERENCES public.passkey_subject (user_id),
     generation bigint NOT NULL CHECK (generation > 0),
-    ticket_digest bytea NOT NULL UNIQUE CHECK (octet_length(ticket_digest) = 32),
+    ticket_digest bytea NOT NULL UNIQUE CHECK (octet_length(ticket_digest) = 48),
     expires_at timestamptz NOT NULL,
-    challenge_digest bytea CHECK (octet_length(challenge_digest) = 32),
+    challenge_digest bytea CHECK (octet_length(challenge_digest) = 48),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     challenge_expires_at timestamptz,
-    request_digest bytea CHECK (octet_length(request_digest) = 32),
+    request_digest bytea CHECK (octet_length(request_digest) = 48),
     completed_at timestamptz,
     CHECK ((challenge_digest IS NULL) = (options IS NULL)),
     CHECK ((challenge_digest IS NULL) = (challenge_expires_at IS NULL)),
@@ -201,13 +232,13 @@ CREATE TABLE public.admin_identity_audit (
 );
 
 CREATE TABLE public.admin_step_up (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
-        CHECK (octet_length(session_digest) = 32),
+        CHECK (octet_length(session_digest) = 48),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action = 1),
-    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
+    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 48),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
     kind smallint NOT NULL,
@@ -216,13 +247,13 @@ CREATE TABLE public.admin_step_up (
 );
 
 CREATE TABLE public.admin_reader_governance_step_up (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
-        CHECK (octet_length(session_digest) = 32),
+        CHECK (octet_length(session_digest) = 48),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action = 12),
-    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
+    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 48),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
     kind smallint NOT NULL,
@@ -235,7 +266,7 @@ CREATE TABLE public.admin_reader_governance_audit (
     user_id uuid NOT NULL REFERENCES public.blog_user (id),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
-    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 48),
     previous_enabled boolean NOT NULL,
     next_enabled boolean NOT NULL,
     previous_generation bigint NOT NULL CHECK (previous_generation > 0),
@@ -250,13 +281,13 @@ CREATE TABLE public.admin_reader_governance_audit (
 CREATE INDEX admin_reader_governance_audit_user ON public.admin_reader_governance_audit (user_id, id DESC);
 
 CREATE TABLE public.admin_handle_step_up (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
-        CHECK (octet_length(session_digest) = 32),
+        CHECK (octet_length(session_digest) = 48),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action = 14),
-    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
+    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 48),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
     kind smallint NOT NULL,
@@ -268,7 +299,7 @@ CREATE TABLE public.admin_handle_rename_audit (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
-    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 48),
     previous_handle text NOT NULL CHECK (previous_handle ~ '^[a-z][a-z0-9_.-]{0,63}$'),
     next_handle text NOT NULL CHECK (next_handle ~ '^[a-z][a-z0-9_.-]{0,63}$'),
     happened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -314,7 +345,7 @@ ALTER TABLE public.article
 CREATE TABLE public.article_command (
     actor_id uuid NOT NULL CONSTRAINT article_command_actor_fk REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
-    fingerprint bytea NOT NULL CONSTRAINT article_command_fingerprint_size CHECK (octet_length(fingerprint) = 32),
+    fingerprint bytea NOT NULL CONSTRAINT article_command_fingerprint_size CHECK (octet_length(fingerprint) = 48),
     article_id integer NOT NULL CONSTRAINT article_command_article_fk REFERENCES public.article (id),
     revision bigint NOT NULL,
     title text NOT NULL,
@@ -403,8 +434,8 @@ CREATE TABLE public.admin_tag_metadata_command (
     name text NOT NULL,
     description text NOT NULL,
     changed boolean NOT NULL,
-    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
-    session_reference bytea NOT NULL CHECK (octet_length(session_reference) = 32),
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 48),
+    session_reference bytea NOT NULL CHECK (octet_length(session_reference) = 48),
     happened_at timestamptz NOT NULL,
     PRIMARY KEY (principal_id, request_id)
 );
@@ -420,8 +451,8 @@ CREATE TABLE public.admin_category_metadata_command (
     name text NOT NULL,
     description text NOT NULL,
     changed boolean NOT NULL,
-    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
-    session_reference bytea NOT NULL CHECK (octet_length(session_reference) = 32),
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 48),
+    session_reference bytea NOT NULL CHECK (octet_length(session_reference) = 48),
     happened_at timestamptz NOT NULL,
     PRIMARY KEY (principal_id, request_id)
 );
@@ -502,7 +533,7 @@ CREATE TABLE public.article_publication_responsibility (
 CREATE TABLE public.admin_article_rollback (
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
-    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 48),
     article_id integer NOT NULL,
     previous_revision bigint NOT NULL,
     source_revision bigint NOT NULL,
@@ -531,13 +562,13 @@ CREATE TABLE public.admin_article_rollback (
 );
 
 CREATE TABLE public.admin_article_rollback_step_up (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
-        CHECK (octet_length(session_digest) = 32),
+        CHECK (octet_length(session_digest) = 48),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CONSTRAINT admin_article_rollback_step_up_action_check CHECK (action IN (3, 7, 8, 11)),
-    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
+    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 48),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
     kind smallint NOT NULL,
@@ -548,7 +579,7 @@ CREATE TABLE public.admin_article_rollback_step_up (
 CREATE TABLE public.admin_article_trash_restore (
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
-    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 48),
     article_id integer NOT NULL,
     previous_revision bigint NOT NULL,
     revision bigint NOT NULL,
@@ -561,13 +592,13 @@ CREATE TABLE public.admin_article_trash_restore (
 );
 
 CREATE TABLE public.admin_article_trash_step_up (
-    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 48),
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     session_digest bytea NOT NULL REFERENCES public.user_session (digest) ON DELETE CASCADE
-        CHECK (octet_length(session_digest) = 32),
+        CHECK (octet_length(session_digest) = 48),
     generation bigint NOT NULL CHECK (generation > 0),
     action integer NOT NULL CHECK (action IN (10, 15)),
-    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 32),
+    body_digest bytea NOT NULL CHECK (octet_length(body_digest) = 48),
     options text CHECK (octet_length(options) BETWEEN 1 AND 8192),
     expires_at timestamptz NOT NULL,
     kind smallint NOT NULL,
@@ -578,7 +609,7 @@ CREATE TABLE public.admin_article_trash_step_up (
 CREATE TABLE public.admin_article_trash_purge (
     principal_id uuid NOT NULL REFERENCES public.blog_user (id),
     command_id uuid NOT NULL,
-    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 48),
     article_id integer NOT NULL CHECK (article_id > 0),
     expected_revision bigint NOT NULL CHECK (expected_revision > 0),
     disposition smallint NOT NULL CHECK (disposition IN (1, 2)),
@@ -655,8 +686,8 @@ CREATE TABLE public.article_publication_canonical (
     outbox_id bigint NOT NULL UNIQUE,
     outbox_kind text NOT NULL CHECK (outbox_kind = 'publish'),
     canonical_version integer NOT NULL CONSTRAINT article_publication_canonical_canonical_version_check CHECK (canonical_version IN (2, 3)),
-    content_sha256 bytea NOT NULL CHECK (octet_length(content_sha256) = 32),
-    policy_sha256 bytea NOT NULL CHECK (octet_length(policy_sha256) = 32),
+    content_sha384 bytea NOT NULL CHECK (octet_length(content_sha384) = 48),
+    policy_sha384 bytea NOT NULL CHECK (octet_length(policy_sha384) = 48),
     FOREIGN KEY (publication_id, article_id, revision, publication_no, published_at, transition)
         REFERENCES public.article_publication_history (publication_id, article_id, revision, publication_no, happened_at, kind),
     FOREIGN KEY (rights_snapshot_id, publication_id, article_id, revision)
@@ -669,13 +700,13 @@ CREATE TABLE public.publication_proof_key (
     key_id text PRIMARY KEY,
     version integer NOT NULL CHECK (version > 0),
     algorithm text NOT NULL DEFAULT 'ML_DSA_65',
-    spki_sha256 bytea NOT NULL UNIQUE CHECK (octet_length(spki_sha256) = 32),
+    spki_sha384 bytea NOT NULL UNIQUE CHECK (octet_length(spki_sha384) = 48),
     public_key bytea CHECK (public_key IS NULL OR octet_length(public_key) BETWEEN 32 AND 4096),
     not_before timestamptz NOT NULL,
     not_after timestamptz NOT NULL CHECK (not_after >= not_before),
     revoked_at timestamptz,
     compromised_at timestamptz,
-    UNIQUE (key_id, version, spki_sha256)
+    UNIQUE (key_id, version, spki_sha384)
 );
 
 CREATE TABLE public.article_publication_proof (
@@ -683,21 +714,21 @@ CREATE TABLE public.article_publication_proof (
     origin text NOT NULL,
     key_id text NOT NULL,
     key_version integer NOT NULL,
-    key_sha256 bytea NOT NULL,
+    key_sha384 bytea NOT NULL,
     issued_at timestamptz NOT NULL,
     signature bytea NOT NULL CHECK (octet_length(signature) = 3309),
     transparency_seq bigint,
-    FOREIGN KEY (key_id, key_version, key_sha256) REFERENCES public.publication_proof_key (key_id, version, spki_sha256)
+    FOREIGN KEY (key_id, key_version, key_sha384) REFERENCES public.publication_proof_key (key_id, version, spki_sha384)
 );
 
 CREATE TABLE public.article_publication_transparency (
     seq bigint PRIMARY KEY CHECK (seq > 0),
     publication_id bigint NOT NULL UNIQUE REFERENCES public.article_publication_proof (publication_id),
-    prev_sha256 bytea NOT NULL CHECK (octet_length(prev_sha256) = 32),
-    receipt_sha256 bytea NOT NULL CHECK (octet_length(receipt_sha256) = 32),
-    entry_sha256 bytea NOT NULL CHECK (octet_length(entry_sha256) = 32),
+    prev_sha384 bytea NOT NULL CHECK (octet_length(prev_sha384) = 48),
+    receipt_sha384 bytea NOT NULL CHECK (octet_length(receipt_sha384) = 48),
+    entry_sha384 bytea NOT NULL CHECK (octet_length(entry_sha384) = 48),
     UNIQUE (seq, publication_id),
-    CONSTRAINT publication_transparency_exact_head UNIQUE (seq, entry_sha256)
+    CONSTRAINT publication_transparency_exact_head UNIQUE (seq, entry_sha384)
 );
 
 ALTER TABLE public.article_publication_proof ADD CONSTRAINT publication_proof_exact_transparency
@@ -707,13 +738,13 @@ ALTER TABLE public.article_publication_proof ADD CONSTRAINT publication_proof_ex
 CREATE TABLE public.publication_transparency_head (
     singleton boolean PRIMARY KEY CHECK (singleton),
     seq bigint NOT NULL,
-    entry_sha256 bytea NOT NULL CHECK (octet_length(entry_sha256) = 32),
+    entry_sha384 bytea NOT NULL CHECK (octet_length(entry_sha384) = 48),
     origin text NOT NULL,
     key_id text NOT NULL,
     key_version integer NOT NULL,
-    key_sha256 bytea NOT NULL,
+    key_sha384 bytea NOT NULL,
     attested_at timestamptz NOT NULL,
     signature bytea NOT NULL CHECK (octet_length(signature) = 3309),
-    FOREIGN KEY (seq, entry_sha256) REFERENCES public.article_publication_transparency (seq, entry_sha256),
-    FOREIGN KEY (key_id, key_version, key_sha256) REFERENCES public.publication_proof_key (key_id, version, spki_sha256)
+    FOREIGN KEY (seq, entry_sha384) REFERENCES public.article_publication_transparency (seq, entry_sha384),
+    FOREIGN KEY (key_id, key_version, key_sha384) REFERENCES public.publication_proof_key (key_id, version, spki_sha384)
 );

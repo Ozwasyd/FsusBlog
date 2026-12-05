@@ -583,7 +583,8 @@ private:
 };
 
 // Canonical Publication Hashing & Merkle Root
-[[nodiscard]] std::array<std::uint8_t, 32> compute_article_canonical_sha256(
+    // Public article canonical digest (48-byte SHA-384) & Merkle root (48-byte SHA-384)
+[[nodiscard]] std::array<std::uint8_t, 48> compute_article_canonical_sha384(
     std::int32_t article_id,
     std::int64_t revision,
     std::int64_t published_at_ms,
@@ -593,6 +594,6 @@ private:
     std::int32_t category_id,
     std::span<const std::int32_t> sorted_tag_ids);
 
-[[nodiscard]] std::array<std::uint8_t, 32> compute_merkle_root(std::span<const std::array<std::uint8_t, 32>> leaves);
+[[nodiscard]] std::array<std::uint8_t, 48> compute_merkle_root_384(std::span<const std::array<std::uint8_t, 48>> leaves);
 
 } // namespace fsus::contracts

@@ -891,14 +891,14 @@ void test_tiered_caches_and_projections() {
 
     // 3. SessionProjection positive, negative, explicit digest & actor revocation
     server::SessionProjection sc;
-    std::array<std::uint8_t, 32> d1{}, d2{}, d3{};
+    std::array<std::uint8_t, 48> d1{}, d2{}, d3{};
     d1[0] = 1; d2[0] = 2; d3[0] = 3;
     Uuid u1{}; u1.bytes[0] = 0xAA;
     server::AuthenticatedActor actor{};
     actor.uuid = u1;
     actor.handle_or_name = "alice";
     actor.expires_at_ms = unix_ms_now() + 60'000;
-    actor.token_sha256 = d1;
+    actor.token_digest = d1;
 
     sc.store_positive(d1, actor, 15'000);
     auto r1 = sc.lookup(d1);
@@ -911,7 +911,7 @@ void test_tiered_caches_and_projections() {
     sc.invalidate_digest(d1);
     check(!sc.lookup(d1).hit, "SessionProjection invalidate_digest immediate eviction");
 
-    actor.token_sha256 = d3;
+    actor.token_digest = d3;
     sc.store_positive(d3, actor, 15'000);
     sc.invalidate_actor(u1, false);
     check(!sc.lookup(d3).hit, "SessionProjection invalidate_actor evicts all actor sessions");

@@ -1319,7 +1319,7 @@ std::vector<std::uint8_t> encode_inbox_replay_frame(
     return frame;
 }
 
-std::array<std::uint8_t, 32> compute_article_canonical_sha256(
+std::array<std::uint8_t, 48> compute_article_canonical_sha384(
     std::int32_t article_id,
     std::int64_t revision,
     std::int64_t published_at_ms,
@@ -1328,8 +1328,8 @@ std::array<std::uint8_t, 32> compute_article_canonical_sha256(
     std::string_view body_markdown,
     std::int32_t category_id,
     std::span<const std::int32_t> sorted_tag_ids) {
-    crypto::Sha256 sha;
-    static constexpr std::string_view kDomain = "fsusblog-article-canonical-v3\0";
+    crypto::Sha384 sha;
+    static constexpr std::string_view kDomain = "fsusblog-article-canonical-v4-sha384\0";
     sha.update(kDomain);
 
     std::uint8_t nums[28];
@@ -1358,25 +1358,25 @@ std::array<std::uint8_t, 32> compute_article_canonical_sha256(
     return sha.finalize();
 }
 
-std::array<std::uint8_t, 32> compute_merkle_root(std::span<const std::array<std::uint8_t, 32>> leaves) {
+std::array<std::uint8_t, 48> compute_merkle_root_384(std::span<const std::array<std::uint8_t, 48>> leaves) {
     if (leaves.empty()) {
-        return crypto::Sha256::hash(std::string_view("fsusblog-merkle-empty-v2"));
+        return crypto::Sha384::hash(std::string_view("fsusblog-merkle-empty-v3-sha384"));
     }
-    std::vector<std::array<std::uint8_t, 32>> level;
+    std::vector<std::array<std::uint8_t, 48>> level;
     level.reserve(leaves.size());
     for (const auto& leaf : leaves) {
-        crypto::Sha256 s;
+        crypto::Sha384 s;
         std::uint8_t prefix = 0x00;
         s.update(std::span<const std::uint8_t>(&prefix, 1));
         s.update(leaf);
         level.push_back(s.finalize());
     }
     while (level.size() > 1) {
-        std::vector<std::array<std::uint8_t, 32>> next;
+        std::vector<std::array<std::uint8_t, 48>> next;
         next.reserve((level.size() + 1) / 2);
         for (std::size_t i = 0; i < level.size(); i += 2) {
             if (i + 1 < level.size()) {
-                crypto::Sha256 s;
+                crypto::Sha384 s;
                 std::uint8_t prefix = 0x01;
                 s.update(std::span<const std::uint8_t>(&prefix, 1));
                 s.update(level[i]);

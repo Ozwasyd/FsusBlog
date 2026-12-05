@@ -268,36 +268,12 @@ void run_microbenchmarks() {
     const double rsa_power_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * rsa_power_count);
     std::cout << std::format("  V1 RSA mod_pow (512-bit) : {:8.3f} ms/op\n", rsa_power_ms);
 
-    // V1 Blind RSA-1024 CRT sign & verify
-    const auto rkp = v1_crypto::blind_rsa_generate_key(1024);
-    const auto blind_msg = as_bytes("fsus.bench.blind-rsa-pss.v3");
-    const auto bst = v1_crypto::blind_rsa_blind(rkp.pub, blind_msg).value();
-    constexpr int rsa1024_iters = 32;
-    std::vector<std::uint8_t> bsig_last;
-    t0 = monotonic_ns();
-    for (int i = 0; i < rsa1024_iters; ++i) {
-        bsig_last = v1_crypto::blind_rsa_sign(rkp, bst.blinded_msg).value();
-        sink = static_cast<std::uint8_t>(sink ^ bsig_last[0]);
-    }
-    const double rsa1024_sign_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * rsa1024_iters);
-    std::cout << std::format("  V1 Blind RSA-1024 sign (CRT): {:8.3f} ms/op\n", rsa1024_sign_ms);
-
-    const auto final_sig = v1_crypto::blind_rsa_finalize(rkp.pub, bst, bsig_last).value();
-    constexpr int rsa1024_vfy_iters = 256;
-    t0 = monotonic_ns();
-    for (int i = 0; i < rsa1024_vfy_iters; ++i) {
-        const bool ok = v1_crypto::blind_rsa_verify(rkp.pub, blind_msg, final_sig);
-        sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(ok));
-    }
-    const double rsa1024_vfy_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * rsa1024_vfy_iters);
-    std::cout << std::format("  V1 Blind RSA-1024 verify    : {:8.3f} ms/op\n", rsa1024_vfy_ms);
-
-    // V1 Argon2id (64 KiB, t=2, p=1)
+    // V1 Argon2id (64 KiB, t=2, p=1, 48-byte SHA-384-aligned tag)
     std::array<std::uint8_t, 16> a2_pass{};
     std::array<std::uint8_t, 16> a2_salt{};
     a2_pass.fill(0x41);
     a2_salt.fill(0x52);
-    const v1_crypto::Argon2Params a2_params{.time_cost = 2, .memory_kib = 64, .parallelism = 1, .tag_len = 32};
+    const v1_crypto::Argon2Params a2_params{.time_cost = 2, .memory_kib = 64, .parallelism = 1, .tag_len = 48};
     constexpr int a2_iters = 16;
     t0 = monotonic_ns();
     for (int i = 0; i < a2_iters; ++i) {
@@ -307,55 +283,6 @@ void run_microbenchmarks() {
     }
     const double a2_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * a2_iters);
     std::cout << std::format("  V1 Argon2id (64KiB t=2 p=1) : {:8.3f} ms/op\n", a2_ms);
-
-    // V1 BN254 Groth16 verify (2 public inputs, includes G2 subgroup check + 4-pair Multi-Miller + FinalExp)
-    const auto g1 = v1_crypto::Bn254G1::generator();
-    const auto g2 = v1_crypto::Bn254G2::generator();
-    const auto alpha = v1_crypto::Bn254Scalar::from_u64(101);
-    const auto beta  = v1_crypto::Bn254Scalar::from_u64(203);
-    const auto delta = v1_crypto::Bn254Scalar::from_u64(307);
-    const auto k_g   = v1_crypto::Bn254Scalar::from_u64(19);
-    const auto gamma = v1_crypto::Bn254Scalar::mul(k_g, delta);
-    const auto ic0   = v1_crypto::Bn254Scalar::from_u64(11);
-    const auto ic1   = v1_crypto::Bn254Scalar::from_u64(23);
-    const auto ic2   = v1_crypto::Bn254Scalar::from_u64(37);
-    const auto x1    = v1_crypto::Bn254Scalar::from_u64(7);
-    const auto x2    = v1_crypto::Bn254Scalar::from_u64(13);
-    const auto r_p   = v1_crypto::Bn254Scalar::from_u64(509);
-    const auto s_p   = v1_crypto::Bn254Scalar::from_u64(613);
-    const auto vk_x_s = v1_crypto::Bn254Scalar::add(ic0, v1_crypto::Bn254Scalar::add(
-        v1_crypto::Bn254Scalar::mul(ic1, x1), v1_crypto::Bn254Scalar::mul(ic2, x2)));
-    const auto a_s = v1_crypto::Bn254Scalar::add(alpha, v1_crypto::Bn254Scalar::mul(r_p, delta));
-    const auto b_s = v1_crypto::Bn254Scalar::add(beta, v1_crypto::Bn254Scalar::mul(s_p, delta));
-    const auto pos_c = v1_crypto::Bn254Scalar::add(
-        v1_crypto::Bn254Scalar::mul(s_p, alpha),
-        v1_crypto::Bn254Scalar::add(
-            v1_crypto::Bn254Scalar::mul(r_p, beta),
-            v1_crypto::Bn254Scalar::mul(v1_crypto::Bn254Scalar::mul(r_p, s_p), delta)));
-    const auto c_pt = v1_crypto::Bn254G1::add(
-        v1_crypto::Bn254G1::mul(g1, pos_c),
-        v1_crypto::Bn254G1::neg(v1_crypto::Bn254G1::mul(g1, v1_crypto::Bn254Scalar::mul(vk_x_s, k_g))));
-    const v1_crypto::Groth16VerifyingKey g16_vk{
-        v1_crypto::Bn254G1::mul(g1, alpha),
-        v1_crypto::Bn254G2::mul(g2, beta),
-        v1_crypto::Bn254G2::mul(g2, gamma),
-        v1_crypto::Bn254G2::mul(g2, delta),
-        {v1_crypto::Bn254G1::mul(g1, ic0), v1_crypto::Bn254G1::mul(g1, ic1), v1_crypto::Bn254G1::mul(g1, ic2)},
-    };
-    const v1_crypto::Groth16Proof g16_proof{
-        v1_crypto::Bn254G1::mul(g1, a_s),
-        v1_crypto::Bn254G2::mul(g2, b_s),
-        c_pt,
-    };
-    const std::array<v1_crypto::Bn254Scalar, 2> g16_pub = {x1, x2};
-    constexpr int g16_iters = 32;
-    t0 = monotonic_ns();
-    for (int i = 0; i < g16_iters; ++i) {
-        const bool ok = v1_crypto::groth16_verify(g16_vk, g16_proof, g16_pub);
-        sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(ok));
-    }
-    const double g16_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * g16_iters);
-    std::cout << std::format("  V1 BN254 Groth16 verify     : {:8.3f} ms/op\n", g16_ms);
 
     // 2. AES-256-GCM throughput (1 MiB x 8 = 8 MiB seal + disjoint single-pass open)
     std::array<std::uint8_t, 32> key{};

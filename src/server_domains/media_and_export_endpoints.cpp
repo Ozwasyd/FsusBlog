@@ -398,13 +398,13 @@ void write_document_export_task(
     std::span<const std::uint8_t> source_digest,
     std::span<const std::uint8_t> output_digest,
     std::int32_t output_bytes) {
-    std::array<std::uint8_t, 32> zero32{};
+    std::array<std::uint8_t, 48> zero48{};
     std::array<std::uint8_t, 3> flags = {state, failure, provider};
     w.uuid(id).i32(article_id).i64(expected_rev).i64(source_rev).u8(format)
      .fixed_bytes(flags)
      .i64(created_ms).i64(started_ms).i64(finished_ms).i64(expires_ms)
-     .fixed_bytes(source_digest.size() == 32 ? source_digest : std::span<const std::uint8_t>(zero32))
-     .fixed_bytes(output_digest.size() == 32 ? output_digest : std::span<const std::uint8_t>(zero32))
+     .fixed_bytes(source_digest.size() == 48 ? source_digest : std::span<const std::uint8_t>(zero48))
+     .fixed_bytes(output_digest.size() == 48 ? output_digest : std::span<const std::uint8_t>(zero48))
      .i32(output_bytes);
 }
 
@@ -432,7 +432,7 @@ void write_document_export_task(
 
 [[nodiscard]] std::string make_article_media_ticket(
     std::span<const std::uint8_t> key,
-    std::span<const std::uint8_t, 32> session_sha256,
+    std::span<const std::uint8_t, 48> session_digest,
     std::int32_t article_id,
     std::int64_t revision,
     const Uuid& asset_id,
@@ -442,28 +442,28 @@ void write_document_export_task(
     write_i64_le(raw.data() + 4, revision);
     std::memcpy(raw.data() + 12, asset_id.bytes.data(), 16);
     write_i64_le(raw.data() + 28, expires_sec);
-    std::array<std::uint8_t, 68> mac_in{};
-    std::memcpy(mac_in.data(), session_sha256.data(), 32);
-    std::memcpy(mac_in.data() + 32, raw.data(), 36);
-    auto mac = crypto::hmac_sha256(key, mac_in);
+    std::array<std::uint8_t, 84> mac_in{};
+    std::memcpy(mac_in.data(), session_digest.data(), 48);
+    std::memcpy(mac_in.data() + 48, raw.data(), 36);
+    auto mac = crypto::hmac_sha384(key, mac_in);
     std::memcpy(raw.data() + 36, mac.data(), 32);
     return base64url_encode(raw); // 68B -> exact 91 unpadded base64url chars
 }
 
 [[nodiscard]] std::optional<Uuid> verify_article_media_ticket(
     std::span<const std::uint8_t> key,
-    std::span<const std::uint8_t, 32> session_sha256,
+    std::span<const std::uint8_t, 48> session_digest,
     std::string_view ticket) {
     if (ticket.size() != 91) return std::nullopt;
     auto raw = base64url_decode(ticket);
     if (!raw || raw->size() != 68) return std::nullopt;
     std::int64_t expires_sec = read_i64_le(raw->data() + 28);
     if (expires_sec <= unix_ms_now() / 1000LL) return std::nullopt;
-    std::array<std::uint8_t, 68> mac_in{};
-    std::memcpy(mac_in.data(), session_sha256.data(), 32);
-    std::memcpy(mac_in.data() + 32, raw->data(), 36);
-    auto expected = crypto::hmac_sha256(key, mac_in);
-    if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 36, 32), expected)) {
+    std::array<std::uint8_t, 84> mac_in{};
+    std::memcpy(mac_in.data(), session_digest.data(), 48);
+    std::memcpy(mac_in.data() + 48, raw->data(), 36);
+    auto expected = crypto::hmac_sha384(key, mac_in);
+    if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 36, 32), std::span<const std::uint8_t>(expected.data(), 32))) {
         return std::nullopt;
     }
     Uuid aid{};
@@ -627,7 +627,7 @@ void run_document_export_worker_tick(ServerRuntimeContext& runtime, std::stop_to
 
             if (stop.stop_requested() || !runtime.lease.is_current()) return;
             const bool ok = !output.empty() && output.size() <= 4 * 1024 * 1024;
-            const auto digest = ok ? crypto::Sha256::hash(output) : std::array<std::uint8_t, 32>{};
+            const auto digest = ok ? crypto::Sha384::hash(output) : std::array<std::uint8_t, 48>{};
             auto conn = runtime.pool.acquire(pg::DbClass::Background);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                 // Cancel, expiry and superseding attempts all win over stale output.
@@ -688,7 +688,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 }
             }
             auto dig_bytes = from_hex(*dig_hdr, true);
-            if (!dig_bytes || dig_bytes->size() != 32) throw BusinessError(Rejection::Invalid, "Invalid SHA-256 digest.");
+            if (!dig_bytes || dig_bytes->size() != 48) throw BusinessError(Rejection::Invalid, "Invalid SHA-384 digest.");
             auto type_q = req.query_bounded("type", 64);
             std::string_view mime_sv = (type_q && !type_q->empty()) ? *type_q : req.header("Content-Type").value_or("image/png");
             auto fmt = image::validate_format_and_name(*name_q, mime_sv, runtime.lease.webp_media());
@@ -766,11 +766,11 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             if (!uid || !part_no || *part_no < 0 || *part_no > 319 || req.body.empty() || req.body.size() > 2097152) {
                 throw BusinessError(Rejection::Invalid, "Invalid resumable upload part.");
             }
-            auto part_dig = crypto::Sha256::hash(req.body);
+            auto part_dig = crypto::Sha384::hash(req.body);
             if (auto hdr = req.header(wire::headers::PrivateMediaDigest)) {
                 auto exp = from_hex(*hdr, true);
                 if (!exp || !crypto::fixed_time_equals(*exp, part_dig)) {
-                    throw BusinessError(Rejection::Invalid, "Upload part SHA-256 digest mismatch.");
+                    throw BusinessError(Rejection::Invalid, "Upload part SHA-384 digest mismatch.");
                 }
             }
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
@@ -840,8 +840,8 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                     auto b = pr[1].as_bytes();
                     assembled.insert(assembled.end(), b.begin(), b.end());
                 }
-                if (assembled.size() != expected_len || !crypto::fixed_time_equals(crypto::Sha256::hash(assembled), expected_dig)) {
-                    throw BusinessError(Rejection::Invalid, "Reassembled upload size or SHA-256 mismatch.");
+                if (assembled.size() != expected_len || !crypto::fixed_time_equals(crypto::Sha384::hash(assembled), expected_dig)) {
+                    throw BusinessError(Rejection::Invalid, "Reassembled upload size or SHA-384 mismatch.");
                 }
                 auto norm = image::normalize_media_image(name, fmt, assembled);
                 asset_id = crypto::make_uuid_v4();
@@ -931,7 +931,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         for (const auto& r : rows.rows) {
             Uuid aid = r[0].as_uuid();
             if (r[1].as_bool()) cover_hdr = aid.to_string();
-            w.uuid(aid).text(make_article_media_ticket(runtime.cursor_key, admin.token_sha256, id, rev, aid, exp_sec), 91);
+            w.uuid(aid).text(make_article_media_ticket(runtime.cursor_key, admin.token_digest, id, rev, aid, exp_sec), 91);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleMedia, w.written()));
         resp.set_no_store();
@@ -1038,7 +1038,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         for (std::int32_t i = 0; i < cnt; ++i) assets.push_back(r.uuid());
         r.finish();
 
-        auto fp = crypto::Sha256::hash(raw);
+        auto fp = crypto::Sha384::hash(raw);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft draft{};
@@ -1119,7 +1119,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::optional<Uuid> asset_id;
         if (auto auth = req.header("Authorization"); auth && auth->starts_with("Bearer ")) {
-            asset_id = verify_article_media_ticket(runtime.cursor_key, admin.token_sha256, auth->substr(7));
+            asset_id = verify_article_media_ticket(runtime.cursor_key, admin.token_digest, auth->substr(7));
         } else if (auto id_q = req.query_bounded("id", 36)) {
             asset_id = Uuid::parse(*id_q);
         }
@@ -1210,7 +1210,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 art_id, source_rev);
             if (rev_row.empty()) throw BusinessError(Rejection::NotFound, "Source revision not found.");
 
-            auto sdig = crypto::Sha256::hash(rev_row[0][0].as_str() + "\n" + rev_row[0][1].as_str());
+            auto sdig = crypto::Sha384::hash(rev_row[0][0].as_str() + "\n" + rev_row[0][1].as_str());
             const std::int64_t now_ms = unix_ms_now();
             const std::int64_t exp_ms = now_ms + 30 * 60 * 1000LL;
             std::int16_t provider = 1;
@@ -1307,7 +1307,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             json::Object out_obj;
             out_obj.emplace_back("mime", std::string(ct));
             out_obj.emplace_back("bytes", static_cast<std::int64_t>(out_bytes.size()));
-            out_obj.emplace_back("sha256", to_lower_hex(rows[0][11].as_bytes()));
+            out_obj.emplace_back("sha384", to_lower_hex(rows[0][11].as_bytes()));
 
             json::Object doc;
             doc.emplace_back("version", static_cast<std::int64_t>(want_v2 ? 2 : 1));
@@ -1318,7 +1318,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             doc.emplace_back("format", std::string(fmt_name));
             doc.emplace_back("provider", static_cast<std::int64_t>(rows[0][5].as_i16()));
             doc.emplace_back("state", "succeeded");
-            doc.emplace_back("sourceSha256", to_lower_hex(rows[0][10].as_bytes()));
+            doc.emplace_back("sourceSha384", to_lower_hex(rows[0][10].as_bytes()));
             doc.emplace_back("createdAt", rows[0][6].as_unix_ms());
             doc.emplace_back("startedAt", rows[0][7].is_null ? std::int64_t{0} : rows[0][7].as_unix_ms());
             doc.emplace_back("finishedAt", rows[0][8].is_null ? std::int64_t{0} : rows[0][8].as_unix_ms());

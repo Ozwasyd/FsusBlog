@@ -75,7 +75,7 @@ class E2EStack:
             self.env[k] = v
 
         apply_out = self.pg.apply_schema(cli_bin=self.cli_bin)
-        assert apply_out["applied"] is True and apply_out["tableCount"] == 182, f"Unexpected tableCount: {apply_out}"
+        assert apply_out["applied"] is True and apply_out["tableCount"] == 186, f"Unexpected tableCount: {apply_out}"
 
         self.op_out = self.cli_json("operator", "lyuao")
         self.boot_out = self.cli_json("admin-identity", "bootstrap", "lyuao")
@@ -88,7 +88,7 @@ class E2EStack:
         self.appearance_dir.mkdir(parents=True, exist_ok=True)
         theme_css = b":root { --fsus-accent: #1a56db; }\nbody { font-feature-settings: 'cv02'; }\n"
         (self.appearance_dir / "minimal.css").write_bytes(theme_css)
-        self.theme_digest = hashlib.sha256(theme_css).hexdigest()
+        self.theme_digest = hashlib.sha384(theme_css).hexdigest()
 
         self.checkpoints_dir = self.tmpdir / "checkpoints"
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
@@ -112,6 +112,10 @@ class E2EStack:
         self.env["FSUSBLOG_INTEGRITY_KEYS_JSON"] = tr_en_out["integrityKeysJson"]
         self.env["FSUSBLOG_APPEARANCE_ROOT"] = str(self.appearance_dir)
         self.env["FSUSBLOG_CHECKPOINT_ARCHIVE_PATH"] = str(self.checkpoints_dir)
+        self.env["FSUSBLOG_ANON_MIX_WINDOW_MS"] = "50"
+        self.env["FSUSBLOG_ANON_MIX_MIN_BATCH"] = "1"
+        self.env["FSUSBLOG_ARGON2_MEMORY_KIB"] = "8192"
+        self.env["FSUSBLOG_ARGON2_TIME_COST"] = "1"
 
         self.background_vault_dir = self.tmpdir / "asynchronous-vault"
         if enable_vault:
@@ -160,7 +164,11 @@ int main(void) {
             "Sec-Fetch-Site": "same-origin",
         }
         self.server = ServerFixture(self.env, port=self.http_port, server_bin=self.server_bin)
-        self.server.start()
+        try:
+            self.server.start()
+        except Exception:
+            self.close()
+            raise
 
         # Lazy state caches so individual test modules can run standalone or together
         self.admin_key: SoftPasskey | None = None
@@ -195,8 +203,10 @@ int main(void) {
         self.subscription_enrolled: bool = False
 
     def close(self) -> None:
-        self.server.stop()
-        self.pg.stop()
+        if getattr(self, "server", None) is not None:
+            self.server.stop()
+        if getattr(self, "pg", None) is not None:
+            self.pg.stop()
 
     def cli_json(self, *args: str) -> dict:
         out = subprocess.run(
@@ -257,7 +267,7 @@ int main(void) {
         st, hdrs, _, raw = self.req("GET", "/api/v2/admin/identity/session.aeds", headers={"Cookie": cookie_header(jar)})
         assert st == 200 and decode_aeds(raw)[0] == 32830
         perm_sess = hdrs.get("x-fsus-admin-permission-session", "")
-        assert len(perm_sess) == 64
+        assert len(perm_sess) == 96
         assert "'wasm-unsafe-eval'" in hdrs.get("content-security-policy", "")
 
         self.admin_key = key

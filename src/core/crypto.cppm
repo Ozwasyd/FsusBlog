@@ -306,8 +306,15 @@ struct WebAuthnAssertionResult {
     bool backup_state = false;
 };
 
-// Supported COSE algorithms matching Fido2 defaults: ES256 (-7), EdDSA (-8), RS256 (-257)
-inline constexpr std::array<std::int32_t, 3> DefaultCoseAlgorithms = {-7, -8, -257};
+// Supported COSE algorithms: ML-DSA-65 (-49, IETF draft-ietf-cose-dilithium) + ES256 (-7), EdDSA (-8), RS256 (-257)
+inline constexpr std::array<std::int32_t, 4> DefaultCoseAlgorithms = {-49, -7, -8, -257};
+
+using WebAuthnMlDsa65VerifyHook = bool(*)(
+    std::span<const std::uint8_t> pk,
+    std::span<const std::uint8_t> msg,
+    std::span<const std::uint8_t> sig) noexcept;
+
+void register_webauthn_mldsa65_verifier(WebAuthnMlDsa65VerifyHook fn) noexcept;
 
 [[nodiscard]] std::optional<WebAuthnAttestationResult> verify_webauthn_registration(
     std::string_view expected_rp_id,
@@ -426,7 +433,7 @@ struct CursorFieldCodec<std::array<std::uint8_t, N>> {
 
 template <std::size_t MacBytes, typename... Fields>
 struct SignedCursor {
-    static_assert(MacBytes > 0 && MacBytes <= 32);
+    static_assert(MacBytes > 0 && MacBytes <= 48);
     static constexpr std::size_t PayloadBytes = (0uz + ... + detail::CursorFieldCodec<Fields>::Size);
 
     [[nodiscard]] static std::string encode_scoped(
@@ -437,7 +444,7 @@ struct SignedCursor {
         std::size_t off = 0;
         ((detail::CursorFieldCodec<Fields>::write(buf.data() + off, vals), off += detail::CursorFieldCodec<Fields>::Size), ...);
         if (!scope.empty()) std::memcpy(buf.data() + off, scope.data(), scope.size());
-        auto mac = hmac_sha256(key, std::span<const std::uint8_t>(buf.data(), PayloadBytes + scope.size()));
+        auto mac = hmac_sha384(key, std::span<const std::uint8_t>(buf.data(), PayloadBytes + scope.size()));
         std::memcpy(buf.data() + PayloadBytes + scope.size(), mac.data(), MacBytes);
         return base64url_encode(buf);
     }
@@ -453,7 +460,7 @@ struct SignedCursor {
         auto raw = base64url_decode(token);
         if (!raw || raw->size() != PayloadBytes + expected_scope.size() + MacBytes) return std::nullopt;
         const std::size_t signed_len = PayloadBytes + expected_scope.size();
-        auto mac = hmac_sha256(key, std::span<const std::uint8_t>(raw->data(), signed_len));
+        auto mac = hmac_sha384(key, std::span<const std::uint8_t>(raw->data(), signed_len));
         if (!fixed_time_equals(std::span<const std::uint8_t>(raw->data() + signed_len, MacBytes),
                                std::span<const std::uint8_t>(mac.data(), MacBytes))) {
             return std::nullopt;

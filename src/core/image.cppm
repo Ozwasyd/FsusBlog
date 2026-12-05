@@ -27,8 +27,8 @@ struct NormalizedMediaImage {
     int width = 0;
     int height = 0;
     std::vector<std::uint8_t> bytes;
-    std::array<std::uint8_t, 32> request_hash{};
-    std::array<std::uint8_t, 32> content_hash{};
+    std::array<std::uint8_t, 48> request_hash{};
+    std::array<std::uint8_t, 48> content_hash{};
 };
 
 [[nodiscard]] std::string_view content_type_for(MediaFormat format) noexcept;

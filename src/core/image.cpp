@@ -2323,13 +2323,13 @@ NormalizedMediaImage normalize_media_image(
         throw BusinessError(Rejection::Invalid, "Could not encode a static WebP image.");
     }
 
-    crypto::Sha256 req_hasher;
+    crypto::Sha384 req_hasher;
     req_hasher.update(name);
     const std::uint8_t sep[2] = {0, static_cast<std::uint8_t>(format)};
     req_hasher.update(sep);
     req_hasher.update(source_bytes);
 
-    const auto content_hash = crypto::Sha256::hash(normalized);
+    const auto content_hash = crypto::Sha384::hash(normalized);
     return NormalizedMediaImage{
         .name = std::string(name),
         .format = format,

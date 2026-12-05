@@ -456,7 +456,7 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
     // 3. Content Filter Dictionaries (List, Upsert+Reload, Enable, Disable, Rollback)
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/dictionaries", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
         auto rows = db.query(
-            "SELECT d.id, d.kind, d.name, d.enabled, d.current_version, COALESCE(v.word_count, 0), COALESCE(v.sha256_hex, '') "
+            "SELECT d.id, d.kind, d.name, d.enabled, d.current_version, COALESCE(v.word_count, 0), COALESCE(v.sha384_hex, '') "
             "FROM public.v1_filter_dictionary d "
             "LEFT JOIN public.v1_filter_dictionary_version v ON v.dict_id = d.id AND v.version = d.current_version "
             "ORDER BY d.id ASC");
@@ -469,7 +469,7 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
                 "enabled", r[3].as_bool(),
                 "currentVersion", static_cast<std::int64_t>(r[4].as_i32()),
                 "wordCount", static_cast<std::int64_t>(r[5].as_i32()),
-                "sha256", r[6].as_str()));
+                "sha384", r[6].as_str()));
         }
         return json::obj("dictionaries", std::move(arr), "generation", filter_engine().snapshot()->generation);
     });
@@ -494,14 +494,14 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
                     if (nl > pos) ++wcnt;
                     pos = nl + 1;
                 }
-                std::string sha = to_lower_hex(crypto::Sha256::hash(content));
+                std::string sha = to_lower_hex(crypto::Sha384::hash(content));
                 auto cur = db.scalar_args("SELECT current_version FROM public.v1_filter_dictionary WHERE id = $1 FOR UPDATE", id);
                 std::int32_t next_ver = cur ? (cur->as_i32() + 1) : 1;
                 db.execute_args("INSERT INTO public.v1_filter_dictionary (id, kind, name, enabled, current_version, updated_at) "
                     "VALUES ($1, $2, $3, true, $4, pg_catalog.clock_timestamp()) "
                     "ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, name = EXCLUDED.name, current_version = EXCLUDED.current_version, updated_at = EXCLUDED.updated_at",
                     id, kind, name, next_ver);
-                db.execute_args("INSERT INTO public.v1_filter_dictionary_version (dict_id, version, content_text, word_count, sha256_hex, note) "
+                db.execute_args("INSERT INTO public.v1_filter_dictionary_version (dict_id, version, content_text, word_count, sha384_hex, note) "
                     "VALUES ($1, $2, $3, $4, $5, $6)",
                     id, next_ver, content, wcnt, sha, note);
             }

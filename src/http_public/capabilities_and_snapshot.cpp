@@ -265,11 +265,11 @@ constexpr std::size_t kMinimumPrecompressedBytes = 1024;
     return b;
 }
 
-[[nodiscard]] std::array<std::uint8_t, 32> compute_article_artifact_metadata_fingerprint(
+[[nodiscard]] std::array<std::uint8_t, 48> compute_article_artifact_metadata_fingerprint(
     const contracts::PublishedArticleRecord& a,
     std::string_view site_title,
     std::string_view base_url) noexcept {
-    crypto::Sha256 h;
+    crypto::Sha384 h;
     auto feed_i32 = [&](std::int32_t v) { std::uint8_t b[4]; write_i32_le(b, v); h.update(b); };
     auto feed_i64 = [&](std::int64_t v) { std::uint8_t b[8]; write_i64_le(b, v); h.update(b); };
     auto feed_str = [&](std::string_view sv) { feed_i32(static_cast<std::int32_t>(sv.size())); if (!sv.empty()) h.update(sv); };
@@ -466,6 +466,12 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
 
 [[nodiscard]] bool sfc_hex_digest(std::string_view digest) {
     return digest.size() == 64 && std::ranges::all_of(digest, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+[[nodiscard]] bool media_hex_digest_384(std::string_view digest) {
+    return digest.size() == 96 && std::ranges::all_of(digest, [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     });
 }
@@ -916,7 +922,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     const contracts::PublicSeoSettings& seo,
     std::string_view base,
     std::string_view web_template,
-    const std::array<std::uint8_t, 32>& fp,
+    const std::array<std::uint8_t, 48>& fp,
     const PublicArticleSfc* sfc,
     std::optional<ArticleArtifactFormat> format = std::nullopt,
     const ArticleSfcNeighbors& neighbors = {},
@@ -959,8 +965,8 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             const auto cover = std::string_view(a.cover_url);
             const auto digest = cover.starts_with(cover_prefix) ? cover.substr(cover_prefix.size()) : std::string_view{};
             // Old normalization could store the hash of an empty buffer for a nonempty cover.
-            constexpr std::string_view empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-            if (sfc_hex_digest(digest) && digest != empty_sha256) cover_preload = cover;
+            constexpr std::string_view empty_sha384 = "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b";
+            if (media_hex_digest_384(digest) && digest != empty_sha384) cover_preload = cover;
             else sfc = nullptr;
         }
         char path_buf[32];
@@ -1011,7 +1017,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
 }
 
 [[nodiscard]] std::string make_preencoded_list_cursor(
-    const std::array<std::uint8_t, 32>& key,
+    const std::array<std::uint8_t, 48>& key,
     std::int64_t generation,
     std::string_view scope,
     std::int32_t offset) {
@@ -1022,7 +1028,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     write_i64_le(raw.data() + 8, generation);
     write_i32_le(raw.data() + 16, offset);
     if (!scope.empty()) std::memcpy(raw.data() + 20, scope.data(), scope.size());
-    auto mac = crypto::hmac_sha256(key, raw);
+    auto mac = crypto::hmac_sha384(key, raw);
     raw.insert(raw.end(), mac.begin(), mac.begin() + 16);
     return base64url_encode(raw);
 }
@@ -1050,9 +1056,9 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             continue;
         }
         auto frame = contracts::encode_article_hot_frame_ptrs(snap->generation, ranked_ptrs.first(take));
-        auto dig = crypto::Sha256::hash(frame);
+        auto dig = crypto::Sha384::hash(frame);
         std::string etag;
-        etag.reserve(66);
+        etag.reserve(98);
         etag.push_back('"');
         etag.append(to_lower_hex(dig));
         etag.push_back('"');
@@ -1205,11 +1211,58 @@ SiteCapabilities SiteCapabilities::from_environment() {
     }
 
     caps.totp_key = read_env_key32_hex("FSUSBLOG_TOTP_KEY_HEX");
-    caps.recovery_key_pepper = read_env_key32_hex("FSUSBLOG_RECOVERY_KEY_PEPPER_HEX");
-    if (auto sub_k = read_env_key32_hex("FSUSBLOG_SUBSCRIPTION_HMAC_KEY_HEX")) {
-        caps.subscription_hmac_key = std::vector<std::uint8_t>(sub_k->begin(), sub_k->end());
+    if (auto p_hex = sys::getenv_opt("FSUSBLOG_RECOVERY_KEY_PEPPER_HEX"); p_hex && !p_hex->empty()) {
+        auto bytes = from_hex(*p_hex, false);
+        if (bytes && bytes->size() == 48) {
+            std::array<std::uint8_t, 48> arr{};
+            std::memcpy(arr.data(), bytes->data(), 48);
+            caps.recovery_key_pepper = arr;
+        } else if (bytes && bytes->size() == 32) {
+            auto stretched = crypto::hkdf_sha384(*bytes, as_bytes("fsus:recovery-pepper:v3"), as_bytes("expand-48"), 48);
+            std::array<std::uint8_t, 48> arr{};
+            std::memcpy(arr.data(), stretched.data(), 48);
+            sec::secure_zero(stretched);
+            caps.recovery_key_pepper = arr;
+        } else {
+            throw std::runtime_error("FSUSBLOG_RECOVERY_KEY_PEPPER_HEX must be 96 (48 bytes) or 64 (32 bytes) hexadecimal characters.");
+        }
+    }
+    if (auto sub_hex = sys::getenv_opt("FSUSBLOG_SUBSCRIPTION_HMAC_KEY_HEX"); sub_hex && !sub_hex->empty()) {
+        auto bytes = from_hex(*sub_hex, false);
+        if (!bytes || (bytes->size() != 32 && bytes->size() != 48)) {
+            throw std::runtime_error("FSUSBLOG_SUBSCRIPTION_HMAC_KEY_HEX must be 64 or 96 hexadecimal characters.");
+        }
+        caps.subscription_hmac_key = std::move(*bytes);
     }
     caps.audit_hmac_key = read_env_key48_hex("FSUSBLOG_AUDIT_HMAC_KEY_HEX");
+    if (auto mw = sys::getenv_opt("FSUSBLOG_ANON_MIX_WINDOW_MS"); mw && !mw->empty()) {
+        auto parsed = parse_int<std::int32_t>(*mw);
+        if (!parsed || *parsed < 0 || *parsed > 60000) {
+            throw std::runtime_error("FSUSBLOG_ANON_MIX_WINDOW_MS must be an integer between 0 and 60000.");
+        }
+        caps.anon_mix_window_ms = *parsed;
+    }
+    if (auto mb = sys::getenv_opt("FSUSBLOG_ANON_MIX_MIN_BATCH"); mb && !mb->empty()) {
+        auto parsed = parse_int<std::int32_t>(*mb);
+        if (!parsed || *parsed < 1 || *parsed > 256) {
+            throw std::runtime_error("FSUSBLOG_ANON_MIX_MIN_BATCH must be an integer between 1 and 256.");
+        }
+        caps.anon_mix_min_batch = *parsed;
+    }
+    if (auto am = sys::getenv_opt("FSUSBLOG_ARGON2_MEMORY_KIB"); am && !am->empty()) {
+        auto parsed = parse_int<std::uint32_t>(*am);
+        if (!parsed || *parsed < 8192 || *parsed > 1048576) {
+            throw std::runtime_error("FSUSBLOG_ARGON2_MEMORY_KIB must be an integer between 8192 and 1048576.");
+        }
+        caps.argon2_memory_kib = *parsed;
+    }
+    if (auto at = sys::getenv_opt("FSUSBLOG_ARGON2_TIME_COST"); at && !at->empty()) {
+        auto parsed = parse_int<std::uint32_t>(*at);
+        if (!parsed || *parsed < 1 || *parsed > 32) {
+            throw std::runtime_error("FSUSBLOG_ARGON2_TIME_COST must be an integer between 1 and 32.");
+        }
+        caps.argon2_time_cost = *parsed;
+    }
     caps.pkcs11_module_path = sys::getenv_opt("FSUSBLOG_PKCS11_MODULE").value_or("");
     if (auto slot_s = sys::getenv_opt("FSUSBLOG_PKCS11_SLOT"); slot_s && !slot_s->empty()) {
         if (auto sv = parse_int<std::uint64_t>(*slot_s)) caps.pkcs11_slot = *sv;
@@ -1787,7 +1840,7 @@ struct Publications::SnapshotBuildInput {
     struct RawCatRow { std::int32_t id; std::string name; std::string desc; };
     struct RawTagRow { std::int32_t id; std::string name; std::string desc; };
     struct RawMediaRow {
-        std::array<std::uint8_t, 32> digest;
+        std::array<std::uint8_t, 48> digest;
         std::int32_t ordinal, format, length, width, height;
     };
     FlatIntMap<std::int32_t, std::vector<RawMediaRow>> media_by_article;
@@ -2086,12 +2139,12 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                     PublishedMediaKey key{};
                     if (rv.is_binary(2)) {
                         auto dig = rv.as_bytes_view(2);
-                        if (dig.size() != 32) return;
-                        std::memcpy(key.digest.data(), dig.data(), 32);
+                        if (dig.size() != 48) return;
+                        std::memcpy(key.digest.data(), dig.data(), 48);
                     } else {
                         auto dig = rv.as_bytes(2);
-                        if (dig.size() != 32) return;
-                        std::memcpy(key.digest.data(), dig.data(), 32);
+                        if (dig.size() != 48) return;
+                        std::memcpy(key.digest.data(), dig.data(), 48);
                     }
                     key.article_id = rv.as_i32(0);
                     key.publication_id = rv.as_i64(1);
@@ -2496,7 +2549,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     static constexpr std::array<std::string_view, 4> kKnownSlugs = {"about", "privacy", "guidelines", "copyright"};
     static constexpr std::string_view kUnconfiguredSitePageMd = "\xe9\xa1\xb5\xe9\x9d\xa2\xe5\x86\x85\xe5\xae\xb9\xe6\xad\xa3\xe5\x9c\xa8\xe5\x87\x86\xe5\xa4\x87\xe4\xb8\xad\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x90\x8e\xe5\x86\x8d\xe8\xaf\x95\xe3\x80\x82";
     {
-        crypto::Sha256 sp_hash;
+        crypto::Sha384 sp_hash;
         auto feed_u64 = [&](std::uint64_t v) { std::uint8_t b[8]; write_u64_le(b, v); sp_hash.update(b); };
         for (auto slug : kKnownSlugs) {
             sp_hash.update(slug);
@@ -3031,7 +3084,7 @@ void InboxStreamHub::notify_admins(std::span<const std::uint8_t> wake_frame) {
 // =============================================================================
 // SessionProjection (16-Shard Bounded LRU + Negative Cache + Explicit Revocation)
 // =============================================================================
-SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::uint8_t, 32>& digest) const {
+SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::uint8_t, 48>& digest) const {
     const std::int64_t now_ms = unix_ms_now();
     auto hit = cache_.get_if(digest, [now_ms](const Entry& e) noexcept {
         return now_ms < e.cache_until_ms && (!e.actor.has_value() || now_ms < e.actor->expires_at_ms);
@@ -3039,21 +3092,21 @@ SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::
     return hit ? LookupResult{true, std::move(hit->actor)} : LookupResult{false, std::nullopt};
 }
 
-void SessionProjection::store_positive(const std::array<std::uint8_t, 32>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms) {
+void SessionProjection::store_positive(const std::array<std::uint8_t, 48>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms) {
     const std::int64_t until = std::min(actor.expires_at_ms, unix_ms_now() + ttl_ms);
     cache_.put(digest, Entry{actor, until});
 }
 
-void SessionProjection::store_negative(const std::array<std::uint8_t, 32>& digest, std::int64_t ttl_ms) {
+void SessionProjection::store_negative(const std::array<std::uint8_t, 48>& digest, std::int64_t ttl_ms) {
     cache_.put(digest, Entry{std::nullopt, unix_ms_now() + ttl_ms});
 }
 
-void SessionProjection::invalidate_digest(const std::array<std::uint8_t, 32>& digest) {
+void SessionProjection::invalidate_digest(const std::array<std::uint8_t, 48>& digest) {
     cache_.erase(digest);
 }
 
 void SessionProjection::invalidate_actor(const Uuid& actor_uuid, bool /*is_admin*/) {
-    cache_.erase_if([&](const std::array<std::uint8_t, 32>& /*k*/, const Entry& e) noexcept {
+    cache_.erase_if([&](const std::array<std::uint8_t, 48>& /*k*/, const Entry& e) noexcept {
         return e.actor.has_value() && e.actor->uuid == actor_uuid;
     });
 }
@@ -3208,7 +3261,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     pg::PgConnection& db,
     const http::Request& req) const {
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
     if (!dig_opt) return std::nullopt;
     const auto digest = *dig_opt;
 
@@ -3220,7 +3273,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     std::optional<AuthenticatedActor> found;
     (void)db.query_each_args(
         "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at, "
-        "       sr.family_id, sr.idle_expires_at, u.role "
+        "       sr.family_id, sr.idle_expires_at, u.role, s.device_pq_id "
         "FROM public.user_session s "
         "JOIN public.blog_user u ON u.id = s.user_id "
         "LEFT JOIN public.passkey_subject ps ON ps.user_id = u.id "
@@ -3228,7 +3281,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
         "WHERE s.digest = $1 AND u.enabled AND s.generation = u.generation "
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
         [&](const pg::PgRowView& rv) {
-            if (found.has_value() || rv.size() < 9) return;
+            if (found.has_value() || rv.size() < 10) return;
             AuthenticatedActor actor;
             actor.uuid = rv.as_uuid(0);
             actor.handle_or_name = rv.as_str(1);
@@ -3241,7 +3294,8 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
                 actor.refresh_idle_expires_at_ms = rv.as_unix_ms(7);
             }
             actor.is_admin = (rv.as_str(8) == "admin");
-            actor.token_sha256 = digest;
+            if (!rv.is_null(9)) actor.device_pq_id = rv.as_uuid(9);
+            actor.token_digest = digest;
             actor.session_id_hex = to_lower_hex(digest);
             if (actor.is_admin) {
                 actor.permission_session = admin_permission_binding(digest);
@@ -3262,7 +3316,7 @@ void ServerRuntimeContext::precheck_admin_request(const http::Request& req) cons
         throw BusinessError(Rejection::NotFound, "Not found.");
     }
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
     if (!dig_opt) {
         throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
     }
@@ -3278,7 +3332,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader_pooled(
     const http::Request& req,
     pg::DbClass cls) const {
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
     if (!dig_opt) return std::nullopt;
     if (session_cache) {
         auto cached = session_cache->lookup(*dig_opt);
@@ -3295,9 +3349,9 @@ AuthenticatedActor ServerRuntimeContext::require_reader(
     throw BusinessError(Rejection::Unauthorized, "Authentication required.");
 }
 
-std::string ServerRuntimeContext::admin_permission_binding(std::span<const std::uint8_t, 32> session_digest) noexcept {
-    static constexpr std::string_view kDomain = "FsusBlog v2 administrator permission session";
-    crypto::Sha256 sha;
+std::string ServerRuntimeContext::admin_permission_binding(std::span<const std::uint8_t, 48> session_digest) noexcept {
+    static constexpr std::string_view kDomain = "FsusBlog v3 administrator permission session";
+    crypto::Sha384 sha;
     sha.update(kDomain);
     sha.update(session_digest);
     return to_lower_hex(sha.finalize());
@@ -3330,7 +3384,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
     pg::PgConnection& db,
     const AuthenticatedActor& admin,
     AdminStepUpAction action,
-    std::span<const std::uint8_t, 32> body_digest) const {
+    std::span<const std::uint8_t, 48> body_digest) const {
     if (!capabilities.passkey_rp_id || !capabilities.passkey_origin) {
         throw BusinessError(Rejection::NotFound, "Administrator Passkey verification is not configured.");
     }
@@ -3347,7 +3401,8 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
     auto challenge = crypto::random_bytes(32);
     auto tok_raw = crypto::random_bytes(32);
     std::string state_tok = base64url_encode(tok_raw);
-    auto tok_dig = crypto::Sha256::hash(tok_raw);
+    auto tok_dig = crypto::Sha384::hash(tok_raw);
+    sec::secure_zero(tok_raw);
 
     std::string opts_json = json::stringify(json::obj(
         "challenge", base64url_encode(challenge),
@@ -3361,7 +3416,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
         "options = EXCLUDED.options, expires_at = EXCLUDED.expires_at",
         admin_step_up_table(action));
     db.execute_args(sql,
-        tok_dig, admin.uuid, admin.token_sha256, admin.generation, static_cast<std::int32_t>(action), body_digest, opts_json);
+        tok_dig, admin.uuid, admin.token_digest, admin.generation, static_cast<std::int32_t>(action), body_digest, opts_json);
 
     return contracts::encode_passkey_login_begin_frame(state_tok, 60000, *capabilities.passkey_rp_id, challenge, allowed);
 }
@@ -3370,7 +3425,8 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     pg::PgConnection& db,
     const AuthenticatedActor& admin,
     AdminStepUpAction action,
-    const contracts::PasskeyLoginCompleteInput& assertion) const {
+    const contracts::PasskeyLoginCompleteInput& assertion,
+    const http::Request* req) const {
     if (!capabilities.passkey_rp_id || !capabilities.passkey_origin) {
         throw BusinessError(Rejection::NotFound, "Administrator Passkey verification is not configured.");
     }
@@ -3381,7 +3437,8 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     if (!state_raw || state_raw->size() != 32) {
         throw BusinessError(Rejection::Unauthorized, "Administrator step-up challenge is invalid.");
     }
-    auto state_dig = crypto::Sha256::hash(*state_raw);
+    auto state_dig = crypto::Sha384::hash(*state_raw);
+    sec::secure_zero(*state_raw);
 
     std::string del_sql = std::format(
         "DELETE FROM {} WHERE digest = $1 AND principal_id = $2 AND session_digest = $3 "
@@ -3389,7 +3446,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
         "RETURNING options, body_digest",
         admin_step_up_table(action));
     auto ch_rows = db.query_args(del_sql,
-        state_dig, admin.uuid, admin.token_sha256, admin.generation, static_cast<std::int32_t>(action));
+        state_dig, admin.uuid, admin.token_digest, admin.generation, static_cast<std::int32_t>(action));
     if (ch_rows.empty()) {
         throw BusinessError(Rejection::Unauthorized, "Administrator step-up challenge expired or mismatched.");
     }
@@ -3397,7 +3454,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     auto ch_b64 = opts_val ? opts_val->find("challenge") : nullptr;
     auto expected_challenge = ch_b64 ? base64url_decode(ch_b64->as_str()) : std::nullopt;
     auto body_digest = ch_rows[0][1].as_bytes();
-    if (!expected_challenge || body_digest.size() != 32) {
+    if (!expected_challenge || body_digest.size() != 48) {
         throw BusinessError(Rejection::Unauthorized, "Corrupt administrator step-up challenge.");
     }
 
@@ -3420,12 +3477,16 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     if (!ver) {
         throw BusinessError(Rejection::Unauthorized, "Administrator Passkey step-up assertion failed.");
     }
+    if (req != nullptr) {
+        (void)verify_bound_device_pq_signature(db, admin.uuid, *req, assertion.state_token);
+    }
     db.execute_args("UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() WHERE credential_id = $3",
         static_cast<std::int64_t>(ver->sign_count), ver->backup_state, assertion.raw_id);
 
     auto proof_raw = crypto::random_bytes(32);
     std::string proof_tok = base64url_encode(proof_raw);
-    auto proof_dig = crypto::Sha256::hash(proof_raw);
+    auto proof_dig = crypto::Sha384::hash(proof_raw);
+    sec::secure_zero(proof_raw);
     std::string ins_sql = std::format(
         "INSERT INTO {} (digest, principal_id, session_digest, generation, action, body_digest, options, expires_at, kind) "
         "VALUES ($1, $2, $3, $4, $5, $6, NULL, pg_catalog.clock_timestamp() + interval '45 seconds', 2) "
@@ -3434,7 +3495,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
         "options = NULL, expires_at = EXCLUDED.expires_at",
         admin_step_up_table(action));
     db.execute_args(ins_sql,
-        proof_dig, admin.uuid, admin.token_sha256, admin.generation, static_cast<std::int32_t>(action), body_digest);
+        proof_dig, admin.uuid, admin.token_digest, admin.generation, static_cast<std::int32_t>(action), body_digest);
     return contracts::encode_mfa_challenge_result_frame(true, "admin-sensitive", proof_tok);
 }
 
@@ -3443,18 +3504,19 @@ bool ServerRuntimeContext::consume_admin_step_up_proof(
     const AuthenticatedActor& admin,
     AdminStepUpAction action,
     std::optional<std::string_view> proof_header,
-    std::span<const std::uint8_t, 32> body_digest) const {
+    std::span<const std::uint8_t, 48> body_digest) const {
     if (!proof_header || proof_header->empty()) return false;
     auto raw = base64url_decode(*proof_header);
     if (!raw || raw->size() != 32) return false;
-    auto proof_dig = crypto::Sha256::hash(*raw);
+    auto proof_dig = crypto::Sha384::hash(*raw);
+    sec::secure_zero(*raw);
     std::string sql = std::format(
         "DELETE FROM {} WHERE digest = $1 AND principal_id = $2 AND session_digest = $3 "
         "AND generation = $4 AND kind = 2 AND action = $5 AND body_digest = $6 "
         "AND expires_at > pg_catalog.clock_timestamp()",
         admin_step_up_table(action));
     return db.execute_args(sql,
-        proof_dig, admin.uuid, admin.token_sha256, admin.generation, static_cast<std::int32_t>(action), body_digest) == 1;
+        proof_dig, admin.uuid, admin.token_digest, admin.generation, static_cast<std::int32_t>(action), body_digest) == 1;
 }
 
 AuthenticatedActor ServerRuntimeContext::require_admin(
@@ -3466,15 +3528,13 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     }
 
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
     if (!dig_opt) {
         throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
     }
     const auto digest = *dig_opt;
 
     std::string expected_perm;
-    // In V2, X-Fsus-Admin-Permission-Session is a server-to-client response header asserted by the client.
-    // Validate fail-closed if a client explicitly sends it, without blocking V2 frontend requests that omit it.
     if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
         expected_perm = admin_permission_binding(digest);
         if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
@@ -3482,8 +3542,6 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
         }
     }
 
-    // High-privilege step-up/permission mutations always verify live against DB (fail-closed invariant);
-    // standard admin reads hit bounded 5s projection with immediate explicit invalidation on sign-out/revoke.
     if (!require_permission_header && session_cache) {
         auto cached = session_cache->lookup(digest);
         if (cached.hit) {
@@ -3499,7 +3557,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     std::optional<AuthenticatedActor> found;
     (void)db.query_each_args(
         "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at, "
-        "       sr.family_id, sr.idle_expires_at "
+        "       sr.family_id, sr.idle_expires_at, s.device_pq_id "
         "FROM public.user_session s "
         "JOIN public.blog_user u ON u.id = s.user_id "
         "LEFT JOIN public.passkey_subject ps ON ps.user_id = u.id "
@@ -3507,7 +3565,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
         "WHERE s.digest = $1 AND u.enabled AND u.role = 'admin' AND s.generation = u.generation "
         "  AND s.expires_at > pg_catalog.clock_timestamp()",
         [&](const pg::PgRowView& rv) {
-            if (found.has_value() || rv.size() < 8) return;
+            if (found.has_value() || rv.size() < 9) return;
             AuthenticatedActor actor;
             actor.uuid = rv.as_uuid(0);
             actor.handle_or_name = rv.as_str(1);
@@ -3519,8 +3577,9 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
                 actor.refresh_family_id = rv.as_uuid(6);
                 actor.refresh_idle_expires_at_ms = rv.as_unix_ms(7);
             }
+            if (!rv.is_null(8)) actor.device_pq_id = rv.as_uuid(8);
             actor.is_admin = true;
-            actor.token_sha256 = digest;
+            actor.token_digest = digest;
             actor.session_id_hex = to_lower_hex(digest);
             actor.permission_session = expected_perm;
             found.emplace(std::move(actor));
@@ -3541,7 +3600,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin_pooled(
         throw BusinessError(Rejection::NotFound, "Not found.");
     }
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token(*tok) : std::nullopt;
+    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
     if (!dig_opt) {
         throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
     }
@@ -3569,7 +3628,7 @@ http::Response ServerRuntimeContext::issue_scoped_pow(
     const http::Request& req,
     std::string_view scope_key,
     std::int32_t ttl_seconds) const {
-    auto salt_raw = crypto::random_bytes(16); // V2 pow.ts strictly requires 32 hex chars (/^[A-Fa-f0-9]{32}$/)
+    auto salt_raw = crypto::random_bytes(16);
     std::string salt_hex = to_lower_hex(salt_raw);
     const std::int32_t diff = static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty);
     const std::int64_t ts_ms = unix_ms_now();
@@ -3585,9 +3644,9 @@ http::Response ServerRuntimeContext::issue_scoped_pow(
         client_nonce = std::string(*cn);
     }
     std::string msg = std::format("{}|{}|{}|{}|{}|{}", scope_key, salt_hex, diff, ts_ms, ttl_seconds, client_nonce);
-    auto sig = crypto::hmac_sha256(pow_hmac_key, std::span<const std::uint8_t>(
+    auto sig = crypto::hmac_sha384(pow_hmac_key, std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size()));
-    std::string sig_b64url = base64url_encode(sig); // V2 pow.ts strictly requires 43-char base64url
+    std::string sig_b64url = base64url_encode(sig); // 64-char base64url HMAC-SHA384
     auto frame = contracts::encode_pow_challenge_frame(salt_hex, diff, ts_ms, sig_b64url);
     auto resp = http::Response::aeds_owned(std::move(frame));
     resp.set_no_store();
@@ -3613,21 +3672,21 @@ void ServerRuntimeContext::verify_and_consume_scoped_pow(
         throw BusinessError(Rejection::Invalid, "Proof-of-work challenge expired.");
     }
     std::optional<std::vector<std::uint8_t>> actual_sig = base64url_decode(proof.signature);
-    if (!actual_sig || actual_sig->size() != 32) {
+    if (!actual_sig || actual_sig->size() != 48) {
         actual_sig = from_hex(proof.signature, true);
     }
-    if (!actual_sig || actual_sig->size() != 32) {
+    if (!actual_sig || actual_sig->size() != 48) {
         throw BusinessError(Rejection::Invalid, "Invalid proof-of-work signature.");
     }
     std::string bound_msg = std::format("{}|{}|{}|{}|{}|{}",
         scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl_seconds, proof.client_nonce);
-    auto bound_sig = crypto::hmac_sha256(pow_hmac_key, std::span<const std::uint8_t>(
+    auto bound_sig = crypto::hmac_sha384(pow_hmac_key, std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(bound_msg.data()), bound_msg.size()));
     bool sig_ok = crypto::fixed_time_equals(*actual_sig, bound_sig);
     if (!sig_ok) {
         std::string unbound_msg = std::format("{}|{}|{}|{}|{}|",
             scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl_seconds);
-        auto unbound_sig = crypto::hmac_sha256(pow_hmac_key, std::span<const std::uint8_t>(
+        auto unbound_sig = crypto::hmac_sha384(pow_hmac_key, std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(unbound_msg.data()), unbound_msg.size()));
         sig_ok = crypto::fixed_time_equals(*actual_sig, unbound_sig);
     }
@@ -3637,15 +3696,15 @@ void ServerRuntimeContext::verify_and_consume_scoped_pow(
 
     std::string work_input = proof.salt + ":" + proof.nonce;
     if (!proof.client_nonce.empty()) work_input += ":" + proof.client_nonce;
-    auto work_hash = crypto::Sha256::hash(work_input);
-    if (!crypto::verify_leading_zero_bits(work_hash, static_cast<std::uint32_t>(proof.difficulty))) {
-        auto alt_hash = crypto::Sha256::hash(proof.salt + proof.nonce);
-        if (!crypto::verify_leading_zero_bits(alt_hash, static_cast<std::uint32_t>(proof.difficulty))) {
+    auto work_hash = crypto::Sha384::hash(work_input);
+    if (!crypto::verify_leading_zero_bits_384(work_hash, static_cast<std::uint32_t>(proof.difficulty))) {
+        auto alt_hash = crypto::Sha384::hash(proof.salt + proof.nonce);
+        if (!crypto::verify_leading_zero_bits_384(alt_hash, static_cast<std::uint32_t>(proof.difficulty))) {
             throw BusinessError(Rejection::Invalid, "Proof-of-work solution is invalid.");
         }
     }
 
-    auto replay_digest = crypto::Sha256::hash(std::format("{}|{}", scope_key, proof.salt));
+    auto replay_digest = crypto::Sha384::hash(std::format("{}|{}", scope_key, proof.salt));
     if (db.execute_args(
             "INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
             "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING",
@@ -3750,6 +3809,105 @@ std::shared_ptr<const std::vector<keystore::PinnedMlDsa65Key>> ServerRuntimeCont
         try { const_cast<ServerRuntimeContext*>(this)->init_security_providers(); } catch (...) {}
     }
     return appearance_trust_store;
+}
+
+std::vector<std::uint8_t> ServerRuntimeContext::seal_secret_envelope(
+    std::span<const std::uint8_t> plaintext,
+    std::string_view aad) const {
+    if (!security_providers_initialized) {
+        const_cast<ServerRuntimeContext*>(this)->init_security_providers();
+    }
+    if (master_keyring && master_keyring->has_primary_kek()) {
+        return master_keyring->seal(plaintext, as_bytes(aad));
+    }
+    std::array<std::uint8_t, 32> kek{};
+    if (capabilities.totp_key) {
+        kek = *capabilities.totp_key;
+    } else {
+        auto derived = crypto::hkdf_sha384(persistent_audit_key, as_bytes("fsus:secret-envelope:v3"), as_bytes("kek-aes256"), 32);
+        std::memcpy(kek.data(), derived.data(), 32);
+        sec::secure_zero(derived);
+    }
+    auto env = pqc::envelope_v3_seal("local-fallback-v1", kek, plaintext, as_bytes(aad));
+    sec::secure_zero(kek);
+    return env;
+}
+
+std::optional<std::vector<std::uint8_t>> ServerRuntimeContext::open_secret_envelope(
+    std::span<const std::uint8_t> envelope,
+    std::string_view aad) const {
+    if (!security_providers_initialized) {
+        const_cast<ServerRuntimeContext*>(this)->init_security_providers();
+    }
+    if (master_keyring && master_keyring->has_primary_kek()) {
+        if (auto opened = master_keyring->open(envelope, as_bytes(aad))) {
+            return opened;
+        }
+    }
+    std::array<std::uint8_t, 32> kek{};
+    if (capabilities.totp_key) {
+        kek = *capabilities.totp_key;
+    } else {
+        auto derived = crypto::hkdf_sha384(persistent_audit_key, as_bytes("fsus:secret-envelope:v3"), as_bytes("kek-aes256"), 32);
+        std::memcpy(kek.data(), derived.data(), 32);
+        sec::secure_zero(derived);
+    }
+    auto res = pqc::envelope_v3_open_single("local-fallback-v1", kek, envelope, as_bytes(aad));
+    sec::secure_zero(kek);
+    return res;
+}
+
+std::optional<Uuid> ServerRuntimeContext::verify_bound_device_pq_signature(
+    pg::PgConnection& db,
+    const Uuid& user_id,
+    const http::Request& req,
+    std::string_view challenge_binding) const {
+    auto active_keys = db.query_args(
+        "SELECT device_id, public_key FROM public.passkey_device_pq_key "
+        "WHERE user_id = $1 AND revoked_at IS NULL",
+        user_id);
+
+    auto id_hdr = req.header(wire::headers::DevicePqId);
+    auto sig_hdr = req.header(wire::headers::DevicePqSig);
+    const bool has_headers = (id_hdr && !id_hdr->empty()) || (sig_hdr && !sig_hdr->empty());
+
+    if (active_keys.empty()) {
+        if (has_headers) {
+            throw BusinessError(Rejection::Unauthorized, "No active bound post-quantum device key exists for this account.");
+        }
+        return std::nullopt;
+    }
+
+    if (!id_hdr || id_hdr->empty() || !sig_hdr || sig_hdr->empty()) {
+        throw BusinessError(Rejection::Unauthorized, "Post-quantum device signature headers are required for this account.");
+    }
+    auto dev_id = Uuid::parse(*id_hdr);
+    if (!dev_id || dev_id->is_empty()) {
+        throw BusinessError(Rejection::Unauthorized, "Invalid post-quantum device key identifier.");
+    }
+    auto sig_bytes = base64url_decode(*sig_hdr);
+    if (!sig_bytes || sig_bytes->size() != pqc::kMlDsa65SigBytes) {
+        throw BusinessError(Rejection::Unauthorized, "Invalid post-quantum device signature encoding.");
+    }
+
+    std::optional<std::vector<std::uint8_t>> matched_pk;
+    for (const auto& r : active_keys.rows) {
+        if (r[0].as_uuid() == *dev_id) {
+            matched_pk = r[1].as_bytes();
+            break;
+        }
+    }
+    if (!matched_pk || matched_pk->size() != pqc::kMlDsa65PkBytes) {
+        throw BusinessError(Rejection::Unauthorized, "Bound post-quantum device key not found or revoked.");
+    }
+
+    std::span<const std::uint8_t, pqc::kMlDsa65PkBytes> pk_span(matched_pk->data(), pqc::kMlDsa65PkBytes);
+    std::span<const std::uint8_t, pqc::kMlDsa65SigBytes> sig_span(sig_bytes->data(), pqc::kMlDsa65SigBytes);
+    if (!pqc::ml_dsa_65_verify(pk_span, as_bytes(challenge_binding), sig_span, as_bytes("fsus:device-pq:v1"))) {
+        throw BusinessError(Rejection::Unauthorized, "Post-quantum device signature verification failed.");
+    }
+    db.execute_args("UPDATE public.passkey_device_pq_key SET last_used_at = pg_catalog.clock_timestamp() WHERE device_id = $1", *dev_id);
+    return *dev_id;
 }
 
 } // namespace fsus::server

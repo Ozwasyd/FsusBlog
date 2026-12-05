@@ -157,6 +157,15 @@ PostReport run_power_on_self_tests(bool include_slh_sign) {
         if (ml_dsa_65_verify(kp.pk, as_bytes(kMsg), sig, as_bytes(kCtx), true)) {
             return fail("FIPS 204 ML-DSA-65 accepted tampered signature");
         }
+        // Register verified ML-DSA-65 engine as WebAuthn COSE -49 verifier!
+        crypto::register_webauthn_mldsa65_verifier(
+            [](std::span<const std::uint8_t> pk, std::span<const std::uint8_t> msg, std::span<const std::uint8_t> sig_in) noexcept -> bool {
+                if (pk.size() != kMlDsa65PkBytes || sig_in.size() != kMlDsa65SigBytes) return false;
+                return ml_dsa_65_verify(
+                    std::span<const std::uint8_t, kMlDsa65PkBytes>(pk.data(), kMlDsa65PkBytes),
+                    msg,
+                    std::span<const std::uint8_t, kMlDsa65SigBytes>(sig_in.data(), kMlDsa65SigBytes));
+            });
         rep.ml_dsa_65_ok = true;
     }
 

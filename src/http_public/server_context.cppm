@@ -84,9 +84,13 @@ struct SiteCapabilities {
     bool site_page_editor = false;
 
     std::optional<std::array<std::uint8_t, 32>> totp_key;
-    std::optional<std::array<std::uint8_t, 32>> recovery_key_pepper;
+    std::optional<std::array<std::uint8_t, 48>> recovery_key_pepper;
     std::optional<std::vector<std::uint8_t>> subscription_hmac_key;
     std::optional<std::array<std::uint8_t, 48>> audit_hmac_key;
+    std::int32_t anon_mix_window_ms = 5000;
+    std::int32_t anon_mix_min_batch = 4;
+    std::uint32_t argon2_memory_kib = 65536;
+    std::uint32_t argon2_time_cost = 3;
     std::string pkcs11_module_path;
     std::uint64_t pkcs11_slot = 0;
     std::string pkcs11_pin_file;
@@ -141,7 +145,7 @@ struct SitemapProjection {
 enum class ArticleArtifactFormat : std::uint8_t { Aeds, Html };
 
 struct PublishedArticleArtifact {
-    std::array<std::uint8_t, 32> fingerprint{};
+    std::array<std::uint8_t, 48> fingerprint{};
     bool has_cover = false;
     bool sfc_requested = false;
     std::vector<std::uint8_t> detail_aeds;
@@ -158,7 +162,7 @@ struct PublishedMediaMeta {
 struct PublishedMediaKey {
     std::int32_t article_id = 0;
     std::int64_t publication_id = 0;
-    std::array<std::uint8_t, 32> digest{};
+    std::array<std::uint8_t, 48> digest{};
     bool operator==(const PublishedMediaKey&) const noexcept = default;
 };
 
@@ -427,7 +431,7 @@ struct PublicSnapshot {
     std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_html;
     std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_en_html;
     std::unordered_map<std::string, bool> site_page_configured;
-    std::array<std::uint8_t, 32> site_pages_input_sha{};
+    std::array<std::uint8_t, 48> site_pages_input_sha{};
 
     contracts::PublicSearchEngine search_engine;
 
@@ -516,13 +520,13 @@ public:
                         std::shared_ptr<const HotArticlesProjection> initial_hot = {}) noexcept;
     bool store_hot_if_current(std::shared_ptr<const HotArticlesProjection> next) noexcept;
 
-    void set_cursor_key(const std::array<std::uint8_t, 32>& key) noexcept { cursor_key_ = key; }
+    void set_cursor_key(const std::array<std::uint8_t, 48>& key) noexcept { cursor_key_ = key; }
 
 private:
     const SiteCapabilities& caps_;
     std::shared_ptr<const PublicArticleSfc> article_sfc_;
     pg::InstanceLease& lease_;
-    std::array<std::uint8_t, 32> cursor_key_{};
+    std::array<std::uint8_t, 48> cursor_key_{};
     WaitFreeStripedRcu<PublicSnapshot> snap_rcu_;
     WaitFreeStripedRcu<HotArticlesProjection> hot_rcu_;
     std::mutex publication_swap_mu_; // Writer-only; readers do not acquire it.
@@ -602,7 +606,8 @@ struct AuthenticatedActor {
     std::int64_t expires_at_ms = 0;
     std::optional<std::int64_t> totp_verified_at_ms;
     bool is_admin = false;
-    std::array<std::uint8_t, 32> token_sha256{};
+    std::array<std::uint8_t, 48> token_digest{};
+    std::optional<Uuid> device_pq_id;
     std::string session_id_hex;
     std::string permission_session;
     std::optional<Uuid> refresh_family_id;
@@ -639,24 +644,24 @@ public:
         std::optional<AuthenticatedActor> actor; // nullopt on negative cache hit
     };
 
-    [[nodiscard]] LookupResult lookup(const std::array<std::uint8_t, 32>& digest) const;
-    void store_positive(const std::array<std::uint8_t, 32>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms);
-    void store_negative(const std::array<std::uint8_t, 32>& digest, std::int64_t ttl_ms = 2000);
+    [[nodiscard]] LookupResult lookup(const std::array<std::uint8_t, 48>& digest) const;
+    void store_positive(const std::array<std::uint8_t, 48>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms);
+    void store_negative(const std::array<std::uint8_t, 48>& digest, std::int64_t ttl_ms = 2000);
 
-    void invalidate_digest(const std::array<std::uint8_t, 32>& digest);
+    void invalidate_digest(const std::array<std::uint8_t, 48>& digest);
     void invalidate_actor(const Uuid& actor_uuid, bool is_admin = false);
 
 private:
     struct KeyHash {
-        std::size_t operator()(const std::array<std::uint8_t, 32>& k) const noexcept {
-            return static_cast<std::size_t>(read_u64_le(k.data()) ^ read_u64_le(k.data() + 8));
+        std::size_t operator()(const std::array<std::uint8_t, 48>& k) const noexcept {
+            return static_cast<std::size_t>(read_u64_le(k.data()) ^ read_u64_le(k.data() + 16) ^ read_u64_le(k.data() + 32));
         }
     };
     struct Entry {
         std::optional<AuthenticatedActor> actor;
         std::int64_t cache_until_ms = 0;
     };
-    mutable ShardedLruCache<std::array<std::uint8_t, 32>, Entry, NumShards, KeyHash> cache_{MaxEntriesPerShard};
+    mutable ShardedLruCache<std::array<std::uint8_t, 48>, Entry, NumShards, KeyHash> cache_{MaxEntriesPerShard};
 };
 
 // 10-Second Lock-Free Striped Site Traffic Aggregator flushed via single unnest() upsert (V2 SiteTraffic parity)
@@ -723,10 +728,10 @@ struct ServerRuntimeContext {
     Uuid instance_id{};
     std::int64_t started_at_ms = 0;
 
-    std::array<std::uint8_t, 32> cursor_key{};
-    std::array<std::uint8_t, 32> pow_hmac_key{};
-    std::array<std::uint8_t, 32> passkey_state_key{};
-    std::array<std::uint8_t, 32> read_ticket_key{};
+    std::array<std::uint8_t, 48> cursor_key{};
+    std::array<std::uint8_t, 48> pow_hmac_key{};
+    std::array<std::uint8_t, 48> passkey_state_key{};
+    std::array<std::uint8_t, 48> read_ticket_key{};
 
     // Persistent PQC keystore, HSM/local pre-expanded ML-DSA-65 signer, pinned trust store & persistent audit MAC key
     mutable std::shared_ptr<keystore::MasterKeyring> master_keyring{};
@@ -739,11 +744,20 @@ struct ServerRuntimeContext {
     [[nodiscard]] std::shared_ptr<const keystore::PqSigningProvider> get_pq_signer() const;
     [[nodiscard]] std::span<const std::uint8_t, 48> audit_hmac_key() const noexcept;
     [[nodiscard]] std::shared_ptr<const std::vector<keystore::PinnedMlDsa65Key>> get_appearance_trust_store() const;
+    // EnvelopeV3 seal/open helper backed by MasterKeyring (or totp_key fallback KEK)
+    [[nodiscard]] std::vector<std::uint8_t> seal_secret_envelope(std::span<const std::uint8_t> plaintext, std::string_view aad) const;
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>> open_secret_envelope(std::span<const std::uint8_t> envelope, std::string_view aad) const;
+    // Verify mandatory per-device WASM ML-DSA-65 signature header (X-Fsus-Device-Pq-Id + X-Fsus-Device-Pq-Sig)
+    [[nodiscard]] std::optional<Uuid> verify_bound_device_pq_signature(
+        pg::PgConnection& db,
+        const Uuid& user_id,
+        const http::Request& req,
+        std::string_view challenge_binding) const;
 
     mutable std::shared_ptr<SessionProjection> session_cache = std::make_shared<SessionProjection>();
     struct ProofKeyFingerprint {
-        std::array<std::uint8_t, 32> file_sha256;
-        std::array<std::uint8_t, 32> spki_sha256;
+        std::array<std::uint8_t, 48> file_sha384;
+        std::array<std::uint8_t, 48> spki_sha384;
     };
     WaitFreeStripedRcu<ProofKeyFingerprint, 16, 16> proof_key_fingerprint_rcu{};
     mutable std::shared_ptr<SiteTrafficAggregator> traffic_agg = std::make_shared<SiteTrafficAggregator>();
@@ -758,24 +772,25 @@ struct ServerRuntimeContext {
     [[nodiscard]] AuthenticatedActor require_admin(pg::PgConnection& db, const http::Request& req, bool require_permission_header = false) const;
     [[nodiscard]] AuthenticatedActor require_admin_pooled(
         const http::Request& req, bool require_permission_header = false, pg::DbClass cls = pg::DbClass::AuthSession) const;
-    [[nodiscard]] static std::string admin_permission_binding(std::span<const std::uint8_t, 32> session_digest) noexcept;
+    [[nodiscard]] static std::string admin_permission_binding(std::span<const std::uint8_t, 48> session_digest) noexcept;
     [[nodiscard]] static std::string_view admin_step_up_table(AdminStepUpAction action);
     [[nodiscard]] std::vector<std::uint8_t> begin_admin_step_up(
         pg::PgConnection& db,
         const AuthenticatedActor& admin,
         AdminStepUpAction action,
-        std::span<const std::uint8_t, 32> body_digest) const;
+        std::span<const std::uint8_t, 48> body_digest) const;
     [[nodiscard]] std::vector<std::uint8_t> complete_admin_step_up(
         pg::PgConnection& db,
         const AuthenticatedActor& admin,
         AdminStepUpAction action,
-        const contracts::PasskeyLoginCompleteInput& assertion) const;
+        const contracts::PasskeyLoginCompleteInput& assertion,
+        const http::Request* req = nullptr) const;
     [[nodiscard]] bool consume_admin_step_up_proof(
         pg::PgConnection& db,
         const AuthenticatedActor& admin,
         AdminStepUpAction action,
         std::optional<std::string_view> proof_header,
-        std::span<const std::uint8_t, 32> body_digest) const;
+        std::span<const std::uint8_t, 48> body_digest) const;
 
     // Unified V2-compatible Scoped PoW (32-hex salt + 43-char base64url HMAC + X-Fsus-Pow-Client-Nonce binding)
     [[nodiscard]] http::Response issue_scoped_pow(

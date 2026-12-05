@@ -15,8 +15,8 @@ namespace fsus::server {
 
 namespace {
 
-[[nodiscard]] std::optional<std::array<std::uint8_t, 32>> digest_tok43(std::string_view tok) {
-    if (auto raw = base64url_decode(tok); raw && raw->size() == 32) return crypto::Sha256::hash(*raw);
+[[nodiscard]] std::optional<std::array<std::uint8_t, 48>> digest_tok43(std::string_view tok) {
+    if (auto raw = base64url_decode(tok); raw && raw->size() == 32) return crypto::Sha384::hash(*raw);
     return std::nullopt;
 }
 
@@ -25,7 +25,7 @@ namespace {
 }
 
 [[nodiscard]] std::string compute_pow_policy_digest(std::int64_t gen, std::int32_t secs) {
-    return to_lower_hex(crypto::Sha256::hash(std::format("root-comment-pow:v1:{}:{}", gen, secs)));
+    return to_lower_hex(crypto::Sha384::hash(std::format("root-comment-pow:v1:{}:{}", gen, secs)));
 }
 
 } // namespace
@@ -375,7 +375,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
-        auto [tok, dig] = crypto::generate_token_43();
+        auto [tok, dig] = crypto::generate_token_43_sha384();
         const std::int64_t exp_ms = unix_ms_now() + 5 * 60 * 1000LL;
         std::int64_t cur_ver = 1;
 
@@ -398,7 +398,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) "
                     "ON CONFLICT (article_id, comment_id, session_digest) DO UPDATE SET "
                     "digest = EXCLUDED.digest, generation = EXCLUDED.generation, comment_version = EXCLUDED.comment_version, expires_at = EXCLUDED.expires_at",
-                    dig, art_id, *cid, actor.uuid, actor.token_sha256, actor.generation, cur_ver, pub_id, pg::PgTimestamptz{exp_ms});
+                    dig, art_id, *cid, actor.uuid, actor.token_digest, actor.generation, cur_ver, pub_id, pg::PgTimestamptz{exp_ms});
             } else if (purpose == "appeal") {
                 auto adv = db.scalar_args("SELECT id FROM public.admin_comment_moderation WHERE article_id = $1 AND comment_id = $2 AND next_status = 2 ORDER BY id DESC LIMIT 1",
                     art_id, *cid);
@@ -412,7 +412,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                     art_id,
                     *cid,
                     actor.uuid,
-                    actor.token_sha256,
+                    actor.token_digest,
                     actor.generation,
                     adv->as_i64(),
                     cur_ver,
@@ -423,7 +423,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
                     "ON CONFLICT (article_id, comment_id, session_digest) DO UPDATE SET "
                     "digest = EXCLUDED.digest, generation = EXCLUDED.generation, comment_version = EXCLUDED.comment_version, expires_at = EXCLUDED.expires_at",
-                    dig, art_id, *cid, actor.uuid, actor.token_sha256, actor.generation, cur_ver, pg::PgTimestamptz{exp_ms});
+                    dig, art_id, *cid, actor.uuid, actor.token_digest, actor.generation, cur_ver, pg::PgTimestamptz{exp_ms});
             }
         });
 
@@ -467,7 +467,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             throw BusinessError(Rejection::Invalid, "Invalid comment edit content or challenge.");
         }
 
-        const auto next_d = crypto::Sha256::hash(new_body);
+        const auto next_d = crypto::Sha384::hash(new_body);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
         std::int64_t next_ver = 0;
@@ -478,7 +478,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto ch = db.query_args("DELETE FROM public.comment_author_edit_challenge "
                 "WHERE digest = $1 AND comment_id = $2 AND user_id = $3 AND session_digest = $4 AND generation = $5 "
                 "  AND expires_at > pg_catalog.clock_timestamp() RETURNING article_id, comment_version",
-                *cdig, *cid, actor.uuid, actor.token_sha256, actor.generation);
+                *cdig, *cid, actor.uuid, actor.token_digest, actor.generation);
             if (ch.empty()) throw BusinessError(Rejection::Unauthorized, "Comment edit challenge expired or invalid.");
             std::int32_t art_id = ch[0][0].as_i32();
 
@@ -503,7 +503,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 art_id, *cid, new_body, next_status, next_ver);
             if (ts) edited_ms = ts->as_unix_ms();
 
-            const auto prev_d = crypto::Sha256::hash(prev_body);
+            const auto prev_d = crypto::Sha384::hash(prev_body);
             using P = pg::PgParam;
             const std::array<P, 12> ed_p = {
                 P::i32(art_id), P::i64(*cid), P::uuid(actor.uuid), P::i64(next_ver), P::i64(prev_ver),
@@ -548,7 +548,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto ch = db.query_args("DELETE FROM public.comment_author_delete_challenge "
                 "WHERE digest = $1 AND comment_id = $2 AND user_id = $3 AND session_digest = $4 AND generation = $5 "
                 "  AND expires_at > pg_catalog.clock_timestamp() RETURNING article_id",
-                *cdig, *cid, actor.uuid, actor.token_sha256, actor.generation);
+                *cdig, *cid, actor.uuid, actor.token_digest, actor.generation);
             if (ch.empty()) throw BusinessError(Rejection::Unauthorized, "Comment delete challenge expired or invalid.");
             std::int32_t art_id = ch[0][0].as_i32();
 
@@ -557,7 +557,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             if (cur.empty() || cur[0][3].as_bool()) throw BusinessError(Rejection::NotFound, "Comment not found.");
             next_ver = cur[0][0].as_i64() + 1;
             std::int16_t st = cur[0][1].as_i16();
-            const auto bdig = crypto::Sha256::hash(cur[0][2].as_str());
+            const auto bdig = crypto::Sha384::hash(cur[0][2].as_str());
 
             using P = pg::PgParam;
             const std::array<P, 3> upd_p = {P::i32(art_id), P::i64(*cid), P::i64(next_ver)};
@@ -603,7 +603,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto ch = db.query_args("DELETE FROM public.comment_appeal_challenge "
                 "WHERE digest = $1 AND comment_id = $2 AND user_id = $3 AND session_digest = $4 AND generation = $5 "
                 "  AND expires_at > pg_catalog.clock_timestamp() RETURNING article_id, adverse_id, comment_version",
-                *cdig, *cid, actor.uuid, actor.token_sha256, actor.generation);
+                *cdig, *cid, actor.uuid, actor.token_digest, actor.generation);
             if (ch.empty()) throw BusinessError(Rejection::Unauthorized, "Appeal challenge expired or invalid.");
             std::int32_t art_id = ch[0][0].as_i32();
             std::int64_t adv_id = ch[0][1].as_i64();
@@ -771,7 +771,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         } else {
             intent = wire::Aeds::decode_record<wire::AdminModerationIntent>(raw, wire::limits::AdminModerationFrameBytes);
         }
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(intent));
+        auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(intent));
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::vector<std::uint8_t> frame;
@@ -879,13 +879,13 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 "RETURNING claim_generation, claim_version";
             for (std::size_t i = 0; i < n; ++i) {
                 const auto [aid, cid] = targets[i];
-                auto [tok, dig] = crypto::generate_token_43();
+                auto [tok, dig] = crypto::generate_token_43_sha384();
                 tokens.push_back(std::move(tok));
                 claim_params.push_back({
                     pg::PgParam::i32(aid),
                     pg::PgParam::i64(cid),
                     pg::PgParam::uuid(admin.uuid),
-                    pg::PgParam::bytea(admin.token_sha256),
+                    pg::PgParam::bytea(admin.token_digest),
                     pg::PgParam::i64(admin.generation),
                     pg::PgParam::bytea(dig),
                     pg::PgParam::i64(probes[i].mod_ver),
@@ -940,7 +940,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         }
         r.finish();
 
-        auto fp = crypto::Sha256::hash(raw);
+        auto fp = crypto::Sha384::hash(raw);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
         std::int64_t batch_id = 0;
@@ -954,10 +954,10 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             }
             batch_id = db.scalar_args("INSERT INTO public.admin_comment_batch (principal_id, session_reference, decision, item_count, decided_at) "
                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp()) RETURNING id",
-                admin.uuid, admin.token_sha256, static_cast<std::int16_t>(decision), cnt)->as_i64();
+                admin.uuid, admin.token_digest, static_cast<std::int16_t>(decision), cnt)->as_i64();
 
             const std::size_t n = items.size();
-            std::vector<std::array<std::uint8_t, 32>> claim_digests;
+            std::vector<std::array<std::uint8_t, 48>> claim_digests;
             claim_digests.reserve(n);
             for (const auto& it : items) {
                 auto cdig = digest_tok43(it.tok);
@@ -1105,7 +1105,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             throw BusinessError(Rejection::Invalid, "Invalid appeal decision or reason.");
         }
         const bool granted = (dec_str == "grant" || dec_str == "granted");
-        auto fp = crypto::Sha256::hash(raw);
+        auto fp = crypto::Sha384::hash(raw);
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
@@ -1134,7 +1134,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
 
             db.execute_args("INSERT INTO public.comment_appeal_decision (appeal_id, principal_id, session_reference, granted, reason, decided_at) "
                 "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
-                *appeal_id, admin.uuid, admin.token_sha256, granted, reason);
+                *appeal_id, admin.uuid, admin.token_digest, granted, reason);
             db.execute_args("INSERT INTO public.comment_appeal_event (appeal_id, kind, previous_status, next_status, occurred_at) VALUES ($1, 2, 2, $2, pg_catalog.clock_timestamp())",
                 *appeal_id, static_cast<std::int16_t>(granted ? 1 : 2));
             if (granted) {
@@ -1190,11 +1190,11 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             "SELECT encode(body_digest, 'hex'), happened_at "
             "FROM public.comment_author_deleted WHERE article_id = $1 AND comment_id = $2 LIMIT 1", ep);
 
-        struct RevItem { std::int64_t version; std::string content; std::string sha256; std::string op; std::int64_t ts_ms; };
+        struct RevItem { std::int64_t version; std::string content; std::string sha384; std::string op; std::int64_t ts_ms; };
         std::vector<RevItem> all;
         std::string initial_body = erows.empty() ? cbase[0][1].as_str() : erows[0][0].as_str();
         all.push_back(RevItem{
-            1, initial_body, to_lower_hex(crypto::Sha256::hash(initial_body)), "created", cbase[0][2].as_unix_ms()
+            1, initial_body, to_lower_hex(crypto::Sha384::hash(initial_body)), "created", cbase[0][2].as_unix_ms()
         });
         for (const auto& r : erows.rows) {
             all.push_back(RevItem{
@@ -1206,7 +1206,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             });
         }
         if (cbase[0][3].as_bool()) {
-            std::string dsha = !drows.empty() ? drows[0][0].as_str() : to_lower_hex(crypto::Sha256::hash(std::string_view("")));
+            std::string dsha = !drows.empty() ? drows[0][0].as_str() : to_lower_hex(crypto::Sha384::hash(std::string_view("")));
             std::int64_t dts = !drows.empty() ? drows[0][1].as_unix_ms() : cbase[0][2].as_unix_ms();
             all.push_back(RevItem{static_cast<std::int64_t>(all.size() + 1), "", dsha, "deleted", dts});
         }
@@ -1225,7 +1225,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             arr.emplace_back(json::obj(
                 "version", it.version,
                 "content", it.content,
-                "contentSha256", it.sha256,
+                "contentSha384", it.sha384,
                 "operation", it.op,
                 "createdAtUtc", format_iso8601_utc(it.ts_ms),
                 "actorMode", "public"));
@@ -1309,7 +1309,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
     add_admin_step_up_execute<AdminStepUpAction::ActivateRootCommentPow, wire::AdminRootCommentPowCommand,
                               wire::limits::AdminRootCommentPowCommandFrameBytes>(
         router, runtime, wire::routes::AdminRootCommentPowApply,
-        [](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminRootCommentPowCommand& cmd, const std::array<std::uint8_t, 32>&) {
+        [](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminRootCommentPowCommand& cmd, const std::array<std::uint8_t, 48>&) {
             if (cmd.proof_seconds < 60 || cmd.proof_seconds > 120) {
                 throw BusinessError(Rejection::Invalid, "Root comment PoW window must be 60..120 seconds.");
             }

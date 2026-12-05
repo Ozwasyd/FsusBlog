@@ -92,7 +92,7 @@ void test_zip_and_image_and_js() {
     auto norm_png = image::normalize_media_image("test.png", image::MediaFormat::Png, png_bytes);
     check(norm_png.width == 4 && norm_png.height == 4 && image::matches_published_magic(norm_png.bytes, image::MediaFormat::Png), "PNG normalize");
 
-    check(norm_png.content_hash == crypto::Sha256::hash(norm_png.bytes), "PNG content digest describes normalized bytes");
+    check(norm_png.content_hash == crypto::Sha384::hash(norm_png.bytes), "PNG content digest describes normalized bytes");
 
     auto jpg_bytes = image::encode_jpeg_q90(bmp);
     auto norm_jpg = image::normalize_media_image("photo.jpg", image::MediaFormat::Jpeg, jpg_bytes);
@@ -318,56 +318,6 @@ void test_v1_biguint_division() {
     check(mod_rejects_zero, "V1 BigUint remainder rejects a zero divisor");
 }
 
-// Independently signed and verified with OpenSSL using SHA-256, PSS and
-// a 32-byte salt. Only public components and signatures are retained.
-struct PublicPssVector { std::size_t bits; std::string_view n; std::string_view signature; };
-constexpr std::string_view kPssMessage = "fsusblog v3 public verification regression";
-constexpr std::array<PublicPssVector, 2> kPssVectors{{
-        { 1024,
-            "b8111764f02d4c5866bb43c82b7899d2da607b2a47015ff98e6430fd376c8d56"
-            "f926058c71edff561ce9d6d32a11072e809f9c43032f1e17825c8e0ce12836d5"
-            "562297f7e58ad09cf881b8324b121a0627e1193788d14b5e673f57f592ed763f"
-            "098d45e7bc1883ba62a771ea240bc347b84eea60b365d653a7fc5607f50c2845",
-            "b4e169afa760f463a980792f655605bb0502e067654a91946b5a6c08c45bb3f5"
-            "0e8acddbae7bc5bf0a46634d0a43e4c89037080d9a147b534aa522ff600c9add"
-            "03f19b8867b857b1b3af69c2cc0a82828b5e7a765948920f50675912c88ebb2e"
-            "5474064a801718a1f18e795fb6ab237dbdcde2f1c6c2c5c348d5e1a90ce9fc13" },
-        { 2048,
-            "a68c12d4a2ee00dd4752a05df5d0f1882f7e609469a51277176e8cac7c4a4e92"
-            "5b9145c484ce28fb787b14ca75462c29943858f3568985292ba7c95f2f0b544d"
-            "6c0744ad56314938360075a5f66addfbfef7698ff91379e5f1d227fe6254b9e5"
-            "415416b12e86dbe54a4fa0d745b67c8054cde4b99f1788f91ec2efe8c686c928"
-            "766864b5c9fe2186187d067718eb4f2091363fcc57c575af385a8cdb38e1bb44"
-            "c2e2d4b7959ae1a65954770af90a18a27755c7bdcffc2cb65d5011d86fc86acc"
-            "ab7a33ecd6f9da8e378c083387966ea44a8c1bc118489b4bfbd446ff6b4079b1"
-            "636efd10f38b9a7ffc957b3ad1478a24191ee024c3fe1de309d9b2528c78ed3f",
-            "8a30870b56056c7c0ab4ae6cd6a61b0c0fe590a9a3157b7175a1d557359addf1"
-            "45728b99ab20bc410a2f325009caccdae0b069c0076efa9e50f0b4f625fccd0f"
-            "c87b5a9c3642b3a5c492a25a55649c8e63acf0444200f6cb91cca90eb05a314a"
-            "4644f01df4d92ee816762c671f35d7e0ea2e66442addb31982db80bfab6a8e53"
-            "a471b4c3d3e4058e649b2debd9679e6700791879e22ac69b91ed6ac8e1672e42"
-            "16946eda64701f7ff66aa4da97bcf2788dbfea3792103781ccd17ce472e22fda"
-            "4f893f704abb45b5b000fc48eebef1902e864d4b79c529ac3805ca89c5b4bd79"
-            "8815b0bf16d701efe942aac013feba45fb91a9c34d8cc9f928426e788a82f1a2" },
-}};
-
-void test_v1_public_rsa_pss() {
-    using namespace v1_crypto;
-    for (const auto& fixture : kPssVectors) {
-        const BlindRsaPublicKey pub{BigUint::from_hex(fixture.n).value(), BigUint(65537), fixture.bits / 8};
-        const auto sig = from_hex(fixture.signature).value();
-        check(blind_rsa_verify(pub, as_bytes(kPssMessage), sig), "OpenSSL RSA-PSS signature verifies");
-        check(!blind_rsa_verify(pub, as_bytes("different message"), sig), "Modified RSA-PSS message is rejected");
-        auto bad = sig;
-        bad.front() ^= 0x01;
-        check(!blind_rsa_verify(pub, as_bytes(kPssMessage), bad), "Modified RSA-PSS signature is rejected");
-        check(!blind_rsa_verify(pub, as_bytes(kPssMessage), std::span(sig).first(sig.size() - 1)),
-              "Truncated RSA-PSS signature is rejected");
-        check(!blind_rsa_verify(pub, as_bytes(kPssMessage), pub.n.to_be_bytes(pub.mod_bytes)),
-              "RSA-PSS signature equal to modulus is rejected");
-    }
-}
-
 void test_v1_crypto_redis_js_lua() {
     // 1. Official RFC 9106 Section 5.3 Argon2id Test Vector!
     // p=4, T=32, m=32, t=3, v=19, pass=0x01*32, salt=0x02*16, secret=0x03*8, ad=0x04*12
@@ -377,104 +327,7 @@ void test_v1_crypto_redis_js_lua() {
     check(to_lower_hex(tag) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
           "Argon2id matches official RFC 9106 Section 5.3 test vector byte-for-byte");
 
-    // 2. RFC 9474 Blind RSA-PSS Roundtrip & Tamper Rejection
-    auto rkp = v1_crypto::blind_rsa_generate_key(1024);
-    auto msg = as_bytes("fsus.anonymous.comment.v5:credential-leaf:v1:epoch=1");
-    auto bst = v1_crypto::blind_rsa_blind(rkp.pub, msg);
-    check(bst.has_value(), "Blind RSA-PSS blind succeeded");
-    auto bsig = v1_crypto::blind_rsa_sign(rkp, bst->blinded_msg);
-    check(bsig.has_value(), "Blind RSA-PSS sign succeeded");
-    // Verify CRT signing matches non-CRT private exponentiation byte-for-byte
-    v1_crypto::BlindRsaKeyPair rkp_no_crt{rkp.pub, rkp.d, {}, {}, {}, {}, {}};
-    auto bsig_no_crt = v1_crypto::blind_rsa_sign(rkp_no_crt, bst->blinded_msg);
-    check(bsig_no_crt.has_value() && *bsig == *bsig_no_crt,
-          "Blind RSA-PSS CRT sign matches full mod_pow byte-for-byte");
-    const std::vector<std::uint8_t> invalid_response(bsig->size(), 0);
-    check(!v1_crypto::blind_rsa_finalize(rkp.pub, *bst, invalid_response).has_value(),
-          "Blind RSA-PSS does not release an invalid unblinded signature");
-    auto sig = v1_crypto::blind_rsa_finalize(rkp.pub, *bst, *bsig);
-    check(sig.has_value() && v1_crypto::blind_rsa_verify(rkp.pub, msg, *sig),
-          "Blind RSA-PSS finalize & verify succeeded");
-    check(!v1_crypto::blind_rsa_verify(rkp.pub, as_bytes("tampered-message"), *sig),
-          "Blind RSA-PSS rejects tampered message");
-
-    // 3. BN254 Optimal Ate Pairing Bilinearity + Real Groth16 Verification + Tamper Rejection
-    auto g1 = v1_crypto::Bn254G1::generator();
-    auto g2 = v1_crypto::Bn254G2::generator();
-    check(g1.is_on_curve() && g2.is_on_curve(), "BN254 G1 & G2 generators on curve");
-
-    auto s_a = v1_crypto::Bn254Scalar::from_u64(0x123456789abcdefULL);
-    auto s_b = v1_crypto::Bn254Scalar::from_u64(0xfedcba987654321ULL);
-    auto s_ab = v1_crypto::Bn254Scalar::mul(s_a, s_b);
-    std::array<std::pair<v1_crypto::Bn254G1, v1_crypto::Bn254G2>, 2> bilin = {{
-        {v1_crypto::Bn254G1::mul(g1, s_a), v1_crypto::Bn254G2::mul(g2, s_b)},
-        {v1_crypto::Bn254G1::neg(v1_crypto::Bn254G1::mul(g1, s_ab)), g2},
-    }};
-    check(v1_crypto::bn254_pairing_check(bilin), "BN254 Optimal Ate pairing bilinearity e(aG1,bG2) == e(abG1,G2)");
-
-    // Construct genuine Groth16 VK & valid Proof for 2 public inputs (x1=7, x2=13)
-    auto alpha = v1_crypto::Bn254Scalar::from_u64(101);
-    auto beta  = v1_crypto::Bn254Scalar::from_u64(203);
-    auto delta = v1_crypto::Bn254Scalar::from_u64(307);
-    auto k_g   = v1_crypto::Bn254Scalar::from_u64(19);
-    auto gamma = v1_crypto::Bn254Scalar::mul(k_g, delta);
-    auto ic0 = v1_crypto::Bn254Scalar::from_u64(11);
-    auto ic1 = v1_crypto::Bn254Scalar::from_u64(23);
-    auto ic2 = v1_crypto::Bn254Scalar::from_u64(37);
-    auto x1  = v1_crypto::Bn254Scalar::from_u64(7);
-    auto x2  = v1_crypto::Bn254Scalar::from_u64(13);
-    auto r_p = v1_crypto::Bn254Scalar::from_u64(509);
-    auto s_p = v1_crypto::Bn254Scalar::from_u64(613);
-
-    auto vk_x_s = v1_crypto::Bn254Scalar::add(ic0, v1_crypto::Bn254Scalar::add(
-        v1_crypto::Bn254Scalar::mul(ic1, x1), v1_crypto::Bn254Scalar::mul(ic2, x2)));
-    // A = (alpha + r*delta)*G1, B = (beta + s*delta)*G2
-    auto a_s = v1_crypto::Bn254Scalar::add(alpha, v1_crypto::Bn254Scalar::mul(r_p, delta));
-    auto b_s = v1_crypto::Bn254Scalar::add(beta, v1_crypto::Bn254Scalar::mul(s_p, delta));
-    // C = (s*alpha + r*beta + r*s*delta - vk_x_s * k_g) * G1
-    auto pos_c = v1_crypto::Bn254Scalar::add(
-        v1_crypto::Bn254Scalar::mul(s_p, alpha),
-        v1_crypto::Bn254Scalar::add(
-            v1_crypto::Bn254Scalar::mul(r_p, beta),
-            v1_crypto::Bn254Scalar::mul(v1_crypto::Bn254Scalar::mul(r_p, s_p), delta)));
-    auto neg_vk = v1_crypto::Bn254G1::neg(v1_crypto::Bn254G1::mul(g1, v1_crypto::Bn254Scalar::mul(vk_x_s, k_g)));
-    auto c_pt = v1_crypto::Bn254G1::add(v1_crypto::Bn254G1::mul(g1, pos_c), neg_vk);
-
-    v1_crypto::Groth16VerifyingKey vk{
-        v1_crypto::Bn254G1::mul(g1, alpha),
-        v1_crypto::Bn254G2::mul(g2, beta),
-        v1_crypto::Bn254G2::mul(g2, gamma),
-        v1_crypto::Bn254G2::mul(g2, delta),
-        {v1_crypto::Bn254G1::mul(g1, ic0), v1_crypto::Bn254G1::mul(g1, ic1), v1_crypto::Bn254G1::mul(g1, ic2)},
-    };
-    v1_crypto::Groth16Proof proof{
-        v1_crypto::Bn254G1::mul(g1, a_s),
-        v1_crypto::Bn254G2::mul(g2, b_s),
-        c_pt,
-    };
-    std::array<v1_crypto::Bn254Scalar, 2> pub_in = {x1, x2};
-    check(v1_crypto::groth16_verify(vk, proof, pub_in), "BN254 Groth16 valid proof verifies");
-    std::array<v1_crypto::Bn254Scalar, 2> bad_in = {x1, v1_crypto::Bn254Scalar::from_u64(14)};
-    check(!v1_crypto::groth16_verify(vk, proof, bad_in), "BN254 Groth16 rejects tampered public input");
-
-    // On-curve BN254 twist point NOT in the prime-order G2 subgroup must be rejected by Frobenius check
-    auto non_g2_y0 = v1_crypto::BigUint::from_dec(
-        "7292567877523311580221095596750716176434782432868683424513645834767876293070").value();
-    auto non_g2_y1 = v1_crypto::BigUint::from_dec(
-        "19659275751359636165940301690575149581329631496732780143538578556285923319774").value();
-    v1_crypto::Bn254G2 non_g2{
-        {{2, 0, 0, 0}, {1, 0, 0, 0}},
-        {{non_g2_y0.limbs[0], non_g2_y0.limbs[1], non_g2_y0.limbs[2], non_g2_y0.limbs[3]},
-         {non_g2_y1.limbs[0], non_g2_y1.limbs[1], non_g2_y1.limbs[2], non_g2_y1.limbs[3]}},
-        false,
-    };
-    check(non_g2.is_on_curve(), "Adversarial non-G2 point lies on E'(Fp2)");
-    v1_crypto::Groth16Proof non_g2_proof = proof;
-    non_g2_proof.b = non_g2;
-    check(!v1_crypto::groth16_verify(vk, non_g2_proof, pub_in),
-          "BN254 Groth16 rejects on-curve non-G2 cofactor point");
-
-    // 4. RESP3 Wire Framing & TieredL2Cache
+    // 2. RESP3 Wire Framing & TieredL2Cache
     std::array<std::string_view, 3> rcmd = {"SET", "k:1", "val"};
     auto enc = redis::RedisClient::encode_resp_array(rcmd);
     auto dec = redis::RedisClient::parse_resp_frame(enc);
@@ -1172,7 +1025,6 @@ void test_wave3_vm_safety_and_quota_regressions() {
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
 const fsus::test::Registrar reg_huffman{"engines", "fixed_huffman_parity", fsus::test::Tier::Fast, test_fixed_huffman_packing_parity};
 const fsus::test::Registrar reg_v1_biguint{"engines", "v1_biguint_division", fsus::test::Tier::Fast, test_v1_biguint_division};
-const fsus::test::Registrar reg_v1_public_pss{"engines", "v1_public_rsa_pss", fsus::test::Tier::Fast, test_v1_public_rsa_pss};
 const fsus::test::Registrar reg_v1_stack{"engines", "v1_crypto_redis_js_lua", fsus::test::Tier::Fast, test_v1_crypto_redis_js_lua};
 const fsus::test::Registrar reg_redis_pool{"engines", "redis_lockfree_pool_and_pipeline", fsus::test::Tier::Fast, test_redis_lockfree_pool_and_pipeline};
 const fsus::test::Registrar reg_vm_safety{"engines", "wave3_vm_safety_and_quota", fsus::test::Tier::Fast, test_wave3_vm_safety_and_quota_regressions};

@@ -16,14 +16,14 @@ CREATE TABLE public.private_media_import (
     source_site_id uuid NOT NULL,
     target_site_id uuid NOT NULL CHECK (target_site_id <> source_site_id),
     source_owner_id bigint NOT NULL CHECK (source_owner_id > 0),
-    activation_sha256 bytea NOT NULL CHECK (octet_length(activation_sha256) = 32),
-    plan_sha256 bytea NOT NULL CHECK (octet_length(plan_sha256) = 32),
-    projection_sha256 bytea NOT NULL CHECK (octet_length(projection_sha256) = 32),
-    custody_manifest_sha256 bytea NOT NULL CHECK (octet_length(custody_manifest_sha256) = 32),
-    request_sha256 bytea NOT NULL CHECK (octet_length(request_sha256) = 32),
-    prepared_manifest_sha256 bytea NOT NULL CHECK (octet_length(prepared_manifest_sha256) = 32),
-    normalizer_sha256 bytea NOT NULL CHECK (octet_length(normalizer_sha256) = 32),
-    raw_sha256 bytea NOT NULL CHECK (octet_length(raw_sha256) = 32),
+    activation_sha384 bytea NOT NULL CHECK (octet_length(activation_sha384) = 48),
+    plan_sha384 bytea NOT NULL CHECK (octet_length(plan_sha384) = 48),
+    projection_sha384 bytea NOT NULL CHECK (octet_length(projection_sha384) = 48),
+    custody_manifest_sha384 bytea NOT NULL CHECK (octet_length(custody_manifest_sha384) = 48),
+    request_sha384 bytea NOT NULL CHECK (octet_length(request_sha384) = 48),
+    prepared_manifest_sha384 bytea NOT NULL CHECK (octet_length(prepared_manifest_sha384) = 48),
+    normalizer_sha384 bytea NOT NULL CHECK (octet_length(normalizer_sha384) = 48),
+    raw_sha384 bytea NOT NULL CHECK (octet_length(raw_sha384) = 48),
     FOREIGN KEY (asset_id, owner_id) REFERENCES public.private_media(import_origin_id, owner_id)
         DEFERRABLE INITIALLY DEFERRED
 );

@@ -6314,6 +6314,8 @@ bool verify_client_data_json(
     return true;
 }
 
+std::atomic<WebAuthnMlDsa65VerifyHook> g_webauthn_mldsa65_verifier{nullptr};
+
 bool verify_cose_signature(
     std::span<const std::uint8_t> cose_key_bytes,
     std::span<const std::uint8_t> signed_data,
@@ -6324,6 +6326,20 @@ bool verify_cose_signature(
     const auto* kty = key_map->find_int_key(1);
     const auto* alg = key_map->find_int_key(3);
     if (!kty || !alg || kty->kind != CborItem::Kind::Int || alg->kind != CborItem::Kind::Int) return false;
+
+    if (alg->int_val == -49 && (kty->int_val == 7 || kty->int_val == 1)) {
+        // Post-Quantum COSE ML-DSA-65 (alg = -49, kty = 7 AKP pub in -1 or OKP pub in -1/-2)
+        const auto* pub = key_map->find_int_key(-1);
+        if ((!pub || pub->kind != CborItem::Kind::Bytes) && kty->int_val == 1) {
+            pub = key_map->find_int_key(-2);
+        }
+        if (!pub || pub->kind != CborItem::Kind::Bytes || pub->bytes_val.size() != 1952 || sig.size() != 3309) {
+            return false;
+        }
+        auto hook = g_webauthn_mldsa65_verifier.load(std::memory_order_acquire);
+        if (!hook) return false;
+        return hook(pub->bytes_val, signed_data, sig);
+    }
 
     if (kty->int_val == 2 && alg->int_val == -7) {
         // EC2 ES256 (P-256)
@@ -6359,6 +6375,10 @@ bool verify_cose_signature(
 }
 
 } // namespace
+
+void register_webauthn_mldsa65_verifier(WebAuthnMlDsa65VerifyHook fn) noexcept {
+    g_webauthn_mldsa65_verifier.store(fn, std::memory_order_release);
+}
 
 std::optional<WebAuthnAttestationResult> verify_webauthn_registration(
     std::string_view expected_rp_id,
@@ -6407,11 +6427,17 @@ std::optional<WebAuthnAttestationResult> verify_webauthn_registration(
     std::size_t cose_len = cose_tail.size() - cose_parse_rem.size();
     auto cose_slice = cose_tail.first(cose_len);
 
-    // Validate COSE key is well-formed ES256 / EdDSA / RS256
+    // Validate COSE key is well-formed ML-DSA-65 (-49) / ES256 (-7) / EdDSA (-8) / RS256 (-257)
     const auto* kty = cose_key->find_int_key(1);
     const auto* alg = cose_key->find_int_key(3);
     if (!kty || !alg) return std::nullopt;
-    if (alg->int_val == -7) {
+    if (alg->int_val == -49 && (kty->int_val == 7 || kty->int_val == 1)) {
+        const auto* pub = cose_key->find_int_key(-1);
+        if ((!pub || pub->kind != CborItem::Kind::Bytes) && kty->int_val == 1) {
+            pub = cose_key->find_int_key(-2);
+        }
+        if (!pub || pub->kind != CborItem::Kind::Bytes || pub->bytes_val.size() != 1952) return std::nullopt;
+    } else if (alg->int_val == -7) {
         const auto* x = cose_key->find_int_key(-2);
         const auto* y = cose_key->find_int_key(-3);
         if (!x || !y || x->bytes_val.size() != 32 || y->bytes_val.size() != 32) return std::nullopt;

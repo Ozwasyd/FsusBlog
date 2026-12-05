@@ -144,8 +144,8 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
         self.assertEqual(json.loads(raw)["responsibleParty"], "Editorial")
 
         bm_out = s.cli_json("backup", "measure")
-        self.assertEqual(bm_out["tableCount"], 182)
-        self.assertEqual(len(bm_out["manifestSha256"]), 64)
+        self.assertEqual(bm_out["tableCount"], 186)
+        self.assertEqual(len(bm_out["manifestSha384"]), 96)
 
         self.assertTrue(s.cli_json("article-public-media", "verify")["ok"])
         self.assertTrue(s.cli_json("extension", "init")["initialized"])

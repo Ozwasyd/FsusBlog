@@ -101,16 +101,16 @@ class V1ShieldChallengesAndAuditE2ETest(unittest.TestCase):
         s = shared_stack()
         _, _, auth = s.ensure_admin()
 
-        # pow_sha256 issue -> solve -> verify -> replay rejected (409)
+        # pow_sha384 (default) issue -> solve -> verify -> replay rejected (409)
         st, _, _, raw = s.req(
             "POST", "/api/binary/security/challenge",
-            encode_aeds(240, json.dumps({"provider": "pow_sha256", "scope": "e2e", "difficulty": 8}).encode()), s.base_mut,
+            encode_aeds(240, json.dumps({"provider": "pow_sha384", "scope": "e2e", "difficulty": 8}).encode()), s.base_mut,
         )
         self.assertEqual(st, 200)
         pow_c = json.loads(decode_aeds(raw)[1])
         pow_nonce = 0
         while True:
-            if hashlib.sha256(f"{pow_c['salt']}:{pow_nonce}".encode()).digest()[0] == 0:
+            if hashlib.sha384(f"{pow_c['salt']}:{pow_nonce}".encode()).digest()[0] == 0:
                 break
             pow_nonce += 1
         verify_body = encode_aeds(240, json.dumps({"challengeId": pow_c["challengeId"], "nonce": str(pow_nonce)}).encode())
@@ -271,7 +271,7 @@ class V1ShieldChallengesAndAuditE2ETest(unittest.TestCase):
         aud_sum = json.loads(decode_aeds(raw)[1])
         self.assertGreaterEqual(aud_sum["totalEntries"], 2)
         self.assertGreaterEqual(aud_sum["latestSeq"], 2)
-        self.assertEqual(len(aud_sum["tipSha256"]), 64)
+        self.assertEqual(len(aud_sum["tipSha384"]), 96)
 
         st, _, _, raw = s.req("GET", f"/api/binary/author/audit/{aud_sum['latestSeq']}/verify", headers=auth)
         self.assertEqual(st, 200)
