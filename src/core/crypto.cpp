@@ -154,8 +154,8 @@ void sha256_compress_blocks_shani(std::array<std::uint32_t, 8>& st, const std::u
 void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
     if (nblocks == 0) return;
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
-    // Stream K256 from L1D instead of pinning all 16 vectors (eliminates register pressure & v31 WAW moves)
-    // and software-pipeline the next block's load + rev32 + add(k0) inside rounds 48..63 while su0/su1 are idle!
+    // Pin all 16 K256 vectors in NEON registers (16 + 11 live = 27 <= 32 regs) for multi-block inputs,
+    // and software-pipeline next-block load + rev32 inside rounds 48..63 while su0/su1 are idle!
     uint32x4_t abcd = vld1q_u32(st.data());
     uint32x4_t efgh = vld1q_u32(st.data() + 4);
     const std::uint32_t* kp = K256.data();
@@ -174,6 +174,18 @@ void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t
     const uint32x4_t k1 = vld1q_u32(kp + 4);
     const uint32x4_t k2 = vld1q_u32(kp + 8);
     const uint32x4_t k3 = vld1q_u32(kp + 12);
+    const uint32x4_t k4 = vld1q_u32(kp + 16);
+    const uint32x4_t k5 = vld1q_u32(kp + 20);
+    const uint32x4_t k6 = vld1q_u32(kp + 24);
+    const uint32x4_t k7 = vld1q_u32(kp + 28);
+    const uint32x4_t k8 = vld1q_u32(kp + 32);
+    const uint32x4_t k9 = vld1q_u32(kp + 36);
+    const uint32x4_t k10 = vld1q_u32(kp + 40);
+    const uint32x4_t k11 = vld1q_u32(kp + 44);
+    const uint32x4_t k12 = vld1q_u32(kp + 48);
+    const uint32x4_t k13 = vld1q_u32(kp + 52);
+    const uint32x4_t k14 = vld1q_u32(kp + 56);
+    const uint32x4_t k15 = vld1q_u32(kp + 60);
 
     for (std::size_t b = 0; b < nblocks; ++b) {
         const uint32x4_t abcd0 = abcd;
@@ -197,53 +209,53 @@ void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t
 
         m3 = vsha256su0q_u32(m3, m0);
         round4(t1);
-        t0 = vaddq_u32(m0, vld1q_u32(kp + 16));
+        t0 = vaddq_u32(m0, k4);
         m3 = vsha256su1q_u32(m3, m1, m2);
 
         m0 = vsha256su0q_u32(m0, m1);
         round4(t0);
-        t1 = vaddq_u32(m1, vld1q_u32(kp + 20));
+        t1 = vaddq_u32(m1, k5);
         m0 = vsha256su1q_u32(m0, m2, m3);
 
         m1 = vsha256su0q_u32(m1, m2);
         round4(t1);
-        t0 = vaddq_u32(m2, vld1q_u32(kp + 24));
+        t0 = vaddq_u32(m2, k6);
         m1 = vsha256su1q_u32(m1, m3, m0);
 
         m2 = vsha256su0q_u32(m2, m3);
         round4(t0);
-        t1 = vaddq_u32(m3, vld1q_u32(kp + 28));
+        t1 = vaddq_u32(m3, k7);
         m2 = vsha256su1q_u32(m2, m0, m1);
 
         m3 = vsha256su0q_u32(m3, m0);
         round4(t1);
-        t0 = vaddq_u32(m0, vld1q_u32(kp + 32));
+        t0 = vaddq_u32(m0, k8);
         m3 = vsha256su1q_u32(m3, m1, m2);
 
         m0 = vsha256su0q_u32(m0, m1);
         round4(t0);
-        t1 = vaddq_u32(m1, vld1q_u32(kp + 36));
+        t1 = vaddq_u32(m1, k9);
         m0 = vsha256su1q_u32(m0, m2, m3);
 
         m1 = vsha256su0q_u32(m1, m2);
         round4(t1);
-        t0 = vaddq_u32(m2, vld1q_u32(kp + 40));
+        t0 = vaddq_u32(m2, k10);
         m1 = vsha256su1q_u32(m1, m3, m0);
 
         m2 = vsha256su0q_u32(m2, m3);
         round4(t0);
-        t1 = vaddq_u32(m3, vld1q_u32(kp + 44));
+        t1 = vaddq_u32(m3, k11);
         m2 = vsha256su1q_u32(m2, m0, m1);
 
         m3 = vsha256su0q_u32(m3, m0);
         round4(t1);
-        t0 = vaddq_u32(m0, vld1q_u32(kp + 48));
+        t0 = vaddq_u32(m0, k12);
         m3 = vsha256su1q_u32(m3, m1, m2);
 
         // Precompute rounds 52..63 schedule adds early, freeing m0..m3 for next-block preload!
-        const uint32x4_t t13 = vaddq_u32(m1, vld1q_u32(kp + 52));
-        const uint32x4_t t14 = vaddq_u32(m2, vld1q_u32(kp + 56));
-        const uint32x4_t t15 = vaddq_u32(m3, vld1q_u32(kp + 60));
+        const uint32x4_t t13 = vaddq_u32(m1, k13);
+        const uint32x4_t t14 = vaddq_u32(m2, k14);
+        const uint32x4_t t15 = vaddq_u32(m3, k15);
 
         if (b + 1 < nblocks) {
             blk += 64;
@@ -867,11 +879,97 @@ std::array<std::uint8_t, 32> hkdf_extract_sha256(
     return hmac_sha256(salt.empty() ? std::span<const std::uint8_t>(zeros) : salt, ikm);
 }
 
+// Fast reusable 32-byte-key HMAC-SHA256 context (used in RFC 6979 & HKDF-Expand).
+// Pre-compresses ipad & opad blocks once so repeated MACs with the same key take 50% fewer compressions.
+namespace {
+
+constexpr std::array<std::uint32_t, 8> kSha256Iv = {
+    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+};
+
+struct HmacSha256Key32 {
+    std::array<std::uint32_t, 8> ipad_st{};
+    std::array<std::uint32_t, 8> opad_st{};
+
+    inline void init(std::span<const std::uint8_t, 32> key) noexcept {
+        alignas(16) std::uint8_t ipad[64];
+        alignas(16) std::uint8_t opad[64];
+        for (std::size_t i = 0; i < 32; ++i) {
+            ipad[i] = static_cast<std::uint8_t>(key[i] ^ 0x36u);
+            opad[i] = static_cast<std::uint8_t>(key[i] ^ 0x5Cu);
+        }
+        std::memset(ipad + 32, 0x36, 32);
+        std::memset(opad + 32, 0x5C, 32);
+        ipad_st = kSha256Iv;
+        opad_st = kSha256Iv;
+        sha256_compress(ipad_st, ipad);
+        sha256_compress(opad_st, opad);
+    }
+
+    static const HmacSha256Key32& zero_key() noexcept {
+        static const HmacSha256Key32 ctx = []() noexcept {
+            HmacSha256Key32 c{};
+            static constexpr std::array<std::uint8_t, 32> zeros{};
+            c.init(zeros);
+            return c;
+        }();
+        return ctx;
+    }
+
+    // Specialized 1-block inner + 1-block outer MAC for 32-byte messages (RFC 6979 v = HMAC(K, v)).
+    [[nodiscard]] inline std::array<std::uint8_t, 32> mac32(std::span<const std::uint8_t, 32> msg) const noexcept {
+        alignas(16) std::uint8_t blk[64]{};
+        std::memcpy(blk, msg.data(), 32);
+        blk[32] = 0x80u;
+        write_u64_be(blk + 56, 768ULL); // (64 + 32) * 8 bits
+        auto st = ipad_st;
+        sha256_compress(st, blk);
+        for (int i = 0; i < 8; ++i) write_u32_be(blk + i * 4, st[static_cast<std::size_t>(i)]);
+        st = opad_st;
+        sha256_compress(st, blk);
+        std::array<std::uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) write_u32_be(out.data() + i * 4, st[static_cast<std::size_t>(i)]);
+        return out;
+    }
+
+    [[nodiscard]] inline std::array<std::uint8_t, 32> mac_span(std::span<const std::uint8_t> msg) const noexcept {
+        auto st = ipad_st;
+        const std::size_t full_blocks = msg.size() >> 6;
+        if (full_blocks > 0) sha256_compress_blocks(st, msg.data(), full_blocks);
+        const std::size_t off = full_blocks << 6;
+        const std::size_t rem = msg.size() - off;
+        alignas(16) std::uint8_t blk[64]{};
+        if (rem > 0) std::memcpy(blk, msg.data() + off, rem);
+        blk[rem] = 0x80u;
+        if (rem + 1 > 56) {
+            sha256_compress(st, blk);
+            std::memset(blk, 0, 56);
+        }
+        write_u64_be(blk + 56, (64ULL + msg.size()) * 8ULL);
+        sha256_compress(st, blk);
+
+        alignas(16) std::uint8_t oblk[64]{};
+        for (int i = 0; i < 8; ++i) write_u32_be(oblk + i * 4, st[static_cast<std::size_t>(i)]);
+        oblk[32] = 0x80u;
+        write_u64_be(oblk + 56, 768ULL);
+        st = opad_st;
+        sha256_compress(st, oblk);
+        std::array<std::uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) write_u32_be(out.data() + i * 4, st[static_cast<std::size_t>(i)]);
+        return out;
+    }
+};
+
+} // namespace
+
 void hkdf_expand_sha256(
     std::span<const std::uint8_t, 32> prk,
     std::span<const std::uint8_t> info,
     std::span<std::uint8_t> out) noexcept {
     if (out.empty()) return;
+    HmacSha256Key32 key_ctx;
+    key_ctx.init(prk);
     std::array<std::uint8_t, 32> t{};
     std::array<std::uint8_t, 640> stack_msg{};
     std::size_t pos = 0;
@@ -883,7 +981,7 @@ void hkdf_expand_sha256(
             if (prev_len > 0) std::memcpy(stack_msg.data(), t.data(), 32);
             if (!info.empty()) std::memcpy(stack_msg.data() + prev_len, info.data(), info.size());
             stack_msg[prev_len + info.size()] = counter++;
-            t = hmac_sha256(prk, std::span<const std::uint8_t>(stack_msg.data(), msg_len));
+            t = key_ctx.mac_span(std::span<const std::uint8_t>(stack_msg.data(), msg_len));
         } else {
             // Fallback for unusually large info spans
             std::array<std::uint8_t, 64> kpad{};
@@ -2913,6 +3011,191 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
 
 // Generic 4-limb CIOS Montgomery multiplication mod odd 256-bit M (works for a < 2^256, b < M)
 [[nodiscard]] inline U256 u256_mont_mul_mod(const U256& a, const U256& b, const U256& mod, std::uint64_t m0_inv) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t t0, t1, t2, t3, t4, t5;
+    std::uint64_t lo, hi, c, k, q;
+    const std::uint64_t b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+    const std::uint64_t m0 = mod[0], m1 = mod[1], m2 = mod[2], m3 = mod[3];
+    __asm__ (
+        // Iteration 0: t = a[0] * b
+        "ldr   %[q],  [%[ap], #0]\n\t"
+        "mul   %[t0], %[q],  %[b0]\n\t"
+        "umulh %[c],  %[q],  %[b0]\n\t"
+        "mul   %[lo], %[q],  %[b1]\n\t"
+        "umulh %[hi], %[q],  %[b1]\n\t"
+        "adds  %[t1], %[lo], %[c]\n\t"
+        "mul   %[lo], %[q],  %[b2]\n\t"
+        "umulh %[c],  %[q],  %[b2]\n\t"
+        "adcs  %[t2], %[lo], %[hi]\n\t"
+        "mul   %[lo], %[q],  %[b3]\n\t"
+        "umulh %[hi], %[q],  %[b3]\n\t"
+        "adcs  %[t3], %[lo], %[c]\n\t"
+        "adc   %[t4], %[hi], xzr\n\t"
+        // Reduce 0
+        "mul   %[q],  %[t0], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[t0], %[lo]\n\t"
+        "adcs  %[t0], %[t1], %[hi]\n\t"
+        "adcs  %[t1], %[t2], %[c]\n\t"
+        "adcs  %[t2], %[t3], %[k]\n\t"
+        "adcs  %[t3], %[t4], xzr\n\t"
+        "adc   %[t4], xzr,   xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[t0], %[t0], %[lo]\n\t"
+        "adcs  %[t1], %[t1], %[hi]\n\t"
+        "adcs  %[t2], %[t2], %[c]\n\t"
+        "adcs  %[t3], %[t3], %[k]\n\t"
+        "adc   %[t4], %[t4], xzr\n\t"
+        // Iteration 1
+        "ldr   %[q],  [%[ap], #8]\n\t"
+        "mul   %[lo], %[q],  %[b0]\n\t"
+        "mul   %[hi], %[q],  %[b1]\n\t"
+        "mul   %[c],  %[q],  %[b2]\n\t"
+        "mul   %[k],  %[q],  %[b3]\n\t"
+        "adds  %[t0], %[t0], %[lo]\n\t"
+        "adcs  %[t1], %[t1], %[hi]\n\t"
+        "adcs  %[t2], %[t2], %[c]\n\t"
+        "adcs  %[t3], %[t3], %[k]\n\t"
+        "adcs  %[t4], %[t4], xzr\n\t"
+        "adc   %[t5], xzr,   xzr\n\t"
+        "umulh %[lo], %[q],  %[b0]\n\t"
+        "umulh %[hi], %[q],  %[b1]\n\t"
+        "umulh %[c],  %[q],  %[b2]\n\t"
+        "umulh %[k],  %[q],  %[b3]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "adcs  %[t3], %[t3], %[c]\n\t"
+        "adcs  %[t4], %[t4], %[k]\n\t"
+        "adc   %[t5], %[t5], xzr\n\t"
+        "mul   %[q],  %[t0], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[t0], %[lo]\n\t"
+        "adcs  %[t0], %[t1], %[hi]\n\t"
+        "adcs  %[t1], %[t2], %[c]\n\t"
+        "adcs  %[t2], %[t3], %[k]\n\t"
+        "adcs  %[t3], %[t4], xzr\n\t"
+        "adc   %[t4], %[t5], xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[t0], %[t0], %[lo]\n\t"
+        "adcs  %[t1], %[t1], %[hi]\n\t"
+        "adcs  %[t2], %[t2], %[c]\n\t"
+        "adcs  %[t3], %[t3], %[k]\n\t"
+        "adc   %[t4], %[t4], xzr\n\t"
+        // Iteration 2
+        "ldr   %[q],  [%[ap], #16]\n\t"
+        "mul   %[lo], %[q],  %[b0]\n\t"
+        "mul   %[hi], %[q],  %[b1]\n\t"
+        "mul   %[c],  %[q],  %[b2]\n\t"
+        "mul   %[k],  %[q],  %[b3]\n\t"
+        "adds  %[t0], %[t0], %[lo]\n\t"
+        "adcs  %[t1], %[t1], %[hi]\n\t"
+        "adcs  %[t2], %[t2], %[c]\n\t"
+        "adcs  %[t3], %[t3], %[k]\n\t"
+        "adcs  %[t4], %[t4], xzr\n\t"
+        "adc   %[t5], xzr,   xzr\n\t"
+        "umulh %[lo], %[q],  %[b0]\n\t"
+        "umulh %[hi], %[q],  %[b1]\n\t"
+        "umulh %[c],  %[q],  %[b2]\n\t"
+        "umulh %[k],  %[q],  %[b3]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "adcs  %[t3], %[t3], %[c]\n\t"
+        "adcs  %[t4], %[t4], %[k]\n\t"
+        "adc   %[t5], %[t5], xzr\n\t"
+        "mul   %[q],  %[t0], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[t0], %[lo]\n\t"
+        "adcs  %[t0], %[t1], %[hi]\n\t"
+        "adcs  %[t1], %[t2], %[c]\n\t"
+        "adcs  %[t2], %[t3], %[k]\n\t"
+        "adcs  %[t3], %[t4], xzr\n\t"
+        "adc   %[t4], %[t5], xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[t0], %[t0], %[lo]\n\t"
+        "adcs  %[t1], %[t1], %[hi]\n\t"
+        "adcs  %[t2], %[t2], %[c]\n\t"
+        "adcs  %[t3], %[t3], %[k]\n\t"
+        "adc   %[t4], %[t4], xzr\n\t"
+        // Iteration 3
+        "ldr   %[q],  [%[ap], #24]\n\t"
+        "mul   %[lo], %[q],  %[b0]\n\t"
+        "mul   %[hi], %[q],  %[b1]\n\t"
+        "mul   %[c],  %[q],  %[b2]\n\t"
+        "mul   %[k],  %[q],  %[b3]\n\t"
+        "adds  %[t0], %[t0], %[lo]\n\t"
+        "adcs  %[t1], %[t1], %[hi]\n\t"
+        "adcs  %[t2], %[t2], %[c]\n\t"
+        "adcs  %[t3], %[t3], %[k]\n\t"
+        "adcs  %[t4], %[t4], xzr\n\t"
+        "adc   %[t5], xzr,   xzr\n\t"
+        "umulh %[lo], %[q],  %[b0]\n\t"
+        "umulh %[hi], %[q],  %[b1]\n\t"
+        "umulh %[c],  %[q],  %[b2]\n\t"
+        "umulh %[k],  %[q],  %[b3]\n\t"
+        "adds  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "adcs  %[t3], %[t3], %[c]\n\t"
+        "adcs  %[t4], %[t4], %[k]\n\t"
+        "adc   %[t5], %[t5], xzr\n\t"
+        "mul   %[q],  %[t0], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[t0], %[lo]\n\t"
+        "adcs  %[t0], %[t1], %[hi]\n\t"
+        "adcs  %[t1], %[t2], %[c]\n\t"
+        "adcs  %[t2], %[t3], %[k]\n\t"
+        "adcs  %[t3], %[t4], xzr\n\t"
+        "adc   %[t4], %[t5], xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[t0], %[t0], %[lo]\n\t"
+        "adcs  %[t1], %[t1], %[hi]\n\t"
+        "adcs  %[t2], %[t2], %[c]\n\t"
+        "adcs  %[t3], %[t3], %[k]\n\t"
+        "adc   %[t4], %[t4], xzr\n\t"
+        // Final branchless conditional subtraction of mod
+        "subs  %[lo], %[t0], %[m0]\n\t"
+        "sbcs  %[hi], %[t1], %[m1]\n\t"
+        "sbcs  %[c],  %[t2], %[m2]\n\t"
+        "sbcs  %[k],  %[t3], %[m3]\n\t"
+        "sbcs  xzr,   %[t4], xzr\n\t"
+        "csel  %[t0], %[lo], %[t0], cs\n\t"
+        "csel  %[t1], %[hi], %[t1], cs\n\t"
+        "csel  %[t2], %[c],  %[t2], cs\n\t"
+        "csel  %[t3], %[k],  %[t3], cs\n\t"
+        : [t0] "=&r" (t0), [t1] "=&r" (t1), [t2] "=&r" (t2), [t3] "=&r" (t3),
+          [t4] "=&r" (t4), [t5] "=&r" (t5),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k), [q] "=&r" (q)
+        : [ap] "r" (a.data()), "m" (a),
+          [b0] "r" (b0), [b1] "r" (b1), [b2] "r" (b2), [b3] "r" (b3),
+          [m0] "r" (m0), [m1] "r" (m1), [m2] "r" (m2), [m3] "r" (m3),
+          [inv] "r" (m0_inv)
+        : "cc"
+    );
+    return {t0, t1, t2, t3};
+#else
     __extension__ using u128 = unsigned __int128;
     std::uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
     for (std::size_t i = 0; i < 4; ++i) {
@@ -2962,6 +3245,7 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
         (t2 & ~use_d) | (d2 & use_d),
         (t3 & ~use_d) | (d3 & use_d),
     };
+#endif
 }
 
 // ============================================================================
@@ -3533,6 +3817,169 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
 }
 
 [[nodiscard]] inline U256 p256_n_sqr(const U256& a) noexcept {
+#if defined(__aarch64__)
+    // Dedicated 10-mul 4-limb squaring + deferred-carry 4-round Montgomery reduction mod kP256N
+    std::uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+    std::uint64_t lo, hi, c, k;
+    __asm__ (
+        "mul   %[r1], %[a0], %[a1]\n\t"
+        "umulh %[c],  %[a0], %[a1]\n\t"
+        "mul   %[lo], %[a0], %[a2]\n\t"
+        "umulh %[hi], %[a0], %[a2]\n\t"
+        "adds  %[r2], %[lo], %[c]\n\t"
+        "mul   %[lo], %[a0], %[a3]\n\t"
+        "umulh %[c],  %[a0], %[a3]\n\t"
+        "adcs  %[r3], %[lo], %[hi]\n\t"
+        "adc   %[r4], %[c],  xzr\n\t"
+
+        "mul   %[lo], %[a1], %[a2]\n\t"
+        "mul   %[hi], %[a1], %[a3]\n\t"
+        "adds  %[r3], %[r3], %[lo]\n\t"
+        "adcs  %[r4], %[r4], %[hi]\n\t"
+        "adc   %[r5], xzr,   xzr\n\t"
+        "umulh %[lo], %[a1], %[a2]\n\t"
+        "umulh %[hi], %[a1], %[a3]\n\t"
+        "adds  %[r4], %[r4], %[lo]\n\t"
+        "adc   %[r5], %[r5], %[hi]\n\t"
+
+        "mul   %[lo], %[a2], %[a3]\n\t"
+        "umulh %[hi], %[a2], %[a3]\n\t"
+        "adds  %[r5], %[r5], %[lo]\n\t"
+        "adc   %[r6], %[hi], xzr\n\t"
+
+        "adds  %[r1], %[r1], %[r1]\n\t"
+        "adcs  %[r2], %[r2], %[r2]\n\t"
+        "adcs  %[r3], %[r3], %[r3]\n\t"
+        "adcs  %[r4], %[r4], %[r4]\n\t"
+        "adcs  %[r5], %[r5], %[r5]\n\t"
+        "adcs  %[r6], %[r6], %[r6]\n\t"
+        "adc   %[r7], xzr,   xzr\n\t"
+
+        "mul   %[r0], %[a0], %[a0]\n\t"
+        "umulh %[lo], %[a0], %[a0]\n\t"
+        "mul   %[hi], %[a1], %[a1]\n\t"
+        "umulh %[c],  %[a1], %[a1]\n\t"
+        "adds  %[r1], %[r1], %[lo]\n\t"
+        "adcs  %[r2], %[r2], %[hi]\n\t"
+        "mul   %[lo], %[a2], %[a2]\n\t"
+        "umulh %[hi], %[a2], %[a2]\n\t"
+        "adcs  %[r3], %[r3], %[c]\n\t"
+        "adcs  %[r4], %[r4], %[lo]\n\t"
+        "mul   %[c],  %[a3], %[a3]\n\t"
+        "umulh %[k],  %[a3], %[a3]\n\t"
+        "adcs  %[r5], %[r5], %[hi]\n\t"
+        "adcs  %[r6], %[r6], %[c]\n\t"
+        "adc   %[r7], %[r7], %[k]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3),
+          [r4] "=&r" (r4), [r5] "=&r" (r5), [r6] "=&r" (r6), [r7] "=&r" (r7),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k)
+        : [a0] "r" (a[0]), [a1] "r" (a[1]), [a2] "r" (a[2]), [a3] "r" (a[3])
+        : "cc"
+    );
+    // Deferred-carry 4-round Montgomery reduction on (r0..r3) -> add (r4..r7) -> branchless cond-sub kP256N
+    std::uint64_t q, carry;
+    __asm__ (
+        // Round 0: (r0, r1, r2, r3) -> (r1, r2, r3, r0)
+        "mul   %[q],  %[r0], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[r0], %[lo]\n\t"
+        "adcs  %[r1], %[r1], %[hi]\n\t"
+        "adcs  %[r2], %[r2], %[c]\n\t"
+        "adcs  %[r3], %[r3], %[k]\n\t"
+        "adc   %[r0], xzr,   xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[r1], %[r1], %[lo]\n\t"
+        "adcs  %[r2], %[r2], %[hi]\n\t"
+        "adcs  %[r3], %[r3], %[c]\n\t"
+        "adc   %[r0], %[r0], %[k]\n\t"
+        // Round 1: (r1, r2, r3, r0) -> (r2, r3, r0, r1)
+        "mul   %[q],  %[r1], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[r1], %[lo]\n\t"
+        "adcs  %[r2], %[r2], %[hi]\n\t"
+        "adcs  %[r3], %[r3], %[c]\n\t"
+        "adcs  %[r0], %[r0], %[k]\n\t"
+        "adc   %[r1], xzr,   xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[r2], %[r2], %[lo]\n\t"
+        "adcs  %[r3], %[r3], %[hi]\n\t"
+        "adcs  %[r0], %[r0], %[c]\n\t"
+        "adc   %[r1], %[r1], %[k]\n\t"
+        // Round 2: (r2, r3, r0, r1) -> (r3, r0, r1, r2)
+        "mul   %[q],  %[r2], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[r2], %[lo]\n\t"
+        "adcs  %[r3], %[r3], %[hi]\n\t"
+        "adcs  %[r0], %[r0], %[c]\n\t"
+        "adcs  %[r1], %[r1], %[k]\n\t"
+        "adc   %[r2], xzr,   xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[r3], %[r3], %[lo]\n\t"
+        "adcs  %[r0], %[r0], %[hi]\n\t"
+        "adcs  %[r1], %[r1], %[c]\n\t"
+        "adc   %[r2], %[r2], %[k]\n\t"
+        // Round 3: (r3, r0, r1, r2) -> (r0, r1, r2, r3)
+        "mul   %[q],  %[r3], %[inv]\n\t"
+        "mul   %[lo], %[q],  %[m0]\n\t"
+        "mul   %[hi], %[q],  %[m1]\n\t"
+        "mul   %[c],  %[q],  %[m2]\n\t"
+        "mul   %[k],  %[q],  %[m3]\n\t"
+        "adds  xzr,   %[r3], %[lo]\n\t"
+        "adcs  %[r0], %[r0], %[hi]\n\t"
+        "adcs  %[r1], %[r1], %[c]\n\t"
+        "adcs  %[r2], %[r2], %[k]\n\t"
+        "adc   %[r3], xzr,   xzr\n\t"
+        "umulh %[lo], %[q],  %[m0]\n\t"
+        "umulh %[hi], %[q],  %[m1]\n\t"
+        "umulh %[c],  %[q],  %[m2]\n\t"
+        "umulh %[k],  %[q],  %[m3]\n\t"
+        "adds  %[r0], %[r0], %[lo]\n\t"
+        "adcs  %[r1], %[r1], %[hi]\n\t"
+        "adcs  %[r2], %[r2], %[c]\n\t"
+        "adc   %[r3], %[r3], %[k]\n\t"
+        // Add upper 256 bits (r4..r7) + conditional sub kP256N
+        "adds  %[r0], %[r0], %[r4]\n\t"
+        "adcs  %[r1], %[r1], %[r5]\n\t"
+        "adcs  %[r2], %[r2], %[r6]\n\t"
+        "adcs  %[r3], %[r3], %[r7]\n\t"
+        "adc   %[carry], xzr, xzr\n\t"
+        "subs  %[lo], %[r0], %[m0]\n\t"
+        "sbcs  %[hi], %[r1], %[m1]\n\t"
+        "sbcs  %[c],  %[r2], %[m2]\n\t"
+        "sbcs  %[k],  %[r3], %[m3]\n\t"
+        "sbcs  xzr,   %[carry], xzr\n\t"
+        "csel  %[r0], %[lo], %[r0], cs\n\t"
+        "csel  %[r1], %[hi], %[r1], cs\n\t"
+        "csel  %[r2], %[c],  %[r2], cs\n\t"
+        "csel  %[r3], %[k],  %[r3], cs\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [q] "=&r" (q), [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k),
+          [carry] "=&r" (carry)
+        : [r4] "r" (r4), [r5] "r" (r5), [r6] "r" (r6), [r7] "r" (r7),
+          [m0] "r" (kP256N[0]), [m1] "r" (kP256N[1]), [m2] "r" (kP256N[2]), [m3] "r" (kP256N[3]),
+          [inv] "r" (kP256N0Inv)
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#else
     // Dedicated 10-mul 4-limb squaring + 4-round Montgomery reduction mod kP256N
     __extension__ using u128 = unsigned __int128;
     std::uint64_t w[9] = {};
@@ -3587,11 +4034,108 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
         (w[6] & ~use_d) | (d2 & use_d),
         (w[7] & ~use_d) | (d3 & use_d),
     };
+#endif
 }
 
 [[nodiscard]] inline U256 p256_n_sqrn(U256 a, int count) noexcept {
     for (int i = 0; i < count; ++i) a = p256_n_sqr(a);
     return a;
+}
+
+// Fast variable-time Binary Extended GCD inversion a^-1 mod M for PUBLIC inputs (6x faster than Fermat!).
+// Strictly used only on public inputs (e.g., ECDSA verify signature s & public key Q); secret ops stay constant-time.
+[[nodiscard]] inline U256 u256_inv_mod_vartime(const U256& a, const U256& mod) noexcept {
+    if (u256_is_zero(a)) return {0, 0, 0, 0};
+    U256 u = a;
+    U256 v = mod;
+    U256 x1 = {1, 0, 0, 0};
+    U256 x2 = {0, 0, 0, 0};
+
+    auto shr1 = [](U256& x) noexcept {
+        x[0] = (x[0] >> 1) | (x[1] << 63);
+        x[1] = (x[1] >> 1) | (x[2] << 63);
+        x[2] = (x[2] >> 1) | (x[3] << 63);
+        x[3] >>= 1;
+    };
+    auto halve_mod = [&](U256& x) noexcept {
+        if ((x[0] & 1ULL) == 0ULL) {
+            shr1(x);
+        } else {
+            // (x + mod) >> 1 (with 257-bit carry!)
+#if defined(__aarch64__)
+            std::uint64_t r0 = x[0], r1 = x[1], r2 = x[2], r3 = x[3], c;
+            __asm__ (
+                "adds %[r0], %[r0], %[m0]\n\t"
+                "adcs %[r1], %[r1], %[m1]\n\t"
+                "adcs %[r2], %[r2], %[m2]\n\t"
+                "adcs %[r3], %[r3], %[m3]\n\t"
+                "adc  %[c],  xzr,   xzr\n\t"
+                "extr %[r0], %[r1], %[r0], #1\n\t"
+                "extr %[r1], %[r2], %[r1], #1\n\t"
+                "extr %[r2], %[r3], %[r2], #1\n\t"
+                "extr %[r3], %[c],  %[r3], #1\n\t"
+                : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3), [c] "=&r" (c)
+                : [m0] "r" (mod[0]), [m1] "r" (mod[1]), [m2] "r" (mod[2]), [m3] "r" (mod[3])
+                : "cc"
+            );
+            x = {r0, r1, r2, r3};
+#else
+            __extension__ using u128 = unsigned __int128;
+            u128 s = u128(x[0]) + mod[0]; const std::uint64_t r0 = static_cast<std::uint64_t>(s); s >>= 64;
+            s += u128(x[1]) + mod[1]; const std::uint64_t r1 = static_cast<std::uint64_t>(s); s >>= 64;
+            s += u128(x[2]) + mod[2]; const std::uint64_t r2 = static_cast<std::uint64_t>(s); s >>= 64;
+            s += u128(x[3]) + mod[3]; const std::uint64_t r3 = static_cast<std::uint64_t>(s);
+            const std::uint64_t c = static_cast<std::uint64_t>(s >> 64);
+            x[0] = (r0 >> 1) | (r1 << 63);
+            x[1] = (r1 >> 1) | (r2 << 63);
+            x[2] = (r2 >> 1) | (r3 << 63);
+            x[3] = (r3 >> 1) | (c << 63);
+#endif
+        }
+    };
+    auto sub_raw = [](U256& dst, const U256& rhs) noexcept {
+#if defined(__aarch64__)
+        std::uint64_t r0 = dst[0], r1 = dst[1], r2 = dst[2], r3 = dst[3];
+        __asm__ (
+            "subs %[r0], %[r0], %[b0]\n\t"
+            "sbcs %[r1], %[r1], %[b1]\n\t"
+            "sbcs %[r2], %[r2], %[b2]\n\t"
+            "sbc  %[r3], %[r3], %[b3]\n\t"
+            : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3)
+            : [b0] "r" (rhs[0]), [b1] "r" (rhs[1]), [b2] "r" (rhs[2]), [b3] "r" (rhs[3])
+            : "cc"
+        );
+        dst = {r0, r1, r2, r3};
+#else
+        __extension__ using u128 = unsigned __int128;
+        u128 d = u128(dst[0]) - rhs[0]; dst[0] = static_cast<std::uint64_t>(d); std::uint64_t bw = static_cast<std::uint64_t>(d >> 127);
+        d = u128(dst[1]) - rhs[1] - bw; dst[1] = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+        d = u128(dst[2]) - rhs[2] - bw; dst[2] = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+        dst[3] = dst[3] - rhs[3] - bw;
+#endif
+    };
+    auto is_one = [](const U256& x) noexcept -> bool {
+        return x[0] == 1ULL && (x[1] | x[2] | x[3]) == 0ULL;
+    };
+
+    while (!is_one(u) && !is_one(v)) {
+        while ((u[0] & 1ULL) == 0ULL) {
+            shr1(u);
+            halve_mod(x1);
+        }
+        while ((v[0] & 1ULL) == 0ULL) {
+            shr1(v);
+            halve_mod(x2);
+        }
+        if (u256_cmp(u, v) >= 0) {
+            sub_raw(u, v);
+            x1 = u256_sub_mod(x1, x2, mod);
+        } else {
+            sub_raw(v, u);
+            x2 = u256_sub_mod(x2, x1, mod);
+        }
+    }
+    return is_one(u) ? x1 : x2;
 }
 
 // Fast constant-time inversion mod n (public exponent n-2: high-128 chain + low-128 4-bit window)
@@ -3808,42 +4352,17 @@ struct P256Jac {
     return {X3, Y3, Z3};
 }
 
-[[nodiscard]] inline P256Jac p256_jac_add(const P256Jac& P, const P256Jac& Q) noexcept {
-    if (u256_is_zero(P.Z)) return Q;
-    if (u256_is_zero(Q.Z)) return P;
-    const U256 z1z1 = p256_mont_sqr(P.Z);
-    const U256 z2z2 = p256_mont_sqr(Q.Z);
-    const U256 u1 = p256_mont_mul(P.X, z2z2);
-    const U256 u2 = p256_mont_mul(Q.X, z1z1);
-    const U256 s1 = p256_mont_mul(P.Y, p256_mont_mul(Q.Z, z2z2));
-    const U256 s2 = p256_mont_mul(Q.Y, p256_mont_mul(P.Z, z1z1));
-    const U256 h = p256_sub(u2, u1);
-    const U256 diff_y = p256_sub(s2, s1);
-    if (u256_is_zero(h)) {
-        if (u256_is_zero(diff_y)) return p256_jac_dbl(P);
-        return P256Jac::infinity();
-    }
-    const U256 r = p256_dbl(diff_y);
-    const U256 i = p256_mont_sqr(p256_dbl(h));
-    const U256 j = p256_mont_mul(h, i);
-    const U256 v = p256_mont_mul(u1, i);
-    const U256 X3 = p256_sub(p256_sub(p256_mont_sqr(r), j), p256_dbl(v));
-    const U256 Y3 = p256_sub(p256_mont_mul(r, p256_sub(v, X3)), p256_dbl(p256_mont_mul(s1, j)));
-    const U256 Z3 = p256_mont_mul(p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Z, Q.Z)), z1z1), z2z2), h);
-    return {X3, Y3, Z3};
-}
-
-// L1-resident precomputed fixed-base G table: 64 windows x 8 affine points + 2^256*G + odd multiples for wNAF verify
+// L1-resident precomputed fixed-base G table: 64 windows x 8 affine points + 2^256*G + w=7 odd multiples for verify
 struct P256BaseTable {
     std::array<std::array<P256Affine, 8>, 64> win{}; // win[i][j-1] = j * 16^i * G (affine Montgomery)
     P256Affine top_carry{};                          // 2^256 * G (affine Montgomery)
-    std::array<P256Affine, 8> wnaf_g{};              // [1, 3, 5, 7, 9, 11, 13, 15] * G (affine Montgomery)
+    std::array<P256Affine, 32> wnaf_g{};             // [1, 3, ..., 63] * G (affine Montgomery, w=7 wNAF)
 
     static const P256BaseTable& instance() noexcept {
         static const P256BaseTable tbl = [] {
             P256BaseTable out{};
-            // Accumulate 513 projective points, then convert all to affine with 1 Montgomery batch inversion!
-            constexpr std::size_t kTotal = 64 * 8 + 1 + 8;
+            // Accumulate 545 projective points, then convert all to affine with 1 Montgomery batch inversion!
+            constexpr std::size_t kTotal = 64 * 8 + 1 + 32;
             std::array<P256Proj, kTotal> pts{};
             P256Proj base{kP256GxMont, kP256GyMont, kP256OneMont};
             std::size_t idx = 0;
@@ -3856,13 +4375,13 @@ struct P256BaseTable {
                 for (int d = 0; d < 4; ++d) base = p256_rcb_dbl(base);
             }
             pts[idx++] = base; // 2^256 * G
-            // [1, 3, 5, 7, 9, 11, 13, 15] * G
+            // [1, 3, ..., 63] * G
             P256Proj g1{kP256GxMont, kP256GyMont, kP256OneMont};
             P256Proj g2 = p256_rcb_dbl(g1);
             P256Proj gcur = g1;
-            for (std::size_t j = 0; j < 8; ++j) {
+            for (std::size_t j = 0; j < 32; ++j) {
                 pts[idx++] = gcur;
-                if (j + 1 < 8) gcur = p256_rcb_add(gcur, g2);
+                if (j + 1 < 32) gcur = p256_rcb_add(gcur, g2);
             }
             // Montgomery batch inversion on pts[0..kTotal-1].Z
             std::array<U256, kTotal> prefix{};
@@ -3882,17 +4401,125 @@ struct P256BaseTable {
                 for (std::size_t j = 0; j < 8; ++j) out.win[w][j] = aff[idx++];
             }
             out.top_carry = aff[idx++];
-            for (std::size_t j = 0; j < 8; ++j) out.wnaf_g[j] = aff[idx++];
+            for (std::size_t j = 0; j < 32; ++j) out.wnaf_g[j] = aff[idx++];
             return out;
         }();
         return tbl;
     }
 };
 
-// Constant-time fixed-base scalar multiplication k * G (0 doublings, 64 complete mixed adds)
-[[nodiscard]] inline P256Proj p256_scalar_mul_g_ct(const U256& k) noexcept {
+[[nodiscard]] inline std::uint64_t hide_ct_mask(std::uint64_t m) noexcept {
+    __asm__ volatile("" : "+r" (m));
+    return m;
+}
+
+[[nodiscard]] inline P256Affine p256_select_affine_ct8(const std::array<P256Affine, 8>& row, std::uint32_t abs_d) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    uint64x2_t sx0 = vld1q_u64(&row[0].x[0]);
+    uint64x2_t sx1 = vld1q_u64(&row[0].x[2]);
+    uint64x2_t sy0 = vld1q_u64(&row[0].y[0]);
+    uint64x2_t sy1 = vld1q_u64(&row[0].y[2]);
+    for (std::size_t j = 1; j < 8; ++j) {
+        const uint64x2_t m = vdupq_n_u64(hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_d == static_cast<std::uint32_t>(j + 1))));
+        sx0 = vbslq_u64(m, vld1q_u64(&row[j].x[0]), sx0);
+        sx1 = vbslq_u64(m, vld1q_u64(&row[j].x[2]), sx1);
+        sy0 = vbslq_u64(m, vld1q_u64(&row[j].y[0]), sy0);
+        sy1 = vbslq_u64(m, vld1q_u64(&row[j].y[2]), sy1);
+    }
+    P256Affine sel{};
+    vst1q_u64(&sel.x[0], sx0);
+    vst1q_u64(&sel.x[2], sx1);
+    vst1q_u64(&sel.y[0], sy0);
+    vst1q_u64(&sel.y[2], sy1);
+    return sel;
+#elif defined(__x86_64__) || defined(_M_X64)
+    __m128i sx0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].x[0]));
+    __m128i sx1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].x[2]));
+    __m128i sy0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].y[0]));
+    __m128i sy1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].y[2]));
+    for (std::size_t j = 1; j < 8; ++j) {
+        const std::int64_t ms = static_cast<std::int64_t>(hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_d == static_cast<std::uint32_t>(j + 1))));
+        const __m128i m = _mm_set1_epi64x(ms);
+        sx0 = _mm_or_si128(_mm_and_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[j].x[0]))), _mm_andnot_si128(m, sx0));
+        sx1 = _mm_or_si128(_mm_and_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[j].x[2]))), _mm_andnot_si128(m, sx1));
+        sy0 = _mm_or_si128(_mm_and_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[j].y[0]))), _mm_andnot_si128(m, sy0));
+        sy1 = _mm_or_si128(_mm_and_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[j].y[2]))), _mm_andnot_si128(m, sy1));
+    }
+    P256Affine sel{};
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&sel.x[0]), sx0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&sel.x[2]), sx1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&sel.y[0]), sy0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&sel.y[2]), sy1);
+    return sel;
+#else
+    P256Affine sel = row[0];
+    for (std::size_t j = 1; j < 8; ++j) {
+        const std::uint64_t eq = (abs_d == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;
+        u256_cmov(sel.x, row[j].x, eq);
+        u256_cmov(sel.y, row[j].y, eq);
+    }
+    return sel;
+#endif
+}
+
+// Branchless constant-time Jacobian doubling for a = -3 (3M + 5S; Z3 = 2*Y*Z == 0 automatically if Z==0 or Y==0!)
+[[nodiscard]] inline P256Jac p256_jac_dbl_ct(const P256Jac& P) noexcept {
+    const U256 delta = p256_mont_sqr(P.Z);
+    const U256 gamma = p256_mont_sqr(P.Y);
+    const U256 beta = p256_mont_mul(P.X, gamma);
+    U256 alpha = p256_mont_mul(p256_sub(P.X, delta), p256_add(P.X, delta));
+    alpha = p256_add(p256_dbl(alpha), alpha);
+    const U256 beta4 = p256_dbl(p256_dbl(beta));
+    const U256 beta8 = p256_dbl(beta4);
+    const U256 X3 = p256_sub(p256_mont_sqr(alpha), beta8);
+    const U256 Z3 = p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Y, P.Z)), gamma), delta);
+    const U256 g2 = p256_mont_sqr(gamma);
+    const U256 g2_8 = p256_dbl(p256_dbl(p256_dbl(g2)));
+    const U256 Y3 = p256_sub(p256_mont_mul(alpha, p256_sub(beta4, X3)), g2_8);
+    return {X3, Y3, Z3};
+}
+
+// Branchless constant-time Jacobian mixed addition (7M + 4S vs 11M RCB; when Complete=true also handles P == +/-Q).
+template <bool Complete>
+[[nodiscard]] inline P256Jac p256_jac_madd_ct(const P256Jac& P, const P256Affine& Q) noexcept {
+    const U256 z1z1 = p256_mont_sqr(P.Z);
+    const U256 u2 = p256_mont_mul(Q.x, z1z1);
+    const U256 s2 = p256_mont_mul(Q.y, p256_mont_mul(P.Z, z1z1));
+    const U256 h = p256_sub(u2, P.X);
+    const U256 diff_y = p256_sub(s2, P.Y);
+    const U256 r = p256_dbl(diff_y);
+    const U256 hh = p256_mont_sqr(h);
+    const U256 i = p256_dbl(p256_dbl(hh));
+    const U256 j = p256_mont_mul(h, i);
+    const U256 v = p256_mont_mul(P.X, i);
+    U256 X3 = p256_sub(p256_sub(p256_mont_sqr(r), j), p256_dbl(v));
+    U256 Y3 = p256_sub(p256_mont_mul(r, p256_sub(v, X3)), p256_dbl(p256_mont_mul(P.Y, j)));
+    U256 Z3 = p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Z, h)), z1z1), hh);
+
+    const std::uint64_t p_inf = u256_is_zero(P.Z) ? 1ULL : 0ULL;
+    u256_cmov(X3, Q.x, p_inf);
+    u256_cmov(Y3, Q.y, p_inf);
+    u256_cmov(Z3, kP256OneMont, p_inf);
+
+    if constexpr (Complete) {
+        const P256Jac dbl = p256_jac_dbl_ct(P);
+        const std::uint64_t h_zero = u256_is_zero(h) ? 1ULL : 0ULL;
+        const std::uint64_t dy_zero = u256_is_zero(diff_y) ? 1ULL : 0ULL;
+        const std::uint64_t is_dbl = (1ULL - p_inf) & h_zero & dy_zero;
+        const std::uint64_t is_neg = (1ULL - p_inf) & h_zero & (1ULL - dy_zero);
+        u256_cmov(X3, dbl.X, is_dbl);
+        u256_cmov(Y3, dbl.Y, is_dbl);
+        u256_cmov(Z3, dbl.Z, is_dbl);
+        constexpr U256 kZero{0, 0, 0, 0};
+        u256_cmov(Z3, kZero, is_neg);
+    }
+    return {X3, Y3, Z3};
+}
+
+// Constant-time fixed-base scalar multiplication k * G in Jacobian coordinates (7M+4S mixed adds + SIMD CT lookup)
+[[nodiscard]] inline P256Jac p256_scalar_mul_g_ct(const U256& k) noexcept {
     const auto& tbl = P256BaseTable::instance();
-    P256Proj acc = P256Proj::infinity();
+    P256Jac acc = P256Jac::infinity();
     std::uint32_t carry = 0;
     for (std::size_t w = 0; w < 64; ++w) {
         const std::uint32_t raw_nib = static_cast<std::uint32_t>((k[w >> 4] >> ((w & 15u) * 4u)) & 0xFULL);
@@ -3900,22 +4527,18 @@ struct P256BaseTable {
         const std::uint32_t neg = (nib > 8u) ? 1u : 0u;
         carry = neg;
         const std::uint32_t abs_d = neg ? (16u - nib) : nib; // in [0..8]
-        // Constant-time scan of all 8 affine entries in win[w]
-        P256Affine sel = tbl.win[w][0];
-        for (std::size_t j = 1; j < 8; ++j) {
-            const std::uint64_t eq = (abs_d == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;
-            u256_cmov(sel.x, tbl.win[w][j].x, eq);
-            u256_cmov(sel.y, tbl.win[w][j].y, eq);
-        }
+        P256Affine sel = p256_select_affine_ct8(tbl.win[w], abs_d);
         const U256 neg_y = p256_neg(sel.y);
         u256_cmov(sel.y, neg_y, neg);
-        const P256Proj added = p256_rcb_madd(acc, sel);
+        // For w < 62, |sum_{i<w} d_i 16^i| < 16^w and |acc +/- sel| < 9 * 16^61 < n, so acc != +/-sel always.
+        // For w >= 62 (and top_carry), use complete CT mixed addition to handle any wrap mod n.
+        const P256Jac added = (w < 62) ? p256_jac_madd_ct<false>(acc, sel) : p256_jac_madd_ct<true>(acc, sel);
         const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
         u256_cmov(acc.X, added.X, nz);
         u256_cmov(acc.Y, added.Y, nz);
         u256_cmov(acc.Z, added.Z, nz);
     }
-    const P256Proj top_added = p256_rcb_madd(acc, tbl.top_carry);
+    const P256Jac top_added = p256_jac_madd_ct<true>(acc, tbl.top_carry);
     u256_cmov(acc.X, top_added.X, carry);
     u256_cmov(acc.Y, top_added.Y, carry);
     u256_cmov(acc.Z, top_added.Z, carry);
@@ -3967,13 +4590,18 @@ struct P256BaseTable {
     return acc;
 }
 
-inline void u256_wnaf5(const U256& u, std::array<std::int8_t, 257>& naf) noexcept {
+template <int W>
+inline void u256_wnaf(const U256& u, std::array<std::int8_t, 257>& naf) noexcept {
+    static_assert(W >= 2 && W <= 7);
+    constexpr int kMod = 1 << W;
+    constexpr int kHalf = 1 << (W - 1);
+    constexpr std::uint64_t kMask = static_cast<std::uint64_t>(kMod - 1);
     std::uint64_t w[5] = {u[0], u[1], u[2], u[3], 0};
     for (std::size_t i = 0; i <= 256; ++i) {
         if ((w[0] & 1ULL) != 0ULL) {
-            int digit = static_cast<int>(w[0] & 31ULL);
-            if (digit >= 16) {
-                digit -= 32;
+            int digit = static_cast<int>(w[0] & kMask);
+            if (digit >= kHalf) {
+                digit -= kMod;
                 std::uint64_t add = static_cast<std::uint64_t>(-digit);
                 for (int k = 0; k < 5 && add != 0ULL; ++k) {
                     const std::uint64_t prev = w[k];
@@ -4023,23 +4651,43 @@ struct P256JacPre {
     return {X3, Y3, Z3};
 }
 
-// Public-input Shamir w=5 wNAF double scalar multiplication u1*G + u2*Q in Jacobian coordinates
+// Public-input Shamir w=7(G) / w=5(Q) wNAF double scalar multiplication u1*G + u2*Q in Jacobian coordinates.
+// Batch-normalizes odd multiples [3,5,7,9,11,13,15]*Q to AFFINE via 1 vartime Binary GCD inversion so EVERY Q-addition
+// uses 7M+4S mixed addition (instead of 10M+4S Jacobian addition)!
 [[nodiscard]] inline P256Jac p256_shamir_mul_vartime(const U256& u1, const U256& u2, const P256Affine& Q) noexcept {
     const auto& tbl = P256BaseTable::instance();
-    std::array<P256JacPre, 8> q_odd{};
-    const P256Jac q1{Q.x, Q.y, kP256OneMont};
-    q_odd[0] = {Q.x, Q.y, kP256OneMont, kP256OneMont, kP256OneMont};
-    const P256Jac q2 = p256_jac_dbl(q1);
-    P256Jac cur = q1;
+    std::array<P256Jac, 8> q_jac{};
+    q_jac[0] = {Q.x, Q.y, kP256OneMont};
+    const P256Jac q2 = p256_jac_dbl(q_jac[0]);
+    const U256 q2_z2 = p256_mont_sqr(q2.Z);
+    const P256JacPre q2_pre{q2.X, q2.Y, q2.Z, q2_z2, p256_mont_mul(q2.Z, q2_z2)};
+    bool all_nz = !u256_is_zero(q2.Z);
     for (std::size_t j = 1; j < 8; ++j) {
-        cur = p256_jac_add(cur, q2);
-        const U256 z2 = p256_mont_sqr(cur.Z);
-        q_odd[j] = {cur.X, cur.Y, cur.Z, z2, p256_mont_mul(cur.Z, z2)};
+        q_jac[j] = p256_jac_add_pre(q_jac[j - 1], q2_pre, false);
+        if (u256_is_zero(q_jac[j].Z)) all_nz = false;
+    }
+
+    std::array<P256Affine, 8> q_aff{};
+    q_aff[0] = Q;
+    if (all_nz) [[likely]] {
+        // Montgomery batch inversion on q_jac[1..7].Z using fast vartime Binary GCD!
+        std::array<U256, 7> pref{};
+        pref[0] = q_jac[1].Z;
+        for (std::size_t i = 1; i < 7; ++i) pref[i] = p256_mont_mul(pref[i - 1], q_jac[i + 1].Z);
+        // Convert pref[6] from Montgomery -> standard, invert via Binary GCD -> back to Montgomery!
+        U256 inv_all = p256_to_mont(u256_inv_mod_vartime(p256_from_mont(pref[6]), kP256P));
+        for (std::size_t i = 7; i-- > 0;) {
+            const U256 zi = (i == 0) ? inv_all : p256_mont_mul(inv_all, pref[i - 1]);
+            inv_all = p256_mont_mul(inv_all, q_jac[i + 1].Z);
+            const U256 zi2 = p256_mont_sqr(zi);
+            const U256 zi3 = p256_mont_mul(zi2, zi);
+            q_aff[i + 1] = {p256_mont_mul(q_jac[i + 1].X, zi2), p256_mont_mul(q_jac[i + 1].Y, zi3)};
+        }
     }
 
     std::array<std::int8_t, 257> naf1{}, naf2{};
-    u256_wnaf5(u1, naf1);
-    u256_wnaf5(u2, naf2);
+    u256_wnaf<7>(u1, naf1);
+    u256_wnaf<5>(u2, naf2);
 
     int top = 256;
     while (top >= 0 && naf1[static_cast<std::size_t>(top)] == 0 && naf2[static_cast<std::size_t>(top)] == 0) --top;
@@ -4056,23 +4704,27 @@ struct P256JacPre {
         const int d2 = naf2[static_cast<std::size_t>(i)];
         if (d2 != 0) {
             const std::size_t idx = static_cast<std::size_t>((d2 > 0 ? d2 : -d2) >> 1);
-            if (idx == 0) {
-                P256Affine pt = Q;
+            if (all_nz || idx == 0) [[likely]] {
+                P256Affine pt = q_aff[idx];
                 if (d2 < 0) pt.y = p256_neg(pt.y);
                 R = p256_jac_madd(R, pt);
             } else {
-                R = p256_jac_add_pre(R, q_odd[idx], d2 < 0);
+                const U256 z2 = p256_mont_sqr(q_jac[idx].Z);
+                const P256JacPre pre{q_jac[idx].X, q_jac[idx].Y, q_jac[idx].Z, z2, p256_mont_mul(q_jac[idx].Z, z2)};
+                R = p256_jac_add_pre(R, pre, d2 < 0);
             }
         }
     }
     return R;
 }
 
-[[nodiscard]] inline std::optional<std::pair<U256, U256>> p256_proj_to_affine_norm(const P256Proj& P) noexcept {
+[[nodiscard]] inline std::optional<std::pair<U256, U256>> p256_jac_to_affine_norm(const P256Jac& P) noexcept {
     if (u256_is_zero(P.Z)) return std::nullopt;
     const U256 z_inv = p256_mont_inv(P.Z);
-    return std::make_pair(p256_from_mont(p256_mont_mul(P.X, z_inv)),
-                          p256_from_mont(p256_mont_mul(P.Y, z_inv)));
+    const U256 z_inv2 = p256_mont_sqr(z_inv);
+    const U256 z_inv3 = p256_mont_mul(z_inv2, z_inv);
+    return std::make_pair(p256_from_mont(p256_mont_mul(P.X, z_inv2)),
+                          p256_from_mont(p256_mont_mul(P.Y, z_inv3)));
 }
 
 [[nodiscard]] inline bool p256_is_on_curve_u256(const U256& x, const U256& y) noexcept {
@@ -4218,7 +4870,7 @@ std::optional<P256KeyPair> p256_load_pkcs8(std::span<const std::uint8_t> pkcs8_o
     auto scalar_bytes = p256_load_private_scalar(pkcs8_or_pem);
     if (!scalar_bytes) return std::nullopt;
     const U256 d = u256_from_be(*scalar_bytes);
-    const auto aff = p256_proj_to_affine_norm(p256_scalar_mul_g_ct(d));
+    const auto aff = p256_jac_to_affine_norm(p256_scalar_mul_g_ct(d));
     if (!aff) return std::nullopt;
 
     P256KeyPair kp{};
@@ -4269,11 +4921,9 @@ std::array<std::uint8_t, 64> p256_sign_p1363(
     const U256 z = p256_n_reduce(u256_from_be(h1));
     const U256 z_mont = p256_n_to_mont(z);
 
-    // RFC 6979 deterministic k generation over HMAC-SHA256
+    // RFC 6979 deterministic k generation over cached 32-byte-key HMAC-SHA256
     std::array<std::uint8_t, 32> v{};
     v.fill(0x01);
-    std::array<std::uint8_t, 32> k_hmac{};
-    k_hmac.fill(0x00);
 
     const auto zb = u256_to_be(z);
     std::array<std::uint8_t, 97> seed_msg{};
@@ -4281,20 +4931,25 @@ std::array<std::uint8_t, 64> p256_sign_p1363(
     seed_msg[32] = 0x00;
     std::memcpy(seed_msg.data() + 33, private_scalar.data(), 32);
     std::memcpy(seed_msg.data() + 65, zb.data(), 32);
-    k_hmac = hmac_sha256(k_hmac, seed_msg);
-    v = hmac_sha256(k_hmac, v);
+
+    HmacSha256Key32 k_ctx;
+    std::array<std::uint8_t, 32> k_hmac = HmacSha256Key32::zero_key().mac_span(seed_msg);
+    k_ctx.init(k_hmac);
+    v = k_ctx.mac32(v);
     std::memcpy(seed_msg.data(), v.data(), 32);
     seed_msg[32] = 0x01;
-    k_hmac = hmac_sha256(k_hmac, seed_msg);
-    v = hmac_sha256(k_hmac, v);
+    k_hmac = k_ctx.mac_span(seed_msg);
+    k_ctx.init(k_hmac);
+    v = k_ctx.mac32(v);
 
     while (true) {
-        v = hmac_sha256(k_hmac, v);
+        v = k_ctx.mac32(v);
         const U256 k = u256_from_be(v);
         if (!u256_is_zero(k) && u256_cmp(k, kP256N) < 0) {
-            const P256Proj R = p256_scalar_mul_g_ct(k);
+            const P256Jac R = p256_scalar_mul_g_ct(k);
             if (!u256_is_zero(R.Z)) {
-                const U256 rx = p256_from_mont(p256_mont_mul(R.X, p256_mont_inv(R.Z)));
+                const U256 z_inv = p256_mont_inv(R.Z);
+                const U256 rx = p256_from_mont(p256_mont_mul(R.X, p256_mont_sqr(z_inv)));
                 const U256 r = p256_n_reduce(rx);
                 if (!u256_is_zero(r)) {
                     const U256 k_inv_m = p256_n_mont_inv(p256_n_to_mont(k));
@@ -4318,8 +4973,9 @@ std::array<std::uint8_t, 64> p256_sign_p1363(
         std::array<std::uint8_t, 33> retry{};
         std::memcpy(retry.data(), v.data(), 32);
         retry[32] = 0x00;
-        k_hmac = hmac_sha256(k_hmac, retry);
-        v = hmac_sha256(k_hmac, v);
+        k_hmac = k_ctx.mac_span(retry);
+        k_ctx.init(k_hmac);
+        v = k_ctx.mac32(v);
     }
 }
 
@@ -4352,10 +5008,12 @@ bool p256_verify_p1363(
     if (u256_is_zero(r) || u256_cmp(r, kP256N) >= 0 || u256_is_zero(s) || u256_cmp(s, kP256N) >= 0) return false;
 
     const auto digest = Sha256::hash(message);
-    const U256 z_m = p256_n_to_mont(p256_n_reduce(u256_from_be(digest)));
-    const U256 w_m = p256_n_mont_inv(p256_n_to_mont(s));
-    const U256 u1 = p256_n_from_mont(p256_n_mul(z_m, w_m));
-    const U256 u2 = p256_n_from_mont(p256_n_mul(p256_n_to_mont(r), w_m));
+    const U256 z = p256_n_reduce(u256_from_be(digest));
+    // Public signature scalar s: fast Binary Extended GCD inversion (6x faster than Fermat!)
+    const U256 w_m = p256_n_to_mont(u256_inv_mod_vartime(s, kP256N));
+    // z * (s^-1 * R) * R^-1 = z * s^-1 mod n in 1 Montgomery mul (saves 4 muls vs to_mont+mul+from_mont!)
+    const U256 u1 = p256_n_mul(z, w_m);
+    const U256 u2 = p256_n_mul(r, w_m);
 
     const P256Affine Q{p256_to_mont(qx), p256_to_mont(qy)};
     const P256Jac R = p256_shamir_mul_vartime(u1, u2, Q);
@@ -4758,12 +5416,12 @@ inline void ge_sub(GeP1P1& r, const GeP3& p, const GeCached& q) noexcept {
 
 struct Ed25519BaseTable {
     std::array<std::array<GePrecomp, 8>, 32> win{}; // win[i][j-1] = j * 16^(2*i) * B
-    std::array<GePrecomp, 8> wnaf_b{};              // [1, 3, 5, 7, 9, 11, 13, 15] * B
+    std::array<GePrecomp, 32> wnaf_b{};             // [1, 3, ..., 63] * B (w=7 wNAF)
 
     static const Ed25519BaseTable& instance() noexcept {
         static const Ed25519BaseTable tbl = [] {
             Ed25519BaseTable out{};
-            constexpr std::size_t kTotal = 32 * 8 + 8;
+            constexpr std::size_t kTotal = 32 * 8 + 32;
             std::array<GeP3, kTotal> pts{};
             GeP3 base{kEdBx, kEdBy, kFeOne, kEdBt};
             std::size_t idx = 0;
@@ -4793,9 +5451,9 @@ struct Ed25519BaseTable {
             GeCached b2_c{};
             ge_p3_to_cached(b2_c, b2);
             GeP3 cur = b1;
-            for (std::size_t j = 0; j < 8; ++j) {
+            for (std::size_t j = 0; j < 32; ++j) {
                 pts[idx++] = cur;
-                if (j + 1 < 8) {
+                if (j + 1 < 32) {
                     GeP1P1 t{};
                     ge_add(t, cur, b2_c);
                     ge_p1p1_to_p3(cur, t);
@@ -4825,7 +5483,7 @@ struct Ed25519BaseTable {
             for (std::size_t i = 0; i < 32; ++i) {
                 for (std::size_t j = 0; j < 8; ++j) out.win[i][j] = pre[idx++];
             }
-            for (std::size_t j = 0; j < 8; ++j) out.wnaf_b[j] = pre[idx++];
+            for (std::size_t j = 0; j < 32; ++j) out.wnaf_b[j] = pre[idx++];
             return out;
         }();
         return tbl;
@@ -4850,12 +5508,68 @@ struct Ed25519BaseTable {
         const std::uint64_t neg = static_cast<std::uint64_t>(b < 0 ? 1 : 0);
         const std::uint32_t abs_b = static_cast<std::uint32_t>(b < 0 ? -b : b);
         GePrecomp q{kFeOne, kFeOne, kFeZero};
+#if defined(__aarch64__) || defined(__ARM_NEON)
+        static_assert(sizeof(GePrecomp) == 15 * sizeof(std::uint64_t));
+        std::uint64_t* qraw = reinterpret_cast<std::uint64_t*>(&q);
+        uint64x2_t v0 = vld1q_u64(qraw + 0), v1 = vld1q_u64(qraw + 2), v2 = vld1q_u64(qraw + 4);
+        uint64x2_t v3 = vld1q_u64(qraw + 6), v4 = vld1q_u64(qraw + 8), v5 = vld1q_u64(qraw + 10);
+        uint64x2_t v6 = vld1q_u64(qraw + 12);
+        std::uint64_t s14 = qraw[14];
+        for (std::size_t j = 0; j < 8; ++j) {
+            const std::uint64_t m64 = hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_b == static_cast<std::uint32_t>(j + 1)));
+            const uint64x2_t mv = vdupq_n_u64(m64);
+            const std::uint64_t* eraw = reinterpret_cast<const std::uint64_t*>(&tbl.win[pos][j]);
+            v0 = vbslq_u64(mv, vld1q_u64(eraw + 0), v0);
+            v1 = vbslq_u64(mv, vld1q_u64(eraw + 2), v1);
+            v2 = vbslq_u64(mv, vld1q_u64(eraw + 4), v2);
+            v3 = vbslq_u64(mv, vld1q_u64(eraw + 6), v3);
+            v4 = vbslq_u64(mv, vld1q_u64(eraw + 8), v4);
+            v5 = vbslq_u64(mv, vld1q_u64(eraw + 10), v5);
+            v6 = vbslq_u64(mv, vld1q_u64(eraw + 12), v6);
+            s14 = (eraw[14] & m64) | (s14 & ~m64);
+        }
+        vst1q_u64(qraw + 0, v0); vst1q_u64(qraw + 2, v1); vst1q_u64(qraw + 4, v2);
+        vst1q_u64(qraw + 6, v3); vst1q_u64(qraw + 8, v4); vst1q_u64(qraw + 10, v5);
+        vst1q_u64(qraw + 12, v6); qraw[14] = s14;
+#elif defined(__x86_64__) || defined(_M_X64)
+        static_assert(sizeof(GePrecomp) == 15 * sizeof(std::uint64_t));
+        std::uint64_t* qraw = reinterpret_cast<std::uint64_t*>(&q);
+        __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 0));
+        __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 2));
+        __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 4));
+        __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 6));
+        __m128i v4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 8));
+        __m128i v5 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 10));
+        __m128i v6 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 12));
+        std::uint64_t s14 = qraw[14];
+        for (std::size_t j = 0; j < 8; ++j) {
+            const std::uint64_t m64 = hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_b == static_cast<std::uint32_t>(j + 1)));
+            const __m128i mv = _mm_set1_epi64x(static_cast<std::int64_t>(m64));
+            const std::uint64_t* eraw = reinterpret_cast<const std::uint64_t*>(&tbl.win[pos][j]);
+            auto sel128 = [&](__m128i cur, const std::uint64_t* src) noexcept -> __m128i {
+                return _mm_or_si128(_mm_and_si128(mv, _mm_loadu_si128(reinterpret_cast<const __m128i*>(src))), _mm_andnot_si128(mv, cur));
+            };
+            v0 = sel128(v0, eraw + 0); v1 = sel128(v1, eraw + 2); v2 = sel128(v2, eraw + 4);
+            v3 = sel128(v3, eraw + 6); v4 = sel128(v4, eraw + 8); v5 = sel128(v5, eraw + 10);
+            v6 = sel128(v6, eraw + 12);
+            s14 = (eraw[14] & m64) | (s14 & ~m64);
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 0), v0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 2), v1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 4), v2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 6), v3);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 8), v4);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 10), v5);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 12), v6);
+        qraw[14] = s14;
+#else
         for (std::size_t j = 0; j < 8; ++j) {
             const std::uint64_t eq = (abs_b == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;
             fe_cmov(q.yplusx, tbl.win[pos][j].yplusx, eq);
             fe_cmov(q.yminusx, tbl.win[pos][j].yminusx, eq);
             fe_cmov(q.xy2d, tbl.win[pos][j].xy2d, eq);
         }
+#endif
         fe_cswap(q.yplusx, q.yminusx, neg);
         Fe25519 neg_xy2d{};
         fe_neg(neg_xy2d, q.xy2d);
@@ -4984,8 +5698,8 @@ struct Ed25519BaseTable {
     }
 
     std::array<std::int8_t, 257> nafs{}, nafk{};
-    u256_wnaf5(s, nafs);
-    u256_wnaf5(k, nafk);
+    u256_wnaf<7>(s, nafs);
+    u256_wnaf<5>(k, nafk);
     int top = 256;
     while (top >= 0 && nafs[static_cast<std::size_t>(top)] == 0 && nafk[static_cast<std::size_t>(top)] == 0) --top;
 

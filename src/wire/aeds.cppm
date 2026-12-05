@@ -60,10 +60,10 @@ alignas(64) inline constexpr std::array<std::uint16_t, 8 * 256> Crc16Table = bui
 }
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO) && defined(__AARCH64EL__) && defined(__clang__)
-// The caller guarantees at least four 16-byte vectors.
+// The caller guarantees at least one 16-byte vector.
 [[nodiscard]] std::uint16_t crc16_fold_arm64(std::span<const std::uint8_t> payload) noexcept;
 #elif defined(__x86_64__) && defined(__PCLMUL__) && defined(__clang__)
-// The caller guarantees at least four 16-byte vectors.
+// The caller guarantees at least one 16-byte vector.
 [[nodiscard]] std::uint16_t crc16_fold_x86_64(std::span<const std::uint8_t> payload) noexcept;
 #endif
 
@@ -76,9 +76,9 @@ public:
 
     [[nodiscard]] static std::uint16_t crc16(std::span<const std::uint8_t> payload) noexcept {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO) && defined(__AARCH64EL__) && defined(__clang__)
-        if (payload.size() >= 64) return detail::crc16_fold_arm64(payload);
+        if (payload.size() >= 16) return detail::crc16_fold_arm64(payload);
 #elif defined(__x86_64__) && defined(__PCLMUL__) && defined(__clang__)
-        if (payload.size() >= 64) return detail::crc16_fold_x86_64(payload);
+        if (payload.size() >= 16) return detail::crc16_fold_x86_64(payload);
 #endif
         return detail::crc16_scalar(payload, header::CrcInitial);
     }
