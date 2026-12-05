@@ -416,6 +416,9 @@ struct RouteMetadata {
     // all DB/disk/mutation/export routes execute on the dedicated bounded Work Thread Pool.
     bool nonblocking_fast_path = false;
     bool cancellable_deferred = false;
+    // Verified non-throwing reactor fast path: returns HTTP/AEDS errors directly instead of throwing exceptions,
+    // allowing invoke_and_finish() to bypass try/catch landing pads and eliminate unwind-mutex DoS vectors.
+    bool noexcept_fast_path = false;
 };
 
 using RouteHandler = std::function<Response(const Request&)>;
@@ -520,6 +523,9 @@ struct RequestPipelineConfig {
     int idle_keepalive_timeout_ms = 30'000;
     int write_stall_timeout_ms = 30'000;
     std::function<void(const Request&, int status)> observe_traffic;
+    // Optional zero-overhead noexcept function pointer for traffic observation (avoids std::function + try/catch).
+    void* observe_traffic_ctx = nullptr;
+    void (*observe_traffic_fn)(void*, const Request&, int status) noexcept = nullptr;
     std::function<std::optional<Response>(const Request&)> pre_route_shield;
     // Optional zero-overhead direct function pointer for WAF pre-route shield (avoids std::function + Response ctor on allow path).
     bool (*pre_route_shield_into)(const Request&, std::optional<Response>&) = nullptr;

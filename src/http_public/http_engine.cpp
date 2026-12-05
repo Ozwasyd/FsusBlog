@@ -21,6 +21,171 @@ namespace fsus::http {
 
 namespace {
 
+inline void cpu_pause_hint() noexcept {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+    asm volatile("pause" ::: "memory");
+#endif
+}
+
+template <class Key>
+class FlatCancelMap {
+public:
+    struct Entry {
+        Key id;
+        std::stop_source stop;
+    };
+
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+
+    std::pair<std::stop_source*, bool> try_emplace(Key id) {
+        for (auto& e : entries_) {
+            if (e.id == id) return {&e.stop, false};
+        }
+        entries_.push_back(Entry{id, std::stop_source{}});
+        return {&entries_.back().stop, true};
+    }
+
+    void erase(Key id) noexcept {
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].id == id) {
+                if (i + 1 < entries_.size()) entries_[i] = std::move(entries_.back());
+                entries_.pop_back();
+                return;
+            }
+        }
+    }
+
+    void cancel_and_erase(Key id) noexcept {
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].id == id) {
+                entries_[i].stop.request_stop();
+                if (i + 1 < entries_.size()) entries_[i] = std::move(entries_.back());
+                entries_.pop_back();
+                return;
+            }
+        }
+    }
+
+    void cancel_all() noexcept {
+        for (auto& e : entries_) e.stop.request_stop();
+        entries_.clear();
+    }
+
+private:
+    std::vector<Entry> entries_;
+};
+
+template <class Value>
+class FlatCidMap {
+public:
+    explicit FlatCidMap(std::size_t initial_cap = 128) {
+        rehash(std::max<std::size_t>(16, std::bit_ceil(initial_cap)));
+    }
+
+    [[nodiscard]] Value* find(const quic::ConnectionId& key) noexcept {
+        if (slots_.empty()) return nullptr;
+        std::size_t idx = hash_cid(key) & mask_;
+        while (slots_[idx].occupied) {
+            if (slots_[idx].key == key) return &slots_[idx].val;
+            idx = (idx + 1u) & mask_;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] bool contains(const quic::ConnectionId& key) const noexcept {
+        if (slots_.empty()) return false;
+        std::size_t idx = hash_cid(key) & mask_;
+        while (slots_[idx].occupied) {
+            if (slots_[idx].key == key) return true;
+            idx = (idx + 1u) & mask_;
+        }
+        return false;
+    }
+
+    bool emplace(const quic::ConnectionId& key, Value val) {
+        if ((count_ + 1u) * 10u >= slots_.size() * 7u) {
+            rehash(slots_.size() * 2u);
+        }
+        std::size_t idx = hash_cid(key) & mask_;
+        while (slots_[idx].occupied) {
+            if (slots_[idx].key == key) return false;
+            idx = (idx + 1u) & mask_;
+        }
+        slots_[idx].key = key;
+        slots_[idx].val = std::move(val);
+        slots_[idx].occupied = true;
+        ++count_;
+        return true;
+    }
+
+    void erase(const quic::ConnectionId& key) noexcept {
+        if (slots_.empty()) return;
+        std::size_t idx = hash_cid(key) & mask_;
+        while (slots_[idx].occupied) {
+            if (slots_[idx].key == key) {
+                --count_;
+                std::size_t hole = idx;
+                std::size_t cur = (hole + 1u) & mask_;
+                while (slots_[cur].occupied) {
+                    const std::size_t ideal = hash_cid(slots_[cur].key) & mask_;
+                    const std::size_t dist_cur = (cur - ideal) & mask_;
+                    const std::size_t dist_hole = (cur - hole) & mask_;
+                    if (dist_cur >= dist_hole) {
+                        slots_[hole] = std::move(slots_[cur]);
+                        hole = cur;
+                    }
+                    cur = (cur + 1u) & mask_;
+                }
+                slots_[hole].occupied = false;
+                slots_[hole].val = Value{};
+                return;
+            }
+            idx = (idx + 1u) & mask_;
+        }
+    }
+
+    void clear() noexcept {
+        for (auto& s : slots_) {
+            if (s.occupied) {
+                s.occupied = false;
+                s.val = Value{};
+            }
+        }
+        count_ = 0;
+    }
+
+private:
+    struct Slot {
+        quic::ConnectionId key{};
+        Value val{};
+        bool occupied = false;
+    };
+
+    static std::size_t hash_cid(const quic::ConnectionId& cid) noexcept {
+        return quic::ConnectionIdHash{}(cid);
+    }
+
+    void rehash(std::size_t new_cap) {
+        std::vector<Slot> next(new_cap);
+        const std::size_t new_mask = new_cap - 1u;
+        for (auto& s : slots_) {
+            if (!s.occupied) continue;
+            std::size_t idx = hash_cid(s.key) & new_mask;
+            while (next[idx].occupied) idx = (idx + 1u) & new_mask;
+            next[idx] = std::move(s);
+        }
+        slots_ = std::move(next);
+        mask_ = new_mask;
+    }
+
+    std::vector<Slot> slots_;
+    std::size_t mask_ = 0;
+    std::size_t count_ = 0;
+};
+
 [[nodiscard]] constexpr std::string_view status_reason(int code) noexcept {
     switch (code) {
         case 101: return "Switching Protocols";
@@ -650,15 +815,30 @@ struct HttpServer::Impl {
 
         explicit WorkPool(std::size_t capacity, bool prune_cancelled = false)
             : capacity(std::max<std::size_t>(1, capacity)),
-              ring_cap(std::bit_ceil(this->capacity)),
+              ring_cap(std::max<std::size_t>(2, std::bit_ceil(this->capacity))),
               ring_mask(ring_cap - 1),
-              prune_cancelled(prune_cancelled),
-              ring(ring_cap) {}
+              prune_cancelled(prune_cancelled) {
+            if (prune_cancelled) {
+                prune_ring.resize(ring_cap);
+            } else {
+                mpmc_ring = std::make_unique<MpmcSlot[]>(ring_cap);
+                for (std::size_t i = 0; i < ring_cap; ++i) {
+                    mpmc_ring[i].seq.store(i, std::memory_order_relaxed);
+                }
+            }
+        }
 
         struct Task {
             InlineTaskFn<256> run;
             std::stop_token cancel;
         };
+
+        struct alignas(kCacheLine) MpmcSlot {
+            std::atomic<std::size_t> seq{0};
+            Task task;
+        };
+
+        static constexpr std::uint64_t kClosedBit = 1ULL << 63;
 
         template <class F>
         bool enqueue_inline(F&& task, std::stop_token cancel = {}) {
@@ -671,84 +851,221 @@ struct HttpServer::Impl {
         bool enqueue(F&& task, std::stop_token cancel = {}) {
             if (cancel.stop_requested()) return false;
             InlineTaskFn<256> fn(std::forward<F>(task));
-            bool should_notify = false;
-            {
-                std::lock_guard lock(mu);
-                if (closed || cancel.stop_requested()) return false;
-                if (count >= capacity && prune_cancelled) {
-                    std::size_t write = 0;
-                    for (std::size_t i = 0; i < count; ++i) {
-                        const std::size_t src = (head + i) & ring_mask;
-                        if (ring[src].cancel.stop_requested()) {
-                            ring[src] = Task{};
-                        } else {
-                            const std::size_t dst = (head + write) & ring_mask;
-                            if (dst != src) {
-                                ring[dst] = std::move(ring[src]);
-                                ring[src] = Task{};
+            if (prune_cancelled) [[unlikely]] {
+                bool should_notify = false;
+                {
+                    std::lock_guard lock(mu);
+                    if (closed || cancel.stop_requested()) return false;
+                    if (count >= capacity) {
+                        std::size_t write = 0;
+                        for (std::size_t i = 0; i < count; ++i) {
+                            const std::size_t src = (head + i) & ring_mask;
+                            if (prune_ring[src].cancel.stop_requested()) {
+                                prune_ring[src] = Task{};
+                            } else {
+                                const std::size_t dst = (head + write) & ring_mask;
+                                if (dst != src) {
+                                    prune_ring[dst] = std::move(prune_ring[src]);
+                                    prune_ring[src] = Task{};
+                                }
+                                ++write;
                             }
-                            ++write;
                         }
+                        count = write;
+                        if (count == 0) head = 0;
                     }
-                    count = write;
-                    if (count == 0) head = 0;
+                    if (count >= capacity) return false;
+                    prune_ring[(head + count) & ring_mask] = Task{std::move(fn), std::move(cancel)};
+                    ++count;
+                    queued_approx.store(count, std::memory_order_relaxed);
+                    should_notify = (waiting_threads > 0);
                 }
-                if (count >= capacity) return false;
-                ring[(head + count) & ring_mask] = Task{std::move(fn), std::move(cancel)};
-                ++count;
-                queued_approx.store(count, std::memory_order_relaxed);
-                should_notify = (waiting_threads > 0);
+                if (should_notify) cv.notify_one();
+                return true;
             }
-            if (should_notify) cv.notify_one();
-            return true;
+
+            // Lock-free Vyukov bounded MPMC ring enqueue (zero mutex on reactor/worker handoff!).
+            std::uint64_t g = gate.load(std::memory_order_relaxed);
+            for (;;) {
+                if (g & kClosedBit) return false;
+                if (gate.compare_exchange_weak(g, g + 1, std::memory_order_acquire, std::memory_order_relaxed)) break;
+            }
+            struct GateGuard {
+                std::atomic<std::uint64_t>& g;
+                ~GateGuard() noexcept { g.fetch_sub(1, std::memory_order_release); }
+            } gg{gate};
+
+            if (cancel.stop_requested()) return false;
+            std::size_t pos = enqueue_pos.load(std::memory_order_relaxed);
+            for (;;) {
+                MpmcSlot& sl = mpmc_ring[pos & ring_mask];
+                const std::size_t seq = sl.seq.load(std::memory_order_acquire);
+                const std::ptrdiff_t diff = static_cast<std::ptrdiff_t>(seq) - static_cast<std::ptrdiff_t>(pos);
+                if (diff == 0) {
+                    if (capacity < ring_cap && queued_approx.load(std::memory_order_relaxed) >= capacity) {
+                        return false;
+                    }
+                    if (enqueue_pos.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+                        sl.task = Task{std::move(fn), std::move(cancel)};
+                        sl.seq.store(pos + 1, std::memory_order_release);
+                        queued_approx.fetch_add(1, std::memory_order_relaxed);
+                        // seq_cst load pairs with worker's seq_cst increment of waiting_workers (zero lost wakeups).
+                        if (waiting_workers.load(std::memory_order_seq_cst) > 0) {
+                            wake_seq.fetch_add(1, std::memory_order_seq_cst);
+                            wake_seq.notify_one();
+                        }
+                        return true;
+                    }
+                } else if (diff < 0) {
+                    return false;
+                } else {
+                    pos = enqueue_pos.load(std::memory_order_relaxed);
+                }
+            }
+        }
+
+        bool try_dequeue_mpmc(Task& out) noexcept {
+            std::size_t pos = dequeue_pos.load(std::memory_order_relaxed);
+            for (;;) {
+                MpmcSlot& sl = mpmc_ring[pos & ring_mask];
+                const std::size_t seq = sl.seq.load(std::memory_order_acquire);
+                const std::ptrdiff_t diff = static_cast<std::ptrdiff_t>(seq) - static_cast<std::ptrdiff_t>(pos + 1);
+                if (diff == 0) {
+                    if (dequeue_pos.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+                        out = std::move(sl.task);
+                        sl.task = Task{};
+                        sl.seq.store(pos + ring_cap, std::memory_order_release);
+                        queued_approx.fetch_sub(1, std::memory_order_relaxed);
+                        return true;
+                    }
+                } else if (diff < 0) {
+                    return false;
+                } else {
+                    pos = dequeue_pos.load(std::memory_order_relaxed);
+                }
+            }
         }
 
         void start(std::size_t n) {
-            {
-                std::lock_guard lock(mu);
-                closed = false;
+            if (prune_cancelled) {
+                {
+                    std::lock_guard lock(mu);
+                    closed = false;
+                }
+                threads.reserve(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    threads.emplace_back([this] {
+                        sys::set_thread_worker_priority();
+                        while (true) {
+                            Task task;
+                            {
+                                std::unique_lock lock(mu);
+                                while (!closed && count == 0) {
+                                    ++waiting_threads;
+                                    cv.wait(lock);
+                                    --waiting_threads;
+                                }
+                                if (count == 0) break;
+                                task = std::move(prune_ring[head]);
+                                prune_ring[head] = Task{};
+                                head = (head + 1) & ring_mask;
+                                --count;
+                                if (count == 0) head = 0;
+                                queued_approx.store(count, std::memory_order_relaxed);
+                            }
+                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
+                        }
+                    });
+                }
+                return;
             }
+
+            enqueue_pos.store(0, std::memory_order_relaxed);
+            dequeue_pos.store(0, std::memory_order_relaxed);
+            queued_approx.store(0, std::memory_order_relaxed);
+            waiting_workers.store(0, std::memory_order_relaxed);
+            for (std::size_t i = 0; i < ring_cap; ++i) {
+                mpmc_ring[i].task = Task{};
+                mpmc_ring[i].seq.store(i, std::memory_order_relaxed);
+            }
+            drain_flag.store(true, std::memory_order_relaxed);
+            closed_settled.store(false, std::memory_order_relaxed);
+            gate.store(0, std::memory_order_release);
+
             threads.reserve(n);
             for (std::size_t i = 0; i < n; ++i) {
                 threads.emplace_back([this] {
                     sys::set_thread_worker_priority();
                     while (true) {
                         Task task;
-                        {
-                            std::unique_lock lock(mu);
-                            while (!closed && count == 0) {
-                                ++waiting_threads;
-                                cv.wait(lock);
-                                --waiting_threads;
+                        bool got = try_dequeue_mpmc(task);
+                        if (!got) {
+                            for (unsigned spin = 0; spin < 48; ++spin) {
+                                cpu_pause_hint();
+                                if (try_dequeue_mpmc(task)) {
+                                    got = true;
+                                    break;
+                                }
                             }
-                            if (count == 0) break;
-                            task = std::move(ring[head]);
-                            ring[head] = Task{};
-                            head = (head + 1) & ring_mask;
-                            --count;
-                            if (count == 0) head = 0;
-                            queued_approx.store(count, std::memory_order_relaxed);
                         }
-                        if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
+                        if (got) {
+                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
+                            continue;
+                        }
+
+                        waiting_workers.fetch_add(1, std::memory_order_seq_cst);
+                        const std::uint32_t observed = wake_seq.load(std::memory_order_seq_cst);
+                        if (try_dequeue_mpmc(task)) {
+                            waiting_workers.fetch_sub(1, std::memory_order_relaxed);
+                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
+                            continue;
+                        }
+                        if (closed_settled.load(std::memory_order_seq_cst)) {
+                            if (!drain_flag.load(std::memory_order_acquire) || !try_dequeue_mpmc(task)) {
+                                waiting_workers.fetch_sub(1, std::memory_order_relaxed);
+                                break;
+                            }
+                            waiting_workers.fetch_sub(1, std::memory_order_relaxed);
+                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
+                            continue;
+                        }
+                        wake_seq.wait(observed, std::memory_order_acquire);
+                        waiting_workers.fetch_sub(1, std::memory_order_relaxed);
                     }
                 });
             }
         }
 
         void close(bool drain) noexcept {
-            {
-                std::lock_guard lock(mu);
-                closed = true;
-                if (!drain) {
-                    for (std::size_t i = 0; i < count; ++i) {
-                        ring[(head + i) & ring_mask] = Task{};
+            if (prune_cancelled) {
+                {
+                    std::lock_guard lock(mu);
+                    closed = true;
+                    if (!drain) {
+                        for (std::size_t i = 0; i < count; ++i) {
+                            prune_ring[(head + i) & ring_mask] = Task{};
+                        }
+                        head = 0;
+                        count = 0;
+                        queued_approx.store(0, std::memory_order_relaxed);
                     }
-                    head = 0;
-                    count = 0;
-                    queued_approx.store(0, std::memory_order_relaxed);
                 }
+                cv.notify_all();
+                return;
             }
-            cv.notify_all();
+
+            drain_flag.store(drain, std::memory_order_release);
+            gate.fetch_or(kClosedBit, std::memory_order_acq_rel);
+            while ((gate.load(std::memory_order_acquire) & ~kClosedBit) != 0) {
+                std::this_thread::yield();
+            }
+            if (!drain) {
+                Task discard;
+                while (try_dequeue_mpmc(discard)) {}
+            }
+            closed_settled.store(true, std::memory_order_seq_cst);
+            wake_seq.fetch_add(1, std::memory_order_seq_cst);
+            wake_seq.notify_all();
         }
 
         void join() noexcept { threads.clear(); }
@@ -761,20 +1078,63 @@ struct HttpServer::Impl {
         const std::size_t ring_cap;
         const std::size_t ring_mask;
         const bool prune_cancelled;
+        alignas(kCacheLine) std::atomic<std::size_t> enqueue_pos{0};
+        alignas(kCacheLine) std::atomic<std::size_t> dequeue_pos{0};
         alignas(kCacheLine) std::atomic<std::size_t> queued_approx{0};
+        alignas(kCacheLine) std::atomic<std::uint64_t> gate{kClosedBit};
+        alignas(kCacheLine) std::atomic<std::uint32_t> waiting_workers{0};
+        alignas(kCacheLine) std::atomic<std::uint32_t> wake_seq{0};
+        std::atomic<bool> drain_flag{true};
+        std::atomic<bool> closed_settled{true};
+        std::unique_ptr<MpmcSlot[]> mpmc_ring;
+
+        // Pruning fallback state (used solely by low-concurrency bulk_export_work)
         alignas(kCacheLine) std::mutex mu;
         std::condition_variable cv;
-        std::vector<Task> ring;
+        std::vector<Task> prune_ring;
         std::size_t head = 0;
         std::size_t count = 0;
         std::size_t waiting_threads = 0;
-        std::vector<std::jthread> threads;
         bool closed = true;
+
+        std::vector<std::jthread> threads;
     };
 
     struct ResumeGate {
-        std::mutex mu;
-        bool closed = false;
+        static constexpr std::uint64_t kClosedBit = 1ULL << 63;
+        alignas(kCacheLine) std::atomic<std::uint64_t> state{0};
+
+        struct Guard {
+            std::atomic<std::uint64_t>* st = nullptr;
+            Guard() noexcept = default;
+            explicit Guard(std::atomic<std::uint64_t>* p) noexcept : st(p) {}
+            ~Guard() noexcept {
+                if (st) st->fetch_sub(1, std::memory_order_release);
+            }
+            Guard(const Guard&) = delete;
+            Guard& operator=(const Guard&) = delete;
+            Guard(Guard&& o) noexcept : st(std::exchange(o.st, nullptr)) {}
+            explicit operator bool() const noexcept { return st != nullptr; }
+        };
+
+        void open() noexcept { state.store(0, std::memory_order_release); }
+
+        [[nodiscard]] Guard try_enter() noexcept {
+            std::uint64_t cur = state.load(std::memory_order_relaxed);
+            for (;;) {
+                if (cur & kClosedBit) return Guard{};
+                if (state.compare_exchange_weak(cur, cur + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+                    return Guard{&state};
+                }
+            }
+        }
+
+        void close_and_drain() noexcept {
+            state.fetch_or(kClosedBit, std::memory_order_acq_rel);
+            while ((state.load(std::memory_order_acquire) & ~kClosedBit) != 0) {
+                std::this_thread::yield();
+            }
+        }
     };
     ResumeGate resume_gate;
 
@@ -823,10 +1183,7 @@ struct HttpServer::Impl {
           cold_work(static_cast<std::size_t>(std::clamp(cfg.query_permits, 1, 4096))) {}
 
     void start_work_pool() {
-        {
-            std::lock_guard lock(resume_gate.mu);
-            resume_gate.closed = false;
-        }
+        resume_gate.open();
         std::size_t n = cfg.work_threads;
         if (n == 0) {
             unsigned hw = std::thread::hardware_concurrency();
@@ -852,10 +1209,7 @@ struct HttpServer::Impl {
     void stop_work_pool() noexcept {
         internal_stop.store(true, std::memory_order_release);
         wake_all_reactors();
-        {
-            std::lock_guard lock(resume_gate.mu);
-            resume_gate.closed = true;
-        }
+        resume_gate.close_and_drain();
         general_work.close(true);
         cold_work.close(false); // Queued reads have no effects; the reactor is closing their sockets.
         bulk_export_work.close(false);
@@ -1104,10 +1458,14 @@ struct HttpServer::Impl {
     Response invoke_and_finish(const Request& req, const RouteMetadata& meta,
                                bool materialize_static_headers, Producer&& produce) {
         Response resp;
-        try {
+        if (meta.noexcept_fast_path && req.on_reactor_thread) [[likely]] {
             resp = produce();
-        } catch (...) {
-            resp = translate_current_exception(req, meta);
+        } else {
+            try {
+                resp = produce();
+            } catch (...) {
+                resp = translate_current_exception(req, meta);
+            }
         }
 
         // Cooperative Reactor Offload: return sentinel immediately without finalizing headers or gzip!
@@ -1144,7 +1502,9 @@ struct HttpServer::Impl {
         } else {
             resp.use_static_security_headers = true;
         }
-        if (cfg.observe_traffic) {
+        if (cfg.observe_traffic_fn) [[likely]] {
+            cfg.observe_traffic_fn(cfg.observe_traffic_ctx, req, resp.status);
+        } else if (cfg.observe_traffic) {
             try { cfg.observe_traffic(req, resp.status); } catch (...) {}
         }
         return resp;
@@ -1514,7 +1874,7 @@ struct H2ConnState {
 
     explicit H2ConnState(http2::ConnectionConfig cfg = {}) : connection(cfg) {}
     ~H2ConnState() {
-        for (auto& [_, src] : in_flight_cancels) src.request_stop();
+        in_flight_cancels.cancel_all();
         for (auto& item : pending_completions) {
             if (item.response.sendfile_fd >= 0) sys::close_fd(item.response.sendfile_fd);
         }
@@ -1528,7 +1888,7 @@ struct H2ConnState {
     std::size_t consumed = 0;
     http2::Connection connection;
     http2::OutputQueue output;
-    std::unordered_map<std::uint32_t, std::stop_source> in_flight_cancels;
+    FlatCancelMap<std::uint32_t> in_flight_cancels;
     std::deque<H2PendingCompletion> pending_completions;
     std::int64_t next_send_wake_ns = 0;
     bool file_read_ready_for_drive = false;
@@ -2578,12 +2938,26 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (fl < 0) return -1;
                         if (fl == 0) { wb = true; return -1; }
                     }
+                    // Coalesce multiple HTTP/2 frame spans (HEADERS hdr + HPACK + DATA hdr + body)
+                    // into minimal <=16 KiB PQ-TLS 1.3 records with zero intermediate heap allocations!
+                    std::array<std::span<const std::uint8_t>, 64> iov_parts{};
+                    std::size_t iov_cnt = 0;
                     std::size_t accepted = 0;
+                    const std::size_t cur_pending = cs.tls_tx_buf.size() - cs.tls_tx_sent;
+                    const std::size_t budget = (cur_pending < 65536) ? (65536 - cur_pending) : 0;
                     for (const auto& sp : spans) {
                         if (sp.size == 0) continue;
-                        cs.tls->encrypt_app_data(std::span<const std::uint8_t>(sp.data, sp.size), cs.tls_tx_buf);
-                        accepted += sp.size;
-                        if (cs.tls_tx_buf.size() - cs.tls_tx_sent >= 65536) break;
+                        if (iov_cnt >= iov_parts.size()) break;
+                        const std::size_t take = (accepted == 0) ? sp.size : std::min(sp.size, budget - accepted);
+                        if (take == 0) break;
+                        iov_parts[iov_cnt++] = std::span<const std::uint8_t>(sp.data, take);
+                        accepted += take;
+                        if (accepted >= budget) break;
+                    }
+                    if (iov_cnt > 0) {
+                        cs.tls->encrypt_app_data_iov(
+                            std::span<const std::span<const std::uint8_t>>(iov_parts.data(), iov_cnt),
+                            cs.tls_tx_buf);
                     }
                     const int fl = flush_tls_tx(cs, now_ns);
                     if (fl < 0) return -1;
@@ -2616,21 +2990,27 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                     while (cs.hdr_sent < cs.resp_header_bytes.size() ||
                            (r.sendfile_fd < 0 && cs.body_sent < body_span.size())) {
+                        std::array<std::span<const std::uint8_t>, 2> parts{};
+                        std::size_t pcnt = 0;
+                        std::size_t rem_budget = 65536;
                         if (cs.hdr_sent < cs.resp_header_bytes.size()) {
                             const std::size_t take = std::min<std::size_t>(
-                                cs.resp_header_bytes.size() - cs.hdr_sent, tls::Tls13TcpServer::kMaxRecordPlaintext);
-                            cs.tls->encrypt_app_data(
-                                std::span<const std::uint8_t>(
-                                    reinterpret_cast<const std::uint8_t*>(cs.resp_header_bytes.data()) + cs.hdr_sent, take),
-                                cs.tls_tx_buf);
+                                cs.resp_header_bytes.size() - cs.hdr_sent, rem_budget);
+                            parts[pcnt++] = std::span<const std::uint8_t>(
+                                reinterpret_cast<const std::uint8_t*>(cs.resp_header_bytes.data()) + cs.hdr_sent, take);
                             cs.hdr_sent += take;
+                            rem_budget -= take;
                         }
-                        if (r.sendfile_fd < 0 && cs.body_sent < body_span.size() &&
-                            cs.tls_tx_buf.size() - cs.tls_tx_sent < 65536) {
+                        if (r.sendfile_fd < 0 && cs.body_sent < body_span.size() && rem_budget > 0) {
                             const std::size_t take = std::min<std::size_t>(
-                                body_span.size() - cs.body_sent, tls::Tls13TcpServer::kMaxRecordPlaintext);
-                            cs.tls->encrypt_app_data(body_span.subspan(cs.body_sent, take), cs.tls_tx_buf);
+                                body_span.size() - cs.body_sent, rem_budget);
+                            parts[pcnt++] = body_span.subspan(cs.body_sent, take);
                             cs.body_sent += take;
+                        }
+                        if (pcnt > 0) {
+                            cs.tls->encrypt_app_data_iov(
+                                std::span<const std::span<const std::uint8_t>>(parts.data(), pcnt),
+                                cs.tls_tx_buf);
                         }
                         const int fl = flush_tls_tx(cs, now_ns);
                         if (fl < 0) return false;
@@ -2842,7 +3222,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             // - Keeps resp.rcu_pin on stack (0 shared_ptr refcount atomics across cores, 0 cs.active_resp move).
             // - Only spills remaining bytes + promotes rcu_pin -> lifetime_guard on EAGAIN or sendfile.
             auto try_flush_inline_http = [&](ConnState& cs, const Request& req, Response& resp, std::int64_t now_ns) -> bool {
-                if (resp.sendfile_fd >= 0 || cs.tls != nullptr) [[unlikely]] {
+                if (resp.sendfile_fd >= 0) [[unlikely]] {
                     serialize_http_headers_into(req, resp, cs.keep_alive, cs.resp_header_bytes, impl_->alt_svc_header);
                     if (req.method == Method::Head) strip_head_body(resp);
                     resp.materialize_lifetime_guard();
@@ -2866,6 +3246,98 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                 const std::span<const std::uint8_t> body_span =
                     !resp.shared_body.empty() ? resp.shared_body : std::span<const std::uint8_t>(resp.owned_body);
+
+                if (cs.tls != nullptr) {
+                    const std::size_t total_plain = hdr_len + body_span.size();
+                    const std::array<std::span<const std::uint8_t>, 2> parts = {
+                        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(hdr_ptr), hdr_len),
+                        body_span,
+                    };
+                    const std::size_t pcnt = body_span.empty() ? 1u : 2u;
+
+                    // Zero-allocation stack PQ-TLS 1.3 shortest path (coalesces header + body into 1 single record + 1 send()!).
+                    if (cs.tls_tx_buf.empty() && total_plain <= 4064) [[likely]] {
+                        alignas(64) std::uint8_t tls_rec[4096];
+                        const std::size_t rec_len = cs.tls->encrypt_app_data_into(
+                            std::span<const std::span<const std::uint8_t>>(parts.data(), pcnt),
+                            tls_rec, sizeof(tls_rec));
+                        if (rec_len > 0) [[likely]] {
+                            if (used_heap_hdr) {
+                                if (cs.resp_header_bytes.capacity() > 8192) std::string{}.swap(cs.resp_header_bytes);
+                                else cs.resp_header_bytes.clear();
+                            }
+                            std::size_t sent_total = 0;
+                            while (sent_total < rec_len) {
+                                bool wb = false;
+                                const auto written = sys::send_nonblocking(
+                                    cs.fd,
+                                    std::span<const std::uint8_t>(tls_rec + sent_total, rec_len - sent_total),
+                                    wb);
+                                if (written > 0) [[likely]] {
+                                    cs.last_activity_ns = now_ns;
+                                    sent_total += static_cast<std::size_t>(written);
+                                } else if (wb) {
+                                    cs.tls_tx_buf.assign(tls_rec + sent_total, tls_rec + rec_len);
+                                    cs.tls_tx_sent = 0;
+                                    cs.resp_header_bytes.clear();
+                                    cs.hdr_sent = 0;
+                                    cs.body_sent = 0;
+                                    cs.active_resp = Response{};
+                                    cs.has_active_resp = true;
+                                    set_interest(cs, false, true);
+                                    return true;
+                                } else {
+                                    return false;
+                                }
+                            }
+                            if (!cs.keep_alive) {
+                                cs.tls->append_close_notify(cs.tls_tx_buf);
+                                (void)flush_tls_tx(cs, now_ns);
+                                return false;
+                            }
+                            set_interest(cs, true, false);
+                            return true;
+                        }
+                    }
+
+                    // Coalesced <=64 KiB PQ-TLS 1.3 fast path (0 resp_header_bytes copy, 0 rcu_pin upgrade!).
+                    if (total_plain <= 65536 && (cs.tls_tx_buf.size() - cs.tls_tx_sent) <= 16384) {
+                        cs.tls->encrypt_app_data_iov(
+                            std::span<const std::span<const std::uint8_t>>(parts.data(), pcnt),
+                            cs.tls_tx_buf);
+                        if (used_heap_hdr) {
+                            if (cs.resp_header_bytes.capacity() > 8192) std::string{}.swap(cs.resp_header_bytes);
+                            else cs.resp_header_bytes.clear();
+                        }
+                        const int fl = flush_tls_tx(cs, now_ns);
+                        if (fl < 0) return false;
+                        if (fl == 0) {
+                            cs.resp_header_bytes.clear();
+                            cs.hdr_sent = 0;
+                            cs.body_sent = 0;
+                            cs.active_resp = Response{};
+                            cs.has_active_resp = true;
+                            set_interest(cs, false, true);
+                            return true;
+                        }
+                        if (!cs.keep_alive) {
+                            cs.tls->append_close_notify(cs.tls_tx_buf);
+                            (void)flush_tls_tx(cs, now_ns);
+                            return false;
+                        }
+                        set_interest(cs, true, false);
+                        return true;
+                    }
+
+                    // >64 KiB response over TLS: stream progressively via try_flush_http.
+                    if (!used_heap_hdr) cs.resp_header_bytes.assign(hdr_ptr, hdr_len);
+                    resp.materialize_lifetime_guard();
+                    cs.active_resp = std::move(resp);
+                    cs.hdr_sent = 0;
+                    cs.body_sent = 0;
+                    cs.has_active_resp = true;
+                    return try_flush_http(cs, now_ns);
+                }
 
                 if (!used_heap_hdr && hdr_len + body_span.size() <= sizeof(tx_buf)) [[likely]] {
                     if (!body_span.empty()) {
@@ -3030,8 +3502,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             auto* impl = held->impl.get();
                             const auto meta = matched.meta;
                             auto post = [impl, held, cancel](std::function<void()> work) -> bool {
-                                std::lock_guard lock(impl->resume_gate.mu);
-                                if (impl->resume_gate.closed || cancel.stop_requested()) return false;
+                                auto rg = impl->resume_gate.try_enter();
+                                if (!rg || cancel.stop_requested()) return false;
                                 try {
                                     return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
                                         if (!cancel.stop_requested() &&
@@ -3041,8 +3513,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             };
                             (*resp.deferred_work)(*req_ptr, cancel,
                                 [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
-                                    std::lock_guard lock(impl->resume_gate.mu);
-                                    if (impl->resume_gate.closed || cancel.stop_requested()) return;
+                                    auto rg = impl->resume_gate.try_enter();
+                                    if (!rg || cancel.stop_requested()) return;
                                     try {
                                         if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
                                                                         work = std::move(work)] {
@@ -3129,12 +3601,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return impl_->make_pipeline_error(req, 503,
                         lane == WorkerLane::BulkExport ? "Bulk export capacity busy." : "Server execution queue saturated.");
                 }
-                auto [it, inserted] = h2.in_flight_cancels.emplace(stream_id, std::stop_source{});
+                auto [src_ptr, inserted] = h2.in_flight_cancels.try_emplace(stream_id);
                 if (!inserted) {
                     if (req.trace_id.empty()) fill_trace_id_in_place(req.trace_id);
                     return impl_->make_pipeline_error(req, 500, "Duplicate stream dispatch.");
                 }
-                std::stop_token cancel = it->second.get_token();
+                std::stop_token cancel = src_ptr->get_token();
                 impl_->server_stats.add(ServerStat::WorkerPool);
                 cs.last_activity_ns = now_ns;
                 req.on_reactor_thread = false;
@@ -3148,7 +3620,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         req_ptr, std::move(matched), cancel, lane == WorkerLane::BulkExport)) {
                     return std::nullopt;
                 }
-                h2.in_flight_cancels.erase(it);
+                h2.in_flight_cancels.erase(stream_id);
                 if (req_ptr->trace_id.empty()) fill_trace_id_in_place(req_ptr->trace_id);
                 return impl_->make_pipeline_error(*req_ptr, 503,
                     lane == WorkerLane::BulkExport ? "Bulk export capacity busy." : "Server execution queue saturated.");
@@ -3342,10 +3814,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         // On RST_STREAM, immediately cancel any in-flight worker or queued completion.
                         constexpr std::uint8_t kRstStreamFrame = 3;
                         if (frame.type == kRstStreamFrame && frame.payload.size() == 4) {
-                            if (auto it = h2.in_flight_cancels.find(frame.stream_id); it != h2.in_flight_cancels.end()) {
-                                it->second.request_stop();
-                                h2.in_flight_cancels.erase(it);
-                            }
+                            h2.in_flight_cancels.cancel_and_erase(frame.stream_id);
                             for (auto pit = h2.pending_completions.begin(); pit != h2.pending_completions.end();) {
                                 if (pit->stream_id == frame.stream_id) {
                                     if (pit->response.sendfile_fd >= 0) sys::close_fd(pit->response.sendfile_fd);
@@ -4329,7 +4798,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 bool is_loopback = false;
                 ConnGcraLease gcra_lease{};
                 http3::ServerConnection conn;
-                std::unordered_map<std::uint64_t, std::stop_source> in_flight_cancels;
+                FlatCancelMap<std::uint64_t> in_flight_cancels;
 
                 H3PeerState(const quic::QuicConnectionConfig& qcfg,
                             quic::ConnectionId lscid,
@@ -4347,7 +4816,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
             };
 
-            std::unordered_map<quic::ConnectionId, std::shared_ptr<H3PeerState>, quic::ConnectionIdHash> by_cid;
+            FlatCidMap<std::shared_ptr<H3PeerState>> by_cid{128};
             std::vector<std::shared_ptr<H3PeerState>> peers;
             peers.reserve(64);
 
@@ -4429,8 +4898,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                          Router::MatchResult matched, bool already_admitted, WorkerLane lane) -> std::optional<Response> {
                 impl_->server_stats.add(ServerStat::WorkerPool);
                 auto req_ptr = std::make_shared<Request>(std::move(req));
-                auto [cit, _] = peer.in_flight_cancels.try_emplace(stream_id);
-                std::stop_token cancel = cit->second.get_token();
+                auto [src_ptr, _] = peer.in_flight_cancels.try_emplace(stream_id);
+                std::stop_token cancel = src_ptr->get_token();
                 const quic::ConnectionId cid = peer.local_scid;
                 const bool is_bulk = (lane == WorkerLane::BulkExport);
                 if (is_bulk) {
@@ -4480,8 +4949,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             auto* impl = held->impl.get();
                             const auto meta = matched.meta;
                             auto post = [impl, held, cancel](std::function<void()> work) -> bool {
-                                std::lock_guard lock(impl->resume_gate.mu);
-                                if (impl->resume_gate.closed || cancel.stop_requested()) return false;
+                                auto rg = impl->resume_gate.try_enter();
+                                if (!rg || cancel.stop_requested()) return false;
                                 try {
                                     return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
                                         if (!cancel.stop_requested() &&
@@ -4491,8 +4960,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             };
                             (*resp.deferred_work)(*req_ptr, cancel,
                                 [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
-                                    std::lock_guard lock(impl->resume_gate.mu);
-                                    if (impl->resume_gate.closed || cancel.stop_requested()) return;
+                                    auto rg = impl->resume_gate.try_enter();
+                                    if (!rg || cancel.stop_requested()) return;
                                     try {
                                         if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
                                                                         work = std::move(work)] {
@@ -4573,19 +5042,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             auto make_on_reset = [](H3PeerState& peer) {
                 return [&peer](std::uint64_t stream_id) {
-                    if (auto it = peer.in_flight_cancels.find(stream_id); it != peer.in_flight_cancels.end()) {
-                        it->second.request_stop();
-                        peer.in_flight_cancels.erase(it);
-                    }
+                    peer.in_flight_cancels.cancel_and_erase(stream_id);
                 };
             };
 
             auto erase_peer = [&](const std::shared_ptr<H3PeerState>& peer) {
-                for (auto& [sid, src] : peer->in_flight_cancels) src.request_stop();
-                peer->in_flight_cancels.clear();
+                peer->in_flight_cancels.cancel_all();
                 by_cid.erase(peer->local_scid);
-                if (auto it = by_cid.find(peer->orig_dcid); it != by_cid.end() && it->second.get() == peer.get()) {
-                    by_cid.erase(it);
+                if (auto* found = by_cid.find(peer->orig_dcid); found && found->get() == peer.get()) {
+                    by_cid.erase(peer->orig_dcid);
                 }
             };
 
@@ -4597,12 +5062,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // 1. Drain completed async WorkPool responses & async file chunk reads (wait-free MPSC!)
                 if (h3_ctx->completed.has_ready()) {
                     h3_ctx->completed.try_drain([&](CompletedH3Resp& item) {
-                        auto it = by_cid.find(item.cid);
-                        if (it == by_cid.end()) {
+                        auto* found = by_cid.find(item.cid);
+                        if (!found) {
                             if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
                             return;
                         }
-                        auto& peer = *it->second;
+                        auto& peer = **found;
                         peer.in_flight_cancels.erase(item.stream_id);
                         (void)peer.conn.complete(item.stream_id, std::move(item.resp),
                                                  http3::ResponseMeta{item.trace_id, impl_->alt_svc_header});
@@ -4613,9 +5078,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::array<H3PeerState*, Impl::H2FileReadCap> ready_peers{};
                     std::size_t ready_cnt = 0;
                     h3_ctx->completed_file_reads.try_drain([&](CompletedH3FileRead& item) {
-                        auto it = by_cid.find(item.cid);
-                        if (it == by_cid.end()) return;
-                        auto& peer = *it->second;
+                        auto* found = by_cid.find(item.cid);
+                        if (!found) return;
+                        auto& peer = **found;
                         if (peer.conn.complete_file_read(item.stream_id, item.read)) {
                             bool seen = false;
                             for (std::size_t k = 0; k < ready_cnt; ++k) {
@@ -4651,8 +5116,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         quic::ParsedPacketHeader hdr{};
                         if (!quic::parse_packet_header(dg, kLocalCidLen, hdr)) continue;
 
-                        if (auto it = by_cid.find(hdr.dcid); it != by_cid.end()) {
-                            auto peer = it->second;
+                        if (auto* found = by_cid.find(hdr.dcid)) {
+                            auto peer = *found;
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);

@@ -611,7 +611,86 @@ void test_pqc_tls13_tcp_and_x509() {
         require(cli.feed_encrypted(s2c, cli_plain, cli_ack) &&
                 std::string_view(reinterpret_cast<const char*>(cli_plain.data()), cli_plain.size()) == "PQC_SERVER_REPLY_OK",
                 "Client decrypted PQ-TLS 1.3 server record bit-exact");
+
+        // Coalesced scatter-gather encrypt_app_data_iov + stack-direct encrypt_app_data_into + partial split-feed
+        const std::string p0 = "HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n";
+        const std::string p1 = "SCATTER_";
+        const std::string p2 = "COALESCED_!";
+        const std::array<std::span<const std::uint8_t>, 3> parts = {
+            as_bytes(p0), as_bytes(p1), as_bytes(p2)
+        };
+        std::array<std::uint8_t, 512> stack_rec{};
+        const std::size_t stack_len = srv.encrypt_app_data_into(parts, stack_rec.data(), stack_rec.size());
+        require(stack_len == 5 + (p0.size() + p1.size() + p2.size() + 1) + 16,
+                "encrypt_app_data_into coalesces 3 spans into 1 single PQ-TLS 1.3 wire record");
+        cli_plain.clear();
+        // Feed in 2 split TCP chunks (7 bytes then remainder) to exercise buffered wire_rx_head_ path!
+        require(cli.feed_encrypted(std::span<const std::uint8_t>(stack_rec.data(), 7), cli_plain, cli_ack) &&
+                cli_plain.empty(),
+                "Partial TLS 1.3 record buffers cleanly without emitting plaintext");
+        require(cli.feed_encrypted(std::span<const std::uint8_t>(stack_rec.data() + 7, stack_len - 7), cli_plain, cli_ack) &&
+                std::string_view(reinterpret_cast<const char*>(cli_plain.data()), cli_plain.size()) == (p0 + p1 + p2),
+                "Client decrypted split coalesced PQ-TLS 1.3 stack record bit-exact");
+
+        // Multi-record scatter-gather (>16 KiB across 4 misaligned parts)
+        std::string large_a(13, 'x');
+        std::string large_b(16380, 'y');
+        std::string large_c(7, 'z');
+        std::string large_d(2100, 'w');
+        const std::array<std::span<const std::uint8_t>, 4> big_parts = {
+            as_bytes(large_a), as_bytes(large_b), as_bytes(large_c), as_bytes(large_d)
+        };
+        s2c.clear();
+        srv.encrypt_app_data_iov(big_parts, s2c);
+        cli_plain.clear();
+        require(cli.feed_encrypted(s2c, cli_plain, cli_ack) &&
+                std::string_view(reinterpret_cast<const char*>(cli_plain.data()), cli_plain.size()) ==
+                    (large_a + large_b + large_c + large_d),
+                "Client decrypted multi-record coalesced encrypt_app_data_iov bit-exact");
+
+        // Tamper rejection: flipping 1 bit in ciphertext must fail closed and leave out_app_plain untouched!
+        c2s.clear();
+        cli.encrypt_app_data(as_bytes("SECRET_PAYLOAD"), c2s);
+        c2s[c2s.size() - 5] ^= 0x01u;
+        srv_plain = "PREFIX_";
+        srv_ack.clear();
+        require(!srv.feed_encrypted(c2s, srv_plain, srv_ack) && srv_plain == "PREFIX_",
+                "Server fails closed on tampered PQ-TLS 1.3 record without leaking plaintext");
     };
+
+    // Verify AesGcmContext::seal_with_trailer matches AesGcmContext::seal bit-exact across misaligned multi-part spans
+    {
+        std::array<std::uint8_t, 32> key{};
+        std::array<std::uint8_t, 12> nonce{};
+        for (std::size_t i = 0; i < 32; ++i) key[i] = static_cast<std::uint8_t>(i * 11 + 3);
+        for (std::size_t i = 0; i < 12; ++i) nonce[i] = static_cast<std::uint8_t>(i * 7 + 5);
+        const std::array<std::uint8_t, 5> aad = {23, 3, 3, 0x01, 0x02};
+        for (bool use_256 : {false, true}) {
+            crypto::AesGcmContext ctx;
+            if (use_256) ctx.init_aes256(key);
+            else ctx.init_aes128(std::span<const std::uint8_t, 16>(key.data(), 16));
+            const std::array<std::size_t, 6> lens = {0, 1, 7, 15, 64, 193};
+            std::vector<std::vector<std::uint8_t>> chunks(lens.size());
+            std::vector<std::uint8_t> flat;
+            for (std::size_t ci = 0; ci < lens.size(); ++ci) {
+                chunks[ci].resize(lens[ci]);
+                for (std::size_t k = 0; k < lens[ci]; ++k) {
+                    chunks[ci][k] = static_cast<std::uint8_t>((ci * 37 + k * 13 + 1) & 0xFFu);
+                }
+                flat.insert(flat.end(), chunks[ci].begin(), chunks[ci].end());
+            }
+            constexpr std::uint8_t kTrailer = 23u;
+            flat.push_back(kTrailer);
+            std::vector<std::uint8_t> ct_ref(flat.size()), ct_iov(flat.size());
+            std::array<std::uint8_t, 16> tag_ref{}, tag_iov{};
+            ctx.seal(nonce, aad, flat, ct_ref.data(), tag_ref);
+            std::array<std::span<const std::uint8_t>, 6> spans{};
+            for (std::size_t ci = 0; ci < lens.size(); ++ci) spans[ci] = chunks[ci];
+            ctx.seal_with_trailer(nonce, aad, spans, kTrailer, ct_iov.data(), tag_iov);
+            require(ct_ref == ct_iov && tag_ref == tag_iov,
+                    "AesGcmContext::seal_with_trailer matches contiguous seal bit-exact");
+        }
+    }
 
     run_tcp_tls(true, "127.0.0.1", true, true);
     run_tcp_tls(false, "blog.example.internal", true, true);

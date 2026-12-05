@@ -348,6 +348,16 @@ private:
 
 struct PublicArticleSfc;
 
+struct TransparentStrHashCtx {
+    using is_transparent = void;
+    [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    [[nodiscard]] std::size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
 struct PublicSnapshot {
     static constexpr std::size_t kArticlePrewarmLimit = 1200;
     static constexpr std::size_t kRelatedCandidateWindow = 121;
@@ -383,7 +393,7 @@ struct PublicSnapshot {
     std::vector<contracts::TagItem> tags;
     std::vector<std::int32_t> tag_counts;
     FlatIntMap<std::int32_t, std::size_t> tag_index_by_id;
-    std::unordered_map<std::string, std::size_t> tag_index_by_name;
+    std::unordered_map<std::string, std::size_t, TransparentStrHashCtx, std::equal_to<>> tag_index_by_name;
 
     // Zero-DB Public Media Projection (V2 PublishedMediaProjection parity)
     std::unordered_map<PublishedMediaKey, PublishedMediaMeta, PublishedMediaKeyHash> published_media;
@@ -427,10 +437,10 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_index_shell_en_gzip;
     std::vector<std::uint8_t> preencoded_admin_shell_html;
     std::vector<std::uint8_t> preencoded_admin_shell_gzip;
-    std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_blobs;
-    std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_html;
-    std::unordered_map<std::string, PrecompressedBlob> preencoded_site_pages_en_html;
-    std::unordered_map<std::string, bool> site_page_configured;
+    std::unordered_map<std::string, PrecompressedBlob, TransparentStrHashCtx, std::equal_to<>> preencoded_site_pages_blobs;
+    std::unordered_map<std::string, PrecompressedBlob, TransparentStrHashCtx, std::equal_to<>> preencoded_site_pages_html;
+    std::unordered_map<std::string, PrecompressedBlob, TransparentStrHashCtx, std::equal_to<>> preencoded_site_pages_en_html;
+    std::unordered_map<std::string, bool, TransparentStrHashCtx, std::equal_to<>> site_page_configured;
     std::array<std::uint8_t, 48> site_pages_input_sha{};
 
     contracts::PublicSearchEngine search_engine;

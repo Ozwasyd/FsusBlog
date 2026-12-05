@@ -2802,6 +2802,112 @@ void AesGcmContext::seal(
 #endif
 }
 
+void AesGcmContext::seal_with_trailer(
+    std::span<const std::uint8_t, 12> nonce,
+    std::span<const std::uint8_t> aad,
+    std::span<const std::span<const std::uint8_t>> parts,
+    std::uint8_t trailer,
+    std::uint8_t* dst_ciphertext,
+    std::array<std::uint8_t, 16>& out_tag) const noexcept {
+    alignas(16) std::uint8_t j0[16]{};
+    std::memcpy(j0, nonce.data(), 12);
+    j0[15] = 1;
+    alignas(16) std::uint8_t cur_j0[16];
+    std::memcpy(cur_j0, j0, 16);
+    std::uint32_t cur_ctr = 1u;
+    alignas(16) std::uint8_t carry[16]{};
+    std::size_t carry_len = 0;
+    std::size_t total_len = 0;
+    std::uint8_t* dp = dst_ciphertext;
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+    const AesGcmArm64View gcm{
+        reinterpret_cast<const uint8x16_t*>(rk_.data()),
+        reinterpret_cast<const uint64x2_t*>(ghash_powers_.data()),
+        rounds_};
+    uint64x2_t y = gcm.ghash_span(vdupq_n_u64(0), aad);
+    auto seal_chunk = [&](std::span<const std::uint8_t> src) noexcept {
+        y = (rounds_ == 10)
+            ? gcm.gctr_8way_stitched<AesGcmArm64View::GcmMode::SealHashDst, 10>(cur_j0, src, dp, y)
+            : gcm.gctr_8way_stitched<AesGcmArm64View::GcmMode::SealHashDst, 14>(cur_j0, src, dp, y);
+        dp += src.size();
+        cur_ctr += static_cast<std::uint32_t>((src.size() + 15u) >> 4);
+        write_u32_be(cur_j0 + 12, cur_ctr);
+    };
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
+    const AesGcmX86View gcm{
+        reinterpret_cast<const __m128i*>(rk_.data()),
+        reinterpret_cast<const __m128i*>(ghash_powers_.data()),
+        rounds_};
+    __m128i y = gcm.ghash_span(_mm_setzero_si128(), aad);
+    auto seal_chunk = [&](std::span<const std::uint8_t> src) noexcept {
+        y = (rounds_ == 10)
+            ? gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 10>(cur_j0, src, dp, y)
+            : gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 14>(cur_j0, src, dp, y);
+        dp += src.size();
+        cur_ctr += static_cast<std::uint32_t>((src.size() + 15u) >> 4);
+        write_u32_be(cur_j0 + 12, cur_ctr);
+    };
+#else
+    AesScheduleScalar ks;
+    ks.rk = rk_;
+    ks.rounds = rounds_;
+    auto seal_chunk = [&](std::span<const std::uint8_t> src) noexcept {
+        std::array<std::uint8_t, 16> cb{};
+        std::memcpy(cb.data(), cur_j0, 16);
+        aes_gctr(ks, cb, src, dp);
+        dp += src.size();
+        cur_ctr += static_cast<std::uint32_t>((src.size() + 15u) >> 4);
+        write_u32_be(cur_j0 + 12, cur_ctr);
+    };
+#endif
+
+    for (const auto& part : parts) {
+        if (part.empty()) continue;
+        const std::uint8_t* sp = part.data();
+        std::size_t rem = part.size();
+        total_len += rem;
+        if (carry_len > 0) {
+            const std::size_t take = std::min<std::size_t>(16u - carry_len, rem);
+            std::memcpy(carry + carry_len, sp, take);
+            carry_len += take;
+            sp += take;
+            rem -= take;
+            if (carry_len == 16u) {
+                seal_chunk(std::span<const std::uint8_t>(carry, 16u));
+                carry_len = 0;
+            }
+        }
+        if (rem >= 16u) {
+            const std::size_t bulk = rem & ~std::size_t{15u};
+            seal_chunk(std::span<const std::uint8_t>(sp, bulk));
+            sp += bulk;
+            rem -= bulk;
+        }
+        if (rem > 0) {
+            std::memcpy(carry, sp, rem);
+            carry_len = rem;
+        }
+    }
+    carry[carry_len++] = trailer;
+    total_len += 1u;
+    seal_chunk(std::span<const std::uint8_t>(carry, carry_len));
+    secure_zero(std::span<std::uint8_t>(carry, sizeof(carry)));
+
+#if (defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)) || \
+    ((defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__))
+    out_tag = gcm.finalize_tag(y, aad.size(), total_len, j0);
+#else
+    std::array<std::uint8_t, 16> h{};
+    std::memcpy(h.data(), ghash_powers_.data(), 16);
+    std::array<std::uint8_t, 16> j0_arr{};
+    std::memcpy(j0_arr.data(), j0, 16);
+    auto s = compute_ghash(h, aad, std::span<const std::uint8_t>(dst_ciphertext, total_len));
+    auto ej0 = ks.encrypt_block(j0_arr);
+    for (std::size_t i = 0; i < 16; ++i) out_tag[i] = s[i] ^ ej0[i];
+#endif
+}
+
 bool AesGcmContext::open(
     std::span<const std::uint8_t, 12> nonce,
     std::span<const std::uint8_t> aad,
