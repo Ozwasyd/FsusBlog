@@ -1035,7 +1035,10 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
 
 [[nodiscard]] std::shared_ptr<HotArticlesProjection> build_hot_projection_from_ptrs(
     const std::shared_ptr<const PublicSnapshot>& snap,
-    std::span<const contracts::PublishedArticleRecord* const> ranked_ptrs) {
+    std::span<const contracts::PublishedArticleRecord* const> ranked_ptrs,
+    const HotArticlesProjection* prev_hot = nullptr,
+    std::size_t reuse_prefix = 0,
+    std::size_t worker_limit = 0) {
     auto proj = std::make_shared<HotArticlesProjection>();
     proj->generation = snap->generation;
     proj->generation_header = snap->generation_header;
@@ -1045,16 +1048,19 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     for (const auto* article : ranked_ptrs.first(max_sz)) {
         proj->ranked_views.emplace_back(article->id, article->views);
     }
+    const bool valid_prev = prev_hot != nullptr &&
+        prev_hot->frames_by_size.size() == wire::limits::PublicArticleHotMaxSize + 1 &&
+        prev_hot->etags_by_size.size() == wire::limits::PublicArticleHotMaxSize + 1;
+    const std::size_t safe_reuse = valid_prev ? std::min(reuse_prefix, max_sz) : 0;
+    if (valid_prev && safe_reuse == max_sz && prev_hot->ranked_views.size() == max_sz) {
+        proj->frames_by_size = prev_hot->frames_by_size;
+        proj->etags_by_size = prev_hot->etags_by_size;
+        return proj;
+    }
+
     proj->frames_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
     proj->etags_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
-    for (std::size_t sz = 1; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
-        std::size_t take = std::min(sz, max_sz);
-        if (sz > max_sz && max_sz > 0) {
-            // Identical to max_sz slice — copy once
-            proj->frames_by_size[sz] = proj->frames_by_size[max_sz];
-            proj->etags_by_size[sz] = proj->etags_by_size[max_sz];
-            continue;
-        }
+    auto encode_one = [&](std::size_t sz, std::size_t take) {
         auto frame = contracts::encode_article_hot_frame_ptrs(snap->generation, ranked_ptrs.first(take));
         auto dig = crypto::Sha384::hash(frame);
         std::string etag;
@@ -1064,6 +1070,31 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
         etag.push_back('"');
         proj->etags_by_size[sz] = std::move(etag);
         proj->frames_by_size[sz] = make_precompressed(std::move(frame));
+    };
+
+    if (max_sz == 0) {
+        encode_one(1, 0);
+        for (std::size_t sz = 2; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
+            proj->frames_by_size[sz] = proj->frames_by_size[1];
+            proj->etags_by_size[sz] = proj->etags_by_size[1];
+        }
+        return proj;
+    }
+
+    for (std::size_t sz = 1; sz <= safe_reuse; ++sz) {
+        proj->frames_by_size[sz] = prev_hot->frames_by_size[sz];
+        proj->etags_by_size[sz] = prev_hot->etags_by_size[sz];
+    }
+    const std::size_t to_build = max_sz - safe_reuse;
+    if (to_build > 0) {
+        sys::run_bounded_cpu_batch(to_build, worker_limit, [&](std::size_t idx) {
+            const std::size_t sz = safe_reuse + 1 + idx;
+            encode_one(sz, sz);
+        });
+    }
+    for (std::size_t sz = max_sz + 1; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
+        proj->frames_by_size[sz] = proj->frames_by_size[max_sz];
+        proj->etags_by_size[sz] = proj->etags_by_size[max_sz];
     }
     return proj;
 }
@@ -1828,10 +1859,20 @@ void Publications::refresh_hot_articles_from_db(pg::PgPool& pool, pg::DbClass db
             })) {
             return;
         }
+        std::size_t same_prefix = 0;
+        if (same_snapshot) {
+            const std::size_t cmp_n = std::min(current->ranked_views.size(), overlay.size());
+            while (same_prefix < cmp_n &&
+                   current->ranked_views[same_prefix].first == overlay[same_prefix].id &&
+                   current->ranked_views[same_prefix].second == overlay[same_prefix].views) {
+                ++same_prefix;
+            }
+        }
         std::vector<const contracts::PublishedArticleRecord*> ranked;
         ranked.reserve(overlay.size());
         for (const auto& rec : overlay) ranked.push_back(&rec);
-        auto hot = build_hot_projection_from_ptrs(snap, ranked);
+        auto hot = build_hot_projection_from_ptrs(
+            snap, ranked, same_snapshot ? current.get() : nullptr, same_prefix, caps_.snapshot_prewarm_workers);
         if (lease_.is_current()) (void)store_hot_if_current(std::move(hot));
     } catch (...) {}
 }
@@ -2309,25 +2350,38 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             }
         }
 
-        FlatIntMap<std::int32_t, const SnapshotBuildInput::RawCatRow*> category_rows;
-        category_rows.reserve(raw_cats.size());
-        for (const auto& c : raw_cats) category_rows.emplace(c.id, &c);
-        FlatIntMap<std::int32_t, const SnapshotBuildInput::RawTagRow*> tag_rows;
-        tag_rows.reserve(raw_tags.size());
-        for (const auto& t : raw_tags) tag_rows.emplace(t.id, &t);
         snap->articles_by_category.reserve(raw_cats.size());
         snap->articles_by_tag.reserve(raw_tags.size());
         snap->category_index_by_id.reserve(raw_cats.size());
         snap->tag_index_by_id.reserve(raw_tags.size());
+        FlatIntMap<std::int32_t, std::uint32_t> category_rows;
+        category_rows.reserve(raw_cats.size());
+        for (std::size_t i = 0; i < raw_cats.size(); ++i) {
+            category_rows.emplace(raw_cats[i].id, static_cast<std::uint32_t>(i));
+        }
+        FlatIntMap<std::int32_t, std::uint32_t> tag_rows;
+        tag_rows.reserve(raw_tags.size());
+        for (std::size_t i = 0; i < raw_tags.size(); ++i) {
+            tag_rows.emplace(raw_tags[i].id, static_cast<std::uint32_t>(i));
+        }
+        std::vector<std::vector<std::uint32_t>> cat_postings(raw_cats.size());
+        std::vector<std::vector<std::uint32_t>> tag_postings(raw_tags.size());
 
         snap->article_literal_text.reserve(snap->articles.size());
         for (std::size_t row_i = 0; row_i < snap->articles.size(); ++row_i) {
             auto& rec = snap->articles[row_i];
+            const auto pos_idx = static_cast<std::uint32_t>(row_i);
             snap->article_literal_text.push_back({rec.title(), rec.summary()});
             if (input.article_has_category[row_i]) {
                 if (const auto row = category_rows.find(rec.category_id); row != category_rows.end()) {
-                    rec.category_name = row->second->name;
+                    const std::uint32_t cidx = row->second;
+                    rec.category_name = raw_cats[cidx].name;
+                    if (rec.category_id > 0) cat_postings[cidx].push_back(pos_idx);
+                } else if (rec.category_id > 0) {
+                    snap->articles_by_category[rec.category_id].push_back(pos_idx);
                 }
+            } else if (rec.category_id > 0) {
+                snap->articles_by_category[rec.category_id].push_back(pos_idx);
             }
             if (!tag_offsets.empty() && tag_offsets[row_i] != tag_offsets[row_i + 1]) {
                 const auto start = tag_offsets[row_i];
@@ -2336,20 +2390,15 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 rec.tags.reserve(ids.size());
                 for (const auto id : ids) {
                     if (auto row = tag_rows.find(id); row != tag_rows.end()) {
-                        const auto& t = *row->second;
+                        const std::uint32_t tidx = row->second;
+                        const auto& t = raw_tags[tidx];
                         rec.tags.push_back({t.id, t.name});
+                        tag_postings[tidx].push_back(pos_idx);
                     }
                 }
             }
             if (auto rit = rights_by_article.find(rec.id); rit != rights_by_article.end()) {
                 rec.rights = std::move(rit->second);
-            }
-            const auto pos_idx = static_cast<std::uint32_t>(row_i);
-            if (rec.category_id > 0) {
-                snap->articles_by_category[rec.category_id].push_back(pos_idx);
-            }
-            for (const auto& tag : rec.tags) {
-                snap->articles_by_tag[tag.id].push_back(pos_idx);
             }
             if (row_i < 20) {
                 if (prev_snap) {
@@ -2379,25 +2428,38 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         }
         input.media_by_article.clear();
 
-        const auto article_count = [](const auto& postings, std::int32_t id) {
-            const auto it = postings.find(id);
-            return it == postings.end() ? 0 : static_cast<std::int32_t>(it->second.size());
-        };
         snap->categories.reserve(raw_cats.size());
-        for (auto& cr : raw_cats) {
+        for (std::size_t i = 0; i < raw_cats.size(); ++i) {
+            auto& cr = raw_cats[i];
+            std::int32_t cnt = 0;
+            if (!cat_postings[i].empty()) {
+                cnt = static_cast<std::int32_t>(cat_postings[i].size());
+                auto [it, inserted] = snap->articles_by_category.emplace(cr.id, std::move(cat_postings[i]));
+                if (!inserted) {
+                    it->second.insert(it->second.end(), cat_postings[i].begin(), cat_postings[i].end());
+                    cnt = static_cast<std::int32_t>(it->second.size());
+                }
+            } else if (auto it = snap->articles_by_category.find(cr.id); it != snap->articles_by_category.end()) {
+                cnt = static_cast<std::int32_t>(it->second.size());
+            }
             snap->category_index_by_id[cr.id] = snap->categories.size();
             snap->categories.push_back(contracts::CategoryItem{
-                cr.id, std::move(cr.name), std::move(cr.desc), article_count(snap->articles_by_category, cr.id)
+                cr.id, std::move(cr.name), std::move(cr.desc), cnt
             });
         }
         snap->tags.reserve(raw_tags.size());
         snap->tag_counts.reserve(raw_tags.size());
-        for (auto& tr : raw_tags) {
+        for (std::size_t i = 0; i < raw_tags.size(); ++i) {
+            auto& tr = raw_tags[i];
+            const std::int32_t cnt = static_cast<std::int32_t>(tag_postings[i].size());
+            if (!tag_postings[i].empty()) {
+                snap->articles_by_tag.emplace(tr.id, std::move(tag_postings[i]));
+            }
             std::size_t idx = snap->tags.size();
             snap->tag_index_by_id[tr.id] = idx;
             snap->tag_index_by_name[tr.name] = idx;
             snap->tags.push_back(contracts::TagItem{tr.id, std::move(tr.name), std::move(tr.desc)});
-            snap->tag_counts.push_back(article_count(snap->articles_by_tag, tr.id));
+            snap->tag_counts.push_back(cnt);
         }
     }
 
@@ -2480,9 +2542,39 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             fp, use_sfc ? sfc : nullptr, std::nullopt, neighbors, source.article_sfc_chrome_meta);
     };
 
+    // Fast inline reuse pre-pass avoids waking worker threads when warm rebuilds reuse prewarmed artifacts verbatim.
     std::vector<std::shared_ptr<const PublishedArticleArtifact>> ready(prewarm_n);
-    sys::run_bounded_cpu_batch(prewarm_n, caps_.snapshot_prewarm_workers,
-        [&](std::size_t i) { ready[i] = prepare_article(i); });
+    if (can_reuse_same_base && prewarm_n > 0) {
+        std::vector<std::size_t> misses;
+        for (std::size_t i = 0; i < prewarm_n; ++i) {
+            const auto& a = source.articles[i];
+            const auto* sfc = source.article_sfc.get();
+            const bool use_sfc = sfc && (sfc->article_id ? *sfc->article_id == a.id : i < kArticleSfcPrewarmLimit);
+            const std::uint32_t prev_slot = reused_prev_slot[i];
+            if ((!use_sfc || same_article_chrome) && prev_slot != std::numeric_limits<std::uint32_t>::max()) [[likely]] {
+                const bool has_pm = source.articles_with_published_media.contains(a.id);
+                const bool has_cov = has_pm || !a.cover_url.empty();
+                const bool include_neighbors = use_sfc && sfc->has_neighbor_slot;
+                if (auto pit = prev_snap->prewarmed_articles.find(a.id);
+                    pit != prev_snap->prewarmed_articles.end() && pit->second &&
+                    pit->second->has_cover == has_cov && pit->second->sfc_requested == use_sfc &&
+                    article_artifact_meta_equal(a, prev_snap->articles[prev_slot]) &&
+                    (!include_neighbors ||
+                     article_sfc_neighbors(source.articles, i) == article_sfc_neighbors(prev_snap->articles, prev_slot))) [[likely]] {
+                    ready[i] = pit->second;
+                    continue;
+                }
+            }
+            misses.push_back(i);
+        }
+        if (!misses.empty()) {
+            sys::run_bounded_cpu_batch(misses.size(), caps_.snapshot_prewarm_workers,
+                [&](std::size_t idx) { ready[misses[idx]] = prepare_article(misses[idx]); });
+        }
+    } else {
+        sys::run_bounded_cpu_batch(prewarm_n, caps_.snapshot_prewarm_workers,
+            [&](std::size_t i) { ready[i] = prepare_article(i); });
+    }
     snap->prewarmed_articles.reserve(prewarm_n + (extra_sfc.has_value() ? 1 : 0));
     for (std::size_t i = 0; i < prewarm_n; ++i) {
         snap->prewarmed_articles.emplace(source.articles[i].id, std::move(ready[i]));
@@ -2491,17 +2583,53 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->prewarmed_articles.emplace(source.articles[*extra_sfc].id, prepare_article(*extra_sfc));
     }
 
-    // Pre-sort popular article index order (zero PublishedArticleRecord copies!)
-    snap->popular_article_order.resize(snap->articles.size());
-    std::iota(snap->popular_article_order.begin(), snap->popular_article_order.end(), 0u);
-    std::sort(snap->popular_article_order.begin(), snap->popular_article_order.end(), [&](std::uint32_t ix, std::uint32_t iy) {
-        const auto& x = snap->articles[ix];
-        const auto& y = snap->articles[iy];
-        if (x.views != y.views) return x.views > y.views;
-        return x.id > y.id;
-    });
+    // Pre-sort popular article index order using packed (views, id) sort keys (zero random PublishedArticleRecord cache misses!)
+    {
+        const std::size_t n = snap->articles.size();
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> sort_keys;
+        sort_keys.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& a = snap->articles[i];
+            const std::uint64_t key =
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a.views) ^ 0x80000000u) << 32) |
+                (static_cast<std::uint32_t>(a.id) ^ 0x80000000u);
+            sort_keys.emplace_back(key, static_cast<std::uint32_t>(i));
+        }
+        std::sort(sort_keys.begin(), sort_keys.end(), [](const auto& x, const auto& y) noexcept {
+            return x.first > y.first;
+        });
+        snap->popular_article_order.resize(n);
+        for (std::size_t i = 0; i < n; ++i) snap->popular_article_order[i] = sort_keys[i].second;
+    }
 
     // Pre-encode hottest 3 listing pages (Home10, Home20, Archive10 — V2 PublicListProjection parity!)
+    // Reuse verbatim when total count, cursor generation (if paginated), and every list-encoded article field match prev_snap.
+    auto list_prefix_same = [&](std::size_t take) -> bool {
+        if (!prev_snap || prev_snap->articles.size() != snap->articles.size()) return false;
+        if (take < snap->articles.size() && prev_snap->generation != snap->generation) return false;
+        for (std::size_t i = 0; i < take; ++i) {
+            const auto& a = snap->articles[i];
+            const auto& p = prev_snap->articles[i];
+            if (a.id != p.id || a.views != p.views || a.created_at_ms != p.created_at_ms ||
+                a.category_id != p.category_id || a.scheduled_at_ms != p.scheduled_at_ms ||
+                a.published_at_ms != p.published_at_ms || a.revision != p.revision ||
+                a.revision_no != p.revision_no || a.published_generation != p.published_generation ||
+                a.publication_no != p.publication_no) {
+                return false;
+            }
+            if (a.category_id > 0 && a.category_name != p.category_name) return false;
+            if (a.tags.size() != p.tags.size()) return false;
+            for (std::size_t t = 0; t < a.tags.size(); ++t) {
+                if (a.tags[t].id != p.tags[t].id || a.tags[t].name != p.tags[t].name) return false;
+            }
+            if (reused_prev_slot[i] != i && (a.title() != p.title() || a.summary() != p.summary())) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool same_top_10 = list_prefix_same(std::min<std::size_t>(10, snap->articles.size()));
+    const bool same_top_20 = same_top_10 && list_prefix_same(std::min<std::size_t>(20, snap->articles.size()));
     auto preencode_list_page = [&](std::string_view scope_tag, std::size_t sz) -> PrecompressedBlob {
         std::size_t take = std::min(sz, snap->articles.size());
         std::vector<const contracts::PublishedArticleRecord*> ptrs;
@@ -2515,14 +2643,47 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         return make_precompressed(contracts::encode_article_list_frame_ptrs(
             snap->generation, static_cast<std::int32_t>(snap->articles.size()), ptrs, next_cur));
     };
-    snap->preencoded_home_10 = preencode_list_page("home", 10);
-    snap->preencoded_home_20 = preencode_list_page("home", 20);
-    snap->preencoded_archive_10 = preencode_list_page("archive", 10);
+    if (same_top_10 && !prev_snap->preencoded_home_10.raw.empty()) [[likely]] {
+        snap->preencoded_home_10 = prev_snap->preencoded_home_10;
+    } else {
+        snap->preencoded_home_10 = preencode_list_page("home", 10);
+    }
+    if (same_top_20 && !prev_snap->preencoded_home_20.raw.empty()) [[likely]] {
+        snap->preencoded_home_20 = prev_snap->preencoded_home_20;
+    } else {
+        snap->preencoded_home_20 = preencode_list_page("home", 20);
+    }
+    if (same_top_10 && !prev_snap->preencoded_archive_10.raw.empty()) [[likely]] {
+        snap->preencoded_archive_10 = prev_snap->preencoded_archive_10;
+    } else {
+        snap->preencoded_archive_10 = preencode_list_page("archive", 10);
+    }
 
-    snap->preencoded_categories_aeds = contracts::encode_category_list_frame(snap->generation, snap->categories);
-    snap->preencoded_categories_gzip = maybe_precompress_gzip(snap->preencoded_categories_aeds);
-    snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
-    snap->preencoded_tags_gzip = maybe_precompress_gzip(snap->preencoded_tags_aeds);
+    const bool same_categories_frame = prev_snap && !prev_snap->preencoded_categories_aeds.empty() &&
+        prev_snap->categories.size() == snap->categories.size() &&
+        std::ranges::equal(snap->categories, prev_snap->categories, [](const auto& a, const auto& b) {
+            return a.id == b.id && a.article_count == b.article_count && a.name == b.name;
+        });
+    if (same_categories_frame) [[likely]] {
+        snap->preencoded_categories_aeds = prev_snap->preencoded_categories_aeds;
+        snap->preencoded_categories_gzip = prev_snap->preencoded_categories_gzip;
+    } else {
+        snap->preencoded_categories_aeds = contracts::encode_category_list_frame(snap->generation, snap->categories);
+        snap->preencoded_categories_gzip = maybe_precompress_gzip(snap->preencoded_categories_aeds);
+    }
+    const bool same_tags_frame = prev_snap && !prev_snap->preencoded_tags_aeds.empty() &&
+        prev_snap->tags.size() == snap->tags.size() &&
+        prev_snap->tag_counts == snap->tag_counts &&
+        std::ranges::equal(snap->tags, prev_snap->tags, [](const auto& a, const auto& b) {
+            return a.id == b.id && a.name == b.name;
+        });
+    if (same_tags_frame) [[likely]] {
+        snap->preencoded_tags_aeds = prev_snap->preencoded_tags_aeds;
+        snap->preencoded_tags_gzip = prev_snap->preencoded_tags_gzip;
+    } else {
+        snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
+        snap->preencoded_tags_gzip = maybe_precompress_gzip(snap->preencoded_tags_aeds);
+    }
     const bool same_seo = prev_snap && seo_settings_equal(prev_snap->seo, snap->seo);
     const bool same_compliance = prev_snap && compliance_settings_equal(prev_snap->compliance, snap->compliance);
     if (same_seo && !prev_snap->preencoded_seo_aeds.empty()) {
@@ -2536,14 +2697,42 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->preencoded_compliance_aeds = contracts::encode_compliance_config_frame(snap->compliance);
     }
 
-    // Pre-encode ALL Hot Articles slices (1..PublicArticleHotMaxSize) + SHA-256 ETags + Gzip
+    // Pre-encode ALL Hot Articles slices (1..PublicArticleHotMaxSize) + SHA-384 ETags + Gzip
+    // (reuses matching prefix from prev_hot bound to prev_snap; parallelizes any fresh/changed slices!)
     std::shared_ptr<HotArticlesProjection> hot_proj;
     {
         const std::size_t hot_n = std::min<std::size_t>(wire::limits::PublicArticleHotMaxSize, snap->popular_article_order.size());
         std::vector<const contracts::PublishedArticleRecord*> hot_ptrs;
         hot_ptrs.reserve(hot_n);
         for (std::size_t i = 0; i < hot_n; ++i) hot_ptrs.push_back(&snap->articles[snap->popular_article_order[i]]);
-        hot_proj = build_hot_projection_from_ptrs(snap, hot_ptrs);
+        auto prev_hot = prev_snap ? current_hot() : std::shared_ptr<const HotArticlesProjection>{};
+        const bool hot_bound_to_prev = prev_hot && prev_snap &&
+            prev_hot->bound_snapshot.lock().get() == prev_snap.get() &&
+            prev_hot->frames_by_size.size() == wire::limits::PublicArticleHotMaxSize + 1 &&
+            prev_hot->etags_by_size.size() == wire::limits::PublicArticleHotMaxSize + 1;
+        std::size_t same_hot_prefix = 0;
+        if (hot_bound_to_prev) {
+            const std::size_t cmp_n = std::min(hot_n, prev_hot->ranked_views.size());
+            while (same_hot_prefix < cmp_n) {
+                const auto* cur = hot_ptrs[same_hot_prefix];
+                if (prev_hot->ranked_views[same_hot_prefix].first != cur->id ||
+                    prev_hot->ranked_views[same_hot_prefix].second != cur->views) {
+                    break;
+                }
+                const std::size_t cur_slot = snap->popular_article_order[same_hot_prefix];
+                if (reused_prev_slot[cur_slot] == std::numeric_limits<std::uint32_t>::max()) {
+                    const auto pit = prev_snap->article_index_by_id.find(cur->id);
+                    if (pit == prev_snap->article_index_by_id.end() ||
+                        prev_snap->articles[pit->second].title() != cur->title()) {
+                        break;
+                    }
+                }
+                ++same_hot_prefix;
+            }
+        }
+        hot_proj = build_hot_projection_from_ptrs(
+            snap, hot_ptrs, hot_bound_to_prev ? prev_hot.get() : nullptr, same_hot_prefix,
+            caps_.snapshot_prewarm_workers);
     }
 
     static constexpr std::array<std::string_view, 4> kKnownSlugs = {"about", "privacy", "guidelines", "copyright"};

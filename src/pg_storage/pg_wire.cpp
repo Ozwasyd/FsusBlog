@@ -1014,11 +1014,16 @@ std::span<std::uint8_t> wire_detail::MessageReader::writable() noexcept {
     if (needed_ > BufferCapacity) return {overflow_.get() + overflow_filled_, needed_ - overflow_filled_};
     if (begin_ == end_) {
         begin_ = end_ = 0;
-    } else if (BufferCapacity - begin_ < (needed_ != 0 ? needed_ : 5)) {
+    } else {
         const auto available = end_ - begin_;
-        std::memmove(buffer_.data(), buffer_.data() + begin_, available);
-        begin_ = 0;
-        end_ = available;
+        const std::size_t min_needed = (needed_ != 0 ? needed_ : 5);
+        // Compact before short tail reads as well as when the remaining frame cannot fit at begin_.
+        if (BufferCapacity - begin_ < min_needed ||
+            (BufferCapacity - end_ < 8192 && available <= 8192)) {
+            std::memmove(buffer_.data(), buffer_.data() + begin_, available);
+            begin_ = 0;
+            end_ = available;
+        }
     }
     return std::span(buffer_).subspan(end_);
 }

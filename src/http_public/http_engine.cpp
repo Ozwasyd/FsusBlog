@@ -23,7 +23,7 @@ namespace {
 
 inline void cpu_pause_hint() noexcept {
 #if defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
+    asm volatile("isb" ::: "memory");
 #elif defined(__x86_64__) || defined(_M_X64)
     asm volatile("pause" ::: "memory");
 #endif
@@ -2964,7 +2964,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return static_cast<std::ptrdiff_t>(accepted);
                 };
                 for (unsigned i = 0; i < 32 && !h2.output.empty(); ++i) {
-                    last = h2.output.flush(http2::OutputQueue::WriteRef(writer));
+                    last = h2.output.flush_wide(http2::OutputQueue::WriteRef(writer));
                     if (last == http2::WriteResult::Failed) return last;
                     if (last == http2::WriteResult::Progress) cs.last_activity_ns = now_ns;
                     else break;
@@ -3686,7 +3686,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             return offload_h2_stream(cs, stream_id, request, std::move(matched), now_ns, true, resp.worker_lane);
                         }
                         impl_->server_stats.add(ServerStat::FastInline);
-                        resp.materialize_lifetime_guard();
+                        // Keep RcuBorrowPin stack-borrowed through synchronous http2::Connection::respond();
+                        // respond() promotes to lifetime_guard only if the body cannot copy into OutputQueue::copy_slab_.
                         return resp;
                     }
                     return offload_h2_stream(cs, stream_id, request, std::move(matched), now_ns, false, WorkerLane::General);
@@ -3702,8 +3703,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
 
                 // 2. Receive incoming bytes directly into bounded per-connection buffer (adaptive recv quantum)
-                auto drain_tls_into_h2 = [&]() {
-                    if (!cs.tls) return;
+                auto drain_tls_into_h2 = [&]() -> bool {
+                    if (!cs.tls) return false;
+                    bool drained = false;
                     while (cs.in_consumed < cs.in_buf.size()) {
                         const auto buffered_now = h2.input_end - h2.consumed;
                         if (buffered_now >= H2ConnState::InputCap) break;
@@ -3721,6 +3723,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         std::memcpy(h2.input.data() + h2.input_end, cs.in_buf.data() + cs.in_consumed, take);
                         h2.input_end += take;
                         cs.in_consumed += take;
+                        drained = true;
                     }
                     if (cs.in_consumed == cs.in_buf.size()) {
                         cs.in_buf.clear();
@@ -3730,6 +3733,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         h2.read_eof = true;
                         if (!h2.connection.active() && h2.pending_completions.empty()) h2.closing = true;
                     }
+                    return drained;
                 };
                 if (cs.tls) {
                     if (readable && !h2.closing && !h2.read_eof && h2.output.can_accept() &&
@@ -3828,8 +3832,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (h2.consumed == h2.input_end) {
                         h2.consumed = h2.input_end = 0;
                     }
+                    bool tls_drained = false;
                     if (cs.tls && cs.in_consumed < cs.in_buf.size()) {
-                        drain_tls_into_h2();
+                        tls_drained = drain_tls_into_h2();
                     }
 
                     // 3c. Pump flow-controlled DATA frames (memory & file-backed) with adaptive frame sizing
@@ -3850,10 +3855,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (wr == http2::WriteResult::Blocked) write_blocked = true;
                     }
 
-                    const bool has_unparsed_complete = (!h2.closing && h2.consumed < h2.input_end && !incomplete_frame);
+                    const bool has_unparsed_complete = (!h2.closing && h2.consumed < h2.input_end && (!incomplete_frame || tls_drained));
                     const bool has_more_completions = (!h2.closing && !h2.pending_completions.empty());
                     const bool has_more_data = (!h2.closing && h2.connection.has_ready_data_now(now_ns));
                     more_buffered_work = has_unparsed_complete || has_more_completions || has_more_data;
+                    if (!more_buffered_work && h2.output.empty()) break;
                     if (!progressed && !more_buffered_work) break;
                 }
 
@@ -4526,6 +4532,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                         .initial_pressure = impl_->current_pressure(),
                                         .alt_svc_header = impl_->alt_svc_header,
                                         .is_tls = (cs.tls != nullptr),
+                                        .inline_single_frame_data = true,
                                     });
                                     if (tail > 0) {
                                         std::memcpy(cs.h2->input.data(), ptr + http2::ClientPreface.size(), tail);
@@ -4662,6 +4669,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 .initial_pressure = impl_->current_pressure(),
                                 .alt_svc_header = impl_->alt_svc_header,
                                 .is_tls = (cs.tls != nullptr),
+                                .inline_single_frame_data = true,
                             });
                             if (tail > 0) {
                                 std::memcpy(cs.h2->input.data(), cs.in_buf.data() + http2::ClientPreface.size(), tail);
@@ -5033,7 +5041,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             return offload_h3_stream(p, stream_id, request, std::move(matched), true, resp.worker_lane);
                         }
                         impl_->server_stats.add(ServerStat::FastInline);
-                        resp.materialize_lifetime_guard();
+                        // Keep RcuBorrowPin stack-borrowed through synchronous http3::ServerConnection::respond_on_stream();
+                        // respond_on_stream() copies <=OutboundDataFrameChunk into QUIC send buffers and only promotes on spill.
                         return resp;
                     }
                     return offload_h3_stream(p, stream_id, request, std::move(matched), false, WorkerLane::General);

@@ -524,6 +524,7 @@ void emit_value(std::vector<std::uint8_t>& out, std::string_view value) {
 
 bool ResponseEncoder::begin(int status) {
     out_.clear();
+    if (out_.capacity() < 512) out_.reserve(512);
     started_ = status >= 100 && status <= 599 && status != 101;
     if (!started_) return false;
     fields_ = 1;
@@ -592,6 +593,69 @@ bool ResponseEncoder::append_static_name(std::uint8_t static_idx, std::string_vi
     return true;
 }
 
+bool ResponseEncoder::append_content_type(std::string_view type) {
+    if (!started_ || fields_ >= MaxFields) return false;
+    struct FixedCt {
+        std::string_view value;
+        std::array<std::uint8_t, 40> wire{};
+        std::size_t wire_len = 0;
+        std::size_t list_bytes = 0;
+    };
+    static const auto kFixed = [] {
+        constexpr std::array<std::string_view, 4> kTypes = {
+            "application/octet-stream",
+            "text/html; charset=utf-8",
+            "text/javascript; charset=utf-8",
+            "text/css; charset=utf-8",
+        };
+        std::array<FixedCt, 4> entries{};
+        for (std::size_t i = 0; i < kTypes.size(); ++i) {
+            std::vector<std::uint8_t> tmp;
+            ResponseEncoder enc(tmp);
+            (void)enc.begin(200);
+            const std::size_t w0 = tmp.size();
+            const std::size_t l0 = enc.header_list_bytes();
+            (void)enc.append_static_name(31, kTypes[i]);
+            entries[i].value = kTypes[i];
+            entries[i].wire_len = tmp.size() - w0;
+            std::memcpy(entries[i].wire.data(), tmp.data() + w0, entries[i].wire_len);
+            entries[i].list_bytes = enc.header_list_bytes() - l0;
+        }
+        return entries;
+    }();
+    for (const auto& entry : kFixed) {
+        if (type == entry.value) {
+            if (remaining_ < entry.list_bytes) return false;
+            out_.insert(out_.end(), entry.wire.data(), entry.wire.data() + entry.wire_len);
+            remaining_ -= entry.list_bytes;
+            ++fields_;
+            return true;
+        }
+    }
+    return append_static_name(31, type);
+}
+
+bool ResponseEncoder::append_content_length(std::size_t size) {
+    char digits[32];
+    const auto [last, ec] = std::to_chars(digits, digits + sizeof(digits), size);
+    if (ec != std::errc{}) return false;
+    const std::size_t dlen = static_cast<std::size_t>(last - digits);
+    constexpr std::size_t kNameLen = 14; // "content-length" (static idx 28)
+    const std::size_t cost = 32 + kNameLen + dlen;
+    if (!started_ || fields_ >= MaxFields || remaining_ < cost) return false;
+    // Static index 28 (4-bit prefix): 0x0f, 28 - 15 = 13 (0x0d), then 7-bit string len (< 127) + ASCII digits.
+    const std::size_t cur = out_.size();
+    out_.resize(cur + 3 + dlen);
+    std::uint8_t* w = out_.data() + cur;
+    w[0] = 0x0fu;
+    w[1] = 0x0du;
+    w[2] = static_cast<std::uint8_t>(dlen);
+    std::memcpy(w + 3, digits, dlen);
+    remaining_ -= cost;
+    ++fields_;
+    return true;
+}
+
 bool ResponseEncoder::append_known_lower(std::string_view lower_name, std::string_view value, bool never_index) {
     if (!started_ || fields_ >= MaxFields || lower_name.empty() || remaining_ < 32 ||
         lower_name.size() > remaining_ - 32 || value.size() > remaining_ - 32 - lower_name.size()) return false;
@@ -631,6 +695,33 @@ bool ResponseEncoder::append_static_security_headers() {
         }
     };
     static const StaticSecBlock block;
+    if (!started_ || fields_ + block.field_count > MaxFields || remaining_ < block.list_bytes) {
+        return false;
+    }
+    out_.insert(out_.end(), block.bytes.begin(), block.bytes.end());
+    remaining_ -= block.list_bytes;
+    fields_ += block.field_count;
+    return true;
+}
+
+bool ResponseEncoder::append_static_security_headers_with_hsts() {
+    struct StaticSecHstsBlock {
+        std::vector<std::uint8_t> bytes;
+        std::size_t list_bytes = 0;
+        std::size_t field_count = 6;
+        StaticSecHstsBlock() {
+            std::vector<std::uint8_t> tmp;
+            ResponseEncoder enc(tmp);
+            (void)enc.begin(200);
+            const std::size_t wire_start = tmp.size();
+            const std::size_t list_start = enc.header_list_bytes();
+            (void)enc.append_static_security_headers();
+            (void)enc.append_static_hsts();
+            bytes.assign(tmp.begin() + static_cast<std::ptrdiff_t>(wire_start), tmp.end());
+            list_bytes = enc.header_list_bytes() - list_start;
+        }
+    };
+    static const StaticSecHstsBlock block;
     if (!started_ || fields_ + block.field_count > MaxFields || remaining_ < block.list_bytes) {
         return false;
     }

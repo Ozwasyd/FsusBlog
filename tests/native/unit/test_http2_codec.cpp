@@ -1591,6 +1591,175 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
     }
 }
 
+void test_http2_phase35_inline_data_and_slab_coalesce() {
+    using namespace http2;
+    const auto req_hdr_block = *from_hex("828684410f7777772e6578616d706c652e636f6d");
+
+    // 1. Inline single-frame DATA+END_STREAM with zero-atomic RcuBorrowPin copy_slab_ decoupling
+    //    + 8 pipelined streams coalesced into ONE single IoSpan!
+    {
+        struct SnapBuf {
+            std::vector<std::uint8_t> body;
+            std::atomic<bool>* alive = nullptr;
+            ~SnapBuf() {
+                if (alive) alive->store(false, std::memory_order_release);
+            }
+        };
+        std::atomic<bool> snap1_alive{true};
+        WaitFreeStripedRcu<SnapBuf> rcu;
+        {
+            auto s1 = std::make_shared<SnapBuf>();
+            s1->body.assign(1495, 0x6Bu);
+            s1->alive = &snap1_alive;
+            rcu.store(std::move(s1));
+        }
+
+        ConnectionConfig cfg{};
+        cfg.max_concurrent_streams = 16;
+        cfg.inline_single_frame_data = true;
+        Connection conn(cfg);
+        OutputQueue queue;
+        const auto sink = [&](auto hdr, auto pay, const Connection::Owner& owner) {
+            return queue.push(hdr, pay, owner);
+        };
+        check(conn.begin(sink), "Phase35 H2 begin");
+        // Flush initial SETTINGS + WINDOW_UPDATE so copy_slab_ starts fresh at offset 0.
+        const OutputQueue::Write drain_init = [](auto spans, bool&) -> std::ptrdiff_t {
+            std::ptrdiff_t total = 0;
+            for (const auto& s : spans) total += static_cast<std::ptrdiff_t>(s.size);
+            return total;
+        };
+        while (!queue.empty()) check(queue.flush(drain_init) == WriteResult::Progress, "Flush initial H2 preface");
+        check(conn.accept(FrameView{{}, 0, 4, 0}, sink,
+                          [](std::uint32_t, http::Request&) -> std::optional<http::Response> { return std::nullopt; }),
+              "Accept client SETTINGS");
+        while (!queue.empty()) check(queue.flush(drain_init) == WriteResult::Progress, "Flush SETTINGS ACK");
+
+        // Dispatch 8 concurrent streams synchronously; all 8 HEADERS + 8 DATA(END_STREAM) emit inline with ZERO pump()!
+        for (std::uint32_t i = 0; i < 8; ++i) {
+            const std::uint32_t sid = 1 + i * 2;
+            check(conn.accept(FrameView{req_hdr_block, sid, 1, 0x05}, sink,
+                              [&](std::uint32_t, http::Request&) -> std::optional<http::Response> {
+                                  auto guard = rcu.read_guard();
+                                  const auto span = std::span<const std::uint8_t>(guard->body);
+                                  return http::Response::aeds_shared_pinned(guard.detach_pin(), span, 200);
+                              }),
+                  "Inline single-frame H2 accept succeeds");
+        }
+        check(!conn.active() && conn.pump(sink) == 0,
+              "All 8 inline single-frame H2 streams complete without requiring pump()");
+
+        // Swap RCU & reclaim BEFORE flushing OutputQueue: because copy_slab_ copied <=8 KiB payload synchronously
+        // with empty Owner{}, snap1 is ALREADY reclaimable (0 shared_ptr refcount atomics on PublicSnapshot!).
+        for (int g = 0; g < 20; ++g) {
+            auto next = std::make_shared<SnapBuf>();
+            next->body.assign(32, static_cast<std::uint8_t>(g));
+            rcu.store(std::move(next));
+        }
+        rcu.try_reclaim_retired([](std::shared_ptr<const SnapBuf>) noexcept {});
+        check(!snap1_alive.load(std::memory_order_acquire),
+              "Zero-atomic RcuBorrowPin copy-slab fast path leaves zero snapshot refs in OutputQueue");
+
+        std::size_t flush_span_count = 0;
+        std::vector<std::uint8_t> wire_bytes;
+        const OutputQueue::Write collect = [&](auto spans, bool&) -> std::ptrdiff_t {
+            flush_span_count += spans.size();
+            std::ptrdiff_t n = 0;
+            for (const auto& s : spans) {
+                wire_bytes.insert(wire_bytes.end(), s.data, s.data + s.size);
+                n += static_cast<std::ptrdiff_t>(s.size);
+            }
+            return n;
+        };
+        check(queue.flush(collect) == WriteResult::Progress && queue.empty(),
+              "Single OutputQueue::flush drains all 16 coalesced HEADERS+DATA frames");
+        check(flush_span_count == 1,
+              "Contiguous copy_slab_ header+payload packing coalesces 8 HEADERS + 8 DATA into ONE single IoSpan");
+
+        // Parse every single wire frame back and verify all 8 streams received exact HEADERS + 1495B DATA(END_STREAM).
+        std::size_t off = 0;
+        std::size_t hdr_frames = 0, data_frames = 0;
+        hpack::Decoder hdec;
+        std::vector<hpack::Header> decoded;
+        while (off < wire_bytes.size()) {
+            FrameView fv;
+            check(read_frame(std::span(wire_bytes).subspan(off), DefaultMaxFramePayload, fv) == FrameState::Ready,
+                  "Parsed coalesced H2 frame");
+            off += fv.wire_size();
+            if (fv.type == 1) {
+                ++hdr_frames;
+                check(hdec.decode(fv.payload, decoded) == hpack::DecodeStatus::Ok, "Decode Phase35 HPACK block");
+                bool saw_ct = false, saw_cl = false;
+                for (const auto& h : decoded) {
+                    if (h.name == "content-type" && h.value == "application/octet-stream") saw_ct = true;
+                    if (h.name == "content-length" && h.value == "1495") saw_cl = true;
+                }
+                check(saw_ct && saw_cl, "HPACK append_content_type & append_content_length decode cleanly");
+            } else if (fv.type == 0) {
+                ++data_frames;
+                check((fv.flags & 1u) != 0 && fv.payload.size() == 1495 &&
+                      std::all_of(fv.payload.begin(), fv.payload.end(), [](std::uint8_t b) { return b == 0x6Bu; }),
+                      "Inline DATA(END_STREAM) carries exact 1495B payload");
+            }
+        }
+        check(hdr_frames == 8 && data_frames == 8, "Exactly 8 HEADERS + 8 DATA frames emitted");
+    }
+
+    // 2. Lossless sink-backpressure fallback on inline DATA (both <=8 KiB copy path and >8 KiB pinned path)
+    for (const std::size_t body_sz : {std::size_t{2048}, std::size_t{12288}}) {
+        ConnectionConfig cfg{};
+        cfg.inline_single_frame_data = true;
+        Connection conn(cfg);
+        bool reject_data = false;
+        std::vector<std::uint8_t> delivered_data;
+        const Connection::Sink selective_sink = [&](auto hdr, auto pay, const Connection::Owner&) {
+            if (hdr[3] == 0 && reject_data) return false;
+            if (hdr[3] == 0) delivered_data.insert(delivered_data.end(), pay.begin(), pay.end());
+            return true;
+        };
+        check(conn.begin(selective_sink) &&
+              conn.accept(FrameView{{}, 0, 4, 0}, selective_sink,
+                          [](std::uint32_t, http::Request&) -> std::optional<http::Response> { return std::nullopt; }),
+              "Begin fallback fixture");
+        reject_data = true;
+        const std::vector<std::uint8_t> expected(body_sz, 0x3Cu);
+        check(conn.accept(FrameView{req_hdr_block, 1, 1, 0x05}, selective_sink,
+                          [&](std::uint32_t, http::Request&) -> std::optional<http::Response> {
+                              return http::Response::bytes_owned(expected, "application/octet-stream", 200);
+                          }),
+              "Inline DATA rejection falls back cleanly without tearing down connection");
+        check(conn.active() && delivered_data.empty(), "Stream remains queued for pump() after DATA sink backpressure");
+        reject_data = false;
+        const auto pumped = conn.pump(selective_sink);
+        check(pumped.has_value() && *pumped == body_sz && !conn.active() && delivered_data == expected,
+              "Subsequent pump() delivers exact fallback DATA payload");
+    }
+
+    // 3. HPACK append_static_security_headers_with_hsts & all 4 fixed content-type encodings
+    {
+        std::vector<std::uint8_t> blk;
+        hpack::ResponseEncoder enc(blk);
+        check(enc.begin(200) &&
+              enc.append_content_type("text/html; charset=utf-8") &&
+              enc.append_content_length(0) &&
+              enc.append_static_security_headers_with_hsts(),
+              "Encode combined static security + HSTS HPACK block");
+        hpack::Decoder dec;
+        std::vector<hpack::Header> out;
+        check(dec.decode(blk, out) == hpack::DecodeStatus::Ok, "Decode combined static security + HSTS HPACK block");
+        bool saw_hsts = false, saw_csp = false, saw_html = false, saw_cl0 = false;
+        for (const auto& h : out) {
+            if (h.name == "strict-transport-security") saw_hsts = true;
+            if (h.name == "content-security-policy") saw_csp = true;
+            if (h.name == "content-type" && h.value == "text/html; charset=utf-8") saw_html = true;
+            if (h.name == "content-length" && h.value == "0") saw_cl0 = true;
+        }
+        check(saw_hsts && saw_csp && saw_html && saw_cl0,
+              "Combined HPACK block preserves HTML content-type, content-length:0, CSP, and HSTS");
+    }
+    std::cout << "  [PASS] Phase 35 H2 Inline Single-Frame DATA, Zero-Atomic Copy-Slab Coalescing & Fallback\n";
+}
+
 const fsus::test::Registrar reg_h2_frames{"http2", "frame_codec", fsus::test::Tier::Fast, test_http2_frame_codec};
 const fsus::test::Registrar reg_h2_hpack{"http2", "hpack", fsus::test::Tier::Fast, test_http2_hpack};
 const fsus::test::Registrar reg_h2_ingress{"http2", "connection_ingress", fsus::test::Tier::Fast, test_http2_connection_ingress};
@@ -1606,5 +1775,6 @@ const fsus::test::Registrar reg_h2_gather{"http2", "output_gather_batch", fsus::
 const fsus::test::Registrar reg_h2_interleaved{"http2", "interleaved_output_owners", fsus::test::Tier::Fast, test_http2_interleaved_output_owners};
 const fsus::test::Registrar reg_h2_ring{"http2", "output_ring_wraparound", fsus::test::Tier::Fast, test_http2_output_ring_wraparound};
 const fsus::test::Registrar reg_h2_p12{"http2", "phase12_slab_shared_pin_and_fast_headers", fsus::test::Tier::Fast, test_http2_phase12_slab_shared_pin_and_fast_headers};
+const fsus::test::Registrar reg_h2_p35{"http2", "phase35_inline_data_and_slab_coalesce", fsus::test::Tier::Fast, test_http2_phase35_inline_data_and_slab_coalesce};
 
 } // namespace

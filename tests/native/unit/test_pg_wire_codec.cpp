@@ -82,6 +82,24 @@ void test_pg_incremental_message_reader() {
         check(rx.take(out) && out.type == 'I' && !rx.has_buffered(), "PG decoder resumes with next message");
         ++type;
     }
+
+    // Proactive tail compaction: fill near BufferCapacity with a small split tail frame,
+    // verify writable() compacts instead of forcing a tiny tail read, and preserves exact payload.
+    {
+        const auto filler = frame('D', MessageReader::BufferCapacity - 600);
+        const auto tail_msg = frame('D', 500);
+        std::vector<std::uint8_t> combined(filler);
+        combined.insert(combined.end(), tail_msg.begin(), tail_msg.begin() + 200);
+        feed(combined);
+        check(rx.take(out) && out.body.size() == MessageReader::BufferCapacity - 600, "Take bulk filler frame");
+        check(!rx.take(out), "Tail split frame waits for remaining 305 bytes");
+        const auto room_after_compact = rx.writable();
+        check(room_after_compact.size() >= MessageReader::BufferCapacity - 256,
+              "Proactive tail compaction restores full read window instead of short tail read");
+        feed(std::span(tail_msg).subspan(200));
+        check(rx.take(out) && std::ranges::equal(out.body, std::span(tail_msg).subspan(5)),
+              "Proactively compacted split PG frame preserves exact payload");
+    }
 }
 
 void test_pg_wire_sbo_binary_arrays_and_rowview() {

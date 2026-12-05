@@ -45,9 +45,13 @@ public:
     [[nodiscard]] bool append(std::string_view name, std::string_view value, bool never_index = false);
     // Fast emitters for pre-validated server-managed lowercase response headers (still enforce value & list-size limits).
     [[nodiscard]] bool append_static_name(std::uint8_t static_idx, std::string_view value, bool never_index = false);
+    [[nodiscard]] bool append_content_type(std::string_view type);
+    [[nodiscard]] bool append_content_length(std::size_t size);
     [[nodiscard]] bool append_known_lower(std::string_view lower_name, std::string_view value, bool never_index = false);
     // Appends the five invariant FsusBlog security headers from one pre-encoded stateless HPACK block.
     [[nodiscard]] bool append_static_security_headers();
+    // Appends the five invariant FsusBlog security headers + HSTS in one single pre-encoded HPACK copy.
+    [[nodiscard]] bool append_static_security_headers_with_hsts();
     // Appends Strict-Transport-Security from one pre-encoded stateless HPACK entry.
     [[nodiscard]] bool append_static_hsts();
     [[nodiscard]] std::size_t header_list_bytes() const noexcept { return MaxHeaderListBytes - remaining_; }

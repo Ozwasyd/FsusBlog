@@ -764,10 +764,38 @@ void test_pg_hot_articles_refresh_parity() {
     const auto rebound = pubs.current_hot();
     require(rebuilt && rebuilt.get() != before.get() && rebuilt->generation == before->generation &&
             rebound && rebound->bound_snapshot.lock().get() == rebuilt.get() &&
-            rebound->frames_by_size[1].raw == changed->frames_by_size[1].raw,
+            rebound->frames_by_size[1].raw == changed->frames_by_size[1].raw &&
+            rebound->frames_by_size[40].raw == changed->frames_by_size[40].raw &&
+            rebound->etags_by_size[40] == changed->etags_by_size[40],
             "A new snapshot owns its ranking even when the generation and frame are identical");
+    // Unchanged warm rebuild reuses all list, taxonomy, hot, and search projections bit-for-bit
+    const auto rebuilt_same = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+    const auto rebound_same = pubs.current_hot();
+    require(rebuilt_same && rebuilt_same->generation == rebuilt->generation &&
+            rebuilt_same->preencoded_home_10.raw == rebuilt->preencoded_home_10.raw &&
+            rebuilt_same->preencoded_home_20.raw == rebuilt->preencoded_home_20.raw &&
+            rebuilt_same->preencoded_archive_10.raw == rebuilt->preencoded_archive_10.raw &&
+            rebuilt_same->preencoded_categories_aeds == rebuilt->preencoded_categories_aeds &&
+            rebuilt_same->preencoded_tags_aeds == rebuilt->preencoded_tags_aeds &&
+            rebound_same && rebound_same->frames_by_size[40].raw == rebound->frames_by_size[40].raw &&
+            rebound_same->etags_by_size[40] == rebound->etags_by_size[40] &&
+            rebuilt_same->search_engine.local_fspk_etag() == rebuilt->search_engine.local_fspk_etag() &&
+            rebuilt_same->search_engine.wide_manifest_digest() == rebuilt->search_engine.wide_manifest_digest(),
+            "Unchanged warm rebuild reuses exact list, taxonomy, hot, and search projections");
+    // Verify partial hot-prefix reuse + parallel tail rebuild when a mid-rank article's views change
+    const std::int32_t fifth_id = rebound_same->ranked_views[4].first;
+    const std::int32_t bumped_views = rebound_same->ranked_views[4].second + 1;
+    (void)db.execute_args("UPDATE public.article_read_total SET views=$2 WHERE article_id=$1", fifth_id, bumped_views);
+    const auto rebuilt_mid = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+    const auto hot_mid = pubs.current_hot();
+    require(hot_mid && hot_mid->bound_snapshot.lock().get() == rebuilt_mid.get() &&
+            hot_mid->frames_by_size[4].raw == rebound_same->frames_by_size[4].raw &&
+            hot_mid->etags_by_size[4] == rebound_same->etags_by_size[4] &&
+            hot_mid->frames_by_size[5].raw != rebound_same->frames_by_size[5].raw &&
+            hot_mid->etags_by_size[5] != rebound_same->etags_by_size[5],
+            "Partial hot-prefix reuse preserves slices 1..4 and updates slice 5+ cleanly");
     pubs.refresh_hot_articles_from_db(snapshot_pool, pg::DbClass::Background);
-    require(pubs.current_hot().get() == rebound.get(), "The new snapshot retains its own identical ranking");
+    require(pubs.current_hot().get() == hot_mid.get(), "The new snapshot retains its own identical ranking");
     lease.stop();
 }
 
