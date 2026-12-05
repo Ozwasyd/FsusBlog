@@ -137,6 +137,7 @@ Connection::Connection(Config cfg) noexcept
       pressure_(cfg.initial_pressure),
       adaptive_bdp_(cfg.adaptive_bdp),
       is_tls_(cfg.is_tls),
+      inline_single_frame_data_(cfg.inline_single_frame_data),
       alt_svc_header_(std::move(cfg.alt_svc_header)) {
     advertised_max_streams_ = target_streams_for(pressure_);
     acked_max_streams_ = advertised_max_streams_;
@@ -582,13 +583,11 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
         return stream_error(sink, id, Internal);
     }
     if (!no_content) {
-        if (const auto type = response.content_type(); !type.empty() && !encoder.append_static_name(31, type)) {
+        if (const auto type = response.content_type(); !type.empty() && !encoder.append_content_type(type)) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }
-        char digits[32];
-        const auto [last, ec] = std::to_chars(digits, digits + sizeof(digits), size);
-        if (ec != std::errc{} || !encoder.append_static_name(28, std::string_view(digits, last))) {
+        if (!encoder.append_content_length(size)) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }
@@ -659,8 +658,11 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }
-        if (!ov_nosniff && !ov_xfo && !ov_ref && !ov_perm && !ov_csp) {
-            if (!encoder.append_static_security_headers()) {
+        if (!ov_nosniff && !ov_xfo && !ov_ref && !ov_perm && !ov_csp) [[likely]] {
+            const bool sec_ok = (meta.is_https && !ov_hsts)
+                ? encoder.append_static_security_headers_with_hsts()
+                : encoder.append_static_security_headers();
+            if (!sec_ok) {
                 close_resp_fd();
                 return stream_error(sink, id, Internal);
             }
@@ -673,10 +675,10 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
                 close_resp_fd();
                 return stream_error(sink, id, Internal);
             }
-        }
-        if (meta.is_https && !ov_hsts && !encoder.append_static_hsts()) {
-            close_resp_fd();
-            return stream_error(sink, id, Internal);
+            if (meta.is_https && !ov_hsts && !encoder.append_static_hsts()) {
+                close_resp_fd();
+                return stream_error(sink, id, Internal);
+            }
         }
     }
 
@@ -710,6 +712,55 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
         replied_mask_ |= (ReadyMask{1} << slot);
         refresh_send_ready(slot);
     } else {
+        // Shortest-path inline single-frame DATA+END_STREAM emission (when configured and no prior streams are queued):
+        // - For <=8 KiB responses, copies header+body contiguously into OutputQueue::copy_slab_ with empty Owner{}
+        //   so Response::rcu_pin stays stack-borrowed (0 shared_ptr refcount atomics, 0 pump() pass, 1 coalesced IoSpan!).
+        // - For >8 KiB single-frame responses, emits DATA inline with promoted pin (0 pump() round-trip).
+        // - On any sink backpressure, cleanly falls back to queued pump() without dropping data or tearing down the conn.
+        if (inline_single_frame_data_ && send_ready_ == 0 && send_credit_ > 0 && stream.send_credit > 0) [[likely]] {
+            const std::size_t cap = recommended_data_frame_cap();
+            if (size <= cap &&
+                size <= static_cast<std::size_t>(send_credit_) &&
+                size <= static_cast<std::size_t>(stream.send_credit)) [[likely]] {
+                if (size <= InlineCopyDataLimit) [[likely]] {
+                    if (emit(sink, Data, End, id, body(response))) [[likely]] {
+                        send_credit_ -= static_cast<std::int64_t>(size);
+                        note_stream_completed();
+                        release(slot);
+                        return true;
+                    }
+                } else {
+                    response.materialize_lifetime_guard();
+                    Owner pin;
+                    std::span<const std::uint8_t> pinned_payload;
+                    const bool is_shared = !response.shared_body.empty();
+                    if (is_shared) {
+                        pinned_payload = response.shared_body;
+                        pin = make_zero_alloc_pin(std::move(response.lifetime_guard));
+                    } else {
+                        pin = std::make_shared<http::Response>(std::move(response));
+                        pinned_payload = pin->owned_body;
+                    }
+                    if (emit(sink, Data, End, id, pinned_payload, pin)) [[likely]] {
+                        send_credit_ -= static_cast<std::int64_t>(size);
+                        note_stream_completed();
+                        release(slot);
+                        return true;
+                    }
+                    owned_response_bytes_ += owned_cost;
+                    stream.owned_cost = owned_cost;
+                    buffered_ -= stream.received;
+                    stream.received = 0;
+                    stream.request.reset_non_headers_for_reuse();
+                    if (is_shared) stream.shared_body = pinned_payload;
+                    stream.response = std::move(pin);
+                    stream.replied = true;
+                    replied_mask_ |= (ReadyMask{1} << slot);
+                    refresh_send_ready(slot);
+                    return true;
+                }
+            }
+        }
         owned_response_bytes_ += owned_cost;
         stream.owned_cost = owned_cost;
         buffered_ -= stream.received;
@@ -721,7 +772,7 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
             // Zero-alloc aliased pin: keeps snapshot/cache lifetime_guard alive with 0 make_shared<Response>!
             stream.shared_body = response.shared_body;
             stream.response = make_zero_alloc_pin(std::move(response.lifetime_guard));
-        } else if (response.owned_body.size() <= 4096) {
+        } else if (response.owned_body.size() <= InlineCopyDataLimit) {
             // Small owned body: move vector onto Stream and let OutputQueue::copy_slab_ copy on emit (0 make_shared<Response>, 0 owners_ map!).
             stream.inline_owned_body = std::move(response.owned_body);
         } else {

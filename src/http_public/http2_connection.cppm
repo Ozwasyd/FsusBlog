@@ -22,6 +22,7 @@ struct ConnectionConfig {
     http::ServerPressureLevel initial_pressure = http::ServerPressureLevel::Normal;
     std::string alt_svc_header;
     bool is_tls = false;
+    bool inline_single_frame_data = false;
 };
 
 // Reactor-owned cleartext HTTP/2 (h2c) connection and stream state machine.
@@ -59,6 +60,7 @@ public:
     static constexpr std::uint32_t MaxConnRecvWindow = 8 * 1024 * 1024;
     static constexpr std::size_t MaxAdaptiveDataFrame = 64 * 1024;
     static constexpr std::size_t MaxBurstFileReadWindow = 256 * 1024;
+    static constexpr std::size_t InlineCopyDataLimit = 8192;
 
     Connection() = default;
     explicit Connection(Config cfg) noexcept;
@@ -201,6 +203,7 @@ private:
     http::ServerPressureLevel pressure_ = http::ServerPressureLevel::Normal;
     bool adaptive_bdp_ = true;
     bool is_tls_ = false;
+    bool inline_single_frame_data_ = false;
     std::string alt_svc_header_;
 
     // Opportunistic PING-based BDP estimator state

@@ -83,6 +83,7 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
             frame.prefix_size = static_cast<std::uint8_t>(FrameHeaderSize + payload.size());
         } else {
             const std::size_t plen = payload.size();
+            const std::size_t total = FrameHeaderSize + plen;
             bool placed_in_slab = false;
             if (plen <= CopySlabMaxEntry) [[likely]] {
                 if (!copy_slab_) [[unlikely]] {
@@ -93,33 +94,41 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
                     slab_tail_ = 0;
                 }
                 if (slab_used_ < CopySlabCap) {
+                    // Pack 9-byte HTTP/2 frame header + payload contiguously in copy_slab_ so consecutive
+                    // HEADERS + DATA frames coalesce into ONE single writev / PQ-TLS IoSpan!
                     if (slab_tail_ >= slab_head_) {
                         const std::size_t tail_room = CopySlabCap - slab_tail_;
-                        if (plen <= tail_room) {
+                        if (total <= tail_room) {
                             std::uint8_t* dst = copy_slab_.get() + slab_tail_;
-                            std::memcpy(dst, payload.data(), plen);
-                            slab_tail_ = (slab_tail_ + plen) & (CopySlabCap - 1);
-                            slab_used_ += plen;
-                            frame.slab_consume = static_cast<std::uint16_t>(plen);
-                            frame.data = {dst, plen};
+                            std::memcpy(dst, header.data(), FrameHeaderSize);
+                            std::memcpy(dst + FrameHeaderSize, payload.data(), plen);
+                            slab_tail_ = (slab_tail_ + total) & (CopySlabCap - 1);
+                            slab_used_ += total;
+                            frame.prefix_size = 0;
+                            frame.slab_consume = static_cast<std::uint32_t>(total);
+                            frame.data = {dst, total};
                             placed_in_slab = true;
-                        } else if (plen <= slab_head_) {
+                        } else if (total <= slab_head_) {
                             // Wrap contiguously to offset 0; include tail_room pad in slab_consume.
                             std::uint8_t* dst = copy_slab_.get();
-                            std::memcpy(dst, payload.data(), plen);
-                            slab_tail_ = plen;
-                            slab_used_ += tail_room + plen;
-                            frame.slab_consume = static_cast<std::uint16_t>(tail_room + plen);
-                            frame.data = {dst, plen};
+                            std::memcpy(dst, header.data(), FrameHeaderSize);
+                            std::memcpy(dst + FrameHeaderSize, payload.data(), plen);
+                            slab_tail_ = total;
+                            slab_used_ += tail_room + total;
+                            frame.prefix_size = 0;
+                            frame.slab_consume = static_cast<std::uint32_t>(tail_room + total);
+                            frame.data = {dst, total};
                             placed_in_slab = true;
                         }
-                    } else if (plen <= slab_head_ - slab_tail_) {
+                    } else if (total <= slab_head_ - slab_tail_) {
                         std::uint8_t* dst = copy_slab_.get() + slab_tail_;
-                        std::memcpy(dst, payload.data(), plen);
-                        slab_tail_ += plen;
-                        slab_used_ += plen;
-                        frame.slab_consume = static_cast<std::uint16_t>(plen);
-                        frame.data = {dst, plen};
+                        std::memcpy(dst, header.data(), FrameHeaderSize);
+                        std::memcpy(dst + FrameHeaderSize, payload.data(), plen);
+                        slab_tail_ += total;
+                        slab_used_ += total;
+                        frame.prefix_size = 0;
+                        frame.slab_consume = static_cast<std::uint32_t>(total);
+                        frame.data = {dst, total};
                         placed_in_slab = true;
                     }
                 }
@@ -160,10 +169,18 @@ WriteResult flush_impl(
         const auto prefix_skip = std::min<std::size_t>(frame.sent, frame.prefix_size);
         const auto prefix = std::span(frame.prefix).first(frame.prefix_size).subspan(prefix_skip);
         const auto rest = frame.data.subspan(frame.sent - prefix_skip);
-        const auto needed = static_cast<std::size_t>(!prefix.empty()) + static_cast<std::size_t>(!rest.empty());
+        const bool rest_coalesces =
+            !rest.empty() && prefix.empty() && span_count > 0 &&
+            spans[span_count - 1].data + spans[span_count - 1].size == rest.data();
+        const auto needed = static_cast<std::size_t>(!prefix.empty()) +
+                            static_cast<std::size_t>(!rest.empty() && !rest_coalesces);
         if (needed > spans.size() - span_count) break;
         if (!prefix.empty()) spans[span_count++] = {prefix.data(), prefix.size()};
-        if (!rest.empty()) spans[span_count++] = {rest.data(), rest.size()};
+        if (rest_coalesces) {
+            spans[span_count - 1].size += rest.size();
+        } else if (!rest.empty()) {
+            spans[span_count++] = {rest.data(), rest.size()};
+        }
         offered += prefix.size() + rest.size();
     }
     bool blocked = false;
@@ -211,6 +228,11 @@ WriteResult flush_impl(
 
 WriteResult OutputQueue::flush(WriteRef writer) {
     return flush_impl<16>(ring_data(), cap_, head_, count_, wire_, owned_, owners_,
+                          slab_head_, slab_tail_, slab_used_, CopySlabCap, writer);
+}
+
+WriteResult OutputQueue::flush_wide(WriteRef writer) {
+    return flush_impl<64>(ring_data(), cap_, head_, count_, wire_, owned_, owners_,
                           slab_head_, slab_tail_, slab_used_, CopySlabCap, writer);
 }
 

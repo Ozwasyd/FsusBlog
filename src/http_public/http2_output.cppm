@@ -32,6 +32,7 @@ public:
     [[nodiscard]] bool push(std::span<const std::uint8_t> header,
                             std::span<const std::uint8_t> payload, const Connection::Owner& owner);
     [[nodiscard]] WriteResult flush(WriteRef writer);
+    [[nodiscard]] WriteResult flush_wide(WriteRef writer);
     [[nodiscard]] WriteResult flush_fd(int fd) noexcept;
     [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
 
@@ -43,13 +44,13 @@ private:
     };
     static constexpr std::size_t InlinePayload = 8;
     static constexpr std::size_t InlineRingCap = 16;
-    static constexpr std::size_t CopySlabCap = 16384; // Power-of-two circular byte slab for zero-alloc HEADERS frames
-    static constexpr std::size_t CopySlabMaxEntry = 4096;
+    static constexpr std::size_t CopySlabCap = 65536; // Power-of-two circular byte slab for contiguous HEADERS+DATA coalescing
+    static constexpr std::size_t CopySlabMaxEntry = 8192;
     struct Frame {
         // Keep a small control payload adjacent to its header for writev.
         std::array<std::uint8_t, FrameHeaderSize + InlinePayload> prefix;
         std::uint8_t prefix_size = FrameHeaderSize;
-        std::uint16_t slab_consume = 0;
+        std::uint32_t slab_consume = 0;
         std::unique_ptr<std::uint8_t[]> copied;
         Connection::Owner pin; // Direct zero-map pin when owner has zero owned-body charge (shared snapshots / file chunks)
         std::span<const std::uint8_t> data;

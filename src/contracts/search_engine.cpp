@@ -2191,7 +2191,25 @@ void PublicSearchEngine::build_incremental(
 
     // 3. FSPK v4 Local & Wide Corpus Builder (Zero-copy shared pages + Cross-Gen Reuse + 32 MiB Disk Spool + FSPT Delta)
     std::size_t reused_pages = 0;
-    if (need_corpus) {
+    const bool exact_corpus_reuse =
+        need_corpus && prev_impl && pending.empty() &&
+        reused_cnt == articles.size() && reused_cnt == prev_impl->live_doc_count &&
+        !duplicate_previous_ids && prev_impl->generation == generation &&
+        build_local_corpus && build_wide_corpus &&
+        !prev_impl->local_pages.empty() && !prev_impl->wide_pages.empty() &&
+        !prev_impl->wide_spool_fd &&
+        (prev_impl->wide_pages.back().spool_offset + prev_impl->wide_pages.back().byte_length) <= wide_ram_cap_bytes;
+    if (exact_corpus_reuse) {
+        next->local_prefix_sha = prev_impl->local_prefix_sha;
+        next->local_etag = prev_impl->local_etag;
+        next->local_pages = prev_impl->local_pages;
+        next->v2_page_patches.resize(next->local_pages.size());
+        next->wide_manifest_aeds = prev_impl->wide_manifest_aeds;
+        next->wide_manifest_gzip = prev_impl->wide_manifest_gzip;
+        next->wide_manifest_digest_hex = prev_impl->wide_manifest_digest_hex;
+        next->wide_pages = prev_impl->wide_pages;
+        reused_pages = next->wide_pages.size();
+    } else if (need_corpus) {
         std::vector<const AnalyzedDoc*> asc = std::move(all_live_ptrs);
         std::sort(asc.begin(), asc.end(), [](const AnalyzedDoc* x, const AnalyzedDoc* y) {
             return x->article.id < y->article.id;

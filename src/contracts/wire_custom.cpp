@@ -14,7 +14,7 @@ inline void check_proto(bool cond, std::string_view msg) {
 }
 
 inline void check_utf8_no_nul(std::string_view s, std::size_t max_bytes, std::string_view msg) {
-    check_proto(s.size() <= max_bytes && !s.contains('\0') && is_valid_utf8(s), msg);
+    check_proto(s.size() <= max_bytes && is_valid_utf8_no_nul(s), msg);
 }
 
 inline void write_slice(std::uint8_t* slot, std::uint8_t* blob_base, std::string_view text, std::int32_t& offset) {
