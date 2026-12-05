@@ -20,7 +20,7 @@ import fsus.sys;
 import fsus.json;
 import fsus.secure_mem;
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA512)
+#if defined(__aarch64__)
 extern "C" void fsus_sha512_blocks_arm64(std::uint64_t state[8], const std::uint8_t* blocks, std::size_t nblocks) noexcept;
 #endif
 

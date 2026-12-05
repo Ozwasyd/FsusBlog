@@ -1,3 +1,11 @@
+module;
+
+#if defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
+
 module fsus.pqc;
 
 import std;
@@ -5,7 +13,7 @@ import fsus.types;
 import fsus.secure_mem;
 import fsus.drbg;
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA3)
+#if defined(__aarch64__)
 extern "C" void fsus_keccak_f1600_arm64(std::uint64_t state[25]) noexcept;
 extern "C" void fsus_keccak_f1600_x2_arm64(std::uint64_t state_x2[50]) noexcept;
 #endif
@@ -78,39 +86,72 @@ constexpr std::array<int, 24> kKeccakPi = {
     }
 }
 
+#if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)
+[[nodiscard]] bool arm64_has_sha3() noexcept {
+    static const bool supported = []() noexcept -> bool {
+#if defined(__APPLE__)
+        int val = 0;
+        std::size_t len = sizeof(val);
+        if (::sysctlbyname("hw.optional.arm.FEAT_SHA3", &val, &len, nullptr, 0) == 0 && val != 0) return true;
+        val = 0; len = sizeof(val);
+        if (::sysctlbyname("hw.optional.armv8_2_sha3", &val, &len, nullptr, 0) == 0 && val != 0) return true;
+        return false;
+#elif defined(__linux__)
+        constexpr unsigned long kHwcapSha3 = 1UL << 17;
+        return (::getauxval(AT_HWCAP) & kHwcapSha3) != 0;
+#else
+        return false;
+#endif
+    }();
+    return supported;
+}
+#endif
+
 } // namespace
 
 void keccak_f1600(std::uint64_t state[25]) noexcept {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SHA3)
     fsus_keccak_f1600_arm64(state);
-#else
-    keccak_f1600_scalar(state);
+    return;
+#elif defined(__aarch64__)
+    if (arm64_has_sha3()) {
+        fsus_keccak_f1600_arm64(state);
+        return;
+    }
 #endif
+    keccak_f1600_scalar(state);
 }
 
 void keccak_f1600_x4(std::uint64_t state_x4[100]) noexcept {
 #if defined(__x86_64__) && defined(__AVX2__)
     fsus_keccak_f1600_x4_avx2(state_x4);
-#elif defined(__aarch64__) && defined(__ARM_FEATURE_SHA3)
-    alignas(64) std::uint64_t pair0[50];
-    alignas(64) std::uint64_t pair1[50];
-    for (int i = 0; i < 25; ++i) {
-        pair0[2 * i + 0] = state_x4[4 * i + 0];
-        pair0[2 * i + 1] = state_x4[4 * i + 1];
-        pair1[2 * i + 0] = state_x4[4 * i + 2];
-        pair1[2 * i + 1] = state_x4[4 * i + 3];
+    return;
+#elif defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (arm64_has_sha3())
+#endif
+    {
+        alignas(64) std::uint64_t pair0[50];
+        alignas(64) std::uint64_t pair1[50];
+        for (int i = 0; i < 25; ++i) {
+            pair0[2 * i + 0] = state_x4[4 * i + 0];
+            pair0[2 * i + 1] = state_x4[4 * i + 1];
+            pair1[2 * i + 0] = state_x4[4 * i + 2];
+            pair1[2 * i + 1] = state_x4[4 * i + 3];
+        }
+        fsus_keccak_f1600_x2_arm64(pair0);
+        fsus_keccak_f1600_x2_arm64(pair1);
+        for (int i = 0; i < 25; ++i) {
+            state_x4[4 * i + 0] = pair0[2 * i + 0];
+            state_x4[4 * i + 1] = pair0[2 * i + 1];
+            state_x4[4 * i + 2] = pair1[2 * i + 0];
+            state_x4[4 * i + 3] = pair1[2 * i + 1];
+        }
+        sec::secure_zero(pair0, sizeof(pair0));
+        sec::secure_zero(pair1, sizeof(pair1));
+        return;
     }
-    fsus_keccak_f1600_x2_arm64(pair0);
-    fsus_keccak_f1600_x2_arm64(pair1);
-    for (int i = 0; i < 25; ++i) {
-        state_x4[4 * i + 0] = pair0[2 * i + 0];
-        state_x4[4 * i + 1] = pair0[2 * i + 1];
-        state_x4[4 * i + 2] = pair1[2 * i + 0];
-        state_x4[4 * i + 3] = pair1[2 * i + 1];
-    }
-    sec::secure_zero(pair0, sizeof(pair0));
-    sec::secure_zero(pair1, sizeof(pair1));
-#else
+#endif
     std::uint64_t lane[25];
     for (int w = 0; w < 4; ++w) {
         for (int i = 0; i < 25; ++i) lane[i] = state_x4[4 * i + w];
@@ -118,7 +159,6 @@ void keccak_f1600_x4(std::uint64_t state_x4[100]) noexcept {
         for (int i = 0; i < 25; ++i) state_x4[4 * i + w] = lane[i];
     }
     sec::secure_zero(lane, sizeof(lane));
-#endif
 }
 
 KeccakSponge::KeccakSponge(std::size_t rate_bytes, std::uint8_t domain_sep) noexcept

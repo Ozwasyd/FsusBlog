@@ -2,7 +2,8 @@
 // 25 lanes pinned in v0..v24 with zero stack spills across all 24 rounds.
 // Strictly constant-time (zero secret-dependent branches or memory accesses).
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA3)
+#if defined(__aarch64__)
+.arch armv8.2-a+sha3
 
 #if defined(__APPLE__)
 #define SYM(name) _##name
@@ -385,7 +386,7 @@ L_keccak_rc:
     .quad 0x0000000080000001
     .quad 0x8000000080008008
 
-#endif // __aarch64__ && __ARM_FEATURE_SHA3
+#endif // __aarch64__
 
 #if defined(__linux__) && defined(__ELF__)
     .section .note.GNU-stack,"",@progbits

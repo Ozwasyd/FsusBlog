@@ -40,6 +40,11 @@ module;
 #include <sys/sendfile.h>
 #include <sys/sysinfo.h>
 #endif
+#if !defined(__APPLE__)
+extern "C" {
+extern char** environ;
+}
+#endif
 
 module fsus.sys;
 
@@ -143,8 +148,7 @@ std::vector<std::pair<std::string, std::string>> environ_list() {
 #if defined(__APPLE__)
     char** envp = *_NSGetEnviron();
 #else
-    extern char** environ;
-    char** envp = environ;
+    char** envp = ::environ;
 #endif
     if (!envp) return out;
     for (char** p = envp; *p != nullptr; ++p) {

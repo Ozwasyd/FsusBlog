@@ -1,7 +1,8 @@
 // Hand-written ARM64 (Apple Silicon / ARMv8.2-A FEAT_SHA512) SHA-384 / SHA-512 compression kernel.
 // Zero callee-saved register spills; keeps state in v0..v3 as {A,B},{C,D},{E,F},{G,H} and W[0..15] in v16..v23.
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA512)
+#if defined(__aarch64__)
+.arch armv8.2-a+sha3
 
 #if defined(__APPLE__)
 #define SYM(name) _##name
@@ -156,7 +157,7 @@ L_sha512_k:
     .quad 0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c
     .quad 0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
 
-#endif // __aarch64__ && __ARM_FEATURE_SHA512
+#endif // __aarch64__
 
 #if defined(__linux__) && defined(__ELF__)
     .section .note.GNU-stack,"",@progbits

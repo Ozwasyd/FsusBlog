@@ -323,10 +323,14 @@ void test_pqc_secure_mem_drbg_and_envelope_v3() {
 
 void test_pqc_dudect_constant_time() {
     // 1. dudect on sec::ct_equal (all-equal vs first-byte-diff over 4096 bytes)
+    // Use a single working buffer at a fixed address for both classes to avoid
+    // x86_64 4K-aliasing / L1D cache-set pointer-offset bias unrelated to data values.
     constexpr int kWarmup = 200;
     constexpr int kSamples = 4000;
-    std::vector<std::uint8_t> a(4096, 0x5Au), b_eq(4096, 0x5Au), b_diff(4096, 0x5Au);
-    b_diff[0] ^= 0x01u;
+    alignas(64) std::array<std::uint8_t, 4096> a{};
+    alignas(64) std::array<std::uint8_t, 4096> b_work{};
+    a.fill(0x5Au);
+    b_work.fill(0x5Au);
 
     std::vector<double> t_eq, t_diff;
     t_eq.reserve(kSamples);
@@ -340,9 +344,15 @@ void test_pqc_dudect_constant_time() {
 
     for (int i = -kWarmup; i < 2 * kSamples; ++i) {
         const bool cls = next_bit();
-        const auto& rhs = cls ? b_eq : b_diff;
+        b_work[0] = cls ? 0x5Au : 0x5Bu;
+        const std::uint8_t* lhs_ptr = a.data();
+        const std::uint8_t* rhs_ptr = b_work.data();
+#if defined(__clang__) || defined(__GNUC__)
+        asm volatile("" : "+r"(lhs_ptr), "+r"(rhs_ptr) : : "memory");
+#endif
         const auto t0 = monotonic_ns();
-        const bool eq = sec::ct_equal(a, rhs);
+        const bool eq = sec::ct_equal(std::span<const std::uint8_t>(lhs_ptr, a.size()),
+                                      std::span<const std::uint8_t>(rhs_ptr, b_work.size()));
         const auto dt = static_cast<double>(monotonic_ns() - t0);
         sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(eq));
         if (i >= 0) {
@@ -355,8 +365,9 @@ void test_pqc_dudect_constant_time() {
     // 2. dudect on ML-KEM-768 decaps (valid ciphertext vs tampered implicit-rejection ciphertext)
     const auto kp = pqc::ml_kem_768_keygen();
     const auto enc = pqc::ml_kem_768_encaps(kp.ek).value();
-    auto bad_ct = enc.ct;
-    bad_ct[0] ^= 0xFFu;
+    auto ct_work = enc.ct;
+    const std::uint8_t valid_b0 = enc.ct[0];
+    const std::uint8_t invalid_b0 = static_cast<std::uint8_t>(valid_b0 ^ 0xFFu);
 
     constexpr int kKemSamples = 1500;
     std::vector<double> t_valid, t_invalid;
@@ -365,9 +376,12 @@ void test_pqc_dudect_constant_time() {
     std::array<std::uint8_t, 32> ss_out{};
     for (int i = -100; i < 2 * kKemSamples; ++i) {
         const bool cls = next_bit();
-        const auto& ct = cls ? enc.ct : bad_ct;
+        ct_work[0] = cls ? valid_b0 : invalid_b0;
+#if defined(__clang__) || defined(__GNUC__)
+        asm volatile("" : : "r"(ct_work.data()) : "memory");
+#endif
         const auto t0 = monotonic_ns();
-        (void)pqc::ml_kem_768_decaps_internal(kp.dk.cspan(), ct, ss_out);
+        (void)pqc::ml_kem_768_decaps_internal(kp.dk.cspan(), ct_work, ss_out);
         const auto dt = static_cast<double>(monotonic_ns() - t0);
         sink = static_cast<std::uint8_t>(sink ^ ss_out[0]);
         if (i >= 0) {
